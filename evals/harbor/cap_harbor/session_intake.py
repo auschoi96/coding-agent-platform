@@ -1435,6 +1435,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="Metadata table (<catalog>.cap_evals.benchmark_examples) for retention mode and --ingest row registration",
     )
+    p.add_argument(
+        "--cassettes-volume",
+        default="",
+        help="Optional governed MCP cassettes volume (/Volumes/<catalog>/cap_evals/mcp_cassettes) to sweep for 30-day expiry",
+    )
     p.add_argument("--dry-run", action="store_true", help="Print expired example_ids without deleting volume files or updating rows")
     p.add_argument("--ingest", action="store_true", help="Normalize and credential-redact one staged upload or named session")
     p.add_argument("--example-id", default="")
@@ -1489,6 +1494,12 @@ def main(argv: list[str] | None = None) -> None:
     prefix = "dry-run" if a.dry_run else "purged"
     suffix = f": {', '.join(ids)}" if ids else ""
     print(f"{prefix}: {len(ids)} expired examples{suffix}")
+    if a.cassettes_volume:
+        from cap_harbor import mcp_extract
+
+        purged_cassettes = mcp_extract.purge_expired_cassettes(Path(a.cassettes_volume), dry_run=a.dry_run)
+        csuffix = f": {', '.join(c[:12] for c in purged_cassettes)}" if purged_cassettes else ""
+        print(f"{prefix}: {len(purged_cassettes)} expired mcp cassettes{csuffix}")
 
 
 if __name__ == "__main__":

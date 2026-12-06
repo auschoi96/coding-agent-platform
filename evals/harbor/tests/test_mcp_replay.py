@@ -1,0 +1,178 @@
+"""Unit tests for the stdlib-only MCP JSON-RPC 2.0 stdio replay server and Sandbox/Codex wiring (Release Y Slice 3)."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import tomllib
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from cap_harbor import databricks_sandbox, mcp_replay
+
+EVALS_DIR = Path(__file__).resolve().parents[1]
+if str(EVALS_DIR) not in sys.path:
+    sys.path.insert(0, str(EVALS_DIR))
+import harbor_job  # noqa: E402
+
+
+def _make_cassette(
+    *,
+    expires_at: str = "2099-01-01T00:00:00Z",
+    source: str = "gateway_span",
+    recordings: list[dict] | None = None,
+) -> dict:
+    return {
+        "schema": "cap_mcp_cassette/1",
+        "created_at": "2026-12-06T00:00:00Z",
+        "expires_at": expires_at,
+        "source": source,
+        "servers": ["system-ai-genie-one-mcp"],
+        "recordings": recordings
+        if recordings is not None
+        else [
+            {
+                "server": "system-ai-genie-one-mcp",
+                "tool": "query_tables",
+                "args_sha": mcp_replay.canonical_args_sha256({"sql": "SELECT 1", "limit": 10}),
+                "arguments": {"limit": 10, "sql": "SELECT 1"},
+                "result": "row_1",
+                "is_error": False,
+                "response_source": "gateway_span",
+            },
+            {
+                "server": "system-ai-genie-one-mcp",
+                "tool": "query_tables",
+                "args_sha": mcp_replay.canonical_args_sha256({"sql": "SELECT 1", "limit": 10}),
+                "arguments": {"limit": 10, "sql": "SELECT 1"},
+                "result": "row_2_final",
+                "is_error": False,
+                "response_source": "gateway_span",
+            },
+        ],
+    }
+
+
+def test_canonicalize_args_normalizes_key_order_whitespace_and_whole_floats() -> None:
+    a = {"b": "  hello  ", "a": 10.0, "nested": {"z": -0.0, "y": [1.0, " x "]}}
+    b = {"nested": {"y": [1, "x"], "z": 0}, "a": 10, "b": "hello"}
+    assert mcp_replay.canonicalize_args(a) == mcp_replay.canonicalize_args(b)
+    assert mcp_replay.canonical_args_sha256(a) == mcp_replay.canonical_args_sha256(b)
+
+
+def test_replay_engine_fifo_hold_last_unmatched_is_error_and_logs(tmp_path: Path) -> None:
+    log_path = tmp_path / "cap-mcp-replay.jsonl"
+    engine = mcp_replay.ReplayEngine(
+        _make_cassette(),
+        server="system-ai-genie-one-mcp",
+        cassette_sha256="a" * 64,
+        log_path=log_path,
+    )
+
+    init = engine.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert init["result"]["serverInfo"]["name"] == "cap-mcp-replay"
+    assert engine.handle_request({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+
+    tools = engine.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert [t["name"] for t in tools["result"]["tools"]] == ["query_tables"]
+
+    # 1st call -> matched (row_1), 2nd call -> repeated (row_2_final), 3rd call -> holds last (row_2_final)
+    r1 = engine.handle_request(
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "query_tables", "arguments": {"limit": 10.0, "sql": " SELECT 1 "}}}
+    )
+    r2 = engine.handle_request(
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "query_tables", "arguments": {"sql": "SELECT 1", "limit": 10}}}
+    )
+    r3 = engine.handle_request(
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "query_tables", "arguments": {"sql": "SELECT 1", "limit": 10}}}
+    )
+    assert r1["result"] == {"content": [{"type": "text", "text": "row_1"}], "isError": False}
+    assert r2["result"] == {"content": [{"type": "text", "text": "row_2_final"}], "isError": False}
+    assert r3["result"] == {"content": [{"type": "text", "text": "row_2_final"}], "isError": False}
+
+    # Unmatched arguments -> explicit MCP isError: true, never guessed
+    miss = engine.handle_request(
+        {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "query_tables", "arguments": {"sql": "SELECT 2"}}}
+    )
+    assert miss["result"]["isError"] is True
+    assert "MCP replay miss" in miss["result"]["content"][0]["text"]
+
+    entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert [e["status"] for e in entries] == ["matched", "repeated", "repeated", "unmatched"]
+    assert [e["response_source"] for e in entries] == ["gateway_span", "gateway_span", "gateway_span", "none"]
+
+
+def test_replay_engine_expired_cassette_fails_closed(tmp_path: Path) -> None:
+    log_path = tmp_path / "expired.jsonl"
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    expired = (now - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    engine = mcp_replay.ReplayEngine(
+        _make_cassette(expires_at=expired),
+        server="system-ai-genie-one-mcp",
+        cassette_sha256="b" * 64,
+        log_path=log_path,
+        now_fn=lambda: now,
+    )
+    res = engine.call_tool("query_tables", {"sql": "SELECT 1", "limit": 10})
+    assert res["isError"] is True
+    assert "cassette_expired" in res["content"][0]["text"]
+    entry = json.loads(log_path.read_text(encoding="utf-8").strip())
+    assert entry["status"] == "cassette_expired"
+
+
+def test_stdio_server_supports_both_jsonl_and_content_length_and_stdlib_only(tmp_path: Path) -> None:
+    # Verify standalone stdlib-only invocation via subprocess with python3 -I (isolated mode)
+    cassette_path = tmp_path / "cassette.json"
+    log_path = tmp_path / "replay.jsonl"
+    cassette_path.write_text(json.dumps(_make_cassette()), encoding="utf-8")
+
+    # 1. JSONL over real subprocess stdin/stdout
+    req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query_tables", "arguments": {"sql": "SELECT 1", "limit": 10}}}) + "\n"
+    proc = subprocess.run(
+        [sys.executable, "-I", str(Path(mcp_replay.__file__)), "--cassette", str(cassette_path), "--server", "system-ai-genie-one-mcp", "--log", str(log_path)],
+        input=req,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    reply = json.loads(proc.stdout.strip())
+    assert reply["result"]["content"][0]["text"] == "row_1"
+
+    # 2. Content-Length LSP framing in-process
+    engine = mcp_replay.ReplayEngine(_make_cassette(), server="system-ai-genie-one-mcp")
+    body = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
+    in_buf = io.BytesIO(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    out_buf = io.BytesIO()
+    mcp_replay.serve_stdio(engine, stdin=in_buf, stdout=out_buf)
+    raw_out = out_buf.getvalue().decode("utf-8")
+    assert raw_out.startswith("Content-Length:")
+    assert json.loads(raw_out.split("\r\n\r\n", 1)[1]) == {"jsonrpc": "2.0", "id": 9, "result": {}}
+
+
+def test_sandbox_managed_mcp_and_codex_configs_support_stdio_replay(tmp_path: Path) -> None:
+    live = [
+        {"name": "system-ai-genie-one-mcp", "url": "https://ws.invalid/api/2.0/mcp/system.ai.genie_one_mcp"},
+        {"name": "other-srv", "url": "https://ws.invalid/api/2.0/mcp/other"},
+    ]
+    merged = databricks_sandbox.merge_replay_mcp_servers(live, ["system-ai-genie-one-mcp"])
+    cfg = databricks_sandbox.managed_mcp(merged)
+    assert cfg["mcpServers"]["system-ai-genie-one-mcp"]["type"] == "stdio"
+    assert cfg["mcpServers"]["system-ai-genie-one-mcp"]["command"] == "python3"
+    assert "url" not in cfg["mcpServers"]["system-ai-genie-one-mcp"]
+    assert cfg["mcpServers"]["other-srv"]["type"] == "http"
+
+    # Codex managed_config.toml and requirements.toml both accept stdio replay servers cleanly
+    codex_cfg = harbor_job.codex_managed_config("https://ws.invalid", "echo tok", merged)
+    parsed_cfg = tomllib.loads(codex_cfg)
+    assert parsed_cfg["mcp_servers"]["system-ai-genie-one-mcp"]["command"] == "python3"
+    assert parsed_cfg["mcp_servers"]["other-srv"]["url"] == "https://ws.invalid/api/2.0/mcp/other"
+
+    tier = tmp_path / "requirements.toml"
+    tier.write_text('allowed_sandbox_modes = ["workspace-write"]\n\n[mcp_servers.old.identity]\nurl = "https://old"\n', encoding="utf-8")
+    codex_req = harbor_job.codex_trial_requirements(tier, merged)
+    parsed_req = tomllib.loads(codex_req)
+    assert parsed_req["mcp_servers"]["system-ai-genie-one-mcp"] == {"identity": {"command": "python3"}}
+    assert parsed_req["mcp_servers"]["other-srv"] == {"identity": {"url": "https://ws.invalid/api/2.0/mcp/other"}}
