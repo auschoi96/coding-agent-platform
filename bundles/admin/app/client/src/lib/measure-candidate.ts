@@ -200,7 +200,12 @@ export function resolveInstalledHarnessDefaultModel(opts: {
     if (matched) {
       return { fqn: matched.fqn, pricingDestinationModel: matched.pricingDestinationModel };
     }
-    const normalized = rawDefault.includes('.') ? rawDefault : `${opts.catalog}.cap_gateway.${rawDefault}`;
+    const cleanCatalog = opts.catalog.trim();
+    const normalized = rawDefault.includes('.')
+      ? rawDefault
+      : cleanCatalog
+        ? `${cleanCatalog}.cap_gateway.${rawDefault}`
+        : '';
     return { fqn: normalized, pricingDestinationModel: null };
   }
 
@@ -209,8 +214,9 @@ export function resolveInstalledHarnessDefaultModel(opts: {
   if (fallbackRow) {
     return { fqn: fallbackRow.fqn, pricingDestinationModel: fallbackRow.pricingDestinationModel };
   }
+  const cleanCatalog = opts.catalog.trim();
   return {
-    fqn: `${opts.catalog}.cap_gateway.${fallbackShort}`,
+    fqn: cleanCatalog ? `${cleanCatalog}.cap_gateway.${fallbackShort}` : '',
     pricingDestinationModel: null,
   };
 }

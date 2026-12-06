@@ -1793,4 +1793,23 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
 
     mountedErr.unmount();
   });
+
+  it('shows — (never invented "cap" or "prod") for Policy evaluation suite and MCP guide while /api/cc/parts is still loading', () => {
+    jsonFixtures.set('/api/cc/parts', { loading: true, error: null, data: null });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: true, error: null, data: null });
+
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/parts?tab=harnesses']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    const evalSuite = byTestId(dom.container, 'policy-eval-suite');
+    expect(evalSuite?.textContent).toBe('—');
+    expect(dom.container.textContent).not.toContain('envs/prod/suites/own-work.yaml');
+    expect(dom.container.textContent).not.toContain('cap.cap_gateway.');
+
+    mounted.unmount();
+  });
 });

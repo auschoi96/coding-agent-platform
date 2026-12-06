@@ -415,8 +415,8 @@ export function EvalsPage() {
   const [promoteRun, setPromoteRun] = useState<DraftStartResponse | null>(null);
 
   const parts = partsRes.data;
-  const catalog = parts?.catalog || 'cap';
-  const targetEnv = parts?.target || 'prod';
+  const catalog = parts?.catalog?.trim() || '';
+  const targetEnv = parts?.target?.trim() || '';
   const workspaceUrl = parts?.workspaceUrl || '';
   const modelRows = useMemo(() => parts?.models?.rows ?? [], [parts]);
   const publishedAgents = useMemo(
@@ -482,7 +482,7 @@ export function EvalsPage() {
   const candidateSkillOptions = useMemo(() => (parts?.skills?.rows ?? []).filter((sk) => sk.inRepoOverlay), [parts]);
   const candidateMcpOptions = useMemo(() => parts?.mcp?.rows ?? [], [parts]);
 
-  const defaultSuite = parts?.harnesses?.evalSuite ?? `envs/${targetEnv}/suites/own-work.yaml`;
+  const defaultSuite = parts?.harnesses?.evalSuite ?? (targetEnv ? `envs/${targetEnv}/suites/own-work.yaml` : '');
   const allowEvalLaunch = parts?.harnesses?.allowEvalLaunch ?? false;
 
   const switchSection = (next: EvalsSection) => {
