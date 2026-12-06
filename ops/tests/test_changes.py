@@ -406,7 +406,7 @@ def test_kit_yaml_keys_that_name_the_install_cant_change(changes, key):
 
 
 @pytest.mark.parametrize("key", ["catalog", "workspace_id", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
-                                 "trial_application_id", "trial_secret", "environment", "kit_commit"])
+                                 "trial_application_id", "trial_secret", "reviewers_group", "environment", "kit_commit"])
 def test_a_bundle_override_of_an_identity_or_derived_key_is_refused(changes, key):
     """Set, changed or removed under bundles.<b>: each is refused, like modules/bundle-vars' reserved keys (defense in depth)."""
     old = {"catalog": "c", "bundles": {"evals": {"alert_email": "a@x"}}}

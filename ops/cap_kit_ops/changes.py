@@ -50,7 +50,7 @@ IMMUTABLE = ("catalog", "workspace_host", "workspace_id", "account_id", "kit_fol
 # eval_application_id would make the eval Jobs run as another SP (the verifier, #242). environment, kit_commit and trial_secret are
 # derived, never kit.yaml's.
 BUNDLE_IMMUTABLE = ("catalog", "workspace_id", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
-                    "trial_application_id", "trial_secret", "environment", "kit_commit")
+                    "trial_application_id", "trial_secret", "reviewers_group", "environment", "kit_commit")
 # Allowed schema keys in kit.yaml (infra/terraform/workspace/kit.tf and modules/bundle-vars/main.tf, kept equal by ops/tests):
 # unknown top-level, terraform.*, grant_policies.* or bundles.* keys are refused before report() runs.
 KIT_TOP_KEYS = frozenset({

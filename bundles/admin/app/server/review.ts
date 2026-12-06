@@ -196,7 +196,7 @@ export interface ReviewRoutesDeps {
    * In production (`server.ts`), calls `runSqlStatement` on `getExecutionContext().client` outside `asUser`.
    */
   spRunSql?: ReviewSqlRunner;
-  /** Configured UC account group whose members may review (S2; defaults to cap-approvers-<workspaceId>-<target>). */
+  /** Configured UC account group whose members may review (S2; defaults to cap-reviewers-<workspaceId>-<target>). */
   reviewersGroup?: string;
   /** Server-side warning logger for fail-closed item-meta failures. */
   logWarn?: (message: string) => void;
@@ -218,7 +218,7 @@ function resolveReviewersGroup(env: ReviewEnvConfig, override?: string): string 
   const wsId = env.workspaceId?.trim() ?? '';
   const target = env.target?.trim() ?? '';
   if (/^[0-9]+$/.test(wsId) && TARGET_ENV_RE.test(target)) {
-    return `cap-approvers-${wsId}-${target}`;
+    return `cap-reviewers-${wsId}-${target}`;
   }
   return '';
 }

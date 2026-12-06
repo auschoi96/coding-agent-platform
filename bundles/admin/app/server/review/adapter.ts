@@ -66,7 +66,7 @@ export type ReviewSqlRunner = (statement: string, params?: Record<string, string
 export interface OboSqlReviewStoreConfig {
   catalog: string;
   warehouse: string;
-  /** Configured UC account group whose members may review (S2; defaults to cap-approvers-<workspaceId>-<env>). */
+  /** Configured UC account group whose members may review (S2; defaults to cap-reviewers-<workspaceId>-<env>). */
   reviewersGroup?: string;
   adminContact?: string;
   apiCall?: ApiCall;

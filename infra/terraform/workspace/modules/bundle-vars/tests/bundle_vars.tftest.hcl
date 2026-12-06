@@ -32,6 +32,7 @@ run "dev_gets_the_values_its_targets_had" {
         eval_application_id  = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
         kit_folder           = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
         probe_application_id = "d9b79295-978f-42ea-b193-67709b4e42b8"
+        reviewers_group      = "cap-reviewers-7474652437380126-dev"
         workspace_id         = "7474652437380126"
       }
       core = {
@@ -53,6 +54,7 @@ run "dev_gets_the_values_its_targets_had" {
         eval_application_id      = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
         integrity_reviewers      = "austin.choi@databricks.com"
         kit_folder               = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+        reviewers_group          = "cap-reviewers-7474652437380126-dev"
         session_reviewers        = "austin.choi@databricks.com"
         trial_application_id     = "579e6b2f-0e06-4181-8433-6b0409faeeee"
         trial_secret             = "austin_choi_coding_agent_sandbox.cap_secrets.cap_trial_oauth"
@@ -86,8 +88,8 @@ run "another_environment_uses_the_generic_target" {
     error_message = "environment is the environment's name, in every bundle (target kit's state path names it)."
   }
   assert {
-    condition     = output.vars.evals.trial_secret == "prod_catalog.cap_secrets.cap_trial_oauth"
-    error_message = "cap-trial's secret is the one the bootstrap writes in the environment's catalog."
+    condition     = output.vars.evals.trial_secret == "prod_catalog.cap_secrets.cap_trial_oauth" && output.vars.evals.reviewers_group == "cap-reviewers-1-prod" && output.vars.admin.reviewers_group == "cap-reviewers-1-prod"
+    error_message = "cap-trial's secret and reviewers_group are derived from kit.yaml's catalog, workspace_id, and environment."
   }
   assert {
     condition     = output.vars.telemetry.warehouse_id == "wh-telemetry" && !contains(keys(output.vars.admin), "warehouse_id")

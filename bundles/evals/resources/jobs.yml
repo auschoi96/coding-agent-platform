@@ -1088,7 +1088,7 @@ resources:
               - --experiment
               - ${var.kit_folder}/cap-evals
               - --reviewers
-              - ${var.integrity_reviewers}
+              - ${var.reviewers_group}
               - --per-cell
               - "{{job.parameters.per_cell}}"
               - --seed
