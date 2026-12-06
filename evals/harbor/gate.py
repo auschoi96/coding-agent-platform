@@ -1520,9 +1520,10 @@ def split_pending_and_expired_reviews(
             if raw_ts:
                 try:
                     anchor = utc(raw_ts)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, AttributeError):
                     anchor = None
-        if anchor is not None and (ref_now - anchor) >= cutoff:
+        # Strictly > cutoff ("past the review expiry" / "(>7d)"): exactly 7d stays pending.
+        if anchor is not None and (ref_now - anchor) > cutoff:
             expired.append(tid)
         else:
             pending.append(tid)
@@ -1674,8 +1675,46 @@ def per_task(rows, hacked: frozenset[str] = frozenset()) -> dict[str, tuple[int,
     return {t: (passed[t], n[t]) for t in n}
 
 
-def utc(dt: datetime) -> datetime:
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+# Python-3.10-independent UTC timestamp parser covering every producer/Spark shape:
+# - datetime (naive -> UTC, aware -> astimezone(UTC))
+# - ISO strings with 'T' or space separator, optional 1-9 fractional digits, and 'Z', '+/-HH:MM', '+/-HHMM', or naive (UTC).
+_ISO_TS_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})"
+    r"(?:\.(\d{1,9}))?"
+    r"(?:([Zz])|([+-])(\d{2}):?(\d{2}))?$"
+)
+
+
+def parse_utc_timestamp(value) -> datetime:
+    """Parse a datetime or ISO/Spark timestamp string into an aware UTC datetime (Python 3.10+ independent)."""
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str):
+        raise TypeError(f"timestamp must be datetime or str, got {type(value).__name__}")
+    text = value.strip()
+    m = _ISO_TS_RE.fullmatch(text)
+    if not m:
+        raise ValueError(f"unparseable timestamp: {value!r}")
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    frac = m.group(7) or ""
+    microsecond = int((frac + "000000")[:6]) if frac else 0
+    _, tz_sign, tz_hh, tz_mm = m.group(8), m.group(9), m.group(10), m.group(11)
+    if tz_sign is not None:
+        off_min = int(tz_hh) * 60 + int(tz_mm)
+        if off_min >= 24 * 60:
+            raise ValueError(f"invalid timezone offset in timestamp: {value!r}")
+        if tz_sign == "-":
+            off_min = -off_min
+        tz = timezone(timedelta(minutes=off_min))
+    else:
+        # Both explicit 'Z' and naive Spark timestamps (`YYYY-MM-DD HH:MM:SS[.fff]`) are UTC.
+        tz = timezone.utc
+    dt = datetime(year, month, day, hour, minute, second, microsecond, tzinfo=tz)
+    return dt.astimezone(timezone.utc)
+
+
+def utc(dt) -> datetime:
+    return parse_utc_timestamp(dt)
 
 
 def load_prices(path: Path) -> dict:

@@ -1355,6 +1355,52 @@ def test_wp38_card_review_provenance_format_and_card_label_keys():
     assert gate.format_review_provenance(human=3, rule=1, expired=2, pending=4) == "human=3,rule=1,expired=2,pending=4"
 
 
+def test_wp38_producer_string_timestamps_boundary_and_expiry_days_pair():
+    """Live crash regression (2026-12-06): `classify_review_verdict_rows` stores string `queued_at` values from
+    `review._iso(...)`, so `split_pending_and_expired_reviews` and `utc()` must accept every producer/Spark string
+    format (Python 3.10+ independent), enforce strictly > 7d expiry, keep unparseable strings pending, and match
+    `review.DEFAULT_REVIEW_EXPIRY_DAYS`."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from cap_harbor import review
+
+    # Pair pin: gate.py and review.py must agree on DEFAULT_REVIEW_EXPIRY_DAYS.
+    assert gate.DEFAULT_REVIEW_EXPIRY_DAYS == review.DEFAULT_REVIEW_EXPIRY_DAYS == 7
+
+    now = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Producer-shaped rows pushed through classify_review_verdict_rows -> queued_at_by_key (all strings!).
+    verdict_rows = [
+        # 1. review._iso with microseconds > 0, 6d23h59m ago -> pending
+        {"trial_id": "t-6d23h59m", "rules_version": "rv1", "queued_at": review._iso(now - timedelta(days=6, hours=23, minutes=59, microseconds=123456))},
+        # 2. review._iso with microseconds == 0, exactly 7d ago -> pending (strictly > 7d)
+        {"trial_id": "t-exact-7d", "rules_version": "rv1", "queued_at": review._iso(now - timedelta(days=7))},
+        # 3. Trailing 'Z' form, 7d + 1s ago -> expired
+        {"trial_id": "t-7d-1s-z", "rules_version": "rv1", "queued_at": (now - timedelta(days=7, seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.5Z")},
+        # 4. Spark naive str(datetime) with 3-digit ms, 8d ago -> expired
+        {"trial_id": "t-spark-naive", "rules_version": "rv1", "queued_at": (now - timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S.123")},
+        # 5. Non-UTC offset (+02:00), 7d + 1s ago in UTC -> expired
+        {"trial_id": "t-offset", "rules_version": "rv1", "queued_at": (now - timedelta(days=7, seconds=1) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S+02:00")},
+        # 6. Unparseable string -> stays pending, NEVER crashes
+        {"trial_id": "t-garbage", "rules_version": "rv1", "queued_at": "not-a-timestamp"},
+    ]
+    classified = gate.classify_review_verdict_rows(verdict_rows)
+    qa_map = classified["queued_at_by_key"]
+    assert all(isinstance(v, str) for v in qa_map.values())
+
+    all_tids = [r["trial_id"] for r in verdict_rows]
+    scans = {
+        tid: SimpleNamespace(trial_id=tid, rules_version="rv1", scanned_at=now - timedelta(days=1))
+        for tid in all_tids
+    }
+    pending, expired = gate.split_pending_and_expired_reviews(
+        all_tids, scans, queued_at_by_key=qa_map, now=now, expiry_days=7,
+    )
+    assert pending == ["t-6d23h59m", "t-exact-7d", "t-garbage"]
+    assert expired == ["t-7d-1s-z", "t-offset", "t-spark-naive"]
+
+
 def test_wp06_plan_check_labels_read_the_record_the_profile_and_the_run_judged():
     """WP0.6: card.plan_check is ok:<a>/<p>, short:<a>/<p>, mismatch:<fields> or none; card.planned_power is always the record's PLANNED chance."""
     from conftest import synthetic_plan_record

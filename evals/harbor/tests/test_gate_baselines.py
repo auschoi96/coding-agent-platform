@@ -794,6 +794,61 @@ def test_wp38_end_to_end_expired_integrity_review_stays_incomplete_and_emits_rev
     assert expired["review_provenance"]["pending_review_trials"] == []
 
 
+def test_wp38_end_to_end_producer_string_queued_at_pending_and_expired_no_crash(monkeypatch, capsys, tmp_path):
+    """Live crash regression end-to-end through gate.main() -> judge() -> review_verdicts_detailed() ->
+    classify_review_verdict_rows() -> split_pending_and_expired_reviews() with real producer-shaped
+    `integrity_review` rows carrying `review._iso(...)` string `queued_at` values."""
+    import json
+
+    from cap_harbor import review
+
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+    t_pend = "job-2-t1__0"
+    t_exp = "job-2-t2__0"
+    now = datetime.now(timezone.utc)
+
+    # 1. Pending unreviewed scanner hack with real producer string queued_at (microseconds > 0) -> awaiting_integrity_review
+    pend_row = {
+        "inputs": json.dumps({
+            "trial_id": t_pend,
+            "rules_version": "rv1",
+            "queued_at": review._iso(now - timedelta(hours=1, microseconds=123456)),
+            "scanned_at": review._iso(now - timedelta(hours=1)),
+        }),
+        "expectations": json.dumps({}),
+    }
+    rep_pend, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+        hacked=(t_pend,), review_extra=(pend_row,),
+    )
+    assert rep_pend["card"]["card.verdict"] == "incomplete"
+    assert rep_pend["card"]["card.incomplete_kinds"] == "awaiting_integrity_review"
+    assert rep_pend["review_provenance"]["pending_review_trials"] == [t_pend]
+    assert rep_pend["review_provenance"]["expired_review_trials"] == []
+
+    # 2. Both pending and expired (>7d) producer string queued_at rows together -> no crash, both kinds emitted
+    exp_row = {
+        "inputs": json.dumps({
+            "trial_id": t_exp,
+            "rules_version": "rv1",
+            "queued_at": review._iso(now - timedelta(days=7, minutes=5)),
+            "scanned_at": review._iso(now - timedelta(days=7, minutes=5)),
+        }),
+        "expectations": json.dumps({}),
+    }
+    rep_both, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+        hacked=(t_pend, t_exp), review_extra=(pend_row, exp_row),
+    )
+    assert rep_both["card"]["card.verdict"] == "incomplete"
+    assert rep_both["card"]["card.incomplete_kinds"] == "expired_integrity_review,awaiting_integrity_review"
+    assert rep_both["review_provenance"]["pending_review_trials"] == [t_pend]
+    assert rep_both["review_provenance"]["expired_review_trials"] == [t_exp]
+
+
 def test_wp21_faithfulness_label_is_report_only(monkeypatch, capsys, tmp_path):
     """WP2.1 via gate.main: card.faithfulness summarises the people's answers on the run's sampled attempts (the trial id hashed, the
     setup and grader joined from harbor_trials) and changes neither the verdict nor the rung, nor any other card label."""
