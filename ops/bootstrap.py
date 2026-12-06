@@ -77,6 +77,7 @@ import hashlib
 import io
 import json
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -117,7 +118,7 @@ OPS_ACCESS = (
     ("cap-eval", "grant cap-eval changes", "volume", CHANGES_VOLUME, ["READ_VOLUME", "WRITE_VOLUME"]),
 )
 RUN_ONCE = "Run install or upgrade once: it grants them."  # what a missing OPS_ACCESS grant says to do, on an install from before it
-SECRETS, TRIAL_SECRET = "cap_secrets", "cap_trial_oauth"
+SECRETS, TRIAL_SECRET, FAITHFULNESS_HMAC_SECRET = "cap_secrets", "cap_trial_oauth", "cap_faithfulness_hmac"
 CLIENTS_INSTALLER = "cap_gateway/clients/clients/install.sh"  # Terraform publishes it (clients.tf)
 EXPIRY_TABLE = "cap_obs.secret_expiry"  # Terraform's (command_center.tf); the admin appends to it as a secret_recorder
 # bundles/core/resources/schemas.yml's schemas, and cap-deploy's install record under the kit folder (ops/cap_kit_ops/deploy.py RECORD),
@@ -141,6 +142,9 @@ MANAGER_ROLE = "roles/servicePrincipal.manager"
 # since account group names are account-wide. Terraform's local.approvers_group (change_approvals.tf) grants it the approvals table by
 # this name; a test keeps them equal.
 APPROVERS = "cap-approvers-{workspace_id}-{env}"
+# Account group for blind human faithfulness reviewers (Release Y): created empty by prepare/upgrade (never auto-adding the running admin),
+# granted USE_CATALOG (cap-deploy), USE_SCHEMA on cap_evals, SELECT on faithfulness_review, and SELECT+MODIFY on faithfulness_answers only.
+REVIEWERS = "cap-reviewers-{workspace_id}-{env}"
 COMMAND_CENTER = "cap-admin"  # bundles/admin's app: its service principal starts plan and apply runs of cap-deploy-<env> (M7)
 CC_RUNS = "CAN_MANAGE_RUN"  # all it holds on the Job: spike c read reset, update and the ACL as 403 for it
 # cap-deploy's record fields since PR-2b-3a (deploy.TABLE_PIN, APPLIED_CHANGE, APPLIED_AT), which reopen and pre-flight check 6 read:
@@ -722,6 +726,93 @@ def approvers_group(client, me, account: str, env: str, write: bool, adopt: set[
     step(rows, "approver", "DONE", f"added you to {name}: you can approve this environment's change sets")
 
 
+def reviewers_group(client, me, account: str, env: str, write: bool, adopt: set[str], record: dict, save, rows: list) -> None:
+    """Release Y: the dedicated account group cap-reviewers-<workspace_id>-<env>, whose direct members perform blind human
+    faithfulness reviews in cap-admin /review. Created empty on install/upgrade: bootstrap NEVER auto-adds the running admin
+    (an admin holds catalog/eval/secret rights and would break blinding), and an empty group is an INFO row that never blocks
+    install or upgrade. Terraform grants it USE_CATALOG (via cap-deploy catalog_access), USE_SCHEMA on cap_evals, and
+    SELECT+MODIFY on cap_evals.faithfulness_answers (cap-faithfulness-sample grants SELECT only on faithfulness_review);
+    zero grants on faithfulness_item_meta, harbor_trials, or cap_faithfulness_hmac."""
+    name = REVIEWERS.format(workspace_id=client.get_workspace_id(), env=env)
+    mine = record.get("reviewers_group")
+    made_by_admin = (f"An account admin creates the account group {name} (account console, User management, Groups) with no members, "
+                     "and gives you Manage on it, and no one else; then type its ID in the recovery notebook's adopt widget (ops/recovery.py) and run its prepare.")
+
+    def fix(detail: str, how: str) -> None:
+        step(rows, "reviewers group", "FIX", detail, how)
+
+    try:
+        listed = (client.api_client.do("GET", ACCOUNT_GROUPS, query={"filter": f'displayName eq "{name}"',
+                                                                    "attributes": "id,displayName"}) or {}).get("Resources") or []
+        found = [g for g in listed if g.get("displayName") == name]  # SCIM's eq is case-insensitive; the kit's name is exact
+        if len(found) != len(listed):
+            return fix(f"an account group whose name differs from {name} only in case exists, so {name} can't be made", "An account "
+                       "admin renames or deletes it, then run it again.")
+        if len(found) > 1:
+            return fix(f"{len(found)} account groups are named {name} (IDs {', '.join(str(g.get('id')) for g in found)})",
+                       "Delete or rename all but the kit's, then run it again.")
+        if found:
+            gid = str(found[0].get("id"))
+            if mine and str(mine.get("id")) == gid:
+                others = [p for p in group_managers(client, account, gid) or [] if p != f"users/{me.user_name}"]
+                step(rows, "reviewers group", "ALREADY", f"{name}, ID {gid}" + (f"; also managed by {', '.join(others)}" if others else ""))
+            elif mine:
+                return fix(f"the record names group {mine.get('id')} as {name}, and the account's {name} is {gid}",
+                           "Fix the record or the account, then run it again.")
+            elif gid in adopt:
+                managers = group_managers(client, account, gid)
+                if managers is None or f"users/{me.user_name}" not in managers:
+                    return fix(f"{name} (ID {gid}) is an account group you don't manage, so you couldn't manage reviewers in it",
+                               "An account admin gives you Manage on it (its Permissions tab), then run it again.")
+                others = [p for p in managers if p != f"users/{me.user_name}"]
+                members = [str(m.get("value")) for m in group_members(client, gid)]
+                if others or members:
+                    return fix(f"{name} (ID {gid}) has {len(members)} member(s) and is also managed by "
+                               f"{', '.join(others) or 'no one else'}: adopt only an empty group managed solely by you",
+                               "An account admin removes the existing members and other managers (or deletes it and makes it again, empty), "
+                               "then run it again.")
+                if not write:
+                    step(rows, "reviewers group", "TODO", f"{name}, ID {gid}", "Run the recovery notebook's mode prepare to adopt it (ops/recovery.py, from the same release).")
+                    return
+                record["reviewers_group"] = {"name": name, "id": gid, "made": "adopted"}
+                save()
+                step(rows, "reviewers group", "ADOPTED", f"{name}, ID {gid}, as you typed in the recovery notebook's adopt widget")
+            else:
+                return fix(f"an account group named {name} exists that this install's record doesn't name (ID {gid}): someone else's, "
+                           "or one a lost answer left behind", "If it's this install's, made empty by an account admin or by an "
+                           "earlier prepare, type that ID in the recovery notebook's adopt widget (ops/recovery.py) and run its prepare; if not, have it renamed.")
+        elif mine:
+            return fix(f"the record names group {mine.get('id')} as {name}, and no account group of that name exists: it was deleted "
+                       "or renamed", "Remove reviewers_group from the record to create a new one, then run it again.")
+        elif not write:
+            step(rows, "reviewers group", "TODO", f"{name} doesn't exist yet", "Run with mode install (or upgrade): it creates it.")
+            return
+        else:
+            try:
+                made = client.api_client.do("POST", ACCOUNT_GROUPS, body={"schemas": [GROUP_SCHEMA], "displayName": name}) or {}
+            except PermissionDenied:
+                return fix(f"this account doesn't let workspace admins create account groups, so {name} wasn't made", made_by_admin)
+            gid = str(made.get("id") or "")
+            if not gid:
+                return fix(f"the account group {name} was created and its ID wasn't returned",
+                           "Find it in the account console, type its ID in the recovery notebook's adopt widget (ops/recovery.py) and run its prepare.")
+            record["reviewers_group"] = {"name": name, "id": gid, "made": "created"}
+            save()
+            step(rows, "reviewers group", "DONE", f"created {name}, ID {gid} (empty; admin not added to preserve blinding)")
+        people = [m for m in group_members(client, gid) if str(m.get("$ref") or "").startswith("Users/")]
+    except PermissionDenied:
+        return fix(f"you can't read or make account groups through this workspace, so {name} isn't known", "Blind review needs it: "
+                   "ask an account admin whether workspace admins may use the account groups API here.")
+    except DatabricksError as error:  # its class only: an SDK error's text can carry a response body
+        return fix(f"the account groups API answered {type(error).__name__} for {name}", "Run it again; if it persists, an "
+                   "account admin checks the group.")
+    if people:
+        step(rows, "reviewers", "INFO", f"{name} has {len(people)} direct member(s) who can review blind samples")
+    else:
+        step(rows, "reviewers", "INFO", f"{name} has no members yet (admin not added so reviews stay blind)",
+             "Add non-admin reviewers (no eval_readers, no secret owner) in the account console when you're ready for blind review.")
+
+
 def run_as_rule(client, account: str, ci: dict, admin: str, write: bool, rows: list) -> None:
     """The admin's servicePrincipal.user on cap-ci, so the admin can submit a run as cap-ci: in 4a, the admin's run_as is the approval
     (plan, "PR-2 splits"), until PR-2b's approvals table. The principal is users/<email>, as dev's Terraform applies it on cap-eval's
@@ -869,6 +960,35 @@ def trial_secret(client, catalog: str, trial: dict, write: bool, rows: list, tok
     return {"secret_id": created.id, "expire_time": f"{instant(created.expire_time):%Y-%m-%dT%H:%M:%SZ}"}
 
 
+def faithfulness_hmac_secret(client, catalog: str, write: bool, rows: list) -> bool:
+    """Per-environment random 32-byte HMAC key for blind faithfulness sample_key hashing, stored in
+    <catalog>.cap_secrets.cap_faithfulness_hmac: its value lives only in this function's locals and the
+    one create_secret call, never in a row, stdout, or result. Read by cap-eval only (never cap-admin)."""
+    full = f"{catalog}.{SECRETS}.{FAITHFULNESS_HMAC_SECRET}"
+    try:
+        existing = client.secrets_uc.get_secret(full, include_value=False)
+    except NotFound:
+        existing = None
+    if existing is not None:
+        step(rows, "hmac secret", "ALREADY", f"{full}")
+        return True
+    if not write:
+        step(rows, "hmac secret", "TODO", f"{full} doesn't exist yet",
+             "Run with mode install (or upgrade): it mints the blind-review HMAC secret into it.")
+        return False
+    raw_value = secrets.token_hex(32)
+    try:
+        client.secrets_uc.create_secret(Secret(
+            name=FAITHFULNESS_HMAC_SECRET, catalog_name=catalog, schema_name=SECRETS, value=raw_value,
+            comment="Per-environment random 32-byte HMAC key for blind faithfulness sample_key hashing "
+                    "(evals/harbor/cap_harbor/faithfulness.py). Read by cap-eval only. Written by the kit's bootstrap notebook."))
+    except Exception as error:  # never expose response body, which could echo the secret value
+        why = str(error) if isinstance(error, Stop) else type(error).__name__
+        raise Stop(f"storing the blind-review HMAC secret in {full} failed ({why}): run it again") from None
+    step(rows, "hmac secret", "DONE", f"minted blind-review HMAC secret into {full} (its value is shown nowhere)")
+    return True
+
+
 def run_sql(client, warehouse: str, statement: str, params: dict, sleep=time.sleep) -> list:
     """One statement on the admin's warehouse, its values as named parameters, waited for (a stopped warehouse starts first): its
     rows. A failure stops the run with the state and the error's first line (the statement holds no value, only parameter names)."""
@@ -960,14 +1080,20 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
     approvers_group(client, me, account, env, write, adopt, record, save, rows)
     verified = any(r["step"] == "approvers group" and r["result"] in ("ALREADY", "ADOPTED", "DONE") for r in rows[seen:])
     result["identities"]["approvers_group"] = record.get("approvers_group")
+    reviewers_group(client, me, account, env, write, adopt, record, save, rows)
+    result["identities"]["reviewers_group"] = record.get("reviewers_group")
     grant(client, "catalog", catalog, ci["application_id"], "cap-ci", CI_CATALOG_GRANTS, write, rows)
     if admin_schema(client, catalog, SECRETS, me.user_name, write, rows, "secrets schema"):
         secret = trial_secret(client, catalog, sps["cap-trial"], write, rows, token_check, now)
         result["trial_secret"] = secret
+        hmac_ok = faithfulness_hmac_secret(client, catalog, write, rows)
         grant(client, "schema", f"{catalog}.{SECRETS}", sps["cap-eval"]["application_id"], "cap-eval", ["USE_SCHEMA"], write, rows)
         if secret:
             grant(client, "secret", f"{catalog}.{SECRETS}.{TRIAL_SECRET}", sps["cap-eval"]["application_id"], "cap-eval",
                   ["READ_SECRET"], write, rows)
+        if hmac_ok:
+            grant(client, "secret", f"{catalog}.{SECRETS}.{FAITHFULNESS_HMAC_SECRET}", sps["cap-eval"]["application_id"], "cap-eval",
+                  ["READ_SECRET"], write, rows, "grant hmac secret")
     # cap-ci reads the release volume and the change sets, and reads and writes the applied inputs (KIT_VOLUMES). Its catalog-wide
     # USE_SCHEMA reaches cap_ops. Its catalog MANAGE could grant it more, so this is a guard against mistakes, not a boundary;
     # cap-deploy checks the release against the anchor, and the applied inputs against the record's digest, at run time.
@@ -2021,7 +2147,8 @@ def remove_word(env: str, release: str, dry_run: int) -> str:
 
 # What a removal leaves, and who removes it (the playbook's manual steps, PR-6): shown after every removal.
 REMOVAL_LEAVES = ("the kit's four service principals and their secrets, and cap_secrets; the approvers account group "
-                  "cap-approvers-<workspace_id>-<env> (its manager or an account admin deletes it); cap_ops with its volumes releases, inputs and "
+                  "cap-approvers-<workspace_id>-<env> and the blind-reviewers account group cap-reviewers-<workspace_id>-<env> "
+                  "(their manager or an account admin deletes them); cap_ops with its volumes releases, inputs and "
                   "changes (the stored releases and your inputs, the applied inputs, the change sets); the "
                   "Job cap-deploy-<env>; cap-ci in admins, and its catalog grants (USE_CATALOG, USE_SCHEMA, CREATE_SCHEMA, MANAGE); "
                   "cap-eval's rule set (cap-ci as its manager); cap-ci's grants on system.ai_gateway, system.billing and the trace table; "

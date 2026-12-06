@@ -406,7 +406,7 @@ def test_kit_yaml_keys_that_name_the_install_cant_change(changes, key):
 
 
 @pytest.mark.parametrize("key", ["catalog", "workspace_id", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
-                                 "trial_application_id", "trial_secret", "environment", "kit_commit"])
+                                 "trial_application_id", "trial_secret", "reviewers_group", "environment", "kit_commit"])
 def test_a_bundle_override_of_an_identity_or_derived_key_is_refused(changes, key):
     """Set, changed or removed under bundles.<b>: each is refused, like modules/bundle-vars' reserved keys (defense in depth)."""
     old = {"catalog": "c", "bundles": {"evals": {"alert_email": "a@x"}}}
@@ -1159,3 +1159,25 @@ def test_check_inputs_does_not_parse_non_plain_model_services_overlay_m16(change
     problems = changes.check_inputs(tree, ENV, set(), spy_load_yaml)
     assert any("anchor" in p for p in problems)
     assert not any("coding_opus" in text for text in called_with)
+
+
+def test_check_profile_validates_mcp_read_only_tools_strict_ascii_rule(changes):
+    """S-G: check_profile enforces the app's strict plain-ASCII identifier rule for mcp_read_only_tools."""
+    assert changes.check_profile({"mcp_read_only_tools": ["system-ai-genie_one_mcp.list_tables", "local_mcp._read"]}) == []
+    assert changes.check_profile({"mcp_read_only_tools": "not-a-list"})
+    for bad in (
+        "missing_dot",
+        "svc.tool\u202e",
+        "svc.tool\x00",
+        "svc.t\u043eol",
+        "a" * 250 + ".tool123",
+        "svc:a.tool",
+        "svc/a.tool",
+        "-svc.tool",
+        "svc.-tool",
+        "svc..a.tool",
+    ):
+        assert changes.check_profile({"mcp_read_only_tools": [bad]}), f"expected rejection for {bad!r}"
+    assert any("duplicate" in p for p in changes.check_profile({
+        "mcp_read_only_tools": ["system.ai.svc.list", "system-ai-svc.list"],
+    }))

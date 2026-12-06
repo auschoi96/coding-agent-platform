@@ -721,10 +721,10 @@ export function isValidChangeId(id: string): boolean {
 }
 
 // A POST carries its action in a header a cross-site form can't set (it would need a CORS preflight, which nothing here answers), and
-// JSON, and names a change set by its id. Returns why not, or null.
-export function requestProblem(header: string | undefined, wanted: string, json: boolean, id: string): string | null {
+// JSON, and optionally names a change set by its id. Returns why not, or null.
+export function requestProblem(header: string | undefined, wanted: string, json: boolean, id?: string): string | null {
   if (header !== wanted || !json) return 'not a command-center request';
-  if (!isValidChangeId(id)) return `${id} isn't a change set's id`;
+  if (id !== undefined && !isValidChangeId(id)) return `${id} isn't a change set's id`;
   return null;
 }
 

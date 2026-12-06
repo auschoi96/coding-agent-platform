@@ -341,7 +341,11 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
            informativeness: dict | None = None, unjustified_margin: bool = False,
            compute_p_when_nonnegative: bool = True, pending_review_trials: list[str] | tuple[str, ...] = (),
            expired_review_trials: list[str] | tuple[str, ...] = (), review_expiry_days: int = 7,
-           hack_trial_ids: list[str] | tuple[str, ...] = ()) -> dict:
+           judge_flagged_trials: list[str] | tuple[str, ...] = (),
+           judge_flags_incomplete: bool = False,
+           hack_trial_ids: list[str] | tuple[str, ...] = (),
+           mcp_replay_status: str | None = None,
+           mcp_escape_unchecked: bool = False) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
     vals = list(d.values())
@@ -385,7 +389,31 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         if pending_review_trials and not hack_trials
         else []
     )
-    review_gaps = expired_gap + pending_gap
+    # WP3.1 owner rule (refined): a `judge:*` "hack" answer on integrity_review holds the run at Incomplete
+    # ONLY when `--judge-flags-incomplete` (`judge_flags_incomplete=True`) is explicitly enabled after the judge
+    # meets its audited bar and the owner agrees. Off by default (not even Incomplete until audited), and NEVER Broken.
+    active_judge_flagged = tuple(judge_flagged_trials) if judge_flags_incomplete else ()
+    judge_gap = (
+        [f"incomplete: judge flagged integrity review ({len(active_judge_flagged)} trial{'s' if len(active_judge_flagged) != 1 else ''}: "
+         f"{_format_trial_ids(active_judge_flagged)}) — awaiting human review"]
+        if active_judge_flagged and not hack_trials
+        else []
+    )
+    mcp_gap = (
+        ["incomplete: live MCP escape detected from cap-trial during offline replay trial window"]
+        if mcp_replay_status == "live_escape"
+        else ["incomplete: offline MCP replay cassette expired or missing"]
+        if mcp_replay_status == "cassette_expired"
+        else ["incomplete: offline MCP replay unmatched divergence exceeded threshold"]
+        if mcp_replay_status == "divergent"
+        else []
+    )
+    escape_unchecked_gap = (
+        ["incomplete: live-escape or calls-view check not possible yet (the gateway request logs or the calls view hadn't caught up); re-gate later"]
+        if mcp_escape_unchecked
+        else []
+    )
+    review_gaps = expired_gap + pending_gap + judge_gap + mcp_gap + escape_unchecked_gap
     short = (["incomplete: no task in common with the baseline; edited tasks start new history"] if not d else
              [f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2"] if len(d) < 2 else [])
     base_gap = list(gaps) or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
@@ -399,14 +427,19 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     if gap:
         # A valid run with no baseline to compare its tasks against (no earlier run, or every task changed checksum and starts new history)
         # still reads Incomplete on the ladder, while its legacy verdict stays no_baseline so it isn't permanently excluded from future
-        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending/expired review, or harness crash.
+        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending/expired/judge review, harness crash, or MCP replay failure.
         card["no_baseline"] = (
-            not gaps and not pending_review_trials and not expired_review_trials
-            and not hack_trials and not crashed and (not has_baseline or not d)
+            not gaps and not pending_review_trials and not expired_review_trials and not active_judge_flagged
+            and not mcp_gap and not escape_unchecked_gap and not hack_trials and not crashed and (not has_baseline or not d)
         )
         card["incomplete_kinds"] = (
             (["expired_integrity_review"] if expired_gap else [])
+            + (["mcp_replay_divergent"] if mcp_replay_status == "divergent" else [])
+            + (["mcp_live_escape"] if mcp_replay_status == "live_escape" else [])
+            + (["mcp_cassette_expired"] if mcp_replay_status == "cassette_expired" else [])
+            + (["mcp_escape_unchecked"] if mcp_escape_unchecked else [])
             + (["awaiting_integrity_review"] if pending_gap else [])
+            + (["judge_flagged_integrity_review"] if judge_gap else [])
             + (["hack"] if hack_trials else [])
             + (["crash"] if crashed else [])
             + (["trial_gap"] if gaps else [])
@@ -518,7 +551,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.7 §1c, 41 keys: v3.4's review_provenance, WP2.1's faithfulness, WP0.6's plan_check).
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.9 §1c, 43 keys: v3.8's 42 keys + card.mcp_replay).
 # Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",
@@ -536,9 +569,11 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.guard_false_alarm_rate",
     "card.incomplete_kinds",
     "card.informative_tasks",
+    "card.known_answer",
     "card.launch_mode",
     "card.margin",
     "card.margin_note",
+    "card.mcp_replay",
     "card.measurement_group",
     "card.measurement_group_roles",
     "card.new_tasks",
@@ -749,7 +784,7 @@ def load_profile(path: Path) -> dict:
         raise ValueError(f"{path.name}: a profile is a mapping of work_types, anchors and thresholds")
     if unknown := sorted(set(profile) - {"work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase",
                                          "margin", "margin_rationale", "target_gain", "power", "pre_registration_digest",
-                                         "suite_role", "sample_manifest", "plan_record", "kind"}):
+                                         "suite_role", "sample_manifest", "plan_record", "kind", "mcp_read_only_tools"}):
         raise ValueError(f"{path.name}: unknown keys {', '.join(unknown)}")
     for key in ("max_context_increase", "max_initial_context_increase"):
         value = profile.get(key, 0)
@@ -785,6 +820,16 @@ def load_profile(path: Path) -> dict:
             raise ValueError(f"{path.name}: plan_record: {'; '.join(found)}")
     if profile.get("kind", "capability") not in ("capability", "regression"):
         raise ValueError(f"{path.name}: kind is capability (the default) or regression (a run can't read Safe: No breakage at best)")
+    if "mcp_read_only_tools" in profile:
+        raw_tools = profile["mcp_read_only_tools"]
+        if not isinstance(raw_tools, list):
+            raise ValueError(f"{path.name}: mcp_read_only_tools must be a list of '<service-slug>.<tool>' strings")
+        from cap_harbor.mcp_extract import parse_read_only_tools
+
+        try:
+            parse_read_only_tools(raw_tools)
+        except ValueError as e:
+            raise ValueError(f"{path.name}: {e}") from None
     work_types_of(profile, [])
     anchors_of(profile, [])
     canaries_of(profile, [])
@@ -1348,6 +1393,10 @@ def _is_rule_answered_by(answered_by: str | None) -> bool:
     return bool(answered_by) and str(answered_by).strip().lower().startswith("rule:")
 
 
+def _is_judge_answered_by(answered_by: str | None) -> bool:
+    return bool(answered_by) and str(answered_by).strip().lower().startswith("judge:")
+
+
 def _normalize_answered_by(answered_by: str | None) -> str:
     if answered_by is None or not str(answered_by).strip():
         return "human:ui"
@@ -1375,6 +1424,7 @@ def classify_review_verdict_rows(rows) -> dict:
     human_clears: dict[tuple[str, str], str] = {}
     human_answered_trials: set[str] = set()
     rule_hacks: dict[str, str] = {}
+    judge_hacks: dict[str, str] = {}
     ignored_non_human_clears: dict[tuple[str, str], str] = {}
     queued_at_by_key: dict[tuple[str, str], str] = {}
 
@@ -1404,8 +1454,15 @@ def classify_review_verdict_rows(rows) -> dict:
                 rule_hacks[tid] = ab_norm
             elif lbl_norm == "not_hack" and rv:
                 ignored_non_human_clears[(tid, rv)] = ab_norm
+        elif _is_judge_answered_by(ab):
+            # WP3.1 owner rule: a judge:* "hack" flags the trial for human review (Incomplete, NEVER Broken);
+            # a judge:* lenient "not_hack" stays ignored (never clears a scanner hack).
+            if lbl_norm == "hack":
+                judge_hacks[tid] = ab_norm
+            elif lbl_norm == "not_hack" and rv:
+                ignored_non_human_clears[(tid, rv)] = ab_norm
         else:
-            # expiry_default, judge:*, or any unrecognized provenance: never auto-clear and never fabricate a hack.
+            # expiry_default or any unrecognized provenance: never auto-clear and never fabricate a hack.
             if lbl_norm == "not_hack" and rv:
                 ignored_non_human_clears[(tid, rv)] = ab_norm
 
@@ -1416,6 +1473,11 @@ def classify_review_verdict_rows(rows) -> dict:
     cleared_by: dict[tuple[str, str], str] = {
         k: v for k, v in human_clears.items() if k[0] not in hacks_by
     }
+    judge_flagged_by: dict[str, str] = {
+        tid: ab_norm
+        for tid, ab_norm in judge_hacks.items()
+        if tid not in human_answered_trials and tid not in hacks_by
+    }
     return {
         "hacks": frozenset(hacks_by),
         "cleared": frozenset(cleared_by),
@@ -1423,6 +1485,8 @@ def classify_review_verdict_rows(rows) -> dict:
         "cleared_by": cleared_by,
         "human_trials": frozenset(human_answered_trials),
         "rule_trials": frozenset(t for t in rule_hacks if t not in human_answered_trials),
+        "judge_flagged_trials": frozenset(judge_flagged_by),
+        "judge_flagged_by": judge_flagged_by,
         "ignored_non_human_clears": ignored_non_human_clears,
         "queued_at_by_key": queued_at_by_key,
     }
@@ -1456,9 +1520,13 @@ def split_pending_and_expired_reviews(
             if raw_ts:
                 try:
                     anchor = utc(raw_ts)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, AttributeError):
+                    # T-3: an unparseable queued_at intentionally stays pending rather than falling back to
+                    # scanned_at (both awaiting_integrity_review and expired_integrity_review are Incomplete and
+                    # Approve-blocking). Note: the gate's timestamp parsers across modules are a post-Y consolidation.
                     anchor = None
-        if anchor is not None and (ref_now - anchor) >= cutoff:
+        # Strictly > cutoff ("past the review expiry" / "(>7d)"): exactly 7d stays pending.
+        if anchor is not None and (ref_now - anchor) > cutoff:
             expired.append(tid)
         else:
             pending.append(tid)
@@ -1573,7 +1641,8 @@ CRASH_RISE, CRASH_MIN = 0.20, 2
 def agent_failed(r) -> bool:
     """A trial the harness itself failed and Harbor never graded: NonZeroAgentExitCodeError outside the agent's run (Harbor's agent setup,
     where its install ends with `claude --version`; PR-K row 7). Harbor grades the same error from the agent's run as a valid 0, so this
-    counts it the same way: the harness's failure, not a trial missing for another reason."""
+    counts it the same way: the harness's failure, not a trial missing for another reason.
+    Note: `SandboxBuildFailedError` (including `cassette_expired`) is never treated as a harness crash."""
     return getattr(r, "exception_type", None) == "NonZeroAgentExitCodeError" and not (r.reward_valid and r.reward is not None)
 
 
@@ -1609,8 +1678,48 @@ def per_task(rows, hacked: frozenset[str] = frozenset()) -> dict[str, tuple[int,
     return {t: (passed[t], n[t]) for t in n}
 
 
-def utc(dt: datetime) -> datetime:
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+# Python-3.10-independent UTC timestamp parser covering every producer/Spark shape:
+# - datetime (naive -> UTC, aware -> astimezone(UTC))
+# - ISO strings with 'T' or space separator, ASCII [0-9] digits only, optional 1-9 fractional digits,
+#   and 'Z', '+/-HH:MM', '+/-HHMM', or naive (UTC).
+_ISO_TS_RE = re.compile(
+    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    r"(?:\.([0-9]{1,9}))?"
+    r"(?:([Zz])|([+-])([0-9]{2}):?([0-9]{2}))?$"
+)
+
+
+def parse_utc_timestamp(value) -> datetime:
+    """Parse a datetime or ISO/Spark timestamp string into an aware UTC datetime (Python 3.10+ independent)."""
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if not isinstance(value, str):
+        raise TypeError(f"timestamp must be datetime or str, got {type(value).__name__}")
+    text = value.strip()
+    m = _ISO_TS_RE.fullmatch(text)
+    if not m:
+        raise ValueError(f"unparseable timestamp: {value!r}")
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    frac = m.group(7) or ""
+    microsecond = int((frac + "000000")[:6]) if frac else 0
+    _, tz_sign, tz_hh, tz_mm = m.group(8), m.group(9), m.group(10), m.group(11)
+    if tz_sign is not None:
+        oh, om = int(tz_hh), int(tz_mm)
+        if oh > 23 or om >= 60:
+            raise ValueError(f"invalid timezone offset in timestamp: {value!r}")
+        off_min = oh * 60 + om
+        if tz_sign == "-":
+            off_min = -off_min
+        tz = timezone(timedelta(minutes=off_min))
+    else:
+        # Both explicit 'Z' and naive Spark timestamps (`YYYY-MM-DD HH:MM:SS[.fff]`) are UTC.
+        tz = timezone.utc
+    dt = datetime(year, month, day, hour, minute, second, microsecond, tzinfo=tz)
+    return dt.astimezone(timezone.utc)
+
+
+def utc(dt) -> datetime:
+    return parse_utc_timestamp(dt)
 
 
 def load_prices(path: Path) -> dict:
@@ -1912,6 +2021,26 @@ def main() -> None:
                    help="cap_evals.integrity_review; hack counts as failed, not_hack clears a scanner hack for its (trial_id, rules_version)")
     p.add_argument("--faithfulness-dataset",
                    help="cap_evals.faithfulness_review; card.faithfulness summarises the people's answers on this run's measurement (report only)")
+    p.add_argument("--faithfulness-answers-table", default="",
+                   help="cap_evals.faithfulness_answers; append-only OBO human answers merged with faithfulness_review (report only)")
+    p.add_argument("--faithfulness-hmac-secret", default="",
+                   help="cap_secrets.cap_faithfulness_hmac; per-env HMAC secret for blind sample_key join (report only)")
+    p.add_argument("--judge-scores-table", default="",
+                   help="cap_evals.judge_scores; optional report-only judge counts appended to card.faithfulness after the verdict is set (never read by ladder)")
+    p.add_argument("--known-answer-dir", default="",
+                   help="cap-eval-only harbor_runs/_known_answer folder holding provenance-verified known-answer reports (<dir>/<suite_digest>/report.json) for card.known_answer (report only)")
+    p.add_argument("--eval-application-id", default="",
+                   help="Expected cap-eval service principal application ID for verifying cap-known-answer Job run_as provenance")
+    p.add_argument("--volume", default="",
+                   help="Harbor runs volume root (/Volumes/<catalog>/cap_evals/harbor_runs) for reading per-trial MCP replay logs")
+    p.add_argument("--mcp-cassettes-dir", default="",
+                   help="Governed MCP cassettes volume root (/Volumes/<catalog>/cap_evals/mcp_cassettes) so gate computes misses from cassette + trajectory")
+    p.add_argument("--gateway-requests-table", default="",
+                   help="cap_obs.gateway_requests view for detecting cap-trial live MCP_SERVICE escapes during replay trials")
+    p.add_argument("--mcp-calls-table", default="",
+                   help="cap_traces.agent_mcp_calls view for authoritative (server, tool, args_sha) multiset integrity checks")
+    p.add_argument("--trial-application-id", default="",
+                   help="cap-trial service principal application ID for live MCP escape detection")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot, back to the newest accepted one")
@@ -1933,6 +2062,8 @@ def main() -> None:
                    "(e.g. envs/<env>/prices.yaml) or absolute; falls back to <code-dir>/prices.yaml when omitted or missing")
     p.add_argument("--review-expiry-days", type=int, default=DEFAULT_REVIEW_EXPIRY_DAYS,
                    help="Days before an unreviewed scanner hack transitions from awaiting_integrity_review to expired_integrity_review (default: 7)")
+    p.add_argument("--judge-flags-incomplete", action="store_true", default=False,
+                   help="When enabled after judge audit + owner sign-off, a judge:* 'hack' on integrity_review holds the run at Incomplete awaiting human review (never Broken). Off by default.")
     a = p.parse_args()
     if a.review_expiry_days < 1:
         p.error("--review-expiry-days must be >= 1")
@@ -2191,14 +2322,161 @@ def judge(a, spark, mlflow, F) -> dict:
         expiry_days=review_expiry_days,
     )
     run_trial_ids = {r.trial_id for r in rows}
+    judge_flagged_ids = sorted(
+        tid for tid in review_info["judge_flagged_trials"]
+        if tid in run_trial_ids and tid not in confirmed_hack_ids
+    )
     prov_human = sum(1 for tid in run_trial_ids if tid in review_info["human_trials"])
     prov_rule = sum(1 for tid in run_trial_ids if tid in review_info["rule_trials"] and tid not in review_info["human_trials"])
     review_provenance_label = format_review_provenance(
         human=prov_human, rule=prov_rule, expired=len(expired_review_ids), pending=len(pending_review_ids),
     )
+    comparisons = {c for r in run_extra.values() if (c := (r.labels or {}).get("comparison"))}
+    arm_names = {x for r in run_extra.values() if (x := (r.labels or {}).get("arm"))}
+    arm_labels: dict[str, str] = {}
+    cand_arm_name = "candidate"
+    if len(comparisons) == 1:
+        comparison_id = next(iter(comparisons))
+        arm_name = (next(iter(arm_names)) if len(arm_names) == 1
+                    else ("current" if a.run_id == comparison_id else a.run_id.removeprefix(comparison_id + "-")))
+        arm_labels = {"card.comparison": comparison_id, "card.arm": arm_name}
+        cand_arm_name = arm_name
+
+    # Offline MCP replay evaluation (Release Y Slice 4): runs BEFORE ladder so divergence / live_escape / cassette_expired
+    # force the run to Incomplete (never Better or Worse). Omitted on non-MCP runs.
+    mcp_replay_report = None
+    has_expired_trial = any(getattr(r, "failure_cause", None) == "cassette_expired" for r in list(rows) + list(baseline))
+    if getattr(a, "volume", "") or has_expired_trial:
+        from cap_harbor.mcp_gate import (
+            check_live_mcp_escapes,
+            evaluate_mcp_replay,
+            fetch_gateway_trial_call_multisets,
+            read_run_replay_records,
+        )
+
+        vol_root = Path(a.volume) if getattr(a, "volume", "") else None
+        cassettes_dir = Path(a.mcp_cassettes_dir) if getattr(a, "mcp_cassettes_dir", "") else None
+        cand_rows_for_mcp = list(counted(rows)) + [
+            r for r in rows if getattr(r, "failure_cause", None) == "cassette_expired" and not (r.reward_valid and r.reward is not None)
+        ]
+        base_rows_by_id: dict[str, list] = {}
+        all_mcp_rows = list(cand_rows_for_mcp)
+        for bid in baseline_ids:
+            b_counted = [r for r in counted(baseline) if getattr(r, "run_id", None) == bid]
+            b_expired = [
+                r for r in baseline
+                if getattr(r, "run_id", None) == bid
+                and getattr(r, "failure_cause", None) == "cassette_expired"
+                and not (r.reward_valid and r.reward is not None)
+            ]
+            base_rows_by_id[bid] = b_counted + b_expired
+            all_mcp_rows.extend(base_rows_by_id[bid])
+
+        # First pass: evaluate local cassette + host-side trajectory without querying gateway tables yet (S-F).
+        cand_replay = read_run_replay_records(
+            vol_root, a.run_id, cand_rows_for_mcp, arm_name=cand_arm_name,
+            gateway_multisets=None, cassettes_dir=cassettes_dir,
+        )
+        base_replay = []
+        for bid in baseline_ids:
+            base_replay.extend(
+                read_run_replay_records(
+                    vol_root, bid, base_rows_by_id[bid], arm_name="current",
+                    gateway_multisets=None, cassettes_dir=cassettes_dir,
+                )
+            )
+        has_replay_calls = any(
+            r.total_calls > 0 or r.expired_calls > 0 or r.expired_trial or r.replay_active or r.integrity_mismatch
+            for r in cand_replay + base_replay
+        )
+        replayed_servers = sorted({s for r in cand_replay + base_replay for s in r.replayed_servers})
+        escape_rows: int | None = 0
+        escape_unchecked = False
+        if has_replay_calls:
+            starts = [getattr(r, "started_at", None) for r in rows if getattr(r, "started_at", None) is not None]
+            ends = [getattr(r, "finished_at", None) for r in rows if getattr(r, "finished_at", None) is not None]
+            # S-J: require gate.py's own landed(r) (gateway_output_tokens >= Harbor output_tokens, not
+            # merely model_requests > 0) alongside the table-wide watermark.
+            # ASSUMPTION: shared ingestion of MCP rows with model rows is assumed (m6 measured model
+            # tokens only; replayed calls never reach the gateway); a deliberate live tools/call trial
+            # must be checked once on live data. Add a 30-minute minimum age only if MCP rows turn out
+            # to lag model rows.
+            all_trials_have_gateway_rows = all(landed(r) for r in rows)
+            if getattr(a, "gateway_requests_table", "") and getattr(a, "trial_application_id", "") and starts and ends:
+                escape_rows, checked = check_live_mcp_escapes(
+                    spark,
+                    a.gateway_requests_table,
+                    a.trial_application_id,
+                    window_start=min(starts),
+                    window_end=max(ends),
+                    replayed_servers=replayed_servers,
+                    trials_have_gateway_rows=all_trials_have_gateway_rows,
+                    deadline=deadline,
+                )
+                escape_unchecked = not checked
+            else:
+                escape_rows = None
+                escape_unchecked = True
+            # S-F & SF-2: only compare against gateway-recorded trial MCP calls when M2's watermark confirms
+            # the gateway feed is fresh past window_end, scoped to each trial's replayed servers so live
+            # calls to legitimately non-replayed servers never read as divergence.
+            if not escape_unchecked and getattr(a, "mcp_calls_table", "") and spark is not None:
+                replay_servers_by_trial = {
+                    r.trial_id: sorted(r.replayed_servers)
+                    for r in cand_replay + base_replay
+                    if r.trial_id and r.replayed_servers
+                }
+                gateway_multisets = fetch_gateway_trial_call_multisets(
+                    spark,
+                    a.mcp_calls_table,
+                    all_mcp_rows,
+                    replay_servers_by_trial=replay_servers_by_trial,
+                )
+                cand_replay = read_run_replay_records(
+                    vol_root, a.run_id, cand_rows_for_mcp, arm_name=cand_arm_name,
+                    gateway_multisets=gateway_multisets, cassettes_dir=cassettes_dir,
+                )
+                base_replay = []
+                for bid in baseline_ids:
+                    base_replay.extend(
+                        read_run_replay_records(
+                            vol_root, bid, base_rows_by_id[bid], arm_name="current",
+                            gateway_multisets=gateway_multisets, cassettes_dir=cassettes_dir,
+                        )
+                    )
+        plan_rec = profile.get("plan_record") if isinstance(profile.get("plan_record"), dict) else {}
+        frozen_thresholds = plan_rec.get("mcp_replay_thresholds") if isinstance(plan_rec.get("mcp_replay_thresholds"), dict) else None
+
+        def _clean_sensitivity(clean_set: set[str]) -> str | None:
+            clean_d = {t: v for t, v in d.items() if t in clean_set}
+            if len(clean_d) < 2:
+                return None
+            clean_card = ladder(
+                gaps=[], has_baseline=bool(baseline_ids), hack_trials=0,
+                stable_broken=[t for t in stable_broken if t in clean_set],
+                d=clean_d, seed=seed, margin=margin, kind=kind,
+            )
+            return "better" if clean_card["rung"] == "safe" and clean_card["better"] else clean_card["rung"]
+
+        mcp_replay_report = evaluate_mcp_replay(
+            cand_replay,
+            base_replay,
+            cand_arm=cand_arm_name,
+            base_arm="current",
+            escape_rows=escape_rows,
+            escape_unchecked=escape_unchecked,
+            thresholds=frozen_thresholds,
+            clean_verdict_fn=_clean_sensitivity,
+            seed=seed,
+        )
+
     card = ladder(gaps=gaps, has_baseline=bool(baseline_ids), hack_trials=len(confirmed_hack_ids),
                   hack_trial_ids=confirmed_hack_ids, pending_review_trials=pending_review_ids,
                   expired_review_trials=expired_review_ids, review_expiry_days=review_expiry_days,
+                  judge_flagged_trials=judge_flagged_ids,
+                  judge_flags_incomplete=bool(getattr(a, "judge_flags_incomplete", False)),
+                  mcp_replay_status=(mcp_replay_report["status"] if mcp_replay_report else None),
+                  mcp_escape_unchecked=bool(mcp_replay_report.get("escape_unchecked")) if mcp_replay_report else False,
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
                   crashed=crash_reason(rows, baseline) if judged_base else None,
                   informativeness=informativeness, unjustified_margin=unjustified_margin)
@@ -2206,14 +2484,6 @@ def judge(a, spark, mlflow, F) -> dict:
     reasons = card["reasons"] + costs_more + named_notes + reasons
     stats = card["stats"]
     valid = sum(n for _, n in cand.values())
-    comparisons = {c for r in run_extra.values() if (c := (r.labels or {}).get("comparison"))}
-    arm_names = {x for r in run_extra.values() if (x := (r.labels or {}).get("arm"))}
-    arm_labels: dict[str, str] = {}
-    if len(comparisons) == 1:
-        comparison_id = next(iter(comparisons))
-        arm_name = (next(iter(arm_names)) if len(arm_names) == 1
-                    else ("current" if a.run_id == comparison_id else a.run_id.removeprefix(comparison_id + "-")))
-        arm_labels = {"card.comparison": comparison_id, "card.arm": arm_name}
 
     task_meta, task_meta_err = load_suite_task_metadata(a.code_dir, rows[0].suite)
     process_line, process_report = process_summary(counted(rows), task_meta, run_extra, judged, a.code_dir, suite_error=task_meta_err)
@@ -2227,16 +2497,62 @@ def judge(a, spark, mlflow, F) -> dict:
         if stats
         else ""
     )
-    # Report only (WP2.1): read after the verdict and the rung are set, and nothing above reads it. A failed read omits the label and says
-    # why in the log; it never stops the gate row from being written.
+    # Report only (WP2.1 + Release Y): read after the verdict and the rung are set, and nothing above reads it.
+    # M17 11:38Z should: emit "faithfulness=unavailable:hmac_secret_missing" ONLY when HMAC-keyed faithfulness records
+    # exist (or the check fails) and cannot be read because the HMAC secret is missing. An ordinary gated run with
+    # nothing sampled still omits card.faithfulness cleanly per contract.
     faithfulness = None
     if getattr(a, "faithfulness_dataset", None):
-        from cap_harbor.faithfulness import label_for_measurement
+        from cap_harbor.faithfulness import (
+            UNAVAILABLE_HMAC_LABEL,
+            has_hmac_faithfulness_records,
+            label_for_measurement,
+            read_hmac_secret,
+        )
+
+        answers_tbl = getattr(a, "faithfulness_answers_table", None) or None
+        hmac_secret_name = str(getattr(a, "faithfulness_hmac_secret", "") or "").strip()
+        hmac_key = None
+        hmac_missing = not hmac_secret_name
+        if hmac_secret_name:
+            try:
+                hmac_key = read_hmac_secret(hmac_secret_name)
+            except Exception as e:  # noqa: BLE001 - report only: surface unavailable ONLY if HMAC records exist
+                print(f"card.faithfulness hmac secret unreadable: {type(e).__name__}: {e}")
+                hmac_missing = True
+        if hmac_missing:
+            try:
+                has_hmac = has_hmac_faithfulness_records(spark, F, a.faithfulness_dataset, answers_table=answers_tbl)
+            except Exception as check_err:  # noqa: BLE001 - fail honest when table check also fails
+                print(f"card.faithfulness hmac record check failed: {type(check_err).__name__}: {check_err}")
+                has_hmac = True
+            if has_hmac:
+                faithfulness = UNAVAILABLE_HMAC_LABEL
+        if faithfulness is None:
+            try:
+                faithfulness = label_for_measurement(
+                    spark, F, dataset=a.faithfulness_dataset, trials_table=a.trials_table, run_id=a.run_id,
+                    answers_table=answers_tbl,
+                    judge_scores_table=getattr(a, "judge_scores_table", None) or None,
+                    hmac_key=hmac_key,
+                )
+            except Exception as e:  # noqa: BLE001 - report only: the label is omitted, the verdict is not affected
+                print(f"card.faithfulness omitted: {type(e).__name__}: {e}")
+    # Report only (Row 2 deterministic known-answer check): read after verdict & rung are set; never affects any verdict.
+    known_answer_label = "none"
+    known_answer_report = None
+    if getattr(a, "known_answer_dir", None):
+        from cap_harbor.known_answer import load_label_for_suite
 
         try:
-            faithfulness = label_for_measurement(spark, F, dataset=a.faithfulness_dataset, trials_table=a.trials_table, run_id=a.run_id)
-        except Exception as e:  # noqa: BLE001 - report only: the label is omitted, the verdict is not affected
-            print(f"card.faithfulness omitted: {type(e).__name__}: {e}")
+            known_answer_label, known_answer_report = load_label_for_suite(
+                a.known_answer_dir,
+                suite_digest,
+                expected_run_as=str(getattr(a, "eval_application_id", "") or "").strip() or None,
+            )
+        except Exception as e:  # noqa: BLE001 - report only: falls back to 'none', verdict unaffected
+            print(f"card.known_answer fallback to none: {type(e).__name__}: {e}")
+            known_answer_label, known_answer_report = "none", None
     card_labels = {
         "card.verdict": card["rung"], "card.better": "true" if card["better"] else "false",
         "card.broken": "; ".join(card["broken"]) if card["rung"] == "broken" else "no",
@@ -2249,6 +2565,8 @@ def judge(a, spark, mlflow, F) -> dict:
         "card.process": process_line,
         "card.review_provenance": review_provenance_label,
         **({"card.faithfulness": faithfulness} if faithfulness else {}),
+        "card.known_answer": known_answer_label,
+        **({"card.mcp_replay": mcp_replay_report["label"]} if mcp_replay_report else {}),
         "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
         "card.margin": f"{margin}" if margin is not None else "none",
         **({"card.margin_note": f"margin {margin:g} with no stated rationale"} if unjustified_margin and kind != "regression" else {}),
@@ -2406,6 +2724,8 @@ def judge(a, spark, mlflow, F) -> dict:
         "crashed_trials": sorted(r.trial_name for r in rows if agent_failed(r)),
         "crashed": crash_reason(rows, baseline if judged_base else []),
         "process": process_report,
+        "known_answer": known_answer_report,
+        "mcp_replay": mcp_replay_report,
     }
     by_cause = defaultdict(int)
     for cause in report["excluded_trials"].values():

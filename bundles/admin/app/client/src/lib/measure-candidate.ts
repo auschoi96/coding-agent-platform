@@ -59,7 +59,7 @@ export interface CodexModelCheckRow {
  * include the Anthropic messages API (`anthropic/v1/messages`) are eligible Claude Code candidates.
  */
 export function isClaudeCodeCandidateModelRow(row: CodexModelCheckRow): boolean {
-  if (row.isAdminOnly || row.shortName === 'cap_assistant') return false;
+  if (row.isAdminOnly || row.shortName === 'cap_assistant' || row.shortName === 'cap_judge') return false;
   if (row.killed || row.healthStatus === 'killed' || row.healthStatus === 'unknown') return false;
   const apis = row.live?.apiTypes ?? [];
   return apis.includes('anthropic/v1/messages');
@@ -130,7 +130,9 @@ export function filterHarnessOfferedModels(opts: {
   enabledAgents?: ReadonlyArray<HarnessAgentDefaultsInput>;
   modelOptions: ReadonlyArray<HarnessModelOption>;
 }): HarnessModelOption[] {
-  const nonAdmin = opts.modelOptions.filter((m) => !m.isAdminOnly && m.shortName !== 'cap_assistant');
+  const nonAdmin = opts.modelOptions.filter(
+    (m) => !m.isAdminOnly && m.shortName !== 'cap_assistant' && m.shortName !== 'cap_judge'
+  );
   if (!opts.enabledAgents) return nonAdmin;
   const agentId = opts.jobKey === 'cap_harbor_codex' ? 'CODING_AGENT_CODEX' : 'CODING_AGENT_CLAUDE_CODE';
   const entry = opts.enabledAgents.find((a) => a.agent === agentId);
@@ -169,7 +171,14 @@ export function resolveInstalledHarnessDefaultModel(opts: {
 
   const isAdminModelRef = (ref: string): boolean => {
     const stripped = ref.includes('/') ? ref.slice(ref.indexOf('/') + 1) : ref;
-    if (stripped === 'cap_assistant' || stripped.endsWith('.cap_assistant')) return true;
+    if (
+      stripped === 'cap_assistant' ||
+      stripped.endsWith('.cap_assistant') ||
+      stripped === 'cap_judge' ||
+      stripped.endsWith('.cap_judge')
+    ) {
+      return true;
+    }
     const anyRow = opts.modelRows.find((r) => r.fqn === stripped || r.shortName === stripped);
     return Boolean(anyRow?.isAdminOnly);
   };
@@ -178,7 +187,11 @@ export function resolveInstalledHarnessDefaultModel(opts: {
     if (!ref) return undefined;
     const stripped = ref.includes('/') ? ref.slice(ref.indexOf('/') + 1) : ref;
     return opts.modelRows.find(
-      (r) => !r.isAdminOnly && r.shortName !== 'cap_assistant' && (r.fqn === stripped || r.shortName === stripped)
+      (r) =>
+        !r.isAdminOnly &&
+        r.shortName !== 'cap_assistant' &&
+        r.shortName !== 'cap_judge' &&
+        (r.fqn === stripped || r.shortName === stripped)
     );
   };
 
@@ -187,7 +200,12 @@ export function resolveInstalledHarnessDefaultModel(opts: {
     if (matched) {
       return { fqn: matched.fqn, pricingDestinationModel: matched.pricingDestinationModel };
     }
-    const normalized = rawDefault.includes('.') ? rawDefault : `${opts.catalog}.cap_gateway.${rawDefault}`;
+    const cleanCatalog = opts.catalog.trim();
+    const normalized = rawDefault.includes('.')
+      ? rawDefault
+      : cleanCatalog
+        ? `${cleanCatalog}.cap_gateway.${rawDefault}`
+        : '';
     return { fqn: normalized, pricingDestinationModel: null };
   }
 
@@ -196,8 +214,9 @@ export function resolveInstalledHarnessDefaultModel(opts: {
   if (fallbackRow) {
     return { fqn: fallbackRow.fqn, pricingDestinationModel: fallbackRow.pricingDestinationModel };
   }
+  const cleanCatalog = opts.catalog.trim();
   return {
-    fqn: `${opts.catalog}.cap_gateway.${fallbackShort}`,
+    fqn: cleanCatalog ? `${cleanCatalog}.cap_gateway.${fallbackShort}` : '',
     pricingDestinationModel: null,
   };
 }

@@ -2060,14 +2060,15 @@ def test_kit_yaml_schema_matches_terraform_kit_tf_and_bundle_vars_drift_check() 
 
 
 def test_kit_default_model_services_matches_model_services_yml() -> None:
-    """Fix 8 (V5): KIT_DEFAULT_MODEL_SERVICES equals bundles/core/resources/model_services.yml service names minus cap_assistant."""
+    """Fix 8 (V5): KIT_DEFAULT_MODEL_SERVICES equals bundles/core/resources/model_services.yml service names minus admin/eval-only services."""
     cac = _load_repo_coding_agent_config_module()
     doc = yaml.safe_load(MODEL_SERVICES_YML_SRC.read_text(encoding="utf-8"))
     svc_map = doc["resources"]["model_services"]
     service_names = frozenset(str(val.get("model_service_id") or key) for key, val in svc_map.items())
-    assert "cap_assistant" in service_names
+    assert "cap_assistant" in service_names and "cap_judge" in service_names
     assert cac.ADMIN_ONLY_MODEL_SERVICES == frozenset({"cap_assistant"})
-    assert cac.KIT_DEFAULT_MODEL_SERVICES == service_names - cac.ADMIN_ONLY_MODEL_SERVICES
+    assert cac.EVAL_ONLY_MODEL_SERVICES == frozenset({"cap_judge"})
+    assert cac.KIT_DEFAULT_MODEL_SERVICES == service_names - cac.ADMIN_ONLY_MODEL_SERVICES - cac.EVAL_ONLY_MODEL_SERVICES
 
 
 def test_edit_inputs_refuses_anchor_alias_kit_yaml_before_yaml_safe_load(

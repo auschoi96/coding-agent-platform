@@ -30,7 +30,8 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import override
+from typing import Any, override
+import tomllib
 
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
@@ -60,6 +61,7 @@ _OUT_CHUNK = 384 * 1024
 _SYNC_LIMIT_SEC = 40
 _POLL_SEC = 2
 _SCRATCH = "/tmp/.harbor"
+_MCP_REPLAY_DIR = "/etc/cap-mcp-replay"
 _SANDBOX_IMAGE = "ubuntu:24.04"
 _DEFAULT_SANDBOX_IMAGES = (
     _SANDBOX_IMAGE,
@@ -126,11 +128,73 @@ def trial_client(profile: str | None = None) -> WorkspaceClient:
     return WorkspaceClient(profile=profile) if profile else WorkspaceClient()
 
 
-def managed_mcp(servers: list[dict]) -> dict:
-    """Claude Code's managed MCP config for the trial's gateway MCP services: HTTP, with a headersHelper that reads the Sandbox's own
-    token on each connection and after a 401. It has exclusive control, so Harbor's --mcp-config isn't used for these."""
+def managed_mcp(servers: list[dict[str, Any]]) -> dict:
+    """Claude Code's managed MCP config for the trial's MCP servers: live gateway HTTP servers (with headersHelper reading the
+    Sandbox's refreshing token) and offline stdio replay servers (replacing any live server of the same name). Exclusive control."""
     helper = f"printf '{{\"Authorization\":\"Bearer %s\"}}' \"$({SANDBOX_TOKEN_COMMAND})\""
-    return {"mcpServers": {s["name"]: {"type": "http", "url": s["url"], "headersHelper": helper} for s in servers}}
+    out: dict[str, dict[str, Any]] = {}
+    for s in servers:
+        name = str(s["name"])
+        if s.get("transport") == "stdio":
+            entry: dict[str, Any] = {
+                "type": "stdio",
+                "command": str(s["command"]),
+                "args": [str(a) for a in (s.get("args") or [])],
+            }
+            if isinstance(s.get("env"), dict) and s["env"]:
+                entry["env"] = {str(k): str(v) for k, v in s["env"].items()}
+            out[name] = entry
+        else:
+            out[name] = {"type": "http", "url": str(s["url"]), "headersHelper": helper}
+    return {"mcpServers": out}
+
+
+def merge_replay_mcp_servers(
+    live_servers: list[dict[str, Any]],
+    replay_server_names: list[str],
+    *,
+    replay_script_remote: str = f"{_MCP_REPLAY_DIR}/mcp_replay.py",
+    cassette_remote: str = f"{_MCP_REPLAY_DIR}/mcp_cassette.json",
+    log_remote: str = "/tmp/cap-mcp-replay.jsonl",
+) -> list[dict[str, Any]]:
+    """Inject stdio replay server entries, replacing any live HTTP server of the same name."""
+    from cap_harbor.mcp_replay import normalize_mcp_server_name
+
+    replay_set = {normalize_mcp_server_name(n) for n in replay_server_names if n and n.strip()}
+    replay_set.discard("")
+    merged: list[dict[str, Any]] = [
+        s for s in live_servers if normalize_mcp_server_name(str(s.get("name") or "")) not in replay_set
+    ]
+    for name in sorted(replay_set):
+        merged.append({
+            "name": name,
+            "transport": "stdio",
+            "command": "/usr/bin/python3",
+            "args": [replay_script_remote, "--cassette", cassette_remote, "--server", name, "--log", log_remote],
+        })
+    return merged
+
+
+def task_mcp_replay_metadata(environment_dir: Path) -> tuple[str | None, list[str]]:
+    """Read optional `[metadata] mcp_cassette_sha256` and `mcp_replay_servers` from the task's `task.toml`."""
+    from cap_harbor.mcp_replay import normalize_mcp_server_name
+
+    task_toml = environment_dir.parent / "task.toml"
+    if not task_toml.is_file():
+        return None, []
+    try:
+        doc = tomllib.loads(task_toml.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - malformed task.toml is surfaced elsewhere
+        return None, []
+    meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
+    sha = str(meta.get("mcp_cassette_sha256") or "").strip() or None
+    raw_servers = meta.get("mcp_replay_servers")
+    servers = (
+        [normalize_mcp_server_name(str(s)) for s in raw_servers if isinstance(s, str) and s.strip()]
+        if isinstance(raw_servers, list)
+        else []
+    )
+    return sha, [s for s in servers if s]
 
 
 class DatabricksSandboxOptions(EnvironmentOptions):
@@ -149,9 +213,11 @@ class DatabricksSandboxOptions(EnvironmentOptions):
     codex_managed_config: str | None = None
     codex_requirements: str | None = None
     codex_model_catalog: str | None = None
-    # The trial's gateway MCP services as [{"name", "url"}] (harbor_job.py), installed as Claude Code's managed MCP config
-    # (and recorded in harbor_trials.mcp_servers for both Claude Code and Codex).
-    mcp_servers: list[dict[str, str]] = []
+    # The trial's gateway MCP services as [{"name", "url"}] or stdio replay entries (harbor_job.py), installed as Claude Code's
+    # managed MCP config (and recorded in harbor_trials.mcp_servers for both Claude Code and Codex).
+    mcp_servers: list[dict[str, Any]] = []
+    # Optional governed cassettes volume root (/Volumes/<catalog>/cap_evals/mcp_cassettes) for offline MCP replay tasks.
+    mcp_cassettes_dir: str | None = None
 
 
 class DatabricksSandboxEnvironment(BaseEnvironment):
@@ -180,7 +246,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         codex_managed_config: str | None = None,
         codex_requirements: str | None = None,
         codex_model_catalog: str | None = None,
-        mcp_servers: list[dict] | None = None,
+        mcp_servers: list[dict[str, Any]] | None = None,
+        mcp_cassettes_dir: str | None = None,
         **kwargs,
     ):
         # Set before BaseEnvironment's __init__, which then keeps it: the job's kwargs were checked against the model already.
@@ -190,9 +257,12 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             "codex_config": codex_config,
             "codex_managed_config": codex_managed_config, "codex_requirements": codex_requirements,
             "codex_model_catalog": codex_model_catalog, "mcp_servers": mcp_servers or [],
+            "mcp_cassettes_dir": mcp_cassettes_dir,
         })
         self._client = trial_client(o.profile)
         self._mcp_servers = list(o.mcp_servers)
+        self._mcp_cassettes_dir = Path(o.mcp_cassettes_dir) if o.mcp_cassettes_dir else None
+        self._mcp_replay_active = False
         self._image_schema = o.image_schema
         self._image_tag_suffix = o.image_tag_suffix
         self._claude_settings = [f for d in (o.claude_settings_dirs or "").split(":") if d for f in sorted(Path(d).glob("*.json"))]
@@ -301,6 +371,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 await self.exec(f"mkdir -p {shlex.quote(workdir)}", user="root")
             await self.ensure_dirs(self._mount_targets(writable_only=True))
             await self._upload_environment_dir_after_start()
+            await self._install_mcp_replay()
             await self._install_claude_settings()
             await self._install_managed_mcp()
             await self._install_codex_settings()
@@ -313,6 +384,73 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             # recorded as DeadlineExceeded.
             img = f" (image {boot_uri})" if boot_uri else ""
             raise SandboxBuildFailedError(f"Sandbox {sandbox_id}{img} did not get ready: {type(exc).__name__}: {exc}") from exc
+
+    async def _install_mcp_replay(self) -> None:
+        """If the task's task.toml names `mcp_cassette_sha256`, verify and upload the cassette + stdlib replay server."""
+        sha, replay_servers = task_mcp_replay_metadata(self.environment_dir)
+        if not sha:
+            return
+        if self._mcp_cassettes_dir is None:
+            raise SandboxBuildFailedError("cassette_expired: task requires MCP replay cassette but mcp_cassettes_dir is not configured")
+        from cap_harbor import mcp_extract, mcp_replay
+
+        doc, status = mcp_extract.load_cassette_for_task(self._mcp_cassettes_dir, sha)
+        if doc is None or status != "ok":
+            raise SandboxBuildFailedError(f"cassette_expired: MCP cassette {sha[:12]} is missing or expired")
+        raw_servers = replay_servers or [str(s) for s in (doc.get("servers") or []) if isinstance(s, str) and s.strip()]
+        servers = sorted({mcp_replay.normalize_mcp_server_name(s) for s in raw_servers if s and s.strip()})
+        if not servers:
+            raise SandboxBuildFailedError(f"MCP cassette {sha[:12]} declares no replay servers")
+
+        # Precheck /usr/bin/python3 inside the task container (base ubuntu:24.04 has none, and an absolute
+        # path prevents PATH hijacking by an agent under test).
+        py_check = await self.exec("test -x /usr/bin/python3", user="root")
+        if py_check.return_code != 0:
+            raise SandboxBuildFailedError(
+                "MCP replay requires /usr/bin/python3 inside the task container, but '/usr/bin/python3' is not executable"
+            )
+
+        replay_script_src = Path(mcp_replay.__file__)
+        cassette_src = self._mcp_cassettes_dir / f"{sha}.json"
+        remote_script = f"{_MCP_REPLAY_DIR}/mcp_replay.py"
+        remote_cassette = f"{_MCP_REPLAY_DIR}/mcp_cassette.json"
+        await self.upload_file(replay_script_src, remote_script)
+        await self.upload_file(cassette_src, remote_cassette)
+        # Keep replay artifacts in root-owned 0755 /etc/cap-mcp-replay (NOT agent-writable /tmp/.harbor),
+        # and pre-create the replay log so zero-call runs produce a valid empty file while deletion fails closed.
+        result = await self.exec(
+            f"chown -R root:root {shlex.quote(_MCP_REPLAY_DIR)} "
+            f"&& chmod 0755 {shlex.quote(_MCP_REPLAY_DIR)} "
+            f"&& chmod 0644 {shlex.quote(remote_script)} {shlex.quote(remote_cassette)} "
+            f"&& : > {shlex.quote(mcp_replay.DEFAULT_LOG_PATH)} "
+            f"&& chmod 0666 {shlex.quote(mcp_replay.DEFAULT_LOG_PATH)}",
+            user="root",
+        )
+        if result.return_code != 0:
+            raise RuntimeError(f"Failed to install MCP replay cassette: {result.stderr or result.stdout}")
+
+        self._mcp_servers = merge_replay_mcp_servers(
+            self._mcp_servers,
+            servers,
+            replay_script_remote=remote_script,
+            cassette_remote=remote_cassette,
+        )
+        self._mcp_replay_active = True
+        self._mcp_replay_meta = {
+            "replay_active": True,
+            "cassette_sha256": sha,
+            "source": str(doc.get("source") or "none"),
+            "servers": servers,
+            "log_present": False,
+        }
+        verifier_dir = getattr(self.trial_paths, "verifier_dir", None)
+        if verifier_dir is not None:
+            Path(verifier_dir).mkdir(parents=True, exist_ok=True)
+            (Path(verifier_dir) / "mcp-replay-meta.json").write_text(
+                json.dumps(self._mcp_replay_meta, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        self.logger.info(f"Installed MCP replay cassette {sha[:12]} for servers: {', '.join(servers)}")
 
     async def _install_claude_settings(self) -> None:
         """Install the kit's drop-ins as on a client machine, so trials run under the policy users get.
@@ -400,6 +538,27 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
     async def stop(self, delete: bool) -> None:
         if self._sandbox_name is None:
             return
+        if self._mcp_replay_active:
+            verifier_dir = getattr(self.trial_paths, "verifier_dir", None)
+            meta = dict(getattr(self, "_mcp_replay_meta", None) or {"replay_active": True})
+            try:
+                if verifier_dir is not None:
+                    Path(verifier_dir).mkdir(parents=True, exist_ok=True)
+                    await self.download_file("/tmp/cap-mcp-replay.jsonl", Path(verifier_dir) / "mcp-replay.jsonl")
+                    meta["log_present"] = True
+            except Exception as exc:  # noqa: BLE001 - record failure explicitly so gate fails closed (Incomplete)
+                meta["log_present"] = False
+                meta["log_error"] = f"{type(exc).__name__}: {exc}"
+                self.logger.warning(f"Could not copy MCP replay log before stop: {exc}")
+            if verifier_dir is not None:
+                try:
+                    Path(verifier_dir).mkdir(parents=True, exist_ok=True)
+                    (Path(verifier_dir) / "mcp-replay-meta.json").write_text(
+                        json.dumps(meta, indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self.logger.warning(f"Could not write mcp-replay-meta.json before stop: {exc}")
         name, self._sandbox_name = self._sandbox_name, None
         if delete and not self._keep_sandbox:
             try:

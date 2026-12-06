@@ -304,7 +304,9 @@ export function ValueStatementExportControl({
         disabled={!canOpen}
         title={
           !d6.rows.row2Faithful.ok && d6.rows.row1Defined.ok
-            ? 'Grader-reviewer agreement (card.faithfulness) is not measured yet.'
+            ? d6.rows.row2Faithful.detail.startsWith('Grader agreement unavailable')
+              ? d6.rows.row2Faithful.detail
+              : 'Grader-reviewer agreement (card.faithfulness) is not measured yet.'
             : (d6.disabledReason ?? 'Open one-page value statement for export')
         }
         data-testid="value-statement-export-button"

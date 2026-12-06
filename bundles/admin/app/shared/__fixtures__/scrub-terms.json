@@ -1,0 +1,71 @@
+{
+  "description": "Producer-sourced fixture generated directly by cap_harbor.faithfulness.identifying_terms() on realistic multi-arm rows (claude-code + cursor-agent + codex, Sonnet + Opus + Codex services).",
+  "preserved_code_samples": [
+    "import anthropic",
+    "cur = conn.cursor()",
+    "self.cursor.execute('SELECT 1')",
+    "current = items[0]",
+    "# keep the current API",
+    "app/db/cursor.py",
+    "Ask Claude to summarize",
+    "v2 = compute(current)"
+  ],
+  "rows": [
+    {
+      "arm": "current",
+      "comparison": "job-1048432619638479",
+      "harness": "claude-code",
+      "model": "anthropic/prod_cat.cap_gateway.coding_default",
+      "run_id": "job-1048432619638479",
+      "trial_id": "job-1048432619638479-task-alpha__0",
+      "trial_name": "task-alpha__0",
+      "variant": null
+    },
+    {
+      "arm": "v2",
+      "comparison": "job-1048432619638479",
+      "harness": "cursor-agent",
+      "model": "anthropic/prod_cat.cap_gateway.coding_opus",
+      "run_id": "job-1048432619638480",
+      "trial_id": "job-1048432619638480-task-alpha__0",
+      "trial_name": "task-alpha__0",
+      "variant": "policy:strict"
+    },
+    {
+      "arm": "skill:notes@v2",
+      "comparison": "job-1048432619638479",
+      "harness": "codex",
+      "model": "openai/prod_cat.cap_gateway.coding_codex",
+      "run_id": "job-1048432619638481",
+      "trial_id": "job-1048432619638481-task-alpha__0",
+      "trial_name": "task-alpha__0",
+      "variant": "skill:notes@v2"
+    }
+  ],
+  "scrub_terms": [
+    "anthropic/prod_cat.cap_gateway.coding_default",
+    "anthropic/prod_cat.cap_gateway.coding_opus",
+    "arm:skill:notes@v2",
+    "arm:v2",
+    "claude-code",
+    "coding_codex",
+    "coding_default",
+    "coding_opus",
+    "cursor-agent",
+    "job-1048432619638479",
+    "job-1048432619638479-task-alpha__0",
+    "job-1048432619638480",
+    "job-1048432619638480-task-alpha__0",
+    "job-1048432619638481",
+    "job-1048432619638481-task-alpha__0",
+    "openai/prod_cat.cap_gateway.coding_codex",
+    "policy:strict",
+    "prod_cat.cap_gateway.coding_codex",
+    "prod_cat.cap_gateway.coding_default",
+    "prod_cat.cap_gateway.coding_opus",
+    "skill:notes@v2",
+    "task-alpha__0",
+    "variant:policy:strict",
+    "variant:skill:notes@v2"
+  ]
+}

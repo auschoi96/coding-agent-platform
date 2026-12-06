@@ -726,8 +726,25 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
         '2026-12-05T07:49:13Z'
       );
 
-      // Switch to 24h and let a 24h tick succeed at 07:49:43Z: now 24h gets its own stamp without overwriting 7d's
+      // Switch to 24h while Live is off: clockNow pauses because 24h has no timestamp; after 35s, switching back to 7d must NOT briefly read "Refreshed just now" (4c 08:34Z nit)
+      clickNode(findByTestId(dom.container, 'usage-live-toggle'));
+      act(() => {
+        onRangeChange?.({ target: { value: '24h' } });
+      });
+      act(() => {
+        vi.advanceTimersByTime(35_000);
+      });
+      act(() => {
+        onRangeChange?.({ target: { value: '7d' } });
+      });
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed 35 seconds ago');
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
+        '2026-12-05T07:49:13Z'
+      );
+
+      // Re-enable Live, switch to 24h, and let a 24h tick succeed at 07:50:18Z: now 24h gets its own stamp without overwriting 7d's
       revalidateCalls.length = 0;
+      clickNode(findByTestId(dom.container, 'usage-live-toggle'));
       act(() => {
         onRangeChange?.({ target: { value: '24h' } });
       });
@@ -738,13 +755,13 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
       expect(revalidateCalls).toEqual(['gateway_24h']);
       expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed just now');
       expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
-        '2026-12-05T07:49:43Z'
+        '2026-12-05T07:50:18Z'
       );
 
       act(() => {
         onRangeChange?.({ target: { value: '7d' } });
       });
-      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed 30 seconds ago');
+      expect(findByTestId(dom.container, 'usage-freshness-label')?.textContent).toBe('Refreshed 1 minute ago');
       expect(findByTestId(dom.container, 'usage-freshness-label')?.getAttribute?.('title')).toBe(
         '2026-12-05T07:49:13Z'
       );

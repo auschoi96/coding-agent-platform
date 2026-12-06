@@ -20,6 +20,7 @@ opens its Models tab), `Change sets`, `Benchmarks`, `Deployments` and `Changes`.
 | Each bundle's deployment state in `kit_folder` | The signed-in admin | `workspace.workspace:read` scope |
 | Session benchmark uploads | The signed-in admin | `files.files` OBO scope: PUT uploads to `cap_evals.benchmark_sessions/_staging` (no volume grants on the app SP) |
 | In-app kit assistant (`cap_gateway.cap_assistant`, `cap_assistant.assistant_sessions_v1`) | The signed-in approver | Strictly OBO via `ai-gateway` and `sql` scopes (never as the app's SP) |
+| Blind human review (`/review`: `cap_evals.faithfulness_review`, `cap_evals.faithfulness_answers`) | The signed-in reviewer (`cap-reviewers-<workspace_id>-<env>`) | Strictly OBO via `sql` scope (`is_account_group_member` checked first); `cap_evals.faithfulness_item_meta` is read strictly server-side as the app SP outside `asUser` |
 | The kit's model services, their routing and limits, who can call them (effective `EXECUTE`/`ALL_PRIVILEGES`, direct or inherited); kit SP names | The app's service principal | Its read-only grants (`USE_CATALOG`, `USE_SCHEMA`, `READ_METADATA` on `cap_gateway`), from `infra/terraform/workspace` once `admin_app_name = "cap-admin"` |
 
 The app's service principal runs no queries and has no warehouse permission (an app resource would add it to the warehouse's
@@ -66,6 +67,25 @@ and this bundle give it `CAN_USE` on the warehouse and the app (core's deploys r
 can't read shows the error; the other panels still load.
 
 To plan, approve and apply change sets, an admin also needs: direct membership of the approvers account group `cap-approvers-<workspace_id>-<env>` (its SELECT and MODIFY on the approvals table come with it), and `READ VOLUME` on `cap_ops.changes`. The notebook's approve needs the same. The volume's owner, the admin who ran prepare, has it already.
+
+## Blind human review (`/review`)
+
+Human faithfulness reviews use the dedicated UC account group `cap-reviewers-<workspace_id>-<env>` (configured via `CAP_REVIEWERS_GROUP`, defaulting to `cap-reviewers-<workspace_id>-<env>` from `CAP_WORKSPACE_ID` and `CAP_BUNDLE_TARGET`):
+
+- **Membership first, then item metadata:** `/api/cc/review/*` checks OBO `is_account_group_member(:group)` before reading any review tables or calling the SP metadata reader. While the group does not exist yet (before Release Y apply), or for a non-member (including an approver who is not in `cap-reviewers-<workspace_id>-<env>`), `/api/cc/review/sitting` returns `403 not_reviewer` and `/api/cc/review/summary` returns `isReviewer: false` with zero pending count so Home shows no review prompt. Only a confirmed member whose server-side `faithfulness_item_meta` read fails sees `503` ("Reviews aren't available right now").
+- **Strict blinding:** strict blinding needs a reviewers group with no workspace admins, no `eval_readers`, and no owner of the review-key secret (`cap_faithfulness_hmac`), because those roles can read the underlying eval tables or metadata directly.
+- **App and warehouse access:** reviewers need `CAN_USE` on both `cap-admin` and the `cap-evals` SQL warehouse, plus `SELECT` on `cap_evals.faithfulness_review` and `SELECT` + `MODIFY` on `cap_evals.faithfulness_answers` (and zero grants on `cap_evals.faithfulness_item_meta`).
+
+## Evals: Incomplete runs with an MCP replay reason
+
+When a suite replays recorded MCP tool calls and the replay checks haven't finished yet or flag a replay problem, the gate
+marks the run `Incomplete` (blocking Change Approve) and hides the baseline delta and confidence interval while keeping the
+plain pass rate and trial counts. Next steps by reason: for **live-escape unchecked**, the check for live MCP calls hasn't
+run yet because the gateway logs (or the calls view) hadn't caught up, so this says nothing about whether the replay was
+clean — re-run (repair) the gate task later; for **cassette expired**, the 30-day recordings were deleted, so record fresh
+sessions and re-run; for **replay divergence**, check whether unmatched-call rates diverged between setups or the replay
+log doesn't match the recorded calls before re-running; and for **live MCP escape**, treat it as a trust failure and tell
+the workspace admin to fix replay isolation.
 
 ## Install and deploy
 

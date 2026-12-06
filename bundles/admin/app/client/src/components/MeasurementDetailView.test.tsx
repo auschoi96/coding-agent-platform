@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('@databricks/appkit-ui/react', () => ({
@@ -215,5 +216,233 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).toContain('Unknown');
     expect(html).toContain('canary task passed');
     expect(html).not.toContain('Propose this change');
+  });
+
+  it('review-flow-spec §1 & §4.1: shows Review now link only to reviewers, flags >20% unsure rate, and states cutoff + 4-level distribution from card.faithfulness', () => {
+    const reviewerHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            card_faithfulness:
+              'setup=candidate;sampled=40;human=34;unsure=3;unanswered=3;automated=0;fp=2/20;fp_ci=0.01-0.32;fn=1/14;fn_ci=0.00-0.34;cutoff=accept;levels=18/9/5/2',
+          })}
+          reviewStatus={{
+            queue: 'faithfulness-review',
+            isReviewer: true,
+            pendingForViewer: 5,
+            unassignedPending: 0,
+            estimateMinutes: 15,
+            estimateBasis: 'seeded',
+            needsMoreAnswers: 14,
+            unsureRate: { unsure: 9, total: 30, requestUnclearCount: 1 },
+            week: { done: 7, target: 30 },
+          }}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(reviewerHtml).toContain('Grader agreement: needs 14 more answers');
+    expect(reviewerHtml).toContain('Review now');
+    expect(reviewerHtml).toContain('/review?queue=faithfulness-review');
+    expect(reviewerHtml).toContain('Reviewers were unsure on 9 of 30: the requests may be too vague to judge');
+    expect(reviewerHtml).toContain('accept cutoff');
+    expect(reviewerHtml).toContain('Yes as is 18, small fixes 9, rework 5, wrong 2');
+
+    const nonReviewerHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow()}
+          reviewStatus={{
+            queue: 'faithfulness-review',
+            isReviewer: false,
+            pendingForViewer: 0,
+            unassignedPending: 0,
+            estimateMinutes: null,
+            estimateBasis: 'seeded',
+            needsMoreAnswers: 14,
+            unsureRate: { unsure: 2, total: 30, requestUnclearCount: 0 },
+            week: { done: 7, target: 30 },
+          }}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(nonReviewerHtml).not.toContain('Review now');
+    expect(nonReviewerHtml).not.toContain('the requests may be too vague to judge');
+  });
+
+  it('M17 11:38Z: renders "Grader agreement unavailable" with plain reason for faithfulness=unavailable:hmac_secret_missing (never "not measured yet")', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            card_faithfulness: 'faithfulness=unavailable:hmac_secret_missing',
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(html).toContain('data-testid="measurement-detail-faithfulness"');
+    expect(html).toContain('Grader agreement unavailable');
+    expect(html).toContain('the review key isn&#x27;t set up');
+    expect(html.toLowerCase()).not.toContain('not measured yet');
+  });
+
+  it('design-E8 v3.9 + 4c 10:13Z/10:37Z: renders MCP replay divergence, suppresses effect figure on divergent/live_escape/cassette_expired (S3), and keeps figure on other Incomplete kinds', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_better: 'false',
+            card_mcp_replay:
+              'status=divergent;rule=v1;source=echo;arms=skill:notes@v2:1/20(0.05),arm_b:7/20(0.35);gap=0.30;p=0.008;fail_with_miss=skill:notes@v2:0/1,arm_b:5/7;fail_no_miss=na;clean_tasks=12/20;clean_verdict=better;escape_rows=0',
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(html).toContain('data-testid="mcp-replay-divergent-badge"');
+    expect(html).toContain('Replay divergence: Incomplete');
+    expect(html).toContain('source=echo');
+    expect(html).toContain('skill:notes@v2: 1/20 (5.0%)');
+    expect(html).toContain('arm_b: 7/20 (35.0%)');
+    expect(html).toContain('30 points');
+    expect(html).not.toContain('data-testid="mcp-replay-clean-verdict"');
+    // S3 + 4c 11:04Z #1: effect figure, interval sentence, and baseline comparison dropped on divergent;
+    // plain pass@1 rate and trial counts stay visible
+    expect(html).toContain('data-testid="measurement-interval-suppressed"');
+    expect(html).toContain('Not valid: the replay can&#x27;t be trusted for this run.');
+    expect(html).not.toContain('data-testid="measurement-interval-chart"');
+    expect(html).not.toContain('95% interval spans');
+    expect(html).toContain('pass@1 84%');
+    expect(html).not.toContain('vs baseline');
+    expect(html).not.toContain('+4 pts');
+
+    // S3 + 4c 11:04Z #1: short-form cassette_expired and live_escape also drop figure & baseline comparison
+    for (const label of [
+      'status=cassette_expired;rule=v1;source=echo',
+      'status=live_escape;rule=v1;source=gateway_span;escape_rows=3',
+    ]) {
+      const supHtml = renderToStaticMarkup(
+        <MemoryRouter>
+          <MeasurementDetailView
+            row={makeRow({
+              verdict: 'incomplete',
+              card_verdict: 'incomplete',
+              card_better: 'false',
+              card_mcp_replay: label,
+            })}
+            promotable={false}
+            canMeasureAgain
+            onBack={vi.fn()}
+            onMeasureAgain={vi.fn()}
+            onProposeChange={vi.fn()}
+          />
+        </MemoryRouter>
+      );
+      expect(supHtml).toContain('data-testid="measurement-interval-suppressed"');
+      expect(supHtml).not.toContain('data-testid="measurement-interval-chart"');
+      expect(supHtml).not.toContain('95% interval spans');
+      expect(supHtml).toContain('pass@1 84%');
+      expect(supHtml).not.toContain('vs baseline');
+    }
+
+    // 4c 11:04Z #1 & #2: kind-only rows with NO card.mcp_replay label still show the specific callout,
+    // suppress the effect figure, and drop "+N pts vs baseline" while keeping plain pass@1 & trial counts
+    const kindCases: Array<{ kind: string; title: string; badgeId: string; expectedSuppressedText: string }> = [
+      {
+        kind: 'mcp_replay_divergent',
+        title: 'Replay divergence: Incomplete',
+        badgeId: 'mcp-replay-divergent-badge',
+        expectedSuppressedText: 'Not valid: the replay can&#x27;t be trusted for this run.',
+      },
+      {
+        kind: 'mcp_live_escape',
+        title: 'Live MCP escape: trust failure (Incomplete)',
+        badgeId: 'mcp-replay-live_escape-badge',
+        expectedSuppressedText: 'Not valid: the replay can&#x27;t be trusted for this run.',
+      },
+      {
+        kind: 'mcp_cassette_expired',
+        title: 'Cassette expired: Incomplete',
+        badgeId: 'mcp-replay-cassette_expired-badge',
+        expectedSuppressedText: 'Not valid: the replay can&#x27;t be trusted for this run.',
+      },
+      {
+        kind: 'mcp_escape_unchecked',
+        title: 'Live-escape check not done yet: Incomplete',
+        badgeId: 'mcp-replay-escape_unchecked-badge',
+        expectedSuppressedText: 'Not shown: the live-escape check hasn&#x27;t run yet.',
+      },
+    ];
+    for (const tc of kindCases) {
+      const kindHtml = renderToStaticMarkup(
+        <MemoryRouter>
+          <MeasurementDetailView
+            row={makeRow({
+              verdict: 'incomplete',
+              card_verdict: 'incomplete',
+              card_better: 'false',
+              card_incomplete_kinds: tc.kind,
+              card_mcp_replay: null,
+            })}
+            promotable={false}
+            canMeasureAgain
+            onBack={vi.fn()}
+            onMeasureAgain={vi.fn()}
+            onProposeChange={vi.fn()}
+          />
+        </MemoryRouter>
+      );
+      expect(kindHtml).toContain(`data-testid="${tc.badgeId}"`);
+      expect(kindHtml).toContain(tc.title);
+      expect(kindHtml).toContain('data-testid="measurement-interval-suppressed"');
+      expect(kindHtml).toContain(tc.expectedSuppressedText);
+      expect(kindHtml).not.toContain('data-testid="measurement-interval-chart"');
+      expect(kindHtml).not.toContain('95% interval spans');
+      expect(kindHtml).toContain('pass@1 84%');
+      expect(kindHtml).not.toContain('vs baseline');
+    }
+
+    // Other Incomplete kinds (e.g. trial_gap) keep the effect figure and baseline comparison unchanged
+    const otherIncHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_better: 'false',
+            card_incomplete_kinds: 'trial_gap',
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(otherIncHtml).toContain('data-testid="measurement-interval-chart"');
+    expect(otherIncHtml).toContain('95% interval spans');
+    expect(otherIncHtml).toContain('pass@1 84%, +4 pts vs baseline');
+    expect(otherIncHtml).not.toContain('data-testid="measurement-interval-suppressed"');
   });
 });

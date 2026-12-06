@@ -129,9 +129,9 @@ function synthesizeFallbackModelRows(
       .map((a) => a.agent);
     return {
       shortName,
-      fqn: svc.name.includes('.') ? svc.name : `${catalog}.cap_gateway.${shortName}`,
+      fqn: svc.name.includes('.') ? svc.name : catalog ? `${catalog}.cap_gateway.${shortName}` : shortName,
       isBaseService: ['coding_default', 'coding_fast', 'coding_codex'].includes(shortName),
-      isAdminOnly: shortName === 'cap_assistant',
+      isAdminOnly: shortName === 'cap_assistant' || shortName === 'cap_judge',
       killed: false,
       listedInHarnesses,
       live: svc,
@@ -249,8 +249,8 @@ export function PartsPage() {
 
   const parts = partsRes.data;
   const coverage = coverageRes.data;
-  const catalog = parts?.catalog || 'cap';
-  const target = parts?.target || 'prod';
+  const catalog = parts?.catalog?.trim() || '';
+  const target = parts?.target?.trim() || '';
   const workspaceUrl = parts?.workspaceUrl || '';
 
   const modelRows: PartModelServiceRow[] = useMemo(() => {
@@ -448,7 +448,7 @@ export function PartsPage() {
     });
   };
 
-  const defaultSuite = parts?.harnesses.evalSuite ?? `envs/${target}/suites/own-work.yaml`;
+  const defaultSuite = parts?.harnesses.evalSuite ?? (target ? `envs/${target}/suites/own-work.yaml` : '');
   const allowEvalLaunch = parts?.harnesses.allowEvalLaunch ?? false;
   const totalTrials30d = coverage?.totalTrials30d ?? 0;
 
@@ -1775,7 +1775,9 @@ export function PartsPage() {
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                     <span className="break-all">
                       <span className="text-muted-foreground">Evaluation suite:</span>{' '}
-                      <code className="font-mono">{defaultSuite}</code>
+                      <code className="font-mono" data-testid="policy-eval-suite">
+                        {defaultSuite || '—'}
+                      </code>
                     </span>
                     <span className="inline-flex items-center gap-1.5">
                       <span className="text-muted-foreground">In-app eval launch:</span>

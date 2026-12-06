@@ -50,6 +50,28 @@ resource "databricks_sql_table" "agent_turns" {
   depends_on      = [databricks_grant.traces_ci, databricks_sql_table.gateway_requests]
 }
 
+resource "databricks_sql_table" "agent_mcp_calls" {
+  catalog_name    = local.kit.catalog
+  schema_name     = "cap_traces"
+  name            = "agent_mcp_calls"
+  table_type      = "VIEW"
+  warehouse_id    = local.kit.warehouse_id
+  comment         = "One row per coding-agent MCP tool call (last trace_view_days days), joined to Unity Gateway execute_tool spans via databricks.request_tags.session_id (primary) or requester+tool+args+bracket+4k-echo (fallback), with untruncated echo-only tier for local/external servers. Holds arguments and tool results; same trust boundary as agent_turns."
+  view_definition = templatefile("${path.module}/traces/agent_mcp_calls.sql.tftpl", local.trace_vars)
+  depends_on      = [databricks_grant.traces_ci, databricks_sql_table.gateway_requests]
+}
+
+resource "databricks_sql_table" "agent_mcp_call_stats" {
+  catalog_name    = local.kit.catalog
+  schema_name     = "cap_obs"
+  name            = "agent_mcp_call_stats"
+  table_type      = "VIEW"
+  warehouse_id    = local.kit.warehouse_id
+  comment         = "Text-free aggregate counts of coding-agent MCP tool calls by match_status, response_source, join_strategy, server and tool (no prompts, arguments or results). Readable by obs_readers and cap-eval."
+  view_definition = templatefile("${path.module}/traces/agent_mcp_call_stats.sql.tftpl", local.trace_vars)
+  depends_on      = [databricks_grant.obs_ci, databricks_sql_table.agent_mcp_calls]
+}
+
 resource "databricks_sql_table" "agent_requests" {
   catalog_name    = local.kit.catalog
   schema_name     = "cap_obs"
@@ -106,6 +128,18 @@ resource "databricks_grant" "agent_turns_eval" {
   privileges = ["SELECT"]
 }
 
+resource "databricks_grant" "agent_mcp_calls_eval" {
+  table      = databricks_sql_table.agent_mcp_calls.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "agent_mcp_call_stats_eval" {
+  table      = databricks_sql_table.agent_mcp_call_stats.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
+}
+
 # A trace writer, cap-eval and cap-probe already have USE_SCHEMA here (main.tf); one grant resource per principal and securable.
 resource "databricks_grant" "traces_transcript_readers" {
   for_each   = setsubtract(local.kit.transcript_readers, concat(local.kit.trace_writers, [local.kit.eval_client_id, local.kit.probe_client_id]))
@@ -117,6 +151,13 @@ resource "databricks_grant" "traces_transcript_readers" {
 resource "databricks_grant" "agent_turns_readers" {
   for_each   = setsubtract(local.kit.transcript_readers, [local.kit.eval_client_id])
   table      = databricks_sql_table.agent_turns.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "agent_mcp_calls_readers" {
+  for_each   = setsubtract(local.kit.transcript_readers, [local.kit.eval_client_id])
+  table      = databricks_sql_table.agent_mcp_calls.id
   principal  = each.key
   privileges = ["SELECT"]
 }

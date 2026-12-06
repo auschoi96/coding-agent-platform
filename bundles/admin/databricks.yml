@@ -29,6 +29,10 @@ variables:
     description: Application ID of SP cap-eval (output service_principals.eval of infra/terraform/workspace), for eval Job run_as verification.
   workspace_id:
     description: Workspace ID from kit.yaml, bound to cap-approvers-<workspace_id>-<env> for OBO approver checks.
+  reviewers_group:
+    description: >-
+      Dedicated account group for blind human faithfulness reviewers (cap-reviewers-<workspace_id>-<env>), derived from workspace_id
+      and environment by modules/bundle-vars.
   command_center_group:
     description: >-
       A workspace group whose members may open the command center (CAN_USE), set once in config/<env>/kit.yaml (command_center_group,

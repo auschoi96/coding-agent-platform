@@ -43,6 +43,10 @@ run "minimal_file_plans_with_the_old_defaults" {
     error_message = "The approvers group is the account group cap-approvers-<workspace_id>-<env> (account group names are account-wide), and needs USE_CATALOG to insert approvals."
   }
   assert {
+    condition     = local.reviewers_group == "cap-reviewers-${local.kit.workspace_id}-dev" && contains(output.catalog_users, local.reviewers_group)
+    error_message = "The reviewers group is the account group cap-reviewers-<workspace_id>-<env> and needs USE_CATALOG for OBO blind review."
+  }
+  assert {
     condition = databricks_sql_table.change_approvals.properties == tomap({
       "delta.appendOnly"           = "true", "delta.enableRowTracking" = "true", "delta.autoOptimize.autoCompact" = "false",
       "delta.logRetentionDuration" = "interval 3650 days"
@@ -614,6 +618,95 @@ run "assistant_kill_switch_drops_execute_grant_alone" {
   }
 }
 
+run "judge_service_granted_only_to_cap_eval_and_table_is_append_only" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+  }
+  assert {
+    condition     = !contains(local.model_services, "cap_judge") && length(databricks_grant.model_service_judge) == 1 && databricks_grant.model_service_judge[0].model_service == "cat.cap_gateway.cap_judge" && databricks_grant.model_service_judge[0].principal == local.kit.eval_client_id && databricks_grant.model_service_judge[0].privileges == toset(["EXECUTE"])
+    error_message = "cap_judge must stay outside developer local.model_services and grant EXECUTE only to cap-eval."
+  }
+  assert {
+    condition = databricks_grant.model_service_judge[0].principal == local.kit.eval_client_id && toset(flatten([
+      for f in fileset(".", "*.tf") : [
+        for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+        m[0]
+        if strcontains(m[1], "judge_service") || strcontains(m[1], "cap_judge")
+      ]
+    ])) == toset(["model_service_judge"])
+    error_message = "Only databricks_grant.model_service_judge may grant on cap_judge."
+  }
+  assert {
+    condition     = databricks_sql_table.judge_scores.schema_name == "cap_evals" && databricks_sql_table.judge_scores.name == "judge_scores" && databricks_sql_table.judge_scores.properties == tomap({ "delta.appendOnly" = "true" }) && contains([for c in databricks_sql_table.judge_scores.column : c.name], "response_model") && databricks_grant.judge_scores_eval.principal == local.kit.eval_client_id && databricks_grant.judge_scores_eval.privileges == toset(["SELECT", "MODIFY"]) && length(databricks_grant.judge_scores_approvers) == 1
+    error_message = "cap_evals.judge_scores must be append-only with response_model, SELECT+MODIFY for cap-eval, and SELECT for approvers/eval_readers."
+  }
+  assert {
+    condition     = databricks_sql_table.judge_labels.schema_name == "cap_evals" && databricks_sql_table.judge_labels.name == "judge_labels" && databricks_sql_table.judge_labels.table_type == "VIEW" && strcontains(databricks_sql_table.judge_labels.view_definition, "faithfulness_answers") && databricks_grant.judge_labels_eval.principal == local.kit.eval_client_id && databricks_grant.judge_labels_eval.privileges == toset(["SELECT"]) && length(databricks_grant.judge_labels_approvers) == 1
+    error_message = "cap_evals.judge_labels must be a TF-managed VIEW over faithfulness_answers with SELECT for cap-eval and approvers/eval_readers."
+  }
+}
+
+run "judge_kill_switch_drops_execute_grant_alone" {
+  command = plan
+  variables {
+    kit_file         = "tests/fixtures/good-minimal.yaml"
+    kill_switch_file = "tests/fixtures/kill-switch-judge.json"
+  }
+  assert {
+    condition     = length(databricks_grant.model_service_judge) == 0 && output.killed_model_services == ["cap_judge"] && length(databricks_grant.model_service_users) == 3 && length(databricks_grant.model_service_assistant) == 1
+    error_message = "Listing cap_judge in kill-switch.json must drop EXECUTE on cap_judge while leaving developer org services and cap_assistant live."
+  }
+}
+
+run "faithfulness_answers_is_append_only_with_obo_insert_for_reviewers_only" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+  }
+  assert {
+    condition = (
+      databricks_sql_table.faithfulness_answers.schema_name == "cap_evals" &&
+      databricks_sql_table.faithfulness_answers.name == "faithfulness_answers" &&
+      databricks_sql_table.faithfulness_answers.properties == tomap({
+        "delta.appendOnly"        = "true"
+        "delta.enableRowTracking" = "true"
+      }) &&
+      length(databricks_grant.reviewers_evals) == 1 &&
+      databricks_grant.reviewers_evals[0].principal == local.reviewers_group &&
+      databricks_grant.reviewers_evals[0].privileges == toset(["USE_SCHEMA"]) &&
+      databricks_grant.faithfulness_answers_reviewers.principal == local.reviewers_group &&
+      databricks_grant.faithfulness_answers_reviewers.privileges == toset(["SELECT", "MODIFY"]) &&
+      databricks_grant.faithfulness_answers_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.faithfulness_answers_eval.privileges == toset(["SELECT"]) &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "reviewers_group") && !strcontains(m[1], "setsubtract")
+        ]
+      ])) == toset(["reviewers_evals", "faithfulness_answers_reviewers"])
+    )
+    error_message = "cap_evals.faithfulness_answers must be append-only with row tracking, SELECT+MODIFY only for local.reviewers_group, USE_SCHEMA on cap_evals for local.reviewers_group, SELECT-only for cap-eval, and ZERO other TF grants for local.reviewers_group (no harbor_trials, faithfulness_item_meta, or secrets)."
+  }
+}
+
+run "faithfulness_answers_deduplicates_when_reviewers_in_eval_readers" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-reviewers-eval-reader.yaml"
+  }
+  assert {
+    condition = (
+      length(databricks_grant.reviewers_evals) == 0 &&
+      databricks_grant.faithfulness_answers_reviewers.principal == local.reviewers_group &&
+      databricks_grant.faithfulness_answers_reviewers.privileges == toset(["SELECT", "MODIFY"]) &&
+      !contains(keys(databricks_grant.faithfulness_answers_readers), local.reviewers_group)
+    )
+    error_message = "When reviewers_group is also in eval_readers, reviewers_evals is skipped and faithfulness_answers_readers subtracts it so reviewers_group keeps SELECT+MODIFY without duplicate authoritative grants (#203)."
+  }
+}
+
 run "kill_switch_file_is_for_tests_only" {
   command = plan
   variables {
@@ -921,5 +1014,84 @@ run "benchmark_runners_group_is_empty_without_admin_app" {
   assert {
     condition     = length(databricks_group_member.admin_app_benchmark_runner) == 0
     error_message = "When admin_app_name is unset, cap-benchmark-runners-<env> must have zero members."
+  }
+}
+
+run "faithfulness_item_meta_is_append_only_for_cap_eval_and_admin_app_sp_only" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      databricks_sql_table.faithfulness_item_meta.schema_name == "cap_evals" &&
+      databricks_sql_table.faithfulness_item_meta.name == "faithfulness_item_meta" &&
+      databricks_sql_table.faithfulness_item_meta.properties == tomap({ "delta.appendOnly" = "true" }) &&
+      databricks_grant.faithfulness_item_meta_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.faithfulness_item_meta_eval.privileges == toset(["SELECT", "MODIFY"]) &&
+      length(databricks_grant.admin_app_evals) == 1 &&
+      databricks_grant.admin_app_evals[0].principal == local.admin_app_sp &&
+      databricks_grant.admin_app_evals[0].privileges == toset(["USE_SCHEMA"]) &&
+      length(databricks_grant.faithfulness_item_meta_admin_app) == 1 &&
+      databricks_grant.faithfulness_item_meta_admin_app[0].principal == local.admin_app_sp &&
+      databricks_grant.faithfulness_item_meta_admin_app[0].privileges == toset(["SELECT"]) &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "faithfulness_item_meta")
+        ]
+      ])) == toset(["faithfulness_item_meta_eval", "faithfulness_item_meta_admin_app"])
+    )
+    error_message = "cap_evals.faithfulness_item_meta must be append-only and granted ONLY to cap-eval (SELECT, MODIFY) and admin_app_sp (SELECT) — never to reviewers, eval_readers, or approvers."
+  }
+}
+
+run "faithfulness_item_meta_has_no_admin_app_grant_without_admin_app" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+  }
+  assert {
+    condition     = length(databricks_grant.admin_app_evals) == 0 && length(databricks_grant.faithfulness_item_meta_admin_app) == 0
+    error_message = "When admin_app_name is unset, no admin_app_sp grant may be planned on cap_evals or faithfulness_item_meta."
+  }
+}
+
+run "mcp_replay_views_and_cassettes_volume_grants_are_strictly_scoped" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      databricks_sql_table.agent_mcp_calls.schema_name == "cap_traces" &&
+      databricks_sql_table.agent_mcp_calls.name == "agent_mcp_calls" &&
+      databricks_sql_table.agent_mcp_calls.table_type == "VIEW" &&
+      strcontains(databricks_sql_table.agent_mcp_calls.view_definition, "databricks.request_tags.session_id") &&
+      strcontains(databricks_sql_table.agent_mcp_calls.view_definition, "fallback_args_bracket") &&
+      strcontains(databricks_sql_table.agent_mcp_calls.view_definition, "cap_obs.gateway_requests") &&
+      databricks_sql_table.agent_mcp_call_stats.schema_name == "cap_obs" &&
+      databricks_sql_table.agent_mcp_call_stats.name == "agent_mcp_call_stats" &&
+      databricks_sql_table.agent_mcp_call_stats.table_type == "VIEW" &&
+      strcontains(databricks_sql_table.agent_mcp_call_stats.view_definition, "cap_traces.agent_mcp_calls") &&
+      !strcontains(databricks_sql_table.agent_mcp_call_stats.view_definition, "tool_arguments") &&
+      !strcontains(databricks_sql_table.agent_mcp_call_stats.view_definition, "tool_result,") &&
+      databricks_grant.agent_mcp_calls_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.agent_mcp_calls_eval.privileges == toset(["SELECT"]) &&
+      databricks_grant.agent_mcp_call_stats_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.agent_mcp_call_stats_eval.privileges == toset(["SELECT"]) &&
+      databricks_grant.mcp_cassettes_eval.volume == "${local.kit.catalog}.cap_evals.mcp_cassettes" &&
+      databricks_grant.mcp_cassettes_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.mcp_cassettes_eval.privileges == toset(["READ_VOLUME", "WRITE_VOLUME"]) &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "mcp_cassettes")
+        ]
+      ])) == toset(["mcp_cassettes_eval"])
+    )
+    error_message = "agent_mcp_calls (cap_traces) and agent_mcp_call_stats (cap_obs, text-free) must be planned with matching trust boundaries, and cap_evals.mcp_cassettes must be granted ONLY to cap-eval (READ_VOLUME, WRITE_VOLUME) — zero grants to cap-trial, eval_readers, approvers, reviewers, or transcript_readers."
   }
 }

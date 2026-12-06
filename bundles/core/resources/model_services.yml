@@ -98,3 +98,19 @@ resources:
           - key: RATE_LIMIT_KEY_USER_DEFAULT
             renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
             requests: ${var.assistant_requests_per_minute}
+    cap_judge:
+      parent: schemas/${resources.schemas.cap_gateway.id}
+      model_service_id: cap_judge
+      comment: Report-only LLM judge model service (cap-eval only, off by default, never listed in developer coding-agent-config.json). Primary Claude Sonnet 5.5 with no fallback so judge model versions stay frozen within a measurement.
+      config:
+        routing:
+          destinations:
+            - name: claude-sonnet-5-5
+              destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
+              pay_per_token_config:
+                model: models/system.ai.databricks-claude-sonnet-5-5
+        rate_limits:
+          - key: RATE_LIMIT_KEY_SERVICE_PRINCIPAL
+            principal: ${var.eval_application_id}
+            renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
+            requests: ${var.judge_requests_per_minute}

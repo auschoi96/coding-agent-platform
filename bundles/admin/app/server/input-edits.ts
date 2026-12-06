@@ -112,7 +112,7 @@ export const IMMUTABLE_KIT_KEYS: ReadonlySet<string> = new Set([
   'provisioning_client_id',
 ]);
 
-// Exact match to ops/cap_kit_ops/changes.py:BUNDLE_IMMUTABLE
+// Exact match to ops/cap_kit_ops/changes.py:BUNDLE_IMMUTABLE (including Slice 1's `reviewers_group`)
 export const BUNDLE_IMMUTABLE_KEYS: ReadonlySet<string> = new Set([
   'catalog',
   'workspace_id',
@@ -122,6 +122,7 @@ export const BUNDLE_IMMUTABLE_KEYS: ReadonlySet<string> = new Set([
   'eval_application_id',
   'trial_application_id',
   'trial_secret',
+  'reviewers_group',
   'environment',
   'kit_commit',
 ]);
@@ -168,9 +169,11 @@ export const KIT_DEFAULT_MODEL_SERVICES: ReadonlySet<string> = new Set([
   'coding_codex',
 ]);
 export const ADMIN_ONLY_MODEL_SERVICES: ReadonlySet<string> = new Set(['cap_assistant']);
+export const EVAL_ONLY_MODEL_SERVICES: ReadonlySet<string> = new Set(['cap_judge']);
 export const OVERLAY_BASE_SERVICES: ReadonlySet<string> = new Set([
   ...KIT_DEFAULT_MODEL_SERVICES,
   ...ADMIN_ONLY_MODEL_SERVICES,
+  ...EVAL_ONLY_MODEL_SERVICES,
 ]);
 export const OVERLAY_SERVICE_KEY_RE = /^[a-z][a-z0-9_]{1,62}$/;
 export const SYSTEM_AI_MODEL_RE = /^system\.ai\.[a-zA-Z0-9._-]+$/;
@@ -2184,14 +2187,19 @@ function checkKillSwitchDoc(ksDoc: Record<string, unknown>, kitDoc: Record<strin
   const extra = Array.isArray(tf.extra_model_services)
     ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
     : [];
-  const killable = new Set([...KIT_DEFAULT_MODEL_SERVICES, ...ADMIN_ONLY_MODEL_SERVICES, ...extra]);
+  const killable = new Set([
+    ...KIT_DEFAULT_MODEL_SERVICES,
+    ...ADMIN_ONLY_MODEL_SERVICES,
+    ...EVAL_ONLY_MODEL_SERVICES,
+    ...extra,
+  ]);
   for (const svc of killed) {
     if (!SERVICE_SHORT_NAME_RE.test(svc)) {
       throw new InputEditError(`kill-switch.json lists invalid service name ${JSON.stringify(svc)}`);
     }
     if (!killable.has(svc)) {
       throw new InputEditError(
-        `kill-switch.json lists ${JSON.stringify(svc)}, which is not in kit services, cap_assistant, or extra_model_services`
+        `kill-switch.json lists ${JSON.stringify(svc)}, which is not in kit services, cap_assistant, cap_judge, or extra_model_services`
       );
     }
   }
@@ -2334,6 +2342,9 @@ export function applyEditInputsAndDiff(
     if (extras.includes('cap_assistant')) {
       throw new InputEditError('cap_assistant is admin-only and cannot be added to terraform.extra_model_services');
     }
+    if (extras.includes('cap_judge')) {
+      throw new InputEditError('cap_judge is eval-only and cannot be added to terraform.extra_model_services');
+    }
   }
 
   if (
@@ -2345,6 +2356,9 @@ export function applyEditInputsAndDiff(
       throw new InputEditError(
         'cap_assistant is admin-only and cannot be added to terraform.pilot_model_service_users'
       );
+    }
+    if (pilotKeys.includes('cap_judge')) {
+      throw new InputEditError('cap_judge is eval-only and cannot be added to terraform.pilot_model_service_users');
     }
     if (pilotKeys.length > 0 && snapshot.codingAgentConfigDoc) {
       const cacServices = codingAgentConfigGatewayServices(snapshot.codingAgentConfigDoc);
@@ -2403,6 +2417,11 @@ function checkNotCapAssistant(model: string, where: string): void {
   if (base === 'cap_assistant' || base.endsWith('.cap_gateway.cap_assistant') || short === 'cap_assistant') {
     throw new InputEditError(
       `${where}: ${JSON.stringify(model)} references admin-only cap_assistant, which is forbidden in coding-agent-config.json`
+    );
+  }
+  if (base === 'cap_judge' || base.endsWith('.cap_gateway.cap_judge') || short === 'cap_judge') {
+    throw new InputEditError(
+      `${where}: ${JSON.stringify(model)} references eval-only cap_judge, which is forbidden in coding-agent-config.json`
     );
   }
 }
@@ -2753,6 +2772,9 @@ function validateCodingAgentModelRef(
     }
     if (ADMIN_ONLY_MODEL_SERVICES.has(short)) {
       throw new InputEditError(`${where}: ${JSON.stringify(model)} references admin-only cap_assistant`);
+    }
+    if (EVAL_ONLY_MODEL_SERVICES.has(short)) {
+      throw new InputEditError(`${where}: ${JSON.stringify(model)} references eval-only cap_judge`);
     }
     if (pilotServices.has(short)) {
       throw new InputEditError(
@@ -4301,11 +4323,15 @@ export const EVAL_PROFILE_KEYS = new Set([
   'sample_manifest',
   'plan_record',
   'kind',
+  'mcp_read_only_tools',
 ]);
 export const EVAL_SUITE_ROLES = new Set(['value', 'guard', 'diagnostic', 'targeted'] as const);
 const EVAL_WORK_TYPE_KEYS = new Set(['weight', 'tasks']);
 const EVAL_PROFILE_KINDS = new Set(['capability', 'regression']);
 const PROFILE_SHA256_RE = /^[0-9a-f]{64}$/;
+// Matches `cap_harbor.mcp_extract.parse_read_only_tools`: `<service-slug>.<tool>` split on the LAST `.`.
+const MCP_SERVICE_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const MCP_TOOL_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
 
 export type EvalSuiteRole = 'value' | 'guard' | 'diagnostic' | 'targeted';
 
@@ -4341,6 +4367,7 @@ export interface EditEvalProfileSpec {
   sample_manifest?: Record<string, unknown>;
   plan_record?: Record<string, unknown>;
   kind?: 'capability' | 'regression';
+  mcp_read_only_tools?: string[];
 }
 
 export interface EditEvalSuitePayload {
@@ -4673,6 +4700,54 @@ export function parseEditEvalSuiteJson(editsJson: string): { payload: EditEvalSu
         throw new InputEditError("profile.kind must be 'capability' or 'regression'");
       }
       cleanProfile.kind = k as 'capability' | 'regression';
+    }
+
+    if (profileRaw.mcp_read_only_tools !== undefined && profileRaw.mcp_read_only_tools !== null) {
+      const rawTools = profileRaw.mcp_read_only_tools;
+      if (!Array.isArray(rawTools)) {
+        throw new InputEditError("profile.mcp_read_only_tools must be a list of '<service-slug>.<tool>' strings");
+      }
+      const cleanTools: string[] = [];
+      const seenNormalized = new Set<string>();
+      for (let i = 0; i < rawTools.length; i++) {
+        const where = `profile.mcp_read_only_tools[${i}]`;
+        const rawEntry: unknown = rawTools[i];
+        if (typeof rawEntry !== 'string' || !rawEntry.trim()) {
+          throw new InputEditError(`${where} must be a non-empty '<service-slug>.<tool>' string`);
+        }
+        assertNoForbiddenUnicode(rawEntry, where);
+        if (rawEntry !== rawEntry.trim() || /\s/.test(rawEntry)) {
+          throw new InputEditError(`${where} ${JSON.stringify(rawEntry)} must not contain whitespace`);
+        }
+        if (rawEntry.length > 256) {
+          throw new InputEditError(`${where} exceeds 256 characters`);
+        }
+        const dot = rawEntry.lastIndexOf('.');
+        if (dot <= 0 || dot === rawEntry.length - 1) {
+          throw new InputEditError(`${where} ${JSON.stringify(rawEntry)} must be '<service-slug>.<tool>'`);
+        }
+        const srvRaw = rawEntry.slice(0, dot);
+        const tool = rawEntry.slice(dot + 1);
+        if (
+          srvRaw.includes('..') ||
+          srvRaw.endsWith('.') ||
+          !MCP_SERVICE_SLUG_RE.test(srvRaw) ||
+          !MCP_TOOL_NAME_RE.test(tool)
+        ) {
+          throw new InputEditError(
+            `${where} ${JSON.stringify(rawEntry)} must be '<service-slug>.<tool>' using plain identifiers`
+          );
+        }
+        const normalizedKey = `${srvRaw.replace(/\./g, '-')}.${tool}`;
+        if (seenNormalized.has(normalizedKey)) {
+          throw new InputEditError(
+            `${where} ${JSON.stringify(rawEntry)} duplicates an earlier mcp_read_only_tools entry`
+          );
+        }
+        seenNormalized.add(normalizedKey);
+        cleanTools.push(rawEntry);
+      }
+      cleanProfile.mcp_read_only_tools = cleanTools;
     }
   }
 

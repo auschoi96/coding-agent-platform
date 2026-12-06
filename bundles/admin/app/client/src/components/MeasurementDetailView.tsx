@@ -1,7 +1,9 @@
+import { Link } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, Award, FlaskConical } from 'lucide-react';
 import { KitStat, KitStatStrip } from '@/components/kit';
 import { StatusBadge } from '@/components/ui';
+import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import {
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
@@ -22,7 +24,14 @@ import {
   type Tone,
 } from '@/lib/format';
 import { formatSignedPtsOneDecimal, hasMixedBasis } from '@/lib/value-headline';
+import { getSuppressedReplayEffectFigureText } from '../../../shared/mcp-replay';
 import type { MeasurementGroupSummary } from '../../../shared/measurement-group';
+import {
+  formatFaithfulnessSetupLine,
+  formatFaithfulnessUnavailableLine,
+  parseFaithfulnessLabel,
+} from '@/lib/value-statement';
+import { UNSURE_CAUTION_THRESHOLD, type ReviewSummaryResponse } from '../../../shared/review-types';
 
 export interface MeasurementDetailRow {
   run_id: string;
@@ -53,6 +62,8 @@ export interface MeasurementDetailRow {
   card_broken_kinds?: string | null;
   card_incomplete_kinds?: string | null;
   card_review_provenance?: string | null;
+  card_mcp_replay?: string | null;
+  card_faithfulness?: string | null;
   card_comparison?: string | null;
   card_arm?: string | null;
   measurement_group?: string | null;
@@ -62,6 +73,7 @@ export interface MeasurementDetailRow {
 export interface MeasurementDetailViewProps {
   row: MeasurementDetailRow;
   measurementGroup?: MeasurementGroupSummary | null;
+  reviewStatus?: ReviewSummaryResponse | null;
   latency?: { p50_sec: number | null; p95_sec: number | null; trial_count: number } | null;
   metrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
   promotable: boolean;
@@ -120,11 +132,19 @@ function buildGroupLeadSummary(group: MeasurementGroupSummary): {
         detail = group.blockingReasons[0];
       }
       break;
-    case 'incomplete':
+    case 'incomplete': {
       statusLabel = 'Incomplete';
-      tone = 'bad';
+      const hasDistinctIncompleteTone =
+        !group.partialLaunchNotice &&
+        group.children.some(
+          (c) =>
+            c.rung === 'incomplete' &&
+            (c.hasExpiredIntegrityReview || c.hasAwaitingIntegrityReview || c.hasMcpReplayIncomplete)
+        );
+      tone = hasDistinctIncompleteTone ? 'warn' : 'bad';
       detail = group.partialLaunchNotice ?? 'incomplete child suite';
       break;
+    }
     case 'running':
       statusLabel = 'Waiting';
       tone = 'neutral';
@@ -298,6 +318,7 @@ function MeasurementIntervalFigure({
 export function MeasurementDetailView({
   row,
   measurementGroup = null,
+  reviewStatus = null,
   latency,
   metrics = [],
   promotable,
@@ -326,6 +347,8 @@ export function MeasurementDetailView({
     (row.suite_role?.trim() ? row.suite_role.trim() : null);
   const canPropose = promotable && (!measurementGroup || measurementGroup.canApprove);
 
+  const suppressedReplayText = getSuppressedReplayEffectFigureText(row.card_mcp_replay, row.card_incomplete_kinds);
+  const suppressReplayEffect = suppressedReplayText !== null;
   const headline = verdictHeadline(v.rung);
   const explanation = buildVerdictExplanation({
     rung: v.rung,
@@ -429,6 +452,11 @@ export function MeasurementDetailView({
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
               <IntegrityReviewIncompleteBadge cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+              <McpReplayIncompleteBadge
+                cardMcpReplay={row.card_mcp_replay}
+                cardIncompleteKinds={row.card_incomplete_kinds}
+                rung={v.rung}
+              />
               {v.rung === 'safe' && (
                 <Badge variant="outline" className="text-xs">
                   Not a proven gain
@@ -441,13 +469,83 @@ export function MeasurementDetailView({
                 <ReviewProvenancePill provenance={row.card_review_provenance} />
               </div>
             )}
+            {(() => {
+              const parsed = parseFaithfulnessLabel(row.card_faithfulness);
+              if (!parsed.valid) return null;
+              if (parsed.unavailableReason) {
+                return (
+                  <div
+                    data-testid="measurement-detail-faithfulness"
+                    className="space-y-1 text-xs text-muted-foreground"
+                  >
+                    <p className="leading-relaxed">{formatFaithfulnessUnavailableLine(parsed.unavailableReason)}</p>
+                  </div>
+                );
+              }
+              if (parsed.setups.length === 0) return null;
+              return (
+                <div data-testid="measurement-detail-faithfulness" className="space-y-1 text-xs text-muted-foreground">
+                  {parsed.setups.map((s) => (
+                    <p key={s.setup} className="leading-relaxed">
+                      <span className="font-medium text-foreground">{escapeInvisibleChars(s.setup)}:</span>{' '}
+                      {formatFaithfulnessSetupLine(s)}
+                    </p>
+                  ))}
+                </div>
+              );
+            })()}
+            {reviewStatus && reviewStatus.isReviewer && reviewStatus.needsMoreAnswers > 0 && (
+              <div
+                data-testid="measurement-detail-review-prompt"
+                className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
+              >
+                <span>
+                  Grader agreement: needs {count(reviewStatus.needsMoreAnswers)} more{' '}
+                  {reviewStatus.needsMoreAnswers === 1 ? 'answer' : 'answers'}
+                </span>
+                <Link
+                  to={`/review?queue=${encodeURIComponent(reviewStatus.queue)}`}
+                  className="font-medium text-link underline-offset-4 hover:underline"
+                >
+                  Review now
+                </Link>
+              </div>
+            )}
+            {reviewStatus?.unsureRate &&
+              reviewStatus.unsureRate.total > 0 &&
+              reviewStatus.unsureRate.unsure / reviewStatus.unsureRate.total > UNSURE_CAUTION_THRESHOLD && (
+                <div
+                  data-testid="measurement-detail-unsure-caution"
+                  className="rounded-md border border-warning-line bg-warning-subtle px-3 py-1.5 text-xs text-foreground"
+                >
+                  Reviewers were unsure on {count(reviewStatus.unsureRate.unsure)} of{' '}
+                  {count(reviewStatus.unsureRate.total)}: the requests may be too vague to judge
+                </div>
+              )}
             <IntegrityReviewIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+            <McpReplayPanel
+              cardMcpReplay={row.card_mcp_replay}
+              cardIncompleteKinds={row.card_incomplete_kinds}
+              rung={v.rung}
+              verdictLabel={v.label}
+            />
             <h3 className="text-lg font-semibold leading-snug text-foreground">{headline}</h3>
-            <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
+            {!suppressReplayEffect && (
+              <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
+            )}
           </div>
 
           <div className="lg:col-span-6 min-w-0">
-            <MeasurementIntervalFigure ciLow={ciLow} ciHigh={ciHigh} margin={margin} />
+            {suppressedReplayText !== null ? (
+              <div
+                data-testid="measurement-interval-suppressed"
+                className="rounded-lg border border-border bg-muted/30 p-5 text-xs text-muted-foreground"
+              >
+                {suppressedReplayText}
+              </div>
+            ) : (
+              <MeasurementIntervalFigure ciLow={ciLow} ciHigh={ciHigh} margin={margin} />
+            )}
           </div>
         </div>
       </section>
@@ -465,13 +563,17 @@ export function MeasurementDetailView({
           label="Valid trials"
           value={count(row.valid_trials)}
           comparison={
-            mixed && row.delta !== null
-              ? `Delta ${formatSignedPtsOneDecimal(row.delta)} (per-task mean)`
-              : row.pass_at_1 !== null
-                ? deltaPtsLabel !== null
-                  ? `pass@1 ${pct(row.pass_at_1)}, ${deltaPtsLabel} vs baseline`
-                  : `pass@1 ${pct(row.pass_at_1)}`
+            suppressReplayEffect
+              ? row.pass_at_1 !== null
+                ? `pass@1 ${pct(row.pass_at_1)}`
                 : undefined
+              : mixed && row.delta !== null
+                ? `Delta ${formatSignedPtsOneDecimal(row.delta)} (per-task mean)`
+                : row.pass_at_1 !== null
+                  ? deltaPtsLabel !== null
+                    ? `pass@1 ${pct(row.pass_at_1)}, ${deltaPtsLabel} vs baseline`
+                    : `pass@1 ${pct(row.pass_at_1)}`
+                  : undefined
           }
         />
         <KitStat

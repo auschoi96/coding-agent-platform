@@ -3,6 +3,14 @@
 # rows, one row per regression gate run (evals/harbor/gate.py) one per integrity scan of a trial (evals/harbor/cap_harbor/integrity.py) and one per quality score of a trial (evals/harbor/cap_harbor/quality.py). Bundles have no table resource, so they live here, like the T0 views. Adding a column alters the table in place; the provider
 # refuses a type change at plan time.
 
+locals {
+  # Dedicated account group for blind human faithfulness reviewers (Release Y): created empty by bootstrap
+  # (never auto-adding the running admin). Granted USE_CATALOG (via cap-deploy catalog_access), USE_SCHEMA
+  # on cap_evals, SELECT on faithfulness_review (by cap-faithfulness-sample with REVOKE MODIFY), and
+  # SELECT+MODIFY on faithfulness_answers. Zero grants on faithfulness_item_meta, harbor_trials, or secrets.
+  reviewers_group = "cap-reviewers-${local.kit.workspace_id}-${var.environment}"
+}
+
 resource "databricks_grant" "evals_ci" {
   schema     = "${local.kit.catalog}.cap_evals"
   principal  = data.databricks_service_principal.ci.application_id
@@ -1097,4 +1105,414 @@ resource "databricks_grant" "harbor_gate_results_approvers" {
   table      = databricks_sql_table.harbor_gate_results.id
   principal  = local.approvers_group
   privileges = ["SELECT"]
+}
+
+# ---- Report-only LLM judge runtime (WP3.1 + WP3.6 + WP3.2) ---------------------------------------
+# Judges are optional, off by default, and report-only. cap_gateway.cap_judge stays outside
+# local.model_services and is granted EXECUTE only to cap-eval (which already holds USE_SCHEMA on
+# cap_gateway via databricks_grant.gateway_eval in main.tf). Listing "cap_judge" in
+# config/<environment>/kill-switch.json drops this grant immediately.
+resource "databricks_grant" "model_service_judge" {
+  count         = local.judge_live ? 1 : 0
+  model_service = "${local.gateway_schema}.${local.judge_service}"
+  principal     = data.databricks_service_principal.eval.application_id
+  privileges    = ["EXECUTE"]
+}
+
+# Append-only log of report-only LLM judge scores (evals/harbor/cap_harbor/judge.py).
+# gate.py's verdict ladder never reads this table. Writers refuse unknown keys and never write test
+# rows. cap_evals.judge_labels (WP3.2) is declared below as a TF-managed VIEW over
+# cap_evals.faithfulness_answers so remove mode and drift checks see it.
+resource "databricks_sql_table" "judge_scores" {
+  catalog_name       = local.kit.catalog
+  schema_name        = "cap_evals"
+  name               = "judge_scores"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = local.kit.warehouse_id
+  comment            = "Append-only report-only LLM judge scores (evals/harbor/cap_harbor/judge.py). Judges are optional, off by default, and report-only; gate.py's ladder never reads this table."
+  properties = {
+    "delta.appendOnly" = "true"
+  }
+
+  column {
+    name     = "score_id"
+    type     = "string"
+    nullable = false
+    comment  = "Deterministic unique identifier of this judge score row."
+  }
+  column {
+    name     = "record_ref"
+    type     = "string"
+    nullable = false
+    comment  = "Blind record reference (sample_key, trial_id, or redacted session_id)."
+  }
+  column {
+    name     = "source_dataset"
+    type     = "string"
+    nullable = false
+    comment  = "Allowed input source: faithfulness_review, session_review, integrity_review, or run_volume (never live traces)."
+  }
+  column {
+    name     = "question"
+    type     = "string"
+    nullable = false
+    comment  = "Question scored by the judge (e.g. faithfulness_verdict)."
+  }
+  column {
+    name     = "judge_name"
+    type     = "string"
+    nullable = false
+    comment  = "Logical judge name (e.g. faithfulness_default)."
+  }
+  column {
+    name     = "judge_version_hash"
+    type     = "string"
+    nullable = false
+    comment  = "12-char SHA-256 frozen over judge_name, prompt_template, model, backing_model, options, yes_cutoff, and schema_version."
+  }
+  column {
+    name     = "value"
+    type     = "string"
+    nullable = false
+    comment  = "Parsed categorical verdict (e.g. yes, no, unsure, not_judgeable, or not_judged on parse failure)."
+  }
+  column {
+    name    = "rationale"
+    type    = "string"
+    comment = "Short explanation returned by the judge (or reason when not_judgeable / not_judged)."
+  }
+  column {
+    name    = "probability"
+    type    = "double"
+    comment = "Optional calibrated probability in [0, 1] when returned by the judge."
+  }
+  column {
+    name     = "model"
+    type     = "string"
+    nullable = false
+    comment  = "Gateway model service or backing model called (e.g. <catalog>.cap_gateway.cap_judge)."
+  }
+  column {
+    name    = "latency_ms"
+    type    = "bigint"
+    comment = "End-to-end model call latency in milliseconds."
+  }
+  column {
+    name    = "input_tokens"
+    type    = "bigint"
+    comment = "Input tokens reported by the gateway response."
+  }
+  column {
+    name    = "output_tokens"
+    type    = "bigint"
+    comment = "Output tokens reported by the gateway response."
+  }
+  column {
+    name    = "cost_usd"
+    type    = "double"
+    comment = "Cost in USD when priced from prices.yaml; null when unknown (never 0)."
+  }
+  column {
+    name     = "canary_blocked"
+    type     = "boolean"
+    nullable = false
+    comment  = "True if this judge version failed an injection canary and was blocked."
+  }
+  column {
+    name     = "scored_at"
+    type     = "timestamp"
+    nullable = false
+    comment  = "UTC timestamp when the judge scored the record."
+  }
+  column {
+    name    = "response_model"
+    type    = "string"
+    comment = "Backing model identifier returned in the gateway response body (e.g. claude-sonnet-5-5); faithfulness refuses to pool rows whose response_model differs within a measurement."
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
+resource "databricks_grant" "judge_scores_eval" {
+  table      = databricks_sql_table.judge_scores.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
+
+resource "databricks_grant" "judge_scores_readers" {
+  for_each   = toset(local.kit.eval_readers)
+  table      = databricks_sql_table.judge_scores.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "judge_scores_approvers" {
+  count      = contains(local.kit.eval_readers, local.approvers_group) ? 0 : 1
+  table      = databricks_sql_table.judge_scores.id
+  principal  = local.approvers_group
+  privileges = ["SELECT"]
+}
+
+# ---- Human blind faithfulness review answers (/review OBO SQL adapter, Release Y) ----------------
+# Append-only kit-owned UC Delta table written strictly OBO as the signed-in human reviewer through
+# the SQL warehouse (sql scope, zero re-consent; Databricks App OBO tokens cannot call MLflow
+# /api/2.0/managed-evals, gap 70).
+#
+# Governance & server-side enforcement:
+# - delta.appendOnly = "true" turns MODIFY into INSERT-only (no UPDATE/DELETE).
+# - delta.enableRowTracking = "true" lets audits cross-check Delta commit history against answered_by.
+# - OBO INSERT (SELECT, MODIFY) is granted ONLY to local.reviewers_group (cap-reviewers-<workspace_id>-<env>,
+#   a dedicated account group created empty by bootstrap; never auto-includes workspace admins).
+# - cap-eval receives SELECT only (never MODIFY), so automated Jobs and judges can never insert a
+#   human row into this table. cap-admin's app SP receives zero grants here.
+# - eval_readers receive SELECT only, deduplicated against local.reviewers_group via setsubtract (#203).
+# - Never write test rows to this table.
+resource "databricks_sql_table" "faithfulness_answers" {
+  catalog_name       = local.kit.catalog
+  schema_name        = "cap_evals"
+  name               = "faithfulness_answers"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = local.kit.warehouse_id
+  comment            = "Append-only human blind review answers and skips written OBO from cap-admin /review (Release Y). Stores raw 4-level grades (as_is|small_fixes|rework|wrong|unsure), never a cutoff-derived binary. cap-eval is SELECT-only; never write test rows."
+  properties = {
+    "delta.appendOnly"        = "true"
+    "delta.enableRowTracking" = "true"
+  }
+
+  column {
+    name     = "answer_id"
+    type     = "string"
+    nullable = false
+    comment  = "Unique UUID for this append-only answer or skip event."
+  }
+  column {
+    name     = "sample_key"
+    type     = "string"
+    nullable = false
+    comment  = "Opaque blind record key matching cap_evals.faithfulness_review inputs.sample_key."
+  }
+  column {
+    name     = "queue"
+    type     = "string"
+    nullable = false
+    comment  = "Allowlisted review queue slug (e.g. faithfulness-review)."
+  }
+  column {
+    name     = "sitting_id"
+    type     = "string"
+    nullable = false
+    comment  = "Sitting UUID from GET /api/cc/review/sitting; enables in-sitting Back edits while blocking cross-sitting overwrites."
+  }
+  column {
+    name     = "event_kind"
+    type     = "string"
+    nullable = false
+    comment  = "Event type: 'answer' or 'skip'."
+  }
+  column {
+    name    = "level"
+    type    = "string"
+    comment = "Raw 4-level answer: as_is, small_fixes, rework, wrong, or unsure (NULL for skip). Never stores a cutoff-derived yes/no."
+  }
+  column {
+    name    = "reasons_json"
+    type    = "string"
+    comment = "JSON array of allowlisted reason tag IDs (wrong_behavior, incomplete, broke_other, ignores_standards, security_data, other); NULL for as_is, unsure, or skip."
+  }
+  column {
+    name    = "note"
+    type    = "string"
+    comment = "Optional reviewer note (max 500 chars)."
+  }
+  column {
+    name    = "seconds_on_item"
+    type    = "bigint"
+    comment = "Seconds the reviewer spent on the item, used for the measured sitting-time estimate."
+  }
+  column {
+    name    = "skip_reason"
+    type    = "string"
+    comment = "When event_kind = 'skip': too_large, unreadable, or missing; NULL for answers."
+  }
+  column {
+    name    = "second_review_status"
+    type    = "string"
+    comment = "Second-reviewer state: none, awaiting_second_reviewer, resolved_by_second_reviewer, or request_unclear."
+  }
+  column {
+    name     = "answered_by"
+    type     = "string"
+    nullable = false
+    comment  = "Stamped server-side via SQL concat('human:', current_user()), never bound from client JSON."
+  }
+  column {
+    name     = "answered_at"
+    type     = "timestamp"
+    nullable = false
+    comment  = "UTC timestamp stamped server-side via SQL current_timestamp()."
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
+# cap-eval reads human answers into card.faithfulness (faithfulness.py / gate.py); SELECT only so no
+# automated Job or judge can ever insert into faithfulness_answers.
+resource "databricks_grant" "faithfulness_answers_eval" {
+  table      = databricks_sql_table.faithfulness_answers.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
+}
+
+# Dedicated reviewers group gets USE_SCHEMA on cap_evals (deduplicated against eval_readers, #203).
+# Zero grants on harbor_trials, faithfulness_item_meta, judge_scores, judge_labels, or cap_secrets.
+resource "databricks_grant" "reviewers_evals" {
+  count      = contains(local.kit.eval_readers, local.reviewers_group) ? 0 : 1
+  schema     = "${local.kit.catalog}.cap_evals"
+  principal  = local.reviewers_group
+  privileges = ["USE_SCHEMA"]
+}
+
+# OBO INSERT-only (MODIFY on an appendOnly Delta table) for the dedicated reviewers group (local.reviewers_group).
+resource "databricks_grant" "faithfulness_answers_reviewers" {
+  table      = databricks_sql_table.faithfulness_answers.id
+  principal  = local.reviewers_group
+  privileges = ["SELECT", "MODIFY"]
+}
+
+# eval_readers get read-only SELECT; reviewers_group is subtracted so its SELECT+MODIFY
+# grant never collides with a duplicate authoritative grant (#203).
+resource "databricks_grant" "faithfulness_answers_readers" {
+  for_each   = setsubtract(toset(local.kit.eval_readers), toset([local.reviewers_group]))
+  table      = databricks_sql_table.faithfulness_answers.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+# WP3.2 TF-managed view of human review answers for judge evaluation (audit split fail-closed).
+# Managed by Terraform (never runtime CREATE OR REPLACE VIEW by cap-eval) so remove mode and drift
+# checks see it.
+resource "databricks_sql_table" "judge_labels" {
+  catalog_name    = local.kit.catalog
+  schema_name     = "cap_evals"
+  name            = "judge_labels"
+  table_type      = "VIEW"
+  warehouse_id    = local.kit.warehouse_id
+  comment         = "Human review answers from cap_evals.faithfulness_answers with answered_by, is_human, and fail-closed label_split ('audit'). Managed by Terraform so remove mode and drift checks see it."
+  view_definition = templatefile("${path.module}/eval_results/judge_labels.sql.tftpl", { catalog = local.kit.catalog })
+  depends_on      = [databricks_grant.evals_ci, databricks_sql_table.faithfulness_answers]
+}
+
+resource "databricks_grant" "judge_labels_eval" {
+  table      = databricks_sql_table.judge_labels.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "judge_labels_readers" {
+  for_each   = toset(local.kit.eval_readers)
+  table      = databricks_sql_table.judge_labels.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "judge_labels_approvers" {
+  count      = contains(local.kit.eval_readers, local.approvers_group) ? 0 : 1
+  table      = databricks_sql_table.judge_labels.id
+  principal  = local.approvers_group
+  privileges = ["SELECT"]
+}
+
+# ---- Server-only blind review item metadata (Release Y contract v4) ------------------------------
+# Written at sampling time by cap-faithfulness-sample (cap-eval) with HMAC sample_key, balancing
+# cell (<setup>/<grader>), and run-specific scrub terms (including harness names). Read ONLY
+# server-side by cap-admin's own service principal (spRunSql, outside asUser) so /review never
+# queries harbor_trials and never exposes cell or scrub terms to reviewers or the browser.
+# Zero grants to reviewers, eval_readers, approvers, or cap-trial.
+resource "databricks_sql_table" "faithfulness_item_meta" {
+  catalog_name       = local.kit.catalog
+  schema_name        = "cap_evals"
+  name               = "faithfulness_item_meta"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = local.kit.warehouse_id
+  comment            = "Append-only server-only metadata for /review blind sitting balancing and scrubbing (Release Y contract v4): HMAC sample_key, balancing cell, and scrub terms (incl. harness). Granted ONLY to cap-eval (SELECT, MODIFY) and admin_app_sp (SELECT); never to reviewers or eval_readers."
+  properties = {
+    "delta.appendOnly" = "true"
+  }
+
+  column {
+    name     = "sample_key"
+    type     = "string"
+    nullable = false
+    comment  = "HMAC-SHA256 blind key (hmac_sha256(cap_faithfulness_hmac, 'faithfulness:' || trial_id)[:32]) matching faithfulness_review and faithfulness_answers."
+  }
+  column {
+    name     = "cell"
+    type     = "string"
+    nullable = false
+    comment  = "Server-only balancing bucket (<setup>/<grader>, e.g. current/pass). Never returned to the browser."
+  }
+  column {
+    name     = "scrub_terms_json"
+    type     = "string"
+    nullable = false
+    comment  = "JSON array of run-specific identifying terms (harness, model/service, variant, arm, run/trial/comparison IDs) scrubbed server-side before returning diffs. Never returned to the browser."
+  }
+  column {
+    name     = "created_at"
+    type     = "timestamp"
+    nullable = false
+    comment  = "UTC timestamp when cap-faithfulness-sample recorded this item's metadata."
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
+resource "databricks_grant" "faithfulness_item_meta_eval" {
+  table      = databricks_sql_table.faithfulness_item_meta.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
+
+# cap-admin's own SP holds USE_SCHEMA on cap_evals + SELECT strictly on faithfulness_item_meta
+# (zero grants on harbor_trials, faithfulness_answers, faithfulness_review, judge_scores, or cap_obs).
+resource "databricks_grant" "admin_app_evals" {
+  count      = local.admin_app_sp == null ? 0 : 1
+  schema     = "${local.kit.catalog}.cap_evals"
+  principal  = local.admin_app_sp
+  privileges = ["USE_SCHEMA"]
+}
+
+resource "databricks_grant" "faithfulness_item_meta_admin_app" {
+  count      = local.admin_app_sp == null ? 0 : 1
+  table      = databricks_sql_table.faithfulness_item_meta.id
+  principal  = local.admin_app_sp
+  privileges = ["SELECT"]
+}
+
+# ---- Governed offline MCP replay cassette volume (Release Y MCP replay) --------------------------
+# Volume cap_evals.mcp_cassettes is created by bundles/core/resources/volumes.yml (no inline grants).
+# Cassettes are extracted, redacted, PII-scrubbed, and secret-scanned by
+# evals/harbor/cap_harbor/mcp_extract.py, stored outside adopted task folders by SHA-256 hash, and
+# swept on a 30-day retention clock by cap-benchmark-retention
+# (evals/harbor/cap_harbor/session_intake.py --cassettes-volume).
+# Access is strictly cap-eval (READ_VOLUME, WRITE_VOLUME) ONLY — the Harbor orchestrator uploads
+# each trial's single cassette root-owned (0644) into its Sandbox so cap-trial needs ZERO grant on
+# mcp_cassettes. ZERO grants to cap-trial, eval_readers, approvers_group, reviewers_group,
+# transcript_readers, or admin_app_sp.
+resource "databricks_grant" "mcp_cassettes_eval" {
+  volume     = "${local.kit.catalog}.cap_evals.mcp_cassettes"
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["READ_VOLUME", "WRITE_VOLUME"]
 }

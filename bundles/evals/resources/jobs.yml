@@ -230,6 +230,8 @@ resources:
               - "@kit"
               - --mcp-servers
               - "{{job.parameters.mcp_servers}}"
+              - --mcp-cassettes-dir
+              - /Volumes/${var.catalog}/cap_evals/mcp_cassettes
               - --shipped-components
               - "{{job.parameters.shipped_components}}"
               - --arms
@@ -391,9 +393,32 @@ resources:
               - ${var.catalog}.cap_evals.harbor_integrity
               - --review-dataset
               - ${var.catalog}.cap_evals.integrity_review
-              # Report only (WP2.1): card.faithfulness summarises the people's answers on the run's measurement; no verdict reads it.
+              # Report only (WP2.1 + Release Y): card.faithfulness merges human answers from faithfulness_review and faithfulness_answers
+              # (plus optional judge_scores when cap-judge-score has run; table is empty while off by default); no verdict reads it.
               - --faithfulness-dataset
               - ${var.catalog}.cap_evals.faithfulness_review
+              - --faithfulness-answers-table
+              - ${var.catalog}.cap_evals.faithfulness_answers
+              - --faithfulness-hmac-secret
+              - ${var.catalog}.cap_secrets.cap_faithfulness_hmac
+              - --judge-scores-table
+              - ${var.catalog}.cap_evals.judge_scores
+              # Report only (Row 2 known-answer check): deterministic suite-level grader false-pass (upper bound) / false-fail summary;
+              # stored under harbor_runs (cap-eval-only WRITE_VOLUME) and provenance-verified against the cap-known-answer Job.
+              - --known-answer-dir
+              - /Volumes/${var.catalog}/cap_evals/harbor_runs/_known_answer
+              - --eval-application-id
+              - ${var.eval_application_id}
+              - --volume
+              - /Volumes/${var.catalog}/cap_evals/harbor_runs
+              - --mcp-cassettes-dir
+              - /Volumes/${var.catalog}/cap_evals/mcp_cassettes
+              - --gateway-requests-table
+              - ${var.catalog}.cap_obs.gateway_requests
+              - --mcp-calls-table
+              - ${var.catalog}.cap_traces.agent_mcp_calls
+              - --trial-application-id
+              - ${var.trial_application_id}
               - --trigger
               - "{{job.trigger.type}}"
               - --experiment
@@ -550,6 +575,8 @@ resources:
               - "@kit"
               - --mcp-servers
               - "{{job.parameters.mcp_servers}}"
+              - --mcp-cassettes-dir
+              - /Volumes/${var.catalog}/cap_evals/mcp_cassettes
               - --shipped-components
               - "{{job.parameters.shipped_components}}"
               - --arms
@@ -1066,10 +1093,18 @@ resources:
               - "@kit/evals/harbor"
               - --dataset
               - ${var.catalog}.cap_evals.faithfulness_review
+              - --answers-table
+              - ${var.catalog}.cap_evals.faithfulness_answers
+              - --meta-table
+              - ${var.catalog}.cap_evals.faithfulness_item_meta
+              - --hmac-secret
+              - ${var.catalog}.cap_secrets.cap_faithfulness_hmac
               - --experiment
               - ${var.kit_folder}/cap-evals
               - --reviewers
-              - ${var.integrity_reviewers}
+              - ${var.reviewers_group}
+              - --enqueue-managed-queue
+              - "false"
               - --per-cell
               - "{{job.parameters.per_cell}}"
               - --seed
@@ -1079,14 +1114,67 @@ resources:
               - --dry-run
               - "{{job.parameters.dry_run}}"
 
+    cap_known_answer:
+      name: cap-known-answer
+      email_notifications: *on_failure_email
+      description: >-
+        Report only (Row 2 deterministic known-answer check): runs each non-canary task's grader in a suite against solutions whose
+        label is known by construction (reference, nop, weak, and pre-run-filtered broken copies of reference: revert_file,
+        stub_function, delete_change). False-pass rate is an upper bound (diff-only exclusions). Zero LLM calls, zero human labels,
+        zero rows written to harbor_trials or harbor_gate_results. Writes /Volumes/<catalog>/cap_evals/harbor_runs/_known_answer/<suite_digest>/report.json
+        (cap-eval-only WRITE_VOLUME), which gate.py provenance-verifies against this Job and reads into card.known_answer. Manual only;
+        pass dry_run=true to inspect planned cases and pre-run exclusions without starting Sandboxes.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      parameters:
+        - name: suite
+          default: ""
+        - name: check_id
+          default: ""
+        - name: suite_digest
+          default: ""
+        - name: dry_run
+          default: "false"
+      environments:
+        - environment_key: harbor
+          spec: *harbor_env
+      tasks:
+        - task_key: known_answer_check
+          environment_key: harbor
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 3600
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/known_answer.py
+              - --code-dir
+              - "@kit/evals/harbor"
+              - --volume
+              - /Volumes/${var.catalog}/cap_evals/harbor_runs
+              - --suite={{job.parameters.suite}}
+              - --check-id={{job.parameters.check_id}}
+              - --job-run-id={{job.run_id}}
+              - --suite-digest={{job.parameters.suite_digest}}
+              - --dry-run={{job.parameters.dry_run}}
+              - --image-schema
+              - ${var.catalog}.cap_images
+              - --trial-secret
+              - ${var.trial_secret}
+              - --trial-client-id
+              - ${var.trial_application_id}
+
     cap_benchmark_retention:
       name: cap-benchmark-retention
       email_notifications: *on_failure_email
       description: >-
-        Enforces 30-day post-adoption retention on example sessions stored in cap_evals.benchmark_sessions and cap_evals.benchmark_examples
-        (evals/harbor/cap_harbor/session_intake.py). Runs daily and stays UNPAUSED as its own Job so pausing online session review
-        never quietly pauses retention. Deletes each expired example's volume folder first, then marks the Delta row inactive and clears
-        notes and source_session_id.
+        Enforces 30-day post-adoption retention on example sessions stored in cap_evals.benchmark_sessions and cap_evals.benchmark_examples,
+        plus 30-day retention on governed offline MCP replay cassettes in cap_evals.mcp_cassettes (evals/harbor/cap_harbor/session_intake.py).
+        Runs daily and stays UNPAUSED as its own Job so pausing online session review never quietly pauses retention. Deletes each expired
+        example's volume folder first, marks the Delta row inactive and clears notes and source_session_id, and sweeps expired cassettes and
+        stale .json.tmp leftovers independently.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
@@ -1112,6 +1200,8 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/benchmark_sessions
               - --table
               - ${var.catalog}.cap_evals.benchmark_examples
+              - --cassettes-volume
+              - /Volumes/${var.catalog}/cap_evals/mcp_cassettes
 
     cap_benchmark_intake:
       name: cap-benchmark-intake
@@ -1436,3 +1526,63 @@ resources:
               - --review-dataset=${var.catalog}.cap_evals.integrity_review
               - --code-dir=@kit/evals/harbor
               - --volume-root=/Volumes/${var.catalog}/cap_evals/benchmark_sessions
+
+    cap_judge_score:
+      name: cap-judge-score
+      email_notifications: *on_failure_email
+      description: >-
+        Report-only LLM judge scorer (WP3.1 + WP3.6 + WP3.2, evals/harbor/cap_harbor/judge.py). Judges are optional,
+        off by default (enabled defaults to false, dry_run defaults to true), and report-only: gate.py's verdict ladder
+        never reads cap_evals.judge_scores. Calls <catalog>.cap_gateway.cap_judge via /ai-gateway/anthropic/v1/messages
+        at temperature 0, strips setup/model/run identifiers, runs injection canaries first (blocking any judge version
+        that passes a canary), and marks records missing image/PDF content as not_judgeable (gap 50). Manual only.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      parameters:
+        - name: source
+          default: "faithfulness_review"
+        - name: question
+          default: "faithfulness_verdict"
+        - name: judge_name
+          default: "faithfulness_default"
+        - name: backing_model
+          default: "system.ai.databricks-claude-sonnet-5-5"
+        - name: question_prompt
+          default: ""
+        - name: yes_cutoff
+          default: "accept"
+        - name: limit
+          default: "50"
+        - name: enabled
+          default: "false"
+        - name: dry_run
+          default: "true"
+      environments:
+        - environment_key: harbor
+          spec: *harbor_env
+      tasks:
+        - task_key: judge_score
+          environment_key: harbor
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 1800
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/judge.py
+              - --code-dir
+              - "@kit/evals/harbor"
+              - --catalog
+              - ${var.catalog}
+              - --source={{job.parameters.source}}
+              - --question={{job.parameters.question}}
+              - --judge-name={{job.parameters.judge_name}}
+              - --backing-model={{job.parameters.backing_model}}
+              - --question-prompt={{job.parameters.question_prompt}}
+              - --yes-cutoff={{job.parameters.yes_cutoff}}
+              - --scores-table=${var.catalog}.cap_evals.judge_scores
+              - --limit={{job.parameters.limit}}
+              - --enabled={{job.parameters.enabled}}
+              - --dry-run={{job.parameters.dry_run}}

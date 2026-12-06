@@ -49,6 +49,8 @@ resources:
             value: ${var.eval_application_id}
           - name: CAP_WORKSPACE_ID
             value: ${var.workspace_id}
+          - name: CAP_REVIEWERS_GROUP
+            value: ${var.reviewers_group}
           - name: DISABLE_APPKIT_INTERNAL_TELEMETRY
             value: "true"
           - name: CAP_ALLOW_EVAL_LAUNCH

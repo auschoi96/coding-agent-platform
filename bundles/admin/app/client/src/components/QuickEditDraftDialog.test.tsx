@@ -71,7 +71,15 @@ vi.mock('@databricks/appkit-ui/react', () => {
       if (variant) attrs['data-variant'] = variant;
       if (typeof value === 'string') attrs['data-value'] = value;
       if (typeof rest.className === 'string') attrs.className = rest.className;
-      if (tag === 'textarea') return <textarea readOnly value={typeof value === 'string' ? value : ''} />;
+      if (tag === 'textarea') {
+        return (
+          <textarea
+            readOnly
+            value={typeof value === 'string' ? value : ''}
+            placeholder={typeof rest.placeholder === 'string' ? rest.placeholder : undefined}
+          />
+        );
+      }
       if (tag === 'checkbox') {
         const ariaLabel = typeof rest['aria-label'] === 'string' ? rest['aria-label'] : undefined;
         uiCapture.checkboxes.push({
@@ -910,5 +918,14 @@ describe('Tier 2 offer_system_ai_model dialog & high-risk confirmation card', ()
     expect(turnOffHtml).toContain('Turn off coding_fast');
     expect(turnOffHtml).toContain('quick-kill-consequence');
     expect(turnOffHtml).toContain('restore it anytime from Catalog with Turn on');
+
+    // Add model service pilot principals placeholder uses generic alice@example.com (never personal email)
+    const addModelHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog open onOpenChange={vi.fn()} initial={{ kind: 'add_model_service' }} />
+      </MemoryRouter>
+    );
+    expect(addModelHtml).toContain('placeholder="alice@example.com"');
+    expect(addModelHtml).not.toContain('austin@example.com');
   });
 });

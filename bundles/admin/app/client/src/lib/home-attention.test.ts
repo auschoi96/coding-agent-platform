@@ -162,4 +162,95 @@ describe('buildHomeAttentionItems (Austin default thresholds, docs/plan.md)', ()
     expect(mixedSummary.allOk).toBe(false);
     expect(mixedSummary.uncheckedLabels).toEqual(['spend cap', 'approvals (not permitted)']);
   });
+
+  it('review-flow-spec §1: surfaces Start reviewing to reviewers with pending items and Assign reviewers to non-reviewer admins when unassigned', () => {
+    const reviewerItems = buildHomeAttentionItems({
+      services: [],
+      changes: [],
+      sessions: [],
+      failureClusters: [],
+      driftRows: [],
+      pendingChanges: [],
+      spendCap: null,
+      silentHarnesses: [],
+      reviewSummary: {
+        queue: 'faithfulness-review',
+        isReviewer: true,
+        pendingForViewer: 12,
+        unassignedPending: 0,
+        estimateMinutes: 15,
+      },
+    });
+    expect(reviewerItems).toHaveLength(1);
+    expect(reviewerItems[0].sentence).toBe('5 reviews are waiting for you');
+    expect(reviewerItems[0].detail).toContain('About 15 minutes.');
+    expect(reviewerItems[0].linkLabel).toBe('Start reviewing');
+    expect(reviewerItems[0].to).toBe('/review?queue=faithfulness-review');
+
+    const unassignedItems = buildHomeAttentionItems({
+      services: [],
+      changes: [],
+      sessions: [],
+      failureClusters: [],
+      driftRows: [],
+      pendingChanges: [],
+      spendCap: null,
+      silentHarnesses: [],
+      reviewSummary: {
+        queue: 'faithfulness-review',
+        isReviewer: false,
+        pendingForViewer: 0,
+        unassignedPending: 23,
+        estimateMinutes: null,
+      },
+    });
+    expect(unassignedItems).toHaveLength(1);
+    expect(unassignedItems[0].sentence).toBe('23 reviews are waiting and no reviewer is assigned');
+    expect(unassignedItems[0].linkLabel).toBe('Assign reviewers');
+    expect(unassignedItems[0].to).toBe('/catalog?tab=harnesses');
+
+    // S5: when server provides no estimate (estimateMinutes: null), never invent "About 15 minutes."
+    const noEstimateItems = buildHomeAttentionItems({
+      services: [],
+      changes: [],
+      sessions: [],
+      failureClusters: [],
+      driftRows: [],
+      pendingChanges: [],
+      spendCap: null,
+      silentHarnesses: [],
+      reviewSummary: {
+        queue: 'faithfulness-review',
+        isReviewer: true,
+        pendingForViewer: 3,
+        unassignedPending: 0,
+        estimateMinutes: null,
+      },
+    });
+    expect(noEstimateItems).toHaveLength(1);
+    expect(noEstimateItems[0].detail).toBe('Your answers check whether the graders agree with people.');
+    expect(noEstimateItems[0].detail).not.toContain('About');
+    expect(noEstimateItems[0].detail).not.toContain('15');
+
+    // Non-member or pre-apply missing cap-reviewers group (isReviewer: false, pendingForViewer: 0, unassignedPending: 0)
+    // -> Home shows nothing and no pending count.
+    const nonReviewerItems = buildHomeAttentionItems({
+      services: [],
+      changes: [],
+      sessions: [],
+      failureClusters: [],
+      driftRows: [],
+      pendingChanges: [],
+      spendCap: null,
+      silentHarnesses: [],
+      reviewSummary: {
+        queue: 'faithfulness-review',
+        isReviewer: false,
+        pendingForViewer: 0,
+        unassignedPending: 0,
+        estimateMinutes: null,
+      },
+    });
+    expect(nonReviewerItems).toHaveLength(0);
+  });
 });

@@ -533,7 +533,7 @@ class Workspace:
         full = f"{secret.catalog_name}.{secret.schema_name}.{secret.name}"
         self.uc_secrets[full] = SimpleNamespace(full_name=full, comment=secret.comment)
         self.stored_values[full] = secret.value
-        self.writes.append(("uc secret", full, secret.expire_time.ToJsonString()))
+        self.writes.append(("uc secret", full, secret.expire_time.ToJsonString() if secret.expire_time else None))
 
     def mint(self, service_principal_id, lifetime):
         expire = stamp(NOW + timedelta(seconds=int(lifetime.removesuffix("s"))))
@@ -1021,7 +1021,7 @@ def test_any_other_workspace_error_is_a_stop_and_the_rows_are_shown(ws, capsys):
 IDENTITY_STEPS = ["sp cap-ci", "sp cap-probe", "sp cap-eval", "sp cap-trial", "admins", "run as", "manages cap-eval", "approvers group",
                   "grant catalog",
                   "secrets schema",
-                  "secret", "grant schema", "grant secret", "grant volume"]
+                  "secret", "hmac secret", "grant schema", "grant secret", "grant hmac secret", "grant volume"]
 
 
 def prepared(ws, kit, **widgets):
@@ -1054,15 +1054,20 @@ def test_prepare_makes_the_identities_and_their_access_and_records_them(ws, kit)
     assert ws.grants[("catalog", CATALOG, ci)] == {"USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"}
     assert ws.grants[("schema", f"{CATALOG}.cap_secrets", ev)] == {"USE_SCHEMA"}
     assert ws.grants[("secret", f"{CATALOG}.cap_secrets.cap_trial_oauth", ev)] == {"READ_SECRET"}
+    assert ws.grants[("secret", f"{CATALOG}.cap_secrets.cap_faithfulness_hmac", ev)] == {"READ_SECRET"}
     assert ws.grants[("volume", f"{CATALOG}.cap_ops.releases", ci)] == {"READ_VOLUME"}
     assert ws.grants[("volume", f"{CATALOG}.cap_ops.inputs", ci)] == {"READ_VOLUME", "WRITE_VOLUME"}  # apply mode writes it (PR-2b)
     assert ws.grants[("volume", f"{CATALOG}.cap_ops.changes", ci)] == {"READ_VOLUME"}
     assert ("schema", f"{CATALOG}.cap_secrets") in ws.writes
     trial = ws.sps["cap-trial"][0]
-    assert ws.stored_values == {f"{CATALOG}.cap_secrets.cap_trial_oauth": SECRET}
+    assert set(ws.stored_values) == {f"{CATALOG}.cap_secrets.cap_trial_oauth", f"{CATALOG}.cap_secrets.cap_faithfulness_hmac"}
+    assert ws.stored_values[f"{CATALOG}.cap_secrets.cap_trial_oauth"] == SECRET
+    hmac_val = ws.stored_values[f"{CATALOG}.cap_secrets.cap_faithfulness_hmac"]
+    assert re.fullmatch(r"[0-9a-f]{64}", hmac_val)
     comment = ws.uc_secrets[f"{CATALOG}.cap_secrets.cap_trial_oauth"].comment
     assert f"SP secret id secret-1, expires {stamp(NOW + timedelta(days=90))}" in comment and trial.application_id in comment
     assert ("uc secret", f"{CATALOG}.cap_secrets.cap_trial_oauth", stamp(NOW + timedelta(days=90))) in ws.writes
+    assert ("uc secret", f"{CATALOG}.cap_secrets.cap_faithfulness_hmac", None) in ws.writes
     record = record_of(ws)
     assert record["account_id"] == ACCOUNT and record["account_id_source"] == "the workspace's host metadata"
     assert record["service_principals"] == {n: {"application_id": sps[0].application_id, "id": sps[0].id,
@@ -1093,11 +1098,15 @@ def test_check_reads_the_identities_and_writes_nothing(ws, kit):
 
 def test_the_minted_secret_shows_nowhere(ws, kit, capsys):
     out, results = prepared(ws, kit)
-    assert results["secret"] == "DONE"
+    assert results["secret"] == "DONE" and results["hmac secret"] == "DONE"
     printed = capsys.readouterr()
-    assert SECRET not in printed.out + printed.err + json.dumps(out) + repr(out)
-    assert SECRET not in (inbox(ws) / "config/prod/identities.json").read_text()
-    assert list(ws.stored_values.values()) == [SECRET]  # the one place it goes
+    hmac_val = ws.stored_values[f"{CATALOG}.cap_secrets.cap_faithfulness_hmac"]
+    for secret_val in (SECRET, hmac_val):
+        assert secret_val not in printed.out + printed.err + json.dumps(out) + repr(out)
+        assert secret_val not in (inbox(ws) / "config/prod/identities.json").read_text()
+    assert set(ws.stored_values) == {f"{CATALOG}.cap_secrets.cap_trial_oauth", f"{CATALOG}.cap_secrets.cap_faithfulness_hmac"}
+    assert ws.stored_values[f"{CATALOG}.cap_secrets.cap_trial_oauth"] == SECRET
+    assert re.fullmatch(r"[0-9a-f]{64}", hmac_val)
 
 
 def test_a_secret_that_fails_its_check_is_deleted_again_and_shown_nowhere(ws, kit, capsys):
@@ -2004,23 +2013,39 @@ def test_a_refused_write_of_cap_evals_rule_set_is_a_fix_too(ws, kit):
 # PR-2b: the approvers account group, cap-approvers-<workspace_id>-<env>.
 
 GROUP = "cap-approvers-1234-prod"
+REVIEWERS_GROUP = "cap-reviewers-1234-prod"
+
+
+def _group_id(ws, name: str) -> str:
+    ids = [gid for gid, g in ws.account_groups.items() if g["displayName"] == name]
+    assert len(ids) == 1, f"expected 1 group named {name}, got {ws.account_groups}"
+    return ids[0]
 
 
 def test_prepare_makes_the_approvers_account_group_with_you_in_it(ws, kit):
     out, results = prepared(ws, kit)
     assert results["approvers group"] == "DONE" and results["approver"] == "DONE", out["rows"]
-    [gid] = ws.account_groups
+    gid = _group_id(ws, GROUP)
     assert ws.account_groups[gid]["displayName"] == GROUP
     assert ws.account_groups[gid]["members"] == [{"value": ADMIN_ID, "$ref": f"Users/{ADMIN_ID}"}]
     assert record_of(ws)["approvers_group"] == {"name": GROUP, "id": gid, "made": "created"}
     assert ("account group", GROUP) in ws.writes and ("account group members", gid) in ws.writes
     assert not any(p.startswith(("POST /api/2.0/preview/scim", "PATCH /api/2.0/preview/scim")) for p in ws.api_paths)  # never local
+    # Release Y: reviewers group created empty (admin NEVER auto-added), INFO row never blocks install/upgrade.
+    assert results["reviewers group"] == "DONE" and results["reviewers"] == "INFO", out["rows"]
+    rgid = _group_id(ws, REVIEWERS_GROUP)
+    assert ws.account_groups[rgid]["members"] == []
+    assert ("account group members", rgid) not in ws.writes
+    assert record_of(ws)["reviewers_group"] == {"name": REVIEWERS_GROUP, "id": rgid, "made": "created"}
 
 
 def test_the_group_name_is_terraforms():
     tf = (REPO / "infra/terraform/workspace/change_approvals.tf").read_text()
     assert 'approvers_group = "cap-approvers-${local.kit.workspace_id}-${var.environment}"' in tf
     assert bootstrap.APPROVERS.format(workspace_id="${local.kit.workspace_id}", env="${var.environment}") in tf
+    ev_tf = (REPO / "infra/terraform/workspace/eval_results.tf").read_text()
+    assert 'reviewers_group = "cap-reviewers-${local.kit.workspace_id}-${var.environment}"' in ev_tf
+    assert bootstrap.REVIEWERS.format(workspace_id="${local.kit.workspace_id}", env="${var.environment}") in ev_tf
 
 
 def test_terraform_creates_the_approvals_table_with_every_property_the_check_requires():
@@ -2082,7 +2107,7 @@ def test_adopting_a_group_you_dont_manage_is_a_fix(ws, kit):
 
 def test_check_shows_a_missing_membership_to_do_and_adds_nobody(ws, kit):
     prepared(ws, kit)
-    [gid] = ws.account_groups
+    gid = _group_id(ws, GROUP)
     ws.account_groups[gid]["members"] = []
     writes = list(ws.writes)
     out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
@@ -2091,7 +2116,7 @@ def test_check_shows_a_missing_membership_to_do_and_adds_nobody(ws, kit):
 
 def test_another_admins_prepare_never_joins_a_group_with_members_and_never_blocks_install(ws, kit):
     prepared(ws, kit)
-    [gid] = ws.account_groups
+    gid = _group_id(ws, GROUP)
     ws.account_groups[gid]["members"] = [{"value": "777", "$ref": "Users/777"}]  # a manager replaced the first approver
     writes = list(ws.writes)
     out, results = prepared(ws, kit)
@@ -2102,7 +2127,7 @@ def test_another_admins_prepare_never_joins_a_group_with_members_and_never_block
 
 def test_a_group_with_only_a_nested_group_or_an_sp_gets_its_first_person(ws, kit):
     prepared(ws, kit)
-    [gid] = ws.account_groups
+    gid = _group_id(ws, GROUP)
     ws.account_groups[gid]["members"] = [{"value": "5", "$ref": "Groups/5"}, {"value": "6", "$ref": "ServicePrincipals/6"}]
     out, results = prepared(ws, kit)
     assert results["approver"] == "DONE" and {"value": ADMIN_ID, "$ref": f"Users/{ADMIN_ID}"} in ws.account_groups[gid]["members"]
@@ -2188,7 +2213,7 @@ def test_adopting_a_group_with_only_you_in_it(ws, kit):
 
 def test_the_group_already_recorded_names_its_other_managers(ws, kit):
     prepared(ws, kit)
-    [gid] = ws.account_groups
+    gid = _group_id(ws, GROUP)
     name = f"accounts/{ACCOUNT}/groups/{gid}/ruleSets/default"
     ws.rule_sets[name] = ("g1", ws.rule_sets[name][1] + [GrantRule(role="roles/group.manager", principals=["users/other@example.invalid"])])
     out, results = prepared(ws, kit)
@@ -2255,6 +2280,27 @@ def test_a_member_that_doesnt_show_after_the_add_stops_the_run(ws, kit, monkeypa
 
 def test_removal_names_the_approvers_group():
     assert "the approvers account group cap-approvers-<workspace_id>-<env>" in bootstrap.REMOVAL_LEAVES
+    assert "the blind-reviewers account group cap-reviewers-<workspace_id>-<env>" in bootstrap.REMOVAL_LEAVES
+
+
+def test_reviewers_group_empty_never_blocks_install_and_adopts_empty_only(ws, kit):
+    rgid = ws.add_account_group(REVIEWERS_GROUP, manager=ADMIN)
+    # Without adopt ID, existing unrecorded reviewers group is a FIX and never adds admin.
+    out, results = prepared(ws, kit)
+    assert results["reviewers group"] == "FIX" and "reviewers_group" not in record_of(ws)
+    assert ("account group members", rgid) not in ws.writes
+    # With a member already present, adopt refuses so nobody pre-populated it.
+    ws.account_groups[rgid]["members"] = [{"value": "777", "$ref": "Users/777"}]
+    out, results = prepared(ws, kit, adopt=rgid)
+    assert results["reviewers group"] == "FIX" and "adopt only an empty group" in next(r["detail"] for r in out["rows"] if r["step"] == "reviewers group")
+    # Empty managed group adopts cleanly, stays empty, and emits INFO (never TODO/FIX) so not_ready passes.
+    ws.account_groups[rgid]["members"] = []
+    out, results = prepared(ws, kit, adopt=rgid)
+    assert results["reviewers group"] == "ADOPTED" and results["reviewers"] == "INFO"
+    assert ws.account_groups[rgid]["members"] == [] and ("account group members", rgid) not in ws.writes
+    assert record_of(ws)["reviewers_group"] == {"name": REVIEWERS_GROUP, "id": rgid, "made": "adopted"}
+    reviewer_rows = [r for r in out["rows"] if r["step"] in ("reviewers group", "reviewers")]
+    bootstrap.not_ready(reviewer_rows, "upgrade")  # empty reviewers group must NOT block upgrade or install
 
 
 # Check 3 on a re-run (PR-4a-6): bundles/core's schemas, cap-ci's, left out when this environment's install record exists.

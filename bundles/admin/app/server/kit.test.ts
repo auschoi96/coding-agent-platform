@@ -28,6 +28,9 @@ describe('kitEnv', () => {
       '7474655965767547'
     );
     expect(kitEnv({ DATABRICKS_WORKSPACE_ID: '123' }).workspaceId).toBe('123');
+    expect(kitEnv({ CAP_REVIEWERS_GROUP: ' cap-reviewers-123-prod ' }).reviewersGroup).toBe('cap-reviewers-123-prod');
+    expect(kitEnv({ CAP_REVIEWERS_GROUP: '   ' }).reviewersGroup).toBeUndefined();
+    expect(kitEnv({}).reviewersGroup).toBeUndefined();
     expect(kitEnv({}).target).toBe('dev');
     expect(kitEnv({}).evalAppId).toBe('');
     expect(kitEnv({}).workspaceId).toBeUndefined();

@@ -20,6 +20,7 @@ import { isValidChangeId, runParams, runState, stepsOf, type Step } from './chan
 import {
   ADMIN_ONLY_MODEL_SERVICES,
   ALLOWED_CODING_AGENTS,
+  EVAL_ONLY_MODEL_SERVICES,
   HARNESS_SETTING_KEYS,
   InputEditError,
   KIT_DEFAULT_MODEL_SERVICES,
@@ -2919,7 +2920,11 @@ function extractOverlayModelServicesMap(overlayText: string | null, env: string)
 }
 
 export function loadBaseModelServiceNamesFromDisk(env: string): Set<string> {
-  const names = new Set<string>([...KIT_DEFAULT_MODEL_SERVICES, ...ADMIN_ONLY_MODEL_SERVICES]);
+  const names = new Set<string>([
+    ...KIT_DEFAULT_MODEL_SERVICES,
+    ...ADMIN_ONLY_MODEL_SERVICES,
+    ...EVAL_ONLY_MODEL_SERVICES,
+  ]);
   for (const candidatePath of REPO_BASE_MODEL_SERVICES_CANDIDATES) {
     try {
       if (fs.existsSync(candidatePath)) {
@@ -3297,6 +3302,7 @@ export async function prepareRollbackPartDraft(opts: {
   const currentDefinedServices = new Set<string>([
     ...KIT_DEFAULT_MODEL_SERVICES,
     ...ADMIN_ONLY_MODEL_SERVICES,
+    ...EVAL_ONLY_MODEL_SERVICES,
     ...currentExtraServices,
   ]);
   const currentKilledServicesSet = new Set<string>(currentKilledServices(currentSnapshot.killSwitchDoc));
@@ -3959,7 +3965,7 @@ function installedKillableServices(kitDoc: Record<string, unknown>): Set<string>
   const extra = Array.isArray(tf.extra_model_services)
     ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
     : [];
-  return new Set([...KIT_DEFAULT_MODEL_SERVICES, ...ADMIN_ONLY_MODEL_SERVICES, ...extra]);
+  return new Set([...KIT_DEFAULT_MODEL_SERVICES, ...ADMIN_ONLY_MODEL_SERVICES, ...EVAL_ONLY_MODEL_SERVICES, ...extra]);
 }
 
 function currentKilledServices(killSwitchDoc: Record<string, unknown> | null): string[] {
@@ -4380,7 +4386,12 @@ export async function readQuickEditContextObo(opts: {
     ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
     : [];
   const killableServices = [
-    ...new Set([...KIT_DEFAULT_MODEL_SERVICES, ...ADMIN_ONLY_MODEL_SERVICES, ...extraServices]),
+    ...new Set([
+      ...KIT_DEFAULT_MODEL_SERVICES,
+      ...ADMIN_ONLY_MODEL_SERVICES,
+      ...EVAL_ONLY_MODEL_SERVICES,
+      ...extraServices,
+    ]),
   ];
   const grantedHarnessServices = [...new Set([...KIT_DEFAULT_MODEL_SERVICES, ...extraServices])].map(
     (s) => `${catalog}.cap_gateway.${s}`

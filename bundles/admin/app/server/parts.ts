@@ -18,6 +18,7 @@ import { hasPathMeta } from './draft';
 import {
   ADMIN_ONLY_MODEL_SERVICES,
   ENV_NAME_RE,
+  EVAL_ONLY_MODEL_SERVICES,
   KIT_DEFAULT_MODEL_SERVICES,
   SERVICE_SHORT_NAME_RE,
   SHA256_RE,
@@ -100,6 +101,10 @@ export const BASE_REPO_MODEL_SERVICES: Readonly<
   cap_assistant: {
     destinations: ['system.ai.databricks-claude-sonnet-5-5'],
     fallbacks: ['system.ai.databricks-claude-sonnet-5'],
+  },
+  cap_judge: {
+    destinations: ['system.ai.databricks-claude-sonnet-5-5'],
+    fallbacks: [],
   },
 };
 
@@ -296,7 +301,7 @@ export function buildModelServiceRow(opts: {
 }): PartModelServiceRow {
   const fqn = `${opts.catalog}.cap_gateway.${opts.shortName}`;
   const isBaseService = KIT_DEFAULT_MODEL_SERVICES.has(opts.shortName);
-  const isAdminOnly = ADMIN_ONLY_MODEL_SERVICES.has(opts.shortName);
+  const isAdminOnly = ADMIN_ONLY_MODEL_SERVICES.has(opts.shortName) || EVAL_ONLY_MODEL_SERVICES.has(opts.shortName);
   const killed = opts.killedSet.has(opts.shortName);
   const livePresent = opts.live !== null && opts.live.error === null;
   const serviceReadFailed = Boolean(opts.liveReadFailed) || (opts.live !== null && opts.live.error !== null);

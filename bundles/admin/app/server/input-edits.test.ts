@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   ACCESS_KEYS,
   ADMIN_ONLY_MODEL_SERVICES,
+  EVAL_ONLY_MODEL_SERVICES,
   BUNDLE_IMMUTABLE_KEYS,
   CODING_AGENT_UPDATE_MASK_KEYS,
   EDIT_INPUTS_FILES,
@@ -440,6 +441,7 @@ describe('Contract parity against ops/cap_kit_ops/changes.py and evals/harbor/ca
     const pyUpdateMaskKeys = parsePythonStringCollection(codingAgentConfigPy, 'CODING_AGENT_UPDATE_MASK_KEYS');
     const pyDefaultModelServices = parsePythonStringCollection(codingAgentConfigPy, 'KIT_DEFAULT_MODEL_SERVICES');
     const pyAdminOnlyServices = parsePythonStringCollection(codingAgentConfigPy, 'ADMIN_ONLY_MODEL_SERVICES');
+    const pyEvalOnlyServices = parsePythonStringCollection(codingAgentConfigPy, 'EVAL_ONLY_MODEL_SERVICES');
 
     expect(MAX_EDITS_BYTES).toBe(8192);
     expect(MAX_EDITS_BYTES).toBe(pyMaxBytes);
@@ -452,6 +454,7 @@ describe('Contract parity against ops/cap_kit_ops/changes.py and evals/harbor/ca
     expect([...CODING_AGENT_UPDATE_MASK_KEYS].sort()).toEqual([...pyUpdateMaskKeys].sort());
     expect([...KIT_DEFAULT_MODEL_SERVICES].sort()).toEqual([...pyDefaultModelServices].sort());
     expect([...ADMIN_ONLY_MODEL_SERVICES].sort()).toEqual([...pyAdminOnlyServices].sort());
+    expect([...EVAL_ONLY_MODEL_SERVICES].sort()).toEqual([...pyEvalOnlyServices].sort());
 
     // Prove parser detects drift if a key is added or removed in Python source
     expect(parsePythonStringCollection('ACCESS_KEYS = ("a", "b")\n', 'ACCESS_KEYS')).toEqual(['a', 'b']);
@@ -468,6 +471,27 @@ describe('applyEditInputsAndDiff (L1a parity, diff computation, and security ref
     ]);
     expect(daysEdit.touchesAccess).toBe(false);
     expect(daysEdit.kitYamlHasComments).toBe(true);
+
+    // Eval-only cap_judge is kill-switchable (value-proof plan §4), but refused in extra_model_services & pilot
+    const judgeKill = applyEditInputsAndDiff(snap, [
+      { file: 'kill-switch.json', op: 'set', path: ['killed_model_services'], value: ['cap_judge'] },
+    ]);
+    expect(judgeKill.killSwitchChanged).toBe(true);
+    expect(() =>
+      applyEditInputsAndDiff(snap, [
+        { file: 'kit.yaml', op: 'set', path: ['terraform', 'extra_model_services'], value: ['cap_judge'] },
+      ])
+    ).toThrow(/cap_judge.*eval-only/i);
+    expect(() =>
+      applyEditInputsAndDiff(snap, [
+        {
+          file: 'kit.yaml',
+          op: 'set',
+          path: ['terraform', 'pilot_model_service_users'],
+          value: { cap_judge: ['alice@example.com'] },
+        },
+      ])
+    ).toThrow(/cap_judge.*eval-only/i);
     expect(daysEdit.diffLines).toEqual([
       {
         file: 'kit.yaml',
@@ -600,6 +624,16 @@ describe('applyEditInputsAndDiff (L1a parity, diff computation, and security ref
             { file: 'kit.yaml', op: 'set', path: ['bundles', 'evals', key], value: 'hijack' },
           ]),
         `expected BUNDLE_IMMUTABLE key bundles.evals.${key} to be refused`
+      ).toThrow(/immutable/i);
+    }
+
+    // Release Y Slice 1: `reviewers_group` is always refused as immutable across every bundle (pairs with changes.py reserved/BUNDLE_IMMUTABLE)
+    expect(BUNDLE_IMMUTABLE_KEYS.has('reviewers_group')).toBe(true);
+    for (const bundleName of ['admin', 'evals'] as const) {
+      expect(() =>
+        applyEditInputsAndDiff(snap, [
+          { file: 'kit.yaml', op: 'set', path: ['bundles', bundleName, 'reviewers_group'], value: 'admins' },
+        ])
       ).toThrow(/immutable/i);
     }
   });
@@ -2264,6 +2298,84 @@ describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => 
     expect(pyBlock).not.toBeNull();
     const pyKeys = Array.from(pyBlock![1].matchAll(/"([a-z_]+)"/g), (m) => m[1]).sort();
     expect(Array.from(EVAL_PROFILE_KEYS).sort()).toEqual(pyKeys);
+  });
+
+  it('4c S-G + M17 11:18Z: validates profile.mcp_read_only_tools at draft time (valid list, non-list, empty, malformed, duplicates, plain YAML)', () => {
+    const validTools = ['system-ai-genie_one_mcp.list_tables', 'system.ai.docs_mcp.get-page'];
+    const parsed = parseEditEvalSuiteJson(
+      JSON.stringify({
+        suite_name: 'mcp-suite',
+        profile: { mcp_read_only_tools: validTools },
+      })
+    );
+    expect(parsed.payload.profile?.mcp_read_only_tools).toEqual(validTools);
+    const diff = applyEditEvalSuiteAndDiff({
+      target: 'prod',
+      oldSuiteYaml: null,
+      oldProfileYaml: null,
+      payload: parsed.payload,
+      editsJson: parsed.editsJson,
+    });
+    expect(diff.newProfileYaml).toContain('mcp_read_only_tools:');
+    expect(diff.newProfileYaml).toContain('system-ai-genie_one_mcp.list_tables');
+
+    // Empty list is allowed (means zero read-only MCP tools)
+    expect(
+      parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'mcp-suite', profile: { mcp_read_only_tools: [] } })).payload
+        .profile?.mcp_read_only_tools
+    ).toEqual([]);
+
+    // Non-list refused
+    for (const bad of ['system-ai-svc.list', { tool: 'a.b' }, 42]) {
+      expect(() =>
+        parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'mcp-suite', profile: { mcp_read_only_tools: bad } }))
+      ).toThrow(/mcp_read_only_tools must be a list/);
+    }
+
+    // Empty / non-string entries refused
+    for (const badEntry of ['', '   ', 123, null]) {
+      expect(() =>
+        parseEditEvalSuiteJson(
+          JSON.stringify({ suite_name: 'mcp-suite', profile: { mcp_read_only_tools: [badEntry] } })
+        )
+      ).toThrow(/non-empty '<service-slug>\.<tool>'/);
+    }
+
+    // Malformed entries (missing dot, leading/trailing dot, double dot, whitespace, disallowed chars, forbidden Unicode) refused
+    for (const malformed of [
+      'no_dot_here',
+      '.list_tables',
+      'system-ai-svc.',
+      'system..ai.list_tables',
+      'system-ai-svc.list tables',
+      ' system-ai-svc.list_tables',
+      'system-ai-svc.list/tables',
+      'system-ai-svc.list\u200btables',
+    ]) {
+      expect(() =>
+        parseEditEvalSuiteJson(
+          JSON.stringify({ suite_name: 'mcp-suite', profile: { mcp_read_only_tools: [malformed] } })
+        )
+      ).toThrow(/mcp_read_only_tools/);
+    }
+
+    // Duplicate entries (exact or dotted/hyphen-normalized equivalent) refused
+    expect(() =>
+      parseEditEvalSuiteJson(
+        JSON.stringify({
+          suite_name: 'mcp-suite',
+          profile: { mcp_read_only_tools: ['svc.list', 'svc.list'] },
+        })
+      )
+    ).toThrow(/duplicates/);
+    expect(() =>
+      parseEditEvalSuiteJson(
+        JSON.stringify({
+          suite_name: 'mcp-suite',
+          profile: { mcp_read_only_tools: ['system.ai.svc.list', 'system-ai-svc.list'] },
+        })
+      )
+    ).toThrow(/duplicates/);
   });
 
   it('refuses a legacy installed price entry with a blank source in applyEditPricesAndDiff', () => {

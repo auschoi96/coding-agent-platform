@@ -172,6 +172,9 @@ function classifyResource(item: PlainChangeItem): { bucket: BucketId; developerF
     if (kind === 'model_services' && parts[2] === 'cap_assistant') {
       return { bucket: 'admin_app', developerFacing: false };
     }
+    if (kind === 'model_services' && parts[2] === 'cap_judge') {
+      return { bucket: 'eval_jobs', developerFacing: false };
+    }
     if (kind === 'model_services' || kind === 'registered_models') {
       return { bucket: 'developer_config', developerFacing: true };
     }
