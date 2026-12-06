@@ -31,3 +31,13 @@ resources:
       name: benchmark_sessions
       volume_type: MANAGED
       comment: Normalized ATIF example sessions and generated benchmark drafts (credential-redacted; catalog admins, cap-eval, and approver staging uploads only).
+    # Governed offline MCP replay cassettes (Release Y MCP replay, 30-day retention). Cassettes live outside adopted task folders and are
+    # referenced by SHA-256 hash from task.toml. Grants are managed authoritatively in infra/terraform/workspace/eval_results.tf (not inline
+    # here): cap-eval holds READ_VOLUME + WRITE_VOLUME, cap-trial holds READ_VOLUME only; zero grants to eval_readers, approvers, reviewers,
+    # or transcript_readers.
+    mcp_cassettes:
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.cap_evals_schema.name}
+      name: mcp_cassettes
+      volume_type: MANAGED
+      comment: Governed offline MCP replay cassettes referenced by SHA-256 hash (30-day retention; redacted and secret-scanned; cap-eval RW and cap-trial R only).

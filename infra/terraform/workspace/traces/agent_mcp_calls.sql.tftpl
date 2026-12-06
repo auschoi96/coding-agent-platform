@@ -1,0 +1,256 @@
+-- Deterministic MCP call extraction view (Release Y MCP replay): pairs every coding-agent LLM MCP tool_call
+-- with either its untruncated Unity Gateway MCP span result (response_source = 'gateway_span') or, for local/external
+-- MCP servers, its untruncated raw LLM echo response (response_source = 'echo', strictly when next_turn_input_truncated = false).
+-- Trust boundary matches cap_traces.agent_turns (cap-eval and transcript_readers only).
+-- Workspace isolation is enforced via ${catalog}.cap_obs.gateway_requests (WHERE workspace_id = '<workspace_id>').
+WITH llm_spans AS (
+  SELECT
+    s.time,
+    s.trace_id,
+    s.attributes:['databricks.request_id']::string AS request_id,
+    length(s.attributes:['gen_ai.input.messages']::string) >= ${truncated_at} AS input_truncated,
+    from_json(s.attributes:['gen_ai.input.messages']::string, '${messages_schema}') AS input_messages,
+    from_json(s.attributes:['gen_ai.output.messages']::string, '${messages_schema}') AS output_messages
+  FROM ${trace_table} s
+  WHERE s.kind = 'SPAN_KIND_SERVER'
+    AND s.time >= current_timestamp() - INTERVAL ${days} DAYS
+),
+llm_turns AS (
+  SELECT
+    t.time AS turn_time,
+    CAST(t.time AS DATE) AS event_date,
+    g.request_id,
+    t.trace_id,
+    g.client_session_id,
+    g.coding_agent,
+    g.agent_version,
+    g.requester,
+    g.requester_type,
+    t.input_truncated,
+    flatten(transform(filter(t.output_messages, m -> m.parts IS NOT NULL), m -> m.parts)) AS output_parts,
+    flatten(transform(
+      filter(
+        slice(t.input_messages,
+              coalesce(size(t.input_messages) - nullif(array_position(reverse(transform(t.input_messages, m -> m.role)), 'assistant'), 0) + 2, 1),
+              greatest(size(t.input_messages), 1)),
+        m -> m.parts IS NOT NULL
+      ),
+      m -> m.parts
+    )) AS new_input_parts,
+    LEAD(t.time) OVER (PARTITION BY g.client_session_id ORDER BY t.time, g.request_id) AS next_llm_turn_time
+  FROM llm_spans t
+  JOIN ${catalog}.cap_obs.gateway_requests g
+    ON g.request_id = t.request_id
+  WHERE g.coding_agent IS NOT NULL
+  QUALIFY row_number() OVER (PARTITION BY g.client_session_id, g.request_id ORDER BY t.time) = 1
+),
+gateway_mcp_tools AS (
+  SELECT coalesce(collect_set(mcp_tool_name), array()) AS tools
+  FROM ${catalog}.cap_obs.gateway_requests
+  WHERE service_type = 'MCP_SERVICE'
+    AND mcp_tool_name IS NOT NULL
+    AND event_time >= current_timestamp() - INTERVAL ${days} DAYS
+),
+llm_tool_responses AS (
+  SELECT
+    t.client_session_id,
+    t.turn_time AS response_turn_time,
+    t.input_truncated AS response_input_truncated,
+    p.id AS tool_call_id,
+    p.response AS raw_echo_response,
+    coalesce(p.response RLIKE '${error_pattern}', false) AS echo_error
+  FROM llm_turns t
+  LATERAL VIEW explode(filter(t.new_input_parts, x -> x.type = 'tool_call_response')) e AS p
+  WHERE p.id IS NOT NULL
+),
+llm_mcp_calls AS (
+  SELECT
+    t.turn_time,
+    t.event_date,
+    t.request_id AS llm_request_id,
+    t.trace_id AS llm_trace_id,
+    t.client_session_id,
+    t.coding_agent,
+    t.agent_version,
+    t.requester,
+    t.requester_type,
+    t.next_llm_turn_time,
+    p.id AS tool_call_id,
+    p.name AS raw_tool_name,
+    CASE
+      WHEN p.name LIKE 'mcp\\_\\_%' THEN regexp_extract(p.name, '^mcp__([^_](?:.*[^_])?)__([^_].*)$', 1)
+      ELSE NULL
+    END AS llm_server_slug,
+    CASE
+      WHEN p.name LIKE 'mcp\\_\\_%' THEN coalesce(nullif(regexp_extract(p.name, '^mcp__([^_](?:.*[^_])?)__([^_].*)$', 2), ''), p.name)
+      ELSE p.name
+    END AS llm_tool_name,
+    p.arguments AS raw_arguments,
+    sha2(coalesce(p.arguments, ''), 256) AS arguments_sha,
+    coalesce(p.arguments RLIKE '${sensitive_pattern}', false) AS sensitive,
+    r.raw_echo_response,
+    coalesce(r.response_input_truncated, false) AS next_turn_input_truncated,
+    coalesce(r.echo_error, false) AS echo_error
+  FROM llm_turns t
+  CROSS JOIN gateway_mcp_tools m
+  LATERAL VIEW explode(filter(t.output_parts, x -> x.type = 'tool_call')) e AS p
+  LEFT JOIN (
+    SELECT
+      client_session_id,
+      tool_call_id,
+      raw_echo_response,
+      response_input_truncated,
+      echo_error
+    FROM llm_tool_responses
+    QUALIFY row_number() OVER (PARTITION BY client_session_id, tool_call_id ORDER BY response_turn_time ASC) = 1
+  ) r
+    ON r.client_session_id = t.client_session_id
+   AND r.tool_call_id = p.id
+  WHERE p.name LIKE 'mcp\\_\\_%'
+     OR array_contains(m.tools, p.name)
+),
+mcp_spans AS (
+  SELECT
+    s.time AS mcp_time,
+    s.trace_id AS mcp_trace_id,
+    mg.request_id AS mcp_request_id,
+    mg.service_name AS mcp_service_name,
+    replace(mg.service_name, '.', '-') AS mcp_service_slug,
+    mg.requester AS mcp_requester,
+    mg.requester_type AS mcp_requester_type,
+    mg.status_code AS mcp_status_code,
+    coalesce(s.attributes:['gen_ai.tool.name']::string, mg.mcp_tool_name) AS mcp_tool_name,
+    coalesce(
+      s.attributes:['databricks.request_tags.session_id']::string,
+      mg.request_tags['session_id']
+    ) AS session_tag,
+    s.attributes:['gen_ai.tool.call.arguments']::string AS mcp_arguments,
+    sha2(coalesce(s.attributes:['gen_ai.tool.call.arguments']::string, ''), 256) AS mcp_arguments_sha,
+    s.attributes:['gen_ai.tool.call.result']::string AS mcp_result
+  FROM ${trace_table} s
+  JOIN ${catalog}.cap_obs.gateway_requests mg
+    ON mg.request_id = s.attributes:['databricks.request_id']::string
+   AND mg.service_type = 'MCP_SERVICE'
+  WHERE s.kind = 'SPAN_KIND_SERVER'
+    AND s.time >= current_timestamp() - INTERVAL ${days} DAYS
+    AND s.attributes:['databricks.uc_service_type']::string = 'mcp_service'
+    AND s.attributes:['gen_ai.operation.name']::string = 'execute_tool'
+    AND s.attributes:['mcp.method.name']::string = 'tools/call'
+  QUALIFY row_number() OVER (PARTITION BY mg.request_id ORDER BY s.time) = 1
+),
+joined_candidates AS (
+  SELECT
+    lc.*,
+    ms.mcp_time,
+    ms.mcp_trace_id,
+    ms.mcp_request_id,
+    ms.mcp_service_name,
+    ms.mcp_status_code,
+    ms.mcp_tool_name,
+    ms.mcp_arguments,
+    ms.mcp_result,
+    CASE
+      WHEN ms.mcp_request_id IS NULL THEN NULL
+      WHEN ms.session_tag IS NOT NULL AND ms.session_tag = lc.client_session_id THEN 'request_tags_session_id'
+      ELSE 'fallback_args_bracket'
+    END AS candidate_join_strategy,
+    CASE
+      WHEN ms.session_tag IS NOT NULL AND ms.session_tag = lc.client_session_id THEN 1
+      WHEN ms.mcp_request_id IS NOT NULL THEN 2
+      ELSE 3
+    END AS strategy_rank
+  FROM llm_mcp_calls lc
+  LEFT JOIN mcp_spans ms
+    ON ms.mcp_time > lc.turn_time
+   AND ms.mcp_time <= coalesce(lc.next_llm_turn_time, lc.turn_time + INTERVAL 120 SECONDS)
+   AND (
+     -- PRIMARY join: explicit databricks.request_tags.session_id match
+     (
+       ms.session_tag IS NOT NULL
+       AND ms.session_tag = lc.client_session_id
+       AND ms.mcp_tool_name = lc.llm_tool_name
+       AND (lc.llm_server_slug IS NULL OR ms.mcp_service_slug = lc.llm_server_slug)
+       AND ms.mcp_arguments_sha = lc.arguments_sha
+     )
+     OR
+     -- FALLBACK join (when session_id tag is absent): requester + server/tool + args SHA + bracket + 4k echo cross-check
+     (
+       ms.session_tag IS NULL
+       AND ms.mcp_requester = lc.requester
+       AND ms.mcp_tool_name = lc.llm_tool_name
+       AND (lc.llm_server_slug IS NULL OR ms.mcp_service_slug = lc.llm_server_slug)
+       AND ms.mcp_arguments_sha = lc.arguments_sha
+       AND (
+         lc.raw_echo_response IS NULL
+         OR ms.mcp_result IS NULL
+         OR left(ms.mcp_result, ${text_limit}) = left(lc.raw_echo_response, ${text_limit})
+       )
+     )
+   )
+),
+ranked_matches AS (
+  SELECT
+    *,
+    MIN(strategy_rank) OVER (PARTITION BY client_session_id, llm_request_id, tool_call_id) AS best_strategy_rank
+  FROM joined_candidates
+),
+best_tier AS (
+  SELECT
+    *,
+    COUNT(mcp_request_id) OVER (PARTITION BY client_session_id, llm_request_id, tool_call_id) AS matched_span_count
+  FROM ranked_matches
+  WHERE strategy_rank = best_strategy_rank
+)
+SELECT
+  turn_time AS time,
+  event_date,
+  llm_request_id AS request_id,
+  llm_trace_id AS trace_id,
+  client_session_id,
+  coding_agent,
+  agent_version,
+  requester,
+  requester_type,
+  tool_call_id,
+  raw_tool_name,
+  coalesce(mcp_service_name, llm_server_slug, 'unknown') AS mcp_server,
+  coalesce(mcp_tool_name, llm_tool_name) AS mcp_tool,
+  coalesce(mcp_arguments, raw_arguments) AS tool_arguments,
+  arguments_sha,
+  sensitive,
+  mcp_request_id,
+  mcp_trace_id,
+  mcp_status_code,
+  next_turn_input_truncated AS input_truncated,
+  echo_error,
+  matched_span_count,
+  CASE
+    WHEN matched_span_count > 1 THEN 'ambiguous'
+    WHEN matched_span_count = 1 AND mcp_result IS NULL THEN 'no_result'
+    WHEN matched_span_count = 1 THEN 'unique'
+    WHEN next_turn_input_truncated THEN 'truncated'
+    WHEN raw_echo_response IS NOT NULL THEN 'echo_only'
+    ELSE 'no_result'
+  END AS match_status,
+  CASE
+    WHEN matched_span_count = 1 AND mcp_result IS NOT NULL THEN 'gateway_span'
+    WHEN matched_span_count = 0 AND NOT next_turn_input_truncated AND raw_echo_response IS NOT NULL THEN 'echo'
+    ELSE 'none'
+  END AS response_source,
+  CASE
+    WHEN matched_span_count >= 1 THEN candidate_join_strategy
+    WHEN NOT next_turn_input_truncated AND raw_echo_response IS NOT NULL THEN 'echo_only'
+    ELSE 'none'
+  END AS join_strategy,
+  CASE
+    WHEN matched_span_count = 1 AND mcp_result IS NOT NULL THEN mcp_result
+    WHEN matched_span_count = 0 AND NOT next_turn_input_truncated AND raw_echo_response IS NOT NULL THEN raw_echo_response
+    ELSE NULL
+  END AS tool_result,
+  CASE
+    WHEN matched_span_count = 1 AND mcp_result IS NOT NULL THEN length(mcp_result)
+    WHEN matched_span_count = 0 AND NOT next_turn_input_truncated AND raw_echo_response IS NOT NULL THEN length(raw_echo_response)
+    ELSE NULL
+  END AS tool_result_chars
+FROM best_tier
+QUALIFY row_number() OVER (PARTITION BY client_session_id, llm_request_id, tool_call_id ORDER BY mcp_time ASC NULLS LAST, mcp_request_id ASC NULLS LAST) = 1

@@ -1,0 +1,28 @@
+-- Text-free aggregate MCP replay readiness stats (Release Y MCP replay).
+-- Lives in cap_obs (no prompts, arguments, or tool results); obs_readers inherit schema-level SELECT.
+SELECT
+  event_date,
+  coding_agent,
+  requester_type,
+  mcp_server,
+  mcp_tool,
+  match_status,
+  response_source,
+  join_strategy,
+  COUNT(*) AS call_count,
+  COUNT(DISTINCT client_session_id) AS session_count,
+  COUNT_IF(sensitive) AS sensitive_call_count,
+  COUNT_IF(echo_error) AS error_call_count,
+  COUNT_IF(input_truncated) AS truncated_call_count,
+  AVG(tool_result_chars) AS avg_result_chars,
+  MAX(tool_result_chars) AS max_result_chars
+FROM ${catalog}.cap_traces.agent_mcp_calls
+GROUP BY
+  event_date,
+  coding_agent,
+  requester_type,
+  mcp_server,
+  mcp_tool,
+  match_status,
+  response_source,
+  join_strategy
