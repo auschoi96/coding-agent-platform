@@ -11,6 +11,7 @@
 import { createHash } from 'node:crypto';
 import type { Application, Request, Response } from 'express';
 import { detectInvisibleUnicode } from '../shared/change-types';
+import { parseMcpReplayLabel } from '../shared/mcp-replay';
 export { detectInvisibleUnicode as scanInvisibleUnicode };
 import {
   bindingProblem,
@@ -639,6 +640,10 @@ const V32_INCOMPLETE_KINDS = new Set([
   'awaiting_integrity_review',
   'expired_integrity_review',
   'judge_flagged_integrity_review',
+  'mcp_replay_divergent',
+  'mcp_live_escape',
+  'mcp_cassette_expired',
+  'mcp_escape_unchecked',
   'hack',
   'crash',
   'trial_gap',
@@ -664,6 +669,7 @@ export function evaluateLinkedVerdictBlock(
     cardVerdict?: string | null;
     cardBrokenKinds?: string | null;
     cardIncompleteKinds?: string | null;
+    cardMcpReplay?: string | null;
   }
 ): { message: string; nextAction: string } | null {
   const cardVerdict = (row.cardVerdict ?? '').trim().toLowerCase();
@@ -671,6 +677,51 @@ export function evaluateLinkedVerdictBlock(
   const incompleteKinds = parseStructuredKindList(row.cardIncompleteKinds);
   const reasons = parseGateReasonsJson(row.reasonsJson);
   const displayReason = reasons.join('; ') || brokenKinds.join(', ') || incompleteKinds.join(', ') || 'see Evals page';
+
+  // Owner + 4c 10:39Z: refuse Approve by `card.mcp_replay` status whatever the verdict
+  // (Better, Safe, Incomplete, or absent). Absent, empty, or "none" passes; unreadable non-empty fails closed.
+  const parsedMcpReplay = parseMcpReplayLabel(row.cardMcpReplay);
+  if (parsedMcpReplay !== null) {
+    if (parsedMcpReplay.kind === 'unreadable') {
+      return {
+        message: `eval run ${runId}: MCP replay label unreadable; re-gate`,
+        nextAction: 'Repair the gate task so a valid card.mcp_replay label is written, then retry Approve.',
+      };
+    }
+    if (parsedMcpReplay.status === 'live_escape') {
+      const rowsNote =
+        parsedMcpReplay.escapeRows !== null
+          ? `${parsedMcpReplay.escapeRows} live MCP_SERVICE gateway ${parsedMcpReplay.escapeRows === 1 ? 'row' : 'rows'}`
+          : 'live MCP traffic';
+      return {
+        message: `eval run ${runId} had ${rowsNote} during replay, so its verdict can't be trusted. Fix replay isolation and re-run it before approving.`,
+        nextAction:
+          'Fix MCP replay isolation so no live gateway calls escape during trials, re-run the eval, then retry Approve.',
+      };
+    }
+    if (parsedMcpReplay.status === 'divergent') {
+      return {
+        message: `eval run ${runId}'s MCP replay differed between setups, so its verdict can't be used. Re-run it before approving.`,
+        nextAction:
+          'Investigate why unmatched MCP replay calls differed between setups, re-run the eval, then retry Approve.',
+      };
+    }
+    if (parsedMcpReplay.status === 'cassette_expired') {
+      return {
+        message: `eval run ${runId}'s recorded MCP sessions are older than 30 days and expired, so its verdict can't be used. Record again from fresh sessions and re-run it before approving.`,
+        nextAction: 'Record fresh MCP replay sessions, re-run the eval, then retry Approve.',
+      };
+    }
+    // 4c 11:31Z S-L: refuse `escape_rows=na` on any verdict (including Better/Safe/absent) with its own message
+    // (unless `hack` is already present on an Incomplete run — 4c 11:51Z N-3 prioritizes hack first).
+    if (parsedMcpReplay.escapeRowsUnchecked && !(cardVerdict === 'incomplete' && incompleteKinds.includes('hack'))) {
+      return {
+        message: `eval run ${runId}: live-escape check not possible yet; re-gate later (escape_rows=na).`,
+        nextAction:
+          'Wait for gateway request logs to catch up past the run window, repair the gate task to re-gate, then retry Approve.',
+      };
+    }
+  }
 
   // Fail closed on legacy rows lacking structured integrity labels.
   if (
@@ -682,6 +733,45 @@ export function evaluateLinkedVerdictBlock(
       message: `eval run ${runId} predates structured integrity labels; re-gate it by repairing its gate task, then approve.`,
       nextAction:
         'Repair the gate task for this eval run so structured integrity labels are written, then retry Approve.',
+    };
+  }
+
+  // Owner 10:37Z contract decision #1: MCP replay incomplete kinds ALWAYS block Approve,
+  // even if card.verdict reads Better/Safe (disagreeing verdict + blocking kind = blocked).
+  if (incompleteKinds.includes('mcp_live_escape')) {
+    return {
+      message: `eval run ${runId} had live MCP traffic during replay (${displayReason}), so its verdict can't be trusted. Fix replay isolation and re-run it before approving.`,
+      nextAction:
+        'Fix MCP replay isolation so no live gateway calls escape during trials, re-run the eval, then retry Approve.',
+    };
+  }
+  if (incompleteKinds.includes('mcp_replay_divergent')) {
+    return {
+      message: `eval run ${runId}'s MCP replay differed between setups (${displayReason}), so its verdict can't be used. Re-run it before approving.`,
+      nextAction:
+        'Investigate why unmatched MCP replay calls differed between setups, re-run the eval, then retry Approve.',
+    };
+  }
+  if (incompleteKinds.includes('mcp_cassette_expired')) {
+    return {
+      message: `eval run ${runId}'s recorded MCP sessions are older than 30 days and expired (${displayReason}), so its verdict can't be used. Record again from fresh sessions and re-run it before approving.`,
+      nextAction: 'Record fresh MCP replay sessions, re-run the eval, then retry Approve.',
+    };
+  }
+  // 4c 12:04Z N-5: prioritize integrity `hack` ahead of `mcp_escape_unchecked` (and S-L `escape_rows=na`),
+  // while keeping the three older MCP kinds (`mcp_live_escape`, `mcp_replay_divergent`, `mcp_cassette_expired`) first.
+  if (cardVerdict === 'incomplete' && incompleteKinds.includes('hack')) {
+    return {
+      message: `eval run ${runId} is blocked by an integrity hack (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
+      nextAction:
+        'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
+    };
+  }
+  if (incompleteKinds.includes('mcp_escape_unchecked')) {
+    return {
+      message: `eval run ${runId}: live-escape check not possible yet; re-gate later (${displayReason}).`,
+      nextAction:
+        'Wait for gateway request logs to catch up past the run window, repair the gate task to re-gate, then retry Approve.',
     };
   }
 
@@ -770,6 +860,7 @@ type LinkedVerdict = {
   gated_at: string | null;
   card_incomplete_kinds: string | null;
   card_review_provenance: string | null;
+  card_mcp_replay: string | null;
 };
 const RECENT = 50; // the Job's runs read for each page: plan runs older than this many runs are planned again
 const ACTIVE = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
@@ -1892,7 +1983,8 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
               env.warehouse,
               'SELECT verdict, variant, CAST(gated_at AS STRING), to_json(reasons), ' +
                 "try_element_at(labels, 'card.verdict'), try_element_at(labels, 'card.broken_kinds'), " +
-                "try_element_at(labels, 'card.incomplete_kinds'), try_element_at(labels, 'card.review_provenance') " +
+                "try_element_at(labels, 'card.incomplete_kinds'), try_element_at(labels, 'card.review_provenance'), " +
+                "try_element_at(labels, 'card.mcp_replay') " +
                 'FROM IDENTIFIER(:gates) WHERE run_id = :run ' +
                 'QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1',
               { gates, run: verdictId }
@@ -1919,6 +2011,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
             cardVerdict: cell(row[4]),
             cardBrokenKinds: cell(row[5]),
             cardIncompleteKinds: cell(row[6]),
+            cardMcpReplay: cell(row[8]),
           });
           if (blocked) {
             throw new Refused(blocked.message, 409, blocked.nextAction);
@@ -1930,6 +2023,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
             gated_at: cell(row[2]),
             card_incomplete_kinds: cell(row[6]),
             card_review_provenance: cell(row[7]),
+            card_mcp_replay: cell(row[8]),
           };
         }
         const params = {

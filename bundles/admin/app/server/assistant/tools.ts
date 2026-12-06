@@ -2497,6 +2497,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           suite_role: z.enum(['value', 'guard', 'diagnostic', 'targeted']).optional(),
           sample_manifest: z.record(z.string(), z.unknown()).optional(),
           kind: z.enum(['capability', 'regression']).optional(),
+          mcp_read_only_tools: z.array(z.string().min(1).max(256)).optional(),
         })
         .optional(),
       note: z.string().max(500).optional(),

@@ -3,6 +3,7 @@ import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, Award, FlaskConical } from 'lucide-react';
 import { KitStat, KitStatStrip } from '@/components/kit';
 import { StatusBadge } from '@/components/ui';
+import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import {
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
@@ -23,6 +24,7 @@ import {
   type Tone,
 } from '@/lib/format';
 import { formatSignedPtsOneDecimal, hasMixedBasis } from '@/lib/value-headline';
+import { getSuppressedReplayEffectFigureText } from '../../../shared/mcp-replay';
 import type { MeasurementGroupSummary } from '../../../shared/measurement-group';
 import {
   formatFaithfulnessSetupLine,
@@ -60,6 +62,7 @@ export interface MeasurementDetailRow {
   card_broken_kinds?: string | null;
   card_incomplete_kinds?: string | null;
   card_review_provenance?: string | null;
+  card_mcp_replay?: string | null;
   card_faithfulness?: string | null;
   card_comparison?: string | null;
   card_arm?: string | null;
@@ -129,11 +132,19 @@ function buildGroupLeadSummary(group: MeasurementGroupSummary): {
         detail = group.blockingReasons[0];
       }
       break;
-    case 'incomplete':
+    case 'incomplete': {
       statusLabel = 'Incomplete';
-      tone = 'bad';
+      const hasDistinctIncompleteTone =
+        !group.partialLaunchNotice &&
+        group.children.some(
+          (c) =>
+            c.rung === 'incomplete' &&
+            (c.hasExpiredIntegrityReview || c.hasAwaitingIntegrityReview || c.hasMcpReplayIncomplete)
+        );
+      tone = hasDistinctIncompleteTone ? 'warn' : 'bad';
       detail = group.partialLaunchNotice ?? 'incomplete child suite';
       break;
+    }
     case 'running':
       statusLabel = 'Waiting';
       tone = 'neutral';
@@ -336,6 +347,8 @@ export function MeasurementDetailView({
     (row.suite_role?.trim() ? row.suite_role.trim() : null);
   const canPropose = promotable && (!measurementGroup || measurementGroup.canApprove);
 
+  const suppressedReplayText = getSuppressedReplayEffectFigureText(row.card_mcp_replay, row.card_incomplete_kinds);
+  const suppressReplayEffect = suppressedReplayText !== null;
   const headline = verdictHeadline(v.rung);
   const explanation = buildVerdictExplanation({
     rung: v.rung,
@@ -439,6 +452,11 @@ export function MeasurementDetailView({
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
               <IntegrityReviewIncompleteBadge cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+              <McpReplayIncompleteBadge
+                cardMcpReplay={row.card_mcp_replay}
+                cardIncompleteKinds={row.card_incomplete_kinds}
+                rung={v.rung}
+              />
               {v.rung === 'safe' && (
                 <Badge variant="outline" className="text-xs">
                   Not a proven gain
@@ -505,12 +523,29 @@ export function MeasurementDetailView({
                 </div>
               )}
             <IntegrityReviewIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+            <McpReplayPanel
+              cardMcpReplay={row.card_mcp_replay}
+              cardIncompleteKinds={row.card_incomplete_kinds}
+              rung={v.rung}
+              verdictLabel={v.label}
+            />
             <h3 className="text-lg font-semibold leading-snug text-foreground">{headline}</h3>
-            <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
+            {!suppressReplayEffect && (
+              <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
+            )}
           </div>
 
           <div className="lg:col-span-6 min-w-0">
-            <MeasurementIntervalFigure ciLow={ciLow} ciHigh={ciHigh} margin={margin} />
+            {suppressedReplayText !== null ? (
+              <div
+                data-testid="measurement-interval-suppressed"
+                className="rounded-lg border border-border bg-muted/30 p-5 text-xs text-muted-foreground"
+              >
+                {suppressedReplayText}
+              </div>
+            ) : (
+              <MeasurementIntervalFigure ciLow={ciLow} ciHigh={ciHigh} margin={margin} />
+            )}
           </div>
         </div>
       </section>
@@ -528,13 +563,17 @@ export function MeasurementDetailView({
           label="Valid trials"
           value={count(row.valid_trials)}
           comparison={
-            mixed && row.delta !== null
-              ? `Delta ${formatSignedPtsOneDecimal(row.delta)} (per-task mean)`
-              : row.pass_at_1 !== null
-                ? deltaPtsLabel !== null
-                  ? `pass@1 ${pct(row.pass_at_1)}, ${deltaPtsLabel} vs baseline`
-                  : `pass@1 ${pct(row.pass_at_1)}`
+            suppressReplayEffect
+              ? row.pass_at_1 !== null
+                ? `pass@1 ${pct(row.pass_at_1)}`
                 : undefined
+              : mixed && row.delta !== null
+                ? `Delta ${formatSignedPtsOneDecimal(row.delta)} (per-task mean)`
+                : row.pass_at_1 !== null
+                  ? deltaPtsLabel !== null
+                    ? `pass@1 ${pct(row.pass_at_1)}, ${deltaPtsLabel} vs baseline`
+                    : `pass@1 ${pct(row.pass_at_1)}`
+                  : undefined
           }
         />
         <KitStat

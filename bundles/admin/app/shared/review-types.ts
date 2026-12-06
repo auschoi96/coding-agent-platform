@@ -253,6 +253,7 @@ export interface ReviewSittingResponse {
 export interface ReviewNotReviewerResponse {
   reason: 'not_reviewer';
   ask: string;
+  reviewersGroup?: string;
 }
 
 export interface ReviewAnswerRequest {

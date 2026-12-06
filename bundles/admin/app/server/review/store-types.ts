@@ -138,19 +138,19 @@ export interface ReviewSkipWriteInput {
 
 export type ReviewStoreReadResult<T> =
   | { ok: true; data: T }
-  | { ok: false; reason: 'not_reviewer'; ask: string }
+  | { ok: false; reason: 'not_reviewer'; ask: string; reviewersGroup?: string }
   | { ok: false; reason: 'unavailable'; message: string };
 
 export type ReviewStoreSaveAnswerResult =
   | { ok: true; secondReviewStatus: SecondReviewStatus }
   | { ok: false; reason: 'not_found' | 'already_answered' }
-  | { ok: false; reason: 'not_reviewer'; ask: string }
+  | { ok: false; reason: 'not_reviewer'; ask: string; reviewersGroup?: string }
   | { ok: false; reason: 'unavailable'; message: string };
 
 export type ReviewStoreSaveSkipResult =
   | { ok: true }
   | { ok: false; reason: 'not_found' }
-  | { ok: false; reason: 'not_reviewer'; ask: string }
+  | { ok: false; reason: 'not_reviewer'; ask: string; reviewersGroup?: string }
   | { ok: false; reason: 'unavailable'; message: string };
 
 export interface ReviewStore {

@@ -133,6 +133,7 @@ export function ReviewPage() {
   const [phase, setPhase] = useState<ScreenPhase>('loading');
   const [sitting, setSitting] = useState<ReviewSittingResponse | null>(null);
   const [notReviewerAsk, setNotReviewerAsk] = useState<string>('your Command Center admin');
+  const [notReviewerGroup, setNotReviewerGroup] = useState<string | null>(null);
   const [loadErrorDetail, setLoadErrorDetail] = useState<string | null>(null);
   const [metaUnavailable, setMetaUnavailable] = useState(false);
 
@@ -195,13 +196,18 @@ export function ReviewPage() {
         );
         if (res.status === 403) {
           let ask = 'your Command Center admin';
+          let group: string | null = null;
           try {
             const body = (await res.json()) as Partial<ReviewNotReviewerResponse>;
             if (typeof body.ask === 'string' && body.ask.trim()) ask = body.ask.trim();
+            if (typeof body.reviewersGroup === 'string' && body.reviewersGroup.trim()) {
+              group = body.reviewersGroup.trim();
+            }
           } catch {
             // Keep default contact text
           }
           setNotReviewerAsk(ask);
+          setNotReviewerGroup(group);
           setSitting(null);
           setPhase('not_reviewer');
           return;
@@ -715,7 +721,14 @@ export function ReviewPage() {
         <h1 className="text-xl font-semibold text-foreground">Review</h1>
         <section className="rounded-xl border border-border bg-card p-6 space-y-3">
           <p className="text-sm text-foreground">
-            You aren&apos;t a reviewer for this kit. Ask {escapeInvisibleChars(notReviewerAsk)} to add you.
+            You aren&apos;t a reviewer for this kit. Ask {escapeInvisibleChars(notReviewerAsk)} to add you
+            {notReviewerGroup ? (
+              <>
+                {' '}
+                to <code className="font-mono text-xs">{escapeInvisibleChars(notReviewerGroup)}</code>
+              </>
+            ) : null}
+            .
           </p>
           <div>
             <Link to="/" className="text-xs font-medium text-link underline-offset-4 hover:underline">

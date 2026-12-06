@@ -112,7 +112,7 @@ export const IMMUTABLE_KIT_KEYS: ReadonlySet<string> = new Set([
   'provisioning_client_id',
 ]);
 
-// Exact match to ops/cap_kit_ops/changes.py:BUNDLE_IMMUTABLE
+// Exact match to ops/cap_kit_ops/changes.py:BUNDLE_IMMUTABLE (including Slice 1's `reviewers_group`)
 export const BUNDLE_IMMUTABLE_KEYS: ReadonlySet<string> = new Set([
   'catalog',
   'workspace_id',
@@ -122,6 +122,7 @@ export const BUNDLE_IMMUTABLE_KEYS: ReadonlySet<string> = new Set([
   'eval_application_id',
   'trial_application_id',
   'trial_secret',
+  'reviewers_group',
   'environment',
   'kit_commit',
 ]);
@@ -4322,11 +4323,15 @@ export const EVAL_PROFILE_KEYS = new Set([
   'sample_manifest',
   'plan_record',
   'kind',
+  'mcp_read_only_tools',
 ]);
 export const EVAL_SUITE_ROLES = new Set(['value', 'guard', 'diagnostic', 'targeted'] as const);
 const EVAL_WORK_TYPE_KEYS = new Set(['weight', 'tasks']);
 const EVAL_PROFILE_KINDS = new Set(['capability', 'regression']);
 const PROFILE_SHA256_RE = /^[0-9a-f]{64}$/;
+// Matches `cap_harbor.mcp_extract.parse_read_only_tools`: `<service-slug>.<tool>` split on the LAST `.`.
+const MCP_SERVICE_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const MCP_TOOL_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
 
 export type EvalSuiteRole = 'value' | 'guard' | 'diagnostic' | 'targeted';
 
@@ -4362,6 +4367,7 @@ export interface EditEvalProfileSpec {
   sample_manifest?: Record<string, unknown>;
   plan_record?: Record<string, unknown>;
   kind?: 'capability' | 'regression';
+  mcp_read_only_tools?: string[];
 }
 
 export interface EditEvalSuitePayload {
@@ -4694,6 +4700,54 @@ export function parseEditEvalSuiteJson(editsJson: string): { payload: EditEvalSu
         throw new InputEditError("profile.kind must be 'capability' or 'regression'");
       }
       cleanProfile.kind = k as 'capability' | 'regression';
+    }
+
+    if (profileRaw.mcp_read_only_tools !== undefined && profileRaw.mcp_read_only_tools !== null) {
+      const rawTools = profileRaw.mcp_read_only_tools;
+      if (!Array.isArray(rawTools)) {
+        throw new InputEditError("profile.mcp_read_only_tools must be a list of '<service-slug>.<tool>' strings");
+      }
+      const cleanTools: string[] = [];
+      const seenNormalized = new Set<string>();
+      for (let i = 0; i < rawTools.length; i++) {
+        const where = `profile.mcp_read_only_tools[${i}]`;
+        const rawEntry: unknown = rawTools[i];
+        if (typeof rawEntry !== 'string' || !rawEntry.trim()) {
+          throw new InputEditError(`${where} must be a non-empty '<service-slug>.<tool>' string`);
+        }
+        assertNoForbiddenUnicode(rawEntry, where);
+        if (rawEntry !== rawEntry.trim() || /\s/.test(rawEntry)) {
+          throw new InputEditError(`${where} ${JSON.stringify(rawEntry)} must not contain whitespace`);
+        }
+        if (rawEntry.length > 256) {
+          throw new InputEditError(`${where} exceeds 256 characters`);
+        }
+        const dot = rawEntry.lastIndexOf('.');
+        if (dot <= 0 || dot === rawEntry.length - 1) {
+          throw new InputEditError(`${where} ${JSON.stringify(rawEntry)} must be '<service-slug>.<tool>'`);
+        }
+        const srvRaw = rawEntry.slice(0, dot);
+        const tool = rawEntry.slice(dot + 1);
+        if (
+          srvRaw.includes('..') ||
+          srvRaw.endsWith('.') ||
+          !MCP_SERVICE_SLUG_RE.test(srvRaw) ||
+          !MCP_TOOL_NAME_RE.test(tool)
+        ) {
+          throw new InputEditError(
+            `${where} ${JSON.stringify(rawEntry)} must be '<service-slug>.<tool>' using plain identifiers`
+          );
+        }
+        const normalizedKey = `${srvRaw.replace(/\./g, '-')}.${tool}`;
+        if (seenNormalized.has(normalizedKey)) {
+          throw new InputEditError(
+            `${where} ${JSON.stringify(rawEntry)} duplicates an earlier mcp_read_only_tools entry`
+          );
+        }
+        seenNormalized.add(normalizedKey);
+        cleanTools.push(rawEntry);
+      }
+      cleanProfile.mcp_read_only_tools = cleanTools;
     }
   }
 

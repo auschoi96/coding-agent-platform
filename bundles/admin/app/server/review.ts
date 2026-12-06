@@ -212,7 +212,7 @@ export interface ReviewEnvConfig extends KitEnv {
 
 const TARGET_ENV_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
-function resolveReviewersGroup(env: ReviewEnvConfig, override?: string): string {
+export function resolveReviewersGroup(env: ReviewEnvConfig, override?: string): string {
   const explicit = override?.trim() || env.reviewersGroup?.trim() || '';
   if (explicit) return explicit;
   const wsId = env.workspaceId?.trim() ?? '';
@@ -410,7 +410,11 @@ export function registerReviewRoutes(
       const result = await asUser(req, () => store.loadQueueSnapshot(queue));
       if (!result.ok) {
         if (result.reason === 'not_reviewer') {
-          res.status(403).json({ reason: 'not_reviewer', ask: result.ask });
+          res.status(403).json({
+            reason: 'not_reviewer',
+            ask: result.ask,
+            ...(result.reviewersGroup ? { reviewersGroup: result.reviewersGroup } : {}),
+          });
           return;
         }
         res.status(503).json({ error: result.message, nextAction: 'Retry in a moment.' });
@@ -607,7 +611,11 @@ export function registerReviewRoutes(
       );
       if (!saveResult.ok) {
         if (saveResult.reason === 'not_reviewer') {
-          res.status(403).json({ reason: 'not_reviewer', ask: saveResult.ask });
+          res.status(403).json({
+            reason: 'not_reviewer',
+            ask: saveResult.ask,
+            ...(saveResult.reviewersGroup ? { reviewersGroup: saveResult.reviewersGroup } : {}),
+          });
           return;
         }
         if (saveResult.reason === 'already_answered') {
@@ -677,7 +685,11 @@ export function registerReviewRoutes(
       );
       if (!skipResult.ok) {
         if (skipResult.reason === 'not_reviewer') {
-          res.status(403).json({ reason: 'not_reviewer', ask: skipResult.ask });
+          res.status(403).json({
+            reason: 'not_reviewer',
+            ask: skipResult.ask,
+            ...(skipResult.reviewersGroup ? { reviewersGroup: skipResult.reviewersGroup } : {}),
+          });
           return;
         }
         if (skipResult.reason === 'not_found') {

@@ -1290,7 +1290,7 @@ export function QuickEditDraftDialog({
                         setAddToCodexModels(false);
                       }
                     }}
-                    placeholder="austin@example.com"
+                    placeholder="alice@example.com"
                     className="font-mono text-xs"
                   />
                 </div>

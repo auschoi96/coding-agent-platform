@@ -369,6 +369,8 @@ declare module "@databricks/appkit-ui/react" {
           card_tie_margin_points: string;
           /** @sqlType STRING */
           card_plan_check: string;
+          /** @sqlType STRING */
+          card_mcp_replay: string | null;
         }>;
       };
     gateway_24h: {

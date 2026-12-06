@@ -262,4 +262,29 @@ describe('measure-candidate: current arm follows installed harness default', () 
     });
     expect(filtered.map((m) => m.shortName)).toEqual(['coding_default', 'coding_opus']);
   });
+
+  it('never invents a catalog name when catalog is empty while parts load', () => {
+    expect(
+      resolveInstalledHarnessDefaultModel({
+        jobKey: 'cap_harbor_regression',
+        enabledAgents: [],
+        modelRows: [],
+        catalog: '',
+      })
+    ).toEqual({
+      fqn: '',
+      pricingDestinationModel: null,
+    });
+    expect(
+      resolveInstalledHarnessDefaultModel({
+        jobKey: 'cap_harbor_regression',
+        enabledAgents: [{ agent: 'CODING_AGENT_CLAUDE_CODE', defaults: { default_model: 'coding_default' } }],
+        modelRows: [],
+        catalog: '',
+      })
+    ).toEqual({
+      fqn: '',
+      pricingDestinationModel: null,
+    });
+  });
 });
