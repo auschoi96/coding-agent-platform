@@ -9,10 +9,14 @@ Explicit boolean divergence rule (owner 2026-12-06 09:49Z):
   )
 
 All four thresholds are frozen in `value_plan_record/2` and labelled with `rule=v1`.
+Note on the 25% absolute cap (`max_arm_unmatched=0.25`): it applies unconditionally without the
+`min_miss_trials=5` floor so small runs with high unmatched rates (e.g. 3 trials with 1 miss = 33%,
+or 4 of 4 misses = 100%) intentionally read `divergent` (Incomplete) rather than passing as `ok`.
 Status precedence: live_escape > cassette_expired > divergent > ok.
-`live_escape`, `cassette_expired`, and `divergent` force the run to Incomplete (never Better or Worse)
-and emit Approve-blocking `card.incomplete_kinds` entries (`mcp_live_escape`, `mcp_cassette_expired`,
-`mcp_replay_divergent`).
+`live_escape`, `cassette_expired`, `divergent`, and `escape_unchecked` (when `gateway_requests`
+has not yet caught up past the run window's end after the bounded wait) force the run to Incomplete
+(never Better or Worse) and emit Approve-blocking `card.incomplete_kinds` entries
+(`mcp_replay_divergent`, `mcp_live_escape`, `mcp_cassette_expired`, `mcp_escape_unchecked`).
 
 `card.mcp_replay` wire contract (design-E8 v3.9 §1b + owner 10:37Z & 11:04Z pins):
 - `gap` is the **absolute** difference between the two arms' unmatched rates, emitted as a non-negative
@@ -34,8 +38,10 @@ import json
 import math
 import random
 import re
+import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -365,12 +371,16 @@ def read_run_replay_records(
                 if gateway_multisets is not None and trial_id in gateway_multisets:
                     if log_multiset != gateway_multisets[trial_id]:
                         integrity_mismatch = True
-                # Independent host-side Harbor trajectory multiset cross-check when trajectory.json exists.
-                if not integrity_mismatch and trial_dir is not None:
-                    replay_servers = meta.get("servers") if isinstance(meta.get("servers"), list) else []
-                    transcript_multiset = extract_transcript_call_multiset(trial_dir, replay_servers)
-                    if transcript_multiset is not None and log_multiset != transcript_multiset:
+                # Authoritative host-side Harbor trajectory multiset check (4c S4-1 MUST):
+                # when replay is active, an absent trajectory fails closed (integrity_mismatch=True).
+                if not integrity_mismatch:
+                    if trial_dir is None:
                         integrity_mismatch = True
+                    else:
+                        replay_servers = meta.get("servers") if isinstance(meta.get("servers"), list) else []
+                        transcript_multiset = extract_transcript_call_multiset(trial_dir, replay_servers)
+                        if transcript_multiset is None or log_multiset != transcript_multiset:
+                            integrity_mismatch = True
 
         out.append(
             TrialReplayRecord(
@@ -453,17 +463,69 @@ def _source_label(records: Sequence[TrialReplayRecord]) -> str:
     return "gateway_span"
 
 
-def count_live_mcp_escapes(
+def _to_utc_datetime(val: Any) -> datetime | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.astimezone(timezone.utc) if val.tzinfo else val.replace(tzinfo=timezone.utc)
+    if isinstance(val, str):
+        text = val.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return None
+
+
+def _max_gateway_event_time(spark, gateway_requests_table: str) -> datetime | None:
+    rows = spark.sql(f"SELECT MAX(event_time) AS max_ts FROM {gateway_requests_table}").collect()
+    if not rows:
+        return None
+    row = rows[0]
+    raw = row[0] if isinstance(row, (tuple, list)) else getattr(row, "max_ts", None)
+    return _to_utc_datetime(raw)
+
+
+def check_live_mcp_escapes(
     spark,
     gateway_requests_table: str,
     trial_application_id: str,
     *,
     window_start: Any,
     window_end: Any,
-) -> int:
-    """Count `MCP_SERVICE` rows in `cap_obs.gateway_requests` from `cap-trial` inside `[window_start, window_end]`."""
-    if spark is None or not gateway_requests_table or not trial_application_id or window_start is None or window_end is None:
-        return 0
+    deadline: datetime | None = None,
+    poll_seconds: float = 120.0,
+    now_fn: Callable[[], datetime] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[int | None, bool]:
+    """Bounded-wait watermarked check for `cap-trial` `MCP_SERVICE` escapes in `cap_obs.gateway_requests`.
+
+    Requires `MAX(event_time) > window_end` before counting escapes so a ~25-minute gateway feed lag
+    never turns missing rows into a false "0 escapes". Reuses the gate's bounded `deadline`.
+    Returns `(escape_count, True)` when checked, or `(None, False)` (`mcp_escape_unchecked`) when the
+    watermark never passed `window_end` before `deadline` (including when no gateway rows exist).
+    """
+    end_dt = _to_utc_datetime(window_end)
+    if spark is None or not gateway_requests_table or not trial_application_id or window_start is None or end_dt is None:
+        return None, False
+
+    clock = now_fn or (lambda: datetime.now(timezone.utc))
+    while True:
+        max_ts = _max_gateway_event_time(spark, gateway_requests_table)
+        if max_ts is not None and max_ts > end_dt:
+            break
+        if deadline is None or clock() >= deadline:
+            return None, False
+        remaining = (deadline - clock()).total_seconds()
+        if remaining <= 0:
+            return None, False
+        sleep_fn(min(poll_seconds, remaining))
+
     rows = spark.sql(
         f"SELECT COUNT(*) AS n FROM {gateway_requests_table} "
         "WHERE service_type = 'MCP_SERVICE' "
@@ -477,10 +539,30 @@ def count_live_mcp_escapes(
         },
     ).collect()
     if not rows:
-        return 0
+        return 0, True
     row = rows[0]
     val = row[0] if isinstance(row, (tuple, list)) else getattr(row, "n", 0)
-    return int(val or 0)
+    return int(val or 0), True
+
+
+def count_live_mcp_escapes(
+    spark,
+    gateway_requests_table: str,
+    trial_application_id: str,
+    *,
+    window_start: Any,
+    window_end: Any,
+) -> int:
+    """Backward-compatible wrapper around `check_live_mcp_escapes` (returns 0 if unchecked)."""
+    count, checked = check_live_mcp_escapes(
+        spark,
+        gateway_requests_table,
+        trial_application_id,
+        window_start=window_start,
+        window_end=window_end,
+        deadline=None,
+    )
+    return int(count) if checked and count is not None else 0
 
 
 def _arm_stats(records: Sequence[TrialReplayRecord]) -> dict[str, Any]:
@@ -510,15 +592,16 @@ def evaluate_mcp_replay(
     *,
     cand_arm: str = "candidate",
     base_arm: str = "current",
-    escape_rows: int = 0,
+    escape_rows: int | None = 0,
+    escape_unchecked: bool = False,
     thresholds: Mapping[str, Any] | None = None,
     clean_verdict_fn: Callable[[set[str]], str | None] | None = None,
     seed: int = 0,
 ) -> dict[str, Any] | None:
     """Evaluate offline MCP replay health, divergence, live-escape, and clean-task sensitivity.
 
-    Returns ``None`` on runs with zero replayed MCP calls, zero expired calls, and zero escape rows
-    (so `card.mcp_replay` is omitted on non-MCP runs).
+    Returns ``None`` on runs with zero replayed MCP calls, zero expired calls/trials, zero escape rows,
+    and no active replay / unchecked escape flag (so `card.mcp_replay` is omitted on non-MCP runs).
     """
     all_records = list(base_records) + list(cand_records)
     total_calls = sum(r.total_calls for r in all_records)
@@ -526,12 +609,13 @@ def evaluate_mcp_replay(
     expired_trials = sum(1 for r in all_records if r.expired_trial)
     integrity_mismatches = sum(1 for r in all_records if r.integrity_mismatch)
     any_replay_active = any(r.replay_active for r in all_records)
-    escape_n = max(0, int(escape_rows))
+    escape_n = 0 if escape_rows is None else max(0, int(escape_rows))
     if (
         total_calls == 0
         and expired_calls == 0
         and expired_trials == 0
         and escape_n == 0
+        and not escape_unchecked
         and not any_replay_active
         and integrity_mismatches == 0
     ):
@@ -632,6 +716,7 @@ def evaluate_mcp_replay(
         gap_str = "na"
         p_str = "na"
 
+    escape_label_val = "na" if escape_unchecked else str(escape_n)
     if status == "live_escape":
         label = f"status=live_escape;rule={rule_version};source={source};escape_rows={escape_n}"
     elif status == "cassette_expired":
@@ -640,7 +725,7 @@ def evaluate_mcp_replay(
         label = (
             f"status={status};rule={rule_version};source={source};arms={arms_str};"
             f"gap={gap_str};p={p_str};fail_with_miss={fail_miss_str};fail_no_miss={fail_no_miss_str};"
-            f"clean_tasks={len(clean_tasks)}/{total_task_count};clean_verdict={clean_verdict};escape_rows={escape_n}"
+            f"clean_tasks={len(clean_tasks)}/{total_task_count};clean_verdict={clean_verdict};escape_rows={escape_label_val}"
         )
 
     return {
@@ -651,7 +736,8 @@ def evaluate_mcp_replay(
         "exact_p": exact_p,
         "divergent": divergent or integrity_mismatches > 0,
         "integrity_mismatches": integrity_mismatches,
-        "escape_rows": escape_n,
+        "escape_rows": None if escape_unchecked else escape_n,
+        "escape_unchecked": bool(escape_unchecked),
         "expired_calls": expired_calls,
         "expired_trials": expired_trials,
         "clean_tasks": sorted(clean_tasks),

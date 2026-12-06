@@ -344,7 +344,8 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
            judge_flagged_trials: list[str] | tuple[str, ...] = (),
            judge_flags_incomplete: bool = False,
            hack_trial_ids: list[str] | tuple[str, ...] = (),
-           mcp_replay_status: str | None = None) -> dict:
+           mcp_replay_status: str | None = None,
+           mcp_escape_unchecked: bool = False) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
     vals = list(d.values())
@@ -407,7 +408,12 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         if mcp_replay_status == "divergent"
         else []
     )
-    review_gaps = expired_gap + pending_gap + judge_gap + mcp_gap
+    escape_unchecked_gap = (
+        ["incomplete: live-escape check not possible yet; re-gate later"]
+        if mcp_escape_unchecked
+        else []
+    )
+    review_gaps = expired_gap + pending_gap + judge_gap + mcp_gap + escape_unchecked_gap
     short = (["incomplete: no task in common with the baseline; edited tasks start new history"] if not d else
              [f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2"] if len(d) < 2 else [])
     base_gap = list(gaps) or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
@@ -424,13 +430,14 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending/expired/judge review, harness crash, or MCP replay failure.
         card["no_baseline"] = (
             not gaps and not pending_review_trials and not expired_review_trials and not active_judge_flagged
-            and not mcp_gap and not hack_trials and not crashed and (not has_baseline or not d)
+            and not mcp_gap and not escape_unchecked_gap and not hack_trials and not crashed and (not has_baseline or not d)
         )
         card["incomplete_kinds"] = (
             (["expired_integrity_review"] if expired_gap else [])
             + (["mcp_replay_divergent"] if mcp_replay_status == "divergent" else [])
             + (["mcp_live_escape"] if mcp_replay_status == "live_escape" else [])
             + (["mcp_cassette_expired"] if mcp_replay_status == "cassette_expired" else [])
+            + (["mcp_escape_unchecked"] if mcp_escape_unchecked else [])
             + (["awaiting_integrity_review"] if pending_gap else [])
             + (["judge_flagged_integrity_review"] if judge_gap else [])
             + (["hack"] if hack_trials else [])
@@ -2297,7 +2304,7 @@ def judge(a, spark, mlflow, F) -> dict:
     has_expired_trial = any(getattr(r, "failure_cause", None) == "cassette_expired" for r in list(rows) + list(baseline))
     if getattr(a, "volume", "") or has_expired_trial:
         from cap_harbor.mcp_gate import (
-            count_live_mcp_escapes,
+            check_live_mcp_escapes,
             evaluate_mcp_replay,
             fetch_gateway_trial_call_multisets,
             read_run_replay_records,
@@ -2338,18 +2345,24 @@ def judge(a, spark, mlflow, F) -> dict:
             r.total_calls > 0 or r.expired_calls > 0 or r.expired_trial or r.replay_active or r.integrity_mismatch
             for r in cand_replay + base_replay
         )
-        escape_rows = 0
-        if has_replay_calls and getattr(a, "gateway_requests_table", "") and getattr(a, "trial_application_id", ""):
+        escape_rows: int | None = 0
+        escape_unchecked = False
+        if has_replay_calls:
             starts = [getattr(r, "started_at", None) for r in rows if getattr(r, "started_at", None) is not None]
             ends = [getattr(r, "finished_at", None) for r in rows if getattr(r, "finished_at", None) is not None]
-            if starts and ends:
-                escape_rows = count_live_mcp_escapes(
+            if getattr(a, "gateway_requests_table", "") and getattr(a, "trial_application_id", "") and starts and ends:
+                escape_rows, checked = check_live_mcp_escapes(
                     spark,
                     a.gateway_requests_table,
                     a.trial_application_id,
                     window_start=min(starts),
                     window_end=max(ends),
+                    deadline=deadline,
                 )
+                escape_unchecked = not checked
+            else:
+                escape_rows = None
+                escape_unchecked = True
         plan_rec = profile.get("plan_record") if isinstance(profile.get("plan_record"), dict) else {}
         frozen_thresholds = plan_rec.get("mcp_replay_thresholds") if isinstance(plan_rec.get("mcp_replay_thresholds"), dict) else None
 
@@ -2370,6 +2383,7 @@ def judge(a, spark, mlflow, F) -> dict:
             cand_arm=cand_arm_name,
             base_arm="current",
             escape_rows=escape_rows,
+            escape_unchecked=escape_unchecked,
             thresholds=frozen_thresholds,
             clean_verdict_fn=_clean_sensitivity,
             seed=seed,
@@ -2381,6 +2395,7 @@ def judge(a, spark, mlflow, F) -> dict:
                   judge_flagged_trials=judge_flagged_ids,
                   judge_flags_incomplete=bool(getattr(a, "judge_flags_incomplete", False)),
                   mcp_replay_status=(mcp_replay_report["status"] if mcp_replay_report else None),
+                  mcp_escape_unchecked=bool(mcp_replay_report.get("escape_unchecked")) if mcp_replay_report else False,
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
                   crashed=crash_reason(rows, baseline) if judged_base else None,
                   informativeness=informativeness, unjustified_margin=unjustified_margin)

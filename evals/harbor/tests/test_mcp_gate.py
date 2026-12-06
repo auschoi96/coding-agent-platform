@@ -307,7 +307,7 @@ def test_missing_log_and_transcript_count_mismatch_fail_closed_to_incomplete(tmp
     rep2 = mcp_gate.evaluate_mcp_replay(recs2, cand_arm="cand")
     assert rep2 is not None and rep2["status"] == "divergent"
 
-    # Caught by authoritative gateway-recorded multiset even if trajectory is absent
+    # Caught by authoritative gateway-recorded multiset AND absent trajectory fails closed (4c S4-1 MUST)
     (t2_dir / "agent" / "trajectory.json").unlink()
     gw_multiset = {"tid-2": Counter({("system-ai-genie_one_mcp", "list_tables", real_sha): 1})}
     recs2_gw = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_multiset)
@@ -315,7 +315,7 @@ def test_missing_log_and_transcript_count_mismatch_fail_closed_to_incomplete(tmp
     rep2_gw = mcp_gate.evaluate_mcp_replay(recs2_gw, cand_arm="cand")
     assert rep2_gw is not None and rep2_gw["status"] == "divergent"
 
-    # Case 3: matching (server, tool, args_sha) in log AND gateway multiset -> clean (ok)
+    # Even with a valid log matching gateway multiset, absent trajectory.json fails closed when replay_active=True
     (t2_dir / "verifier" / "mcp-replay.jsonl").write_text(
         json.dumps({
             "status": "matched",
@@ -324,6 +324,18 @@ def test_missing_log_and_transcript_count_mismatch_fail_closed_to_incomplete(tmp
             "tool": "list_tables",
             "args_sha": real_sha,
         }) + "\n",
+        encoding="utf-8",
+    )
+    recs_no_traj = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_multiset)
+    assert recs_no_traj[0].integrity_mismatch is True
+
+    # Case 3: matching (server, tool, args_sha) in log, trajectory.json, AND gateway multiset -> clean (ok)
+    (t2_dir / "agent" / "trajectory.json").write_text(
+        json.dumps({
+            "steps": [
+                {"tool_calls": [{"function_name": "mcp__system-ai-genie_one_mcp__list_tables", "arguments": real_args}]},
+            ]
+        }),
         encoding="utf-8",
     )
     recs3 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_multiset)
@@ -374,3 +386,121 @@ def test_cassette_expired_trial_reads_incomplete_not_broken() -> None:
     assert card["better"] is False
     assert card["incomplete_kinds"] == ["mcp_cassette_expired"]
     assert gate.structured_card_labels(card) == {"card.incomplete_kinds": "mcp_cassette_expired"}
+
+
+def test_live_escape_watermark_bounded_wait_and_mcp_escape_unchecked() -> None:
+    """M2 + 11:11Z correction: live-escape check requires gateway_requests MAX(event_time) > window_end,
+    otherwise emits Approve-blocking `mcp_escape_unchecked` (after `mcp_cassette_expired`) and forces Incomplete."""
+    from datetime import datetime, timedelta, timezone
+
+    t_start = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+    t_end = datetime(2026, 12, 6, 10, 30, tzinfo=timezone.utc)
+
+    class _FakeSpark:
+        def __init__(self, max_ts_sequence, escape_count: int = 0):
+            self._max_seq = list(max_ts_sequence)
+            self._idx = 0
+            self._escape_count = escape_count
+            self.count_queries = 0
+
+        def sql(self, query: str, args=None):
+            if "MAX(event_time)" in query:
+                val = self._max_seq[min(self._idx, len(self._max_seq) - 1)]
+                self._idx += 1
+                return SimpleNamespace(collect=lambda: [(val,)])
+            self.count_queries += 1
+            return SimpleNamespace(collect=lambda: [(self._escape_count,)])
+
+    # 1. No rows in gateway_requests -> unchecked (does NOT run count query or assume 0 escapes)
+    sp_empty = _FakeSpark([None])
+    cnt, ok = mcp_gate.check_live_mcp_escapes(
+        sp_empty, "cat.cap_obs.gateway_requests", "trial-sp",
+        window_start=t_start, window_end=t_end, deadline=None,
+    )
+    assert (cnt, ok) == (None, False) and sp_empty.count_queries == 0
+
+    # 2. Rows older than or equal to window_end -> unchecked
+    sp_old = _FakeSpark([t_end - timedelta(minutes=5), t_end])
+    now_box = [t_end]
+    sleeps: list[float] = []
+
+    def _sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now_box[0] = now_box[0] + timedelta(seconds=sec)
+
+    cnt2, ok2 = mcp_gate.check_live_mcp_escapes(
+        sp_old, "cat.cap_obs.gateway_requests", "trial-sp",
+        window_start=t_start, window_end=t_end,
+        deadline=t_end + timedelta(seconds=60), poll_seconds=60.0,
+        now_fn=lambda: now_box[0], sleep_fn=_sleep,
+    )
+    assert (cnt2, ok2) == (None, False) and sp_old.count_queries == 0 and len(sleeps) == 1
+
+    # 3. Bounded wait succeeds when watermark advances past window_end on poll 2
+    sp_catchup = _FakeSpark([t_end - timedelta(minutes=1), t_end + timedelta(seconds=1)], escape_count=0)
+    now_box2 = [t_end]
+    cnt3, ok3 = mcp_gate.check_live_mcp_escapes(
+        sp_catchup, "cat.cap_obs.gateway_requests", "trial-sp",
+        window_start=t_start, window_end=t_end,
+        deadline=t_end + timedelta(seconds=120), poll_seconds=30.0,
+        now_fn=lambda: now_box2[0],
+        sleep_fn=lambda s: now_box2.__setitem__(0, now_box2[0] + timedelta(seconds=s)),
+    )
+    assert (cnt3, ok3) == (0, True) and sp_catchup.count_queries == 1
+
+    # 4. Rows after window_end with 2 escapes -> live_escape detected
+    sp_esc = _FakeSpark([t_end + timedelta(minutes=2)], escape_count=2)
+    cnt4, ok4 = mcp_gate.check_live_mcp_escapes(
+        sp_esc, "cat.cap_obs.gateway_requests", "trial-sp",
+        window_start=t_start, window_end=t_end, deadline=None,
+    )
+    assert (cnt4, ok4) == (2, True)
+
+    # 5. Unchecked escape forces Incomplete with `mcp_escape_unchecked`, reason text, and escape_rows=na (never Better!)
+    rep = mcp_gate.evaluate_mcp_replay(
+        [_rec("t1", "cand"), _rec("t2", "cand")],
+        [_rec("t1", "current"), _rec("t2", "current")],
+        escape_rows=None,
+        escape_unchecked=True,
+    )
+    assert rep is not None and rep["escape_unchecked"] is True
+    assert rep["label"].endswith(";escape_rows=na")
+
+    card = gate.ladder(
+        gaps=[],
+        has_baseline=True,
+        hack_trials=0,
+        stable_broken=[],
+        d={"t1": 0.5, "t2": 0.5, "t3": 0.5, "t4": 0.5},
+        seed=1,
+        margin=0.10,
+        mcp_replay_status=rep["status"],
+        mcp_escape_unchecked=True,
+    )
+    assert card["rung"] == "incomplete"
+    assert card["better"] is False
+    assert card["no_baseline"] is False
+    assert card["incomplete_kinds"] == ["mcp_escape_unchecked"]
+    assert any("live-escape check not possible yet; re-gate later" in r for r in card["reasons"])
+    assert gate.structured_card_labels(card) == {"card.incomplete_kinds": "mcp_escape_unchecked"}
+
+    # Canonical order: mcp_escape_unchecked sits right after mcp_cassette_expired
+    card_order = gate.ladder(
+        gaps=[],
+        has_baseline=True,
+        hack_trials=0,
+        expired_review_trials=["t-exp"],
+        pending_review_trials=["t-pend"],
+        stable_broken=[],
+        d={"t1": 0.5, "t2": 0.5},
+        seed=1,
+        margin=0.10,
+        mcp_replay_status="cassette_expired",
+        mcp_escape_unchecked=True,
+    )
+    assert card_order["incomplete_kinds"] == [
+        "expired_integrity_review",
+        "mcp_cassette_expired",
+        "mcp_escape_unchecked",
+        "awaiting_integrity_review",
+    ]
