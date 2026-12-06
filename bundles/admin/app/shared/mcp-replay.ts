@@ -86,7 +86,7 @@ export const MCP_REPLAY_CASSETTE_EXPIRED_SUBTITLE =
   'The recorded sessions are older than 30 days and were deleted. Record again from fresh sessions, then re-run.';
 export const MCP_REPLAY_ESCAPE_UNCHECKED_TITLE = 'Live-escape check not done yet: Incomplete';
 export const MCP_REPLAY_ESCAPE_UNCHECKED_SUBTITLE =
-  'Live-escape check not possible yet; re-gate later once gateway request logs catch up.';
+  'Live-escape check not possible yet; re-gate later once gateway request logs (or the calls view) catch up.';
 export const MCP_REPLAY_ESCAPE_UNCHECKED_INLINE = 'live-escape check: not done yet';
 export const MCP_REPLAY_SUPPRESSED_FIGURE_TEXT = "Not valid: the replay can't be trusted for this run.";
 export const MCP_REPLAY_UNCHECKED_FIGURE_TEXT = "Not shown: the live-escape check hasn't run yet.";

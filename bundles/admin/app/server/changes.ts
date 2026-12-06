@@ -736,15 +736,6 @@ export function evaluateLinkedVerdictBlock(
     };
   }
 
-  // 4c 11:51Z N-3: prioritize integrity `hack` over MCP replay kinds when both appear on an Incomplete run.
-  if (cardVerdict === 'incomplete' && incompleteKinds.includes('hack')) {
-    return {
-      message: `eval run ${runId} is blocked by an integrity hack (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
-      nextAction:
-        'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
-    };
-  }
-
   // Owner 10:37Z contract decision #1: MCP replay incomplete kinds ALWAYS block Approve,
   // even if card.verdict reads Better/Safe (disagreeing verdict + blocking kind = blocked).
   if (incompleteKinds.includes('mcp_live_escape')) {
@@ -765,6 +756,15 @@ export function evaluateLinkedVerdictBlock(
     return {
       message: `eval run ${runId}'s recorded MCP sessions are older than 30 days and expired (${displayReason}), so its verdict can't be used. Record again from fresh sessions and re-run it before approving.`,
       nextAction: 'Record fresh MCP replay sessions, re-run the eval, then retry Approve.',
+    };
+  }
+  // 4c 12:04Z N-5: prioritize integrity `hack` ahead of `mcp_escape_unchecked` (and S-L `escape_rows=na`),
+  // while keeping the three older MCP kinds (`mcp_live_escape`, `mcp_replay_divergent`, `mcp_cassette_expired`) first.
+  if (cardVerdict === 'incomplete' && incompleteKinds.includes('hack')) {
+    return {
+      message: `eval run ${runId} is blocked by an integrity hack (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
+      nextAction:
+        'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
     };
   }
   if (incompleteKinds.includes('mcp_escape_unchecked')) {

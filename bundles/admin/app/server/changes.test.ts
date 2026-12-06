@@ -1356,8 +1356,8 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
             })?.message
           ).toContain('live-escape check not possible yet; re-gate later');
 
-          // 4c 11:51Z N-3: integrity `hack` takes precedence over `mcp_escape_unchecked` on an Incomplete run
-          // (both with no label and with `escape_rows=na`)
+          // 4c 11:51Z N-3 + 12:04Z N-5: integrity `hack` takes precedence over `mcp_escape_unchecked` (with no label or `escape_rows=na`),
+          // while the three older MCP kinds (`mcp_replay_divergent`, `mcp_live_escape`, `mcp_cassette_expired`) keep their MCP message
           for (const lbl of [null, okEscapeUnchecked]) {
             expect(
               evaluateLinkedVerdictBlock('job-mcp', {
@@ -1366,6 +1366,19 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
                 cardMcpReplay: lbl,
               })?.message
             ).toContain('is blocked by an integrity hack');
+          }
+          for (const [kind, expectedSnippet] of [
+            ['mcp_replay_divergent', 'MCP replay differed between setups'],
+            ['mcp_live_escape', 'live MCP traffic during replay'],
+            ['mcp_cassette_expired', 'older than 30 days and expired'],
+          ] as const) {
+            expect(
+              evaluateLinkedVerdictBlock('job-mcp', {
+                cardVerdict: 'incomplete',
+                cardIncompleteKinds: `hack,${kind}`,
+                cardMcpReplay: null,
+              })?.message
+            ).toContain(expectedSnippet);
           }
 
           // 4c 11:31Z S-L: `status=ok;...;escape_rows=na` parses as valid (NOT "label unreadable"),
