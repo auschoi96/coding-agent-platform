@@ -626,6 +626,16 @@ describe('applyEditInputsAndDiff (L1a parity, diff computation, and security ref
         `expected BUNDLE_IMMUTABLE key bundles.evals.${key} to be refused`
       ).toThrow(/immutable/i);
     }
+
+    // Release Y Slice 1: `reviewers_group` is always refused as immutable across every bundle (pairs with changes.py reserved/BUNDLE_IMMUTABLE)
+    expect(BUNDLE_IMMUTABLE_KEYS.has('reviewers_group')).toBe(true);
+    for (const bundleName of ['admin', 'evals'] as const) {
+      expect(() =>
+        applyEditInputsAndDiff(snap, [
+          { file: 'kit.yaml', op: 'set', path: ['bundles', bundleName, 'reviewers_group'], value: 'admins' },
+        ])
+      ).toThrow(/immutable/i);
+    }
   });
 
   it('hard refuses __proto__, constructor, and prototype path segments in parseEditInputsJson and applyEditInputsAndDiff', () => {

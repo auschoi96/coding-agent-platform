@@ -112,7 +112,7 @@ export const IMMUTABLE_KIT_KEYS: ReadonlySet<string> = new Set([
   'provisioning_client_id',
 ]);
 
-// Exact match to ops/cap_kit_ops/changes.py:BUNDLE_IMMUTABLE
+// Exact match to ops/cap_kit_ops/changes.py:BUNDLE_IMMUTABLE (including Slice 1's `reviewers_group`)
 export const BUNDLE_IMMUTABLE_KEYS: ReadonlySet<string> = new Set([
   'catalog',
   'workspace_id',
@@ -122,6 +122,7 @@ export const BUNDLE_IMMUTABLE_KEYS: ReadonlySet<string> = new Set([
   'eval_application_id',
   'trial_application_id',
   'trial_secret',
+  'reviewers_group',
   'environment',
   'kit_commit',
 ]);
