@@ -610,10 +610,36 @@ def check_suite(doc, overlay: set[str], release_paths: set[str]) -> list[str]:
 
 
 def check_profile(doc) -> list[str]:
-    """An overlaid suite profile: only gate.py load_profile's keys (the gate checks their values)."""
+    """An overlaid suite profile: only gate.py load_profile's keys, plus draft-time validation of mcp_read_only_tools."""
     if not isinstance(doc, dict):
         return ["a profile is a mapping"]
-    return [f"key {k!r} isn't a profile key" for k in sorted(set(doc) - PROFILE_KEYS, key=repr)]
+    problems = [f"key {k!r} isn't a profile key" for k in sorted(set(doc) - PROFILE_KEYS, key=repr)]
+    if "mcp_read_only_tools" in doc and doc["mcp_read_only_tools"] is not None:
+        raw_tools = doc["mcp_read_only_tools"]
+        if not isinstance(raw_tools, list):
+            problems.append("mcp_read_only_tools must be a list of '<service-slug>.<tool>' strings")
+        else:
+            seen: set[tuple[str, str]] = set()
+            for idx, entry in enumerate(raw_tools):
+                if not isinstance(entry, str) or "." not in entry.strip():
+                    problems.append(f"mcp_read_only_tools[{idx}]: must be '<service-slug>.<tool>', got {entry!r}")
+                    continue
+                text = entry.strip()
+                if any(ch.isspace() for ch in text):
+                    problems.append(f"mcp_read_only_tools[{idx}]: must not contain whitespace, got {entry!r}")
+                    continue
+                srv_raw, tool = text.rsplit(".", 1)
+                srv = srv_raw.strip().replace(".", "-")
+                tool = tool.strip()
+                if not srv or not tool:
+                    problems.append(f"mcp_read_only_tools[{idx}]: empty service or tool in {entry!r}")
+                    continue
+                key = (srv, tool)
+                if key in seen:
+                    problems.append(f"mcp_read_only_tools[{idx}]: duplicate entry '{srv}.{tool}'")
+                else:
+                    seen.add(key)
+    return problems
 
 
 def check_eval_suite(value, env: str, overlay: set[str], release_paths: set[str]) -> list[str]:

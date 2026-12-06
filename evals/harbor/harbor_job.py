@@ -668,9 +668,10 @@ def preflight_mcp_cassettes(
     suite: str | None = None,
     task_path: str | None = None,
     cassettes_dir: str | Path | None = None,
+    agent: str = "claude-code",
     now=None,
 ) -> list[tuple[str, str]]:
-    """Fail closed BEFORE launching Harbor if any task references a missing or expired MCP cassette.
+    """Fail closed BEFORE launching Harbor if any task references an unsupported harness or missing/expired cassette.
 
     Returns list of `(task_name, cassette_sha256)` verified ready for replay.
     """
@@ -702,6 +703,11 @@ def preflight_mcp_cassettes(
         sha, _ = task_mcp_replay_metadata(tdir / "environment")
         if not sha:
             continue
+        if agent not in ("claude-code", "codex"):
+            raise RuntimeError(
+                f"MCP replay cassettes are supported only on harnesses with managed MCP config "
+                f"(claude-code, codex), not {agent!r} (task {tdir.name!r})"
+            )
         if cdir is None:
             raise RuntimeError(
                 f"MCP replay cassette required for task {tdir.name!r} ({sha[:12]}), "
@@ -1233,6 +1239,7 @@ def main() -> int:
         suite=a.suite,
         task_path=getattr(a, "task_path", None),
         cassettes_dir=getattr(a, "mcp_cassettes_dir", "") or None,
+        agent=a.agent,
     )
     canary_stage_dir, staged_suite, staged_task_path, canary_secrets = stage_canaries(
         Path(a.code_dir),

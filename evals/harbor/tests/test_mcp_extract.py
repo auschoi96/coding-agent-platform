@@ -28,6 +28,8 @@ def _clean_scanner(_text: str) -> list[str]:
 
 def _row(
     *,
+    requester: str = "dev@example.invalid",
+    requester_type: str = "USER",
     server: str = "system.ai.genie_one_mcp",
     tool: str = "query_table",
     args: str = '{"sql": "SELECT 1"}',
@@ -39,6 +41,8 @@ def _row(
 ) -> dict:
     """Exact columns emitted by `cap_traces.agent_mcp_calls` (no server-side readOnlyHint column)."""
     return {
+        "requester": requester,
+        "requester_type": requester_type,
         "mcp_server": server,
         "mcp_tool": tool,
         "tool_arguments": args,
@@ -68,6 +72,7 @@ def test_extract_cassette_supports_gateway_span_echo_and_mixed_and_excludes_unli
         tmp_path,
         allowed_services=["system.ai.genie_one_mcp"],
         read_only_tools=["system-ai-genie_one_mcp.list_tables", "local-docs-mcp.read_doc"],
+        allowed_requesters=["dev@example.invalid"],
         now=now,
         secret_scanner=_clean_scanner,
     )
@@ -99,6 +104,28 @@ def test_extract_cassette_enforces_suite_owner_visibility_for_gateway_services(t
             tmp_path,
             allowed_services=None,  # type: ignore[arg-type]
             read_only_tools=["system-ai-genie_one_mcp.read_records"],
+            allowed_requesters=["dev@example.invalid"],
+            secret_scanner=_clean_scanner,
+        )
+
+    # S-I: empty allowed_requesters is refused; rows from non-allowed requesters are excluded and cassette stores no email/name
+    with pytest.raises(ValueError, match="allowed_requesters is required"):
+        mcp_extract.extract_cassette(
+            [_row(server="system.ai.genie_one_mcp", tool="read_records")],
+            tmp_path,
+            allowed_services=["system.ai.genie_one_mcp"],
+            read_only_tools=["system-ai-genie_one_mcp.read_records"],
+            allowed_requesters=[],
+            secret_scanner=_clean_scanner,
+        )
+
+    with pytest.raises(mcp_extract.CassetteGovernanceError, match="requester_not_allowed"):
+        mcp_extract.extract_cassette(
+            [_row(requester="other.dev@example.invalid", server="system.ai.genie_one_mcp", tool="read_records")],
+            tmp_path,
+            allowed_services=["system.ai.genie_one_mcp"],
+            read_only_tools=["system-ai-genie_one_mcp.read_records"],
+            allowed_requesters=["dev@example.invalid"],
             secret_scanner=_clean_scanner,
         )
 
@@ -109,6 +136,7 @@ def test_extract_cassette_enforces_suite_owner_visibility_for_gateway_services(t
             tmp_path,
             allowed_services=[],
             read_only_tools=["system-ai-genie_one_mcp.read_records"],
+            allowed_requesters=["dev@example.invalid"],
             secret_scanner=_clean_scanner,
         )
 
@@ -118,6 +146,7 @@ def test_extract_cassette_enforces_suite_owner_visibility_for_gateway_services(t
             tmp_path,
             allowed_services=["system.ai.genie_one_mcp"],
             read_only_tools=["restricted-schema-private_mcp.read_records"],
+            allowed_requesters=["dev@example.invalid"],
             secret_scanner=_clean_scanner,
         )
     assert list(tmp_path.glob("*.json")) == []
@@ -136,15 +165,20 @@ def test_extract_cassette_redacts_pii_and_tokens_and_fails_closed_on_secret_scan
         tmp_path,
         allowed_services=["system.ai.genie_one_mcp"],
         read_only_tools=["system-ai-genie_one_mcp.get_customer_summary"],
+        allowed_requesters=["dev@example.invalid"],
         secret_scanner=_clean_scanner,
     )
     text = res.cassette_path.read_text(encoding="utf-8")
+    assert "dev@example.invalid" not in text
     assert "alice@example.invalid" not in text
     assert "bob@example.invalid" not in text
     assert "123-45-6789" not in text
     assert fake_dapi not in text
     assert "[email-redacted]" in text
     assert "[ssn-redacted]" in text
+    doc = json.loads(text)
+    assert doc["requester_types"] == ["USER"]
+    assert doc["requester_allowlist_enforced"] is True
 
     # Failing secret scanner MUST abort before writing any file (fail closed)
     fail_dir = tmp_path / "fail_closed"
@@ -154,6 +188,7 @@ def test_extract_cassette_redacts_pii_and_tokens_and_fails_closed_on_secret_scan
             fail_dir,
             allowed_services=["system.ai.genie_one_mcp"],
             read_only_tools=["system-ai-genie_one_mcp.get_summary"],
+            allowed_requesters=["dev@example.invalid"],
             secret_scanner=lambda _s: ["High Entropy String"],
         )
     assert not fail_dir.exists() or list(fail_dir.glob("*.json")) == []
@@ -166,6 +201,7 @@ def test_load_cassette_detects_tampering_and_purge_expired_cassettes_sweeps_30d(
         tmp_path,
         allowed_services=["system.ai.genie_one_mcp"],
         read_only_tools=["system-ai-genie_one_mcp.get_old"],
+        allowed_requesters=["dev@example.invalid"],
         now=t0,
         secret_scanner=_clean_scanner,
     )
@@ -174,6 +210,7 @@ def test_load_cassette_detects_tampering_and_purge_expired_cassettes_sweeps_30d(
         tmp_path,
         allowed_services=["system.ai.genie_one_mcp"],
         read_only_tools=["system-ai-genie_one_mcp.get_fresh"],
+        allowed_requesters=["dev@example.invalid"],
         now=t0 + timedelta(days=20),
         secret_scanner=_clean_scanner,
     )
@@ -218,12 +255,13 @@ def test_owner_declared_mcp_read_only_tools_allowlist_and_profile_validation(tmp
         tmp_path,
         allowed_services=["system.ai.genie_one_mcp"],
         read_only_tools=["system-ai-genie_one_mcp.run_query"],
+        allowed_requesters=["dev@example.invalid"],
         secret_scanner=_clean_scanner,
     )
     assert res.kept_calls == 1
     assert res.excluded_counts["not_in_read_only_tools"] == 2
 
-    # Suite profile validation accepts valid `mcp_read_only_tools` and rejects invalid ones
+    # Suite profile validation accepts valid `mcp_read_only_tools` and rejects invalid/duplicate entries (S-G)
     prof = tmp_path / "suite.profile.yaml"
     prof.write_text('mcp_read_only_tools:\n  - "system-ai-genie_one_mcp.run_query"\n', encoding="utf-8")
     loaded = gate.load_profile(prof)
@@ -233,6 +271,26 @@ def test_owner_declared_mcp_read_only_tools_allowlist_and_profile_validation(tmp
     bad_prof.write_text('mcp_read_only_tools:\n  - "missing_dot_tool"\n', encoding="utf-8")
     with pytest.raises(ValueError, match="<service-slug>\\.<tool>"):
         gate.load_profile(bad_prof)
+
+    dup_prof = tmp_path / "dup.profile.yaml"
+    dup_prof.write_text(
+        'mcp_read_only_tools:\n  - "system.ai.genie_one_mcp.run_query"\n  - "system-ai-genie_one_mcp.run_query"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate"):
+        gate.load_profile(dup_prof)
+
+    # S-G: changes.check_profile rejects typos, whitespace, and duplicates at change-set/draft time
+    ops_root = REPO / "ops"
+    if str(ops_root) not in sys.path:
+        sys.path.insert(0, str(ops_root))
+    from cap_kit_ops import changes
+
+    assert changes.check_profile({"mcp_read_only_tools": ["system-ai-genie_one_mcp.run_query"]}) == []
+    assert any("'<service-slug>.<tool>'" in p for p in changes.check_profile({"mcp_read_only_tools": ["badtool"]}))
+    assert any("duplicate" in p for p in changes.check_profile({
+        "mcp_read_only_tools": ["system.ai.genie_one_mcp.run_query", "system-ai-genie_one_mcp.run_query"],
+    }))
 
 
 def test_mcp_extract_cli_entry_point_reads_view_and_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
@@ -261,6 +319,7 @@ def test_mcp_extract_cli_entry_point_reads_view_and_profile(tmp_path: Path, monk
         "--session-id", "sess-123",
         "--profile", str(prof),
         "--allowed-services", "system.ai.genie_one_mcp",
+        "--requesters", "dev@example.invalid",
         "--cassettes-dir", str(cdir),
     ])
     assert rc is None
@@ -335,6 +394,7 @@ def test_preflight_mcp_cassettes_and_failure_category_on_day_31(tmp_path: Path) 
         cdir,
         allowed_services=["system.ai.genie_one_mcp"],
         read_only_tools=["system-ai-genie_one_mcp.get_summary"],
+        allowed_requesters=["dev@example.invalid"],
         now=t0,
         secret_scanner=_clean_scanner,
     )
@@ -346,6 +406,11 @@ def test_preflight_mcp_cassettes_and_failure_category_on_day_31(tmp_path: Path) 
     )
     suite = tmp_path / "suite.yaml"
     suite.write_text(f"tasks:\n  - path: {task_dir.relative_to(tmp_path)}\n", encoding="utf-8")
+
+    # Item 9 (11:18Z): refuse cassette task at launch on unsupported harness (e.g. terminus-2, oracle)
+    for bad_agent in ("terminus-2", "oracle"):
+        with pytest.raises(RuntimeError, match="harnesses with managed MCP config"):
+            harbor_job.preflight_mcp_cassettes(tmp_path, suite="suite.yaml", cassettes_dir=cdir, agent=bad_agent)
 
     # S-E: missing --mcp-cassettes-dir states what is actually missing (not "older than 30 days")
     with pytest.raises(RuntimeError, match="--mcp-cassettes-dir is not set"):

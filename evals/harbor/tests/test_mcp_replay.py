@@ -193,6 +193,8 @@ def test_extract_and_replay_hash_symmetry_with_pii_and_dotted_server(tmp_path: P
     res = mcp_extract.extract_cassette(
         [
             {
+                "requester": "dev@example.invalid",
+                "requester_type": "USER",
                 "mcp_server": "system.ai.genie_one_mcp",
                 "mcp_tool": "search_tickets",
                 "tool_arguments": json.dumps(raw_args),
@@ -206,6 +208,7 @@ def test_extract_and_replay_hash_symmetry_with_pii_and_dotted_server(tmp_path: P
         tmp_path,
         allowed_services=["system.ai.genie_one_mcp"],
         read_only_tools=["system-ai-genie_one_mcp.search_tickets"],
+        allowed_requesters=["dev@example.invalid"],
         now=now,
         secret_scanner=lambda _s: [],
     )
@@ -235,6 +238,8 @@ def test_install_mcp_replay_checks_python3_and_records_fail_closed_log_meta(tmp_
     res = mcp_extract.extract_cassette(
         [
             {
+                "requester": "dev@example.invalid",
+                "requester_type": "USER",
                 "mcp_server": "system.ai.genie_one_mcp",
                 "mcp_tool": "list_tables",
                 "tool_arguments": "{}",
@@ -248,6 +253,7 @@ def test_install_mcp_replay_checks_python3_and_records_fail_closed_log_meta(tmp_
         cdir,
         allowed_services=["system.ai.genie_one_mcp"],
         read_only_tools=["system-ai-genie_one_mcp.list_tables"],
+        allowed_requesters=["dev@example.invalid"],
         now=now,
         secret_scanner=lambda _s: [],
     )

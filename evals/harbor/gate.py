@@ -1638,9 +1638,7 @@ def agent_failed(r) -> bool:
     """A trial the harness itself failed and Harbor never graded: NonZeroAgentExitCodeError outside the agent's run (Harbor's agent setup,
     where its install ends with `claude --version`; PR-K row 7). Harbor grades the same error from the agent's run as a valid 0, so this
     counts it the same way: the harness's failure, not a trial missing for another reason.
-    A `cassette_expired` trial is NEVER a harness crash (it maps to Incomplete `mcp_cassette_expired`)."""
-    if getattr(r, "failure_cause", None) == "cassette_expired":
-        return False
+    Note: `SandboxBuildFailedError` (including `cassette_expired`) is never treated as a harness crash."""
     return getattr(r, "exception_type", None) == "NonZeroAgentExitCodeError" and not (r.reward_valid and r.reward is not None)
 
 
@@ -2330,20 +2328,17 @@ def judge(a, spark, mlflow, F) -> dict:
             base_rows_by_id[bid] = b_counted + b_expired
             all_mcp_rows.extend(base_rows_by_id[bid])
 
-        gateway_multisets = None
-        if getattr(a, "mcp_calls_table", "") and spark is not None:
-            gateway_multisets = fetch_gateway_trial_call_multisets(spark, a.mcp_calls_table, all_mcp_rows)
-
+        # First pass: evaluate local cassette + host-side trajectory without querying gateway tables yet (S-F).
         cand_replay = read_run_replay_records(
             vol_root, a.run_id, cand_rows_for_mcp, arm_name=cand_arm_name,
-            gateway_multisets=gateway_multisets, cassettes_dir=cassettes_dir,
+            gateway_multisets=None, cassettes_dir=cassettes_dir,
         )
         base_replay = []
         for bid in baseline_ids:
             base_replay.extend(
                 read_run_replay_records(
                     vol_root, bid, base_rows_by_id[bid], arm_name="current",
-                    gateway_multisets=gateway_multisets, cassettes_dir=cassettes_dir,
+                    gateway_multisets=None, cassettes_dir=cassettes_dir,
                 )
             )
         has_replay_calls = any(
@@ -2370,6 +2365,22 @@ def judge(a, spark, mlflow, F) -> dict:
             else:
                 escape_rows = None
                 escape_unchecked = True
+            # S-F: only compare against gateway-recorded trial MCP calls when M2's watermark confirms the
+            # gateway feed is fresh past window_end; otherwise leave it at `mcp_escape_unchecked` (not false divergent).
+            if not escape_unchecked and getattr(a, "mcp_calls_table", "") and spark is not None:
+                gateway_multisets = fetch_gateway_trial_call_multisets(spark, a.mcp_calls_table, all_mcp_rows)
+                cand_replay = read_run_replay_records(
+                    vol_root, a.run_id, cand_rows_for_mcp, arm_name=cand_arm_name,
+                    gateway_multisets=gateway_multisets, cassettes_dir=cassettes_dir,
+                )
+                base_replay = []
+                for bid in baseline_ids:
+                    base_replay.extend(
+                        read_run_replay_records(
+                            vol_root, bid, base_rows_by_id[bid], arm_name="current",
+                            gateway_multisets=gateway_multisets, cassettes_dir=cassettes_dir,
+                        )
+                    )
         plan_rec = profile.get("plan_record") if isinstance(profile.get("plan_record"), dict) else {}
         frozen_thresholds = plan_rec.get("mcp_replay_thresholds") if isinstance(plan_rec.get("mcp_replay_thresholds"), dict) else None
 

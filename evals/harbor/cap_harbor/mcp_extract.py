@@ -82,17 +82,24 @@ def parse_read_only_tools(entries: Iterable[str]) -> set[tuple[str, str]]:
 
     Splits on the LAST `.` so both `system-ai-genie_one_mcp.list_tables` and
     `system.ai.genie_one_mcp.list_tables` normalize to `("system-ai-genie_one_mcp", "list_tables")`.
+    Refuses empty parts, embedded whitespace, and duplicate entries.
     """
     parsed: set[tuple[str, str]] = set()
     for raw in entries:
         if not isinstance(raw, str) or "." not in raw.strip():
             raise ValueError(f"mcp_read_only_tools entry must be '<service-slug>.<tool>', got {raw!r}")
-        srv_raw, tool = raw.strip().rsplit(".", 1)
+        text = raw.strip()
+        if any(ch.isspace() for ch in text):
+            raise ValueError(f"mcp_read_only_tools entry must not contain whitespace, got {raw!r}")
+        srv_raw, tool = text.rsplit(".", 1)
         srv = normalize_mcp_server_name(srv_raw)
         tool = tool.strip()
         if not srv or not tool:
             raise ValueError(f"mcp_read_only_tools entry must have non-empty service and tool, got {raw!r}")
-        parsed.add((srv, tool))
+        key = (srv, tool)
+        if key in parsed:
+            raise ValueError(f"duplicate mcp_read_only_tools entry: {srv}.{tool}")
+        parsed.add(key)
     return parsed
 
 
@@ -219,6 +226,7 @@ def extract_cassette(
     *,
     allowed_services: Iterable[str],
     read_only_tools: Iterable[str],
+    allowed_requesters: Iterable[str],
     allow_echo: bool = True,
     retention_days: int = CASSETTE_RETENTION_DAYS,
     now: datetime | None = None,
@@ -232,6 +240,9 @@ def extract_cassette(
       change set). A tool qualifies ONLY if `(server_slug, tool)` is on that list — server-sent
       `readOnlyHint` annotations never qualify on their own, and owner-listed tools override the
       advisory `is_mutating_tool` heuristic.
+    - `allowed_requesters` is REQUIRED and non-empty (S-I): rows whose `requester` is not on the
+      allowlist are excluded; the cassette records `requester_types` and `requester_allowlist_enforced`
+      only (never requester emails or names).
     Writes `<cassettes_dir>/<sha256>.json` atomically and returns its SHA-256 reference for `task.toml`.
     """
     if retention_days < 1 or retention_days > CASSETTE_RETENTION_DAYS:
@@ -240,11 +251,18 @@ def extract_cassette(
         raise ValueError("allowed_services is required (pass [] for none)")
     if read_only_tools is None:
         raise ValueError("read_only_tools is required (from suite profile mcp_read_only_tools)")
+    if allowed_requesters is None:
+        raise ValueError("allowed_requesters is required and must be non-empty")
 
     allowed = {s.strip() for s in allowed_services if s and s.strip()}
     allowed_normalized = {normalize_mcp_server_name(s) for s in allowed}
     allowed_tools = parse_read_only_tools(read_only_tools)
+    allowed_req_set = {r.strip().lower() for r in allowed_requesters if isinstance(r, str) and r.strip()}
+    if not allowed_req_set:
+        raise ValueError("allowed_requesters is required and must be non-empty")
+
     excluded: dict[str, int] = {
+        "requester_not_allowed": 0,
         "ambiguous": 0,
         "no_result": 0,
         "truncated": 0,
@@ -255,8 +273,13 @@ def extract_cassette(
     recordings: list[dict[str, Any]] = []
     sources: set[str] = set()
     servers: set[str] = set()
+    requester_types: set[str] = set()
 
     for row in rows:
+        requester = str(row.get("requester") or "").strip().lower()
+        if not requester or requester not in allowed_req_set:
+            excluded["requester_not_allowed"] += 1
+            continue
         match_status = str(row.get("match_status") or "no_result").strip()
         response_source = str(row.get("response_source") or "none").strip()
         raw_server = str(row.get("mcp_server") or "").strip()
@@ -265,6 +288,7 @@ def extract_cassette(
         sensitive = bool(row.get("sensitive", False))
         raw_result = row.get("tool_result")
         raw_args = row.get("tool_arguments")
+        req_type = str(row.get("requester_type") or "UNKNOWN").strip() or "UNKNOWN"
 
         if match_status == "ambiguous":
             excluded["ambiguous"] += 1
@@ -312,6 +336,7 @@ def extract_cassette(
             "response_source": response_source,
         })
         sources.add(response_source)
+        requester_types.add(req_type)
         if server:
             servers.add(server)
 
@@ -328,6 +353,8 @@ def extract_cassette(
         "expires_at": expires.isoformat().replace("+00:00", "Z"),
         "source": source_label,
         "servers": sorted(servers),
+        "requester_types": sorted(requester_types),
+        "requester_allowlist_enforced": True,
         "recordings": recordings,
     }
     serialized = json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
@@ -433,7 +460,8 @@ def read_session_mcp_calls(spark, view: str, session_id: str) -> list[dict[str, 
     if not _THREE_PART_VIEW_RE.fullmatch(view.strip()):
         raise ValueError(f"view must be a plain three-part UC view name, got {view!r}")
     rows = spark.sql(
-        f"SELECT mcp_server, mcp_tool, tool_arguments, tool_result, match_status, response_source, sensitive, echo_error "
+        f"SELECT requester, requester_type, mcp_server, mcp_tool, tool_arguments, tool_result, "
+        f"match_status, response_source, sensitive, echo_error "
         f"FROM {view.strip()} WHERE client_session_id = :sid ORDER BY time ASC, tool_call_id ASC",
         args={"sid": session_id},
     ).collect()
@@ -447,6 +475,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--session-id", required=True, help="client_session_id to record")
     p.add_argument("--profile", required=True, help="Suite profile YAML carrying mcp_read_only_tools")
     p.add_argument("--allowed-services", required=True, help="Comma-separated UC gateway MCP services the suite owner may read (empty string for none)")
+    p.add_argument("--requesters", required=True, help="Required non-empty comma-separated requester allowlist (sessions from other requesters are excluded)")
     p.add_argument("--cassettes-dir", required=True, help="Target volume directory (/Volumes/<catalog>/cap_evals/mcp_cassettes)")
     p.add_argument("--no-echo", action="store_true", help="Exclude echo-tier calls (require gateway_span only)")
     a = p.parse_args(argv)
@@ -462,6 +491,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not isinstance(profile, dict) or not isinstance(profile.get("mcp_read_only_tools"), list):
         raise ValueError(f"{prof_path.name}: mcp_read_only_tools must be a list of '<service-slug>.<tool>' entries")
     allowed = [s.strip() for s in a.allowed_services.split(",") if s.strip()]
+    requesters = [r.strip() for r in a.requesters.split(",") if r.strip()]
+    if not requesters:
+        raise ValueError("--requesters must contain at least one requester")
 
     from pyspark.sql import SparkSession
 
@@ -473,6 +505,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         Path(a.cassettes_dir),
         allowed_services=allowed,
         read_only_tools=profile["mcp_read_only_tools"],
+        allowed_requesters=requesters,
         allow_echo=not a.no_echo,
     )
     print(json.dumps({
