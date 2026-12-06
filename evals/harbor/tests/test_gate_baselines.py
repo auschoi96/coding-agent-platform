@@ -113,7 +113,7 @@ WRITES = []
 
 def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, hacked=(), verifier=(), reviewed=(), argv=("--print-only",),
             attempts=3, crashed=(), invalid=(), code_dir=True, rules_version="rv1", cleared=(), review_extra=(), scanned_at=None,
-            faithfulness=()):
+            faithfulness=(), mcp_calls=(), sql_fn=None, session_ids_by_trial=None):
     """runs: (run_id, day, {task: (checksum, passes of attempts[, valid trials])}, overrides of the trial fields), the run under test last.
     Returns its report and the writes the fakes recorded."""
     import json
@@ -135,6 +135,8 @@ def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, h
                 if u["trial_id"] in crashed:  # failed in Harbor's agent setup: never graded (PR-K row 7)
                     u.update({"exception_type": "NonZeroAgentExitCodeError", "failure_cause": "agent", "reward": None, "reward_valid": False,
                               "exception_message": "Command failed (exit 1): claude --version stderr: boom"})
+                if session_ids_by_trial and u["trial_id"] in session_ids_by_trial:
+                    u["session_ids"] = list(session_ids_by_trial[u["trial_id"]])
                 usage.append(u)
                 trials.append({**u, "labels": {"harbor_version": over.get("harbor_version", "0.26.0")}, "initial_context_tokens": 50,
                                "policy_digest": over.get("policy_digest", "pd"), "harness_version": "2.1.312", "skills": [], "mcp_servers": [],
@@ -148,8 +150,9 @@ def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, h
     review += [{"inputs": json.dumps({"trial_id": t, "rules_version": rv}),
                 "expectations": json.dumps({"integrity_verdict": {"value": "not_hack"}})} for t, rv in cleared]
     review += list(review_extra)
-    writes = fake_gate_env(monkeypatch, {"v": usage, "t": trials, "i": integrity, "q": review, "r": [], "f": list(faithfulness)},
-                           logged_runs=[runs[-1][0]], verdicts=verdicts or {})
+    writes = fake_gate_env(monkeypatch, {"v": usage, "t": trials, "i": integrity, "q": review, "r": [], "f": list(faithfulness),
+                                         "m": list(mcp_calls)},
+                           logged_runs=[runs[-1][0]], verdicts=verdicts or {}, sql_fn=sql_fn)
     WRITES[:] = [writes]
     extra = []
     if accepted is not None:
@@ -909,3 +912,113 @@ def test_wp21_a_failed_faithfulness_read_omits_the_label_and_keeps_the_verdict(m
                              argv=("--print-only", "--faithfulness-dataset", "f"))
     assert "card.faithfulness" not in failed["card"]
     assert failed["verdict"] == without["verdict"] and failed["card"] == without["card"]
+
+
+def test_sf2_gate_main_passes_replay_servers_by_trial_and_scopes_gateway_multisets(monkeypatch, capsys, tmp_path):
+    """M17 test gap (SF-2 gate-side wiring at gate.py:2424-2434): end-to-end through gate.main() -> judge(),
+    verifies replay_servers_by_trial is built from BOTH cand_replay and base_replay and passed to
+    fetch_gateway_trial_call_multisets so a live call to a non-replayed server never reads as divergence,
+    while an unlogged call to a replayed server still fails closed as divergent.
+
+    Kills three mutants: (1) replay_servers_by_trial kwarg dropped, (2) dict emptied, (3) base_replay omitted."""
+    import hashlib
+    import json
+
+    from cap_harbor.mcp_replay import canonical_args_sha256, sanitize_value
+
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+
+    vol_root = tmp_path / "vol"
+    cdir = tmp_path / "cassettes"
+    cdir.mkdir()
+    args_obj = {"q": "ok"}
+    args_sha = canonical_args_sha256(sanitize_value(args_obj))
+    cassette_bytes = json.dumps({
+        "schema_version": 1,
+        "recorded_at": "2026-12-06T00:00:00Z",
+        "expires_at": "2027-01-05T00:00:00Z",
+        "servers": ["replayed-mcp"],
+        "recordings": [{
+            "server": "replayed-mcp",
+            "tool": "query",
+            "args_sha": args_sha,
+            "response": {"ok": True},
+        }],
+    }).encode("utf-8")
+    c_sha = hashlib.sha256(cassette_bytes).hexdigest()
+    (cdir / f"{c_sha}.json").write_bytes(cassette_bytes)
+
+    def _write_replay_trial(run_id: str, trial_name: str) -> None:
+        t_dir = vol_root / run_id / trial_name
+        (t_dir / "verifier").mkdir(parents=True, exist_ok=True)
+        (t_dir / "agent").mkdir(parents=True, exist_ok=True)
+        (t_dir / "verifier" / "mcp-replay-meta.json").write_text(json.dumps({
+            "replay_active": True,
+            "cassette_sha256": c_sha,
+            "source": "gateway_span",
+            "servers": ["replayed-mcp"],
+            "log_present": True,
+        }), encoding="utf-8")
+        (t_dir / "verifier" / "mcp-replay.jsonl").write_text(json.dumps({
+            "server": "replayed-mcp",
+            "tool": "query",
+            "args_sha": args_sha,
+            "status": "matched",
+            "response_source": "gateway_span",
+        }) + "\n", encoding="utf-8")
+        (t_dir / "agent" / "trajectory.json").write_text(json.dumps({
+            "steps": [{"tool_calls": [{"function_name": "mcp__replayed-mcp__query", "arguments": args_obj}]}],
+        }), encoding="utf-8")
+
+    _write_replay_trial("job-1", "t1__0")
+    _write_replay_trial("job-2", "t1__0")
+
+    fresh_watermark = DAY + timedelta(days=30)
+
+    def _sql(query: str, args=None):
+        if "MAX(event_time)" in query:
+            return Row(collect=lambda: [(fresh_watermark,)])
+        return Row(collect=lambda: [(0,)])
+
+    runs = [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})]
+    session_ids = {"job-1-t1__0": ["sess-base-1"], "job-2-t1__0": ["sess-cand-2"]}
+    mcp_argv = (
+        "--print-only",
+        "--volume", str(vol_root),
+        "--mcp-cassettes-dir", str(cdir),
+        "--gateway-requests-table", "gw",
+        "--trial-application-id", "app-1",
+        "--mcp-calls-table", "m",
+    )
+
+    # 1. Both runs have the matching replayed call AND a legitimate live call to a NON-replayed server.
+    #    - Unmutated: clean (not incomplete; card.verdict == "inconclusive" on 4 identical tasks)
+    #    - Mutant 1 (kwarg dropped): other-live-mcp included -> divergent -> incomplete
+    #    - Mutant 2 (dict emptied): both trials omitted -> escape_unchecked -> incomplete
+    #    - Mutant 3 (base_replay omitted): job-1-t1__0 omitted -> escape_unchecked -> incomplete
+    clean_calls = [
+        {"client_session_id": "sess-base-1", "mcp_server": "replayed-mcp", "mcp_tool": "query", "tool_arguments": '{"q": "ok"}'},
+        {"client_session_id": "sess-base-1", "mcp_server": "other-live-mcp", "mcp_tool": "live_lookup", "tool_arguments": '{"id": 1}'},
+        {"client_session_id": "sess-cand-2", "mcp_server": "replayed-mcp", "mcp_tool": "query", "tool_arguments": '{"q": "ok"}'},
+        {"client_session_id": "sess-cand-2", "mcp_server": "other-live-mcp", "mcp_tool": "live_lookup", "tool_arguments": '{"id": 2}'},
+    ]
+    rep_clean, _ = nightly(
+        monkeypatch, capsys, tmp_path, runs,
+        argv=mcp_argv, mcp_calls=clean_calls, sql_fn=_sql, session_ids_by_trial=session_ids,
+    )
+    assert rep_clean["card"]["card.verdict"] == "inconclusive"
+    assert "card.incomplete_kinds" not in rep_clean["card"]
+    assert rep_clean["card"]["card.mcp_replay"].startswith("status=ok;")
+
+    # 2. Positive control: an unlogged call to the REPLAYED server itself MUST still fail closed as divergent.
+    div_calls = clean_calls + [
+        {"client_session_id": "sess-cand-2", "mcp_server": "replayed-mcp", "mcp_tool": "extra_unlogged", "tool_arguments": '{"x": 9}'},
+    ]
+    rep_div, _ = nightly(
+        monkeypatch, capsys, tmp_path, runs,
+        argv=mcp_argv, mcp_calls=div_calls, sql_fn=_sql, session_ids_by_trial=session_ids,
+    )
+    assert rep_div["card"]["card.verdict"] == "incomplete"
+    assert rep_div["card"]["card.incomplete_kinds"] == "mcp_replay_divergent"
+    assert rep_div["card"]["card.mcp_replay"].startswith("status=divergent;")

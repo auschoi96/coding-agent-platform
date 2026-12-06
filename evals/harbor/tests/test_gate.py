@@ -669,7 +669,7 @@ class Frame:
         return Frame(self.rows[:n], self.columns)
 
     def collect(self):
-        return [Row(**r, asDict=lambda r=r: dict(r)) for r in self.rows]
+        return [Row(**r, asDict=lambda recursive=False, r=r: dict(r)) for r in self.rows]
 
 
 def _results_columns() -> list[str]:
@@ -686,7 +686,7 @@ def _results_columns() -> list[str]:
 RESULTS_COLUMNS = _results_columns()
 
 
-def fake_gate_env(monkeypatch, tables, logged_runs, verdicts=None, captured_rows=None):
+def fake_gate_env(monkeypatch, tables, logged_runs, verdicts=None, captured_rows=None, sql_fn=None):
     import sys
     import types
 
@@ -703,7 +703,8 @@ def fake_gate_env(monkeypatch, tables, logged_runs, verdicts=None, captured_rows
             mode=lambda m: types.SimpleNamespace(saveAsTable=lambda t: writes.append(f"saveAsTable {t}"))))
     spark = types.SimpleNamespace(table=lambda name: Frame(tables[name], RESULTS_COLUMNS if name == "r" else None),
                                   conf=types.SimpleNamespace(set=lambda *a: None),
-                                  catalog=types.SimpleNamespace(tableExists=lambda name: name in tables), createDataFrame=create)
+                                  catalog=types.SimpleNamespace(tableExists=lambda name: name in tables), createDataFrame=create,
+                                  **({"sql": sql_fn} if sql_fn is not None else {}))
     sql = types.ModuleType("pyspark.sql")
     sql.SparkSession = types.SimpleNamespace(builder=types.SimpleNamespace(getOrCreate=lambda: spark))
     functions = types.ModuleType("pyspark.sql.functions")
