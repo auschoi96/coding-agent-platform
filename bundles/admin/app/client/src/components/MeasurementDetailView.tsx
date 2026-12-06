@@ -24,6 +24,7 @@ import {
   type Tone,
 } from '@/lib/format';
 import { formatSignedPtsOneDecimal, hasMixedBasis } from '@/lib/value-headline';
+import { MCP_REPLAY_SUPPRESSED_FIGURE_TEXT, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import type { MeasurementGroupSummary } from '../../../shared/measurement-group';
 import {
   formatFaithfulnessSetupLine,
@@ -346,6 +347,7 @@ export function MeasurementDetailView({
     (row.suite_role?.trim() ? row.suite_role.trim() : null);
   const canPropose = promotable && (!measurementGroup || measurementGroup.canApprove);
 
+  const suppressReplayEffect = shouldSuppressReplayEffectFigure(row.card_mcp_replay, row.card_incomplete_kinds);
   const headline = verdictHeadline(v.rung);
   const explanation = buildVerdictExplanation({
     rung: v.rung,
@@ -516,13 +518,24 @@ export function MeasurementDetailView({
                 </div>
               )}
             <IntegrityReviewIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
-            <McpReplayPanel cardMcpReplay={row.card_mcp_replay} rung={v.rung} />
+            <McpReplayPanel cardMcpReplay={row.card_mcp_replay} rung={v.rung} verdictLabel={v.label} />
             <h3 className="text-lg font-semibold leading-snug text-foreground">{headline}</h3>
-            <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
+            {!suppressReplayEffect && (
+              <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
+            )}
           </div>
 
           <div className="lg:col-span-6 min-w-0">
-            <MeasurementIntervalFigure ciLow={ciLow} ciHigh={ciHigh} margin={margin} />
+            {suppressReplayEffect ? (
+              <div
+                data-testid="measurement-interval-suppressed"
+                className="rounded-lg border border-border bg-muted/30 p-5 text-xs text-muted-foreground"
+              >
+                {MCP_REPLAY_SUPPRESSED_FIGURE_TEXT}
+              </div>
+            ) : (
+              <MeasurementIntervalFigure ciLow={ciLow} ciHigh={ciHigh} margin={margin} />
+            )}
           </div>
         </div>
       </section>

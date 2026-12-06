@@ -16,25 +16,29 @@ vi.mock('@databricks/appkit-ui/react', () => {
 
 import { McpReplayIncompleteBadge, McpReplayPanel } from './McpReplayPanel';
 
-describe('McpReplayPanel & McpReplayIncompleteBadge (design-E8 v3.9 §1b + 4c 10:13Z)', () => {
+describe('McpReplayPanel & McpReplayIncompleteBadge (design-E8 v3.9 §1b + 4c 10:13Z/10:37Z)', () => {
   it('renders nothing when absent or "none"', () => {
     expect(renderToStaticMarkup(<McpReplayPanel cardMcpReplay={null} rung="safe" />)).toBe('');
     expect(renderToStaticMarkup(<McpReplayPanel cardMcpReplay="none" rung="safe" />)).toBe('');
     expect(renderToStaticMarkup(<McpReplayIncompleteBadge cardMcpReplay={null} rung="incomplete" />)).toBe('');
   });
 
-  it('renders ok replay diagnostics with colon/comma arm names, plain source= with NO trust icon, plain-sentence clean_verdict with NO chip/color, and zero candidate/improved framing', () => {
+  it('renders ok replay diagnostics with derived rates (S4), fractional gap as points (Decision #2), plain source= with plain words & NO trust icon, no rule=v1, plain-sentence clean_verdict, and zero candidate/improved framing', () => {
     const label =
-      'status=ok;rule=v1;source=echo;arms=skill:notes@v2:1/20(0.05),baseline_arm:2/20(0.10);gap=5.0;p=0.500;fail_with_miss=skill:notes@v2:0/1,baseline_arm:1/2;fail_no_miss=skill:notes@v2:3/19,baseline_arm:2/18;clean_tasks=17/20;clean_verdict=better;escape_rows=0';
-    const html = renderToStaticMarkup(<McpReplayPanel cardMcpReplay={label} rung="better" />);
+      'status=ok;rule=v1;source=echo;arms=skill:notes@v2:1/20(0.05),baseline_arm:2/20(0.90);gap=0.12;p=0.500;fail_with_miss=skill:notes@v2:0/1,baseline_arm:1/2;fail_no_miss=skill:notes@v2:3/19,baseline_arm:2/18;clean_tasks=17/20;clean_verdict=better;escape_rows=0';
+    const html = renderToStaticMarkup(<McpReplayPanel cardMcpReplay={label} rung="better" verdictLabel="Better" />);
 
-    // Plain source= with zero SVG/trust icons inside diagnostics block
-    expect(html).toContain('data-testid="mcp-replay-source">source=echo<');
+    // Plain source= with plain words and zero SVG/trust icons; raw rule=v1 omitted
+    expect(html).toContain('source=echo');
+    expect(html).toContain('echoed from the agent&#x27;s own transcript');
+    expect(html).not.toContain('rule=v1');
     expect(html).not.toContain('<svg');
 
-    // Exact neutral arm keys in order, never candidate/current framing, never "improved"
+    // S4: 2/20 renders as 10.0% (never 90.0%); Decision #2: gap=0.12 renders as "12 points"
     expect(html).toContain('skill:notes@v2: 1/20 (5.0%)');
     expect(html).toContain('baseline_arm: 2/20 (10.0%)');
+    expect(html).not.toContain('90.0%');
+    expect(html).toContain('12 points');
     expect(html).toContain('Diagnostic counts only — unmatched rates are not pass or fail.');
     expect(html).not.toMatch(/\bcandidate\b/i);
     expect(html).not.toMatch(/\bimproved\b/i);
@@ -47,32 +51,50 @@ describe('McpReplayPanel & McpReplayIncompleteBadge (design-E8 v3.9 §1b + 4c 10
     expect(html).not.toContain('bg-destructive');
   });
 
-  it('renders divergent Incomplete callout in amber caution tone and HIDES clean_verdict', () => {
-    const label =
-      'status=divergent;rule=v1;source=mixed;arms=a1:1/20(0.05),a2:7/20(0.35);gap=30.0;p=0.008;fail_with_miss=a1:0/1,a2:5/7;fail_no_miss=a1:2/19,a2:1/13;clean_tasks=12/20;clean_verdict=worse;escape_rows=0';
+  it('S1: renders amber Cassette expired callout + badge with 30-day next step on short-form cassette_expired, and hides clean_verdict', () => {
+    const shortExpired = 'status=cassette_expired;rule=v1;source=echo';
     const html = renderToStaticMarkup(
       <>
-        <McpReplayIncompleteBadge cardMcpReplay={label} rung="incomplete" />
-        <McpReplayPanel cardMcpReplay={label} rung="incomplete" />
+        <McpReplayIncompleteBadge cardMcpReplay={shortExpired} rung="incomplete" />
+        <McpReplayPanel cardMcpReplay={shortExpired} rung="incomplete" verdictLabel="Incomplete" />
       </>
     );
 
-    expect(html).toContain('data-testid="mcp-replay-divergent-badge"');
-    expect(html).toContain('data-mcp-replay-severity="caution"');
-    expect(html).toContain('Replay divergence: Incomplete');
-    expect(html).toContain('source=mixed');
-    // Hidden on divergent per 4c 10:13Z rule #2
+    expect(html).toContain('data-testid="mcp-replay-cassette_expired-badge"');
+    expect(html).toContain('Cassette expired');
+    expect(html).toContain('Cassette expired: Incomplete');
+    expect(html).toContain(
+      'The recorded sessions are older than 30 days and were deleted. Record again from fresh sessions, then re-run.'
+    );
     expect(html).not.toContain('data-testid="mcp-replay-clean-verdict"');
-    expect(html).not.toContain('the paired check reads');
   });
 
-  it('renders live_escape as a RISK trust failure with its escape_rows count (stronger than divergent) and HIDES clean_verdict', () => {
-    const label =
-      'status=live_escape;rule=v1;source=gateway_span;arms=a1:0/20(0.0),a2:0/20(0.0);gap=0.0;p=1.0;fail_with_miss=na;fail_no_miss=na;clean_tasks=20/20;clean_verdict=better;escape_rows=4';
+  it('S2: renders explicit mismatch caution callout when Better verdict disagrees with divergent or cassette_expired', () => {
+    const divLabel =
+      'status=divergent;rule=v1;source=mixed;arms=a1:1/20(0.05),a2:7/20(0.35);gap=0.30;p=0.008;fail_with_miss=a1:0/1,a2:5/7;fail_no_miss=a1:2/19,a2:1/13;clean_tasks=12/20;clean_verdict=worse;escape_rows=0';
+    const html = renderToStaticMarkup(<McpReplayPanel cardMcpReplay={divLabel} rung="better" verdictLabel="Better" />);
+    expect(html).toContain('data-testid="mcp-replay-mismatch-callout"');
+    expect(html).toContain('data-mcp-replay-severity="caution"');
+    expect(html).toContain(
+      'This label reports replay divergence, but the verdict reads Better. Don&#x27;t act on the verdict.'
+    );
+    expect(html).not.toContain('data-testid="mcp-replay-clean-verdict"');
+
+    const expHtml = renderToStaticMarkup(
+      <McpReplayPanel cardMcpReplay="status=cassette_expired;rule=v1;source=echo" rung="better" verdictLabel="Better" />
+    );
+    expect(expHtml).toContain('data-testid="mcp-replay-mismatch-callout"');
+    expect(expHtml).toContain(
+      'This label reports an expired replay cassette, but the verdict reads Better. Don&#x27;t act on the verdict.'
+    );
+  });
+
+  it('renders short-form live_escape as a RISK trust failure with escape_rows (stronger than divergent) and hides clean_verdict', () => {
+    const label = 'status=live_escape;rule=v1;source=gateway_span;escape_rows=4';
     const html = renderToStaticMarkup(
       <>
         <McpReplayIncompleteBadge cardMcpReplay={label} rung="incomplete" />
-        <McpReplayPanel cardMcpReplay={label} rung="incomplete" />
+        <McpReplayPanel cardMcpReplay={label} rung="incomplete" verdictLabel="Incomplete" />
       </>
     );
 
@@ -84,11 +106,10 @@ describe('McpReplayPanel & McpReplayIncompleteBadge (design-E8 v3.9 §1b + 4c 10
     expect(html).toContain('Live MCP escape: trust failure (Incomplete)');
     expect(html).toContain('4 live MCP_SERVICE gateway rows');
     expect(html).toContain('source=gateway_span');
-    // Hidden on live_escape per 4c 10:13Z rule #2
     expect(html).not.toContain('data-testid="mcp-replay-clean-verdict"');
   });
 
-  it('never invents uncomputable rates and fails honestly on malformed labels', () => {
+  it('never invents uncomputable rates and renders unreadable labels in neutral grey (not amber)', () => {
     const uncomputable =
       'status=ok;rule=v1;source=echo;arms=a1:0/0(na),a2:0/0(na);gap=na;p=na;fail_with_miss=na;fail_no_miss=na;clean_tasks=na;clean_verdict=na;escape_rows=0';
     const html = renderToStaticMarkup(<McpReplayPanel cardMcpReplay={uncomputable} rung="inconclusive" />);
@@ -98,5 +119,7 @@ describe('McpReplayPanel & McpReplayIncompleteBadge (design-E8 v3.9 §1b + 4c 10
     const malformed = renderToStaticMarkup(<McpReplayPanel cardMcpReplay="corrupt=1" rung="incomplete" />);
     expect(malformed).toContain('data-mcp-replay-state="unreadable"');
     expect(malformed).toContain('MCP replay diagnostics: unreadable');
+    expect(malformed).toContain('border-border bg-muted/40');
+    expect(malformed).not.toContain('border-warning');
   });
 });

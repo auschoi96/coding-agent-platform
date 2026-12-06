@@ -988,7 +988,11 @@ export function EvalsPage() {
                   cardIncompleteKinds={latest.card_incomplete_kinds}
                   rung={latestVerdict.rung}
                 />
-                <McpReplayPanel cardMcpReplay={latest.card_mcp_replay} rung={latestVerdict.rung} />
+                <McpReplayPanel
+                  cardMcpReplay={latest.card_mcp_replay}
+                  rung={latestVerdict.rung}
+                  verdictLabel={latestVerdict.label}
+                />
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
                   {latest.delta !== null && hasMixedBasis(latest.pass_at_1, latest.baseline_pass_at_1, latest.delta) ? (
                     <>

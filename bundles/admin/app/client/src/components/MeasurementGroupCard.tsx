@@ -290,7 +290,12 @@ export function MeasurementGroupCard({
               )}
               {valueChild?.reviewProvenanceRaw && <ReviewProvenancePill provenance={valueChild.reviewProvenanceRaw} />}
               {valueChild?.mcpReplayRaw && (
-                <McpReplayPanel cardMcpReplay={valueChild.mcpReplayRaw} rung={valueChild.rung} compact />
+                <McpReplayPanel
+                  cardMcpReplay={valueChild.mcpReplayRaw}
+                  rung={valueChild.rung}
+                  verdictLabel={valueChild.rungLabel}
+                  compact
+                />
               )}
 
               {valueChild ? (
@@ -439,7 +444,12 @@ export function MeasurementGroupCard({
               )}
               {guardChild?.reviewProvenanceRaw && <ReviewProvenancePill provenance={guardChild.reviewProvenanceRaw} />}
               {guardChild?.mcpReplayRaw && (
-                <McpReplayPanel cardMcpReplay={guardChild.mcpReplayRaw} rung={guardChild.rung} compact />
+                <McpReplayPanel
+                  cardMcpReplay={guardChild.mcpReplayRaw}
+                  rung={guardChild.rung}
+                  verdictLabel={guardChild.rungLabel}
+                  compact
+                />
               )}
 
               {guardChild && (guardChild.rung === 'no_baseline' || guardChild.rung === 'unknown') && (
@@ -515,7 +525,12 @@ export function MeasurementGroupCard({
               )}
               {diagChild?.reviewProvenanceRaw && <ReviewProvenancePill provenance={diagChild.reviewProvenanceRaw} />}
               {diagChild?.mcpReplayRaw && (
-                <McpReplayPanel cardMcpReplay={diagChild.mcpReplayRaw} rung={diagChild.rung} compact />
+                <McpReplayPanel
+                  cardMcpReplay={diagChild.mcpReplayRaw}
+                  rung={diagChild.rung}
+                  verdictLabel={diagChild.rungLabel}
+                  compact
+                />
               )}
               {diagChild && renderChildCostAndTokenNotes(diagChild)}
             </div>

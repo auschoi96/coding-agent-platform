@@ -1,6 +1,6 @@
 import type { DriftCheckSchedule } from '../../../shared/change-types';
 
-import { resolveMcpReplayIncomplete } from '../../../shared/mcp-replay';
+import { hasMcpReplayIncompleteKind, resolveMcpReplayIncomplete } from '../../../shared/mcp-replay';
 
 export type Tone = 'good' | 'bad' | 'warn' | 'neutral';
 
@@ -395,6 +395,15 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
           label: 'Incomplete',
           tone: 'warn',
           tooltip: mcpIncomplete.subtitle,
+          costsMore,
+        });
+      }
+      if (hasMcpReplayIncompleteKind(row.card_incomplete_kinds)) {
+        return attach({
+          rung: 'incomplete',
+          label: 'Incomplete',
+          tone: 'warn',
+          tooltip: 'MCP replay did not produce a usable comparison; this run stays Incomplete.',
           costsMore,
         });
       }

@@ -161,13 +161,13 @@ describe('format', () => {
       label: 'Incomplete',
       tone: 'warn',
     });
-    // MCP replay divergent / live_escape: Incomplete gets its own amber tone (never Better's 'good' or Worse's 'bad')
+    // MCP replay divergent / live_escape / cassette_expired: Incomplete gets its own amber tone (never Better's 'good' or Worse's 'bad')
     expect(
       gateVerdict({
         verdict: 'incomplete',
         card_verdict: 'incomplete',
         card_mcp_replay:
-          'status=divergent;rule=v1;source=echo;arms=a1:1/20(0.05),a2:7/20(0.35);gap=30.0;p=0.008;fail_with_miss=na;fail_no_miss=na;clean_tasks=12/20;clean_verdict=worse;escape_rows=0',
+          'status=divergent;rule=v1;source=echo;arms=a1:1/20(0.05),a2:7/20(0.35);gap=0.30;p=0.008;fail_with_miss=na;fail_no_miss=na;clean_tasks=12/20;clean_verdict=worse;escape_rows=0',
       })
     ).toMatchObject({
       rung: 'incomplete',
@@ -178,8 +178,29 @@ describe('format', () => {
       gateVerdict({
         verdict: 'incomplete',
         card_verdict: 'incomplete',
-        card_mcp_replay:
-          'status=live_escape;rule=v1;source=gateway_span;arms=a1:0/20(0.0),a2:0/20(0.0);gap=0.0;p=1.0;fail_with_miss=na;fail_no_miss=na;clean_tasks=20/20;clean_verdict=better;escape_rows=2',
+        card_mcp_replay: 'status=live_escape;rule=v1;source=gateway_span;escape_rows=2',
+      })
+    ).toMatchObject({
+      rung: 'incomplete',
+      label: 'Incomplete',
+      tone: 'warn',
+    });
+    expect(
+      gateVerdict({
+        verdict: 'incomplete',
+        card_verdict: 'incomplete',
+        card_mcp_replay: 'status=cassette_expired;rule=v1;source=echo',
+      })
+    ).toMatchObject({
+      rung: 'incomplete',
+      label: 'Incomplete',
+      tone: 'warn',
+    });
+    expect(
+      gateVerdict({
+        verdict: 'incomplete',
+        card_verdict: 'incomplete',
+        card_incomplete_kinds: 'mcp_replay_divergent',
       })
     ).toMatchObject({
       rung: 'incomplete',

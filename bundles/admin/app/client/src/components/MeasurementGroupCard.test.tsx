@@ -325,7 +325,7 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
           card_verdict: 'incomplete',
           card_better: 'false',
           card_mcp_replay:
-            'status=divergent;rule=v1;source=mixed;arms=a1:1/20(0.05),a2:7/20(0.35);gap=30.0;p=0.008;fail_with_miss=na;fail_no_miss=na;clean_tasks=12/20;clean_verdict=better;escape_rows=0',
+            'status=divergent;rule=v1;source=mixed;arms=a1:1/20(0.05),a2:7/20(0.35);gap=0.30;p=0.008;fail_with_miss=na;fail_no_miss=na;clean_tasks=12/20;clean_verdict=better;escape_rows=0',
         }),
       ],
     });
@@ -348,8 +348,7 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
           verdict: 'incomplete',
           card_verdict: 'incomplete',
           card_better: 'false',
-          card_mcp_replay:
-            'status=live_escape;rule=v1;source=gateway_span;arms=a1:0/20(0.0),a2:0/20(0.0);gap=0.0;p=1.0;fail_with_miss=na;fail_no_miss=na;clean_tasks=20/20;clean_verdict=worse;escape_rows=3',
+          card_mcp_replay: 'status=live_escape;rule=v1;source=gateway_span;escape_rows=3',
         }),
       ],
     });
@@ -358,5 +357,24 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
     expect(escHtml).toContain('Live MCP escape: trust failure (Incomplete)');
     expect(escHtml).toContain('data-mcp-replay-severity="risk"');
     expect(escHtml).not.toContain('data-testid="mcp-replay-clean-verdict"');
+
+    const expSummary = combineGroupVerdicts({
+      groupId: 'grp-mcp-exp',
+      rows: [
+        makeChild({
+          run_id: 'job-mcp-exp-1',
+          suite_role: 'value',
+          measurement_group_roles: 'value',
+          verdict: 'incomplete',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_mcp_replay: 'status=cassette_expired;rule=v1;source=echo',
+        }),
+      ],
+    });
+    const expHtml = renderToStaticMarkup(<MeasurementGroupCard summary={expSummary} />);
+    expect(expHtml).toContain('Cassette expired: Incomplete');
+    expect(expHtml).toContain('The recorded sessions are older than 30 days and were deleted.');
+    expect(expHtml).not.toContain('data-testid="mcp-replay-clean-verdict"');
   });
 });

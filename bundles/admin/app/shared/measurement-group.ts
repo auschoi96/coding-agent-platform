@@ -423,7 +423,7 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
     rung === 'incomplete' && !hasExpiredIntegrityReview && incompleteKinds.includes('awaiting_integrity_review');
   const reviewProvenanceRaw = safeTrim(row.card_review_provenance) || null;
   const mcpReplayRaw = safeTrim(row.card_mcp_replay) || null;
-  const hasMcpReplayIncomplete = isMcpReplayIncomplete(mcpReplayRaw, rung);
+  const hasMcpReplayIncomplete = isMcpReplayIncomplete(mcpReplayRaw, rung, row.card_incomplete_kinds);
 
   const validTrials = parseOptionalInt(row.valid_trials);
   const excludedTrials = parseOptionalInt(row.excluded_trials);

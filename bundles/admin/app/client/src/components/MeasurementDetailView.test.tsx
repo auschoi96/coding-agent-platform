@@ -300,7 +300,7 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html.toLowerCase()).not.toContain('not measured yet');
   });
 
-  it('design-E8 v3.9 + 4c 10:13Z: renders MCP replay divergence Incomplete explanation, plain source=, hidden clean_verdict, and distinct Incomplete tone', () => {
+  it('design-E8 v3.9 + 4c 10:13Z/10:37Z: renders MCP replay divergence, suppresses effect figure on divergent/live_escape/cassette_expired (S3), and keeps figure on other Incomplete kinds', () => {
     const html = renderToStaticMarkup(
       <MemoryRouter>
         <MeasurementDetailView
@@ -309,7 +309,7 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
             card_verdict: 'incomplete',
             card_better: 'false',
             card_mcp_replay:
-              'status=divergent;rule=v1;source=echo;arms=skill:notes@v2:1/20(0.05),arm_b:7/20(0.35);gap=30.0;p=0.008;fail_with_miss=skill:notes@v2:0/1,arm_b:5/7;fail_no_miss=na;clean_tasks=12/20;clean_verdict=better;escape_rows=0',
+              'status=divergent;rule=v1;source=echo;arms=skill:notes@v2:1/20(0.05),arm_b:7/20(0.35);gap=0.30;p=0.008;fail_with_miss=skill:notes@v2:0/1,arm_b:5/7;fail_no_miss=na;clean_tasks=12/20;clean_verdict=better;escape_rows=0',
           })}
           promotable={false}
           canMeasureAgain
@@ -321,9 +321,64 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     );
     expect(html).toContain('data-testid="mcp-replay-divergent-badge"');
     expect(html).toContain('Replay divergence: Incomplete');
-    expect(html).toContain('data-testid="mcp-replay-source">source=echo<');
+    expect(html).toContain('source=echo');
     expect(html).toContain('skill:notes@v2: 1/20 (5.0%)');
     expect(html).toContain('arm_b: 7/20 (35.0%)');
+    expect(html).toContain('30 points');
     expect(html).not.toContain('data-testid="mcp-replay-clean-verdict"');
+    // S3: effect figure and interval sentence suppressed on divergent
+    expect(html).toContain('data-testid="measurement-interval-suppressed"');
+    expect(html).toContain('Not valid: the replay can&#x27;t be trusted for this run.');
+    expect(html).not.toContain('data-testid="measurement-interval-chart"');
+    expect(html).not.toContain('95% interval spans');
+
+    // S3: effect figure and interval sentence suppressed on short-form cassette_expired and live_escape too
+    for (const label of [
+      'status=cassette_expired;rule=v1;source=echo',
+      'status=live_escape;rule=v1;source=gateway_span;escape_rows=3',
+    ]) {
+      const supHtml = renderToStaticMarkup(
+        <MemoryRouter>
+          <MeasurementDetailView
+            row={makeRow({
+              verdict: 'incomplete',
+              card_verdict: 'incomplete',
+              card_better: 'false',
+              card_mcp_replay: label,
+            })}
+            promotable={false}
+            canMeasureAgain
+            onBack={vi.fn()}
+            onMeasureAgain={vi.fn()}
+            onProposeChange={vi.fn()}
+          />
+        </MemoryRouter>
+      );
+      expect(supHtml).toContain('data-testid="measurement-interval-suppressed"');
+      expect(supHtml).not.toContain('data-testid="measurement-interval-chart"');
+      expect(supHtml).not.toContain('95% interval spans');
+    }
+
+    // Other Incomplete kinds (e.g. trial_gap) keep the effect figure unchanged
+    const otherIncHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_better: 'false',
+            card_incomplete_kinds: 'trial_gap',
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(otherIncHtml).toContain('data-testid="measurement-interval-chart"');
+    expect(otherIncHtml).toContain('95% interval spans');
+    expect(otherIncHtml).not.toContain('data-testid="measurement-interval-suppressed"');
   });
 });

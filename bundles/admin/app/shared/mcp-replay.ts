@@ -1,29 +1,39 @@
 // Structured parser and neutral diagnostic formatter for `harbor_gate_results.labels['card.mcp_replay']`
-// (`design-E8-v3.9.md` §1b + 4c `10:13Z` rules).
+// (`design-E8-v3.9.md` §1b + 4c `10:13Z` & `10:37Z` rulings + owner contract decisions).
 //
-// Exact producer format:
+// Exact producer format (full form for `ok` and `divergent`):
 //   status=<ok|divergent|live_escape|cassette_expired>;rule=v1;source=<gateway_span|echo|mixed>;
-//   arms=<a1>:<miss>/<n>(<rate>),<a2>:<miss>/<n>(<rate>);gap=<pp>;p=<exact_p>;
+//   arms=<a1>:<miss>/<n>(<rate>),<a2>:<miss>/<n>(<rate>);gap=<fraction>;p=<exact_p>;
 //   fail_with_miss=<a1>:<k>/<m>,<a2>:<k>/<m>;fail_no_miss=<a1>:<k>/<m>,<a2>:<k>/<m>;
 //   clean_tasks=<c>/<t>;clean_verdict=<verdict|na>;escape_rows=<n>
 //
+// Per-status required fields (owner 10:37Z decision #3):
+// - `ok` & `divergent`: all fields required.
+// - `live_escape`: `status`, `rule`, `source`, `escape_rows` required; rest optional.
+// - `cassette_expired`: `status`, `rule`, `source` required; rest optional.
+//
 // Invariants:
 // - Arm names may contain `:` and `,` (e.g. `skill:notes@v2`); parse every entry from its right-hand suffix.
-// - Never invents a rate when denominator is 0 or rate is `na` / non-finite.
-// - Never frames setups as candidate vs current/baseline; preserves exact neutral arm keys in producer order.
-// - Diagnostic counts only: never pass/fail, never "improved".
-// - `clean_verdict` renders as a plain sentence (no chip, no color) and is hidden on `divergent` / `live_escape`.
-// - `live_escape` is a trust failure (severity 'risk' with escape_rows count, never softer than `divergent`).
+// - S4: Derive unmatched rate strictly from `<miss>/<n>` counts (ignore parenthesized rate); never invent a rate when n === 0.
+// - Decision #2: `gap` is a fraction in [0, 1] (`gap=0.12` -> "12 points").
+// - S1: `cassette_expired` gets an amber Incomplete callout + badge with next step; `clean_verdict` shows ONLY on `status=ok`.
+// - S2: Non-Incomplete verdict paired with `divergent` / `cassette_expired` / `live_escape` renders an explicit mismatch warning.
+// - S3: `divergent`, `live_escape`, and `cassette_expired` suppress the effect/interval figure.
+// - Unknown `clean_verdict` tokens render as "not shown" (never verbatim, never "improved").
 
 export type McpReplayStatus = 'ok' | 'divergent' | 'live_escape' | 'cassette_expired';
 export type McpReplaySource = 'gateway_span' | 'echo' | 'mixed';
+
+export const MCP_REPLAY_INCOMPLETE_KINDS = ['mcp_replay_divergent', 'mcp_live_escape', 'mcp_cassette_expired'] as const;
+export type McpReplayIncompleteKind = (typeof MCP_REPLAY_INCOMPLETE_KINDS)[number];
+const MCP_REPLAY_INCOMPLETE_KIND_SET: ReadonlySet<string> = new Set(MCP_REPLAY_INCOMPLETE_KINDS);
 
 export interface McpReplayArmStat {
   /** Neutral arm key verbatim from `arms=` (never relabelled as candidate/current). */
   arm: string;
   misses: number;
   total: number;
-  /** Unmatched-call rate as a percentage in [0, 100], or null when uncomputable (`total === 0` or `na`). */
+  /** Unmatched-call rate derived strictly from `misses / total * 100` (S4), or null when `total === 0`. */
   ratePct: number | null;
 }
 
@@ -39,9 +49,9 @@ export interface ParsedMcpReplayLabel {
   rule: string;
   source: McpReplaySource;
   arms: McpReplayArmStat[];
-  /** Arm rate difference in percentage points, or null when `na` / uncomputable. */
-  gapPts: number | null;
-  /** Exact paired p-value in [0, 1], or null when `na` / uncomputable. */
+  /** Arm rate difference as a fraction in [0, 1] (`gap=0.12` -> 12 points), or null when `na` / omitted. */
+  gapFraction: number | null;
+  /** Exact paired p-value in [0, 1], or null when `na` / omitted. */
   pValue: number | null;
   failWithMiss: McpReplayFailSplit[];
   failNoMiss: McpReplayFailSplit[];
@@ -60,13 +70,32 @@ export type McpReplayParseResult = ParsedMcpReplayLabel | UnreadableMcpReplayLab
 
 export const UNREADABLE_MCP_REPLAY_TEXT = 'MCP replay diagnostics: unreadable';
 export const MCP_REPLAY_DIVERGENCE_BADGE = 'Replay divergence';
+export const MCP_REPLAY_CASSETTE_EXPIRED_BADGE = 'Cassette expired';
 export const MCP_REPLAY_DIVERGENCE_TITLE = 'Replay divergence: Incomplete';
 export const MCP_REPLAY_LIVE_ESCAPE_TITLE = 'Live MCP escape: trust failure (Incomplete)';
+export const MCP_REPLAY_CASSETTE_EXPIRED_TITLE = 'Cassette expired: Incomplete';
+export const MCP_REPLAY_CASSETTE_EXPIRED_SUBTITLE =
+  'The recorded sessions are older than 30 days and were deleted. Record again from fresh sessions, then re-run.';
+export const MCP_REPLAY_SUPPRESSED_FIGURE_TEXT = "Not valid: the replay can't be trusted for this run.";
 
 const VALID_STATUSES: ReadonlySet<string> = new Set(['ok', 'divergent', 'live_escape', 'cassette_expired']);
 const VALID_SOURCES: ReadonlySet<string> = new Set(['gateway_span', 'echo', 'mixed']);
 const NON_NEG_INT_RE = /^\d+$/;
 const RATIO_RE = /^(\d+)\/(\d+)$/;
+
+const FULL_REQUIRED_KEYS = [
+  'status',
+  'rule',
+  'source',
+  'arms',
+  'gap',
+  'p',
+  'fail_with_miss',
+  'fail_no_miss',
+  'clean_tasks',
+  'clean_verdict',
+  'escape_rows',
+] as const;
 
 const CLEAN_VERDICT_LABELS: Readonly<Record<string, string>> = {
   better: 'Better',
@@ -79,44 +108,20 @@ const CLEAN_VERDICT_LABELS: Readonly<Record<string, string>> = {
   no_baseline: 'No baseline',
 };
 
-function parseArmRatePct(rawRate: string, misses: number, total: number): number | null {
-  if (total <= 0 || misses > total) return null;
-  const trimmed = rawRate.trim();
-  if (!trimmed || trimmed.toLowerCase() === 'na') return null;
-
-  if (trimmed.endsWith('%')) {
-    const val = Number(trimmed.slice(0, -1).trim());
-    if (!Number.isFinite(val) || val < 0 || val > 100) return null;
-    return val;
-  }
-
-  const val = Number(trimmed);
-  if (!Number.isFinite(val) || val < 0) return null;
-
-  const expectedFrac = misses / total;
-  const expectedPct = expectedFrac * 100;
-  if (val <= 1) {
-    if (Math.abs(val - expectedFrac) <= 0.02 || expectedFrac === 0) {
-      return val * 100;
-    }
-    if (Math.abs(val - expectedPct) <= 0.5) {
-      return val;
-    }
-    return val * 100;
-  }
-  if (val <= 100 && Math.abs(val - expectedPct) <= 1.0) {
-    return val;
-  }
-  return null;
-}
+const SOURCE_PLAIN_WORDS: Readonly<Record<McpReplaySource, string>> = {
+  gateway_span: "recorded from the gateway's tool spans",
+  echo: "echoed from the agent's own transcript",
+  mixed: 'both gateway tool spans and agent transcripts',
+};
 
 /**
  * Right-anchored parser for `arms=<name>:<miss>/<n>(<rate>),...`.
  * Supports arbitrary `:` and `,` inside `<name>` (e.g. `skill:notes@v2` or `a,b:c`).
+ * S4: Derives `ratePct` strictly from `misses / total * 100` (ignores the parenthesized number).
  */
-function parseArms(raw: string | undefined): McpReplayArmStat[] | null {
-  if (!raw || !raw.trim()) return null;
+function parseArms(raw: string): McpReplayArmStat[] | null {
   const src = raw.trim();
+  if (!src) return null;
   const suffixRe = /:(\d+)\/(\d+)\(([^()]+)\)(?=,|$)/g;
   const out: McpReplayArmStat[] = [];
   let cursor = 0;
@@ -130,13 +135,12 @@ function parseArms(raw: string | undefined): McpReplayArmStat[] | null {
     if (!arm) return null;
     const misses = Number(m[1]);
     const total = Number(m[2]);
-    if (!Number.isSafeInteger(misses) || !Number.isSafeInteger(total) || misses < 0 || total < 0) return null;
-    out.push({
-      arm,
-      misses,
-      total,
-      ratePct: parseArmRatePct(m[3], misses, total),
-    });
+    if (!Number.isSafeInteger(misses) || !Number.isSafeInteger(total) || misses < 0 || total < 0 || misses > total) {
+      return null;
+    }
+    // S4: derive strictly from counts; never trust the parenthesized number.
+    const ratePct = total > 0 ? (misses / total) * 100 : null;
+    out.push({ arm, misses, total, ratePct });
     cursor = m.index + m[0].length;
   }
 
@@ -174,13 +178,15 @@ function parseFailSplits(raw: string | undefined): McpReplayFailSplit[] | null {
   return out;
 }
 
-function parseOptionalGapPts(raw: string | undefined): { ok: true; value: number | null } | { ok: false } {
+/**
+ * Decision #2: `gap` is a fraction in [0, 1] (`gap=0.12` means 12 points).
+ */
+function parseOptionalGapFraction(raw: string | undefined): { ok: true; value: number | null } | { ok: false } {
   if (raw === undefined) return { ok: true, value: null };
   const trimmed = raw.trim();
   if (!trimmed || trimmed.toLowerCase() === 'na') return { ok: true, value: null };
-  const cleaned = trimmed.replace(/(?:pp|pts?)$/i, '').trim();
-  const val = Number(cleaned);
-  if (!Number.isFinite(val)) return { ok: false };
+  const val = Number(trimmed);
+  if (!Number.isFinite(val) || val < 0 || val > 1) return { ok: false };
   return { ok: true, value: val };
 }
 
@@ -218,10 +224,13 @@ function parseOptionalEscapeRows(raw: string | undefined): { ok: true; value: nu
 }
 
 /**
- * Parses `harbor_gate_results.labels['card.mcp_replay']`.
+ * Parses `harbor_gate_results.labels['card.mcp_replay']` enforcing per-status required fields
+ * (Decision #3):
+ * - `ok` & `divergent`: all fields required.
+ * - `live_escape`: `status`, `rule`, `source`, `escape_rows` required; rest optional.
+ * - `cassette_expired`: `status`, `rule`, `source` required; rest optional.
  * - Absent, empty, or `"none"` -> `null` (hide display).
- * - Valid producer format -> `{ kind: 'parsed', ... }`.
- * - Any non-empty malformed string -> `{ kind: 'unreadable', text: 'MCP replay diagnostics: unreadable' }`.
+ * - Any missing required field or malformed value -> `{ kind: 'unreadable', text: 'MCP replay diagnostics: unreadable' }`.
  */
 export function parseMcpReplayLabel(raw: string | null | undefined): McpReplayParseResult | null {
   if (typeof raw !== 'string') return null;
@@ -240,17 +249,47 @@ export function parseMcpReplayLabel(raw: string | null | undefined): McpReplayPa
     kv.set(key, val);
   }
 
-  const status = kv.get('status') ?? '';
+  const rawStatus = kv.get('status') ?? '';
   const rule = kv.get('rule') ?? '';
-  const source = kv.get('source') ?? '';
-  if (!VALID_STATUSES.has(status) || !rule || !VALID_SOURCES.has(source)) {
+  const rawSource = kv.get('source') ?? '';
+  if (!VALID_STATUSES.has(rawStatus) || !rule || !VALID_SOURCES.has(rawSource)) {
+    return { kind: 'unreadable', text: UNREADABLE_MCP_REPLAY_TEXT };
+  }
+  const status = rawStatus as McpReplayStatus;
+  const source = rawSource as McpReplaySource;
+
+  // Decision #3: enforce per-status required fields.
+  if (status === 'ok' || status === 'divergent') {
+    for (const reqKey of FULL_REQUIRED_KEYS) {
+      if (!kv.has(reqKey) || !(kv.get(reqKey) ?? '').trim()) {
+        return { kind: 'unreadable', text: UNREADABLE_MCP_REPLAY_TEXT };
+      }
+    }
+  } else if (status === 'live_escape') {
+    const rawEsc = kv.get('escape_rows');
+    if (rawEsc === undefined || !NON_NEG_INT_RE.test(rawEsc)) {
+      return { kind: 'unreadable', text: UNREADABLE_MCP_REPLAY_TEXT };
+    }
+  }
+
+  let arms: McpReplayArmStat[] = [];
+  const rawArms = kv.get('arms');
+  if (rawArms !== undefined) {
+    if (rawArms.toLowerCase() === 'na') {
+      if (status === 'ok' || status === 'divergent') {
+        return { kind: 'unreadable', text: UNREADABLE_MCP_REPLAY_TEXT };
+      }
+      arms = [];
+    } else {
+      const parsedArms = parseArms(rawArms);
+      if (!parsedArms) return { kind: 'unreadable', text: UNREADABLE_MCP_REPLAY_TEXT };
+      arms = parsedArms;
+    }
+  } else if (status === 'ok' || status === 'divergent') {
     return { kind: 'unreadable', text: UNREADABLE_MCP_REPLAY_TEXT };
   }
 
-  const arms = parseArms(kv.get('arms'));
-  if (!arms) return { kind: 'unreadable', text: UNREADABLE_MCP_REPLAY_TEXT };
-
-  const gapRes = parseOptionalGapPts(kv.get('gap'));
+  const gapRes = parseOptionalGapFraction(kv.get('gap'));
   const pRes = parseOptionalPValue(kv.get('p'));
   const failWithMiss = parseFailSplits(kv.get('fail_with_miss'));
   const failNoMiss = parseFailSplits(kv.get('fail_no_miss'));
@@ -272,11 +311,11 @@ export function parseMcpReplayLabel(raw: string | null | undefined): McpReplayPa
 
   return {
     kind: 'parsed',
-    status: status as McpReplayStatus,
+    status,
     rule,
-    source: source as McpReplaySource,
+    source,
     arms,
-    gapPts: gapRes.value,
+    gapFraction: gapRes.value,
     pValue: pRes.value,
     failWithMiss,
     failNoMiss,
@@ -287,7 +326,7 @@ export function parseMcpReplayLabel(raw: string | null | undefined): McpReplayPa
 }
 
 export interface McpReplayIncompleteInfo {
-  status: 'divergent' | 'live_escape';
+  status: 'divergent' | 'live_escape' | 'cassette_expired';
   /** Severity for the replay notice itself: `live_escape` is a trust failure (`risk`), never softer than `divergent` (`caution`). */
   severity: 'caution' | 'risk';
   badgeText: string;
@@ -299,10 +338,11 @@ export interface McpReplayIncompleteInfo {
 
 /**
  * Resolves the Incomplete badge & explanation when `card.mcp_replay` caused an Incomplete verdict
- * (`status=divergent` or `status=live_escape`).
+ * (`status=divergent`, `status=live_escape`, or `status=cassette_expired`).
  * - The Incomplete verdict badge itself keeps its own amber `'warn'` tone (never Better's `'good'` or Worse's `'bad'`).
  * - `live_escape` is a trust failure and displays as a risk (`severity: 'risk'`, `badgeTone: 'bad'`) naming `escape_rows`,
  *   never softer than `divergent`.
+ * - S1: `cassette_expired` renders an amber caution badge + callout with next step.
  */
 export function resolveMcpReplayIncomplete(
   cardMcpReplay: string | null | undefined,
@@ -320,7 +360,19 @@ export function resolveMcpReplayIncomplete(
       badgeText: MCP_REPLAY_DIVERGENCE_BADGE,
       badgeTone: 'warn',
       calloutTitle: MCP_REPLAY_DIVERGENCE_TITLE,
-      subtitle: `Unmatched replayed MCP calls diverged past the frozen threshold (rule=${parsed.rule}). This run stays Incomplete — never Better or Worse — because replay coverage differed between setups.`,
+      subtitle:
+        'Unmatched replayed MCP calls diverged past the frozen threshold. This run stays Incomplete — never Better or Worse — because replay coverage differed between setups.',
+      escapeRows: parsed.escapeRows,
+    };
+  }
+  if (parsed.status === 'cassette_expired') {
+    return {
+      status: 'cassette_expired',
+      severity: 'caution',
+      badgeText: MCP_REPLAY_CASSETTE_EXPIRED_BADGE,
+      badgeTone: 'warn',
+      calloutTitle: MCP_REPLAY_CASSETTE_EXPIRED_TITLE,
+      subtitle: MCP_REPLAY_CASSETTE_EXPIRED_SUBTITLE,
       escapeRows: parsed.escapeRows,
     };
   }
@@ -339,18 +391,101 @@ export function resolveMcpReplayIncomplete(
       badgeText,
       badgeTone: 'bad',
       calloutTitle: MCP_REPLAY_LIVE_ESCAPE_TITLE,
-      subtitle: `Trust failure: ${countPart} ran inside a trial window during replay (rule=${parsed.rule}). Replayed results cannot be trusted, so this run stays Incomplete — never Better or Worse.`,
+      subtitle: `Trust failure: ${countPart} ran inside a trial window during replay. Replayed results cannot be trusted, so this run stays Incomplete — never Better or Worse.`,
       escapeRows: parsed.escapeRows,
     };
   }
   return null;
 }
 
-export function isMcpReplayIncomplete(cardMcpReplay: string | null | undefined, rung?: string | null): boolean {
-  return resolveMcpReplayIncomplete(cardMcpReplay, rung) !== null;
+export interface McpReplayMismatchInfo {
+  status: 'divergent' | 'live_escape' | 'cassette_expired';
+  severity: 'caution' | 'risk';
+  title: string;
+  message: string;
 }
 
-/** Formats one arm's unmatched-call count & rate without inventing a rate when uncomputable. */
+/**
+ * S2 (4c 10:37Z): Detects when `card.mcp_replay` reports a non-`ok` problem status
+ * (`divergent`, `cassette_expired`, or `live_escape`) while the gate verdict does NOT read Incomplete
+ * (e.g. a Better verdict paired with `status=divergent`).
+ */
+export function resolveMcpReplayMismatch(
+  cardMcpReplay: string | null | undefined,
+  rung: string | null | undefined,
+  verdictLabel?: string | null
+): McpReplayMismatchInfo | null {
+  const normRung = (rung ?? '').trim().toLowerCase();
+  if (!normRung || normRung === 'incomplete') return null;
+  const parsed = parseMcpReplayLabel(cardMcpReplay);
+  if (!parsed || parsed.kind !== 'parsed' || parsed.status === 'ok') return null;
+  const shownVerdict = verdictLabel?.trim() || CLEAN_VERDICT_LABELS[normRung] || normRung.replace(/_/g, ' ');
+
+  if (parsed.status === 'live_escape') {
+    const rowsLabel =
+      parsed.escapeRows !== null
+        ? `${parsed.escapeRows} live MCP_SERVICE gateway ${parsed.escapeRows === 1 ? 'row' : 'rows'}`
+        : 'live MCP traffic';
+    return {
+      status: 'live_escape',
+      severity: 'risk',
+      title: 'Trust failure: replay and verdict disagree',
+      message: `This label reports ${rowsLabel} during replay, but the verdict reads ${shownVerdict}. Don't act on the verdict.`,
+    };
+  }
+  if (parsed.status === 'cassette_expired') {
+    return {
+      status: 'cassette_expired',
+      severity: 'caution',
+      title: 'Replay and verdict disagree',
+      message: `This label reports an expired replay cassette, but the verdict reads ${shownVerdict}. Don't act on the verdict.`,
+    };
+  }
+  return {
+    status: 'divergent',
+    severity: 'caution',
+    title: 'Replay and verdict disagree',
+    message: `This label reports replay divergence, but the verdict reads ${shownVerdict}. Don't act on the verdict.`,
+  };
+}
+
+export function hasMcpReplayIncompleteKind(cardIncompleteKinds: string | null | undefined): boolean {
+  if (typeof cardIncompleteKinds !== 'string' || !cardIncompleteKinds.trim()) return false;
+  return cardIncompleteKinds
+    .split(',')
+    .map((k) => k.trim().toLowerCase())
+    .some((k) => MCP_REPLAY_INCOMPLETE_KIND_SET.has(k));
+}
+
+export function isMcpReplayIncomplete(
+  cardMcpReplay: string | null | undefined,
+  rung?: string | null,
+  cardIncompleteKinds?: string | null
+): boolean {
+  if (resolveMcpReplayIncomplete(cardMcpReplay, rung) !== null) return true;
+  if (rung !== undefined && rung !== null && rung.trim().toLowerCase() !== 'incomplete') return false;
+  return hasMcpReplayIncompleteKind(cardIncompleteKinds);
+}
+
+/**
+ * S3 (owner 10:37Z): Suppresses the effect/interval figure on `divergent`, `live_escape`,
+ * and `cassette_expired` runs (either from `card.mcp_replay` status or `card.incomplete_kinds`).
+ */
+export function shouldSuppressReplayEffectFigure(
+  cardMcpReplay: string | null | undefined,
+  cardIncompleteKinds?: string | null
+): boolean {
+  const parsed = parseMcpReplayLabel(cardMcpReplay);
+  if (
+    parsed?.kind === 'parsed' &&
+    (parsed.status === 'divergent' || parsed.status === 'live_escape' || parsed.status === 'cassette_expired')
+  ) {
+    return true;
+  }
+  return hasMcpReplayIncompleteKind(cardIncompleteKinds);
+}
+
+/** Formats one arm's unmatched-call count & derived rate without inventing a rate when uncomputable. */
 export function formatMcpReplayArmStat(stat: McpReplayArmStat): string {
   if (stat.ratePct === null) {
     return `${stat.arm}: ${stat.misses}/${stat.total} (rate not computed)`;
@@ -358,9 +493,13 @@ export function formatMcpReplayArmStat(stat: McpReplayArmStat): string {
   return `${stat.arm}: ${stat.misses}/${stat.total} (${stat.ratePct.toFixed(1)}%)`;
 }
 
-export function formatMcpReplayGap(gapPts: number | null): string {
-  if (gapPts === null || !Number.isFinite(gapPts)) return '—';
-  return `${gapPts.toFixed(1)} pts`;
+/** Decision #2: formats fractional `gap` as points (`0.12` -> `"12 points"`). */
+export function formatMcpReplayGap(gapFraction: number | null): string {
+  if (gapFraction === null || !Number.isFinite(gapFraction)) return '—';
+  const pts = gapFraction * 100;
+  const rounded = Math.round(pts * 10) / 10;
+  const numStr = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+  return `${numStr} ${rounded === 1 ? 'point' : 'points'}`;
 }
 
 export function formatMcpReplayPValue(pValue: number | null): string {
@@ -369,20 +508,25 @@ export function formatMcpReplayPValue(pValue: number | null): string {
   return pValue.toFixed(3);
 }
 
-/** Plain label for `clean_verdict` (never says "improved"). */
+/** Plain description for `source` (optional 4c polish; paired with plain `source=<val>`, zero trust icons). */
+export function formatMcpReplaySourceDescription(source: McpReplaySource): string {
+  return SOURCE_PLAIN_WORDS[source];
+}
+
+/** Plain label for `clean_verdict` (optional 4c polish: unknown tokens render as "not shown", never verbatim or "improved"). */
 export function formatMcpReplayCleanVerdict(raw: string | null): string {
   if (!raw) return '—';
   const key = raw.trim().toLowerCase();
   if (key in CLEAN_VERDICT_LABELS) return CLEAN_VERDICT_LABELS[key];
-  return raw.replace(/_/g, ' ');
+  return 'not shown';
 }
 
 /**
  * Formats `clean_verdict` as a plain diagnostic sentence (no chip, no color).
- * Returns `null` when `status` is `divergent` or `live_escape` (4c 10:13Z rule #2) or when `cleanVerdict` is absent/`na`.
+ * S1: Shown ONLY when `status === 'ok'` (hidden on `divergent`, `live_escape`, and `cassette_expired`).
  */
 export function formatMcpReplayCleanVerdictSentence(parsed: ParsedMcpReplayLabel): string | null {
-  if (parsed.status === 'divergent' || parsed.status === 'live_escape') return null;
+  if (parsed.status !== 'ok') return null;
   if (!parsed.cleanVerdict) return null;
   const label = formatMcpReplayCleanVerdict(parsed.cleanVerdict);
   if (parsed.cleanTasks) {

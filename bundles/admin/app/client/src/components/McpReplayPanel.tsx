@@ -6,13 +6,15 @@ import {
   formatMcpReplayCleanVerdictSentence,
   formatMcpReplayGap,
   formatMcpReplayPValue,
+  formatMcpReplaySourceDescription,
   parseMcpReplayLabel,
   resolveMcpReplayIncomplete,
+  resolveMcpReplayMismatch,
 } from '../../../shared/mcp-replay';
 
 /**
- * Compact badge for `card.mcp_replay` divergence (amber caution) or live escape (risk trust failure,
- * naming `escape_rows` — never softer than divergence).
+ * Compact badge for `card.mcp_replay` divergence / expired cassette (amber caution)
+ * or live escape (risk trust failure naming `escape_rows` — never softer than divergence).
  */
 export function McpReplayIncompleteBadge({
   cardMcpReplay,
@@ -31,22 +33,25 @@ export function McpReplayIncompleteBadge({
 }
 
 /**
- * Diagnostic MCP replay panel for `card.mcp_replay` (`design-E8-v3.9.md` §1b + 4c `10:13Z` rules):
+ * Diagnostic MCP replay panel for `card.mcp_replay` (`design-E8-v3.9.md` §1b + 4c `10:13Z` & `10:37Z` rulings):
  * - Hidden when absent, empty, or `"none"`.
- * - Malformed non-empty labels render a calm unreadable diagnostic line.
- * - `divergent` renders an amber caution Incomplete callout; `live_escape` renders a risk trust-failure
- *   callout with its `escape_rows` count (never softer than `divergent`).
- * - Per-setup unmatched-call rates are strictly diagnostic (never pass or fail, never candidate/current framing).
- * - `clean_verdict` renders as a plain sentence with no chip and no color, and is hidden on `divergent` / `live_escape`.
- * - Displays `source=<gateway_span|echo|mixed>` plainly with NO trust icon.
+ * - Malformed non-empty labels render a calm neutral-grey unreadable diagnostic line.
+ * - S1: `cassette_expired` shows an amber Incomplete callout with the 30-day re-record next step.
+ * - S2: Non-Incomplete verdict paired with `divergent` / `cassette_expired` / `live_escape` shows a mismatch callout.
+ * - `divergent` renders amber caution; `live_escape` renders risk trust failure with `escape_rows` (never softer than `divergent`).
+ * - Per-setup unmatched-call rates are strictly diagnostic (derived from counts, never pass/fail, never candidate/current framing).
+ * - `clean_verdict` renders as a plain sentence with no chip and no color ONLY when `status=ok`.
+ * - Displays `source=<gateway_span|echo|mixed>` plainly with plain words and NO trust icon (raw `rule=` omitted).
  */
 export function McpReplayPanel({
   cardMcpReplay,
   rung,
+  verdictLabel,
   compact = false,
 }: {
   cardMcpReplay: string | null | undefined;
   rung?: string | null;
+  verdictLabel?: string | null;
   compact?: boolean;
 }) {
   const parsed = parseMcpReplayLabel(cardMcpReplay);
@@ -57,7 +62,7 @@ export function McpReplayPanel({
       <div
         data-testid="mcp-replay-panel"
         data-mcp-replay-state="unreadable"
-        className="inline-flex flex-wrap items-center rounded-md border border-warning/45 bg-warning-subtle/60 px-2.5 py-1 text-xs font-medium text-warning-foreground"
+        className="inline-flex flex-wrap items-center rounded-md border border-border bg-muted/40 px-2.5 py-1 text-xs font-medium text-muted-foreground"
       >
         {parsed.text}
       </div>
@@ -65,8 +70,11 @@ export function McpReplayPanel({
   }
 
   const incompleteInfo = resolveMcpReplayIncomplete(cardMcpReplay, rung);
+  const mismatchInfo = resolveMcpReplayMismatch(cardMcpReplay, rung, verdictLabel);
   const cleanVerdictSentence = formatMcpReplayCleanVerdictSentence(parsed);
   const isLiveEscape = parsed.status === 'live_escape';
+  const showMetricsRow =
+    parsed.gapFraction !== null || parsed.pValue !== null || parsed.cleanTasks !== null || parsed.escapeRows !== null;
 
   return (
     <div data-testid="mcp-replay-panel" data-mcp-replay-status={parsed.status} className="space-y-2">
@@ -91,22 +99,25 @@ export function McpReplayPanel({
             <div>{incompleteInfo.subtitle}</div>
           </div>
         </div>
-      ) : isLiveEscape ? (
-        // Defense in depth: even if rung was not passed as 'incomplete', live_escape is always a risk trust failure.
+      ) : mismatchInfo ? (
         <div
-          role="alert"
-          data-testid="mcp-replay-live-escape-risk"
-          data-mcp-replay-severity="risk"
-          className="flex items-start gap-2 rounded-md border border-destructive/45 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          role={mismatchInfo.severity === 'risk' ? 'alert' : 'status'}
+          data-testid="mcp-replay-mismatch-callout"
+          data-mcp-replay-severity={mismatchInfo.severity}
+          className={
+            mismatchInfo.severity === 'risk'
+              ? 'flex items-start gap-2 rounded-md border border-destructive/45 bg-destructive/10 px-3 py-2 text-xs text-destructive'
+              : 'flex items-start gap-2 rounded-md border border-warning/45 bg-warning-subtle/60 px-3 py-2 text-xs text-warning-foreground'
+          }
         >
-          <ShieldAlert className="size-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+          {mismatchInfo.severity === 'risk' ? (
+            <ShieldAlert className="size-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+          ) : (
+            <AlertTriangle className="size-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+          )}
           <div className="space-y-0.5 leading-relaxed">
-            <div className="font-semibold text-foreground">Live MCP escape: trust failure</div>
-            <div>
-              {parsed.escapeRows !== null
-                ? `${parsed.escapeRows} live MCP_SERVICE gateway ${parsed.escapeRows === 1 ? 'row' : 'rows'} occurred during replay.`
-                : 'Live MCP_SERVICE gateway traffic occurred during replay.'}
-            </div>
+            <div className="font-semibold text-foreground">{mismatchInfo.title}</div>
+            <div>{mismatchInfo.message}</div>
           </div>
         </div>
       ) : null}
@@ -119,56 +130,63 @@ export function McpReplayPanel({
       >
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
           <span className="font-medium text-foreground">MCP replay (diagnostic)</span>
-          <span className="font-mono text-foreground" data-testid="mcp-replay-source">
-            source={parsed.source}
+          <span data-testid="mcp-replay-source">
+            <span className="font-mono text-foreground">source={parsed.source}</span> (
+            {formatMcpReplaySourceDescription(parsed.source)})
           </span>
-          <span className="font-mono">rule={escapeInvisibleChars(parsed.rule)}</span>
-          {parsed.status === 'cassette_expired' && (
-            <span className="font-medium text-warning-foreground" data-testid="mcp-replay-cassette-expired">
-              cassette expired
-            </span>
-          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5" data-testid="mcp-replay-arms">
-          <span>Unmatched trials:</span>
-          {parsed.arms.map((arm, idx) => (
-            <span key={`${idx}:${arm.arm}`} className="font-mono text-foreground" data-testid={`mcp-replay-arm-${idx}`}>
-              {escapeInvisibleChars(formatMcpReplayArmStat(arm))}
-            </span>
-          ))}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5" data-testid="mcp-replay-metrics">
-          <span>
-            Gap: <span className="font-mono text-foreground">{formatMcpReplayGap(parsed.gapPts)}</span>
-          </span>
-          <span>
-            Paired p: <span className="font-mono text-foreground">{formatMcpReplayPValue(parsed.pValue)}</span>
-          </span>
-          {parsed.cleanTasks && (
-            <span>
-              Clean tasks:{' '}
-              <span className="font-mono text-foreground">
-                {parsed.cleanTasks.clean}/{parsed.cleanTasks.total}
-              </span>
-            </span>
-          )}
-          {parsed.escapeRows !== null && (
-            <span data-testid="mcp-replay-escape-rows">
-              Live escape rows:{' '}
+        {parsed.arms.length > 0 && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5" data-testid="mcp-replay-arms">
+            <span>Unmatched trials:</span>
+            {parsed.arms.map((arm, idx) => (
               <span
-                className={
-                  parsed.escapeRows > 0 || isLiveEscape
-                    ? 'font-mono font-semibold text-destructive'
-                    : 'font-mono text-foreground'
-                }
+                key={`${idx}:${arm.arm}`}
+                className="font-mono text-foreground"
+                data-testid={`mcp-replay-arm-${idx}`}
               >
-                {parsed.escapeRows}
+                {escapeInvisibleChars(formatMcpReplayArmStat(arm))}
               </span>
-            </span>
-          )}
-        </div>
+            ))}
+          </div>
+        )}
+
+        {showMetricsRow && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5" data-testid="mcp-replay-metrics">
+            {(parsed.gapFraction !== null || parsed.status === 'ok' || parsed.status === 'divergent') && (
+              <span>
+                Gap: <span className="font-mono text-foreground">{formatMcpReplayGap(parsed.gapFraction)}</span>
+              </span>
+            )}
+            {(parsed.pValue !== null || parsed.status === 'ok' || parsed.status === 'divergent') && (
+              <span>
+                Paired p: <span className="font-mono text-foreground">{formatMcpReplayPValue(parsed.pValue)}</span>
+              </span>
+            )}
+            {parsed.cleanTasks && (
+              <span>
+                Clean tasks:{' '}
+                <span className="font-mono text-foreground">
+                  {parsed.cleanTasks.clean}/{parsed.cleanTasks.total}
+                </span>
+              </span>
+            )}
+            {parsed.escapeRows !== null && (
+              <span data-testid="mcp-replay-escape-rows">
+                Live escape rows:{' '}
+                <span
+                  className={
+                    parsed.escapeRows > 0 || isLiveEscape
+                      ? 'font-mono font-semibold text-destructive'
+                      : 'font-mono text-foreground'
+                  }
+                >
+                  {parsed.escapeRows}
+                </span>
+              </span>
+            )}
+          </div>
+        )}
 
         {cleanVerdictSentence && (
           <p className="text-muted-foreground leading-relaxed" data-testid="mcp-replay-clean-verdict">
