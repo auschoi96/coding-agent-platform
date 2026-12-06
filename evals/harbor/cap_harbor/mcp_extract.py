@@ -77,25 +77,42 @@ def is_mutating_tool(tool_name: str) -> bool:
     return bool(_MUTATING_TOOL_RE.search(split_name))
 
 
+# Matches bundles/admin/app/server/input-edits.ts MCP_SERVICE_SLUG_RE / MCP_TOOL_NAME_RE (S-G):
+# plain ASCII identifiers only (rejects U+202E, NUL, non-ASCII look-alikes, ':', '/', leading '-', '..').
+MCP_SERVICE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+MCP_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$")
+MCP_READ_ONLY_TOOL_MAX_LEN = 256
+
+
 def parse_read_only_tools(entries: Iterable[str]) -> set[tuple[str, str]]:
     """Parse suite-owner-declared `mcp_read_only_tools` (`<service-slug>.<tool>`).
 
+    Enforces the app's strict plain-ASCII identifier rule (`MCP_SERVICE_SLUG_RE` + `MCP_TOOL_NAME_RE`,
+    max 256 chars, no whitespace, no `..`, no duplicates after `.` -> `-` normalization).
     Splits on the LAST `.` so both `system-ai-genie_one_mcp.list_tables` and
     `system.ai.genie_one_mcp.list_tables` normalize to `("system-ai-genie_one_mcp", "list_tables")`.
-    Refuses empty parts, embedded whitespace, and duplicate entries.
     """
     parsed: set[tuple[str, str]] = set()
     for raw in entries:
-        if not isinstance(raw, str) or "." not in raw.strip():
+        if not isinstance(raw, str) or not raw.strip():
             raise ValueError(f"mcp_read_only_tools entry must be '<service-slug>.<tool>', got {raw!r}")
-        text = raw.strip()
-        if any(ch.isspace() for ch in text):
+        if raw != raw.strip() or any(ch.isspace() for ch in raw):
             raise ValueError(f"mcp_read_only_tools entry must not contain whitespace, got {raw!r}")
-        srv_raw, tool = text.rsplit(".", 1)
+        if len(raw) > MCP_READ_ONLY_TOOL_MAX_LEN:
+            raise ValueError(f"mcp_read_only_tools entry exceeds {MCP_READ_ONLY_TOOL_MAX_LEN} characters")
+        if "." not in raw:
+            raise ValueError(f"mcp_read_only_tools entry must be '<service-slug>.<tool>', got {raw!r}")
+        srv_raw, tool = raw.rsplit(".", 1)
+        if (
+            ".." in srv_raw
+            or srv_raw.endswith(".")
+            or not MCP_SERVICE_SLUG_RE.fullmatch(srv_raw)
+            or not MCP_TOOL_NAME_RE.fullmatch(tool)
+        ):
+            raise ValueError(
+                f"mcp_read_only_tools entry {raw!r} must be '<service-slug>.<tool>' using plain ASCII identifiers"
+            )
         srv = normalize_mcp_server_name(srv_raw)
-        tool = tool.strip()
-        if not srv or not tool:
-            raise ValueError(f"mcp_read_only_tools entry must have non-empty service and tool, got {raw!r}")
         key = (srv, tool)
         if key in parsed:
             raise ValueError(f"duplicate mcp_read_only_tools entry: {srv}.{tool}")
@@ -354,7 +371,6 @@ def extract_cassette(
         "source": source_label,
         "servers": sorted(servers),
         "requester_types": sorted(requester_types),
-        "requester_allowlist_enforced": True,
         "recordings": recordings,
     }
     serialized = json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"

@@ -178,7 +178,7 @@ def test_extract_cassette_redacts_pii_and_tokens_and_fails_closed_on_secret_scan
     assert "[ssn-redacted]" in text
     doc = json.loads(text)
     assert doc["requester_types"] == ["USER"]
-    assert doc["requester_allowlist_enforced"] is True
+    assert "requester_allowlist_enforced" not in doc
 
     # Failing secret scanner MUST abort before writing any file (fail closed)
     fail_dir = tmp_path / "fail_closed"
@@ -280,17 +280,45 @@ def test_owner_declared_mcp_read_only_tools_allowlist_and_profile_validation(tmp
     with pytest.raises(ValueError, match="duplicate"):
         gate.load_profile(dup_prof)
 
-    # S-G: changes.check_profile rejects typos, whitespace, and duplicates at change-set/draft time
+    # S-G: all 3 Python checks (parse_read_only_tools, changes.check_profile, draft_change) enforce the app's strict ASCII rule
     ops_root = REPO / "ops"
     if str(ops_root) not in sys.path:
         sys.path.insert(0, str(ops_root))
     from cap_kit_ops import changes
+    from cap_harbor import draft_change
 
     assert changes.check_profile({"mcp_read_only_tools": ["system-ai-genie_one_mcp.run_query"]}) == []
-    assert any("'<service-slug>.<tool>'" in p for p in changes.check_profile({"mcp_read_only_tools": ["badtool"]}))
+    adversarial_entries = [
+        "badtool",
+        "svc.tool\u202e",      # U+202E bidi override
+        "svc.tool\x00",        # NUL
+        "svc.t\u043eol",       # Cyrillic look-alike 'о'
+        "a" * 250 + ".tool123",  # > 256 chars
+        "svc:a.tool",          # colon
+        "svc/a.tool",          # slash
+        "-svc.tool",           # leading dash on service
+        "svc.-tool",           # leading dash on tool
+        "svc..a.tool",         # double dot
+        " svc.tool",           # leading space
+    ]
+    for bad in adversarial_entries:
+        with pytest.raises(ValueError):
+            mcp_extract.parse_read_only_tools([bad])
+        assert changes.check_profile({"mcp_read_only_tools": [bad]}), f"changes.check_profile accepted {bad!r}"
+        with pytest.raises(ValueError):
+            draft_change._parse_edit_eval_suite_payload(
+                json.dumps({"suite_name": "mcp-suite", "profile": {"mcp_read_only_tools": [bad]}})
+            )
     assert any("duplicate" in p for p in changes.check_profile({
         "mcp_read_only_tools": ["system.ai.genie_one_mcp.run_query", "system-ai-genie_one_mcp.run_query"],
     }))
+    with pytest.raises(ValueError, match="duplicate"):
+        draft_change._parse_edit_eval_suite_payload(
+            json.dumps({
+                "suite_name": "mcp-suite",
+                "profile": {"mcp_read_only_tools": ["system.ai.genie_one_mcp.run_query", "system-ai-genie_one_mcp.run_query"]},
+            })
+        )
 
 
 def test_mcp_extract_cli_entry_point_reads_view_and_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:

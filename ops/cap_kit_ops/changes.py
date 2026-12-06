@@ -609,6 +609,10 @@ def check_suite(doc, overlay: set[str], release_paths: set[str]) -> list[str]:
     return problems
 
 
+MCP_SERVICE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+MCP_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$")
+
+
 def check_profile(doc) -> list[str]:
     """An overlaid suite profile: only gate.py load_profile's keys, plus draft-time validation of mcp_read_only_tools."""
     if not isinstance(doc, dict):
@@ -621,19 +625,30 @@ def check_profile(doc) -> list[str]:
         else:
             seen: set[tuple[str, str]] = set()
             for idx, entry in enumerate(raw_tools):
-                if not isinstance(entry, str) or "." not in entry.strip():
+                if not isinstance(entry, str) or not entry.strip():
                     problems.append(f"mcp_read_only_tools[{idx}]: must be '<service-slug>.<tool>', got {entry!r}")
                     continue
-                text = entry.strip()
-                if any(ch.isspace() for ch in text):
+                if entry != entry.strip() or any(ch.isspace() for ch in entry):
                     problems.append(f"mcp_read_only_tools[{idx}]: must not contain whitespace, got {entry!r}")
                     continue
-                srv_raw, tool = text.rsplit(".", 1)
-                srv = srv_raw.strip().replace(".", "-")
-                tool = tool.strip()
-                if not srv or not tool:
-                    problems.append(f"mcp_read_only_tools[{idx}]: empty service or tool in {entry!r}")
+                if len(entry) > 256:
+                    problems.append(f"mcp_read_only_tools[{idx}]: exceeds 256 characters")
                     continue
+                if "." not in entry:
+                    problems.append(f"mcp_read_only_tools[{idx}]: must be '<service-slug>.<tool>', got {entry!r}")
+                    continue
+                srv_raw, tool = entry.rsplit(".", 1)
+                if (
+                    ".." in srv_raw
+                    or srv_raw.endswith(".")
+                    or not MCP_SERVICE_SLUG_RE.fullmatch(srv_raw)
+                    or not MCP_TOOL_NAME_RE.fullmatch(tool)
+                ):
+                    problems.append(
+                        f"mcp_read_only_tools[{idx}]: must be '<service-slug>.<tool>' using plain ASCII identifiers, got {entry!r}"
+                    )
+                    continue
+                srv = srv_raw.replace(".", "-")
                 key = (srv, tool)
                 if key in seen:
                     problems.append(f"mcp_read_only_tools[{idx}]: duplicate entry '{srv}.{tool}'")

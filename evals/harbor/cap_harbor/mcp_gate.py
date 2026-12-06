@@ -90,6 +90,7 @@ class TrialReplayRecord:
     replay_active: bool = False
     expired_trial: bool = False
     integrity_mismatch: bool = False
+    gateway_unchecked: bool = False
     replayed_servers: frozenset[str] = frozenset()
 
     @property
@@ -415,43 +416,52 @@ def read_run_replay_records(
         total_calls = stats["total_calls"]
         unmatched_calls = stats["unmatched_calls"]
         integrity_mismatch = False
+        gateway_unchecked = False
         if replay_active and not expired_trial:
             if meta.get("log_present") is False or not stats["exists"] or stats["malformed_lines"] > 0:
                 integrity_mismatch = True
             else:
                 log_multiset: Counter[tuple[str, str, str]] = stats["call_multiset"]
-                # Authoritative comparison against gateway-recorded trial MCP calls when available.
-                if gateway_multisets is not None and trial_id in gateway_multisets:
-                    if log_multiset != gateway_multisets[trial_id]:
-                        integrity_mismatch = True
-                # Authoritative host-side Harbor trajectory multiset + cassette miss computation (4c M-B & S4-1 MUST):
-                # when replay is active, an absent trajectory fails closed (integrity_mismatch=True).
-                if trial_dir is None:
+                # SF-1: One-directional gateway view comparison (span lag can only remove rows from
+                # cap_traces.agent_mcp_calls):
+                # - A call in the view that the log lacks -> real alarm (`integrity_mismatch=True` -> divergent).
+                # - A call in the log that the view lacks, or an empty view -> `gateway_unchecked=True` (`mcp_escape_unchecked`).
+                if gateway_multisets is not None:
+                    if not gateway_multisets or trial_id not in gateway_multisets or not any(gateway_multisets.values()):
+                        gateway_unchecked = True
+                    else:
+                        gw_ms = gateway_multisets[trial_id]
+                        if gw_ms - log_multiset:
+                            integrity_mismatch = True
+                        elif log_multiset - gw_ms:
+                            gateway_unchecked = True
+                # Authoritative host-side Harbor trajectory multiset + cassette miss computation (4c M-B, S4-1, F-1):
+                # when replay is active, absent trajectory, absent cassettes_dir, or missing cassette_sha256 all fail closed.
+                if trial_dir is None or cassettes_dir is None:
                     integrity_mismatch = True
                 else:
                     transcript_multiset = extract_transcript_call_multiset(trial_dir, meta_servers)
-                    if transcript_multiset is None:
+                    cassette_sha = str(meta.get("cassette_sha256") or "").strip() if meta else ""
+                    if transcript_multiset is None or not cassette_sha:
                         integrity_mismatch = True
                     else:
                         if log_multiset != transcript_multiset:
                             integrity_mismatch = True
-                        cassette_sha = str(meta.get("cassette_sha256") or "").strip() if meta else ""
-                        if cassettes_dir is not None and cassette_sha:
-                            if cassette_sha not in cassette_cache:
-                                cassette_cache[cassette_sha] = _load_cassette_keys(cassettes_dir, cassette_sha)
-                            cassette_keys = cassette_cache[cassette_sha]
-                            if cassette_keys is None:
+                        if cassette_sha not in cassette_cache:
+                            cassette_cache[cassette_sha] = _load_cassette_keys(cassettes_dir, cassette_sha)
+                        cassette_keys = cassette_cache[cassette_sha]
+                        if cassette_keys is None:
+                            integrity_mismatch = True
+                        else:
+                            computed_total = sum(transcript_multiset.values())
+                            computed_unmatched = sum(
+                                cnt for key, cnt in transcript_multiset.items() if key not in cassette_keys
+                            )
+                            total_calls = max(total_calls, computed_total)
+                            unmatched_calls = max(unmatched_calls, computed_unmatched)
+                            # Agent-writable log is a cross-check only: forging "matched" on an unrecorded call fails closed.
+                            if stats["unmatched_calls"] != computed_unmatched:
                                 integrity_mismatch = True
-                            else:
-                                computed_total = sum(transcript_multiset.values())
-                                computed_unmatched = sum(
-                                    cnt for key, cnt in transcript_multiset.items() if key not in cassette_keys
-                                )
-                                total_calls = max(total_calls, computed_total)
-                                unmatched_calls = max(unmatched_calls, computed_unmatched)
-                                # Agent-writable log is a cross-check only: forging "matched" on an unrecorded call fails closed.
-                                if stats["unmatched_calls"] != computed_unmatched:
-                                    integrity_mismatch = True
 
         out.append(
             TrialReplayRecord(
@@ -466,6 +476,7 @@ def read_run_replay_records(
                 replay_active=replay_active,
                 expired_trial=expired_trial,
                 integrity_mismatch=integrity_mismatch,
+                gateway_unchecked=gateway_unchecked,
                 replayed_servers=replayed_servers,
             )
         )
@@ -593,8 +604,10 @@ def check_live_mcp_escapes(
       either condition is not met before `deadline` (including when no gateway rows exist).
     """
     end_dt = _to_utc_datetime(window_end)
+    server_slugs = sorted({normalize_mcp_server_name(s) for s in replayed_servers if s and s.strip()})
     if (
         not trials_have_gateway_rows
+        or not server_slugs
         or spark is None
         or not gateway_requests_table
         or not trial_application_id
@@ -614,10 +627,6 @@ def check_live_mcp_escapes(
         if remaining <= 0:
             return None, False
         sleep_fn(min(poll_seconds, remaining))
-
-    server_slugs = sorted({normalize_mcp_server_name(s) for s in replayed_servers if s and s.strip()})
-    if not server_slugs:
-        return 0, True
 
     slug_placeholders = ", ".join(f":srv_{i}" for i in range(len(server_slugs)))
     sql_args: dict[str, Any] = {
@@ -687,6 +696,7 @@ def evaluate_mcp_replay(
     expired_trials = sum(1 for r in all_records if r.expired_trial)
     integrity_mismatches = sum(1 for r in all_records if r.integrity_mismatch)
     any_replay_active = any(r.replay_active for r in all_records)
+    escape_unchecked = bool(escape_unchecked) or any(r.gateway_unchecked for r in all_records)
     escape_n = 0 if escape_rows is None else max(0, int(escape_rows))
     if (
         total_calls == 0

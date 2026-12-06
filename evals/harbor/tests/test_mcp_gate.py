@@ -267,6 +267,7 @@ def test_missing_log_and_transcript_count_mismatch_fail_closed_to_incomplete(tmp
 
     # Case 2: agent truncated the log and appended an invented "matched" line with the SAME total call count (1 vs 1)
     # but different (server, tool, args_sha) -> multiset check catches it (4c note (b))!
+    import hashlib
     from cap_harbor.mcp_replay import canonical_args_sha256, sanitize_value
     from collections import Counter
 
@@ -274,11 +275,33 @@ def test_missing_log_and_transcript_count_mismatch_fail_closed_to_incomplete(tmp
     real_sha = canonical_args_sha256(sanitize_value(real_args))
     forged_sha = canonical_args_sha256(sanitize_value({"sql": "SELECT 999"}))
 
+    cdir = tmp_path / "cassettes"
+    cdir.mkdir()
+    c_doc = {
+        "schema": "cap_mcp_cassette/1",
+        "created_at": "2026-12-06T00:00:00Z",
+        "expires_at": "2099-01-01T00:00:00Z",
+        "source": "gateway_span",
+        "servers": ["system-ai-genie_one_mcp"],
+        "recordings": [
+            {"server": "system-ai-genie_one_mcp", "tool": "list_tables", "args_sha": real_sha, "arguments": real_args, "result": "[]"},
+        ],
+    }
+    c_bytes = (json.dumps(c_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    c_sha = hashlib.sha256(c_bytes).hexdigest()
+    (cdir / f"{c_sha}.json").write_bytes(c_bytes)
+
     t2_dir = tmp_path / run_id / "trial-forged"
     (t2_dir / "verifier").mkdir(parents=True)
     (t2_dir / "agent").mkdir(parents=True)
     (t2_dir / "verifier" / "mcp-replay-meta.json").write_text(
-        json.dumps({"replay_active": True, "source": "gateway_span", "servers": ["system-ai-genie_one_mcp"], "log_present": True}),
+        json.dumps({
+            "replay_active": True,
+            "cassette_sha256": c_sha,
+            "source": "gateway_span",
+            "servers": ["system-ai-genie_one_mcp"],
+            "log_present": True,
+        }),
         encoding="utf-8",
     )
     # Forged 1-line log (same count = 1 as real call, different args_sha)
@@ -302,7 +325,7 @@ def test_missing_log_and_transcript_count_mismatch_fail_closed_to_incomplete(tmp
     )
     row2 = SimpleNamespace(trial_id="tid-2", trial_name="trial-forged", task_name="t2", reward=1.0, reward_valid=True, failure_cause=None)
     # Caught by host-side trajectory multiset even without gateway multiset
-    recs2 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand")
+    recs2 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", cassettes_dir=cdir)
     assert recs2[0].integrity_mismatch is True
     rep2 = mcp_gate.evaluate_mcp_replay(recs2, cand_arm="cand")
     assert rep2 is not None and rep2["status"] == "divergent"
@@ -310,7 +333,7 @@ def test_missing_log_and_transcript_count_mismatch_fail_closed_to_incomplete(tmp
     # Caught by authoritative gateway-recorded multiset AND absent trajectory fails closed (4c S4-1 MUST)
     (t2_dir / "agent" / "trajectory.json").unlink()
     gw_multiset = {"tid-2": Counter({("system-ai-genie_one_mcp", "list_tables", real_sha): 1})}
-    recs2_gw = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_multiset)
+    recs2_gw = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_multiset, cassettes_dir=cdir)
     assert recs2_gw[0].integrity_mismatch is True
     rep2_gw = mcp_gate.evaluate_mcp_replay(recs2_gw, cand_arm="cand")
     assert rep2_gw is not None and rep2_gw["status"] == "divergent"
@@ -326,10 +349,10 @@ def test_missing_log_and_transcript_count_mismatch_fail_closed_to_incomplete(tmp
         }) + "\n",
         encoding="utf-8",
     )
-    recs_no_traj = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_multiset)
+    recs_no_traj = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_multiset, cassettes_dir=cdir)
     assert recs_no_traj[0].integrity_mismatch is True
 
-    # Case 3: matching (server, tool, args_sha) in log, trajectory.json, AND gateway multiset -> clean (ok)
+    # Case 3: matching (server, tool, args_sha) in log, trajectory.json, cassette, AND gateway multiset -> clean (ok)
     (t2_dir / "agent" / "trajectory.json").write_text(
         json.dumps({
             "steps": [
@@ -338,10 +361,78 @@ def test_missing_log_and_transcript_count_mismatch_fail_closed_to_incomplete(tmp
         }),
         encoding="utf-8",
     )
-    recs3 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_multiset)
-    assert recs3[0].integrity_mismatch is False
+    recs3 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_multiset, cassettes_dir=cdir)
+    assert recs3[0].integrity_mismatch is False and recs3[0].gateway_unchecked is False
     rep3 = mcp_gate.evaluate_mcp_replay(recs3, cand_arm="cand")
-    assert rep3 is not None and rep3["status"] == "ok"
+    assert rep3 is not None and rep3["status"] == "ok" and rep3["escape_unchecked"] is False
+
+    # F-1: cassettes_dir is None OR meta missing cassette_sha256 MUST fail closed
+    recs_no_cdir = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", cassettes_dir=None)
+    assert recs_no_cdir[0].integrity_mismatch is True
+    (t2_dir / "verifier" / "mcp-replay-meta.json").write_text(
+        json.dumps({"replay_active": True, "source": "gateway_span", "servers": ["system-ai-genie_one_mcp"], "log_present": True}),
+        encoding="utf-8",
+    )
+    recs_no_sha = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", cassettes_dir=cdir)
+    assert recs_no_sha[0].integrity_mismatch is True
+
+    # Restore valid meta and test SF-1: one-directional gateway view comparison (all 3 cases)
+    (t2_dir / "verifier" / "mcp-replay-meta.json").write_text(
+        json.dumps({
+            "replay_active": True,
+            "cassette_sha256": c_sha,
+            "source": "gateway_span",
+            "servers": ["system-ai-genie_one_mcp"],
+            "log_present": True,
+        }),
+        encoding="utf-8",
+    )
+    # SF-1 case 1: view has a call the log lacks -> divergent (integrity_mismatch=True)
+    gw_extra = {"tid-2": Counter({("system-ai-genie_one_mcp", "list_tables", real_sha): 1, ("system-ai-genie_one_mcp", "hidden_call", forged_sha): 1})}
+    r_sf1 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_extra, cassettes_dir=cdir)
+    assert r_sf1[0].integrity_mismatch is True
+    rep_sf1 = mcp_gate.evaluate_mcp_replay(r_sf1, cand_arm="cand")
+    assert rep_sf1 is not None and rep_sf1["status"] == "divergent"
+
+    # SF-1 case 2: log has a call the view lacks (lagging view has 1 of 2 calls) -> mcp_escape_unchecked, NOT divergent
+    (t2_dir / "verifier" / "mcp-replay.jsonl").write_text(
+        "\n".join(
+            json.dumps({
+                "status": "matched",
+                "response_source": "gateway_span",
+                "server": "system-ai-genie_one_mcp",
+                "tool": "list_tables",
+                "args_sha": real_sha,
+            })
+            for _ in range(2)
+        ) + "\n",
+        encoding="utf-8",
+    )
+    (t2_dir / "agent" / "trajectory.json").write_text(
+        json.dumps({
+            "steps": [
+                {
+                    "tool_calls": [
+                        {"function_name": "mcp__system-ai-genie_one_mcp__list_tables", "arguments": real_args},
+                        {"function_name": "mcp__system-ai-genie_one_mcp__list_tables", "arguments": real_args},
+                    ]
+                },
+            ]
+        }),
+        encoding="utf-8",
+    )
+    gw_lagging = {"tid-2": Counter({("system-ai-genie_one_mcp", "list_tables", real_sha): 1})}
+    r_sf2 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=gw_lagging, cassettes_dir=cdir)
+    assert r_sf2[0].integrity_mismatch is False and r_sf2[0].gateway_unchecked is True
+    rep_sf2 = mcp_gate.evaluate_mcp_replay(r_sf2, cand_arm="cand")
+    assert rep_sf2 is not None and rep_sf2["status"] == "ok" and rep_sf2["escape_unchecked"] is True
+
+    # SF-1 case 3: empty view -> mcp_escape_unchecked, NOT divergent
+    for empty_gw in ({}, {"tid-2": Counter()}):
+        r_sf3 = mcp_gate.read_run_replay_records(tmp_path, run_id, [row2], arm_name="cand", gateway_multisets=empty_gw, cassettes_dir=cdir)
+        assert r_sf3[0].integrity_mismatch is False and r_sf3[0].gateway_unchecked is True
+        rep_sf3 = mcp_gate.evaluate_mcp_replay(r_sf3, cand_arm="cand")
+        assert rep_sf3 is not None and rep_sf3["status"] == "ok" and rep_sf3["escape_unchecked"] is True
 
 
 def test_cassette_expired_trial_reads_incomplete_not_broken() -> None:
@@ -415,7 +506,9 @@ def test_live_escape_watermark_bounded_wait_and_mcp_escape_unchecked() -> None:
     sp_empty = _FakeSpark([None])
     cnt, ok = mcp_gate.check_live_mcp_escapes(
         sp_empty, "cat.cap_obs.gateway_requests", "trial-sp",
-        window_start=t_start, window_end=t_end, deadline=None,
+        window_start=t_start, window_end=t_end,
+        replayed_servers=["system.ai.genie_one_mcp"],
+        deadline=None,
     )
     assert (cnt, ok) == (None, False) and sp_empty.count_queries == 0
 
@@ -431,6 +524,7 @@ def test_live_escape_watermark_bounded_wait_and_mcp_escape_unchecked() -> None:
     cnt2, ok2 = mcp_gate.check_live_mcp_escapes(
         sp_old, "cat.cap_obs.gateway_requests", "trial-sp",
         window_start=t_start, window_end=t_end,
+        replayed_servers=["system.ai.genie_one_mcp"],
         deadline=t_end + timedelta(seconds=60), poll_seconds=60.0,
         now_fn=lambda: now_box[0], sleep_fn=_sleep,
     )
@@ -472,6 +566,29 @@ def test_live_escape_watermark_bounded_wait_and_mcp_escape_unchecked() -> None:
 
     # 4c. S-K: old fail-open `count_live_mcp_escapes` wrapper is removed
     assert not hasattr(mcp_gate, "count_live_mcp_escapes")
+
+    # 4d. F-2: empty replayed_servers MUST return (None, False) with zero COUNT query
+    sp_no_srv = _FakeSpark([t_end + timedelta(minutes=5)], escape_count=0)
+    assert mcp_gate.check_live_mcp_escapes(
+        sp_no_srv, "cat.cap_obs.gateway_requests", "trial-sp",
+        window_start=t_start, window_end=t_end,
+        replayed_servers=[],
+        deadline=None,
+    ) == (None, False) and sp_no_srv.count_queries == 0
+
+
+def test_jobs_yml_pins_mcp_cassettes_dir_on_all_three_gate_tasks() -> None:
+    """F-1: all three Harbor gate tasks in bundles/evals/resources/jobs.yml pass --mcp-cassettes-dir."""
+    import yaml
+
+    repo_root = Path(__file__).resolve().parents[3]
+    cfg = yaml.safe_load((repo_root / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
+    gates = [t for j in cfg["resources"]["jobs"].values() for t in j.get("tasks", []) if t.get("task_key") == "gate"]
+    assert len(gates) == 3
+    for gate_task in gates:
+        params = gate_task["python_wheel_task"]["parameters"]
+        assert params[params.index("--mcp-cassettes-dir") + 1] == "/Volumes/${var.catalog}/cap_evals/mcp_cassettes"
+        assert params[params.index("--mcp-calls-table") + 1] == "${var.catalog}.cap_traces.agent_mcp_calls"
 
     # 5. Unchecked escape forces Incomplete with `mcp_escape_unchecked`, reason text, and escape_rows=na (never Better!)
     rep = mcp_gate.evaluate_mcp_replay(

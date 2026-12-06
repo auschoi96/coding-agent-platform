@@ -2351,10 +2351,13 @@ def judge(a, spark, mlflow, F) -> dict:
         if has_replay_calls:
             starts = [getattr(r, "started_at", None) for r in rows if getattr(r, "started_at", None) is not None]
             ends = [getattr(r, "finished_at", None) for r in rows if getattr(r, "finished_at", None) is not None]
-            all_trials_have_gateway_rows = all(
-                not getattr(r, "session_ids", None) or (getattr(r, "model_requests", None) or 0) > 0
-                for r in rows
-            )
+            # S-J: require gate.py's own landed(r) (gateway_output_tokens >= Harbor output_tokens, not
+            # merely model_requests > 0) alongside the table-wide watermark.
+            # ASSUMPTION: shared ingestion of MCP rows with model rows is assumed (m6 measured model
+            # tokens only; replayed calls never reach the gateway); a deliberate live tools/call trial
+            # must be checked once on live data. Add a 30-minute minimum age only if MCP rows turn out
+            # to lag model rows.
+            all_trials_have_gateway_rows = all(landed(r) for r in rows)
             if getattr(a, "gateway_requests_table", "") and getattr(a, "trial_application_id", "") and starts and ends:
                 escape_rows, checked = check_live_mcp_escapes(
                     spark,
