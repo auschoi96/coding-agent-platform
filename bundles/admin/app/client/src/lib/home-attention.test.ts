@@ -231,5 +231,26 @@ describe('buildHomeAttentionItems (Austin default thresholds, docs/plan.md)', ()
     expect(noEstimateItems[0].detail).toBe('Your answers check whether the graders agree with people.');
     expect(noEstimateItems[0].detail).not.toContain('About');
     expect(noEstimateItems[0].detail).not.toContain('15');
+
+    // Non-member or pre-apply missing cap-reviewers group (isReviewer: false, pendingForViewer: 0, unassignedPending: 0)
+    // -> Home shows nothing and no pending count.
+    const nonReviewerItems = buildHomeAttentionItems({
+      services: [],
+      changes: [],
+      sessions: [],
+      failureClusters: [],
+      driftRows: [],
+      pendingChanges: [],
+      spendCap: null,
+      silentHarnesses: [],
+      reviewSummary: {
+        queue: 'faithfulness-review',
+        isReviewer: false,
+        pendingForViewer: 0,
+        unassignedPending: 0,
+        estimateMinutes: null,
+      },
+    });
+    expect(nonReviewerItems).toHaveLength(0);
   });
 });

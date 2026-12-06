@@ -133,6 +133,7 @@ export function ReviewPage() {
   const [phase, setPhase] = useState<ScreenPhase>('loading');
   const [sitting, setSitting] = useState<ReviewSittingResponse | null>(null);
   const [notReviewerAsk, setNotReviewerAsk] = useState<string>('your Command Center admin');
+  const [notReviewerGroup, setNotReviewerGroup] = useState<string | null>(null);
   const [loadErrorDetail, setLoadErrorDetail] = useState<string | null>(null);
   const [metaUnavailable, setMetaUnavailable] = useState(false);
 
@@ -195,13 +196,18 @@ export function ReviewPage() {
         );
         if (res.status === 403) {
           let ask = 'your Command Center admin';
+          let group: string | null = null;
           try {
             const body = (await res.json()) as Partial<ReviewNotReviewerResponse>;
             if (typeof body.ask === 'string' && body.ask.trim()) ask = body.ask.trim();
+            if (typeof body.reviewersGroup === 'string' && body.reviewersGroup.trim()) {
+              group = body.reviewersGroup.trim();
+            }
           } catch {
             // Keep default contact text
           }
           setNotReviewerAsk(ask);
+          setNotReviewerGroup(group);
           setSitting(null);
           setPhase('not_reviewer');
           return;
@@ -715,7 +721,22 @@ export function ReviewPage() {
         <h1 className="text-xl font-semibold text-foreground">Review</h1>
         <section className="rounded-xl border border-border bg-card p-6 space-y-3">
           <p className="text-sm text-foreground">
-            You aren&apos;t a reviewer for this kit. Ask {escapeInvisibleChars(notReviewerAsk)} to add you.
+            You aren&apos;t a reviewer for this kit. Ask {escapeInvisibleChars(notReviewerAsk)} to add you
+            {notReviewerGroup ? (
+              <>
+                {' '}
+                to <code className="font-mono text-xs">{escapeInvisibleChars(notReviewerGroup)}</code>
+              </>
+            ) : null}
+            .
+          </p>
+          <p className="text-xs text-muted-foreground" data-testid="review-blinding-note">
+            Blind review uses the dedicated reviewers group (
+            <code className="font-mono">
+              {escapeInvisibleChars(notReviewerGroup ?? 'cap-reviewers-<workspace_id>-<env>')}
+            </code>
+            ). Strict blinding needs a reviewers group with no workspace admins, eval readers, or review-key secret
+            owner.
           </p>
           <div>
             <Link to="/" className="text-xs font-medium text-link underline-offset-4 hover:underline">
@@ -832,6 +853,12 @@ export function ReviewPage() {
 
           <p className="text-xs text-muted-foreground" data-testid="review-week-progress">
             This week: {count(sitting.week.done)} of {count(sitting.week.target)} done (team)
+          </p>
+
+          <p className="text-xs text-muted-foreground" data-testid="review-start-blinding-help">
+            Strict blinding needs a dedicated reviewers group (
+            <code className="font-mono">cap-reviewers-&lt;workspace_id&gt;-&lt;env&gt;</code>) with no workspace admins,
+            eval readers, or review-key secret owner.
           </p>
         </section>
       </div>

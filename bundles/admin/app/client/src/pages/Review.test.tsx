@@ -281,6 +281,9 @@ describe('ReviewPage (4-level scale, K1, S2, S3, S4, §4.2, §4.3, §5)', () => 
       expect(dom.container.textContent).toContain('Would you accept each change?');
       expect(dom.container.textContent).toContain('3 reviews, about 15 minutes');
       expect(dom.container.textContent).toContain('This week: 7 of 30 done (team)');
+      expect(findByTestId(dom.container, 'review-start-blinding-help')?.textContent).toContain(
+        'no workspace admins, eval readers, or review-key secret owner'
+      );
 
       // Start sitting
       clickNode(startBtn);
@@ -502,10 +505,44 @@ describe('ReviewPage (4-level scale, K1, S2, S3, S4, §4.2, §4.3, §5)', () => 
       expect(findByTestId(dom1.container, 'review-not-reviewer')?.textContent).toContain(
         "You aren't a reviewer for this kit. Ask ops-admin@example.invalid to add you."
       );
+      expect(findByTestId(dom1.container, 'review-blinding-note')?.textContent).toContain(
+        'cap-reviewers-<workspace_id>-<env>'
+      );
+      expect(findByTestId(dom1.container, 'review-blinding-note')?.textContent).toContain(
+        'no workspace admins, eval readers, or review-key secret owner'
+      );
       expect(dom1.container.textContent).not.toContain('403');
     } finally {
       m1.unmount();
       dom1.cleanup();
+    }
+
+    // 1b. Not a reviewer with explicit reviewersGroup names cap-reviewers-<ws>-<env>
+    globalThis.fetch = vi.fn(() =>
+      Promise.resolve(
+        makeJsonResponse(403, {
+          reason: 'not_reviewer',
+          ask: 'your Command Center admin',
+          reviewersGroup: 'cap-reviewers-123456-kit',
+        })
+      )
+    ) as typeof fetch;
+    const dom1b = installTestDom();
+    const m1b = mountReact(
+      <MemoryRouter initialEntries={['/review']}>
+        <ReviewPage />
+      </MemoryRouter>,
+      dom1b.container
+    );
+    try {
+      await flushMicrotasks();
+      expect(findByTestId(dom1b.container, 'review-not-reviewer')?.textContent).toContain(
+        "You aren't a reviewer for this kit. Ask your Command Center admin to add you to cap-reviewers-123456-kit."
+      );
+      expect(findByTestId(dom1b.container, 'review-blinding-note')?.textContent).toContain('cap-reviewers-123456-kit');
+    } finally {
+      m1b.unmount();
+      dom1b.cleanup();
     }
 
     // 2. Load error with Show details

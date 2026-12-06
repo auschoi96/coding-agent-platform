@@ -196,7 +196,7 @@ export interface ReviewRoutesDeps {
    * In production (`server.ts`), calls `runSqlStatement` on `getExecutionContext().client` outside `asUser`.
    */
   spRunSql?: ReviewSqlRunner;
-  /** Configured UC account group whose members may review (S2; defaults to cap-approvers-<workspaceId>-<target>). */
+  /** Configured UC account group whose members may review (S2; defaults to cap-reviewers-<workspaceId>-<target>). */
   reviewersGroup?: string;
   /** Server-side warning logger for fail-closed item-meta failures. */
   logWarn?: (message: string) => void;
@@ -212,13 +212,13 @@ export interface ReviewEnvConfig extends KitEnv {
 
 const TARGET_ENV_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
-function resolveReviewersGroup(env: ReviewEnvConfig, override?: string): string {
+export function resolveReviewersGroup(env: ReviewEnvConfig, override?: string): string {
   const explicit = override?.trim() || env.reviewersGroup?.trim() || '';
   if (explicit) return explicit;
   const wsId = env.workspaceId?.trim() ?? '';
   const target = env.target?.trim() ?? '';
   if (/^[0-9]+$/.test(wsId) && TARGET_ENV_RE.test(target)) {
-    return `cap-approvers-${wsId}-${target}`;
+    return `cap-reviewers-${wsId}-${target}`;
   }
   return '';
 }
@@ -410,7 +410,11 @@ export function registerReviewRoutes(
       const result = await asUser(req, () => store.loadQueueSnapshot(queue));
       if (!result.ok) {
         if (result.reason === 'not_reviewer') {
-          res.status(403).json({ reason: 'not_reviewer', ask: result.ask });
+          res.status(403).json({
+            reason: 'not_reviewer',
+            ask: result.ask,
+            ...(result.reviewersGroup ? { reviewersGroup: result.reviewersGroup } : {}),
+          });
           return;
         }
         res.status(503).json({ error: result.message, nextAction: 'Retry in a moment.' });
@@ -607,7 +611,11 @@ export function registerReviewRoutes(
       );
       if (!saveResult.ok) {
         if (saveResult.reason === 'not_reviewer') {
-          res.status(403).json({ reason: 'not_reviewer', ask: saveResult.ask });
+          res.status(403).json({
+            reason: 'not_reviewer',
+            ask: saveResult.ask,
+            ...(saveResult.reviewersGroup ? { reviewersGroup: saveResult.reviewersGroup } : {}),
+          });
           return;
         }
         if (saveResult.reason === 'already_answered') {
@@ -677,7 +685,11 @@ export function registerReviewRoutes(
       );
       if (!skipResult.ok) {
         if (skipResult.reason === 'not_reviewer') {
-          res.status(403).json({ reason: 'not_reviewer', ask: skipResult.ask });
+          res.status(403).json({
+            reason: 'not_reviewer',
+            ask: skipResult.ask,
+            ...(skipResult.reviewersGroup ? { reviewersGroup: skipResult.reviewersGroup } : {}),
+          });
           return;
         }
         if (skipResult.reason === 'not_found') {

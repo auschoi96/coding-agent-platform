@@ -22,6 +22,7 @@ import {
   computeReviewEstimate,
   projectBlindReviewItem,
   registerReviewRoutes,
+  resolveReviewersGroup,
   type InternalReviewItem,
 } from './review';
 import { parseSamplingCell } from './review/adapter';
@@ -1108,40 +1109,172 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
     expect(noneSummary.body).not.toHaveProperty('pendingForViewer');
   });
 
-  it('S2: isReviewer checks OBO configured reviewers group membership (not SELECT on tables) and fails closed for non-members & unconfigured group', async () => {
-    const queriedStatements: string[] = [];
-    const { app, invoke } = createMockApp();
-    registerReviewRoutes(app, passthroughAsUser, TEST_ENV, {
+  it('S2: resolveReviewersGroup defaults to cap-reviewers-<ws>-<env>, honors CAP_REVIEWERS_GROUP, and fails closed when unconfigured', () => {
+    expect(resolveReviewersGroup(TEST_ENV)).toBe('cap-reviewers-123456-kit');
+    expect(
+      resolveReviewersGroup({
+        ...kitEnv({
+          CAP_CATALOG: 'test_catalog',
+          CAP_KIT_FOLDER: '/Workspace/kit',
+          CAP_BUNDLE_TARGET: 'prod',
+          CAP_WORKSPACE_ID: '987654',
+          CAP_REVIEWERS_GROUP: ' custom-blind-reviewers ',
+        }),
+        warehouse: 'wh_test_123',
+      })
+    ).toBe('custom-blind-reviewers');
+    expect(resolveReviewersGroup(TEST_ENV, ' override-reviewers ')).toBe('override-reviewers');
+    expect(resolveReviewersGroup({ ...TEST_ENV, workspaceId: undefined, reviewersGroup: undefined })).toBe('');
+  });
+
+  it('S2 + 4c order check: membership checked BEFORE meta — non-member approver or pre-apply missing group gets 403 not_reviewer (never 503) & empty Home summary; confirmed member with failed meta gets 503 "Reviews aren\'t available right now"', async () => {
+    // Path 1: non-member approver (or group does not exist yet before Y apply -> is_account_group_member returns false).
+    // Even if SP meta reader would throw, membership runs FIRST and returns 403 not_reviewer / isReviewer: false (NEVER 503).
+    const nonMemberEvents: string[] = [];
+    const { app: nonMemberApp, invoke: invokeNonMember } = createMockApp();
+    registerReviewRoutes(nonMemberApp, passthroughAsUser, TEST_ENV, {
       runSql: (stmt, params) => {
-        queriedStatements.push(stmt);
         if (stmt.includes('is_account_group_member')) {
-          expect(params).toEqual({ group: 'cap-approvers-123456-kit' });
-          // Caller can SELECT both tables (e.g. eval_readers), but is NOT in reviewersGroup!
-          return Promise.resolve([['reader-only@example.invalid', 'false']]);
+          nonMemberEvents.push('obo:membership');
+          expect(params).toEqual({ group: 'cap-reviewers-123456-kit' });
+          // Approver or eval_reader who is NOT in cap-reviewers-123456-kit (or group does not exist yet)
+          return Promise.resolve([['approver-not-reviewer@example.invalid', 'false']]);
         }
+        nonMemberEvents.push('obo:unexpected-table-read');
         return Promise.resolve([]);
+      },
+      spRunSql: () => {
+        nonMemberEvents.push('sp:meta-should-not-run');
+        return Promise.reject(new Error('SP meta table missing'));
+      },
+    });
+
+    const nonMemberSummary = await invokeNonMember<ReviewSummaryResponse>('GET', '/api/cc/review/summary');
+    expect(nonMemberSummary.status).toBe(200);
+    expect(nonMemberSummary.body.isReviewer).toBe(false);
+    expect(nonMemberSummary.body.pendingForViewer).toBe(0);
+    expect(nonMemberSummary.body.unassignedPending).toBe(0);
+
+    const nonMemberSitting = await invokeNonMember<{ reason?: string; reviewersGroup?: string; error?: string }>(
+      'GET',
+      '/api/cc/review/sitting'
+    );
+    expect(nonMemberSitting.status).toBe(403);
+    expect(nonMemberSitting.body.reason).toBe('not_reviewer');
+    expect(nonMemberSitting.body.reviewersGroup).toBe('cap-reviewers-123456-kit');
+    expect(nonMemberSitting.body.error).toBeUndefined();
+
+    const nonMemberAnswer = await invokeNonMember<{ reason?: string; reviewersGroup?: string }>(
+      'POST',
+      '/api/cc/review/answer',
+      {
+        headers: VALID_ANSWER_HEADERS,
+        body: { sittingId: 'sit_1', itemId: 'item_1', value: 'as_is', secondsOnItem: 10 },
+      }
+    );
+    expect(nonMemberAnswer.status).toBe(403);
+    expect(nonMemberAnswer.body.reason).toBe('not_reviewer');
+    expect(nonMemberAnswer.body.reviewersGroup).toBe('cap-reviewers-123456-kit');
+
+    const nonMemberSkip = await invokeNonMember<{ reason?: string; reviewersGroup?: string }>(
+      'POST',
+      '/api/cc/review/skip',
+      {
+        headers: VALID_SKIP_HEADERS,
+        body: { sittingId: 'sit_1', itemId: 'item_1', reason: 'too_large' },
+      }
+    );
+    expect(nonMemberSkip.status).toBe(403);
+    expect(nonMemberSkip.body.reason).toBe('not_reviewer');
+    expect(nonMemberSkip.body.reviewersGroup).toBe('cap-reviewers-123456-kit');
+
+    // Never touched review/answers tables or SP meta for a non-member
+    expect(nonMemberEvents).toEqual(['obo:membership', 'obo:membership', 'obo:membership', 'obo:membership']);
+
+    // Path 2: confirmed member of cap-reviewers-123456-kit whose SP faithfulness_item_meta read fails -> 503 "Reviews aren't available right now"
+    const memberOrder: string[] = [];
+    const reviewRowInputs = JSON.stringify({
+      sample_key: 'hmac_member_item_1',
+      queue: 'faithfulness-review',
+      repo: 'sample-repo',
+      instruction: 'Add retry helper',
+      diff: '--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1,2 @@\n+pass\n',
+      queued_at: '2026-12-05T08:00:00Z',
+    });
+    const { app: memberApp, invoke: invokeMember } = createMockApp();
+    registerReviewRoutes(memberApp, passthroughAsUser, TEST_ENV, {
+      now: () => Date.parse('2026-12-05T09:00:00Z'),
+      runSql: (stmt, params) => {
+        if (stmt.includes('is_account_group_member')) {
+          memberOrder.push('1:obo:membership');
+          expect(params).toEqual({ group: 'cap-reviewers-123456-kit' });
+          return Promise.resolve([['blind-reviewer@example.invalid', 'true']]);
+        }
+        if (stmt.includes('faithfulness_review')) {
+          memberOrder.push('2:obo:review');
+          return Promise.resolve([['rec_1', reviewRowInputs, null, null, '2026-12-05T08:00:00Z']]);
+        }
+        if (stmt.includes('faithfulness_answers')) {
+          memberOrder.push('2:obo:answers');
+          return Promise.resolve([]);
+        }
+        throw new Error(`Unexpected OBO SQL: ${stmt}`);
+      },
+      spRunSql: () => {
+        memberOrder.push('3:sp:meta-failed');
+        return Promise.reject(new Error('PERMISSION_DENIED on faithfulness_item_meta'));
+      },
+      logWarn: () => {},
+    });
+
+    const memberSitting = await invokeMember<{ reason?: string; error?: string }>('GET', '/api/cc/review/sitting');
+    expect(memberSitting.status).toBe(503);
+    expect(memberSitting.body.reason).toBe('meta_unavailable');
+    expect(memberSitting.body.error).toBe("Reviews aren't available right now");
+    expect(memberOrder[0]).toBe('1:obo:membership');
+    expect(memberOrder[memberOrder.length - 1]).toBe('3:sp:meta-failed');
+
+    const memberSummary = await invokeMember<Record<string, unknown>>('GET', '/api/cc/review/summary');
+    expect(memberSummary.status).toBe(503);
+    expect(memberSummary.body.reason).toBe('meta_unavailable');
+    expect(memberSummary.body.error).toBe("Reviews aren't available right now");
+    expect(memberSummary.body).not.toHaveProperty('pendingForViewer');
+
+    // Explicit CAP_REVIEWERS_GROUP from kitEnv overrides the derived default
+    const customEnv = {
+      ...kitEnv({
+        CAP_CATALOG: 'test_catalog',
+        CAP_KIT_FOLDER: '/Workspace/kit',
+        CAP_BUNDLE_TARGET: 'kit',
+        CAP_WORKSPACE_ID: '123456',
+        CAP_REVIEWERS_GROUP: 'custom-blind-group',
+      }),
+      warehouse: 'wh_test_123',
+    };
+    const seenGroups: string[] = [];
+    const customApp = createMockApp();
+    registerReviewRoutes(customApp.app, passthroughAsUser, customEnv, {
+      runSql: (_stmt, params) => {
+        if (params?.group) seenGroups.push(params.group);
+        return Promise.resolve([['approver@example.invalid', 'false']]);
       },
       spRunSql: () => Promise.resolve([]),
     });
+    const customSitting = await customApp.invoke<{ reason?: string; reviewersGroup?: string }>(
+      'GET',
+      '/api/cc/review/sitting'
+    );
+    expect(customSitting.status).toBe(403);
+    expect(customSitting.body.reason).toBe('not_reviewer');
+    expect(customSitting.body.reviewersGroup).toBe('custom-blind-group');
+    expect(seenGroups).toEqual(['custom-blind-group']);
 
-    const summary = await invoke<ReviewSummaryResponse>('GET', '/api/cc/review/summary');
-    expect(summary.status).toBe(200);
-    expect(summary.body.isReviewer).toBe(false);
-    expect(summary.body.pendingForViewer).toBe(0);
-
-    const sitting = await invoke<{ reason?: string }>('GET', '/api/cc/review/sitting');
-    expect(sitting.status).toBe(403);
-    expect(sitting.body.reason).toBe('not_reviewer');
-
-    // Never even queried faithfulness_review or faithfulness_answers for non-member
-    expect(queriedStatements.every((s) => s.includes('is_account_group_member'))).toBe(true);
-
-    // Unconfigured reviewersGroup (no workspaceId) fails closed
+    // Unconfigured reviewersGroup (no workspaceId and no CAP_REVIEWERS_GROUP) fails closed
     const appNoWs = createMockApp();
     registerReviewRoutes(
       appNoWs.app,
       passthroughAsUser,
-      { ...TEST_ENV, workspaceId: undefined },
+      { ...TEST_ENV, workspaceId: undefined, reviewersGroup: undefined },
       {
         runSql: () => Promise.resolve([['alice@example.invalid', 'true']]),
         spRunSql: () => Promise.resolve([]),

@@ -66,7 +66,7 @@ export type ReviewSqlRunner = (statement: string, params?: Record<string, string
 export interface OboSqlReviewStoreConfig {
   catalog: string;
   warehouse: string;
-  /** Configured UC account group whose members may review (S2; defaults to cap-approvers-<workspaceId>-<env>). */
+  /** Configured UC account group whose members may review (S2; defaults to cap-reviewers-<workspaceId>-<env>). */
   reviewersGroup?: string;
   adminContact?: string;
   apiCall?: ApiCall;
@@ -327,6 +327,15 @@ export class OboSqlReviewStore implements ReviewStore {
     return `${this.catalog}.${FAITHFULNESS_ITEM_META_TABLE}`;
   }
 
+  private notReviewerResult(): { ok: false; reason: 'not_reviewer'; ask: string; reviewersGroup?: string } {
+    return {
+      ok: false,
+      reason: 'not_reviewer',
+      ask: this.adminContact,
+      ...(this.reviewersGroup ? { reviewersGroup: this.reviewersGroup } : {}),
+    };
+  }
+
   /**
    * S2: `isReviewer` means read-only OBO membership in the configured reviewers group
    * (`is_account_group_member(:group)` — same verified OBO pattern as `broker.ts:955-985`,
@@ -500,7 +509,7 @@ ORDER BY created_at ASC`.trim();
     try {
       const { viewerAnsweredBy, isReviewer } = await this.resolveReviewerIdentity();
       if (!viewerAnsweredBy || !isReviewer) {
-        return { ok: false, reason: 'not_reviewer', ask: this.adminContact };
+        return this.notReviewerResult();
       }
 
       const reviewSql = `
@@ -661,7 +670,7 @@ ORDER BY answered_at ASC, answer_id ASC`.trim();
       };
     } catch (err) {
       if (classifyDatabricksError(err) === 'permission_denied') {
-        return { ok: false, reason: 'not_reviewer', ask: this.adminContact };
+        return this.notReviewerResult();
       }
       if (isTableNotFoundError(err)) {
         return { ok: false, reason: 'unavailable', message: 'Review tables are not initialized in this workspace.' };
@@ -678,7 +687,7 @@ ORDER BY answered_at ASC, answer_id ASC`.trim();
     try {
       const { viewerAnsweredBy, isReviewer } = await this.resolveReviewerIdentity();
       if (!viewerAnsweredBy || !isReviewer) {
-        return { ok: false, reason: 'not_reviewer', ask: this.adminContact };
+        return this.notReviewerResult();
       }
 
       const [legacy, existingAnswers] = await Promise.all([
@@ -747,7 +756,7 @@ INSERT INTO ${this.answersTable} (
       return { ok: true, secondReviewStatus: ruleCheck.nextSecondReviewStatus };
     } catch (err) {
       if (classifyDatabricksError(err) === 'permission_denied') {
-        return { ok: false, reason: 'not_reviewer', ask: this.adminContact };
+        return this.notReviewerResult();
       }
       return {
         ok: false,
@@ -761,7 +770,7 @@ INSERT INTO ${this.answersTable} (
     try {
       const { viewerAnsweredBy, isReviewer } = await this.resolveReviewerIdentity();
       if (!viewerAnsweredBy || !isReviewer) {
-        return { ok: false, reason: 'not_reviewer', ask: this.adminContact };
+        return this.notReviewerResult();
       }
 
       const legacy = await this.loadLegacyEventsForSample(input.itemId, input.queue);
@@ -812,7 +821,7 @@ INSERT INTO ${this.answersTable} (
       return { ok: true };
     } catch (err) {
       if (classifyDatabricksError(err) === 'permission_denied') {
-        return { ok: false, reason: 'not_reviewer', ask: this.adminContact };
+        return this.notReviewerResult();
       }
       return {
         ok: false,

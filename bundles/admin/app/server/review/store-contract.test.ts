@@ -146,7 +146,7 @@ function createOboSqlHarness(): ContractHarness {
   const runSql: ReviewSqlRunner = (statement, params = {}) => {
     executedStatements.push(statement);
     if (statement.includes('is_account_group_member')) {
-      expect(params.group).toBe('cap-approvers-123456-kit');
+      expect(params.group).toBe('cap-reviewers-123456-kit');
       return Promise.resolve([[viewer, 'true']]);
     }
     if (permissionDenied) {
@@ -219,7 +219,7 @@ function createOboSqlHarness(): ContractHarness {
   const store = new OboSqlReviewStore({
     catalog: 'prod_cat',
     warehouse: 'wh_evals_001',
-    reviewersGroup: 'cap-approvers-123456-kit',
+    reviewersGroup: 'cap-reviewers-123456-kit',
     adminContact: 'admin@example.invalid',
     runSql,
     spRunSql,
@@ -461,7 +461,7 @@ function runReviewStoreContractSuite(name: string, factory: () => ContractHarnes
       // Non-reviewer maps cleanly to not_reviewer (never raw 403)
       h.setPermissionDenied(true);
       const deniedRead = await h.store.loadQueueSnapshot('faithfulness-review');
-      expect(deniedRead).toEqual({ ok: false, reason: 'not_reviewer', ask: 'admin@example.invalid' });
+      expect(deniedRead).toMatchObject({ ok: false, reason: 'not_reviewer', ask: 'admin@example.invalid' });
       const deniedWrite = await h.store.saveAnswer({
         sittingId: 'sit_x',
         queue: 'faithfulness-review',
@@ -471,10 +471,77 @@ function runReviewStoreContractSuite(name: string, factory: () => ContractHarnes
         note: null,
         secondsOnItem: 10,
       });
-      expect(deniedWrite).toEqual({ ok: false, reason: 'not_reviewer', ask: 'admin@example.invalid' });
+      expect(deniedWrite).toMatchObject({ ok: false, reason: 'not_reviewer', ask: 'admin@example.invalid' });
     });
   });
 }
 
 runReviewStoreContractSuite('InMemoryReviewStore (test-only)', createInMemoryHarness);
 runReviewStoreContractSuite('OboSqlReviewStore (production adapter)', createOboSqlHarness);
+
+describe('OboSqlReviewStore dedicated cap-reviewers group enforcement', () => {
+  it('returns not_reviewer naming cap-reviewers-<ws>-<env> for a non-member approver without reading review tables or SP meta', async () => {
+    const oboStmts: string[] = [];
+    let spCalls = 0;
+    const store = new OboSqlReviewStore({
+      catalog: 'prod_cat',
+      warehouse: 'wh_evals_001',
+      reviewersGroup: 'cap-reviewers-123456-kit',
+      adminContact: 'admin@example.invalid',
+      runSql: (stmt, params = {}) => {
+        oboStmts.push(stmt);
+        if (stmt.includes('is_account_group_member')) {
+          expect(params.group).toBe('cap-reviewers-123456-kit');
+          return Promise.resolve([['approver-only@example.invalid', 'false']]);
+        }
+        throw new Error(`Should not query ${stmt} for non-member`);
+      },
+      spRunSql: () => {
+        spCalls += 1;
+        return Promise.resolve([]);
+      },
+      now: () => FIXED_NOW,
+    });
+
+    const readRes = await store.loadQueueSnapshot('faithfulness-review');
+    expect(readRes).toEqual({
+      ok: false,
+      reason: 'not_reviewer',
+      ask: 'admin@example.invalid',
+      reviewersGroup: 'cap-reviewers-123456-kit',
+    });
+
+    const answerRes = await store.saveAnswer({
+      sittingId: 'sit_1',
+      queue: 'faithfulness-review',
+      itemId: 'sample_key_001',
+      value: 'as_is',
+      reasons: [],
+      note: null,
+      secondsOnItem: 15,
+    });
+    expect(answerRes).toEqual({
+      ok: false,
+      reason: 'not_reviewer',
+      ask: 'admin@example.invalid',
+      reviewersGroup: 'cap-reviewers-123456-kit',
+    });
+
+    const skipRes = await store.saveSkip({
+      sittingId: 'sit_1',
+      queue: 'faithfulness-review',
+      itemId: 'sample_key_001',
+      reason: 'too_large',
+    });
+    expect(skipRes).toEqual({
+      ok: false,
+      reason: 'not_reviewer',
+      ask: 'admin@example.invalid',
+      reviewersGroup: 'cap-reviewers-123456-kit',
+    });
+
+    expect(oboStmts).toHaveLength(3);
+    expect(oboStmts.every((s) => s.includes('is_account_group_member'))).toBe(true);
+    expect(spCalls).toBe(0);
+  });
+});
