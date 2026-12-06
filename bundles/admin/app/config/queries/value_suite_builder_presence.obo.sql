@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Presence and OBO-readability check for optional E7 Value-Suite Builder status tables.
 SELECT table_name
 FROM IDENTIFIER(:catalog || '.information_schema.tables')

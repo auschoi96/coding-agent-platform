@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Aggregate-only per-run named benchmark metric scores from cap_evals.harbor_trials (zero raw prompts/transcripts/PII).
 -- Fails closed on ungated runs (INNER JOIN latest_gate) and excludes invalid/integrity-failed trials,
 -- scan-flagged hacks, gate-recorded/reviewed hacks, and canary-passed runs.

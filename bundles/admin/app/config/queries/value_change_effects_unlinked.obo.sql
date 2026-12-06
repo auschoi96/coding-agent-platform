@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Upgrade-safe companion to value_change_effects.obo.sql used before cap_obs.ci_runs.change_id exists:
 -- returns CAST(NULL AS STRING) for ci_change_id and all linked eval fields, plus 7d pre/post observed human session counts.
 WITH deploys AS (

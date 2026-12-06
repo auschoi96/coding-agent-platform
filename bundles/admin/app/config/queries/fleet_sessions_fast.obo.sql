@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Provisional 7-day agent session summary from cap_obs.gateway_requests (no trace join; expected 2 to 4 s, measured in the proof run).
 -- Matches trace-session semantics: first-request session_date, per-request status_code >= 400 error count, session_date >= current_date() - 7.
 WITH per_session AS (

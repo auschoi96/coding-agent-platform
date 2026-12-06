@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Aggregate-only per-run trial duration percentiles from cap_evals.harbor_trials (zero raw prompts/transcripts/PII).
 SELECT
   run_id,

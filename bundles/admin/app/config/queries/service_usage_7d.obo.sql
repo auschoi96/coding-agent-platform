@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Use of each model service over the last 7 days (cap_obs.gateway_daily) and its list cost (cap_obs.gateway_cost_daily).
 WITH use AS (
   SELECT service_name, sum(requests) AS requests, sum(succeeded) AS succeeded, sum(throttled) AS throttled, sum(denied) AS denied,

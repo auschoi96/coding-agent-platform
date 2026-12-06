@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Latest quality row per from-pr trial in the last 7 days (cap_evals.harbor_quality, report only).
 WITH latest AS (
   SELECT *

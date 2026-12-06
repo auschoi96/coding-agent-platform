@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- What changed, newest first: deploys and applies (cap_obs.ci_runs; a manual run can deploy another branch, shown with its ref) and secrets recorded at mint (cap_obs.secret_expiry).
 -- Edits to the coding-agent config and to grants aren't in the audit log (gap 29); the app adds the config's update_time itself.
 SELECT recorded_at AS at, 'deploy' AS kind, job AS what,

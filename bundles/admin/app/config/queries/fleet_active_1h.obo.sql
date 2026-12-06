@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Active developers and service principals in the last full hour of arrived gateway data (zero trace join, zero prompts).
 -- Gateway usage rows arrive 20 to 25 minutes behind, so INTERVAL 85 MINUTES covers a full 60-minute window ending ~25 min ago.
 SELECT

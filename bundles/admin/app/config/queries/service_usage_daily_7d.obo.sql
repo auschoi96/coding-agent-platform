@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Daily per-service requests, errors, list cost, and unpriced cost-row count over the last 7 completed UTC days (cap_obs.gateway_daily + cap_obs.gateway_cost_daily).
 WITH use AS (
   SELECT event_date, service_name,

@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- The nightly canary's latest gate verdict per harness. The gate appends a row per run; a repaired gate adds a newer one. Only the last 7
 -- days, so a harness whose nightly stopped (Codex, while its evals are paused) drops out instead of showing its last verdict forever. As
 -- shipped only (variant IS NULL): a control or candidate run isn't the canary.
