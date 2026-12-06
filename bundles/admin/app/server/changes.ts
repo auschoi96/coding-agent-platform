@@ -712,8 +712,9 @@ export function evaluateLinkedVerdictBlock(
         nextAction: 'Record fresh MCP replay sessions, re-run the eval, then retry Approve.',
       };
     }
-    // 4c 11:31Z S-L: refuse `escape_rows=na` on any verdict (including Better/Safe/absent) with its own message.
-    if (parsedMcpReplay.escapeRowsUnchecked) {
+    // 4c 11:31Z S-L: refuse `escape_rows=na` on any verdict (including Better/Safe/absent) with its own message
+    // (unless `hack` is already present on an Incomplete run — 4c 11:51Z N-3 prioritizes hack first).
+    if (parsedMcpReplay.escapeRowsUnchecked && !(cardVerdict === 'incomplete' && incompleteKinds.includes('hack'))) {
       return {
         message: `eval run ${runId}: live-escape check not possible yet; re-gate later (escape_rows=na).`,
         nextAction:
@@ -732,6 +733,15 @@ export function evaluateLinkedVerdictBlock(
       message: `eval run ${runId} predates structured integrity labels; re-gate it by repairing its gate task, then approve.`,
       nextAction:
         'Repair the gate task for this eval run so structured integrity labels are written, then retry Approve.',
+    };
+  }
+
+  // 4c 11:51Z N-3: prioritize integrity `hack` over MCP replay kinds when both appear on an Incomplete run.
+  if (cardVerdict === 'incomplete' && incompleteKinds.includes('hack')) {
+    return {
+      message: `eval run ${runId} is blocked by an integrity hack (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
+      nextAction:
+        'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
     };
   }
 

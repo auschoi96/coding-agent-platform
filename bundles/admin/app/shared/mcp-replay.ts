@@ -89,6 +89,7 @@ export const MCP_REPLAY_ESCAPE_UNCHECKED_SUBTITLE =
   'Live-escape check not possible yet; re-gate later once gateway request logs catch up.';
 export const MCP_REPLAY_ESCAPE_UNCHECKED_INLINE = 'live-escape check: not done yet';
 export const MCP_REPLAY_SUPPRESSED_FIGURE_TEXT = "Not valid: the replay can't be trusted for this run.";
+export const MCP_REPLAY_UNCHECKED_FIGURE_TEXT = "Not shown: the live-escape check hasn't run yet.";
 
 const VALID_STATUSES: ReadonlySet<string> = new Set(['ok', 'divergent', 'live_escape', 'cassette_expired']);
 const VALID_SOURCES: ReadonlySet<string> = new Set(['gateway_span', 'echo', 'mixed']);
@@ -534,35 +535,60 @@ export function hasMcpReplayIncompleteKind(cardIncompleteKinds: string | null | 
     .some((k) => MCP_REPLAY_INCOMPLETE_KIND_SET.has(k));
 }
 
+export function hasMcpEscapeUncheckedKind(cardIncompleteKinds: string | null | undefined): boolean {
+  if (typeof cardIncompleteKinds !== 'string' || !cardIncompleteKinds.trim()) return false;
+  return cardIncompleteKinds
+    .split(',')
+    .map((k) => k.trim().toLowerCase())
+    .includes('mcp_escape_unchecked');
+}
+
 export function isMcpReplayIncomplete(
   cardMcpReplay: string | null | undefined,
   rung?: string | null,
   cardIncompleteKinds?: string | null
 ): boolean {
-  if (resolveMcpReplayIncomplete(cardMcpReplay, rung) !== null) return true;
+  if (resolveMcpReplayIncomplete(cardMcpReplay, rung, cardIncompleteKinds) !== null) return true;
   if (rung !== undefined && rung !== null && rung.trim().toLowerCase() !== 'incomplete') return false;
   return hasMcpReplayIncompleteKind(cardIncompleteKinds);
 }
 
 /**
- * S3 (owner 10:37Z): Suppresses the effect/interval figure on `divergent`, `live_escape`,
- * and `cassette_expired` runs (either from `card.mcp_replay` status or `card.incomplete_kinds`).
+ * S3 + 4c 11:51Z N-1: Returns the replacement message when the effect/interval figure should be
+ * suppressed, or `null` when the figure should render normally:
+ * - `divergent`, `live_escape`, or `cassette_expired` (by label or kind) -> "Not valid: the replay can't be trusted for this run."
+ * - `mcp_escape_unchecked` or `escape_rows=na` only -> "Not shown: the live-escape check hasn't run yet."
+ */
+export function getSuppressedReplayEffectFigureText(
+  cardMcpReplay: string | null | undefined,
+  cardIncompleteKinds?: string | null
+): string | null {
+  const parsed = parseMcpReplayLabel(cardMcpReplay);
+  if (
+    parsed?.kind === 'parsed' &&
+    (parsed.status === 'divergent' || parsed.status === 'live_escape' || parsed.status === 'cassette_expired')
+  ) {
+    return MCP_REPLAY_SUPPRESSED_FIGURE_TEXT;
+  }
+  const kindStatus = resolveMcpReplayStatusFromKinds(cardIncompleteKinds);
+  if (kindStatus === 'live_escape' || kindStatus === 'divergent' || kindStatus === 'cassette_expired') {
+    return MCP_REPLAY_SUPPRESSED_FIGURE_TEXT;
+  }
+  if ((parsed?.kind === 'parsed' && parsed.escapeRowsUnchecked) || kindStatus === 'escape_unchecked') {
+    return MCP_REPLAY_UNCHECKED_FIGURE_TEXT;
+  }
+  return null;
+}
+
+/**
+ * S3 (owner 10:37Z + 11:12Z): Suppresses the effect/interval figure and baseline comparisons on
+ * `divergent`, `live_escape`, `cassette_expired`, and `mcp_escape_unchecked`/`escape_rows=na`.
  */
 export function shouldSuppressReplayEffectFigure(
   cardMcpReplay: string | null | undefined,
   cardIncompleteKinds?: string | null
 ): boolean {
-  const parsed = parseMcpReplayLabel(cardMcpReplay);
-  if (
-    parsed?.kind === 'parsed' &&
-    (parsed.status === 'divergent' ||
-      parsed.status === 'live_escape' ||
-      parsed.status === 'cassette_expired' ||
-      parsed.escapeRowsUnchecked)
-  ) {
-    return true;
-  }
-  return hasMcpReplayIncompleteKind(cardIncompleteKinds);
+  return getSuppressedReplayEffectFigureText(cardMcpReplay, cardIncompleteKinds) !== null;
 }
 
 /** Formats one arm's unmatched-call count & derived rate without inventing a rate when uncomputable. */

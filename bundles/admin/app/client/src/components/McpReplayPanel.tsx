@@ -8,6 +8,7 @@ import {
   formatMcpReplayGap,
   formatMcpReplayPValue,
   formatMcpReplaySourceDescription,
+  hasMcpEscapeUncheckedKind,
   parseMcpReplayLabel,
   resolveMcpReplayIncomplete,
   resolveMcpReplayMismatch,
@@ -78,15 +79,19 @@ export function McpReplayPanel({
   }
 
   const resolvedStatus = parsed?.status ?? incompleteInfo?.status ?? mismatchInfo?.status ?? 'divergent';
-  const cleanVerdictSentence = parsed ? formatMcpReplayCleanVerdictSentence(parsed) : null;
   const isLiveEscape = resolvedStatus === 'live_escape';
+  // 4c 11:51Z N-2: when `card.incomplete_kinds` says `mcp_escape_unchecked` (or label has `escape_rows=na`),
+  // never print a numeric "Live escape rows: 0" count alongside the "not done yet" callout.
+  const escapeUnchecked =
+    !isLiveEscape && (Boolean(parsed?.escapeRowsUnchecked) || hasMcpEscapeUncheckedKind(cardIncompleteKinds));
+  const cleanVerdictSentence = parsed && !escapeUnchecked ? formatMcpReplayCleanVerdictSentence(parsed) : null;
   const showMetricsRow =
     parsed !== null &&
     (parsed.gapFraction !== null ||
       parsed.pValue !== null ||
       parsed.cleanTasks !== null ||
       parsed.escapeRows !== null ||
-      parsed.escapeRowsUnchecked);
+      escapeUnchecked);
 
   return (
     <div data-testid="mcp-replay-panel" data-mcp-replay-status={resolvedStatus} className="space-y-2">
@@ -184,7 +189,11 @@ export function McpReplayPanel({
                   </span>
                 </span>
               )}
-              {parsed.escapeRows !== null ? (
+              {escapeUnchecked ? (
+                <span data-testid="mcp-replay-escape-unchecked" className="text-foreground">
+                  {MCP_REPLAY_ESCAPE_UNCHECKED_INLINE}
+                </span>
+              ) : parsed.escapeRows !== null ? (
                 <span data-testid="mcp-replay-escape-rows">
                   Live escape rows:{' '}
                   <span
@@ -196,10 +205,6 @@ export function McpReplayPanel({
                   >
                     {parsed.escapeRows}
                   </span>
-                </span>
-              ) : parsed.escapeRowsUnchecked ? (
-                <span data-testid="mcp-replay-escape-unchecked" className="text-foreground">
-                  {MCP_REPLAY_ESCAPE_UNCHECKED_INLINE}
                 </span>
               ) : null}
             </div>

@@ -367,26 +367,30 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
 
     // 4c 11:04Z #1 & #2: kind-only rows with NO card.mcp_replay label still show the specific callout,
     // suppress the effect figure, and drop "+N pts vs baseline" while keeping plain pass@1 & trial counts
-    const kindCases: Array<{ kind: string; title: string; badgeId: string }> = [
+    const kindCases: Array<{ kind: string; title: string; badgeId: string; expectedSuppressedText: string }> = [
       {
         kind: 'mcp_replay_divergent',
         title: 'Replay divergence: Incomplete',
         badgeId: 'mcp-replay-divergent-badge',
+        expectedSuppressedText: 'Not valid: the replay can&#x27;t be trusted for this run.',
       },
       {
         kind: 'mcp_live_escape',
         title: 'Live MCP escape: trust failure (Incomplete)',
         badgeId: 'mcp-replay-live_escape-badge',
+        expectedSuppressedText: 'Not valid: the replay can&#x27;t be trusted for this run.',
       },
       {
         kind: 'mcp_cassette_expired',
         title: 'Cassette expired: Incomplete',
         badgeId: 'mcp-replay-cassette_expired-badge',
+        expectedSuppressedText: 'Not valid: the replay can&#x27;t be trusted for this run.',
       },
       {
         kind: 'mcp_escape_unchecked',
         title: 'Live-escape check not done yet: Incomplete',
         badgeId: 'mcp-replay-escape_unchecked-badge',
+        expectedSuppressedText: 'Not shown: the live-escape check hasn&#x27;t run yet.',
       },
     ];
     for (const tc of kindCases) {
@@ -411,6 +415,7 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
       expect(kindHtml).toContain(`data-testid="${tc.badgeId}"`);
       expect(kindHtml).toContain(tc.title);
       expect(kindHtml).toContain('data-testid="measurement-interval-suppressed"');
+      expect(kindHtml).toContain(tc.expectedSuppressedText);
       expect(kindHtml).not.toContain('data-testid="measurement-interval-chart"');
       expect(kindHtml).not.toContain('95% interval spans');
       expect(kindHtml).toContain('pass@1 84%');

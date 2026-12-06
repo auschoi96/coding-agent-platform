@@ -24,7 +24,7 @@ import {
   type Tone,
 } from '@/lib/format';
 import { formatSignedPtsOneDecimal, hasMixedBasis } from '@/lib/value-headline';
-import { MCP_REPLAY_SUPPRESSED_FIGURE_TEXT, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
+import { getSuppressedReplayEffectFigureText } from '../../../shared/mcp-replay';
 import type { MeasurementGroupSummary } from '../../../shared/measurement-group';
 import {
   formatFaithfulnessSetupLine,
@@ -347,7 +347,8 @@ export function MeasurementDetailView({
     (row.suite_role?.trim() ? row.suite_role.trim() : null);
   const canPropose = promotable && (!measurementGroup || measurementGroup.canApprove);
 
-  const suppressReplayEffect = shouldSuppressReplayEffectFigure(row.card_mcp_replay, row.card_incomplete_kinds);
+  const suppressedReplayText = getSuppressedReplayEffectFigureText(row.card_mcp_replay, row.card_incomplete_kinds);
+  const suppressReplayEffect = suppressedReplayText !== null;
   const headline = verdictHeadline(v.rung);
   const explanation = buildVerdictExplanation({
     rung: v.rung,
@@ -535,12 +536,12 @@ export function MeasurementDetailView({
           </div>
 
           <div className="lg:col-span-6 min-w-0">
-            {suppressReplayEffect ? (
+            {suppressedReplayText !== null ? (
               <div
                 data-testid="measurement-interval-suppressed"
                 className="rounded-lg border border-border bg-muted/30 p-5 text-xs text-muted-foreground"
               >
-                {MCP_REPLAY_SUPPRESSED_FIGURE_TEXT}
+                {suppressedReplayText}
               </div>
             ) : (
               <MeasurementIntervalFigure ciLow={ciLow} ciHigh={ciHigh} margin={margin} />

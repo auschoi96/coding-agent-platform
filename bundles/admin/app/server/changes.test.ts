@@ -1356,6 +1356,18 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
             })?.message
           ).toContain('live-escape check not possible yet; re-gate later');
 
+          // 4c 11:51Z N-3: integrity `hack` takes precedence over `mcp_escape_unchecked` on an Incomplete run
+          // (both with no label and with `escape_rows=na`)
+          for (const lbl of [null, okEscapeUnchecked]) {
+            expect(
+              evaluateLinkedVerdictBlock('job-mcp', {
+                cardVerdict: 'incomplete',
+                cardIncompleteKinds: 'mcp_escape_unchecked,hack',
+                cardMcpReplay: lbl,
+              })?.message
+            ).toContain('is blocked by an integrity hack');
+          }
+
           // 4c 11:31Z S-L: `status=ok;...;escape_rows=na` parses as valid (NOT "label unreadable"),
           // AND Approve refuses `escape_rows=na` on any non-Incomplete verdict (Better, Safe, absent) with its own message
           for (const v of ['better', 'safe', null] as const) {

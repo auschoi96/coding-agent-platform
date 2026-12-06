@@ -181,6 +181,19 @@ describe('McpReplayPanel & McpReplayIncompleteBadge (design-E8 v3.9 §1b + 4c 10
     expect(unchkWithLabel).not.toContain('Live escape rows: 0');
     expect(unchkWithLabel).not.toContain('data-testid="mcp-replay-clean-verdict"');
 
+    // 4c 11:51Z N-2: when `card_incomplete_kinds` includes `mcp_escape_unchecked`, never print a numeric escape count
+    // even if a synthetic label carries `escape_rows=0`
+    const okWithZero =
+      'status=ok;rule=v1;source=gateway_span;arms=a1:1/20(0.05),a2:1/20(0.05);gap=0.0;p=1.0;fail_with_miss=na;fail_no_miss=na;clean_tasks=18/20;clean_verdict=better;escape_rows=0';
+    const unchkWithZeroLabel = renderToStaticMarkup(
+      <McpReplayPanel cardMcpReplay={okWithZero} cardIncompleteKinds="mcp_escape_unchecked" rung="incomplete" />
+    );
+    expect(unchkWithZeroLabel).toContain('Live-escape check not done yet: Incomplete');
+    expect(unchkWithZeroLabel).toContain('live-escape check: not done yet');
+    expect(unchkWithZeroLabel).not.toContain('data-testid="mcp-replay-escape-rows"');
+    expect(unchkWithZeroLabel).not.toContain('Live escape rows:');
+    expect(unchkWithZeroLabel).not.toContain('data-testid="mcp-replay-clean-verdict"');
+
     // Non-MCP Incomplete kind with no label renders nothing
     expect(
       renderToStaticMarkup(<McpReplayPanel cardMcpReplay={null} cardIncompleteKinds="trial_gap" rung="incomplete" />)
