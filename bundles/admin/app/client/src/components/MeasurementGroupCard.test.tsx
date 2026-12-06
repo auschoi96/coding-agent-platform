@@ -312,4 +312,51 @@ describe('MeasurementGroupCard (E8 v2/v3 §3 UI contract + 19:14Z D1–D8)', () 
     expect(html).toContain('1 expired');
     expect(html).toContain('0 pending');
   });
+
+  it('design-E8 v3.9 + 4c 10:13Z: renders amber Incomplete group tone + MCP replay panel on divergent child, and risk trust failure on live_escape', () => {
+    const divSummary = combineGroupVerdicts({
+      groupId: 'grp-mcp-div',
+      rows: [
+        makeChild({
+          run_id: 'job-mcp-div-1',
+          suite_role: 'value',
+          measurement_group_roles: 'value',
+          verdict: 'incomplete',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_mcp_replay:
+            'status=divergent;rule=v1;source=mixed;arms=a1:1/20(0.05),a2:7/20(0.35);gap=30.0;p=0.008;fail_with_miss=na;fail_no_miss=na;clean_tasks=12/20;clean_verdict=better;escape_rows=0',
+        }),
+      ],
+    });
+    expect(divSummary.status).toBe('incomplete');
+    expect(divSummary.canApprove).toBe(false);
+    const divHtml = renderToStaticMarkup(<MeasurementGroupCard summary={divSummary} />);
+    expect(divHtml).toContain('text-warning-foreground');
+    expect(divHtml).not.toContain('text-destructive');
+    expect(divHtml).toContain('Replay divergence: Incomplete');
+    expect(divHtml).toContain('source=mixed');
+    expect(divHtml).not.toContain('data-testid="mcp-replay-clean-verdict"');
+
+    const escSummary = combineGroupVerdicts({
+      groupId: 'grp-mcp-esc',
+      rows: [
+        makeChild({
+          run_id: 'job-mcp-esc-1',
+          suite_role: 'value',
+          measurement_group_roles: 'value',
+          verdict: 'incomplete',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_mcp_replay:
+            'status=live_escape;rule=v1;source=gateway_span;arms=a1:0/20(0.0),a2:0/20(0.0);gap=0.0;p=1.0;fail_with_miss=na;fail_no_miss=na;clean_tasks=20/20;clean_verdict=worse;escape_rows=3',
+        }),
+      ],
+    });
+    const escHtml = renderToStaticMarkup(<MeasurementGroupCard summary={escSummary} />);
+    expect(escHtml).toContain('Live MCP escape (3 rows)');
+    expect(escHtml).toContain('Live MCP escape: trust failure (Incomplete)');
+    expect(escHtml).toContain('data-mcp-replay-severity="risk"');
+    expect(escHtml).not.toContain('data-testid="mcp-replay-clean-verdict"');
+  });
 });

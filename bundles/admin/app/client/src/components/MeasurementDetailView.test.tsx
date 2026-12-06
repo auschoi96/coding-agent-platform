@@ -299,4 +299,31 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).toContain('the review key isn&#x27;t set up');
     expect(html.toLowerCase()).not.toContain('not measured yet');
   });
+
+  it('design-E8 v3.9 + 4c 10:13Z: renders MCP replay divergence Incomplete explanation, plain source=, hidden clean_verdict, and distinct Incomplete tone', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_better: 'false',
+            card_mcp_replay:
+              'status=divergent;rule=v1;source=echo;arms=skill:notes@v2:1/20(0.05),arm_b:7/20(0.35);gap=30.0;p=0.008;fail_with_miss=skill:notes@v2:0/1,arm_b:5/7;fail_no_miss=na;clean_tasks=12/20;clean_verdict=better;escape_rows=0',
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(html).toContain('data-testid="mcp-replay-divergent-badge"');
+    expect(html).toContain('Replay divergence: Incomplete');
+    expect(html).toContain('data-testid="mcp-replay-source">source=echo<');
+    expect(html).toContain('skill:notes@v2: 1/20 (5.0%)');
+    expect(html).toContain('arm_b: 7/20 (35.0%)');
+    expect(html).not.toContain('data-testid="mcp-replay-clean-verdict"');
+  });
 });

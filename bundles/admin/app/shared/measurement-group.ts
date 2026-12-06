@@ -12,6 +12,8 @@
 //   card.broken_kinds is present, non-empty, and every entry is `stable_task`; diagnostic never feeds Value.
 // - Units strictly in points (never `%`) for Δ and 95% intervals.
 
+import { isMcpReplayIncomplete } from './mcp-replay';
+
 export type MeasurementSuiteRole = 'value' | 'guard' | 'diagnostic';
 export type MeasurementLaunchMode = 'measure_first' | 'on_change' | 'unknown';
 export type PreRegisteredClaim = 'better' | 'safe';
@@ -55,6 +57,7 @@ export interface MeasurementGroupChildRow {
   card_broken_kinds?: string | null;
   card_incomplete_kinds?: string | null;
   card_review_provenance?: string | null;
+  card_mcp_replay?: string | null;
   card_tie_kind?: string | null;
   card_tie_task?: string | null;
   card_tie_score?: string | null;
@@ -96,7 +99,9 @@ export interface MeasurementChildSummary {
   incompleteKinds: string[];
   hasExpiredIntegrityReview: boolean;
   hasAwaitingIntegrityReview: boolean;
+  hasMcpReplayIncomplete: boolean;
   reviewProvenanceRaw: string | null;
+  mcpReplayRaw: string | null;
   reasons: string[];
   delta: number | null;
   ciLow: number | null;
@@ -417,6 +422,8 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
   const hasAwaitingIntegrityReview =
     rung === 'incomplete' && !hasExpiredIntegrityReview && incompleteKinds.includes('awaiting_integrity_review');
   const reviewProvenanceRaw = safeTrim(row.card_review_provenance) || null;
+  const mcpReplayRaw = safeTrim(row.card_mcp_replay) || null;
+  const hasMcpReplayIncomplete = isMcpReplayIncomplete(mcpReplayRaw, rung);
 
   const validTrials = parseOptionalInt(row.valid_trials);
   const excludedTrials = parseOptionalInt(row.excluded_trials);
@@ -455,7 +462,9 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
     incompleteKinds,
     hasExpiredIntegrityReview,
     hasAwaitingIntegrityReview,
+    hasMcpReplayIncomplete,
     reviewProvenanceRaw,
+    mcpReplayRaw,
     reasons,
     delta: parseOptionalNumber(row.delta),
     ciLow: parseOptionalNumber(row.ci_low),

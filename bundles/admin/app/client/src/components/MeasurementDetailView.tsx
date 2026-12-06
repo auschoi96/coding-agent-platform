@@ -3,6 +3,7 @@ import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, Award, FlaskConical } from 'lucide-react';
 import { KitStat, KitStatStrip } from '@/components/kit';
 import { StatusBadge } from '@/components/ui';
+import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import {
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
@@ -60,6 +61,7 @@ export interface MeasurementDetailRow {
   card_broken_kinds?: string | null;
   card_incomplete_kinds?: string | null;
   card_review_provenance?: string | null;
+  card_mcp_replay?: string | null;
   card_faithfulness?: string | null;
   card_comparison?: string | null;
   card_arm?: string | null;
@@ -129,11 +131,19 @@ function buildGroupLeadSummary(group: MeasurementGroupSummary): {
         detail = group.blockingReasons[0];
       }
       break;
-    case 'incomplete':
+    case 'incomplete': {
       statusLabel = 'Incomplete';
-      tone = 'bad';
+      const hasDistinctIncompleteTone =
+        !group.partialLaunchNotice &&
+        group.children.some(
+          (c) =>
+            c.rung === 'incomplete' &&
+            (c.hasExpiredIntegrityReview || c.hasAwaitingIntegrityReview || c.hasMcpReplayIncomplete)
+        );
+      tone = hasDistinctIncompleteTone ? 'warn' : 'bad';
       detail = group.partialLaunchNotice ?? 'incomplete child suite';
       break;
+    }
     case 'running':
       statusLabel = 'Waiting';
       tone = 'neutral';
@@ -439,6 +449,7 @@ export function MeasurementDetailView({
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
               <IntegrityReviewIncompleteBadge cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+              <McpReplayIncompleteBadge cardMcpReplay={row.card_mcp_replay} rung={v.rung} />
               {v.rung === 'safe' && (
                 <Badge variant="outline" className="text-xs">
                   Not a proven gain
@@ -505,6 +516,7 @@ export function MeasurementDetailView({
                 </div>
               )}
             <IntegrityReviewIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+            <McpReplayPanel cardMcpReplay={row.card_mcp_replay} rung={v.rung} />
             <h3 className="text-lg font-semibold leading-snug text-foreground">{headline}</h3>
             <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
           </div>

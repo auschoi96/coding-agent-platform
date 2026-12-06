@@ -1,5 +1,7 @@
 import type { DriftCheckSchedule } from '../../../shared/change-types';
 
+import { resolveMcpReplayIncomplete } from '../../../shared/mcp-replay';
+
 export type Tone = 'good' | 'bad' | 'warn' | 'neutral';
 
 export const n = (v: unknown): number | null => {
@@ -215,6 +217,7 @@ export interface GateVerdictInput {
   card_costs_more?: string | null;
   card_margin?: string | null;
   card_incomplete_kinds?: string | null;
+  card_mcp_replay?: string | null;
 }
 
 export interface GateVerdictDisplay {
@@ -382,6 +385,16 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
           label: 'Incomplete',
           tone: 'warn',
           tooltip: 'Awaiting integrity review before this run can be judged or approved.',
+          costsMore,
+        });
+      }
+      const mcpIncomplete = resolveMcpReplayIncomplete(row.card_mcp_replay, rawRung);
+      if (mcpIncomplete) {
+        return attach({
+          rung: 'incomplete',
+          label: 'Incomplete',
+          tone: 'warn',
+          tooltip: mcpIncomplete.subtitle,
           costsMore,
         });
       }

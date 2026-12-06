@@ -1,6 +1,7 @@
 import { Alert, AlertDescription, Badge, Card, CardContent, CardHeader, CardTitle } from '@databricks/appkit-ui/react';
 import { AlertTriangle, CheckCircle2, Clock, FlaskConical, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
+import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import {
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
@@ -52,7 +53,10 @@ function groupHeaderMeta(
 }
 
 function childRungTone(child: MeasurementChildSummary): Tone {
-  if (child.rung === 'incomplete' && (child.hasExpiredIntegrityReview || child.hasAwaitingIntegrityReview)) {
+  if (
+    child.rung === 'incomplete' &&
+    (child.hasExpiredIntegrityReview || child.hasAwaitingIntegrityReview || child.hasMcpReplayIncomplete)
+  ) {
     return 'warn';
   }
   if (child.rung === 'better' || child.rung === 'safe') return 'good';
@@ -111,7 +115,9 @@ export function MeasurementGroupCard({
   const hasIntegrityReviewIncomplete =
     !summary.partialLaunchNotice &&
     summary.children.some(
-      (c) => c.rung === 'incomplete' && (c.hasExpiredIntegrityReview || c.hasAwaitingIntegrityReview)
+      (c) =>
+        c.rung === 'incomplete' &&
+        (c.hasExpiredIntegrityReview || c.hasAwaitingIntegrityReview || c.hasMcpReplayIncomplete)
     );
   const header = groupHeaderMeta(summary.status, hasIntegrityReviewIncomplete);
   const validShareChips = summary.children.map((c) => formatValidTrialShare(c)).filter((s): s is string => s !== null);
@@ -259,6 +265,7 @@ export function MeasurementGroupCard({
                         cardIncompleteKinds={valueChild.incompleteKinds.join(',')}
                         rung={valueChild.rung}
                       />
+                      <McpReplayIncompleteBadge cardMcpReplay={valueChild.mcpReplayRaw} rung={valueChild.rung} />
                       <span className="font-mono font-medium text-foreground">
                         Value Δ ={' '}
                         {formatDeltaInPoints(valueChild.delta, valueChild.ciLow, valueChild.ciHigh) ?? 'unavailable'}
@@ -282,6 +289,9 @@ export function MeasurementGroupCard({
                 />
               )}
               {valueChild?.reviewProvenanceRaw && <ReviewProvenancePill provenance={valueChild.reviewProvenanceRaw} />}
+              {valueChild?.mcpReplayRaw && (
+                <McpReplayPanel cardMcpReplay={valueChild.mcpReplayRaw} rung={valueChild.rung} compact />
+              )}
 
               {valueChild ? (
                 <div className="space-y-1 text-[11px] text-muted-foreground">
@@ -405,6 +415,7 @@ export function MeasurementGroupCard({
                         cardIncompleteKinds={guardChild.incompleteKinds.join(',')}
                         rung={guardChild.rung}
                       />
+                      <McpReplayIncompleteBadge cardMcpReplay={guardChild.mcpReplayRaw} rung={guardChild.rung} />
                     </>
                   ) : (
                     <>
@@ -427,6 +438,9 @@ export function MeasurementGroupCard({
                 />
               )}
               {guardChild?.reviewProvenanceRaw && <ReviewProvenancePill provenance={guardChild.reviewProvenanceRaw} />}
+              {guardChild?.mcpReplayRaw && (
+                <McpReplayPanel cardMcpReplay={guardChild.mcpReplayRaw} rung={guardChild.rung} compact />
+              )}
 
               {guardChild && (guardChild.rung === 'no_baseline' || guardChild.rung === 'unknown') && (
                 <div data-testid="measurement-guard-no-baseline" className="text-[11px] text-destructive">
@@ -469,6 +483,7 @@ export function MeasurementGroupCard({
                         cardIncompleteKinds={diagChild.incompleteKinds.join(',')}
                         rung={diagChild.rung}
                       />
+                      <McpReplayIncompleteBadge cardMcpReplay={diagChild.mcpReplayRaw} rung={diagChild.rung} />
                       {diagChild.integrityBroken && (
                         <Badge
                           variant="outline"
@@ -499,6 +514,9 @@ export function MeasurementGroupCard({
                 />
               )}
               {diagChild?.reviewProvenanceRaw && <ReviewProvenancePill provenance={diagChild.reviewProvenanceRaw} />}
+              {diagChild?.mcpReplayRaw && (
+                <McpReplayPanel cardMcpReplay={diagChild.mcpReplayRaw} rung={diagChild.rung} compact />
+              )}
               {diagChild && renderChildCostAndTokenNotes(diagChild)}
             </div>
 
