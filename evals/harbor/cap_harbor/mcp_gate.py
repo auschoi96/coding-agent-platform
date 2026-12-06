@@ -571,6 +571,7 @@ def check_live_mcp_escapes(
     window_start: Any,
     window_end: Any,
     replayed_servers: Sequence[str] = (),
+    trials_have_gateway_rows: bool = True,
     deadline: datetime | None = None,
     poll_seconds: float = 120.0,
     now_fn: Callable[[], datetime] | None = None,
@@ -578,8 +579,10 @@ def check_live_mcp_escapes(
 ) -> tuple[int | None, bool]:
     """Bounded-wait watermarked check for `cap-trial` `tools/call` escapes to replayed MCP servers.
 
-    - Requires `MAX(event_time) > window_end` before counting escapes so gateway feed lag never turns
-      missing rows into a false "0 escapes". Reuses the gate's bounded `deadline`.
+    - Requires BOTH (a) `MAX(event_time) > window_end` in `gateway_requests_table` AND
+      (b) `trials_have_gateway_rows=True` (every trial with `session_ids` has joined gateway usage rows
+      in `harbor_trial_usage`, preventing other users' traffic from masking un-ingested `cap-trial` rows;
+      S-J). Reuses the gate's bounded `deadline`.
     - Filters strictly to `mcp_method = 'tools/call'` (excluding MCP protocol handshakes such as
       `initialize`, `notifications/initialized`, `server/discover`, and `tools/list`) AND to the
       normalized slugs of `replayed_servers` (`replace(service_name, '.', '-')`).
@@ -587,10 +590,17 @@ def check_live_mcp_escapes(
       identity within `[window_start, window_end]` would count as an escape (conservative: forces
       Incomplete rather than risking a missed escape).
     - Returns `(escape_count, True)` when checked, or `(None, False)` (`mcp_escape_unchecked`) when
-      the watermark never passed `window_end` before `deadline` (including when no gateway rows exist).
+      either condition is not met before `deadline` (including when no gateway rows exist).
     """
     end_dt = _to_utc_datetime(window_end)
-    if spark is None or not gateway_requests_table or not trial_application_id or window_start is None or end_dt is None:
+    if (
+        not trials_have_gateway_rows
+        or spark is None
+        or not gateway_requests_table
+        or not trial_application_id
+        or window_start is None
+        or end_dt is None
+    ):
         return None, False
 
     clock = now_fn or (lambda: datetime.now(timezone.utc))
@@ -631,28 +641,6 @@ def check_live_mcp_escapes(
     row = rows[0]
     val = row[0] if isinstance(row, (tuple, list)) else getattr(row, "n", 0)
     return int(val or 0), True
-
-
-def count_live_mcp_escapes(
-    spark,
-    gateway_requests_table: str,
-    trial_application_id: str,
-    *,
-    window_start: Any,
-    window_end: Any,
-    replayed_servers: Sequence[str] = (),
-) -> int:
-    """Backward-compatible wrapper around `check_live_mcp_escapes` (returns 0 if unchecked)."""
-    count, checked = check_live_mcp_escapes(
-        spark,
-        gateway_requests_table,
-        trial_application_id,
-        window_start=window_start,
-        window_end=window_end,
-        replayed_servers=replayed_servers,
-        deadline=None,
-    )
-    return int(count) if checked and count is not None else 0
 
 
 def _arm_stats(records: Sequence[TrialReplayRecord]) -> dict[str, Any]:

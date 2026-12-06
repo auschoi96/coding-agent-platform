@@ -459,6 +459,20 @@ def test_live_escape_watermark_bounded_wait_and_mcp_escape_unchecked() -> None:
     )
     assert (cnt4, ok4) == (2, True)
 
+    # 4b. S-J: watermark is fresh past window_end, BUT a trial has no joined gateway rows -> unchecked!
+    sp_missing_trial = _FakeSpark([t_end + timedelta(minutes=5)], escape_count=0)
+    cnt4b, ok4b = mcp_gate.check_live_mcp_escapes(
+        sp_missing_trial, "cat.cap_obs.gateway_requests", "trial-sp",
+        window_start=t_start, window_end=t_end,
+        replayed_servers=["system.ai.genie_one_mcp"],
+        trials_have_gateway_rows=False,
+        deadline=None,
+    )
+    assert (cnt4b, ok4b) == (None, False) and sp_missing_trial.count_queries == 0
+
+    # 4c. S-K: old fail-open `count_live_mcp_escapes` wrapper is removed
+    assert not hasattr(mcp_gate, "count_live_mcp_escapes")
+
     # 5. Unchecked escape forces Incomplete with `mcp_escape_unchecked`, reason text, and escape_rows=na (never Better!)
     rep = mcp_gate.evaluate_mcp_replay(
         [_rec("t1", "cand"), _rec("t2", "cand")],
