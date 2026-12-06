@@ -78,12 +78,14 @@ Human faithfulness reviews use the dedicated UC account group `cap-reviewers-<wo
 
 ## Evals: Incomplete runs with an MCP replay reason
 
-When a suite replays recorded MCP tool calls and the replay check cannot confirm a fair, isolated run, the gate marks the run
-`Incomplete` (blocking Change Approve) and hides the baseline delta and confidence interval while keeping the plain pass rate
-and trial counts. Next steps by replay reason: for **live-escape unchecked**, wait for gateway request logs to catch up past
-the run window and re-run (repair) the gate task later; for **cassette expired**, the 30-day recordings were deleted, so
-record fresh sessions and re-run; for **replay divergence**, inspect the unmatched-call divergence between setups before
-re-running; and for **live MCP escape**, treat it as a trust failure and tell the workspace admin to fix replay isolation.
+When a suite replays recorded MCP tool calls and the replay checks haven't finished yet or flag a replay problem, the gate
+marks the run `Incomplete` (blocking Change Approve) and hides the baseline delta and confidence interval while keeping the
+plain pass rate and trial counts. Next steps by reason: for **live-escape unchecked**, the check for live MCP calls hasn't
+run yet because the gateway logs (or the calls view) hadn't caught up, so this says nothing about whether the replay was
+clean — re-run (repair) the gate task later; for **cassette expired**, the 30-day recordings were deleted, so record fresh
+sessions and re-run; for **replay divergence**, check whether unmatched-call rates diverged between setups or the replay
+log doesn't match the recorded calls before re-running; and for **live MCP escape**, treat it as a trust failure and tell
+the workspace admin to fix replay isolation.
 
 ## Install and deploy
 
