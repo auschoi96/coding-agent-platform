@@ -74,7 +74,7 @@ if [ "$1" = configure ]; then
   exit "${{FAKE_CONFIGURE_RC:-0}}"
 fi
 printf '%s\\0' "$@" > "{log}/argv.$$"; echo "${{UG_SKIP_OS_SETTINGS-unset}}" > "{log}/skip.$$"; echo "$$" >> "{log}/real_pids"
-echo "${{UV_TOOL_BIN_DIR-unset}}" > "{log}/uvbin.$$"
+echo "${{UV_TOOL_BIN_DIR-unset}}" > "{log}/uvbin.$$"; echo "$PATH" > "{log}/path.$$"
 exit "${{FAKE_UG_RC:-0}}"
 """)
         # The Databricks CLI: the two reads the launcher makes, each logged; FAKE_DB_FAIL=1 fails them, FAKE_DB_SLEEP delays them.
@@ -604,3 +604,26 @@ def test_a_dangling_codex_link_gets_one_line(tmp_path, need_tools):
     res = h.run("--cap-kit-codex-catalog")
     # existsSync follows the link, so a dangling one reads as "no Codex": one line, no raw exception.
     assert res.returncode == 1 and b"there is no Codex in ~/.local/bin" in res.stderr and b"Error" not in res.stderr and len(res.stderr.splitlines()) == 1
+
+
+def test_the_launched_ug_finds_the_kits_tools_first_on_path(tmp_path, need_tools):
+    """A9 (2026-12-07): with ~/.local/bin off PATH, ug didn't find the pinned claude and its own bootstrap installed the latest Claude Code
+    with Homebrew's npm. The launcher puts ~/.local/bin first, once."""
+    h = Home(tmp_path)
+    node_dir = os.path.dirname(shutil.which("node") or "/usr/bin/node")
+    bare = f"/usr/bin:/bin:/usr/sbin:/sbin:{node_dir}"
+    res = subprocess.run([str(h.home / ".local" / "bin" / "ug"), "claude"], env={"HOME": str(h.home), "PATH": bare},
+                         stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    seen = sorted(h.log.glob("path.*"), key=lambda q: q.stat().st_mtime)[-1].read_text().strip()
+    assert seen == f"{h.home}/.local/bin:{bare}"
+    h.run("claude")   # already first: left as it is, not added twice
+    seen = sorted(h.log.glob("path.*"), key=lambda q: q.stat().st_mtime)[-1].read_text().strip()
+    assert seen.split(":").count(f"{h.home}/.local/bin") == 1 and seen.startswith(f"{h.home}/.local/bin:")
+
+
+def test_a_config_reply_without_a_version_is_never_a_change(tmp_path, need_tools):
+    h = Home(tmp_path)
+    (h.published / "config.json").write_text(json.dumps({"coding_agent_configs": [{}]}), encoding="utf-8")
+    res = h.run("claude")
+    assert res.returncode == 0 and h.calls("configure") == [] and b"couldn't read your admin's settings version" in res.stderr

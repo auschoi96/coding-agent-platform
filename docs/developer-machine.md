@@ -4,8 +4,9 @@ Read this before you install the kit on your machine, and before an admin rolls 
 is in `docs/developers.md`; this page lists what it changes.
 
 - **Everything is in your home folder.** The installer, its updater and the kit's `ug` never ask for your password, and apart from
-  temporary files in your system's temporary folder, they write nothing outside your home folder. Other users of the machine aren't
-  affected.
+  temporary files in your system's temporary folder, they write nothing outside your home folder. Two background services run as you,
+  from files in your home folder, registered with your own launchd (macOS) or systemd user session (Linux): the kit's updater, and, when
+  your admin turns tracing on, `ug`'s relay that sends Codex traces to the workspace. Other users of the machine aren't affected.
 - **Your admin's settings apply when you start the agent through `ug`.** Without MDM they're advisory: you can undo any of them. A plain
   `claude` or `codex` isn't routed through your workspace's gateway, and the MCP allowlist, the standard and strict policy tiers, Codex's
   `requirements.toml` and the MLflow tracing tier aren't enforced on the machine. The installer adds a few of the standard tier's
@@ -57,7 +58,9 @@ and `ug`'s other launch commands, it first:
 - after an update of the tool versions failed, doesn't try that update again on each launch for an hour (it says so; the updater keeps
   trying every 15 minutes).
 
-Then it runs the real `ug` with your arguments unchanged, always with `UG_SKIP_OS_SETTINGS=1`, so `ug` writes no machine-wide file.
+Then it runs the real `ug` with your arguments unchanged, always with `UG_SKIP_OS_SETTINGS=1`, so `ug` writes no machine-wide file,
+and with `~/.local/bin` first on `PATH`, so `ug` runs the pinned `claude`, `codex` and `databricks` (without them on `PATH`, `ug`'s own
+setup would install the latest Claude Code with whatever `npm` it finds, outside the kit's versions and possibly outside your home folder).
 Other `ug` commands run directly, with no check. `ug upgrade` is refused, because your admin pins `ug`'s version; the message says how
 to get the pinned one now, and how to upgrade past it anyway. `CAP_KIT_NO_LAUNCH_CHECK=1 ug claude` skips the check for one launch. A
 launch and the updater share a lock, so they never update at once.
@@ -128,6 +131,7 @@ may write it; ask your admin who holds that.
 | `~/.ucode/`, `~/.claude/ucode-settings.json`, `~/.codex/ucode.config.toml` | What `ug configure` writes for `ug`'s own launches: the workspace, gateway routing, models and settings (`~/.ucode/codex-model-catalog.json` holds the kit's Codex model list, above). | Kept. |
 | The kit's keys in `~/.claude/settings.json` and `~/.codex/config.toml` | Added by the installer (above). | Removed, each one that still has the kit's value. |
 | The MCP servers in `~/.claude.json`, `~/.codex/config.toml`, skills in `~/.claude/skills/` and `~/.agents/skills/` | Also written by `ug configure`. These reach plain `claude` and `codex` sessions and the Codex app too, not only `ug` launches. `~/.codex/config.toml` also points Codex at `ug`'s model list. | Kept. The MCP entries name `~/.local/bin/ug`, which is gone, so they fail in plain sessions until you remove them; plain Codex keeps using `ug`'s model list. |
+| `~/Library/LaunchAgents/com.databricks.ug-codex-otel.plist` (macOS) or `~/.config/systemd/user/ug-codex-otel.service` (Linux) | Written and started by `ug configure` when your admin turns tracing on: the relay that sends Codex traces to the workspace. It runs the kit's `ug`. | Stopped and removed (only a file marked as `ug`'s own). |
 | Your Databricks CLI profile (`~/.databrickscfg`, its token in the macOS Keychain or the OS keyring or `~/.databricks/token-cache.json`, as your CLI stores sign-ins) | `ug configure` signs in again with the profile you gave the installer. | Kept. |
 | Claude Desktop, and where Claude Desktop's Cowork has been used, `~/.ucode/claude-cowork-marketplace` | `ug configure` also tries to set up Claude Desktop; with models named like the kit's it can't, and warns (`docs/gaps.md`, gap 72). Where Cowork has been used, it also tries to install `ug`'s plugin into Cowork (untested with the kit). | Kept. |
 
