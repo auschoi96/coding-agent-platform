@@ -9,8 +9,9 @@ import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import {
   formatSampleSizeLabel,
   formatSignedPtsOneDecimal,
-  hasMixedBasis,
+  isLegacyWeightedBasis,
   isValueSuiteRole,
+  LEGACY_WEIGHTED_BASIS_LABEL,
   VALUE_SUITES_ONLY,
 } from '@/lib/value-headline';
 import { ON_CHANGE_CROSS_TIME_CAVEAT, rowHasCrossTimeCaveat } from '../../../shared/measurement-group';
@@ -209,8 +210,13 @@ export function ChangeEffectSection({ sectionRef }: { sectionRef?: RefObject<HTM
                       </div>
                       <div className="text-xs text-muted-foreground flex flex-wrap gap-x-2.5 tabular-nums">
                         {!shouldSuppressReplayEffectFigure(null, null, v.rung) &&
-                          (r.delta !== null && hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
-                            <span>{formatSignedPtsOneDecimal(r.delta)} vs baseline (per-task mean)</span>
+                          (isLegacyWeightedBasis(r.pass_at_1_basis) ? (
+                            <span>
+                              pass@1 {pct(r.pass_at_1)} ({LEGACY_WEIGHTED_BASIS_LABEL})
+                              {r.delta !== null
+                                ? ` · ${formatSignedPtsOneDecimal(r.delta)} vs baseline (per-task mean)`
+                                : ''}
+                            </span>
                           ) : (
                             <span>
                               pass@1 {pct(r.pass_at_1)}

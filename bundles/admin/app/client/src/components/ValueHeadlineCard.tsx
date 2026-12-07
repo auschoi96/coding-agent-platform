@@ -9,7 +9,8 @@ import type { ValueStatementD6Check, ValueStatementDocument } from '@/lib/value-
 import {
   formatSignedPtsOneDecimal,
   formatVerdictBasisDetail,
-  hasMixedBasis,
+  isLegacyWeightedBasis,
+  LEGACY_WEIGHTED_BASIS_LABEL,
   UNSEEDED_VALUE_SUITE_HEADING,
   type UnseededValueSuiteItem,
   type ValueHeadlineModel,
@@ -31,6 +32,7 @@ export interface HomeWorkTypeBar {
   gatedAt: string;
   hasWorkTypeChips?: boolean;
   verdictRung?: string | null;
+  passAt1Basis?: string | null;
 }
 
 function ValueSetupProgress({
@@ -151,18 +153,18 @@ function WorkTypeBarsPanel({ bars }: { bars: ReadonlyArray<HomeWorkTypeBar> }) {
         {shown
           .filter((bar) => !shouldSuppressReplayEffectFigure(null, null, bar.verdictRung))
           .map((bar) => {
-            const mixed = bar.delta !== null && hasMixedBasis(bar.passAt1, bar.baselinePassAt1, bar.delta);
+            const legacyWeighted = isLegacyWeightedBasis(bar.passAt1Basis);
             const pctVal = pctInt(bar.passAt1);
             const widthPct = pctVal !== null ? Math.max(4, Math.min(100, pctVal)) : 0;
             return (
               <div key={bar.suite} className="space-y-1">
-                {mixed ? (
+                {legacyWeighted && bar.delta !== null ? (
                   <div className="flex items-baseline justify-between gap-2 text-xs">
                     <span className="font-medium text-foreground break-words leading-snug">
                       {escapeInvisibleChars(bar.label)}
                     </span>
                     <span className="shrink-0 font-semibold tabular-nums text-foreground">
-                      {formatSignedPtsOneDecimal(bar.delta!)}
+                      {formatSignedPtsOneDecimal(bar.delta)}
                     </span>
                   </div>
                 ) : (
@@ -176,14 +178,17 @@ function WorkTypeBarsPanel({ bars }: { bars: ReadonlyArray<HomeWorkTypeBar> }) {
                     <span className="font-semibold tabular-nums text-foreground">{pct(bar.passAt1)}</span>
                   </div>
                 )}
-                {mixed && (
+                {legacyWeighted && (
                   <div className="text-xs text-muted-foreground">
-                    {[
-                      'per-task mean',
-                      formatVerdictBasisDetail({ ci_low: bar.ciLow, ci_high: bar.ciHigh, mde: bar.mde }),
-                    ]
-                      .filter(Boolean)
-                      .join(', ')}
+                    {bar.delta !== null
+                      ? [
+                          'per-task mean',
+                          formatVerdictBasisDetail({ ci_low: bar.ciLow, ci_high: bar.ciHigh, mde: bar.mde }),
+                          `stored pass@1 ${pct(bar.passAt1)} is ${LEGACY_WEIGHTED_BASIS_LABEL}`,
+                        ]
+                          .filter(Boolean)
+                          .join(', ')
+                      : LEGACY_WEIGHTED_BASIS_LABEL}
                   </div>
                 )}
               </div>

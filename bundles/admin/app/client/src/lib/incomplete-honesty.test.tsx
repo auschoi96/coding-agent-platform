@@ -274,6 +274,7 @@ const NORMAL_SAFE_ROW = {
   card_review_provenance: 'human=0,rule=0,expired=0,pending=0',
   card_comparison: null,
   card_arm: 'current',
+  pass_at_1_basis: 'unweighted',
 };
 
 const NORMAL_INCONCLUSIVE_ROW = {
@@ -295,6 +296,7 @@ const NORMAL_INCONCLUSIVE_ROW = {
   card_review_provenance: 'human=0,rule=0,expired=0,pending=0',
   card_comparison: null,
   card_arm: 'current',
+  pass_at_1_basis: 'weighted_legacy',
 };
 
 describe('Release Z item 1: Incomplete gate rows never show effect figures', () => {
@@ -381,7 +383,8 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
     expect(safeRow![9]).toContain('Safe');
 
     expect(incRow).toBeDefined();
-    expect(incRow![4]).toBe('— different basis');
+    expect(incRow![4]).toContain('70%');
+    expect(incRow![4]).toContain('work-type weighted (older gate)');
     expect(incRow![5]).toBe('-5.0 pts per-task mean, smallest detectable ±10.6 pts');
     expect(incRow![8]).toBe('$0.16');
     expect(incRow![9]).toContain('Inconclusive');

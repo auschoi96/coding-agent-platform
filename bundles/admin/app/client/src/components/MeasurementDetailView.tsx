@@ -23,7 +23,7 @@ import {
   utc,
   type Tone,
 } from '@/lib/format';
-import { formatSignedPtsOneDecimal, hasMixedBasis } from '@/lib/value-headline';
+import { formatSignedPtsOneDecimal, isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
 import {
   getSuppressedReplayEffectFigureText,
   INCOMPLETE_SUPPRESSED_FIGURE_TEXT,
@@ -71,6 +71,7 @@ export interface MeasurementDetailRow {
   card_faithfulness?: string | null;
   card_comparison?: string | null;
   card_arm?: string | null;
+  pass_at_1_basis?: string | null;
   measurement_group?: string | null;
   suite_role?: string | null;
 }
@@ -353,7 +354,7 @@ export function MeasurementDetailView({
   const ciLow = n(row.ci_low);
   const ciHigh = n(row.ci_high);
   const margin = n(row.card_margin);
-  const mixed = hasMixedBasis(row.pass_at_1, row.baseline_pass_at_1, row.delta);
+  const legacyWeighted = isLegacyWeightedBasis(row.pass_at_1_basis);
   const deltaPtsLabel = formatSignedPtsDelta(row.delta);
 
   const title = row.variant ? `${modelLabel} (${row.variant}) on ${suiteLabel}` : `${modelLabel} on ${suiteLabel}`;
@@ -592,8 +593,12 @@ export function MeasurementDetailView({
           comparison={
             suppressEffect
               ? (plannedTrialsSummary ?? undefined)
-              : mixed && row.delta !== null
-                ? `Delta ${formatSignedPtsOneDecimal(row.delta)} (per-task mean)`
+              : legacyWeighted
+                ? row.delta !== null
+                  ? `pass@1 ${pct(row.pass_at_1)} (${LEGACY_WEIGHTED_BASIS_LABEL}); Delta ${formatSignedPtsOneDecimal(row.delta)} (per-task mean)`
+                  : row.pass_at_1 !== null
+                    ? `pass@1 ${pct(row.pass_at_1)} (${LEGACY_WEIGHTED_BASIS_LABEL})`
+                    : undefined
                 : row.pass_at_1 !== null
                   ? deltaPtsLabel !== null
                     ? `pass@1 ${pct(row.pass_at_1)}, ${deltaPtsLabel} vs baseline`

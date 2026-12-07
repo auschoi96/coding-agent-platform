@@ -468,6 +468,7 @@ describe('EvalsPage (III-4 & III-6)', () => {
           card_margin: '0.10',
           card_comparison: null,
           card_arm: null,
+          pass_at_1_basis: 'weighted_legacy',
         },
         // Broken-run fixture (0.7167 / 0.7167 / +0.020, MDE 0.172)
         {
@@ -493,8 +494,9 @@ describe('EvalsPage (III-4 & III-6)', () => {
           card_margin: '0.10',
           card_comparison: null,
           card_arm: null,
+          pass_at_1_basis: 'weighted_legacy',
         },
-        // Agreeing fixture (0.9 / 0.8 / +0.1)
+        // Agreeing unweighted post-switch fixture (0.9 / 0.8 / +0.1)
         {
           run_id: 'job-agree-eval',
           harness: 'claude-code',
@@ -518,6 +520,7 @@ describe('EvalsPage (III-4 & III-6)', () => {
           card_margin: '0.10',
           card_comparison: null,
           card_arm: null,
+          pass_at_1_basis: 'unweighted',
         },
       ])
     );
@@ -528,15 +531,14 @@ describe('EvalsPage (III-4 & III-6)', () => {
       </MemoryRouter>
     );
 
-    // Neither Latest Gate Verdict card nor table rows may show weighted 75% or 72% beside +4.0 / +2.0 pts
-    expect(html).not.toContain('75%');
-    expect(html).not.toContain('72%');
+    // Pre-switch weighted_legacy rows explicitly label pass@1 as work-type weighted (older gate) and print unweighted delta
+    expect(html).toContain('work-type weighted (older gate)');
     expect(html).toContain('vs baseline (per-task mean)');
     expect(html).toContain('+4.0 pts');
     expect(html).toContain('±15.5 pts');
     expect(html).toContain('+2.0 pts');
     expect(html).toContain('±17.2 pts');
-    // Agreeing row preserves 90% and +0.10
+    // Post-switch unweighted row preserves 90% and +0.10 cleanly
     expect(html).toContain('90%');
     expect(html).toContain('+0.10');
   });

@@ -56,11 +56,12 @@ task when nothing changed (4 Claude Code and 2 Codex nightly runs, 2026-11-15 to
 hours after the run (harbor_trial_usage.est_list_cost) and isn't split by token type.
 
 Work types: a suite can have a profile next to it (suites/<name>.profile.yaml; --code-dir) that groups its tasks into work types with weights,
-such as feature work 2, debugging 1. Then pass@1, its difference and the token ratios are weighted means over work types (tasks resampled within
-each); pass@1, its interval and MDE and the token and initial-context ratios are also reported per work type (report.json,
-harbor_gate_results.work_types); with anchors listed, a stable task other than an anchor counts as broken only when every trial of the run
-failed; and its max_context_increase and
-max_initial_context_increase replace the defaults. Without a profile every task weighs the same and every task can be a stable task.
+such as feature work 2, debugging 1. pass@1, baseline_pass_at_1, delta, its interval, MDE and the sign-flip test all stay unweighted per-task
+means so every pass-rate figure uses one basis; the work-type-weighted aggregate is reported only under work_type_weighted in the work-type
+breakdown alongside per-work-type pass@1, interval, MDE, token and initial-context ratios (report.json, harbor_gate_results.work_types). Token
+ratios remain weighted geometric means over work types (tasks resampled within each); with anchors listed, a stable task other than an anchor
+counts as broken only when every trial of the run failed; and its max_context_increase and max_initial_context_increase replace the defaults.
+Without a profile every task weighs the same and every task can be a stable task.
 """
 
 import argparse
@@ -2608,13 +2609,13 @@ def judge(a, spark, mlflow, F) -> dict:
         "gate/trials_without_gateway_rows": sum(not landed(r) for r in rows),
         "gate/hack_trials": sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
     }
-    if judged and (groups := strata(sorted(judged), work_types)) and sum(w for w, _ in groups) > 0:
-        # Weighted by work type like the difference, when the suite has a profile.
-        metrics["gate/pass_at_1"] = weighted(groups, lambda t: judged[t][0] / judged[t][1])
+    if judged:
+        # Unweighted mean of per-task pass rates, matching delta, its interval, MDE, the sign-flip test and comparison_table.
+        # Work-type-weighted pass@1 lives only in the work-type breakdown (report["work_type_weighted"]).
+        metrics["gate/pass_at_1"] = statistics.fmean(c / n for c, n in judged.values())
         metrics[f"gate/pass_hat_{k}"] = pass_hat_k(judged, k)
-    if judged_base and (base_groups := strata(sorted(judged_base), work_types)) and sum(w for w, _ in base_groups) > 0:
-        metrics["gate/baseline_pass_at_1"] = weighted(base_groups,
-                                                     lambda t: judged_base[t][0] / judged_base[t][1])
+    if judged_base:
+        metrics["gate/baseline_pass_at_1"] = statistics.fmean(c / n for c, n in judged_base.values())
     if passes:
         # Harbor's input count already includes the cached tokens (AgentContext.n_input_tokens).
         metrics["gate/tokens_per_success"] = sum((r.input_tokens or 0) + (r.output_tokens or 0) for r in rows) / passes
@@ -2655,6 +2656,14 @@ def judge(a, spark, mlflow, F) -> dict:
             if (ir := median_ratio({t: cand_initial[t] for t in ts if t in cand_initial}, {t: base_initial[t] for t in ts if t in base_initial})):
                 entry["initial_context_ratio"] = ir
         by_work_type[name] = entry
+    work_type_weighted = {}
+    if work_types:
+        if judged and (groups := strata(sorted(judged), work_types)) and sum(w for w, _ in groups) > 0:
+            work_type_weighted["weighted_pass_at_1"] = weighted(groups, lambda t: judged[t][0] / judged[t][1])
+        if judged_base and (base_groups := strata(sorted(judged_base), work_types)) and sum(w for w, _ in base_groups) > 0:
+            work_type_weighted["weighted_baseline_pass_at_1"] = weighted(
+                base_groups, lambda t: judged_base[t][0] / judged_base[t][1]
+            )
     counted_ids = {r.trial_id for r in counted(rows)}
     summary = trial_summary([{"task_name": r.task_name, "reward": r.reward, "reward_valid": r.reward_valid, "counted": r.trial_id in counted_ids,
                               "minutes": (utc(r.finished_at) - utc(r.started_at)).total_seconds() / 60 if r.started_at and r.finished_at else None,
@@ -2668,6 +2677,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "profile": str(profile_path) if profile else None,
         "thresholds": {"max_context_increase": max_context, "max_initial_context_increase": max_initial},
         "work_types": by_work_type,
+        "work_type_weighted": work_type_weighted,
         "slot": dict(zip(("suite_digest", "harness", "model", "reasoning_effort", "variant"), slot)),
         "harbor_version": harbor,
         "verdict": verdict,
@@ -2746,11 +2756,16 @@ def judge(a, spark, mlflow, F) -> dict:
     # harbor_gate_results has no column for the hack count: harbor_integrity holds the detail per trial.
     row = {name.removeprefix("gate/"): value for name, value in metrics.items()
            if not name.startswith("gate/pass_hat_") and name != "gate/hack_trials"}
+    work_types_payload = (
+        {**by_work_type, "_weighted": {"pass_at_1_basis": "unweighted", **work_type_weighted}}
+        if by_work_type
+        else None
+    )
     row.update({
         "run_id": a.run_id, "gated_at": datetime.now(timezone.utc), "trigger": a.trigger or None, "mlflow_run_id": logged[0].info.run_id,
         "suite": rows[0].suite, **report["slot"], "primary_model": primary.get(a.run_id), "verdict": verdict, "reasons": reasons,
         "baseline_run_ids": baseline_ids, "stable_tasks_broken": stable_broken, "k": k if cand else None, "pass_hat_k": metrics.get(f"gate/pass_hat_{k}"),
-        "change_ref": a.change_ref or None, "work_types": json.dumps(by_work_type) if by_work_type else None,
+        "change_ref": a.change_ref or None, "work_types": json.dumps(work_types_payload) if work_types_payload else None,
         "labels": {**({"harbor_version": harbor} if harbor else {}), **card_labels},
     })
     schema = spark.table(a.results_table).schema

@@ -1501,3 +1501,133 @@ def test_wp06_a_judged_run_writes_plan_check_and_the_chance_it_reached(monkeypat
     short = gate_row(20, "better")
     assert short["card.plan_check"] == "short:20/40" and short["card.planned_power"] == "0.85"
     assert gate_row(40, "safe")["card.plan_check"] == "mismatch:claim"
+
+
+def test_unweighted_pass_at_1_basis_matches_calibrated_baseline_and_aa_delta(monkeypatch, capsys, tmp_path):
+    """Fable F4.1 / Job 12: gate/pass_at_1 and gate/baseline_pass_at_1 use the unweighted per-task mean (same basis as delta,
+    interval, MDE, sign-flip test, and comparison_table); the work-type-weighted aggregate lives only under
+    report['work_type_weighted'] and work_types.$._weighted (with work_types.$._weighted.pass_at_1_basis = 'unweighted'),
+    without adding any labels or card.* key."""
+    import json
+    import sys
+
+    code_dir = tmp_path / "code"
+    (code_dir / "suites").mkdir(parents=True)
+    (code_dir / "suites" / "calibrated.yaml").write_text("tasks: []\n", encoding="utf-8")
+    (code_dir / "suites" / "calibrated.profile.yaml").write_text(
+        "work_types:\n"
+        "  software-engineering:\n"
+        "    weight: 1\n"
+        "    tasks: [polyglot-c-py, polyglot-rust-c, torch-tensor-parallelism, prove-plus-comm]\n"
+        "  debugging-and-files:\n"
+        "    weight: 1\n"
+        "    tasks: [merge-diff-arc-agi-task, extract-elf]\n"
+        "  data-and-science:\n"
+        "    weight: 1\n"
+        "    tasks: [adaptive-rejection-sampler, dna-insert, regex-log, constraints-scheduling]\n"
+        "anchors: [regex-log, prove-plus-comm, constraints-scheduling]\n"
+        "margin: 0.10\n",
+        encoding="utf-8",
+    )
+
+    def make_run(run_id: str, passes_by_task: dict[str, int]):
+        u_rows, t_rows = [], []
+        labels = {"harbor_version": "0.26.0"}
+        for task_name, n_pass in passes_by_task.items():
+            for j in range(5):
+                rew = 1.0 if j < n_pass else 0.0
+                u = {**usage_row(run_id, f"{task_name}__{j}", task_name, rew), "suite": "suites/calibrated.yaml", "labels": labels}
+                u_rows.append(u)
+                t_rows.append({
+                    **trial(run_id, task_name),
+                    "trial_id": u["trial_id"],
+                    "reward": rew,
+                    "suite": "suites/calibrated.yaml",
+                    "labels": labels,
+                    "rewards": u.get("rewards") or {},
+                    "initial_context_tokens": 50,
+                    **{col: 0 for col in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
+                })
+        return u_rows, t_rows
+
+    # Recorded counts from final_harness_kit baseline job-1048992142783314 (0,0,1,3,5,5,5,5,5,5 of 5):
+    # unweighted mean = 34/50 = 0.68; old work-type-weighted mean = (0.55 + 1.00 + 0.65) / 3 = 0.733333...
+    base1_counts = {
+        "polyglot-c-py": 1, "polyglot-rust-c": 0, "torch-tensor-parallelism": 5, "prove-plus-comm": 5,
+        "merge-diff-arc-agi-task": 5, "extract-elf": 5,
+        "adaptive-rejection-sampler": 3, "dna-insert": 0, "regex-log": 5, "constraints-scheduling": 5,
+    }
+    # Second same-setup run (job-216917625680734): unweighted = 0.70, weighted = (0.55 + 1.00 + 0.70) / 3 = 0.75
+    base2_counts = {
+        "polyglot-c-py": 1, "polyglot-rust-c": 0, "torch-tensor-parallelism": 5, "prove-plus-comm": 5,
+        "merge-diff-arc-agi-task": 5, "extract-elf": 5,
+        "adaptive-rejection-sampler": 2, "dna-insert": 2, "regex-log": 5, "constraints-scheduling": 5,
+    }
+    # Third same-setup run (job-445894614792671, Fable's -0.05 vs -0.04 example):
+    # unweighted = 0.64 vs mean(0.68, 0.70) = 0.69 -> delta = -0.05;
+    # old work-type weighted = 0.70 vs 0.741666... -> -0.0417 (mismatch!)
+    cand_counts = {
+        "polyglot-c-py": 1, "polyglot-rust-c": 0, "torch-tensor-parallelism": 5, "prove-plus-comm": 5,
+        "merge-diff-arc-agi-task": 5, "extract-elf": 5,
+        "adaptive-rejection-sampler": 1, "dna-insert": 0, "regex-log": 5, "constraints-scheduling": 5,
+    }
+
+    u1, t1 = make_run("job-base1", base1_counts)
+    u2, t2 = make_run("job-base2", base2_counts)
+    uc, tc = make_run("job-aa3", cand_counts)
+
+    # 1. Baseline alone: pass_at_1 == 0.68 everywhere; 0.7333 appears ONLY under work_type_weighted.
+    cap_base: list[dict] = []
+    fake_gate_env(monkeypatch, {"v": u1, "t": t1, "r": []}, logged_runs=["job-base1"], captured_rows=cap_base)
+    monkeypatch.setattr(sys, "argv", [
+        "gate.py", "--run-id", "job-base1", "--trials-table", "t", "--usage-view", "v",
+        "--results-table", "r", "--experiment", "e", "--code-dir", str(code_dir), "--attempts", "5",
+    ])
+    gate.main()
+    rep_base = json.loads(capsys.readouterr().out)
+    assert len(cap_base) == 1
+    assert rep_base["metrics"]["gate/pass_at_1"] == pytest.approx(0.68)
+    assert cap_base[0]["pass_at_1"] == pytest.approx(0.68)
+    assert "pass_at_1_basis" not in cap_base[0]["labels"]
+    assert "pass_at_1_basis" not in gate.CARD_LABEL_KEYS
+    base_wt_json = json.loads(cap_base[0]["work_types"])
+    assert base_wt_json["_weighted"]["pass_at_1_basis"] == "unweighted"
+    assert base_wt_json["_weighted"]["weighted_pass_at_1"] == pytest.approx((0.55 + 1.00 + 0.65) / 3)
+    assert rep_base["work_type_weighted"]["weighted_pass_at_1"] == pytest.approx((0.55 + 1.00 + 0.65) / 3)
+    assert "weighted_baseline_pass_at_1" not in rep_base["work_type_weighted"]
+    comp_base = gate.comparison_table([{**rep_base, "current": True}], margin=0.10, seed=1)
+    assert comp_base["rows"][0]["pass_at_1"] == pytest.approx(rep_base["metrics"]["gate/pass_at_1"])
+
+    # 2. A/A run against both baselines: pass_at_1 (0.64) - baseline_pass_at_1 (0.69) == delta (-0.05).
+    cap_aa: list[dict] = []
+    fake_gate_env(
+        monkeypatch,
+        {"v": u1 + u2 + uc, "t": t1 + t2 + tc, "r": []},
+        logged_runs=["job-aa3"],
+        captured_rows=cap_aa,
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "gate.py", "--run-id", "job-aa3", "--trials-table", "t", "--usage-view", "v",
+        "--results-table", "r", "--experiment", "e", "--code-dir", str(code_dir),
+        "--attempts", "5", "--baseline-run-ids", "job-base1 job-base2",
+    ])
+    gate.main()
+    rep_aa = json.loads(capsys.readouterr().out)
+    assert len(cap_aa) == 1
+    assert rep_aa["metrics"]["gate/pass_at_1"] == pytest.approx(0.64)
+    assert rep_aa["metrics"]["gate/baseline_pass_at_1"] == pytest.approx(0.69)
+    assert rep_aa["metrics"]["gate/delta"] == pytest.approx(-0.05)
+    assert (rep_aa["metrics"]["gate/pass_at_1"] - rep_aa["metrics"]["gate/baseline_pass_at_1"]) == pytest.approx(
+        rep_aa["metrics"]["gate/delta"]
+    )
+    assert cap_aa[0]["pass_at_1"] == pytest.approx(0.64)
+    assert cap_aa[0]["baseline_pass_at_1"] == pytest.approx(0.69)
+    assert cap_aa[0]["delta"] == pytest.approx(-0.05)
+    aa_wt_json = json.loads(cap_aa[0]["work_types"])
+    assert aa_wt_json["_weighted"]["pass_at_1_basis"] == "unweighted"
+    assert aa_wt_json["_weighted"]["weighted_pass_at_1"] == pytest.approx((0.55 + 1.00 + 0.55) / 3)
+    assert aa_wt_json["_weighted"]["weighted_baseline_pass_at_1"] == pytest.approx((0.55 + 1.00 + 0.675) / 3)
+    assert rep_aa["work_type_weighted"]["weighted_pass_at_1"] == pytest.approx((0.55 + 1.00 + 0.55) / 3)
+    assert rep_aa["work_type_weighted"]["weighted_baseline_pass_at_1"] == pytest.approx((0.55 + 1.00 + 0.675) / 3)
+    comp_aa = gate.comparison_table([{**rep_aa, "current": True}], margin=0.10, seed=1)
+    assert comp_aa["rows"][0]["pass_at_1"] == pytest.approx(rep_aa["metrics"]["gate/pass_at_1"])

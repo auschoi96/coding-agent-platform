@@ -56,7 +56,12 @@ gate_raw AS (
     try_element_at(labels, 'card.cross_time_caveat') AS card_cross_time_caveat,
     try_element_at(labels, 'card.verdict') AS card_verdict,
     try_element_at(labels, 'card.better') AS card_better,
-    try_element_at(labels, 'card.costs_more') AS card_costs_more
+    try_element_at(labels, 'card.costs_more') AS card_costs_more,
+    CASE
+      WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted'
+      WHEN get_json_object(work_types, '$._weighted.pass_at_1_basis') = 'unweighted' THEN 'unweighted'
+      ELSE 'weighted_legacy'
+    END AS pass_at_1_basis
   FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
   QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
 ),
@@ -93,7 +98,8 @@ gate_latest AS (
     card_cross_time_caveat,
     card_verdict,
     card_better,
-    card_costs_more
+    card_costs_more,
+    pass_at_1_basis
   FROM gate_raw
   WHERE lower(coalesce(card_verdict, verdict, '')) <> 'incomplete'
     AND (
@@ -143,6 +149,7 @@ SELECT
   g.card_verdict,
   g.card_better,
   g.card_costs_more,
+  g.pass_at_1_basis,
   COUNT(DISTINCT CASE WHEN s.started_at >= d.recorded_at - INTERVAL 7 DAYS AND s.started_at < d.recorded_at THEN s.client_session_id END) AS pre_sessions,
   COUNT(DISTINCT CASE WHEN s.started_at >= d.recorded_at - INTERVAL 7 DAYS AND s.started_at < d.recorded_at THEN s.requester END) AS pre_active_devs,
   COUNT(DISTINCT CASE WHEN s.started_at >= d.recorded_at AND s.started_at < d.recorded_at + INTERVAL 7 DAYS THEN s.client_session_id END) AS post_sessions,
@@ -184,5 +191,6 @@ GROUP BY
   g.card_cross_time_caveat,
   g.card_verdict,
   g.card_better,
-  g.card_costs_more
+  g.card_costs_more,
+  g.pass_at_1_basis
 ORDER BY d.recorded_at DESC

@@ -6,7 +6,7 @@
 // - Unknown fields explicitly say "not measured yet" or "not recorded", never blank or 0.
 
 import { costPerPass, count, escapeInvisibleChars, gateVerdict, n, pct, shortModel, utc } from '@/lib/format';
-import { hasRecordedSampleSeed } from '@/lib/value-headline';
+import { hasRecordedSampleSeed, isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
 import {
   formatDeltaInPoints,
   ON_CHANGE_CROSS_TIME_CAVEAT,
@@ -54,6 +54,8 @@ export interface ValueStatementGateRow {
   card_costs_more?: string | null;
   /** WP2.1 `card.faithfulness` label (absent until WP2.1 writes it). */
   card_faithfulness?: string | null;
+  /** Row pass_at_1 provenance (`unweighted` vs `weighted_legacy` for pre-switch append-only rows). */
+  pass_at_1_basis?: string | null;
   /** Optional metadata supplied by future labels or test fixtures. */
   measure_name?: string | null;
   measure_owner?: string | null;
@@ -648,11 +650,16 @@ export function buildValueStatement(
     row.baseline_pass_at_1 !== null &&
     row.baseline_pass_at_1 !== undefined &&
     Number.isFinite(row.baseline_pass_at_1);
+  const isLegacyWeighted = isLegacyWeightedBasis(row.pass_at_1_basis);
   const passRateComparison =
     hasCurrentPass && hasBaselinePass
-      ? `${pct(row.pass_at_1)} vs ${pct(row.baseline_pass_at_1)} baseline`
+      ? isLegacyWeighted
+        ? `${pct(row.pass_at_1)} vs ${pct(row.baseline_pass_at_1)} baseline (${LEGACY_WEIGHTED_BASIS_LABEL}; delta and interval use unweighted per-task mean)`
+        : `${pct(row.pass_at_1)} vs ${pct(row.baseline_pass_at_1)} baseline`
       : hasCurrentPass
-        ? `${pct(row.pass_at_1)} (baseline ${NOT_MEASURED_YET})`
+        ? isLegacyWeighted
+          ? `${pct(row.pass_at_1)} (${LEGACY_WEIGHTED_BASIS_LABEL}; baseline ${NOT_MEASURED_YET})`
+          : `${pct(row.pass_at_1)} (baseline ${NOT_MEASURED_YET})`
         : NOT_MEASURED_YET;
 
   const powerVal = n(row.planned_power);
