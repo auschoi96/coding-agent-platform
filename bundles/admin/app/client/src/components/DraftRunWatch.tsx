@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { Alert, AlertDescription, AlertTitle, Button } from '@databricks/appkit-ui/react';
 import { ArrowRight, CheckCircle2 } from 'lucide-react';
-import { ExternalLink, Failed, Loading, StatusBadge } from '@/components/ui';
+import { ExternalLink, Failed, RunningNote, StatusBadge } from '@/components/ui';
 import { isTransientHttpStatus } from '@/lib/changes';
 import type { Tone } from '@/lib/format';
 import type { DraftRunStatusResponse } from '../../../shared/draft-types';
@@ -43,11 +43,13 @@ export function DraftRunWatch({
   initialUrl,
   initialChangeId,
   onDone,
+  onNavigateAway,
 }: {
   run: number;
   initialUrl?: string | null;
   initialChangeId?: string | null;
   onDone?: (status: DraftRunStatusResponse) => void;
+  onNavigateAway?: () => void;
 }) {
   const [seen, setSeen] = useState<DraftRunStatusResponse | null>(null);
   const [retrying, setRetrying] = useState<{ run: number; count: number }>({ run, count: 0 });
@@ -131,6 +133,10 @@ export function DraftRunWatch({
   const activeSeen = seen && seen.run === run ? seen : null;
   const activeError = error && error.run === run ? error : null;
   const activeRetrying = retrying.run === run ? retrying.count : 0;
+  const isDraftActive =
+    !activeError &&
+    !activeSeen?.refusedReason &&
+    (!activeSeen || ACTIVE_STATES.includes(activeSeen.state) || activeRetrying > 0);
   const runUrl = activeSeen?.url ?? initialUrl ?? null;
   const resolvedChangeId = activeSeen?.changeId ?? initialChangeId ?? null;
   const draftedFiles = activeSeen ? draftedFilesFromSteps(activeSeen.steps) : [];
@@ -140,12 +146,12 @@ export function DraftRunWatch({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           {activeSeen ? (
-            <StatusBadge tone={draftTone(activeSeen)}>
+            <StatusBadge tone={draftTone(activeSeen)} busy={isDraftActive}>
               {activeSeen.state}
               {activeSeen.result ? ` · ${activeSeen.result}` : ''}
             </StatusBadge>
           ) : (
-            <StatusBadge tone={activeRetrying > 0 ? 'warn' : 'info'}>
+            <StatusBadge tone={activeRetrying > 0 ? 'warn' : 'info'} busy={isDraftActive}>
               {activeRetrying > 0 ? 'Retrying' : 'Starting'}
             </StatusBadge>
           )}
@@ -167,7 +173,19 @@ export function DraftRunWatch({
         </div>
       )}
 
-      {!activeSeen && !activeError && activeRetrying === 0 && <Loading rows={1} />}
+      {isDraftActive && (
+        <RunningNote heading="Drafting your change set..." data-testid="draft-run-running-note">
+          This is running in the background and can take a minute or two. You can close this window and check the{' '}
+          <Link
+            to="/changes?view=change-sets"
+            onClick={onNavigateAway}
+            className="font-medium text-link underline underline-offset-2 hover:opacity-80"
+          >
+            Change sets page
+          </Link>{' '}
+          in a few minutes.
+        </RunningNote>
+      )}
 
       {activeError && <Failed error={activeError.message} nextAction={activeError.nextAction} />}
 

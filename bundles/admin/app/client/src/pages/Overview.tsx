@@ -103,7 +103,7 @@ function Canary() {
                 );
                 const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
                 const missable = missableDrop(v.rung, r.mde);
-                const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
+                const primaryReason = v.tone === 'bad' || v.rung === 'incomplete' ? firstReason(r.reasons) : null;
                 return (
                   <div
                     key={r.harness}

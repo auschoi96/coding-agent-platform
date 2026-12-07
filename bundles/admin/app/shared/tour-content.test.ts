@@ -317,6 +317,7 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
       'approved',
       'approved_older',
       'drafted',
+      'failed',
       'not_approvable',
       'plan_expired',
       'planned',

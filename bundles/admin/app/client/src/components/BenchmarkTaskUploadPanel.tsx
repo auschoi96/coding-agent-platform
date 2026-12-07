@@ -31,7 +31,7 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
-import { ExternalLink, Failed, Loading, Nothing, Panel, StatusBadge } from '@/components/ui';
+import { ExternalLink, Failed, Loading, Nothing, Panel, RunningNote, StatusBadge } from '@/components/ui';
 import { formatDiffValue, safeRelativeChangeUrl } from '@/lib/assistant';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
@@ -499,6 +499,7 @@ export function BenchmarkTaskUploadPanel() {
             initialChangeId={launched.changeId}
             initialUrl={launched.url}
             onDone={() => void loadSuites()}
+            onNavigateAway={() => setUploadDialogOpen(false)}
           />
           <div className="text-[11px] text-muted-foreground">
             If <code>cap-draft-change</code> refuses this upload, the staging folder is cleaned automatically — fix the
@@ -973,8 +974,11 @@ export function BenchmarkTaskUploadPanel() {
                       ? 'good'
                       : proveRun.error || (proveRun.result && proveRun.result !== 'SUCCESS')
                         ? 'bad'
-                        : 'neutral'
+                        : ACTIVE_PROOF_STATES.has(proveRun.state)
+                          ? 'info'
+                          : 'neutral'
                   }
+                  busy={!proveRun.error && ACTIVE_PROOF_STATES.has(proveRun.state)}
                 >
                   {proveRun.summary?.proofPassed
                     ? 'Proof passed'
@@ -990,6 +994,12 @@ export function BenchmarkTaskUploadPanel() {
                 </span>
                 {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
               </div>
+              {!proveRun.error && ACTIVE_PROOF_STATES.has(proveRun.state) && (
+                <RunningNote heading="Proving uploaded task..." data-testid="proof-run-running-note">
+                  This proof job is running in the background. You can leave this page; the status updates here while
+                  open.
+                </RunningNote>
+              )}
               {proveRun.error && <div className="text-destructive">{proveRun.error}</div>}
             </div>
           )}

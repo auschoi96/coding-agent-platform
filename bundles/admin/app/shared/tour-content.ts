@@ -279,6 +279,7 @@ export type ChangeSetNextStepKey =
   | 'approved'
   | 'applying'
   | 'applied'
+  | 'failed'
   | 'plan_expired'
   | 'not_approvable'
   | 'stale'
@@ -656,6 +657,8 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       applying:
         'The service account `cap-ci` is running your approved list stage by stage (`core`, `admin`, `terraform`, `telemetry`, `evals`). The page may blink when the app restarts at the `admin` stage. Next: wait for Apply to finish, then open the Changes log for the record.',
       applied: 'Your approved changes are live in this workspace. Next: open the Changes log for the record.',
+      failed:
+        'The last apply run failed. Next: inspect the failed run logs, then redraft this change set with updated inputs and run Plan again before applying.',
       plan_expired:
         'This plan is older than 24 hours, so the kit will not let you Approve or Apply it. Next: click Plan to build a fresh list of changes.',
       not_approvable:

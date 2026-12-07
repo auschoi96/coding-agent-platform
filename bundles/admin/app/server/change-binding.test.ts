@@ -497,3 +497,112 @@ describe('approvals-history.json parity with ops/cap_kit_ops/approvals.py', () =
     expect(onlyRevoked.can.apply).toMatch(/approve the latest plan first/);
   });
 });
+
+describe('failed apply state: disables Apply until inputs change, without breaking recovery apply', () => {
+  const good = fixture.cases[0];
+  const bound = bindPlanRun(
+    good.run,
+    good.output,
+    fixture.job_id,
+    fixture.change,
+    fixture.run_id,
+    fixture.now_ms,
+    false
+  );
+  if (!bound.ok) throw new Error("the fixture's first case must bind");
+  const sha = bound.envelope.sha256;
+  const H = 3600 * 1000;
+  const base: StatusInput = {
+    change: fixture.change,
+    user: 'admin@example.invalid',
+    record: {
+      release: fixture.change.base.release,
+      status: 'finished',
+      inputsDigest: fixture.change.base.inputs,
+      appliedChange: null,
+    },
+    jobRelease: fixture.change.tree.release,
+    active: [],
+    lastPlan: { run: fixture.run_id, state: 'TERMINATED', result: 'SUCCESS' },
+    bound,
+    approvals: [{ envelopeSha: sha, approver: 'admin@example.invalid', approvedMs: fixture.now_ms - 2 * H }],
+    nowMs: fixture.now_ms,
+  };
+
+  it('marks an approved change set failed and disables Apply after a failed apply on the current plan', () => {
+    const out = statusOf({
+      ...base,
+      lastApply: {
+        run: 243874396927125,
+        state: 'TERMINATED',
+        result: 'FAILED',
+        planRun: fixture.run_id,
+        startedMs: fixture.now_ms - H,
+        endedMs: fixture.now_ms - H + 60_000,
+      },
+    });
+    expect(out.status).toBe('failed');
+    expect(out.can.apply).toContain('apply run 243874396927125 failed (FAILED)');
+    expect(out.can.apply).toMatch(/redraft with updated inputs/i);
+    expect(out.detail).toContain('apply run 243874396927125 ended FAILED');
+  });
+
+  it('stays failed even if Plan is re-run on the same unchanged inputs (same deterministic envelopeSha)', () => {
+    const out = statusOf({
+      ...base,
+      lastPlan: { run: fixture.run_id + 10, state: 'TERMINATED', result: 'SUCCESS' },
+      lastApply: {
+        run: 243874396927125,
+        state: 'TERMINATED',
+        result: 'FAILED',
+        planRun: fixture.run_id,
+        startedMs: fixture.now_ms - H,
+        endedMs: fixture.now_ms - H + 60_000,
+      },
+    });
+    expect(out.status).toBe('failed');
+    expect(out.can.apply).not.toBeNull();
+  });
+
+  it('keeps recovery apply enabled when install record moved to this change with admin_code_at === null', () => {
+    const out = statusOf({
+      ...base,
+      record: {
+        release: fixture.change.tree.release,
+        status: 'finished',
+        inputsDigest: fixture.change.tree.inputs,
+        appliedChange: fixture.change.id,
+        adminCodeAt: null,
+      },
+      lastApply: {
+        run: 243874396927125,
+        state: 'TERMINATED',
+        result: 'FAILED',
+        planRun: fixture.run_id,
+        startedMs: fixture.now_ms - H,
+        endedMs: fixture.now_ms - H + 60_000,
+      },
+    });
+    expect(out.status).toBe('approved');
+    expect(out.can.apply).toBeNull();
+    expect(out.detail).toMatch(/admin_code_at is null/);
+  });
+
+  it('returns to approved if a brand-new plan and newer approval supersede an older failed apply', () => {
+    const out = statusOf({
+      ...base,
+      lastPlan: { run: fixture.run_id + 99, state: 'TERMINATED', result: 'SUCCESS' },
+      approvals: [{ envelopeSha: sha, approver: 'admin@example.invalid', approvedMs: fixture.now_ms - 10_000 }],
+      lastApply: {
+        run: 243874396927125,
+        state: 'TERMINATED',
+        result: 'FAILED',
+        planRun: fixture.run_id,
+        startedMs: fixture.now_ms - H,
+        endedMs: fixture.now_ms - H + 60_000,
+      },
+    });
+    expect(out.status).toBe('approved');
+    expect(out.can.apply).toBeNull();
+  });
+});

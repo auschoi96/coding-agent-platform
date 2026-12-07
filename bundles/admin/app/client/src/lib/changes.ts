@@ -12,6 +12,7 @@ export const STATUS: Record<ChangeStatus, { label: string; tone: Tone }> = {
   approval_expired: { label: 'Approval expired', tone: 'warn' },
   approved_older: { label: 'Older plan approved', tone: 'warn' },
   applied: { label: 'Applied', tone: 'good' },
+  failed: { label: 'Failed', tone: 'bad' },
   stale: { label: 'Out of date, redraft', tone: 'bad' },
   upgrade: { label: 'Upgrade', tone: 'warn' },
   unreadable: { label: 'Unreadable', tone: 'bad' },

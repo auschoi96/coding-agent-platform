@@ -22,6 +22,7 @@ import {
   splitCostsMoreNotes,
   summarizeDriftCheck,
   tokenUsageNote,
+  VERDICT_LEGEND,
   verdictTone,
 } from './format';
 
@@ -62,7 +63,7 @@ describe('format', () => {
 
   it('maps verdicts, conclusions and expiry to tones', () => {
     expect(verdictTone('regression')).toBe('bad');
-    expect(verdictTone('incomplete')).toBe('bad');
+    expect(verdictTone('incomplete')).toBe('warn');
     expect(verdictTone('worse')).toBe('bad');
     expect(verdictTone('broken')).toBe('bad');
     expect(verdictTone('improvement')).toBe('good');
@@ -71,6 +72,11 @@ describe('format', () => {
     expect(verdictTone('no_detectable_change')).toBe('warn');
     expect(verdictTone('no_breakage')).toBe('warn');
     expect(verdictTone('inconclusive')).toBe('warn');
+    // Legend matches actual badge colors and keeps Incomplete distinct from Worse/Broken
+    expect(VERDICT_LEGEND).toContain('Amber: Inconclusive');
+    expect(VERDICT_LEGEND).toContain('or Incomplete');
+    expect(VERDICT_LEGEND).toContain('Red: Worse or Broken.');
+    expect(VERDICT_LEGEND).not.toContain('Red: Worse, Broken, or Incomplete');
     expect(verdictTone('no_baseline')).toBe('neutral');
     expect(verdictTone('not_tested')).toBe('neutral');
     expect(verdictTone(null)).toBe('neutral');
@@ -137,7 +143,7 @@ describe('format', () => {
     expect(gateVerdict({ verdict: 'incomplete', card_verdict: 'incomplete' })).toMatchObject({
       rung: 'incomplete',
       label: 'Incomplete',
-      tone: 'bad',
+      tone: 'warn',
     });
     expect(
       gateVerdict({
@@ -268,7 +274,7 @@ describe('format', () => {
     expect(gateVerdict({ verdict: 'incomplete' })).toMatchObject({
       rung: 'incomplete',
       label: 'Incomplete',
-      tone: 'bad',
+      tone: 'warn',
     });
     expect(gateVerdict({ verdict: 'no_baseline' })).toMatchObject({
       rung: 'no_baseline',

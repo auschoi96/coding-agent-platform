@@ -100,6 +100,11 @@ describe('DraftRunWatch status tones', () => {
     expect(html).not.toContain('STARTING');
     expect(html).toMatch(/bg-info-subtle[^>]*>.*?Starting</);
     expect(html).not.toMatch(/bg-warning\/15[^>]*>.*?Starting</);
+    expect(html).toContain('motion-safe:animate-spin');
+    expect(html).toContain('aria-live="polite"');
+    expect(html).toContain('Drafting your change set...');
+    expect(html).toContain('This is running in the background and can take a minute or two.');
+    expect(html).toContain('/changes?view=change-sets');
   });
 
   it.each(['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'] as const)(
@@ -146,6 +151,8 @@ describe('DraftRunWatch status tones', () => {
         expect(statusBadge).toBeDefined();
         expect(statusBadge?.className).toContain('bg-info-subtle');
         expect(statusBadge?.className).not.toContain('bg-warning/15');
+        expect(dom.container.textContent).toContain('Drafting your change set...');
+        expect(dom.container.textContent).toContain('Change sets page');
       } finally {
         unmount();
         dom.cleanup();
@@ -233,10 +240,53 @@ describe('DraftRunWatch status tones', () => {
         const statusBadge = spans.find((el) => el.textContent.trim() === s.expectedText);
         expect(statusBadge, s.name).toBeDefined();
         expect(statusBadge?.className, s.name).toContain(s.expectedClass);
+        if (s.name === 'retrying') {
+          expect(dom.container.textContent).toContain('Drafting your change set...');
+          expect(dom.container.textContent).toContain('Change sets page');
+        } else {
+          expect(dom.container.textContent).not.toContain('Drafting your change set...');
+          expect(dom.container.textContent).not.toContain('can take a minute or two');
+        }
       } finally {
         unmount();
         dom.cleanup();
       }
+    }
+  });
+
+  it('hides spinner and reminder on non-transient error and invokes onNavigateAway when Change sets link is clicked', async () => {
+    const onNavigateAway = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve({
+          ok: false,
+          status: 400,
+          json: () => Promise.resolve({ error: 'Invalid draft run id' }),
+        })
+      )
+    );
+    const dom = installTestDom();
+    const { unmount } = mountReact(
+      <MemoryRouter>
+        <DraftRunWatch run={301} onNavigateAway={onNavigateAway} />
+      </MemoryRouter>,
+      dom.container
+    );
+    try {
+      // Before fetch resolves, starting state shows the reminder link
+      expect(dom.container.textContent).toContain('Drafting your change set...');
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      // Once non-transient error arrives, spinner & reminder disappear
+      expect(dom.container.textContent).toContain('Invalid draft run id');
+      expect(dom.container.textContent).not.toContain('Drafting your change set...');
+      expect(dom.container.textContent).not.toContain('can take a minute or two');
+    } finally {
+      unmount();
+      dom.cleanup();
     }
   });
 });

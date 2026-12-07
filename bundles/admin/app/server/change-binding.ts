@@ -489,6 +489,14 @@ export interface StatusInput {
   jobRelease: string | null;
   active: Array<{ run: number; mode: string | null; change: string | null; state: string }>;
   lastPlan: { run: number; state: string; result: string | null } | null; // the latest plan run of this change
+  lastApply?: {
+    run: number;
+    state: string;
+    result: string | null;
+    planRun?: number | null;
+    startedMs?: number | null;
+    endedMs?: number | null;
+  } | null; // the latest completed apply run of this change
   bound: Bound | null; // the latest plan run, bound (bindPlanRun), when it succeeded
   approvals: ApprovalRow[];
   nowMs: number;
@@ -505,6 +513,7 @@ export interface StatusOut {
     | 'approval_expired'
     | 'approved_older'
     | 'applied'
+    | 'failed'
     | 'stale'
     | 'upgrade';
   detail: string;
@@ -664,6 +673,23 @@ export function statusOf(s: StatusInput): StatusOut {
       (approvers === null || approvers.includes(a.approver))
   );
   if (valid && valid.approvedMs !== null) {
+    const lastApply = s.lastApply ?? null;
+    const applyTimeMs = lastApply ? (lastApply.endedMs ?? lastApply.startedMs ?? null) : null;
+    const applyFailedForCurrent =
+      lastApply !== null &&
+      lastApply.result !== 'SUCCESS' &&
+      (lastApply.planRun === plan.run ||
+        (applyTimeMs !== null && valid.approvedMs <= applyTimeMs) ||
+        (lastApply.planRun == null && applyTimeMs === null));
+    if (applyFailedForCurrent) {
+      const applyResult = lastApply.result ?? lastApply.state;
+      const applyWhy = `apply run ${lastApply.run} failed (${applyResult}): inspect the run logs and redraft with updated inputs before applying again`;
+      return {
+        status: 'failed',
+        detail: `apply run ${lastApply.run} ended ${applyResult}: redraft with updated inputs and re-plan before applying again`,
+        can: { plan: planWhy, approve: 'approved already', apply: applyWhy },
+      };
+    }
     return {
       status: 'approved',
       detail: `approved by ${valid.approver ?? 'an approver'}; apply by ${new Date(valid.approvedMs + hours).toISOString()}`,

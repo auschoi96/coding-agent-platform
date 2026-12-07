@@ -660,6 +660,7 @@ export function buildValueStatement(
     powerVal !== null && powerVal > 0 && powerVal <= 1 ? `${Math.round(powerVal * 100)}%` : NOT_MEASURED_YET;
 
   const costPerSolvedTask =
+    !suppressEffect &&
     row.est_list_cost_per_success !== null &&
     row.est_list_cost_per_success !== undefined &&
     Number.isFinite(row.est_list_cost_per_success)
