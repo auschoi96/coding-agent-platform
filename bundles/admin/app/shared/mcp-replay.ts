@@ -553,10 +553,10 @@ export function isMcpReplayIncomplete(
   return hasMcpReplayIncompleteKind(cardIncompleteKinds);
 }
 
-export const INCOMPLETE_SUPPRESSED_FIGURE_TEXT = 'Not reached: incomplete came first.';
+export const INCOMPLETE_SUPPRESSED_FIGURE_TEXT = 'Not shown: the run is Incomplete.';
 
 /**
- * Formats `card.worse` for display on Incomplete rows using the card's own wording
+ * Formats `card.worse` on Incomplete rows using the card's own status wording
  * (e.g. "Not reached: incomplete came first.") while stripping any parenthetical
  * statistical figures (`(sign-flip p = ...; the 95% interval's lower bound is ...)`).
  */
@@ -575,13 +575,12 @@ export function formatIncompleteCardWorseText(cardWorse: string | null | undefin
  * figures should be suppressed for a gate row, or `null` when figures should render normally:
  * - `divergent`, `live_escape`, or `cassette_expired` (by label or kind) -> "Not valid: the replay can't be trusted for this run."
  * - `mcp_escape_unchecked` or `escape_rows=na` only -> "Not shown: the live-escape check hasn't run yet."
- * - Any other `rung === 'incomplete'` row -> card.worse words (e.g. "Not reached: incomplete came first.").
+ * - Any other `rung === 'incomplete'` row -> "Not shown: the run is Incomplete."
  */
 export function getSuppressedReplayEffectFigureText(
   cardMcpReplay: string | null | undefined,
   cardIncompleteKinds?: string | null,
-  rung?: string | null,
-  cardWorse?: string | null
+  rung?: string | null
 ): string | null {
   const parsed = parseMcpReplayLabel(cardMcpReplay);
   if (
@@ -598,7 +597,7 @@ export function getSuppressedReplayEffectFigureText(
     return MCP_REPLAY_UNCHECKED_FIGURE_TEXT;
   }
   if (typeof rung === 'string' && rung.trim().toLowerCase() === 'incomplete') {
-    return formatIncompleteCardWorseText(cardWorse);
+    return INCOMPLETE_SUPPRESSED_FIGURE_TEXT;
   }
   return null;
 }

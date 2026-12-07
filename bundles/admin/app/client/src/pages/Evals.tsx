@@ -649,7 +649,7 @@ export function EvalsPage() {
           ) : (
             <div>{pct(r.pass_at_1)}</div>
           )}
-          {rowMetrics.length > 0 && (
+          {!suppressEffect && rowMetrics.length > 0 && (
             <div className="mt-1 space-y-0.5 text-xs font-normal text-muted-foreground">
               {rowMetrics.map((m) => (
                 <div key={m.metric_name} className="whitespace-nowrap">
@@ -680,7 +680,7 @@ export function EvalsPage() {
               {armMeta && !armMeta.isCurrent && <div className="text-xs text-muted-foreground">vs current</div>}
             </>
           )}
-          {armMeta && !armMeta.isCurrent && rowMetrics.length > 0 && (
+          {!suppressEffect && armMeta && !armMeta.isCurrent && rowMetrics.length > 0 && (
             <div className="mt-1 space-y-0.5 text-xs text-muted-foreground">
               {rowMetrics.map((m) => {
                 const cur = currentMetricsByName.get(m.metric_name);

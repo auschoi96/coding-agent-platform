@@ -507,8 +507,7 @@ export function MeasurementGroupCard({
                         {getSuppressedReplayEffectFigureText(
                           diagChild.mcpReplayRaw,
                           diagChild.incompleteKinds.join(','),
-                          diagChild.rung,
-                          diagChild.cardWorse
+                          diagChild.rung
                         ) ?? formatDiagnosticMove(diagChild.delta, diagChild.ciLow, diagChild.ciHigh)}
                       </span>
                       <IntegrityReviewIncompleteBadge

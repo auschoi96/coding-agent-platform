@@ -19,7 +19,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { SUITE_NAME_RE } from '../input-edits';
-import { shouldSuppressReplayEffectFigure } from '../../shared/mcp-replay';
+import { formatIncompleteCardWorseText, shouldSuppressReplayEffectFigure } from '../../shared/mcp-replay';
 import { loadPricesAsUser } from '../benchmarks';
 import { isValidChangeId } from '../change-binding';
 import { parseChangeRef, readLatestPlanForChange, type ChangePlanSnapshot } from '../changes';
@@ -871,7 +871,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
               verdict: legacyVerdict,
               cardVerdict,
               cardIncompleteKinds,
-              cardWorse,
+              cardWorse: suppressed ? formatIncompleteCardWorseText(cardWorse) : cardWorse,
               passAt1: suppressed ? null : (r[8] ?? null),
               baselinePassAt1: suppressed ? null : (r[9] ?? null),
               delta: suppressed ? null : (r[10] ?? null),
@@ -880,6 +880,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
               ciHigh: suppressed ? null : (r[17] ?? null),
               passAt1Basis: 'work-type weighted',
               deltaBasis: 'unweighted per-task mean',
+              ciBasis: 'unweighted per-task mean',
               validTrials: r[11] ?? null,
               excludedTrials: r[12] ?? null,
               estListCostPerSuccess: r[13] ?? null,
@@ -961,7 +962,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
                 cardVerdict: gateCardVerdict,
                 cardBroken: gateRow[7] ?? null,
                 cardIncompleteKinds: gateCardIncompleteKinds,
-                cardWorse: gateCardWorse,
+                cardWorse: gateSuppressed ? formatIncompleteCardWorseText(gateCardWorse) : gateCardWorse,
                 reasons: gateRow[8] ?? null,
                 mde: gateSuppressed ? null : (gateRow[9] ?? null),
                 passAt1: gateSuppressed ? null : (gateRow[10] ?? null),
@@ -971,6 +972,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
                 ciHigh: gateSuppressed ? null : (gateRow[17] ?? null),
                 passAt1Basis: 'work-type weighted',
                 deltaBasis: 'unweighted per-task mean',
+                ciBasis: 'unweighted per-task mean',
                 validTrials: gateRow[13] ?? null,
                 excludedTrials: gateRow[14] ?? null,
                 gatedAt: gateRow[15] ?? null,

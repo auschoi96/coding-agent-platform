@@ -422,8 +422,13 @@ describe('EvalsPage (III-4 & III-6)', () => {
         </MemoryRouter>
       );
 
-      expect(html).toContain('+0.25 vs current on 6 trials (report-only)');
-      expect(html).toContain('-0.10 vs current on 6 trials (report-only)');
+      if (cardVerdict === 'incomplete') {
+        expect(html).not.toContain('+0.25 vs current on 6 trials (report-only)');
+        expect(html).not.toContain('-0.10 vs current on 6 trials (report-only)');
+      } else {
+        expect(html).toContain('+0.25 vs current on 6 trials (report-only)');
+        expect(html).toContain('-0.10 vs current on 6 trials (report-only)');
+      }
       expect(html).not.toContain('measured on 6 trials');
       expect(html).not.toMatch(/improved/i);
     }

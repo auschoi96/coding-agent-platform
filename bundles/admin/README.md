@@ -76,16 +76,11 @@ Human faithfulness reviews use the dedicated UC account group `cap-reviewers-<wo
 - **Strict blinding:** strict blinding needs a reviewers group with no workspace admins, no `eval_readers`, and no owner of the review-key secret (`cap_faithfulness_hmac`), because those roles can read the underlying eval tables or metadata directly.
 - **App and warehouse access:** reviewers need `CAN_USE` on both `cap-admin` and the `cap-evals` SQL warehouse, plus `SELECT` on `cap_evals.faithfulness_review` and `SELECT` + `MODIFY` on `cap_evals.faithfulness_answers` (and zero grants on `cap_evals.faithfulness_item_meta`).
 
-## Evals: Incomplete runs with an MCP replay reason
+## Evals: Incomplete runs and MCP replay reasons
 
-When a suite replays recorded MCP tool calls and the replay checks haven't finished yet or flag a replay problem, the gate
-marks the run `Incomplete` (blocking Change Approve) and hides the baseline delta and confidence interval while keeping the
-plain pass rate and trial counts. Next steps by reason: for **live-escape unchecked**, the check for live MCP calls hasn't
-run yet because the gateway logs (or the calls view) hadn't caught up, so this says nothing about whether the replay was
-clean — re-run (repair) the gate task later; for **cassette expired**, the 30-day recordings were deleted, so record fresh
-sessions and re-run; for **replay divergence**, check whether unmatched-call rates diverged between setups or the replay
-log doesn't match the recorded calls before re-running; and for **live MCP escape**, treat it as a trust failure and tell
-the workspace admin to fix replay isolation.
+Whenever the gate marks a run `Incomplete` (including awaiting or expired integrity review, trial gaps, or MCP replay issues), the app shows the verdict, the reasons, the review provenance, and the valid-trials count — and no effect figure of any kind (no pass rate, baseline delta, confidence interval, detectable-change figure, or per-run metric scores).
+
+When a suite replays recorded MCP tool calls and the replay checks haven't finished yet or flag a replay problem, the gate marks the run `Incomplete` (blocking Change Approve) and hides all effect figures as above. Next steps by reason: for **live-escape unchecked**, the check for live MCP calls hasn't run yet because the gateway logs (or the calls view) hadn't caught up, so this says nothing about whether the replay was clean — re-run (repair) the gate task later; for **cassette expired**, the 30-day recordings were deleted, so record fresh sessions and re-run; for **replay divergence**, check whether unmatched-call rates diverged between setups or the replay log doesn't match the recorded calls before re-running; and for **live MCP escape**, treat it as a trust failure and tell the workspace admin to fix replay isolation.
 
 ## Install and deploy
 

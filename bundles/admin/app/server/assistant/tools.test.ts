@@ -3152,7 +3152,8 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
 
     const tools = createAssistantTools(deps);
 
-    const listed = unwrapUntrusted(await callTool(tools, 'list_eval_runs', { limit: 5 }), 'list_eval_runs') as {
+    const listedRaw = await callTool(tools, 'list_eval_runs', { limit: 5 });
+    const listed = unwrapUntrusted(listedRaw, 'list_eval_runs') as {
       runs: Array<Record<string, unknown>>;
     };
     expect(listed.runs).toHaveLength(2);
@@ -3165,9 +3166,14 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       mde: null,
       ciLow: null,
       ciHigh: null,
+      ciBasis: 'unweighted per-task mean',
       cardIncompleteKinds: 'awaiting_integrity_review,trial_gap',
-      cardWorse: "not reached: incomplete came first (sign-flip p = 0.5; the 95% interval's lower bound is -51.1%)",
+      cardWorse: 'Not reached: incomplete came first.',
     });
+    const incompleteListedJson = JSON.stringify(listed.runs[0]);
+    expect(incompleteListedJson).not.toContain('-51');
+    expect(incompleteListedJson).not.toContain('sign-flip');
+    expect(incompleteListedJson).not.toContain('lower bound');
     expect(listed.runs[1]).toMatchObject({
       runId: 'job-216917625680734',
       cardVerdict: 'safe',
@@ -3177,6 +3183,7 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       mde: '0.1448',
       ciLow: '-0.0856',
       ciHigh: '0.1256',
+      ciBasis: 'unweighted per-task mean',
       cardIncompleteKinds: null,
     });
 
@@ -3193,9 +3200,14 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       mde: null,
       ciLow: null,
       ciHigh: null,
+      ciBasis: 'unweighted per-task mean',
       cardIncompleteKinds: 'awaiting_integrity_review,trial_gap',
-      cardWorse: "not reached: incomplete came first (sign-flip p = 0.5; the 95% interval's lower bound is -51.1%)",
+      cardWorse: 'Not reached: incomplete came first.',
     });
+    const incGateJson = JSON.stringify(incVerdict.gate);
+    expect(incGateJson).not.toContain('-51');
+    expect(incGateJson).not.toContain('sign-flip');
+    expect(incGateJson).not.toContain('lower bound');
 
     const safeVerdict = unwrapUntrusted(
       await callTool(tools, 'get_gate_verdict', { runId: 'job-216917625680734' }),
@@ -3210,6 +3222,7 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       mde: '0.1448',
       ciLow: '-0.0856',
       ciHigh: '0.1256',
+      ciBasis: 'unweighted per-task mean',
     });
   });
 });

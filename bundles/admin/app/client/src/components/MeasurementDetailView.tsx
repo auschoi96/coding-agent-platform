@@ -25,8 +25,8 @@ import {
 } from '@/lib/format';
 import { formatSignedPtsOneDecimal, hasMixedBasis } from '@/lib/value-headline';
 import {
-  formatIncompleteCardWorseText,
   getSuppressedReplayEffectFigureText,
+  INCOMPLETE_SUPPRESSED_FIGURE_TEXT,
   shouldSuppressReplayEffectFigure,
 } from '../../../shared/mcp-replay';
 import type { MeasurementGroupSummary } from '../../../shared/measurement-group';
@@ -213,12 +213,11 @@ export function buildVerdictExplanation(opts: {
   ciHighPts: number | null;
   marginPts: number | null;
   reasons: string[];
-  cardWorse?: string | null;
 }): string {
-  const { rung, ciLowPts, ciHighPts, marginPts, reasons, cardWorse } = opts;
+  const { rung, ciLowPts, ciHighPts, marginPts, reasons } = opts;
   if (rung === 'incomplete') {
     if (reasons.length > 0) return reasons[0];
-    return formatIncompleteCardWorseText(cardWorse);
+    return INCOMPLETE_SUPPRESSED_FIGURE_TEXT;
   }
   if (ciLowPts !== null && ciHighPts !== null) {
     const lowStr = formatPtsLabel(ciLowPts);
@@ -372,8 +371,7 @@ export function MeasurementDetailView({
   const suppressedEffectText = getSuppressedReplayEffectFigureText(
     row.card_mcp_replay,
     row.card_incomplete_kinds,
-    v.rung,
-    row.card_worse
+    v.rung
   );
   const suppressEffect = suppressedEffectText !== null;
   const plannedTrialsSummary =
@@ -386,7 +384,6 @@ export function MeasurementDetailView({
     ciHighPts: suppressEffect || ciHigh === null ? null : ciHigh * 100,
     marginPts: margin !== null ? margin * 100 : null,
     reasons,
-    cardWorse: row.card_worse,
   });
 
   const stableBrokenCount = Array.isArray(row.stable_tasks_broken)
@@ -631,7 +628,7 @@ export function MeasurementDetailView({
           </div>
         </div>
 
-        {metrics.length > 0 && (
+        {!suppressEffect && metrics.length > 0 && (
           <div className="space-y-1.5">
             <div className="text-xs font-medium text-foreground">Custom metrics (report-only)</div>
             <div className="flex flex-wrap gap-2">

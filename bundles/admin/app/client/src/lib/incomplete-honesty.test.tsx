@@ -335,7 +335,7 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
       expect(text).not.toContain('-4.0 pts');
       expect(text).not.toContain('-2.9 pts');
       expect(text).not.toContain('per-task mean');
-      expect(text).not.toContain('smallest detectable');
+      expect(text).not.toMatch(/smallest detectable/i);
       expect(text).not.toContain('±8.3 pts');
       expect(text).not.toContain('±64.9 pts');
       const latestCardStart = text.indexOf('Latest Gate Verdict');
@@ -403,7 +403,7 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
 
       expect(html).toContain('data-testid="measurement-interval-suppressed"');
       expect(html).not.toContain('data-testid="measurement-interval-chart"');
-      expect(text).toContain('Not reached: incomplete came first');
+      expect(text).toContain('Not shown: the run is Incomplete.');
       expect(text).toContain('Awaiting integrity review');
       expect(text).toContain('Review answers: 0 human, 0 rule, 0 expired, 1 pending');
 
@@ -504,6 +504,7 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
         </MemoryRouter>
       )
     );
+    expect(text).toContain('Not shown: the run is Incomplete.');
     expect(text).not.toContain('Value Δ =');
     expect(text).not.toContain('-2.9 points');
     expect(text).not.toContain('-51.1');
@@ -686,5 +687,114 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
     });
     expect(doc.verdict.deltaAndInterval).toBe('not measured yet');
     expect(doc.verdict.passRateComparison).toBe('not measured yet');
+
+    // starter_only Incomplete row guard (value-headline.ts starterSuppressed)
+    const starterInc = buildValueHeadlineModel({
+      gateRows: [
+        {
+          suite: 'suites/smoke.yaml',
+          suite_slug: 'smoke',
+          run_id: INCOMPLETE_FAST_ROW.run_id,
+          verdict: 'incomplete',
+          pass_at_1: INCOMPLETE_FAST_ROW.pass_at_1,
+          baseline_pass_at_1: null,
+          delta: null,
+          est_list_cost_per_success: null,
+          gated_at: INCOMPLETE_FAST_ROW.gated_at,
+          valid_trials: 13,
+          tasks: 7,
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          sample_seed: 'seed-1',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_costs_more: null,
+          p50_sec: null,
+          trial_count: 13,
+        },
+      ],
+      workTypeChipsBySlug: new Map(),
+      linkedChangeByRunId: new Map(),
+    });
+    expect(starterInc.state).toBe('starter_only');
+    if (starterInc.state === 'starter_only') {
+      expect(starterInc.sentence).toContain('Incomplete');
+      expect(starterInc.sentence).not.toContain('72%');
+    }
+  });
+
+  it('F-2: suppresses per-run eval_run_metrics scores and vs-current metric diffs on Incomplete rows in EvalsPage and MeasurementDetailView, while preserving them byte-identically on Safe rows', () => {
+    const metricsFixture = [
+      { run_id: INCOMPLETE_FAST_ROW.run_id, metric_name: 'lint_clean', avg_score: 0.61, trial_count: 13 },
+      { run_id: NORMAL_SAFE_ROW.run_id, metric_name: 'lint_clean', avg_score: 0.55, trial_count: 49 },
+    ];
+    queryState.set('gate_results', okState([INCOMPLETE_FAST_ROW, NORMAL_SAFE_ROW]));
+    queryState.set('eval_run_metrics', okState(metricsFixture));
+    queryState.set('integrity_summary', okState([]));
+    queryState.set('quality_summary', okState([]));
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('partial_group_launches', okState([]));
+
+    const evalsHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    const rows = Array.from(evalsHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)).map((m) =>
+      Array.from(m[1].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)).map((c) => stripTags(c[1]))
+    );
+    const fastRow = rows.find((c) => c[0]?.includes('job-216917625680734-fast'));
+    const safeRow = rows.find((c) => c[0]?.includes('job-216917625680734 ') && !c[0]?.includes('-fast'));
+
+    expect(fastRow).toBeDefined();
+    expect(fastRow![4]).toBe('—');
+    expect(fastRow![4]).not.toContain('metric.lint_clean');
+    expect(fastRow![4]).not.toContain('61%');
+    expect(fastRow![5]).toBe('—');
+    expect(fastRow![5]).not.toContain('lint_clean');
+    expect(fastRow![5]).not.toContain('+0.06');
+    expect(fastRow![5]).not.toContain('vs current');
+
+    expect(safeRow).toBeDefined();
+    expect(safeRow![4]).toContain('75%');
+    expect(safeRow![4]).toContain('metric.lint_clean : 55% (n=49)');
+
+    // MeasurementDetailView: Incomplete hides Custom metrics (report-only), Safe keeps them
+    const fastDetailText = stripTags(
+      renderToStaticMarkup(
+        <MemoryRouter>
+          <MeasurementDetailView
+            row={INCOMPLETE_FAST_ROW as never}
+            metrics={[{ metric_name: 'lint_clean', avg_score: 0.61, trial_count: 13 }]}
+            promotable={false}
+            canMeasureAgain={false}
+            onBack={vi.fn()}
+            onMeasureAgain={vi.fn()}
+            onProposeChange={vi.fn()}
+          />
+        </MemoryRouter>
+      )
+    );
+    expect(fastDetailText).not.toContain('Custom metrics (report-only)');
+    expect(fastDetailText).not.toContain('metric.lint_clean');
+    expect(fastDetailText).not.toContain('61%');
+
+    const safeDetailText = stripTags(
+      renderToStaticMarkup(
+        <MemoryRouter>
+          <MeasurementDetailView
+            row={NORMAL_SAFE_ROW as never}
+            metrics={[{ metric_name: 'lint_clean', avg_score: 0.55, trial_count: 49 }]}
+            promotable
+            canMeasureAgain
+            onBack={vi.fn()}
+            onMeasureAgain={vi.fn()}
+            onProposeChange={vi.fn()}
+          />
+        </MemoryRouter>
+      )
+    );
+    expect(safeDetailText).toContain('Custom metrics (report-only)');
+    expect(safeDetailText).toContain('metric.lint_clean: 55% (n=49)');
   });
 });
