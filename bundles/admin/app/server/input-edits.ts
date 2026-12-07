@@ -5694,7 +5694,7 @@ export function validateAddModelServicePayload(
 
   if (typeof rawPrimaryModel !== 'string' || !SYSTEM_AI_MODEL_RE.test(rawPrimaryModel)) {
     throw new InputEditError(
-      `invalid primary_model ${JSON.stringify(rawPrimaryModel)}: must be a pay-per-token system.ai.* model`
+      `invalid primary_model ${JSON.stringify(rawPrimaryModel)}: must be a valid system.ai.<name> Unity Gateway model service or pay-per-token destination FQN`
     );
   }
   const primaryModel = rawPrimaryModel;
@@ -5711,7 +5711,7 @@ export function validateAddModelServicePayload(
   if (rawFallback !== undefined && rawFallback !== null && rawFallback !== '') {
     if (typeof rawFallback !== 'string' || !SYSTEM_AI_MODEL_RE.test(rawFallback)) {
       throw new InputEditError(
-        `invalid fallback_model ${JSON.stringify(rawFallback)}: must be a pay-per-token system.ai.* model`
+        `invalid fallback_model ${JSON.stringify(rawFallback)}: must be a valid system.ai.<name> Unity Gateway model service or pay-per-token destination FQN`
       );
     }
     if (EMBEDDING_MODEL_RE.test(rawFallback.replace(/^system\.ai\./, ''))) {

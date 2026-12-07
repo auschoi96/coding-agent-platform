@@ -1807,6 +1807,7 @@ export function PartsPage() {
             embedded
             existingServiceNames={modelRows.map((r) => r.shortName)}
             foundationModels={parts?.models.foundationModels ?? []}
+            foundationModelsSource={parts?.models.foundationModelsSource}
             foundationModelsFallbackReason={parts?.models.foundationModelsFallbackReason ?? null}
             onSignedProposal={openSignedConfirmCard}
             onCancel={() => setAddModelOpen(false)}

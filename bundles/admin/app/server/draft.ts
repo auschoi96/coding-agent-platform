@@ -82,6 +82,7 @@ import {
   type SqlRunner,
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
+import { verifySystemAiDestinationModelExistsObo } from './system-ai-models';
 import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confirm';
 import { StagedSkillStore, cleanupStagedSkillFilesObo, type StagedSkillRecord } from './skills-staging';
 import { StagedTaskStore, TASK_SAFE_ID_RE, parseActiveEvalSuiteFromKitYaml } from './tasks-staging';
@@ -127,11 +128,18 @@ const MAX_AUDIT_TEXT = 500;
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
 const text = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '');
 
+export interface SuggestedDestinationModel {
+  field: 'primary' | 'fallback';
+  service: string;
+  destinationModel: string;
+}
+
 export class DraftRefused extends Error {
   constructor(
     message: string,
     readonly status: number,
-    readonly nextAction: string
+    readonly nextAction: string,
+    readonly suggestedModel?: SuggestedDestinationModel
   ) {
     super(message);
   }
@@ -3037,6 +3045,51 @@ export async function prepareAddModelServiceDraft(opts: {
     }
   }
 
+  // Verify at preview (before the confirm card) that both backing destination models EXIST in Unity Catalog
+  // (`GET /api/2.1/unity-catalog/models/<full_name>`). Fails closed and offers the resolved destination model
+  // when the caller manually entered a v3 Unity Gateway service name instead of its backing UC model.
+  const primaryCheck = await verifySystemAiDestinationModelExistsObo(
+    opts.apiCall,
+    evaluated.payload.primary_model,
+    'primary'
+  );
+  if (!primaryCheck.ok) {
+    throw new DraftRefused(
+      primaryCheck.error,
+      primaryCheck.status,
+      primaryCheck.nextAction,
+      primaryCheck.suggestedDestinationModel
+        ? {
+            field: 'primary',
+            service: evaluated.payload.primary_model,
+            destinationModel: primaryCheck.suggestedDestinationModel,
+          }
+        : undefined
+    );
+  }
+
+  if (evaluated.payload.fallback_model) {
+    const fallbackCheck = await verifySystemAiDestinationModelExistsObo(
+      opts.apiCall,
+      evaluated.payload.fallback_model,
+      'fallback'
+    );
+    if (!fallbackCheck.ok) {
+      throw new DraftRefused(
+        fallbackCheck.error,
+        fallbackCheck.status,
+        fallbackCheck.nextAction,
+        fallbackCheck.suggestedDestinationModel
+          ? {
+              field: 'fallback',
+              service: evaluated.payload.fallback_model,
+              destinationModel: fallbackCheck.suggestedDestinationModel,
+            }
+          : undefined
+      );
+    }
+  }
+
   const changeId = opts.changeId as string;
   const fallbackNote = evaluated.payload.fallback_model ? ` (fallback ${evaluated.payload.fallback_model})` : '';
   const summary = `Add org model service '${evaluated.payload.service_name}' (${evaluated.payload.primary_model}${fallbackNote}) in change set '${changeId}'`;
@@ -5400,7 +5453,11 @@ export function registerDraftRoutes(
       res.status(statusOnOk).json(body);
     } catch (e) {
       if (e instanceof DraftRefused) {
-        res.status(e.status).json({ error: errorMessage(e), nextAction: e.nextAction });
+        res.status(e.status).json({
+          error: errorMessage(e),
+          nextAction: e.nextAction,
+          ...(e.suggestedModel ? { suggestedModel: e.suggestedModel } : {}),
+        });
         return;
       }
       if (classifyDatabricksError(e) === 'permission_denied') {
@@ -6239,7 +6296,11 @@ export function registerDraftRoutes(
       checkCsrfAndJson(req, 'draft-quick-confirm');
     } catch (e) {
       if (e instanceof DraftRefused) {
-        res.status(e.status).json({ error: errorMessage(e), nextAction: e.nextAction });
+        res.status(e.status).json({
+          error: errorMessage(e),
+          nextAction: e.nextAction,
+          ...(e.suggestedModel ? { suggestedModel: e.suggestedModel } : {}),
+        });
         return;
       }
       res.status(500).json({ error: errorMessage(e) });
@@ -6484,7 +6545,11 @@ export function registerDraftRoutes(
     } catch (e) {
       started.release();
       if (e instanceof DraftRefused) {
-        res.status(e.status).json({ error: errorMessage(e), nextAction: e.nextAction });
+        res.status(e.status).json({
+          error: errorMessage(e),
+          nextAction: e.nextAction,
+          ...(e.suggestedModel ? { suggestedModel: e.suggestedModel } : {}),
+        });
         return;
       }
       if (classifyDatabricksError(e) === 'permission_denied') {

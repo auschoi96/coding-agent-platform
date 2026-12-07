@@ -233,7 +233,8 @@ export function validateNewModelServiceInput(
   if (!primaryModel || !SYSTEM_AI_MODEL_FQN_RE.test(primaryModel)) {
     return {
       ok: false,
-      error: 'Primary model must be a valid system.ai.<model> pay-per-token model FQN.',
+      error:
+        'Primary model must be a valid system.ai.<name> Unity Gateway model service or pay-per-token destination FQN.',
     };
   }
 
@@ -241,7 +242,8 @@ export function validateNewModelServiceInput(
   if (fallbackRaw && !SYSTEM_AI_MODEL_FQN_RE.test(fallbackRaw)) {
     return {
       ok: false,
-      error: 'Fallback model must be a valid system.ai.<model> pay-per-token model FQN (or left blank).',
+      error:
+        'Fallback model must be a valid system.ai.<name> Unity Gateway model service or pay-per-token destination FQN (or left blank).',
     };
   }
   if (fallbackRaw && fallbackRaw === primaryModel) {
@@ -414,10 +416,42 @@ export function buildAddModelServiceOperations(opts: {
 
 // ---- `/api/cc/parts`, `/api/cc/parts/history`, `/api/cc/parts/coverage` Response Shapes ----
 
+export type FoundationModelsSource = 'v3_model_services' | 'registered_models' | 'manual';
+
 export interface FoundationModelOption {
+  /** User-facing v3 Unity Gateway service name (`system.ai.<name>`, no `databricks-` prefix). */
   fqn: string;
+  /** Short model name without `system.ai.` (and without `databricks-` prefix). */
   shortName: string;
   apiTypes: string[];
+  /** Verified backing UC pay-per-token destination model (`system.ai.databricks-<name>`) when already known; otherwise resolved on selection via GET /api/cc/parts/resolve-model. */
+  destinationModel?: string | null;
+  source?: Exclude<FoundationModelsSource, 'manual'>;
+}
+
+export interface ResolveModelDestinationResponse {
+  resolved: boolean;
+  service: string;
+  destinationModel: string | null;
+  apiTypes: string[];
+  error?: string;
+}
+
+const CLAUDE_MODEL_SHORT_NAME_RE = /^claude(?:[._-]|$)/i;
+
+/** Strip any leading `databricks-` prefix so user-facing picker labels always show v3 Unity Gateway names. */
+export function stripDatabricksModelPrefix(shortName: string): string {
+  return shortName.replace(/^databricks-/i, '');
+}
+
+/** Sort foundation model picker options with Claude models first, then alphabetical by shortName. */
+export function sortFoundationModelOptions(options: readonly FoundationModelOption[]): FoundationModelOption[] {
+  return [...options].sort((a, b) => {
+    const aClaude = CLAUDE_MODEL_SHORT_NAME_RE.test(a.shortName);
+    const bClaude = CLAUDE_MODEL_SHORT_NAME_RE.test(b.shortName);
+    if (aClaude !== bClaude) return aClaude ? -1 : 1;
+    return a.shortName.localeCompare(b.shortName);
+  });
 }
 
 export interface RepoServiceRouting {
@@ -539,6 +573,7 @@ export interface PartsOverviewResponse {
     rows: PartModelServiceRow[];
     principals: Record<string, string>;
     foundationModels: FoundationModelOption[];
+    foundationModelsSource?: FoundationModelsSource;
     foundationModelsFallbackReason: string | null;
     upgradeNote: string | null;
   };
