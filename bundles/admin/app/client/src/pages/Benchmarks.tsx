@@ -49,6 +49,7 @@ import {
   Nothing,
   PageHeader,
   Panel,
+  RunningNote,
   Stat,
   StatusBadge,
   Stepper,
@@ -189,19 +190,41 @@ function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: Benc
   }, [run, onDone]);
 
   if (error) return <Failed error={error} />;
-  if (!seen) return <Loading rows={1} />;
+  if (!seen) {
+    return (
+      <div className="space-y-2 text-sm">
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusBadge tone="info" busy>
+            Starting
+          </StatusBadge>
+          <span>Run {run}</span>
+        </div>
+        <RunningNote heading="Starting benchmark job..." data-testid="benchmark-run-running-note">
+          This job is running in the background. You can leave this page; the status updates here while open.
+        </RunningNote>
+      </div>
+    );
+  }
   const runStatus = formatRunStatus(seen.state, seen.result);
+  const isRunActive = ACTIVE_STATES.includes(seen.state);
   return (
-    <div className="space-y-1.5 text-sm">
+    <div className="space-y-2 text-sm">
       <div className="flex flex-wrap items-center gap-2">
         <span title={seen.result ? `${seen.state} · ${seen.result}` : seen.state}>
-          <StatusBadge tone={runStatus.tone}>{runStatus.label}</StatusBadge>
+          <StatusBadge tone={runStatus.tone} busy={isRunActive}>
+            {runStatus.label}
+          </StatusBadge>
         </span>
         <span>
           Run <ExternalLink href={seen.url}>{seen.run}</ExternalLink> (
           {seen.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'})
         </span>
       </div>
+      {isRunActive && (
+        <RunningNote heading="Running benchmark job..." data-testid="benchmark-run-running-note">
+          This job is running in the background. You can leave this page; the status updates here while open.
+        </RunningNote>
+      )}
       {seen.error && <div className="text-xs text-destructive break-words">{seen.error}</div>}
     </div>
   );

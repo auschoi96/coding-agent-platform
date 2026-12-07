@@ -12,6 +12,7 @@ import {
   Loading,
   Panel,
   PlainInlineCode,
+  RunningNote,
   SourceInfoPopover,
   StatusBadge,
   Stepper,
@@ -181,25 +182,60 @@ function RunWatch({ id, run, onEnd }: { id: string; run: number; onEnd: (result:
   if (error) return <Failed error={error.message} nextAction={error.nextAction} />;
   if (!seen && retrying > 0) {
     return (
-      <div className="space-y-1 text-sm">
-        <div className="font-medium text-warning-foreground">
-          App restarting, retrying… (attempt {retrying}/{MAX_TRANSIENT_RETRIES})
+      <div className="space-y-2 text-sm">
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusBadge tone="warn" busy>
+            Retrying
+          </StatusBadge>
+          <span className="font-medium text-warning-foreground">
+            App restarting, retrying… (attempt {retrying}/{MAX_TRANSIENT_RETRIES})
+          </span>
         </div>
-        <div className="text-xs text-muted-foreground">
+        <RunningNote heading="Reconnecting to Databricks..." data-testid="changeset-run-running-note">
           During an upgrade apply, deploying the command center briefly restarts this app. Polling will resume
           automatically.
-        </div>
+        </RunningNote>
       </div>
     );
   }
-  if (!seen) return <Loading rows={1} />;
+  if (!seen) {
+    return (
+      <div className="space-y-2 text-sm">
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusBadge tone="info" busy>
+            Starting
+          </StatusBadge>
+          <span className="text-xs text-muted-foreground">Run {run}</span>
+        </div>
+        <RunningNote heading="Starting change set run..." data-testid="changeset-run-running-note">
+          This is running in the background. You can leave this page; the status updates here while open.
+        </RunningNote>
+      </div>
+    );
+  }
   const issues = runIssues(seen.steps);
+  const isRunActive = ACTIVE.includes(seen.state) || retrying > 0;
+  const runTone = isRunActive ? 'info' : seen.result === 'SUCCESS' && issues.length === 0 ? 'good' : 'bad';
   return (
     <div className="space-y-2 text-sm">
-      <div>
-        Run <ExternalLink href={seen.url}>{run}</ExternalLink> ({seen.mode}): {seen.state}
-        {seen.result ? `, ${seen.result}` : ''}
+      <div className="flex flex-wrap items-center gap-2">
+        <StatusBadge tone={runTone} busy={isRunActive}>
+          {seen.state}
+          {seen.result ? ` · ${seen.result}` : ''}
+        </StatusBadge>
+        <span>
+          Run <ExternalLink href={seen.url}>{run}</ExternalLink> ({seen.mode}): {seen.state}
+          {seen.result ? `, ${seen.result}` : ''}
+        </span>
       </div>
+      {isRunActive && (
+        <RunningNote
+          heading={seen.mode === 'apply' ? 'Applying change set...' : 'Planning change set...'}
+          data-testid="changeset-run-running-note"
+        >
+          This is running in the background. You can leave this page; the status updates here while open.
+        </RunningNote>
+      )}
       {retrying > 0 && (
         <div className="rounded-md border border-warning/35 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
           App restarting, retrying… (attempt {retrying}/{MAX_TRANSIENT_RETRIES}). Polling will resume once the command
@@ -525,7 +561,9 @@ export function ChangeSetPage() {
               >
                 {plainTitle}
               </h1>
-              <StatusBadge tone={STATUS[change.status].tone}>{STATUS[change.status].label}</StatusBadge>
+              <StatusBadge tone={STATUS[change.status].tone} busy={change.status === 'running' && run !== null}>
+                {STATUS[change.status].label}
+              </StatusBadge>
               {change.upgrade && (
                 <Badge variant="outline" className="font-mono text-xs">
                   upgrade to release {short(change.tree.release)}
