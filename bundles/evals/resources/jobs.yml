@@ -1534,7 +1534,7 @@ resources:
         Report-only LLM judge scorer (WP3.1 + WP3.6 + WP3.2, evals/harbor/cap_harbor/judge.py). Judges are optional,
         off by default (enabled defaults to false, dry_run defaults to true), and report-only: gate.py's verdict ladder
         never reads cap_evals.judge_scores. Calls <catalog>.cap_gateway.cap_judge via /ai-gateway/anthropic/v1/messages
-        at temperature 0, strips setup/model/run identifiers, runs injection canaries first (blocking any judge version
+        with model-default sampling (no temperature param), strips setup/model/run identifiers, runs injection canaries first (blocking any judge version
         that passes a canary), and marks records missing image/PDF content as not_judgeable (gap 50). Manual only.
       run_as:
         service_principal_name: ${var.eval_application_id}
