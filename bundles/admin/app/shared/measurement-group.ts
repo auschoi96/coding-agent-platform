@@ -12,7 +12,7 @@
 //   card.broken_kinds is present, non-empty, and every entry is `stable_task`; diagnostic never feeds Value.
 // - Units strictly in points (never `%`) for Δ and 95% intervals.
 
-import { isMcpReplayIncomplete } from './mcp-replay';
+import { isMcpReplayIncomplete, shouldSuppressReplayEffectFigure } from './mcp-replay';
 
 export type MeasurementSuiteRole = 'value' | 'guard' | 'diagnostic';
 export type MeasurementLaunchMode = 'measure_first' | 'on_change' | 'unknown';
@@ -58,6 +58,7 @@ export interface MeasurementGroupChildRow {
   card_incomplete_kinds?: string | null;
   card_review_provenance?: string | null;
   card_mcp_replay?: string | null;
+  card_worse?: string | null;
   card_tie_kind?: string | null;
   card_tie_task?: string | null;
   card_tie_score?: string | null;
@@ -102,6 +103,7 @@ export interface MeasurementChildSummary {
   hasMcpReplayIncomplete: boolean;
   reviewProvenanceRaw: string | null;
   mcpReplayRaw: string | null;
+  cardWorse: string | null;
   reasons: string[];
   delta: number | null;
   ciLow: number | null;
@@ -450,6 +452,8 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
   const unformattedGateReason = tieNotice === null && reasons.length > 0 ? reasons.join('; ') : null;
   const { costsMoreReason, neutralTokenNote } = parseCardCostsMore(row.card_costs_more);
 
+  const suppressEffect = shouldSuppressReplayEffectFigure(mcpReplayRaw, incompleteKinds.join(','), rung);
+
   return {
     role,
     runId: row.run_id,
@@ -465,10 +469,11 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
     hasMcpReplayIncomplete,
     reviewProvenanceRaw,
     mcpReplayRaw,
+    cardWorse: safeTrim(row.card_worse) || null,
     reasons,
-    delta: parseOptionalNumber(row.delta),
-    ciLow: parseOptionalNumber(row.ci_low),
-    ciHigh: parseOptionalNumber(row.ci_high),
+    delta: suppressEffect ? null : parseOptionalNumber(row.delta),
+    ciLow: suppressEffect ? null : parseOptionalNumber(row.ci_low),
+    ciHigh: suppressEffect ? null : parseOptionalNumber(row.ci_high),
     tasks: parseOptionalInt(row.tasks),
     validTrials,
     excludedTrials,

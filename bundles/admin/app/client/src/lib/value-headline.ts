@@ -10,6 +10,7 @@ import {
   pctInt,
 } from '@/lib/format';
 import { ON_CHANGE_CROSS_TIME_CAVEAT, rowHasCrossTimeCaveat } from '../../../shared/measurement-group';
+import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 
 /**
  * E10 flag: the Value page reads value suites only (`labels['card.suite_role'] = 'value'`).
@@ -515,6 +516,13 @@ function classifyLatestRun(
       hasDelta && !basesAgree
         ? `On ${subject} tasks, agents held steady within the margin${deltaDetailParens}, ${trialsText}.`
         : `On ${subject} tasks, agents held steady at ${passText} (${baselineText} before, within the margin), ${trialsText}.`;
+  } else if (shouldSuppressReplayEffectFigure(null, null, v.rung)) {
+    kind = 'inconclusive';
+    tone = v.tone;
+    verdictLabel = v.label;
+    sentence = `The latest ${subject} evaluation is Incomplete, ${trialsText}.`;
+    nextActionLabel = 'Next: open Evaluations';
+    nextActionTo = '/evals';
   } else if (v.rung === 'no_baseline' || !hasBaseline) {
     kind = 'no_baseline';
     tone = 'neutral';
@@ -651,9 +659,12 @@ export function buildValueHeadlineModel(input: {
     const latestStarter = [...starterSuites].sort((a, b) => b.gated_at.localeCompare(a.gated_at))[0];
     const measuredTrials = latestStarter.valid_trials ?? latestStarter.trial_count ?? null;
     const trialsPart = formatMeasuredTrials(measuredTrials, null);
+    const starterSuppressed = shouldSuppressReplayEffectFigure(null, null, gateVerdict(latestStarter).rung);
     return {
       state: 'starter_only',
-      sentence: `Only starter checks have run so far (${pct(latestStarter.pass_at_1)} solved, ${trialsPart}). Build a benchmark from your own developer sessions to measure real work.`,
+      sentence: starterSuppressed
+        ? `Only starter checks have run so far (Incomplete, ${trialsPart}). Build a benchmark from your own developer sessions to measure real work.`
+        : `Only starter checks have run so far (${pct(latestStarter.pass_at_1)} solved, ${trialsPart}). Build a benchmark from your own developer sessions to measure real work.`,
       estListCostLabel: `Est. list cost per solved task: ${costPerPass(latestStarter.est_list_cost_per_success)}`,
       medianTimeLabel:
         latestStarter.p50_sec !== null && Number.isFinite(latestStarter.p50_sec)

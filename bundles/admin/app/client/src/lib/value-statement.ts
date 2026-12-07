@@ -12,6 +12,7 @@ import {
   ON_CHANGE_CROSS_TIME_CAVEAT,
   rowHasCrossTimeCaveat,
 } from '../../../shared/measurement-group';
+import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 
 export const NOT_MEASURED_YET = 'not measured yet';
 export const NOT_RECORDED = 'not recorded';
@@ -636,12 +637,17 @@ export function buildValueStatement(
           ? `${count(trialsNum)} valid ${trialsNum === 1 ? 'trial' : 'trials'}`
           : NOT_MEASURED_YET;
 
-  const deltaAndInterval =
-    formatDeltaInPoints(row.delta ?? null, row.ci_low ?? null, row.ci_high ?? null) ?? NOT_MEASURED_YET;
+  const suppressEffect = shouldSuppressReplayEffectFigure(null, null, v.rung);
+  const deltaAndInterval = suppressEffect
+    ? NOT_MEASURED_YET
+    : (formatDeltaInPoints(row.delta ?? null, row.ci_low ?? null, row.ci_high ?? null) ?? NOT_MEASURED_YET);
 
-  const hasCurrentPass = typeof row.pass_at_1 === 'number' && Number.isFinite(row.pass_at_1);
+  const hasCurrentPass = !suppressEffect && typeof row.pass_at_1 === 'number' && Number.isFinite(row.pass_at_1);
   const hasBaselinePass =
-    row.baseline_pass_at_1 !== null && row.baseline_pass_at_1 !== undefined && Number.isFinite(row.baseline_pass_at_1);
+    !suppressEffect &&
+    row.baseline_pass_at_1 !== null &&
+    row.baseline_pass_at_1 !== undefined &&
+    Number.isFinite(row.baseline_pass_at_1);
   const passRateComparison =
     hasCurrentPass && hasBaselinePass
       ? `${pct(row.pass_at_1)} vs ${pct(row.baseline_pass_at_1)} baseline`

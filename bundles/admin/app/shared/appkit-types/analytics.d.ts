@@ -44,6 +44,12 @@ declare module "@databricks/appkit-ui/react" {
           card_costs_more: string;
           /** @sqlType STRING */
           card_margin: string;
+          /** @sqlType STRING */
+          card_incomplete_kinds: string | null;
+          /** @sqlType STRING */
+          card_mcp_replay: string | null;
+          /** @sqlType STRING */
+          card_worse: string | null;
         }>;
       };
     changes: {
@@ -371,6 +377,10 @@ declare module "@databricks/appkit-ui/react" {
           card_plan_check: string;
           /** @sqlType STRING */
           card_mcp_replay: string | null;
+          /** @sqlType STRING */
+          card_worse: string | null;
+          /** @sqlType STRING */
+          card_tested: string | null;
         }>;
       };
     gateway_24h: {

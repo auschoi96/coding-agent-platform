@@ -563,6 +563,13 @@ function loadGateCardLabelKeys(): { keys: Set<string>; source: string } {
       }
     }
   }
+  // Also include structured card.* keys written via helper dict assignments spread into card_labels
+  // (e.g. structured_card_labels, launch_card_labels, plan_check_labels).
+  const assignRe = /\["(card\.[a-z0-9_]+)"\]\s*=/g;
+  let am: RegExpExecArray | null;
+  while ((am = assignRe.exec(src)) !== null) {
+    keys.add(am[1]);
+  }
   return { keys, source: src };
 }
 

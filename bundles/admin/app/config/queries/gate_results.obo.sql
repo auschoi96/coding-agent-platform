@@ -32,7 +32,9 @@ SELECT run_id, harness, model, variant, suite, trigger, verdict, reasons, mde, p
   try_element_at(labels, 'card.tie_n_min') AS card_tie_n_min,
   try_element_at(labels, 'card.tie_margin_points') AS card_tie_margin_points,
   try_element_at(labels, 'card.plan_check') AS card_plan_check,
-  try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay
+  try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay,
+  try_element_at(labels, 'card.worse') AS card_worse,
+  try_element_at(labels, 'card.tested') AS card_tested
 FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
 QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
 ORDER BY gated_at DESC

@@ -300,7 +300,7 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html.toLowerCase()).not.toContain('not measured yet');
   });
 
-  it('design-E8 v3.9 + 4c 10:13Z/10:37Z: renders MCP replay divergence, suppresses effect figure on divergent/live_escape/cassette_expired (S3), and keeps figure on other Incomplete kinds', () => {
+  it('design-E8 v3.9 + Release Z item 1: renders MCP replay divergence, suppresses effect figures and pass@1 on divergent/live_escape/cassette_expired AND all other Incomplete kinds', () => {
     const html = renderToStaticMarkup(
       <MemoryRouter>
         <MeasurementDetailView
@@ -326,13 +326,13 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).toContain('arm_b: 7/20 (35.0%)');
     expect(html).toContain('30 points');
     expect(html).not.toContain('data-testid="mcp-replay-clean-verdict"');
-    // S3 + 4c 11:04Z #1: effect figure, interval sentence, and baseline comparison dropped on divergent;
-    // plain pass@1 rate and trial counts stay visible
+    // S3 + Release Z item 1: effect figure, interval sentence, pass@1, and baseline comparison dropped on divergent
     expect(html).toContain('data-testid="measurement-interval-suppressed"');
     expect(html).toContain('Not valid: the replay can&#x27;t be trusted for this run.');
     expect(html).not.toContain('data-testid="measurement-interval-chart"');
     expect(html).not.toContain('95% interval spans');
-    expect(html).toContain('pass@1 84%');
+    expect(html).not.toContain('pass@1');
+    expect(html).not.toContain('84%');
     expect(html).not.toContain('vs baseline');
     expect(html).not.toContain('+4 pts');
 
@@ -361,7 +361,7 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
       expect(supHtml).toContain('data-testid="measurement-interval-suppressed"');
       expect(supHtml).not.toContain('data-testid="measurement-interval-chart"');
       expect(supHtml).not.toContain('95% interval spans');
-      expect(supHtml).toContain('pass@1 84%');
+      expect(supHtml).not.toContain('pass@1');
       expect(supHtml).not.toContain('vs baseline');
     }
 
@@ -418,11 +418,11 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
       expect(kindHtml).toContain(tc.expectedSuppressedText);
       expect(kindHtml).not.toContain('data-testid="measurement-interval-chart"');
       expect(kindHtml).not.toContain('95% interval spans');
-      expect(kindHtml).toContain('pass@1 84%');
+      expect(kindHtml).not.toContain('pass@1');
       expect(kindHtml).not.toContain('vs baseline');
     }
 
-    // Other Incomplete kinds (e.g. trial_gap) keep the effect figure and baseline comparison unchanged
+    // Release Z item 1: Other Incomplete kinds (e.g. trial_gap) also suppress effect figure, pass@1, and baseline comparison
     const otherIncHtml = renderToStaticMarkup(
       <MemoryRouter>
         <MeasurementDetailView
@@ -440,9 +440,10 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
         />
       </MemoryRouter>
     );
-    expect(otherIncHtml).toContain('data-testid="measurement-interval-chart"');
-    expect(otherIncHtml).toContain('95% interval spans');
-    expect(otherIncHtml).toContain('pass@1 84%, +4 pts vs baseline');
-    expect(otherIncHtml).not.toContain('data-testid="measurement-interval-suppressed"');
+    expect(otherIncHtml).toContain('data-testid="measurement-interval-suppressed"');
+    expect(otherIncHtml).not.toContain('data-testid="measurement-interval-chart"');
+    expect(otherIncHtml).not.toContain('95% interval spans');
+    expect(otherIncHtml).not.toContain('pass@1');
+    expect(otherIncHtml).not.toContain('vs baseline');
   });
 });

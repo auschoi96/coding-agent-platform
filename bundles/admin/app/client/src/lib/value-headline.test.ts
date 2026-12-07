@@ -270,6 +270,7 @@ describe('value-headline (O-1)', () => {
           suite: 'suites/smoke.yaml',
           suite_slug: 'smoke',
           run_id: 'job-smoke-1',
+          verdict: 'no_baseline',
           pass_at_1: 0.8,
           baseline_pass_at_1: null,
           delta: null,
