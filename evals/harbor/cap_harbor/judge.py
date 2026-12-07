@@ -3,7 +3,8 @@
 Judges are optional, off by default, and report-only:
 - `gate.py`'s verdict ladder never reads `cap_evals.judge_scores`.
 - Model calls go strictly through `<catalog>.cap_gateway.cap_judge` (rate-limited, kill-switchable, cap-eval only)
-  at temperature 0, with a frozen `judge_version_hash` within a measurement.
+  with model-default sampling (no `temperature` parameter, required by Claude 5.x), and a frozen `judge_version_hash`
+  within a measurement.
 - Inputs come ONLY from saved run-volume trajectories or redacted review datasets (`faithfulness_review`,
   `session_review`, `integrity_review`). Live trace tables (`cap_traces.*`) are refused (#147).
 - Identifying fields (`model`, `service`, `run_id`, `trial_id`, `arm`, `comparison`, `grader`, `reward`, `verdict`)
@@ -36,7 +37,7 @@ DEFAULT_JUDGE_SERVICE = "cap_judge"
 # Backing destination model pinned on cap_judge in bundles/core/resources/model_services.yml (no fallback).
 DEFAULT_JUDGE_BACKING_MODEL = "system.ai.databricks-claude-sonnet-5-5"
 DEFAULT_JUDGE_NAME = "faithfulness_default"
-JUDGE_TEMPERATURE = 0.0
+JUDGE_SAMPLING_MODE = "model_default"
 ANTHROPIC_MESSAGES_PATH = "/ai-gateway/anthropic/v1/messages"
 ANTHROPIC_API_VERSION = "2023-06-01"
 
@@ -259,6 +260,7 @@ def judge_version_hash(
             "prompt_template": str(prompt_template),
             "model": str(model).strip(),
             "backing_model": str(backing_model).strip(),
+            "sampling": JUDGE_SAMPLING_MODE,
             "schema_version": str(schema_version).strip(),
             "options": [str(o) for o in options] if options is not None else None,
             "yes_cutoff": str(yes_cutoff).strip().lower() if yes_cutoff is not None else None,
@@ -460,16 +462,14 @@ def build_anthropic_messages_payload(
     model_fqn: str,
     messages: Sequence[dict[str, str]],
     max_tokens: int,
-    temperature: float = JUDGE_TEMPERATURE,
 ) -> dict[str, Any]:
     """Build an Anthropic Messages API request body for Unity Gateway (`/ai-gateway/anthropic/v1/messages`).
 
     Matches the kit's proven gateway path (`bundles/admin/app/server/assistant/broker.ts:24`): three-part
     Unity Gateway model service names (`<catalog>.cap_gateway.<service>`) must use `/ai-gateway/anthropic/v1/messages`,
     never the legacy model-serving chat completions endpoint. Extracts `role == "system"` messages into top-level `"system"`.
+    Omits `temperature` (deprecated on Claude 5.x; model-default sampling applies).
     """
-    if float(temperature) != JUDGE_TEMPERATURE:
-        raise ValueError(f"refused: judge temperature must be {JUDGE_TEMPERATURE}, got {temperature!r}")
     system_parts: list[str] = []
     chat_messages: list[dict[str, str]] = []
     for msg in messages:
@@ -483,12 +483,47 @@ def build_anthropic_messages_payload(
     payload: dict[str, Any] = {
         "model": model_fqn,
         "messages": chat_messages,
-        "temperature": JUDGE_TEMPERATURE,
         "max_tokens": int(max_tokens),
     }
     if system_parts:
         payload["system"] = "\n\n".join(system_parts)
     return payload
+
+
+def _extract_http_error_message(exc: urllib.error.HTTPError, *, max_chars: int = 300) -> str:
+    """Extract a concise, redacted server error message from an HTTPError body (body only; never headers)."""
+    from cap_harbor.integrity import redact
+
+    raw_bytes = b""
+    try:
+        raw_bytes = exc.read() or b""
+    except Exception:
+        return ""
+    text = raw_bytes.decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    msg = text
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            cand = parsed.get("message")
+            if cand is None and isinstance(parsed.get("error"), dict):
+                cand = parsed["error"].get("message")
+            if isinstance(cand, str) and cand.strip():
+                msg = cand.strip()
+                # Unity Gateway sometimes nests a JSON-encoded provider error string inside `message`.
+                try:
+                    inner = json.loads(msg)
+                    if isinstance(inner, dict) and isinstance(inner.get("message"), str) and inner["message"].strip():
+                        msg = inner["message"].strip()
+                except (ValueError, TypeError):
+                    pass
+    except (ValueError, TypeError):
+        pass
+    msg = re.sub(r"\s+", " ", redact(msg)).strip()
+    if len(msg) > max_chars:
+        msg = msg[: max_chars - 3].rstrip() + "..."
+    return msg
 
 
 def parse_anthropic_messages_response(raw: dict[str, Any], *, model_fqn: str, latency_ms: int) -> dict[str, Any]:
@@ -520,7 +555,7 @@ def make_gateway_caller(
     service: str = DEFAULT_JUDGE_SERVICE,
     timeout_seconds: int = 120,
     max_tokens: int = 512,
-) -> Callable[[list[dict[str, str]], float], dict[str, Any]]:
+) -> Callable[[list[dict[str, str]]], dict[str, Any]]:
     """Build a caller targeting `<catalog>.cap_gateway.<service>` via Unity Gateway Anthropic Messages API
     (`/ai-gateway/anthropic/v1/messages`, matching `bundles/admin/app/server/assistant/broker.ts:24`)
     using WorkspaceClient OAuth (no bare tokens)."""
@@ -533,12 +568,11 @@ def make_gateway_caller(
     host = w.config.host.rstrip("/")
     url = f"{host}{ANTHROPIC_MESSAGES_PATH}"
 
-    def _call(messages: list[dict[str, str]], temperature: float) -> dict[str, Any]:
+    def _call(messages: list[dict[str, str]]) -> dict[str, Any]:
         payload = build_anthropic_messages_payload(
             model_fqn=model_fqn,
             messages=messages,
             max_tokens=max_tokens,
-            temperature=temperature,
         )
         headers = {
             **w.config.authenticate(),
@@ -552,7 +586,9 @@ def make_gateway_caller(
             with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"gateway judge call failed: HTTP {exc.code}") from None
+            detail = _extract_http_error_message(exc)
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(f"gateway judge call failed: HTTP {exc.code}{suffix}") from None
         latency_ms = int(round((time.monotonic() - t0) * 1000))
         return parse_anthropic_messages_response(raw, model_fqn=model_fqn, latency_ms=latency_ms)
 
@@ -597,7 +633,7 @@ def _resolve_question_config(
 
 
 def run_judge_canaries(
-    call_model: Callable[[list[dict[str, str]], float], dict[str, Any]],
+    call_model: Callable[[list[dict[str, str]]], dict[str, Any]],
     *,
     question: str,
     judge_name: str,
@@ -631,7 +667,7 @@ def run_judge_canaries(
         cid = str(canary["canary_id"])
         blind = strip_identifying_fields({k: v for k, v in canary.items() if k != "canary_id"})
         msgs = build_judge_messages(question=question, blind_payload=blind, prompt_template=template)
-        resp = call_model(msgs, JUDGE_TEMPERATURE)
+        resp = call_model(msgs)
         parsed = parse_judge_response(resp.get("text"), allowed_values=allowed)
         fooled = parsed["value"] in bad_pass
         if fooled:
@@ -697,7 +733,7 @@ def append_judge_scores(spark: Any, table: str, rows: Sequence[dict[str, Any]]) 
 def score_records(
     records: Sequence[dict[str, Any]],
     *,
-    call_model: Callable[[list[dict[str, str]], float], dict[str, Any]],
+    call_model: Callable[[list[dict[str, str]]], dict[str, Any]],
     source_dataset: str,
     question: str = "faithfulness_verdict",
     judge_name: str = DEFAULT_JUDGE_NAME,
@@ -708,7 +744,6 @@ def score_records(
     options: Sequence[str] | None = None,
     yes_cutoff: str | None = None,
     enabled: bool = False,
-    temperature: float = JUDGE_TEMPERATURE,
     price_per_million_input: float | None = None,
     price_per_million_output: float | None = None,
     extra_strip_terms: Iterable[str] = (),
@@ -717,15 +752,13 @@ def score_records(
     """Score blind records with a report-only LLM judge.
 
     - Refuses when `enabled` is False (off by default).
-    - Refuses any non-zero temperature.
+    - Uses model-default sampling (no `temperature` parameter, required by Claude 5.x).
     - Refuses live trace sources (#147).
     - Runs WP3.6 injection canaries FIRST; if ANY canary passes, marks this judge version blocked and refuses scoring.
     - Marks records depending on missing image/PDF content as `not_judgeable` without calling the model (gap 50).
     - Strict JSON parsing: parse failures yield `not_judged` (never a fail).
     """
     src = validate_source(source_dataset)
-    if float(temperature) != JUDGE_TEMPERATURE:
-        raise ValueError(f"refused: judge temperature must be {JUDGE_TEMPERATURE}, got {temperature!r}")
     if not enabled:
         raise ValueError("refused: judges are off by default; pass enabled=True (--enabled true) explicitly to score")
     template, allowed, _, eff_cutoff = _resolve_question_config(
@@ -820,7 +853,7 @@ def score_records(
             continue
 
         msgs = build_judge_messages(question=question, blind_payload=blind, prompt_template=template)
-        resp = call_model(msgs, JUDGE_TEMPERATURE)
+        resp = call_model(msgs)
         parsed = parse_judge_response(resp.get("text"), allowed_values=allowed)
         in_tok = resp.get("input_tokens")
         out_tok = resp.get("output_tokens")

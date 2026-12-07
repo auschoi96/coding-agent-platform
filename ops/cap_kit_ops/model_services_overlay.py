@@ -56,7 +56,8 @@ RULE_204_FALLBACK_WARNING = (
     "— verify on system.ai before relying on it."
 )
 GAP_71_INSTALLER_NOTICE = (
-    "Developers will need to re-run the installer with sudo to pick up the updated routing file."
+    "On machines without MDM, developers pick up the updated routing at their next ug launch (or within 15 minutes, from the "
+    "updater), with nothing to run; MDM-managed machines get it at the next MDM run."
 )
 
 _VAR_REF_RE = re.compile(r"\$\{([^}]*)\}")

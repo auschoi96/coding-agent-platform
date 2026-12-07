@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Aggregate labelled vs unlabelled counts across ALL drawn sessions in the latest E7 draw
 -- (joining cap_evals.value_sample_draws.drawn_session_ids to cap_evals.session_review so
 -- reused existing labels are counted alongside newly queued sessions; zero PII).

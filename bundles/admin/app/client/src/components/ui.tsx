@@ -42,11 +42,14 @@ const toneDotClass: Record<Exclude<Tone | 'info', 'neutral'>, string> = {
 
 export function StatusBadge({
   tone,
+  busy = false,
   children,
   title,
   'data-testid': testId,
 }: {
   tone: Tone | 'info';
+  /** Show an indeterminate spinner (motion-safe) instead of the static tone dot while a fresh active run is in progress. */
+  busy?: boolean;
   children: ReactNode;
   title?: string;
   'data-testid'?: string;
@@ -56,16 +59,53 @@ export function StatusBadge({
       variant="outline"
       title={title}
       data-testid={testId}
+      data-busy={busy ? 'true' : undefined}
       className={cn(
         'inline-flex h-6 items-center gap-1.5 rounded-full px-2.5 font-sans text-xs font-medium whitespace-nowrap',
         toneClass[tone]
       )}
     >
-      {tone !== 'neutral' && (
-        <span className={cn('size-1.5 shrink-0 rounded-full', toneDotClass[tone])} aria-hidden="true" />
+      {busy ? (
+        <Loader2
+          className="size-3 shrink-0 motion-safe:animate-spin"
+          aria-hidden="true"
+          data-testid="status-badge-spinner"
+        />
+      ) : (
+        tone !== 'neutral' && (
+          <span className={cn('size-1.5 shrink-0 rounded-full', toneDotClass[tone])} aria-hidden="true" />
+        )
       )}
       {children}
     </Badge>
+  );
+}
+
+export function RunningNote({
+  heading,
+  children,
+  showBar = true,
+  'data-testid': testId = 'running-note',
+}: {
+  heading?: ReactNode;
+  children: ReactNode;
+  showBar?: boolean;
+  'data-testid'?: string;
+}) {
+  return (
+    <div role="status" aria-live="polite" data-testid={testId} className="space-y-1.5 text-xs text-muted-foreground">
+      {showBar && (
+        <div
+          data-testid="running-note-bar"
+          aria-hidden="true"
+          className="h-1 w-full overflow-hidden rounded-full bg-info-subtle"
+        >
+          <div className="h-full w-full rounded-full bg-link/50 motion-safe:animate-pulse" />
+        </div>
+      )}
+      {heading && <div className="font-medium text-foreground">{heading}</div>}
+      <div className="leading-relaxed">{children}</div>
+    </div>
   );
 }
 

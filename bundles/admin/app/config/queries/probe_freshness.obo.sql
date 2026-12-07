@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- @param probe STRING
 -- The scheduled probes run in CI as cap-probe; their last successful gateway call is how Databricks sees that CI is alive.
 -- 30 days, so a probe that stopped (an expired secret, a revoked grant or a runner down: none of them leave usage rows) stays red

@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Recent harbor_gate_results for value suites only (suite_role = 'value', up to 10 points per suite for sparklines)
 -- joined to harbor_trials latency (limited to selected run_ids). Excludes guard, diagnostic, targeted, unlabelled,
 -- and any value row from an incomplete measurement group (complete_groups also excludes partial-launch groups without
@@ -37,7 +37,12 @@ WITH gate_runs AS (
     try_element_at(labels, 'card.verdict') AS card_verdict,
     try_element_at(labels, 'card.better') AS card_better,
     try_element_at(labels, 'card.costs_more') AS card_costs_more,
-    try_element_at(labels, 'card.faithfulness') AS card_faithfulness
+    try_element_at(labels, 'card.faithfulness') AS card_faithfulness,
+    CASE
+      WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted'
+      WHEN get_json_object(work_types, '$._weighted.pass_at_1_basis') = 'unweighted' THEN 'unweighted'
+      ELSE 'weighted_legacy'
+    END AS pass_at_1_basis
   FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
   QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
 ),
@@ -86,7 +91,8 @@ recent_per_suite AS (
     card_verdict,
     card_better,
     card_costs_more,
-    card_faithfulness
+    card_faithfulness,
+    pass_at_1_basis
   FROM gate_runs
   WHERE suite_role = 'value'
     AND lower(coalesce(card_verdict, verdict, '')) <> 'incomplete'
@@ -143,6 +149,7 @@ SELECT
   g.card_better,
   g.card_costs_more,
   g.card_faithfulness,
+  g.pass_at_1_basis,
   l.p50_sec,
   l.p95_sec,
   l.trial_count

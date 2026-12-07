@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Review Queue integrity-review: its records live in the MLflow dataset table, and an answer lands in expectations. The review task
 -- queues only trials with a finding other than network (#215), so a record whose findings are all network stays in the
 -- dataset but isn't in the queue, and isn't counted. A record whose findings can't be read is counted.

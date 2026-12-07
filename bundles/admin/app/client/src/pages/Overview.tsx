@@ -24,6 +24,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { GettingStartedCard } from '@/components/GettingStartedCard';
+import { isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
 import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
 import { UsageAdoptionBreakdown } from '@/components/UsageAdoptionBreakdown';
@@ -103,7 +104,7 @@ function Canary() {
                 );
                 const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
                 const missable = missableDrop(v.rung, r.mde);
-                const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
+                const primaryReason = v.tone === 'bad' || v.rung === 'incomplete' ? firstReason(r.reasons) : null;
                 return (
                   <div
                     key={r.harness}
@@ -125,6 +126,7 @@ function Canary() {
                       {!suppressEffect && (
                         <span>
                           pass@1 <span className="font-medium text-foreground">{pct(r.pass_at_1)}</span>
+                          {isLegacyWeightedBasis(r.pass_at_1_basis) ? ` (${LEGACY_WEIGHTED_BASIS_LABEL})` : ''}
                         </span>
                       )}
                     </div>

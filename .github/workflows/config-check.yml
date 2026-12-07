@@ -115,6 +115,19 @@ jobs:
             fi
           done
           exit $status
+      # Codex's managed files reach a machine only through MDM (the developer installer writes no machine-wide file), so the published
+      # copies are checked here, before any machine has them: requirements.toml keeps the kit's invariants (the environment's own, else
+      # the standard tier's), and each published config.toml loads in the environment's pinned Codex (ops/cap_kit_ops/codex_managed_files.py).
+      - name: Codex managed files keep the kit's invariants and load in the pinned Codex
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pins in config/*/client.json; do
+            v=$(jq -r '.codex // empty' "$pins")
+            [ -n "$v" ] && [ ! -x "$RUNNER_TEMP/codex/codex-$v/bin/codex" ] || continue
+            npm install -g --prefix "$RUNNER_TEMP/codex/codex-$v" --no-fund --no-audit "@openai/codex@$v" > /dev/null
+          done
+          python3 ops/cap_kit_ops/codex_managed_files.py --repo . --rendered "$RENDERED" --codex-prefix "$RUNNER_TEMP/codex"
       # Admin skills live in .agents/skills (Codex and others); Claude Code reads .claude/skills, where each has a short entry point that
       # points at the shared copy. The two must keep the same name and description, or Claude Code loads it for different requests.
       - name: Claude Code skill entry points match their shared skills

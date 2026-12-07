@@ -846,7 +846,10 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
             'mde, ci_low, ci_high, ' +
             "try_element_at(labels, 'card.incomplete_kinds') AS card_incomplete_kinds, " +
             "try_element_at(labels, 'card.worse') AS card_worse, " +
-            "try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay " +
+            "try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay, " +
+            "CASE WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted' " +
+            "WHEN get_json_object(work_types, '$._weighted.pass_at_1_basis') = 'unweighted' THEN 'unweighted' " +
+            "ELSE 'weighted_legacy' END AS pass_at_1_basis " +
             `FROM IDENTIFIER(:tbl) ${whereClause}` +
             'QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1 ' +
             `ORDER BY gated_at DESC LIMIT ${cap}`,
@@ -859,6 +862,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
             const cardIncompleteKinds = r[18] ?? null;
             const cardWorse = r[19] ?? null;
             const cardMcpReplay = r[20] ?? null;
+            const legacyWeighted = r[21] === 'weighted_legacy';
             const rung = resolveAssistantGateRung(legacyVerdict, cardVerdict);
             const suppressed = shouldSuppressReplayEffectFigure(cardMcpReplay, cardIncompleteKinds, rung);
             return {
@@ -878,13 +882,10 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
               mde: suppressed ? null : (r[15] ?? null),
               ciLow: suppressed ? null : (r[16] ?? null),
               ciHigh: suppressed ? null : (r[17] ?? null),
-              passAt1Basis: 'work-type weighted',
-              deltaBasis: 'unweighted per-task mean',
-              ciBasis: 'unweighted per-task mean',
-              mdeBasis: 'unweighted per-task mean',
+              ...(legacyWeighted ? { passAt1Basis: 'work-type weighted (older gate)' } : {}),
               validTrials: r[11] ?? null,
               excludedTrials: r[12] ?? null,
-              estListCostPerSuccess: r[13] ?? null,
+              estListCostPerSuccess: suppressed ? null : (r[13] ?? null),
               gatedAt: r[14] ?? null,
             };
           }),
@@ -919,7 +920,10 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
               'ci_low, ci_high, ' +
               "try_element_at(labels, 'card.incomplete_kinds') AS card_incomplete_kinds, " +
               "try_element_at(labels, 'card.worse') AS card_worse, " +
-              "try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay " +
+              "try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay, " +
+              "CASE WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted' " +
+              "WHEN get_json_object(work_types, '$._weighted.pass_at_1_basis') = 'unweighted' THEN 'unweighted' " +
+              "ELSE 'weighted_legacy' END AS pass_at_1_basis " +
               'FROM IDENTIFIER(:tbl) WHERE run_id = :runId ORDER BY gated_at DESC LIMIT 1',
             { tbl: gateTbl, runId }
           ),
@@ -943,6 +947,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         const gateCardIncompleteKinds = gateRow?.[18] ?? null;
         const gateCardWorse = gateRow?.[19] ?? null;
         const gateCardMcpReplay = gateRow?.[20] ?? null;
+        const gateLegacyWeighted = gateRow?.[21] === 'weighted_legacy';
         const gateSuppressed = gateRow
           ? shouldSuppressReplayEffectFigure(
               gateCardMcpReplay,
@@ -971,10 +976,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
                 delta: gateSuppressed ? null : (gateRow[12] ?? null),
                 ciLow: gateSuppressed ? null : (gateRow[16] ?? null),
                 ciHigh: gateSuppressed ? null : (gateRow[17] ?? null),
-                passAt1Basis: 'work-type weighted',
-                deltaBasis: 'unweighted per-task mean',
-                ciBasis: 'unweighted per-task mean',
-                mdeBasis: 'unweighted per-task mean',
+                ...(gateLegacyWeighted ? { passAt1Basis: 'work-type weighted (older gate)' } : {}),
                 validTrials: gateRow[13] ?? null,
                 excludedTrials: gateRow[14] ?? null,
                 gatedAt: gateRow[15] ?? null,

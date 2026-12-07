@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Latest integrity scan of each trial that started in the last 7 days (cap_evals.harbor_integrity, windowed on cap_evals.harbor_trials).
 -- By the trial's own time, not the scan's: a rescan of older runs (a new rules version) doesn't count them as this week's.
 -- A hack counts as a failed trial in the gate.

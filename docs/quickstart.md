@@ -822,9 +822,11 @@ Registry versions can't be deleted, so push only images you've checked. The defa
 with a prebuilt `docker_image` do (and the kit's own regression and ablation suites, which only its dev workspace runs).
 
 ## 8. Developers' machines
-Two ways to get there, with the same policy files. Both write system-wide files, so try them on a test machine or container first, not
-on a laptop that already runs another coding-agent setup. The strict and tracing tiers are opt-in in both (the two READMEs under
-`policies/`). `docs/admin-playbook.md` covers the rest: models, health, routine work and incidents.
+Two ways to get there. With MDM, the policy files are machine-wide and enforced for every user; the strict and tracing tiers are
+opt-in (the two READMEs under `policies/`). Without MDM, the kit's installer works per user, in each developer's home folder, and writes
+nothing machine-wide, so the policy is advisory there (`docs/developer-machine.md` lists what that leaves out). Try either on a test
+machine or container first, not on a laptop that already runs another coding-agent setup. `docs/admin-playbook.md` covers the rest:
+models, health, routine work and incidents.
 
 The versions come from `config/$KIT_ENV/client.json` (step 2): `ug` (`ug.tag` and `ug.commit` without MDM, `ug_mdm.commit` with it),
 Claude Code (`claude_code`), Codex (`codex`) and the Databricks CLI (`databricks_cli`). Without MDM, the installer reads that file; with
@@ -835,8 +837,9 @@ compute both of its checksums again.
 **Runs as:** with MDM, your MDM policy (as root, on each device) and your terminal for the `cap-provisioning` secret; without MDM, each
 developer as themselves, on a test machine or container first.
 
-**Changes, costs, undo:** installs `ug`, Claude Code, Codex and the Databricks CLI, writes the policy files to machine-wide folders
-(`/etc/codex`, the `managed-settings.d` folders), and, without MDM, a per-user updater. Each developer signs in with their own identity;
+**Changes, costs, undo:** installs `ug`, Claude Code, Codex and the Databricks CLI. With MDM, it also writes the policy files to
+machine-wide folders (`/etc/codex`, the `managed-settings.d` folders); without MDM, everything is per user, with the kit's `ug` launcher
+and a per-user updater. Each developer signs in with their own identity;
 the gateway bills their model tokens, as usual. Undo: the removal steps in `docs/developers.md` ("Remove it"). Everything it touches
 on a machine, and what's untested: `docs/developer-machine.md`.
 
@@ -846,12 +849,14 @@ echo "ug: $(command -v ug || echo missing)"
 echo "claude: $(claude --version 2>/dev/null || echo missing)"
 echo "codex: $(codex --version 2>/dev/null || echo missing)"
 echo "databricks: $(databricks --version 2>/dev/null || echo missing)"
-echo "Codex managed config installed: $(test -f /etc/codex/managed_config.toml && echo true || echo false)"
-echo "Claude Code MCP allowlist installed: $(test -f "/Library/Application Support/ClaudeCode/managed-settings.d/55-cap-mcp.json" -o -f /etc/claude-code/managed-settings.d/55-cap-mcp.json && echo true || echo false)"
+echo "Codex managed config installed (with MDM): $(test -f /etc/codex/managed_config.toml && echo true || echo false)"
+echo "Claude Code MCP allowlist installed (with MDM): $(test -f "/Library/Application Support/ClaudeCode/managed-settings.d/55-cap-mcp.json" -o -f /etc/claude-code/managed-settings.d/55-cap-mcp.json && echo true || echo false)"
+echo "the kit's ug launcher (without MDM): $(grep -q 'coding-agent kit' ~/.local/bin/ug 2>/dev/null && echo installed || echo none)"
 echo "updater (without MDM): $(launchctl list com.databricks.cap-kit.updater >/dev/null 2>&1 && echo loaded || systemctl --user is-enabled cap-kit-updater.timer 2>/dev/null || echo none)"
 ```
 
-`cap_obs.agent_sessions` about 25 minutes later (step 6). Without MDM, the updater line reads `loaded` or `enabled` after the installer runs.
+`cap_obs.agent_sessions` about 25 minutes later (step 6). Without MDM, the launcher line reads `installed` and the updater line `loaded`
+or `enabled` after the installer runs; the managed-file lines read `false` unless MDM or an earlier version of the kit wrote them.
 **Do.** Pick one of the two paths below.
 
 ### With MDM (macOS; the easiest way if you have one)
@@ -859,7 +864,7 @@ Databricks' [MDM rollout](https://docs.databricks.com/aws/en/ai-gateway/coding-a
 script as root once a day. It installs `ug`, the Databricks CLI, Claude Code and Codex under `/usr/local`, then runs
 `ug configure --global` with a short-lived `cap-provisioning` token. That writes each agent's machine-wide settings (gateway, models,
 the auth helper) and the workspace policy `/etc/unitygateway/managed-settings.json` from the config you published in step 4, so a
-change you publish reaches every device at its next daily run. Developers launch without sudo and sign in as themselves.
+change you publish reaches every device at its next daily run. Developers sign in as themselves.
 
 1. **Mint `cap-provisioning`'s secret** with only the two read scopes and a short lifetime. It goes into the MDM policy, where local
    users can read it with `ps` while the script runs, so it can read the config and list models but not call a model:
@@ -903,92 +908,73 @@ steps on Linux in the client container and the macOS script only with `bash -n` 
 
 ### Without MDM
 Each developer runs one command, which installs everything per user and keeps it current. It reads what step 4's Terraform publishes
-to the volume `$KIT_CATALOG.cap_gateway.clients`: the installer (`clients/install.sh`), `config/$KIT_ENV/client.json` and the
-environment's policy files. Your developers (`KIT_DEVELOPERS`) can read it (`READ VOLUME`); only `cap-ci` writes it. It runs on macOS
-and Linux, not Windows. It's best effort: a developer with `sudo` can undo what it installs, while the gateway's grants, rate limits and
-kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`); on macOS only the per-user part has run, on one laptop
-(`docs/evidence/m14-installer.md`, Round 11): the LaunchAgent and the machine-wide files haven't.
+to the volume `$KIT_CATALOG.cap_gateway.clients`: the installer (`clients/install.sh`) and `config/$KIT_ENV/client.json`. Your
+developers (`KIT_DEVELOPERS`) can read it (`READ VOLUME`); only `cap-ci` writes it. It runs on macOS and Linux, not Windows. Apart from
+temporary files, it writes nothing outside the developer's home folder, and it never asks for a password, so it's advisory: a developer can undo any of it, while the
+gateway's grants, rate limits and kill switch still apply. What a machine without MDM doesn't get (a plain `claude` or `codex` isn't
+routed, and the MCP allowlist and the policy tiers aren't enforced) is in `docs/developer-machine.md`; where you need those enforced,
+use MDM. CI runs the installer on Linux (`.github/workflows/installer.yml`).
 
 1. **Send developers `docs/developers.md`** with your values filled in, and `docs/developer-machine.md` (what the kit changes on their
    machine; it has no values to fill in), from the repository root:
    ```bash
    sed -e "s#<workspace URL>#$KIT_HOST#g; s#<catalog>#$KIT_CATALOG#g; s#<env>#$KIT_ENV#g" docs/developers.md > ~/developers-$KIT_ENV.md
    ```
-   It says what they need (macOS or Linux, `curl`, `git`, `tar`, Node.js with `npm`, any recent Databricks CLI, and `sudo` for the policy files) and
-   has their two commands:
+   It says what they need (macOS or Linux, `curl`, `git`, `tar`, `perl`, Node.js with `npm`, and any recent Databricks CLI) and has
+   their two commands:
    ```bash
    databricks auth login --host $KIT_HOST --profile coding-agents
    { databricks fs cat dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/clients/install.sh --profile coding-agents || echo 'echo "the installer could not be fetched" >&2; exit 1'; } | bash -s -- --profile coding-agents --env $KIT_ENV
    ```
    Run them yourself first, on a test machine or container; that needs you in `KIT_DEVELOPERS`, as step 0 suggests. Developers launch
-   with `UG_SKIP_OS_SETTINGS=1 ug claude` or `UG_SKIP_OS_SETTINGS=1 ug codex` (they export the variable in their shell profile;
-   `docs/developers.md`).
-2. **What it installs.** Per user, in `~/.local` and without `sudo`: the Databricks CLI, Claude Code and Codex at `client.json`'s
-   versions, `uv` if it's missing, and `ug` at `ug.commit`. Then it runs `ug configure --profile <profile>` with
-   `UG_SKIP_OS_SETTINGS=1`, which sets up the workspace's models, MCP servers and skills and writes nothing machine-wide: `ug`'s
-   workspace policy (`/etc/unitygateway/managed-settings.json`) and its Claude Code and Codex managed settings stay unwritten, so the
-   policy files below are the only machine-wide files the kit writes (`ug`'s guide: `managed_settings_skipped` in
-   `src/ucode/managed_files.py` at `ug.commit`). With tracing on, even under `UG_SKIP_OS_SETTINGS=1`, `ug configure` also points
-   `~/.codex/config.toml` at a per-user LaunchAgent (macOS) or systemd user unit (Linux) relay service, so `ug codex`, bare `codex`,
-   and the Codex app are all traced. Then the policy files, machine-wide with `sudo`, and only those that differ from what's
-   there:
+   with `ug claude` or `ug codex`.
+2. **What it installs.** Per user, in `~/.local`: the Databricks CLI, Claude Code and Codex at `client.json`'s versions, `uv` if it's
+   missing, and `ug` at `ug.commit`, in the kit's own folder (`~/.local/share/cap-kit/bin`), with the kit's `ug` launcher in
+   `~/.local/bin`. Then it runs `ug configure --profile <profile>` with `UG_SKIP_OS_SETTINGS=1`, which sets up the workspace's models,
+   MCP servers and skills and writes nothing machine-wide: `ug`'s workspace policy (`/etc/unitygateway/managed-settings.json`) and its
+   Claude Code and Codex managed settings stay unwritten (`ug`'s guide: `managed_settings_skipped` in `src/ucode/managed_files.py` at
+   `ug.commit`). With tracing on, even under `UG_SKIP_OS_SETTINGS=1`, `ug configure` also points `~/.codex/config.toml` at a per-user
+   LaunchAgent (macOS) or systemd user unit (Linux) relay service, so `ug codex`, bare `codex`, and the Codex app are all traced. The
+   Claude Code `"tracing"` tier (the MLflow plugin, `policy_tiers` in `client.json`) is a machine-wide file, so it reaches only machines
+   with MDM.
 
-   | Tool | Files from the volume (the repository's paths) | Where they go |
-   |---|---|---|
-   | Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json` (routing), `55-cap-mcp.json` beside it (the MCP allowlist), and the tiers in `client.json`'s `policy_tiers`: by default `["standard"]`, `policies/claude/standard/managed-settings.d/60-cap-standard.json`; add `"strict"` or `"tracing"` to the list for those tiers' files | `managed-settings.d/` in `/etc/claude-code/` (Linux) or `/Library/Application Support/ClaudeCode/` (macOS) |
-   | Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/$KIT_ENV/requirements.toml`, as published (a volume without that file gets `policies/codex/standard/requirements.toml`) | `/etc/codex/` (`policies/codex/README.md`) |
-
-   It installs both harnesses and both sets of files, whichever harnesses the config enables. `policy_tiers` applies to every machine
-   of the environment. The `"tracing"` tier (the MLflow Claude Code plugin) is off by default and is only for separate-storage needs;
-   enabling it while Unity Gateway managed tracing is on stores sessions twice. It also needs its plugin fetched once per machine,
-   which the installer doesn't do (`policies/claude/README.md`).
-
-   Before it installs anything, it reads what would change and refuses, installing nothing, when it has no terminal to answer: for a
-   `sudo` it can't get without one, or to take over a machine already set up for another workspace (`ug` set to it, or a Claude Code
-   machine-wide settings file) or a policy file it didn't install. In a terminal it asks first. A replaced file is kept under
-   `/etc/cap-kit/replaced/` (with its owner and mode), and `--uninstall-machine` puts it back. A `claude`, `codex` or `databricks` it
-   moved aside in a user's `~/.local/bin` is per user: that user's `--uninstall` puts it back. The kit's machine-wide files are listed
-   in `/etc/cap-kit/record` (path, checksum and the original's backup). A file that already matches the published copy is adopted into
-   the record during a run with `sudo` cached (or as root), without a question; it has no original kept, so the machine part removes it.
-   Removal is two parts: `--uninstall` is per user and needs no `sudo`, and `--uninstall-machine` (with `sudo`) removes the machine-wide
-   files whose checksum still matches, after listing the other users who appear to have the kit. ug's own workspace policy file
-   (`/etc/unitygateway/managed-settings.json`) is backed up and removed for any workspace, so ug takes the kit's configuration;
-   `--no-policies` leaves it alone.
-3. **The updater.** The installer sets up an updater, a LaunchAgent `com.databricks.cap-kit.updater` on macOS or a systemd user timer
+   It never writes machine-wide files, and it doesn't change the ones a machine has: MDM's, another tool's, or those an earlier version
+   of the kit installed (listed in `/etc/cap-kit/record`). It says when it finds them, because they outrank the per-user settings; an
+   earlier kit's routing file, for example, keeps Claude Code on that file's models until the machine's administrator removes it. When
+   ug's own machine policy names another workspace, `ug` refuses launches for this one, and the installer says so. The one takeover it
+   asks about, and refuses without a terminal, is `ug` set to another workspace in the developer's own `~/.ucode`. A `claude`, `codex`,
+   `databricks` or `ug` it moved aside in `~/.local/bin` is put back by `--uninstall`. The Codex managed files the kit publishes are
+   checked by config-check before they're published (`ops/cap_kit_ops/codex_managed_files.py`), not on each machine.
+3. **The kit's `ug` launcher.** On `ug claude`, `ug codex` and `ug`'s other launch commands, it reads the published coding-agent
+   config's version and `client.json` (both at once, with a 3-second limit), and before the launch it runs `ug configure` when the
+   config changed, or the updater when the pinned versions changed (it says so; a failed update launches the installed tools). With no
+   change it adds about a second and prints nothing; when it can't reach the workspace it says so in one line and launches. It refuses
+   `ug upgrade`, because `client.json` pins `ug`. So a change you publish reaches a developer at their next launch.
+4. **The updater.** The installer sets up an updater, a LaunchAgent `com.databricks.cap-kit.updater` on macOS or a systemd user timer
    `cap-kit-updater` on Linux, which runs the published installer with `--update` every 15 minutes and at login (macOS) or boot (Linux).
    It never prompts. It installs the versions `client.json` pins, and runs `ug configure` again when the published config changes (gap
-   65). A policy file change it can't install without `sudo` becomes one desktop notice, and the developer runs the installer again;
-   while the change waits, it checks for cached `sudo` at most once an hour with `sudo -n`, which the sudo log records as a failed
-   attempt (also for users without `sudo`; `clients/README.md`). An expired sign-in (or a machine that can't reach the workspace) brings
-   a notice at most every 6 hours until they sign in again. It pauses while `ug` points at another workspace, rather than switching `ug`
-   back. So once Terraform has published a change, new versions and config changes reach machines within 15 minutes, and policy files (a
-   model change touches the routing file, which carries Claude Code's model list) when each developer runs the installer after the
-   notice. The log is `~/.local/state/cap-kit/update.log` on each machine.
+   65), for developers who haven't launched since. It shares a lock with the launcher. An expired sign-in (or a machine that can't reach
+   the workspace) brings a notice at most every 6 hours until they sign in again. It pauses while `ug` points at another workspace,
+   rather than switching `ug` back. The log is `~/.local/state/cap-kit/update.log` on each machine.
 
-Options: `--no-schedule` (no updater), `--no-policies` (no machine-wide files), `--volume <path>` (another copy of the files),
-`--update` (the updater's mode), `--uninstall` (this user's part, no `sudo`: their tools and updater, nothing machine-wide),
-`--uninstall-machine` (the machine-wide part, with `sudo`: the recorded files and their originals, after listing the other users who
-appear to have the kit; run it as root or with `sudo -H /bin/bash`, and it refuses without a terminal unless `--yes` is added).
-Developers run the uninstalls as `docs/developers.md` says: `--uninstall` offers the machine part in the same run, and for later, or for
-whoever administers the machine, it prints a command that pipes the published installer from the volume (`databricks fs cat`) into
-`/usr/bin/sudo -H /bin/bash -p -s -- --uninstall-machine`, so root runs the published copy, never a file a user could change (use your
-own volume path, not one a user printed); that needs a Databricks CLI, because `--uninstall` removes the pinned one, and it ends with
-`machine-wide part done`. Except with `--uninstall-machine`, the installer refuses to run as root on macOS, and as root in a home,
-`~/.local`, `~/.config` or Node folder that anyone but root can write (macOS's `sudo` keeps the caller's `HOME`; a root install still
-trusts the system's Node and npm files): developers run it as themselves, and it asks for `sudo`. Without `--profile`, it runs as whatever identity the `DATABRICKS_*` environment gives, with
-`DATABRICKS_BEARER` for `ug`: that's how CI runs it as `cap-probe`, and how a headless machine would run it as a service principal.
+Options: `--no-schedule` (no updater), `--volume <path>` (another copy of the files), `--update` (the updater's mode), `--uninstall`
+(this user's tools, launcher and updater; nothing machine-wide). The installer refuses to run as root on macOS, and as root in a home,
+`~/.local`, `~/.config` or Node folder that anyone but root can write: developers run it as themselves. Without `--profile`, it runs as
+whatever identity the `DATABRICKS_*` environment gives, with `DATABRICKS_BEARER` for `ug`: that's how CI runs it as `cap-probe`, and
+how a headless machine would run it as a service principal.
 
-**Fleets that already manage files.** Configuration management on Linux can keep writing the policy files above: a file that already
-matches the published copy is adopted without a question, and the installer writes only the files that differ. To install the rest
-without the installer as well, use the same versions: Claude Code, Codex and the Databricks CLI at `client.json`'s versions before the
-first `ug configure` (which otherwise installs the latest of each, the Databricks CLI with `sudo`), and `ug` per user with
+**Fleets that already manage files.** Configuration management on Linux can install the kit's policy files machine-wide, as MDM does
+(the table under "With MDM", with the Linux folder `/etc/claude-code/managed-settings.d/`); then they're enforced there, and the installer
+leaves them as they are. To install the rest without the installer as well, use the same versions: Claude Code, Codex and the
+Databricks CLI at `client.json`'s versions before the first `ug configure` (which otherwise installs the latest of each, the Databricks
+CLI machine-wide), and `ug` per user with
 `uv tool install --force "git+https://github.com/databricks/unity-gateway@v0.2.1"` (`ug.tag`, the same commit as `ug.commit`), and
 `ug configure` with `UG_SKIP_OS_SETTINGS=1` as the installer does. Then nothing updates them: reinstall after each change to
-`client.json`, have developers run `ug configure` again after each config change (gap 65), and push the routing file again after each
-model change.
+`client.json`, and have developers run `ug configure` again after each config change (gap 65).
 
 **Check:** the versions match `client.json`, and `ug claude` (or `ug codex`) opens a session on the kit's gateway. That session appears in
-`cap_obs.agent_sessions` about 25 minutes later (step 6). Without MDM, the updater line reads `loaded` or `enabled` after the installer runs.
+`cap_obs.agent_sessions` about 25 minutes later (step 6). Without MDM, the launcher line reads `installed` and the updater line `loaded` or
+`enabled` after the installer runs.
 
 ## 9. Secrets and rotation
 - **Rotate** each SP's secret before its `expire_time` (step 1's `list` command). Mint a new secret (step 1's command), replace it wherever

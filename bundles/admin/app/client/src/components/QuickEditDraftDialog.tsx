@@ -565,7 +565,12 @@ export function QuickEditDraftDialog({
 
         {confirmed ? (
           <div className="space-y-3">
-            <DraftRunWatch run={confirmed.runId} initialUrl={confirmed.url} initialChangeId={confirmed.changeId} />
+            <DraftRunWatch
+              run={confirmed.runId}
+              initialUrl={confirmed.url}
+              initialChangeId={confirmed.changeId}
+              onNavigateAway={() => onOpenChange(false)}
+            />
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
                 Close
@@ -1245,7 +1250,7 @@ export function QuickEditDraftDialog({
                     id="quick-primary-model"
                     value={primaryModel}
                     onChange={(e) => setPrimaryModel(e.target.value)}
-                    placeholder="system.ai.databricks-claude-opus-5-5"
+                    placeholder="system.ai.claude-opus-5-5"
                     className="font-mono text-xs"
                   />
                 </div>
@@ -1255,7 +1260,7 @@ export function QuickEditDraftDialog({
                     id="quick-fallback-model"
                     value={fallbackModel}
                     onChange={(e) => setFallbackModel(e.target.value)}
-                    placeholder="system.ai.databricks-claude-sonnet-5-5"
+                    placeholder="system.ai.claude-sonnet-5-5"
                     className="font-mono text-xs"
                   />
                 </div>
@@ -1425,7 +1430,7 @@ export function QuickEditDraftDialog({
                       id="quick-offer-sysai-model"
                       value={systemAiModel}
                       onChange={(e) => setSystemAiModel(escapeInvisibleChars(e.target.value))}
-                      placeholder="system.ai.databricks-claude-sonnet-4-5"
+                      placeholder="system.ai.claude-sonnet-5-5"
                       className="font-mono text-xs"
                     />
                   </div>

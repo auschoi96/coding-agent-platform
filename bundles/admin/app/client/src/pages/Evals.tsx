@@ -45,7 +45,7 @@ import { MeasurementDetailView } from '@/components/MeasurementDetailView';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
-import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
+import { getSuppressedReplayEffectFigureText, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import {
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
@@ -58,6 +58,7 @@ import {
   Loading,
   PageHeader,
   Panel,
+  RunningNote,
   Stat,
   StatusBadge,
   SwrBadge,
@@ -75,7 +76,12 @@ import {
 } from '@/lib/measure-candidate';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import { cn } from '@/lib/utils';
-import { formatSignedPtsOneDecimal, formatVerdictBasisDetail, hasMixedBasis } from '@/lib/value-headline';
+import {
+  formatSignedPtsOneDecimal,
+  formatVerdictBasisDetail,
+  isLegacyWeightedBasis,
+  LEGACY_WEIGHTED_BASIS_LABEL,
+} from '@/lib/value-headline';
 import {
   ago,
   conclusionTone,
@@ -173,7 +179,10 @@ function JobRuns() {
                         </div>
                       </TableCell>
                       <TableCell className="text-xs">
-                        <StatusBadge tone={r.result_state ? conclusionTone(r.result_state) : 'neutral'}>
+                        <StatusBadge
+                          tone={r.result_state ? conclusionTone(r.result_state) : !asOf ? 'info' : 'neutral'}
+                          busy={!r.result_state && !asOf}
+                        >
                           {statusLabel}
                         </StatusBadge>
                         {t.note && <div className="text-xs text-muted-foreground mt-0.5">{t.note}</div>}
@@ -189,6 +198,13 @@ function JobRuns() {
                 })}
               </TableBody>
             </Table>
+            {rows.some((r) => !r.result_state) && !asOf && (
+              <div className="border-t border-border/60 px-4 py-2.5">
+                <RunningNote showBar={false} data-testid="evals-jobs-running-note">
+                  Evaluation jobs run in the background — refresh to check for updated status.
+                </RunningNote>
+              </div>
+            )}
           </div>
         )}
       </DataState>
@@ -513,7 +529,9 @@ export function EvalsPage() {
       harness: r.harness ?? '—',
       model: shortModel(r.model),
       suite: suiteLabel,
-      passAt1: pct(r.pass_at_1),
+      passAt1: isLegacyWeightedBasis(r.pass_at_1_basis)
+        ? `${pct(r.pass_at_1)} (${LEGACY_WEIGHTED_BASIS_LABEL})`
+        : pct(r.pass_at_1),
       verdictLabel,
     });
     setPromoteChangeId(defaultPromoteChangeId(r.run_id));
@@ -593,16 +611,21 @@ export function EvalsPage() {
     armMeta?: { arm: string; isCurrent: boolean; comparisonId: string; currentRunId?: string }
   ) => {
     const v = gateVerdict(r);
-    const suppressEffect = shouldSuppressReplayEffectFigure(r.card_mcp_replay, r.card_incomplete_kinds, v.rung);
+    const suppressedEffectText = getSuppressedReplayEffectFigureText(
+      r.card_mcp_replay,
+      r.card_incomplete_kinds,
+      v.rung
+    );
+    const suppressEffect = suppressedEffectText !== null;
     const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
     const missable = missableDrop(v.rung, r.mde);
-    const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
+    const primaryReason = v.tone === 'bad' || v.rung === 'incomplete' ? firstReason(r.reasons) : null;
     const isGrouped = Boolean(armMeta);
     const suiteLabel = (typeof r.suite === 'string' ? r.suite : '').replace(/^suites\//, '') || '—';
     const promotable = isPromotableRun(r.run_id, v.rung);
     const runLatency = latencyByRun.get(r.run_id);
     const latencyLabel = runLatency ? `${durationSec(runLatency.p50_sec)} / ${durationSec(runLatency.p95_sec)}` : '—';
-    const costLabel = costPerPass(r.est_list_cost_per_success);
+    const costLabel = suppressEffect ? '—' : costPerPass(r.est_list_cost_per_success);
     const rowMetrics = metricsByRun.get(r.run_id) ?? [];
     const currentMetricsByName = new Map(
       (armMeta?.currentRunId ? (metricsByRun.get(armMeta.currentRunId) ?? []) : []).map((m) => [m.metric_name, m])
@@ -641,10 +664,10 @@ export function EvalsPage() {
         <TableCell className="text-right font-medium tabular-nums">
           {suppressEffect ? (
             <span className="text-muted-foreground">—</span>
-          ) : hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
+          ) : isLegacyWeightedBasis(r.pass_at_1_basis) ? (
             <>
-              <div>—</div>
-              <div className="text-xs font-normal text-muted-foreground">different basis</div>
+              <div>{pct(r.pass_at_1)}</div>
+              <div className="text-xs font-normal text-muted-foreground">{LEGACY_WEIGHTED_BASIS_LABEL}</div>
             </>
           ) : (
             <div>{pct(r.pass_at_1)}</div>
@@ -662,7 +685,7 @@ export function EvalsPage() {
         <TableCell className="text-right tabular-nums">
           {suppressEffect ? (
             <span className="text-muted-foreground">—</span>
-          ) : r.delta !== null && hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
+          ) : r.delta !== null && isLegacyWeightedBasis(r.pass_at_1_basis) ? (
             <>
               <div>{formatSignedPtsOneDecimal(r.delta)}</div>
               <div className="text-xs text-muted-foreground">
@@ -705,7 +728,18 @@ export function EvalsPage() {
         >
           {latencyLabel}
         </TableCell>
-        <TableCell className="text-right tabular-nums text-xs whitespace-nowrap">{costLabel}</TableCell>
+        <TableCell
+          className="text-right tabular-nums text-xs whitespace-nowrap"
+          title={suppressedEffectText ?? undefined}
+        >
+          {suppressEffect ? (
+            <span className="text-muted-foreground" title={suppressedEffectText ?? undefined}>
+              —
+            </span>
+          ) : (
+            costLabel
+          )}
+        </TableCell>
         <TableCell className="max-w-72 whitespace-normal" title={reasonTip}>
           <div className="flex flex-wrap items-center gap-1">
             <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
@@ -936,7 +970,7 @@ export function EvalsPage() {
           {measurementGroups.length > 0 && (
             <div className="space-y-3" data-testid="evals-measurement-groups">
               {measurementGroups.map((group) => (
-                <MeasurementGroupCard key={group.groupId} summary={group} />
+                <MeasurementGroupCard key={group.groupId} summary={group} isStale={Boolean(gate.asOf)} />
               ))}
             </div>
           )}
@@ -1013,13 +1047,16 @@ export function EvalsPage() {
                     latest.card_mcp_replay,
                     latest.card_incomplete_kinds,
                     latestVerdict.rung
-                  ) ? null : latest.delta !== null &&
-                    hasMixedBasis(latest.pass_at_1, latest.baseline_pass_at_1, latest.delta) ? (
+                  ) ? null : isLegacyWeightedBasis(latest.pass_at_1_basis) ? (
                     <>
-                      <Stat label="vs baseline (per-task mean)" value={formatSignedPtsOneDecimal(latest.delta)} />
                       <Stat
-                        label="Smallest detectable change"
-                        value={latest.mde !== null && latest.mde > 0 ? `±${(latest.mde * 100).toFixed(1)} pts` : '—'}
+                        label="Single-attempt pass rate (pass@1)"
+                        value={pct(latest.pass_at_1)}
+                        sub={LEGACY_WEIGHTED_BASIS_LABEL}
+                      />
+                      <Stat
+                        label="vs baseline (per-task mean)"
+                        value={latest.delta !== null ? formatSignedPtsOneDecimal(latest.delta) : '—'}
                         sub={latestMissable ?? undefined}
                       />
                     </>

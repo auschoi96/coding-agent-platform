@@ -15,12 +15,36 @@ control, and every change to the setup is a proposal that a person approves.
 - **Developers** start their coding agent with one command: [`docs/developers.md`](docs/developers.md). Read
   [`docs/developer-machine.md`](docs/developer-machine.md) first if the machine already has another coding-agent setup.
 
+## What the app shows
+
+The screenshots below show the `cap-admin` Command Center rendered from synthetic sample fixture data (not from a live workspace) so you can see the screens before deploying.
+
+### Usage
+Shows observed gateway requests, list-price spend, success rate, and worst daily p95 latency across model services (sample fixture data).
+
+![Command Center Usage screen rendered from synthetic sample data showing 7-day gateway requests, spend, success rate, p95 latency, and per-service breakdown](docs/images/app-usage.png)
+
+### Evals
+Shows the latest gate verdict card and recent evaluation runs, hiding pass-rate and baseline-delta figures on `Incomplete` runs while showing `no detectable change` and `better` verdicts alongside review provenance (sample fixture data).
+
+![Command Center Evals screen rendered from synthetic sample data showing an Incomplete Latest Gate Verdict card and gate verdicts table with Incomplete, no detectable change, and better rows](docs/images/app-evals.png)
+
+### Home (Value & operations)
+Shows measured work-type eval results, adoption and list-price spend cards, applied-change markers, and pending approvals or reviews in one view (sample fixture data; value export stays locked until human grader agreement is recorded).
+
+![Command Center Home screen rendered from synthetic sample data showing work-type pass rates, adoption and spend cards, and pending attention items](docs/images/app-value.png)
+
+### Change-set plan & approval
+Shows a dry-run change plan broken down into access grants, developer-facing input changes, and workspace resource counts before a human approver signs the plan envelope (sample fixture data).
+
+![Command Center Change set plan screen rendered from synthetic sample data showing access warnings, resource summary, and human approval controls](docs/images/app-change-plan.png)
+
 ## Technical reference
 **You don't need this part to get started:** [`docs/start-here.md`](docs/start-here.md) has what you need. The sections below are the
 detail for people who want it: what the install creates and runs, the scope of what's built, and the components. They are exact, and
 the pages above point here.
 
-A reusable template that gives an enterprise the coding-agent experience Databricks gives its own engineers through Isaac, for any harness, governed end to end on Databricks.
+A reusable template that gives an enterprise the coding-agent experience Databricks gives its own engineers, for any harness, governed end to end on Databricks.
 
 ### The install and the day-2 loop, in technical detail
 - **Admins — workspace-first install (primary path, recommended):** the walkthrough, with what you'll see at each step, is in [`docs/start-here.md`](docs/start-here.md). The install needs no laptop terminal and no local Terraform, and no person ever sees a secret. Measured on a fresh test workspace: **17.6 min** from the notebook's import to the live Unity Gateway config, previews already on from an earlier run (about 7 min of it a non-kit detour), with all seven human actions done by **22.9 min** (`docs/evidence/m17-cleanroom-4a.md`). What it creates and runs, from `ops/bootstrap.py` (the notebook does only the steps that need a workspace, metastore or account admin):
@@ -62,7 +86,7 @@ A reusable template that gives an enterprise the coding-agent experience Databri
 - **Telemetry stays in Databricks:** vendor telemetry is off in the kit's tools (Harbor's PostHog, Codex analytics and feedback); the equivalent goes to MLflow and Unity Catalog.
 
 ## Not built yet
-- Cloud sessions and automations (the Isaac Web counterpart on Databricks Sandbox hosts; gaps 42 to 44).
+- Cloud sessions and automations (remote web-hosted sessions on Databricks Sandbox hosts; gaps 42 to 44).
 - Publishing skills to Unity Catalog in the kit's own workspace (gap 41), and skills on MDM machines (gap 62).
 - The full list, with what the kit does in the meantime: `docs/gaps.md`.
 

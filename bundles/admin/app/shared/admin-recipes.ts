@@ -298,7 +298,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
       'Create the trace row-filter SQL function once, configure trace_row_filter_function / trace_readers / trace_writers in kit.yaml, and distribute tracing drop-ins.',
     why_terminal_or_release:
       'Requires a one-time admin SQL CREATE FUNCTION + GRANT EXECUTE to cap-ci (outside Terraform/app write scope) plus distributing policies/claude/tracing/ drop-ins and plugin fetch to developer machines.',
-    who_can_run: 'workspace admin (SQL function + grant) + MDM admin / developer sudo',
+    who_can_run: 'workspace admin (SQL function + grant) + MDM admin',
     terminal_steps: [
       'Caveat: MLflow tracing captures prompts and responses in full. Confirm privacy and retention expectations first (Admin Playbook section 5): trace writers cannot read their own traces, and old traces are not auto-deleted.',
       'As workspace admin via SQL statements API, create the row-filter function once: CREATE FUNCTION <catalog>.cap_traces.cap_trace_hide_rows() RETURNS BOOLEAN RETURN FALSE; then run GRANT EXECUTE ON FUNCTION <catalog>.cap_traces.cap_trace_hide_rows TO `<cap-ci-application-id>`.',

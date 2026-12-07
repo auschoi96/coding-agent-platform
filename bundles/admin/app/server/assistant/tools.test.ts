@@ -532,10 +532,8 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       'list_eval_runs'
     );
     expect(evalRuns.runs).toHaveLength(1);
-    expect((evalRuns.runs as Array<{ passAt1Basis?: string; deltaBasis?: string }>)[0]).toMatchObject({
-      passAt1Basis: 'work-type weighted',
-      deltaBasis: 'unweighted per-task mean',
-    });
+    expect((evalRuns.runs as Array<Record<string, unknown>>)[0]).not.toHaveProperty('passAt1Basis');
+    expect((evalRuns.runs as Array<Record<string, unknown>>)[0]).not.toHaveProperty('deltaBasis');
     expect(sqlCalls.some((c) => c.params?.harness === 'claude_code')).toBe(true);
 
     // Rejects bad harness
@@ -550,9 +548,9 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(verdict.runId).toBe('job-123');
     expect(verdict.gate as Record<string, unknown>).toMatchObject({
       cardVerdict: 'safe',
-      passAt1Basis: 'work-type weighted',
-      deltaBasis: 'unweighted per-task mean',
     });
+    expect(verdict.gate as Record<string, unknown>).not.toHaveProperty('passAt1Basis');
+    expect(verdict.gate as Record<string, unknown>).not.toHaveProperty('deltaBasis');
     expect(verdict.trials).toHaveLength(1);
     expect((verdict.trials as Array<{ taskName: string; agentSec: string }>)[0].taskName).toBe('task-a');
     expect(verdict.integrity).toHaveLength(1);
@@ -3166,8 +3164,7 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       mde: null,
       ciLow: null,
       ciHigh: null,
-      ciBasis: 'unweighted per-task mean',
-      mdeBasis: 'unweighted per-task mean',
+      estListCostPerSuccess: null,
       cardIncompleteKinds: 'awaiting_integrity_review,trial_gap',
       cardWorse: 'Not reached: incomplete came first.',
     });
@@ -3184,8 +3181,7 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       mde: '0.1448',
       ciLow: '-0.0856',
       ciHigh: '0.1256',
-      ciBasis: 'unweighted per-task mean',
-      mdeBasis: 'unweighted per-task mean',
+      estListCostPerSuccess: '0.1379',
       cardIncompleteKinds: null,
     });
 
@@ -3202,8 +3198,6 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       mde: null,
       ciLow: null,
       ciHigh: null,
-      ciBasis: 'unweighted per-task mean',
-      mdeBasis: 'unweighted per-task mean',
       cardIncompleteKinds: 'awaiting_integrity_review,trial_gap',
       cardWorse: 'Not reached: incomplete came first.',
     });
@@ -3225,8 +3219,50 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       mde: '0.1448',
       ciLow: '-0.0856',
       ciHigh: '0.1256',
-      ciBasis: 'unweighted per-task mean',
-      mdeBasis: 'unweighted per-task mean',
     });
+    expect(safeVerdict.gate).not.toHaveProperty('passAt1Basis');
+
+    // Legacy weighted row (pre-switch append-only row where pass_at_1_basis = 'weighted_legacy') is explicitly tagged.
+    const { deps: legacyDeps } = makeDeps({
+      runSql: vi.fn((_sql: string, params?: Record<string, string>) => {
+        if (params?.tbl?.includes('harbor_gate_results')) {
+          return Promise.resolve([
+            [
+              'job-1048992142783314',
+              'claude-code',
+              'final_harness_kit.cap_gateway.coding_default',
+              NULL_CELL,
+              'suites/calibrated.yaml',
+              'one_time',
+              'no_baseline',
+              'no_baseline',
+              '0.7333',
+              NULL_CELL,
+              NULL_CELL,
+              '50',
+              '0',
+              NULL_CELL,
+              '2026-12-06T09:51:00Z',
+              NULL_CELL,
+              NULL_CELL,
+              NULL_CELL,
+              NULL_CELL,
+              NULL_CELL,
+              NULL_CELL,
+              'weighted_legacy',
+            ],
+          ]);
+        }
+        return Promise.resolve([]);
+      }),
+    });
+    const legacyTools = createAssistantTools(legacyDeps);
+    const legacyListed = unwrapUntrusted(
+      await callTool(legacyTools, 'list_eval_runs', { limit: 5 }),
+      'list_eval_runs'
+    ) as {
+      runs: Array<Record<string, unknown>>;
+    };
+    expect(legacyListed.runs[0]?.passAt1Basis).toBe('work-type weighted (older gate)');
   });
 });

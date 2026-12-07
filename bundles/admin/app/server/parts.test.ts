@@ -1672,6 +1672,9 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         if (p === '/api/2.2/jobs/list')
           return Promise.resolve({ jobs: [{ job_id: 99, settings: { name: 'cap-draft-change' } }] });
         if (p === '/api/2.2/jobs/run-now') return Promise.resolve({ run_id: 501 });
+        if (p.startsWith('/api/2.1/unity-catalog/models/')) {
+          return Promise.resolve({ full_name: p.slice('/api/2.1/unity-catalog/models/'.length) });
+        }
         return Promise.reject(new Error('not configured'));
       });
       const spApiCall: ApiCall = vi.fn<ApiCall>((m, p, q) => {

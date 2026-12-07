@@ -26,7 +26,7 @@ run "dev_gets_the_values_its_targets_had" {
   assert {
     condition = output.vars == {
       admin = {
-        admin_user           = "austin.choi@databricks.com"
+        admin_user           = "admin@example.com"
         catalog              = "austin_choi_coding_agent_sandbox"
         environment          = "dev"
         eval_application_id  = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
@@ -45,22 +45,22 @@ run "dev_gets_the_values_its_targets_had" {
         trial_application_id = "579e6b2f-0e06-4181-8433-6b0409faeeee"
       }
       evals = {
-        alert_email              = "austin.choi@databricks.com"
+        alert_email              = "admin@example.com"
         canary_pause_status      = "PAUSED"
         catalog                  = "austin_choi_coding_agent_sandbox"
         change_eval_pause_status = "PAUSED"
         ci_application_id        = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
         environment              = "dev"
         eval_application_id      = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
-        integrity_reviewers      = "austin.choi@databricks.com"
+        integrity_reviewers      = "admin@example.com"
         kit_folder               = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
         reviewers_group          = "cap-reviewers-7474652437380126-dev"
-        session_reviewers        = "austin.choi@databricks.com"
+        session_reviewers        = "admin@example.com"
         trial_application_id     = "579e6b2f-0e06-4181-8433-6b0409faeeee"
         trial_secret             = "austin_choi_coding_agent_sandbox.cap_secrets.cap_trial_oauth"
       }
       telemetry = {
-        alert_email  = "austin.choi@databricks.com"
+        alert_email  = "admin@example.com"
         catalog      = "austin_choi_coding_agent_sandbox"
         environment  = "dev"
         kit_folder   = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"

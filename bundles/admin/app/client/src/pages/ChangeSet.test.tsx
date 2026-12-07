@@ -2087,4 +2087,124 @@ describe('ChangeSetPage full applied inputs digest', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('shows Failed status, disables Apply, and links to the failed apply run after a failed apply', () => {
+    const failedDetail: ChangeDetail = {
+      ...BASE_DETAIL,
+      change: {
+        ...BASE_DETAIL.change,
+        status: 'failed',
+        detail: 'apply run 243874396927125 ended FAILED: redraft with updated inputs and re-plan before applying again',
+      },
+      lastApply: {
+        run: 243874396927125,
+        url: 'https://example.invalid/jobs/1/runs/243874396927125',
+        mode: 'apply',
+        change: 'chg-skill-1',
+        state: 'TERMINATED',
+        result: 'FAILED',
+      },
+      approvals: [
+        {
+          envelopeSha: 'f'.repeat(64),
+          approver: 'approver@example.invalid',
+          approvedAt: new Date(Date.now() - 180_000).toISOString(),
+          expiresAt: new Date(Date.now() + 23 * 3600_000).toISOString(),
+          byYou: true,
+          verdictId: null,
+        },
+      ],
+      can: {
+        plan: null,
+        approve: 'approved already',
+        apply:
+          'apply run 243874396927125 failed (FAILED): inspect the run logs and redraft with updated inputs before applying again',
+      },
+    };
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: failedDetail,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-skill-1/files', {
+      data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderPage('chg-skill-1');
+    expect(html).toContain('Failed');
+    expect(html).toContain('data-testid="change-set-failed-apply-check"');
+    expect(html).toContain('Apply failed');
+    expect(html).toContain('Run 243874396927125');
+    expect(html).toContain('https://example.invalid/jobs/1/runs/243874396927125');
+    expect(html).toContain('Apply is disabled until this change set is redrafted with updated inputs.');
+    // Apply button must be disabled
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>[^<]*Apply[^<]*<\/button>/);
+  });
+
+  it('shows "no verifier verdict recorded" on Approve when change_approvals_v1.verdict_id is null, and shows eval run id when present', () => {
+    const nullVerdictDetail: ChangeDetail = {
+      ...BASE_DETAIL,
+      change: {
+        ...BASE_DETAIL.change,
+        status: 'approved',
+        detail: 'approved by approver@example.invalid',
+      },
+      approvals: [
+        {
+          envelopeSha: 'f'.repeat(64),
+          approver: 'approver@example.invalid',
+          approvedAt: new Date(Date.now() - 60_000).toISOString(),
+          expiresAt: new Date(Date.now() + 23 * 3600_000).toISOString(),
+          byYou: true,
+          verdictId: null,
+        },
+      ],
+      can: { plan: null, approve: 'approved already', apply: null },
+    };
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: nullVerdictDetail,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-skill-1/files', {
+      data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const htmlNull = renderPage('chg-skill-1');
+    expect(htmlNull).toContain('no verifier verdict recorded.');
+    expect(htmlNull).toContain('No verifier verdict recorded on this approval.');
+
+    const withVerdictDetail: ChangeDetail = {
+      ...nullVerdictDetail,
+      approvals: [
+        {
+          envelopeSha: 'f'.repeat(64),
+          approver: 'approver@example.invalid',
+          approvedAt: new Date(Date.now() - 60_000).toISOString(),
+          expiresAt: new Date(Date.now() + 23 * 3600_000).toISOString(),
+          byYou: true,
+          verdictId: 'job-999111',
+        },
+      ],
+    };
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: withVerdictDetail,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const htmlRecorded = renderPage('chg-skill-1');
+    expect(htmlRecorded).toContain('eval run job-999111.');
+    expect(htmlRecorded).not.toContain('no verifier verdict recorded.');
+    expect(htmlRecorded).not.toContain('No verifier verdict recorded on this approval.');
+  });
 });

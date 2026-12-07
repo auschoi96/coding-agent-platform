@@ -61,6 +61,7 @@ function matchesFilterTab(c: ChangeSummary, tab: ChangeFilterTab): boolean {
       c.status === 'approved_older' ||
       c.status === 'not_approvable' ||
       c.status === 'approval_expired' ||
+      c.status === 'failed' ||
       c.status === 'unreadable'
     );
   }
@@ -476,7 +477,9 @@ export function ChangeSetsPage() {
                         </div>
                       </TableCell>
                       <TableCell className="py-1 min-w-0 whitespace-normal align-middle">
-                        <StatusBadge tone={STATUS[c.status].tone}>{STATUS[c.status].label}</StatusBadge>
+                        <StatusBadge tone={STATUS[c.status].tone} busy={c.status === 'running' && !asOf}>
+                          {STATUS[c.status].label}
+                        </StatusBadge>
                         {statusDetailText && (
                           <div
                             className="text-xs leading-[14px] text-muted-foreground line-clamp-2 mt-0.5 break-words"

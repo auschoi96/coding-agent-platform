@@ -274,6 +274,7 @@ const NORMAL_SAFE_ROW = {
   card_review_provenance: 'human=0,rule=0,expired=0,pending=0',
   card_comparison: null,
   card_arm: 'current',
+  pass_at_1_basis: 'unweighted',
 };
 
 const NORMAL_INCONCLUSIVE_ROW = {
@@ -295,6 +296,7 @@ const NORMAL_INCONCLUSIVE_ROW = {
   card_review_provenance: 'human=0,rule=0,expired=0,pending=0',
   card_comparison: null,
   card_arm: 'current',
+  pass_at_1_basis: 'weighted_legacy',
 };
 
 describe('Release Z item 1: Incomplete gate rows never show effect figures', () => {
@@ -324,7 +326,7 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
       expect(text).toContain('Awaiting integrity review');
       expect(text).toContain('Review answers: 0 human, 0 rule, 0 expired, 1 pending');
 
-      // Must NOT leak pass@1 %, delta, vs current / vs baseline numbers, per-task mean, or smallest detectable
+      // Must NOT leak pass@1 %, delta, vs current / vs baseline numbers, per-task mean, smallest detectable, or $/pass
       expect(text).not.toContain('72%');
       expect(text).not.toContain('65%');
       expect(text).not.toContain('-0.03');
@@ -334,6 +336,8 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
       expect(text).not.toMatch(/smallest detectable/i);
       expect(text).not.toContain('±8.3 pts');
       expect(text).not.toContain('±64.9 pts');
+      expect(text).not.toContain('$1.04');
+      expect(text).not.toContain('$0.19');
       const latestCardStart = text.indexOf('Latest Gate Verdict');
       const latestCardEnd = text.indexOf('Source: cap_evals.harbor_gate_results (latest gated run; advisory)');
       const latestCardText = text.slice(latestCardStart, latestCardEnd);
@@ -365,18 +369,24 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
     expect(fastRow).toBeDefined();
     expect(aaRow![4]).toBe('—');
     expect(aaRow![5]).toBe('—');
+    expect(aaRow![8]).toBe('—');
     expect(fastRow![4]).toBe('—');
     expect(fastRow![5]).toBe('—');
+    expect(fastRow![8]).toBe('—');
+    expect(groupedHtml).toContain('title="Not shown: the run is Incomplete."');
 
-    // Non-Incomplete rows (safe & inconclusive) stay byte-identical
+    // Non-Incomplete rows (safe & inconclusive) stay byte-identical (including $/pass)
     expect(safeRow).toBeDefined();
     expect(safeRow![4]).toBe('75%');
     expect(safeRow![5]).toBe('+0.02');
+    expect(safeRow![8]).toBe('$0.14');
     expect(safeRow![9]).toContain('Safe');
 
     expect(incRow).toBeDefined();
-    expect(incRow![4]).toBe('— different basis');
+    expect(incRow![4]).toContain('70%');
+    expect(incRow![4]).toContain('work-type weighted (older gate)');
     expect(incRow![5]).toBe('-5.0 pts per-task mean, smallest detectable ±10.6 pts');
+    expect(incRow![8]).toBe('$0.16');
     expect(incRow![9]).toContain('Inconclusive');
     expect(incRow![9]).toContain('could miss drops under 11 pts');
   });
@@ -413,6 +423,9 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
       expect(text).not.toContain('−3 pts');
       expect(text).not.toContain('-51.1%');
       expect(text).not.toContain('-10.0%');
+      expect(text).not.toContain('$1.04');
+      expect(text).not.toContain('$0.19');
+      expect(text).not.toContain('Est. list cost / pass:');
     }
 
     // -fast shows valid out of planned trials count from gate reasons
@@ -683,6 +696,7 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
     });
     expect(doc.verdict.deltaAndInterval).toBe('not measured yet');
     expect(doc.verdict.passRateComparison).toBe('not measured yet');
+    expect(doc.verdict.costPerSolvedTask).toBe('not measured yet');
 
     // starter_only Incomplete row guard (value-headline.ts starterSuppressed)
     const starterInc = buildValueHeadlineModel({
@@ -695,7 +709,7 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
           pass_at_1: INCOMPLETE_FAST_ROW.pass_at_1,
           baseline_pass_at_1: null,
           delta: null,
-          est_list_cost_per_success: null,
+          est_list_cost_per_success: 0.44,
           gated_at: INCOMPLETE_FAST_ROW.gated_at,
           valid_trials: 13,
           tasks: 7,
@@ -716,7 +730,41 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
     if (starterInc.state === 'starter_only') {
       expect(starterInc.sentence).toContain('Incomplete');
       expect(starterInc.sentence).not.toContain('72%');
+      expect(starterInc.estListCostLabel).toBe('Est. list cost per solved task: —');
+      expect(starterInc.estListCostLabel).not.toContain('$0.44');
     }
+
+    // Exact README screenshot fixture row (job-204-cand, est_list_cost_per_success: 0.44)
+    const readmeIncompleteRow = {
+      ...INCOMPLETE_FAST_ROW,
+      run_id: 'job-204-cand',
+      est_list_cost_per_success: 0.44,
+      valid_trials: 28,
+      excluded_trials: 8,
+    };
+    queryState.set('gate_results', okState([readmeIncompleteRow]));
+    queryState.set('eval_run_metrics', okState([]));
+    const readmeEvalsHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(readmeEvalsHtml).not.toContain('$0.44');
+    expect(readmeEvalsHtml).toContain('title="Not shown: the run is Incomplete."');
+    const readmeDetailHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={readmeIncompleteRow as never}
+          promotable={false}
+          canMeasureAgain={false}
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(readmeDetailHtml).not.toContain('$0.44');
+    expect(readmeDetailHtml).toContain('Not shown: the run is Incomplete.');
   });
 
   it('F-2: suppresses per-run eval_run_metrics scores and vs-current metric diffs on Incomplete rows in EvalsPage and MeasurementDetailView, while preserving them byte-identically on Safe rows', () => {

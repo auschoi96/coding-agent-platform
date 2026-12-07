@@ -30,7 +30,7 @@ workspace showed about 25–27 minutes.
 ## What the kit has built, against that
 | Kit piece | Verdict | Why |
 |---|---|---|
-| T0 AI/BI dashboard (`bundles/telemetry`) | **Keep and finish (Austin, 2026-11-02).** The usage, cost and latency panels duplicate the built-in dashboard and are the stand-in until an account admin creates it. The new "Gateway health" page does not: it shows the alerts' own SLIs by the hour, failures by status code, and the agent and version mix | The built-in Overview, Coding Agents and Performance tabs cover requests, errors, latency, TTFB, tokens and agent mix. Only an account admin can create it, so it isn't available in dev. Neither it nor any internal tool found shows hourly failures by status or health per agent version |
+| T0 AI/BI dashboard (`bundles/telemetry`) | **Keep and finish (Austin, 2026-11-02).** The usage, cost and latency panels duplicate the built-in dashboard and are the stand-in until an account admin creates it. The new "Gateway health" page does not: it shows the alerts' own SLIs by the hour, failures by status code, and the agent and version mix | The built-in Overview, Coding Agents and Performance tabs cover requests, errors, latency, TTFB, tokens and agent mix. Only an account admin can create it, so it isn't available in dev. It does not show hourly failures by status or health per agent version |
 | Views `gateway_daily`, `gateway_cost_daily` | **Keep while the dashboard keeps its usage and cost panels** | Built-in cost analysis uses the same billing fields; drop them with those panels |
 | View `gateway_requests` | **Keep, thin** | It is the stable interface for the alerts, and its owner's rights let readers skip admin-level table access |
 | SQL alerts: fast and slow success burn, TTFB, freshness, runaway | **Keep** | No managed gateway health alert, SLO, burn rate or anomaly detection was found for customers. Budget alerts are about spend only |
@@ -39,7 +39,7 @@ workspace showed about 25–27 minutes.
 | Fault injection through bundle variables | **Keep** | Specific to testing the kit's own alerts |
 | Spend limits (`infra/terraform/account`) | **Uses the product** (`databricks_budget`) | |
 | Rate limits (`bundles/core`) | **Uses the product** | |
-| Planned: client tracing through the MLflow Claude Code plugin | **Do both (Austin, 2026-11-02).** My recommendation had been to replace the plugin with `tracing.enabled` in the coding-agent config | The product path covers Claude Code and Codex and lands in one table, but needs the trace table to exist first. With both on, prompts are stored twice, so each must be switchable on its own. No guidance on running both was found internally |
+| Planned: client tracing through the MLflow Claude Code plugin | **Do both (Austin, 2026-11-02).** My recommendation had been to replace the plugin with `tracing.enabled` in the coding-agent config | The product path covers Claude Code and Codex and lands in one table, but needs the trace table to exist first. With both on, prompts are stored twice, so each must be switchable on its own |
 | Planned: trace-confidentiality spike | **Keep, re-aimed** | The question is now the ABAC row filter on the unified trace table |
 | Planned: AI contribution analytics | **Re-check before building** | The built-in Coding Agents tab already shows adoption, sessions and spend per agent |
 
@@ -57,24 +57,7 @@ Account admin: create the usage dashboard, enable the "Enhanced Unity Gateway" p
 row filter, and set a retention policy on it. Workspace admin: publish the coding-agent config with `tracing.enabled`. None of this can be
 done in the dev workspace.
 
-## What Isaac's own admins use (internal search, 2026-11-02)
-Found by a research agent once the Glean, Slack and Confluence connections were restored. I did not re-open each source, and one
-finding below is flagged as unverified. Sources are named by title, channel and month; ask for the thread if you need it.
-
-| Question | Finding | Confidence |
-|---|---|---|
-| Usage dashboard for Isaac admins | An internal AI DevTools usage dashboard built on internal telemetry, not the gateway usage table. About 6 hours behind. Internal only | High that it exists, medium on how it is built (two internal sources name different repos) |
-| Gateway health alerts and SLOs | The "Unity AI Gateway Alert Runbook" (owner: AI Governance) lists internal burn-rate alerts: 99.9% availability, a fast burn above 14.4 times, a slow burn near 6 times, and proxy transport errors above 1% for 10 minutes. Internal only; a customer deck says there is no Prometheus or Datadog scrape. So adopters get none of it, and the kit's alerts duplicate nothing they can have | High |
-| Spend guard | A budget guard run by a separate on-call team. Internal only | High |
-| Client tracing guidance | No recommendation found. The unified trace table (Beta) has captured `ug`-launched Claude Code and Codex since the September `ug` release. The MLflow Claude Code plugin is a separate path, and one thread says its traces don't show in the Unity Catalog UI. Nothing found on running both. A "Unified Tracing GA" target is Nov to Jan (a target, not a commitment) | High on the table, medium on the plugin thread (its diagnosis was AI-generated) |
-| Trace table limits | One table per metastore. Traces from workspaces not bound to the destination catalog are dropped. The table is permanent once created and has no IaC. ABAC row filters apply only on `service_name`. Only metastore admins can read it by default. No retention policy, no Private Link, traces over 25 GB don't load. It stores request and response content. Delivery is best-effort for 401, 403, 429 and 500 | High |
-| Usage dashboard API or Terraform | Nothing found. The GA "APIs, SDK, Terraform" row covers model services, providers and MCP services only. Account admins create the dashboard | High |
-| Rejections in logs | Inference tables don't log 401, 403, 429 or 500 by design, and nothing over 10 MiB. Whether the usage table has 403 or 429 rows is not stated (the kit's own data says it doesn't, gap 32). A service-policy DENY on the newer gateway reportedly returns HTTP 200, and route-resolution failures are reportedly logged as 200 with only an `error_code` set | Medium. **The 200-with-`error_code` claim is unverified here: `system.ai_gateway.usage` in the dev workspace has no `error_code` column**, so a status-code SLI cannot see those failures and the kit cannot alert on them |
-
-Not found anywhere: version-mix or per-agent-version health alerts, cost-anomaly checks, or an Opsie health task.
-
 ## Not verified
 - Whether the pinned `ug` v0.2.1 exports traces end to end when `tracing.enabled` is set. It maps the flag (`managed_setup.py`), but
   the trace table doesn't exist in dev, and no minimum `ug` version for the tracing feature was found.
 - The built-in dashboard itself: it can't be created here, so its panels are known only from the docs.
-- Whether the policy-DENY and route-failure responses the research agent reports really come back as 200.

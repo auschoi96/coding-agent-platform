@@ -1,6 +1,6 @@
 # Evidence: M1 step 3, `infra/terraform/workspace` (2026-10-30)
 
-Terraform 1.17.1, `databricks/databricks` 1.140.0. Applied from the laptop as `austin.choi@databricks.com` (U2M profile).
+Terraform 1.17.1, `databricks/databricks` 1.140.0. Applied from the laptop as `admin@example.com` (U2M profile).
 
 ## State backend: Lakebase Postgres
 - Project `cap-tfstate` is declared in `bundles/core/resources/tfstate.yml`: PG 17, 0.5–1 CU, suspends after 300 s, `prevent_destroy`. Endpoint `projects/cap-tfstate/branches/production/endpoints/primary`.

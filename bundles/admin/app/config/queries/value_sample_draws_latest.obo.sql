@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Latest E7 value-suite random draw plus per-suite draw count (zero PII; warns when draw_count > 1).
 WITH per_suite AS (
   SELECT

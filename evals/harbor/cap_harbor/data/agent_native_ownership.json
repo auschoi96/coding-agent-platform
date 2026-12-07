@@ -646,17 +646,17 @@
           },
           {
             "path": "allowed_approval_policies",
-            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh).",
+            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by config-check, ops/cap_kit_ops/codex_managed_files.py).",
             "file": "codex-requirements.toml.tftpl"
           },
           {
             "path": "allowed_sandbox_modes",
-            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh).",
+            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by config-check, ops/cap_kit_ops/codex_managed_files.py).",
             "file": "codex-requirements.toml.tftpl"
           },
           {
             "path": "allow_managed_hooks_only",
-            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh).",
+            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by config-check, ops/cap_kit_ops/codex_managed_files.py).",
             "file": "codex-requirements.toml.tftpl"
           },
           {
@@ -688,7 +688,7 @@
           },
           {
             "path": "feedback",
-            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl ([feedback] enabled = false; verified by clients/install.sh).",
+            "reason": "Kit standard-tier invariant in codex-requirements.toml.tftpl ([feedback] enabled = false; verified by config-check, ops/cap_kit_ops/codex_managed_files.py).",
             "file": "codex-requirements.toml.tftpl"
           }
         ],

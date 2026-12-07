@@ -1,6 +1,6 @@
 import { Alert, AlertDescription, Badge, Card, CardContent, CardHeader, CardTitle } from '@databricks/appkit-ui/react';
 import { AlertTriangle, CheckCircle2, Clock, FlaskConical, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react';
-import { StatusBadge } from '@/components/ui';
+import { RunningNote, StatusBadge } from '@/components/ui';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import { getSuppressedReplayEffectFigureText, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import {
@@ -54,15 +54,9 @@ function groupHeaderMeta(
 }
 
 function childRungTone(child: MeasurementChildSummary): Tone {
-  if (
-    child.rung === 'incomplete' &&
-    (child.hasExpiredIntegrityReview || child.hasAwaitingIntegrityReview || child.hasMcpReplayIncomplete)
-  ) {
-    return 'warn';
-  }
   if (child.rung === 'better' || child.rung === 'safe') return 'good';
-  if (child.rung === 'worse' || child.rung === 'broken' || child.rung === 'incomplete') return 'bad';
-  if (child.rung === 'inconclusive' || child.rung === 'no_breakage') return 'warn';
+  if (child.rung === 'worse' || child.rung === 'broken') return 'bad';
+  if (child.rung === 'inconclusive' || child.rung === 'no_breakage' || child.rung === 'incomplete') return 'warn';
   return 'neutral';
 }
 
@@ -109,9 +103,12 @@ function renderChildCostAndTokenNotes(child: MeasurementChildSummary) {
 export function MeasurementGroupCard({
   summary,
   compact = false,
+  isStale = false,
 }: {
   summary: MeasurementGroupSummary;
   compact?: boolean;
+  /** True when rendered from cached/stale SWR data ("as of ..."); suppresses live busy animation. */
+  isStale?: boolean;
 }) {
   const hasIntegrityReviewIncomplete =
     !summary.partialLaunchNotice &&
@@ -121,6 +118,7 @@ export function MeasurementGroupCard({
         (c.hasExpiredIntegrityReview || c.hasAwaitingIntegrityReview || c.hasMcpReplayIncomplete)
     );
   const header = groupHeaderMeta(summary.status, hasIntegrityReviewIncomplete);
+  const isLiveRunning = summary.status === 'running' && !isStale && !summary.rosterDisagreed && !summary.rosterMissing;
   const validShareChips = summary.children.map((c) => formatValidTrialShare(c)).filter((s): s is string => s !== null);
 
   const valueChild = summary.valueChild;
@@ -150,7 +148,9 @@ export function MeasurementGroupCard({
               <Badge variant="secondary" className="font-mono text-[11px]">
                 {escapeInvisibleChars(summary.groupId)}
               </Badge>
-              <StatusBadge tone={header.tone}>{header.label}</StatusBadge>
+              <StatusBadge tone={header.tone} busy={isLiveRunning}>
+                {header.label}
+              </StatusBadge>
               <Badge variant="outline" className="text-[11px]">
                 Pre-registered claim: {summary.claim === 'safe' ? 'Safe' : 'Better'}
               </Badge>
@@ -218,6 +218,11 @@ export function MeasurementGroupCard({
                 <div data-testid="measurement-group-waiting-approver-hint">{MISSING_ROLE_WAITING_APPROVER_HINT}</div>
               )}
               <div>No provisional verdict is shown until every child suite finishes (no peeking).</div>
+              {isLiveRunning && (
+                <RunningNote showBar data-testid="measurement-group-running-note">
+                  Child suites run in the background — refresh to check for updated status.
+                </RunningNote>
+              )}
             </div>
           </div>
         ) : (

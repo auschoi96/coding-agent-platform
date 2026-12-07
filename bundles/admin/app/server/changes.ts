@@ -972,6 +972,41 @@ function changeOf(id: string, rawText: string, env: string): ChangeRef & { note:
   return { id, base, tree, note: typeof body.note === 'string' ? body.note.slice(0, 500) : '', author };
 }
 
+function lastApplyOf(
+  recent: Json[],
+  changeId: string
+): {
+  view: RunView;
+  planRun: number | null;
+  startedMs: number | null;
+  endedMs: number | null;
+} | null {
+  for (const r of recent) {
+    const [state, result] = runState(r);
+    if (ACTIVE.includes(state)) continue;
+    const params = runParams(r);
+    if (params.mode !== 'apply' || params.change !== changeId) continue;
+    const rawPlanRun = typeof params.plan_run === 'string' ? params.plan_run.trim() : '';
+    const planRun = /^[0-9]+$/.test(rawPlanRun) ? Number(rawPlanRun) : null;
+    const startedMs = typeof r.start_time === 'number' && Number.isFinite(r.start_time) ? r.start_time : null;
+    const endedMs = typeof r.end_time === 'number' && Number.isFinite(r.end_time) ? r.end_time : null;
+    return {
+      view: {
+        run: Number(r.run_id),
+        mode: params.mode ?? null,
+        change: params.change ?? null,
+        state,
+        result,
+        url: typeof r.run_page_url === 'string' ? r.run_page_url : null,
+      },
+      planRun,
+      startedMs,
+      endedMs,
+    };
+  }
+  return null;
+}
+
 function runView(r: Json): RunView {
   const [state, result] = runState(r);
   const params = runParams(r);
@@ -1319,6 +1354,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     const active = recent.filter((r) => ACTIVE.includes(runState(r)[0])).map(runView);
     const lastPlan =
       recent.map(runView).find((r) => r.mode === 'plan' && r.change === id && !ACTIVE.includes(r.state)) ?? null;
+    const lastApplyInfo = lastApplyOf(recent, id);
     // the plan's age is statusOf's (approve: 24 h from its end); apply counts the approval's 24 h, as cap-deploy does
     const planned = lastPlan && lastPlan.result === 'SUCCESS' ? await bind(j.id, change, lastPlan.run, false) : null;
     const approvalRows = rows.get(id) ?? [];
@@ -1329,6 +1365,16 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       jobRelease: j.release,
       active,
       lastPlan,
+      lastApply: lastApplyInfo
+        ? {
+            run: lastApplyInfo.view.run,
+            state: lastApplyInfo.view.state,
+            result: lastApplyInfo.view.result,
+            planRun: lastApplyInfo.planRun,
+            startedMs: lastApplyInfo.startedMs,
+            endedMs: lastApplyInfo.endedMs,
+          }
+        : null,
       bound: planned?.bound ?? null,
       approvals: approvalRows,
       nowMs: Date.now(),
@@ -1370,6 +1416,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       approvedAt: a.approvedMs !== null ? new Date(a.approvedMs).toISOString() : null,
       expiresAt: a.approvedMs !== null ? new Date(a.approvedMs + 24 * 3600 * 1000).toISOString() : null,
       byYou: a.approver !== null && a.approver === me,
+      verdictId: a.verdictId ?? null,
     }));
     const summary: ChangeSummary = {
       ...change,
@@ -1385,6 +1432,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       record: rec,
       jobRelease: j.release,
       active,
+      ...(lastApplyInfo ? { lastApply: lastApplyInfo.view } : {}),
       can: out.can,
     };
   };
@@ -1493,6 +1541,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
           const change = entry.change;
           const lastPlan =
             recentViews.find((r) => r.mode === 'plan' && r.change === change.id && !ACTIVE.includes(r.state)) ?? null;
+          const lastApplyInfo = lastApplyOf(recent, change.id);
           let bound: Bound | null = null;
           if (j && lastPlan && lastPlan.result === 'SUCCESS') {
             try {
@@ -1514,6 +1563,16 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
             jobRelease: j?.release ?? null,
             active,
             lastPlan,
+            lastApply: lastApplyInfo
+              ? {
+                  run: lastApplyInfo.view.run,
+                  state: lastApplyInfo.view.state,
+                  result: lastApplyInfo.view.result,
+                  planRun: lastApplyInfo.planRun,
+                  startedMs: lastApplyInfo.startedMs,
+                  endedMs: lastApplyInfo.endedMs,
+                }
+              : null,
             bound,
             approvals: changeApprovals,
             nowMs: Date.now(),

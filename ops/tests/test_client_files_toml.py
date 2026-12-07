@@ -1,8 +1,9 @@
-"""Tests for modules/client-files agent_native_config rendering, HCL TOML escaping, and install.sh verification."""
+"""Tests for modules/client-files agent_native_config rendering, HCL TOML escaping, and the CI check of the published Codex files."""
 
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 import os
 import re
@@ -20,7 +21,6 @@ except ModuleNotFoundError:  # Python 3.10
 REPO = Path(__file__).resolve().parents[2]
 CLIENT_FILES_DIR = REPO / "infra" / "terraform" / "workspace" / "modules" / "client-files"
 STANDARD_REQ = REPO / "policies" / "codex" / "standard" / "requirements.toml"
-INSTALL_SH = REPO / "clients" / "install.sh"
 DEV_CFG = REPO / "config" / "dev" / "coding-agent-config.json"
 DEV_KIT = REPO / "config" / "dev" / "kit.yaml"
 HOMEBREW_TERRAFORM = "/opt/homebrew/bin/terraform"
@@ -51,18 +51,10 @@ def _tf_files(cfg_path: Path) -> dict[str, str]:
     return json.loads(json.loads(res.stdout.strip()))
 
 
-def _extract_verify_codex_requirements_fn() -> str:
-    """Extract verify_codex_requirements() verbatim from clients/install.sh so tests run the exact shipped check."""
-    text = INSTALL_SH.read_text(encoding="utf-8")
-    m = re.search(r"^verify_codex_requirements\(\) \{.*?^\}", text, flags=re.MULTILINE | re.DOTALL)
-    assert m is not None, "verify_codex_requirements() not found in clients/install.sh"
-    return m.group(0)
-
-
-def _run_install_sh_verify_codex_requirements(toml_path: Path) -> subprocess.CompletedProcess[str]:
-    fn = _extract_verify_codex_requirements_fn()
-    script = f'set -euo pipefail\ndie() {{ echo "$*" >&2; exit 1; }}\n{fn}\nverify_codex_requirements "$1" "test"\n'
-    return subprocess.run(["/bin/bash", "-c", script, "_", str(toml_path)], text=True, capture_output=True, check=False)
+_CMF_SPEC = importlib.util.spec_from_file_location("test_isolated_codex_managed_files_toml", REPO / "ops" / "cap_kit_ops" / "codex_managed_files.py")
+assert _CMF_SPEC and _CMF_SPEC.loader
+cmf = importlib.util.module_from_spec(_CMF_SPEC)
+_CMF_SPEC.loader.exec_module(cmf)
 
 
 def _base_dev_cfg() -> dict:
@@ -166,8 +158,8 @@ def test_codex_config_adversarial_escaping_and_depth3_roundtrips_tomllib(tmp_pat
     assert parsed == adversarial_config
 
 
-def test_codex_requirements_two_point_disjoint_merge_and_install_sh_verify(tmp_path: Path) -> None:
-    """§6.2: disjoint top-level + depth 1-3 tables merge cleanly and pass clients/install.sh verify_codex_requirements verbatim."""
+def test_codex_requirements_two_point_disjoint_merge_and_pass_the_ci_check(tmp_path: Path) -> None:
+    """§6.2: disjoint top-level + depth 1-3 tables merge cleanly and pass the published-file check (ops/cap_kit_ops/codex_managed_files.py)."""
     admin_reqs = {
         "allow_login_shell": False,
         "allow_appshots": False,
@@ -203,11 +195,8 @@ def test_codex_requirements_two_point_disjoint_merge_and_install_sh_verify(tmp_p
     for k, v in admin_reqs.items():
         assert parsed[k] == v
 
-    # Verbatim clients/install.sh verify_codex_requirements awk check MUST exit 0
-    out_toml = tmp_path / "requirements.toml"
-    out_toml.write_text(rendered, encoding="utf-8")
-    res = _run_install_sh_verify_codex_requirements(out_toml)
-    assert res.returncode == 0, f"install.sh verify_codex_requirements failed: {res.stderr}\n{rendered}"
+    # The kit's invariant check of the published file (moved from clients/install.sh to config-check) MUST pass
+    assert cmf.requirements_problems(rendered, "policies/codex/dev/requirements.toml") == [], rendered
 
 
 @pytest.mark.parametrize("section", ["config", "requirements"])
@@ -244,77 +233,29 @@ def test_codex_depth4_table_fails_terraform_render_and_reports_problem(tmp_path:
     assert f"codex.{section}.a.b.c.d" in problems[0]
 
 
-def _extract_install_sh_fns(*names: str) -> str:
-    """Extract top-level bash functions verbatim from clients/install.sh."""
-    text = INSTALL_SH.read_text(encoding="utf-8")
-    parts: list[str] = []
-    for name in names:
-        m = re.search(rf"^{re.escape(name)}\(\) \{{.*?^\}}", text, flags=re.MULTILINE | re.DOTALL)
-        assert m is not None, f"{name}() not found in clients/install.sh"
-        parts.append(m.group(0))
-    return "\n".join(parts)
+def _fake_codex(path: Path, script: str) -> Path:
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
 
 
-def test_install_sh_verify_codex_config_passes_rejects_and_skips(tmp_path: Path) -> None:
-    """Pre-write CODEX_HOME check: passes on rc 0, drops all /etc/codex/* with exact notice on rc 1, skips when missing/broken."""
-    fns = _extract_install_sh_fns("filter_not_prefix", "verify_codex_config", "write_policies")
+def test_published_codex_config_is_probed_in_the_pinned_codex_and_its_reason_reported(tmp_path: Path) -> None:
+    """Moved from clients/install.sh (which no longer writes /etc/codex): `codex mcp list` with CODEX_HOME holding only the published
+    config.toml, from an empty folder. A rejection names Codex's reason the way the installer did (Caused by, numbered chains, no
+    WARNING lines, no probe or /tmp paths); a missing or broken Codex is a problem in CI, never a silent skip."""
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('model_reasoning_effort = "high"\n', encoding="utf-8")
+    version = 'if [ "${1:-}" = "--version" ]; then echo "codex-cli 0.166.0"; exit 0; fi\n'
 
-    def _run_case(case_name: str, codex_script: str | None) -> subprocess.CompletedProcess[str]:
-        case_dir = tmp_path / case_name
-        local_bin = case_dir / "local" / "bin"
-        stage = case_dir / "stage"
-        (stage / "codex").mkdir(parents=True)
-        local_bin.mkdir(parents=True)
-        (stage / "codex" / "config.toml").write_text('model_reasoning_effort = "high"\n', encoding="utf-8")
-        probe_log = case_dir / "probe.log"
-        if codex_script is not None:
-            codex_bin = local_bin / "codex"
-            codex_bin.write_text(codex_script.format(probe_log=probe_log), encoding="utf-8")
-            codex_bin.chmod(0o755)
-        harness = f"""
-set -euo pipefail
-LOCAL="{case_dir / 'local'}"
-STAGE="{stage}"
-MODE=install
-CODEX=0.166.0
-P_DIGEST=deadbeef
-P_WANTED="|/etc/claude-code/managed-settings.d/52-cap-agent-native.json|/etc/codex/config.toml|/etc/codex/requirements.toml"
-P_CHANGED="|/etc/claude-code/managed-settings.d/52-cap-agent-native.json|/etc/codex/config.toml"
-P_STALE="|/etc/codex/old.toml"
-P_FOREIGN=""
-log() {{ echo "LOG:$*"; }}
-notify() {{ echo "NOTIFY:$*"; }}
-notify_once() {{ echo "NOTIFY_ONCE:$1:$2:$3"; }}
-say() {{ echo "SAY:$*"; }}
-die() {{ echo "AFTER_WANTED=$P_WANTED"; echo "AFTER_CHANGED=$P_CHANGED"; echo "AFTER_STALE=$P_STALE"; echo "DIE:$*" >&2; exit 9; }}
-machine_sudo() {{ echo "SUDO_CALLED" >&2; return 1; }}
-{fns}
-write_policies
-echo "AFTER_WANTED=$P_WANTED"
-echo "AFTER_CHANGED=$P_CHANGED"
-echo "AFTER_STALE=$P_STALE"
-"""
-        return subprocess.run(["/bin/bash", "-c", harness], text=True, capture_output=True, check=False, timeout=15)
+    # 1. Codex loads it: the probe ran `mcp list` from an empty folder with CODEX_HOME holding the file
+    probe_log = tmp_path / "probe.log"
+    ok = _fake_codex(tmp_path / "codex-ok", "#!/usr/bin/env bash\n" + version
+                     + f'echo "ARGS=$* CWD_COUNT=$(ls -A | wc -l | tr -d \' \') HAS_CFG=$([ -f "$CODEX_HOME/config.toml" ] && echo 1 || echo 0)" > "{probe_log}"\nexit 0\n')
+    assert cmf.config_problems(cfg, ok) == []
+    assert probe_log.read_text(encoding="utf-8").strip() == "ARGS=mcp list CWD_COUNT=0 HAS_CFG=1"
 
-    # 1. Passing codex: check runs from empty cwd with CODEX_HOME containing config.toml, proceeds to machine_sudo
-    res_ok = _run_case(
-        "pass",
-        """#!/usr/bin/env bash
-if [ "${{1:-}}" = "--version" ]; then echo "codex-cli 0.166.0"; exit 0; fi
-echo "ARGS=$* CWD_COUNT=$(ls -A | wc -l | tr -d ' ') HAS_CFG=$([ -f "$CODEX_HOME/config.toml" ] && echo 1 || echo 0)" > "{probe_log}"
-exit 0
-""",
-    )
-    assert "NOTIFY:" not in res_ok.stdout
-    assert "SUDO_CALLED" in res_ok.stderr
-    probe_txt = (tmp_path / "pass" / "probe.log").read_text(encoding="utf-8").strip()
-    assert probe_txt == "ARGS=mcp list CWD_COUNT=0 HAS_CFG=1", probe_txt
-
-    # 2. Failing codex with /tmp WARNING first + multi-line Caused by: block -> joins key name, skips WARNING, strips /tmp
-    res_fail = _run_case(
-        "fail",
-        """#!/usr/bin/env bash
-if [ "${{1:-}}" = "--version" ]; then echo "codex-cli 0.166.0"; exit 0; fi
+    # 2. A multi-line Caused by: joined, WARNING skipped, /tmp stripped
+    fail = _fake_codex(tmp_path / "codex-fail", "#!/usr/bin/env bash\n" + version + """
 echo 'WARNING: proceeding, even though we could not create PATH aliases under temporary dir "/tmp/probe"' >&2
 echo 'Error: failed to load bootstrap configuration' >&2
 echo '' >&2
@@ -322,44 +263,20 @@ echo 'Caused by:' >&2
 echo '    invalid type: integer `42`, expected a string' >&2
 echo '    in `model_reasoning_effort`' >&2
 exit 1
-""",
-    )
-    assert (
-        "NOTIFY:the admin's Codex settings were rejected by Codex 0.166.0: "
-        "invalid type: integer `42`, expected a string in `model_reasoning_effort`; kept the previous settings"
-        in res_fail.stdout
-    ), res_fail.stdout
-    assert "WARNING:" not in res_fail.stdout
-    assert "/tmp/" not in res_fail.stdout
-    assert "AFTER_WANTED=|/etc/claude-code/managed-settings.d/52-cap-agent-native.json" in res_fail.stdout
-    assert "AFTER_CHANGED=|/etc/claude-code/managed-settings.d/52-cap-agent-native.json" in res_fail.stdout
-    assert "AFTER_STALE=\n" in res_fail.stdout
+""")
+    [problem] = cmf.config_problems(cfg, fail, "policies/codex/dev/config.toml")
+    assert problem == ("policies/codex/dev/config.toml is rejected by Codex 0.166.0: "
+                       "invalid type: integer `42`, expected a string in `model_reasoning_effort`"), problem
+    assert "WARNING:" not in problem and "/tmp/" not in problem
 
-    # 2a. Numbered parse-error chain (int-over-i64, int-under-i64, 1e300): prefers entry 0 and strips <path>:L:C: prefix
-    for tag, entry0, entry1, expected_substr in (
-        (
-            "fail_over_i64",
-            '    0: /tmp/stage.123/codex-home.abc/config.toml:4:7: u64 value was too large',
-            '    1: TOML parse error at line 4, column 7',
-            "u64 value was too large",
-        ),
-        (
-            "fail_under_i64",
-            '    0: /tmp/stage.123/codex-home.abc/config.toml:4:9: invalid type: integer `-9223372036854775809` as i128, expected i64',
-            '    1: TOML parse error at line 4, column 9',
-            "invalid type: integer `-9223372036854775809` as i128",
-        ),
-        (
-            "fail_1e300",
-            '    0: /tmp/stage.123/codex-home.abc/config.toml:5:13: integer number overflowed',
-            '    1: TOML parse error at line 5, column 13',
-            "integer number overflowed",
-        ),
+    # 2a. Numbered parse-error chains: entry 0, its <path>:L:C: prefix stripped
+    for tag, entry0, entry1, expected in (
+        ("over_i64", "    0: /tmp/stage.123/codex-home.abc/config.toml:4:7: u64 value was too large", "    1: TOML parse error at line 4, column 7", "u64 value was too large"),
+        ("under_i64", "    0: /tmp/stage.123/codex-home.abc/config.toml:4:9: invalid type: integer `-9223372036854775809` as i128, expected i64",
+         "    1: TOML parse error at line 4, column 9", "invalid type: integer `-9223372036854775809` as i128"),
+        ("1e300", "    0: /tmp/stage.123/codex-home.abc/config.toml:5:13: integer number overflowed", "    1: TOML parse error at line 5, column 13", "integer number overflowed"),
     ):
-        res_num = _run_case(
-            tag,
-            f"""#!/usr/bin/env bash
-if [ "${{{{1:-}}}}" = "--version" ]; then echo "codex-cli 0.166.0"; exit 0; fi
+        num = _fake_codex(tmp_path / f"codex-{tag}", "#!/usr/bin/env bash\n" + version + f"""
 echo 'WARNING: proceeding, even though we could not create PATH aliases under "/tmp"' >&2
 echo 'Error: failed to load bootstrap configuration' >&2
 echo '' >&2
@@ -369,82 +286,16 @@ echo '{entry1}' >&2
 echo '      |' >&2
 echo '    4 | big = 999' >&2
 exit 1
-""",
-        )
-        assert expected_substr in res_num.stdout, f"{tag}: {res_num.stdout}"
-        assert "TOML parse error at line" not in res_num.stdout, f"{tag}: {res_num.stdout}"
-        assert "/tmp/" not in res_num.stdout, f"{tag}: {res_num.stdout}"
-        assert "WARNING:" not in res_num.stdout, f"{tag}: {res_num.stdout}"
+""")
+        [p] = cmf.config_problems(cfg, num)
+        assert expected in p and "TOML parse error at line" not in p and "/tmp/" not in p and "WARNING:" not in p, (tag, p)
 
-    # 2aa. Fallback when there is WARNING + non-Caused-by error: skips WARNING and uses first non-WARNING line
-    res_fallback = _run_case(
-        "fail_fallback",
-        """#!/usr/bin/env bash
-if [ "${{1:-}}" = "--version" ]; then echo "codex-cli 0.166.0"; exit 0; fi
-echo 'WARNING: proceeding, even though we could not create PATH aliases under "/tmp"' >&2
-echo 'Error: unknown variant `bogus`' >&2
-exit 1
-""",
-    )
-    assert (
-        "NOTIFY:the admin's Codex settings were rejected by Codex 0.166.0: "
-        "Error: unknown variant `bogus`; kept the previous settings"
-        in res_fallback.stdout
-    ), res_fallback.stdout
-    assert "WARNING:" not in res_fallback.stdout
+    # 2b. No Caused by: the first non-WARNING line
+    fb = _fake_codex(tmp_path / "codex-fallback", "#!/usr/bin/env bash\n" + version
+                     + """echo 'WARNING: proceeding, even though we could not create PATH aliases under "/tmp"' >&2\necho 'Error: unknown variant `bogus`' >&2\nexit 1\n""")
+    assert cmf.config_problems(cfg, fb) == ["config.toml is rejected by Codex 0.166.0: Error: unknown variant `bogus`"]
 
-    # 2b. Failing codex when ONLY Codex files changed: returns 0 without calling machine_sudo or writing anything
-    only_dir = tmp_path / "fail_codex_only"
-    (only_dir / "stage" / "codex").mkdir(parents=True)
-    (only_dir / "local" / "bin").mkdir(parents=True)
-    (only_dir / "stage" / "codex" / "config.toml").write_text("model_reasoning_effort = 42\n", encoding="utf-8")
-    cb = only_dir / "local" / "bin" / "codex"
-    cb.write_text(
-        "#!/usr/bin/env bash\n"
-        'if [ "${1:-}" = "--version" ]; then echo "codex-cli 0.166.0"; exit 0; fi\n'
-        "echo 'Error: bad type' >&2; exit 1\n",
-        encoding="utf-8",
-    )
-    cb.chmod(0o755)
-    res_only = subprocess.run(
-        [
-            "/bin/bash",
-            "-c",
-            f"""set -euo pipefail
-LOCAL="{only_dir / 'local'}" STAGE="{only_dir / 'stage'}" MODE=install CODEX=0.166.0 P_DIGEST=abc
-P_WANTED="|/etc/codex/config.toml|/etc/codex/requirements.toml"
-P_CHANGED="|/etc/codex/config.toml|/etc/codex/requirements.toml"
-P_STALE="" P_FOREIGN=""
-log() {{ echo "LOG:$*"; }}
-notify() {{ echo "NOTIFY:$*"; }}
-notify_once() {{ echo "NOTIFY_ONCE:$1:$2:$3"; }}
-say() {{ echo "SAY:$*"; }}
-die() {{ echo "DIE:$*" >&2; exit 9; }}
-machine_sudo() {{ echo "SUDO_CALLED" >&2; return 1; }}
-{fns}
-write_policies
-""",
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=15,
-    )
-    assert res_only.returncode == 0, res_only.stdout + res_only.stderr
-    assert "SUDO_CALLED" not in res_only.stderr
-    assert (
-        "NOTIFY:the admin's Codex settings were rejected by Codex 0.166.0: Error: bad type; kept the previous settings"
-        in res_only.stdout
-    )
-
-    # 3. Missing codex binary: skips with log line, does not block
-    res_missing = _run_case("missing", None)
-    assert "LOG:skipping Codex config.toml check:" in res_missing.stdout
-    assert "NOTIFY:" not in res_missing.stdout
-    assert "SUDO_CALLED" in res_missing.stderr
-
-    # 4. Broken codex binary (--version fails): skips with log line, does not block
-    res_broken = _run_case("broken", "#!/usr/bin/env bash\nexit 127\n")
-    assert "LOG:skipping Codex config.toml check:" in res_broken.stdout
-    assert "NOTIFY:" not in res_broken.stdout
-    assert "SUDO_CALLED" in res_broken.stderr
+    # 3. A missing Codex, and one whose --version fails, are problems (CI installs the pinned Codex first)
+    assert "no pinned Codex" in cmf.config_problems(cfg, tmp_path / "absent")[0]
+    broken = _fake_codex(tmp_path / "codex-broken", "#!/usr/bin/env bash\nexit 127\n")
+    assert "can't run the pinned Codex" in cmf.config_problems(cfg, broken)[0]

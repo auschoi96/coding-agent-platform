@@ -416,4 +416,19 @@ describe('value-statement (WP5.2 & D6)', () => {
     expect(d6GenericUnavail.rows.row2Faithful.ok).toBe(false);
     expect(d6GenericUnavail.rows.row2Faithful.detail).toBe('Grader agreement unavailable (meta table unreadable).');
   });
+
+  it('prints unweighted pass rate cleanly on post-switch rows and explicitly labels weighted_legacy rows (Job 12)', () => {
+    const unweightedDoc = buildValueStatement(
+      makeRow({ pass_at_1: 0.68, baseline_pass_at_1: 0.64, delta: 0.04, pass_at_1_basis: 'unweighted' })
+    );
+    expect(unweightedDoc.verdict.passRateComparison).toBe('68% vs 64% baseline');
+    expect(unweightedDoc.verdict.passRateComparison).not.toContain('older gate');
+
+    const legacyDoc = buildValueStatement(
+      makeRow({ pass_at_1: 0.75, baseline_pass_at_1: 0.7333, delta: 0.02, pass_at_1_basis: 'weighted_legacy' })
+    );
+    expect(legacyDoc.verdict.passRateComparison).toContain('work-type weighted (older gate)');
+    expect(legacyDoc.verdict.passRateComparison).toContain('delta and interval use unweighted per-task mean');
+    expect(formatValueStatementMarkdown(legacyDoc)).toContain('work-type weighted (older gate)');
+  });
 });

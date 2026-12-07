@@ -230,7 +230,12 @@ export function RollbackPartDialog({
 
         {confirmed ? (
           <div className="space-y-3">
-            <DraftRunWatch run={confirmed.runId} initialUrl={confirmed.url} initialChangeId={confirmed.changeId} />
+            <DraftRunWatch
+              run={confirmed.runId}
+              initialUrl={confirmed.url}
+              initialChangeId={confirmed.changeId}
+              onNavigateAway={() => onOpenChange(false)}
+            />
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
                 Close

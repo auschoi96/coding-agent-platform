@@ -256,9 +256,10 @@ Dashboard sharing and turning on usage alerts follow quickstart step 6's text (a
   a few pilot machines first. The script is written for Jamf Pro.
 - **Without MDM:** quickstart step 4 published the installer, `client.json` and the policy files to `cap_gateway.clients`. Write the
   developer page with quickstart step 8's `sed` line, into `.kit-admin/developers-$KIT_ENV.md`. Don't run the installer yourself. Tell the admin what it does on
-  every machine: both harnesses and their policy files, the tiers in `policy_tiers`, an updater that applies later changes within 15
-  minutes (policy files wait for each developer's `sudo`). It backs up what it replaces and has an uninstall, but it's tested on Linux
-  only: the admin tries it first on a machine without another coding-agent setup.
+  every machine: both harnesses per user, the kit's `ug` launcher, which applies a changed config or pins before each launch, and an
+  updater that applies them within 15 minutes; nothing machine-wide, so the policy is advisory there (no MCP allowlist or policy tier
+  on the machine; `docs/developer-machine.md`). It has an uninstall, but it's tested on Linux only: the admin tries it first on a
+  machine without another coding-agent setup.
 - **Secrets (quickstart step 9):** list each kit principal's secret expiry (metadata only): `databricks service-principal-secrets-proxy list <SP id>
   -p P -o json | jq -c '.[] | {id, expire_time}'`. Give the admin the dates. Rotation is in `operate.md`.
 

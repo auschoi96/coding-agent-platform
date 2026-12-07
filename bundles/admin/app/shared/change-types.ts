@@ -19,6 +19,7 @@ export type ChangeStatus =
   | 'approval_expired'
   | 'approved_older'
   | 'applied'
+  | 'failed'
   | 'stale'
   | 'upgrade'
   | 'unreadable';
@@ -46,6 +47,7 @@ export interface ApprovalView {
   approvedAt: string | null;
   expiresAt: string | null;
   byYou: boolean;
+  verdictId?: string | null;
 }
 
 export interface PlanView {
@@ -93,6 +95,7 @@ export interface ChangeDetail {
   record: RecordView | null;
   jobRelease: string | null;
   active: RunView[];
+  lastApply?: RunView | null;
   can: { plan: string | null; approve: string | null; apply: string | null }; // null: allowed; else why not
   linkedMeasurementGroup?: MeasurementGroupSummary | null;
 }

@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Upgrade-safe companion to value_change_effects.obo.sql used before cap_obs.ci_runs.change_id exists:
 -- returns CAST(NULL AS STRING) for ci_change_id and all linked eval fields, plus 7d pre/post observed human session counts.
 WITH deploys AS (
@@ -64,6 +64,7 @@ SELECT
   CAST(NULL AS STRING) AS card_verdict,
   CAST(NULL AS STRING) AS card_better,
   CAST(NULL AS STRING) AS card_costs_more,
+  CAST(NULL AS STRING) AS pass_at_1_basis,
   COUNT(DISTINCT CASE WHEN s.started_at >= d.recorded_at - INTERVAL 7 DAYS AND s.started_at < d.recorded_at THEN s.client_session_id END) AS pre_sessions,
   COUNT(DISTINCT CASE WHEN s.started_at >= d.recorded_at - INTERVAL 7 DAYS AND s.started_at < d.recorded_at THEN s.requester END) AS pre_active_devs,
   COUNT(DISTINCT CASE WHEN s.started_at >= d.recorded_at AND s.started_at < d.recorded_at + INTERVAL 7 DAYS THEN s.client_session_id END) AS post_sessions,

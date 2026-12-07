@@ -228,11 +228,9 @@ describe('Plain YAML parser, comment detector, and strict JSON parser', () => {
     expect(detectYamlComments(rawKit)).toBe(true);
     const kit = parsePlainKitYaml(rawKit);
     expect(kit.catalog).toBe('austin_choi_coding_agent_sandbox');
-    expect((kit.terraform as Record<string, unknown>).model_service_users).toEqual(['austin.choi@databricks.com']);
+    expect((kit.terraform as Record<string, unknown>).model_service_users).toEqual(['admin@example.com']);
     expect((kit.terraform as Record<string, unknown>).developer_owned_model_services).toEqual([]);
-    expect((kit.bundles as Record<string, Record<string, unknown>>).admin.admin_user).toBe(
-      'austin.choi@databricks.com'
-    );
+    expect((kit.bundles as Record<string, Record<string, unknown>>).admin.admin_user).toBe('admin@example.com');
 
     const ks = parseJsonStrict(rawKs, 'kill-switch.json') as Record<string, unknown>;
     expect(ks.killed_model_services).toEqual([]);
@@ -854,7 +852,7 @@ describe('applySetHarnessModelsAndDiff (L1a parity)', () => {
     ).toBe(true);
     expect(res.warnings).toContain('Every developer gets this model.');
     expect(res.warnings.some((w) => w.includes('adaptive thinking'))).toBe(true);
-    expect(res.warnings.some((w) => w.includes('installer with sudo'))).toBe(true);
+    expect(res.warnings.some((w) => w.includes('at their next ug launch'))).toBe(true);
 
     // Parity with parseAddModelServiceJson
     const parsed = parseAddModelServiceJson(res.editsJson, 'prod');

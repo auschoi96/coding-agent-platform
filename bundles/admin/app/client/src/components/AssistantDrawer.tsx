@@ -516,6 +516,7 @@ export function DraftProposalCard({
             run={state.result.runId}
             initialUrl={state.result.url}
             initialChangeId={state.result.changeId}
+            onNavigateAway={onNavigate}
           />
           {safeChangeLink && (
             <Button asChild size="sm" variant="outline" className="w-full" onClick={onNavigate}>

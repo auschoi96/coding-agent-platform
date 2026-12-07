@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- 7d active human developers, observed gateway list cost per active developer-day (completed UTC days, priced rows only),
 -- 30d skill + MCP adoption, and per-harness 7d NULL session_id reporting.
 WITH human_daily AS (

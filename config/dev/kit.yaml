@@ -43,15 +43,15 @@ provisioning_client_id: "cc63f8c8-b32c-41ff-87fa-8b4c7c31ffc0"
 bundles:
   admin:
     # A user who may open the command center (CAN_USE); workspace admins can open it anyway.
-    admin_user: "austin.choi@databricks.com"
+    admin_user: "admin@example.com"
   telemetry:
     # Who the gateway health alerts notify.
-    alert_email: "austin.choi@databricks.com"
+    alert_email: "admin@example.com"
   evals:
     # Who the eval drift alerts notify, and who reviews the integrity and session review queues (comma-separated users).
-    alert_email: "austin.choi@databricks.com"
-    integrity_reviewers: "austin.choi@databricks.com"
-    session_reviewers: "austin.choi@databricks.com"
+    alert_email: "admin@example.com"
+    integrity_reviewers: "admin@example.com"
+    session_reviewers: "admin@example.com"
     # Paused, as they ship (Austin, 2026-11-25: dev ran them only for the kit's own development; when a test needs one, it's simulated
     # with a one-time run instead).
     canary_pause_status: "PAUSED"
@@ -60,15 +60,15 @@ bundles:
 terraform:
   # Principals that deploy bundles/evals besides cap-ci, as ACL principal IDs (users/<email>, groups/<name>,
   # servicePrincipals/<application id>). They get servicePrincipal.user on cap-eval.
-  eval_job_deployers: ["users/austin.choi@databricks.com"]
+  eval_job_deployers: ["users/admin@example.com"]
   # Principals that read the T0 views in cap_obs (dashboard viewers, alert owners): account groups, users or SP application IDs.
-  obs_readers: ["austin.choi@databricks.com"]
+  obs_readers: ["admin@example.com"]
   # Principals that read the eval results in cap_evals (the six eval tables and views; the eval dashboard's viewers).
-  eval_readers: ["austin.choi@databricks.com"]
+  eval_readers: ["admin@example.com"]
   # Who may call the org model services through the gateway: your developers' account group, or users. They get EXECUTE on each
   # service the kill switch doesn't list (except developer_owned_model_services), the skills schemas, the clients volume and USE_CATALOG.
   # The kit's SPs have their own grants; don't list them.
-  model_service_users: ["austin.choi@databricks.com"]
+  model_service_users: ["admin@example.com"]
   # Your own org model services in cap_gateway beyond coding_default, coding_fast and coding_codex: short names of services your
   # bundles/core target creates. Add a name only after the bundle has deployed the service. Optional (default []).
   extra_model_services: ["coding_opus"]
@@ -79,7 +79,7 @@ terraform:
   trace_table: "austin_choi_coding_agent_sandbox.default.unity_gateway_otel_spans"
   # Admins who mint the kit SPs' OAuth secrets and record each expiry in cap_obs.secret_expiry (quickstart section 9). Every entry must
   # also be in obs_readers. Optional (default []).
-  secret_recorders: ["austin.choi@databricks.com"]
+  secret_recorders: ["admin@example.com"]
   # The command center app (bundles/admin): its SP gets read-only grants on cap_gateway. Optional: leave it out until the app's first
   # deploy.
   admin_app_name: "cap-admin"

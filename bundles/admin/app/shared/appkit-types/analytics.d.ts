@@ -48,6 +48,8 @@ declare module "@databricks/appkit-ui/react" {
           card_incomplete_kinds: string | null;
           /** @sqlType STRING */
           card_mcp_replay: string | null;
+          /** @sqlType STRING */
+          pass_at_1_basis: string | null;
         }>;
       };
     changes: {
@@ -377,6 +379,8 @@ declare module "@databricks/appkit-ui/react" {
           card_mcp_replay: string | null;
           /** @sqlType STRING */
           card_tested: string | null;
+          /** @sqlType STRING */
+          pass_at_1_basis: string | null;
         }>;
       };
     gateway_24h: {
@@ -788,6 +792,8 @@ declare module "@databricks/appkit-ui/react" {
           card_better: string | null;
           /** @sqlType STRING */
           card_costs_more: string | null;
+          /** @sqlType STRING */
+          pass_at_1_basis: string | null;
           /** @sqlType BIGINT */
           pre_sessions: number;
           /** @sqlType BIGINT */
@@ -867,6 +873,8 @@ declare module "@databricks/appkit-ui/react" {
           card_better: string | null;
           /** @sqlType STRING */
           card_costs_more: string | null;
+          /** @sqlType STRING */
+          pass_at_1_basis: string | null;
           /** @sqlType BIGINT */
           pre_sessions: number;
           /** @sqlType BIGINT */
@@ -1084,6 +1092,8 @@ declare module "@databricks/appkit-ui/react" {
           card_costs_more: string | null;
           /** @sqlType STRING */
           card_faithfulness: string | null;
+          /** @sqlType STRING */
+          pass_at_1_basis: string | null;
           /** @sqlType DOUBLE */
           p50_sec: number | null;
           /** @sqlType DOUBLE */

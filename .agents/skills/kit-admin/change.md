@@ -25,8 +25,8 @@ Every recipe has two halves, each with its own Done when, read in the loop's sen
 - **Undo.** The recipe's reverse, done the same two halves.
 - **Machines.** With MDM: config changes reach devices at the next daily run. The files the kit installs (the MCP allowlist, the tiers, the
   Codex catalog, the Claude Code routing file's model list) go out as an MDM package, so a model or MCP change needs a new package, and a
-  version change in `client.json` is a new package. Without MDM: the updater takes what Terraform publishes to the volume within 15
-  minutes. A changed policy file waits for each developer's `sudo`: they get a desktop notice and run the installer again.
+  version change in `client.json` is a new package. Without MDM: each developer's next `ug` launch, or the updater within 15 minutes,
+  takes what Terraform publishes to the volume (`client.json` and the config); the policy files aren't on those machines.
 
 The live reads recipes name (`sha` is the recorded commit: `sha=$(cat .kit-admin/change-<name>.sha)`):
 - **Config check:** the published config equals the commit's `config/<env>/coding-agent-config.json`:
@@ -372,7 +372,7 @@ lists (`permissions.deny`, etc.) are append-only and allowed. Say the kit hasn't
   find it in the config.
 - **Ship:** Terraform, then the volume. Done when: `true` once the config check prints `no drift` and the volume's `55-cap-mcp.json`,
   `managed_config.toml` and `policies/codex/<env>/requirements.toml` no longer name it. With MDM, a new package. Without
-  MDM, the updater runs `ug configure` within 15 minutes; the allowlists wait for each developer's `sudo`.
+  MDM, the developer's next `ug` launch (or the updater, within 15 minutes) runs `ug configure`; there's no allowlist on those machines.
 - **Check:** the same reads.
 
 ## Skills
@@ -452,7 +452,7 @@ lists (`permissions.deny`, etc.) are append-only and allowed. Say the kit hasn't
   every machine of the environment gets it.
 - **Ship:** Terraform publishes `client.json` and the drop-in. Done when: `true` once the volume's `client.json` and the strict drop-in
   match the repository (the volume diffs print nothing). With MDM, the admin confirms the package's scope: no read.
-- **Check:** the same volume reads. Each developer installs it with `sudo` after the updater's notice.
+- **Check:** the same volume reads. Without MDM the strict tier doesn't reach machines: it's an MDM package.
 
 ### Recipe: MLflow tracing of Claude Code sessions
 Prompts and responses in full. Playbook section 5 lists what to settle first. Ask before any step. No Done when: the kit has no read of

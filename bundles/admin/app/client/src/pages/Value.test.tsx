@@ -1585,6 +1585,7 @@ describe('ValuePage', () => {
           card_verdict: 'safe',
           card_better: 'false',
           card_costs_more: 'no rise in input tokens per trial',
+          pass_at_1_basis: 'weighted_legacy',
           pre_sessions: 4,
           pre_active_devs: 1,
           post_sessions: 5,
@@ -1618,6 +1619,7 @@ describe('ValuePage', () => {
           card_verdict: 'broken',
           card_better: 'false',
           card_costs_more: null,
+          pass_at_1_basis: 'weighted_legacy',
           pre_sessions: 4,
           pre_active_devs: 1,
           post_sessions: 4,
@@ -1688,6 +1690,7 @@ describe('ValuePage', () => {
           card_verdict: 'safe',
           card_better: 'false',
           card_costs_more: null,
+          pass_at_1_basis: 'weighted_legacy',
           p50_sec: 80,
           p95_sec: 140,
           trial_count: 18,
@@ -1718,6 +1721,7 @@ describe('ValuePage', () => {
           card_verdict: 'broken',
           card_better: 'false',
           card_costs_more: null,
+          pass_at_1_basis: 'weighted_legacy',
           p50_sec: 85,
           p95_sec: 150,
           trial_count: 18,
@@ -1765,16 +1769,15 @@ describe('ValuePage', () => {
       html.indexOf('data-testid="home-work-type-bars"'),
       html.indexOf('data-testid="home-adoption-section"')
     );
-    // Mixed-basis suites in Pass rate by work type drop weighted 75% and 72% and show delta, 95% interval, and smallest detectable change
-    expect(workTypeBarsHtml).not.toContain('75%');
-    expect(workTypeBarsHtml).not.toContain('72%');
+    // Pre-switch weighted_legacy rows show unweighted delta/CI/MDE and explicitly label stored pass@1 as work-type weighted (older gate)
+    expect(workTypeBarsHtml).toContain('work-type weighted (older gate)');
     expect(workTypeBarsHtml).toContain('+4.0 pts');
     expect(workTypeBarsHtml).toContain('95% interval -7.3 pts to +15.3 pts');
     expect(workTypeBarsHtml).toContain('smallest detectable ±15.5 pts');
     expect(workTypeBarsHtml).toContain('+2.0 pts');
     expect(workTypeBarsHtml).toContain('95% interval -10.5 pts to +14.5 pts');
     expect(workTypeBarsHtml).toContain('smallest detectable ±17.2 pts');
-    // Agreeing suite preserves 84%
+    // Post-switch unweighted suite preserves 84% cleanly
     expect(workTypeBarsHtml).toContain('84%');
   });
 
@@ -2876,6 +2879,7 @@ describe('ValuePage', () => {
           card_verdict: 'safe',
           card_better: 'false',
           card_costs_more: null,
+          pass_at_1_basis: 'unweighted',
           p50_sec: 80,
           p95_sec: 120,
           trial_count: 12,

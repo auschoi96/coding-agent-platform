@@ -53,7 +53,6 @@ import {
   ROLLBACK_PART_KINDS,
   UPGRADE_NOT_FINISHED_NOTE,
   escapeVisibleUnicode,
-  type FoundationModelOption,
   type PartCoverageItem,
   type PartHarnessAgentSummary,
   type PartHarnessesView,
@@ -68,8 +67,10 @@ import {
   type PartsHistoryResponse,
   type PartsOverviewResponse,
   type RepoServiceRouting,
+  type ResolveModelDestinationResponse,
   type RollbackPartKind,
 } from '../shared/parts-types';
+import { listSystemAiFoundationModelsObo, resolveSystemAiModelDestination } from './system-ai-models';
 
 type Json = Record<string, unknown>;
 
@@ -195,6 +196,7 @@ function unconfiguredOverview(env: KitEnv): PartsOverviewResponse {
       rows: [],
       principals: {},
       foundationModels: [],
+      foundationModelsSource: 'manual',
       foundationModelsFallbackReason: null,
       upgradeNote: UPGRADE_NOT_FINISHED_NOTE,
     },
@@ -358,31 +360,6 @@ export function buildModelServiceRow(opts: {
     driftSummary,
     healthStatus,
   };
-}
-
-function parseFoundationModels(raw: unknown): FoundationModelOption[] {
-  if (!isObj(raw)) return [];
-  const items = Array.isArray(raw.registered_models)
-    ? raw.registered_models
-    : Array.isArray(raw.models)
-      ? raw.models
-      : [];
-  const seen = new Set<string>();
-  const out: FoundationModelOption[] = [];
-  for (const item of items) {
-    if (!isObj(item)) continue;
-    const fullName = strOrNull(item.full_name) ?? (strOrNull(item.name) ? `system.ai.${strOrNull(item.name)}` : null);
-    if (!fullName || !fullName.startsWith('system.ai.')) continue;
-    if (seen.has(fullName)) continue;
-    seen.add(fullName);
-    const shortName = fullName.slice('system.ai.'.length);
-    out.push({
-      fqn: fullName,
-      shortName,
-      apiTypes: strArray(item.supported_api_types),
-    });
-  }
-  return out.sort((a, b) => a.shortName.localeCompare(b.shortName));
 }
 
 async function listPaginatedUcItems(
@@ -787,8 +764,8 @@ export function registerPartsRoutes(
           }
         }
 
-        // Best-effort live coding-agent-configs + cap-evals bundle state via OBO
-        const [liveGatewayCfgRaw, evalBundleIds] = await Promise.all([
+        // Best-effort live coding-agent-configs, cap-evals bundle state, and OBO system.ai model picker list
+        const [liveGatewayCfgRaw, evalBundleIds, foundationList] = await Promise.all([
           apiCallImpl('GET', '/api/ai-gateway/v2/coding-agent-configs').catch(() => null),
           (async (): Promise<Record<string, string>> => {
             const stateDir = `${env.kitFolder}/.bundle/cap-evals/${env.target}/state`;
@@ -818,6 +795,7 @@ export function registerPartsRoutes(
               return {};
             }
           })(),
+          listSystemAiFoundationModelsObo(apiCallImpl),
         ]);
 
         return {
@@ -831,6 +809,7 @@ export function registerPartsRoutes(
           repoSkills,
           liveGatewayCfgRaw,
           evalBundleIds,
+          foundationList,
         };
       });
 
@@ -879,25 +858,8 @@ export function registerPartsRoutes(
         }
       }
 
-      // Live system.ai foundation models picker (graceful fallback on 403 or empty)
-      let foundationModels: FoundationModelOption[] = [];
-      let foundationModelsFallbackReason: string | null = null;
-      try {
-        const sysAiRaw = await spApiCallImpl('GET', '/api/2.1/unity-catalog/models', {
-          catalog_name: 'system',
-          schema_name: 'ai',
-          max_results: '200',
-        });
-        foundationModels = parseFoundationModels(sysAiRaw);
-        if (foundationModels.length === 0) {
-          foundationModelsFallbackReason =
-            'Live system.ai model listing returned 0 entries; enter any pay-per-token system.ai.<model> FQN directly.';
-        }
-      } catch {
-        foundationModels = [];
-        foundationModelsFallbackReason =
-          'Live system.ai catalog listing is unavailable (403 or restricted); enter any pay-per-token system.ai.<model> FQN directly.';
-      }
+      // Live system.ai foundation models picker (fetched via caller OBO identity above; never uses SP)
+      const { foundationModels, foundationModelsSource, foundationModelsFallbackReason } = oboState.foundationList;
 
       // Extract active coding-agent config (prefer live AI Gateway response, fallback to applied coding-agent-config.json)
       const liveCfgList = isObj(oboState.liveGatewayCfgRaw) ? oboState.liveGatewayCfgRaw.coding_agent_configs : null;
@@ -1279,6 +1241,7 @@ export function registerPartsRoutes(
           rows: modelRows,
           principals,
           foundationModels,
+          foundationModelsSource,
           foundationModelsFallbackReason,
           upgradeNote: modelsUpgradeNote,
         },
@@ -1715,6 +1678,39 @@ export function registerPartsRoutes(
           mcpServers: mcpCov,
           harnesses: harnessCov,
           upgradeNote: null,
+        };
+      });
+    })
+  );
+
+  // ---- Route 4: GET /api/cc/parts/resolve-model?service=system.ai.<name> ----
+  // Resolves a selected v3 Unity Gateway model service in system.ai to its backing pay-per-token UC
+  // destination model (`system.ai.databricks-<name>`) using the logged-in user's OBO identity. Fails closed.
+  app.get('/api/cc/parts/resolve-model', (req: Request, res: Response) =>
+    handleRoute(res, async (): Promise<ResolveModelDestinationResponse> => {
+      const service = typeof req.query.service === 'string' ? req.query.service.trim() : '';
+      if (!service) {
+        throw new PartsHttpError(
+          'Query parameter "service" is required (e.g. system.ai.claude-sonnet-5-5).',
+          400,
+          'Select a model from the system.ai dropdown and retry.'
+        );
+      }
+      return asUser(req, async () => {
+        await requireSignedInCallerObo();
+        const result = await resolveSystemAiModelDestination(apiCallImpl, service);
+        if (!result.ok) {
+          throw new PartsHttpError(
+            result.error,
+            result.status,
+            'Choose another pay-per-token system.ai model or enter a verified destination FQN manually.'
+          );
+        }
+        return {
+          resolved: true,
+          service: result.service,
+          destinationModel: result.destinationModel,
+          apiTypes: result.apiTypes,
         };
       });
     })
