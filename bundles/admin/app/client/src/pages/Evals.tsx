@@ -45,6 +45,7 @@ import { MeasurementDetailView } from '@/components/MeasurementDetailView';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
+import { formatFallbackCardNotice } from '../../../shared/fallback-card';
 import { getSuppressedReplayEffectFigureText, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import {
   IntegrityReviewIncompleteBadge,
@@ -754,6 +755,14 @@ export function EvalsPage() {
                 <StatusBadge tone="warn">Costs more</StatusBadge>
               </span>
             )}
+            {(() => {
+              const fb = formatFallbackCardNotice(r.card_fallback, r.card_incomplete_kinds);
+              return fb ? (
+                <span title={fb.summary}>
+                  <StatusBadge tone={fb.tone}>{fb.badge}</StatusBadge>
+                </span>
+              ) : null;
+            })()}
           </div>
           {r.card_review_provenance && (
             <div className="mt-1">

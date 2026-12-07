@@ -639,6 +639,7 @@ function parseStructuredKindList(raw: string | null | undefined): string[] {
 const V32_INCOMPLETE_KINDS = new Set([
   'awaiting_integrity_review',
   'expired_integrity_review',
+  'fallback_primary_flip',
   'judge_flagged_integrity_review',
   'mcp_replay_divergent',
   'mcp_live_escape',
@@ -818,6 +819,12 @@ export function evaluateLinkedVerdictBlock(
         message: `eval run ${runId} has an expired integrity review (>7d unreviewed: ${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
         nextAction:
           'Resolve the expired Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
+      };
+    }
+    if (incompleteKinds.includes('fallback_primary_flip')) {
+      return {
+        message: `eval run ${runId} is incomplete: the configured primary model flipped to a fallback destination (${displayReason}). Re-run on a service without fallback before approving.`,
+        nextAction: 'Re-run the evaluation on a model service without an active fallback route, then retry Approve.',
       };
     }
     if (incompleteKinds.includes('awaiting_integrity_review')) {

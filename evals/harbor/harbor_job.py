@@ -112,6 +112,157 @@ def commit_sha(value: str) -> str:
 AGENT_IDS = {"claude-code": "CODING_AGENT_CLAUDE_CODE", "codex": "CODING_AGENT_CODEX"}
 # A skill version in Unity Catalog is <catalog>.<schema>.<name>-v<N>, and its folder in the repository skills/<name>/v<N> (skills/README.md).
 SKILL_VERSION = re.compile(r"(.+)-v([0-9]+)")
+UC_MODEL_SERVICE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*\.[A-Za-z0-9_][A-Za-z0-9_-]*\.[A-Za-z0-9_][A-Za-z0-9_-]*$")
+PRIMARY_LOOKUP_TIMEOUT_SECONDS = 10.0
+
+
+def _short_timeout_api_client(w: WorkspaceClient, timeout_seconds: float = PRIMARY_LOOKUP_TIMEOUT_SECONDS):
+    """Return a single-attempt short-timeout ApiClient when `w` carries a real SDK Config (K-3b),
+    so SDK 429/5xx retries cannot stall job launch; falls back to `w.api_client` for lightweight stubs."""
+    cfg = getattr(w, "config", None)
+    if isinstance(cfg, Config):
+        import copy
+
+        from databricks.sdk.core import ApiClient
+
+        short_cfg = copy.copy(cfg)
+        # Config stores attributes in mutable `_inner`; copy `_inner` so we never mutate `w.config`.
+        if hasattr(cfg, "_inner") and isinstance(cfg._inner, dict):
+            short_cfg._inner = dict(cfg._inner)
+        short_cfg.http_timeout_seconds = float(timeout_seconds)
+        # `retry_timeout_seconds` has `int` transform and `_BaseClient` does `retry_timeout_seconds or 300`,
+        # so `1` is the smallest valid non-zero budget (avoids `int(1e-6) == 0 -> 300s` default!).
+        short_cfg.retry_timeout_seconds = 1
+        return ApiClient(short_cfg)
+    return w.api_client
+
+
+def _destination_label(dest: dict) -> str | None:
+    """Extract the routing destination name (matching `harbor_trial_usage.destination_models`), falling back to pay_per_token model."""
+    name = dest.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    ppt = dest.get("pay_per_token_config")
+    if isinstance(ppt, dict):
+        model_ref = ppt.get("model")
+        if isinstance(model_ref, str) and model_ref.strip():
+            return model_ref.strip().removeprefix("models/")
+    return None
+
+
+def resolve_configured_routing(
+    w: WorkspaceClient | None,
+    model: str | None,
+    *,
+    timeout_seconds: float = PRIMARY_LOOKUP_TIMEOUT_SECONDS,
+) -> dict[str, object]:
+    """Snapshot a 3-part Unity Catalog model service's active priority-1 destination and fallback routes at launch (G1 + H2 Choice A).
+
+    Returns `{"primary": str | None, "fallbacks": list[str], "lookup_ok": bool}` via a single short-timeout GET:
+    - `primary`: `config.routing.destinations[0].name` when there is exactly one active (non-deleted) primary destination.
+      Never fabricates a value: stays `None` (with a warning) for non-UC models, missing `w`, lookup failure/timeout,
+      zero active primary destinations, or multiple active primary destinations (traffic split, K-1).
+    - `fallbacks`: ordered, deduplicated list of active (non-deleted) fallback destination names under `config.routing.fallback.destinations`.
+    - `lookup_ok`: True iff the UC model-services GET succeeded and returned a mapping.
+    """
+    raw = (model or "").strip()
+    if not raw:
+        return {"primary": None, "fallbacks": [], "lookup_ok": False}
+    svc = raw.split("/", 1)[-1].strip() if "/" in raw else raw
+    if not UC_MODEL_SERVICE.fullmatch(svc):
+        print(f"warning: configured primary unknown for non-UC model {raw!r}; omitting configured_primary_model label")
+        return {"primary": None, "fallbacks": [], "lookup_ok": False}
+    if w is None:
+        print(f"warning: configured primary unknown for {svc} (no WorkspaceClient); omitting configured_primary_model label")
+        return {"primary": None, "fallbacks": [], "lookup_ok": False}
+    try:
+        client = _short_timeout_api_client(w, timeout_seconds=timeout_seconds)
+        resp = client.do("GET", f"/api/2.1/unity-catalog/model-services/{svc}")
+    except Exception as exc:
+        print(f"warning: configured primary unknown for {svc} (lookup failed: {exc}); omitting configured_primary_model label")
+        return {"primary": None, "fallbacks": [], "lookup_ok": False}
+    if not isinstance(resp, dict):
+        print(f"warning: configured primary unknown for {svc} (unexpected response type); omitting configured_primary_model label")
+        return {"primary": None, "fallbacks": [], "lookup_ok": False}
+    routing = ((resp.get("config") or {}).get("routing")) or {}
+    if not isinstance(routing, dict):
+        routing = {}
+    destinations = routing.get("destinations") or []
+    active_dests = [dest for dest in destinations if isinstance(dest, dict) and not dest.get("is_deleted")]
+    primary: str | None = None
+    if len(active_dests) > 1:
+        print(
+            f"warning: configured primary unknown for {svc} "
+            f"(multiple active primary destinations: {len(active_dests)}); omitting configured_primary_model label"
+        )
+    elif len(active_dests) == 1:
+        name = active_dests[0].get("name")
+        if isinstance(name, str) and name.strip():
+            primary = name.strip()
+        else:
+            print(f"warning: configured primary unknown for {svc} (no active routing destinations); omitting configured_primary_model label")
+    else:
+        print(f"warning: configured primary unknown for {svc} (no active routing destinations); omitting configured_primary_model label")
+
+    fallback_block = routing.get("fallback")
+    fb_dests = (fallback_block.get("destinations") if isinstance(fallback_block, dict) else None) or []
+    fallbacks: list[str] = []
+    seen_fb: set[str] = set()
+    for dest in fb_dests:
+        if not isinstance(dest, dict) or dest.get("is_deleted"):
+            continue
+        label = _destination_label(dest)
+        if label and label not in seen_fb:
+            seen_fb.add(label)
+            fallbacks.append(label)
+    return {"primary": primary, "fallbacks": fallbacks, "lookup_ok": True}
+
+
+def resolve_configured_primary_model(
+    w: WorkspaceClient | None,
+    model: str | None,
+    *,
+    timeout_seconds: float = PRIMARY_LOOKUP_TIMEOUT_SECONDS,
+) -> str | None:
+    """Resolve the single priority-1 routing destination name of a 3-part Unity Catalog model service at launch (G1)."""
+    primary = resolve_configured_routing(w, model, timeout_seconds=timeout_seconds)["primary"]
+    return primary if isinstance(primary, str) else None
+
+
+def is_candidate_arm(arm, *, multi: bool) -> bool:
+    """Whether `arm` is an eval candidate (rather than the production `current` service)."""
+    if multi:
+        return getattr(arm, "name", "") != "current"
+    return bool((getattr(arm, "variant", "") or "").strip())
+
+
+def check_candidate_fallback_routes(
+    arms,
+    configured_routing: dict[str, dict[str, object]],
+    *,
+    suite_role: str | None,
+    multi: bool,
+    allow_fallback_route: bool = False,
+) -> list[str]:
+    """H2 Choice A: on a `value`-role suite, refuse any candidate UC model service with an active fallback route
+    unless `--allow-fallback-route` is passed. Never refuses `current` (production services keep fallbacks by design)."""
+    if suite_role != "value" or allow_fallback_route:
+        return []
+    errors: list[str] = []
+    for arm in arms:
+        if not is_candidate_arm(arm, multi=multi):
+            continue
+        info = configured_routing.get(arm.model) or {}
+        fallbacks = info.get("fallbacks") or []
+        if fallbacks:
+            fb_list = ", ".join(str(x) for x in fallbacks)
+            arm_label = f"candidate arm {arm.name!r}" if multi else f"candidate variant {arm.variant!r}"
+            errors.append(
+                f"{arm_label} model {arm.model!r} has active fallback route(s) ({fb_list}) on a value-role suite; "
+                "use a candidate model service without a fallback route (Add Model Service defaults to no fallback), "
+                "or pass --allow-fallback-route to override"
+            )
+    return errors
 
 
 def listed(w: WorkspaceClient, path: str, schema: str, key: str) -> list[str]:
@@ -1125,6 +1276,8 @@ def main() -> int:
     p.add_argument("--false-block-rate", default="", help="E6 planner false-block rate (omitted if not computed)")
     p.add_argument("--guard-false-alarm-rate", default="", help="E6 planner guard false-alarm rate (omitted if not computed)")
     p.add_argument("--guard-catch-15pt", default="", help="E6 planner 15-pt guard detection rate (omitted if not computed)")
+    p.add_argument("--allow-fallback-route", action="store_true", default=False,
+                   help="Allow a candidate UC model service with an active fallback route on a value-role suite (opt-in override; off by default)")
     a = p.parse_args()
     if a.agent == "terminus-2":
         # terminus-2 calls models from Harbor's process through litellm, which reads OPENAI_API_KEY (cap-eval's token) from os.environ.
@@ -1161,9 +1314,10 @@ def main() -> int:
             p.error(f"the suite's profile: {e}")
         print(f"profile {profile.name}: checked")
     sys.path.insert(0, a.code_dir)
+    effective_suite_role: str | None = None
     if a.suite_role or loaded_profile.get("suite_role"):
         try:
-            check_launch_suite_role(a.suite_role, loaded_profile)
+            effective_suite_role = check_launch_suite_role(a.suite_role, loaded_profile)
         except ValueError as e:
             p.error(str(e))
     from cap_harbor import arms as arms_
@@ -1189,6 +1343,19 @@ def main() -> int:
                     "Compare one candidate at a time, or use a local-task suite")
 
     w = WorkspaceClient()
+    # G1 + H2 Choice A: snapshot each arm's configured priority-1 destination and active fallback routes before spend.
+    configured_routing = {
+        m: resolve_configured_routing(w, m)
+        for m in sorted({arm.model for arm in arms if arm.model})
+    }
+    if fallback_route_errors := check_candidate_fallback_routes(
+        arms,
+        configured_routing,
+        suite_role=effective_suite_role,
+        multi=multi,
+        allow_fallback_route=a.allow_fallback_route,
+    ):
+        p.error("; ".join(fallback_route_errors))
     shipped = None
     if a.shipped_components == "config" and a.agent not in AGENT_IDS:
         # Harbor refuses MCP servers and skills for an agent without the capability (oracle, nop; trial.py _validate_agent_capabilities).
@@ -1286,7 +1453,20 @@ def main() -> int:
         spark = SparkSession.builder.getOrCreate()
         group_labels = build_group_labels(a)
         for plan in recordable:
-            run_labels = {**({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}), **group_labels} or None
+            cfg_info = configured_routing.get(plan.arm.model) or {}
+            cfg_primary = cfg_info.get("primary")
+            cfg_fallbacks = cfg_info.get("fallbacks") or []
+            cfg_lookup_ok = bool(cfg_info.get("lookup_ok"))
+            run_labels = {
+                **({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}),
+                **({"configured_primary_model": str(cfg_primary)} if cfg_primary else {}),
+                **(
+                    {"configured_fallback_models": (",".join(str(x) for x in cfg_fallbacks) if cfg_fallbacks else "none")}
+                    if cfg_lookup_ok
+                    else {}
+                ),
+                **group_labels,
+            } or None
             rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,
                               digest([Path(d) for d in plan.settings_dirs]), variant=plan.arm.variant or None,
                               labels=run_labels,

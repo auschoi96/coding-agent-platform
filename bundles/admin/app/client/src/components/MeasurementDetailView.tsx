@@ -24,6 +24,7 @@ import {
   type Tone,
 } from '@/lib/format';
 import { formatSignedPtsOneDecimal, isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
+import { formatFallbackCardNotice } from '../../../shared/fallback-card';
 import {
   getSuppressedReplayEffectFigureText,
   INCOMPLETE_SUPPRESSED_FIGURE_TEXT,
@@ -67,6 +68,7 @@ export interface MeasurementDetailRow {
   card_incomplete_kinds?: string | null;
   card_review_provenance?: string | null;
   card_mcp_replay?: string | null;
+  card_fallback?: string | null;
   card_tested?: string | null;
   card_faithfulness?: string | null;
   card_comparison?: string | null;
@@ -368,6 +370,7 @@ export function MeasurementDetailView({
   const canPropose = promotable && (!measurementGroup || measurementGroup.canApprove);
 
   const suppressReplayOnly = shouldSuppressReplayEffectFigure(row.card_mcp_replay, row.card_incomplete_kinds);
+  const fallbackNotice = formatFallbackCardNotice(row.card_fallback, row.card_incomplete_kinds);
   const suppressedEffectText = getSuppressedReplayEffectFigureText(
     row.card_mcp_replay,
     row.card_incomplete_kinds,
@@ -491,6 +494,7 @@ export function MeasurementDetailView({
                 </Badge>
               )}
               {v.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
+              {fallbackNotice && <StatusBadge tone={fallbackNotice.tone}>{fallbackNotice.badge}</StatusBadge>}
             </div>
             {row.card_review_provenance && (
               <div>
@@ -551,6 +555,18 @@ export function MeasurementDetailView({
                 </div>
               )}
             <IntegrityReviewIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+            {fallbackNotice && (
+              <div
+                data-testid="measurement-detail-fallback-callout"
+                className={
+                  fallbackNotice.tone === 'bad'
+                    ? 'rounded-md border border-destructive/40 bg-destructive/5 px-3 py-1.5 text-xs text-foreground'
+                    : 'rounded-md border border-warning-line bg-warning-subtle px-3 py-1.5 text-xs text-foreground'
+                }
+              >
+                {fallbackNotice.summary}
+              </div>
+            )}
             <McpReplayPanel
               cardMcpReplay={row.card_mcp_replay}
               cardIncompleteKinds={row.card_incomplete_kinds}

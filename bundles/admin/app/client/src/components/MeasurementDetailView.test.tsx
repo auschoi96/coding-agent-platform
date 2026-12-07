@@ -446,4 +446,49 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(otherIncHtml).not.toContain('pass@1');
     expect(otherIncHtml).not.toContain('vs baseline');
   });
+
+  it('H2 (b): renders plain fallback badge and callout whenever card.fallback flags baseline or candidate fallback or primary flip', () => {
+    const baseFbHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'pass',
+            card_verdict: 'safe',
+            card_better: 'false',
+            card_fallback: 'status=warn;cand=0/50;base=1/50;configured=claude-sonnet-5-5;observed=claude-sonnet-5-5',
+          })}
+          promotable
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(baseFbHtml).toContain('data-testid="measurement-detail-fallback-callout"');
+    expect(baseFbHtml).toContain('Baseline fallback');
+    expect(baseFbHtml).toContain('1 of 50 baseline trials ran on a fallback model');
+
+    const flipHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_better: 'false',
+            card_incomplete_kinds: 'fallback_primary_flip',
+            card_fallback: 'status=flip;cand=40/50;base=0/50;configured=claude-haiku-5-5;observed=claude-sonnet-5',
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(flipHtml).toContain('Primary flipped to fallback');
+    expect(flipHtml).toContain('claude-haiku-5-5 flipped to claude-sonnet-5');
+    expect(flipHtml).toContain('data-testid="measurement-interval-suppressed"');
+  });
 });

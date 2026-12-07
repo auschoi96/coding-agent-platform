@@ -9,6 +9,7 @@ SELECT harness, model, run_id, verdict, reasons, mde, pass_at_1, baseline_pass_a
   try_element_at(labels, 'card.margin') AS card_margin,
   try_element_at(labels, 'card.incomplete_kinds') AS card_incomplete_kinds,
   try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay,
+  try_element_at(labels, 'card.fallback') AS card_fallback,
   CASE
     WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted'
     WHEN get_json_object(work_types, '$._weighted.pass_at_1_basis') = 'unweighted' THEN 'unweighted'

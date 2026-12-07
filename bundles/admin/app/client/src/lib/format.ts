@@ -386,6 +386,16 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
           costsMore,
         });
       }
+      if (incKinds.includes('fallback_primary_flip')) {
+        return attach({
+          rung: 'incomplete',
+          label: 'Incomplete',
+          tone: 'warn',
+          tooltip:
+            'The configured primary model flipped to a fallback destination. The run stays Incomplete and blocks Change Approve until re-run.',
+          costsMore,
+        });
+      }
       if (incKinds.includes('awaiting_integrity_review')) {
         return attach({
           rung: 'incomplete',

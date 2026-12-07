@@ -1,0 +1,60 @@
+import { describe, expect, it } from 'vitest';
+import { formatFallbackCardNotice, hasFallbackPrimaryFlipKind, parseFallbackCard } from './fallback-card';
+
+describe('card.fallback parser and formatter (design-E8 v3.10)', () => {
+  it('returns null on empty/absent/invalid labels', () => {
+    expect(parseFallbackCard(null)).toBeNull();
+    expect(parseFallbackCard(undefined)).toBeNull();
+    expect(parseFallbackCard('')).toBeNull();
+    expect(parseFallbackCard('status=bogus;cand=1/20;base=0/20')).toBeNull();
+    expect(formatFallbackCardNotice(null, null)).toBeNull();
+  });
+
+  it('flags any baseline fallback > 0 plainly even within the 80% floor', () => {
+    const raw = 'status=warn;cand=0/50;base=1/50;configured=claude-sonnet-5-5;observed=claude-sonnet-5-5';
+    const parsed = parseFallbackCard(raw);
+    expect(parsed).toEqual({
+      status: 'warn',
+      candFallback: 0,
+      candTotal: 50,
+      baseFallback: 1,
+      baseTotal: 50,
+      configured: 'claude-sonnet-5-5',
+      observed: 'claude-sonnet-5-5',
+      configuredFallbacks: null,
+    });
+    const notice = formatFallbackCardNotice(raw, null);
+    expect(notice).not.toBeNull();
+    expect(notice?.tone).toBe('warn');
+    expect(notice?.badge).toBe('Baseline fallback');
+    expect(notice?.summary).toContain('1 of 50 baseline trials');
+  });
+
+  it('flags candidate and floor breaches and primary flips with configured/observed models', () => {
+    const floor = formatFallbackCardNotice(
+      'status=floor;cand=0/50;base=11/50;configured=claude-sonnet-5-5;observed=claude-sonnet-5-5',
+      'trial_gap'
+    );
+    expect(floor?.status).toBe('floor');
+    expect(floor?.badge).toBe('Fallback > 20%');
+    expect(floor?.summary).toContain('11 of 50 baseline trials');
+
+    const flip = formatFallbackCardNotice(
+      'status=flip;cand=40/50;base=0/50;configured=claude-haiku-5-5;observed=claude-sonnet-5;configured_fallbacks=claude-sonnet-5',
+      'fallback_primary_flip'
+    );
+    expect(flip?.status).toBe('flip');
+    expect(flip?.tone).toBe('bad');
+    expect(flip?.summary).toContain('claude-haiku-5-5');
+    expect(flip?.summary).toContain('claude-sonnet-5');
+    expect(flip?.summary).toContain('40 of 50 trials');
+  });
+
+  it('handles kind-only fallback_primary_flip when card.fallback label is absent', () => {
+    expect(hasFallbackPrimaryFlipKind('expired_integrity_review,fallback_primary_flip')).toBe(true);
+    const notice = formatFallbackCardNotice(null, 'fallback_primary_flip');
+    expect(notice?.status).toBe('flip');
+    expect(notice?.tone).toBe('bad');
+    expect(notice?.summary).toContain('blocks approval');
+  });
+});

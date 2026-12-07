@@ -33,6 +33,7 @@ SELECT run_id, harness, model, variant, suite, trigger, verdict, reasons, mde, p
   try_element_at(labels, 'card.tie_margin_points') AS card_tie_margin_points,
   try_element_at(labels, 'card.plan_check') AS card_plan_check,
   try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay,
+  try_element_at(labels, 'card.fallback') AS card_fallback,
   try_element_at(labels, 'card.tested') AS card_tested,
   CASE
     WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted'

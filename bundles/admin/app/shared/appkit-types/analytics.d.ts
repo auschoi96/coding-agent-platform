@@ -49,6 +49,8 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_mcp_replay: string | null;
           /** @sqlType STRING */
+          card_fallback: string | null;
+          /** @sqlType STRING */
           pass_at_1_basis: string | null;
         }>;
       };
@@ -377,6 +379,8 @@ declare module "@databricks/appkit-ui/react" {
           card_plan_check: string;
           /** @sqlType STRING */
           card_mcp_replay: string | null;
+          /** @sqlType STRING */
+          card_fallback: string | null;
           /** @sqlType STRING */
           card_tested: string | null;
           /** @sqlType STRING */
