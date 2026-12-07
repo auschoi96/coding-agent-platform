@@ -3167,6 +3167,7 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       ciLow: null,
       ciHigh: null,
       ciBasis: 'unweighted per-task mean',
+      mdeBasis: 'unweighted per-task mean',
       cardIncompleteKinds: 'awaiting_integrity_review,trial_gap',
       cardWorse: 'Not reached: incomplete came first.',
     });
@@ -3184,6 +3185,7 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       ciLow: '-0.0856',
       ciHigh: '0.1256',
       ciBasis: 'unweighted per-task mean',
+      mdeBasis: 'unweighted per-task mean',
       cardIncompleteKinds: null,
     });
 
@@ -3201,6 +3203,7 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       ciLow: null,
       ciHigh: null,
       ciBasis: 'unweighted per-task mean',
+      mdeBasis: 'unweighted per-task mean',
       cardIncompleteKinds: 'awaiting_integrity_review,trial_gap',
       cardWorse: 'Not reached: incomplete came first.',
     });
@@ -3223,6 +3226,7 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       ciLow: '-0.0856',
       ciHigh: '0.1256',
       ciBasis: 'unweighted per-task mean',
+      mdeBasis: 'unweighted per-task mean',
     });
   });
 });

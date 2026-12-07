@@ -200,7 +200,6 @@ const INCOMPLETE_FAST_ROW = {
   card_comparison: 'job-216917625680734',
   card_arm: 'fast',
   card_cross_time_caveat: null,
-  card_worse: "not reached: incomplete came first (sign-flip p = 0.5; the 95% interval's lower bound is -51.1%)",
   card_tested: '13 of 50 planned trials valid',
   measurement_group: null,
   suite_role: null,
@@ -248,7 +247,6 @@ const INCOMPLETE_AA_ROW = {
   card_incomplete_kinds: 'awaiting_integrity_review',
   card_comparison: 'job-445894614792671',
   card_arm: 'aa',
-  card_worse: "not reached: incomplete came first (sign-flip p = 0.25; the 95% interval's lower bound is -10.0%)",
   card_tested: '49 of 50 planned trials valid',
 };
 
@@ -276,7 +274,6 @@ const NORMAL_SAFE_ROW = {
   card_review_provenance: 'human=0,rule=0,expired=0,pending=0',
   card_comparison: null,
   card_arm: 'current',
-  card_worse: "not shown (sign-flip p = 0.75; the 95% interval's lower bound is -8.6%)",
 };
 
 const NORMAL_INCONCLUSIVE_ROW = {
@@ -298,7 +295,6 @@ const NORMAL_INCONCLUSIVE_ROW = {
   card_review_provenance: 'human=0,rule=0,expired=0,pending=0',
   card_comparison: null,
   card_arm: 'current',
-  card_worse: "not shown (sign-flip p = 0.25; the 95% interval's lower bound is -12.7%)",
 };
 
 describe('Release Z item 1: Incomplete gate rows never show effect figures', () => {

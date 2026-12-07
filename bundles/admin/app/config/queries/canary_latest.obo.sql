@@ -8,8 +8,7 @@ SELECT harness, model, run_id, verdict, reasons, mde, pass_at_1, baseline_pass_a
   try_element_at(labels, 'card.costs_more') AS card_costs_more,
   try_element_at(labels, 'card.margin') AS card_margin,
   try_element_at(labels, 'card.incomplete_kinds') AS card_incomplete_kinds,
-  try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay,
-  try_element_at(labels, 'card.worse') AS card_worse
+  try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay
 FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
 WHERE trigger = 'periodic' AND variant IS NULL AND gated_at >= current_timestamp() - INTERVAL 7 DAYS
 QUALIFY row_number() OVER (PARTITION BY harness ORDER BY gated_at DESC) = 1

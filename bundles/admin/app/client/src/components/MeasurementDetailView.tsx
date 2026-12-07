@@ -67,7 +67,6 @@ export interface MeasurementDetailRow {
   card_incomplete_kinds?: string | null;
   card_review_provenance?: string | null;
   card_mcp_replay?: string | null;
-  card_worse?: string | null;
   card_tested?: string | null;
   card_faithfulness?: string | null;
   card_comparison?: string | null;

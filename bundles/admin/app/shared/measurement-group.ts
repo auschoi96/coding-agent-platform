@@ -58,7 +58,6 @@ export interface MeasurementGroupChildRow {
   card_incomplete_kinds?: string | null;
   card_review_provenance?: string | null;
   card_mcp_replay?: string | null;
-  card_worse?: string | null;
   card_tie_kind?: string | null;
   card_tie_task?: string | null;
   card_tie_score?: string | null;
@@ -103,7 +102,6 @@ export interface MeasurementChildSummary {
   hasMcpReplayIncomplete: boolean;
   reviewProvenanceRaw: string | null;
   mcpReplayRaw: string | null;
-  cardWorse: string | null;
   reasons: string[];
   delta: number | null;
   ciLow: number | null;
@@ -469,7 +467,6 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
     hasMcpReplayIncomplete,
     reviewProvenanceRaw,
     mcpReplayRaw,
-    cardWorse: safeTrim(row.card_worse) || null,
     reasons,
     delta: suppressEffect ? null : parseOptionalNumber(row.delta),
     ciLow: suppressEffect ? null : parseOptionalNumber(row.ci_low),
