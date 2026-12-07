@@ -2,7 +2,7 @@ import { Alert, AlertDescription, Badge, Card, CardContent, CardHeader, CardTitl
 import { AlertTriangle, CheckCircle2, Clock, FlaskConical, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
-import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
+import { getSuppressedReplayEffectFigureText, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import {
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
@@ -273,7 +273,8 @@ export function MeasurementGroupCard({
                       />
                       {!shouldSuppressReplayEffectFigure(
                         valueChild.mcpReplayRaw,
-                        valueChild.incompleteKinds.join(',')
+                        valueChild.incompleteKinds.join(','),
+                        valueChild.rung
                       ) && (
                         <span className="font-mono font-medium text-foreground">
                           Value Δ ={' '}
@@ -503,7 +504,11 @@ export function MeasurementGroupCard({
                   ) : (
                     <>
                       <span className="font-mono text-foreground">
-                        {formatDiagnosticMove(diagChild.delta, diagChild.ciLow, diagChild.ciHigh)}
+                        {getSuppressedReplayEffectFigureText(
+                          diagChild.mcpReplayRaw,
+                          diagChild.incompleteKinds.join(','),
+                          diagChild.rung
+                        ) ?? formatDiagnosticMove(diagChild.delta, diagChild.ciLow, diagChild.ciHigh)}
                       </span>
                       <IntegrityReviewIncompleteBadge
                         cardIncompleteKinds={diagChild.incompleteKinds.join(',')}

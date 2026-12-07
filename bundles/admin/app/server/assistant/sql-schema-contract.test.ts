@@ -563,6 +563,20 @@ function loadGateCardLabelKeys(): { keys: Set<string>; source: string } {
       }
     }
   }
+  // Also include structured card.* keys written inside the helper functions spread into card_labels
+  // (**structured_card_labels, **launch_card_labels, **plan_check_labels).
+  for (const fnName of ['structured_card_labels', 'launch_card_labels', 'plan_check_labels']) {
+    const startMatch = new RegExp(`^def ${fnName}\\b`, 'm').exec(src);
+    if (!startMatch) continue;
+    const rest = src.slice(startMatch.index);
+    const nextDef = /\ndef\s+/.exec(rest);
+    const fnBody = nextDef ? rest.slice(0, nextDef.index) : rest;
+    const assignRe = /\["(card\.[a-z0-9_]+)"\]\s*=/g;
+    let am: RegExpExecArray | null;
+    while ((am = assignRe.exec(fnBody)) !== null) {
+      keys.add(am[1]);
+    }
+  }
   return { keys, source: src };
 }
 

@@ -24,7 +24,11 @@ import {
   type Tone,
 } from '@/lib/format';
 import { formatSignedPtsOneDecimal, hasMixedBasis } from '@/lib/value-headline';
-import { getSuppressedReplayEffectFigureText } from '../../../shared/mcp-replay';
+import {
+  getSuppressedReplayEffectFigureText,
+  INCOMPLETE_SUPPRESSED_FIGURE_TEXT,
+  shouldSuppressReplayEffectFigure,
+} from '../../../shared/mcp-replay';
 import type { MeasurementGroupSummary } from '../../../shared/measurement-group';
 import {
   formatFaithfulnessSetupLine,
@@ -63,6 +67,7 @@ export interface MeasurementDetailRow {
   card_incomplete_kinds?: string | null;
   card_review_provenance?: string | null;
   card_mcp_replay?: string | null;
+  card_tested?: string | null;
   card_faithfulness?: string | null;
   card_comparison?: string | null;
   card_arm?: string | null;
@@ -191,6 +196,16 @@ function verdictHeadline(rung: string): string {
   }
 }
 
+const PLANNED_TRIALS_RE = /(\d+)\s+of\s+(\d+)\s+planned\s+trials\s+are\s+valid/i;
+
+function extractPlannedTrialsSummary(reasons: readonly string[]): string | null {
+  for (const line of reasons) {
+    const m = PLANNED_TRIALS_RE.exec(line);
+    if (m) return `${m[1]} of ${m[2]} planned trials valid`;
+  }
+  return null;
+}
+
 export function buildVerdictExplanation(opts: {
   rung: string;
   ciLowPts: number | null;
@@ -199,6 +214,10 @@ export function buildVerdictExplanation(opts: {
   reasons: string[];
 }): string {
   const { rung, ciLowPts, ciHighPts, marginPts, reasons } = opts;
+  if (rung === 'incomplete') {
+    if (reasons.length > 0) return reasons[0];
+    return INCOMPLETE_SUPPRESSED_FIGURE_TEXT;
+  }
   if (ciLowPts !== null && ciHighPts !== null) {
     const lowStr = formatPtsLabel(ciLowPts);
     const highStr = formatPtsLabel(ciHighPts);
@@ -347,13 +366,21 @@ export function MeasurementDetailView({
     (row.suite_role?.trim() ? row.suite_role.trim() : null);
   const canPropose = promotable && (!measurementGroup || measurementGroup.canApprove);
 
-  const suppressedReplayText = getSuppressedReplayEffectFigureText(row.card_mcp_replay, row.card_incomplete_kinds);
-  const suppressReplayEffect = suppressedReplayText !== null;
+  const suppressReplayOnly = shouldSuppressReplayEffectFigure(row.card_mcp_replay, row.card_incomplete_kinds);
+  const suppressedEffectText = getSuppressedReplayEffectFigureText(
+    row.card_mcp_replay,
+    row.card_incomplete_kinds,
+    v.rung
+  );
+  const suppressEffect = suppressedEffectText !== null;
+  const plannedTrialsSummary =
+    (typeof row.card_tested === 'string' && row.card_tested.trim() ? row.card_tested.trim() : null) ??
+    extractPlannedTrialsSummary(reasons);
   const headline = verdictHeadline(v.rung);
   const explanation = buildVerdictExplanation({
     rung: v.rung,
-    ciLowPts: ciLow !== null ? ciLow * 100 : null,
-    ciHighPts: ciHigh !== null ? ciHigh * 100 : null,
+    ciLowPts: suppressEffect || ciLow === null ? null : ciLow * 100,
+    ciHighPts: suppressEffect || ciHigh === null ? null : ciHigh * 100,
     marginPts: margin !== null ? margin * 100 : null,
     reasons,
   });
@@ -530,18 +557,18 @@ export function MeasurementDetailView({
               verdictLabel={v.label}
             />
             <h3 className="text-lg font-semibold leading-snug text-foreground">{headline}</h3>
-            {!suppressReplayEffect && (
+            {!suppressReplayOnly && (
               <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
             )}
           </div>
 
           <div className="lg:col-span-6 min-w-0">
-            {suppressedReplayText !== null ? (
+            {suppressedEffectText !== null ? (
               <div
                 data-testid="measurement-interval-suppressed"
                 className="rounded-lg border border-border bg-muted/30 p-5 text-xs text-muted-foreground"
               >
-                {suppressedReplayText}
+                {suppressedEffectText}
               </div>
             ) : (
               <MeasurementIntervalFigure ciLow={ciLow} ciHigh={ciHigh} margin={margin} />
@@ -563,10 +590,8 @@ export function MeasurementDetailView({
           label="Valid trials"
           value={count(row.valid_trials)}
           comparison={
-            suppressReplayEffect
-              ? row.pass_at_1 !== null
-                ? `pass@1 ${pct(row.pass_at_1)}`
-                : undefined
+            suppressEffect
+              ? (plannedTrialsSummary ?? undefined)
               : mixed && row.delta !== null
                 ? `Delta ${formatSignedPtsOneDecimal(row.delta)} (per-task mean)`
                 : row.pass_at_1 !== null
@@ -602,7 +627,7 @@ export function MeasurementDetailView({
           </div>
         </div>
 
-        {metrics.length > 0 && (
+        {!suppressEffect && metrics.length > 0 && (
           <div className="space-y-1.5">
             <div className="text-xs font-medium text-foreground">Custom metrics (report-only)</div>
             <div className="flex flex-wrap gap-2">

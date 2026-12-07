@@ -24,6 +24,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { GettingStartedCard } from '@/components/GettingStartedCard';
+import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
 import { UsageAdoptionBreakdown } from '@/components/UsageAdoptionBreakdown';
 import { UsageWorkbench } from '@/components/UsageWorkbench';
@@ -95,6 +96,11 @@ function Canary() {
             <div className="space-y-2.5">
               {rows.map((r) => {
                 const v = gateVerdict(r);
+                const suppressEffect = shouldSuppressReplayEffectFigure(
+                  r.card_mcp_replay,
+                  r.card_incomplete_kinds,
+                  v.rung
+                );
                 const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
                 const missable = missableDrop(v.rung, r.mde);
                 const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
@@ -116,9 +122,11 @@ function Canary() {
                     </div>
                     <div className="flex flex-wrap items-center gap-x-2.5 text-xs text-muted-foreground tabular-nums">
                       <span className="font-mono text-foreground">{shortModel(r.model)}</span>
-                      <span>
-                        pass@1 <span className="font-medium text-foreground">{pct(r.pass_at_1)}</span>
-                      </span>
+                      {!suppressEffect && (
+                        <span>
+                          pass@1 <span className="font-medium text-foreground">{pct(r.pass_at_1)}</span>
+                        </span>
+                      )}
                     </div>
                     <div className="flex flex-wrap items-center gap-x-2.5 text-xs text-muted-foreground tabular-nums">
                       <span>{count(r.valid_trials)} valid</span>

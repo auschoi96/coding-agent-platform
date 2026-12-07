@@ -19,6 +19,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { SUITE_NAME_RE } from '../input-edits';
+import { formatIncompleteCardWorseText, shouldSuppressReplayEffectFigure } from '../../shared/mcp-replay';
 import { loadPricesAsUser } from '../benchmarks';
 import { isValidChangeId } from '../change-binding';
 import { parseChangeRef, readLatestPlanForChange, type ChangePlanSnapshot } from '../changes';
@@ -814,6 +815,13 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: readOnly }
   );
 
+  function resolveAssistantGateRung(verdict: string | null, cardVerdict: string | null): string {
+    const cv = (cardVerdict ?? '').trim().toLowerCase();
+    const lv = (verdict ?? '').trim().toLowerCase();
+    if (cv === 'incomplete') return lv === 'no_baseline' ? 'no_baseline' : 'incomplete';
+    return cv || lv || '';
+  }
+
   const listEvalRuns = tool(
     'list_eval_runs',
     'List recent Harbor eval gate runs from cap_evals.harbor_gate_results.',
@@ -834,32 +842,52 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         const rows = await deps.runSql(
           'SELECT run_id, harness, model, variant, suite, trigger, verdict, ' +
             "try_element_at(labels, 'card.verdict') AS card_verdict, pass_at_1, baseline_pass_at_1, delta, " +
-            'valid_trials, excluded_trials, est_list_cost_per_success, gated_at ' +
+            'valid_trials, excluded_trials, est_list_cost_per_success, gated_at, ' +
+            'mde, ci_low, ci_high, ' +
+            "try_element_at(labels, 'card.incomplete_kinds') AS card_incomplete_kinds, " +
+            "try_element_at(labels, 'card.worse') AS card_worse, " +
+            "try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay " +
             `FROM IDENTIFIER(:tbl) ${whereClause}` +
             'QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1 ' +
             `ORDER BY gated_at DESC LIMIT ${cap}`,
           params
         );
         return toolOk(wrap, 'list_eval_runs', {
-          runs: rows.map((r) => ({
-            runId: r[0] ?? null,
-            harness: r[1] ?? null,
-            model: r[2] ?? null,
-            variant: r[3] ?? null,
-            suite: r[4] ?? null,
-            trigger: r[5] ?? null,
-            verdict: r[6] ?? null,
-            cardVerdict: r[7] ?? null,
-            passAt1: r[8] ?? null,
-            baselinePassAt1: r[9] ?? null,
-            delta: r[10] ?? null,
-            passAt1Basis: 'work-type weighted',
-            deltaBasis: 'unweighted per-task mean',
-            validTrials: r[11] ?? null,
-            excludedTrials: r[12] ?? null,
-            estListCostPerSuccess: r[13] ?? null,
-            gatedAt: r[14] ?? null,
-          })),
+          runs: rows.map((r) => {
+            const legacyVerdict = r[6] ?? null;
+            const cardVerdict = r[7] ?? null;
+            const cardIncompleteKinds = r[18] ?? null;
+            const cardWorse = r[19] ?? null;
+            const cardMcpReplay = r[20] ?? null;
+            const rung = resolveAssistantGateRung(legacyVerdict, cardVerdict);
+            const suppressed = shouldSuppressReplayEffectFigure(cardMcpReplay, cardIncompleteKinds, rung);
+            return {
+              runId: r[0] ?? null,
+              harness: r[1] ?? null,
+              model: r[2] ?? null,
+              variant: r[3] ?? null,
+              suite: r[4] ?? null,
+              trigger: r[5] ?? null,
+              verdict: legacyVerdict,
+              cardVerdict,
+              cardIncompleteKinds,
+              cardWorse: suppressed ? formatIncompleteCardWorseText(cardWorse) : cardWorse,
+              passAt1: suppressed ? null : (r[8] ?? null),
+              baselinePassAt1: suppressed ? null : (r[9] ?? null),
+              delta: suppressed ? null : (r[10] ?? null),
+              mde: suppressed ? null : (r[15] ?? null),
+              ciLow: suppressed ? null : (r[16] ?? null),
+              ciHigh: suppressed ? null : (r[17] ?? null),
+              passAt1Basis: 'work-type weighted',
+              deltaBasis: 'unweighted per-task mean',
+              ciBasis: 'unweighted per-task mean',
+              mdeBasis: 'unweighted per-task mean',
+              validTrials: r[11] ?? null,
+              excludedTrials: r[12] ?? null,
+              estListCostPerSuccess: r[13] ?? null,
+              gatedAt: r[14] ?? null,
+            };
+          }),
         });
       } catch (e) {
         return toolErr(wrap, 'list_eval_runs', e);
@@ -887,7 +915,11 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
             'SELECT run_id, harness, model, variant, suite, verdict, ' +
               "try_element_at(labels, 'card.verdict') AS card_verdict, " +
               "try_element_at(labels, 'card.broken') AS card_broken, " +
-              'reasons, mde, pass_at_1, baseline_pass_at_1, delta, valid_trials, excluded_trials, gated_at ' +
+              'reasons, mde, pass_at_1, baseline_pass_at_1, delta, valid_trials, excluded_trials, gated_at, ' +
+              'ci_low, ci_high, ' +
+              "try_element_at(labels, 'card.incomplete_kinds') AS card_incomplete_kinds, " +
+              "try_element_at(labels, 'card.worse') AS card_worse, " +
+              "try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay " +
               'FROM IDENTIFIER(:tbl) WHERE run_id = :runId ORDER BY gated_at DESC LIMIT 1',
             { tbl: gateTbl, runId }
           ),
@@ -906,6 +938,18 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         ]);
 
         const gateRow = gateRows[0];
+        const gateLegacyVerdict = gateRow?.[5] ?? null;
+        const gateCardVerdict = gateRow?.[6] ?? null;
+        const gateCardIncompleteKinds = gateRow?.[18] ?? null;
+        const gateCardWorse = gateRow?.[19] ?? null;
+        const gateCardMcpReplay = gateRow?.[20] ?? null;
+        const gateSuppressed = gateRow
+          ? shouldSuppressReplayEffectFigure(
+              gateCardMcpReplay,
+              gateCardIncompleteKinds,
+              resolveAssistantGateRung(gateLegacyVerdict, gateCardVerdict)
+            )
+          : false;
         return toolOk(wrap, 'get_gate_verdict', {
           runId,
           gate: gateRow
@@ -915,16 +959,22 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
                 model: gateRow[2] ?? null,
                 variant: gateRow[3] ?? null,
                 suite: gateRow[4] ?? null,
-                verdict: gateRow[5] ?? null,
-                cardVerdict: gateRow[6] ?? null,
+                verdict: gateLegacyVerdict,
+                cardVerdict: gateCardVerdict,
                 cardBroken: gateRow[7] ?? null,
+                cardIncompleteKinds: gateCardIncompleteKinds,
+                cardWorse: gateSuppressed ? formatIncompleteCardWorseText(gateCardWorse) : gateCardWorse,
                 reasons: gateRow[8] ?? null,
-                mde: gateRow[9] ?? null,
-                passAt1: gateRow[10] ?? null,
-                baselinePassAt1: gateRow[11] ?? null,
-                delta: gateRow[12] ?? null,
+                mde: gateSuppressed ? null : (gateRow[9] ?? null),
+                passAt1: gateSuppressed ? null : (gateRow[10] ?? null),
+                baselinePassAt1: gateSuppressed ? null : (gateRow[11] ?? null),
+                delta: gateSuppressed ? null : (gateRow[12] ?? null),
+                ciLow: gateSuppressed ? null : (gateRow[16] ?? null),
+                ciHigh: gateSuppressed ? null : (gateRow[17] ?? null),
                 passAt1Basis: 'work-type weighted',
                 deltaBasis: 'unweighted per-task mean',
+                ciBasis: 'unweighted per-task mean',
+                mdeBasis: 'unweighted per-task mean',
                 validTrials: gateRow[13] ?? null,
                 excludedTrials: gateRow[14] ?? null,
                 gatedAt: gateRow[15] ?? null,

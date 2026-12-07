@@ -593,6 +593,7 @@ export function EvalsPage() {
     armMeta?: { arm: string; isCurrent: boolean; comparisonId: string; currentRunId?: string }
   ) => {
     const v = gateVerdict(r);
+    const suppressEffect = shouldSuppressReplayEffectFigure(r.card_mcp_replay, r.card_incomplete_kinds, v.rung);
     const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
     const missable = missableDrop(v.rung, r.mde);
     const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
@@ -638,7 +639,9 @@ export function EvalsPage() {
           {r.trigger === 'periodic' ? 'canary' : r.trigger}
         </TableCell>
         <TableCell className="text-right font-medium tabular-nums">
-          {hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
+          {suppressEffect ? (
+            <span className="text-muted-foreground">—</span>
+          ) : hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
             <>
               <div>—</div>
               <div className="text-xs font-normal text-muted-foreground">different basis</div>
@@ -646,7 +649,7 @@ export function EvalsPage() {
           ) : (
             <div>{pct(r.pass_at_1)}</div>
           )}
-          {rowMetrics.length > 0 && (
+          {!suppressEffect && rowMetrics.length > 0 && (
             <div className="mt-1 space-y-0.5 text-xs font-normal text-muted-foreground">
               {rowMetrics.map((m) => (
                 <div key={m.metric_name} className="whitespace-nowrap">
@@ -657,7 +660,7 @@ export function EvalsPage() {
           )}
         </TableCell>
         <TableCell className="text-right tabular-nums">
-          {shouldSuppressReplayEffectFigure(r.card_mcp_replay, r.card_incomplete_kinds) ? (
+          {suppressEffect ? (
             <span className="text-muted-foreground">—</span>
           ) : r.delta !== null && hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
             <>
@@ -677,7 +680,7 @@ export function EvalsPage() {
               {armMeta && !armMeta.isCurrent && <div className="text-xs text-muted-foreground">vs current</div>}
             </>
           )}
-          {armMeta && !armMeta.isCurrent && rowMetrics.length > 0 && (
+          {!suppressEffect && armMeta && !armMeta.isCurrent && rowMetrics.length > 0 && (
             <div className="mt-1 space-y-0.5 text-xs text-muted-foreground">
               {rowMetrics.map((m) => {
                 const cur = currentMetricsByName.get(m.metric_name);
@@ -1006,9 +1009,11 @@ export function EvalsPage() {
                   verdictLabel={latestVerdict.label}
                 />
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-                  {shouldSuppressReplayEffectFigure(latest.card_mcp_replay, latest.card_incomplete_kinds) ? (
-                    <Stat label="Single-attempt pass rate (pass@1)" value={pct(latest.pass_at_1)} />
-                  ) : latest.delta !== null &&
+                  {shouldSuppressReplayEffectFigure(
+                    latest.card_mcp_replay,
+                    latest.card_incomplete_kinds,
+                    latestVerdict.rung
+                  ) ? null : latest.delta !== null &&
                     hasMixedBasis(latest.pass_at_1, latest.baseline_pass_at_1, latest.delta) ? (
                     <>
                       <Stat label="vs baseline (per-task mean)" value={formatSignedPtsOneDecimal(latest.delta)} />
