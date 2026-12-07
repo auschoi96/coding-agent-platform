@@ -553,15 +553,34 @@ export function isMcpReplayIncomplete(
   return hasMcpReplayIncompleteKind(cardIncompleteKinds);
 }
 
+export const INCOMPLETE_SUPPRESSED_FIGURE_TEXT = 'Not shown: the run is Incomplete.';
+
 /**
- * S3 + 4c 11:51Z N-1: Returns the replacement message when the effect/interval figure should be
- * suppressed, or `null` when the figure should render normally:
+ * Formats `card.worse` on Incomplete rows using the card's own status wording
+ * (e.g. "Not reached: incomplete came first.") while stripping any parenthetical
+ * statistical figures (`(sign-flip p = ...; the 95% interval's lower bound is ...)`).
+ */
+export function formatIncompleteCardWorseText(cardWorse: string | null | undefined): string {
+  if (typeof cardWorse !== 'string') return INCOMPLETE_SUPPRESSED_FIGURE_TEXT;
+  const trimmed = cardWorse.trim();
+  if (!trimmed) return INCOMPLETE_SUPPRESSED_FIGURE_TEXT;
+  const parenIdx = trimmed.indexOf('(');
+  const base = (parenIdx >= 0 ? trimmed.slice(0, parenIdx) : trimmed).trim().replace(/[.:\s]+$/, '');
+  if (!base) return INCOMPLETE_SUPPRESSED_FIGURE_TEXT;
+  return `${base.charAt(0).toUpperCase()}${base.slice(1)}.`;
+}
+
+/**
+ * S3 + 4c 11:51Z N-1 + Release Z item 1: Returns the replacement message when effect/interval
+ * figures should be suppressed for a gate row, or `null` when figures should render normally:
  * - `divergent`, `live_escape`, or `cassette_expired` (by label or kind) -> "Not valid: the replay can't be trusted for this run."
  * - `mcp_escape_unchecked` or `escape_rows=na` only -> "Not shown: the live-escape check hasn't run yet."
+ * - Any other `rung === 'incomplete'` row -> "Not shown: the run is Incomplete."
  */
 export function getSuppressedReplayEffectFigureText(
   cardMcpReplay: string | null | undefined,
-  cardIncompleteKinds?: string | null
+  cardIncompleteKinds?: string | null,
+  rung?: string | null
 ): string | null {
   const parsed = parseMcpReplayLabel(cardMcpReplay);
   if (
@@ -577,18 +596,23 @@ export function getSuppressedReplayEffectFigureText(
   if ((parsed?.kind === 'parsed' && parsed.escapeRowsUnchecked) || kindStatus === 'escape_unchecked') {
     return MCP_REPLAY_UNCHECKED_FIGURE_TEXT;
   }
+  if (typeof rung === 'string' && rung.trim().toLowerCase() === 'incomplete') {
+    return INCOMPLETE_SUPPRESSED_FIGURE_TEXT;
+  }
   return null;
 }
 
 /**
- * S3 (owner 10:37Z + 11:12Z): Suppresses the effect/interval figure and baseline comparisons on
- * `divergent`, `live_escape`, `cassette_expired`, and `mcp_escape_unchecked`/`escape_rows=na`.
+ * S3 + Release Z item 1: Single helper answering whether effect figures (`pass_at_1`,
+ * `baseline_pass_at_1`, `delta`, `ci_low`, `ci_high`, `mde`) must be suppressed for a gate row
+ * (`rung === 'incomplete'` OR any of the four MCP-replay suppression states).
  */
 export function shouldSuppressReplayEffectFigure(
   cardMcpReplay: string | null | undefined,
-  cardIncompleteKinds?: string | null
+  cardIncompleteKinds?: string | null,
+  rung?: string | null
 ): boolean {
-  return getSuppressedReplayEffectFigureText(cardMcpReplay, cardIncompleteKinds) !== null;
+  return getSuppressedReplayEffectFigureText(cardMcpReplay, cardIncompleteKinds, rung) !== null;
 }
 
 /** Formats one arm's unmatched-call count & derived rate without inventing a rate when uncomputable. */

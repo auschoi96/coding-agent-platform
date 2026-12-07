@@ -1661,4 +1661,16 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       }
     }
   });
+
+  it('Release Z item 1: no client .obo.sql query selects card.worse (prevents raw parenthetical interval stats from reaching browser payloads)', () => {
+    const sqlFiles = fs
+      .readdirSync(QUERIES_DIR)
+      .filter((f) => f.endsWith('.obo.sql'))
+      .sort();
+    expect(sqlFiles.length).toBeGreaterThan(0);
+    for (const file of sqlFiles) {
+      const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, file), 'utf8'));
+      expect(sql, `${file} must not select card.worse into browser payloads`).not.toMatch(/card\.worse/i);
+    }
+  });
 });

@@ -16,6 +16,7 @@ import {
 } from '@/lib/value-headline';
 import { cn } from '@/lib/utils';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
+import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 
 export interface HomeWorkTypeBar {
   suite: string;
@@ -29,6 +30,7 @@ export interface HomeWorkTypeBar {
   tasks: number | null;
   gatedAt: string;
   hasWorkTypeChips?: boolean;
+  verdictRung?: string | null;
 }
 
 function ValueSetupProgress({
@@ -146,42 +148,47 @@ function WorkTypeBarsPanel({ bars }: { bars: ReadonlyArray<HomeWorkTypeBar> }) {
         {title}
       </div>
       <div className="space-y-2.5">
-        {shown.map((bar) => {
-          const mixed = bar.delta !== null && hasMixedBasis(bar.passAt1, bar.baselinePassAt1, bar.delta);
-          const pctVal = pctInt(bar.passAt1);
-          const widthPct = pctVal !== null ? Math.max(4, Math.min(100, pctVal)) : 0;
-          return (
-            <div key={bar.suite} className="space-y-1">
-              {mixed ? (
-                <div className="flex items-baseline justify-between gap-2 text-xs">
-                  <span className="font-medium text-foreground break-words leading-snug">
-                    {escapeInvisibleChars(bar.label)}
-                  </span>
-                  <span className="shrink-0 font-semibold tabular-nums text-foreground">
-                    {formatSignedPtsOneDecimal(bar.delta!)}
-                  </span>
-                </div>
-              ) : (
-                <div className="grid grid-cols-[minmax(0,1fr)_minmax(72px,1.1fr)_auto] items-center gap-3 text-xs">
-                  <span className="font-medium text-foreground break-words leading-snug">
-                    {escapeInvisibleChars(bar.label)}
-                  </span>
-                  <div className="h-2 rounded-full bg-muted overflow-hidden" aria-hidden="true">
-                    <div className="h-full rounded-full bg-link" style={{ width: `${widthPct}%` }} />
+        {shown
+          .filter((bar) => !shouldSuppressReplayEffectFigure(null, null, bar.verdictRung))
+          .map((bar) => {
+            const mixed = bar.delta !== null && hasMixedBasis(bar.passAt1, bar.baselinePassAt1, bar.delta);
+            const pctVal = pctInt(bar.passAt1);
+            const widthPct = pctVal !== null ? Math.max(4, Math.min(100, pctVal)) : 0;
+            return (
+              <div key={bar.suite} className="space-y-1">
+                {mixed ? (
+                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                    <span className="font-medium text-foreground break-words leading-snug">
+                      {escapeInvisibleChars(bar.label)}
+                    </span>
+                    <span className="shrink-0 font-semibold tabular-nums text-foreground">
+                      {formatSignedPtsOneDecimal(bar.delta!)}
+                    </span>
                   </div>
-                  <span className="font-semibold tabular-nums text-foreground">{pct(bar.passAt1)}</span>
-                </div>
-              )}
-              {mixed && (
-                <div className="text-xs text-muted-foreground">
-                  {['per-task mean', formatVerdictBasisDetail({ ci_low: bar.ciLow, ci_high: bar.ciHigh, mde: bar.mde })]
-                    .filter(Boolean)
-                    .join(', ')}
-                </div>
-              )}
-            </div>
-          );
-        })}
+                ) : (
+                  <div className="grid grid-cols-[minmax(0,1fr)_minmax(72px,1.1fr)_auto] items-center gap-3 text-xs">
+                    <span className="font-medium text-foreground break-words leading-snug">
+                      {escapeInvisibleChars(bar.label)}
+                    </span>
+                    <div className="h-2 rounded-full bg-muted overflow-hidden" aria-hidden="true">
+                      <div className="h-full rounded-full bg-link" style={{ width: `${widthPct}%` }} />
+                    </div>
+                    <span className="font-semibold tabular-nums text-foreground">{pct(bar.passAt1)}</span>
+                  </div>
+                )}
+                {mixed && (
+                  <div className="text-xs text-muted-foreground">
+                    {[
+                      'per-task mean',
+                      formatVerdictBasisDetail({ ci_low: bar.ciLow, ci_high: bar.ciHigh, mde: bar.mde }),
+                    ]
+                      .filter(Boolean)
+                      .join(', ')}
+                  </div>
+                )}
+              </div>
+            );
+          })}
       </div>
       {(totalTasks > 0 || latestGatedAt) && (
         <div className="text-xs text-muted-foreground pt-0.5">

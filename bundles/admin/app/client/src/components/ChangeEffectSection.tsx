@@ -14,6 +14,7 @@ import {
   VALUE_SUITES_ONLY,
 } from '@/lib/value-headline';
 import { ON_CHANGE_CROSS_TIME_CAVEAT, rowHasCrossTimeCaveat } from '../../../shared/measurement-group';
+import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import { ago, costPerPass, count, escapeInvisibleChars, gateVerdict, pct, signed, utc } from '@/lib/format';
 
 const EMPTY_MESSAGE =
@@ -207,14 +208,15 @@ export function ChangeEffectSection({ sectionRef }: { sectionRef?: RefObject<HTM
                         </Badge>
                       </div>
                       <div className="text-xs text-muted-foreground flex flex-wrap gap-x-2.5 tabular-nums">
-                        {r.delta !== null && hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
-                          <span>{formatSignedPtsOneDecimal(r.delta)} vs baseline (per-task mean)</span>
-                        ) : (
-                          <span>
-                            pass@1 {pct(r.pass_at_1)}
-                            {r.delta !== null ? ` (${signed(r.delta)})` : ''}
-                          </span>
-                        )}
+                        {!shouldSuppressReplayEffectFigure(null, null, v.rung) &&
+                          (r.delta !== null && hasMixedBasis(r.pass_at_1, r.baseline_pass_at_1, r.delta) ? (
+                            <span>{formatSignedPtsOneDecimal(r.delta)} vs baseline (per-task mean)</span>
+                          ) : (
+                            <span>
+                              pass@1 {pct(r.pass_at_1)}
+                              {r.delta !== null ? ` (${signed(r.delta)})` : ''}
+                            </span>
+                          ))}
                         <span>{formatSampleSizeLabel(r.tasks, r.valid_trials)}</span>
                         <span>$/pass {costPerPass(r.est_list_cost_per_success)}</span>
                       </div>

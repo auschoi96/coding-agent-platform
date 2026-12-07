@@ -24,7 +24,8 @@ import {
   VALUE_SUITES_ONLY,
 } from '@/lib/value-headline';
 import { buildValueStatement, evaluateValueStatementD6, selectValueStatementSelection } from '@/lib/value-statement';
-import { count, escapeInvisibleChars, money, pct, shortModel } from '@/lib/format';
+import { count, escapeInvisibleChars, gateVerdict, money, pct, shortModel } from '@/lib/format';
+import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import type { ChangeList } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import type { AppActionsStatusResponse } from '../../../shared/action-types';
@@ -158,6 +159,7 @@ export function ValuePage() {
       const sortedDesc = [...runs].sort((a, b) => b.gated_at.localeCompare(a.gated_at));
       const latest = sortedDesc[0];
       if (VALUE_SUITES_ONLY && !hasRecordedSampleSeed(latest.sample_seed)) continue;
+      if (shouldSuppressReplayEffectFigure(null, null, gateVerdict(latest).rung)) continue;
       const tags = Array.from(new Set(runs.flatMap((x) => chipsBySlug.get(x.suite_slug) ?? []))).filter(Boolean);
       const displayName = suite.replace(/^suites\//, '') || 'unknown';
       items.push({

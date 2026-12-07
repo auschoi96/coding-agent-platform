@@ -12,7 +12,7 @@
 //   card.broken_kinds is present, non-empty, and every entry is `stable_task`; diagnostic never feeds Value.
 // - Units strictly in points (never `%`) for Δ and 95% intervals.
 
-import { isMcpReplayIncomplete } from './mcp-replay';
+import { isMcpReplayIncomplete, shouldSuppressReplayEffectFigure } from './mcp-replay';
 
 export type MeasurementSuiteRole = 'value' | 'guard' | 'diagnostic';
 export type MeasurementLaunchMode = 'measure_first' | 'on_change' | 'unknown';
@@ -450,6 +450,8 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
   const unformattedGateReason = tieNotice === null && reasons.length > 0 ? reasons.join('; ') : null;
   const { costsMoreReason, neutralTokenNote } = parseCardCostsMore(row.card_costs_more);
 
+  const suppressEffect = shouldSuppressReplayEffectFigure(mcpReplayRaw, incompleteKinds.join(','), rung);
+
   return {
     role,
     runId: row.run_id,
@@ -466,9 +468,9 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
     reviewProvenanceRaw,
     mcpReplayRaw,
     reasons,
-    delta: parseOptionalNumber(row.delta),
-    ciLow: parseOptionalNumber(row.ci_low),
-    ciHigh: parseOptionalNumber(row.ci_high),
+    delta: suppressEffect ? null : parseOptionalNumber(row.delta),
+    ciLow: suppressEffect ? null : parseOptionalNumber(row.ci_low),
+    ciHigh: suppressEffect ? null : parseOptionalNumber(row.ci_high),
     tasks: parseOptionalInt(row.tasks),
     validTrials,
     excludedTrials,

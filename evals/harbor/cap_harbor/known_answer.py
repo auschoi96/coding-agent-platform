@@ -1135,6 +1135,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     a = build_parser().parse_args(argv)
+    if a.code_dir and a.code_dir not in sys.path:
+        sys.path.insert(0, a.code_dir)
     dry = str(a.dry_run or "false").strip().lower() in ("1", "true", "yes")
     if not dry and (not a.trial_secret or not a.trial_client_id):
         raise ValueError("--trial-secret and --trial-client-id are required unless --dry-run=true")

@@ -908,12 +908,6 @@ def enqueue_value_sample_batched(
 
 
 def main() -> None:
-    from cap_harbor.review import bound_retries
-
-    bound_retries()
-    from pyspark.sql import SparkSession
-    from pyspark.sql import functions as F
-
     p = argparse.ArgumentParser()
     p.add_argument("--code-dir", required=True, help="evals/harbor, for the cap_harbor package")
     p.add_argument("--sessions-view", required=True, help="<catalog>.cap_obs.agent_sessions")
@@ -954,6 +948,12 @@ def main() -> None:
     if not a.print and not (a.dataset and a.experiment):
         p.error("--dataset and --experiment are required unless --print")
     sys.path.insert(0, a.code_dir)
+
+    from cap_harbor.review import bound_retries
+
+    bound_retries()
+    from pyspark.sql import SparkSession
+    from pyspark.sql import functions as F
 
     try:
         start, end, window_hours = resolve_sample_window(
