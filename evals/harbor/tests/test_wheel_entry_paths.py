@@ -221,8 +221,36 @@ def test_every_wheel_job_script_can_import_cap_harbor(tmp_path: Path, script_rel
     assert "No module named 'gate'" not in combined, (
         f"{script_rel} failed to import gate under cap_kit_evals.run()'s sys.path:\n{proc.stderr[-1500:]}"
     )
-    # results.py does not import cap_harbor on --help (its only external import is gate inside resolve_canaries).
+    # results.py does not import cap_harbor on --help (its gate import in resolve_canaries is pinned separately below).
     if script_rel != "evals/harbor/cap_harbor/results.py":
         assert "POSTCONDITION:" not in combined, (
             f"{script_rel} exited without making cap_harbor importable:\n{proc.stderr[-1500:]}"
         )
+
+
+def test_results_resolve_canaries_imports_gate_with_wheel_sys_path(tmp_path: Path) -> None:
+    """G-1 pin: results.py's post-argparse resolve_canaries() must add code_dir before `from gate import` under
+    cap_kit_evals.run()'s sys.path (only cap_harbor/ on sys.path)."""
+    script = HARBOR_DIR / "cap_harbor" / "results.py"
+    probe = (
+        "import importlib.util, os, runpy, sys\n"
+        "if importlib.util.find_spec('cap_harbor') is not None or importlib.util.find_spec('gate') is not None:\n"
+        "    sys.exit('PRECONDITION: cap_harbor or gate already importable')\n"
+        "script, code_dir = sys.argv[1], sys.argv[2]\n"
+        "sys.path.insert(0, os.path.dirname(script))\n"
+        "ns = runpy.run_path(script)\n"
+        "canaries = ns['resolve_canaries'](code_dir, 'suites/calibrated.yaml', ['extract-elf'])\n"
+        "assert isinstance(canaries, set)\n"
+        "if importlib.util.find_spec('gate') is None:\n"
+        "    sys.exit('POSTCONDITION: gate still not importable after resolve_canaries')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(script), str(HARBOR_DIR)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path)},
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr[-1500:]}\nstdout:\n{proc.stdout[-500:]}"
+    assert "No module named" not in proc.stderr

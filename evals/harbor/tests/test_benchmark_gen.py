@@ -1225,8 +1225,8 @@ def test_integrity_private_helper_contracts():
 
 # ---- the Job scripts as cap_kit_evals.run runs them (N-0) ----
 # Only the script's folder is on sys.path (conftest's run_like_job), as in the Jobs, so an import that only works in-process fails here.
-# session_review.py and review.py import pyspark and mlflow at load, which only the Databricks runtime has; their cap_harbor imports
-# run after main() adds --code-dir.
+# session_review.py and review.py import pyspark and mlflow, which only the Databricks runtime has; their cap_harbor imports
+# run after main() adds --code-dir (covered with runtime stubs in test_wheel_entry_paths.py).
 JOB_SCRIPTS = ("benchmark_gen", "draft_change", "integrity", "quality", "results", "session_intake")
 
 

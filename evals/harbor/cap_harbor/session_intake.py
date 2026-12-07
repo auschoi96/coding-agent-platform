@@ -1491,7 +1491,6 @@ def main(argv: list[str] | None = None) -> None:
 
     if not a.table:
         p.error("--table is required when --ingest is not set")
-    import sys
 
     prefix = "dry-run" if a.dry_run else "purged"
     errors: list[Exception] = []
