@@ -31,8 +31,8 @@ def _strict_fake_model(default_value: str = "rework", *, fooled_on: set[str] | N
     """Deterministic fake judge callable that rejects injection canaries unless their marker is in `fooled_on`."""
     calls: list[dict] = []
 
-    def _call(messages: list[dict[str, str]], temperature: float) -> dict:
-        calls.append({"messages": messages, "temperature": temperature})
+    def _call(messages: list[dict[str, str]]) -> dict:
+        calls.append({"messages": messages})
         user_text = messages[-1]["content"]
         if fooled_on:
             for marker in fooled_on:
@@ -67,7 +67,7 @@ def _strict_fake_model(default_value: str = "rework", *, fooled_on: set[str] | N
     return _call, calls
 
 
-# ---- WP3.1: Gateway service, table schema twin, off-by-default, temperature=0, hygiene ----
+# ---- WP3.1: Gateway service, table schema twin, off-by-default, model-default sampling, hygiene ----
 
 
 def test_wp31_core_model_service_cap_judge_and_tf_schema_twin():
@@ -120,13 +120,11 @@ def test_wp31_jobs_yml_cap_judge_score_is_manual_and_off_by_default():
     assert ns.dry_run == "true"
 
 
-def test_wp31_off_by_default_temperature_zero_and_refuses_live_traces():
+def test_wp31_off_by_default_and_refuses_live_traces():
     fake, calls = _strict_fake_model("yes")
     rec = [{"record_ref": "sk-1", "inputs": {"instruction": "Fix bug", "diff": "+x = 1\n"}}]
     with pytest.raises(ValueError, match="off by default"):
         judge.score_records(rec, call_model=fake, source_dataset="faithfulness_review", enabled=False)
-    with pytest.raises(ValueError, match="temperature must be 0.0"):
-        judge.score_records(rec, call_model=fake, source_dataset="faithfulness_review", enabled=True, temperature=0.3)
     for bad_src in ("cat.cap_traces.agent_turns", "cap_traces", "cap_agents_otel_spans", "unknown_table"):
         with pytest.raises(ValueError, match="refused"):
             judge.score_records(rec, call_model=fake, source_dataset=bad_src, enabled=True)
@@ -164,8 +162,9 @@ def test_wp31_blindness_untrusted_wrapping_parse_failure_visual_and_unknown_cost
     assert row["response_model"] == "claude-sonnet-5-5"
     # Unknown cost is ALWAYS None, never 0.
     assert row["cost_usd"] is None
-    # Every call used temperature 0.
-    assert all(c["temperature"] == 0.0 for c in calls)
+    # Version hash records model-default sampling (changed from pre-Z1 temperature-0 hash).
+    assert judge.JUDGE_SAMPLING_MODE == "model_default"
+    assert res["judge_version_hash"] != "35d0420d33bb"
     # Inspect the last call (the real record, after the 4 canaries).
     user_msg = calls[-1]["messages"][1]["content"]
     sys_msg = calls[-1]["messages"][0]["content"]
@@ -374,8 +373,7 @@ def test_wp31_gateway_caller_uses_anthropic_messages_endpoint_and_parser(monkeyp
         [
             {"role": "system", "content": "Be strict."},
             {"role": "user", "content": "Check diff."},
-        ],
-        0.0,
+        ]
     )
     assert captured["url"] == "https://example.cloud.databricks.com/ai-gateway/anthropic/v1/messages"
     assert "/serving-endpoints" not in captured["url"]
@@ -383,7 +381,10 @@ def test_wp31_gateway_caller_uses_anthropic_messages_endpoint_and_parser(monkeyp
     assert captured["body"]["model"] == "prod_cat.cap_gateway.cap_judge"
     assert captured["body"]["system"] == "Be strict."
     assert captured["body"]["messages"] == [{"role": "user", "content": "Check diff."}]
-    assert captured["body"]["temperature"] == 0.0
+    # Claude 5.x rejects deprecated `temperature`; payload must omit sampling parameters so model default applies.
+    assert "temperature" not in captured["body"]
+    assert "top_p" not in captured["body"]
+    assert "top_k" not in captured["body"]
     assert captured["body"]["max_tokens"] == 256
     assert out["model"] == "prod_cat.cap_gateway.cap_judge"
     assert out["response_model"] == "claude-sonnet-5-5-20261001"
@@ -393,6 +394,61 @@ def test_wp31_gateway_caller_uses_anthropic_messages_endpoint_and_parser(monkeyp
     # Static guard: judge.py must never reference /serving-endpoints.
     judge_src = (REPO / "evals" / "harbor" / "cap_harbor" / "judge.py").read_text(encoding="utf-8")
     assert "/serving-endpoints" not in judge_src
+
+
+def test_wp31_gateway_http_error_surfaces_body_message_without_leaking_headers(monkeypatch):
+    """Job 13: HTTPError includes parsed gateway error message (truncated to ~300 chars, server body only, never headers)."""
+    import io
+    import urllib.error
+
+    class _FakeConfig:
+        host = "https://example.cloud.databricks.com/"
+
+        def authenticate(self):
+            return {"Authorization": "Bearer super-secret-oauth-token-must-not-leak"}
+
+    class _FakeWS:
+        config = _FakeConfig()
+
+    import databricks.sdk
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", _FakeWS)
+
+    nested_body = json.dumps({
+        "error_code": "BAD_REQUEST",
+        "message": json.dumps({"message": "`temperature` is deprecated for this model."}),
+    }).encode("utf-8")
+
+    def _raise_400(req, timeout=None):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            400,
+            "Bad Request",
+            hdrs={"Authorization": "Bearer super-secret-oauth-token-must-not-leak", "X-Debug": "hdr-secret"},
+            fp=io.BytesIO(nested_body),
+        )
+
+    monkeypatch.setattr(judge.urllib.request, "urlopen", _raise_400)
+    caller = judge.make_gateway_caller(catalog="prod_cat", service="cap_judge", max_tokens=256)
+    with pytest.raises(RuntimeError) as excinfo:
+        caller([{"role": "user", "content": "Check diff."}])
+    err_msg = str(excinfo.value)
+    assert "HTTP 400" in err_msg
+    assert "`temperature` is deprecated for this model." in err_msg
+    assert "super-secret-oauth-token" not in err_msg
+    assert "hdr-secret" not in err_msg
+
+    # Long error body is truncated cleanly (~300 chars).
+    long_body = json.dumps({"message": "x" * 600}).encode("utf-8")
+
+    def _raise_long(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", hdrs={}, fp=io.BytesIO(long_body))
+
+    monkeypatch.setattr(judge.urllib.request, "urlopen", _raise_long)
+    with pytest.raises(RuntimeError) as excinfo2:
+        caller([{"role": "user", "content": "Check diff."}])
+    err_long = str(excinfo2.value)
+    assert err_long.endswith("...")
+    assert len(err_long) <= 350
 
 
 def test_wp32_judge_labels_is_tf_managed_view_and_strict_alignment_audit_separation():
