@@ -176,16 +176,38 @@ def stage_generation_task(
     return task_dir
 
 
+TRIAL_SECRET_ENV = "CAP_TRIAL_SECRET"
+
+
+@contextlib.contextmanager
+def _scoped_trial_secret_env(trial_secret: str | None):
+    """Temporarily expose `CAP_TRIAL_SECRET` in `os.environ` around one `harbor_job.py` call and restore on exit.
+
+    Keeps the trial secret reference off subprocess argv while ensuring `harbor lint` and post-call state never retain it."""
+    had_key = TRIAL_SECRET_ENV in os.environ
+    prev_val = os.environ.get(TRIAL_SECRET_ENV)
+    if trial_secret:
+        os.environ[TRIAL_SECRET_ENV] = trial_secret
+    try:
+        yield
+    finally:
+        if had_key and prev_val is not None:
+            os.environ[TRIAL_SECRET_ENV] = prev_val
+        else:
+            os.environ.pop(TRIAL_SECRET_ENV, None)
+
+
 def _build_scoped_harbor_cmd(
     *, code_dir: Path, task_dir: Path, agent: str, model: str, scoped_runs_dir: Path,
-    run_id: str, trial_secret: str, trial_client_id: str,
+    run_id: str, trial_client_id: str, trial_secret: str = "",
     developer_settings: str | None = None, policy_tier: str | None = None, policy_tier_kwargs: list[str] | None = None,
     agent_version: str | None = None, image_schema: str | None = None,
 ) -> list[str]:
+    del trial_secret  # Never place trial_secret in subprocess argv; pass via TRIAL_SECRET_ENV (CAP_TRIAL_SECRET).
     cmd = [
         sys.executable, str(code_dir / "harbor_job.py"), "--code-dir", str(code_dir), "--task-path", str(task_dir),
         "--agent", agent, "--model", model, "--attempts", "1", "--n-concurrent", "1", "--no-rerun-excluded",
-        "--shipped-components", "none", "--trial-secret", trial_secret, "--trial-client-id", trial_client_id,
+        "--shipped-components", "none", "--trial-client-id", trial_client_id,
         "--volume", str(scoped_runs_dir), "--run-id", run_id,
     ]
     if agent == "claude-code":
@@ -203,7 +225,7 @@ def _build_scoped_harbor_cmd(
 
 def build_harbor_cmd(
     *, code_dir: Path, task_dir: Path, agent: str, model: str, runs_dir: Path, volume_root: Path,
-    primary_example_id: str, gen_id: str, run_id: str, trial_secret: str, trial_client_id: str,
+    primary_example_id: str, gen_id: str, run_id: str, trial_client_id: str, trial_secret: str = "",
     developer_settings: str | None = None, policy_tier: str | None = None, policy_tier_kwargs: list[str] | None = None,
     agent_version: str | None = None, image_schema: str | None = None,
 ) -> list[str]:
@@ -1084,7 +1106,8 @@ def generate_and_prove(
             gen_cmd = build_harbor_cmd(**common, task_dir=staged, agent="claude-code", run_id=gen_run_id,
                                        developer_settings=developer_settings, policy_tier=policy_tier,
                                        policy_tier_kwargs=policy_tier_kwargs, agent_version=agent_version)
-            gen_res = run_cmd(gen_cmd, code_dir)
+            with _scoped_trial_secret_env(trial_secret):
+                gen_res = run_cmd(gen_cmd, code_dir)
             gen_run_dir = runs_dir / gen_run_id
             verdict, findings, traj_count, exempted = scan_generation_run(gen_run_dir, code_dir, task_slug=task_slug)
             report["gen_integrity"] = {"verdict": verdict, "findings": findings, "exempted": exempted}
@@ -1136,7 +1159,8 @@ def generate_and_prove(
             script_errors: dict[str, str] = {}
             for case, proof_agent, case_task_dir in cases:
                 case_run_id = f"{gen_id}-{case}"
-                res = run_cmd(build_harbor_cmd(**common, task_dir=case_task_dir, agent=proof_agent, run_id=case_run_id), code_dir)
+                with _scoped_trial_secret_env(trial_secret):
+                    res = run_cmd(build_harbor_cmd(**common, task_dir=case_task_dir, agent=proof_agent, run_id=case_run_id), code_dir)
                 case_dir = runs_dir / case_run_id
                 if res.returncode != 0:
                     script_errors[case] = f"harbor {proof_agent} exited {res.returncode}"
@@ -1448,10 +1472,11 @@ def prove_uploaded_task(
             case_run_id = f"{proof_id}-{case}"
             cmd = _build_scoped_harbor_cmd(
                 code_dir=code_dir, task_dir=case_task_dir, agent=proof_agent, model=model,
-                scoped_runs_dir=scoped, run_id=case_run_id, trial_secret=trial_secret,
+                scoped_runs_dir=scoped, run_id=case_run_id,
                 trial_client_id=trial_client_id, image_schema=image_schema,
             )
-            res = run_cmd(cmd, code_dir)
+            with _scoped_trial_secret_env(trial_secret):
+                res = run_cmd(cmd, code_dir)
             case_dir = runs_dir / case_run_id
             if res.returncode != 0:
                 script_errors[case] = f"harbor {proof_agent} exited {res.returncode}"

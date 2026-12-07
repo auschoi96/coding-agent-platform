@@ -966,8 +966,46 @@ def _read_harbor_checksum_from_run(run_dir: Path) -> str | None:
     return None
 
 
-def _default_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+STDERR_TAIL_MAX_BYTES = 2048
+
+
+def _scrub_stderr_tail(
+    stderr: str | None,
+    *,
+    code_dir: Path | None = None,
+    max_bytes: int = STDERR_TAIL_MAX_BYTES,
+) -> str:
+    """Keep the last `max_bytes` UTF-8 bytes of stderr and scrub credentials with the kit's existing scrubber."""
+    raw = (stderr or "").strip()
+    if not raw:
+        return ""
+    if code_dir is not None:
+        code_str = str(Path(code_dir))
+        if code_str not in sys.path:
+            sys.path.insert(0, code_str)
+    from cap_harbor.integrity import redact
+
+    encoded = raw.encode("utf-8", errors="replace")
+    if len(encoded) > max_bytes:
+        tail = encoded[-max_bytes:].decode("utf-8", errors="replace")
+    else:
+        tail = raw
+    return redact(tail)
+
+
+def _default_runner(
+    cmd: list[str],
+    cwd: Path,
+    *,
+    max_stderr_bytes: int = STDERR_TAIL_MAX_BYTES,
+) -> subprocess.CompletedProcess[str]:
+    """Run `harbor_job.py` in-process via `benchmark_gen._default_runner` so Databricks Serverless runtime auth
+    is preserved (matching O-3 `e4026613`), and return a bounded, scrubbed stderr tail (<= 2 KB)."""
+    from cap_harbor import benchmark_gen as bg
+
+    proc = bg._default_runner(cmd, cwd)
+    scrubbed_err = _scrub_stderr_tail(proc.stderr, code_dir=cwd, max_bytes=max_stderr_bytes)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, proc.stdout, scrubbed_err)
 
 
 def run_known_answer_check(
@@ -1059,16 +1097,20 @@ def run_known_answer_check(
                 model=model,
                 scoped_runs_dir=runs_root,
                 run_id=case_run_id,
-                trial_secret=trial_secret,
                 trial_client_id=trial_client_id,
                 image_schema=image_schema,
             )
-            proc = run_cmd(cmd, code_dir)
+            with bg._scoped_trial_secret_env(trial_secret):
+                proc = run_cmd(cmd, code_dir)
             case_dir = runs_root / case_run_id
             err: str | None = None
+            stderr_tail: str | None = None
             reward: float | None = None
             if proc.returncode != 0:
                 err = f"harbor {case.agent} exited {proc.returncode}"
+                tail = _scrub_stderr_tail(proc.stderr, code_dir=code_dir)
+                if tail:
+                    stderr_tail = tail
             elif trial_err := bg._proof_trial_error(case_dir, case.kind):
                 err = trial_err
             else:
@@ -1079,7 +1121,7 @@ def run_known_answer_check(
             if case.kind == "reference":
                 if cs := _read_harbor_checksum_from_run(case_dir):
                     harbor_checksums.add(cs)
-            results.append({
+            case_entry: dict[str, Any] = {
                 "task": case.task_name,
                 "kind": case.kind,
                 "expected": case.expected,
@@ -1088,7 +1130,10 @@ def run_known_answer_check(
                 "reward": reward,
                 "error": err,
                 "run_id": case_run_id,
-            })
+            }
+            if stderr_tail:
+                case_entry["stderr_tail"] = stderr_tail
+            results.append(case_entry)
 
     # Prefer Harbor's own suite_digest when reference runs produced Harbor task_checksums (byte-identical to results.py).
     final_digest = (
@@ -1153,6 +1198,10 @@ def main(argv: list[str] | None = None) -> None:
         suite_digest_override=a.suite_digest.strip() or None,
         dry_run=dry,
     )
+    cases_summary = [
+        {"task": r.get("task"), "kind": r.get("kind"), "error": r.get("error")}
+        for r in (report.get("results") or [])
+    ]
     print(json.dumps({
         "check_id": report.get("check_id") or a.check_id,
         "job_run_id": report.get("job_run_id"),
@@ -1165,6 +1214,8 @@ def main(argv: list[str] | None = None) -> None:
         "fp": report.get("fp"),
         "known_good": report.get("known_good"),
         "fn": report.get("fn"),
+        "errors": report.get("errors", 0),
+        "cases": cases_summary,
         "excluded_count": len(report.get("excluded") or []),
         "report_path": report.get("report_path"),
     }, sort_keys=True))

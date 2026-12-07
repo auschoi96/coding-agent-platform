@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 
 import gate
+import pytest
 from cap_harbor import known_answer as ka
 
 HARBOR_DIR = Path(__file__).resolve().parent.parent
@@ -465,3 +466,269 @@ def test_gate_known_answer_is_strictly_report_only_and_fails_open_to_none(monkey
     )
     assert r_corrupt["verdict"] == r_base["verdict"]
     assert r_corrupt["card"]["card.known_answer"] == "none"
+
+
+# ---- Job 22: F2 known-answer diagnostics, 2KB scrubbed stderr tail, env trial secret, and in-process runner ----
+
+
+def test_job22_main_prints_errors_and_case_structural_summary(tmp_path: Path, monkeypatch, capsys):
+    """main() prints `errors` and each case's structural `task`/`kind`/`error` (never raw stderr dumps)."""
+    code_dir = tmp_path / "harbor"
+    task_dir = code_dir / "tasks" / "t-smoke"
+    solve_sh = (
+        "#!/bin/bash\n"
+        "cat > /app/mod.py <<'PY'\n"
+        "def f(x):\n"
+        "    return x + 1\n"
+        "PY\n"
+    )
+    _make_heredoc_task(task_dir, solve_sh=solve_sh)
+    (code_dir / "suites").mkdir(parents=True, exist_ok=True)
+    (code_dir / "suites" / "smoke.yaml").write_text("tasks:\n  - path: tasks/t-smoke\n", encoding="utf-8")
+    vol = tmp_path / "harbor_runs"
+    vol.mkdir()
+
+    secret_tok = "dapi0123456789abcdef0123456789ab"
+
+    def failing_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            "",
+            f"ValueError: default auth failed with Authorization: Bearer {secret_tok}\n",
+        )
+
+    monkeypatch.setattr(ka, "_default_runner", failing_runner)
+    ka.main([
+        "--code-dir", str(code_dir),
+        "--volume", str(vol),
+        "--suite", "suites/smoke.yaml",
+        "--check-id", "job-2201",
+        "--trial-secret", "cat.cap_secrets.cap_trial_oauth",
+        "--trial-client-id", "sp-trial-id",
+    ])
+    out = json.loads(capsys.readouterr().out)
+    assert out["errors"] == len(out["cases"]) and out["errors"] >= 2
+    assert all(set(c) == {"task", "kind", "error"} for c in out["cases"])
+    assert all(c["error"] and "exited 1" in c["error"] for c in out["cases"])
+    assert secret_tok not in json.dumps(out)
+
+    # Full report.json keeps bounded scrubbed stderr_tail per failed case with zero raw secrets.
+    report_doc = json.loads(Path(out["report_path"]).read_text(encoding="utf-8"))
+    assert report_doc["errors"] == out["errors"]
+    assert all("stderr_tail" in r and "ValueError: default auth failed" in r["stderr_tail"] for r in report_doc["results"])
+    assert secret_tok not in Path(out["report_path"]).read_text(encoding="utf-8")
+
+
+def test_job22_stderr_tail_bounds_2kb_scrubs_secrets_and_preserves_ordinary_code(tmp_path: Path):
+    """_scrub_stderr_tail caps to <= 2 KB tail, scrubs real tokens, and has zero false positives on ordinary code (12-05 rule)."""
+    prefix = "HEAD-MARKER-MUST-DROP " + ("noise-head-" * 300)  # > 3 KB prefix whose head must be dropped
+    ordinary_code = (
+        "Traceback (most recent call last):\n"
+        '  File "/app/stats.py", line 12, in median\n'
+        "    def median(xs: list[float]) -> float:\n"
+        "        ys = sorted(xs)\n"
+        "        return ys[len(ys) // 2]\n"
+        "AssertionError: expected 3.0, got 2\n"
+        "ValueError: default auth: runtime: 'NoneType' object has no attribute 'parent_header'\n"
+    )
+    secrets_block = (
+        "dapi0123456789abcdef0123456789ab "
+        "dose0123456789abcdef0123456789ab "
+        "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.payload "
+        "sk-ant-abcdef0123456789abcdef0123 "
+        "ghp_0123456789abcdefghij0123456789 "
+        "password=super_secret_pw_99\n"
+    )
+    raw = prefix + "\n" + ordinary_code + secrets_block
+    tail = ka._scrub_stderr_tail(raw, max_bytes=ka.STDERR_TAIL_MAX_BYTES)
+    assert len(tail.encode("utf-8")) <= ka.STDERR_TAIL_MAX_BYTES
+    assert "HEAD-MARKER-MUST-DROP" not in tail
+    # Real secrets redacted.
+    for leaked in ("dapi0123456789abcdef", "dose0123456789abcdef", "eyJhbGciOiJSUzI1Ni", "sk-ant-abcdef", "ghp_0123456789", "super_secret_pw_99"):
+        assert leaked not in tail
+    assert "<redacted>" in tail
+    # False-positive guard: ordinary Python code and traceback survive verbatim.
+    for keep in (
+        "def median(xs: list[float]) -> float:",
+        "return ys[len(ys) // 2]",
+        "AssertionError: expected 3.0, got 2",
+        "ValueError: default auth: runtime: 'NoneType' object has no attribute 'parent_header'",
+    ):
+        assert keep in tail
+
+
+def test_job22_trial_secret_passed_via_env_never_argv_for_both_callers(tmp_path: Path, monkeypatch, capsys):
+    """SECURITY: neither benchmark_gen nor known_answer puts --trial-secret on subprocess argv; harbor_job reads CAP_TRIAL_SECRET."""
+    import os
+    import harbor_job
+    from cap_harbor import benchmark_gen as bg
+
+    secret_ref = "cat.cap_secrets.cap_trial_oauth_unique_99"
+    # 1. _build_scoped_harbor_cmd and build_harbor_cmd never include --trial-secret or the secret ref in argv.
+    cmd1 = bg._build_scoped_harbor_cmd(
+        code_dir=HARBOR_DIR,
+        task_dir=tmp_path / "t",
+        agent="oracle",
+        model="anthropic/unused",
+        scoped_runs_dir=tmp_path / "runs",
+        run_id="r1",
+        trial_secret=secret_ref,
+        trial_client_id="sp-trial",
+    )
+    assert "--trial-secret" not in cmd1
+    assert all(secret_ref not in arg for arg in cmd1)
+
+    vol_bg = tmp_path / "benchmark_sessions"
+    (vol_bg / "ex-1" / "generated" / "gen-1" / "runs").mkdir(parents=True)
+    cmd2 = bg.build_harbor_cmd(
+        code_dir=HARBOR_DIR,
+        task_dir=tmp_path / "t",
+        agent="oracle",
+        model="anthropic/unused",
+        runs_dir=vol_bg / "ex-1" / "generated" / "gen-1" / "runs",
+        volume_root=vol_bg,
+        primary_example_id="ex-1",
+        gen_id="gen-1",
+        run_id="gen-1-good",
+        trial_secret=secret_ref,
+        trial_client_id="sp-trial",
+    )
+    assert "--trial-secret" not in cmd2
+    assert all(secret_ref not in arg for arg in cmd2)
+
+    # 2. CAP_TRIAL_SECRET is NEVER in HARBOR_ENV_ALLOWLIST (so Harbor/Sandboxes never see it).
+    assert harbor_job.TRIAL_SECRET_ENV == "CAP_TRIAL_SECRET"
+    assert harbor_job.TRIAL_SECRET_ENV not in harbor_job.HARBOR_ENV_ALLOWLIST
+    env_out = harbor_job.build_harbor_env(
+        "https://example.invalid",
+        "sp-trial",
+        tmp_path / "secret",
+        str(HARBOR_DIR),
+        host_env={"PATH": "/usr/bin", "CAP_TRIAL_SECRET": secret_ref},
+    )
+    assert "CAP_TRIAL_SECRET" not in env_out
+    assert secret_ref not in "\n".join(env_out.values())
+
+    # 3. known_answer.run_known_answer_check passes CAP_TRIAL_SECRET via env, never argv, and restores env afterward.
+    code_dir = tmp_path / "harbor"
+    _make_heredoc_task(
+        code_dir / "tasks" / "t1",
+        solve_sh="#!/bin/bash\ncat > /app/a.py <<'PY'\ndef g():\n    return 1\nPY\n",
+    )
+    (code_dir / "suites").mkdir(parents=True, exist_ok=True)
+    (code_dir / "suites" / "s.yaml").write_text("tasks:\n  - path: tasks/t1\n", encoding="utf-8")
+    vol_ka = tmp_path / "harbor_runs"
+    vol_ka.mkdir()
+
+    seen_env_secrets: list[str | None] = []
+    seen_cmds: list[list[str]] = []
+
+    def spy_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        seen_env_secrets.append(os.environ.get("CAP_TRIAL_SECRET"))
+        return subprocess.CompletedProcess(cmd, 1, "", "err")
+
+    monkeypatch.delenv("CAP_TRIAL_SECRET", raising=False)
+    ka.run_known_answer_check(
+        code_dir=code_dir,
+        volume_root=vol_ka,
+        suite="suites/s.yaml",
+        check_id="job-2202",
+        trial_secret=secret_ref,
+        trial_client_id="sp-trial",
+        runner=spy_runner,
+    )
+    assert seen_cmds and all("--trial-secret" not in c and all(secret_ref not in a for a in c) for c in seen_cmds)
+    assert seen_env_secrets == [secret_ref] * len(seen_cmds)
+    assert "CAP_TRIAL_SECRET" not in os.environ
+
+    # 3b. benchmark_gen.prove_uploaded_task also passes CAP_TRIAL_SECRET via env, never argv, and restores env afterward.
+    bg_vol = tmp_path / "bg_vol"
+    bg_vol.mkdir()
+    bg_cmds: list[list[str]] = []
+    bg_envs: list[str | None] = []
+
+    def bg_spy_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if any("harbor_job.py" in part for part in cmd):
+            bg_cmds.append(list(cmd))
+            bg_envs.append(os.environ.get("CAP_TRIAL_SECRET"))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    bg.prove_uploaded_task(
+        volume_root=bg_vol,
+        code_dir=HARBOR_DIR,
+        task_dir=HARBOR_DIR / "tasks" / "cap-fix-median",
+        proof_id="proof-job22-env",
+        task_slug="cap-fix-median",
+        model="anthropic/unused",
+        trial_secret=secret_ref,
+        trial_client_id="sp-trial",
+        runner=bg_spy_runner,
+    )
+    assert bg_cmds and all("--trial-secret" not in c and all(secret_ref not in a for a in c) for c in bg_cmds)
+    assert bg_envs == [secret_ref] * len(bg_cmds)
+    assert "CAP_TRIAL_SECRET" not in os.environ
+
+    # 4. harbor_job.main() reads CAP_TRIAL_SECRET from env when --trial-secret is absent from argv,
+    #    and errors when BOTH --trial-secret and CAP_TRIAL_SECRET are missing.
+    monkeypatch.setenv("CAP_TRIAL_SECRET", secret_ref)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "harbor_job.py",
+            "--code-dir", str(HARBOR_DIR),
+            "--task-path", str(tmp_path / "missing-dir-triggers-post-secret-check"),
+            "--agent", "oracle",
+            "--model", "anthropic/unused",
+            "--trial-client-id", "sp-trial",
+            "--volume", str(tmp_path),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc_with_env:
+        harbor_job.main()
+    assert exc_with_env.value.code == 2
+    err_with_env_line = capsys.readouterr().err.strip().splitlines()[-1]
+    assert "--task-path" in err_with_env_line and "--trial-secret" not in err_with_env_line
+
+    monkeypatch.delenv("CAP_TRIAL_SECRET", raising=False)
+    with pytest.raises(SystemExit) as exc_no_env:
+        harbor_job.main()
+    assert exc_no_env.value.code == 2
+    err_no_env_line = capsys.readouterr().err.strip().splitlines()[-1]
+    assert "CAP_TRIAL_SECRET" in err_no_env_line and "--trial-secret" in err_no_env_line
+
+
+def test_job22_known_answer_default_runner_runs_harbor_job_in_process_and_scrubs_stderr(tmp_path: Path, monkeypatch):
+    """Job 22(c) root cause fix: known_answer._default_runner runs harbor_job.py in-process (never subprocess.run)
+    so Serverless runtime auth is preserved, and returns a bounded scrubbed stderr tail."""
+    import os
+    import sys
+
+    script = tmp_path / "harbor_job.py"
+    token = "dapi9876543210fedcba9876543210fe"
+    script.write_text(
+        "import os, sys\n"
+        "assert os.environ.get('CAP_TRIAL_SECRET') == 'cat.cap_secrets.trial'\n"
+        "assert '--trial-secret' not in sys.argv\n"
+        f"print('x' * 3000 + ' Traceback: File /app/m.py Bearer {token}', file=sys.stderr)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+
+    def _forbid_subprocess(*args, **kwargs):
+        raise AssertionError("known_answer._default_runner must run harbor_job.py in-process, not via subprocess.run")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+    from cap_harbor import benchmark_gen as bg
+
+    with bg._scoped_trial_secret_env("cat.cap_secrets.trial"):
+        proc = ka._default_runner([sys.executable, str(script), "--agent", "oracle"], tmp_path)
+
+    assert proc.returncode == 1
+    assert len(proc.stderr.encode("utf-8")) <= ka.STDERR_TAIL_MAX_BYTES
+    assert "Traceback: File /app/m.py" in proc.stderr
+    assert token not in proc.stderr
+    assert "<redacted>" in proc.stderr
+    assert "CAP_TRIAL_SECRET" not in os.environ
+

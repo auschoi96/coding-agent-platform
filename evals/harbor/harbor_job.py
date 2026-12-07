@@ -25,6 +25,10 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
 
 HARBOR = [sys.executable, "-c", "from harbor.cli.main import app; app()"]
+# Environment variable carrying the trial secret reference when invoked by a parent helper
+# (known_answer.py, benchmark_gen.py) so secrets never appear in subprocess argv.
+# Intentionally EXCLUDED from HARBOR_ENV_ALLOWLIST so Harbor and Sandboxes never see it.
+TRIAL_SECRET_ENV = "CAP_TRIAL_SECRET"
 
 # Only non-secret host environment keys Harbor, Python, git and TLS need. Never pass **os.environ: Databricks Serverless
 # carries GRPC_GATEWAY_TOKEN and PYSPARK_GATEWAY_SECRET, and Harbor resolves ${VAR} in task [environment|verifier] env
@@ -1082,7 +1086,9 @@ def main() -> int:
                                                  "(policies/codex/<env>/model-catalog.json); required for codex trials")
     p.add_argument("--codex-config", help="Optional path to the environment's rendered Codex config.toml on the clients volume "
                                           "(policies/codex/<env>/config.toml); installed at /etc/codex/config.toml when present")
-    p.add_argument("--trial-secret", required=True, help="Full name of the UC secret with cap-trial's OAuth secret: trials' Sandboxes are created as cap-trial")
+    p.add_argument("--trial-secret", default="",
+                   help=f"Full name of the UC secret with cap-trial's OAuth secret (or set {TRIAL_SECRET_ENV} env var): "
+                        "trials' Sandboxes are created as cap-trial")
     p.add_argument("--trial-client-id", required=True, help="cap-trial's application ID")
     p.add_argument("--policy-tier", help="Directory of the kit policy tier (Claude Code drop-ins or Codex requirements.toml), installed unless the variant drops it")
     p.add_argument("--policy-tier-kwarg", action="append", default=[], help="Agent kwarg key=value that the policy tier needs (repeatable; dropped with it)")
@@ -1126,6 +1132,10 @@ def main() -> int:
     p.add_argument("--guard-false-alarm-rate", default="", help="E6 planner guard false-alarm rate (omitted if not computed)")
     p.add_argument("--guard-catch-15pt", default="", help="E6 planner 15-pt guard detection rate (omitted if not computed)")
     a = p.parse_args()
+    if not a.trial_secret:
+        a.trial_secret = os.environ.get(TRIAL_SECRET_ENV, "").strip()
+    if not a.trial_secret:
+        p.error(f"--trial-secret or {TRIAL_SECRET_ENV} environment variable is required")
     if a.agent == "terminus-2":
         # terminus-2 calls models from Harbor's process through litellm, which reads OPENAI_API_KEY (cap-eval's token) from os.environ.
         # Harbor resolves ${VAR} in task [environment|verifier] env from os.environ and exports it into the Sandbox, so keeping
