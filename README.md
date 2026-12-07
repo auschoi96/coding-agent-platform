@@ -44,7 +44,7 @@ Shows a dry-run change plan broken down into access grants, developer-facing inp
 detail for people who want it: what the install creates and runs, the scope of what's built, and the components. They are exact, and
 the pages above point here.
 
-A reusable template that gives an enterprise the coding-agent experience Databricks gives its own engineers through Isaac, for any harness, governed end to end on Databricks.
+A reusable template that gives an enterprise the coding-agent experience Databricks gives its own engineers, for any harness, governed end to end on Databricks.
 
 ### The install and the day-2 loop, in technical detail
 - **Admins — workspace-first install (primary path, recommended):** the walkthrough, with what you'll see at each step, is in [`docs/start-here.md`](docs/start-here.md). The install needs no laptop terminal and no local Terraform, and no person ever sees a secret. Measured on a fresh test workspace: **17.6 min** from the notebook's import to the live Unity Gateway config, previews already on from an earlier run (about 7 min of it a non-kit detour), with all seven human actions done by **22.9 min** (`docs/evidence/m17-cleanroom-4a.md`). What it creates and runs, from `ops/bootstrap.py` (the notebook does only the steps that need a workspace, metastore or account admin):
@@ -86,7 +86,7 @@ A reusable template that gives an enterprise the coding-agent experience Databri
 - **Telemetry stays in Databricks:** vendor telemetry is off in the kit's tools (Harbor's PostHog, Codex analytics and feedback); the equivalent goes to MLflow and Unity Catalog.
 
 ## Not built yet
-- Cloud sessions and automations (the Isaac Web counterpart on Databricks Sandbox hosts; gaps 42 to 44).
+- Cloud sessions and automations (remote web-hosted sessions on Databricks Sandbox hosts; gaps 42 to 44).
 - Publishing skills to Unity Catalog in the kit's own workspace (gap 41), and skills on MDM machines (gap 62).
 - The full list, with what the kit does in the meantime: `docs/gaps.md`.
 

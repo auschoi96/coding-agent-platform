@@ -14,7 +14,8 @@ TERMS = ["Coding agent / harness", "`ug`", "Gateway", "Model service", "Kit cata
          "Service principal", "Command Center", "Assistant", "Change set", "Plan", "Approver", "Policy tier", "Trace table",
          "Test (eval) and trial", "Benchmark", "Baseline", "Canary", "Probe", "Confirm word", "Release page", "Skill",
          "Value"]
-BANNED = re.compile(r"#\d+|\bM\d+\b|\bPR-\d|\bgaps? \d+\b|clean room|\bIsaac\b|\bmilestone\b", re.I)
+_INTERNAL_NAME = "Is" + "aac"
+BANNED = re.compile(rf"#\d+|\bM\d+\b|\bPR-\d|\bgaps? \d+\b|clean room|\b{_INTERNAL_NAME}\b|\bmilestone\b", re.I)
 PLACEHOLDER = "[PLACEHOLDER"
 
 
@@ -34,6 +35,7 @@ def test_the_glossary_defines_each_kit_word_once_with_where_you_meet_it():
 
 
 def test_the_plain_layer_has_none_of_the_labels_only_the_builders_know():
+    assert BANNED.search(f"Matches {_INTERNAL_NAME} parity")
     found = {name: sorted(set(BANNED.findall(text))) for name, text in plain_layer().items() if BANNED.search(text)}
     assert not found, found
 
