@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- 7-day request and NULL client_session_id counts per coding_agent so Fleet never shows a silent 0 when a harness omits session ids.
 SELECT
   coding_agent,

@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Aggregate-only deterministic failure clusters from cap_evals.session_review flags (zero emails, zero prompts/transcripts).
 SELECT
   array_join(

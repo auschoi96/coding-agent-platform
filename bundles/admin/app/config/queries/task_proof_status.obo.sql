@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Per-(task_name, task_checksum) proof status from recorded oracle and nop runs in cap_evals.harbor_trials.
 -- A task checksum is proven only when an oracle trial passed (reward >= 1.0) and a nop trial failed (reward <= 0.0).
 SELECT

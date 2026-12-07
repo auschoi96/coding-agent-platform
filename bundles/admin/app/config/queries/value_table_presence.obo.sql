@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Presence check for optional cap_evals tables and cap_obs.ci_runs.change_id so Value.tsx gates autoStart instead of guessing from 'Query execution failed'.
 SELECT table_name
 FROM IDENTIFIER(:catalog || '.information_schema.tables')

@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Kit service-principal secrets, as recorded at mint time by the admin (cap_obs.secret_expiry; never holds a secret value).
 SELECT principal_name, application_id, secret_id, expire_time, checked_at,
   datediff(DAY, current_timestamp(), expire_time) AS days_left,

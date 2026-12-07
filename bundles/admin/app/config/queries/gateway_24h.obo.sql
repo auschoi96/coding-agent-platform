@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Gateway requests in the last 24 hours (cap_obs.gateway_requests, about 25 minutes behind). The kit's success rate counts 2xx as
 -- success and leaves 403 and 429 out (bundles/telemetry/README.md).
 SELECT count(*) AS requests,

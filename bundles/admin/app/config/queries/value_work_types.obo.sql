@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Recent harbor_gate_results for value suites only (suite_role = 'value', up to 10 points per suite for sparklines)
 -- joined to harbor_trials latency (limited to selected run_ids). Excludes guard, diagnostic, targeted, unlabelled,
 -- and any value row from an incomplete measurement group (complete_groups also excludes partial-launch groups without

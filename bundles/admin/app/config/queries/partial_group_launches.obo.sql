@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Optional approver / obs-reader lookup for partial measurement-group launch cancellations.
 -- Queried separately from gate_results.obo.sql so eval_readers without SELECT on cap_obs.app_actions_v1
 -- fail soft without breaking Evals.

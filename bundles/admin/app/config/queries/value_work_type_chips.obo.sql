@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Active own-work work_type tags per suite_slug from cap_evals.benchmark_examples (approver-only; Value panel b degrades gracefully if unreadable).
 SELECT
   regexp_replace(regexp_replace(suite_goal, '^suites/', ''), '\\.ya?ml$', '') AS suite_slug,

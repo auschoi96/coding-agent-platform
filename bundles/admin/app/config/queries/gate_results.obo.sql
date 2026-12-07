@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 SELECT run_id, harness, model, variant, suite, trigger, verdict, reasons, mde, pass_at_1, baseline_pass_at_1, delta,
   ci_low, ci_high, tasks, stable_tasks_broken, valid_trials,
   excluded_trials, est_list_cost_per_success, gated_at,

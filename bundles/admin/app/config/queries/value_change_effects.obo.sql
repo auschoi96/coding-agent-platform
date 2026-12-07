@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- @param env STRING = dev
 -- Last 10 successful deploys/applies from cap_obs.ci_runs (grouped per (workflow, run_id), bounded to 90 days),
 -- strictly linked on ci_runs.change_id = change_approvals_v1.change_id (for :env) and verdict_id = harbor_gate_results.run_id,

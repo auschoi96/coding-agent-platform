@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Server-side all-time counts of gated runs excluded from the Value page (latest row per run_id):
 --   unlabelled_runs: runs missing card.suite_role ("before suite roles")
 --   guard_or_diagnostic_runs: runs whose card.suite_role is guard, diagnostic, or targeted

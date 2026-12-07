@@ -1,4 +1,4 @@
--- @param catalog STRING = austin_choi_coding_agent_sandbox
+-- @param catalog STRING
 -- Unbiased sampled session outcomes (cap_evals.session_review) joined to cap_obs.agent_session_costs.
 -- Kept separate from value_change_effects so a fresh workspace without session_review degrades gracefully.
 WITH reviews AS (
