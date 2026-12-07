@@ -975,7 +975,10 @@ def _scrub_stderr_tail(
     code_dir: Path | None = None,
     max_bytes: int = STDERR_TAIL_MAX_BYTES,
 ) -> str:
-    """Keep the last `max_bytes` UTF-8 bytes of stderr and scrub credentials with the kit's existing scrubber."""
+    """Scrub credentials across the full stderr first, then keep the last `max_bytes` UTF-8 bytes.
+
+    Redacting before slicing guarantees a secret straddling the 2 KB boundary can never leave an unredacted tail fragment.
+    """
     raw = (stderr or "").strip()
     if not raw:
         return ""
@@ -985,12 +988,11 @@ def _scrub_stderr_tail(
             sys.path.insert(0, code_str)
     from cap_harbor.integrity import redact
 
-    encoded = raw.encode("utf-8", errors="replace")
+    scrubbed = redact(raw)
+    encoded = scrubbed.encode("utf-8", errors="replace")
     if len(encoded) > max_bytes:
-        tail = encoded[-max_bytes:].decode("utf-8", errors="replace")
-    else:
-        tail = raw
-    return redact(tail)
+        return encoded[-max_bytes:].decode("utf-8", errors="ignore")
+    return scrubbed
 
 
 def _default_runner(

@@ -557,6 +557,15 @@ def test_job22_stderr_tail_bounds_2kb_scrubs_secrets_and_preserves_ordinary_code
     ):
         assert keep in tail
 
+    # MF-KA1: a secret straddling the 2 KB cut boundary must be redacted BEFORE slicing, never leaking a tail fragment.
+    straddle_token = "dapi0123456789abcdef0123456789ab"
+    straddle_raw = ("x" * 3000) + f"token {straddle_token}\n" + ("y" * 2028)
+    straddle_tail = ka._scrub_stderr_tail(straddle_raw, max_bytes=ka.STDERR_TAIL_MAX_BYTES)
+    assert len(straddle_tail.encode("utf-8")) <= ka.STDERR_TAIL_MAX_BYTES
+    assert "def0123456789ab" not in straddle_tail
+    assert "0123456789ab" not in straddle_tail
+    assert "<redacted>" in straddle_tail
+
 
 def test_job22_trial_secret_passed_via_env_never_argv_for_both_callers(tmp_path: Path, monkeypatch, capsys):
     """SECURITY: neither benchmark_gen nor known_answer puts --trial-secret on subprocess argv; harbor_job reads CAP_TRIAL_SECRET."""
