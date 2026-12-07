@@ -3037,7 +3037,7 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
   });
 
   it('Release Z item 1: list_eval_runs and get_gate_verdict return null effect figures and include cardIncompleteKinds + cardWorse on Incomplete rows, while keeping Safe rows intact', async () => {
-    const NULL_CELL = null as unknown as string;
+    const NULL_CELL: string = null as never;
     const { deps } = makeDeps({
       runSql: vi.fn<AssistantToolDeps['runSql']>((statement, params) => {
         const target = `${statement} ${params?.tbl ?? ''}`;
