@@ -125,6 +125,21 @@ def test_part_b_t7_t8_t9_t11_t12_and_anchor_oc():
     assert by_k[20] > by_k[5] + 0.08
 
 
-def test_part_b_cli_grid_validation():
+def test_part_b_cli_grid_validation(monkeypatch):
     with pytest.raises(ValueError, match="invalid grid"):
         sims.run_suite(grid="bogus")
+
+    # Dirty tree must record "dirty" (never silently name the parent commit SHA).
+    monkeypatch.setattr(sims.subprocess, "check_output", lambda cmd, **kw: " M evals/harbor/tests/part_b_sims.py\n")
+    assert sims._git_provenance() == ("dirty", "dirty")
+
+    # Clean tree records both commit SHA and tree SHA.
+    def _clean_git(cmd, **kw):
+        if "status" in cmd:
+            return ""
+        if "HEAD^{tree}" in cmd:
+            return "b" * 40 + "\n"
+        return "a" * 40 + "\n"
+
+    monkeypatch.setattr(sims.subprocess, "check_output", _clean_git)
+    assert sims._git_provenance() == ("a" * 40, "b" * 40)

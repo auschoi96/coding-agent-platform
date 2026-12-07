@@ -184,11 +184,14 @@ def _eval_better_and_interval(
 ) -> tuple[bool, dict[str, Any]]:
     """Run shipped `gate.ladder` / `gate.interval` to evaluate Better and the 95% interval.
 
-    Mathematically, `gate.ladder` can only set `better=True` when `sum(d.values()) > 0`
-    (`ci_low > 0` or AM-GM `theta_lo > 0`). On `sum(d) > 0`, calling `gate.ladder` with
-    `compute_p_when_nonnegative=False` is exact and takes ~35 us. On `sum(d) <= 0`, when
-    `skip_signflip` is available on `gate.ladder` we pass `skip_signflip=True`; otherwise we call
-    shipped `gate.interval` (and call full `gate.ladder` on `audit_full_ladder=True` draws to
+    CONTRACT: Callers may read ONLY `better`, the 95% interval (`card["stats"]`), and
+    Better-claim group approval from the returned `card` — never `rung == "worse"`,
+    `signflip_p`, or non-Better rungs. Mathematically, `gate.ladder` can only set
+    `better=True` when `sum(d.values()) > 0` (`ci_low > 0` or AM-GM `theta_lo > 0`).
+    On `sum(d) > 0`, calling `gate.ladder` with `compute_p_when_nonnegative=False` is
+    exact for Better and takes ~35 us. On `sum(d) <= 0`, when `skip_signflip` is
+    available on `gate.ladder` we pass `skip_signflip=True`; otherwise we call shipped
+    `gate.interval` (and call full `gate.ladder` on `audit_full_ladder=True` draws to
     verify `better is False` directly).
     """
     vals = list(d.values())
@@ -820,18 +823,32 @@ def simulate_anchor_false_broken(
     }
 
 
+def _git_provenance(repo_dir: Path = HARBOR_DIR) -> tuple[str, str]:
+    """Return `(git_commit, git_tree)` for a clean tree, or `('dirty', 'dirty')` if uncommitted edits exist."""
+    try:
+        status = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "status", "--porcelain"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        if status:
+            return "dirty", "dirty"
+        commit = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        tree = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD^{tree}"], text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        return commit, tree
+    except Exception:
+        return "unknown", "unknown"
+
+
 def run_suite(*, grid: str = "quick", master_seed: str = DEFAULT_MASTER_SEED) -> dict[str, Any]:
     """Execute the full Part B simulation suite for `grid` ('quick' = 2,000, 'full' = 10,000)."""
     if grid not in ("quick", "full"):
         raise ValueError(f"invalid grid {grid!r}: expected 'quick' or 'full'")
     runs = QUICK_RUNS if grid == "quick" else FULL_RUNS
     t0 = time.monotonic()
-    try:
-        git_sha = subprocess.check_output(
-            ["git", "-C", str(HARBOR_DIR), "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
-        ).strip()
-    except Exception:
-        git_sha = "unknown"
+    git_sha, git_tree = _git_provenance(HARBOR_DIR)
 
     report: dict[str, Any] = {
         "schema": "cap_part_b_sims_v1",
@@ -839,6 +856,7 @@ def run_suite(*, grid: str = "quick", master_seed: str = DEFAULT_MASTER_SEED) ->
         "runs_per_cell": runs,
         "master_seed": master_seed,
         "git_commit": git_sha,
+        "git_tree": git_tree,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "results": {
             "T1": simulate_t1_null_control(runs=runs, master_seed=master_seed),
