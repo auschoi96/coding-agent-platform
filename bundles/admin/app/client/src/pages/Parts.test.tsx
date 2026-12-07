@@ -826,7 +826,7 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
       fallbackModel: 'system.ai.databricks-claude-sonnet-5',
       acknowledgedFallbackCompatibility: true,
       addToExtraModelServices: true,
-      addToClaudeModels: true,
+      addToClaudeModels: false,
       addToCodexModels: false,
     });
     expect(dom.container.textContent).toContain('Confirm & Draft');

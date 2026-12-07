@@ -3092,7 +3092,11 @@ export async function prepareAddModelServiceDraft(opts: {
 
   const changeId = opts.changeId as string;
   const fallbackNote = evaluated.payload.fallback_model ? ` (fallback ${evaluated.payload.fallback_model})` : '';
-  const summary = `Add org model service '${evaluated.payload.service_name}' (${evaluated.payload.primary_model}${fallbackNote}) in change set '${changeId}'`;
+  const evalOnlyNote =
+    !evaluated.payload.add_to_claude_models && !evaluated.payload.add_to_codex_models
+      ? " — eval-only: not in developers' model picker"
+      : '';
+  const summary = `Add org model service '${evaluated.payload.service_name}' (${evaluated.payload.primary_model}${fallbackNote}${evalOnlyNote}) in change set '${changeId}'`;
 
   return {
     changeId,

@@ -61,6 +61,7 @@ function matchesFilterTab(c: ChangeSummary, tab: ChangeFilterTab): boolean {
       c.status === 'approved_older' ||
       c.status === 'not_approvable' ||
       c.status === 'approval_expired' ||
+      c.status === 'failed' ||
       c.status === 'unreadable'
     );
   }

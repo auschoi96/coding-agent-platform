@@ -252,6 +252,12 @@ describe('AddModelServiceForm v3 dropdown & destination resolution', () => {
       await Promise.resolve();
     });
 
+    expect(root.textContent).toContain(
+      "Leave unticked to measure it in evals without adding it to developers' model picker."
+    );
+    expect(root.textContent).toContain('Anyone in model_service_users can still call it by its full name.');
+    expect(root.textContent).toContain("eval-only: not in developers' model picker");
+
     const previewCall = fetchCalls.find((c) => c.url === '/api/cc/draft/quick-preview');
     expect(previewCall).toBeDefined();
     const previewBody = typeof previewCall!.init?.body === 'string' ? previewCall!.init.body : '{}';
@@ -261,6 +267,8 @@ describe('AddModelServiceForm v3 dropdown & destination resolution', () => {
       primaryModel: 'system.ai.databricks-claude-opus-5-5',
       fallbackModel: 'system.ai.databricks-claude-sonnet-5-5',
       acknowledgedFallbackCompatibility: true,
+      addToClaudeModels: false,
+      addToCodexModels: false,
     });
     expect(onSigned).toHaveBeenCalledTimes(1);
   });

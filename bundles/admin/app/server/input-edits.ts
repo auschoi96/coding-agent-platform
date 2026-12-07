@@ -179,6 +179,8 @@ export const OVERLAY_SERVICE_KEY_RE = /^[a-z][a-z0-9_]{1,62}$/;
 export const SYSTEM_AI_MODEL_RE = /^system\.ai\.[a-zA-Z0-9._-]+$/;
 export const EMBEDDING_MODEL_RE = /(?:^|[._-])(?:bge|gte|embed|embedding|embeddings|rerank|reranker)(?:[._-]|$)/i;
 export const ALL_DEVELOPERS_MODEL_WARNING = 'Every developer gets this model.';
+export const EVAL_ONLY_MODEL_PICKER_NOTICE =
+  "eval-only: not in developers' model picker (anyone in model_service_users can still call it by its full name).";
 export const RULE_204_FALLBACK_WARNING =
   'Every fallback must accept every client parameter the primary gets, including adaptive thinking — verify on system.ai before relying on it.';
 export const GAP_71_INSTALLER_NOTICE =
@@ -5934,6 +5936,9 @@ export function buildAddModelServiceOps(
   const warnings: string[] = [];
   if ((!payload.pilot_principals || payload.pilot_principals.length === 0) && payload.add_to_extra_model_services) {
     warnings.push(ALL_DEVELOPERS_MODEL_WARNING);
+  }
+  if (!payload.add_to_claude_models && !payload.add_to_codex_models) {
+    warnings.push(EVAL_ONLY_MODEL_PICKER_NOTICE);
   }
   if (payload.fallback_model) {
     warnings.push(RULE_204_FALLBACK_WARNING);

@@ -445,5 +445,25 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
     });
     expect(prepared.payload.primary_model).toBe('system.ai.databricks-claude-opus-5-5');
     expect(prepared.payload.fallback_model).toBe('system.ai.databricks-claude-sonnet-5-5');
+    // Default (unticked add_to_claude_models & add_to_codex_models): preview summary and warnings plainly mark eval-only.
+    expect(prepared.summary).toContain("eval-only: not in developers' model picker");
+    expect(prepared.warnings.some((w) => w.includes("eval-only: not in developers' model picker"))).toBe(true);
+
+    // When explicitly adding to Claude Code model_services, eval-only notice is omitted.
+    const offered = await prepareAddModelServiceDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap-kit',
+      apiCall,
+      runSql,
+      changeId: 'chg-coding-opus-offered',
+      payload: {
+        service_name: 'coding_opus',
+        primary_model: 'system.ai.databricks-claude-opus-5-5',
+        add_to_claude_models: true,
+      },
+    });
+    expect(offered.summary).not.toContain("eval-only: not in developers' model picker");
+    expect(offered.warnings.some((w) => w.includes("eval-only: not in developers' model picker"))).toBe(false);
   });
 });

@@ -1039,7 +1039,11 @@ export function ChangeSetPage() {
                   {activeGroupSummary ? (
                     <MeasurementGroupCard summary={activeGroupSummary} compact />
                   ) : !linked && !activeApproveRefusal ? (
-                    <div className="text-muted-foreground">Optional — link an eval run below if measured.</div>
+                    <div className="text-muted-foreground">
+                      {latest.length > 0 && !latest.some((a) => Boolean(a.verdictId))
+                        ? 'No verifier verdict recorded on this approval.'
+                        : 'Optional — link an eval run below if measured.'}
+                    </div>
                   ) : null}
                 </div>
               </li>
@@ -1066,7 +1070,8 @@ export function ChangeSetPage() {
                       <div key={`${a.envelopeSha}-${a.approvedAt}`} className="text-muted-foreground break-words">
                         Approved by {a.approver ?? 'an approver'}
                         {a.byYou ? ' (you)' : ''} {a.approvedAt ? ago(a.approvedAt) : ''}
-                        {a.expiresAt ? `; it counts until ${utc(a.expiresAt)}` : ''}.
+                        {a.expiresAt ? `; it counts until ${utc(a.expiresAt)}` : ''}
+                        {a.verdictId ? `; eval run ${a.verdictId}` : '; no verifier verdict recorded'}.
                       </div>
                     ))}
                     {onlyApprover && (
@@ -1075,6 +1080,25 @@ export function ChangeSetPage() {
                         person may draft and approve).
                       </div>
                     )}
+                  </div>
+                </li>
+              )}
+
+              {change.status === 'failed' && data.lastApply && (
+                <li className="flex items-start gap-2.5" data-testid="change-set-failed-apply-check">
+                  <span
+                    className="mt-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-destructive-subtle text-destructive"
+                    aria-hidden="true"
+                  >
+                    <AlertCircle className="size-3.5" />
+                  </span>
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold text-destructive">Apply failed</div>
+                    <div className="text-muted-foreground break-words">
+                      <ExternalLink href={data.lastApply.url}>Run {data.lastApply.run}</ExternalLink> ended{' '}
+                      {data.lastApply.result ?? data.lastApply.state}. Apply is disabled until this change set is
+                      redrafted with updated inputs.
+                    </div>
                   </div>
                 </li>
               )}

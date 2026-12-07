@@ -41,6 +41,9 @@ interface SuggestedModelFix {
   destinationModel: string;
 }
 
+// Austin 2026-12-07: default unticked so new candidate models start eval-only (one-line switch).
+export const DEFAULT_ADD_TO_CLAUDE_MODELS = false;
+
 export interface AddModelServiceFormProps {
   existingServiceNames: readonly string[];
   foundationModels: readonly FoundationModelOption[];
@@ -92,7 +95,7 @@ export function AddModelServiceForm({
   const [modelLabel, setModelLabel] = useState('');
   const [comment, setComment] = useState('');
   const [addToExtraModelServices, setAddToExtraModelServices] = useState(true);
-  const [addToClaudeModels, setAddToClaudeModels] = useState(true);
+  const [addToClaudeModels, setAddToClaudeModels] = useState(DEFAULT_ADD_TO_CLAUDE_MODELS);
   const [addToCodexModels, setAddToCodexModels] = useState(false);
   const [changeId, setChangeId] = useState('');
   const [note, setNote] = useState('');
@@ -545,10 +548,21 @@ export function AddModelServiceForm({
             <code>model_service_users</code>, probe, and trial identities)
           </span>
         </label>
-        <label className="flex items-center gap-2 cursor-pointer">
-          <input type="checkbox" checked={addToClaudeModels} onChange={(e) => setAddToClaudeModels(e.target.checked)} />
-          <span>
-            Add to Claude Code <code>model_services</code> in <code>coding-agent-config.json</code>
+        <label className="flex items-start gap-2 cursor-pointer">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={addToClaudeModels}
+            onChange={(e) => setAddToClaudeModels(e.target.checked)}
+          />
+          <span className="space-y-0.5">
+            <span className="block">
+              Add to Claude Code <code>model_services</code> in <code>coding-agent-config.json</code>
+            </span>
+            <span className="block text-[11px] text-muted-foreground">
+              Leave unticked to measure it in evals without adding it to developers&apos; model picker. Anyone in{' '}
+              <code>model_service_users</code> can still call it by its full name.
+            </span>
           </span>
         </label>
         <label className="flex items-center gap-2 cursor-pointer">
@@ -557,6 +571,15 @@ export function AddModelServiceForm({
             Also add to Codex <code>model_services</code> in <code>coding-agent-config.json</code> (optional)
           </span>
         </label>
+        {!addToClaudeModels && !addToCodexModels && (
+          <div
+            data-testid="eval-only-picker-note"
+            className="rounded border border-border/70 bg-muted/30 px-2.5 py-1.5 text-[11px] text-muted-foreground"
+          >
+            <span className="font-medium text-foreground">eval-only: not in developers&apos; model picker</span> —
+            select a harness checkbox above if you want to offer it to developers now.
+          </div>
+        )}
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">

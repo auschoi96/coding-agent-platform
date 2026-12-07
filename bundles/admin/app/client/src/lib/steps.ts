@@ -103,6 +103,14 @@ export function changeSetSteps(
         },
       ];
 
+    case 'failed':
+      return [
+        { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+        { id: 'plan', label: 'Planned', sub: planSub ?? 'Done', state: 'done' },
+        { id: 'approve', label: 'Approved', sub: approvalSub ?? 'Done', state: 'done' },
+        { id: 'apply', label: 'Apply', sub: 'Apply failed', state: 'error' },
+      ];
+
     case 'approved':
       return [
         { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
