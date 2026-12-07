@@ -198,17 +198,24 @@ export function formatRoutingSummary(
   return `${primary.join(', ')}, then ${fb.join(', ')}`;
 }
 
-// Green for Safe / Better (and legacy improvement). Amber for Inconclusive / No breakage (and legacy no_detectable_change).
-// Red for Worse, Broken, Incomplete (and legacy regression). Grey for No baseline / Not tested.
+// Green for Safe / Better (and legacy improvement). Amber for Inconclusive / No breakage / Incomplete (and legacy no_detectable_change).
+// Red for Worse, Broken (and legacy regression). Grey for No baseline / Not tested.
 export function verdictTone(verdict: string | null | undefined): Tone {
-  if (verdict === 'regression' || verdict === 'incomplete' || verdict === 'worse' || verdict === 'broken') return 'bad';
+  if (verdict === 'regression' || verdict === 'worse' || verdict === 'broken') return 'bad';
   if (verdict === 'improvement' || verdict === 'safe' || verdict === 'better') return 'good';
-  if (verdict === 'no_detectable_change' || verdict === 'no_breakage' || verdict === 'inconclusive') return 'warn';
+  if (
+    verdict === 'no_detectable_change' ||
+    verdict === 'no_breakage' ||
+    verdict === 'inconclusive' ||
+    verdict === 'incomplete'
+  ) {
+    return 'warn';
+  }
   return 'neutral';
 }
 
 export const VERDICT_LEGEND =
-  'Green: Safe (within margin) or Better. Amber: Inconclusive (interval wider than margin) or No breakage (no margin set), plus Costs more when token volume spikes. Red: Worse, Broken, or Incomplete. Grey: No baseline yet.';
+  'Green: Safe (within margin) or Better. Amber: Inconclusive (interval wider than margin), No breakage (no margin set), or Incomplete (unusable or awaiting review), plus Costs more when token volume spikes. Red: Worse or Broken. Grey: No baseline yet.';
 
 export interface GateVerdictInput {
   verdict: string | null | undefined;
@@ -410,7 +417,7 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
       return attach({
         rung: 'incomplete',
         label: 'Incomplete',
-        tone: 'bad',
+        tone: 'warn',
         tooltip: 'Too few valid or shared trials to judge reliably.',
         costsMore,
       });
@@ -535,6 +542,7 @@ export function groupGateRows<T extends ComparisonRowLike>(rows: readonly T[]): 
 }
 
 export function missableDrop(verdict: string | null | undefined, mde: unknown): string | null {
+  if (verdict === 'incomplete') return null;
   const x = n(mde);
   return verdictTone(verdict) === 'warn' && x !== null ? `could miss drops under ${Math.round(x * 100)} pts` : null;
 }

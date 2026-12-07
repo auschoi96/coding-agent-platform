@@ -45,7 +45,7 @@ import { MeasurementDetailView } from '@/components/MeasurementDetailView';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
-import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
+import { getSuppressedReplayEffectFigureText, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import {
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
@@ -604,16 +604,21 @@ export function EvalsPage() {
     armMeta?: { arm: string; isCurrent: boolean; comparisonId: string; currentRunId?: string }
   ) => {
     const v = gateVerdict(r);
-    const suppressEffect = shouldSuppressReplayEffectFigure(r.card_mcp_replay, r.card_incomplete_kinds, v.rung);
+    const suppressedEffectText = getSuppressedReplayEffectFigureText(
+      r.card_mcp_replay,
+      r.card_incomplete_kinds,
+      v.rung
+    );
+    const suppressEffect = suppressedEffectText !== null;
     const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
     const missable = missableDrop(v.rung, r.mde);
-    const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
+    const primaryReason = v.tone === 'bad' || v.rung === 'incomplete' ? firstReason(r.reasons) : null;
     const isGrouped = Boolean(armMeta);
     const suiteLabel = (typeof r.suite === 'string' ? r.suite : '').replace(/^suites\//, '') || '—';
     const promotable = isPromotableRun(r.run_id, v.rung);
     const runLatency = latencyByRun.get(r.run_id);
     const latencyLabel = runLatency ? `${durationSec(runLatency.p50_sec)} / ${durationSec(runLatency.p95_sec)}` : '—';
-    const costLabel = costPerPass(r.est_list_cost_per_success);
+    const costLabel = suppressEffect ? '—' : costPerPass(r.est_list_cost_per_success);
     const rowMetrics = metricsByRun.get(r.run_id) ?? [];
     const currentMetricsByName = new Map(
       (armMeta?.currentRunId ? (metricsByRun.get(armMeta.currentRunId) ?? []) : []).map((m) => [m.metric_name, m])
@@ -716,7 +721,18 @@ export function EvalsPage() {
         >
           {latencyLabel}
         </TableCell>
-        <TableCell className="text-right tabular-nums text-xs whitespace-nowrap">{costLabel}</TableCell>
+        <TableCell
+          className="text-right tabular-nums text-xs whitespace-nowrap"
+          title={suppressedEffectText ?? undefined}
+        >
+          {suppressEffect ? (
+            <span className="text-muted-foreground" title={suppressedEffectText ?? undefined}>
+              —
+            </span>
+          ) : (
+            costLabel
+          )}
+        </TableCell>
         <TableCell className="max-w-72 whitespace-normal" title={reasonTip}>
           <div className="flex flex-wrap items-center gap-1">
             <StatusBadge tone={v.tone}>{v.label}</StatusBadge>

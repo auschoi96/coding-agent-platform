@@ -444,7 +444,9 @@ function classifyLatestRun(
     ? ` (${[`per-task change ${deltaPts1}`, ...uncertainty].join('; ')})`
     : uncertaintyParens;
   const sampleSizeLabel = formatSampleSizeLabel(tasks, measuredTrials);
-  const estListCostLabel = `Est. list cost per solved task: ${costPerPass(row.est_list_cost_per_success)}`;
+  const estListCostLabel = shouldSuppressReplayEffectFigure(null, null, v.rung)
+    ? 'Est. list cost per solved task: —'
+    : `Est. list cost per solved task: ${costPerPass(row.est_list_cost_per_success)}`;
   const launchMode = (row.launch_mode ?? '').trim().toLowerCase() || null;
   // 19:33Z rule 3 / 19:44Z: show cross-time caveat strictly when card.cross_time_caveat is present OR launch_mode is absent.
   const crossTimeCaveat = rowHasCrossTimeCaveat(row) ? ON_CHANGE_CROSS_TIME_CAVEAT : null;
@@ -665,7 +667,9 @@ export function buildValueHeadlineModel(input: {
       sentence: starterSuppressed
         ? `Only starter checks have run so far (Incomplete, ${trialsPart}). Build a benchmark from your own developer sessions to measure real work.`
         : `Only starter checks have run so far (${pct(latestStarter.pass_at_1)} solved, ${trialsPart}). Build a benchmark from your own developer sessions to measure real work.`,
-      estListCostLabel: `Est. list cost per solved task: ${costPerPass(latestStarter.est_list_cost_per_success)}`,
+      estListCostLabel: starterSuppressed
+        ? 'Est. list cost per solved task: —'
+        : `Est. list cost per solved task: ${costPerPass(latestStarter.est_list_cost_per_success)}`,
       medianTimeLabel:
         latestStarter.p50_sec !== null && Number.isFinite(latestStarter.p50_sec)
           ? `Median agent time per task: ${durationSec(latestStarter.p50_sec)}`

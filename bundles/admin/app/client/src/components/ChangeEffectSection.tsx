@@ -218,7 +218,9 @@ export function ChangeEffectSection({ sectionRef }: { sectionRef?: RefObject<HTM
                             </span>
                           ))}
                         <span>{formatSampleSizeLabel(r.tasks, r.valid_trials)}</span>
-                        <span>$/pass {costPerPass(r.est_list_cost_per_success)}</span>
+                        {!shouldSuppressReplayEffectFigure(null, null, v.rung) && (
+                          <span>$/pass {costPerPass(r.est_list_cost_per_success)}</span>
+                        )}
                       </div>
                       {rowHasCrossTimeCaveat(r) && (
                         <div

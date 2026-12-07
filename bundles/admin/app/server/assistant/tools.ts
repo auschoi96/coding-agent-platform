@@ -884,7 +884,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
               mdeBasis: 'unweighted per-task mean',
               validTrials: r[11] ?? null,
               excludedTrials: r[12] ?? null,
-              estListCostPerSuccess: r[13] ?? null,
+              estListCostPerSuccess: suppressed ? null : (r[13] ?? null),
               gatedAt: r[14] ?? null,
             };
           }),

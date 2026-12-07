@@ -488,7 +488,7 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
         ? String(row.sample_seed).trim()
         : null,
     sampleDraws: parseOptionalInt(row.sample_draws),
-    costPerSuccess: parseOptionalNumber(row.est_list_cost_per_success),
+    costPerSuccess: suppressEffect ? null : parseOptionalNumber(row.est_list_cost_per_success),
     costsMoreReason,
     neutralTokenNote,
     gatedAt: row.gated_at ?? null,

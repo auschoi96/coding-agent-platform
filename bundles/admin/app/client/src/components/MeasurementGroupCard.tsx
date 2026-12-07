@@ -54,15 +54,9 @@ function groupHeaderMeta(
 }
 
 function childRungTone(child: MeasurementChildSummary): Tone {
-  if (
-    child.rung === 'incomplete' &&
-    (child.hasExpiredIntegrityReview || child.hasAwaitingIntegrityReview || child.hasMcpReplayIncomplete)
-  ) {
-    return 'warn';
-  }
   if (child.rung === 'better' || child.rung === 'safe') return 'good';
-  if (child.rung === 'worse' || child.rung === 'broken' || child.rung === 'incomplete') return 'bad';
-  if (child.rung === 'inconclusive' || child.rung === 'no_breakage') return 'warn';
+  if (child.rung === 'worse' || child.rung === 'broken') return 'bad';
+  if (child.rung === 'inconclusive' || child.rung === 'no_breakage' || child.rung === 'incomplete') return 'warn';
   return 'neutral';
 }
 

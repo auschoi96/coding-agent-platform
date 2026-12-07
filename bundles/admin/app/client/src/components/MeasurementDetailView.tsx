@@ -605,7 +605,11 @@ export function MeasurementDetailView({
           label="Excluded trials"
           value={count(row.excluded_trials)}
           tone={(row.excluded_trials ?? 0) > 0 ? 'warn' : 'neutral'}
-          comparison={`Est. list cost / pass: ${costPerPass(row.est_list_cost_per_success)}`}
+          comparison={
+            suppressEffect
+              ? (suppressedEffectText ?? undefined)
+              : `Est. list cost / pass: ${costPerPass(row.est_list_cost_per_success)}`
+          }
         />
       </KitStatStrip>
 
@@ -620,9 +624,11 @@ export function MeasurementDetailView({
                 {latency ? `${durationSec(latency.p50_sec)} / ${durationSec(latency.p95_sec)}` : '—'}
               </span>
             </span>
-            <span>
+            <span title={suppressEffect ? (suppressedEffectText ?? undefined) : undefined}>
               List cost / solved task:{' '}
-              <span className="font-mono text-foreground">{costPerPass(row.est_list_cost_per_success)}</span>
+              <span className="font-mono text-foreground">
+                {suppressEffect ? '—' : costPerPass(row.est_list_cost_per_success)}
+              </span>
             </span>
           </div>
         </div>
