@@ -203,7 +203,9 @@ def test_an_arm_that_ran_another_model_is_not_recorded_and_fails_the_task_after_
         main_with(monkeypatch, tmp_path, [*SKILL_ARGS, "--results-table", "c.cap_evals.harbor_trials", "--arms",
                                           '[{"name": "b"}, {"name": "c"}]'], fake_harbor(calls), run_id="job-mm")
     assert [(r["run_id"], r["labels"]) for r in recorded] == [
-        ("job-mm", {"arm": "current", "comparison": "job-mm"}), ("job-mm-c", {"arm": "c", "comparison": "job-mm"})]
+        ("job-mm", {"arm": "current", "comparison": "job-mm", "configured_routing": "unknown"}),
+        ("job-mm-c", {"arm": "c", "comparison": "job-mm", "configured_routing": "unknown"}),
+    ]
 
 
 def test_a_harbor_exit_code_is_the_tasks_and_every_arm_still_records(monkeypatch, tmp_path):
