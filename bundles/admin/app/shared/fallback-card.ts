@@ -3,7 +3,7 @@
 // Zero prose parsing: drives the card's fallback badge and notice directly from `card.fallback`
 // (and `card.incomplete_kinds` containing `fallback_primary_flip`).
 
-export type FallbackCardStatus = 'flip' | 'floor' | 'warn';
+export type FallbackCardStatus = 'flip' | 'floor' | 'warn' | 'unchecked';
 
 export interface ParsedFallbackCard {
   status: FallbackCardStatus;
@@ -14,6 +14,7 @@ export interface ParsedFallbackCard {
   configured: string;
   observed: string;
   configuredFallbacks: string | null;
+  routingUnchecked: boolean;
 }
 
 export interface FallbackCardNotice {
@@ -43,7 +44,7 @@ export function parseFallbackCard(raw: string | null | undefined): ParsedFallbac
     if (k && v) kv[k] = v;
   }
   const status = kv.status;
-  if (status !== 'flip' && status !== 'floor' && status !== 'warn') return null;
+  if (status !== 'flip' && status !== 'floor' && status !== 'warn' && status !== 'unchecked') return null;
   const cand = parseRatio(kv.cand);
   const base = parseRatio(kv.base);
   if (!cand || !base) return null;
@@ -56,6 +57,7 @@ export function parseFallbackCard(raw: string | null | undefined): ParsedFallbac
     configured: kv.configured || 'unknown',
     observed: kv.observed || 'unknown',
     configuredFallbacks: kv.configured_fallbacks || null,
+    routingUnchecked: kv.routing === 'unchecked' || status === 'unchecked',
   };
 }
 
@@ -83,6 +85,16 @@ export function formatFallbackCardNotice(
         'Configured primary model flipped to a fallback destination — Incomplete and blocks approval until re-run.',
     };
   }
+  if (parsed.status === 'unchecked' && !flipKind) {
+    return {
+      status: 'unchecked',
+      tone: 'warn',
+      badge: 'Routing not checked',
+      summary:
+        'Model routing was not checked at launch (lookup failed or timed out); per-trial fallback detection still applies.',
+    };
+  }
+  const uncheckedSuffix = parsed.routingUnchecked ? ' (Routing not checked at launch.)' : '';
   if (parsed.status === 'flip' || flipKind) {
     const counts =
       parsed.candTotal > 0 ? ` (${parsed.candFallback} of ${parsed.candTotal} trials ran on fallback)` : '';
@@ -90,7 +102,7 @@ export function formatFallbackCardNotice(
       status: 'flip',
       tone: 'bad',
       badge: 'Primary flipped to fallback',
-      summary: `Configured primary ${parsed.configured} flipped to ${parsed.observed}${counts} — Incomplete and blocks approval.`,
+      summary: `Configured primary ${parsed.configured} flipped to ${parsed.observed}${counts} — Incomplete and blocks approval.${uncheckedSuffix}`,
     };
   }
   const parts: string[] = [];
@@ -106,13 +118,13 @@ export function formatFallbackCardNotice(
       status: 'floor',
       tone: 'warn',
       badge: 'Fallback > 20%',
-      summary: `Fallback trials exceeded the 20% floor (${detail} ran on fallback; excluded from pass rate).`,
+      summary: `Fallback trials exceeded the 20% floor (${detail} ran on fallback; excluded from pass rate).${uncheckedSuffix}`,
     };
   }
   return {
     status: 'warn',
     tone: 'warn',
     badge: parsed.baseFallback > 0 && parsed.candFallback === 0 ? 'Baseline fallback' : 'Fallback trials',
-    summary: `Fallback trials present: ${detail} ran on a fallback model (excluded from pass rate).`,
+    summary: `Fallback trials present: ${detail} ran on a fallback model (excluded from pass rate).${uncheckedSuffix}`,
   };
 }

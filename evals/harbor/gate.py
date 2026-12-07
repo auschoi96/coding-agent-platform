@@ -1711,6 +1711,18 @@ def configured_fallbacks_by_run(rows, extra_by_trial: dict | None = None) -> dic
     return {run_id: next(iter(vals)) for run_id, vals in by_run.items() if len(vals) == 1}
 
 
+def configured_routing_unknown_runs(rows, extra_by_trial: dict | None = None) -> set[str]:
+    """Runs where launch-time routing lookup failed/timed out (`harbor_trials.labels['configured_routing'] == 'unknown'`, Q-H2 option i)."""
+    unknown: set[str] = set()
+    for r in rows:
+        sig = (extra_by_trial or {}).get(getattr(r, "trial_id", None))
+        labels = (getattr(sig, "labels", None) if sig is not None else None) or getattr(r, "labels", None) or {}
+        val = labels.get("configured_routing")
+        if isinstance(val, str) and val.strip().lower() == "unknown":
+            unknown.add(r.run_id)
+    return unknown
+
+
 def _sanitize_card_token(value: str | None) -> str:
     text = (value or "").strip()
     if not text:
@@ -1729,12 +1741,14 @@ def format_fallback_card(
     configured_primary: str | None,
     observed_primary: str | None,
     configured_fallbacks: str | None = None,
+    routing_unchecked: bool = False,
 ) -> str | None:
-    """Structured `card.fallback` label (design-E8 v3.10, key 44) emitted whenever any candidate OR baseline trial ran on fallback
-    or the configured primary model flipped to a fallback destination. Omitted on clean runs with 0 candidate and 0 baseline fallbacks."""
-    if cand_fallback <= 0 and base_fallback <= 0 and not flip:
+    """Structured `card.fallback` label (design-E8 v3.10, key 44) emitted whenever any candidate OR baseline trial ran on fallback,
+    the configured primary model flipped to a fallback destination, or launch routing lookup failed (`configured_routing=unknown`).
+    Omitted on clean runs with 0 candidate and 0 baseline fallbacks and checked routing."""
+    if cand_fallback <= 0 and base_fallback <= 0 and not flip and not routing_unchecked:
         return None
-    status = "flip" if flip else ("floor" if floor_tripped else "warn")
+    status = "flip" if flip else ("floor" if floor_tripped else ("warn" if (cand_fallback > 0 or base_fallback > 0) else "unchecked"))
     parts = [
         f"status={status}",
         f"cand={int(cand_fallback)}/{int(cand_total)}",
@@ -1744,6 +1758,8 @@ def format_fallback_card(
     ]
     if configured_fallbacks and configured_fallbacks.strip() and configured_fallbacks.strip() != "none":
         parts.append(f"configured_fallbacks={_sanitize_card_token(configured_fallbacks)}")
+    if routing_unchecked:
+        parts.append("routing=unchecked")
     return ";".join(parts)
 
 
@@ -2323,11 +2339,13 @@ def judge(a, spark, mlflow, F) -> dict:
     observed_primary = primary_models(rows + baseline)
     configured_primaries = configured_primary_by_run(rows + baseline, extra)
     configured_fallbacks_map = configured_fallbacks_by_run(rows + baseline, extra)
+    routing_unknown_runs = configured_routing_unknown_runs(rows + baseline, extra)
     # G1: when launch recorded `configured_primary_model`, it is authoritative for fallback detection so a majority-fallback run
     # cannot silently promote its fallback destination to primary.
     primary = {**observed_primary, **configured_primaries}
     cand_configured_primary = configured_primaries.get(a.run_id)
     cand_configured_fallbacks = configured_fallbacks_map.get(a.run_id)
+    cand_routing_unknown = a.run_id in routing_unknown_runs
     cand_observed_primary = observed_primary.get(a.run_id)
 
     def fell_back(r):
@@ -2584,8 +2602,14 @@ def judge(a, spark, mlflow, F) -> dict:
         configured_primary=cand_configured_primary,
         observed_primary=cand_observed_primary,
         configured_fallbacks=cand_configured_fallbacks,
+        routing_unchecked=cand_routing_unknown,
     )
     fallback_notes: list[str] = []
+    if cand_routing_unknown:
+        fallback_notes.append(
+            "fallback notice: model routing was not checked at launch (configured_routing=unknown); "
+            "per-trial fallback detection still applies"
+        )
     if base_fallback_rows and not base_fallback_tripped:
         fallback_notes.append(
             f"fallback notice: {len(base_fallback_rows)} of {len(baseline)} baseline trial(s) ran on a fallback model "
@@ -2826,6 +2850,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "primary_model": {"candidate": primary.get(a.run_id), "baseline": sorted({primary[b] for b in baseline_ids if b in primary})},
         "configured_primary_model": cand_configured_primary,
         "configured_fallback_models": cand_configured_fallbacks,
+        "configured_routing": "unknown" if cand_routing_unknown else ("checked" if cand_configured_primary is not None or cand_configured_fallbacks is not None else None),
         "observed_primary_model": cand_observed_primary,
         "configured_primary_note": None if cand_configured_primary is not None else "configured primary unknown",
         "metrics": metrics,

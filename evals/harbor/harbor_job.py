@@ -1459,11 +1459,13 @@ def main() -> int:
             cfg_lookup_ok = bool(cfg_info.get("lookup_ok"))
             run_labels = {
                 **({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}),
-                **({"configured_primary_model": str(cfg_primary)} if cfg_primary else {}),
                 **(
-                    {"configured_fallback_models": (",".join(str(x) for x in cfg_fallbacks) if cfg_fallbacks else "none")}
+                    {
+                        **({"configured_primary_model": str(cfg_primary)} if cfg_primary else {}),
+                        "configured_fallback_models": (",".join(str(x) for x in cfg_fallbacks) if cfg_fallbacks else "none"),
+                    }
                     if cfg_lookup_ok
-                    else {}
+                    else {"configured_routing": "unknown"}
                 ),
                 **group_labels,
             } or None

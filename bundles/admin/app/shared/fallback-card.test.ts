@@ -22,12 +22,24 @@ describe('card.fallback parser and formatter (design-E8 v3.10)', () => {
       configured: 'claude-sonnet-5-5',
       observed: 'claude-sonnet-5-5',
       configuredFallbacks: null,
+      routingUnchecked: false,
     });
     const notice = formatFallbackCardNotice(raw, null);
     expect(notice).not.toBeNull();
     expect(notice?.tone).toBe('warn');
     expect(notice?.badge).toBe('Baseline fallback');
     expect(notice?.summary).toContain('1 of 50 baseline trials');
+  });
+
+  it('Q-H2 option (i): renders Routing not checked when launch routing lookup failed', () => {
+    const raw = 'status=unchecked;cand=0/50;base=0/50;configured=unknown;observed=claude-sonnet-5-5;routing=unchecked';
+    const parsed = parseFallbackCard(raw);
+    expect(parsed?.status).toBe('unchecked');
+    expect(parsed?.routingUnchecked).toBe(true);
+    const notice = formatFallbackCardNotice(raw, null);
+    expect(notice?.tone).toBe('warn');
+    expect(notice?.badge).toBe('Routing not checked');
+    expect(notice?.summary).toContain('not checked at launch');
   });
 
   it('flags candidate and floor breaches and primary flips with configured/observed models', () => {

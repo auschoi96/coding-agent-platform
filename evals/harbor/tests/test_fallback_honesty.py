@@ -770,3 +770,202 @@ def test_h2_choice_a_overlay_and_draft_change_default_to_no_fallback():
     routing = rendered["targets"]["kit"]["resources"]["model_services"]["cand_opus"]["config"]["routing"]
     assert "fallback" not in routing
     assert len(routing["destinations"]) == 1
+
+
+def test_mf_h2a_harbor_job_recording_path_writes_routing_labels_and_q_h2_unknown_fallback_card(
+    tmp_path: Path, monkeypatch, capsys
+):
+    """MF-H2a (kills M17 Mutant M8) + Q-H2 option (i): executes harbor_job.main()'s recording path for BOTH
+    successful routing lookup (writes configured_primary_model + configured_fallback_models) and failed lookup
+    (writes configured_routing=unknown, fail-open, and gate emits card.fallback status=unchecked)."""
+    import types
+    from cap_harbor import results
+    from test_arms import result as harbor_result
+    from test_arms import write as write_trial
+
+    def _run_recording(case_name: str, routing_payload: dict[str, object]) -> list[dict]:
+        case_dir = tmp_path / case_name
+        code_dir = case_dir / "code"
+        (code_dir / "suites").mkdir(parents=True)
+        (code_dir / "suites" / "val.yaml").write_text("tasks: []\n", encoding="utf-8")
+        (code_dir / "suites" / "val.profile.yaml").write_text("suite_role: value\n", encoding="utf-8")
+        dev_dir = case_dir / "dev-settings"
+        dev_dir.mkdir()
+        (dev_dir / "50-cap.json").write_text(json.dumps({"apiKeyHelper": "ug auth-token"}) + "\n", encoding="utf-8")
+
+        run_id = f"job-mfh2a-{case_name}"
+        vol_dir = case_dir / "vol"
+        write_trial(vol_dir / run_id / "j" / "t1__abc", harbor_result("t1__abc", "t1", "chk1", reward=1.0))
+
+        class _FakeWS:
+            def __init__(self, *a, **k):
+                self.config = SimpleNamespace(
+                    host="https://fake.example.invalid",
+                    authenticate=lambda: {"Authorization": "Bearer fake-token"},
+                )
+                self.secrets_uc = SimpleNamespace(
+                    get_secret=lambda *a, **k: SimpleNamespace(effective_value="fake-trial-secret")
+                )
+                self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name="cid"))
+
+        captured: list[dict] = []
+
+        def _fake_append(spark, table, rows, *, fresh=False):
+            captured.extend(rows)
+            return len(rows)
+
+        fake_pyspark = types.ModuleType("pyspark")
+        fake_sql = types.ModuleType("pyspark.sql")
+        fake_sql.SparkSession = SimpleNamespace(builder=SimpleNamespace(getOrCreate=lambda: object()))
+        monkeypatch.setitem(sys.modules, "pyspark", fake_pyspark)
+        monkeypatch.setitem(sys.modules, "pyspark.sql", fake_sql)
+        monkeypatch.setattr(harbor_job, "WorkspaceClient", _FakeWS)
+        monkeypatch.setattr(harbor_job, "Config", lambda **k: SimpleNamespace(**k))
+        monkeypatch.setattr(harbor_job, "resolve_configured_routing", lambda w, m, **k: dict(routing_payload))
+        monkeypatch.setattr(harbor_job, "run_arm", lambda *a, **k: harbor_job.ArmOutcome(returncode=0, resumed=0))
+        monkeypatch.setattr(results, "append", _fake_append)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "harbor_job.py",
+                "--code-dir", str(code_dir),
+                "--suite", "suites/val.yaml",
+                "--suite-role", "value",
+                "--agent", "claude-code",
+                "--developer-settings", str(dev_dir),
+                "--model", "anthropic/cat.cap_gateway.coding_default",
+                "--trial-secret", "cat.cap_secrets.trial",
+                "--trial-client-id", "cid",
+                "--volume", str(vol_dir),
+                "--run-id", run_id,
+                "--results-table", "cat.cap_evals.harbor_trials",
+                "--shipped-components", "none",
+            ],
+        )
+        rc = harbor_job.main()
+        assert rc == 0
+        return captured
+
+    # 1. Lookup succeeded (primary + fallback): BOTH labels land on persisted trial row (kills Mutant M8!).
+    rows_ok = _run_recording(
+        "ok",
+        {"primary": "claude-sonnet-5-5", "fallbacks": ["claude-sonnet-5"], "lookup_ok": True},
+    )
+    assert len(rows_ok) == 1
+    assert rows_ok[0]["labels"]["configured_primary_model"] == "claude-sonnet-5-5"
+    assert rows_ok[0]["labels"]["configured_fallback_models"] == "claude-sonnet-5"
+    assert "configured_routing" not in rows_ok[0]["labels"]
+
+    # 2. Lookup failed / timed out: fail-open (rc == 0), writes configured_routing="unknown", omits primary/fallbacks.
+    rows_fail = _run_recording(
+        "lookup_failed",
+        {"primary": None, "fallbacks": [], "lookup_ok": False},
+    )
+    assert len(rows_fail) == 1
+    assert rows_fail[0]["labels"]["configured_routing"] == "unknown"
+    assert "configured_primary_model" not in rows_fail[0]["labels"]
+    assert "configured_fallback_models" not in rows_fail[0]["labels"]
+
+    # 3. Gate surfaces configured_routing=unknown visibly on card.fallback as status=unchecked (even with 0 fallbacks).
+    usage_rows = []
+    trial_rows_in = []
+    for run_id, day_off, lbls in (
+        ("job-1", 0, {"harbor_version": "0.26.0", "configured_primary_model": "claude-sonnet-5-5"}),
+        ("job-2", 1, {"harbor_version": "0.26.0", "configured_routing": "unknown"}),
+    ):
+        for idx in range(50):
+            t = f"t{idx // 5}"
+            a = idx % 5
+            u = {
+                **usage_row(run_id, f"{t}__{a}", t, 1.0),
+                "started_at": DAY + timedelta(days=day_off),
+                "finished_at": DAY + timedelta(days=day_off),
+                "recorded_at": DAY + timedelta(days=day_off),
+                "destination_models": ["claude-sonnet-5-5"],
+            }
+            usage_rows.append(u)
+            trial_rows_in.append({
+                **u,
+                "labels": dict(lbls),
+                "initial_context_tokens": 50,
+                "policy_digest": "pd",
+                "harness_version": "2.1.312",
+                "skills": [],
+                "mcp_servers": [],
+                "variant": None,
+                **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
+            })
+
+    profile_dir = tmp_path / "gate_qh2"
+    (profile_dir / "suites").mkdir(parents=True)
+    (profile_dir / "suites" / "x.yaml").write_text("tasks: []\n", encoding="utf-8")
+    (profile_dir / "suites" / "x.profile.yaml").write_text(
+        'margin: 0.10\nmargin_rationale: "t"\nanchors: []\n', encoding="utf-8"
+    )
+    fake_gate_env(
+        monkeypatch,
+        {"v": usage_rows, "t": trial_rows_in, "i": [], "q": [], "r": []},
+        logged_runs=["job-1", "job-2"],
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gate.py",
+            "--run-id", "job-2",
+            "--trials-table", "t",
+            "--usage-view", "v",
+            "--experiment", "e",
+            "--integrity-table", "i",
+            "--review-dataset", "q",
+            "--baseline-run-ids", "job-1",
+            "--attempts", "5",
+            "--code-dir", str(profile_dir),
+            "--print-only",
+        ],
+    )
+    capsys.readouterr()
+    gate.main()
+    out = capsys.readouterr().out
+    rep = json.loads(out[: out.rindex("}") + 1])
+    assert rep["card"]["card.verdict"] == "safe"
+    assert rep["card"]["card.fallback"] == (
+        "status=unchecked;cand=0/50;base=0/50;configured=unknown;observed=claude-sonnet-5-5;routing=unchecked"
+    )
+    assert rep["configured_routing"] == "unknown"
+    assert any("routing was not checked at launch" in r for r in rep["reasons"])
+
+
+def test_h2_offline_short_timeout_api_client_config_without_network():
+    """Offline proof (zero network / zero DNS): _short_timeout_api_client builds a real SDK ApiClient with
+    http_timeout_seconds=10.0 and retry_timeout_seconds=1 without mutating w.config."""
+    import io
+    import requests
+    from databricks.sdk.core import ApiClient, Config
+
+    class _OfflineAdapter(requests.adapters.BaseAdapter):
+        def send(self, request, **kwargs):
+            resp = requests.Response()
+            resp.status_code = 404
+            resp.url = request.url
+            resp.raw = io.BytesIO(b"{}")
+            return resp
+
+        def close(self):
+            pass
+
+    orig_cfg = Config(
+        host="https://offline.invalid",
+        token="dummy-offline-only",
+        http_timeout_seconds=60.0,
+        retry_timeout_seconds=300,
+        http_adapter=_OfflineAdapter(),
+    )
+    w = SimpleNamespace(config=orig_cfg, api_client=None)
+    client = harbor_job._short_timeout_api_client(w, timeout_seconds=10.0)
+    assert isinstance(client, ApiClient)
+    assert client._cfg.http_timeout_seconds == 10.0
+    assert client._cfg.retry_timeout_seconds == 1
+    assert orig_cfg.http_timeout_seconds == 60.0
+    assert orig_cfg.retry_timeout_seconds == 300
