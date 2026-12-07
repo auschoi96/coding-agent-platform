@@ -17,25 +17,30 @@ jq -r 'fromjson | keys[]' /tmp/client-files.json | while IFS= read -r p; do mkdi
 
 `install.sh` is the developer installer for machines without MDM (`docs/quickstart.md` step 8; custom code): it installs the pinned
 Databricks CLI, Claude Code, Codex and `ug` per user, runs `ug configure` with `UG_SKIP_OS_SETTINGS=1` (so `ug` writes no machine-wide
-file), installs the policy files with `sudo` when they change, and sets up an updater (launchd or a systemd user timer) that runs it
-with `--update` every 15 minutes. It reads everything from the volume `cap_gateway.clients`, where Terraform publishes it
-(`infra/terraform/workspace/clients.tf`). Before it changes anything it checks what it would take over (another workspace's setup, a
-policy file it didn't install) and refuses without a terminal to confirm; a replaced file is kept under `/etc/cap-kit/replaced/`. Its
-machine-wide files are recorded in `/etc/cap-kit/record` (path, checksum, original). `--uninstall` removes this user's part with no
-`sudo`: their tools and the updater, and it puts back any `claude`, `codex` or `databricks` it moved aside; it offers the machine part
-in the same run, after `sudo`, and prints the command for later, which pipes the published copy from the volume into
-`/usr/bin/sudo -H /bin/bash -p -s`. Root never runs a file a user could change: the machine part uses only the system's `PATH` and reads
-`install.conf` as data, `sudo` and every command through it are absolute paths (macOS's `sudo` keeps the caller's `HOME` and `PATH`),
-and as root the installer runs only on Linux, on root's `PATH`, in a home whose `~/.local`, `~/.config` and Node folder only root can
-write. A root install still trusts the system's Node and npm: the check covers their folders, not each file in them. `--uninstall-machine` (with `sudo`) removes the machine-wide part: the recorded files whose checksum still matches, each with its
-newest original put back, after listing the other users who appear to have the kit. It also backs up and removes ug's workspace policy
-file for any workspace (`--no-policies` leaves it alone). The updater pauses while `ug` points at another workspace. While a policy
-change waits for `sudo`, the updater checks for `sudo` at most once an hour, and, only when a kit file is root-only, tries `sudo` to read it at most once an hour (in between, or when that try fails, it uses the machine-wide record; it reads the files for real before it writes any); each check is a `sudo -n` call that the sudo log records as
-a failed attempt, for any user with a change waiting, including users without sudo (security monitoring may see these lines). The
-updater never prompts for it. `Dockerfile.installer` is its test machine: `.github/workflows/installer.yml` runs it as `cap-probe` and
-checks the pins, the policy files, that `ug` writes no machine-wide file, a real call through each harness, the updater, the refusals
-without a terminal (root with a foreign file, a user whose sudo needs a password, a user without sudo), a takeover followed by both
-uninstalls, and two users (a 0750 home included) where the first user's uninstall leaves the other's files.
+file), writes the kit's `ug` launcher to `~/.local/bin/ug` (the real `ug` lives in `~/.local/share/cap-kit/bin/`), and sets up an updater
+(launchd or a systemd user timer) that runs it with `--update` every 15 minutes. It reads everything from the volume
+`cap_gateway.clients`, where Terraform publishes it (`infra/terraform/workspace/clients.tf`), and, apart from temporary files,
+writes nothing outside the user's home folder: no machine-wide file, ever, and it never asks for elevated rights. MDM is the only path
+for machine-wide files. The volume is the root of trust: the updater fetches and runs the published installer every 15 minutes with no
+signature or pinned hash, so whoever can write `cap_gateway.clients` runs code on every enrolled machine (only cap-ci may).
+- **The launcher** checks, before `ug`'s launch commands, the published config's `update_time` and `client.json` (both at once, 3 s
+  limit). A changed config runs `ug configure` first; changed pins run the updater first (`LAUNCH_PINS=1`, the default), which stages
+  Claude Code and Codex and swaps them in only once they report their pins. Both share the updater's lock. Every other `ug` command runs
+  directly; `ug upgrade` is refused unless `CAP_KIT_ALLOW_UG_UPGRADE=1`. Arguments reach the real `ug` unchanged.
+- **Codex's model list:** after each `ug configure`, the kit's `policies/codex/<env>/model-catalog.json` replaces `ug`'s
+  `~/.ucode/codex-model-catalog.json` when both name the same models (gap 39); a file in another layout is never rewritten.
+- **The user's own settings:** a few of the standard tier's keys are merged into `~/.claude/settings.json` and `~/.codex/config.toml`
+  (`user_settings_js`; a key the user set stays), and `--uninstall` removes them key by key.
+- **Machine-wide files** (MDM's, another tool's, an earlier kit's `/etc/cap-kit/record`) are read, never changed: the installer says what
+  they mean. `--no-policies` is accepted and does nothing; `--uninstall-machine` and `--yes` exit with an explanation.
+- **Takeovers** are per user: `ug` set to another workspace in `~/.ucode` needs a terminal to confirm; a `claude`, `codex`,
+  `databricks` or `ug` it didn't install is moved aside, and `--uninstall` puts it back.
+- **Root:** on Linux it runs in a home whose `~/.local`, `~/.config` and Node folder only root can write; on macOS it refuses.
+
+The Codex managed files it no longer writes are checked once, in CI's config-check (`ops/cap_kit_ops/codex_managed_files.py`).
+`Dockerfile.installer` is its test machine: `.github/workflows/installer.yml` runs it as `cap-probe` and checks the pins, that nothing
+outside the home folder changes, the launcher, a real call through each harness, the updater, the refusal without a terminal, a takeover
+followed by `--uninstall`, and two users where one's uninstall leaves the other's files.
 
 From the repository root:
 ```bash

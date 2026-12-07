@@ -1489,7 +1489,7 @@ export async function prepareRemoveMcpServerDraft(opts: {
     isSafetyControl: true,
     summary: `MCP kill: remove ${fqn} from every developer's agent config in change set '${String(opts.changeId)}'`,
     warnings: [
-      `MCP kill: remove ${fqn} from every developer's agent config. Without MDM, the updater runs ug configure within 15 minutes; allowlists wait for each developer's sudo.`,
+      `MCP kill: remove ${fqn} from every developer's agent config. Without MDM, each developer's next ug launch (or the updater, within 15 minutes) drops it from their agent settings; the machine-wide MCP allowlists are MDM's.`,
       MCP_KILL_MDM_CAVEAT,
     ],
   });

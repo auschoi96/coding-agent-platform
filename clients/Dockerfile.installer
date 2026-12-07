@@ -1,13 +1,13 @@
 # The installer's test machine (.github/workflows/installer.yml): stock Ubuntu with only what clients/install.sh expects a developer
-# machine to have (curl, git, tar, sudo, Node with npm) and a Databricks CLI older than the pin, as a developer might have; no harnesses, no
-# ug, no policy files. Build from the repo root: docker build -f clients/Dockerfile.installer .
+# machine to have (curl, git, tar, perl, Node with npm) and a Databricks CLI older than the pin, as a developer might have; no harnesses,
+# no ug and no policy files, and nothing that raises privileges: the installer never needs any. Build from the repo root: docker build -f clients/Dockerfile.installer .
 FROM ubuntu:24.04
 
 ARG NODE_VERSION=22.14.0
 ARG BOOTSTRAP_CLI=1.20.0
 
 RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git sudo \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git \
  && rm -rf /var/lib/apt/lists/*
 
 # --no-same-owner: as root, tar keeps the archive's owners (uid 1001 in Node's), and the first user CI adds would own /usr/local/bin.

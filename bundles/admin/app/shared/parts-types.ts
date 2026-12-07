@@ -116,7 +116,7 @@ export const SYSTEM_AI_MODEL_FQN_RE = /^system\.ai\.[A-Za-z0-9][A-Za-z0-9._-]{0,
 export const EMBEDDING_MODEL_NAME_RE = /(?:^|[._-])(?:bge|gte|embed|embedding|embeddings|rerank|reranker)(?:[._-]|$)/i;
 export const ALL_DEVELOPERS_MODEL_WARNING = 'Every developer gets this model.';
 export const GAP_71_INSTALLER_NOTICE =
-  'Developers will need to re-run the installer with sudo to pick up the updated routing file.';
+  'On machines without MDM, developers pick up the updated routing at their next ug launch (or within 15 minutes, from the updater), with nothing to run; MDM-managed machines get it at the next MDM run.';
 export const KIT_BASE_AND_ADMIN_SERVICES: ReadonlySet<string> = new Set([
   'coding_default',
   'coding_fast',

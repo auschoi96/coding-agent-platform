@@ -516,7 +516,7 @@ function validateCodexTomlShape(opts: {
     }
     if (bareKeyRe && !bareKeyRe.test(key)) {
       onError(
-        `${where}.${key}: codex.requirements keys must match ${bareKeyRe.source} (quoted TOML keys are rejected by install.sh verify_codex_requirements)`
+        `${where}.${key}: codex.requirements keys must match ${bareKeyRe.source} (quoted TOML keys are rejected by the Codex invariant check in config-check)`
       );
     }
     checkScalarOrArray(val, `${where}.${key}`, false);

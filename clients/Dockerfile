@@ -13,7 +13,7 @@ ARG CODEX_VERSION=0.166.0
 ARG UG_COMMIT=5f72236eea3ab01db2cc4ff5fd4f15ede7626c33
 ARG UG_BOOTSTRAP_SHA256=6503d39e8f294860c10642454966eb8b2c565b29eea9b073d5a383306af28159
 # The Databricks CLI via databricks/setup-cli at the commit whose install.sh installs databricks_cli. ug configure would otherwise
-# install it with sudo.
+# install the latest one machine-wide.
 ARG DATABRICKS_SETUP_CLI_COMMIT=2da6132749245fbffb3c10d57cec219de3669967
 ARG DATABRICKS_SETUP_CLI_SHA256=2ea44c6f354dfb54a73e03a351ecbf7ad2448e983e2b58dd852e060775e63773
 # Optional package mirror for networks that block the public npm registry; empty means registry.npmjs.org.

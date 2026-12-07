@@ -140,7 +140,7 @@ describe('shared/admin-recipes catalog & doc-link contract', () => {
       'Databricks Account Admin (for budget) + workspace admin (for config)'
     );
     expect(roles.policy_tiers).toBe('workspace admin + MDM admin (for per-machine scoping)');
-    expect(roles.mlflow_tracing).toBe('workspace admin (SQL function + grant) + MDM admin / developer sudo');
+    expect(roles.mlflow_tracing).toBe('workspace admin (SQL function + grant) + MDM admin');
     expect(roles.command_center_code_or_viewers).toBe('workspace admin + cap-ci release');
     expect(roles.client_version_pins).toBe('workspace admin + cap-ci release (+ MDM admin if using MDM)');
     expect(roles.remove_model_service).toBe('workspace admin + cap-ci release');

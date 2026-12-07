@@ -854,7 +854,7 @@ describe('applySetHarnessModelsAndDiff (L1a parity)', () => {
     ).toBe(true);
     expect(res.warnings).toContain('Every developer gets this model.');
     expect(res.warnings.some((w) => w.includes('adaptive thinking'))).toBe(true);
-    expect(res.warnings.some((w) => w.includes('installer with sudo'))).toBe(true);
+    expect(res.warnings.some((w) => w.includes('at their next ug launch'))).toBe(true);
 
     // Parity with parseAddModelServiceJson
     const parsed = parseAddModelServiceJson(res.editsJson, 'prod');
