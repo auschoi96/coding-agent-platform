@@ -174,6 +174,7 @@ export function ValuePage() {
         tasks: latest.tasks ?? null,
         gatedAt: latest.gated_at,
         hasWorkTypeChips: tags.length > 0,
+        passAt1Basis: latest.pass_at_1_basis ?? null,
       });
     }
     return items.sort((a, b) => {

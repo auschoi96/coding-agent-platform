@@ -148,6 +148,7 @@ export interface ValueHeadlineGateRow {
   card_verdict: string | null;
   card_better?: string | null;
   card_costs_more: string | null;
+  pass_at_1_basis?: string | null;
   p50_sec: number | null;
   trial_count: number | null;
 }
@@ -238,10 +239,22 @@ const STARTER_SUITE_RE = /^(?:smoke|starter|canary|calibrated|core|default)(?:[-
 
 export const MAX_HEADLINE_ROWS = 3;
 
+export const LEGACY_WEIGHTED_BASIS_LABEL = 'work-type weighted (older gate)';
+
+/**
+ * True ONLY for append-only pre-switch `harbor_gate_results` rows whose `pass_at_1` / `baseline_pass_at_1`
+ * were written on the older work-type-weighted basis (identified in SQL by absence of
+ * `work_types.$._weighted.pass_at_1_basis = 'unweighted'` when `work_types` was present).
+ * Post-switch rows always store unweighted per-task means matching `delta`, its interval, and `mde`.
+ */
+export function isLegacyWeightedBasis(passAt1Basis: string | null | undefined): boolean {
+  return (passAt1Basis ?? '').trim().toLowerCase() === 'weighted_legacy';
+}
+
 /**
  * Half of one printed percentage point (0.5 pts = 0.005) for 0-decimal `%` / `pts` headlines.
- * When `|pass_at_1 - baseline_pass_at_1 - delta|` exceeds this (e.g. work-type-weighted pass rates vs
- * unweighted per-task delta in `gate.py`), a sentence must never mix both bases.
+ * Guards against rounding-boundary contradictions (e.g. "71% against 71% before (+1 pts)") or
+ * mismatched rates on older rows when composing prose sentences.
  */
 export const HEADLINE_BASIS_TOLERANCE = 0.005;
 
@@ -262,20 +275,6 @@ export function headlineBasesAgree(passAt1: number, baselinePassAt1: number, del
   if (printedGap === 0 && deltaInt !== 0) return false;
   if (printedGap !== 0 && deltaInt !== 0 && Math.sign(printedGap) !== Math.sign(deltaInt)) return false;
   return true;
-}
-
-/**
- * Returns true when a row has both weighted pass rates (pass_at_1, baseline_pass_at_1) and an unweighted
- * per-task delta that disagree beyond HEADLINE_BASIS_TOLERANCE. Callers must omit the weighted pass@1 and
- * display the verdict's own numbers (delta, interval, smallest detectable change) instead.
- */
-export function hasMixedBasis(
-  passAt1: number | null | undefined,
-  baselinePassAt1: number | null | undefined,
-  delta: number | null | undefined
-): boolean {
-  if (passAt1 == null || baselinePassAt1 == null || delta == null) return false;
-  return !headlineBasesAgree(passAt1, baselinePassAt1, delta);
 }
 
 function formatSignedIntPts(pts: number): string {
@@ -410,12 +409,15 @@ function classifyLatestRun(
   const measuredTrials = row.valid_trials ?? row.trial_count ?? null;
   const tasks = row.tasks ?? null;
   const trialsText = formatMeasuredTrials(measuredTrials, tasks);
+  const isLegacyWeighted = isLegacyWeightedBasis(row.pass_at_1_basis);
   const passText = pct(row.pass_at_1);
+  const passTextLabeled = isLegacyWeighted ? `${passText} (${LEGACY_WEIGHTED_BASIS_LABEL})` : passText;
   const hasBaseline = row.baseline_pass_at_1 !== null && Number.isFinite(row.baseline_pass_at_1);
   const baselineText = hasBaseline ? pct(row.baseline_pass_at_1) : null;
   const hasDelta = row.delta !== null && Number.isFinite(row.delta);
   const basesAgree =
-    hasBaseline && hasDelta ? headlineBasesAgree(row.pass_at_1, row.baseline_pass_at_1!, row.delta!) : true;
+    !isLegacyWeighted &&
+    (hasBaseline && hasDelta ? headlineBasesAgree(row.pass_at_1, row.baseline_pass_at_1!, row.delta!) : true);
   // Derive the printed change from the printed integer rates so "79% to 84%" always prints "(+5 pts)", never "(+6 pts)".
   const passInt = pctInt(row.pass_at_1);
   const baselineInt = hasBaseline ? pctInt(row.baseline_pass_at_1!) : null;
@@ -489,7 +491,7 @@ function classifyLatestRun(
         ? canPrintRatePairDelta && deltaPts
           ? `On ${subject} tasks, the pass rate dropped from ${baselineText} to ${passText} (${deltaPts}), ${trialsText}.`
           : `On ${subject} tasks, the evaluation was worse than baseline${deltaDetailParens}, ${trialsText}.`
-        : `On ${subject} tasks, the pass rate dropped to ${passText}, ${trialsText}.`;
+        : `On ${subject} tasks, the pass rate dropped to ${passTextLabeled}, ${trialsText}.`;
     nextActionLabel = 'Next: open Evaluations';
     nextActionTo = '/evals';
   } else if (v.rung === 'better' && hasBaseline && hasDelta && row.delta! > 0) {
@@ -515,7 +517,7 @@ function classifyLatestRun(
     tone = 'good';
     verdictLabel = 'Safe (no worse)';
     sentence =
-      hasDelta && !basesAgree
+      (hasDelta && !basesAgree) || isLegacyWeighted
         ? `On ${subject} tasks, agents held steady within the margin${deltaDetailParens}, ${trialsText}.`
         : `On ${subject} tasks, agents held steady at ${passText} (${baselineText} before, within the margin), ${trialsText}.`;
   } else if (shouldSuppressReplayEffectFigure(null, null, v.rung)) {
@@ -529,14 +531,14 @@ function classifyLatestRun(
     kind = 'no_baseline';
     tone = 'neutral';
     verdictLabel = 'No baseline';
-    sentence = `On ${subject} tasks, agents solved ${passText} of tasks, ${trialsText}. There's no accepted baseline yet.`;
+    sentence = `On ${subject} tasks, agents solved ${passTextLabeled} of tasks, ${trialsText}. There's no accepted baseline yet.`;
     nextActionLabel = 'Next: open Evaluations';
     nextActionTo = '/evals';
   } else {
     kind = 'inconclusive';
     tone = 'warn';
     verdictLabel = v.label;
-    sentence = `On ${subject} tasks, agents solved ${passText} of tasks, ${trialsText}. More trials are needed to prove a change against the baseline.`;
+    sentence = `On ${subject} tasks, agents solved ${passTextLabeled} of tasks, ${trialsText}. More trials are needed to prove a change against the baseline.`;
     nextActionLabel = 'Next: open Evaluations';
     nextActionTo = '/evals';
   }

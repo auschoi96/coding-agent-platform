@@ -33,7 +33,12 @@ SELECT run_id, harness, model, variant, suite, trigger, verdict, reasons, mde, p
   try_element_at(labels, 'card.tie_margin_points') AS card_tie_margin_points,
   try_element_at(labels, 'card.plan_check') AS card_plan_check,
   try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay,
-  try_element_at(labels, 'card.tested') AS card_tested
+  try_element_at(labels, 'card.tested') AS card_tested,
+  CASE
+    WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted'
+    WHEN get_json_object(work_types, '$._weighted.pass_at_1_basis') = 'unweighted' THEN 'unweighted'
+    ELSE 'weighted_legacy'
+  END AS pass_at_1_basis
 FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
 QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
 ORDER BY gated_at DESC
