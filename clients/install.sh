@@ -154,12 +154,15 @@ shim_text() {
 # The coding-agent kit's ug (written by the kit's installer; its --uninstall removes it). Before `ug claude`, `ug codex` and the other
 # launch commands, it checks once whether your admin changed the published coding-agent config and, if so, applies it (ug configure)
 # before the launch. Then it runs the real ug with your arguments unchanged. Every other ug command runs directly. It never asks for
-# elevated rights, and it always sets UG_SKIP_OS_SETTINGS=1, so ug writes no machine-wide file. To skip the check for one launch:
-# CAP_KIT_NO_LAUNCH_CHECK=1 ug claude
+# elevated rights; it always sets UG_SKIP_OS_SETTINGS=1, so ug writes no machine-wide file, and puts ~/.local/bin first on PATH, so ug
+# runs the pinned tools. To skip the check for one launch: CAP_KIT_NO_LAUNCH_CHECK=1 ug claude
 SHARE="$HOME/.local/share/cap-kit" STATE_DIR="$HOME/.local/state/cap-kit" CONF="$HOME/.config/cap-kit/install.conf"
 STATE="$STATE_DIR/state" LOCK="$STATE_DIR/lock" REAL="$SHARE/bin/ug"
 [ -x "$REAL" ] || { echo "ug: the kit's ug isn't installed ($REAL is missing): run the kit's installer again" >&2; exit 127; }
 export UG_SKIP_OS_SETTINGS=1
+# ~/.local/bin first, so ug finds the pinned claude, codex and databricks; without them on PATH ug's own bootstrap installs the latest
+# Claude Code with whatever npm it finds (unpinned, and possibly outside your home folder).
+case ":$PATH:" in ":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH" ;; esac
 state_get() { sed -n "s/^$1=//p" "$STATE" 2>/dev/null | tail -1; }
 note() { echo "ug (coding-agent kit): $*" >&2; }
 # The kit's Codex model list in place of the one ug writes at each ug configure. ug gives an org model service default metadata
@@ -320,6 +323,8 @@ check() (  # a subshell: nothing set here reaches the launched ug
     exit 0
   fi
   t=$(node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{let v="";try{v=((JSON.parse(s).coding_agent_configs||[])[0]||{}).update_time||""}catch(e){}process.stdout.write(String(v))})' < "$tmp/config.json" 2>/dev/null) || t=""
+  # No version read (Node missing, or a reply in another shape): never treat that as a change, which would configure at every launch.
+  if [ -z "$t" ]; then note "couldn't read your admin's settings version; starting with the saved ones"; exit 0; fi
   [ "$(state_get config)" != "at:$t" ] || exit 0
   tried=$(cat "$STATE_DIR/config-tried" 2>/dev/null || true)
   ts=${tried##* }; case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
@@ -555,6 +560,24 @@ user_uninstall() {
   if [ -n "$(state_get shim_sha)" ] && [ -f "$LOCAL/bin/ug" ]; then
     if [ "$(sha256 "$LOCAL/bin/ug")" = "$(state_get shim_sha)" ]; then rm -f "$LOCAL/bin/ug"; say "removed the kit's ug launcher"
     else left="$left ug"; fi
+  fi
+  # ug's own per-user services, which run the ug being removed: its Codex trace relay (`ug configure` with tracing on). Only files under
+  # this HOME that carry ug's own ownership line, as ug itself checks before it removes one.
+  marker="# Managed by unity-gateway; do not edit."
+  if [ "$OS" = darwin ]; then
+    for f in "$HOME"/Library/LaunchAgents/com.databricks.ug-*.plist; do
+      [ -f "$f" ] && [ ! -L "$f" ] && grep -qF "$marker" "$f" || continue
+      label=$(basename "$f" .plist)
+      launchctl bootout "gui/$ME/$label" >/dev/null 2>&1 || true
+      rm -f "$f"; say "stopped and removed ug's $label (launchd)"
+    done
+  else
+    units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    for f in "$units"/ug-*.service; do
+      [ -f "$f" ] && [ ! -L "$f" ] && grep -qF "$marker" "$f" || continue
+      systemctl --user disable --now "$(basename "$f")" >/dev/null 2>&1 || true
+      rm -f "$f"; systemctl --user daemon-reload >/dev/null 2>&1 || true; say "stopped and removed ug's $(basename "$f") (systemd user unit)"
+    done
   fi
   if [ -n "$(state_get ug)" ] && command -v uv >/dev/null 2>&1; then UV_TOOL_BIN_DIR="$KIT_BIN" uv tool uninstall unity-gateway >/dev/null 2>&1 || true; say "removed ug"; fi
   dest=$(state_get moved_ug)

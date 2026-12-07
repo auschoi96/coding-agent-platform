@@ -129,10 +129,11 @@ What the workspace allows you (which models, how many requests) is decided on th
 bash ~/.local/share/cap-kit/install.sh --uninstall
 ```
 It stops and removes the updater, your Claude Code, Codex, Databricks CLI and the kit's `ug`, and puts back what the installer moved
-aside for you (your `claude`, `codex`, `databricks`, a previous `ug`). It removes `uv` only if the installer installed it (uv's PATH line
-in your shell profile stays). It removes the keys the installer added to your Claude Code and Codex settings, unless you changed them
-since. It leaves `~/.ucode` (`ug`'s settings) and what `ug` added to Claude Code's and Codex's user settings. It never touches a file
-outside your home folder, and no other user's account is affected by it.
+aside for you (your `claude`, `codex`, `databricks`, a previous `ug`). It removes `uv` only if the installer installed it (uv's PATH
+line in your shell profile stays). It removes the keys the installer added to your Claude Code and Codex settings, unless you changed
+them since, and stops and removes `ug`'s Codex trace relay if `ug` set one up. It leaves `~/.ucode` (`ug`'s settings) and what `ug`
+added to Claude Code's and Codex's user settings. It never touches a file outside your home folder, and no other user's account is
+affected by it.
 
 A machine set up by an earlier version of the kit may still have machine-wide policy files (listed in `/etc/cap-kit/record`). The
 installer no longer manages them, and `--uninstall` leaves them: your IT administrator removes them.
