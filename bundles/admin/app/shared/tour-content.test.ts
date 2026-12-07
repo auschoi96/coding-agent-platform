@@ -231,9 +231,9 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
     expect(findBannedProseViolations(`Matches ${INTERNAL_PRODUCT_NAME} parity`)).toEqual([
       `internal product name: "${INTERNAL_PRODUCT_NAME}"`,
     ]);
-    expect(findBannedProseViolations(`Matches ${INTERNAL_PRODUCT_NAME} parity via cap-deploy and cap-probe`)).not.toEqual(
-      []
-    );
+    expect(
+      findBannedProseViolations(`Matches ${INTERNAL_PRODUCT_NAME} parity via cap-deploy and cap-probe`)
+    ).not.toEqual([]);
     expect(findBannedProseViolations('Reads cap_obs, cap_evals, cap_ops, cap_gateway, and harbor_trials')).not.toEqual(
       []
     );

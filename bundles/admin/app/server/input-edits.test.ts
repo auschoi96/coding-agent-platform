@@ -230,9 +230,7 @@ describe('Plain YAML parser, comment detector, and strict JSON parser', () => {
     expect(kit.catalog).toBe('austin_choi_coding_agent_sandbox');
     expect((kit.terraform as Record<string, unknown>).model_service_users).toEqual(['admin@example.com']);
     expect((kit.terraform as Record<string, unknown>).developer_owned_model_services).toEqual([]);
-    expect((kit.bundles as Record<string, Record<string, unknown>>).admin.admin_user).toBe(
-      'admin@example.com'
-    );
+    expect((kit.bundles as Record<string, Record<string, unknown>>).admin.admin_user).toBe('admin@example.com');
 
     const ks = parseJsonStrict(rawKs, 'kill-switch.json') as Record<string, unknown>;
     expect(ks.killed_model_services).toEqual([]);
