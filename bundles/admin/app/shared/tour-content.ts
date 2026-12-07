@@ -430,7 +430,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
           'Which coding agents (harnesses) and model lists `ug configure` hands to developers when they sign in.',
         emptyState:
           'No coding-agent configuration is published in this workspace yet. Finish applying your install to publish developer settings.',
-        note: 'Updated settings reach developer machines automatically via MDM (daily) or the kit updater (every 15 minutes); adding a new model on non-MDM laptops sends a notice to re-run the installer with sudo.',
+        note: 'Updated settings reach developer machines automatically via MDM (daily) or the kit updater (every 15 minutes); on non-MDM laptops the next ug launch picks them up.',
       },
       openInDatabricks: {
         title: 'Open in Databricks',

@@ -1,12 +1,12 @@
-"""Tests for per-environment Codex requirements.toml rendering, invariants, and installer/CI parity."""
+"""Tests for per-environment Codex requirements.toml rendering, invariants, and their check in CI (config-check)."""
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import textwrap
 from pathlib import Path
@@ -19,10 +19,13 @@ except ModuleNotFoundError:  # Python 3.10
     import tomli as tomllib
 
 REPO = Path(__file__).resolve().parents[2]
+_CMF_SPEC = importlib.util.spec_from_file_location("test_isolated_codex_managed_files", REPO / "ops" / "cap_kit_ops" / "codex_managed_files.py")
+assert _CMF_SPEC and _CMF_SPEC.loader
+cmf = importlib.util.module_from_spec(_CMF_SPEC)
+_CMF_SPEC.loader.exec_module(cmf)
 CLIENT_FILES_DIR = REPO / "infra" / "terraform" / "workspace" / "modules" / "client-files"
 STANDARD_TOML = REPO / "policies" / "codex" / "standard" / "requirements.toml"
 TEMPLATE_TFTPL = CLIENT_FILES_DIR / "templates" / "codex-requirements.toml.tftpl"
-INSTALL_SH = REPO / "clients" / "install.sh"
 CONFIG_CHECK_YML = REPO / ".github" / "workflows" / "config-check.yml"
 CLIENTS_TF = REPO / "infra" / "terraform" / "workspace" / "clients.tf"
 HOMEBREW_TERRAFORM = "/opt/homebrew/bin/terraform"
@@ -170,477 +173,191 @@ def test_toml_key_injection_refused() -> None:
     assert "policies/codex/dev/requirements.toml" not in files
 
 
-def _run_install_sh_with_fake_cli(
-    tmp_path: Path,
-    *,
-    per_env_behavior: str,
-    codex_config_present: bool = False,
-    codex_ls_behavior: str | None = None,
-    extra_args: list[str] | None = None,
-) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-    """Run clients/install.sh against a fake databricks CLI in an isolated temp HOME."""
-    node_bin = shutil.which("node")
-    npm_bin = shutil.which("npm")
-    if not node_bin or not npm_bin:
-        if os.environ.get("CI"):
-            pytest.fail("node and npm are required in CI to run clients/install.sh")
-        pytest.skip("node and npm are required to run clients/install.sh")
 
-    fake_home = tmp_path / "home"
-    fake_home.mkdir(parents=True, exist_ok=True)
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir(parents=True, exist_ok=True)
-    # Symlink only node into fake_bin; stub npm/curl/uv/ug to fail fast so install.sh can never touch the network.
-    (fake_bin / "node").symlink_to(node_bin)
-    for stub_name in ("npm", "curl", "uv", "ug"):
-        stub = fake_bin / stub_name
-        stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
-        stub.chmod(0o755)
-    calls_log = tmp_path / "db_calls.log"
-
+def _requirements_case(behavior: str) -> str:
+    """The requirements.toml bodies the installer's tests used (moved with the check to ops/cap_kit_ops/codex_managed_files.py)."""
     valid_req = STANDARD_TOML.read_text(encoding="utf-8")
-    per_env_file = tmp_path / "per_env_req.toml"
-    standard_file = tmp_path / "standard_req.toml"
-    standard_file.write_text(valid_req, encoding="utf-8")
-
-    if per_env_behavior == "valid":
-        per_env_file.write_text(valid_req, encoding="utf-8")
-    elif per_env_behavior == "empty":
-        per_env_file.write_text("", encoding="utf-8")
-    elif per_env_behavior == "whitespace":
-        per_env_file.write_text("   \n\t\n", encoding="utf-8")
-    elif per_env_behavior == "missing_invariants":
-        per_env_file.write_text('allow_remote_control = false\n[feedback]\nenabled = false\n', encoding="utf-8")
-    elif per_env_behavior == "missing_hooks_only":
-        per_env_file.write_text(
+    if behavior == "valid":
+        return valid_req
+    elif behavior == "empty":
+        return (
+"")
+    elif behavior == "whitespace":
+        return (
+"   \n\t\n")
+    elif behavior == "missing_invariants":
+        return (
+'allow_remote_control = false\n[feedback]\nenabled = false\n')
+    elif behavior == "missing_hooks_only":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
-            '[feedback]\nenabled = false\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\n'
         )
-    elif per_env_behavior == "missing_approval_policies":
-        per_env_file.write_text(
+    elif behavior == "missing_approval_policies":
+        return (
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allow_managed_hooks_only = true\n'
-            '[feedback]\nenabled = false\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\n'
         )
-    elif per_env_behavior == "danger_full_access":
-        per_env_file.write_text(
+    elif behavior == "danger_full_access":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write", "danger-full-access"]\n'
             'allow_managed_hooks_only = true\n'
-            '[feedback]\nenabled = false\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\n'
         )
-    elif per_env_behavior == "hooks_only_false":
-        per_env_file.write_text(
+    elif behavior == "hooks_only_false":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allow_managed_hooks_only = false\n'
-            '[feedback]\nenabled = false\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\n'
         )
-    elif per_env_behavior == "missing_feedback":
-        per_env_file.write_text(
+    elif behavior == "missing_feedback":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
-            'allow_managed_hooks_only = true\n',
-            encoding="utf-8",
+            'allow_managed_hooks_only = true\n'
         )
-    elif per_env_behavior == "feedback_enabled_true":
-        per_env_file.write_text(
+    elif behavior == "feedback_enabled_true":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allow_managed_hooks_only = true\n'
             '[other]\nenabled = false\n'
-            '[feedback]\nenabled = true\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = true\n'
         )
-    elif per_env_behavior == "hooks_under_table":
-        per_env_file.write_text(
+    elif behavior == "hooks_under_table":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             '[x]\nallow_managed_hooks_only = true\n'
-            '[feedback]\nenabled = false\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\n'
         )
-    elif per_env_behavior == "dup_hooks_only":
-        per_env_file.write_text(
+    elif behavior == "dup_hooks_only":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allow_managed_hooks_only = true\n'
             'allow_managed_hooks_only = false\n'
-            '[feedback]\nenabled = false\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\n'
         )
-    elif per_env_behavior == "dup_sandbox_modes":
-        per_env_file.write_text(
+    elif behavior == "dup_sandbox_modes":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allowed_sandbox_modes = ["read-only"]\n'
             'allow_managed_hooks_only = true\n'
-            '[feedback]\nenabled = false\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\n'
         )
-    elif per_env_behavior == "dup_feedback_header":
-        per_env_file.write_text(
+    elif behavior == "dup_feedback_header":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allow_managed_hooks_only = true\n'
             '[feedback]\nenabled = false\n'
-            '[feedback]\n',
-            encoding="utf-8",
+            '[feedback]\n'
         )
-    elif per_env_behavior == "dup_feedback_enabled":
-        per_env_file.write_text(
+    elif behavior == "dup_feedback_enabled":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allow_managed_hooks_only = true\n'
-            '[feedback]\nenabled = false\nenabled = true\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\nenabled = true\n'
         )
-    elif per_env_behavior == "dotted_feedback_key":
-        per_env_file.write_text(
+    elif behavior == "dotted_feedback_key":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allow_managed_hooks_only = true\n'
             'feedback.enabled = true\n'
-            '[feedback]\nenabled = false\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\n'
         )
-    elif per_env_behavior == "indented_table_header":
-        per_env_file.write_text(
+    elif behavior == "indented_table_header":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             '  [x]\nallow_managed_hooks_only = true\n'
-            '[feedback]\nenabled = false\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\n'
         )
-    elif per_env_behavior == "indented_dup_hooks":
-        per_env_file.write_text(
+    elif behavior == "indented_dup_hooks":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allow_managed_hooks_only = true\n'
             '  allow_managed_hooks_only = false\n'
-            '[feedback]\nenabled = false\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\n'
         )
-    elif per_env_behavior == "multiline_danger_full_access":
-        per_env_file.write_text(
+    elif behavior == "multiline_danger_full_access":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = [\n'
             '  "read-only",\n'
             '  "danger-full-access",\n'
             ']\n'
             'allow_managed_hooks_only = true\n'
-            '[feedback]\nenabled = false\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\n'
         )
-    elif per_env_behavior == "multiline_triple_dquote":
-        per_env_file.write_text(
+    elif behavior == "multiline_triple_dquote":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allow_managed_hooks_only = true\n'
-            'note = ' + '"""' + '\n[feedback]\nenabled = false\n' + '"""' + '\n',
-            encoding="utf-8",
+            'note = ' + '"""' + '\n[feedback]\nenabled = false\n' + '"""' + '\n'
         )
-    elif per_env_behavior == "multiline_triple_squote":
-        per_env_file.write_text(
+    elif behavior == "multiline_triple_squote":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allow_managed_hooks_only = true\n'
-            "note = '''\n[feedback]\nenabled = false\n'''\n",
-            encoding="utf-8",
+            "note = '''\n[feedback]\nenabled = false\n'''\n"
         )
 
-    elif per_env_behavior == "quoted_key_dquote":
-        per_env_file.write_text(
+    elif behavior == "quoted_key_dquote":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allow_managed_hooks_only = true\n'
             '"allow_managed_hooks_only" = false\n'
-            '[feedback]\nenabled = false\n',
-            encoding="utf-8",
+            '[feedback]\nenabled = false\n'
         )
-    elif per_env_behavior == "quoted_key_squote":
-        per_env_file.write_text(
+    elif behavior == "quoted_key_squote":
+        return (
             'allowed_approval_policies = ["untrusted", "on-request"]\n'
             'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
             'allow_managed_hooks_only = true\n'
             "[feedback]\nenabled = false\n"
-            "  'enabled' = true\n",
-            encoding="utf-8",
+            "  'enabled' = true\n"
         )
-
-    # Determine what `fs ls .../policies/codex/dev` reports for this scenario.
-    # Presence of config.toml and requirements.toml is decided strictly by listing, never CLI error text.
-    effective_ls = codex_ls_behavior or (
-        per_env_behavior
-        if per_env_behavior in ("permission_denied", "dns_no_such_host", "user_does_not_exist", "request_id_with_404")
-        else "ok"
-    )
-    codex_ls_entries = ["managed_config.toml", "model-catalog.json"]
-    if codex_config_present:
-        codex_ls_entries.append("config.toml")
-    if per_env_behavior not in ("does_not_exist", "not_found_404", "cli_v126_missing"):
-        codex_ls_entries.append("requirements.toml")
-    codex_ls_output = "\\n".join(codex_ls_entries)
-
-    fake_db = fake_bin / "databricks"
-    fake_db.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-echo "$*" >> "{calls_log}"
-if [ "$1" = "auth" ] && [ "$2" = "describe" ]; then
-  echo '{{"details":{{"host":"https://example.cloud.databricks.com"}}}}'
-  exit 0
-fi
-if [ "$1" = "api" ] && [ "$2" = "get" ]; then
-  echo '{{"coding_agent_configs":[{{"update_time":"2026-12-01T00:00:00Z"}}]}}'
-  exit 0
-fi
-if [ "$1" = "fs" ] && [ "$2" = "ls" ]; then
-  case "$3" in
-    */policies/codex/dev)
-      case "{effective_ls}" in
-        ok)
-          printf '{codex_ls_output}\\n'
-          exit 0
-          ;;
-        permission_denied)
-          echo "Error: 403 PERMISSION_DENIED" >&2
-          exit 1
-          ;;
-        dns_no_such_host)
-          echo "Error: dial tcp: lookup example.cloud.databricks.com: no such host" >&2
-          exit 1
-          ;;
-        user_does_not_exist)
-          echo "Error: User does not exist or is not authorized" >&2
-          exit 1
-          ;;
-        request_id_with_404)
-          echo "Error: PERMISSION_DENIED: request id 7a404b1c" >&2
-          exit 1
-          ;;
-      esac
-      ;;
-    *)
-      echo "Error: file does not exist: $3" >&2
-      exit 1
-      ;;
-  esac
-fi
-if [ "$1" = "fs" ] && [ "$2" = "cat" ]; then
-  src="$3"
-  case "$src" in
-    */clients/install.sh)
-      exit 1
-      ;;
-    */config/dev/client.json)
-      echo '{{"ug":{{"commit":"{"0"*40}"}},"claude_code":"1.0.0","codex":"0.166.0","databricks_cli":"0.200.0"}}'
-      exit 0
-      ;;
-    */policies/codex/dev/managed_config.toml)
-      echo 'model_provider = "databricks"'
-      exit 0
-      ;;
-    */policies/codex/dev/model-catalog.json)
-      echo '{{"models":[]}}'
-      exit 0
-      ;;
-    */policies/codex/dev/config.toml)
-      if [ "{"1" if codex_config_present else "0"}" = "1" ]; then
-        echo 'model_reasoning_effort = "high"'
-        exit 0
-      fi
-      # Databricks CLI v1.26.0 exact missing-file error text (proves install.sh never calls fs cat when absent from ls)
-      echo "Error: file does not exist: /Volumes/cat/cap_gateway/clients/policies/codex/dev/config.toml" >&2
-      exit 1
-      ;;
-    */policies/codex/dev/requirements.toml)
-      case "{per_env_behavior}" in
-        valid|empty|whitespace|missing_invariants|missing_hooks_only|missing_approval_policies|danger_full_access|hooks_only_false|missing_feedback|feedback_enabled_true|hooks_under_table|dup_hooks_only|dup_sandbox_modes|dup_feedback_header|dup_feedback_enabled|dotted_feedback_key|indented_table_header|indented_dup_hooks|multiline_danger_full_access|multiline_triple_dquote|multiline_triple_squote|quoted_key_dquote|quoted_key_squote)
-          cat "{per_env_file}"
-          exit 0
-          ;;
-        *)
-          # Databricks CLI v1.26.0 exact missing-file error text
-          echo "Error: file does not exist: /Volumes/cat/cap_gateway/clients/policies/codex/dev/requirements.toml" >&2
-          exit 1
-          ;;
-      esac
-      ;;
-    */policies/codex/standard/requirements.toml)
-      cat "{standard_file}"
-      exit 0
-      ;;
-  esac
-fi
-exit 1
-""",
-        encoding="utf-8",
-    )
-    fake_db.chmod(fake_db.stat().st_mode | stat.S_IXUSR)
-    for stub_name, exit_code in (("curl", 1), ("osascript", 0)):
-        stub = fake_bin / stub_name
-        stub.write_text(f"#!/usr/bin/env bash\nexit {exit_code}\n", encoding="utf-8")
-        stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
-
-    env = {
-        "HOME": str(fake_home),
-        "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin:/opt/homebrew/bin')}",
-    }
-    args = ["bash", str(INSTALL_SH), "--env", "dev", "--volume", "/Volumes/cat/cap_gateway/clients", "--no-schedule"]
-    if extra_args:
-        args.extend(extra_args)
-    res = subprocess.run(
-        args,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        start_new_session=True,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=20,
-    )
-    calls = calls_log.read_text(encoding="utf-8").splitlines() if calls_log.exists() else []
-    return res, calls
+    raise AssertionError(behavior)
 
 
-def test_install_sh_syntax_and_per_env_requirements() -> None:
-    subprocess.run(["bash", "-n", str(INSTALL_SH)], check=True, timeout=20)
-    text = INSTALL_SH.read_text(encoding="utf-8")
-    assert "policies/codex/$ENV_NAME/requirements.toml" in text
-    assert "policies/codex/standard/requirements.toml" in text
-
-
-def test_install_sh_valid_per_env_requirements(tmp_path: Path) -> None:
-    res, calls = _run_install_sh_with_fake_cli(tmp_path, per_env_behavior="valid")
-    out = res.stdout + res.stderr
-    assert "refusing" not in out
-    assert "can't read" not in out
-    assert any("policies/codex/dev/requirements.toml" in c for c in calls)
-    assert not any("policies/codex/standard/requirements.toml" in c for c in calls)
-
-
-def test_install_sh_missing_per_env_falls_back_to_standard(tmp_path: Path) -> None:
-    res, calls = _run_install_sh_with_fake_cli(tmp_path, per_env_behavior="does_not_exist")
-    out = res.stdout + res.stderr
-    assert "refusing" not in out
-    assert "can't read" not in out
-    assert any("fs ls" in c and "policies/codex/dev" in c for c in calls)
-    # Never attempts fs cat on missing per-env requirements.toml (presence decided by fs ls)
-    assert not any("fs cat" in c and "policies/codex/dev/requirements.toml" in c for c in calls)
-    assert any("fs cat" in c and "policies/codex/standard/requirements.toml" in c for c in calls)
-
-
-def test_install_sh_codex_config_fetch_uses_fs_ls_not_cli_error_text(tmp_path: Path) -> None:
-    # (a) Listing lacks config.toml -> skipped, install & --update continue cleanly, direct fs cat never called
-    res_absent, calls_absent = _run_install_sh_with_fake_cli(
-        tmp_path / "absent", per_env_behavior="valid", codex_config_present=False
-    )
-    out_absent = res_absent.stdout + res_absent.stderr
-    assert "can't read" not in out_absent
-    assert any("fs ls" in c and "policies/codex/dev" in c for c in calls_absent)
-    assert not any("fs cat" in c and "policies/codex/dev/config.toml" in c for c in calls_absent)
-
-    res_absent_upd, calls_absent_upd = _run_install_sh_with_fake_cli(
-        tmp_path / "absent-upd", per_env_behavior="valid", codex_config_present=False, extra_args=["--update"]
-    )
-    out_absent_upd = res_absent_upd.stdout + res_absent_upd.stderr
-    assert "Sign in again" not in out_absent_upd
-    assert "Can't read" not in out_absent_upd
-    assert not any("fs cat" in c and "policies/codex/dev/config.toml" in c for c in calls_absent_upd)
-
-    # (b) Listing has config.toml -> fetched
-    res_present, calls_present = _run_install_sh_with_fake_cli(
-        tmp_path / "present", per_env_behavior="valid", codex_config_present=True
-    )
-    out_present = res_present.stdout + res_present.stderr
-    assert "can't read" not in out_present
-    assert any("fs cat" in c and "policies/codex/dev/config.toml" in c for c in calls_present)
-
-    # (c) Listing fails -> normal error path (install dies, --update exits 0 without fallback)
-    res_ls_fail, calls_ls_fail = _run_install_sh_with_fake_cli(
-        tmp_path / "ls-fail", per_env_behavior="valid", codex_ls_behavior="permission_denied"
-    )
-    assert res_ls_fail.returncode != 0
-    assert "can't read" in (res_ls_fail.stdout + res_ls_fail.stderr)
-    assert not any("policies/codex/dev/config.toml" in c for c in calls_ls_fail)
-    assert not any("policies/codex/standard/requirements.toml" in c for c in calls_ls_fail)
-
-    res_ls_fail_upd, calls_ls_fail_upd = _run_install_sh_with_fake_cli(
-        tmp_path / "ls-fail-upd",
-        per_env_behavior="valid",
-        codex_ls_behavior="permission_denied",
-        extra_args=["--update"],
-    )
-    assert res_ls_fail_upd.returncode == 0
-    assert not any("policies/codex/standard/requirements.toml" in c for c in calls_ls_fail_upd)
-
-    # (d) Stub emitting CLI v1.26's exact "Error: file does not exist: <path>" on direct fs cat proves nothing parses error text
-    res_v126, calls_v126 = _run_install_sh_with_fake_cli(
-        tmp_path / "v126", per_env_behavior="cli_v126_missing", codex_config_present=False, extra_args=["--update"]
-    )
-    out_v126 = res_v126.stdout + res_v126.stderr
-    assert "Sign in again" not in out_v126
-    assert "Can't read" not in out_v126
-    assert not any("fs cat" in c and "policies/codex/dev/config.toml" in c for c in calls_v126)
-    assert not any("fs cat" in c and "policies/codex/dev/requirements.toml" in c for c in calls_v126)
-    assert any("fs cat" in c and "policies/codex/standard/requirements.toml" in c for c in calls_v126)
-
-
-def test_install_sh_404_not_found_falls_back_cleanly(tmp_path: Path) -> None:
-    res, calls = _run_install_sh_with_fake_cli(tmp_path, per_env_behavior="not_found_404")
-    out = res.stdout + res.stderr
-    assert "refusing" not in out
-    assert "can't read" not in out
-    assert any("policies/codex/standard/requirements.toml" in c for c in calls)
-
-    # In --update mode, 404 must fall back cleanly without printing "Sign in again".
-    res_upd, calls_upd = _run_install_sh_with_fake_cli(
-        tmp_path / "upd",
-        per_env_behavior="not_found_404",
-        extra_args=["--update"],
-    )
-    upd_out = res_upd.stdout + res_upd.stderr
-    assert "Sign in again" not in upd_out
-    assert "Can't read" not in upd_out
-    assert any("policies/codex/standard/requirements.toml" in c for c in calls_upd)
+def test_published_requirements_keep_the_kit_invariants() -> None:
+    """Moved from clients/install.sh (which no longer writes machine-wide files): the standard tier's file passes the check."""
+    assert cmf.requirements_problems(_requirements_case("valid")) == []
 
 
 @pytest.mark.parametrize("behavior", ["empty", "whitespace", "missing_invariants", "missing_hooks_only", "missing_approval_policies", "danger_full_access", "hooks_only_false", "missing_feedback", "feedback_enabled_true", "hooks_under_table", "dup_hooks_only", "dup_sandbox_modes", "dup_feedback_header", "dup_feedback_enabled", "dotted_feedback_key", "indented_table_header", "indented_dup_hooks", "multiline_danger_full_access", "multiline_triple_dquote", "multiline_triple_squote", "quoted_key_dquote", "quoted_key_squote"])
-def test_install_sh_refuses_empty_or_corrupt_per_env_without_fallback(tmp_path: Path, behavior: str) -> None:
-    res, calls = _run_install_sh_with_fake_cli(tmp_path, per_env_behavior=behavior)
-    out = res.stdout + res.stderr
-    assert res.returncode != 0
-    assert "refusing" in out
-    assert not any("policies/codex/standard/requirements.toml" in c for c in calls)
+def test_requirements_without_the_invariants_are_refused(behavior: str) -> None:
+    problems = cmf.requirements_problems(_requirements_case(behavior), "policies/codex/dev/requirements.toml")
+    assert len(problems) == 1 and problems[0].startswith("refusing")
 
 
-@pytest.mark.parametrize(
-    "behavior",
-    ["permission_denied", "dns_no_such_host", "user_does_not_exist", "request_id_with_404"],
-)
-def test_install_sh_non_missing_errors_never_fall_back_to_standard(tmp_path: Path, behavior: str) -> None:
-    # Transient DNS, auth, or hex request-id errors containing '404' must never fall back to static standard/requirements.toml
-    # (which could re-allow an MCP server that was killed in the per-environment requirements.toml).
-    res, calls = _run_install_sh_with_fake_cli(tmp_path / "install", per_env_behavior=behavior)
-    out = res.stdout + res.stderr
-    assert res.returncode != 0
-    assert "can't read" in out
-    assert not any("policies/codex/standard/requirements.toml" in c for c in calls)
+def test_the_check_reads_the_environment_file_else_the_standard_tier(tmp_path: Path) -> None:
+    """What an MDM tool would distribute: the environment's own requirements.toml, else policies/codex/standard/requirements.toml."""
+    rendered = tmp_path / "rendered"
+    (rendered / "policies" / "codex" / "dev").mkdir(parents=True)
+    assert cmf.requirements_source(REPO, rendered, "dev") == STANDARD_TOML
+    own = rendered / "policies" / "codex" / "dev" / "requirements.toml"
+    own.write_text(_requirements_case("danger_full_access"), encoding="utf-8")
+    assert cmf.requirements_source(REPO, rendered, "dev") == own
+    assert [p for p in cmf.check(REPO, rendered, None) if "refusing Codex requirements.toml" in p]
 
-    res_upd, calls_upd = _run_install_sh_with_fake_cli(
-        tmp_path / "update",
-        per_env_behavior=behavior,
-        extra_args=["--update"],
-    )
-    assert res_upd.returncode == 0
-    assert not any("policies/codex/standard/requirements.toml" in c for c in calls_upd)
 
+def test_config_check_runs_the_codex_managed_files_check() -> None:
+    text = CONFIG_CHECK_YML.read_text(encoding="utf-8")
+    assert "python3 ops/cap_kit_ops/codex_managed_files.py --repo . --rendered \"$RENDERED\"" in text
 
 def _mcp_step_script() -> str:
     text = CONFIG_CHECK_YML.read_text(encoding="utf-8")

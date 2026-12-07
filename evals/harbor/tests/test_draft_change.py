@@ -6632,7 +6632,7 @@ def test_add_model_service_coding_opus_end_to_end(tmp_path: Path) -> None:
     assert res["action"] == "add_model_service"
     assert "Every developer gets this model." in res.get("warnings", [])
     assert any("adaptive thinking" in w for w in res.get("warnings", []))
-    assert any("installer with sudo" in w for w in res.get("warnings", []))
+    assert any("at their next ug launch" in w for w in res.get("warnings", []))
 
     change_dir = env_data["changes_volume"] / "add-coding-opus"
     overlay_file = change_dir / "files" / "bundles" / "core" / "resources" / "model_services_prod.yml"

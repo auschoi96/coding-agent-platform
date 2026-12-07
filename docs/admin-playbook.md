@@ -38,7 +38,7 @@ An agent can do most of this with you: the admin skill (`.agents/skills/kit-admi
 | Try a model service with a few people first | `kit.yaml`'s `terraform.pilot_model_service_users`, a mapping of service to principals (`coding_x: ["pilot-devs"]`): only those principals (and the kit's own service principals) get `EXECUTE` on that service, not `model_service_users`. Widen it by moving the service out of the mapping. A change to it is an access change, shown red on the change set's card. A harness reaches a service only when it's also in that harness's model list | Server | `infra/terraform/workspace/main.tf` |
 | Rate limits (per user, per service principal, per group) | `rate_limits` on each model service in `bundles/core`. Over the limit returns 429. A change took 80 to 115 seconds to take effect in the test | Server | `m1-probes-t0.md` |
 | Spend limits per user, with group overrides | `infra/terraform/account` (one budget). Monthly, USD at list price; blocking is approximate | Server | `infra/terraform/account/README.md` |
-| Which models appear in a client | The coding-agent config's `models` and `default_models`. A model is reachable from a harness only when it's in its list and granted; adding one changes Claude Code's routing file, which machines without MDM install only when the developer runs the installer again (`sudo`; section 5) | **Client only**; it restricts nothing | `m2-spend-and-model-policy.md` |
+| Which models appear in a client | The coding-agent config's `models` and `default_models`. A model is reachable from a harness only when it's in its list and granted; machines without MDM pick it up at the developer's next `ug` launch, or within 15 minutes from the updater (section 5) | **Client only**; it restricts nothing | `m2-spend-and-model-policy.md` |
 | **Kill an org service** | The service's kill button on the command center's **Parts & access** page (Models tab) drafts the change set (it adds the name to `config/<env>/kill-switch.json`); approve and apply it. Its restore button drafts the reverse. With a repository, a PR does the same | Server | `m2-kill-switch.md` |
 
 **Kill switch.** The merge removes every `EXECUTE` grant Terraform manages on the service. Callers then get `404 NOT_FOUND` ("does not exist"),
@@ -122,13 +122,15 @@ has no error-code column), or the budget block (its response is undocumented). T
   allowlist, the standard tier, optionally the strict and tracing tiers. Rotate `cap-provisioning`'s secret often: it sits in every
   device's policy. On this path Claude Code gets only connection-backed MCP services (gap 59) and no workspace skills (gap 62).
 - **Without MDM** (Linux, or macOS without MDM): each developer runs the kit's installer once (`docs/developers.md`, quickstart step 8).
-  It reads what Terraform publishes to the volume `cap_gateway.clients`: `config/<env>/client.json`, the routing file, the MCP
-  allowlist, the tiers in `client.json`'s `policy_tiers` (default standard) and the Codex files. Its updater runs every 15 minutes and at
-  login or boot: it installs changed pins and runs `ug configure` again when the published config changes. A changed policy file needs the
-  developer's `sudo`, so it becomes a desktop notice and the developer runs the installer again; a model change is one, because the
-  routing file carries Claude Code's model list. Best effort: a developer with `sudo` can undo it, while the grants, rate limits and kill
-  switch still apply. CI runs it on Linux (`installer.yml`); the macOS paths and the schedule aren't run there. Each machine's log is
-  `~/.local/state/cap-kit/update.log`. Windows isn't covered by either path.
+  It reads what Terraform publishes to the volume `cap_gateway.clients`: `config/<env>/client.json` and the environment's Codex model
+  list. It works per user and writes no machine-wide file, so the policy is advisory: a plain `claude` or `codex` isn't routed, and the MCP
+  allowlist and the policy tiers aren't enforced (`docs/developer-machine.md`). The kit's `ug` launcher checks before each `ug claude` or
+  `ug codex` and applies a changed config or changed pins first; the updater runs every 15 minutes and at login or boot, for developers
+  who haven't launched since. A developer can undo any of it, while the grants, rate limits and kill switch still apply. CI runs it on
+  Linux (`installer.yml`); the macOS paths and the schedule aren't run there. Each machine's log is `~/.local/state/cap-kit/update.log`.
+  Windows isn't covered by either path. The volume is the root of trust for these machines: the updater fetches the published installer
+  and runs it every 15 minutes, with no signature or pinned checksum, so whoever can write `cap_gateway.clients` runs code on every
+  enrolled developer machine. Keep write access to it to `cap-ci` alone (Terraform grants developers `READ VOLUME` only).
 - **Either way:** the versions are `config/<env>/client.json`'s: `ug`, Claude Code, Codex and the Databricks CLI (quickstart step 8).
   The MDM package and policy carry its values; without MDM the installer reads the file. `policies/claude/README.md` and
   `policies/codex/README.md` list the files.
@@ -160,9 +162,9 @@ has no error-code column), or the budget block (its response is undocumented). T
   | Component | Version | Where it's defined | What ships it |
   |---|---|---|---|
   | Model | the model service and its routing | `bundles/core` (`model_services`; your own services under your target, as in `resources/model_services_dev.yml`, with their names in `terraform.extra_model_services` in `config/<env>/kit.yaml` so the grants follow) and `config/<env>/coding-agent-config.json` (`enabled_agents[].config.models`; the Claude Code drop-in and the Codex catalog follow it, rendered by Terraform, with labels from `kit.yaml`'s `model_labels`) | bundles and Terraform CI |
-  | MCP server | its Unity Catalog name (gap 63) | the MCP service (a `system.ai` one, or yours in `bundles/core` `mcp_services`); `mcp_servers.names` in the config (Claude Code's allowlist, Codex's server table and Codex's allowlist `policies/codex/<env>/requirements.toml` follow it, rendered by Terraform) | Terraform CI; the allowlists by MDM package, or without MDM the installer, after each developer's `sudo` |
+  | MCP server | its Unity Catalog name (gap 63) | the MCP service (a `system.ai` one, or yours in `bundles/core` `mcp_services`); `mcp_servers.names` in the config (Claude Code's allowlist, Codex's server table and Codex's allowlist `policies/codex/<env>/requirements.toml` follow it, rendered by Terraform) | Terraform CI; the allowlists by MDM package (without MDM there's no allowlist on the machine) |
   | Skill | a folder, `skills/<name>/v<N>`, published as the Unity Catalog skill `<name>-v<N>` (`skills/README.md`) | `skills/`; `skills.names` in the config | Terraform CI (publishing to Unity Catalog is blocked in the kit's own workspace, gap 41) |
-  | Policy tier | the files | `policies/claude/<tier>`, `policies/codex/standard`; without MDM, `policy_tiers` in `config/<env>/client.json` picks the Claude Code tiers | an MDM package, or without MDM Terraform CI and the installer, after each developer's `sudo`; `policy-accept.yml` checks it |
+  | Policy tier | the files | `policies/claude/<tier>`, `policies/codex/standard`; `policy_tiers` in `config/<env>/client.json` names the Claude Code tiers an MDM package installs | an MDM package (without MDM the tiers aren't on the machine; the installer adds a few of the standard tier's settings to each developer's own settings, `docs/developer-machine.md`); `policy-accept.yml` checks it |
   | Harness or `ug` version | the pin | `config/<env>/client.json`, plus the copies config-check names (`bundles.evals` in the environment's `kit.yaml`: `claude_code_version`, `codex_version`, or the bundle's defaults) | bundles CI for the eval Jobs; the MDM package and policy, or without MDM Terraform CI (it publishes `client.json`) and the updater |
 
   `.github/workflows/config-check.yml` fails a pull request whose config names an MCP server that an allowlist misses, a skill
@@ -240,8 +242,8 @@ has no error-code column), or the budget block (its response is undocumented). T
      - registry-dataset suites (such as `suites/calibrated.yaml`) run up to **2 arms** (`current` + 1 candidate, `MAX_DATASET_ARMS = 2`);
        local-task suites run up to **4 arms** (`current` + 3 candidates). Each arm gets the Job's `n_concurrent` Sandboxes (default 4, so 2 arms run 8 Sandboxes in parallel).
   4. **Stage it:** a pull request that puts the new name in `config/staging/` (and, for an MCP server, the allowlists in the staging
-     files). CI publishes the config; staging machines without MDM get it within 15 minutes (the updater runs `ug configure`; a new
-     MCP server's allowlists wait for each developer's `sudo`), MDM devices at the next daily run (where Claude Code takes
+     files). CI publishes the config; staging machines without MDM get it at the developer's next `ug` launch or within 15 minutes
+     (the launcher or the updater runs `ug configure`; there's no allowlist on those machines), MDM devices at the next daily run (where Claude Code takes
      connection-backed MCP services only and no skills reach the machine, gaps 59 and 62).
   5. **Promote it:** after the staging canary and the pilot, the same change in the `prod` files, in a second pull request.
   6. **Roll it back (no unpublish):** published Unity Catalog skill versions (`<catalog>.<schema>.<name>-v<N>`) cannot be unpublished or

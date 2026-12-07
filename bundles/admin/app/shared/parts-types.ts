@@ -118,7 +118,7 @@ export const ALL_DEVELOPERS_MODEL_WARNING = 'Every developer gets this model.';
 export const EVAL_ONLY_MODEL_PICKER_NOTICE =
   "eval-only: not in developers' model picker (anyone in model_service_users can still call it by its full name).";
 export const GAP_71_INSTALLER_NOTICE =
-  'Developers will need to re-run the installer with sudo to pick up the updated routing file.';
+  'On machines without MDM, developers pick up the updated routing at their next ug launch (or within 15 minutes, from the updater), with nothing to run; MDM-managed machines get it at the next MDM run.';
 export const KIT_BASE_AND_ADMIN_SERVICES: ReadonlySet<string> = new Set([
   'coding_default',
   'coding_fast',

@@ -184,7 +184,7 @@ export const EVAL_ONLY_MODEL_PICKER_NOTICE =
 export const RULE_204_FALLBACK_WARNING =
   'Every fallback must accept every client parameter the primary gets, including adaptive thinking — verify on system.ai before relying on it.';
 export const GAP_71_INSTALLER_NOTICE =
-  'Developers will need to re-run the installer with sudo to pick up the updated routing file.';
+  'On machines without MDM, developers pick up the updated routing at their next ug launch (or within 15 minutes, from the updater), with nothing to run; MDM-managed machines get it at the next MDM run.';
 
 // Exact match to ops/cap_kit_ops/coding_agent_config.py & evals/harbor/cap_harbor/draft_change.py
 export const ALLOWED_CODING_AGENTS: ReadonlySet<string> = new Set(['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX']);

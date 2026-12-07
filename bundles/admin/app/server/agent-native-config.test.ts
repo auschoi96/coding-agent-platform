@@ -406,7 +406,7 @@ describe('E13 validateAgentNativeConfig (design-E13.md §1.2, §3(a), §6)', () 
           agent: 'CODING_AGENT_CODEX',
           value: { codex: { requirements: { 'has.dot': true } } },
         })
-      ).toThrow(/verify_codex_requirements/);
+      ).toThrow(/Codex invariant check in config-check/);
 
       for (const bad of ['triple """ quote', "triple ''' quote", 'mode=danger-full-access']) {
         expect(() =>

@@ -466,7 +466,7 @@
         "standard"
       ],
       "expected_decision": "refuse",
-      "expected_reason": "allowed_sandbox_modes is owned by the kit's codex-requirements.toml.tftpl: Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh)."
+      "expected_reason": "allowed_sandbox_modes is owned by the kit's codex-requirements.toml.tftpl: Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by config-check, ops/cap_kit_ops/codex_managed_files.py)."
     },
     {
       "id": "codex_kit_owned_req_allowed_approval_policies_golden_b",
@@ -485,7 +485,7 @@
         "standard"
       ],
       "expected_decision": "refuse",
-      "expected_reason": "allowed_approval_policies is owned by the kit's codex-requirements.toml.tftpl: Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by clients/install.sh)."
+      "expected_reason": "allowed_approval_policies is owned by the kit's codex-requirements.toml.tftpl: Kit standard-tier invariant in codex-requirements.toml.tftpl (verified by config-check, ops/cap_kit_ops/codex_managed_files.py)."
     },
     {
       "id": "codex_kit_owned_config_analytics",
