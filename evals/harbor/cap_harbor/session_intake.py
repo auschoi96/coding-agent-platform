@@ -1456,6 +1456,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
+    import sys
+
+    harbor_dir = str(Path(__file__).resolve().parent.parent)
+    if harbor_dir not in sys.path:
+        sys.path.insert(0, harbor_dir)
     p = build_parser()
     a = p.parse_args(argv)
 

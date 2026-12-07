@@ -20,17 +20,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from cap_harbor.session_review import (
+# Ensure evals/harbor is importable for `cap_harbor` and `gate` when invoked via cap_kit_evals.run().
+_HARBOR_DIR = str(Path(__file__).resolve().parent.parent)
+if _HARBOR_DIR not in sys.path:
+    sys.path.insert(0, _HARBOR_DIR)
+
+from cap_harbor.session_review import (  # noqa: E402
     DRAW_FRAME_FIELD,
     DRAW_REQUESTER_TYPE,
     format_utc_timestamp,
     parse_utc_timestamp,
 )
-
-# Ensure evals/harbor is importable for `import gate` when invoked as a standalone script.
-_HARBOR_DIR = str(Path(__file__).resolve().parent.parent)
-if _HARBOR_DIR not in sys.path:
-    sys.path.insert(0, _HARBOR_DIR)
 
 # Per-task build cost benchmarks from engineering-appendix.md §7.
 BUILD_MINUTES_LOW = 19
