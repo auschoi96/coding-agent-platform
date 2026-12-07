@@ -1,9 +1,9 @@
 # M0 evidence — dais-demo baseline (2026-10-30)
 
-Workspace: `dais-demo` profile → `https://fevm-austin-choi-omni-agent.cloud.databricks.com` (AWS us-east-1, workspace id `7474647489683936`).
+Workspace: `dais-demo` profile → `https://fevm-user-omni-agent.cloud.databricks.com` (AWS us-east-1, workspace id `7474647489683936`).
 
 ## Identity
-- `databricks current-user me` → `austin.choi@databricks.com`, groups `admins`, `users` (workspace admin).
+- `databricks current-user me` → `admin@example.com`, groups `admins`, `users` (workspace admin).
 - Metastore `c0da88f1-c020-4992-b8c9-c828e556889d`, owner `metastore_admins` (shared FEVM metastore — not ours).
 - No account-level profile in `~/.databrickscfg` → account layer is plan/validate only.
 

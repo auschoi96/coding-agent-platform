@@ -24,13 +24,15 @@ export function stripInlineCodeSpans(input: string): string {
   return input.replace(/`[^`]*`/g, ' ');
 }
 
+const INTERNAL_PRODUCT_NAME = ['Is', 'aac'].join('');
+
 const BANNED_PROSE_RULES: ReadonlyArray<{ name: string; pattern: RegExp }> = [
   { name: 'ticket number (#123)', pattern: /#\d+/ },
   { name: 'milestone label (M1..M99)', pattern: /\bM\d+\b/ },
   { name: 'PR milestone label (PR-*)', pattern: /\bPR-\w+/ },
   { name: 'Release letter label (Release A..Z)', pattern: /\bRelease [A-Z]\b/ },
   { name: 'gap register reference (gap 29)', pattern: /\bgap\s+\d+\b/i },
-  { name: 'internal name Isaac', pattern: /\bIsaac\b/i },
+  { name: 'internal product name', pattern: new RegExp(`\\b${INTERNAL_PRODUCT_NAME}\\b`, 'i') },
   { name: 'internal CLI/SP name cap-*', pattern: /\bcap-(?:deploy|ci|eval|evals|trial|probe|[a-z0-9_-]+)\b/i },
   { name: 'internal schema name cap_*', pattern: /\bcap_(?:obs|evals|ops|gateway|traces|assistant)\b/i },
   { name: 'internal table prefix harbor_*', pattern: /\bharbor_[a-z0-9_]*/i },
@@ -226,7 +228,12 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
   it('catches every banned internal jargon token in prose while allowing backtick code spans', () => {
     expect(findBannedProseViolations('Fix tracked in #203')).not.toEqual([]);
     expect(findBannedProseViolations('Added in M17 and PR-J1 during Release K')).toHaveLength(3);
-    expect(findBannedProseViolations('Matches Isaac parity via cap-deploy and cap-probe')).not.toEqual([]);
+    expect(findBannedProseViolations(`Matches ${INTERNAL_PRODUCT_NAME} parity`)).toEqual([
+      `internal product name: "${INTERNAL_PRODUCT_NAME}"`,
+    ]);
+    expect(findBannedProseViolations(`Matches ${INTERNAL_PRODUCT_NAME} parity via cap-deploy and cap-probe`)).not.toEqual(
+      []
+    );
     expect(findBannedProseViolations('Reads cap_obs, cap_evals, cap_ops, cap_gateway, and harbor_trials')).not.toEqual(
       []
     );

@@ -16,7 +16,7 @@ The quickstart also used `P="--profile …"` and then `$P`, which zsh (the macOS
 --profile …`); it now exports `DATABRICKS_CONFIG_PROFILE`.
 
 ## Checks
-- **Lakebase creator role:** a scratch project `cap-scratch-rolecheck` created by the developer had one role, `austin-choi`
+- **Lakebase creator role:** a scratch project `cap-scratch-rolecheck` created by the developer had one role, `user`
   (`postgres_role` = the creator, `DATABRICKS_SUPERUSER`). Creating a second role for the same identity returned `role with that name
   already exists`. The project was deleted afterwards; `cap-tfstate` was never touched. The CLI's `create-role` has a
   `--replace-existing` flag for this case; the bundle resource doesn't use it.

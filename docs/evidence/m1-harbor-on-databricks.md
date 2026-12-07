@@ -59,7 +59,7 @@ So every Harbor trial's harness traffic goes through Unity Gateway as the creati
 | Terminal-Bench 2 subset (5 tasks), oracle, **custom images** | Laptop → 5 concurrent sandboxes | **4/5 pass**, 3 m 26 s. The one failure is a reserved port (see compatibility below). |
 | `fix-git` + `large-scale-text-editing`, claude-code (`system.ai.claude-haiku-5-5`), **custom images** | Serverless Job run `740167806616454` | SUCCESS: 2/2, reward 1.0, 2 concurrent sandboxes, Harbor 6 m 33 s. 43 Claude Code spans in 2 traces in `cap_traces.harbor_otel_spans`. Output in `/Volumes/austin_choi_coding_agent_sandbox/cap_evals/harbor_runs/job-1793405249` |
 
-Gateway attribution: `system.ai_gateway.usage` shows the trial's calls with requester `austin.choi@databricks.com`, endpoint `system.ai.claude-haiku-5-5` and status 200, about 25 minutes after the run.
+Gateway attribution: `system.ai_gateway.usage` shows the trial's calls with requester `admin@example.com`, endpoint `system.ai.claude-haiku-5-5` and status 200, about 25 minutes after the run.
 
 ## Terminal-Bench compatibility (oracle = reference solution, so failures are environment fidelity)
 

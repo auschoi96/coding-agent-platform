@@ -42,7 +42,7 @@ on, the org model services (owned by their creator for good, gap 46) and the Lak
 looks the SPs up by application ID (the `*_client_id` keys in `kit.yaml`), sets their entitlements (`databricks_entitlements`) and grants their
 access. Until 2026-11-04 it created them; `removed` blocks keep the dev workspace's SPs when those resources leave the state.
 
-**Only if more than one identity runs Terraform:** after the first `terraform init`, run `state-owner.sql` (with your own names in it) as
+**Only if more than one identity runs Terraform:** after the first `terraform init`, run `state-owner.sql` (replacing `<admin-email>` and `cap-ci`'s application ID with your own appliers) as
 the identity that initialized the state. It makes a shared NOLOGIN role own the state schema and table, with every applier a member.
 Without it, any other identity fails with `pq: must be owner of table states`. An install where only `cap-ci` runs Terraform doesn't need it
 (`docs/quickstart.md`); the kit's own workspace does, because a developer initialized its state.
