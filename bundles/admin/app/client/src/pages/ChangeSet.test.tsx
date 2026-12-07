@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { ReactNode } from 'react';
+import { act, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -87,6 +87,32 @@ vi.mock('@/lib/kit', () => ({
 
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { installTestDom, mountReact } from '@/lib/test-dom';
+
+/** Flush React commits + passive effects until `check()` returns a truthy value without throwing. */
+async function waitFor<T>(
+  check: () => T | null | undefined | false,
+  label = 'condition',
+  timeoutMs = 2000
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr: unknown;
+  for (;;) {
+    try {
+      const value = check();
+      if (value !== false && value !== null && value !== undefined) return value;
+      lastErr = undefined;
+    } catch (err) {
+      lastErr = err;
+    }
+    if (Date.now() >= deadline) {
+      if (lastErr instanceof Error) throw lastErr;
+      throw new Error(`Timed out waiting for ${label}`);
+    }
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 5));
+    });
+  }
+}
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import { extractEvalRunIdFromNote } from '@/lib/changes';
 import { coerceAnalyticsRows } from '@/lib/query-coercion';
@@ -1030,28 +1056,39 @@ describe('ChangeSetPage full applied inputs digest', () => {
         </MemoryRouter>,
         dom.container
       );
-      await new Promise((r) => setTimeout(r, 15));
 
-      const stack: Array<{
-        tagName?: string;
-        childNodes?: unknown[];
-        getAttribute?: (k: string) => string | null;
-        textContent?: string;
-      }> = [dom.container];
-      let verdictInput: (typeof stack)[number] | null = null;
-      let approveBtn: (typeof stack)[number] | null = null;
-      while (stack.length > 0) {
-        const node = stack.shift()!;
-        if (node.tagName === 'INPUT' && node.getAttribute?.('placeholder') === 'job-123456') {
-          verdictInput = node;
+      const findNodes = () => {
+        const stack: Array<{
+          tagName?: string;
+          childNodes?: unknown[];
+          getAttribute?: (k: string) => string | null;
+          textContent?: string;
+        }> = [dom.container];
+        let verdictInput: (typeof stack)[number] | null = null;
+        let approveBtn: (typeof stack)[number] | null = null;
+        while (stack.length > 0) {
+          const node = stack.shift()!;
+          if (node.tagName === 'INPUT' && node.getAttribute?.('placeholder') === 'job-123456') {
+            verdictInput = node;
+          }
+          if (node.tagName === 'BUTTON' && (node.textContent ?? '').includes('Approve plan')) {
+            approveBtn = node;
+          }
+          for (const c of node.childNodes ?? []) {
+            if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
+          }
         }
-        if (node.tagName === 'BUTTON' && (node.textContent ?? '').includes('Approve plan')) {
-          approveBtn = node;
-        }
-        for (const c of node.childNodes ?? []) {
-          if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
-        }
-      }
+        return { verdictInput, approveBtn };
+      };
+
+      const { verdictInput, approveBtn } = await waitFor(() => {
+        const nodes = findNodes();
+        if (!nodes.verdictInput || !nodes.approveBtn) return null;
+        const props = Object.entries(nodes.verdictInput as Record<string, unknown>).find(([k]) =>
+          k.startsWith('__reactProps$')
+        )?.[1] as { value?: string } | undefined;
+        return props?.value === 'job-1048432619638479' ? nodes : null;
+      }, 'pre-filled verdict input and Approve plan button');
 
       expect(verdictInput).not.toBeNull();
       const inputProps = Object.entries(verdictInput as Record<string, unknown>).find(([k]) =>
@@ -1064,10 +1101,15 @@ describe('ChangeSetPage full applied inputs digest', () => {
         k.startsWith('__reactProps$')
       )?.[1] as { onClick?: () => void } | undefined;
       expect(typeof btnProps?.onClick).toBe('function');
-      btnProps!.onClick!();
-      await new Promise((r) => setTimeout(r, 15));
+      act(() => {
+        btnProps!.onClick!();
+      });
 
-      const approveCall = fetchCalls.find((c) => c.url.includes('/approve'));
+      const approveCall = await waitFor(() => {
+        const call = fetchCalls.find((c) => c.url.includes('/approve')) ?? null;
+        // Wait until the Approve POST resolves and triggers reload() + finally { setBusy(false) } before unmounting.
+        return call && findNodes().approveBtn === null ? call : null;
+      }, 'Approve POST call settled');
       expect(approveCall).toBeDefined();
       expect(approveCall?.body.verdict_id).toBe('job-1048432619638479');
       expect(approveCall?.body.sha256).toBe(BASE_DETAIL.plan!.envelopeSha);
@@ -1112,7 +1154,6 @@ describe('ChangeSetPage full applied inputs digest', () => {
         </MemoryRouter>,
         dom.container
       );
-      await new Promise((r) => setTimeout(r, 15));
 
       const findVerdictInput = () => {
         const stack: Array<{
@@ -1138,18 +1179,35 @@ describe('ChangeSetPage full applied inputs digest', () => {
           | undefined;
 
       // 1. Pre-fills full arm-suffixed candidate run ID (NOT truncated to job-80884747357907)
-      const initialInput = findVerdictInput();
+      const initialInput = await waitFor(() => {
+        const el = findVerdictInput();
+        return el && getInputProps(el)?.value === 'job-80884747357907-cand-skill-v1' ? el : null;
+      }, 'pre-filled arm-suffixed verdict input');
       expect(initialInput).not.toBeNull();
       expect(getInputProps(initialInput)?.value).toBe('job-80884747357907-cand-skill-v1');
 
       // 2. Approver clears the field (edits it to '') -> effect MUST NOT re-overwrite it with suggestedVerdictId
-      getInputProps(initialInput)?.onChange?.({ target: { value: '' } });
-      await new Promise((r) => setTimeout(r, 15));
+      act(() => {
+        getInputProps(initialInput)?.onChange?.({ target: { value: '' } });
+      });
+      await waitFor(() => {
+        const el = findVerdictInput();
+        return el !== null && getInputProps(el)?.value === '';
+      }, 'cleared verdict input');
+      // Let any passive re-prefill effect run and confirm it did not overwrite ''
+      await act(async () => {
+        await Promise.resolve();
+      });
       expect(getInputProps(findVerdictInput())?.value).toBe('');
 
       // 3. Approver types a custom verdict ID -> preserved cleanly
-      getInputProps(findVerdictInput())?.onChange?.({ target: { value: 'job-999999-custom-arm' } });
-      await new Promise((r) => setTimeout(r, 15));
+      act(() => {
+        getInputProps(findVerdictInput())?.onChange?.({ target: { value: 'job-999999-custom-arm' } });
+      });
+      await waitFor(() => {
+        const el = findVerdictInput();
+        return el !== null && getInputProps(el)?.value === 'job-999999-custom-arm';
+      }, 'custom verdict input');
       expect(getInputProps(findVerdictInput())?.value).toBe('job-999999-custom-arm');
 
       mounted.unmount();
@@ -1570,30 +1628,30 @@ describe('ChangeSetPage full applied inputs digest', () => {
             </MemoryRouter>,
             dom.container
           );
-          await new Promise((r) => setTimeout(r, 15));
 
           const findApproveBtn = () =>
             walk(dom.container, (n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes('Approve plan'))[0] ??
             null;
 
-          const approveBefore = findApproveBtn();
-          if (!approveBefore) throw new Error(`missing Approve plan button for ${block.kind}`);
+          const approveBefore = await waitFor(findApproveBtn, `Approve plan button (${block.kind})`);
           expect(approveBefore.getAttribute?.('data-variant'), block.kind).toBe('default');
           expect(approveBefore.getAttribute?.('disabled'), block.kind).toBeNull();
 
           // Trigger Approve click -> server refuses 409
           const onClick = getReactProps(approveBefore).onClick as (() => void) | undefined;
           expect(typeof onClick).toBe('function');
-          onClick?.();
-          await new Promise((r) => setTimeout(r, 25));
+          act(() => {
+            onClick?.();
+          });
 
           // 1. Rendered INSIDE Checks card -> Evaluation check, titled "Approve refused", with verbatim reason + Next step
-          const checksRail = walk(
-            dom.container,
-            (n) => n.getAttribute?.('data-testid') === 'change-set-approve-panel'
-          )[0];
+          const { checksRail, refusalAlert } = await waitFor(() => {
+            const rail = walk(dom.container, (n) => n.getAttribute?.('data-testid') === 'change-set-approve-panel')[0];
+            if (!rail) return null;
+            const alert = walk(rail, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert')[0];
+            return alert ? { checksRail: rail, refusalAlert: alert } : null;
+          }, `approve-refusal-alert (${block.kind})`);
           expect(checksRail, block.kind).toBeDefined();
-          const refusalAlert = walk(checksRail, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert')[0];
           expect(refusalAlert, block.kind).toBeDefined();
           expect(refusalAlert?.getAttribute?.('role'), block.kind).toBe('alert');
           expect(refusalAlert?.textContent, block.kind).toContain('Approve refused');
@@ -1609,7 +1667,10 @@ describe('ChangeSetPage full applied inputs digest', () => {
           expect(evalCheck?.textContent, block.kind).not.toContain('Optional — link an eval run below');
 
           // 3. Keyboard focus moved directly to the refusal alert (never dropped to body/null)
-          expect(dom.document.activeElement, block.kind).toBe(refusalAlert);
+          await waitFor(() => {
+            expect(dom.document.activeElement, block.kind).toBe(refusalAlert);
+            return true;
+          }, `focus on approve-refusal-alert (${block.kind})`);
 
           // 4. Approve button is disabled, outline (NOT navy), and points to Evaluation without repeating the refusal text
           const approveAfter = findApproveBtn();
@@ -1640,9 +1701,14 @@ describe('ChangeSetPage full applied inputs digest', () => {
             | ((e: { target: { value: string } }) => void)
             | undefined;
           expect(typeof onChange).toBe('function');
-          onChange?.({ target: { value: 'job-999999' } });
-          await new Promise((r) => setTimeout(r, 15));
+          act(() => {
+            onChange?.({ target: { value: 'job-999999' } });
+          });
 
+          await waitFor(
+            () => walk(checksRail, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert').length === 0,
+            `approve-refusal-alert cleared (${block.kind})`
+          );
           expect(
             walk(checksRail, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert'),
             block.kind
@@ -1693,14 +1759,20 @@ describe('ChangeSetPage full applied inputs digest', () => {
           </MemoryRouter>
         );
         const mounted = mountReact(tree(), dom.container);
-        await new Promise((r) => setTimeout(r, 15));
-        const approveBtn = walk(
-          dom.container,
-          (n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes('Approve plan')
-        )[0];
+        const approveBtn = await waitFor(
+          () =>
+            walk(dom.container, (n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes('Approve plan'))[0] ??
+            null,
+          'Approve plan button (plan reset)'
+        );
         const triggerApprove = getReactProps(approveBtn).onClick as (() => void) | undefined;
-        triggerApprove?.();
-        await new Promise((r) => setTimeout(r, 25));
+        act(() => {
+          triggerApprove?.();
+        });
+        await waitFor(
+          () => walk(dom.container, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert').length === 1,
+          'approve-refusal-alert (plan reset)'
+        );
         expect(walk(dom.container, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert')).toHaveLength(1);
 
         // Simulate a new plan arriving (new run + envelopeSha)
@@ -1715,7 +1787,10 @@ describe('ChangeSetPage full applied inputs digest', () => {
           nextAction: null,
         });
         mounted.rerender(tree());
-        await new Promise((r) => setTimeout(r, 15));
+        await waitFor(
+          () => walk(dom.container, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert').length === 0,
+          'approve-refusal-alert cleared after new plan'
+        );
         expect(walk(dom.container, (n) => n.getAttribute?.('data-testid') === 'approve-refusal-alert')).toHaveLength(0);
         const approveAfterNewPlan = walk(
           dom.container,
@@ -1835,27 +1910,26 @@ describe('ChangeSetPage full applied inputs digest', () => {
             </MemoryRouter>,
             dom.container
           );
-          await new Promise((r) => setTimeout(r, 15));
 
-          const approveBtn = walk(
-            dom.container,
-            (n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes('Approve plan')
-          )[0];
-          if (!approveBtn) throw new Error(`missing Approve plan button for ${tc.kind}`);
+          const approveBtn = await waitFor(
+            () =>
+              walk(dom.container, (n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes('Approve plan'))[0] ??
+              null,
+            `Approve plan button (${tc.kind})`
+          );
           const onClick = getReactProps(approveBtn).onClick as (() => void) | undefined;
-          onClick?.();
-          await new Promise((r) => setTimeout(r, 25));
+          act(() => {
+            onClick?.();
+          });
 
           // 1. Rendered inside Checks card as "Couldn't reach the server" (NOT "Approve refused" and NOT "Couldn't load this")
-          const checksRail = walk(
-            dom.container,
-            (n) => n.getAttribute?.('data-testid') === 'change-set-approve-panel'
-          )[0];
+          const { checksRail, transientAlert } = await waitFor(() => {
+            const rail = walk(dom.container, (n) => n.getAttribute?.('data-testid') === 'change-set-approve-panel')[0];
+            if (!rail) return null;
+            const alert = walk(rail, (n) => n.getAttribute?.('data-testid') === 'approve-transient-alert')[0];
+            return alert ? { checksRail: rail, transientAlert: alert } : null;
+          }, `approve-transient-alert (${tc.kind})`);
           expect(checksRail, tc.kind).toBeDefined();
-          const transientAlert = walk(
-            checksRail,
-            (n) => n.getAttribute?.('data-testid') === 'approve-transient-alert'
-          )[0];
           expect(transientAlert, tc.kind).toBeDefined();
           expect(transientAlert?.textContent, tc.kind).toContain("Couldn't reach the server");
           expect(transientAlert?.textContent, tc.kind).toContain(tc.expectedText);
@@ -1865,7 +1939,10 @@ describe('ChangeSetPage full applied inputs digest', () => {
           ).toHaveLength(0);
           expect(dom.container.textContent, tc.kind).not.toContain('Approve refused');
           expect(dom.container.textContent, tc.kind).not.toContain("Couldn't load this");
-          expect(dom.document.activeElement, tc.kind).toBe(transientAlert);
+          await waitFor(() => {
+            expect(dom.document.activeElement, tc.kind).toBe(transientAlert);
+            return true;
+          }, `focus on approve-transient-alert (${tc.kind})`);
 
           // 2. Approve stays enabled and navy (strictly <= 1 navy button; Try again is outline)
           const approveAfter = walk(
@@ -1887,11 +1964,25 @@ describe('ChangeSetPage full applied inputs digest', () => {
 
           // 3. Clicking "Try again" retries the Approve POST and clears the transient banner
           const retryClick = getReactProps(tryAgainBtn).onClick as (() => void) | undefined;
-          retryClick?.();
-          await new Promise((r) => setTimeout(r, 25));
+          act(() => {
+            retryClick?.();
+          });
+          await waitFor(
+            () =>
+              callCount === 2 &&
+              walk(dom.container, (n) => n.getAttribute?.('data-testid') === 'approve-transient-alert').length === 0 &&
+              walk(
+                dom.container,
+                (n) =>
+                  n.tagName === 'BUTTON' &&
+                  (n.textContent ?? '').includes('Apply') &&
+                  n.getAttribute?.('disabled') === null
+              ).length > 0,
+            `Try again retry settled (${tc.kind})`
+          );
           expect(callCount, tc.kind).toBe(2);
           expect(
-            walk(checksRail, (n) => n.getAttribute?.('data-testid') === 'approve-transient-alert'),
+            walk(dom.container, (n) => n.getAttribute?.('data-testid') === 'approve-transient-alert'),
             tc.kind
           ).toHaveLength(0);
 
@@ -1949,34 +2040,39 @@ describe('ChangeSetPage full applied inputs digest', () => {
         </MemoryRouter>,
         dom.container
       );
-      await new Promise((r) => setTimeout(r, 15));
 
-      const stack: Array<{
-        tagName?: string;
-        childNodes?: unknown[];
-        getAttribute?: (k: string) => string | null;
-        textContent?: string;
-      }> = [dom.container];
-      let approveBtn: (typeof stack)[number] | null = null;
-      while (stack.length > 0) {
-        const node = stack.shift()!;
-        if (node.tagName === 'BUTTON' && (node.textContent ?? '').includes('Approve plan')) {
-          approveBtn = node;
-          break;
+      const findApproveBtn = () => {
+        const stack: Array<{
+          tagName?: string;
+          childNodes?: unknown[];
+          getAttribute?: (k: string) => string | null;
+          textContent?: string;
+        }> = [dom.container];
+        while (stack.length > 0) {
+          const node = stack.shift()!;
+          if (node.tagName === 'BUTTON' && (node.textContent ?? '').includes('Approve plan')) {
+            return node;
+          }
+          for (const c of node.childNodes ?? []) {
+            if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
+          }
         }
-        for (const c of node.childNodes ?? []) {
-          if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
-        }
-      }
+        return null;
+      };
+      const approveBtn = await waitFor(findApproveBtn, 'Approve plan button (expired_integrity_review)');
       expect(approveBtn).not.toBeNull();
       const propsKey = Object.keys(approveBtn as object).find((k) => k.startsWith('__reactProps$'));
       const onClick = (
         propsKey ? Object.getOwnPropertyDescriptor(approveBtn as object, propsKey)?.value : undefined
       ) as { onClick?: () => void } | undefined;
-      onClick?.onClick?.();
-      await new Promise((r) => setTimeout(r, 25));
+      act(() => {
+        onClick?.onClick?.();
+      });
 
-      const fullText = dom.container.textContent ?? '';
+      const fullText = await waitFor(() => {
+        const text = dom.container.textContent ?? '';
+        return text.includes('Approve refused') ? text : null;
+      }, 'Approve refused alert (expired_integrity_review)');
       expect(fullText).toContain('Approve refused');
       expect(fullText).toContain(serverError);
       expect(fullText).toContain(serverNext);
@@ -2045,33 +2141,38 @@ describe('ChangeSetPage full applied inputs digest', () => {
         </MemoryRouter>,
         dom.container
       );
-      await new Promise((r) => setTimeout(r, 15));
 
-      const stack: Array<{
-        tagName?: string;
-        childNodes?: unknown[];
-        textContent?: string;
-      }> = [dom.container];
-      let approveBtn: (typeof stack)[number] | null = null;
-      while (stack.length > 0) {
-        const node = stack.shift()!;
-        if (node.tagName === 'BUTTON' && (node.textContent ?? '').includes('Approve plan')) {
-          approveBtn = node;
-          break;
+      const findApproveBtn = () => {
+        const stack: Array<{
+          tagName?: string;
+          childNodes?: unknown[];
+          textContent?: string;
+        }> = [dom.container];
+        while (stack.length > 0) {
+          const node = stack.shift()!;
+          if (node.tagName === 'BUTTON' && (node.textContent ?? '').includes('Approve plan')) {
+            return node;
+          }
+          for (const c of node.childNodes ?? []) {
+            if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
+          }
         }
-        for (const c of node.childNodes ?? []) {
-          if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
-        }
-      }
+        return null;
+      };
+      const approveBtn = await waitFor(findApproveBtn, 'Approve plan button (linked 200)');
       expect(approveBtn).not.toBeNull();
       const propsKey = Object.keys(approveBtn as object).find((k) => k.startsWith('__reactProps$'));
       const onClick = (
         propsKey ? Object.getOwnPropertyDescriptor(approveBtn as object, propsKey)?.value : undefined
       ) as { onClick?: () => void } | undefined;
-      onClick?.onClick?.();
-      await new Promise((r) => setTimeout(r, 25));
+      act(() => {
+        onClick?.onClick?.();
+      });
 
-      const fullText = dom.container.textContent ?? '';
+      const fullText = await waitFor(() => {
+        const text = dom.container.textContent ?? '';
+        return text.includes('Review answers:') ? text : null;
+      }, 'linked verdict review provenance');
       expect(fullText).toContain('job-888');
       expect(fullText).toContain('Review answers:');
       expect(fullText).toContain('3 human');
