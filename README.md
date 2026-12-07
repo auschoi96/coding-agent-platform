@@ -15,6 +15,30 @@ control, and every change to the setup is a proposal that a person approves.
 - **Developers** start their coding agent with one command: [`docs/developers.md`](docs/developers.md). Read
   [`docs/developer-machine.md`](docs/developer-machine.md) first if the machine already has another coding-agent setup.
 
+## What the app shows
+
+The screenshots below show the `cap-admin` Command Center rendered from synthetic sample fixture data (not from a live workspace) so you can see the screens before deploying.
+
+### Usage
+Shows observed gateway requests, list-price spend, success rate, and worst daily p95 latency across model services (sample fixture data).
+
+![Command Center Usage screen rendered from synthetic sample data showing 7-day gateway requests, spend, success rate, p95 latency, and per-service breakdown](docs/images/app-usage.png)
+
+### Evals
+Shows the latest gate verdict card and recent evaluation runs, hiding pass-rate and baseline-delta figures on `Incomplete` runs while showing `no detectable change` and `better` verdicts alongside review provenance (sample fixture data).
+
+![Command Center Evals screen rendered from synthetic sample data showing an Incomplete Latest Gate Verdict card and gate verdicts table with Incomplete, no detectable change, and better rows](docs/images/app-evals.png)
+
+### Home (Value & operations)
+Shows measured work-type eval results, adoption and list-price spend cards, applied-change markers, and pending approvals or reviews in one view (sample fixture data; value export stays locked until human grader agreement is recorded).
+
+![Command Center Home screen rendered from synthetic sample data showing work-type pass rates, adoption and spend cards, and pending attention items](docs/images/app-value.png)
+
+### Change-set plan & approval
+Shows a dry-run change plan broken down into access grants, developer-facing input changes, and workspace resource counts before a human approver signs the plan envelope (sample fixture data).
+
+![Command Center Change set plan screen rendered from synthetic sample data showing access warnings, resource summary, and human approval controls](docs/images/app-change-plan.png)
+
 ## Technical reference
 **You don't need this part to get started:** [`docs/start-here.md`](docs/start-here.md) has what you need. The sections below are the
 detail for people who want it: what the install creates and runs, the scope of what's built, and the components. They are exact, and
