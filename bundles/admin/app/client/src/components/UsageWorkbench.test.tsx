@@ -771,4 +771,83 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
       dom.cleanup();
     }
   });
+
+  it('Spend card holds skeleton while service_usage_daily_7d is loading (query race & cross-page SWR), renders vertical bars as soon as daily resolves, and falls back honestly on error or 0 completed days', () => {
+    const spendCardSlice = (html: string) => {
+      const start = html.indexOf('data-testid="home-spend-card"');
+      const end = html.indexOf('data-testid="usage-breakdown-section"');
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      return html.slice(start, end);
+    };
+
+    // 1. Cross-page SWR case (/catalog cached service_usage_7d while service_usage_daily_7d is uncached & loading)
+    seedPopulatedQueries();
+    const cachedUsage = queryState.get('service_usage_7d') as Record<string, unknown>;
+    queryState.set('service_usage_7d', { ...cachedUsage, isStale: true, refreshing: true, asOf: 'as of just now' });
+    queryState.set('service_usage_daily_7d', {
+      data: null,
+      loading: true,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+      lastSucceededAt: null,
+    });
+    const swrRaceCard = spendCardSlice(renderToStaticMarkup(<UsageWorkbench />));
+    expect(swrRaceCard).toContain('Loading daily activity');
+    expect(swrRaceCard).not.toContain('data-testid="home-spend-aggregate-fallback"');
+    expect(swrRaceCard).not.toContain('$62.50');
+
+    // 2. Cold query race (live service_usage_7d resolves first while service_usage_daily_7d is still loading)
+    queryState.set('service_usage_7d', { ...cachedUsage, isStale: false, refreshing: false, asOf: null });
+    const coldRaceCard = spendCardSlice(renderToStaticMarkup(<UsageWorkbench />));
+    expect(coldRaceCard).toContain('Loading daily activity');
+    expect(coldRaceCard).not.toContain('data-testid="home-spend-aggregate-fallback"');
+    expect(coldRaceCard).not.toContain('7-day totals by model service');
+
+    // 3. Reverse order (service_usage_daily_7d resolves first while service_usage_7d is still loading) -> vertical bars immediately
+    seedPopulatedQueries();
+    queryState.set('service_usage_7d', {
+      data: null,
+      loading: true,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+      lastSucceededAt: null,
+    });
+    const dailyFirstCard = spendCardSlice(renderToStaticMarkup(<UsageWorkbench />));
+    expect(dailyFirstCard).toContain('data-testid="home-spend-daily-bars"');
+    expect(dailyFirstCard).toContain('$31.25');
+    expect(dailyFirstCard).toContain('last 7 completed UTC days, list price');
+    expect(dailyFirstCard).not.toContain('data-testid="home-spend-aggregate-fallback"');
+
+    // 4. Daily errored while aggregate is still loading -> skeleton; once aggregate resolves -> fallback with honest incl.-today subtitle
+    queryState.set('service_usage_daily_7d', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'warehouse timeout',
+      lastSucceededAt: null,
+    });
+    const dailyErrWaitCard = spendCardSlice(renderToStaticMarkup(<UsageWorkbench />));
+    expect(dailyErrWaitCard).toContain('Loading daily activity');
+
+    queryState.set('service_usage_7d', cachedUsage);
+    const dailyErrFallbackCard = spendCardSlice(renderToStaticMarkup(<UsageWorkbench />));
+    expect(dailyErrFallbackCard).toContain('data-testid="home-spend-aggregate-fallback"');
+    expect(dailyErrFallbackCard).toContain('$62.50');
+    expect(dailyErrFallbackCard).toContain('last 7 days incl. today UTC, list price');
+    expect(dailyErrFallbackCard).not.toContain('last 7 completed UTC days');
+
+    // 5. Daily returned 0 completed UTC days (day-1 workspace) while aggregate has today's rows -> fallback with honest incl.-today subtitle
+    queryState.set('service_usage_daily_7d', okState([]));
+    const noCompletedDaysCard = spendCardSlice(renderToStaticMarkup(<UsageWorkbench />));
+    expect(noCompletedDaysCard).toContain('data-testid="home-spend-aggregate-fallback"');
+    expect(noCompletedDaysCard).toContain('last 7 days incl. today UTC, list price');
+    expect(noCompletedDaysCard).not.toContain('last 7 completed UTC days');
+  });
 });

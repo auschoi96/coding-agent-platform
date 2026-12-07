@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import { Link } from 'react-router';
 import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { Download, ExternalLink as ExternalLinkIcon, Radio, RefreshCw } from 'lucide-react';
-import { HomeSpendCard } from '@/components/HomeSpendCard';
+import { HomeSpendCard, isSpendCardLoading } from '@/components/HomeSpendCard';
 import { EvidenceChip, KitBanner, KitStat, KitStatStrip, SidePanel, type FocusableElement } from '@/components/kit';
 import { DataState, ExternalLink, SourceInfoPopover, StatusBadge } from '@/components/ui';
 import { ago, count, escapeInvisibleChars, money, pct, shortModel, utc, type Tone } from '@/lib/format';
@@ -995,15 +995,10 @@ export function UsageWorkbench() {
 
       {/* One time series with metric toggle (Spend / Requests / Errors) */}
       <HomeSpendCard
-        dailyRows={filteredDailyRows}
-        aggregateRows={filteredAggregateRows}
+        dailyRows={serviceDaily7d.error ? null : filteredDailyRows}
+        aggregateRows={serviceUsage7d.error ? null : filteredAggregateRows}
         changeDates={[]}
-        loading={
-          serviceDaily7d.loading &&
-          serviceDaily7d.data === null &&
-          serviceUsage7d.loading &&
-          serviceUsage7d.data === null
-        }
+        loading={isSpendCardLoading(serviceDaily7d, serviceUsage7d)}
         error={
           serviceDaily7d.error && serviceUsage7d.error
             ? plainUsageError('daily gateway activity', serviceDaily7d.error)

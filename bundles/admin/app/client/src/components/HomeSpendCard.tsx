@@ -31,6 +31,26 @@ export interface AggregateServiceActivityRow {
   currency_code: string | null;
 }
 
+export interface SpendCardQueryStatus {
+  loading: boolean;
+  data: ReadonlyArray<unknown> | null;
+  error?: string | null;
+}
+
+/**
+ * Keep HomeSpendCard on its daily-bar skeleton while `service_usage_daily_7d` is still
+ * loading with no data and no error, even if `service_usage_7d` already has data (live or
+ * from cross-page SWR cache). Fall back to aggregate rows only after daily settles with an
+ * error or zero completed-day rows (and wait if aggregate is still loading in that path).
+ */
+export function isSpendCardLoading(daily: SpendCardQueryStatus, aggregate: SpendCardQueryStatus): boolean {
+  const dailyPending = daily.loading && daily.data === null && !daily.error;
+  if (dailyPending) return true;
+  const dailyUnavailable = Boolean(daily.error) || (daily.data?.length ?? 0) === 0;
+  const aggregatePending = aggregate.loading && aggregate.data === null && !aggregate.error;
+  return dailyUnavailable && aggregatePending;
+}
+
 const ORDERED_RAMP_VARS = [
   'var(--chart-ordered-1)',
   'var(--chart-ordered-2)',
@@ -48,22 +68,26 @@ const METRIC_META: Record<
     title: string;
     tabLabel: string;
     subtitle: string;
+    aggregateSubtitle: string;
   }
 > = {
   spend: {
     title: 'Spend',
     tabLabel: 'Spend',
     subtitle: 'last 7 completed UTC days, list price',
+    aggregateSubtitle: 'last 7 days incl. today UTC, list price',
   },
   requests: {
     title: 'Requests',
     tabLabel: 'Requests',
     subtitle: 'last 7 completed UTC days',
+    aggregateSubtitle: 'last 7 days incl. today UTC',
   },
   errors: {
     title: 'Errors',
     tabLabel: 'Errors',
     subtitle: 'last 7 completed UTC days (429, 403, 5xx)',
+    aggregateSubtitle: 'last 7 days incl. today UTC (429, 403, 5xx)',
   },
 };
 
@@ -295,6 +319,8 @@ export function HomeSpendCard({
   }, [aggregateRows, changeCountsByDay, dailyRows, metric]);
 
   const meta = METRIC_META[metric];
+  const usingAggregateFallback = !model.hasDaily && model.hasAnyData;
+  const activeSubtitle = usingAggregateFallback ? meta.aggregateSubtitle : meta.subtitle;
 
   return (
     <section
@@ -307,7 +333,11 @@ export function HomeSpendCard({
           <div className="flex items-center gap-1.5">
             <h3 className="text-[15px] font-semibold leading-snug text-foreground">{meta.title}</h3>
             <SourceInfoPopover
-              source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.ci_runs (last 7 completed UTC days)"
+              source={
+                usingAggregateFallback
+                  ? 'cap_obs.gateway_daily, cap_obs.gateway_cost_daily (last 7 days incl. today UTC)'
+                  : 'cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.ci_runs (last 7 completed UTC days)'
+              }
               compact
             />
           </div>
@@ -327,7 +357,9 @@ export function HomeSpendCard({
                 >
                   {formatMetricTotal(model.displayTotal, metric, model.currency)}
                 </span>
-                <span className="text-xs text-muted-foreground">{meta.subtitle}</span>
+                <span data-testid="home-spend-subtitle" className="text-xs text-muted-foreground">
+                  {activeSubtitle}
+                </span>
               </div>
               {model.hasPartialPricing && model.displayTotal !== null && (
                 <div
@@ -396,7 +428,9 @@ export function HomeSpendCard({
         </p>
       ) : model.displayTotal === null ? (
         <p className="text-sm text-muted-foreground py-6" data-testid="home-spend-unpriced">
-          No priced cost rows in the last 7 completed UTC days. Switch to Requests or Errors to inspect traffic volume.
+          No priced cost rows in the{' '}
+          {usingAggregateFallback ? 'last 7 days incl. today UTC' : 'last 7 completed UTC days'}. Switch to Requests or
+          Errors to inspect traffic volume.
         </p>
       ) : model.hasDaily && model.days.length > 0 ? (
         <div className="space-y-4">
