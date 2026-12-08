@@ -7,8 +7,8 @@
 //   whereas `cap-eval` (`cap-draft-change`) holds `READ_VOLUME` + `WRITE_VOLUME`.
 // - Every uploaded task file is written as the signed-in user (OBO `putVolumeFileAsUser`, `overwrite=true`)
 //   to `/Volumes/<catalog>/cap_evals/benchmark_sessions/_tasks_staging/<userHash>/<stagingId>/<relPath>`
-//   (each `stagingId` is random so there is nothing to clobber, and `overwrite=false` needs `READ_VOLUME`
-//   that approvers intentionally do not hold).
+//   (each `stagingId` is random so there is nothing to clobber, and `overwrite=false` may need `READ_VOLUME`
+//   (unconfirmed), which approvers intentionally do not hold).
 // - The validated bundle + SHA-256 manifest is cached in `StagedTaskStore` bound strictly to OBO `SELECT current_user()`.
 // - Proof status is read-only from existing `cap_evals.harbor_trials` (`harness IN ('oracle', 'nop')`);
 //   zero new tables, zero Terraform changes, zero grant changes.
@@ -1296,8 +1296,8 @@ export function registerTaskStagingRoutes(
 
         for (const f of normalized.files) {
           const volPath = taskStagingVolumePath(env.catalog, userHash, stagingId, f.relPath);
-          // Each stagingId is random (nothing to clobber), and overwrite=false needs
-          // READ_VOLUME that approvers intentionally do not hold on cap_evals.benchmark_sessions.
+          // Each stagingId is random (nothing to clobber), and overwrite=false may need READ_VOLUME
+          // (unconfirmed), which approvers intentionally do not hold on cap_evals.benchmark_sessions.
           await putFile(volPath, f.bytes, { overwrite: true });
         }
 

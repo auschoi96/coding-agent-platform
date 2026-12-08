@@ -6,8 +6,8 @@
 //   `cap_evals.benchmark_sessions`, whereas `cap-eval` (`cap-draft-change`) holds `READ_VOLUME` + `WRITE_VOLUME`.
 // - Every uploaded skill file is written as the signed-in user (OBO `putVolumeFileAsUser`, `overwrite=true`,
 //   `files.files` OBO scope) to `/Volumes/<catalog>/cap_evals/benchmark_sessions/_skills_staging/<userHash>/<stagingId>/<relPath>`
-//   (each `stagingId` is random so there is nothing to clobber, and `overwrite=false` needs `READ_VOLUME`
-//   that approvers intentionally do not hold).
+//   (each `stagingId` is random so there is nothing to clobber, and `overwrite=false` may need `READ_VOLUME`
+//   (unconfirmed), which approvers intentionally do not hold).
 // - The validated bundle + SHA-256 manifest is cached in `StagedSkillStore` strictly bound to OBO `SELECT current_user()`.
 // - Neither the UI nor the assistant can pass raw LLM-authored markdown to `propose_draft_skill_version`; drafts build
 //   `skills/<name>/v<N>/<name>/...` strictly from staged files and verify SHA-256 hashes end-to-end in `cap-draft-change`.
@@ -1108,8 +1108,8 @@ export function registerSkillStagingRoutes(
         });
         for (const file of normalized.files) {
           const volumePath = skillStagingVolumePath(env.catalog, userHash, stagingId, file.relPath);
-          // Each stagingId is random (nothing to clobber), and overwrite=false needs
-          // READ_VOLUME that approvers intentionally do not hold on cap_evals.benchmark_sessions.
+          // Each stagingId is random (nothing to clobber), and overwrite=false may need READ_VOLUME
+          // (unconfirmed), which approvers intentionally do not hold on cap_evals.benchmark_sessions.
           await putFileImpl({
             workspaceUrl: env.workspaceUrl,
             volumePath,
