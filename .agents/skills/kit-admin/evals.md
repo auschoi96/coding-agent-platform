@@ -44,8 +44,9 @@ Read-only, before asking anything:
 ## 2. Explain how the evals work
 Print this box, with the current suite's task count for this environment:
 
-> **How the evals work.** A Job runs a suite of coding tasks with Claude Code (Codex evals are paused: Codex trials measure the
-> platform's Codex config, not yours), each in a fresh Databricks
+> **How the evals work.** A Job runs a suite of coding tasks with Claude Code (Codex evals stay manual-only: on default-image Sandboxes
+> the kit replaces the platform's managed Codex config and runs the pinned Codex so the trial uses the environment's published config, while
+> tasks with their own `-sandbox` image are unproven), each in a fresh Databricks
 > sandbox, through your org's model services and with what you publish to developers (MCP servers, skills, the policy tier). A task is
 > a real piece of work, such as fixing a bug or adding a feature, and tests grade it, not a model. Each run does every task 5 times.
 > Once you turn the runs on (they ship off), every night and after every change you ship, a gate compares the run with the runs before

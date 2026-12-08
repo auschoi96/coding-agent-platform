@@ -1,10 +1,9 @@
 # Your own eval tasks, from your merged pull requests
 
 The kit's default suite (`suites/calibrated.yaml`) is 10 public Terminal-Bench 2.0 tasks, calibrated to show change in both directions on both harnesses
-(`docs/evidence/m15-calibration.md`). Public tasks are general and may be in the models' training data, and at 10 tasks (typically only 3–4 informative
-tasks) the starter suite can detect only total breakages (anchor failures, harness crashes, trajectory hacks) and large drops (roughly 10–18 points);
-**Inconclusive** is an expected reading on unchanged 10-task runs (in simulation, unchanged runs at this size read Safe about 39–45% of the time,
-simulated), and it cannot reliably detect 5-point shifts or routinely certify a 10-point Safe margin. To compare
+(`docs/evidence/m15-calibration.md`). Public tasks are general and may be in the models' training data, and at 10 tasks the starter suite
+acts as a breakage and large-drop canary (anchor failures, harness crashes, trajectory hacks, and large drops) rather than a small-shift detector
+or routine Safe certifier; **Inconclusive** is a common reading on unchanged 10-task runs. To compare
 harnesses, models and policies on work that looks like yours, build tasks from your own repository's history. To have your coding agent
 guide you through all of it, ask it to use the `kit-admin` skill's eval setup (`.agents/skills/kit-admin/evals.md`). That covers which
 work types count and how much, a source for each, the oracle and nop checks, calibration, the suite's profile and the environment's `eval_suite`. This page covers
@@ -23,13 +22,15 @@ install: only the dev target's wheel carries `evals/kit-tests`. Your own tasks g
 
 ## What you need
 - A repository with tests that run in a few minutes on Ubuntu 24.04 without network, credentials or services.
-- 20 or more merged pull requests that changed code and tests together — sized to the effect you actually expect to detect (all sizing figures
-  below are **simulated** against the shipped gate):
-  - **10–15 point change (recommended first measurement):** roughly **19–29 tasks** on the planner's closest stand-in (simulated; 46 tasks gives
-    ≥ 85% simulated power at +10/+15/+20 points on a mixed workload, and ~20 tasks suffices for a ~20-point contrast, simulated).
-  - **5-point change:** roughly **110 tasks** on mixed workloads for ≥ 80% power (simulated; 46 tasks gives only ~49–52% simulated power on mixed
-    workloads and ~81% on mostly-easy workloads).
-  - **Smaller suites (< 20 tasks):** can catch anchor breakages and large drops only (the minimum detectable effect is reported with every verdict,
+- 20 or more merged pull requests that changed code and tests together — sized to the gain you actually expect to detect. In simulations
+  against the shipped gate (defining **power** as the Better-verdict rate under a true gain; all sizing figures below are **simulated**):
+  - **10–20 point gain (recommended first measurement):** an end-to-end planned suite at **36 tasks** reaches **92.4%** simulated approval
+    rate for a +10-point gain, and at **46 tasks** on `customer_mix`, simulated power is **97.4%** for +10 points (`even`), **87.4%** for
+    +15 points (`hard_only`), and **95.6%** for +20 points (`mixed_tradeoff`).
+  - **5-point even gain:** at **110 tasks**, simulated power is **90.0%** on `customer_mix`, **81.8%** on `live_mix`, and **99.8%** on
+    `mostly_easy`; at **46 tasks**, simulated power is **53.2%** on `customer_mix` and **82.5%** on `mostly_easy` (and **30.5%** at **20 tasks**
+    on `mostly_easy`).
+  - **Smaller suites (< 20 tasks):** catch anchor breakages and large drops only (the minimum detectable effect is reported with every verdict,
     and Safe verdicts with fewer than 5 informative tasks never support a value claim).
 - A coding agent on a developer machine (any harness `ug` launches), a clone of your repository and of this one, and the Harbor CLI
   at the Jobs' pin for `harbor lint` (install command in `docs/admin-playbook.md`, "Nightly canary, and runs after a change").
