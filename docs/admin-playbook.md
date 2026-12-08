@@ -385,8 +385,8 @@ has no error-code column), or the budget block (its response is undocumented). T
     one). That keeps the tasks that almost never pass from raising the alert on an unchanged night when they dip together. A drop
     smaller than the margin on fewer than 5 tasks reads Safe or Inconclusive instead;
   - **No breakage** (amber): no `margin` set, or the profile says `kind: regression`;
-  - **Inconclusive**: the 95% t-interval can't rule out a drop larger than the suite profile's `margin`;
-  - **Safe**: the interval rules out a drop larger than the margin; Better when it's all above 0.
+  - **Inconclusive**: the 95% t-interval (for the sampled tasks in the suite) can't rule out a drop larger than the suite profile's `margin`;
+  - **Safe**: the interval rules out a drop larger than the margin on the sampled tasks; Better when it's all above 0. The printed 95% interval is for the **sampled tasks** in the suite, not all unsampled work across the organization (on mostly-easy workloads, coverage for all work can fall below 95% at small suite sizes; in simulation, 81% at 20 tasks and 89% at 46 tasks while sampled-task coverage holds at 94–97%). Safe still prints on saturated runs with `card.informative_tasks` beside it, and **a Safe verdict with fewer than 5 informative tasks never supports a value claim or Value Statement** (enforced in code, because simulated conditional false-Safe rates under a 10-point drop reach 11.5% below 5 informative tasks).
 
   The minimum detectable effect (MDE) says how large a drop the run could see. Fallbacks to another model, 400s, 429s and 5xxs are reported separately, along with tokens
   and estimated cost per successful task. The cost is a lower bound until the day's billing has landed; re-run (repair) the `gate` task later

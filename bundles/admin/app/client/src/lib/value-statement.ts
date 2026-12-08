@@ -13,12 +13,19 @@ import {
   rowHasCrossTimeCaveat,
 } from '../../../shared/measurement-group';
 import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
+import {
+  evaluateSafeValueClaimEligibility,
+  parseInformativeTasksLabel,
+  SAMPLED_TASKS_INTERVAL_SCOPE_NOTE,
+} from '../../../shared/claim-eligibility';
 
 export const NOT_MEASURED_YET = 'not measured yet';
 export const NOT_RECORDED = 'not recorded';
 export const NO_AGREEMENT_THRESHOLD_EXCLUSION = 'No agreement threshold was pre-registered.';
 export const PASS_RATE_ONLY_EXCLUSION =
   'A measure your business defined itself: this uses pass rate on tests generated from your sessions; no measure owner or definition is recorded.';
+export const SAMPLED_TASKS_INTERVAL_EXCLUSION =
+  'All work across the organization beyond the sampled tasks: the printed 95% interval estimates the pass-rate difference on the sampled tasks in this suite (task-clustered across those tasks), not all unsampled work — on mostly-easy workloads, coverage for all work can fall below 95% at small suite sizes.';
 
 const STARTER_SUITE_RE = /^(?:smoke|starter|canary|calibrated|core|default)(?:[-_].*)?$/i;
 
@@ -54,6 +61,8 @@ export interface ValueStatementGateRow {
   card_costs_more?: string | null;
   /** WP2.1 `card.faithfulness` label (absent until WP2.1 writes it). */
   card_faithfulness?: string | null;
+  /** `card.informative_tasks` label from `gate.py` (`"<m> of <n>"`). */
+  card_informative_tasks?: string | null;
   /** Row pass_at_1 provenance (`unweighted` vs `weighted_legacy` for pre-switch append-only rows). */
   pass_at_1_basis?: string | null;
   /** Optional metadata supplied by future labels or test fixtures. */
@@ -174,12 +183,14 @@ export interface ValueStatementDocument {
     seed: string;
     shareCovered: string;
     sizeSummary: string;
+    informativeTasks: string;
   };
   verdict: {
     label: string;
     rung: string;
     preRegisteredClaim: string;
     deltaAndInterval: string;
+    intervalScope: string;
     passRateComparison: string;
     plannedDetectionChance: string;
     costPerSolvedTask: string;
@@ -550,13 +561,25 @@ export function evaluateValueStatementD6(
     row.ci_high !== undefined &&
     Number.isFinite(row.ci_high);
   const rungMeetsClaim = claim === 'safe' ? v.rung === 'safe' || v.rung === 'better' : v.rung === 'better';
-  const row3Ok = rungMeetsClaim && hasInterval;
+  const safeGate = evaluateSafeValueClaimEligibility({
+    rung: v.rung,
+    claim,
+    cardInformativeTasks: row.card_informative_tasks,
+  });
+  const safeBlockedByInformativeCount = rungMeetsClaim && hasInterval && v.rung === 'safe' && !safeGate.allowed;
+  const row3Ok = rungMeetsClaim && hasInterval && !safeBlockedByInformativeCount;
   const deltaText = formatDeltaInPoints(row.delta ?? null, row.ci_low ?? null, row.ci_high ?? null);
+  const informativeSuffix =
+    v.rung === 'safe' && safeGate.informativeTasks !== null && safeGate.totalTasks !== null
+      ? `; ${count(safeGate.informativeTasks)} of ${count(safeGate.totalTasks)} informative tasks`
+      : '';
   const row3Detail = row3Ok
-    ? `${v.label} (${deltaText})`
+    ? `${v.label} (${deltaText}${informativeSuffix})`
     : !hasInterval
       ? `Latest verdict (${v.label}) has no 95% interval recorded.`
-      : `Latest value suite verdict is ${v.label} (does not meet the pre-registered ${claim === 'safe' ? 'Safe or Better' : 'Better'} claim).`;
+      : safeBlockedByInformativeCount && safeGate.reason
+        ? safeGate.reason
+        : `Latest value suite verdict is ${v.label} (does not meet the pre-registered ${claim === 'safe' ? 'Safe or Better' : 'Better'} claim).`;
 
   const rolloutStatus: 'pending' | 'confirmed' = row.rollout_status === 'confirmed' ? 'confirmed' : 'pending';
   const rawRolloutSummary = cleanText(row.rollout_summary);
@@ -638,6 +661,10 @@ export function buildValueStatement(
         : trialsNum !== null
           ? `${count(trialsNum)} valid ${trialsNum === 1 ? 'trial' : 'trials'}`
           : NOT_MEASURED_YET;
+  const parsedInformative = parseInformativeTasksLabel(row.card_informative_tasks);
+  const informativeTasks = parsedInformative
+    ? `${count(parsedInformative.informative)} of ${count(parsedInformative.total)}`
+    : NOT_RECORDED;
 
   const suppressEffect = shouldSuppressReplayEffectFigure(null, null, v.rung);
   const deltaAndInterval = suppressEffect
@@ -722,6 +749,7 @@ export function buildValueStatement(
     notCovered.push('A recorded measure owner: no measure owner is recorded for this definition.');
   }
   notCovered.push('Work types, repositories, or requests outside the sampled suite frame.');
+  notCovered.push(SAMPLED_TASKS_INTERVAL_EXCLUSION);
   if (rowHasCrossTimeCaveat({ card_cross_time_caveat: row.card_cross_time_caveat, launch_mode: row.launch_mode })) {
     notCovered.push(ON_CHANGE_CROSS_TIME_CAVEAT);
   }
@@ -789,12 +817,14 @@ export function buildValueStatement(
       seed: seedText,
       shareCovered,
       sizeSummary,
+      informativeTasks,
     },
     verdict: {
       label: v.label,
       rung: v.rung,
       preRegisteredClaim,
       deltaAndInterval,
+      intervalScope: SAMPLED_TASKS_INTERVAL_SCOPE_NOTE,
       passRateComparison,
       plannedDetectionChance,
       costPerSolvedTask,
@@ -846,10 +876,12 @@ export function formatValueStatementMarkdown(doc: ValueStatementDocument): strin
     `- **Seed:** ${esc(doc.sample.seed)}`,
     `- **Share of sessions covered:** ${esc(doc.sample.shareCovered)}`,
     `- **Tasks / trials:** ${esc(doc.sample.sizeSummary)}`,
+    `- **Informative tasks:** ${esc(doc.sample.informativeTasks)}`,
     '',
     '## 3. Verdict',
     `- **Verdict:** ${esc(doc.verdict.label)} (pre-registered claim: ${esc(doc.verdict.preRegisteredClaim)})`,
-    `- **Change and 95% interval:** ${esc(doc.verdict.deltaAndInterval)}`,
+    `- **Change and 95% interval (sampled tasks):** ${esc(doc.verdict.deltaAndInterval)}`,
+    `- **Interval scope:** ${esc(doc.verdict.intervalScope)}`,
     `- **Pass rate:** ${esc(doc.verdict.passRateComparison)}`,
     `- **Planned detection chance:** ${esc(doc.verdict.plannedDetectionChance)}`,
     `- **Cost per solved task:** ${esc(doc.verdict.costPerSolvedTask)}`,

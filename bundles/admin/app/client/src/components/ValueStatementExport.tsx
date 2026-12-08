@@ -113,6 +113,10 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
               <dt className="text-muted-foreground">Tasks / trials</dt>
               <dd className="font-medium text-right">{escapeInvisibleChars(statement.sample.sizeSummary)}</dd>
             </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-muted-foreground">Informative tasks</dt>
+              <dd className="font-medium text-right">{escapeInvisibleChars(statement.sample.informativeTasks)}</dd>
+            </div>
           </dl>
         </section>
 
@@ -129,11 +133,14 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
               </dd>
             </div>
             <div className="flex justify-between gap-2">
-              <dt className="text-muted-foreground">Change &amp; 95% interval</dt>
+              <dt className="text-muted-foreground">Change &amp; 95% interval (sampled tasks)</dt>
               <dd className="font-mono font-medium text-right">
                 {escapeInvisibleChars(statement.verdict.deltaAndInterval)}
               </dd>
             </div>
+            <p className="text-[11px] text-muted-foreground" data-testid="value-statement-interval-scope">
+              {escapeInvisibleChars(statement.verdict.intervalScope)}
+            </p>
             <div className="flex justify-between gap-2">
               <dt className="text-muted-foreground">Pass rate</dt>
               <dd className="font-medium text-right">{escapeInvisibleChars(statement.verdict.passRateComparison)}</dd>

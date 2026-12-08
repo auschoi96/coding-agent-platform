@@ -1093,6 +1093,8 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_faithfulness: string | null;
           /** @sqlType STRING */
+          card_informative_tasks: string | null;
+          /** @sqlType STRING */
           pass_at_1_basis: string | null;
           /** @sqlType DOUBLE */
           p50_sec: number | null;

@@ -20,9 +20,9 @@ and the coding-agent config, so developers never get it.
     trial fails), or the harness failing in at least 2 trials and 20 points more often than in its baseline;
   - Worse: the sign-flip test of the per-task pass rates gives p < 0.05 (it needs at least 5 tasks that differ), or the whole 95%
     interval is below 0 with at least 5 tasks that differ, or with fewer and a drop of at least the margin (10 points without one);
-  - Inconclusive: the interval can't rule out a drop larger than the profile's `margin`;
+  - Inconclusive: the 95% interval (for the sampled tasks in the suite) can't rule out a drop larger than the profile's `margin`;
   - No breakage: no `margin` set, or `kind: regression`;
-  - Safe: Better when the whole interval is above 0.
+  - Safe: Better when the whole interval is above 0. The printed 95% interval estimates the difference on the **sampled tasks** in the suite, not all unsampled work. Safe prints `card.informative_tasks` beside it, and a Safe verdict with fewer than 5 informative tasks never supports a value claim or Value Statement (enforced in code).
 
   The `verdict` column maps them: Broken and Worse are `regression`; Inconclusive, No breakage and Safe are `no_detectable_change`;
   Safe with Better is `improvement`. The rung is `labels['card.verdict']`. Token volume is the card's `card.costs_more` (`Costs more`)

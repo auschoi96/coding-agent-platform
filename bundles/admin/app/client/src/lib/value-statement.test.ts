@@ -4,6 +4,7 @@ import {
   NOT_MEASURED_YET,
   NOT_RECORDED,
   PASS_RATE_ONLY_EXCLUSION,
+  SAMPLED_TASKS_INTERVAL_EXCLUSION,
   buildValueStatement,
   evaluateValueStatementD6,
   formatValueStatementMarkdown,
@@ -48,6 +49,7 @@ function makeRow(overrides: Partial<ValueStatementGateRow> = {}): ValueStatement
     card_better: 'true',
     card_costs_more: 'no rise in input tokens per trial',
     card_faithfulness: WP21_BOTH_ANSWERED,
+    card_informative_tasks: '12 of 32',
     ...overrides,
   };
 }
@@ -106,10 +108,42 @@ describe('value-statement (WP5.2 & D6)', () => {
         card_verdict: 'safe',
         card_better: 'false',
         pre_registered_claim: 'safe',
+        card_informative_tasks: '5 of 32',
       })
     );
     expect(safeOnSafeClaim.eligible).toBe(true);
     expect(safeOnSafeClaim.disabledReason).toBeNull();
+    expect(safeOnSafeClaim.rows.row3MeasuredMove.detail).toContain('5 of 32 informative tasks');
+
+    // F4.3 hard gate: Safe with < 5 informative tasks (or unrecorded) NEVER supports a value claim.
+    const safeTooFewInformative = evaluateValueStatementD6(
+      makeRow({
+        verdict: 'no_detectable_change',
+        card_verdict: 'safe',
+        card_better: 'false',
+        pre_registered_claim: 'safe',
+        card_informative_tasks: '4 of 32',
+      })
+    );
+    expect(safeTooFewInformative.eligible).toBe(false);
+    expect(safeTooFewInformative.rows.row3MeasuredMove.ok).toBe(false);
+    expect(safeTooFewInformative.disabledReason).toContain('4 of 32 informative tasks');
+    expect(safeTooFewInformative.disabledReason).toContain(
+      'fewer than 5 informative tasks never supports a value claim'
+    );
+
+    const safeMissingInformative = evaluateValueStatementD6(
+      makeRow({
+        verdict: 'no_detectable_change',
+        card_verdict: 'safe',
+        card_better: 'false',
+        pre_registered_claim: 'safe',
+        card_informative_tasks: null,
+      })
+    );
+    expect(safeMissingInformative.eligible).toBe(false);
+    expect(safeMissingInformative.rows.row3MeasuredMove.ok).toBe(false);
+    expect(safeMissingInformative.disabledReason).toContain('no informative-task count recorded');
   });
 
   it('D6 enables export when rows 1-3 all have evidence, with row 4 either pending ("Not run yet") or confirmed', () => {
@@ -227,7 +261,12 @@ describe('value-statement (WP5.2 & D6)', () => {
     expect(md).toContain('Data Protection');
     expect(md).toContain('Definition source:** envs/prod/metrics/pii-standard.yaml');
     expect(md).toContain('40 of 200 eligible sessions (20.0%)');
-    expect(md).toContain('+5.7 points [+1.2, +10.1]');
+    expect(md).toContain('- **Informative tasks:** 12 of 32');
+    expect(md).toContain('- **Change and 95% interval (sampled tasks):** +5.7 points [+1.2, +10.1]');
+    expect(md).toContain(
+      '- **Interval scope:** The printed 95% interval estimates the pass-rate difference on the sampled tasks in this suite, not all unsampled work.'
+    );
+    expect(md).toContain(SAMPLED_TASKS_INTERVAL_EXCLUSION);
     expect(md).toContain('Planned detection chance:** 84%');
     expect(md).not.toContain('Achieved detection chance');
     expect(md).toContain(

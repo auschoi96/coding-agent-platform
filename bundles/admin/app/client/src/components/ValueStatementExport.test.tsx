@@ -78,6 +78,7 @@ vi.mock('@databricks/appkit-ui/react', () => ({
 
 import {
   PASS_RATE_ONLY_EXCLUSION,
+  SAMPLED_TASKS_INTERVAL_EXCLUSION,
   buildValueStatement,
   evaluateValueStatementD6,
   type ValueStatementGateRow,
@@ -115,6 +116,7 @@ function makeD6Row(overrides: Partial<ValueStatementGateRow> = {}): ValueStateme
     card_verdict: 'safe',
     card_better: 'true',
     card_costs_more: 'no rise in input tokens per trial',
+    card_informative_tasks: '12 of 32',
     card_faithfulness:
       'setup=candidate;sampled=40;human=38;unsure=1;unanswered=1;automated=0;fp=1/20;fp_ci=0.001-0.249;fn=2/18;fn_ci=0.014-0.347 | setup=current;sampled=40;human=40;unsure=0;unanswered=0;automated=0;fp=0/20;fp_ci=0.000-0.168;fn=1/20;fn_ci=0.001-0.249',
     measure_owner: 'Data Protection',
@@ -165,6 +167,13 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
     expect(html).toContain('Planned detection chance');
     expect(html).not.toContain('Achieved detection chance');
     expect(html).toContain('seed-99 (1 draw)');
+    expect(html).toContain('Informative tasks');
+    expect(html).toContain('12 of 32');
+    expect(html).toContain('Change &amp; 95% interval (sampled tasks)');
+    expect(html).toContain(
+      'estimates the pass-rate difference on the sampled tasks in this suite, not all unsampled work.'
+    );
+    expect(html).toContain(SAMPLED_TASKS_INTERVAL_EXCLUSION);
     expect(html).toContain('+5.0 points [+1.2, +8.8]');
     expect(html).toContain('82%');
     expect(html).toContain('not measured yet');
