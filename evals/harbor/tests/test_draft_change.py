@@ -604,9 +604,13 @@ def test_jobs_yml_cap_draft_change_zero_secrets_contract() -> None:
         "--gate-results-table=${var.catalog}.cap_evals.harbor_gate_results",
         "--review-dataset=${var.catalog}.cap_evals.integrity_review",
         "--examples-table=${var.catalog}.cap_evals.benchmark_examples",
-        "--code-dir=@kit/evals/harbor",
     ):
         assert required_static in wheel_args, f"missing {required_static} in python_wheel_task.parameters"
+    # --code-dir and @kit/evals/harbor must be separate args so cap_kit_evals.expand() expands @kit/
+    wheel_params = wheel_task["parameters"]
+    assert "--code-dir" in wheel_params
+    assert wheel_params[wheel_params.index("--code-dir") + 1] == "@kit/evals/harbor"
+    assert not any("=@kit" in str(arg) for arg in wheel_params)
 
 
 def test_tampered_changes_py_with_valid_manifest_refused_and_nothing_extracted(tmp_path: Path) -> None:
