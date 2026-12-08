@@ -2,8 +2,9 @@
 // preview generation cost with server-recomputed digest confirmation, start cap-benchmark-generate, and watch run status.
 //
 // Identity & grant boundaries:
-// - Raw uploads use OBO PUT ONLY (`files.files` scope via getExecutionContext().client.config.authenticate(headers) + global fetch,
-//   Content-Type: application/octet-stream, raw binary body, NEVER logging or returning auth headers). Zero volume grants on cap-admin's SP.
+// - Raw uploads use OBO PUT ONLY (`files.files` scope via verified getCallerContext().client.config.authenticate(headers) + global fetch,
+//   Content-Type: application/octet-stream, raw binary body, overwrite=true after assertExampleIdAvailable, NEVER falling back to the app SP
+//   and NEVER logging or returning auth headers or payloads). Zero volume grants on cap-admin's SP.
 // - Never uses `files.files` GET or DELETE (M17 Part 4 check left GET/DELETE inconclusive; reads go through OBO SQL and Jobs get-output).
 // - `created_by` comes strictly from verified OBO identity (SELECT current_user(), fallback x-forwarded-email), never client input.
 // - Starting and watching cap-benchmark-intake / cap-benchmark-generate runs uses cap-admin's SP (CAN_MANAGE_RUN via
@@ -11,7 +12,7 @@
 
 import { randomBytes } from 'node:crypto';
 import type { Readable } from 'node:stream';
-import { getExecutionContext } from '@databricks/appkit';
+import { getCallerContext, getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
 import {
   MAX_UPLOAD_BYTES,
@@ -413,16 +414,34 @@ export async function readRawBody(
 }
 
 const SAFE_ERROR_CODE_RE = /^[A-Z0-9_.-]{1,64}$/;
-const INVALID_SCOPE_RE = /invalid scope|insufficient_scope/i;
+const INVALID_SCOPE_RE =
+  /invalid scope|insufficient_scope|required scope|missing scope|not authorized for scope|scope[^.\n]{0,40}\bfiles(?:\.files)?\b/i;
+const REDACT_SECRET_RE =
+  /\b(?:authorization|x-forwarded-access-token|access_token|client_secret|token)\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?[^\s,;'"<>]+|\b(?:Bearer|Basic)\s+[^\s,;'"<>]+|\bdapi[0-9a-fA-F]{8,}\b|\bdose[0-9a-zA-Z_-]{8,}\b|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gi;
 
 export interface UploadFailureInfo {
   kind: 'missing_scope' | 'permission_denied' | 'ambiguous_403' | 'already_exists' | 'other';
   errorCode: string;
+  message: string;
+}
+
+export function sanitizeUploadErrorMessage(raw: string): string {
+  const withoutTags = raw.replace(/<[^>]{0,200}>/g, ' ');
+  let clean = '';
+  for (let i = 0; i < withoutTags.length; i += 1) {
+    const code = withoutTags.charCodeAt(i);
+    clean += code < 0x20 || code === 0x7f ? ' ' : withoutTags[i];
+  }
+  const redacted = clean.trim().replace(REDACT_SECRET_RE, '[redacted]');
+  return redacted
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 240);
 }
 
 // Classifies a Databricks Files API non-2xx response from its status and bounded body text without exposing raw body or headers.
-// Keys on HTTP status first, then checks explicit signals: "Invalid scope" (stale OBO token scope), error_code PERMISSION_DENIED
-// (missing UC privilege), an ambiguous 403 fallback naming both causes, or 409/RESOURCE_ALREADY_EXISTS from overwrite=false.
+// Keys on HTTP status first, then checks explicit signals: scope errors (stale OBO token scope), error_code PERMISSION_DENIED
+// (missing UC privilege), an ambiguous 403 fallback naming both causes, or 409/RESOURCE_ALREADY_EXISTS.
 export function classifyUploadFailure(status: number, bodyText: string): UploadFailureInfo {
   const snippet = bodyText.trim().slice(0, 4096);
   let rawCode = '';
@@ -439,31 +458,40 @@ export function classifyUploadFailure(status: number, bodyText: string): UploadF
     }
   }
   const safeCode = SAFE_ERROR_CODE_RE.test(rawCode) ? rawCode : '';
+  const safeMessage = sanitizeUploadErrorMessage(message);
 
   if (status === 403) {
     if (safeCode === 'INVALID_SCOPE' || INVALID_SCOPE_RE.test(snippet) || INVALID_SCOPE_RE.test(message)) {
-      return { kind: 'missing_scope', errorCode: safeCode || 'INVALID_SCOPE' };
+      return { kind: 'missing_scope', errorCode: safeCode || 'INVALID_SCOPE', message: safeMessage };
     }
     if (safeCode === 'PERMISSION_DENIED') {
-      return { kind: 'permission_denied', errorCode: 'PERMISSION_DENIED' };
+      return { kind: 'permission_denied', errorCode: 'PERMISSION_DENIED', message: safeMessage };
     }
-    return { kind: 'ambiguous_403', errorCode: safeCode || 'FORBIDDEN' };
+    return { kind: 'ambiguous_403', errorCode: safeCode || 'FORBIDDEN', message: safeMessage };
   }
   if (status === 409 || safeCode === 'RESOURCE_ALREADY_EXISTS' || safeCode === 'ALREADY_EXISTS') {
-    return { kind: 'already_exists', errorCode: safeCode || 'RESOURCE_ALREADY_EXISTS' };
+    return { kind: 'already_exists', errorCode: safeCode || 'RESOURCE_ALREADY_EXISTS', message: safeMessage };
   }
-  return { kind: 'other', errorCode: safeCode || `HTTP_${status}` };
+  return { kind: 'other', errorCode: safeCode || `HTTP_${status}`, message: safeMessage };
 }
 
-// OBO Files API PUT using the user's execution-context authenticator and global fetch (SDK's apiClient JSON.stringifies Buffers).
-// Uses overwrite=false to prevent concurrent uploads from silently clobbering another user's staged file.
-// Never logs or returns Authorization headers, tokens, or raw response body text beyond the sanitized error_code.
+// OBO Files API PUT using the signed-in user's caller-context authenticator and global fetch (SDK's apiClient JSON.stringifies Buffers).
+// Uses overwrite=true by default because assertExampleIdAvailable already proves the example_id is new, avoiding a server-side
+// existence check that may require READ_VOLUME when approvers hold WRITE_VOLUME only.
+// Concurrency note: two concurrent uploads of the same new example_id could overwrite each other's staged file under overwrite=true,
+// because assertExampleIdAvailable checks only the examples table.
+// Never logs or returns Authorization headers, tokens, or upload payloads; server logs include only principal_kind, auth_type,
+// status, sanitized error_code, and sanitized server message.
 export async function putVolumeFileAsUser(options: {
   workspaceUrl: string;
   volumePath: string;
   catalog: string;
   body: Buffer;
   authenticate: (headers: Headers) => Promise<void> | void;
+  overwrite?: boolean;
+  principalKind?: 'user' | 'sp' | 'unknown';
+  authType?: string;
+  orgId?: string;
   fetchImpl?: typeof fetch;
 }): Promise<void> {
   const base = options.workspaceUrl.replace(/\/+$/, '');
@@ -472,11 +500,15 @@ export async function putVolumeFileAsUser(options: {
   }
   const headers = new Headers({ 'Content-Type': 'application/octet-stream' });
   await options.authenticate(headers);
+  if (options.orgId && options.orgId.trim()) {
+    headers.set('X-Databricks-Org-Id', options.orgId.trim());
+  }
   const encodedPath = options.volumePath
     .split('/')
     .map((seg) => encodeURIComponent(seg))
     .join('/');
-  const url = `${base}/api/2.0/fs/files${encodedPath}?overwrite=false`;
+  const overwrite = options.overwrite ?? true;
+  const url = `${base}/api/2.0/fs/files${encodedPath}?overwrite=${overwrite ? 'true' : 'false'}`;
   const doFetch = options.fetchImpl ?? fetch;
   const resp = await doFetch(url, {
     method: 'PUT',
@@ -486,11 +518,18 @@ export async function putVolumeFileAsUser(options: {
   if (!resp.ok) {
     const rawBody = await resp.text().catch(() => '');
     const info = classifyUploadFailure(resp.status, rawBody);
+    const safePrincipalKind =
+      options.principalKind === 'user' || options.principalKind === 'sp' ? options.principalKind : 'unknown';
+    const rawAuthType = typeof options.authType === 'string' ? options.authType.trim() : '';
+    const safeAuthType = SAFE_ERROR_CODE_RE.test(rawAuthType.toUpperCase()) ? rawAuthType.toLowerCase() : 'unknown';
     console.error(
       JSON.stringify({
         event: 'benchmark_upload_failed',
         status: resp.status,
         error_code: info.errorCode,
+        principal_kind: safePrincipalKind,
+        auth_type: safeAuthType,
+        message: info.message,
       })
     );
     if (resp.status === 403 && info.kind === 'missing_scope') {
@@ -949,12 +988,28 @@ export function registerBenchmarks(
         if (!who) throw new Refused('cannot determine signed-in user identity for upload', 401);
         await assertBenchmarkApproverObo();
         await assertExampleIdAvailable(runSql, { table: examplesTable, exampleId: v.exampleId });
-        const cfg = getExecutionContext().client.config;
+        const caller = getCallerContext();
+        if (!caller || caller.principal?.type !== 'user') {
+          throw new Refused('signed-in user context is required for volume upload', 401);
+        }
+        const cfg = caller.client.config;
+        const authType = typeof cfg.authType === 'string' && cfg.authType.trim() ? cfg.authType.trim() : 'unknown';
+        const orgId =
+          typeof cfg.hostType === 'function' &&
+          String(cfg.hostType()) === 'unifiedHost' &&
+          typeof cfg.workspaceId === 'string' &&
+          cfg.workspaceId.trim()
+            ? cfg.workspaceId.trim()
+            : undefined;
         await putVolumeFileAsUser({
           workspaceUrl: env.workspaceUrl,
           volumePath: stagePath,
           catalog: env.catalog,
           body: v.body,
+          overwrite: true,
+          principalKind: caller.principal.type,
+          authType,
+          orgId,
           authenticate: (headers) => cfg.authenticate(headers),
         });
         return who;
