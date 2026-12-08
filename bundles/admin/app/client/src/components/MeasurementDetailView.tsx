@@ -25,7 +25,7 @@ import {
 } from '@/lib/format';
 import { formatSignedPtsOneDecimal, isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
 import { formatFallbackCardNotice } from '../../../shared/fallback-card';
-import { formatInvalidAttemptsNotice } from '../../../shared/invalid-attempts';
+import { formatCardTestedReadable, formatInvalidAttemptsNotice } from '../../../shared/invalid-attempts';
 import {
   getSuppressedReplayEffectFigureText,
   INCOMPLETE_SUPPRESSED_FIGURE_TEXT,
@@ -379,9 +379,7 @@ export function MeasurementDetailView({
     v.rung
   );
   const suppressEffect = suppressedEffectText !== null;
-  const plannedTrialsSummary =
-    (typeof row.card_tested === 'string' && row.card_tested.trim() ? row.card_tested.trim() : null) ??
-    extractPlannedTrialsSummary(reasons);
+  const plannedTrialsSummary = formatCardTestedReadable(row.card_tested) ?? extractPlannedTrialsSummary(reasons);
   const headline = verdictHeadline(v.rung);
   const explanation = buildVerdictExplanation({
     rung: v.rung,

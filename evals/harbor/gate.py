@@ -1785,7 +1785,7 @@ def evaluate_invalid_attempts(
                 if card.get("rung") in ("safe", "worse", "no_breakage", "inconclusive") and verdict_against != verdict_for:
                     bounds_flip_verdict = True
 
-    flagged = bool(rate_flagged or gap_flagged or bounds_flip_verdict)
+    flagged = bool(rate_flagged or gap_flagged)
     return {
         "candidate": {"invalid": cand_invalid, "total": cand_total, "rate": round(cand_rate, 6)},
         "baseline": {"invalid": base_invalid, "total": base_total, "rate": round(base_rate, 6)},
@@ -1798,6 +1798,43 @@ def evaluate_invalid_attempts(
         "bounds_flip_verdict": bounds_flip_verdict,
         "flagged": flagged,
     }
+
+
+def apply_invalid_attempts_report(
+    card: dict,
+    invalid_attempts: dict,
+    verifier_timeout_trials: list[str] | tuple[str, ...],
+) -> list[str]:
+    """H3 (E1.4) report-only accounting: format reasons lines for invalid-attempt flags, worst-case bounds,
+    and solution timeouts without mutating `card['rung']` or `card['better']`."""
+    notes: list[str] = []
+    if invalid_attempts["rate_flagged"] or invalid_attempts["gap_flagged"]:
+        c_inv = invalid_attempts["candidate"]
+        b_inv = invalid_attempts["baseline"]
+        gap_txt = f", gap {invalid_attempts['gap']:.1%}" if invalid_attempts["gap"] is not None else ""
+        bounds_txt = (
+            f", worst-case bounds [{invalid_attempts['bounds_delta'][0]:+.1%}, {invalid_attempts['bounds_delta'][1]:+.1%}]"
+            if invalid_attempts["bounds_delta"] is not None
+            else ""
+        )
+        notes.append(
+            f"invalid-attempt flag: candidate {c_inv['invalid']}/{c_inv['total']} ({c_inv['rate']:.1%}), "
+            f"baseline {b_inv['invalid']}/{b_inv['total']} ({b_inv['rate']:.1%}){gap_txt}{bounds_txt} "
+            f"(thresholds: >{INVALID_RATE_FLAG:.0%} rate or >{INVALID_GAP_FLAG:.0%} gap)"
+        )
+    if invalid_attempts["bounds_flip_verdict"] and invalid_attempts["bounds_delta"] is not None:
+        lo_b, hi_b = invalid_attempts["bounds_delta"]
+        notes.append(
+            f"worst-case exclusion bounds [{lo_b:+.1%}, {hi_b:+.1%}] span "
+            f"{invalid_attempts['verdict_against']} to {invalid_attempts['verdict_for']} "
+            "(report-only; verdict unchanged)"
+        )
+    if verifier_timeout_trials:
+        notes.append(
+            f"verifier timeout counted as failed in {len(verifier_timeout_trials)} trial(s): "
+            f"{_format_trial_ids(verifier_timeout_trials)}"
+        )
+    return notes
 
 
 def format_tested_card(
@@ -2821,35 +2858,7 @@ def judge(a, spark, mlflow, F) -> dict:
         kind=kind,
         seed=seed,
     )
-    invalid_notes: list[str] = []
-    if invalid_attempts["bounds_flip_verdict"] and card["rung"] in ("safe", "worse", "no_breakage"):
-        lo_b, hi_b = invalid_attempts["bounds_delta"]
-        card["rung"] = "inconclusive"
-        card["better"] = False
-        card["reasons"].insert(
-            0,
-            f"inconclusive: worst-case exclusion bounds [{lo_b:+.1%}, {hi_b:+.1%}] span conflicting verdicts "
-            f"({invalid_attempts['verdict_against']} vs {invalid_attempts['verdict_for']}); excluded attempts can flip the verdict",
-        )
-    if invalid_attempts["rate_flagged"] or invalid_attempts["gap_flagged"]:
-        c_inv = invalid_attempts["candidate"]
-        b_inv = invalid_attempts["baseline"]
-        gap_txt = f", gap {invalid_attempts['gap']:.1%}" if invalid_attempts["gap"] is not None else ""
-        bounds_txt = (
-            f", worst-case bounds [{invalid_attempts['bounds_delta'][0]:+.1%}, {invalid_attempts['bounds_delta'][1]:+.1%}]"
-            if invalid_attempts["bounds_delta"] is not None
-            else ""
-        )
-        invalid_notes.append(
-            f"invalid-attempt flag: candidate {c_inv['invalid']}/{c_inv['total']} ({c_inv['rate']:.1%}), "
-            f"baseline {b_inv['invalid']}/{b_inv['total']} ({b_inv['rate']:.1%}){gap_txt}{bounds_txt} "
-            f"(thresholds: >{INVALID_RATE_FLAG:.0%} rate or >{INVALID_GAP_FLAG:.0%} gap)"
-        )
-    if verifier_timeout_trials:
-        invalid_notes.append(
-            f"verifier timeout counted as failed in {len(verifier_timeout_trials)} trial(s): "
-            f"{_format_trial_ids(verifier_timeout_trials)}"
-        )
+    invalid_notes = apply_invalid_attempts_report(card, invalid_attempts, verifier_timeout_trials)
     verdict = legacy_verdict(card)
     reasons = card["reasons"] + costs_more + fallback_notes + invalid_notes + named_notes + reasons
     stats = card["stats"]

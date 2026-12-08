@@ -328,8 +328,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   `unclassified` for an error Harbor doesn't list; runs before Harbor v0.26.0 have Harbor's own failure cause) with Harbor's retry and
   reward-valid flags, tokens and phase times. `cap_evals.harbor_trial_usage` adds an `outcome` and each trial's gateway rows: requests by status, destination models (a fallback shows as a
   second model) and an estimated list cost; usage rows lag about 25 minutes and billing longer. A trial whose reward isn't valid (sandbox, provider or
-  verifier errors, or no reward) is not an agent failure: re-run it. A non-zero agent exit, a timeout and an unlisted error are the
-  agent's failures, graded. Runs of two Harbor versions aren't compared or mixed: the gate's slot includes the version, and
+  ungraded verifier errors, or no reward) is not an agent failure: re-run it. A non-zero agent exit, an unlisted error, a
+  `VerifierTimeoutError`, or an ungraded `AgentTimeoutError` counts as a failed trial (`reward = 0`) rather than an excluded attempt
+  (solution timeouts do not trigger the harness-crash `Broken` rule). Unresolved excluded attempts are reported per setup with
+  worst-case bounds and >5% rate / >3pp arm-gap flags on `card.tested` and `reasons` (report-only; the verdict rung is unchanged). Runs of two Harbor versions aren't compared or mixed: the gate's slot includes the version, and
   `cap-record-trials` skips a run another version made. After a Harbor upgrade, a run from before it can't be resumed (`harbor job
   resume` refuses it): start a new run. Readers come from `terraform.eval_readers` in `config/<env>/kit.yaml`. Job `cap-record-trials` records runs that are
   already in the volume (empty `run_ids` records them all; recorded trials are skipped). The harbor task itself refuses to write a run

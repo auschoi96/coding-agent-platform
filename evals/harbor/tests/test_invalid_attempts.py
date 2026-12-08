@@ -237,9 +237,9 @@ def test_h3_invalid_counts_by_setup_flags_over_5pct_or_3pp_gap_and_deduplicates_
     assert rep_retried["card"]["card.tested"] == "50 of 50 planned trials valid"
 
 
-def test_h3_worst_case_exclusion_bounds_demote_when_flipping_and_preserve_when_robust(monkeypatch, capsys, tmp_path: Path):
-    """H3 (F4.2 #4): compute worst-case Manski bounds; if counting excluded attempts against vs for candidate
-    changes the verdict, demote to Inconclusive; if both extremes agree, preserve the verdict and report bounds."""
+def test_h3_worst_case_exclusion_bounds_report_only_never_moves_rung(monkeypatch, capsys, tmp_path: Path):
+    """H3 (MF-H3a / MF-H3b): worst-case Manski bounds are report-only in this release — never soften Worse and never
+    downgrade Safe/Better to Inconclusive, while still reporting bounds, flags, and report-only reasons."""
     infra = {
         "reward": None,
         "reward_valid": False,
@@ -248,10 +248,8 @@ def test_h3_worst_case_exclusion_bounds_demote_when_flipping_and_preserve_when_r
         "outcome": "sandbox_build_failed",
     }
 
-    # 1. Flip case: valid-only reads Better (all 10 tasks >= +6.7pp -> mean +22.7pp, CI > 0),
-    #    while worst-case against candidate drops t6..t9 from 2/3 (+6.7pp) to 2/5 (-20pp) -> wide CI -> Inconclusive!
-    #    Best-case for candidate lifts t6..t9 to 4/5 (+20pp) -> Better. So verdict flips (inconclusive vs better)
-    #    and gate MUST demote the Better verdict to Inconclusive!
+    # 1. Bounds span conflicting verdicts (better vs inconclusive) with 16% excluded -> flagged & reported,
+    #    but verdict rung stays Safe + Better (report-only; NO rung move).
     base_pat = {f"t{i}": [1.0, 1.0, 1.0, 0.0, 0.0] for i in range(10)}  # 3/5 = 60% everywhere
     cand_pat = {
         **{f"t{i}": [1.0, 1.0, 1.0, 1.0, 1.0] for i in range(4)},  # 5/5 = 100% (+40pp)
@@ -271,12 +269,42 @@ def test_h3_worst_case_exclusion_bounds_demote_when_flipping_and_preserve_when_r
     assert inv_flip["bounds_flip_verdict"] is True
     assert inv_flip["verdict_for"] == "better"
     assert inv_flip["verdict_against"] != "better"
-    assert rep_flip["card"]["card.verdict"] == "inconclusive"
-    assert rep_flip["card"]["card.better"] == "false"
-    assert any("worst-case exclusion bounds" in r and "flip the verdict" in r for r in rep_flip["reasons"])
+    assert rep_flip["card"]["card.verdict"] == "safe"
+    assert rep_flip["card"]["card.better"] == "true"
+    assert rep_flip["verdict"] == "improvement"
+    assert any("worst-case exclusion bounds" in r and "report-only; verdict unchanged" in r for r in rep_flip["reasons"])
     assert "status=flag" in rep_flip["card"]["card.tested"]
 
-    # 2. Robust case: strong +40pp/+60pp gain on all 10 tasks (non-zero variance) with only 1 excluded trial (2% <= 5%, gap 2pp <= 3pp):
+    # 2. Ungraded AgentTimeoutError also counts as failed (0), never excluded and never harness-crash Broken.
+    cand_agent_to = _make_grid(
+        "job-cand",
+        day_offset=1,
+        n_tasks=10,
+        attempts=5,
+        overrides={
+            ("t0", 0): {
+                "reward": None,
+                "reward_valid": False,
+                "exception_type": "AgentTimeoutError",
+                "failure_cause": "agent",
+                "outcome": "agent_timeout",
+            },
+        },
+    )
+    rep_ato, _ = _run_gate(
+        monkeypatch,
+        capsys,
+        tmp_path,
+        cand_rows=cand_agent_to,
+        base_rows=_make_grid("job-base", day_offset=0, n_tasks=10, attempts=5),
+        attempts=5,
+    )
+    assert rep_ato["tasks"]["t0"]["candidate"] == [4, 5]
+    assert rep_ato["excluded_trials"] == {}
+    assert rep_ato["crashed_trials"] == []
+    assert rep_ato["verifier_timeout_trials"] == ["t0__0"]
+
+    # 3. Robust case: strong +40pp/+60pp gain on all 10 tasks (non-zero variance) with only 1 excluded trial (2% <= 5%, gap 2pp <= 3pp):
     #    BOTH worst-case and best-case stay Better -> verdict stays Safe + Better, bounds reported, status=ok.
     base_low = _make_grid(
         "job-base", day_offset=0, n_tasks=10, attempts=5,
@@ -297,6 +325,111 @@ def test_h3_worst_case_exclusion_bounds_demote_when_flipping_and_preserve_when_r
     assert inv_rob["flagged"] is False
     assert rep_robust["card"]["card.verdict"] == "safe" and rep_robust["card"]["card.better"] == "true"
     assert "bounds=[+50.0pp,+52.0pp], status=ok" in rep_robust["card"]["card.tested"]
+
+
+def test_h3_m17_probes_never_move_rung(monkeypatch, capsys, tmp_path: Path):
+    """M17 probes h3-probe2 (Safe/Better with both bounds Safe/Better) and h3-probe3 (Worse runs with excluded
+    attempts, e.g. seed 9): across all 400 + 400 synthetic runs AND end-to-end judge() on concrete repro seeds,
+    H3 report-only accounting MUST move the rung in 0 of 400 runs."""
+    import random
+    from types import SimpleNamespace as NS
+
+    def _run_probe(*, worse_mode: bool):
+        flip_candidates = 0
+        rung_moves = 0
+        repro_seed_rows = None
+        for seed in range(400):
+            rng = random.Random(seed)
+            tasks = [f"t{i}" for i in range(12)]
+            base_rows, cand_rows = [], []
+            for t in tasks:
+                if worse_mode:
+                    pb = rng.choice([0.6, 0.8, 1.0])
+                    pc = max(0.0, pb + rng.choice([0.4, 0.2, 0.0]) - 0.4)
+                    excl_choices = [0, 1, 2]
+                else:
+                    pb = rng.choice([0.2, 0.4, 0.6])
+                    pc = min(1.0, pb + rng.choice([0.0, 0.2, 0.4]))
+                    excl_choices = [0, 0, 1]
+                for a in range(5):
+                    base_rows.append(NS(
+                        run_id="b", trial_name=f"{t}__b{a}", task_name=t, reward_valid=True,
+                        reward=float(rng.random() < pb), exception_type=None, trial_id=f"b{t}{a}",
+                    ))
+                excl = rng.choice(excl_choices)
+                for a in range(5):
+                    ok = a >= excl
+                    cand_rows.append(NS(
+                        run_id="c", trial_name=f"{t}__c{a}", task_name=t, reward_valid=ok,
+                        reward=float(rng.random() < pc) if ok else None,
+                        exception_type=None if ok else "SandboxBuildFailedError", trial_id=f"c{t}{a}",
+                    ))
+            cj = gate.per_task([r for r in cand_rows if gate.is_counted_trial(r)])
+            bj = gate.per_task([r for r in base_rows if gate.is_counted_trial(r)])
+            d = {t: cj[t][0] / cj[t][1] - bj[t][0] / bj[t][1] for t in tasks if t in cj and t in bj}
+            card = gate.ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=d, seed=7, margin=0.10, kind="capability")
+            orig_rung, orig_better, orig_verdict = card["rung"], card["better"], gate.legacy_verdict(card)
+            inv = gate.evaluate_invalid_attempts(
+                cand_rows=cand_rows, base_rows=base_rows, cand_judged=cj, base_judged=bj,
+                canaries=frozenset(), fell_back_fn=lambda r: False, has_baseline=True,
+                card=card, margin=0.10, kind="capability", seed=7,
+            )
+            gate.apply_invalid_attempts_report(card, inv, [])
+            if (card["rung"], card["better"], gate.legacy_verdict(card)) != (orig_rung, orig_better, orig_verdict):
+                rung_moves += 1
+            va, vf = inv["verdict_against"], inv["verdict_for"]
+            hit = (
+                inv["bounds_flip_verdict"] and orig_rung == "worse"
+                if worse_mode
+                else inv["bounds_flip_verdict"] and orig_rung == "safe" and {va, vf} <= {"safe", "better"}
+            )
+            if hit:
+                flip_candidates += 1
+                if repro_seed_rows is None and ((worse_mode and seed == 9) or (not worse_mode)):
+                    repro_seed_rows = (seed, orig_rung, orig_better, orig_verdict, base_rows, cand_rows)
+        return flip_candidates, rung_moves, repro_seed_rows
+
+    p2_hits, p2_moves, p2_repro = _run_probe(worse_mode=False)
+    p3_hits, p3_moves, p3_repro = _run_probe(worse_mode=True)
+    assert p2_hits > 0 and p2_moves == 0
+    assert p3_hits > 0 and p3_moves == 0
+    assert p2_repro is not None and p3_repro is not None and p3_repro[0] == 9
+
+    # End-to-end judge() check on BOTH concrete repro seeds (including M17 probe3 seed 9): rung & legacy verdict never move!
+    for _, expected_rung, expected_better, expected_verdict, b_ns, c_ns in (p2_repro, p3_repro):
+        b_dicts = [
+            {
+                **usage_row("job-base", r.trial_name, r.task_name, r.reward if r.reward is not None else 0.0),
+                "suite": "suites/s.yaml",
+                "started_at": DAY,
+                "finished_at": DAY,
+                "recorded_at": DAY,
+                "destination_models": ["claude-sonnet-5-5"],
+            }
+            for r in b_ns
+        ]
+        c_dicts = [
+            {
+                **usage_row("job-cand", r.trial_name, r.task_name, r.reward if r.reward is not None else 0.0),
+                "suite": "suites/s.yaml",
+                "started_at": DAY + timedelta(days=1),
+                "finished_at": DAY + timedelta(days=1),
+                "recorded_at": DAY + timedelta(days=1),
+                "destination_models": ["claude-sonnet-5-5"],
+                "reward": r.reward,
+                "reward_valid": r.reward_valid,
+                "exception_type": r.exception_type,
+                "failure_cause": None if r.reward_valid else "infra",
+                "outcome": "passed" if r.reward == 1.0 else ("failed" if r.reward_valid else "sandbox_build_failed"),
+            }
+            for r in c_ns
+        ]
+        # Note: use attempts="" so planned-trial 80% Incomplete guard does not mask the worse/safe rung under test.
+        rep, _ = _run_gate(monkeypatch, capsys, tmp_path, cand_rows=c_dicts, base_rows=b_dicts, attempts=0)
+        assert rep["card"]["card.verdict"] == expected_rung
+        assert rep["card"]["card.better"] == str(expected_better).lower()
+        assert rep["verdict"] == expected_verdict
+        assert rep["invalid_attempts"]["bounds_flip_verdict"] is True
 
 
 def test_h12_task_limits_template_generator_and_bounds_validation(tmp_path: Path):
@@ -353,3 +486,32 @@ def test_h12_task_limits_template_generator_and_bounds_validation(tmp_path: Path
     assert any("[environment].cpus" in i and "integer" in i for i in issues_bad)
     assert any("[environment].memory_mb" in i and "numeric" in i for i in issues_bad)
     assert any("[environment].storage_mb" in i for i in issues_bad)
+
+    # S1: Harbor deprecated string size keys (`memory = "64G"`, `storage = "100G"`) are bounded too.
+    legacy_bad = json.loads(json.dumps(tpl_cfg))
+    legacy_bad["environment"].pop("memory_mb", None)
+    legacy_bad["environment"].pop("storage_mb", None)
+    legacy_bad["environment"]["memory"] = "64G"
+    legacy_bad["environment"]["storage"] = "100G"
+    issues_legacy_bad: list[str] = []
+    bg._scan_task_toml(legacy_bad, issues_legacy_bad)
+    assert any("[environment].memory='64G' (65536 MB) out of allowed range" in i for i in issues_legacy_bad)
+    assert any("[environment].storage='100G' (102400 MB) out of allowed range" in i for i in issues_legacy_bad)
+
+    legacy_ok = json.loads(json.dumps(tpl_cfg))
+    legacy_ok["environment"].pop("memory_mb", None)
+    legacy_ok["environment"].pop("storage_mb", None)
+    legacy_ok["environment"]["memory"] = "4G"
+    legacy_ok["environment"]["storage"] = "10G"
+    issues_legacy_ok: list[str] = []
+    bg._scan_task_toml(legacy_ok, issues_legacy_ok)
+    assert issues_legacy_ok == []
+
+    legacy_conflict = json.loads(json.dumps(tpl_cfg))
+    legacy_conflict["environment"]["memory"] = "4G"
+    legacy_conflict["environment"]["memory_mb"] = 2048
+    legacy_conflict["environment"]["storage"] = "bad-unit"
+    issues_legacy_conflict: list[str] = []
+    bg._scan_task_toml(legacy_conflict, issues_legacy_conflict)
+    assert any("conflicts with memory_mb" in i for i in issues_legacy_conflict)
+    assert any("[environment].storage='bad-unit' must be a size string" in i for i in issues_legacy_conflict)

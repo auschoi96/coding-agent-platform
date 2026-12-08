@@ -576,6 +576,25 @@ def safe_extract_generated_task(gen_run_dir: Path, task_slug: str, dest_dir: Pat
     return dest_dir
 
 
+_LEGACY_SIZE_RE = re.compile(r"^(?P<num>\d+(?:\.\d+)?)(?P<unit>[KMG])$")
+
+
+def _parse_legacy_size_mb(raw: Any) -> int | None:
+    """Parse Harbor's deprecated [environment].memory / storage size strings (e.g. '64G', '512M') to MB."""
+    if not isinstance(raw, str):
+        return None
+    m = _LEGACY_SIZE_RE.fullmatch(raw.strip().upper())
+    if not m:
+        return None
+    num = float(m.group("num"))
+    unit = m.group("unit")
+    if unit == "G":
+        return int(num * 1024)
+    if unit == "M":
+        return int(num)
+    return int(num / 1024)
+
+
 def _scan_task_toml(cfg: dict[str, Any], issues: list[str]) -> None:
     if unknown := sorted(set(cfg) - ALLOWED_TOML_SECTIONS):
         issues.append(f"task.toml has disallowed top-level sections: {unknown}")
@@ -608,6 +627,29 @@ def _scan_task_toml(cfg: dict[str, Any], issues: list[str]) -> None:
             issues.append(f"task.toml [{sec_name}].{key} must be an integer, got {val!r}")
         elif not (lo <= val <= hi):
             issues.append(f"task.toml [{sec_name}].{key}={val!r} out of allowed range [{lo}, {hi}]")
+    if isinstance(env, dict):
+        for legacy_key, canonical_key in (("memory", "memory_mb"), ("storage", "storage_mb")):
+            if legacy_key not in env:
+                continue
+            raw_legacy = env[legacy_key]
+            parsed_mb = _parse_legacy_size_mb(raw_legacy)
+            lo, hi, _ = TASK_LIMIT_BOUNDS[("environment", canonical_key)]
+            if parsed_mb is None:
+                issues.append(
+                    f"task.toml [environment].{legacy_key}={raw_legacy!r} must be a size string like '2G' or '512M' "
+                    f"(prefer {canonical_key})"
+                )
+                continue
+            if not (lo <= parsed_mb <= hi):
+                issues.append(
+                    f"task.toml [environment].{legacy_key}={raw_legacy!r} ({parsed_mb} MB) out of allowed range [{lo}, {hi}]"
+                )
+            if canonical_key in env and isinstance(env[canonical_key], int) and not isinstance(env[canonical_key], bool):
+                if env[canonical_key] != parsed_mb:
+                    issues.append(
+                        f"task.toml [environment].{legacy_key}={raw_legacy!r} ({parsed_mb} MB) conflicts with "
+                        f"{canonical_key}={env[canonical_key]!r}"
+                    )
 
 
 def _scan_test_sh(text: str, issues: list[str]) -> None:

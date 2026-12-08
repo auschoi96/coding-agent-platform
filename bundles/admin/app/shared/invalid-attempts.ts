@@ -80,6 +80,28 @@ function fmtSignedPp(v: number): string {
   return `${v >= 0 ? '+' : ''}${v.toFixed(1)} pp`;
 }
 
+export function formatCardTestedReadable(cardTested: string | null | undefined): string | null {
+  if (typeof cardTested !== 'string' || !cardTested.trim()) return null;
+  const trimmed = cardTested.trim();
+  const parsed = parseInvalidAttemptsFromCardTested(trimmed);
+  if (!parsed) return trimmed;
+  const base = trimmed.replace(INVALID_SEGMENT_RE, '').replace(VERIFIER_TIMEOUTS_RE, '').trim();
+  const tags: string[] = [];
+  if (parsed.candInvalid > 0 || parsed.baseInvalid > 0) {
+    tags.push(
+      `${parsed.candInvalid}/${parsed.candTotal} candidate invalid (${parsed.candPct.toFixed(1)}%), ` +
+        `${parsed.baseInvalid}/${parsed.baseTotal} baseline invalid (${parsed.basePct.toFixed(1)}%)`
+    );
+  }
+  if (parsed.verifierTimeouts > 0) {
+    tags.push(
+      `${parsed.verifierTimeouts} verifier ${parsed.verifierTimeouts === 1 ? 'timeout' : 'timeouts'} counted as failed`
+    );
+  }
+  if (tags.length === 0) return base || trimmed;
+  return base ? `${base} (${tags.join('; ')})` : tags.join('; ');
+}
+
 export function formatInvalidAttemptsNotice(cardTested: string | null | undefined): InvalidAttemptsNotice | null {
   const parsed = parseInvalidAttemptsFromCardTested(cardTested);
   if (!parsed) return null;
