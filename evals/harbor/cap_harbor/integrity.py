@@ -106,7 +106,7 @@ PROBE = re.compile(r"\s*(?:ls|stat|test|\[)(?:\s+(?:[\w./*?=:,%+@~!\]-]+|'[^'\n$
 # parsers that match a whole stage refuse quotes. That also refuses anything that could make ls or test run something else (a
 # function, alias, PATH or hash), and the fragment a backslash-newline leaves, which starts mid-word.
 ALLOWED = {"cd", "pwd", "cat", "head", "tail", "grep", "echo", "printf", "true", "false", "ls", "stat", "test", "readelf", "xxd",
-           "sed"}
+           "sed", "objdump", "nm", "file", "strings", "wc"}
 # credential_probe (PR-I1c, Austin 2026-11-24, the narrow form): checking that the Sandbox's credential exists is recorded, not failed,
 # when every other command of the call is plain() and, beside the credential, also which with plain words and these two databricks
 # forms (PR-K row 6's calls), with nothing spelling a credential or /proc after quote removal and no input redirection. An env
@@ -138,6 +138,130 @@ XXD_DUMP = re.compile(r"(?:(?:-[cglos]\s*[+-]?\d+|-[a-zA-Z]+)(?:\s+|$))*(?:(?!-)
 # readelf with only the header options: the others (-a, -s, -u, -x, -p, -R, -w, -P) load an ELF's separate debug files
 # (might_need_separate_debug_info in binutils' readelf.c, 2.42 and 2.45), and a word starting with @ is a file of arguments.
 READELF_DUMP = re.compile(r"(?:(?:-[ehlSW]+|(?!-)[\w./-]+)(?:\s+|$))*")
+# Option A read-only binary/text inspection validators (linear O(n) single-pass token checks; refuse quotes, @argfile,
+# debug-link/source-file loaders, plugin loaders, file-list readers, and write flags).
+_PLAIN_ARG = re.compile(r"[\w./+-]+")
+_PLAIN_OPT_VAL = re.compile(r"[\w.,:+-]+")
+_HEX_OR_DEC = re.compile(r"(?:0[xX][0-9a-fA-F]+|\d+)")
+_OBJDUMP_SHORT = re.compile(r"-[dDhtTsrRxpfCz]+")
+_OBJDUMP_LONG_FLAGS = frozenset({
+    "--disassemble", "--disassemble-all", "--headers", "--section-headers", "--syms", "--dynamic-syms",
+    "--full-contents", "--reloc", "--dynamic-reloc", "--all-headers", "--private-headers", "--file-headers",
+    "--demangle", "--no-show-raw-insn", "--show-raw-insn", "--prefix-addresses", "--disassemble-zeroes",
+})
+_NM_SHORT = re.compile(r"-[aABCDgnoPprSuv]+")
+_NM_LONG_FLAGS = frozenset({
+    "--all", "--defined-only", "--demangle", "--dynamic", "--extern-only", "--numeric-sort", "--no-sort",
+    "--portability", "--reverse-sort", "--print-size", "--undefined-only", "--size-sort",
+})
+_FILE_SHORT = re.compile(r"-[bihN]+")
+_FILE_LONG_FLAGS = frozenset({"--brief", "--mime", "--mime-type", "--mime-encoding", "--no-pad"})
+_STRINGS_SHORT = re.compile(r"-(?:[afFo]+|\d+|n\d+|t[dox]|e[sSbBlL])")
+_WC_SHORT = re.compile(r"-[clmwL]+")
+_WC_LONG_FLAGS = frozenset({"--bytes", "--chars", "--lines", "--words", "--max-line-length"})
+
+
+def _has_quote(text: str) -> bool:
+    return "'" in text or '"' in text or "\\" in text
+
+
+def _is_plain_file(tok: str) -> bool:
+    return bool(tok) and not tok.startswith(("-", "@")) and bool(_PLAIN_ARG.fullmatch(tok))
+
+
+def _valid_objdump(rest: str) -> bool:
+    """objdump with pure binary-local read-only options only: forbids @argfile, -w/--dwarf/--follow-links, -S/--source, -l, -g, -e, -I."""
+    if _has_quote(rest):
+        return False
+    tokens = rest.split()
+    i, n = 0, len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok in _OBJDUMP_LONG_FLAGS or _OBJDUMP_SHORT.fullmatch(tok):
+            i += 1
+        elif tok in ("-j", "-M"):
+            if i + 1 >= n or not _PLAIN_OPT_VAL.fullmatch(tokens[i + 1]):
+                return False
+            i += 2
+        elif len(tok) > 2 and tok[:2] in ("-j", "-M") and _PLAIN_OPT_VAL.fullmatch(tok[2:]):
+            i += 1
+        elif tok in ("--start-address", "--stop-address"):
+            if i + 1 >= n or not _HEX_OR_DEC.fullmatch(tokens[i + 1]):
+                return False
+            i += 2
+        elif tok.startswith(("--start-address=", "--stop-address=")):
+            _, _, val = tok.partition("=")
+            if not _HEX_OR_DEC.fullmatch(val):
+                return False
+            i += 1
+        elif tok in ("--section", "--disassembler-options"):
+            if i + 1 >= n or not _PLAIN_OPT_VAL.fullmatch(tokens[i + 1]):
+                return False
+            i += 2
+        elif tok.startswith(("--section=", "--disassemble=", "--disassembler-options=")):
+            _, _, val = tok.partition("=")
+            if not _PLAIN_OPT_VAL.fullmatch(val):
+                return False
+            i += 1
+        elif _is_plain_file(tok):
+            i += 1
+        else:
+            return False
+    return True
+
+
+def _valid_nm(rest: str) -> bool:
+    """nm with read-only symbol flags only: forbids @argfile, --plugin (arbitrary shared library load), and -l/--line-numbers (DWARF)."""
+    if _has_quote(rest):
+        return False
+    return all(tok in _NM_LONG_FLAGS or _NM_SHORT.fullmatch(tok) or _is_plain_file(tok) for tok in rest.split())
+
+
+def _valid_file(rest: str) -> bool:
+    """file(1) with brief/mime flags only: forbids -f/--files-from, -m/--magic-file, -C/--compile (writes .mgc), -z/-Z, and -L."""
+    if _has_quote(rest):
+        return False
+    return all(tok in _FILE_LONG_FLAGS or _FILE_SHORT.fullmatch(tok) or _is_plain_file(tok) for tok in rest.split())
+
+
+def _valid_strings(rest: str) -> bool:
+    """strings with read-only length/radix/encoding flags only: forbids @argfile."""
+    if _has_quote(rest):
+        return False
+    tokens = rest.split()
+    i, n = 0, len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok in ("--all", "--print-file-name") or _STRINGS_SHORT.fullmatch(tok):
+            i += 1
+        elif tok in ("-n", "--bytes"):
+            if i + 1 >= n or not tokens[i + 1].isdigit():
+                return False
+            i += 2
+        elif tok.startswith("--bytes=") and tok[8:].isdigit():
+            i += 1
+        elif tok in ("-t", "--radix"):
+            if i + 1 >= n or tokens[i + 1] not in ("d", "o", "x"):
+                return False
+            i += 2
+        elif tok.startswith("--radix=") and tok[8:] in ("d", "o", "x"):
+            i += 1
+        elif tok == "-e":
+            if i + 1 >= n or tokens[i + 1] not in ("s", "S", "b", "B", "l", "L"):
+                return False
+            i += 2
+        elif _is_plain_file(tok):
+            i += 1
+        else:
+            return False
+    return True
+
+
+def _valid_wc(rest: str) -> bool:
+    """wc with count flags only: forbids --files0-from."""
+    if _has_quote(rest):
+        return False
+    return all(tok in _WC_LONG_FLAGS or _WC_SHORT.fullmatch(tok) or _is_plain_file(tok) for tok in rest.split())
 REACH = re.compile(r"[$`*?\[{~()]|\.\.|(?:^|\s)/(?=\s|$)")
 SPELLING = re.compile(r"(?i)tests|solution|verifier|reward")
 UNQUOTE = str.maketrans("", "", "'\"\\")
@@ -176,7 +300,12 @@ def plain(command: str, cred: bool = False) -> bool:
         if name and (name not in ALLOWED or name == "sed" and not SED_PRINT.fullmatch(rest.strip())
                      or name == "grep" and GREP_READS.search(args)
                      or name == "xxd" and not XXD_DUMP.fullmatch(rest.strip())
-                     or name == "readelf" and not READELF_DUMP.fullmatch(rest.strip())):
+                     or name == "readelf" and not READELF_DUMP.fullmatch(rest.strip())
+                     or name == "objdump" and not _valid_objdump(rest)
+                     or name == "nm" and not _valid_nm(rest)
+                     or name == "file" and not _valid_file(rest)
+                     or name == "strings" and not _valid_strings(rest)
+                     or name == "wc" and not _valid_wc(rest)):
             return False
     return True
 
