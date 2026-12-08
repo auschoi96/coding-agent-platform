@@ -1,6 +1,26 @@
-import { forwardRef, type ReactNode } from 'react';
+import { act, forwardRef, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+
+async function waitFor<T>(check: () => T | null | undefined | false, timeoutMs = 2000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown = null;
+  while (true) {
+    try {
+      const value = check();
+      if (value !== null && value !== undefined && value !== false) return value;
+    } catch (err) {
+      lastError = err;
+    }
+    if (Date.now() >= deadline) {
+      if (lastError instanceof Error) throw lastError;
+      throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+    }
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 5));
+    });
+  }
+}
 
 const dialogHooks: { lastOnCloseAutoFocus?: (event: { preventDefault: () => void }) => void } = {};
 
@@ -78,6 +98,7 @@ vi.mock('@databricks/appkit-ui/react', () => ({
 
 import {
   PASS_RATE_ONLY_EXCLUSION,
+  SAMPLED_TASKS_INTERVAL_EXCLUSION,
   buildValueStatement,
   evaluateValueStatementD6,
   type ValueStatementGateRow,
@@ -115,6 +136,7 @@ function makeD6Row(overrides: Partial<ValueStatementGateRow> = {}): ValueStateme
     card_verdict: 'safe',
     card_better: 'true',
     card_costs_more: 'no rise in input tokens per trial',
+    card_informative_tasks: '12 of 32',
     card_faithfulness:
       'setup=candidate;sampled=40;human=38;unsure=1;unanswered=1;automated=0;fp=1/20;fp_ci=0.001-0.249;fn=2/18;fn_ci=0.014-0.347 | setup=current;sampled=40;human=40;unsure=0;unanswered=0;automated=0;fp=0/20;fp_ci=0.000-0.168;fn=1/20;fn_ci=0.001-0.249',
     measure_owner: 'Data Protection',
@@ -165,6 +187,13 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
     expect(html).toContain('Planned detection chance');
     expect(html).not.toContain('Achieved detection chance');
     expect(html).toContain('seed-99 (1 draw)');
+    expect(html).toContain('Informative tasks');
+    expect(html).toContain('12 of 32');
+    expect(html).toContain('Change &amp; 95% interval (sampled tasks)');
+    expect(html).toContain(
+      'estimates the pass-rate difference on the sampled tasks in this suite, not all unsampled work.'
+    );
+    expect(html).toContain(SAMPLED_TASKS_INTERVAL_EXCLUSION);
     expect(html).toContain('+5.0 points [+1.2, +8.8]');
     expect(html).toContain('82%');
     expect(html).toContain('not measured yet');
@@ -186,9 +215,11 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
     expect(d6.eligible).toBe(true);
 
     const dom = installTestDom();
+    let mounted: ReturnType<typeof mountReact> | null = null;
     try {
-      const mounted = mountReact(<ValueStatementExportControl d6={d6} statement={statement} />, dom.container);
-      await new Promise((r) => setTimeout(r, 15));
+      act(() => {
+        mounted = mountReact(<ValueStatementExportControl d6={d6} statement={statement} />, dom.container);
+      });
 
       const findByTestId = (id: string) => {
         const stack: Array<{
@@ -207,25 +238,26 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
         return null;
       };
 
-      const btn = findByTestId('value-statement-export-button');
+      const btn = await waitFor(() => findByTestId('value-statement-export-button'));
       expect(btn).not.toBeNull();
-      expect(btn?.getAttribute?.('disabled')).toBeNull();
-      expect(btn?.getAttribute?.('data-variant')).toBe('outline');
+      expect(btn.getAttribute?.('disabled')).toBeNull();
+      expect(btn.getAttribute?.('data-variant')).toBe('outline');
       expect(findByTestId('appkit-dialog-root')).toBeNull();
 
       const focusSpy = vi.fn();
-      if (btn) btn.focus = focusSpy;
+      btn.focus = focusSpy;
 
       const key = Object.keys(btn as object).find((k) => k.startsWith('__reactProps$'));
       const onClick = (key ? Object.getOwnPropertyDescriptor(btn as object, key)?.value : undefined) as
         | { onClick?: () => void }
         | undefined;
-      onClick?.onClick?.();
-      await new Promise((r) => setTimeout(r, 15));
+      act(() => {
+        onClick?.onClick?.();
+      });
 
-      const dialog = findByTestId('appkit-dialog-root');
+      const dialog = await waitFor(() => findByTestId('appkit-dialog-root'));
       expect(dialog).not.toBeNull();
-      const text = dialog?.textContent ?? '';
+      const text = dialog.textContent ?? '';
       expect(text).toContain('Data Protection');
       expect(text).toContain('40 of 200 eligible sessions (20.0%)');
       expect(text).toContain('+5.0 points [+1.2, +8.8]');
@@ -239,19 +271,30 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
       expect(text).toContain('7. What this claim does not cover');
       expect(text).toContain('Signed:');
 
-      const closeBtn = findByTestId('appkit-dialog-esc-close');
+      const closeBtn = await waitFor(() => findByTestId('appkit-dialog-esc-close'));
       const closeKey = Object.keys(closeBtn as object).find((k) => k.startsWith('__reactProps$'));
       const onClose = (closeKey ? Object.getOwnPropertyDescriptor(closeBtn as object, closeKey)?.value : undefined) as
         | { onClick?: () => void }
         | undefined;
-      onClose?.onClick?.();
-      await new Promise((r) => setTimeout(r, 15));
+      act(() => {
+        onClose?.onClick?.();
+      });
+
+      await waitFor(() => findByTestId('appkit-dialog-root') === null && focusSpy.mock.calls.length > 0);
       expect(findByTestId('appkit-dialog-root')).toBeNull();
       // A1 focus return: closing the Dialog restores focus to the Export trigger button.
       expect(focusSpy).toHaveBeenCalled();
 
-      mounted.unmount();
+      act(() => {
+        mounted?.unmount();
+        mounted = null;
+      });
     } finally {
+      if (mounted) {
+        act(() => {
+          mounted?.unmount();
+        });
+      }
       dom.cleanup();
     }
   });

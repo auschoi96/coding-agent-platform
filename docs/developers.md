@@ -110,8 +110,8 @@ Only your home folder:
   `ug` is in `~/.local/share/cap-kit/bin/`; the kit's `ug` in `~/.local/bin` runs it.
 - `ug`'s settings for the workspace (`~/.ucode`), plus the user settings, MCP servers and skills it adds to Claude Code and Codex.
 - In your own `~/.claude/settings.json`: `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` and `DISABLE_AUTOUPDATER=1` (in `env`) and
-  `disableBundledSkills: true`; in `~/.codex/config.toml`: `[analytics]` and `[feedback]` with `enabled = false`. Merged in: a key you
-  already set stays as you set it, and the installer says what it added.
+  `disableBundledSkills: true`; in `~/.codex/config.toml`: `[analytics]` and `[feedback]` with `enabled = false`, and
+  `features.plugins = false`. Merged in: a key you already set stays as you set it, and the installer says what it added.
 - The updater: its copy of the installer in `~/.local/share/cap-kit/`, its state and log in `~/.local/state/cap-kit/`, your options in
   `~/.config/cap-kit/install.conf`, and `~/Library/LaunchAgents/com.databricks.cap-kit.updater.plist` (macOS) or
   `~/.config/systemd/user/cap-kit-updater.service` and `.timer` (Linux).

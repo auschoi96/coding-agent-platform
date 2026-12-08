@@ -2705,6 +2705,331 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
     return lines
 
 
+# ---- bounded external-name audit (H13 / E1.20: Databricks workspace APIs only; zero external-network probes) ----
+
+_EXTERNAL_PRINCIPAL_KEYS = (
+    "eval_job_deployers",
+    "obs_readers",
+    "model_service_users",
+    "eval_readers",
+    "trace_writers",
+    "trace_readers",
+    "transcript_readers",
+    "secret_recorders",
+    "beta_skill_users",
+    "developer_groups",
+    "extra_model_service_users",
+    "session_reviewers",
+    "integrity_reviewers",
+    "approvers",
+    "benchmark_runners",
+)
+_BUILTIN_PRINCIPALS = frozenset({"account users", "users", "admins"})
+_UUID_PRINCIPAL_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+# Strict path-segment allowlists (matches draft_change.OFFER_SYSTEM_AI_MODEL_RE & UC/warehouse ID shapes; blocks /, .., ?, #, %).
+AUDIT_SYSTEM_AI_MODEL_RE = re.compile(r"^system\.ai\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_AUDIT_UC_IDENT = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,254}"
+AUDIT_UC_TABLE_RE = re.compile(rf"^{_AUDIT_UC_IDENT}\.{_AUDIT_UC_IDENT}\.{_AUDIT_UC_IDENT}\Z")
+AUDIT_UC_SCHEMA_RE = re.compile(rf"^{_AUDIT_UC_IDENT}\.{_AUDIT_UC_IDENT}\Z")
+AUDIT_WAREHOUSE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+
+
+def _safe_api_get(api_get, path: str, query: dict | None = None):
+    """Fail-closed wrapper ensuring H13 external-name audits call ONLY relative Databricks `/api/2.` GET paths."""
+    if not isinstance(path, str) or not path.startswith("/api/2.") or ".." in path or "?" in path or "#" in path:
+        raise ValueError(f"refused non-Databricks or unsafe API path: {path!r}")
+    return api_get(path, query)
+
+
+def _collect_kit_external_refs(doc: dict | None) -> dict[str, set[str]]:
+    refs: dict[str, set[str]] = {
+        "warehouses": set(),
+        "uc_tables": set(),
+        "uc_schemas": set(),
+        "principals": set(),
+    }
+    if not isinstance(doc, dict):
+        return refs
+    tf = doc.get("terraform") if isinstance(doc.get("terraform"), dict) else {}
+    bundles = doc.get("bundles") if isinstance(doc.get("bundles"), dict) else {}
+    telem = bundles.get("telemetry") if isinstance(bundles.get("telemetry"), dict) else {}
+    for wh in (doc.get("warehouse_id"), tf.get("warehouse_id"), telem.get("warehouse_id")):
+        if isinstance(wh, str) and wh.strip():
+            refs["warehouses"].add(wh.strip())
+    trace_tbl = tf.get("trace_table")
+    if isinstance(trace_tbl, str) and trace_tbl.strip().count(".") == 2:
+        refs["uc_tables"].add(trace_tbl.strip())
+    for sk_key in ("skills_schema", "skill_schemas"):
+        raw_sk = tf.get(sk_key)
+        vals = [raw_sk] if isinstance(raw_sk, str) else (raw_sk if isinstance(raw_sk, list) else [])
+        for v in vals:
+            if isinstance(v, str) and v.strip().count(".") == 1:
+                refs["uc_schemas"].add(v.strip())
+    for pkey in _EXTERNAL_PRINCIPAL_KEYS:
+        raw_ps = tf.get(pkey)
+        if isinstance(raw_ps, list):
+            for p in raw_ps:
+                if isinstance(p, str) and p.strip() and p.strip().lower() not in _BUILTIN_PRINCIPALS:
+                    refs["principals"].add(p.strip())
+    cc_group = doc.get("command_center_group")
+    if isinstance(cc_group, str) and cc_group.strip() and cc_group.strip().lower() not in _BUILTIN_PRINCIPALS:
+        refs["principals"].add(cc_group.strip())
+    pilot = tf.get("pilot_model_service_users")
+    if isinstance(pilot, dict):
+        for ps in pilot.values():
+            if isinstance(ps, list):
+                for p in ps:
+                    if isinstance(p, str) and p.strip() and p.strip().lower() not in _BUILTIN_PRINCIPALS:
+                        refs["principals"].add(p.strip())
+    policies = tf.get("catalog_policies")
+    if isinstance(policies, dict):
+        for pol in policies.values():
+            if isinstance(pol, dict) and isinstance(pol.get("to_principals"), list):
+                for p in pol["to_principals"]:
+                    if isinstance(p, str) and p.strip() and p.strip().lower() not in _BUILTIN_PRINCIPALS:
+                        refs["principals"].add(p.strip())
+    return refs
+
+
+def _collect_overlay_model_destinations(doc: dict | None) -> set[str]:
+    out: set[str] = set()
+    if not isinstance(doc, dict):
+        return out
+    for _svc_key, primary, fallback in _load_overlay_validator().summarize_overlay(doc):
+        for m in (primary, fallback):
+            if isinstance(m, str):
+                bare = m.strip().removeprefix("models/")
+                if bare.startswith("system.ai."):
+                    out.add(bare)
+    svcs = (((doc.get("targets") or {}).get("kit") or {}).get("resources") or {}).get("model_services") or {}
+    if not isinstance(svcs, dict):
+        return out
+    for svc in svcs.values():
+        if not isinstance(svc, dict):
+            continue
+        routing = (svc.get("config") or {}).get("routing") if isinstance(svc.get("config"), dict) else None
+        dest_lists = []
+        if isinstance(routing, dict):
+            dest_lists.append(routing.get("destinations") or [])
+            if isinstance(routing.get("fallback"), dict):
+                dest_lists.append(routing["fallback"].get("destinations") or [])
+        for entries in dest_lists:
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                ppt = entry.get("pay_per_token_config")
+                model = ppt.get("model") if isinstance(ppt, dict) else None
+                if isinstance(model, str):
+                    bare = model.strip().removeprefix("models/")
+                    if bare.startswith("system.ai."):
+                        out.add(bare)
+    return out
+
+
+def _collect_cac_system_ai_models(doc: dict | None) -> set[str]:
+    out: set[str] = set()
+    if not isinstance(doc, dict):
+        return out
+    for agent in doc.get("enabled_agents") or []:
+        if not isinstance(agent, dict):
+            continue
+        cfg = agent.get("config") if isinstance(agent.get("config"), dict) else {}
+        models = cfg.get("models") if isinstance(cfg.get("models"), dict) else {}
+        for m in models.get("model_services") or []:
+            if isinstance(m, str) and m.strip().startswith("system.ai."):
+                out.add(m.strip())
+        for dv in (models.get("default_models") or {}).values() if isinstance(models.get("default_models"), dict) else ():
+            if isinstance(dv, str) and dv.strip().startswith("system.ai."):
+                out.add(dv.strip())
+    return out
+
+
+def extract_external_name_refs(old: Tree, new: Tree, env: str, load_yaml=None) -> dict[str, list[str]]:
+    """Return newly added/changed Databricks external names in `new` vs `old` across the 3 bounded H13 categories:
+    typed `system.ai.*` model destinations, UC securables & SQL warehouse, and workspace-readable principals."""
+    if load_yaml is None:
+        import yaml as _yaml
+        load_yaml = _yaml.safe_load
+
+    def _load_yaml_path(tree: Tree, rel: str) -> dict | None:
+        item = tree.get(rel)
+        if not item:
+            return None
+        try:
+            parsed = load_yaml(item[1].decode("utf-8"))
+        except Exception:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _load_json_path(tree: Tree, rel: str) -> dict | None:
+        item = tree.get(rel)
+        if not item:
+            return None
+        try:
+            parsed = json.loads(item[1].decode("utf-8"))
+        except Exception:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    kit_rel = f"config/{env}/kit.yaml"
+    old_kit = _collect_kit_external_refs(_load_yaml_path(old, kit_rel))
+    new_kit = _collect_kit_external_refs(_load_yaml_path(new, kit_rel))
+
+    overlay_rel = f"bundles/core/resources/model_services_{env}.yml"
+    cac_rel = f"config/{env}/coding-agent-config.json"
+    old_models = _collect_overlay_model_destinations(_load_yaml_path(old, overlay_rel)) | _collect_cac_system_ai_models(_load_json_path(old, cac_rel))
+    new_models = _collect_overlay_model_destinations(_load_yaml_path(new, overlay_rel)) | _collect_cac_system_ai_models(_load_json_path(new, cac_rel))
+
+    return {
+        "model_destinations": sorted(new_models - old_models),
+        "warehouses": sorted(new_kit["warehouses"] - old_kit["warehouses"]),
+        "uc_tables": sorted(new_kit["uc_tables"] - old_kit["uc_tables"]),
+        "uc_schemas": sorted(new_kit["uc_schemas"] - old_kit["uc_schemas"]),
+        "principals": sorted(new_kit["principals"] - old_kit["principals"]),
+    }
+
+
+def _classify_api_error(exc: BaseException) -> str:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    if any(tok in msg for tok in ("resource_does_not_exist", "not_found", "does not exist", "not found", "404")):
+        return "not_found"
+    if any(tok in msg for tok in ("permission_denied", "forbidden", "unauthorized", "403", "401")):
+        return "permission_denied"
+    return "error"
+
+
+def audit_external_names(
+    old: Tree,
+    new: Tree,
+    env: str,
+    *,
+    api_get,
+    load_yaml=None,
+) -> dict[str, list[str]]:
+    """Bounded Databricks-API-only audit of newly introduced external names (H13 / E1.20).
+
+    Checks ONLY:
+      1. Typed `system.ai.*` model destinations (`GET /api/2.1/unity-catalog/models/<fqn>`)
+      2. UC tables/schemas and SQL warehouse (`GET /api/2.1/unity-catalog/{tables,schemas}/<fqn>`,
+         `GET /api/2.0/sql/warehouses/<id>`)
+      3. Workspace-readable principals (`GET /api/2.0/preview/scim/v2/{Users,Groups,ServicePrincipals}`)
+
+    Makes ZERO external-network probes. Returns `{"errors": [...], "warnings": [...], "checked": [...]}`.
+    404/not-found -> error (STOP before apply); 403/permission-denied -> warning (`unchecked`).
+    """
+    from urllib.parse import quote as _url_quote
+
+    refs = extract_external_name_refs(old, new, env, load_yaml=load_yaml)
+    errors: list[str] = []
+    warnings: list[str] = []
+    checked: list[str] = []
+
+    def _safe_get(path: str, query: dict | None = None):
+        return _safe_api_get(api_get, path, query)
+
+    for model in refs["model_destinations"]:
+        checked.append(f"model:{model}")
+        if not AUDIT_SYSTEM_AI_MODEL_RE.fullmatch(model) or ".." in model:
+            errors.append(
+                f"model destination '{model}' has invalid syntax (must match system.ai.<name> with no '/', '..', '?', or '%')"
+            )
+            continue
+        try:
+            _safe_get(f"/api/2.1/unity-catalog/models/{_url_quote(model, safe='')}")
+        except Exception as exc:
+            kind = _classify_api_error(exc)
+            if kind == "not_found":
+                hint = ""
+                short = model.removeprefix("system.ai.")
+                if not short.startswith("databricks-"):
+                    alt = f"system.ai.databricks-{short}"
+                    if AUDIT_SYSTEM_AI_MODEL_RE.fullmatch(alt) and ".." not in alt:
+                        try:
+                            _safe_get(f"/api/2.1/unity-catalog/models/{_url_quote(alt, safe='')}")
+                            hint = f" (did you mean '{alt}'?)"
+                        except Exception:
+                            pass
+                errors.append(f"model destination '{model}' does not exist in Unity Catalog{hint}")
+            else:
+                warnings.append(f"model destination '{model}' could not be verified ({kind})")
+
+    for wh in refs["warehouses"]:
+        checked.append(f"warehouse:{wh}")
+        if not AUDIT_WAREHOUSE_ID_RE.fullmatch(wh) or ".." in wh:
+            errors.append(
+                f"SQL warehouse '{wh}' has invalid ID syntax (must contain only letters, digits, '_', or '-')"
+            )
+            continue
+        try:
+            _safe_get(f"/api/2.0/sql/warehouses/{_url_quote(wh, safe='')}")
+        except Exception as exc:
+            kind = _classify_api_error(exc)
+            if kind == "not_found":
+                errors.append(f"SQL warehouse '{wh}' does not exist in this workspace")
+            else:
+                warnings.append(f"SQL warehouse '{wh}' could not be verified ({kind})")
+
+    for tbl in refs["uc_tables"]:
+        checked.append(f"table:{tbl}")
+        if not AUDIT_UC_TABLE_RE.fullmatch(tbl) or ".." in tbl:
+            errors.append(
+                f"Unity Catalog table '{tbl}' has invalid three-part identifier syntax (catalog.schema.table)"
+            )
+            continue
+        try:
+            _safe_get(f"/api/2.1/unity-catalog/tables/{_url_quote(tbl, safe='')}")
+        except Exception as exc:
+            kind = _classify_api_error(exc)
+            if kind == "not_found":
+                errors.append(f"Unity Catalog table '{tbl}' does not exist")
+            else:
+                warnings.append(f"Unity Catalog table '{tbl}' could not be verified ({kind})")
+
+    for sch in refs["uc_schemas"]:
+        checked.append(f"schema:{sch}")
+        if not AUDIT_UC_SCHEMA_RE.fullmatch(sch) or ".." in sch:
+            errors.append(
+                f"Unity Catalog schema '{sch}' has invalid two-part identifier syntax (catalog.schema)"
+            )
+            continue
+        try:
+            _safe_get(f"/api/2.1/unity-catalog/schemas/{_url_quote(sch, safe='')}")
+        except Exception as exc:
+            kind = _classify_api_error(exc)
+            if kind == "not_found":
+                errors.append(f"Unity Catalog schema '{sch}' does not exist")
+            else:
+                warnings.append(f"Unity Catalog schema '{sch}' could not be verified ({kind})")
+
+    for principal in refs["principals"]:
+        checked.append(f"principal:{principal}")
+        esc = principal.replace("\\", "\\\\").replace('"', '\\"')
+        if _UUID_PRINCIPAL_RE.fullmatch(principal):
+            scim_path = "/api/2.0/preview/scim/v2/ServicePrincipals"
+            scim_query = {"filter": f'applicationId eq "{esc}"'}
+        elif "@" in principal:
+            scim_path = "/api/2.0/preview/scim/v2/Users"
+            scim_query = {"filter": f'userName eq "{esc}"'}
+        else:
+            scim_path = "/api/2.0/preview/scim/v2/Groups"
+            scim_query = {"filter": f'displayName eq "{esc}"'}
+        try:
+            resp = _safe_get(scim_path, scim_query)
+            resources = resp.get("Resources") if isinstance(resp, dict) else None
+            if not isinstance(resources, list) or len(resources) == 0:
+                errors.append(f"principal '{principal}' was not found in this workspace")
+        except Exception as exc:
+            kind = _classify_api_error(exc)
+            if kind == "not_found":
+                errors.append(f"principal '{principal}' was not found in this workspace")
+            else:
+                warnings.append(f"principal '{principal}' could not be verified via SCIM ({kind})")
+
+    return {"errors": errors, "warnings": warnings, "checked": checked}
+
+
 # ---- drafting a change set on the admin's machine (the owner's option a, 2026-11-28; the kit-admin skill's change loop) ----
 
 def read_tree(folder: Path, env: str, listing: bytes | None = None) -> Tree:

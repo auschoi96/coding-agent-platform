@@ -239,7 +239,7 @@ export function BenchmarkTaskUploadPanel() {
     try {
       const r = await fetch('/api/cc/benchmarks/stage-task', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-CAP-Request': '1' },
         body: JSON.stringify(payload),
       });
       const raw = (await r.json().catch(() => null)) as {

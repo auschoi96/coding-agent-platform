@@ -3205,4 +3205,98 @@ describe('ValuePage', () => {
     expect(noFaithHtml).toContain('disabled=""');
     expect(noFaithHtml).toContain('Needs grader agreement.');
   });
+
+  it('Home Spend card stays on skeleton while service_usage_daily_7d is loading (race & SWR), renders vertical bars when daily lands first, and labels fallback honestly', () => {
+    const spendCardSlice = (html: string) => {
+      const start = html.indexOf('data-testid="home-spend-card"');
+      const end = html.indexOf('Needs attention', start);
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      return html.slice(start, end);
+    };
+
+    const aggRows = [{ service_name: 'test_cat.cap_gateway.coding_default', requests: '500', list_cost: '84.50' }];
+    const dailyRows = [
+      {
+        event_date: '2026-12-04',
+        service_name: 'test_cat.cap_gateway.coding_default',
+        requests: '400',
+        throttled: '0',
+        denied: '0',
+        server_errors: '0',
+        list_cost: '61.20',
+        unpriced_rows: '0',
+        currency_code: 'USD',
+      },
+    ];
+
+    // 1. Cross-page SWR / faster service_usage_7d while service_usage_daily_7d is still loading -> skeleton, no horizontal flash
+    queryState.set('service_usage_7d', {
+      ...ok(aggRows),
+      isStale: true,
+      refreshing: true,
+      asOf: 'as of just now',
+    });
+    queryState.set('service_usage_daily_7d', {
+      data: null,
+      loading: true,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    const swrCard = spendCardSlice(
+      renderToStaticMarkup(
+        <MemoryRouter>
+          <ValuePage />
+        </MemoryRouter>
+      )
+    );
+    expect(swrCard).toContain('Loading daily activity');
+    expect(swrCard).not.toContain('data-testid="home-spend-aggregate-fallback"');
+    expect(swrCard).not.toContain('$84.50');
+
+    // 2. Daily resolves first while service_usage_7d is still loading -> vertical bars immediately with completed-UTC subtitle
+    queryState.set('service_usage_7d', {
+      data: null,
+      loading: true,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    queryState.set('service_usage_daily_7d', ok(dailyRows));
+    const dailyFirstCard = spendCardSlice(
+      renderToStaticMarkup(
+        <MemoryRouter>
+          <ValuePage />
+        </MemoryRouter>
+      )
+    );
+    expect(dailyFirstCard).toContain('data-testid="home-spend-daily-bars"');
+    expect(dailyFirstCard).toContain('$61.20');
+    expect(dailyFirstCard).toContain('last 7 completed UTC days, list price');
+
+    // 3. Daily errored while aggregate is ready -> aggregate fallback with honest incl.-today subtitle (never completed UTC days)
+    queryState.set('service_usage_7d', ok(aggRows));
+    queryState.set('service_usage_daily_7d', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'warehouse timeout',
+    });
+    const erroredFallbackCard = spendCardSlice(
+      renderToStaticMarkup(
+        <MemoryRouter>
+          <ValuePage />
+        </MemoryRouter>
+      )
+    );
+    expect(erroredFallbackCard).toContain('data-testid="home-spend-aggregate-fallback"');
+    expect(erroredFallbackCard).toContain('$84.50');
+    expect(erroredFallbackCard).toContain('last 7 days incl. today UTC, list price');
+    expect(erroredFallbackCard).not.toContain('last 7 completed UTC days');
+  });
 });

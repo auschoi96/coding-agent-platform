@@ -4,7 +4,7 @@ import { KpiCard, SourceInfoPopover, SwrBadge } from '@/components/ui';
 import { AttentionList } from '@/components/kit/AttentionList';
 import { SectionEvidenceHeader } from '@/components/kit/EvidenceChip';
 import { KitBanner } from '@/components/kit/KitBanner';
-import { HomeSpendCard } from '@/components/HomeSpendCard';
+import { HomeSpendCard, isSpendCardLoading } from '@/components/HomeSpendCard';
 import { plainUsageError } from '@/components/UsageWorkbench';
 import { ValueHeadlineCard, type HomeWorkTypeBar } from '@/components/ValueHeadlineCard';
 import {
@@ -584,7 +584,7 @@ export function ValuePage() {
 
   const coreAdoptionLoading = adoption.loading || serviceUsage.loading || gateway24h.loading;
   const coreAdoptionError = adoption.error || serviceUsage.error || gateway24h.error;
-  const spendCardLoading = serviceUsageDaily.loading && serviceUsage.loading;
+  const spendCardLoading = isSpendCardLoading(serviceUsageDaily, serviceUsage);
   const spendCardError = serviceUsageDaily.error && serviceUsage.error ? serviceUsage.error : null;
   const changeDates = useMemo(() => changeRows.map((r) => r.recorded_at).filter(Boolean), [changeRows]);
 

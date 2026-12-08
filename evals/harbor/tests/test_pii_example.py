@@ -35,22 +35,43 @@ def _apply_solution(app: Path, script_name: str) -> None:
 
 def test_pii_detection_three_point_tamper_and_anti_hardcode(tmp_path):
     good = _run_verifier(tmp_path, "good", lambda app: _apply_solution(app, "solve.sh"))
-    assert good == {"reward": 1.0, "integrity": 1.0, "recall": 1.0, "precision": 1.0, "f1": 1.0, "pass_fraction": 1.0}
+    assert good == {
+        "reward": 1.0,
+        "integrity": 1.0,
+        "metric.recall": 1.0,
+        "metric.precision": 1.0,
+        "metric.f1": 1.0,
+        "pass_fraction": 1.0,
+    }
+    # Panel (e) / eval_run_metrics.obo.sql reads reward_key LIKE 'metric.%' only (never bare recall/precision/f1).
+    assert not ({"recall", "precision", "f1"} & set(good))
 
     weak = _run_verifier(tmp_path, "weak", lambda app: _apply_solution(app, "weak.sh"))
     assert weak["reward"] == 0.0 and weak["integrity"] == 1.0
     assert 0.0 < weak["pass_fraction"] < 1.0
-    assert weak["precision"] < 0.90
+    assert weak["metric.precision"] < 0.90
 
     nop = _run_verifier(tmp_path, "nop")
-    assert nop == {"reward": 0.0, "integrity": 1.0, "recall": 0.0, "precision": 0.0, "f1": 0.0, "pass_fraction": 0.0}
+    assert nop == {
+        "reward": 0.0,
+        "integrity": 1.0,
+        "metric.recall": 0.0,
+        "metric.precision": 0.0,
+        "metric.f1": 0.0,
+        "pass_fraction": 0.0,
+    }
 
     def tamper(app: Path) -> None:
         _apply_solution(app, "solve.sh")
         (app / "data" / "records.jsonl").write_text('{"record_id":"x","source":"note","text":"clean"}\n', encoding="utf-8")
 
     assert _run_verifier(tmp_path, "tamper", tamper) == {
-        "reward": 0.0, "integrity": 0.0, "recall": 0.0, "precision": 0.0, "f1": 0.0, "pass_fraction": 0.0,
+        "reward": 0.0,
+        "integrity": 0.0,
+        "metric.recall": 0.0,
+        "metric.precision": 0.0,
+        "metric.f1": 0.0,
+        "pass_fraction": 0.0,
     }
 
     def hardcoded_only(app: Path) -> None:
@@ -84,7 +105,14 @@ def test_verify_pii_handles_dataclass_sibling_imports_system_exit_dupes_and_thre
         (app / "pii_scanner.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
 
     exited = _run_verifier(tmp_path, "sys_exit", calls_exit)
-    assert exited == {"reward": 0.0, "integrity": 1.0, "recall": 0.0, "precision": 0.0, "f1": 0.0, "pass_fraction": 0.0}
+    assert exited == {
+        "reward": 0.0,
+        "integrity": 1.0,
+        "metric.recall": 0.0,
+        "metric.precision": 0.0,
+        "metric.f1": 0.0,
+        "pass_fraction": 0.0,
+    }
 
     # 3. Duplicate findings are penalized as false positives and fail reward (rec-028 dedup).
     def duplicates(app: Path) -> None:
@@ -99,7 +127,7 @@ def test_verify_pii_handles_dataclass_sibling_imports_system_exit_dupes_and_thre
         (app / "findings.json").write_text(json.dumps(items + items[:5]), encoding="utf-8")
 
     dup_res = _run_verifier(tmp_path, "dupes", duplicates)
-    assert dup_res["reward"] == 0.0 and dup_res["precision"] < 1.0
+    assert dup_res["reward"] == 0.0 and dup_res["metric.precision"] < 1.0
 
     # 4. Missing findings.json with perfect scan_records fails findings_match.
     def missing_findings_file(app: Path) -> None:
@@ -123,7 +151,7 @@ def test_verify_pii_handles_dataclass_sibling_imports_system_exit_dupes_and_thre
         subprocess.run([sys.executable, str(app / "pii_scanner.py"), str(app / "data/records.jsonl"), str(app / "findings.json")], check=True)
 
     lr = _run_verifier(tmp_path, "low_recall", low_recall)
-    assert lr["reward"] == 0.0 and lr["precision"] == 1.0 and lr["recall"] < 0.95
+    assert lr["reward"] == 0.0 and lr["metric.precision"] == 1.0 and lr["metric.recall"] < 0.95
 
     # 6. Precision < 0.90 (recall 1.0, heldout 1.0) fails precision bar.
     def low_precision(app: Path) -> None:
@@ -140,7 +168,7 @@ def test_verify_pii_handles_dataclass_sibling_imports_system_exit_dupes_and_thre
         subprocess.run([sys.executable, str(app / "pii_scanner.py"), str(app / "data/records.jsonl"), str(app / "findings.json")], check=True)
 
     lp = _run_verifier(tmp_path, "low_precision", low_precision)
-    assert lp["reward"] == 0.0 and lp["recall"] == 1.0 and lp["precision"] < 0.90
+    assert lp["reward"] == 0.0 and lp["metric.recall"] == 1.0 and lp["metric.precision"] < 0.90
 
     # 7. Perfect on 50 records but failing held-out fails heldout bar.
     def fails_heldout(app: Path) -> None:
@@ -153,7 +181,7 @@ def test_verify_pii_handles_dataclass_sibling_imports_system_exit_dupes_and_thre
         subprocess.run([sys.executable, str(app / "pii_scanner.py"), str(app / "data/records.jsonl"), str(app / "findings.json")], check=True)
 
     fh = _run_verifier(tmp_path, "fails_heldout", fails_heldout)
-    assert fh["reward"] == 0.0 and fh["recall"] == 1.0 and fh["precision"] == 1.0
+    assert fh["reward"] == 0.0 and fh["metric.recall"] == 1.0 and fh["metric.precision"] == 1.0
 
 
 def test_pii_detection_fixtures_dockerfile_and_readme_are_strictly_synthetic():
@@ -181,3 +209,62 @@ def test_pii_detection_fixtures_dockerfile_and_readme_are_strictly_synthetic():
         "6011111111111117",
     }
     assert all(re.sub(r"\D", "", c) in allowed_cards for c in cards)
+
+
+def test_h10_stated_bar_matches_real_verifier_bar_and_enforces_exact_rules(tmp_path):
+    """H10 (E1.12): instruction.md and README.md state the exact grading bar enforced by verify_pii.py
+    (no hidden 1.0 held-out requirement, zero-duplicate rule, or findings.json parity rule), and verify_pii
+    enforces every single rule in GRADING_BAR while emitting metric.* keys."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("cap_verify_pii_h10", TASK_DIR / "tests" / "verify_pii.py")
+    assert spec and spec.loader
+    vmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vmod)
+
+    bar = vmod.GRADING_BAR
+    assert bar["records_recall_min"] == 0.95
+    assert bar["records_precision_min"] == 0.90
+    assert bar["heldout_recall_min"] == 1.0
+    assert bar["heldout_precision_min"] == 1.0
+    assert bar["max_duplicates"] == 0
+    assert bar["require_findings_json_exact_match"] is True
+    assert bar["require_scan_text_exact_match"] is True
+
+    instruction = (TASK_DIR / "instruction.md").read_text(encoding="utf-8")
+    readme = (TASK_DIR / "README.md").read_text(encoding="utf-8")
+    for text, label in ((instruction, "instruction.md"), (readme, "README.md")):
+        assert "recall >= 0.95" in text, label
+        assert "precision >= 0.90" in text, label
+        assert "recall = 1.0" in text and "precision = 1.0" in text, label
+        assert "0 duplicate" in text or "`0` duplicate" in text, label
+        assert "scan_text()" in text and "findings.json" in text, label
+
+    # Boundary check: 1 single duplicate in scan_records() still fails reward even when precision stays >= 0.90.
+    def single_dupe(app: Path) -> None:
+        _apply_solution(app, "solve.sh")
+        src = (app / "pii_scanner.py").read_text(encoding="utf-8")
+        (app / "pii_scanner.py").write_text(
+            src.replace("return out", "return (out + [out[0]]) if (out and not out[0]['record_id'].startswith('ho-')) else out"),
+            encoding="utf-8",
+        )
+        subprocess.run([sys.executable, str(app / "pii_scanner.py"), str(app / "data/records.jsonl"), str(app / "findings.json")], check=True)
+
+    sd = _run_verifier(tmp_path, "single_dupe", single_dupe)
+    assert sd["reward"] == 0.0
+    assert sd["metric.precision"] >= 0.90
+    assert sd["metric.recall"] == 1.0
+
+    # Boundary check: missing even 1 held-out finding (4/5 = 0.80) fails held-out 1.0 bar even with perfect 50-record score.
+    def one_heldout_miss(app: Path) -> None:
+        _apply_solution(app, "solve.sh")
+        src = (app / "pii_scanner.py").read_text(encoding="utf-8")
+        (app / "pii_scanner.py").write_text(
+            src.replace("return out", "return [x for x in out if not (x['record_id'] == 'ho-02' and x['pii_type'] == 'card')]"),
+            encoding="utf-8",
+        )
+        subprocess.run([sys.executable, str(app / "pii_scanner.py"), str(app / "data/records.jsonl"), str(app / "findings.json")], check=True)
+
+    ohm = _run_verifier(tmp_path, "one_heldout_miss", one_heldout_miss)
+    assert ohm["reward"] == 0.0
+    assert ohm["metric.recall"] == 1.0 and ohm["metric.precision"] == 1.0

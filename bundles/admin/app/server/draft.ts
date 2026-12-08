@@ -83,6 +83,7 @@ import {
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
 import { verifySystemAiDestinationModelExistsObo } from './system-ai-models';
+import { auditExternalNamesObo, extractKitYamlExternalNameDiff } from './external-name-audit';
 import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confirm';
 import { StagedSkillStore, cleanupStagedSkillFilesObo, type StagedSkillRecord } from './skills-staging';
 import { StagedTaskStore, TASK_SAFE_ID_RE, parseActiveEvalSuiteFromKitYaml } from './tasks-staging';
@@ -1097,6 +1098,18 @@ export async function prepareEditInputsDraft(opts: {
       throw new DraftRefused(e.message, e.status, e.nextAction);
     }
     throw e;
+  }
+
+  // H13 (E1.20): bounded workspace-API audit of newly added/changed warehouses, UC tables/schemas,
+  // and workspace-readable principals at preview time (zero external-network probes).
+  const extRefs = extractKitYamlExternalNameDiff(snapshot.kitDoc, evaluated.newKitDoc);
+  const extAudit = await auditExternalNamesObo(opts.apiCall, extRefs);
+  if (extAudit.errors.length > 0) {
+    throw new DraftRefused(
+      `External-name audit failed: ${extAudit.errors.join('; ')}`,
+      400,
+      'Fix the missing warehouse, Unity Catalog securable, or workspace principal name and retry.'
+    );
   }
 
   const changeId = opts.changeId as string;
@@ -3087,6 +3100,22 @@ export async function prepareAddModelServiceDraft(opts: {
             }
           : undefined
       );
+    }
+  }
+
+  if (evaluated.payload.pilot_principals && evaluated.payload.pilot_principals.length > 0) {
+    const pilotAudit = await auditExternalNamesObo(opts.apiCall, {
+      principals: evaluated.payload.pilot_principals,
+    });
+    if (pilotAudit.errors.length > 0) {
+      throw new DraftRefused(
+        `External-name audit failed: ${pilotAudit.errors.join('; ')}`,
+        400,
+        'Verify each pilot principal exists in this workspace (user email, group name, or service principal ID) and retry.'
+      );
+    }
+    if (pilotAudit.warnings.length > 0) {
+      evaluated.warnings.push(...pilotAudit.warnings);
     }
   }
 

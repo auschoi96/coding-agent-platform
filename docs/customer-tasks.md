@@ -1,7 +1,9 @@
 # Your own eval tasks, from your merged pull requests
 
-The kit's default suite is 10 public Terminal-Bench 2.0 tasks, calibrated to show change in both directions on both harnesses
-(`docs/evidence/m15-calibration.md`). Public tasks are general and may be in the models' training data. To compare
+The kit's default suite (`suites/calibrated.yaml`) is 10 public Terminal-Bench 2.0 tasks, calibrated to show change in both directions on both harnesses
+(`docs/evidence/m15-calibration.md`). Public tasks are general and may be in the models' training data, and at 10 tasks the starter suite
+acts as a breakage and large-drop canary (anchor failures, harness crashes, trajectory hacks, and large drops) rather than a small-shift detector
+or routine Safe certifier; **Inconclusive** is a common reading on unchanged 10-task runs. To compare
 harnesses, models and policies on work that looks like yours, build tasks from your own repository's history. To have your coding agent
 guide you through all of it, ask it to use the `kit-admin` skill's eval setup (`.agents/skills/kit-admin/evals.md`). That covers which
 work types count and how much, a source for each, the oracle and nop checks, calibration, the suite's profile and the environment's `eval_suite`. This page covers
@@ -20,8 +22,16 @@ install: only the dev target's wheel carries `evals/kit-tests`. Your own tasks g
 
 ## What you need
 - A repository with tests that run in a few minutes on Ubuntu 24.04 without network, credentials or services.
-- 20 or more merged pull requests that changed code and tests together. With fewer tasks the regression gate can only see large drops
-  (the minimum detectable effect is reported with every verdict).
+- 20 or more merged pull requests that changed code and tests together — sized to the gain you actually expect to detect. In simulations
+  against the shipped gate (defining **power** as the Better-verdict rate under a true gain; all sizing figures below are **simulated**):
+  - **10–20 point gain (recommended first measurement):** an end-to-end planned suite at **36 tasks** reaches **92.4%** simulated approval
+    rate for a +10-point gain, and at **46 tasks** on `customer_mix`, simulated power is **97.4%** for +10 points (`even`), **87.4%** for
+    +15 points (`hard_only`), and **95.6%** for +20 points (`mixed_tradeoff`).
+  - **5-point even gain:** at **110 tasks**, simulated power is **90.0%** on `customer_mix`, **81.8%** on `live_mix`, and **99.8%** on
+    `mostly_easy`; at **46 tasks**, simulated power is **53.2%** on `customer_mix` and **82.5%** on `mostly_easy` (and **30.5%** at **20 tasks**
+    on `mostly_easy`).
+  - **Smaller suites (< 20 tasks):** catch anchor breakages and large drops only (the minimum detectable effect is reported with every verdict,
+    and Safe verdicts with fewer than 5 informative tasks never support a value claim).
 - A coding agent on a developer machine (any harness `ug` launches), a clone of your repository and of this one, and the Harbor CLI
   at the Jobs' pin for `harbor lint` (install command in `docs/admin-playbook.md`, "Nightly canary, and runs after a change").
 
@@ -59,6 +69,16 @@ Every task must score 1 with the oracle and 0 with nop; fix or drop the ones tha
 of the failures, and make the suite the canary's: set `eval_suite: "suites/<name>.yaml"` under `bundles.evals` in the environment's `kit.yaml`, which
 the Jobs use for the nightly run and the runs after a change (Claude Code only while Codex evals are paused). Keep the suite file versioned: the gate compares runs
 only within the same set of tasks (the suite digest), so adding or changing a task starts a new baseline.
+
+## Uploading tasks vs. repository and change-set paths
+The Command Center's task upload and proof flow accepts **from-session-shaped tasks only**: UTF-8 text base files under `environment/base/`, the from-session `environment/Dockerfile` (single-stage `ubuntu:24.04` with no network fetch or package install), and `tests/verify.sh` and `tests/run_tests.py` byte-identical to `evals/harbor/task-template/from-session/`. Any uploaded task that includes `tests/verify.sh` or `tests/run_tests.py` is validated against the from-session template.
+
+**From-PR tasks** do not fit that uploader shape (they clone or archive a repository, or carry custom Dockerfiles or runners). Add from-PR tasks through one of two governed paths instead:
+- **Repository path:** commit the tasks under `evals/harbor/tasks/<repo>/` and the suite under `evals/harbor/suites/<name>.yaml`, then deploy `bundles/evals` so the eval wheel carries them.
+- **Change-set path:** stage the task and suite files in a governed change set (`cap_ops/changes/<id>`) and plan, approve, and apply it in the Command Center.
+
+## Privacy note for session-based intake (`cap_traces.agent_turns`)
+When you ingest example sessions from workspace traces (`source_kind=agent_turns`, or `source_kind=session_review` which reads `cap_traces.agent_turns`), the stored example can carry the developer's loaded context. `cap_traces.agent_turns.prompt` concatenates every user-role text part after the previous assistant reply (truncated to 4,000 characters), so the first turn of a Claude Code session can include `<system-reminder>` blocks such as `CLAUDE.md` text, the developer's name and email, and loaded memory. Credential redaction removes tokens and secrets, not personal data or workspace instructions. For example sessions that should not carry developer context, upload a conversation-only file instead of pulling directly from `cap_traces.agent_turns`.
 
 ## Known limits
 - Public pull requests may be in a model's training data, so the stand-in tasks can overstate what a model does on code it has never seen.

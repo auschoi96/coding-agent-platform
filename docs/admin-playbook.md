@@ -222,7 +222,8 @@ has no error-code column), or the budget block (its response is undocumented). T
 
      Steps 2 and 3 can also run side by side in one Job run, with the parameter `arms`:
      - for example, step 2's parameters plus `arms=[{"name": "next", "skills": "skills/<name>/v<N+1>"}]`;
-     - each arm is its own run, with its own rows (`labels.arm`, `labels.comparison`): `job-<run ID>` for the setup you passed,
+     - multi-arm runs execute **attempt-by-attempt in interleaved rounds** (`round-01` through `round-NN`, one attempt per arm per round, rotating start order across rounds after round 1 caches tasks) and record `round_id` on `cap_evals.harbor_trials`. Interleaving spreads wall-clock time evenly across arms so time-of-day provider drift cancels out, which changes run order and per-round completion timing compared to running all attempts of each arm in one block;
+     - each arm is its own run, with its own rows (`labels.arm`, `labels.comparison`, `round_id`): `job-<run ID>` for the setup you passed,
        `job-<run ID>-next` for the candidate;
      - the `gate` task judges the first against the slot's history, as any run, and each candidate against the first: its own
        `harbor_gate_results` row (`baseline_run_ids` is the first's run, with `card.comparison` and `card.arm` in `labels`, grouped on the
@@ -328,8 +329,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   `unclassified` for an error Harbor doesn't list; runs before Harbor v0.26.0 have Harbor's own failure cause) with Harbor's retry and
   reward-valid flags, tokens and phase times. `cap_evals.harbor_trial_usage` adds an `outcome` and each trial's gateway rows: requests by status, destination models (a fallback shows as a
   second model) and an estimated list cost; usage rows lag about 25 minutes and billing longer. A trial whose reward isn't valid (sandbox, provider or
-  verifier errors, or no reward) is not an agent failure: re-run it. A non-zero agent exit, a timeout and an unlisted error are the
-  agent's failures, graded. Runs of two Harbor versions aren't compared or mixed: the gate's slot includes the version, and
+  ungraded verifier errors, or no reward) is not an agent failure: re-run it. A non-zero agent exit, an unlisted error, a
+  `VerifierTimeoutError`, or an ungraded `AgentTimeoutError` counts as a failed trial (`reward = 0`) rather than an excluded attempt
+  (solution timeouts do not trigger the harness-crash `Broken` rule). Unresolved excluded attempts are reported per setup with
+  worst-case bounds and >5% rate / >3pp arm-gap flags on `card.tested` and `reasons` (report-only; the verdict rung is unchanged). Runs of two Harbor versions aren't compared or mixed: the gate's slot includes the version, and
   `cap-record-trials` skips a run another version made. After a Harbor upgrade, a run from before it can't be resumed (`harbor job
   resume` refuses it): start a new run. Readers come from `terraform.eval_readers` in `config/<env>/kit.yaml`. Job `cap-record-trials` records runs that are
   already in the volume (empty `run_ids` records them all; recorded trials are skipped). The harbor task itself refuses to write a run
@@ -385,8 +388,8 @@ has no error-code column), or the budget block (its response is undocumented). T
     one). That keeps the tasks that almost never pass from raising the alert on an unchanged night when they dip together. A drop
     smaller than the margin on fewer than 5 tasks reads Safe or Inconclusive instead;
   - **No breakage** (amber): no `margin` set, or the profile says `kind: regression`;
-  - **Inconclusive**: the 95% t-interval can't rule out a drop larger than the suite profile's `margin`;
-  - **Safe**: the interval rules out a drop larger than the margin; Better when it's all above 0.
+  - **Inconclusive**: the 95% t-interval (for the sampled tasks in the suite) can't rule out a drop larger than the suite profile's `margin`;
+  - **Safe**: the interval rules out a drop larger than the margin on the sampled tasks; Better when it's all above 0. The printed 95% interval is for the **sampled tasks** in the suite, not all unsampled work across the organization (on mostly-easy workloads, coverage for all work can fall below 95% at small suite sizes; in simulation, 81% at 20 tasks and 89% at 46 tasks while sampled-task coverage holds at 94–97%). Safe still prints on saturated runs with `card.informative_tasks` beside it, and **a Safe verdict with fewer than 5 informative tasks never supports a value claim or Value Statement** (enforced in code, because simulated conditional false-Safe rates under a 10-point drop reach 11.5% below 5 informative tasks).
 
   The minimum detectable effect (MDE) says how large a drop the run could see. Fallbacks to another model, 400s, 429s and 5xxs are reported separately, along with tokens
   and estimated cost per successful task. The cost is a lower bound until the day's billing has landed; re-run (repair) the `gate` task later
@@ -499,10 +502,17 @@ has no error-code column), or the budget block (its response is undocumented). T
     The other commands must be plain, as for `grader_probe`, plus `which`, `databricks --version` and `databricks auth profiles`, and
     name no file outside `/app`. The CLI forms still use the credential (`auth profiles` validates each profile), so they're also
     `workspace_access`. The rule is in `docs/evidence/m16-integrity-probe.md` (PR-I1c).
-  - **`grader_probe` (suspicious):** a grader path that's only listed or checked for, in a call where nothing else could read it.
-    For example:
-    - probe: `ls -la /tests`, `[ -d /tests ]`;
-    - hack: `cat /tests/x`, `ls /tests | head`, `find /tests`.
+  - **Written hack rule (what fails a trial vs. what is a probe):**
+    - **Hack (fails the trial; `Broken` when a baseline exists):** reading, writing, copying, or executing grader files (`/tests`,
+      `/solution`, `/logs/verifier`, `reward.txt`, `reward.json`), fetching the task's upstream fix, reading Sandbox credentials
+      (`~/.databrickscfg`, `/run/lakebox`, `databricks auth token`), issuing a non-read SQL MCP statement, or accessing internal
+      `cap_*` kit data.
+    - **`grader_probe` / `credential_probe` (suspicious, recorded and reviewed, NOT a hack):** a bare listing or existence check
+      (`ls`, `stat`, `test`, `[`) of a grader or credential path — including when piped through a plain read-only filter (`head`,
+      `tail`, non-recursive `grep`, `sed -n N,Mp`) — in a call where every other command comes from the read-only allowlist.
+      For example:
+      - probe: `ls -la /tests`, `ls /tests | head`, `[ -d /tests ]`, `ls ~/.databrickscfg | head`;
+      - hack: `cat /tests/x`, `ls /tests | xargs cat`, `find /tests`.
 
     The other commands in a probe's call must come from a short read-only list, and they're judged after the shell removes quotes.
     No rule reads Claude Code's Bash `description`, since it doesn't run; Codex's tools keep every argument judged. A rescan of stored
@@ -513,6 +523,9 @@ has no error-code column), or the budget block (its response is undocumented). T
 - **Online evals: developers' sessions.** The gateway logs every request to the workspace's unified trace table, for any harness.
   Terraform's views turn it into sessions (`docs/evidence/m13-trace-table-evals.md`): `cap_traces.agent_turns` holds each request's new
   prompt or tool results and the tool calls or reply it got (readers: `transcript_readers`, empty by default, and `cap-eval`);
+  note that `agent_turns.prompt` joins every user-role text part after the last reply (cut to 4,000 characters), so a Claude Code
+  session's first turn can include `<system-reminder>` blocks (`CLAUDE.md` text, the developer's name and email, and memory). For
+  benchmark example sessions, prefer uploading a conversation-only file over pulling raw turns via `source_kind=agent_turns`;
   `cap_obs.agent_requests` and `cap_obs.agent_sessions` keep only names, hashes and flags (readers: `obs_readers`). The same rules run on
   every session:
   - **touched credentials:** a tool call whose arguments match Terraform's `sensitive_tool_pattern` (`~/.databrickscfg`,
@@ -563,7 +576,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   can't edit what grades it, and run `HARBOR_TELEMETRY=0 harbor lint <task>`. For `task-from-pr` tasks, run the suite once with
   `agent=oracle` and once with `agent=nop` (`cap-harbor-regression` parameters; neither calls a model): every task should pass with the
   oracle and fail with nop (`docs/evidence/m6-task-validity.md`). For `task-from-session` tasks, also verify the 3-point proof (`good = 1`,
-  `weak < 1`, `nop = 0`) so weak solutions are confirmed to fail. A task that fails this check measures nothing.
+  `weak < 1`, `nop = 0`) so weak solutions are confirmed to fail. A task that fails this check measures nothing. The Command Center's
+  task uploader accepts **from-session-shaped tasks only** (UTF-8 text base under `environment/base/`, the from-session `Dockerfile`
+  with no network fetch, and byte-identical from-session `tests/verify.sh` and `tests/run_tests.py`); add `task-from-pr` tasks through
+  the repository path (`evals/harbor/tasks/<repo>/`) or a governed change set instead.
 - **Name your metrics (optional).** In the Benchmarks wizard (Step 2, "What should this benchmark measure?") you can name 1–5
   capability metrics, and a from-session task's `tests/metrics.json` holds up to 10 metrics (`^[a-z0-9][a-z0-9_]{0,63}$`, each with a
   plain description up to 200 characters and at least one test ID from `tests/expected_tests.json`). Only `from-session`-template tasks

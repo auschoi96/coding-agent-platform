@@ -25,6 +25,10 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
 
 HARBOR = [sys.executable, "-c", "from harbor.cli.main import app; app()"]
+# Environment variable carrying the trial secret reference when invoked by a parent helper
+# (known_answer.py, benchmark_gen.py) so secrets never appear in subprocess argv.
+# Intentionally EXCLUDED from HARBOR_ENV_ALLOWLIST so Harbor and Sandboxes never see it.
+TRIAL_SECRET_ENV = "CAP_TRIAL_SECRET"
 
 # Only non-secret host environment keys Harbor, Python, git and TLS need. Never pass **os.environ: Databricks Serverless
 # carries GRPC_GATEWAY_TOKEN and PYSPARK_GATEWAY_SECRET, and Harbor resolves ${VAR} in task [environment|verifier] env
@@ -112,6 +116,157 @@ def commit_sha(value: str) -> str:
 AGENT_IDS = {"claude-code": "CODING_AGENT_CLAUDE_CODE", "codex": "CODING_AGENT_CODEX"}
 # A skill version in Unity Catalog is <catalog>.<schema>.<name>-v<N>, and its folder in the repository skills/<name>/v<N> (skills/README.md).
 SKILL_VERSION = re.compile(r"(.+)-v([0-9]+)")
+UC_MODEL_SERVICE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_-]*\.[A-Za-z0-9_][A-Za-z0-9_-]*\.[A-Za-z0-9_][A-Za-z0-9_-]*$")
+PRIMARY_LOOKUP_TIMEOUT_SECONDS = 10.0
+
+
+def _short_timeout_api_client(w: WorkspaceClient, timeout_seconds: float = PRIMARY_LOOKUP_TIMEOUT_SECONDS):
+    """Return a single-attempt short-timeout ApiClient when `w` carries a real SDK Config (K-3b),
+    so SDK 429/5xx retries cannot stall job launch; falls back to `w.api_client` for lightweight stubs."""
+    cfg = getattr(w, "config", None)
+    if isinstance(cfg, Config):
+        import copy
+
+        from databricks.sdk.core import ApiClient
+
+        short_cfg = copy.copy(cfg)
+        # Config stores attributes in mutable `_inner`; copy `_inner` so we never mutate `w.config`.
+        if hasattr(cfg, "_inner") and isinstance(cfg._inner, dict):
+            short_cfg._inner = dict(cfg._inner)
+        short_cfg.http_timeout_seconds = float(timeout_seconds)
+        # `retry_timeout_seconds` has `int` transform and `_BaseClient` does `retry_timeout_seconds or 300`,
+        # so `1` is the smallest valid non-zero budget (avoids `int(1e-6) == 0 -> 300s` default!).
+        short_cfg.retry_timeout_seconds = 1
+        return ApiClient(short_cfg)
+    return w.api_client
+
+
+def _destination_label(dest: dict) -> str | None:
+    """Extract the routing destination name (matching `harbor_trial_usage.destination_models`), falling back to pay_per_token model."""
+    name = dest.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    ppt = dest.get("pay_per_token_config")
+    if isinstance(ppt, dict):
+        model_ref = ppt.get("model")
+        if isinstance(model_ref, str) and model_ref.strip():
+            return model_ref.strip().removeprefix("models/")
+    return None
+
+
+def resolve_configured_routing(
+    w: WorkspaceClient | None,
+    model: str | None,
+    *,
+    timeout_seconds: float = PRIMARY_LOOKUP_TIMEOUT_SECONDS,
+) -> dict[str, object]:
+    """Snapshot a 3-part Unity Catalog model service's active priority-1 destination and fallback routes at launch (G1 + H2 Choice A).
+
+    Returns `{"primary": str | None, "fallbacks": list[str], "lookup_ok": bool}` via a single short-timeout GET:
+    - `primary`: `config.routing.destinations[0].name` when there is exactly one active (non-deleted) primary destination.
+      Never fabricates a value: stays `None` (with a warning) for non-UC models, missing `w`, lookup failure/timeout,
+      zero active primary destinations, or multiple active primary destinations (traffic split, K-1).
+    - `fallbacks`: ordered, deduplicated list of active (non-deleted) fallback destination names under `config.routing.fallback.destinations`.
+    - `lookup_ok`: True iff the UC model-services GET succeeded and returned a mapping.
+    """
+    raw = (model or "").strip()
+    if not raw:
+        return {"primary": None, "fallbacks": [], "lookup_ok": False}
+    svc = raw.split("/", 1)[-1].strip() if "/" in raw else raw
+    if not UC_MODEL_SERVICE.fullmatch(svc):
+        print(f"warning: configured primary unknown for non-UC model {raw!r}; omitting configured_primary_model label")
+        return {"primary": None, "fallbacks": [], "lookup_ok": False}
+    if w is None:
+        print(f"warning: configured primary unknown for {svc} (no WorkspaceClient); omitting configured_primary_model label")
+        return {"primary": None, "fallbacks": [], "lookup_ok": False}
+    try:
+        client = _short_timeout_api_client(w, timeout_seconds=timeout_seconds)
+        resp = client.do("GET", f"/api/2.1/unity-catalog/model-services/{svc}")
+    except Exception as exc:
+        print(f"warning: configured primary unknown for {svc} (lookup failed: {exc}); omitting configured_primary_model label")
+        return {"primary": None, "fallbacks": [], "lookup_ok": False}
+    if not isinstance(resp, dict):
+        print(f"warning: configured primary unknown for {svc} (unexpected response type); omitting configured_primary_model label")
+        return {"primary": None, "fallbacks": [], "lookup_ok": False}
+    routing = ((resp.get("config") or {}).get("routing")) or {}
+    if not isinstance(routing, dict):
+        routing = {}
+    destinations = routing.get("destinations") or []
+    active_dests = [dest for dest in destinations if isinstance(dest, dict) and not dest.get("is_deleted")]
+    primary: str | None = None
+    if len(active_dests) > 1:
+        print(
+            f"warning: configured primary unknown for {svc} "
+            f"(multiple active primary destinations: {len(active_dests)}); omitting configured_primary_model label"
+        )
+    elif len(active_dests) == 1:
+        name = active_dests[0].get("name")
+        if isinstance(name, str) and name.strip():
+            primary = name.strip()
+        else:
+            print(f"warning: configured primary unknown for {svc} (no active routing destinations); omitting configured_primary_model label")
+    else:
+        print(f"warning: configured primary unknown for {svc} (no active routing destinations); omitting configured_primary_model label")
+
+    fallback_block = routing.get("fallback")
+    fb_dests = (fallback_block.get("destinations") if isinstance(fallback_block, dict) else None) or []
+    fallbacks: list[str] = []
+    seen_fb: set[str] = set()
+    for dest in fb_dests:
+        if not isinstance(dest, dict) or dest.get("is_deleted"):
+            continue
+        label = _destination_label(dest)
+        if label and label not in seen_fb:
+            seen_fb.add(label)
+            fallbacks.append(label)
+    return {"primary": primary, "fallbacks": fallbacks, "lookup_ok": True}
+
+
+def resolve_configured_primary_model(
+    w: WorkspaceClient | None,
+    model: str | None,
+    *,
+    timeout_seconds: float = PRIMARY_LOOKUP_TIMEOUT_SECONDS,
+) -> str | None:
+    """Resolve the single priority-1 routing destination name of a 3-part Unity Catalog model service at launch (G1)."""
+    primary = resolve_configured_routing(w, model, timeout_seconds=timeout_seconds)["primary"]
+    return primary if isinstance(primary, str) else None
+
+
+def is_candidate_arm(arm, *, multi: bool) -> bool:
+    """Whether `arm` is an eval candidate (rather than the production `current` service)."""
+    if multi:
+        return getattr(arm, "name", "") != "current"
+    return bool((getattr(arm, "variant", "") or "").strip())
+
+
+def check_candidate_fallback_routes(
+    arms,
+    configured_routing: dict[str, dict[str, object]],
+    *,
+    suite_role: str | None,
+    multi: bool,
+    allow_fallback_route: bool = False,
+) -> list[str]:
+    """H2 Choice A: on a `value`-role suite, refuse any candidate UC model service with an active fallback route
+    unless `--allow-fallback-route` is passed. Never refuses `current` (production services keep fallbacks by design)."""
+    if suite_role != "value" or allow_fallback_route:
+        return []
+    errors: list[str] = []
+    for arm in arms:
+        if not is_candidate_arm(arm, multi=multi):
+            continue
+        info = configured_routing.get(arm.model) or {}
+        fallbacks = info.get("fallbacks") or []
+        if fallbacks:
+            fb_list = ", ".join(str(x) for x in fallbacks)
+            arm_label = f"candidate arm {arm.name!r}" if multi else f"candidate variant {arm.variant!r}"
+            errors.append(
+                f"{arm_label} model {arm.model!r} has active fallback route(s) ({fb_list}) on a value-role suite; "
+                "use a candidate model service without a fallback route (Add Model Service defaults to no fallback), "
+                "or pass --allow-fallback-route to override"
+            )
+    return errors
 
 
 def listed(w: WorkspaceClient, path: str, schema: str, key: str) -> list[str]:
@@ -962,6 +1117,207 @@ def run_arms(plans: list[ArmPlan], run_one, cap: float | None = None, poll: floa
     return {plan.arm.name: outcomes[plan.arm.name] for plan in plans}
 
 
+def round_job_name(round_id: int) -> str:
+    """Deterministic Harbor --job-name for interleaved round `round_id` (1-indexed)."""
+    if round_id < 1:
+        raise ValueError(f"round_id must be >= 1, got {round_id}")
+    return f"round-{round_id:02d}"
+
+
+def round_cmd(cmd: list[str], round_id: int) -> list[str]:
+    """Rewrite an arm's Harbor command to execute 1 attempt (`-k 1`) for interleaved round `round_id`."""
+    out = list(cmd)
+    if "-k" in out:
+        idx = out.index("-k")
+        if idx + 1 < len(out):
+            out[idx + 1] = "1"
+    else:
+        out += ["-k", "1"]
+    jname = round_job_name(round_id)
+    if "--job-name" in out:
+        idx = out.index("--job-name")
+        if idx + 1 < len(out):
+            out[idx + 1] = jname
+    else:
+        out += ["--job-name", jname]
+    return out
+
+
+def round_arm_order(plans: list[ArmPlan], round_id: int) -> list[ArmPlan]:
+    """Balanced deterministic rotation of arm start order per round (round 1 always starts with plans[0] to cache tasks)."""
+    if len(plans) <= 1:
+        return list(plans)
+    offset = (max(1, round_id) - 1) % len(plans)
+    return plans[offset:] + plans[:offset]
+
+
+def run_interleaved_arms(
+    plans: list[ArmPlan],
+    attempts: int,
+    run_round,
+    finalize_one,
+    cap: float | None = None,
+    poll: float | None = None,
+) -> dict[str, ArmOutcome]:
+    """H4 (E1.3a): execute multi-arm runs attempt-by-attempt in interleaved rounds (`round_id = 1..attempts`).
+
+    Round 1 staggers arm startup on `round-01/lock.json` (preventing Harbor task-cache download races); subsequent
+    rounds rotate start order and synchronize at a round barrier so every arm executes round `r` in the same
+    wall-clock window before round `r + 1` starts. Each arm is scrubbed, copied to the volume, and model-checked once
+    after all its rounds finish.
+    """
+    n_rounds = max(1, int(attempts))
+    cap = STAGGER_CAP_SEC if cap is None else cap
+    poll = STAGGER_POLL_SEC if poll is None else poll
+
+    errors: dict[str, str] = {}
+    returncodes: dict[str, int] = {p.arm.name: 0 for p in plans}
+    resumed_codes: dict[str, int] = {p.arm.name: 0 for p in plans}
+    started_arms: set[str] = set()
+    active: list[ArmPlan] = list(plans)
+
+    def _guarded_round(plan: ArmPlan, round_id: int, log_mode: str) -> tuple[int, int, str]:
+        try:
+            rc, res = run_round(plan, round_id, log_mode)
+            return rc, res, ""
+        except Exception:
+            traceback.print_exc()
+            return 1, 0, "raised (traceback above)"
+
+    for round_id in range(1, n_rounds + 1):
+        ordered = round_arm_order([p for p in active if p.arm.name not in errors], round_id)
+        if not ordered:
+            break
+        log_mode = "w" if round_id == 1 else "a"
+        with ThreadPoolExecutor(max_workers=len(ordered)) as pool:
+            running = {}
+            for i, plan in enumerate(ordered):
+                if round_id == 1 and i:
+                    before, waited, reason = ordered[i - 1], 0.0, ""
+                    while not any(before.local_out.glob("*/lock.json")):
+                        if running[before.arm.name].done():
+                            reason = f"{before.arm.name} exited without caching the tasks (no lock.json)"
+                        elif waited >= cap:
+                            reason = f"{before.arm.name} had no lock.json after {cap:.0f} s"
+                        if reason:
+                            break
+                        time.sleep(poll)
+                        waited += poll
+                    if reason:
+                        for rest in ordered[i:]:
+                            errors[rest.arm.name] = f"not started: {reason}"
+                        print(f"arms {', '.join(r.arm.name for r in ordered[i:])} not started: {reason}")
+                        break
+                started_arms.add(plan.arm.name)
+                running[plan.arm.name] = pool.submit(_guarded_round, plan, round_id, log_mode)
+            for name, future in running.items():
+                rc, res, err = future.result()
+                if err:
+                    errors[name] = err
+                else:
+                    if rc and not returncodes[name]:
+                        returncodes[name] = rc
+                    if res and not resumed_codes[name]:
+                        resumed_codes[name] = res
+
+    outcomes: dict[str, ArmOutcome] = {}
+    to_finalize = [p for p in plans if p.arm.name in started_arms and p.arm.name not in errors]
+
+    def _guarded_finalize(plan: ArmPlan) -> ArmOutcome:
+        try:
+            return finalize_one(plan, returncodes[plan.arm.name], resumed_codes[plan.arm.name])
+        except Exception:
+            traceback.print_exc()
+            return ArmOutcome(returncode=1, error="raised (traceback above)")
+
+    if to_finalize:
+        with ThreadPoolExecutor(max_workers=len(to_finalize)) as pool:
+            futs = {p.arm.name: pool.submit(_guarded_finalize, p) for p in to_finalize}
+            for name, fut in futs.items():
+                outcomes[name] = fut.result()
+
+    for plan in plans:
+        name = plan.arm.name
+        if name not in outcomes:
+            outcomes[name] = ArmOutcome(returncode=1, error=errors.get(name, "not started"))
+    return {plan.arm.name: outcomes[plan.arm.name] for plan in plans}
+
+
+def run_arm_round(plan: ArmPlan, round_id: int, a, env: dict, *, log_mode: str = "a") -> tuple[int, int]:
+    """Run one interleaved round (`round-NN`, `-k 1`) of an arm, plus its per-round excluded-trial resume."""
+    def say(*parts) -> None:
+        print(plan.prefix + f"[round {round_id}] " + " ".join(str(p) for p in parts))
+
+    def harbor(cmd: list[str], mode: str) -> int:
+        if plan.log is None:
+            return subprocess.run(cmd, env=env, cwd=a.code_dir).returncode
+        plan.log.parent.mkdir(parents=True, exist_ok=True)
+        with plan.log.open(mode) as out:
+            return subprocess.run(cmd, env={**env, "NO_COLOR": "1"}, cwd=a.code_dir, stdout=out, stderr=subprocess.STDOUT).returncode
+
+    jname = round_job_name(round_id)
+    pre_existing = (plan.local_out / jname / "config.json").exists()
+    started = time.time()
+    returncode = harbor(round_cmd(plan.cmd, round_id), log_mode)
+    say(f"harbor exit {returncode} after {time.time() - started:.0f}s")
+    resumed = 0
+    job_dir = plan.local_out / jname if (plan.local_out / jname / "config.json").exists() else None
+    if job_dir is None:
+        # Fallback if a stubbed Harbor ignores --job-name and writes a timestamped folder.
+        candidates = [d for d in sorted(plan.local_out.glob("*")) if (d / "config.json").exists()]
+        job_dir = candidates[-1] if candidates else None
+    fp_payload = None
+    if job_dir is not None:
+        if getattr(a, "code_dir", None) and a.code_dir not in sys.path:
+            sys.path.insert(0, a.code_dir)
+        from cap_harbor import resume_guard
+        from cap_harbor.results import digest
+
+        skills_root_raw = getattr(a, "skills_root", None)
+        skills_root = Path(skills_root_raw) if skills_root_raw else None
+        fp_payload = resume_guard.build_fingerprint_payload(
+            suite=getattr(a, "suite", None) or getattr(a, "dataset", None) or getattr(a, "task_path", None) or getattr(a, "task", None),
+            task_checksums=resume_guard.task_checksums_from_job_dir(job_dir),
+            arm_config=arm_config(a, plan, digest),
+            skills=resume_guard.skill_entries(plan.skill_dirs, skills_root=skills_root),
+            image_schema=getattr(a, "image_schema", None),
+            kit_commit=getattr(a, "kit_commit", None),
+            shipped_components=getattr(a, "shipped_components", None),
+            attempts=1,
+        )
+        if not pre_existing and not (job_dir / resume_guard.FINGERPRINT_FILENAME).exists():
+            resume_guard.write_fingerprint(job_dir, fp_payload)
+    if a.rerun_excluded and job_dir and (rerun := to_rerun(job_dir)):
+        resume_guard.verify_resume_fingerprint(job_dir, fp_payload)
+        excl_root = plan.local_out / f"excluded-{jname}"
+        for trial_dir, _ in rerun:
+            shutil.copytree(trial_dir, excl_root / trial_dir.name)
+        types = sorted({t for _, t in rerun})
+        say(f"re-running {len(rerun)} excluded trials ({', '.join(types)})")
+        resumed = harbor([*HARBOR, "job", "resume", "-p", str(job_dir), *[arg for t in types for arg in ("-f", t)]], "a")
+        say(f"harbor resume exit {resumed}")
+    return returncode, resumed
+
+
+def finalize_arm(plan: ArmPlan, a, secrets: tuple[str, ...], model_mismatches, *, returncode: int, resumed: int) -> ArmOutcome:
+    """Scrub secrets, copy all interleaved round outputs to the volume once, and check model mismatches for an arm."""
+    def say(*parts) -> None:
+        print(plan.prefix + " ".join(str(p) for p in parts))
+
+    say(f"removed the run's credentials from {scrub(plan.local_out, *secrets)} output files")
+    if plan.log is not None and plan.log.is_file():
+        for line in plan.log.read_text(errors="replace").splitlines()[-40:]:
+            say("|", line)
+    dest = Path(a.volume) / plan.arm.run_id
+    copy_started = time.time()
+    say(f"copied {copy_out(plan.local_out, dest, workers=plan.copy_workers)} files to the volume in {time.time() - copy_started:.0f}s")
+    for result in sorted(dest.glob("*/result.json")):
+        summary = json.loads(result.read_text())
+        say("result", result.relative_to(dest), json.dumps(summary.get("stats", summary), default=str)[:1500])
+    say("outputs", dest, "run", plan.arm.run_id)
+    return ArmOutcome(returncode, resumed, model_mismatches(plan.local_out))
+
+
 def run_arm(plan: ArmPlan, a, env: dict, secrets: tuple[str, ...], model_mismatches) -> ArmOutcome:
     """One arm: Harbor, the one re-run of excluded trials, the scrub and the copy to the volume, then the model check."""
     def say(*parts) -> None:
@@ -1082,7 +1438,9 @@ def main() -> int:
                                                  "(policies/codex/<env>/model-catalog.json); required for codex trials")
     p.add_argument("--codex-config", help="Optional path to the environment's rendered Codex config.toml on the clients volume "
                                           "(policies/codex/<env>/config.toml); installed at /etc/codex/config.toml when present")
-    p.add_argument("--trial-secret", required=True, help="Full name of the UC secret with cap-trial's OAuth secret: trials' Sandboxes are created as cap-trial")
+    p.add_argument("--trial-secret", default="",
+                   help=f"Full name of the UC secret with cap-trial's OAuth secret (or set {TRIAL_SECRET_ENV} env var): "
+                        "trials' Sandboxes are created as cap-trial")
     p.add_argument("--trial-client-id", required=True, help="cap-trial's application ID")
     p.add_argument("--policy-tier", help="Directory of the kit policy tier (Claude Code drop-ins or Codex requirements.toml), installed unless the variant drops it")
     p.add_argument("--policy-tier-kwarg", action="append", default=[], help="Agent kwarg key=value that the policy tier needs (repeatable; dropped with it)")
@@ -1125,7 +1483,13 @@ def main() -> int:
     p.add_argument("--false-block-rate", default="", help="E6 planner false-block rate (omitted if not computed)")
     p.add_argument("--guard-false-alarm-rate", default="", help="E6 planner guard false-alarm rate (omitted if not computed)")
     p.add_argument("--guard-catch-15pt", default="", help="E6 planner 15-pt guard detection rate (omitted if not computed)")
+    p.add_argument("--allow-fallback-route", action="store_true", default=False,
+                   help="Allow a candidate UC model service with an active fallback route on a value-role suite (opt-in override; off by default)")
     a = p.parse_args()
+    if not a.trial_secret:
+        a.trial_secret = os.environ.get(TRIAL_SECRET_ENV, "").strip()
+    if not a.trial_secret:
+        p.error(f"--trial-secret or {TRIAL_SECRET_ENV} environment variable is required")
     if a.agent == "terminus-2":
         # terminus-2 calls models from Harbor's process through litellm, which reads OPENAI_API_KEY (cap-eval's token) from os.environ.
         # Harbor resolves ${VAR} in task [environment|verifier] env from os.environ and exports it into the Sandbox, so keeping
@@ -1161,9 +1525,10 @@ def main() -> int:
             p.error(f"the suite's profile: {e}")
         print(f"profile {profile.name}: checked")
     sys.path.insert(0, a.code_dir)
+    effective_suite_role: str | None = None
     if a.suite_role or loaded_profile.get("suite_role"):
         try:
-            check_launch_suite_role(a.suite_role, loaded_profile)
+            effective_suite_role = check_launch_suite_role(a.suite_role, loaded_profile)
         except ValueError as e:
             p.error(str(e))
     from cap_harbor import arms as arms_
@@ -1189,6 +1554,19 @@ def main() -> int:
                     "Compare one candidate at a time, or use a local-task suite")
 
     w = WorkspaceClient()
+    # G1 + H2 Choice A: snapshot each arm's configured priority-1 destination and active fallback routes before spend.
+    configured_routing = {
+        m: resolve_configured_routing(w, m)
+        for m in sorted({arm.model for arm in arms if arm.model})
+    }
+    if fallback_route_errors := check_candidate_fallback_routes(
+        arms,
+        configured_routing,
+        suite_role=effective_suite_role,
+        multi=multi,
+        allow_fallback_route=a.allow_fallback_route,
+    ):
+        p.error("; ".join(fallback_route_errors))
     shipped = None
     if a.shipped_components == "config" and a.agent not in AGENT_IDS:
         # Harbor refuses MCP servers and skills for an agent without the capability (oracle, nop; trial.py _validate_agent_capabilities).
@@ -1265,7 +1643,15 @@ def main() -> int:
             print(f"arms: {', '.join(f'{plan.arm.name} as {plan.arm.run_id} (variant {plan.arm.variant or 'as shipped'})' for plan in plans)}; "
                   f"manifest {manifest}")
 
-        outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, scrub_values, model_mismatches))
+        if multi:
+            outcomes = run_interleaved_arms(
+                plans,
+                a.attempts,
+                lambda plan, round_id, mode: run_arm_round(plan, round_id, a, env, log_mode=mode),
+                lambda plan, rc, res: finalize_arm(plan, a, scrub_values, model_mismatches, returncode=rc, resumed=res),
+            )
+        else:
+            outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, scrub_values, model_mismatches))
     finally:
         shutil.rmtree(secret_dir, ignore_errors=True)
         if canary_stage_dir is not None:
@@ -1286,7 +1672,22 @@ def main() -> int:
         spark = SparkSession.builder.getOrCreate()
         group_labels = build_group_labels(a)
         for plan in recordable:
-            run_labels = {**({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}), **group_labels} or None
+            cfg_info = configured_routing.get(plan.arm.model) or {}
+            cfg_primary = cfg_info.get("primary")
+            cfg_fallbacks = cfg_info.get("fallbacks") or []
+            cfg_lookup_ok = bool(cfg_info.get("lookup_ok"))
+            run_labels = {
+                **({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}),
+                **(
+                    {
+                        **({"configured_primary_model": str(cfg_primary)} if cfg_primary else {}),
+                        "configured_fallback_models": (",".join(str(x) for x in cfg_fallbacks) if cfg_fallbacks else "none"),
+                    }
+                    if cfg_lookup_ok
+                    else {"configured_routing": "unknown"}
+                ),
+                **group_labels,
+            } or None
             rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,
                               digest([Path(d) for d in plan.settings_dirs]), variant=plan.arm.variant or None,
                               labels=run_labels,

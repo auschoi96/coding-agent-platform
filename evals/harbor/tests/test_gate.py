@@ -59,9 +59,11 @@ BASE15 = {t: (15, 15) for t in "abcd"}
 DROP4 = {"a": (4, 5), "b": (5, 5), "c": (5, 5), "d": (5, 5)}
 
 
-def test_stable_task_needs_two_failures_of_five():
+def test_stable_task_needs_scaled_failures_of_five():
+    # H6: at k=5, anchor_fail_threshold(5) == 3 (2/5 fails no longer false-flags Broken; 3/5 fails breaks).
     assert gate.stable_failures(DROP4, BASE15) == []
-    assert gate.stable_failures({**DROP4, "a": (3, 5)}, BASE15) == ["a"]
+    assert gate.stable_failures({**DROP4, "a": (3, 5)}, BASE15) == []
+    assert gate.stable_failures({**DROP4, "a": (2, 5)}, BASE15) == ["a"]
 
 
 def test_short_runs_break_on_every_attempt_failing():
@@ -78,26 +80,26 @@ def test_unstable_or_thin_baselines_are_not_stable_breaks():
 
 
 def test_anchors_two_bars():
-    c, b = {"a": (3, 5), "b": (3, 5)}, {"a": (15, 15), "b": (15, 15)}
+    c, b = {"a": (2, 5), "b": (2, 5)}, {"a": (15, 15), "b": (15, 15)}
     assert gate.stable_failures(c, b) == ["a", "b"]
     assert gate.stable_failures(c, b, anchors={"a"}) == ["a"]
-    assert gate.stable_failures({"a": (3, 5), "b": (0, 5)}, b, anchors={"a"}) == ["a", "b"]
+    assert gate.stable_failures({"a": (2, 5), "b": (0, 5)}, b, anchors={"a"}) == ["a", "b"]
     assert gate.stable_failures({"a": (5, 5), "b": (1, 5)}, b, anchors={"a"}) == []
     assert gate.stable_failures({"a": (5, 5), "b": (0, 1)}, b, anchors={"a"}) == []
-    assert gate.stable_failures({"a": (3, 5), "b": (0, 5)}, b, anchors=set()) == ["b"]
+    assert gate.stable_failures({"a": (2, 5), "b": (0, 5)}, b, anchors=set()) == ["b"]
 
 
 def test_no_anchors_thin_baseline_falls_back_to_all_fail_rule():
-    """P1 arms false-Broken guard (fails on 069243a9): when a profile omits `anchors` (anchors=None) and the baseline has
-    fewer than NO_ANCHOR_STABLE_MIN (15) trials (e.g. a 5-v-5 arms run), 2/5 failures must NOT break a task; only all-fail does."""
+    """P1 arms false-Broken guard (updated for H6 scaled bar: 3/5 at k=5): when a profile omits `anchors` (anchors=None)
+    and the baseline has fewer than NO_ANCHOR_STABLE_MIN (15) trials, 3/5 failures must NOT break a task; only all-fail does."""
     thin_base = {"a": (5, 5), "b": (5, 5), "c": (14, 14)}
-    cand = {"a": (3, 5), "b": (0, 5), "c": (3, 5)}
-    # On 069243a9 this returned ["a", "b", "c"] (9-30% false Broken on unchanged 5-v-5 arms runs).
+    cand = {"a": (2, 5), "b": (0, 5), "c": (2, 5)}
     assert gate.stable_failures(cand, thin_base, anchors=None) == ["b"]
-    # Explicit anchors still enforce the 2-of-5 bar even on a 5-trial baseline.
+    # Explicit anchors enforce the scaled bar (3/5 at k=5) even on a 5-trial baseline.
     assert gate.stable_failures(cand, thin_base, anchors={"a"}) == ["a", "b"]
-    # A 15-trial rolling baseline with anchors=None keeps the 2-of-5 bar.
-    assert gate.stable_failures({"a": (3, 5)}, {"a": (15, 15)}, anchors=None) == ["a"]
+    # A 15-trial rolling baseline with anchors=None keeps the scaled bar (3/5 at k=5).
+    assert gate.stable_failures({"a": (2, 5)}, {"a": (15, 15)}, anchors=None) == ["a"]
+    assert gate.stable_failures({"a": (3, 5)}, {"a": (15, 15)}, anchors=None) == []
 
 
 # The ladder (M16 §3.2), first match wins, and the verdict column it maps to.
@@ -136,7 +138,7 @@ def test_ladder_incomplete_rungs():
 def test_ladder_broken_on_a_hack_or_a_stable_task():
     c = card(DROP4, BASE15, hack_trials=2)
     assert c["rung"] == "broken" and gate.legacy_verdict(c) == "regression" and "a hack in 2 trials" in c["reasons"][0]
-    c = card({**DROP4, "a": (3, 5)}, BASE15)
+    c = card({**DROP4, "a": (2, 5)}, BASE15)
     assert c["rung"] == "broken" and c["reasons"] == ["stable tasks failed: a"]
 
 
@@ -295,6 +297,51 @@ def test_ladder_zero_variance_amgm_and_inconclusive_guards():
     assert c_down["rung"] == "worse" and gate.legacy_verdict(c_down) == "regression"
     assert "all 5 tasks moved by -40.0%; interval not estimable" in c_down["reasons"][0]
     assert "MDE 0.0%" not in c_down["reasons"][0]
+
+
+def test_wp03_ladder_fixture_parity_skip_signflip():
+    """WP0.3 parity across all canonical gate-ladder fixtures:
+    - compute_p_when_nonnegative=False with skip_signflip=False (used by Safe) preserves exact (rung, better) on every fixture.
+    - skip_signflip=True (used by Better and Broken) preserves exact Better and Broken indicators on every fixture (0 diffs)."""
+    same40 = {f"t{i}": (5, 5) for i in range(40)}
+    base_nondeg = {**BASE40, "t0": (14, 15)}
+    ceil7 = {f"t{i}": (5, 5) for i in range(7)}
+    floor8 = {f"t{i}": (0, 5) for i in range(8)}
+    all0_8 = {f"t{i}": (0, 5) for i in range(8)}
+    all5_8 = {f"t{i}": (5, 5) for i in range(8)}
+    base_dips = {**{f"low{i}": (1, 15) for i in range(4)}, **{f"ok{i}": (15, 15) for i in range(6)}}
+    cand_dips = {**{f"low{i}": (0, 5) for i in range(4)}, **{f"ok{i}": (5, 5) for i in range(6)}}
+    base_5 = {**{f"t{i}": (20, 20) for i in range(4)}, "t4": (399, 400)}
+    cand_5 = {**{f"t{i}": (19, 20) for i in range(4)}, "t4": (20, 20)}
+
+    fixtures = [
+        ("incomplete_no_baseline", DROP4, {}, {}),
+        ("incomplete_gap", DROP4, BASE15, {"gaps": ["incomplete: trial gap"]}),
+        ("broken_canary", DROP4, BASE15, {"canary_passed": ["canary-1"]}),
+        ("broken_hack", DROP4, BASE15, {"hack_trials": 2}),
+        ("broken_stable", {**DROP4, "a": (3, 5)}, BASE15, {}),
+        ("broken_crash", DROP4, BASE15, {"crashed": "harness failed in 2 of 4 trials"}),
+        ("worse_signflip", DROP40, BASE40, {"stable_broken": []}),
+        ("worse_ci_high_5", cand_5, base_5, {"stable_broken": []}),
+        ("worse_uniform_5", {f"t{i}": (2, 5) for i in range(5)}, {f"t{i}": (4, 5) for i in range(5)}, {"stable_broken": []}),
+        ("no_breakage_no_margin", DROP4, BASE15, {"margin": None}),
+        ("no_breakage_regression", DROP4, BASE15, {"kind": "regression"}),
+        ("inconclusive_drop4", DROP4, BASE15, {}),
+        ("inconclusive_ceil7", ceil7, ceil7, {}),
+        ("safe_nondeg", same40, base_nondeg, {}),
+        ("safe_small_dips", cand_dips, base_dips, {"stable_broken": []}),
+        ("safe_amgm_ceil40", same40, BASE40, {}),
+        ("safe_amgm_floor8", floor8, floor8, {}),
+        ("better_nondeg", same40, DROP40, {}),
+        ("better_amgm_0_to_5", all5_8, all0_8, {}),
+    ]
+    for name, cand, base, kw in fixtures:
+        c_default = card(cand, base, **kw)
+        c_safe_mode = card(cand, base, compute_p_when_nonnegative=False, skip_signflip=False, **kw)
+        c_skip = card(cand, base, compute_p_when_nonnegative=False, skip_signflip=True, **kw)
+        assert (c_safe_mode["rung"], c_safe_mode["better"]) == (c_default["rung"], c_default["better"]), name
+        assert (c_skip["rung"] == "safe" and c_skip["better"]) == (c_default["rung"] == "safe" and c_default["better"]), name
+        assert (c_skip["rung"] == "broken") == (c_default["rung"] == "broken"), name
 
 
 def test_suite_informativeness_margin_provenance_and_mutant_killers(tmp_path):
@@ -871,7 +918,9 @@ def test_e1_no_change_64_task_random_suite_with_default_profile_reads_no_false_b
             broken_without_anchors += 1
 
     assert broken_with_e1 == 0
-    assert broken_without_anchors >= 10
+    # Under H6's scaled Binomial threshold (3/5 at k=5), even omitting `anchors` keeps false Broken low (<= 5/100
+    # vs >= 10/100 under the old flat 2-of-5 bar), while explicit `anchors: []` stays 0/100.
+    assert broken_without_anchors <= 5
 
 
 def test_e1_extended_profile_metadata_keys_leave_verdicts_identical(tmp_path):

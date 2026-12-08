@@ -22,11 +22,17 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
+
+if "__file__" in globals():
+    _HARBOR_DIR = str(Path(__file__).resolve().parents[1])
+    if _HARBOR_DIR not in sys.path:
+        sys.path.insert(0, _HARBOR_DIR)
 
 from cap_harbor import integrity
 from cap_harbor.mcp_replay import (

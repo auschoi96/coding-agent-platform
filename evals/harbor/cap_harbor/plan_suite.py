@@ -310,6 +310,9 @@ def _eval_gate_at_grid(
     rng = random.Random(seed)
     hits = {n: 0 for n in sorted_grid}
     anchors = set() if anchors_mode == "empty" else None
+    # WP0.3: skip sign-flip when counting Better or Broken (mathematically invariant); keep it for Safe where
+    # one-sided p < 0.05 can move a negative-delta draw inside [-margin, 0] from Safe to Worse.
+    skip_sf = mode in ("better", "broken")
 
     for b in range(B):
         xs_a = [0] * max_n
@@ -336,6 +339,7 @@ def _eval_gate_at_grid(
                 margin=margin,
                 informativeness=info,
                 compute_p_when_nonnegative=False,
+                skip_signflip=skip_sf,
             )
             if mode == "better":
                 if card["rung"] == "safe" and card["better"]:
@@ -968,13 +972,17 @@ def plan_decide(
 
 
 def _anchor_delta_at_p(p: float, d: float, k: int) -> float:
+    import gate
+
     q = max(0.0, min(1.0, p - d))
     p_base_all_pass = p ** k
-    # P(x_B <= k - 2 | q) = 1 - P(x_B == k) - P(x_B == k - 1)
-    p_cand_fail2 = 0.0
-    for j in range(max(0, k - 1)):
-        p_cand_fail2 += math.comb(k, j) * (q ** j) * ((1.0 - q) ** (k - j))
-    return p_base_all_pass * p_cand_fail2
+    # Match gate.stable_failures: anchor breaks when candidate fails >= gate.anchor_fail_threshold(k) trials
+    # (i.e. candidate passes <= k - f_min trials).
+    f_min = gate.anchor_fail_threshold(k)
+    p_cand_break = 0.0
+    for j in range(max(0, k - f_min + 1)):
+        p_cand_break += math.comb(k, j) * (q ** j) * ((1.0 - q) ** (k - j))
+    return p_base_all_pass * p_cand_break
 
 
 def _integrate_beta_anchor(passes: int, total: int, d: float, k: int, steps: int = 400) -> float:
@@ -1471,7 +1479,7 @@ def calibration_counts_from_rows(
         dests = getattr(r, "destination_models", None)
         return bool(dests) and (len(dests) > 1 or dests[0] != primary.get(r.run_id))
 
-    kept = [r for r in rows if ((r.reward_valid and r.reward is not None) or gate.agent_failed(r)) and not fell_back(r)]
+    kept = [r for r in rows if gate.is_counted_trial(r) and not fell_back(r)]
     per_task = gate.per_task(kept, frozenset(hacked))
     _, profile = gate.suite_profile(code_dir, suites[0])
     canaries = gate.canaries_of(profile, per_task)

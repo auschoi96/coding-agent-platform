@@ -1541,6 +1541,25 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
           expect((resMixed.body as { error: string }).error).toContain('the harness failed in too many trials');
           expect(inserted()).toHaveLength(0);
 
+          // incomplete + fallback_primary_flip -> 409 (H2 G1 blocks Approve with explicit message)
+          mockGateRow([
+            'incomplete',
+            null,
+            '2026-12-07 22:00:00',
+            JSON.stringify([
+              'incomplete: configured primary model claude-haiku-5-5 flipped to observed primary claude-sonnet-5',
+            ]),
+            'incomplete',
+            null,
+            'fallback_primary_flip',
+          ]);
+          const resFlip = await approve('job-e9');
+          expect(resFlip.status).toBe(409);
+          expect((resFlip.body as { error: string }).error).toContain(
+            'configured primary model flipped to a fallback destination'
+          );
+          expect(inserted()).toHaveLength(0);
+
           // incomplete + unknown kind (`infra_timeout`, outside v3.2's six) -> 409 (fail closed!)
           mockGateRow(['incomplete', null, '2026-12-03 19:00:00', '[]', 'incomplete', null, 'infra_timeout']);
           const resUnknown = await approve('job-e9');

@@ -131,17 +131,26 @@ def test_g6_null_false_better_wl93_n16():
 
 
 def test_g8_and_g9_guard_anchors_conditioned_5_of_5():
-    """G8: U(0.95, 1) conditioned on 5/5, d=0.15, detect=0.80 -> a=8 exact, detection ~ 80.6% (+/-2.5%), FA ~ 4.7% (+/-1%).
-    G9: same, d=0.10, detect=0.80 -> a in 15..16."""
+    """H6-aligned guard sizing: with scaled anchor_fail_threshold(k) (3/5 at k=5, 5/20 at k=20),
+    U(0.95, 1) conditioned on 5/5 at d=0.15, detect=0.80 yields a=45 (FA ~ 1.0%) at k=5 and a=10 (FA ~ 0.18%) at k=20;
+    at d=0.10, k=5 requires more anchors while staying well under max_false_alarm=0.05."""
     g8 = ps.plan_guard(drop=0.15, detect=0.80, max_false_alarm=0.05, k=5, pool_mixture=ps.POOL_WL93)
-    assert g8["a"] == 8
-    assert abs(g8["detection_at_a"] - 0.806) <= 0.025
-    assert abs(g8["false_alarm_at_a"] - 0.047) <= 0.010
+    assert g8["a"] == 45
+    assert abs(g8["detection_at_a"] - 0.802) <= 0.025
+    assert g8["false_alarm_at_a"] <= 0.02
+
+    g8_k20 = ps.plan_guard(drop=0.15, detect=0.80, max_false_alarm=0.05, k=20, pool_mixture=ps.POOL_WL93)
+    assert g8_k20["a"] == 10
+    assert abs(g8_k20["detection_at_a"] - 0.820) <= 0.025
+    assert g8_k20["false_alarm_at_a"] <= 0.01
 
     g9 = ps.plan_guard(drop=0.10, detect=0.80, max_false_alarm=0.05, k=5, pool_mixture=ps.POOL_WL93)
-    assert g9["a"] in (15, 16)
-    # Trade-off warning emitted when false alarm exceeds max_false_alarm, never silently cutting a!
-    assert any("trade-off" in w for w in g9["warnings"])
+    assert g9["a"] > g8["a"]
+    assert g9["detection_at_a"] >= 0.80
+    # When max_false_alarm is tighter than false_alarm_at_a, trade-off warning is emitted and a is never silently cut.
+    g9_tight = ps.plan_guard(drop=0.10, detect=0.80, max_false_alarm=0.005, k=5, pool_mixture=ps.POOL_WL93)
+    assert g9_tight["a"] == g9["a"]
+    assert any("trade-off" in w for w in g9_tight["warnings"])
 
 
 def test_g10_and_g11_safe_null_random_16_full_ladder():
@@ -1048,3 +1057,138 @@ def test_t5_stand_in_preview_record_is_not_launchable_in_check_launch_and_adopt(
     )
     with pytest.raises(ValueError, match="not launchable"):
         adopt_benchmark._resolve_value_profile_inputs(export_path, plan_path, "org-val")
+
+
+def test_wp03_skip_signflip_exact_equivalence_for_better_and_broken_and_not_safe(monkeypatch):
+    """WP0.3: skipping signflip_p is bit-identical for Better and Broken counts across random runs,
+    zero signflip_p calls occur in mode='better'/'broken', and mode='safe' keeps signflip_p because
+    one-sided p < 0.05 can flip a negative-delta draw inside [-margin, 0] from Safe to Worse."""
+    import random
+
+    rng = random.Random(20261206)
+    for trial in range(150):
+        n = rng.choice((10, 14, 20))
+        base = {f"t{i}": (rng.randint(0, 5), 5) for i in range(n)}
+        cand = {f"t{i}": (rng.randint(0, 5), 5) for i in range(n)}
+        d = gate.differences(cand, base)
+        anchors = set() if trial % 2 == 0 else None
+        st = gate.stable_failures(cand, base, anchors=anchors)
+        info = gate.suite_informativeness(cand, base)
+        c_full = gate.ladder(
+            gaps=[], has_baseline=True, hack_trials=0, stable_broken=st, d=d, seed=trial,
+            margin=0.10, informativeness=info, compute_p_when_nonnegative=False, skip_signflip=False,
+        )
+        c_skip = gate.ladder(
+            gaps=[], has_baseline=True, hack_trials=0, stable_broken=st, d=d, seed=trial,
+            margin=0.10, informativeness=info, compute_p_when_nonnegative=False, skip_signflip=True,
+        )
+        assert (c_full["rung"] == "safe" and c_full["better"]) == (c_skip["rung"] == "safe" and c_skip["better"])
+        assert (c_full["rung"] == "broken") == (c_skip["rung"] == "broken")
+
+    # Explicit Safe counterexamples where full ladder returns Worse while skip_signflip=True would wrongly return Safe:
+    # (a) margin=0.10, n=40: 1 task +0.4, 9 tasks -0.2, 30 tasks 0.0 (exact signflip_p=47/1024=0.0459 < 0.05, ci=[-0.070, +0.00015]).
+    # (b) margin=0.20, n=22 (4c N-2 sturdy case): 1 task +0.8, 14 tasks -0.2, 7 tasks 0.0
+    #     (exact signflip_p=0.04492 < 0.05, delta=-0.0909, ci=[-0.1885, +0.0067] — well clear of both -0.20 and 0.0).
+    for margin_val, d_safe_edge, min_ci_high in (
+        (0.10, {f"t{i}": (0.4 if i == 0 else (-0.2 if i <= 9 else 0.0)) for i in range(40)}, 0.0),
+        (0.20, {f"t{i}": (0.8 if i == 0 else (-0.2 if i <= 14 else 0.0)) for i in range(22)}, 0.006),
+    ):
+        c_safe_full = gate.ladder(
+            gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=d_safe_edge, seed=1,
+            margin=margin_val, compute_p_when_nonnegative=False, skip_signflip=False,
+        )
+        c_safe_skip = gate.ladder(
+            gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=d_safe_edge, seed=1,
+            margin=margin_val, compute_p_when_nonnegative=False, skip_signflip=True,
+        )
+        assert c_safe_full["stats"]["ci_low"] >= -margin_val and c_safe_full["stats"]["ci_high"] >= min_ci_high
+        assert c_safe_full["signflip_p"] < 0.05
+        assert c_safe_full["rung"] == "worse"
+        assert c_safe_skip["rung"] == "safe"
+
+    # Verify _eval_gate_at_grid skips signflip_p for mode='better'/'broken' and calls it for mode='safe'.
+    calls = {"n": 0}
+    orig_sf = gate.signflip_p
+
+    def _counting_sf(vals, seed):
+        calls["n"] += 1
+        return orig_sf(vals, seed)
+
+    monkeypatch.setattr(gate, "signflip_p", _counting_sf)
+    cal = ps._normalize_calibration_counts([5] * 10 + [3] * 10 + [1] * 6)
+    ps._eval_gate_at_grid([12], k=5, B=30, margin=0.10, seed=1, cal_counts=cal, pool_mixture=None, q_fn=None, mode="better")
+    assert calls["n"] == 0
+    ps._eval_gate_at_grid([12], k=5, B=30, margin=0.10, seed=1, cal_counts=cal, pool_mixture=None, q_fn=None, mode="broken")
+    assert calls["n"] == 0
+    ps._eval_gate_at_grid([12], k=5, B=30, margin=0.10, seed=1, cal_counts=cal, pool_mixture=None, q_fn=None, mode="safe")
+    assert calls["n"] > 0
+
+
+def test_wp03_46_counts_fixed_seed_matches_exact_and_finishes_under_30s(monkeypatch):
+    """WP0.3 done-when: sizing from 46 pass counts returns the exact same n, curve, and null_false_better
+    on a fixed seed as full sign-flip, finishes in under 30s at default B=2000, and stand-in output is flagged."""
+    import time
+
+    counts_46 = [5] * 26 + [4] * 6 + [3] * 4 + [2] * 3 + [1] * 3 + [0] * 4
+    manifest = {
+        "seed": "wp03-seed-46",
+        "draw_count": 46,
+        "selection_rule": "uniform_without_replacement_by_rank",
+        "window_start": WP06_START,
+        "window_end": WP06_END,
+    }
+    common = dict(
+        calibration_counts=counts_46,
+        sample_manifest=manifest,
+        target_gain=0.05,
+        margin=0.10,
+        margin_rationale="Pre-registered 10-point bound.",
+        k=5,
+        seed=PINNED_SEED,
+    )
+
+    # 1. Fixed-seed exact equivalence vs unskipped sign-flip at B=20 (today's unskipped path runs ~100x slower at B=2000).
+    fast_20 = ps.plan_decide(**common, B=20)
+    orig_ladder = gate.ladder
+
+    def _force_signflip_ladder(*args, **kwargs):
+        kwargs["skip_signflip"] = False
+        return orig_ladder(*args, **kwargs)
+
+    monkeypatch.setattr(gate, "ladder", _force_signflip_ladder)
+    exact_20 = ps.plan_decide(**common, B=20)
+    monkeypatch.setattr(gate, "ladder", orig_ladder)
+    assert fast_20["n"] == exact_20["n"]
+    assert fast_20["curve"] == exact_20["curve"]
+    assert fast_20["null_false_better"] == exact_20["null_false_better"]
+    assert fast_20["plan_record"] == exact_20["plan_record"]
+
+    # 2. Full default B=2000 on 46 counts makes zero signflip_p calls (wall-clock <30s assertion gated behind
+    #    CAP_ENFORCE_WP03_TIMING=1 per 4c N-1 so loaded CI runners never flake).
+    import os
+
+    sf_calls = {"n": 0}
+    orig_sf = gate.signflip_p
+
+    def _fail_if_called(vals, seed):
+        sf_calls["n"] += 1
+        return orig_sf(vals, seed)
+
+    monkeypatch.setattr(gate, "signflip_p", _fail_if_called)
+    t0 = time.perf_counter()
+    full = ps.plan_decide(**common, B=ps.DEFAULT_STAGE2_B)
+    elapsed = time.perf_counter() - t0
+    assert sf_calls["n"] == 0
+    if os.environ.get("CAP_ENFORCE_WP03_TIMING") == "1":
+        assert elapsed < 30.0, f"WP0.3 46-count sizing took {elapsed:.2f}s (limit 30s)"
+    assert full["reached"] is True and isinstance(full["n"], int) and full["n"] >= 2
+    assert full["preview_only"] is False and ps.is_launchable(full["plan_record"])
+
+    # 3. Stand-in pool output remains flagged preview_only with a warning and non-launchable plan_record.
+    stand_in = ps.plan_decide(
+        pool_mixture=ps.POOL_WL93, target_gain=0.05, margin=0.10, margin_rationale="Pre-registered 10-point bound.",
+        B=200, pilot_draws=5000, seed=PINNED_SEED,
+    )
+    assert stand_in["preview_only"] is True
+    assert any("stand-in" in w for w in stand_in["warnings"])
+    assert not ps.is_launchable(stand_in["plan_record"])
