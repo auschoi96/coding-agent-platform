@@ -943,7 +943,16 @@ def audit_draft_external_names(
 
     rel_changes = _load_verified_changes_module(release)
     if not hasattr(rel_changes, "audit_external_names"):
-        from ops.cap_kit_ops import changes as rel_changes  # type: ignore[no-redef]
+        # The eval wheel does not ship `ops/`; when drafting against an older verified release whose
+        # changes.py predates H13, skip gracefully with an explicit advisory warning instead of crashing.
+        return {
+            "errors": [],
+            "warnings": [
+                "external-name audit skipped (advisory): target release changes.py does not include "
+                "audit_external_names"
+            ],
+            "checked": [],
+        }
     listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
     old_tree = rel_changes.read_tree(installed, env, listing)
     new_tree = rel_changes.read_tree(edited, env, listing)

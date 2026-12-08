@@ -2725,7 +2725,20 @@ _EXTERNAL_PRINCIPAL_KEYS = (
     "benchmark_runners",
 )
 _BUILTIN_PRINCIPALS = frozenset({"account users", "users", "admins"})
-_UUID_PRINCIPAL_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_UUID_PRINCIPAL_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+# Strict path-segment allowlists (matches draft_change.OFFER_SYSTEM_AI_MODEL_RE & UC/warehouse ID shapes; blocks /, .., ?, #, %).
+AUDIT_SYSTEM_AI_MODEL_RE = re.compile(r"^system\.ai\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_AUDIT_UC_IDENT = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,254}"
+AUDIT_UC_TABLE_RE = re.compile(rf"^{_AUDIT_UC_IDENT}\.{_AUDIT_UC_IDENT}\.{_AUDIT_UC_IDENT}\Z")
+AUDIT_UC_SCHEMA_RE = re.compile(rf"^{_AUDIT_UC_IDENT}\.{_AUDIT_UC_IDENT}\Z")
+AUDIT_WAREHOUSE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+
+
+def _safe_api_get(api_get, path: str, query: dict | None = None):
+    """Fail-closed wrapper ensuring H13 external-name audits call ONLY relative Databricks `/api/2.` GET paths."""
+    if not isinstance(path, str) or not path.startswith("/api/2.") or ".." in path or "?" in path or "#" in path:
+        raise ValueError(f"refused non-Databricks or unsafe API path: {path!r}")
+    return api_get(path, query)
 
 
 def _collect_kit_external_refs(doc: dict | None) -> dict[str, set[str]]:
@@ -2906,20 +2919,25 @@ def audit_external_names(
     Makes ZERO external-network probes. Returns `{"errors": [...], "warnings": [...], "checked": [...]}`.
     404/not-found -> error (STOP before apply); 403/permission-denied -> warning (`unchecked`).
     """
+    from urllib.parse import quote as _url_quote
+
     refs = extract_external_name_refs(old, new, env, load_yaml=load_yaml)
     errors: list[str] = []
     warnings: list[str] = []
     checked: list[str] = []
 
     def _safe_get(path: str, query: dict | None = None):
-        if not path.startswith("/api/2."):
-            raise ValueError(f"refused non-Databricks API path: {path!r}")
-        return api_get(path, query)
+        return _safe_api_get(api_get, path, query)
 
     for model in refs["model_destinations"]:
         checked.append(f"model:{model}")
+        if not AUDIT_SYSTEM_AI_MODEL_RE.fullmatch(model) or ".." in model:
+            errors.append(
+                f"model destination '{model}' has invalid syntax (must match system.ai.<name> with no '/', '..', '?', or '%')"
+            )
+            continue
         try:
-            _safe_get(f"/api/2.1/unity-catalog/models/{model}")
+            _safe_get(f"/api/2.1/unity-catalog/models/{_url_quote(model, safe='')}")
         except Exception as exc:
             kind = _classify_api_error(exc)
             if kind == "not_found":
@@ -2927,19 +2945,25 @@ def audit_external_names(
                 short = model.removeprefix("system.ai.")
                 if not short.startswith("databricks-"):
                     alt = f"system.ai.databricks-{short}"
-                    try:
-                        _safe_get(f"/api/2.1/unity-catalog/models/{alt}")
-                        hint = f" (did you mean '{alt}'?)"
-                    except Exception:
-                        pass
+                    if AUDIT_SYSTEM_AI_MODEL_RE.fullmatch(alt) and ".." not in alt:
+                        try:
+                            _safe_get(f"/api/2.1/unity-catalog/models/{_url_quote(alt, safe='')}")
+                            hint = f" (did you mean '{alt}'?)"
+                        except Exception:
+                            pass
                 errors.append(f"model destination '{model}' does not exist in Unity Catalog{hint}")
             else:
                 warnings.append(f"model destination '{model}' could not be verified ({kind})")
 
     for wh in refs["warehouses"]:
         checked.append(f"warehouse:{wh}")
+        if not AUDIT_WAREHOUSE_ID_RE.fullmatch(wh) or ".." in wh:
+            errors.append(
+                f"SQL warehouse '{wh}' has invalid ID syntax (must contain only letters, digits, '_', or '-')"
+            )
+            continue
         try:
-            _safe_get(f"/api/2.0/sql/warehouses/{wh}")
+            _safe_get(f"/api/2.0/sql/warehouses/{_url_quote(wh, safe='')}")
         except Exception as exc:
             kind = _classify_api_error(exc)
             if kind == "not_found":
@@ -2949,8 +2973,13 @@ def audit_external_names(
 
     for tbl in refs["uc_tables"]:
         checked.append(f"table:{tbl}")
+        if not AUDIT_UC_TABLE_RE.fullmatch(tbl) or ".." in tbl:
+            errors.append(
+                f"Unity Catalog table '{tbl}' has invalid three-part identifier syntax (catalog.schema.table)"
+            )
+            continue
         try:
-            _safe_get(f"/api/2.1/unity-catalog/tables/{tbl}")
+            _safe_get(f"/api/2.1/unity-catalog/tables/{_url_quote(tbl, safe='')}")
         except Exception as exc:
             kind = _classify_api_error(exc)
             if kind == "not_found":
@@ -2960,8 +2989,13 @@ def audit_external_names(
 
     for sch in refs["uc_schemas"]:
         checked.append(f"schema:{sch}")
+        if not AUDIT_UC_SCHEMA_RE.fullmatch(sch) or ".." in sch:
+            errors.append(
+                f"Unity Catalog schema '{sch}' has invalid two-part identifier syntax (catalog.schema)"
+            )
+            continue
         try:
-            _safe_get(f"/api/2.1/unity-catalog/schemas/{sch}")
+            _safe_get(f"/api/2.1/unity-catalog/schemas/{_url_quote(sch, safe='')}")
         except Exception as exc:
             kind = _classify_api_error(exc)
             if kind == "not_found":

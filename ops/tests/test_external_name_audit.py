@@ -117,6 +117,62 @@ def test_h13_audit_checks_warehouses_uc_securables_and_principals_and_warns_on_4
     assert all("permission_denied" in w for w in res403["warnings"])
 
 
+def test_h13_crafted_path_traversal_names_refused_with_zero_requests_and_safe_api_get_enforced():
+    """Security MUST-fix + mutant N4: crafted names carrying '/', '..', '?', or '%2F' are refused before any
+    workspace API call is made, and `_safe_api_get` refuses non-`/api/2.` or traversal/query paths."""
+    old = _base_tree()
+    crafted_cac = json.dumps({
+        "enabled_agents": [{
+            "agent": "claude_code",
+            "config": {
+                "models": {
+                    "model_services": [
+                        "system.ai.x/../../2.0/clusters/list",
+                        "system.ai.foo..bar",
+                        "system.ai.foo?bar=1",
+                        "system.ai.foo%2Fbar",
+                    ],
+                },
+            },
+        }],
+    })
+    crafted_kit = (
+        'catalog: "kit_cat"\n'
+        'warehouse_id: "wh-1/../../2.0/clusters/list"\n'
+        "terraform:\n"
+        '  trace_table: "kit_cat.cap_traces.tbl?foo=1"\n'
+        '  skills_schema: "kit_cat.sch%2Fevil"\n'
+    )
+    new = {
+        **old,
+        "config/prod/coding-agent-config.json": ("100644", crafted_cac.encode("utf-8")),
+        "config/prod/kit.yaml": ("100644", crafted_kit.encode("utf-8")),
+    }
+    calls: list[tuple[str, dict | None]] = []
+
+    def fail_if_called(path: str, query: dict | None = None):
+        calls.append((path, query))
+        raise AssertionError(f"crafted name must not trigger API call: {path!r}")
+
+    res = changes.audit_external_names(old, new, "prod", api_get=fail_if_called)
+    assert calls == []
+    assert len(res["errors"]) == 7
+    joined = "\n".join(res["errors"])
+    for needle in ("system.ai.x/../../2.0/clusters/list", "system.ai.foo..bar", "system.ai.foo?bar=1",
+                   "system.ai.foo%2Fbar", "wh-1/../../2.0/clusters/list", "kit_cat.cap_traces.tbl?foo=1",
+                   "kit_cat.sch%2Fevil"):
+        assert needle in joined
+
+    # Kill mutant N4: `_safe_api_get` strictly enforces `/api/2.` prefix and blocks traversal/query/fragment.
+    for bad_path in ("https://evil.example/api/2.0/x", "/api/1.0/clusters", "/api/2.1/models/a/../b", "/api/2.0/x?y=1"):
+        with pytest.raises(ValueError, match="refused"):
+            changes._safe_api_get(fail_if_called, bad_path)
+    assert calls == []
+    seen: list[str] = []
+    assert changes._safe_api_get(lambda p, q=None: seen.append(p) or {"ok": True}, "/api/2.1/unity-catalog/models/system.ai.x") == {"ok": True}
+    assert seen == ["/api/2.1/unity-catalog/models/system.ai.x"]
+
+
 def test_h13_extract_external_name_refs_ignores_unchanged_and_builtin_principals():
     old = _base_tree()
     refs = changes.extract_external_name_refs(old, old, "prod")

@@ -138,3 +138,93 @@ def test_h13_draft_change_edit_inputs_refuses_missing_principal_and_warns_on_sci
     )
     assert res["id"] == "chg-scim-403"
     assert any("ghost-group-h13" in w and "permission_denied" in w for w in (res.get("warnings") or []))
+
+
+def test_h13_path_safety_n4_and_missing_ops_advisory_fallback(monkeypatch, tmp_path: Path):
+    """Covers path-traversal refusal (zero API requests), `_safe_api_get` `/api/2.` prefix check (kills N4),
+    and explicit advisory warning when a target release's changes.py predates H13 (eval wheel does not ship ops/)."""
+    import sys
+    from types import SimpleNamespace
+
+    repo = Path(__file__).resolve().parents[3]
+    ops_dir = str(repo / "ops")
+    if ops_dir not in sys.path:
+        sys.path.insert(0, ops_dir)
+    from cap_kit_ops import changes
+
+    # 1. Path safety: crafted '/', '..', '?', '%2F' names are refused with ZERO API requests.
+    old = {
+        "config/prod/kit.yaml": ("100644", b'catalog: "kit_cat"\nwarehouse_id: "wh-ok"\n'),
+        "config/prod/coding-agent-config.json": ("100644", b'{"enabled_agents": []}'),
+    }
+    new = {
+        "config/prod/kit.yaml": (
+            "100644",
+            (
+                'catalog: "kit_cat"\n'
+                'warehouse_id: "wh/../../2.0/clusters/list"\n'
+                "terraform:\n"
+                '  trace_table: "a.b.c?x=1"\n'
+                '  skills_schema: "a.b%2Fc"\n'
+            ).encode("utf-8"),
+        ),
+        "config/prod/coding-agent-config.json": (
+            "100644",
+            json.dumps({
+                "enabled_agents": [{
+                    "agent": "claude_code",
+                    "config": {"models": {"model_services": [
+                        "system.ai.x/../../2.0/clusters/list",
+                        "system.ai.a..b",
+                        "system.ai.a?b=1",
+                        "system.ai.a%2Fb",
+                    ]}},
+                }],
+            }).encode("utf-8"),
+        ),
+    }
+    calls: list[str] = []
+    res_bad = changes.audit_external_names(old, new, "prod", api_get=lambda p, q=None: calls.append(p))
+    assert calls == []
+    assert len(res_bad["errors"]) == 7
+
+    # 2. Kill mutant N4: `_safe_api_get` enforces `/api/2.` prefix and rejects traversal/query/fragment.
+    for bad in ("https://evil.example/api/2.0/x", "/api/1.0/x", "/api/2.1/a/../b", "/api/2.0/x?y=1"):
+        with pytest.raises(ValueError, match="refused"):
+            changes._safe_api_get(lambda p, q=None: calls.append(p), bad)
+    assert calls == []
+
+    # 3. Advisory fallback when target release's changes.py lacks `audit_external_names` (wheel has no `ops/`).
+    rel_vol = tmp_path / "releases"
+    inp_vol = tmp_path / "inputs"
+    chg_vol = tmp_path / "changes"
+    rel_vol.mkdir()
+    inp_vol.mkdir()
+    chg_vol.mkdir()
+    anchor = _make_full_release_zip(rel_vol)
+    _, inst_digest = _make_installed_inputs(inp_vol, env="prod")
+
+    orig_load = draft_change._load_verified_changes_module
+
+    def _load_pre_h13_changes(rel: Path):
+        real_mod = orig_load(rel)
+        return SimpleNamespace(**{k: getattr(real_mod, k) for k in dir(real_mod) if k != "audit_external_names"})
+
+    monkeypatch.setattr(draft_change, "_load_verified_changes_module", _load_pre_h13_changes)
+    res_adv = draft_change.draft_change(
+        action="edit_inputs",
+        env="prod",
+        change_id="chg-old-rel-advisory",
+        base_release=anchor,
+        installed_digest=inst_digest,
+        note="- test advisory skip on pre-H13 release",
+        edits_json=json.dumps([
+            {"file": "kit.yaml", "op": "set", "path": ["command_center_group"], "value": "any-group"}
+        ]),
+        releases_volume=rel_vol,
+        inputs_volume=inp_vol,
+        changes_volume=chg_vol,
+        external_name_api_get=lambda p, q=None: pytest.fail(f"unexpected API call: {p}"),
+    )
+    assert res_adv["id"] == "chg-old-rel-advisory"
+    assert any("external-name audit skipped (advisory)" in w for w in (res_adv.get("warnings") or []))
