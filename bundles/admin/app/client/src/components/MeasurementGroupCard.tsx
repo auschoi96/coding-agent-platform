@@ -4,6 +4,8 @@ import { RunningNote, StatusBadge } from '@/components/ui';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import { getSuppressedReplayEffectFigureText, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import {
+  BaselineIncompleteBadge,
+  BaselineIncompleteCallout,
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
   ReviewProvenancePill,
@@ -115,7 +117,10 @@ export function MeasurementGroupCard({
     summary.children.some(
       (c) =>
         c.rung === 'incomplete' &&
-        (c.hasExpiredIntegrityReview || c.hasAwaitingIntegrityReview || c.hasMcpReplayIncomplete)
+        (c.hasExpiredIntegrityReview ||
+          c.hasAwaitingIntegrityReview ||
+          c.hasBaselineIncomplete ||
+          c.hasMcpReplayIncomplete)
     );
   const header = groupHeaderMeta(summary.status, hasIntegrityReviewIncomplete);
   const isLiveRunning = summary.status === 'running' && !isStale && !summary.rosterDisagreed && !summary.rosterMissing;
@@ -271,6 +276,10 @@ export function MeasurementGroupCard({
                         cardIncompleteKinds={valueChild.incompleteKinds.join(',')}
                         rung={valueChild.rung}
                       />
+                      <BaselineIncompleteBadge
+                        cardIncompleteKinds={valueChild.incompleteKinds.join(',')}
+                        rung={valueChild.rung}
+                      />
                       <McpReplayIncompleteBadge
                         cardMcpReplay={valueChild.mcpReplayRaw}
                         cardIncompleteKinds={valueChild.incompleteKinds.join(',')}
@@ -300,6 +309,12 @@ export function MeasurementGroupCard({
 
               {valueChild && (
                 <IntegrityReviewIncompleteCallout
+                  cardIncompleteKinds={valueChild.incompleteKinds.join(',')}
+                  rung={valueChild.rung}
+                />
+              )}
+              {valueChild && (
+                <BaselineIncompleteCallout
                   cardIncompleteKinds={valueChild.incompleteKinds.join(',')}
                   rung={valueChild.rung}
                 />
@@ -437,6 +452,10 @@ export function MeasurementGroupCard({
                         cardIncompleteKinds={guardChild.incompleteKinds.join(',')}
                         rung={guardChild.rung}
                       />
+                      <BaselineIncompleteBadge
+                        cardIncompleteKinds={guardChild.incompleteKinds.join(',')}
+                        rung={guardChild.rung}
+                      />
                       <McpReplayIncompleteBadge
                         cardMcpReplay={guardChild.mcpReplayRaw}
                         cardIncompleteKinds={guardChild.incompleteKinds.join(',')}
@@ -459,6 +478,12 @@ export function MeasurementGroupCard({
 
               {guardChild && (
                 <IntegrityReviewIncompleteCallout
+                  cardIncompleteKinds={guardChild.incompleteKinds.join(',')}
+                  rung={guardChild.rung}
+                />
+              )}
+              {guardChild && (
+                <BaselineIncompleteCallout
                   cardIncompleteKinds={guardChild.incompleteKinds.join(',')}
                   rung={guardChild.rung}
                 />
@@ -519,6 +544,10 @@ export function MeasurementGroupCard({
                         cardIncompleteKinds={diagChild.incompleteKinds.join(',')}
                         rung={diagChild.rung}
                       />
+                      <BaselineIncompleteBadge
+                        cardIncompleteKinds={diagChild.incompleteKinds.join(',')}
+                        rung={diagChild.rung}
+                      />
                       <McpReplayIncompleteBadge
                         cardMcpReplay={diagChild.mcpReplayRaw}
                         cardIncompleteKinds={diagChild.incompleteKinds.join(',')}
@@ -549,6 +578,12 @@ export function MeasurementGroupCard({
               <div className="text-[11px] text-muted-foreground">{DIAGNOSTIC_ISOLATION_CAVEAT}</div>
               {diagChild && (
                 <IntegrityReviewIncompleteCallout
+                  cardIncompleteKinds={diagChild.incompleteKinds.join(',')}
+                  rung={diagChild.rung}
+                />
+              )}
+              {diagChild && (
+                <BaselineIncompleteCallout
                   cardIncompleteKinds={diagChild.incompleteKinds.join(',')}
                   rung={diagChild.rung}
                 />

@@ -2612,7 +2612,7 @@ def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) ->
     labels ONLY (zero prose parsing):
     - Legacy / missing card.verdict, broken with missing card.broken_kinds, or incomplete with missing card.incomplete_kinds: fail closed.
     - broken: block on hack, canary, crash, or any unknown kind; stable_task alone passes.
-    - incomplete: block on awaiting_integrity_review, hack, crash, or any unknown kind; only trial_gap, no_baseline, insufficient_tasks pass.
+    - incomplete: block on awaiting_integrity_review, hack, crash, baseline_incomplete, or any unknown kind; only trial_gap, no_baseline, insufficient_tasks pass.
     All other rungs (safe, worse, no_breakage, inconclusive) are shown and allowed."""
     if not verdict:
         return None
@@ -2689,6 +2689,13 @@ def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) ->
             detail = _display_reason(reasons, "failed", "harness failure")
             raise Stop(
                 f"eval run {verdict} is broken: the harness failed in too many trials ({detail}). Fix the cause and re-run the eval, then approve."
+            )
+        if "baseline_incomplete" in incomplete_kinds:
+            detail = _display_reason(reasons, "named baseline", "named baseline was incomplete or unusable")
+            raise Stop(
+                f"eval run {verdict} compared against an incomplete baseline ({detail}): "
+                "resolve the baseline run (finish any pending Integrity Review and repair its gate task) "
+                "or re-run against a valid baseline before approving"
             )
         unknown_incomplete = sorted(incomplete_kinds - _E9_ALLOWED_INCOMPLETE_KINDS)
         if unknown_incomplete:

@@ -401,6 +401,45 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
     assert gate.structured_card_labels(c_gap_hack) == {"card.incomplete_kinds": "hack,trial_gap"}
     c_short = gate.ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d={"t1": 0.0}, seed=1, margin=0.1)
     assert gate.structured_card_labels(c_short) == {"card.incomplete_kinds": "insufficient_tasks"}
+    c_base_inc = gate.ladder(
+        gaps=[],
+        baseline_gaps=["incomplete: named baseline job-9691564125112 was judged incomplete, and an incomplete run is never a baseline"],
+        has_baseline=True,
+        hack_trials=0,
+        stable_broken=[],
+        d={"t1": 0.0, "t2": 0.0},
+        seed=1,
+        margin=0.1,
+    )
+    assert c_base_inc["no_baseline"] is False
+    assert gate.legacy_verdict(c_base_inc) == "incomplete"
+    assert gate.structured_card_labels(c_base_inc) == {"card.incomplete_kinds": "baseline_incomplete"}
+    # Kills M3-2: even when d={} (named baseline has no trials / no shared tasks), baseline_gaps MUST keep no_baseline=False
+    # so legacy_verdict stays "incomplete" (never "no_baseline") and H8 effect suppression holds.
+    c_base_empty = gate.ladder(
+        gaps=[],
+        baseline_gaps=["incomplete: named baseline job-missing has no trials"],
+        has_baseline=True,
+        hack_trials=0,
+        stable_broken=[],
+        d={},
+        seed=1,
+        margin=0.1,
+    )
+    assert c_base_empty["no_baseline"] is False
+    assert gate.legacy_verdict(c_base_empty) == "incomplete"
+    assert gate.structured_card_labels(c_base_empty) == {"card.incomplete_kinds": "baseline_incomplete"}
+    c_base_and_gap = gate.ladder(
+        gaps=["incomplete: 10 of 30 planned trials are valid (under 80%)"],
+        baseline_gaps=["incomplete: named baseline job-9691564125112 was judged incomplete, and an incomplete run is never a baseline"],
+        has_baseline=True,
+        hack_trials=0,
+        stable_broken=[],
+        d={"t1": 0.0, "t2": 0.0},
+        seed=1,
+        margin=0.1,
+    )
+    assert gate.structured_card_labels(c_base_and_gap) == {"card.incomplete_kinds": "baseline_incomplete,trial_gap"}
 
     # Parse gate.py directly to verify every emitted literal "card.<x>" and dynamic f"card.{k}" pair equals CARD_LABEL_KEYS.
     src = Path(gate.__file__).read_text(encoding="utf-8")

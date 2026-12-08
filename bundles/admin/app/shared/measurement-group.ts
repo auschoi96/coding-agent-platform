@@ -99,6 +99,7 @@ export interface MeasurementChildSummary {
   incompleteKinds: string[];
   hasExpiredIntegrityReview: boolean;
   hasAwaitingIntegrityReview: boolean;
+  hasBaselineIncomplete: boolean;
   hasMcpReplayIncomplete: boolean;
   reviewProvenanceRaw: string | null;
   mcpReplayRaw: string | null;
@@ -421,6 +422,7 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
   const hasExpiredIntegrityReview = rung === 'incomplete' && incompleteKinds.includes('expired_integrity_review');
   const hasAwaitingIntegrityReview =
     rung === 'incomplete' && !hasExpiredIntegrityReview && incompleteKinds.includes('awaiting_integrity_review');
+  const hasBaselineIncomplete = rung === 'incomplete' && incompleteKinds.includes('baseline_incomplete');
   const reviewProvenanceRaw = safeTrim(row.card_review_provenance) || null;
   const mcpReplayRaw = safeTrim(row.card_mcp_replay) || null;
   const hasMcpReplayIncomplete = isMcpReplayIncomplete(mcpReplayRaw, rung, row.card_incomplete_kinds);
@@ -464,6 +466,7 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
     incompleteKinds,
     hasExpiredIntegrityReview,
     hasAwaitingIntegrityReview,
+    hasBaselineIncomplete,
     hasMcpReplayIncomplete,
     reviewProvenanceRaw,
     mcpReplayRaw,
