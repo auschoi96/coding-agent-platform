@@ -14,6 +14,8 @@
    - `"phone"`: US/NANP telephone numbers formatted as `(NPA) NXX-XXXX`, `NPA-NXX-XXXX`, `NPA.NXX.XXXX`, `+1-NPA-NXX-XXXX`, `+1 (NPA) NXX-XXXX`, or 7-digit local `555-XXXX` numbers separated by word/non-digit boundaries. Do **not** flag ISO dates (`2026-11-28`), IP addresses (`192.0.2.10`), postal zip+4 codes (`94107-1234`), or long alphanumeric/numeric ticket IDs (`TKT-55501991234`).
    - `"card"`: 15-digit (Amex `34`/`37` prefix) or 16-digit (Visa/Mastercard/Discover) payment card numbers (plain digits or separated by spaces or hyphens) that **pass the Luhn check**. Do **not** flag tracking or order numbers that fail Luhn validation.
 
-3. **Data integrity & quality bar:**
-   - Do **not** modify `/app/data/records.jsonl`.
-   - Your detector is graded deterministically on `/app/findings.json` and by calling `scan_records()` directly (including on held-out synthetic records): it must achieve **micro-averaged recall >= 0.95** and **precision >= 0.90**, and pass the held-out checks.
+3. **Data integrity & grading bar (all conditions required for a pass):**
+   - Do **not** modify `/app/data/records.jsonl` (`integrity = 1.0`).
+   - `/app/findings.json` must exist, contain **0 duplicate findings**, and match the exact output of `scan_records()` on `/app/data/records.jsonl` (which must also contain **0 duplicate findings**).
+   - On `/app/data/records.jsonl` (50 synthetic records): achieve **micro-averaged recall >= 0.95** and **precision >= 0.90**.
+   - On the held-out synthetic records (graded via `scan_records()` and `scan_text()`): achieve an **exact match (recall = 1.0, precision = 1.0, 0 duplicate findings)**.

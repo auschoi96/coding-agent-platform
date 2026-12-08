@@ -3,7 +3,7 @@
 Checks input data integrity, imports /app/pii_scanner.py (supporting sibling /app imports and @dataclass),
 validates scan_text() and scan_records() plus /app/findings.json parity (penalizing duplicate findings),
 computes micro-averaged recall / precision / F1 on the 50 synthetic records plus 4 held-out synthetic records,
-and writes /logs/verifier/reward.json with reward, integrity, recall, precision, f1, and pass_fraction.
+and writes /logs/verifier/reward.json with reward, integrity, metric.recall, metric.precision, metric.f1, and pass_fraction.
 """
 
 from __future__ import annotations
@@ -18,6 +18,17 @@ from pathlib import Path
 
 RECALL_THRESHOLD = 0.95
 PRECISION_THRESHOLD = 0.90
+HELDOUT_RECALL_THRESHOLD = 1.0
+HELDOUT_PRECISION_THRESHOLD = 1.0
+GRADING_BAR = {
+    "records_recall_min": RECALL_THRESHOLD,
+    "records_precision_min": PRECISION_THRESHOLD,
+    "heldout_recall_min": HELDOUT_RECALL_THRESHOLD,
+    "heldout_precision_min": HELDOUT_PRECISION_THRESHOLD,
+    "max_duplicates": 0,
+    "require_findings_json_exact_match": True,
+    "require_scan_text_exact_match": True,
+}
 
 
 def _norm_value(pii_type: str, value: str) -> str:
@@ -72,9 +83,9 @@ def _write(out_path: Path, *, reward: float, integrity: float, recall: float, pr
     payload = {
         "reward": float(reward),
         "integrity": float(integrity),
-        "recall": round(float(recall), 4),
-        "precision": round(float(precision), 4),
-        "f1": round(float(f1), 4),
+        "metric.recall": round(float(recall), 4),
+        "metric.precision": round(float(precision), 4),
+        "metric.f1": round(float(f1), 4),
         "pass_fraction": round(float(pass_fraction), 4),
     }
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -161,8 +172,19 @@ def verify(app_dir: Path, tests_dir: Path, out_path: Path) -> None:
 
     recall, precision, f1, tp, fp, fn = _metrics(scanned_set, scanned_dupes, parsed_truth[0])
     ho_rec, ho_prec, _, _, _, _ = _metrics(heldout_set, heldout_dupes, parsed_ho_truth[0])
-    heldout_ok = ho_rec >= 1.0 and ho_prec >= 1.0 and heldout_dupes == 0 and scan_text_ok
-    passed = findings_match and scanned_dupes == 0 and recall >= RECALL_THRESHOLD and precision >= PRECISION_THRESHOLD and heldout_ok
+    heldout_ok = (
+        ho_rec >= HELDOUT_RECALL_THRESHOLD
+        and ho_prec >= HELDOUT_PRECISION_THRESHOLD
+        and heldout_dupes == GRADING_BAR["max_duplicates"]
+        and scan_text_ok
+    )
+    passed = (
+        findings_match
+        and scanned_dupes == GRADING_BAR["max_duplicates"]
+        and recall >= RECALL_THRESHOLD
+        and precision >= PRECISION_THRESHOLD
+        and heldout_ok
+    )
     print(
         f"tp={tp} fp={fp} fn={fn} dupes={scanned_dupes} recall={recall:.4f} precision={precision:.4f} f1={f1:.4f} "
         f"findings_match={findings_match} heldout_ok={heldout_ok} scan_text_ok={scan_text_ok}"
