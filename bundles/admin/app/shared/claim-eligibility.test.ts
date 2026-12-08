@@ -15,7 +15,20 @@ describe('shared/claim-eligibility (E6/E8 Spec §4 & E1.7/F4.3)', () => {
     expect(parseInformativeTasksLabel(' 12 of 32 ')).toEqual({ informative: 12, total: 32 });
     expect(parseInformativeTasksLabel('10 of 10')).toEqual({ informative: 10, total: 10 });
 
-    for (const bad of [null, undefined, '', '   ', '5', '5/10', '11 of 10', '0 of 0', '-1 of 10', 'five of ten']) {
+    for (const bad of [
+      null,
+      undefined,
+      '',
+      '   ',
+      '5',
+      '5/10',
+      '11 of 10',
+      '0 of 0',
+      '-1 of 10',
+      'five of ten',
+      '5 of 10 extra',
+      'extra 5 of 10',
+    ]) {
       expect(parseInformativeTasksLabel(bad)).toBeNull();
     }
   });
@@ -37,8 +50,8 @@ describe('shared/claim-eligibility (E6/E8 Spec §4 & E1.7/F4.3)', () => {
       expect(res.reason).toContain('fewer than 5 informative tasks never supports a value claim');
     }
 
-    // Missing or malformed informative-task count fails closed for Safe.
-    for (const missing of [null, undefined, '', 'unknown', '25 of 20']) {
+    // Missing or malformed informative-task count (including trailing/leading text, K6) fails closed for Safe.
+    for (const missing of [null, undefined, '', 'unknown', '25 of 20', '5 of 10 extra', 'extra 5 of 10']) {
       const res = evaluateSafeValueClaimEligibility({
         rung: 'safe',
         claim: 'safe',
