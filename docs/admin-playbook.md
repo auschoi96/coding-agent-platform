@@ -514,7 +514,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   Terraform's views turn it into sessions (`docs/evidence/m13-trace-table-evals.md`): `cap_traces.agent_turns` holds each request's new
   prompt or tool results and the tool calls or reply it got (readers: `transcript_readers`, empty by default, and `cap-eval`);
   note that `agent_turns.prompt` joins every user-role text part after the last reply (cut to 4,000 characters), so a Claude Code
-  session's first turn includes `<system-reminder>` context (`CLAUDE.md` text, the developer's name and email, and memory). For
+  session's first turn can include `<system-reminder>` blocks (`CLAUDE.md` text, the developer's name and email, and memory). For
   benchmark example sessions, prefer uploading a conversation-only file over pulling raw turns via `source_kind=agent_turns`;
   `cap_obs.agent_requests` and `cap_obs.agent_sessions` keep only names, hashes and flags (readers: `obs_readers`). The same rules run on
   every session:
