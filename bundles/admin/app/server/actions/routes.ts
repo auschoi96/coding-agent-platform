@@ -31,7 +31,7 @@ export interface ActionRoutesDeps {
   readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
 }
 
-function checkCsrfAndJson(req: Request): void {
+export function checkCsrfAndJson(req: Request): void {
   const header = req.header(ACTIONS_CSRF_HEADER);
   const isJson = Boolean(req.is('application/json'));
   if (header !== '1' || !isJson) {

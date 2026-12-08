@@ -22,6 +22,8 @@ import type {
   CustomTaskEntry,
   StagedBenchmarkTaskSummary,
 } from '../shared/benchmark-types';
+import { ActionRefused } from './actions/broker';
+import { checkCsrfAndJson } from './actions/routes';
 import { putVolumeFileAsUser } from './benchmarks';
 import {
   ENV_NAME_RE,
@@ -1153,13 +1155,24 @@ async function resolveOboUser(runSql: SqlRunner, req: Request): Promise<string> 
   throw new TaskStagingRefused('signed-in user identity could not be verified for task staging', 401);
 }
 
-function sameOriginGuard(req: Request, res: Response, next: NextFunction): void {
+function stageTaskCsrfGuard(req: Request, res: Response, next: NextFunction): void {
+  try {
+    checkCsrfAndJson(req);
+  } catch (err) {
+    if (err instanceof ActionRefused) {
+      res.status(err.status).json({ error: err.message, nextAction: err.nextAction });
+      return;
+    }
+    throw err;
+  }
+
   const origin = req.header('origin');
-  const host = req.header('host');
-  if (origin && host) {
+  const forwardedHost = (req.header('x-forwarded-host') ?? '').split(',')[0]?.trim();
+  const expectedHost = forwardedHost || (req.header('host') ?? '').trim();
+  if (origin && expectedHost) {
     try {
       const originHost = new URL(origin).host;
-      if (originHost !== host) {
+      if (originHost.toLowerCase() !== expectedHost.toLowerCase()) {
         res.status(403).json({ error: 'Cross-origin POST rejected.' });
         return;
       }
@@ -1219,7 +1232,7 @@ export function registerTaskStagingRoutes(
     }
   });
 
-  app.post('/api/cc/benchmarks/stage-task', sameOriginGuard, async (req, res) => {
+  app.post('/api/cc/benchmarks/stage-task', stageTaskCsrfGuard, async (req, res) => {
     try {
       const body = req.body as unknown;
       if (!isObj(body)) {

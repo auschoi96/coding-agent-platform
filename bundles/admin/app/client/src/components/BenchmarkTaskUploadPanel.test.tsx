@@ -547,4 +547,109 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       dom.cleanup();
     }
   });
+
+  it('sends X-CAP-Request: 1 and Content-Type: application/json when staging a task upload', async () => {
+    const stageRequests: Array<{ url: string; headers: Record<string, string> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(
+            new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          );
+        }
+        if (url === '/api/cc/benchmarks/stage-task') {
+          const hdrs: Record<string, string> = {};
+          if (init?.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)) {
+            for (const [k, v] of Object.entries(init.headers)) {
+              hdrs[k.toLowerCase()] = String(v);
+            }
+          }
+          stageRequests.push({ url, headers: hdrs });
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                staged: {
+                  stagingId: 'tsk-1',
+                  taskName: 'custom/sample',
+                  suggestedRepo: 'custom',
+                  suggestedSlug: 'sample',
+                  instructionPreview: 'Fix bug',
+                  taskChecksum: '0'.repeat(64),
+                  hasMetricsJson: false,
+                  files: [],
+                  totalBytes: 10,
+                  stagedAt: '2026-12-07T00:00:00Z',
+                  expiresAt: '2026-12-07T00:30:00Z',
+                },
+              }),
+              { status: 201, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const openUploadBtn = capturedButtons.find((b) => b.text.includes('Upload task'));
+      expect(openUploadBtn?.onClick).toBeDefined();
+      act(() => {
+        openUploadBtn!.onClick!();
+      });
+
+      const stack: Array<{ tagName?: string; childNodes?: unknown[]; getAttribute?: (k: string) => string | null }> = [
+        dom.container,
+      ];
+      let zipInput: (typeof stack)[number] | null = null;
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (node.tagName === 'INPUT' && node.getAttribute?.('accept')?.includes('.zip')) {
+          zipInput = node;
+          break;
+        }
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
+        }
+      }
+      expect(zipInput).not.toBeNull();
+      const propsKey = Object.keys(zipInput as object).find((k) => k.startsWith('__reactProps$'));
+      const inputProps = (
+        propsKey ? Object.getOwnPropertyDescriptor(zipInput as object, propsKey)?.value : undefined
+      ) as { onChange?: (e: unknown) => Promise<void> } | undefined;
+      expect(typeof inputProps?.onChange).toBe('function');
+
+      const fakeZip = {
+        name: 'sample.zip',
+        arrayBuffer: () => Promise.resolve(new Uint8Array([80, 75, 5, 6]).buffer),
+      };
+      await act(async () => {
+        await inputProps!.onChange!({ target: { files: [fakeZip], value: 'sample.zip' } });
+      });
+
+      expect(stageRequests).toHaveLength(1);
+      expect(stageRequests[0]?.headers['content-type']).toBe('application/json');
+      expect(stageRequests[0]?.headers['x-cap-request']).toBe('1');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
 });
