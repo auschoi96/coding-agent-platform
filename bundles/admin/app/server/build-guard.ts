@@ -52,7 +52,7 @@ interface ExpressLayerLike {
 
 function readRouterStack(app: Application): ExpressLayerLike[] | null {
   const router: unknown = Reflect.get(app, '_router');
-  if (typeof router !== 'object' || router === null) return null;
+  if ((typeof router !== 'object' && typeof router !== 'function') || router === null) return null;
   const stack: unknown = Reflect.get(router, 'stack');
   return Array.isArray(stack) ? (stack as ExpressLayerLike[]) : null;
 }
