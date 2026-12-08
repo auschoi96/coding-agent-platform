@@ -599,6 +599,8 @@ def test_jobs_yml_cap_draft_change_zero_secrets_contract() -> None:
         expected_flag = f"--{pname.replace('_', '-')}={{{{job.parameters.{pname}}}}}"
         assert expected_flag in wheel_args, f"missing {expected_flag} in python_wheel_task.parameters"
     for required_static in (
+        "--sessions-volume=/Volumes/${var.catalog}/cap_evals/benchmark_sessions",
+        "--staging-volume=/Volumes/${var.catalog}/cap_evals/upload_inbox",
         "--trials-table=${var.catalog}.cap_evals.harbor_trials",
         "--integrity-table=${var.catalog}.cap_evals.harbor_integrity",
         "--gate-results-table=${var.catalog}.cap_evals.harbor_gate_results",
@@ -4903,8 +4905,8 @@ def test_draft_skill_version_strict_validation_binary_tamper_frontmatter_and_bou
         with pytest.raises(ValueError):
             draft_change._parse_draft_skill_version_payload(json.dumps({**base_payload, **bad_patch}))
 
-    # Missing sessions_volume refused when mode == "stage_version"
-    with pytest.raises(ValueError, match="sessions_volume is required"):
+    # Missing staging_volume and sessions_volume refused when mode == "stage_version"
+    with pytest.raises(ValueError, match=r"staging_volume \(or sessions_volume\) is required"):
         draft_change.draft_change(
             action="draft_skill_version",
             env=ENV,
@@ -5197,6 +5199,37 @@ def test_draft_skill_version_cleans_up_staged_dir_on_success_and_refusal(tmp_pat
     )
     assert res["ok"] is True
     assert not staged_ok.exists()
+
+    # 1b. Separate staging_volume (upload_inbox) reads & deletes strictly from upload_inbox (not sessions_volume)
+    inbox_vol = tmp_path / "upload_inbox"
+    inbox_vol.mkdir()
+    sid_inbox = "stg-333333333333333333333333"
+    staged_inbox, manifest_inbox = _stage_skill_files(inbox_vol, {"SKILL.md": valid_md}, staging_id=sid_inbox)
+    decoy_sessions, _ = _stage_skill_files(env_dirs["sessions_volume"], {"SKILL.md": b"decoy"}, staging_id=sid_inbox)
+    res_inbox = draft_change.draft_change(
+        action="draft_skill_version",
+        env=ENV,
+        change_id="skill-cleanup-inbox-ok",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "mode": "stage_version",
+            "staging_user_hash": SAMPLE_USER_HASH,
+            "staging_id": sid_inbox,
+            "skill_name": "cleanup-skill",
+            "version": 1,
+            "files_manifest": manifest_inbox,
+            "register_in_config": False,
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        sessions_volume=env_dirs["sessions_volume"],
+        staging_volume=inbox_vol,
+    )
+    assert res_inbox["ok"] is True
+    assert not staged_inbox.exists()
+    assert decoy_sessions.exists()  # sessions_volume untouched when staging_volume is set
 
     # 2. Refusal path (e.g., SHA-256 mismatch) ALSO deletes staged_dir in finally
     sid_bad = "stg-222222222222222222222222"

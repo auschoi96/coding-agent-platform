@@ -2,12 +2,12 @@
 // previous-version unified diff builder, and caller-bound StagedSkillStore for Family C Skills Overlay.
 //
 // Security & UC grant invariants:
-// - `local.approvers_group` intentionally holds `WRITE_VOLUME` ONLY (NEVER `READ_VOLUME`) on
-//   `cap_evals.benchmark_sessions`, whereas `cap-eval` (`cap-draft-change`) holds `READ_VOLUME` + `WRITE_VOLUME`.
+// - `local.approvers_group` holds `READ_VOLUME` + `WRITE_VOLUME` on the ephemeral `cap_evals.upload_inbox`
+//   volume (required by UC Files API PUT `?overwrite=true`), and ZERO grants on `cap_evals.benchmark_sessions`.
+//   `cap-eval` (`cap-draft-change`) holds `READ_VOLUME` + `WRITE_VOLUME` on both volumes.
 // - Every uploaded skill file is written as the signed-in user (OBO `putVolumeFileAsUser`, `overwrite=true`,
-//   `files.files` OBO scope) to `/Volumes/<catalog>/cap_evals/benchmark_sessions/_skills_staging/<userHash>/<stagingId>/<relPath>`
-//   (each `stagingId` is random so there is nothing to clobber, and `overwrite=false` may need `READ_VOLUME`
-//   (unconfirmed), which approvers intentionally do not hold).
+//   `files.files` OBO scope) to `/Volumes/<catalog>/cap_evals/upload_inbox/_skills_staging/<userHash>/<stagingId>/<relPath>`
+//   (each `stagingId` is random so there is nothing to clobber).
 // - The validated bundle + SHA-256 manifest is cached in `StagedSkillStore` strictly bound to OBO `SELECT current_user()`.
 // - Neither the UI nor the assistant can pass raw LLM-authored markdown to `propose_draft_skill_version`; drafts build
 //   `skills/<name>/v<N>/<name>/...` strictly from staged files and verify SHA-256 hashes end-to-end in `cap-draft-change`.
@@ -138,7 +138,7 @@ export function skillStagingVolumePath(
     throw new SkillStagingRefused(`invalid staging_id ${JSON.stringify(stagingId)}`, 400);
   }
   const checkedRel = relPath === 'SKILL.md' ? 'SKILL.md' : validateSkillExtraRelPath(relPath, 'staging');
-  return `/Volumes/${catalog}/cap_evals/benchmark_sessions/_skills_staging/${stagingUserHash}/${stagingId}/${checkedRel}`;
+  return `/Volumes/${catalog}/cap_evals/upload_inbox/_skills_staging/${stagingUserHash}/${stagingId}/${checkedRel}`;
 }
 
 export interface StagedSkillStoreOptions {
@@ -1108,8 +1108,7 @@ export function registerSkillStagingRoutes(
         });
         for (const file of normalized.files) {
           const volumePath = skillStagingVolumePath(env.catalog, userHash, stagingId, file.relPath);
-          // Each stagingId is random (nothing to clobber), and overwrite=false may need READ_VOLUME
-          // (unconfirmed), which approvers intentionally do not hold on cap_evals.benchmark_sessions.
+          // Each stagingId is random (nothing to clobber); staged in cap_evals.upload_inbox (approver RW).
           await putFileImpl({
             workspaceUrl: env.workspaceUrl,
             volumePath,
@@ -1134,7 +1133,7 @@ export function registerSkillStagingRoutes(
           files: normalized.files,
           filesManifest: normalized.filesManifest,
           totalBytes: normalized.totalBytes,
-          volumePrefix: `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/_skills_staging/${userHash}/${stagingId}`,
+          volumePrefix: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_skills_staging/${userHash}/${stagingId}`,
         });
       });
 

@@ -1091,7 +1091,7 @@ def sweep_stale_staging(
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> list[str]:
-    """Remove abandoned `_staging/<example_id>/` and `_skills_staging/<user_hash>/<staging_id>/` folders older than `max_age_hours`.
+    """Remove abandoned `_staging/<example_id>/`, `_skills_staging/<user_hash>/<staging_id>/`, and `_tasks_staging/<user_hash>/<staging_id>/` folders older than `max_age_hours`.
 
     Judges age strictly by the newest regular file's st_mtime inside each folder (never the
     directory's synthesized UC Volume mtime), keeps folders with no readable file timestamps,
@@ -1127,22 +1127,24 @@ def sweep_stale_staging(
                     child.unlink()
             removed.append(child.name)
 
-    skills_staging_root = root / "_skills_staging"
-    if skills_staging_root.is_symlink():
-        raise ValueError(f"skills staging root must not be a symlink: {skills_staging_root}")
-    if skills_staging_root.exists():
-        if not skills_staging_root.is_dir():
-            raise ValueError(f"expected skills staging directory, found non-directory: {skills_staging_root}")
-        user_hash_re = re.compile(r"^[0-9a-f]{16}$")
-        staging_id_re = re.compile(r"^stg-[0-9a-f]{24}$")
-        for user_dir in sorted(skills_staging_root.iterdir(), key=lambda p: p.name):
+    user_hash_re = re.compile(r"^[0-9a-f]{16}$")
+    staging_id_re = re.compile(r"^stg-[0-9a-f]{24}$")
+    for staged_kind in ("_skills_staging", "_tasks_staging"):
+        kind_root = root / staged_kind
+        if kind_root.is_symlink():
+            raise ValueError(f"{staged_kind} root must not be a symlink: {kind_root}")
+        if not kind_root.exists():
+            continue
+        if not kind_root.is_dir():
+            raise ValueError(f"expected {staged_kind} directory, found non-directory: {kind_root}")
+        for user_dir in sorted(kind_root.iterdir(), key=lambda p: p.name):
             if user_dir.is_symlink():
-                raise ValueError(f"symlink not allowed under skills staging root: {user_dir}")
+                raise ValueError(f"symlink not allowed under {staged_kind} root: {user_dir}")
             if not user_hash_re.fullmatch(user_dir.name) or not user_dir.is_dir():
                 continue
             for child in sorted(user_dir.iterdir(), key=lambda p: p.name):
                 if child.is_symlink():
-                    raise ValueError(f"symlink not allowed under skills staging user dir: {child}")
+                    raise ValueError(f"symlink not allowed under {staged_kind} user dir: {child}")
                 if not staging_id_re.fullmatch(child.name):
                     continue
                 mtime = _newest_regular_file_mtime(child)
@@ -1153,7 +1155,7 @@ def sweep_stale_staging(
                         shutil.rmtree(child)
                     else:
                         child.unlink()
-                removed.append(f"_skills_staging/{user_dir.name}/{child.name}")
+                removed.append(f"{staged_kind}/{user_dir.name}/{child.name}")
             if not dry_run and not any(user_dir.iterdir()):
                 user_dir.rmdir()
 
@@ -1301,6 +1303,7 @@ def ingest_example(
     table: str | None = None,
     turns_view: str | None = None,
     session_review_table: str | None = None,
+    staging_volume: Path | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Normalize and credential-redact one staged upload or named session into `<volume_root>/<example_id>/`, optionally
@@ -1315,7 +1318,7 @@ def ingest_example(
         if spark is None:
             raise ValueError("spark is required when table is set for --ingest")
 
-    stage = staging_dir(volume_root, example_id)
+    stage = staging_dir(staging_volume if staging_volume is not None else volume_root, example_id)
     target = example_dir(volume_root, example_id)
     try:
         if table is not None:
@@ -1379,13 +1382,14 @@ def purge_table_expired(
     *,
     dry_run: bool = False,
     deleted_by: str = "retention",
+    staging_volume: Path | None = None,
     now: datetime | None = None,
 ) -> list[str]:
     """Query expired active rows from `table`, delete `<volume_root>/<example_id>/` first, then mark each row inactive.
 
     Deleting volume files before updating the Delta row ensures a transient SQL failure leaves the row active for the next daily
-    run, which retries `delete_example()` idempotently and completes the row update. Also sweeps orphaned `_staging/` folders older
-    than 24 hours. Never selects or logs `notes` or `source_session_id`.
+    run, which retries `delete_example()` idempotently and completes the row update. Also sweeps orphaned `_staging/`,
+    `_skills_staging/`, and `_tasks_staging/` folders older than 24 hours. Never selects or logs `notes` or `source_session_id`.
     """
     if not isinstance(table, str) or not TABLE_NAME_RE.fullmatch(table):
         raise ValueError(f"table must be a plain three-part identifier (<catalog>.<schema>.<table>), got {table!r}")
@@ -1393,7 +1397,7 @@ def purge_table_expired(
         raise ValueError("deleted_by must be a non-empty string")
 
     cutoff = _utc_now(now)
-    sweep_stale_staging(volume_root, dry_run=dry_run, now=cutoff)
+    sweep_stale_staging(staging_volume if staging_volume is not None else volume_root, dry_run=dry_run, now=cutoff)
     if not spark.catalog.tableExists(table):
         return []
 
@@ -1430,6 +1434,11 @@ def purge_table_expired(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Enforce 30-day retention or ingest a staged benchmark session into benchmark_sessions.")
     p.add_argument("--volume", required=True, help="Volume root (/Volumes/<catalog>/cap_evals/benchmark_sessions)")
+    p.add_argument(
+        "--staging-volume",
+        default="",
+        help="Optional ephemeral upload inbox volume (/Volumes/<catalog>/cap_evals/upload_inbox) for _staging/, _skills_staging/, and _tasks_staging/ (defaults to --volume)",
+    )
     p.add_argument(
         "--table",
         default="",
@@ -1485,6 +1494,7 @@ def main(argv: list[str] | None = None) -> None:
             table=a.table or None,
             turns_view=a.turns_view or None,
             session_review_table=a.session_review_table or None,
+            staging_volume=Path(a.staging_volume) if a.staging_volume else None,
         )
         print(json.dumps(summary, sort_keys=True))
         return
@@ -1499,7 +1509,13 @@ def main(argv: list[str] | None = None) -> None:
 
         spark = SparkSession.builder.getOrCreate()
         spark.conf.set("spark.sql.session.timeZone", "UTC")
-        ids = purge_table_expired(spark, Path(a.volume), a.table, dry_run=a.dry_run)
+        ids = purge_table_expired(
+            spark,
+            Path(a.volume),
+            a.table,
+            dry_run=a.dry_run,
+            staging_volume=Path(a.staging_volume) if a.staging_volume else None,
+        )
         suffix = f": {', '.join(ids)}" if ids else ""
         print(f"{prefix}: {len(ids)} expired examples{suffix}")
     except Exception as exc:  # noqa: BLE001 - isolate benchmark purge failure so cassette purge still runs

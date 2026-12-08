@@ -3,12 +3,12 @@
 // governed "Bring Your Own Benchmark" (`draft_benchmark_task`).
 //
 // Security & UC grant invariants:
-// - Approvers hold `WRITE_VOLUME` ONLY (NEVER `READ_VOLUME`) on `cap_evals.benchmark_sessions`,
-//   whereas `cap-eval` (`cap-draft-change`) holds `READ_VOLUME` + `WRITE_VOLUME`.
+// - Approvers hold `READ_VOLUME` + `WRITE_VOLUME` on the ephemeral `cap_evals.upload_inbox` volume
+//   (required by UC Files API PUT `?overwrite=true`), and ZERO grants on `cap_evals.benchmark_sessions`.
+//   `cap-eval` (`cap-benchmark-generate` / `cap-draft-change`) holds `READ_VOLUME` + `WRITE_VOLUME` on both.
 // - Every uploaded task file is written as the signed-in user (OBO `putVolumeFileAsUser`, `overwrite=true`)
-//   to `/Volumes/<catalog>/cap_evals/benchmark_sessions/_tasks_staging/<userHash>/<stagingId>/<relPath>`
-//   (each `stagingId` is random so there is nothing to clobber, and `overwrite=false` may need `READ_VOLUME`
-//   (unconfirmed), which approvers intentionally do not hold).
+//   to `/Volumes/<catalog>/cap_evals/upload_inbox/_tasks_staging/<userHash>/<stagingId>/<relPath>`
+//   (each `stagingId` is random so there is nothing to clobber).
 // - The validated bundle + SHA-256 manifest is cached in `StagedTaskStore` bound strictly to OBO `SELECT current_user()`.
 // - Proof status is read-only from existing `cap_evals.harbor_trials` (`harness IN ('oracle', 'nop')`);
 //   zero new tables, zero Terraform changes, zero grant changes.
@@ -198,7 +198,7 @@ export function taskStagingVolumePath(
     throw new TaskStagingRefused(`invalid staging_id ${JSON.stringify(stagingId)}`, 400);
   }
   const checkedRel = validateTaskRelPath(relPath, 'staging');
-  return `/Volumes/${catalog}/cap_evals/benchmark_sessions/_tasks_staging/${stagingUserHash}/${stagingId}/${checkedRel}`;
+  return `/Volumes/${catalog}/cap_evals/upload_inbox/_tasks_staging/${stagingUserHash}/${stagingId}/${checkedRel}`;
 }
 
 /**
@@ -1296,12 +1296,11 @@ export function registerTaskStagingRoutes(
 
         for (const f of normalized.files) {
           const volPath = taskStagingVolumePath(env.catalog, userHash, stagingId, f.relPath);
-          // Each stagingId is random (nothing to clobber), and overwrite=false may need READ_VOLUME
-          // (unconfirmed), which approvers intentionally do not hold on cap_evals.benchmark_sessions.
+          // Each stagingId is random (nothing to clobber); staged in cap_evals.upload_inbox (approver RW).
           await putFile(volPath, f.bytes, { overwrite: true });
         }
 
-        const volumePrefix = `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/_tasks_staging/${userHash}/${stagingId}`;
+        const volumePrefix = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${userHash}/${stagingId}`;
         return stagedTaskStore.put({
           stagingId,
           userId,
@@ -1331,7 +1330,7 @@ export function registerTaskStagingRoutes(
       if (kind === 'permission_denied') {
         res.status(403).json({
           error: `Permission denied staging benchmark task: ${errorMessage(e)}`,
-          nextAction: `Ask a workspace admin to add your account to the approvers group (grants WRITE_VOLUME on ${env.catalog}.cap_evals.benchmark_sessions).`,
+          nextAction: `Ask a workspace admin to add your account to the approvers group (grants READ_VOLUME and WRITE_VOLUME on ${env.catalog}.cap_evals.upload_inbox).`,
         });
         return;
       }

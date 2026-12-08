@@ -159,13 +159,13 @@ describe('S6b CSRF and upload validation (size cap, slugs, staging path)', () =>
 
   it('maps staging filename to trace.json for mlflow and session.jsonl for claude_code/codex', () => {
     expect(stagingVolumePath('example_cat', 'ex_1', 'claude_code')).toBe(
-      '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/session.jsonl'
+      '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_1/session.jsonl'
     );
     expect(stagingVolumePath('example_cat', 'ex_1', 'codex')).toBe(
-      '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/session.jsonl'
+      '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_1/session.jsonl'
     );
     expect(stagingVolumePath('example_cat', 'ex_1', 'mlflow')).toBe(
-      '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/trace.json'
+      '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_1/trace.json'
     );
   });
 
@@ -198,7 +198,7 @@ describe('S6b OBO PUT volume upload helper', () => {
 
     await putVolumeFileAsUser({
       workspaceUrl: 'https://example.cloud.databricks.com/',
-      volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/session.jsonl',
+      volumePath: '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_1/session.jsonl',
       catalog: 'example_cat',
       body: rawBytes,
       authenticate: (headers) => {
@@ -210,7 +210,7 @@ describe('S6b OBO PUT volume upload helper', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const [url, init] = mockFetch.mock.calls[0];
     expect(url).toBe(
-      'https://example.cloud.databricks.com/api/2.0/fs/files/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/session.jsonl?overwrite=true'
+      'https://example.cloud.databricks.com/api/2.0/fs/files/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_1/session.jsonl?overwrite=true'
     );
     expect(init?.method).toBe('PUT');
     const sentHeaders = init?.headers as Headers;
@@ -237,7 +237,7 @@ describe('S6b OBO PUT volume upload helper', () => {
         try {
           await putVolumeFileAsUser({
             workspaceUrl: 'https://example.cloud.databricks.com',
-            volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_dup/session.jsonl',
+            volumePath: '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_dup/session.jsonl',
             catalog: 'example_cat',
             body: Buffer.from('test'),
             overwrite: false,
@@ -286,7 +286,7 @@ describe('S6b OBO PUT volume upload helper', () => {
       try {
         await putVolumeFileAsUser({
           workspaceUrl: 'https://example.cloud.databricks.com',
-          volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_2/session.jsonl',
+          volumePath: '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_2/session.jsonl',
           catalog: 'example_cat',
           body: Buffer.from('test'),
           principalKind: 'user',
@@ -304,8 +304,9 @@ describe('S6b OBO PUT volume upload helper', () => {
       const err = caught as Refused;
       expect(err.status).toBe(403);
       expect(err.message).toContain('PERMISSION_DENIED');
+      expect(err.message).toContain('READ_VOLUME');
       expect(err.message).toContain('WRITE_VOLUME');
-      expect(err.message).toContain('example_cat.cap_evals.benchmark_sessions');
+      expect(err.message).toContain('example_cat.cap_evals.upload_inbox');
       expect(err.message).not.toContain('sign out of cap-admin');
       expect(err.message).not.toContain(authToken);
       expect(err.message).not.toContain('super_secret_token');
@@ -346,7 +347,7 @@ describe('S6b OBO PUT volume upload helper', () => {
       try {
         await putVolumeFileAsUser({
           workspaceUrl: 'https://example.cloud.databricks.com',
-          volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_3/session.jsonl',
+          volumePath: '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_3/session.jsonl',
           catalog: 'example_cat',
           body: Buffer.from('test'),
           principalKind: 'user',
@@ -444,7 +445,7 @@ describe('S6b OBO PUT volume upload helper', () => {
       await expect(
         putVolumeFileAsUser({
           workspaceUrl: 'https://example.cloud.databricks.com',
-          volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_jwt/session.jsonl',
+          volumePath: '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_jwt/session.jsonl',
           catalog: 'example_cat',
           body: Buffer.from('test'),
           principalKind: 'user',
@@ -491,7 +492,7 @@ describe('S6b OBO PUT volume upload helper', () => {
       try {
         await putVolumeFileAsUser({
           workspaceUrl: 'https://example.cloud.databricks.com',
-          volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_4/session.jsonl',
+          volumePath: '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_4/session.jsonl',
           catalog: 'example_cat',
           body: Buffer.from('test'),
           authenticate: (headers) => {
@@ -508,8 +509,9 @@ describe('S6b OBO PUT volume upload helper', () => {
       expect(err.status).toBe(403);
       expect(err.message).toContain('/.auth/sign_out');
       expect(err.message).toContain('consent prompt');
+      expect(err.message).toContain('READ_VOLUME');
       expect(err.message).toContain('WRITE_VOLUME');
-      expect(err.message).toContain('example_cat.cap_evals.benchmark_sessions');
+      expect(err.message).toContain('example_cat.cap_evals.upload_inbox');
       expect(err.message).not.toContain('user-consent');
       expect(err.message).not.toContain('sensitive-upstream-body-detail');
       expect(err.message).not.toContain(authToken);
@@ -2055,7 +2057,7 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
       totalBytes: 120,
       hasMetricsJson: false,
       usesFromSessionTemplate: false,
-      volumePrefix: `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/_tasks_staging/${bobUserHash}/${bobStagingId}`,
+      volumePrefix: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${bobUserHash}/${bobStagingId}`,
     });
     const withStoreRouter = createTestRouter();
     registerBenchmarks(withStoreRouter.app, async (_req, fn) => fn(), env, { stagedTaskStore: store });
@@ -2079,7 +2081,7 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(runNowCalls).toBe(1);
     expect(lastRunNowParams?.mode).toBe('prove_uploaded');
     expect(lastRunNowParams?.task_dir).toBe(
-      `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/_tasks_staging/${bobUserHash}/${bobStagingId}`
+      `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${bobUserHash}/${bobStagingId}`
     );
     expect(lastRunNowParams?.task_slug).toBe('bob-task');
   });

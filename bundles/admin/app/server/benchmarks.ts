@@ -542,13 +542,13 @@ export async function putVolumeFileAsUser(options: {
     }
     if (resp.status === 403 && info.kind === 'permission_denied') {
       throw new Refused(
-        `permission denied (PERMISSION_DENIED) writing to ${options.volumePath}: your account needs WRITE_VOLUME on ${options.catalog}.cap_evals.benchmark_sessions`,
+        `permission denied (PERMISSION_DENIED) writing to ${options.volumePath}: your account needs READ_VOLUME and WRITE_VOLUME on ${options.catalog}.cap_evals.upload_inbox`,
         403
       );
     }
     if (resp.status === 403) {
       throw new Refused(
-        `upload forbidden (403) for ${options.volumePath}: either your cap-admin session needs a refreshed permission scope (sign out via /.auth/sign_out or open in a new window, then accept the consent prompt) or your account needs WRITE_VOLUME on ${options.catalog}.cap_evals.benchmark_sessions`,
+        `upload forbidden (403) for ${options.volumePath}: either your cap-admin session needs a refreshed permission scope (sign out via /.auth/sign_out or open in a new window, then accept the consent prompt) or your account needs READ_VOLUME and WRITE_VOLUME on ${options.catalog}.cap_evals.upload_inbox`,
         403
       );
     }
@@ -965,7 +965,7 @@ export function registerBenchmarks(
     })
   );
 
-  // Raw file upload -> OBO PUT to _staging/<example_id>/ -> immediate cap-benchmark-intake run-now.
+  // Raw file upload -> OBO PUT to upload_inbox/_staging/<example_id>/ -> immediate cap-benchmark-intake run-now.
   app.post('/api/cc/benchmarks/upload', (req, res) =>
     send(res, async () => {
       const csrf = csrfProblem(req.header('x-cc-action'), 'upload');
@@ -1142,7 +1142,7 @@ export function registerBenchmarks(
             throw new Refused(found.error, found.status);
           }
           const rec = found.record;
-          const taskDir = `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/_tasks_staging/${rec.stagingUserHash}/${rec.stagingId}`;
+          const taskDir = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${rec.stagingUserHash}/${rec.stagingId}`;
           const taskSlug = v.taskSlug || rec.suggestedSlug;
           return { taskDir, taskSlug };
         }

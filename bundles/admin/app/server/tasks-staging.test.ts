@@ -340,7 +340,14 @@ describe('POST /api/cc/benchmarks/stage-task route, StagedTaskStore & draft prep
     const data = resp.body as { staged: { stagingId: string; taskName: string } };
     expect(data.staged.taskName).toBe('custom/sample-task');
     expect(putCalls.length).toBe(5);
-    expect(putCalls.every((c) => c.overwrite === true && c.path.includes('/_tasks_staging/'))).toBe(true);
+    expect(
+      putCalls.every(
+        (c) =>
+          c.overwrite === true &&
+          c.path.includes('/cap_evals/upload_inbox/_tasks_staging/') &&
+          !c.path.includes('benchmark_sessions')
+      )
+    ).toBe(true);
 
     // Caller ownership enforced
     expect(store.getForUser(data.staged.stagingId, 'alice@example.com').ok).toBe(true);
@@ -553,20 +560,20 @@ describe('POST /api/cc/benchmarks/stage-task route, StagedTaskStore & draft prep
       }
     );
 
-    await putFile('/Volumes/my_cat/cap_evals/benchmark_sessions/_tasks_staging/u/s/task.toml', Buffer.from('a'), {
+    await putFile('/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/u/s/task.toml', Buffer.from('a'), {
       overwrite: true,
     });
-    await putFile('/Volumes/my_cat/cap_evals/benchmark_sessions/_tasks_staging/u/s/other.toml', Buffer.from('b'), {
+    await putFile('/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/u/s/other.toml', Buffer.from('b'), {
       overwrite: false,
     });
 
     expect(received).toEqual([
       {
-        volumePath: '/Volumes/my_cat/cap_evals/benchmark_sessions/_tasks_staging/u/s/task.toml',
+        volumePath: '/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/u/s/task.toml',
         overwrite: true,
       },
       {
-        volumePath: '/Volumes/my_cat/cap_evals/benchmark_sessions/_tasks_staging/u/s/other.toml',
+        volumePath: '/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/u/s/other.toml',
         overwrite: false,
       },
     ]);

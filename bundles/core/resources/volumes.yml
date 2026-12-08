@@ -21,16 +21,26 @@ resources:
             - READ_VOLUME
     # Customer example sessions for deriving eval tasks (S2, S6b). cap-ci owns it (deploying bundles/core) and the installing admin
     # holds MANAGE on the catalog. Grants are managed authoritatively in infra/terraform/workspace/eval_results.tf (not inline here,
-    # because a DAB grants: list revokes principals it does not list): cap-eval holds READ_VOLUME + WRITE_VOLUME, and
-    # local.approvers_group holds WRITE_VOLUME only for OBO staging uploads. Removing the inline grants block on upgrade plans a
-    # state-only delete in bundles/core — nothing is revoked. Never granted to cap-trial, eval_readers, session_reviewers, or
-    # transcript_readers.
+    # because a DAB grants: list revokes principals it does not list): cap-eval holds READ_VOLUME + WRITE_VOLUME only. Approver OBO
+    # uploads stage in cap_evals.upload_inbox instead, so approvers hold zero grants on benchmark_sessions. Never granted to cap-admin,
+    # cap-trial, eval_readers, session_reviewers, or transcript_readers.
     benchmark_sessions:
       catalog_name: ${var.catalog}
       schema_name: ${resources.schemas.cap_evals_schema.name}
       name: benchmark_sessions
       volume_type: MANAGED
-      comment: Normalized ATIF example sessions and generated benchmark drafts (credential-redacted; catalog admins, cap-eval, and approver staging uploads only).
+      comment: Normalized ATIF example sessions, generated benchmark drafts, proof reports, and value-suite artifacts (credential-redacted; catalog admins and cap-eval only).
+    # Ephemeral staging inbox for cap-admin approver OBO uploads (_staging, _tasks_staging, _skills_staging). Separated from
+    # benchmark_sessions because UC Files API PUT (?overwrite=true) requires READ_VOLUME + WRITE_VOLUME, while stored trajectories and
+    # exports in benchmark_sessions must stay unreadable to approvers. Grants are managed authoritatively in
+    # infra/terraform/workspace/eval_results.tf (not inline here): cap-eval and local.approvers_group hold READ_VOLUME + WRITE_VOLUME;
+    # zero grants to cap-admin's SP, cap-trial, eval_readers, reviewers, or transcript_readers.
+    upload_inbox:
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.cap_evals_schema.name}
+      name: upload_inbox
+      volume_type: MANAGED
+      comment: Ephemeral staging inbox for approver OBO uploads (_staging, _tasks_staging, _skills_staging; consumed and deleted by cap-eval Jobs and 24h retention).
     # Governed offline MCP replay cassettes (Release Y MCP replay, 30-day retention). Cassettes live outside adopted task folders and are
     # referenced by SHA-256 hash from task.toml, extracted/redacted/secret-scanned by evals/harbor/cap_harbor/mcp_extract.py, and
     # swept on a 30-day clock by cap-benchmark-retention (session_intake.py --cassettes-volume). Grants are managed authoritatively in

@@ -1609,3 +1609,98 @@ def test_proven_uploaded_task_with_proof_id_adopts_into_gating_suite_and_rejects
             code_dir=str(HARBOR_ROOT),
         )
     assert not staged_bad.exists()
+
+
+def test_import_task_separate_upload_inbox_and_benchmark_sessions_proofs(tmp_path: Path) -> None:
+    """When staging_volume (upload_inbox) is passed, import_task reads & deletes _tasks_staging/ from
+    upload_inbox ONLY (ignoring benchmark_sessions/_tasks_staging), while reading _uploaded_proofs/
+    strictly from sessions_volume (benchmark_sessions)."""
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "benchmark_sessions"
+    inbox_vol = tmp_path / "upload_inbox"
+    for d in (inputs_vol, changes_vol, sessions_vol, inbox_vol):
+        d.mkdir()
+
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+    files = _standard_task_files("custom/inbox-proven")
+
+    # Stage task ONLY in inbox_vol; put proof report ONLY in sessions_vol/_uploaded_proofs/
+    staged_inbox, uh, sid, manifest = _stage_task(inbox_vol, tag="inbox-1", files=files)
+    proof_dir = sessions_vol / "_uploaded_proofs" / "proof-inbox-1"
+    proof_dir.mkdir(parents=True)
+    (proof_dir / "report.json").write_text(
+        json.dumps({
+            "source": "uploaded_task",
+            "mode": "prove_uploaded",
+            "proof_id": "proof-inbox-1",
+            "status": "passed",
+            "static_issues": [],
+            "lint_errors": [],
+            "files_manifest": manifest,
+            "proof": {"passed": True, "good": {"reward": 1.0}, "nop": {"reward": 0.0}, "errors": []},
+        }),
+        encoding="utf-8",
+    )
+
+    res = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="import-inbox-proven",
+        base_release=base_release,
+        installed_digest=installed_digest,
+        note="Import from upload_inbox with proof in benchmark_sessions",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": uh,
+            "staging_id": sid,
+            "task_repo": "custom",
+            "task_slug": "inbox-proven",
+            "files_manifest": manifest,
+            "proof_id": "proof-inbox-1",
+            "suite_name": "own-work",
+            "work_type": "python_debugging",
+            "margin": 0.12,
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+        staging_volume=inbox_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+    assert res["ok"] is True
+    assert res["solvability_checked"] is True
+    assert res["proof_status"] == "proven"
+    assert not staged_inbox.exists()
+
+    # Refusal check: a task staged ONLY in sessions_vol/_tasks_staging MUST NOT be read when staging_volume=inbox_vol
+    staged_wrong, uh2, sid2, manifest2 = _stage_task(sessions_vol, tag="wrong-vol", files=files)
+    with pytest.raises(ValueError, match="staged_task_dir"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="refuse-wrong-vol",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="Should not read benchmark_sessions/_tasks_staging when staging_volume is upload_inbox",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh2,
+                "staging_id": sid2,
+                "task_repo": "custom",
+                "task_slug": "wrong-vol",
+                "files_manifest": manifest2,
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            staging_volume=inbox_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert staged_wrong.exists()  # untouched in sessions_vol

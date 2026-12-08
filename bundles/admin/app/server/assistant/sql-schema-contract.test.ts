@@ -762,7 +762,7 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
     files: [{ relPath: 'SKILL.md', bytes: Buffer.byteLength(sampleMd, 'utf8'), sha256: sampleSha, content: sampleMd }],
     filesManifest: { 'SKILL.md': sampleSha },
     totalBytes: Buffer.byteLength(sampleMd, 'utf8'),
-    volumePrefix: `/Volumes/${TEST_CATALOG}/cap_evals/benchmark_sessions/_skills_staging/${stagingUserHashOf('alice@example.com')}/stg-0123456789abcdef01234567`,
+    volumePrefix: `/Volumes/${TEST_CATALOG}/cap_evals/upload_inbox/_skills_staging/${stagingUserHashOf('alice@example.com')}/stg-0123456789abcdef01234567`,
   });
 
   return {
@@ -1006,6 +1006,7 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
 
   it('parses real UC volume declarations from bundles/core/resources/volumes.yml and ops/bootstrap.py', () => {
     expect(declaredVolumes.has('cap_evals/benchmark_sessions')).toBe(true);
+    expect(declaredVolumes.has('cap_evals/upload_inbox')).toBe(true);
     expect(declaredVolumes.has('cap_evals/harbor_runs')).toBe(true);
     expect(declaredVolumes.has('cap_evals/evals_code')).toBe(true);
     expect(declaredVolumes.has('cap_ops/releases')).toBe(true);
