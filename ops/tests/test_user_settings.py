@@ -71,10 +71,11 @@ def test_a_new_machine_gets_the_kits_keys_and_says_so_once(tmp_path):
     d = Dev(tmp_path)
     out = d.run("apply")
     assert d.claude_json() == {"env": KIT_ENV, "disableBundledSkills": True}
-    assert d.codex_toml() == {"analytics": {"enabled": False}, "feedback": {"enabled": False}}
+    assert d.codex_toml() == {"analytics": {"enabled": False}, "feedback": {"enabled": False}, "features": {"plugins": False}}
     assert len(out) == 2 and out[0].startswith("added to ~/.claude/settings.json") and out[1].startswith("added to ~/.codex/config.toml")
+    assert "[features] plugins = false" in out[1]
     assert d.run("apply") == []   # nothing more to add: no second message, no duplicate table
-    assert d.codex.read_text().count("[analytics]") == 1
+    assert d.codex.read_text().count("[analytics]") == 1 and d.codex.read_text().count("[features]") == 1
     assert d.run("revert") and not d.claude.exists() and not d.codex.exists() and not d.record.exists()
 
 
@@ -112,6 +113,102 @@ def test_any_definition_of_the_table_is_the_users_and_the_file_stays_valid_toml(
     assert d.codex.read_text().count("[analytics]") == 0 or "[analytics]" in defined
     d.run("revert")
     assert d.codex.read_text() == defined
+
+
+def test_a_users_own_features_table_gets_one_marked_plugins_line_and_uninstall_removes_only_it(tmp_path):
+    d = Dev(tmp_path)
+    mine = UG_CODEX_CONFIG + "\n[features]\nweb_search_request = true  # mine\nunified_exec = false\n"
+    d.write(d.codex, mine)
+    out = d.run("apply")
+    toml = d.codex_toml()   # one [features] table, still valid TOML
+    assert toml["features"] == {"web_search_request": True, "unified_exec": False, "plugins": False}
+    assert d.codex.read_text().count("[features]") == 1
+    assert any("features.plugins = false (in your [features] table)" in line for line in out)
+    assert d.run("apply") == []   # recorded: never a second line
+    assert d.codex.read_text().count("plugins = false") == 1
+    out = d.run("revert")
+    assert d.codex.read_text() == mine
+    assert any("removed from ~/.codex/config.toml" in line and "features.plugins" in line for line in out)
+
+
+def test_a_plugins_line_the_user_changed_since_stays_at_uninstall(tmp_path):
+    d = Dev(tmp_path)
+    d.write(d.codex, UG_CODEX_CONFIG + "\n[features]\nunified_exec = false\n")
+    d.run("apply")
+    text = d.codex.read_text()
+    line = next(x for x in text.splitlines() if x.startswith("plugins = false"))
+    d.write(d.codex, text.replace(line, "plugins = true"))   # the developer turned plugins back on
+    out = d.run("revert")
+    assert d.codex_toml()["features"] == {"unified_exec": False, "plugins": True}
+    assert any(x.startswith("left, because they changed") and "features.plugins" in x for x in out)
+
+
+@pytest.mark.parametrize("defined, kept", [
+    (UG_CODEX_CONFIG + "\n[features]\nplugins = true\n", "features.plugins"),                       # the user's own value
+    (UG_CODEX_CONFIG + '\n[features]\n"plugins" = true\n', "features.plugins"),                     # a quoted key
+    ("features.plugins = true\n" + UG_CODEX_CONFIG, "features (not a plain [features] table)"),     # a dotted top-level key
+    ("features = { unified_exec = true }\n" + UG_CODEX_CONFIG, "features (not a plain [features] table)"),   # an inline table
+    (UG_CODEX_CONFIG + "\n[features.extra]\nx = 1\n", "features (not a plain [features] table)"),  # a sub-table only
+    (UG_CODEX_CONFIG + "\n[features.plugins]\nx = 1\n\n[features]\nunified_exec = true\n", "features.plugins"),   # plugins as a sub-table
+    (UG_CODEX_CONFIG + "\n[features]\nunified_exec = true\n\n[features.plugins.y]\nz = 1\n", "features.plugins"),  # one under it
+])
+def test_features_defined_any_other_way_stay_the_users_and_the_file_stays_valid_toml(tmp_path, defined, kept):
+    d = Dev(tmp_path)
+    d.write(d.codex, defined)
+    out = d.run("apply")
+    d.codex_toml()   # parses: the kit never adds a second definition of features
+    assert any(x.startswith("left your own " + kept) and "features.plugins = false" in x for x in out)
+    assert "plugins = false" not in d.codex.read_text()
+    d.run("revert")
+    assert d.codex.read_text() == defined
+
+
+def plugins_turned_off(lines: list[str]) -> bool:
+    """install.sh's plugins_turned_off, run with bash on the script's real output: whether an update shows the one-time notice."""
+    m = re.search(r"^plugins_turned_off\(\) \{.*\}$", INSTALL_SH.read_text(encoding="utf-8"), re.M)
+    assert m is not None, "plugins_turned_off() not found in clients/install.sh"
+    res = subprocess.run(["/bin/bash", "-c", m.group(0) + '\nplugins_turned_off "$1"', "_", "\n".join(lines)], capture_output=True, timeout=30)
+    return res.returncode == 0
+
+
+def test_the_update_notice_fires_only_when_the_kit_turned_plugins_off(tmp_path):
+    """The updater shows a one-time notice (notify_once codex_plugins) only when this run added features.plugins = false."""
+    def dev(name: str) -> Dev:
+        (tmp_path / name).mkdir()
+        return Dev(tmp_path / name)
+    new = dev("new")
+    first = new.run("apply")
+    assert plugins_turned_off(first)
+    assert not plugins_turned_off(new.run("apply"))   # the next update adds nothing, so no notice
+    own_table = dev("own-table")
+    own_table.write(own_table.codex, "[features]\nunified_exec = false\n")
+    assert plugins_turned_off(own_table.run("apply"))
+    own_value = dev("own-value")
+    own_value.write(own_value.codex, "[features]\nplugins = true\n")
+    out = own_value.run("apply")
+    assert any(x.startswith("added to ~/.codex/config.toml") for x in out)   # [analytics] and [feedback] still added
+    assert not plugins_turned_off(out)   # the user's own plugins = true: no notice
+    unreadable = dev("unreadable")
+    codex = unreadable.home / ".local" / "bin" / "codex"
+    codex.parent.mkdir(parents=True)
+    (unreadable.home / ".local" / "state" / "cap-kit").mkdir(parents=True)
+    codex.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I -c "import os,sys,tomllib; tomllib.load(open(os.path.join(os.environ[\'CODEX_HOME\'], \'config.toml\'), \'rb\'))"\n')
+    codex.chmod(0o755)
+    unreadable.write(unreadable.codex, "model = \n")
+    out = unreadable.run("apply")
+    assert any("features.plugins = false" in x for x in out)   # the "left ... as it is" line names what the kit would add
+    assert not plugins_turned_off(out)
+
+
+def test_a_features_header_inside_a_multi_line_value_is_not_the_table(tmp_path):
+    d = Dev(tmp_path)
+    tricky = 'note = """\n[features]\nplugins = true\n"""\n' + UG_CODEX_CONFIG
+    d.write(d.codex, tricky)
+    d.run("apply")
+    toml = d.codex_toml()
+    assert toml["features"] == {"plugins": False} and toml["note"].startswith("[features]")
+    d.run("revert")
+    assert d.codex.read_text() == tricky
 
 
 def test_a_key_named_like_the_table_inside_another_table_is_not_the_top_level_one(tmp_path):

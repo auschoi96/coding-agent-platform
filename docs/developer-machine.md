@@ -85,16 +85,18 @@ set yourself); it says what it added:
 | | `env` `DISABLE_AUTOUPDATER=1` | Claude Code's own auto-update off, so it stays at your admin's version. |
 | | `disableBundledSkills: true` | Claude Code's bundled skills off, so they don't crowd out the skills your admin rolls out. |
 | `~/.codex/config.toml` | `[analytics]` and `[feedback]`, each `enabled = false` (marked with a comment) | Codex's analytics and feedback settings, set to off. No difference in Codex's outside connections was seen from them in a short session (below). |
+| | `features.plugins = false`: a `[features]` table of the kit's own, or, when you have a `[features]` table, one marked line in it | Codex's plugins off (its curated plugin marketplace). In a short session this is what stopped Codex's connections to `github.com` and `chatgpt.com` (below). It also turns off any plugin you installed: set it back to `true` to keep them. When the updater adds it to a machine already set up, a desktop notice says so once. |
 
 They're yours to change: the installer adds them at install (and once if the kit's list changes), not on every update. `--uninstall`
 removes each one it added, unless you've changed it since. A Codex table you already have (`[analytics]`, `analytics.enabled = ...`)
-stays as it is. Without MDM there's no equivalent for the rest of the standard tier (no bypass mode, the credential-file denies, managed
-hooks only, the MCP allowlist, Codex's sandbox limits and plugin-source restriction).
+stays as it is, and so does a `plugins` key you already set in `[features]` (or `features` written another way, which the kit leaves).
+Without MDM there's no equivalent for the rest of the standard tier (no bypass mode, the credential-file denies, managed hooks only, the
+MCP allowlist, Codex's sandbox limits and plugin-source restriction).
 
-What the Codex keys don't do, as tested: a short Codex session connected to `github.com` and `chatgpt.com` with or without them.
-Turning Codex's plugins off (`features.plugins = false`, which the kit doesn't set) stopped both. With MDM, the kit's machine-wide
-Codex file also restricts plugin sources, and with it in place the `github.com` connection stopped; that restriction can only be set
-machine-wide, so without MDM the connection stays.
+What the Codex keys do, as tested (Codex 0.166.0, a short session, the model API replaced by a local stand-in): with none of them, Codex
+connected to `github.com`, `api.github.com` and `chatgpt.com`; `[analytics]` and `[feedback]` alone made no difference; with the
+installer's `features.plugins = false`, in a new file or in your own `[features]` table, it connected to none of them. With MDM, the
+kit's machine-wide Codex file also restricts plugin sources, a setting Codex takes only from machine-wide files.
 
 ## The background updater (without MDM)
 | | |

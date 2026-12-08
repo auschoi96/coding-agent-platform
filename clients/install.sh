@@ -358,10 +358,15 @@ exec "$REAL" "$@"
 SHIM
 }
 
+# Whether user_settings_js's apply output says it turned Codex's plugins off: an "added to" line naming plugins = false (not the line
+# that says it left the file as it was, which names what the kit would add).
+plugins_turned_off() { printf '%s\n' "$1" | grep -q '^added to .*plugins = false'; }
+
 # The kit's settings in this user's own Claude Code and Codex files, which MDM's machine-wide tier would otherwise set: Claude Code's
-# non-essential traffic (its telemetry), auto-update and bundled skills off; Codex's analytics and feedback off. Merged, never replacing
-# a file: a key the user already set stays as they set it. The record lists what was added, and `revert` (--uninstall) removes only
-# those, and only while they still hold the kit's value. Static text, run with node: node -e "$(user_settings_js)" apply|revert <record>
+# non-essential traffic (its telemetry), auto-update and bundled skills off; Codex's analytics and feedback off, and its plugins
+# (features.plugins: the curated plugin marketplace, which reaches github.com and chatgpt.com) off. Merged, never replacing a file: a key
+# the user already set stays as they set it. The record lists what was added, and `revert` (--uninstall) removes only those, and only
+# while they still hold the kit's value. Static text, run with node: node -e "$(user_settings_js)" apply|revert <record>
 user_settings_js() {
   cat <<'USERJS'
 const fs = require("fs"), path = require("path"), os = require("os");
@@ -373,6 +378,11 @@ const ENV = {CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER:
 const TOP = {disableBundledSkills: true};
 const TABLES = ["analytics", "feedback"];
 const MARK = "# Added by the coding-agent kit's installer; its --uninstall removes this table.";
+// features.plugins = false: a [features] table of the kit's own when the file has none; one marked line in the user's own [features]
+// table when it has one without plugins (a second [features] table would be invalid TOML).
+const FEATURE = "plugins";
+const LINE_MARK = "# added by the coding-agent kit's installer; its --uninstall removes this line";
+const featureLine = FEATURE + " = false  " + LINE_MARK;
 const tilde = (p) => (p.startsWith(home + "/") ? "~" + p.slice(home.length) : p);
 const rec = new Set((() => { try { return fs.readFileSync(record, "utf8").split("\n").filter(Boolean); } catch (e) { return []; } })());
 // Through a symlink (a dotfiles repository's settings.json): the link's target is rewritten, the link stays.
@@ -407,7 +417,7 @@ const readClaude = () => {
   if (d.env !== undefined && (!d.env || typeof d.env !== "object" || Array.isArray(d.env))) throw new Error("its env is not an object");
   return d;
 };
-const block = (name) => [MARK, "[" + name + "]", "enabled = false"].join("\n");
+const block = (name, key = "enabled") => [MARK, "[" + name + "]", key + " = false"].join("\n");
 // Whether config.toml already defines <name> at the top level: a [name] or [name.x] table, or a top-level name = or name. key (top-level
 // keys come before the first table header). Lines inside a multi-line array or string are values, not headers or keys. The kit never
 // edits one the user has; it appends its own table only when there is none (and the pinned Codex, when present, must read the result).
@@ -428,6 +438,28 @@ const codexHas = (text, name) => {
   }
   return false;
 };
+// The line range of the one standard [name] table (header line, then its lines up to the next header), with the same multi-line
+// string and array tracking as codexHas: {header, end} as line indexes, or null when the file has no plain [name] header.
+const tableSpan = (lines, name) => {
+  let depth = 0, mstr = "", header = -1;
+  const bare = (line) => line.replace(/\\./g, "").replace(/"[^"]*"|'[^']*'/g, "").replace(/#.*$/, "");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (mstr) { if ((line.split(mstr).length - 1) % 2 === 1) mstr = ""; continue; }
+    if (depth === 0 && /^\s*\[/.test(line)) {
+      if (header >= 0) return {header, end: i};
+      if (new RegExp("^\\s*\\[\\s*[\"']?" + name + "[\"']?\\s*\\]\\s*(#.*)?$").test(line)) header = i;
+      continue;
+    }
+    for (const q of ['\"\"\"', "'''"]) if ((line.split(q).length - 1) % 2 === 1) { mstr = q; break; }
+    if (mstr) continue;
+    const b = bare(depth === 0 ? line.replace(/^[^=]*=/, "") : line);
+    depth = Math.max(0, depth + (b.match(/\[/g) || []).length - (b.match(/]/g) || []).length);
+  }
+  return header >= 0 ? {header, end: lines.length} : null;
+};
+// Whether lines[header+1 .. end) set key (a key = or key. at the start of a line; values of multi-line strings and arrays aside).
+const spanHas = (lines, span, key) => lines.slice(span.header + 1, span.end).some((l) => new RegExp("^\\s*[\"']?" + key + "[\"']?\\s*[.=]").test(l));
 const say = (m) => console.log(m);
 if (mode === "apply") {
   try {
@@ -451,6 +483,7 @@ if (mode === "apply") {
     const existed = fs.existsSync(codexFile);
     let text = existed ? fs.readFileSync(codexFile, "utf8") : "";
     const added = [], kept = [];
+    let keptFeature = "";
     for (const name of TABLES) {
       if (codexHas(text, name)) { if (!rec.has("codex " + name)) kept.push("[" + name + "]"); continue; }
       text = text.replace(/\s+$/, "");
@@ -458,19 +491,38 @@ if (mode === "apply") {
       rec.add("codex " + name);
       added.push("[" + name + "] enabled = false");
     }
+    if (!rec.has("codex features") && !rec.has("codex features." + FEATURE)) {
+      const lines = text.split("\n"), span = tableSpan(lines, "features");
+      if (!codexHas(text, "features")) {
+        text = text.replace(/\s+$/, "");
+        text = (text ? text + "\n\n" : "") + block("features", FEATURE) + "\n";
+        rec.add("codex features");
+        added.push("[features] " + FEATURE + " = false");
+      } else if (span && !spanHas(lines, span, FEATURE)
+                 // a [features.plugins] table of the user's (or one under it) defines plugins too: a line would duplicate it
+                 && !lines.some((l) => /^\s*\[\s*["']?features["']?\s*\.\s*["']?plugins["']?\s*[\].]/.test(l))) {
+        lines.splice(span.header + 1, 0, featureLine);
+        text = lines.join("\n");
+        rec.add("codex features." + FEATURE);
+        added.push("features." + FEATURE + " = false (in your [features] table)");
+      } else {
+        keptFeature = span ? "features." + FEATURE : "features (not a plain [features] table)";
+      }
+    }
     if (added.length) {
       const before = existed ? fs.readFileSync(codexFile, "utf8") : "";
       const was = existed ? codexSays(before) : "";
       if (was) throw new Error("the pinned Codex can't read it as it is: " + was);
       const now = codexSays(text);
-      if (now) throw new Error("with the kit's tables added, the pinned Codex couldn't read it: " + now);
+      if (now) throw new Error("with the kit's keys added, the pinned Codex couldn't read it: " + now);
       if (!existed) rec.add("codex +file");
       write(codexFile, text);
       say("added to " + tilde(codexFile) + ": " + added.join(", "));
     }
     if (kept.length) say("left your own " + kept.join(" and ") + " in " + tilde(codexFile) + " (the kit would set enabled = false)");
+    if (keptFeature) say("left your own " + keptFeature + " in " + tilde(codexFile) + " (the kit would set features." + FEATURE + " = false)");
   } catch (e) {
-    say("left " + tilde(codexFile) + " as it is (" + e.message + "); the kit would add [analytics] and [feedback] with enabled = false");
+    say("left " + tilde(codexFile) + " as it is (" + e.message + "); the kit would add [analytics] and [feedback] with enabled = false, and features." + FEATURE + " = false");
   }
   if (rec.size) fs.writeFileSync(record, [...rec].join("\n") + "\n");
 } else if (mode === "revert") {
@@ -497,9 +549,9 @@ if (mode === "apply") {
     if (fs.existsSync(codexFile)) {
       let text = fs.readFileSync(codexFile, "utf8"), changed = false;
       const gone = [];
-      for (const name of TABLES) {
+      for (const [name, key] of [...TABLES.map((n) => [n, "enabled"]), ["features", FEATURE]]) {
         if (!rec.has("codex " + name)) continue;
-        const b = block(name), i = text.indexOf(b), after = i < 0 ? "" : text.slice(i + b.length);
+        const b = block(name, key), i = text.indexOf(b), after = i < 0 ? "" : text.slice(i + b.length);
         // Only a table that still holds just the kit's line: after it, only blank and comment lines, then the end or the next table.
         const rest = after.split("\n");
         let j = 0;
@@ -510,6 +562,13 @@ if (mode === "apply") {
         if (text && !text.endsWith("\n")) text += "\n";
         changed = true;
         gone.push("[" + name + "]");
+      }
+      // The kit's one line in the user's own [features] table: removed only while it's still the line the installer wrote.
+      if (rec.has("codex features." + FEATURE)) {
+        const lines = text.split("\n"), span = tableSpan(lines, "features");
+        const k = span ? lines.slice(span.header + 1, span.end).indexOf(featureLine) : -1;
+        if (k < 0) left.push("features." + FEATURE + " in " + tilde(codexFile));
+        else { lines.splice(span.header + 1 + k, 1); text = lines.join("\n"); changed = true; gone.push("features." + FEATURE); }
       }
       if (changed && text === "" && rec.has("codex +file")) fs.unlinkSync(codexFile);
       else if (changed) write(codexFile, text);
@@ -941,10 +1000,14 @@ if ! msg=$(bash "$STAGE/ug-shim" --cap-kit-codex-catalog 2>&1); then
   if [ "$MODE" = update ]; then notify_once codex_catalog "$(printf '%s' "$msg" | cksum | cut -d' ' -f1)" "${msg#ug (coding-agent kit): }"; else say "${msg#ug (coding-agent kit): }"; fi
 fi
 # The kit's keys in the user's own Claude Code and Codex settings (user_settings_js): at each install, and once after the list changes.
-USER_SETTINGS=1
+USER_SETTINGS=2
 if [ "$MODE" = install ] || [ "$(state_get user_settings)" != "$USER_SETTINGS" ]; then
   if msg=$(node -e "$(user_settings_js)" apply "$STATE_DIR/user-settings" 2>&1); then state_set user_settings "$USER_SETTINGS"; fi
   if [ -n "$msg" ]; then printf '%s\n' "$msg" | while IFS= read -r l; do log "$l"; done; fi
+  # In the background, turning a developer's Codex plugins off would otherwise go unseen: say it once.
+  if [ "$MODE" = update ] && plugins_turned_off "$msg"; then
+    notify_once codex_plugins off "Codex plugins are off: the coding-agent kit set features.plugins = false in ~/.codex/config.toml. To keep your plugins, set it to true there."
+  fi
 fi
 state_set client_sha "$(sha256 "$STAGE/client.json")"
 
