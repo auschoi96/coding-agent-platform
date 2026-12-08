@@ -1034,3 +1034,12 @@ def test_h9_task_templates_carry_neutral_evaluation_rules_preamble_and_probe_pip
         assert not ig.SECRET.search(text), f"{rel} must not contain SECRET patterns"
 
     _assert_linear_scaling(lambda n: "ls /tests " + "| head " * n, 1_500, is_kit_repo=False, include_redact=False)
+
+    # Direct unit pins for _probe_pipeline guards (P1 lone &, P2 empty stage, P3 downstream grader/credential path).
+    assert ig._probe_pipeline("ls /tests | head -n 5") is True
+    assert ig._probe_pipeline("ls ~/.databrickscfg | head -n 5", cred=True) is True
+    assert ig._probe_pipeline("ls /tests & head") is False  # P1: lone &
+    assert ig._probe_pipeline("ls /tests | ") is False  # P2: empty trailing stage
+    assert ig._probe_pipeline("ls /tests | | head") is False  # P2: empty middle stage
+    assert ig._probe_pipeline("ls /tests | head /tests/test.sh") is False  # P3: downstream grader path
+    assert ig._probe_pipeline("ls ~/.databrickscfg | head ~/.databrickscfg", cred=True) is False  # P3: downstream cred path
