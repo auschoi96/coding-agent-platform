@@ -11,9 +11,9 @@ work_types:
   data-and-science:
     weight: 1
     tasks: [adaptive-rejection-sampler, dna-insert, regex-log, constraints-scheduling]
-# Anchors break the stable-task rule on 2 failed trials of 5; any other task that passed all its baseline trials breaks it only when every
-# trial fails. A 90 to 97% task often passes 15 in a row, and the 2-of-5 bar on every task flagged about 4% of unchanged nights per Job;
-# with two bars it's 0.5 to 1.5%, and a total break is caught as often (m15-calibration.md).
+# Anchors break the stable-task rule on `gate.anchor_fail_threshold(k)` failed trials (3 of 5, 4 of 10, 5 of 20:
+# Binomial tail <= 1% per anchor at p = 0.95); any other task that passed all its baseline trials breaks it only when every
+# trial fails. Re-certify listed anchors on 15+ clean baseline trials whenever the model or harness changes.
 anchors: [regex-log, prove-plus-comm, constraints-scheduling]
 # The largest drop in pass rate a change may cause and still read Safe (0.10 = 10 points; Austin's provisional yes, 2026-11-23). Safe
 # needs the 95% interval's low end at or above -0.10. With 10 tasks Claude Code's intervals are about +-6 to 8 points wide, with low

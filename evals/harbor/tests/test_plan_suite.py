@@ -131,17 +131,26 @@ def test_g6_null_false_better_wl93_n16():
 
 
 def test_g8_and_g9_guard_anchors_conditioned_5_of_5():
-    """G8: U(0.95, 1) conditioned on 5/5, d=0.15, detect=0.80 -> a=8 exact, detection ~ 80.6% (+/-2.5%), FA ~ 4.7% (+/-1%).
-    G9: same, d=0.10, detect=0.80 -> a in 15..16."""
+    """H6-aligned guard sizing: with scaled anchor_fail_threshold(k) (3/5 at k=5, 5/20 at k=20),
+    U(0.95, 1) conditioned on 5/5 at d=0.15, detect=0.80 yields a=45 (FA ~ 1.0%) at k=5 and a=10 (FA ~ 0.18%) at k=20;
+    at d=0.10, k=5 requires more anchors while staying well under max_false_alarm=0.05."""
     g8 = ps.plan_guard(drop=0.15, detect=0.80, max_false_alarm=0.05, k=5, pool_mixture=ps.POOL_WL93)
-    assert g8["a"] == 8
-    assert abs(g8["detection_at_a"] - 0.806) <= 0.025
-    assert abs(g8["false_alarm_at_a"] - 0.047) <= 0.010
+    assert g8["a"] == 45
+    assert abs(g8["detection_at_a"] - 0.802) <= 0.025
+    assert g8["false_alarm_at_a"] <= 0.02
+
+    g8_k20 = ps.plan_guard(drop=0.15, detect=0.80, max_false_alarm=0.05, k=20, pool_mixture=ps.POOL_WL93)
+    assert g8_k20["a"] == 10
+    assert abs(g8_k20["detection_at_a"] - 0.820) <= 0.025
+    assert g8_k20["false_alarm_at_a"] <= 0.01
 
     g9 = ps.plan_guard(drop=0.10, detect=0.80, max_false_alarm=0.05, k=5, pool_mixture=ps.POOL_WL93)
-    assert g9["a"] in (15, 16)
-    # Trade-off warning emitted when false alarm exceeds max_false_alarm, never silently cutting a!
-    assert any("trade-off" in w for w in g9["warnings"])
+    assert g9["a"] > g8["a"]
+    assert g9["detection_at_a"] >= 0.80
+    # When max_false_alarm is tighter than false_alarm_at_a, trade-off warning is emitted and a is never silently cut.
+    g9_tight = ps.plan_guard(drop=0.10, detect=0.80, max_false_alarm=0.005, k=5, pool_mixture=ps.POOL_WL93)
+    assert g9_tight["a"] == g9["a"]
+    assert any("trade-off" in w for w in g9_tight["warnings"])
 
 
 def test_g10_and_g11_safe_null_random_16_full_ladder():

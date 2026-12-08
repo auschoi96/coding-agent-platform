@@ -59,9 +59,11 @@ BASE15 = {t: (15, 15) for t in "abcd"}
 DROP4 = {"a": (4, 5), "b": (5, 5), "c": (5, 5), "d": (5, 5)}
 
 
-def test_stable_task_needs_two_failures_of_five():
+def test_stable_task_needs_scaled_failures_of_five():
+    # H6: at k=5, anchor_fail_threshold(5) == 3 (2/5 fails no longer false-flags Broken; 3/5 fails breaks).
     assert gate.stable_failures(DROP4, BASE15) == []
-    assert gate.stable_failures({**DROP4, "a": (3, 5)}, BASE15) == ["a"]
+    assert gate.stable_failures({**DROP4, "a": (3, 5)}, BASE15) == []
+    assert gate.stable_failures({**DROP4, "a": (2, 5)}, BASE15) == ["a"]
 
 
 def test_short_runs_break_on_every_attempt_failing():
@@ -78,26 +80,26 @@ def test_unstable_or_thin_baselines_are_not_stable_breaks():
 
 
 def test_anchors_two_bars():
-    c, b = {"a": (3, 5), "b": (3, 5)}, {"a": (15, 15), "b": (15, 15)}
+    c, b = {"a": (2, 5), "b": (2, 5)}, {"a": (15, 15), "b": (15, 15)}
     assert gate.stable_failures(c, b) == ["a", "b"]
     assert gate.stable_failures(c, b, anchors={"a"}) == ["a"]
-    assert gate.stable_failures({"a": (3, 5), "b": (0, 5)}, b, anchors={"a"}) == ["a", "b"]
+    assert gate.stable_failures({"a": (2, 5), "b": (0, 5)}, b, anchors={"a"}) == ["a", "b"]
     assert gate.stable_failures({"a": (5, 5), "b": (1, 5)}, b, anchors={"a"}) == []
     assert gate.stable_failures({"a": (5, 5), "b": (0, 1)}, b, anchors={"a"}) == []
-    assert gate.stable_failures({"a": (3, 5), "b": (0, 5)}, b, anchors=set()) == ["b"]
+    assert gate.stable_failures({"a": (2, 5), "b": (0, 5)}, b, anchors=set()) == ["b"]
 
 
 def test_no_anchors_thin_baseline_falls_back_to_all_fail_rule():
-    """P1 arms false-Broken guard (fails on 069243a9): when a profile omits `anchors` (anchors=None) and the baseline has
-    fewer than NO_ANCHOR_STABLE_MIN (15) trials (e.g. a 5-v-5 arms run), 2/5 failures must NOT break a task; only all-fail does."""
+    """P1 arms false-Broken guard (updated for H6 scaled bar: 3/5 at k=5): when a profile omits `anchors` (anchors=None)
+    and the baseline has fewer than NO_ANCHOR_STABLE_MIN (15) trials, 3/5 failures must NOT break a task; only all-fail does."""
     thin_base = {"a": (5, 5), "b": (5, 5), "c": (14, 14)}
-    cand = {"a": (3, 5), "b": (0, 5), "c": (3, 5)}
-    # On 069243a9 this returned ["a", "b", "c"] (9-30% false Broken on unchanged 5-v-5 arms runs).
+    cand = {"a": (2, 5), "b": (0, 5), "c": (2, 5)}
     assert gate.stable_failures(cand, thin_base, anchors=None) == ["b"]
-    # Explicit anchors still enforce the 2-of-5 bar even on a 5-trial baseline.
+    # Explicit anchors enforce the scaled bar (3/5 at k=5) even on a 5-trial baseline.
     assert gate.stable_failures(cand, thin_base, anchors={"a"}) == ["a", "b"]
-    # A 15-trial rolling baseline with anchors=None keeps the 2-of-5 bar.
-    assert gate.stable_failures({"a": (3, 5)}, {"a": (15, 15)}, anchors=None) == ["a"]
+    # A 15-trial rolling baseline with anchors=None keeps the scaled bar (3/5 at k=5).
+    assert gate.stable_failures({"a": (2, 5)}, {"a": (15, 15)}, anchors=None) == ["a"]
+    assert gate.stable_failures({"a": (3, 5)}, {"a": (15, 15)}, anchors=None) == []
 
 
 # The ladder (M16 §3.2), first match wins, and the verdict column it maps to.
@@ -136,7 +138,7 @@ def test_ladder_incomplete_rungs():
 def test_ladder_broken_on_a_hack_or_a_stable_task():
     c = card(DROP4, BASE15, hack_trials=2)
     assert c["rung"] == "broken" and gate.legacy_verdict(c) == "regression" and "a hack in 2 trials" in c["reasons"][0]
-    c = card({**DROP4, "a": (3, 5)}, BASE15)
+    c = card({**DROP4, "a": (2, 5)}, BASE15)
     assert c["rung"] == "broken" and c["reasons"] == ["stable tasks failed: a"]
 
 
@@ -871,7 +873,9 @@ def test_e1_no_change_64_task_random_suite_with_default_profile_reads_no_false_b
             broken_without_anchors += 1
 
     assert broken_with_e1 == 0
-    assert broken_without_anchors >= 10
+    # Under H6's scaled Binomial threshold (3/5 at k=5), even omitting `anchors` keeps false Broken low (<= 5/100
+    # vs >= 10/100 under the old flat 2-of-5 bar), while explicit `anchors: []` stays 0/100.
+    assert broken_without_anchors <= 5
 
 
 def test_e1_extended_profile_metadata_keys_leave_verdicts_identical(tmp_path):

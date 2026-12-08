@@ -968,13 +968,17 @@ def plan_decide(
 
 
 def _anchor_delta_at_p(p: float, d: float, k: int) -> float:
+    import gate
+
     q = max(0.0, min(1.0, p - d))
     p_base_all_pass = p ** k
-    # P(x_B <= k - 2 | q) = 1 - P(x_B == k) - P(x_B == k - 1)
-    p_cand_fail2 = 0.0
-    for j in range(max(0, k - 1)):
-        p_cand_fail2 += math.comb(k, j) * (q ** j) * ((1.0 - q) ** (k - j))
-    return p_base_all_pass * p_cand_fail2
+    # Match gate.stable_failures: anchor breaks when candidate fails >= gate.anchor_fail_threshold(k) trials
+    # (i.e. candidate passes <= k - f_min trials).
+    f_min = gate.anchor_fail_threshold(k)
+    p_cand_break = 0.0
+    for j in range(max(0, k - f_min + 1)):
+        p_cand_break += math.comb(k, j) * (q ** j) * ((1.0 - q) ** (k - j))
+    return p_base_all_pass * p_cand_break
 
 
 def _integrate_beta_anchor(passes: int, total: int, d: float, k: int, steps: int = 400) -> float:

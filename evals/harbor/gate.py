@@ -84,10 +84,15 @@ SIGNALS = ("variant", "labels", "mcp_servers", "initial_context_tokens", "agent_
 
 STABLE_MIN = 3
 STABLE_FAILS = 2
-# When a suite profile omits `anchors` (anchors is None), the 2-of-k stable-task bar requires at least 15 passing baseline trials
-# (3 nights of 5, matching m15-calibration.md). On a thinner baseline such as a 5-v-5 arms run, a task at p=0.85 passes 5/5 44% of the
-# time and fails >=2/5 16.5% of the time, falsely reading Broken 9-30% of the time across an 8-10 task suite; fall back to all-fail.
+# When a suite profile omits `anchors` (anchors is None), the scaled anchor bar requires at least 15 passing baseline trials
+# (3 nights of 5, matching m15-calibration.md). On a thinner baseline such as a 5-v-5 arms run, fall back to all-fail.
 NO_ANCHOR_STABLE_MIN = 15
+# H6 (E1.5): scale the anchor failure threshold with candidate trial count `n` so an unchanged certified anchor
+# (true pass rate p >= 1 - ANCHOR_NULL_FAIL_RATE = 0.95) false-flags at most ANCHOR_MAX_FALSE_ALARM (1%) per task
+# at any k (5, 10, 20, ...), rather than blowing up under a flat 2-of-k rule (~6% at k=5, ~25%+ at k=20).
+ANCHOR_NULL_FAIL_RATE = 0.05
+ANCHOR_MAX_FALSE_ALARM = 0.01
+ANCHOR_CERT_MIN = NO_ANCHOR_STABLE_MIN
 # On fewer than 5 differing tasks an interval wholly below 0 is Worse only for a drop of at least the margin, or BIG_DROP without one:
 # the replay of recorded calibrated nights (docs/evidence/m16-gate.md) put the interval below 0 on about 1 unchanged night in 100 when
 # the near-zero tasks dipped together. What it gives up: a drop smaller than the margin on fewer than 5 tasks reads Safe or
@@ -190,16 +195,66 @@ def interval(d: list[float]) -> dict:
             "mde": (t + Z_80) * se}
 
 
+def anchor_fail_threshold(
+    n: int,
+    *,
+    null_fail_rate: float = ANCHOR_NULL_FAIL_RATE,
+    alpha: float = ANCHOR_MAX_FALSE_ALARM,
+) -> int:
+    """Minimum candidate failures out of `n` valid trials required to flag an anchor/stable task as Broken.
+    Chooses the smallest `f >= STABLE_FAILS` (or `1` when `n <= 1`) such that P(Bin(n, null_fail_rate) >= f) <= alpha,
+    scaling with `n` (`n=1->1, 2->2, 3->2, 4..6->3, 8->3, 10->4, 15->4, 20->5, 30->6`) so A/A false Broken stays <= 1% per anchor."""
+    if n <= 1:
+        return 1
+    q = null_fail_rate
+    p = 1.0 - q
+    for f in range(STABLE_FAILS, n + 1):
+        tail = sum(comb(n, i) * (q ** i) * (p ** (n - i)) for i in range(f, n + 1))
+        if tail <= alpha:
+            return f
+    return n
+
+
+def evaluate_anchor_certification(
+    anchors: set[str] | None,
+    base: dict[str, tuple[int, int]],
+    *,
+    cert_min: int = ANCHOR_CERT_MIN,
+) -> dict | None:
+    """Audit explicit profile anchors against the baseline so stale or under-certified anchors surface for re-certification."""
+    if anchors is None:
+        return None
+    certified: list[str] = []
+    under_certified: list[str] = []
+    failed_in_baseline: list[str] = []
+    missing_from_baseline: list[str] = []
+    for t in sorted(anchors):
+        if t not in base or base[t][1] <= 0:
+            missing_from_baseline.append(t)
+        elif base[t][0] < base[t][1]:
+            failed_in_baseline.append(t)
+        elif base[t][1] < cert_min:
+            under_certified.append(t)
+        else:
+            certified.append(t)
+    return {
+        "cert_min": cert_min,
+        "certified": certified,
+        "under_certified": under_certified,
+        "failed_in_baseline": failed_in_baseline,
+        "missing_from_baseline": missing_from_baseline,
+    }
+
+
 def stable_failures(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], anchors: set[str] | None = None) -> list[str]:
-    """The stable tasks that broke: every valid baseline trial passed (at least STABLE_MIN of them), and at least STABLE_FAILS valid trials of
-    the run failed (all of them, if it has fewer). With explicit anchors (the profile's), that 2-of-k bar holds for anchors only; when the
-    profile omits `anchors` (anchors is None), the 2-of-k bar applies only once the baseline has at least NO_ANCHOR_STABLE_MIN (15) passing
-    trials — on thinner baselines such as 5-v-5 arms runs it falls back to the all-fail rule (every valid trial failed, at least STABLE_FAILS)
-    so an unchanged p≈0.85 task does not false-flag Broken 9-30% of the time."""
+    """The stable tasks that broke: every valid baseline trial passed (at least STABLE_MIN of them), and candidate failures
+    meet the scaled Binomial threshold `anchor_fail_threshold(n)` (3/5, 4/10, 5/20, ...) for explicit anchors or for
+    unprofiled suites (`anchors is None`) with at least NO_ANCHOR_STABLE_MIN (15) passing baseline trials; otherwise
+    requires all valid candidate trials to fail (and at least STABLE_FAILS)."""
     def broke(t):
         failed, n = cand[t][1] - cand[t][0], cand[t][1]
-        use_two_fail_bar = (anchors is None and base[t][1] >= NO_ANCHOR_STABLE_MIN) or (anchors is not None and t in anchors)
-        return failed >= min(STABLE_FAILS, n) if use_two_fail_bar else failed == n and failed >= STABLE_FAILS
+        use_scaled_anchor_bar = (anchors is None and base[t][1] >= NO_ANCHOR_STABLE_MIN) or (anchors is not None and t in anchors)
+        return failed >= anchor_fail_threshold(n) if use_scaled_anchor_bar else failed == n and failed >= STABLE_FAILS
     return sorted(t for t in set(cand) & set(base) if base[t][1] >= STABLE_MIN and base[t][0] == base[t][1] and broke(t))
 
 
@@ -2272,6 +2327,7 @@ def judge(a, spark, mlflow, F) -> dict:
     stats = interval(list(d.values()))
     anchors = anchors_of(profile, set(cand) | set(base))
     stable_broken = stable_failures(judged, judged_base, anchors) if base else []
+    anchor_cert = evaluate_anchor_certification(anchors, judged_base) if base else None
     reasons = []
     if not a.code_dir and (rows[0].suite or "").endswith(".yaml"):
         reasons.append("no --code-dir: the suite's profile isn't read, so no canary is checked, in this run or its baselines")
@@ -2283,6 +2339,17 @@ def judge(a, spark, mlflow, F) -> dict:
         reasons.append(f"the profile's canaries match none of the suite's tasks ({profile_path.name}): no canary is checked")
     if anchors is not None and not anchors:
         reasons.append(f"the profile's anchors match none of the suite's tasks ({profile_path.name}): a stable task breaks only when all its trials fail")
+    if anchor_cert is not None:
+        if anchor_cert["failed_in_baseline"]:
+            reasons.append(
+                f"anchor notice: {', '.join(anchor_cert['failed_in_baseline'])} failed in baseline and need re-certification "
+                "(not enforced as stable anchors until passing all baseline trials)"
+            )
+        if anchor_cert["under_certified"]:
+            reasons.append(
+                f"anchor notice: {', '.join(anchor_cert['under_certified'])} have fewer than {ANCHOR_CERT_MIN} clean baseline "
+                "trials; re-certify on a fuller baseline to tighten anchor false-alarm bounds"
+            )
 
     # Token volume over the same counted non-canary trials, failed ones included: a failure costs as much as a success.
     def by_task(rs, value):
@@ -2692,6 +2759,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "baseline_run_ids": baseline_ids,
         "stable_tasks_broken": stable_broken,
         "anchors": sorted(anchors) if anchors is not None else None,
+        "anchor_certification": anchor_cert,
         "canaries": sorted(canaries),
         "canary_passed": canary_passed,
         "primary_model": {"candidate": primary.get(a.run_id), "baseline": sorted({primary[b] for b in baseline_ids if b in primary})},
