@@ -11,10 +11,12 @@ The full 10,000-run release grid runs outside the per-PR suite under `heavy-lock
 from __future__ import annotations
 
 import ast
+import math
 from pathlib import Path
 
 import pytest
 
+import gate
 import part_b_sims as sims
 
 
@@ -119,10 +121,35 @@ def test_part_b_t7_t8_t9_t11_t12_and_anchor_oc():
     t12 = sims.simulate_t12_resampled_real_shape(runs=sims.QUICK_RUNS)
     assert t12["passed"] is True, f"T12 failed: {t12}"
 
-    # Anchor-rule OC baseline check (E1.5 / H6): fixed 2-of-k rule inflates false Broken from k=5 to k=20.
+    # Anchor-rule OC check (E1.5 / H6): probe shipped `gate.stable_failures` directly for each k to find
+    # its smallest flagging failure count m, then assert the simulated false-Broken rate across n_anchors
+    # matches the exact binomial tail 1 - (1 - P(Bin(k, 1 - p) >= m)) ** n_anchors within grid tolerance.
     anc = sims.simulate_anchor_false_broken(runs=sims.QUICK_RUNS)
-    by_k = {c["k"]: c["false_broken_rate"] for c in anc["cells"]}
-    assert by_k[20] > by_k[5] + 0.08
+    for cell in anc["cells"]:
+        k = int(cell["k"])
+        n_anchors = int(cell["n_anchors"])
+        fail_prob = 1.0 - float(cell["anchor_pass_prob"])
+        runs = int(cell["runs"])
+        m_flag = next(
+            (
+                m
+                for m in range(1, k + 1)
+                if gate.stable_failures({"anchor_0": (k - m, k)}, {"anchor_0": (20, 20)}, anchors={"anchor_0"})
+            ),
+            None,
+        )
+        assert m_flag is not None, f"gate.stable_failures never flagged for k={k}"
+        p_anchor = sum(
+            math.comb(k, f) * (fail_prob ** f) * ((1.0 - fail_prob) ** (k - f))
+            for f in range(m_flag, k + 1)
+        )
+        expected = 1.0 - (1.0 - p_anchor) ** n_anchors
+        se = math.sqrt(expected * (1.0 - expected) / runs)
+        tol = max(0.015, 4.0 * se)
+        assert abs(cell["false_broken_rate"] - expected) <= tol, (
+            f"anchor OC mismatch at k={k} (m={m_flag}): got {cell['false_broken_rate']:.4f}, "
+            f"expected {expected:.4f} +/- {tol:.4f}"
+        )
 
 
 def test_part_b_cli_grid_validation(monkeypatch):
