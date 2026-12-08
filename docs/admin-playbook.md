@@ -513,6 +513,9 @@ has no error-code column), or the budget block (its response is undocumented). T
 - **Online evals: developers' sessions.** The gateway logs every request to the workspace's unified trace table, for any harness.
   Terraform's views turn it into sessions (`docs/evidence/m13-trace-table-evals.md`): `cap_traces.agent_turns` holds each request's new
   prompt or tool results and the tool calls or reply it got (readers: `transcript_readers`, empty by default, and `cap-eval`);
+  note that `agent_turns.prompt` joins every user-role text part after the last reply (cut to 4,000 characters), so a Claude Code
+  session's first turn can include `<system-reminder>` blocks (`CLAUDE.md` text, the developer's name and email, and memory). For
+  benchmark example sessions, prefer uploading a conversation-only file over pulling raw turns via `source_kind=agent_turns`;
   `cap_obs.agent_requests` and `cap_obs.agent_sessions` keep only names, hashes and flags (readers: `obs_readers`). The same rules run on
   every session:
   - **touched credentials:** a tool call whose arguments match Terraform's `sensitive_tool_pattern` (`~/.databrickscfg`,
@@ -563,7 +566,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   can't edit what grades it, and run `HARBOR_TELEMETRY=0 harbor lint <task>`. For `task-from-pr` tasks, run the suite once with
   `agent=oracle` and once with `agent=nop` (`cap-harbor-regression` parameters; neither calls a model): every task should pass with the
   oracle and fail with nop (`docs/evidence/m6-task-validity.md`). For `task-from-session` tasks, also verify the 3-point proof (`good = 1`,
-  `weak < 1`, `nop = 0`) so weak solutions are confirmed to fail. A task that fails this check measures nothing.
+  `weak < 1`, `nop = 0`) so weak solutions are confirmed to fail. A task that fails this check measures nothing. The Command Center's
+  task uploader accepts **from-session-shaped tasks only** (UTF-8 text base under `environment/base/`, the from-session `Dockerfile`
+  with no network fetch, and byte-identical from-session `tests/verify.sh` and `tests/run_tests.py`); add `task-from-pr` tasks through
+  the repository path (`evals/harbor/tasks/<repo>/`) or a governed change set instead.
 - **Name your metrics (optional).** In the Benchmarks wizard (Step 2, "What should this benchmark measure?") you can name 1–5
   capability metrics, and a from-session task's `tests/metrics.json` holds up to 10 metrics (`^[a-z0-9][a-z0-9_]{0,63}$`, each with a
   plain description up to 200 characters and at least one test ID from `tests/expected_tests.json`). Only `from-session`-template tasks
