@@ -2708,6 +2708,7 @@ def judge(a, spark, mlflow, F) -> dict:
             before = set(earlier)
             canaried = set(canary_passes([r.asDict() for r in slot_rows if r.run_id in before], a.code_dir))
             hacked_runs = set(hacked_trials(spark, F, a.integrity_table, earlier, cleared).values()) if a.integrity_table and earlier else set()
+            # Defense-in-depth: unreachable while in_slot matches variant exactly, but keeps shakedown-* out if slot matching is ever relaxed.
             shakedown_runs = {r.run_id for r in slot_rows if r.run_id in before and is_non_baseline_variant(r.variant)}
             if earlier:
                 hacked_runs |= {r.run_id for r in slot_rows if r.run_id in before and (r.integrity == 0 or r.trial_id in marked)}

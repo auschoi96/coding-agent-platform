@@ -1116,9 +1116,9 @@ def test_incomplete_named_baseline_emits_baseline_incomplete_and_replays_live_96
 
 
 def test_is_non_baseline_variant_boundaries():
-    for v in ("shakedown", "shakedown-h4-aa", "SHAKEDOWN-1", " shakedown-smoke ", "Shakedown"):
+    for v in ("shakedown", "shakedown-h4-aa", "SHAKEDOWN-1", "Shakedown-1 ", " shakedown-smoke ", "Shakedown", "shakedown-h4-aa+arm:aa"):
         assert gate.is_non_baseline_variant(v) is True, v
-    for v in (None, "", "   ", "change:chg-1", "baseline", "prod-shakedown", "shakedownish"):
+    for v in (None, "", "   ", "change:chg-1", "baseline", "prod-shakedown", "shakedownish", "arm:shakedown"):
         assert gate.is_non_baseline_variant(v) is False, v
 
 
@@ -1157,13 +1157,14 @@ def test_shakedown_variants_never_become_rolling_or_accepted_baselines_while_nam
         assert rep_norm["baseline_run_ids"] == ["job-100"]
         assert rep_norm["verdict"] != "no_baseline"
 
-    # 3. Within-comparison arms (--baseline-run-ids) on a shakedown-* run STILL compare against current (and ignore earlier shakedown).
+    # 3. Within-comparison arms (--baseline-run-ids) on a shakedown-* run carry the live variant '<job variant>+arm:aa'
+    #    (cap_harbor/arms.py:71-76), itself a shakedown-* variant; naming current MUST still compare (kills M2-3).
     rep_arm, _ = nightly(
         monkeypatch, capsys, tmp_path,
         [
             ("job-9691564125112", 0, SAME, {"variant": "shakedown-h4-aa"}),
             ("job-9691564125113", 1, SAME, {"variant": "shakedown-h4-aa"}),
-            ("job-9691564125113-aa", 1, SAME, {"variant": "arm:aa"}),
+            ("job-9691564125113-aa", 1, SAME, {"variant": "shakedown-h4-aa+arm:aa"}),
         ],
         verdicts={"job-9691564125112": "no_baseline", "job-9691564125113": "no_baseline"},
         argv=("--print-only", "--baseline-run-ids", "job-9691564125113"),
@@ -1171,6 +1172,20 @@ def test_shakedown_variants_never_become_rolling_or_accepted_baselines_while_nam
     assert rep_arm["baseline_run_ids"] == ["job-9691564125113"]
     assert rep_arm["card"]["card.verdict"] == "inconclusive"
     assert rep_arm["verdict"] != "no_baseline"
+    assert not any("rolling baseline skipped" in r for r in rep_arm["reasons"]), rep_arm["reasons"]
+
+    # 3b. An as-shipped run whose admin explicitly names a shakedown run keeps that named baseline.
+    rep_admin_named, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [
+            ("job-shk", 0, SAME, {"variant": "shakedown-x"}),
+            ("job-prod", 1, SAME, {"variant": None}),
+        ],
+        verdicts={"job-shk": "no_baseline"},
+        argv=("--print-only", "--baseline-run-ids", "job-shk"),
+    )
+    assert rep_admin_named["baseline_run_ids"] == ["job-shk"]
+    assert rep_admin_named["verdict"] != "no_baseline"
 
     # 4. accepted.yaml refuses a shakedown-* run before any write.
     accept_shakedown = "- run_id: job-9691564125112\n  accepted_on: '2026-12-08'\n  reason: oops\n"
