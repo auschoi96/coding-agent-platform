@@ -340,7 +340,8 @@ def _format_trial_ids(ids: list[str] | tuple[str, ...], limit: int = 5) -> str:
 def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_broken: list[str], d: dict[str, float], seed: int,
            margin: float | None, kind: str = "capability", canary_passed: list[str] = (), crashed: str | None = None,
            informativeness: dict | None = None, unjustified_margin: bool = False,
-           compute_p_when_nonnegative: bool = True, pending_review_trials: list[str] | tuple[str, ...] = (),
+           compute_p_when_nonnegative: bool = True, skip_signflip: bool = False,
+           pending_review_trials: list[str] | tuple[str, ...] = (),
            expired_review_trials: list[str] | tuple[str, ...] = (), review_expiry_days: int = 7,
            judge_flagged_trials: list[str] | tuple[str, ...] = (),
            judge_flags_incomplete: bool = False,
@@ -348,14 +349,25 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
            mcp_replay_status: str | None = None,
            mcp_escape_unchecked: bool = False) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
-    component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
+    component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed.
+
+    `skip_signflip=True` (opt-in, set only by `plan_suite` when counting Better or Broken) preserves ONLY those two boolean indicators
+    (`rung == "safe" and better`, and `rung == "broken"`), NOT the full card: `signflip_p` is forced to `1.0`, and when the full rung
+    is `worse` via sign-flip, `reasons` and `rung` itself can shift (`worse -> inconclusive` or `worse -> safe`). Safe sizing must keep
+    `skip_signflip=False`.
+    """
     vals = list(d.values())
     stats = interval(vals)
     nonzero = sum(1 for x in vals if x != 0)
     # By sign-flip symmetry around 0, when sum(vals) >= 0 the one-sided lower-tail p is >= 0.5 > ALPHA; callers simulating
     # thousands of draws for Stage 2 power sizing can pass compute_p_when_nonnegative=False for identical rung & better verdicts.
+    # WP0.3: callers counting ONLY Better (requires ci_low > 0 or AM-GM theta_lo > 0 -> sum(vals) > 0) or Broken (decided before
+    # signflip_p is consulted) can pass skip_signflip=True for identical Better/Broken indicators; Safe must keep skip_signflip=False
+    # because one-sided sign-flip p < 0.05 can move a negative-delta draw with ci_low >= -margin and ci_high >= 0 from Safe to Worse.
     if not d:
         p = None
+    elif skip_signflip:
+        p = 1.0
     elif not compute_p_when_nonnegative and (nonzero < 5 or sum(vals) >= 0.0):
         p = 1.0
     else:

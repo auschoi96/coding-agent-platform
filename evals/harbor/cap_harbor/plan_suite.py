@@ -310,6 +310,9 @@ def _eval_gate_at_grid(
     rng = random.Random(seed)
     hits = {n: 0 for n in sorted_grid}
     anchors = set() if anchors_mode == "empty" else None
+    # WP0.3: skip sign-flip when counting Better or Broken (mathematically invariant); keep it for Safe where
+    # one-sided p < 0.05 can move a negative-delta draw inside [-margin, 0] from Safe to Worse.
+    skip_sf = mode in ("better", "broken")
 
     for b in range(B):
         xs_a = [0] * max_n
@@ -336,6 +339,7 @@ def _eval_gate_at_grid(
                 margin=margin,
                 informativeness=info,
                 compute_p_when_nonnegative=False,
+                skip_signflip=skip_sf,
             )
             if mode == "better":
                 if card["rung"] == "safe" and card["better"]:

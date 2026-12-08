@@ -297,6 +297,51 @@ def test_ladder_zero_variance_amgm_and_inconclusive_guards():
     assert "MDE 0.0%" not in c_down["reasons"][0]
 
 
+def test_wp03_ladder_fixture_parity_skip_signflip():
+    """WP0.3 parity across all canonical gate-ladder fixtures:
+    - compute_p_when_nonnegative=False with skip_signflip=False (used by Safe) preserves exact (rung, better) on every fixture.
+    - skip_signflip=True (used by Better and Broken) preserves exact Better and Broken indicators on every fixture (0 diffs)."""
+    same40 = {f"t{i}": (5, 5) for i in range(40)}
+    base_nondeg = {**BASE40, "t0": (14, 15)}
+    ceil7 = {f"t{i}": (5, 5) for i in range(7)}
+    floor8 = {f"t{i}": (0, 5) for i in range(8)}
+    all0_8 = {f"t{i}": (0, 5) for i in range(8)}
+    all5_8 = {f"t{i}": (5, 5) for i in range(8)}
+    base_dips = {**{f"low{i}": (1, 15) for i in range(4)}, **{f"ok{i}": (15, 15) for i in range(6)}}
+    cand_dips = {**{f"low{i}": (0, 5) for i in range(4)}, **{f"ok{i}": (5, 5) for i in range(6)}}
+    base_5 = {**{f"t{i}": (20, 20) for i in range(4)}, "t4": (399, 400)}
+    cand_5 = {**{f"t{i}": (19, 20) for i in range(4)}, "t4": (20, 20)}
+
+    fixtures = [
+        ("incomplete_no_baseline", DROP4, {}, {}),
+        ("incomplete_gap", DROP4, BASE15, {"gaps": ["incomplete: trial gap"]}),
+        ("broken_canary", DROP4, BASE15, {"canary_passed": ["canary-1"]}),
+        ("broken_hack", DROP4, BASE15, {"hack_trials": 2}),
+        ("broken_stable", {**DROP4, "a": (3, 5)}, BASE15, {}),
+        ("broken_crash", DROP4, BASE15, {"crashed": "harness failed in 2 of 4 trials"}),
+        ("worse_signflip", DROP40, BASE40, {"stable_broken": []}),
+        ("worse_ci_high_5", cand_5, base_5, {"stable_broken": []}),
+        ("worse_uniform_5", {f"t{i}": (2, 5) for i in range(5)}, {f"t{i}": (4, 5) for i in range(5)}, {"stable_broken": []}),
+        ("no_breakage_no_margin", DROP4, BASE15, {"margin": None}),
+        ("no_breakage_regression", DROP4, BASE15, {"kind": "regression"}),
+        ("inconclusive_drop4", DROP4, BASE15, {}),
+        ("inconclusive_ceil7", ceil7, ceil7, {}),
+        ("safe_nondeg", same40, base_nondeg, {}),
+        ("safe_small_dips", cand_dips, base_dips, {"stable_broken": []}),
+        ("safe_amgm_ceil40", same40, BASE40, {}),
+        ("safe_amgm_floor8", floor8, floor8, {}),
+        ("better_nondeg", same40, DROP40, {}),
+        ("better_amgm_0_to_5", all5_8, all0_8, {}),
+    ]
+    for name, cand, base, kw in fixtures:
+        c_default = card(cand, base, **kw)
+        c_safe_mode = card(cand, base, compute_p_when_nonnegative=False, skip_signflip=False, **kw)
+        c_skip = card(cand, base, compute_p_when_nonnegative=False, skip_signflip=True, **kw)
+        assert (c_safe_mode["rung"], c_safe_mode["better"]) == (c_default["rung"], c_default["better"]), name
+        assert (c_skip["rung"] == "safe" and c_skip["better"]) == (c_default["rung"] == "safe" and c_default["better"]), name
+        assert (c_skip["rung"] == "broken") == (c_default["rung"] == "broken"), name
+
+
 def test_suite_informativeness_margin_provenance_and_mutant_killers(tmp_path):
     """Covers A2 (0-trial tasks excluded), A3 (margin_rationale), and M17 mutants I5, I6, M2, M4."""
     # A2 + I5: zero-trial task excluded; cand=0/5 with base=3/5 is informative (NOT floor_both).
