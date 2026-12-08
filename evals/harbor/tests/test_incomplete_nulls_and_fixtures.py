@@ -113,6 +113,11 @@ def test_h8_incomplete_row_writes_null_effect_columns_while_clean_and_no_baselin
     assert inc_rep["verdict"] == "incomplete"
     assert inc_row["verdict"] == "incomplete"
     assert inc_row["labels"]["card.verdict"] == "incomplete"
+    # Explicit hardcoded checks (kills mutant M2 dropping `delta` from INCOMPLETE_SUPPRESSED_COLUMNS).
+    assert "delta" in gate.INCOMPLETE_SUPPRESSED_COLUMNS
+    for required_null in ("delta", "pass_at_1", "baseline_pass_at_1", "ci_low", "ci_high", "mde", "work_types"):
+        assert inc_row[required_null] is None, f"expected NULL for {required_null} on Incomplete row, got {inc_row[required_null]!r}"
+        assert f"gate/{required_null}" not in inc_mlflow
     for col in gate.INCOMPLETE_SUPPRESSED_COLUMNS:
         assert inc_row[col] is None, f"expected NULL for {col} on Incomplete row, got {inc_row[col]!r}"
         assert f"gate/{col}" not in inc_mlflow, f"expected gate/{col} suppressed from MLflow on Incomplete"
@@ -168,9 +173,20 @@ def test_h8_all_recorded_row_fixtures_pass_hygiene_and_replay_expected_verdicts(
             assert kind in (row["labels"].get("card.broken_kinds") or ""), path.name
 
 
-def test_h8_fixture_scrubber_redacts_secrets_hosts_emails_and_has_zero_false_positives_on_ordinary_code():
+def test_h8_fixture_scrubber_redacts_secrets_hosts_emails_and_has_zero_false_positives_on_ordinary_code(tmp_path: Path):
     """12-05 false-positive rule: scrubber strips tokens, workspace URLs, and real emails while leaving
     ordinary code, model names, semver strings, task names, and card.* strings untouched."""
+    # 0. Hygiene audit refuses dirty fixtures carrying non-synthetic emails or workspace hostnames (kills mutant M8).
+    dirty_email_path = tmp_path / "dirty_email.json"
+    dirty_email_path.write_text(json.dumps({"requester": "alice.smith@acme-corp.com"}), encoding="utf-8")
+    email_issues = find_fixture_hygiene_issues(dirty_email_path)
+    assert any("email" in issue.lower() for issue in email_issues), f"expected email hygiene refusal, got {email_issues!r}"
+
+    dirty_host_path = tmp_path / "dirty_host.json"
+    dirty_host_path.write_text(json.dumps({"host": "fe-sandbox-demo-1234.cloud.databricks.com"}), encoding="utf-8")
+    host_issues = find_fixture_hygiene_issues(dirty_host_path)
+    assert any("hostname" in issue.lower() or "host" in issue.lower() for issue in host_issues), host_issues
+
     # 1. Real secrets, workspace URLs, and non-synthetic emails are scrubbed.
     fake_tok = "dapi" + "0123456789abcdef" * 2
     dirty = {
