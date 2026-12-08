@@ -46,4 +46,7 @@ def run() -> None:
         sys.exit(f"no {sys.argv[1]} in the wheel's tree")
     sys.argv = [str(script), *(expand(a, root) for a in sys.argv[2:])]
     sys.path.insert(0, str(script.parent))
+    harbor_dir = root / "evals" / "harbor"
+    if harbor_dir.is_dir() and str(harbor_dir) not in sys.path:
+        sys.path.insert(0, str(harbor_dir))
     runpy.run_path(str(script), run_name="__main__")

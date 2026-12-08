@@ -41,6 +41,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+if "__file__" in globals():
+    _HARBOR_DIR = str(Path(__file__).resolve().parents[1])
+    if _HARBOR_DIR not in sys.path:
+        sys.path.insert(0, _HARBOR_DIR)
+
 KNOWN_ANSWER_VERSION = "1"
 EXPECTED_JOB_NAME = "cap-known-answer"
 FP_BOUND_NOTE = (
