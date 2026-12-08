@@ -362,7 +362,7 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
 
     let currentOboUser = 'alice@example.com';
     let inAsUser = false;
-    const putCalls: Array<{ volumePath: string; body: string; inObo: boolean }> = [];
+    const putCalls: Array<{ volumePath: string; body: string; inObo: boolean; overwrite?: boolean }> = [];
     const runNowPayloads: Array<Record<string, unknown>> = [];
 
     const stagedSkillStore = new StagedSkillStore();
@@ -445,6 +445,7 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
           volumePath: opts.volumePath,
           body: opts.body.toString('utf8'),
           inObo: inAsUser,
+          overwrite: opts.overwrite,
         });
         await Promise.resolve();
       },
@@ -536,6 +537,7 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
 
     expect(putCalls).toHaveLength(1);
     expect(putCalls[0].inObo).toBe(true);
+    expect(putCalls[0].overwrite).toBe(true);
     expect(putCalls[0].volumePath).toBe(
       skillStagingVolumePath('cap_cat', stagingUserHashOf('alice@example.com'), stagedSummary.stagingId, 'SKILL.md')
     );

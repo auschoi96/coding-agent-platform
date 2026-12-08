@@ -10,6 +10,7 @@ import {
   TaskStagingRefused,
   computeHarborTaskChecksum,
   listBenchmarkSuitesAndTasks,
+  makeDefaultTaskVolumePutter,
   normalizeUploadedTaskFiles,
   parseActiveEvalSuiteFromKitYaml,
   parseSuiteProfileYaml,
@@ -339,7 +340,7 @@ describe('POST /api/cc/benchmarks/stage-task route, StagedTaskStore & draft prep
     const data = resp.body as { staged: { stagingId: string; taskName: string } };
     expect(data.staged.taskName).toBe('custom/sample-task');
     expect(putCalls.length).toBe(5);
-    expect(putCalls.every((c) => c.overwrite === false && c.path.includes('/_tasks_staging/'))).toBe(true);
+    expect(putCalls.every((c) => c.overwrite === true && c.path.includes('/_tasks_staging/'))).toBe(true);
 
     // Caller ownership enforced
     expect(store.getForUser(data.staged.stagingId, 'alice@example.com').ok).toBe(true);
@@ -536,6 +537,39 @@ describe('POST /api/cc/benchmarks/stage-task route, StagedTaskStore & draft prep
     });
     expect(badOrigin.status).toBe(403);
     expect((badOrigin.body as { error: string }).error).toBe('Invalid Origin header.');
+  });
+
+  it('default task volume putter forwards explicit overwrite option to putVolumeFileAsUser', async () => {
+    const received: Array<{ volumePath: string; overwrite?: boolean }> = [];
+    const putFile = makeDefaultTaskVolumePutter(
+      'https://example.cloud.databricks.com',
+      'my_cat',
+      (opts) => {
+        received.push({ volumePath: opts.volumePath, overwrite: opts.overwrite });
+        return Promise.resolve();
+      },
+      (headers) => {
+        headers.set('Authorization', 'Bearer obo-user');
+      }
+    );
+
+    await putFile('/Volumes/my_cat/cap_evals/benchmark_sessions/_tasks_staging/u/s/task.toml', Buffer.from('a'), {
+      overwrite: true,
+    });
+    await putFile('/Volumes/my_cat/cap_evals/benchmark_sessions/_tasks_staging/u/s/other.toml', Buffer.from('b'), {
+      overwrite: false,
+    });
+
+    expect(received).toEqual([
+      {
+        volumePath: '/Volumes/my_cat/cap_evals/benchmark_sessions/_tasks_staging/u/s/task.toml',
+        overwrite: true,
+      },
+      {
+        volumePath: '/Volumes/my_cat/cap_evals/benchmark_sessions/_tasks_staging/u/s/other.toml',
+        overwrite: false,
+      },
+    ]);
   });
 });
 

@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import { WorkspaceClient } from '@databricks/sdk-experimental';
 import type { Application, Request, Response } from 'express';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -27,18 +28,21 @@ import {
   putVolumeFileAsUser,
   readRawBody,
   registerBenchmarks,
+  sanitizeUploadErrorMessage,
   scrubRunParams,
   toRunView,
 } from './benchmarks';
 import { StagedTaskStore } from './tasks-staging';
 import { previewCost } from '../shared/cost-preview';
 
-const { getExecutionContextMock } = vi.hoisted(() => ({
+const { getExecutionContextMock, getCallerContextMock } = vi.hoisted(() => ({
   getExecutionContextMock: vi.fn(),
+  getCallerContextMock: vi.fn(),
 }));
 
 vi.mock('@databricks/appkit', () => ({
   getExecutionContext: getExecutionContextMock,
+  getCallerContext: getCallerContextMock,
 }));
 
 const SAMPLE_HISTORY = [
@@ -187,7 +191,7 @@ describe('S6b CSRF and upload validation (size cap, slugs, staging path)', () =>
 });
 
 describe('S6b OBO PUT volume upload helper', () => {
-  it('sends PUT with application/octet-stream, raw binary body, overwrite=false, and user Authorization header', async () => {
+  it('sends PUT with application/octet-stream, raw binary body, overwrite=true by default, and user Authorization header', async () => {
     const rawBytes = Buffer.from('{"type":"user","text":"fix bug"}\n', 'utf8');
     const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
     const authToken = 'Bearer dapi_test_obo_secret_do_not_leak';
@@ -206,17 +210,18 @@ describe('S6b OBO PUT volume upload helper', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const [url, init] = mockFetch.mock.calls[0];
     expect(url).toBe(
-      'https://example.cloud.databricks.com/api/2.0/fs/files/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/session.jsonl?overwrite=false'
+      'https://example.cloud.databricks.com/api/2.0/fs/files/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/session.jsonl?overwrite=true'
     );
     expect(init?.method).toBe('PUT');
     const sentHeaders = init?.headers as Headers;
     expect(sentHeaders.get('Content-Type')).toBe('application/octet-stream');
     expect(sentHeaders.get('Authorization')).toBe(authToken);
+    expect(sentHeaders.get('X-Databricks-Org-Id')).toBeNull();
     expect(init?.body).toBeInstanceOf(Uint8Array);
     expect(Buffer.from(init?.body as Uint8Array).equals(rawBytes)).toBe(true);
   });
 
-  it('refuses with 409 Conflict when overwrite=false hits an existing staged file (409 or RESOURCE_ALREADY_EXISTS)', async () => {
+  it('refuses with 409 Conflict on 409 or RESOURCE_ALREADY_EXISTS responses', async () => {
     const authToken = 'Bearer super_secret_token_conflict_111';
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
@@ -235,6 +240,7 @@ describe('S6b OBO PUT volume upload helper', () => {
             volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_dup/session.jsonl',
             catalog: 'example_cat',
             body: Buffer.from('test'),
+            overwrite: false,
             authenticate: (headers) => {
               headers.set('Authorization', authToken);
             },
@@ -258,19 +264,21 @@ describe('S6b OBO PUT volume upload helper', () => {
     expect(classifyUploadFailure(409, '')).toEqual({
       kind: 'already_exists',
       errorCode: 'RESOURCE_ALREADY_EXISTS',
+      message: '',
     });
   });
 
-  it('surfaces a clean 403 WRITE_VOLUME hint on UC PERMISSION_DENIED and logs status + error_class without leaking headers', async () => {
+  it('surfaces a clean 403 WRITE_VOLUME hint on UC PERMISSION_DENIED and logs principal_kind, auth_type, and sanitized privilege message without leaking secrets', async () => {
     const authToken = 'Bearer super_secret_token_value_12345';
-    const mockFetch = vi
-      .fn<typeof fetch>()
-      .mockResolvedValue(
-        new Response(
-          JSON.stringify({ error_code: 'PERMISSION_DENIED', message: 'User does not have WRITE VOLUME on Volume' }),
-          { status: 403, headers: { 'Content-Type': 'application/json' } }
-        )
-      );
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error_code: 'PERMISSION_DENIED',
+          message: 'User does not have WRITE VOLUME on Volume; Bearer leaked_tok_999 dapi0123456789abcdef',
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     let caught: unknown = null;
@@ -281,6 +289,8 @@ describe('S6b OBO PUT volume upload helper', () => {
           volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_2/session.jsonl',
           catalog: 'example_cat',
           body: Buffer.from('test'),
+          principalKind: 'user',
+          authType: 'pat',
           authenticate: (headers) => {
             headers.set('Authorization', authToken);
           },
@@ -299,12 +309,20 @@ describe('S6b OBO PUT volume upload helper', () => {
       expect(err.message).not.toContain('sign out of cap-admin');
       expect(err.message).not.toContain(authToken);
       expect(err.message).not.toContain('super_secret_token');
+      expect(err.message).not.toContain('leaked_tok_999');
 
       expect(errSpy).toHaveBeenCalledTimes(1);
+      const loggedObj = JSON.parse(String(errSpy.mock.calls[0][0])) as Record<string, unknown>;
+      expect(loggedObj.event).toBe('benchmark_upload_failed');
+      expect(loggedObj.status).toBe(403);
+      expect(loggedObj.error_code).toBe('PERMISSION_DENIED');
+      expect(loggedObj.principal_kind).toBe('user');
+      expect(loggedObj.auth_type).toBe('pat');
+      expect(String(loggedObj.message)).toContain('User does not have WRITE VOLUME on Volume');
+      expect(String(loggedObj.message)).toContain('[redacted]');
+      expect(String(loggedObj.message)).not.toContain('leaked_tok_999');
+      expect(String(loggedObj.message)).not.toContain('dapi0123456789abcdef');
       const logged = String(errSpy.mock.calls[0][0]);
-      expect(logged).toContain('"status":403');
-      expect(logged).toContain('"error_code":"PERMISSION_DENIED"');
-      expect(logged).not.toContain('User does not have');
       expect(logged).not.toContain(authToken);
       expect(logged).not.toContain('super_secret_token');
     } finally {
@@ -312,11 +330,11 @@ describe('S6b OBO PUT volume upload helper', () => {
     }
   });
 
-  it('surfaces a sign-out / re-auth hint on 403 Invalid scope without blaming WRITE_VOLUME or leaking headers/body', async () => {
+  it('surfaces a sign-out / re-auth hint on 403 Invalid scope and PERMISSION_DENIED scope messages without blaming WRITE_VOLUME', async () => {
     const authToken = 'Bearer super_secret_token_scope_67890';
-    // Databricks answers a missing OBO scope with 403 plain-text (often Content-Type: text/html).
+    // Databricks answers a missing OBO scope with 403 plain-text (often Content-Type: text/html) or 403 PERMISSION_DENIED JSON.
     const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response('Invalid scope, required scopes: files; internal-body-marker-xyz', {
+      new Response('<html><body>Invalid scope, required scopes: files</body></html>', {
         status: 403,
         headers: { 'Content-Type': 'text/html' },
       })
@@ -331,6 +349,8 @@ describe('S6b OBO PUT volume upload helper', () => {
           volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_3/session.jsonl',
           catalog: 'example_cat',
           body: Buffer.from('test'),
+          principalKind: 'user',
+          authType: 'pat',
           authenticate: (headers) => {
             headers.set('Authorization', authToken);
           },
@@ -349,17 +369,19 @@ describe('S6b OBO PUT volume upload helper', () => {
       expect(err.message).toContain('consent prompt');
       expect(err.message).not.toContain('WRITE_VOLUME');
       expect(err.message).not.toContain('user-consent');
-      expect(err.message).not.toContain('internal-body-marker-xyz');
+      expect(err.message).not.toContain('<html>');
       expect(err.message).not.toContain(authToken);
       expect(err.message).not.toContain('super_secret_token');
 
       expect(errSpy).toHaveBeenCalledTimes(1);
-      const logged = String(errSpy.mock.calls[0][0]);
-      expect(logged).toContain('"status":403');
-      expect(logged).toContain('"error_code":"INVALID_SCOPE"');
-      expect(logged).not.toContain('internal-body-marker-xyz');
-      expect(logged).not.toContain(authToken);
-      expect(logged).not.toContain('super_secret_token');
+      const loggedObj = JSON.parse(String(errSpy.mock.calls[0][0])) as Record<string, unknown>;
+      expect(loggedObj.status).toBe(403);
+      expect(loggedObj.error_code).toBe('INVALID_SCOPE');
+      expect(loggedObj.principal_kind).toBe('user');
+      expect(loggedObj.auth_type).toBe('pat');
+      expect(loggedObj.message).toBe('Invalid scope, required scopes: files');
+      expect(String(errSpy.mock.calls[0][0])).not.toContain(authToken);
+      expect(String(errSpy.mock.calls[0][0])).not.toContain('super_secret_token');
     } finally {
       errSpy.mockRestore();
     }
@@ -372,10 +394,89 @@ describe('S6b OBO PUT volume upload helper', () => {
     ).toEqual({
       kind: 'missing_scope',
       errorCode: 'INVALID_SCOPE',
+      message: 'Invalid scope, required scopes: files.files',
     });
+
+    // Broadened INVALID_SCOPE_RE catches PERMISSION_DENIED responses whose message indicates a missing/required OBO scope.
+    for (const scopeMsg of [
+      'Token does not have the required scope files.files',
+      'Missing scope for Files API',
+      'Caller is not authorized for scope files.files',
+      'Insufficient permissions: token scope does not include files.files',
+    ]) {
+      const classified = classifyUploadFailure(
+        403,
+        JSON.stringify({ error_code: 'PERMISSION_DENIED', message: scopeMsg })
+      );
+      expect(classified.kind).toBe('missing_scope');
+      expect(classified.errorCode).toBe('PERMISSION_DENIED');
+      expect(classified.message).toBe(scopeMsg);
+    }
+
+    // Real UC privilege denials stay permission_denied (not misclassified as scope errors).
+    expect(
+      classifyUploadFailure(
+        403,
+        JSON.stringify({ error_code: 'PERMISSION_DENIED', message: 'User does not have READ VOLUME on Volume' })
+      )
+    ).toEqual({
+      kind: 'permission_denied',
+      errorCode: 'PERMISSION_DENIED',
+      message: 'User does not have READ VOLUME on Volume',
+    });
+
+    // U8: JWT-shaped eyJ... string in server message is redacted in the logged benchmark_upload_failed JSON.
+    const jwtHeader = 'eyJhbGciOiJSUzI1NiJ9';
+    const jwtPayload = 'eyJzdWIiOiJ1c2VyMTIzNCJ9';
+    const jwtSig = 'c2lnbmF0dXJlMTIz';
+    const fakeJwt = [jwtHeader, jwtPayload, jwtSig].join('.');
+    const jwtMockFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error_code: 'PERMISSION_DENIED',
+          message: `User Alice does not have WRITE VOLUME; token=${fakeJwt} and bare ${fakeJwt}`,
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    const jwtErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(
+        putVolumeFileAsUser({
+          workspaceUrl: 'https://example.cloud.databricks.com',
+          volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_jwt/session.jsonl',
+          catalog: 'example_cat',
+          body: Buffer.from('test'),
+          principalKind: 'user',
+          authType: 'pat',
+          authenticate: (headers) => {
+            headers.set('Authorization', 'Bearer tok');
+          },
+          fetchImpl: jwtMockFetch,
+        })
+      ).rejects.toBeInstanceOf(Refused);
+      expect(jwtErrSpy).toHaveBeenCalledTimes(1);
+      const jwtLog = String(jwtErrSpy.mock.calls[0][0]);
+      const jwtLogObj = JSON.parse(jwtLog) as Record<string, unknown>;
+      expect(jwtLog).not.toContain('eyJhbGciOiJSUzI1NiJ9');
+      expect(jwtLog).not.toContain('c2lnbmF0dXJlMTIz');
+      expect(String(jwtLogObj.message)).toContain('User Alice does not have WRITE VOLUME');
+      expect(String(jwtLogObj.message)).toContain('[redacted]');
+    } finally {
+      jwtErrSpy.mockRestore();
+    }
+
+    // sanitizeUploadErrorMessage redacts tokens, strips control chars/HTML, and caps length.
+    const sanitized = sanitizeUploadErrorMessage(
+      '<p>Denied\nwith token=secret123 and Authorization: Bearer tok_abc</p>'
+    );
+    expect(sanitized).not.toContain('secret123');
+    expect(sanitized).not.toContain('tok_abc');
+    expect(sanitized).not.toContain('<p>');
+    expect(sanitized).not.toContain('\n');
   });
 
-  it('names both possibilities on any other 403 and logs only status + error_code without leaking body or headers', async () => {
+  it('names both possibilities on any other 403 and logs principal_kind, auth_type, and sanitized message without leaking client headers', async () => {
     const authToken = 'Bearer super_secret_token_other_99999';
     const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(JSON.stringify({ error_code: 'FORBIDDEN', message: 'sensitive-upstream-body-detail' }), {
@@ -415,10 +516,13 @@ describe('S6b OBO PUT volume upload helper', () => {
       expect(err.message).not.toContain('super_secret_token');
 
       expect(errSpy).toHaveBeenCalledTimes(1);
+      const loggedObj = JSON.parse(String(errSpy.mock.calls[0][0])) as Record<string, unknown>;
+      expect(loggedObj.status).toBe(403);
+      expect(loggedObj.error_code).toBe('FORBIDDEN');
+      expect(loggedObj.principal_kind).toBe('unknown');
+      expect(loggedObj.auth_type).toBe('unknown');
+      expect(loggedObj.message).toBe('sensitive-upstream-body-detail');
       const logged = String(errSpy.mock.calls[0][0]);
-      expect(logged).toContain('"status":403');
-      expect(logged).toContain('"error_code":"FORBIDDEN"');
-      expect(logged).not.toContain('sensitive-upstream-body-detail');
       expect(logged).not.toContain(authToken);
       expect(logged).not.toContain('super_secret_token');
     } finally {
@@ -428,6 +532,7 @@ describe('S6b OBO PUT volume upload helper', () => {
     expect(classifyUploadFailure(403, '')).toEqual({
       kind: 'ambiguous_403',
       errorCode: 'FORBIDDEN',
+      message: '',
     });
   });
 });
@@ -1067,6 +1172,7 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
   afterEach(() => {
     vi.restoreAllMocks();
     getExecutionContextMock.mockReset();
+    getCallerContextMock.mockReset();
   });
 
   it('GET /api/cc/benchmarks/runs/:run enforces OBO SELECT on benchmark_examples BEFORE Jobs API calls', async () => {
@@ -1226,7 +1332,7 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('POST /api/cc/benchmarks/upload returns 409 cleanly on ?overwrite=false collision without starting intake job', async () => {
+  it('POST /api/cc/benchmarks/upload returns 409 cleanly on PUT 409 without starting intake job and sends ?overwrite=true', async () => {
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ error_code: 'RESOURCE_ALREADY_EXISTS', message: 'already staged' }), {
@@ -1249,8 +1355,11 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
       }
       return Promise.reject(new Error(`Jobs API must not run after PUT conflict: ${path}`));
     });
-    getExecutionContextMock.mockReturnValue({
-      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    const userClient = { apiClient: { request: requestMock }, config: { authType: 'pat', authenticate: vi.fn() } };
+    getExecutionContextMock.mockReturnValue({ client: userClient });
+    getCallerContextMock.mockReturnValue({
+      principal: { type: 'user', userId: 'u-1' },
+      client: userClient,
     });
 
     try {
@@ -1266,11 +1375,160 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
       expect(res.status).toBe(409);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       const putUrl = fetchSpy.mock.calls[0][0];
-      expect(typeof putUrl === 'string' ? putUrl : '').toContain('?overwrite=false');
+      expect(typeof putUrl === 'string' ? putUrl : '').toContain('?overwrite=true');
       expect(requestMock.mock.calls.some(([arg]) => arg.path.includes('/jobs/'))).toBe(false);
     } finally {
       errSpy.mockRestore();
     }
+  });
+
+  it('POST /api/cc/benchmarks/upload sends the user OBO bearer token via real SDK Config even when SP env vars are set, and sets X-Databricks-Org-Id only on unified hosts', async () => {
+    const prevClientId = process.env.DATABRICKS_CLIENT_ID;
+    const prevClientSecret = process.env.DATABRICKS_CLIENT_SECRET;
+    process.env.DATABRICKS_CLIENT_ID = 'sp-client-id-must-not-be-used';
+    process.env.DATABRICKS_CLIENT_SECRET = 'sp-client-secret-must-not-be-used';
+
+    try {
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation(() => Promise.resolve(new Response(null, { status: 204 })));
+      const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+        if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+          return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+        }
+        if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('is_account_group_member')) {
+          return Promise.resolve(sqlSucceeded([['true']]));
+        }
+        if (
+          path === '/api/2.0/sql/statements' &&
+          payload?.statement?.includes('WHERE example_id = :id AND active = true')
+        ) {
+          return Promise.resolve(sqlSucceeded([]));
+        }
+        if (path === '/api/2.2/jobs/list') {
+          return Promise.resolve({ jobs: [{ job_id: 901, settings: { name: 'cap-benchmark-intake' } }] });
+        }
+        if (path === '/api/2.2/jobs/run-now') {
+          return Promise.resolve({ run_id: 9901 });
+        }
+        return Promise.reject(new Error(`Unexpected call: ${path}`));
+      });
+
+      // 1. Traditional workspace host: OBO bearer sent, no X-Databricks-Org-Id.
+      const oboToken = 'user-obo-token-xyz-123';
+      const workspaceClient = new WorkspaceClient({
+        host: env.workspaceUrl,
+        token: oboToken,
+        authType: 'pat',
+      });
+      getExecutionContextMock.mockReturnValue({
+        client: { apiClient: { request: requestMock }, config: workspaceClient.config },
+      });
+      getCallerContextMock.mockReturnValue({
+        principal: { type: 'user', userId: 'u-alice' },
+        client: { apiClient: { request: requestMock }, config: workspaceClient.config },
+      });
+
+      const { app, invoke } = createTestRouter();
+      registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+      const res1 = await invoke('POST', '/api/cc/benchmarks/upload', {
+        headers: { 'x-cc-action': 'upload' },
+        query: { example_id: 'ex_obo_ws', source_kind: 'claude_code', label: 'good' },
+        body: Buffer.from('{"type":"user"}\n'),
+      });
+      expect(res1.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [url1, init1] = fetchSpy.mock.calls[0];
+      expect(typeof url1 === 'string' ? url1 : '').toContain('?overwrite=true');
+      const headers1 = init1?.headers as Headers;
+      expect(headers1.get('Authorization')).toBe(`Bearer ${oboToken}`);
+      expect(headers1.get('X-Databricks-Org-Id')).toBeNull();
+
+      // 2. Unified host with workspaceId: X-Databricks-Org-Id matches SDK api-client parity.
+      const unifiedClient = new WorkspaceClient({
+        host: 'https://unified.databricks.com',
+        token: oboToken,
+        authType: 'pat',
+        experimentalIsUnifiedHost: true,
+        workspaceId: env.workspaceId,
+      });
+      getCallerContextMock.mockReturnValue({
+        principal: { type: 'user', userId: 'u-alice' },
+        client: { apiClient: { request: requestMock }, config: unifiedClient.config },
+      });
+
+      const res2 = await invoke('POST', '/api/cc/benchmarks/upload', {
+        headers: { 'x-cc-action': 'upload' },
+        query: { example_id: 'ex_obo_unified', source_kind: 'claude_code', label: 'good' },
+        body: Buffer.from('{"type":"user"}\n'),
+      });
+      expect(res2.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const [, init2] = fetchSpy.mock.calls[1];
+      const headers2 = init2?.headers as Headers;
+      expect(headers2.get('Authorization')).toBe(`Bearer ${oboToken}`);
+      expect(headers2.get('X-Databricks-Org-Id')).toBe(env.workspaceId);
+    } finally {
+      if (prevClientId === undefined) delete process.env.DATABRICKS_CLIENT_ID;
+      else process.env.DATABRICKS_CLIENT_ID = prevClientId;
+      if (prevClientSecret === undefined) delete process.env.DATABRICKS_CLIENT_SECRET;
+      else process.env.DATABRICKS_CLIENT_SECRET = prevClientSecret;
+    }
+  });
+
+  it('POST /api/cc/benchmarks/upload refuses with 401 before PUT when caller context is missing or not a user (U4; never falls back to SP)', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const spAuthMock = vi.fn();
+    const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+        return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+      }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('is_account_group_member')) {
+        return Promise.resolve(sqlSucceeded([['true']]));
+      }
+      if (
+        path === '/api/2.0/sql/statements' &&
+        payload?.statement?.includes('WHERE example_id = :id AND active = true')
+      ) {
+        return Promise.resolve(sqlSucceeded([]));
+      }
+      return Promise.reject(new Error(`Unexpected call: ${path}`));
+    });
+    const spClient = {
+      apiClient: { request: requestMock },
+      config: { authType: 'oauth-m2m', authenticate: spAuthMock },
+    };
+    getExecutionContextMock.mockReturnValue({ client: spClient });
+
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+    // 1. Missing caller context (undefined) -> 401 before PUT.
+    getCallerContextMock.mockReturnValue(undefined);
+    const resMissing = await invoke('POST', '/api/cc/benchmarks/upload', {
+      headers: { 'x-cc-action': 'upload' },
+      query: { example_id: 'ex_no_caller', source_kind: 'claude_code', label: 'good' },
+      body: Buffer.from('{"type":"user"}\n'),
+    });
+    expect(resMissing.status).toBe(401);
+    expect(String((resMissing.json as { error: string }).error)).toContain('signed-in user context');
+
+    // 2. Non-user caller context (e.g. service_principal / missing principal.type !== 'user') -> 401 before PUT.
+    getCallerContextMock.mockReturnValue({
+      principal: { type: 'service_principal', userId: 'sp-1' },
+      client: spClient,
+    });
+    const resNonUser = await invoke('POST', '/api/cc/benchmarks/upload', {
+      headers: { 'x-cc-action': 'upload' },
+      query: { example_id: 'ex_sp_caller', source_kind: 'claude_code', label: 'good' },
+      body: Buffer.from('{"type":"user"}\n'),
+    });
+    expect(resNonUser.status).toBe(401);
+    expect(String((resNonUser.json as { error: string }).error)).toContain('signed-in user context');
+
+    expect(spAuthMock).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it('GET /api/cc/benchmarks/sessions queries session_review with $.harness and $.signals.models[0] coalesce', async () => {
