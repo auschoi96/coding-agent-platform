@@ -38,7 +38,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
   };
 });
 
-import { HomeSpendCard, type DailyServiceActivityRow } from './HomeSpendCard';
+import { HomeSpendCard, isSpendCardLoading, type DailyServiceActivityRow } from './HomeSpendCard';
 
 const DAILY_FIXTURE: DailyServiceActivityRow[] = [
   {
@@ -306,5 +306,73 @@ describe('HomeSpendCard', () => {
     expect(html).toContain('Unpriced (Unknown)');
     expect(html).toContain('(partial)');
     expect(html).not.toContain('$0');
+  });
+
+  it('isSpendCardLoading stays true while daily is loading even if aggregate is ready, and settles cleanly in every order', () => {
+    const row = { service_name: 'cat.cap_gateway.svc_a' };
+    // Both loading -> skeleton
+    expect(
+      isSpendCardLoading({ loading: true, data: null, error: null }, { loading: true, data: null, error: null })
+    ).toBe(true);
+    // Daily loading while aggregate already resolved (race or cross-page SWR hit) -> skeleton, never horizontal flash
+    expect(
+      isSpendCardLoading({ loading: true, data: null, error: null }, { loading: false, data: [row], error: null })
+    ).toBe(true);
+    // Daily resolved first while aggregate still loading -> daily bars immediately
+    expect(
+      isSpendCardLoading({ loading: false, data: [row], error: null }, { loading: true, data: null, error: null })
+    ).toBe(false);
+    // Daily errored while aggregate still loading -> wait on aggregate before showing fallback/error
+    expect(
+      isSpendCardLoading({ loading: false, data: null, error: 'timeout' }, { loading: true, data: null, error: null })
+    ).toBe(true);
+    // Daily errored and aggregate ready -> show aggregate fallback
+    expect(
+      isSpendCardLoading({ loading: false, data: null, error: 'timeout' }, { loading: false, data: [row], error: null })
+    ).toBe(false);
+    // Daily returned 0 completed days while aggregate still loading -> wait on aggregate
+    expect(
+      isSpendCardLoading({ loading: false, data: [], error: null }, { loading: true, data: null, error: null })
+    ).toBe(true);
+    // Daily returned 0 completed days and aggregate ready (day-1 traffic) -> show aggregate fallback
+    expect(
+      isSpendCardLoading({ loading: false, data: [], error: null }, { loading: false, data: [row], error: null })
+    ).toBe(false);
+    // Both errored -> error banner (not loading)
+    expect(
+      isSpendCardLoading({ loading: false, data: null, error: 'e1' }, { loading: false, data: null, error: 'e2' })
+    ).toBe(false);
+    // Both empty -> empty state (not loading)
+    expect(
+      isSpendCardLoading({ loading: false, data: [], error: null }, { loading: false, data: [], error: null })
+    ).toBe(false);
+  });
+
+  it('labels aggregate fallback headline honestly as including today UTC (never completed UTC days)', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <HomeSpendCard
+          dailyRows={null}
+          aggregateRows={[
+            {
+              service_name: 'cat.cap_gateway.svc_a',
+              requests: 400,
+              throttled: 0,
+              denied: 0,
+              server_errors: 0,
+              list_cost: 95.5,
+              currency_code: 'USD',
+            },
+          ]}
+          changeDates={[]}
+          loading={false}
+          error={null}
+        />
+      </MemoryRouter>
+    );
+    expect(html).toContain('data-testid="home-spend-aggregate-fallback"');
+    expect(html).toContain('$95.50');
+    expect(html).toContain('last 7 days incl. today UTC, list price');
+    expect(html).not.toContain('last 7 completed UTC days');
   });
 });
