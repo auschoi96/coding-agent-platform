@@ -491,4 +491,30 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(flipHtml).toContain('claude-haiku-5-5 flipped to claude-sonnet-5');
     expect(flipHtml).toContain('data-testid="measurement-interval-suppressed"');
   });
+
+  it('H3: renders invalid-attempts badge and worst-case bounds callout from card.tested tail', () => {
+    const flaggedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'no_detectable_change',
+            card_verdict: 'inconclusive',
+            card_better: 'false',
+            card_tested:
+              '47 of 50 planned trials valid; invalid: cand=3/50 (6.0%), base=0/50 (0.0%), gap=6.0pp, bounds=[-4.0pp,+8.0pp], status=flag; verifier_timeouts=1',
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(flaggedHtml).toContain('data-testid="measurement-detail-invalid-attempts-callout"');
+    expect(flaggedHtml).toContain('Invalid attempts flagged');
+    expect(flaggedHtml).toContain('candidate 3/50 (6.0%)');
+    expect(flaggedHtml).toContain('worst-case bounds [-4.0 pp, +8.0 pp]');
+    expect(flaggedHtml).toContain('1 verifier timeout counted as failed');
+  });
 });

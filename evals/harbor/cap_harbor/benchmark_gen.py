@@ -53,6 +53,22 @@ REQUIRED_UPLOADED_TASK_FILES = (
     "tests/test.sh", "solution/solve.sh",
 )
 TEMPLATE_PARITY_FILES = ("tests/verify.sh", "tests/run_tests.py")
+# H12 (E1.11 / C1.3): default and allowed per-task execution limits in `task.toml`.
+# Lightweight Python tasks keep the defaults; heavier toolchains/sessions may raise limits within these bounds.
+TASK_LIMIT_DEFAULTS: dict[str, dict[str, int | float]] = {
+    "verifier": {"timeout_sec": 300.0},
+    "agent": {"timeout_sec": 900.0},
+    "environment": {"build_timeout_sec": 600.0, "cpus": 1, "memory_mb": 2048, "storage_mb": 10240},
+}
+TASK_LIMIT_BOUNDS: dict[tuple[str, str], tuple[int | float, int | float, bool]] = {
+    # (section, key): (min_value, max_value, integer_only)
+    ("verifier", "timeout_sec"): (30.0, 1800.0, False),
+    ("agent", "timeout_sec"): (60.0, 3600.0, False),
+    ("environment", "build_timeout_sec"): (60.0, 1800.0, False),
+    ("environment", "cpus"): (1, 8, True),
+    ("environment", "memory_mb"): (512, 16384, True),
+    ("environment", "storage_mb"): (1024, 32768, True),
+}
 _TMP_PATH_FORBIDDEN = re.compile(r"""[$`*?[{(~%\\'"\x00-\x1f\x7f]|\.\.""")
 _BASH_SELFTEST_FORBIDDEN = re.compile(r"[$`]|\.\.")
 _TOKEN_DELIM = re.compile(r"[\s;&|<>(),]")
@@ -168,8 +184,20 @@ def stage_generation_task(
         shutil.copyfile(src / "metadata.json", dst / "metadata.json")
     shutil.copytree(from_tpl, base_dir / "template", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "prove_three_point.py"))
     shutil.copyfile(skill_src, base_dir / "SKILL.md")
-    req: dict[str, Any] = {"task_slug": task_slug, "primary_example_id": primary_example_id, "example_ids": [e for e, _ in selected],
-                          "work_type": work_type, "suite_goal": suite_goal}
+    req: dict[str, Any] = {
+        "task_slug": task_slug,
+        "primary_example_id": primary_example_id,
+        "example_ids": [e for e, _ in selected],
+        "work_type": work_type,
+        "suite_goal": suite_goal,
+        "task_limits": {
+            "defaults": TASK_LIMIT_DEFAULTS,
+            "allowed_bounds": {
+                f"{sec}.{key}": {"min": lo, "max": hi}
+                for (sec, key), (lo, hi, _) in TASK_LIMIT_BOUNDS.items()
+            },
+        },
+    }
     if requested_metrics:
         req["metrics"] = requested_metrics
     (base_dir / "request.json").write_text(json.dumps(req, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -569,6 +597,17 @@ def _scan_task_toml(cfg: dict[str, Any], issues: list[str]) -> None:
     tname = (cfg.get("task") or {}).get("name")
     if not isinstance(tname, str) or not TASK_NAME_RE.fullmatch(tname) or ".." in tname:
         issues.append(f"invalid [task] name in task.toml: {tname!r}")
+    for (sec_name, key), (lo, hi, int_only) in TASK_LIMIT_BOUNDS.items():
+        sec = cfg.get(sec_name)
+        if not isinstance(sec, dict) or key not in sec:
+            continue
+        val = sec[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            issues.append(f"task.toml [{sec_name}].{key} must be numeric, got {val!r}")
+        elif int_only and not isinstance(val, int):
+            issues.append(f"task.toml [{sec_name}].{key} must be an integer, got {val!r}")
+        elif not (lo <= val <= hi):
+            issues.append(f"task.toml [{sec_name}].{key}={val!r} out of allowed range [{lo}, {hi}]")
 
 
 def _scan_test_sh(text: str, issues: list[str]) -> None:
