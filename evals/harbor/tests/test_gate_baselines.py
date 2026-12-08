@@ -1022,3 +1022,181 @@ def test_sf2_gate_main_passes_replay_servers_by_trial_and_scopes_gateway_multise
     assert rep_div["card"]["card.verdict"] == "incomplete"
     assert rep_div["card"]["card.incomplete_kinds"] == "mcp_replay_divergent"
     assert rep_div["card"]["card.mcp_replay"].startswith("status=divergent;")
+
+
+def test_incomplete_named_baseline_emits_baseline_incomplete_and_replays_live_9691564125112_aa(monkeypatch, capsys, tmp_path):
+    """Live negative-control replay of job-9691564125112 + job-9691564125112-aa:
+    when a named baseline was judged incomplete (e.g. awaiting_integrity_review) and the candidate has 100% valid trials,
+    card.incomplete_kinds MUST be `baseline_incomplete` (never `trial_gap`), legacy verdict stays `incomplete` (never
+    `no_baseline`), and H8 suppresses persisted effect columns to None. Real missing-trial runs still emit `trial_gap`."""
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+
+    # 1. Live 9691564125112 replay: current judged incomplete, aa has 100% valid trials compared via --baseline-run-ids.
+    runs = [
+        ("job-9691564125112", 0, SAME, {"variant": "shakedown-h4-aa"}),
+        ("job-9691564125112-aa", 0, SAME, {"variant": "shakedown-h4-aa+arm:aa"}),
+    ]
+    rep_aa, _ = nightly(
+        monkeypatch, capsys, tmp_path, runs,
+        verdicts={"job-9691564125112": "incomplete"},
+        argv=("--print-only", "--baseline-run-ids", "job-9691564125112"),
+    )
+    assert rep_aa["verdict"] == "incomplete"
+    assert rep_aa["card"]["card.verdict"] == "incomplete"
+    assert rep_aa["card"]["card.incomplete_kinds"] == "baseline_incomplete"
+    assert "trial_gap" not in rep_aa["card"]["card.incomplete_kinds"]
+    assert rep_aa["reasons"][0] == (
+        "incomplete: named baseline job-9691564125112 was judged incomplete, and an incomplete run is never a baseline"
+    )
+    # H8: legacy verdict is `incomplete` (never `no_baseline`), so persisted effect columns and MLflow metrics are suppressed.
+    suppressed = gate.suppress_incomplete_effect_columns(
+        {"delta": 0.05, "ci_low": -0.02, "ci_high": 0.12, "pass_at_1": 0.8, "baseline_pass_at_1": 0.75},
+        verdict=rep_aa["verdict"],
+    )
+    for col in ("delta", "ci_low", "ci_high", "pass_at_1", "baseline_pass_at_1"):
+        assert suppressed[col] is None, col
+    filtered_metrics = gate._mlflow_metrics_for_verdict(rep_aa["metrics"], verdict=rep_aa["verdict"])
+    for mkey in ("gate/delta", "gate/ci_low", "gate/ci_high", "gate/pass_at_1", "gate/baseline_pass_at_1"):
+        assert mkey not in filtered_metrics, mkey
+
+    # 2. Named baseline mismatch (MUST_MATCH: reasoning_effort differs) also emits baseline_incomplete, not trial_gap.
+    runs_mismatch = [
+        ("job-base-mismatch", 0, SAME, {"reasoning_effort": "low"}),
+        ("job-cand-mismatch", 1, SAME, {"reasoning_effort": "high"}),
+    ]
+    rep_mm, _ = nightly(
+        monkeypatch, capsys, tmp_path, runs_mismatch,
+        verdicts={"job-base-mismatch": "pass"},
+        argv=("--print-only", "--baseline-run-ids", "job-base-mismatch"),
+    )
+    assert rep_mm["verdict"] == "incomplete"
+    assert rep_mm["card"]["card.incomplete_kinds"] == "baseline_incomplete"
+
+    # 3. Contrast: real missing-trial candidate (same 4-task suite_digest, only 1 of 10 attempts) against a clean named
+    #    baseline STILL emits `trial_gap` alone (not `baseline_incomplete`).
+    few_trials = {f"t{i}": ("c1", 1) for i in range(1, 5)}
+    runs_gap = [
+        ("job-base-clean", 0, SAME, {}),
+        ("job-cand-gap", 1, few_trials, {}),
+    ]
+    rep_gap, _ = nightly(
+        monkeypatch, capsys, tmp_path, runs_gap,
+        verdicts={"job-base-clean": "pass"},
+        argv=("--print-only", "--baseline-run-ids", "job-base-clean", "--attempts", "10"),
+    )
+    assert rep_gap["verdict"] == "incomplete"
+    assert rep_gap["card"]["card.incomplete_kinds"] == "trial_gap"
+    assert "baseline_incomplete" not in rep_gap["card"]["card.incomplete_kinds"]
+
+    # 4. Combined: incomplete named baseline AND missing candidate trials emits `baseline_incomplete,trial_gap`.
+    rep_both, _ = nightly(
+        monkeypatch, capsys, tmp_path, runs_gap,
+        verdicts={"job-base-clean": "incomplete"},
+        argv=("--print-only", "--baseline-run-ids", "job-base-clean", "--attempts", "10"),
+    )
+    assert rep_both["verdict"] == "incomplete"
+    assert rep_both["card"]["card.incomplete_kinds"] == "baseline_incomplete,trial_gap"
+
+    # 5. Canary-passed named baseline (gate.py:1346) also emits baseline_incomplete (not trial_gap).
+    canary = "cap-kit/canary-release-anchor"
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\ncanaries: [cap-kit/canary-*]\n")
+    base_canary = {**SAME, canary: ("c-canary", 1)}
+    cand_canary = {**SAME, canary: ("c-canary", 0)}
+    rep_canary, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [("job-canary-base", 0, base_canary, {}), ("job-canary-cand", 1, cand_canary, {})],
+        verdicts={"job-canary-base": "no_baseline"},
+        argv=("--print-only", "--baseline-run-ids", "job-canary-base"),
+    )
+    assert rep_canary["verdict"] == "incomplete", rep_canary["verdict"]
+    assert rep_canary["card"]["card.verdict"] == "incomplete"
+    assert rep_canary["card"]["card.incomplete_kinds"] == "baseline_incomplete", rep_canary["card"]
+    assert any("passed canary" in r for r in rep_canary["reasons"]), rep_canary["reasons"]
+
+
+def test_is_non_baseline_variant_boundaries():
+    for v in ("shakedown", "shakedown-h4-aa", "SHAKEDOWN-1", "Shakedown-1 ", " shakedown-smoke ", "Shakedown", "shakedown-h4-aa+arm:aa"):
+        assert gate.is_non_baseline_variant(v) is True, v
+    for v in (None, "", "   ", "change:chg-1", "baseline", "prod-shakedown", "shakedownish", "arm:shakedown"):
+        assert gate.is_non_baseline_variant(v) is False, v
+
+
+def test_shakedown_variants_never_become_rolling_or_accepted_baselines_while_named_arms_still_compare(monkeypatch, capsys, tmp_path):
+    """Job 28 Note 2: reusing a shakedown-* variant must never pool an earlier shakedown as a rolling baseline or allow it
+    in accepted.yaml, while within-comparison arms (--baseline-run-ids) still compare against current cleanly."""
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+
+    # 1. Reused shakedown-* variant (including uppercase) skips rolling baseline and reads no_baseline.
+    for variant in ("shakedown-h4-aa", "SHAKEDOWN-H4", "shakedown"):
+        rep, _ = nightly(
+            monkeypatch, capsys, tmp_path,
+            [
+                ("job-9691564125112", 0, SAME, {"variant": variant}),
+                ("job-9691564125113", 1, SAME, {"variant": variant}),
+            ],
+            verdicts={"job-9691564125112": "no_baseline"},
+        )
+        assert rep["baseline_run_ids"] == []
+        assert rep["verdict"] == "no_baseline"
+        assert rep["card"]["card.verdict"] == "incomplete"
+        assert rep["card"]["card.incomplete_kinds"] == "no_baseline"
+        assert any(f"rolling baseline skipped: variant '{variant}'" in r for r in rep["reasons"]), rep["reasons"]
+
+    # 2. Normal variant (and None) still picks the earlier rolling baseline as usual.
+    for variant in ("change:chg-42", None):
+        rep_norm, _ = nightly(
+            monkeypatch, capsys, tmp_path,
+            [
+                ("job-100", 0, SAME, {"variant": variant}),
+                ("job-200", 1, SAME, {"variant": variant}),
+            ],
+            verdicts={"job-100": "no_baseline"},
+        )
+        assert rep_norm["baseline_run_ids"] == ["job-100"]
+        assert rep_norm["verdict"] != "no_baseline"
+
+    # 3. Within-comparison arms (--baseline-run-ids) on a shakedown-* run carry the live variant '<job variant>+arm:aa'
+    #    (cap_harbor/arms.py:71-76), itself a shakedown-* variant; naming current MUST still compare (kills M2-3).
+    rep_arm, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [
+            ("job-9691564125112", 0, SAME, {"variant": "shakedown-h4-aa"}),
+            ("job-9691564125113", 1, SAME, {"variant": "shakedown-h4-aa"}),
+            ("job-9691564125113-aa", 1, SAME, {"variant": "shakedown-h4-aa+arm:aa"}),
+        ],
+        verdicts={"job-9691564125112": "no_baseline", "job-9691564125113": "no_baseline"},
+        argv=("--print-only", "--baseline-run-ids", "job-9691564125113"),
+    )
+    assert rep_arm["baseline_run_ids"] == ["job-9691564125113"]
+    assert rep_arm["card"]["card.verdict"] == "inconclusive"
+    assert rep_arm["verdict"] != "no_baseline"
+    assert not any("rolling baseline skipped" in r for r in rep_arm["reasons"]), rep_arm["reasons"]
+
+    # 3b. An as-shipped run whose admin explicitly names a shakedown run keeps that named baseline.
+    rep_admin_named, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [
+            ("job-shk", 0, SAME, {"variant": "shakedown-x"}),
+            ("job-prod", 1, SAME, {"variant": None}),
+        ],
+        verdicts={"job-shk": "no_baseline"},
+        argv=("--print-only", "--baseline-run-ids", "job-shk"),
+    )
+    assert rep_admin_named["baseline_run_ids"] == ["job-shk"]
+    assert rep_admin_named["verdict"] != "no_baseline"
+
+    # 4. accepted.yaml refuses a shakedown-* run before any write.
+    accept_shakedown = "- run_id: job-9691564125112\n  accepted_on: '2026-12-08'\n  reason: oops\n"
+    with pytest.raises(ValueError, match="test/shakedown variant"):
+        nightly(
+            monkeypatch, capsys, tmp_path,
+            [
+                ("job-9691564125112", 0, SAME, {"variant": "shakedown-h4-aa"}),
+                ("job-9691564125113", 1, SAME, {"variant": "shakedown-h4-aa"}),
+            ],
+            accepted=accept_shakedown,
+            argv=("--results-table", "r"),
+        )
+    assert not any(w.startswith(("append", "log_", "set_tags", "start_run")) for w in WRITES[0]), WRITES[0]

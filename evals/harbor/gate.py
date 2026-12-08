@@ -403,7 +403,8 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
            hack_trial_ids: list[str] | tuple[str, ...] = (),
            mcp_replay_status: str | None = None,
            mcp_escape_unchecked: bool = False,
-           fallback_primary_flip: str | None = None) -> dict:
+           fallback_primary_flip: str | None = None,
+           baseline_gaps: list[str] | tuple[str, ...] = ()) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed.
 
@@ -486,7 +487,8 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     review_gaps = expired_gap + flip_gap + pending_gap + judge_gap + mcp_gap + escape_unchecked_gap
     short = (["incomplete: no task in common with the baseline; edited tasks start new history"] if not d else
              [f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2"] if len(d) < 2 else [])
-    base_gap = list(gaps) or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
+    own_or_base_gaps = list(baseline_gaps) + list(gaps)
+    base_gap = own_or_base_gaps or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
     gap = (review_gaps + base_gap) if review_gaps else base_gap
     # A canary pass needs no comparison (PR-K1, Austin 2026-11-24: "Above Incomplete"), so it comes before what would make the run
     # Incomplete, which is still listed after it. card.broken takes card["broken"] only, never a gap.
@@ -497,9 +499,9 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     if gap:
         # A valid run with no baseline to compare its tasks against (no earlier run, or every task changed checksum and starts new history)
         # still reads Incomplete on the ladder, while its legacy verdict stays no_baseline so it isn't permanently excluded from future
-        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending/expired/judge review, primary flip, harness crash, or MCP replay failure.
+        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending/expired/judge review, primary flip, harness crash, incomplete/unusable named baseline, or MCP replay failure.
         card["no_baseline"] = (
-            not gaps and not pending_review_trials and not expired_review_trials and not active_judge_flagged
+            not gaps and not baseline_gaps and not pending_review_trials and not expired_review_trials and not active_judge_flagged
             and not fallback_primary_flip
             and not mcp_gap and not escape_unchecked_gap and not hack_trials and not crashed and (not has_baseline or not d)
         )
@@ -514,9 +516,10 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
             + (["judge_flagged_integrity_review"] if judge_gap else [])
             + (["hack"] if hack_trials else [])
             + (["crash"] if crashed else [])
+            + (["baseline_incomplete"] if baseline_gaps else [])
             + (["trial_gap"] if gaps else [])
-            + (["no_baseline"] if not gaps and not has_baseline else [])
-            + (["insufficient_tasks"] if not gaps and has_baseline and (not d or len(d) < 2) else [])
+            + (["no_baseline"] if not gaps and not baseline_gaps and not has_baseline else [])
+            + (["insufficient_tasks"] if not gaps and not baseline_gaps and has_baseline and (not d or len(d) < 2) else [])
         )
         extra = ([hack_reason] if hack_reason else []) + ([crashed] if crashed else [])
         return done("incomplete", *gap, *extra)
@@ -1685,6 +1688,20 @@ def review_verdicts(spark, F, dataset: str | None) -> tuple[frozenset[str], froz
     return info["hacks"], info["cleared"]
 
 
+NON_BASELINE_VARIANT_PREFIXES = ("shakedown-",)
+NON_BASELINE_VARIANT_EXACT = frozenset({"shakedown"})
+
+
+def is_non_baseline_variant(variant: str | None) -> bool:
+    """True for test/shakedown variants that may never serve as rolling or accepted baselines."""
+    if not isinstance(variant, str):
+        return False
+    norm = variant.strip().lower()
+    if not norm:
+        return False
+    return norm in NON_BASELINE_VARIANT_EXACT or norm.startswith(NON_BASELINE_VARIANT_PREFIXES)
+
+
 def validate_accepted_runs(
     accepted: set[str],
     *,
@@ -1712,6 +1729,11 @@ def validate_accepted_runs(
     bad |= {r["run_id"] for r in entry_rows if r.get("integrity") == 0 or r.get("trial_id") in marked_trial_ids}
     if bad:
         raise ValueError(f"accepted.yaml names {', '.join(sorted(bad))}, judged incomplete or with a hack trial: never a baseline")
+    shakedown = sorted({r["run_id"] for r in entry_rows if is_non_baseline_variant(r.get("variant"))})
+    if shakedown:
+        raise ValueError(
+            f"accepted.yaml names {', '.join(shakedown)}, which ran under a test/shakedown variant: never a baseline"
+        )
 
 
 def check_accepted_runs_spark(
@@ -1735,7 +1757,7 @@ def check_accepted_runs_spark(
     entry_rows = [
         r.asDict()
         for r in entry_df.select(
-            "run_id", "trial_id", "task_name", "suite", "reward",
+            "run_id", "trial_id", "task_name", "suite", "reward", "variant",
             F.col("rewards").getItem("integrity").alias("integrity"),
         ).collect()
     ]
@@ -2647,7 +2669,7 @@ def judge(a, spark, mlflow, F) -> dict:
         return [r.asDict() for r in spark.table(a.trials_table).where(F.col("run_id").isin(list(run_ids)))
                 .select(*cols, F.col("labels").getItem("harbor_version").alias("harbor_version")).collect()]
 
-    named_gaps, named_notes, skip_tokens, segment, release, basis = [], [], None, None, [], "named"
+    named_gaps, named_notes, rolling_notes, skip_tokens, segment, release, basis = [], [], [], None, None, [], "named"
     this_run = fields([a.run_id])
     if a.baseline_run_ids.split():
         baseline_ids = list(dict.fromkeys(a.baseline_run_ids.split()))
@@ -2666,24 +2688,31 @@ def judge(a, spark, mlflow, F) -> dict:
         release, segment = release_runs([e["run_id"] for e in entries], found, this_run, min(r.started_at for r in rows if r.started_at))
         if release:
             baseline_ids, basis = release, "release"
+        elif is_non_baseline_variant(variant):
+            baseline_ids, basis = [], "rolling"
+            rolling_notes.append(
+                f"rolling baseline skipped: variant '{variant}' is a test/shakedown variant and is never used as a rolling baseline"
+            )
         else:
             # The rolling rule: the slot keys the suite by its path, so editing one task resets only that task (the per-task filter below).
             in_slot = (F.col("suite").eqNullSafe(rows[0].suite) & F.col("harness").eqNullSafe(harness) & F.col("model").eqNullSafe(model)
                        & F.col("reasoning_effort").eqNullSafe(effort) & F.col("variant").eqNullSafe(variant)
                        & F.col("labels").getItem("harbor_version").eqNullSafe(harbor))
             slot_rows = spark.table(a.trials_table).where(in_slot).select(
-                "run_id", "trial_id", "started_at", "reward_valid", "task_name", "suite", "reward",
+                "run_id", "trial_id", "started_at", "reward_valid", "task_name", "suite", "reward", "variant",
                 F.col("rewards").getItem("integrity").alias("integrity"),
             ).collect()
             earlier = earlier_runs(slot_rows, a.run_id, min(r.started_at for r in rows if r.started_at))
-            # A run whose canary passed or that has an uncleared hack trial is never a baseline, read from its trials/scans rather than its tag
-            # alone: runs gated as no_baseline or marked hack by a later scan/review stay excluded.
+            # A run whose canary passed, has an uncleared hack trial, or ran under a test/shakedown variant is never a baseline, read from
+            # its trials/scans rather than its tag alone: runs gated as no_baseline or marked hack by a later scan/review stay excluded.
             before = set(earlier)
             canaried = set(canary_passes([r.asDict() for r in slot_rows if r.run_id in before], a.code_dir))
             hacked_runs = set(hacked_trials(spark, F, a.integrity_table, earlier, cleared).values()) if a.integrity_table and earlier else set()
+            # Defense-in-depth: unreachable while in_slot matches variant exactly, but keeps shakedown-* out if slot matching is ever relaxed.
+            shakedown_runs = {r.run_id for r in slot_rows if r.run_id in before and is_non_baseline_variant(r.variant)}
             if earlier:
                 hacked_runs |= {r.run_id for r in slot_rows if r.run_id in before and (r.integrity == 0 or r.trial_id in marked)}
-            baseline_ids, basis = pick_baseline(earlier, flagged | canaried | hacked_runs, accepted), "rolling"
+            baseline_ids, basis = pick_baseline(earlier, flagged | canaried | hacked_runs | shakedown_runs, accepted), "rolling"
     # Per task (docs/plan.md M16 §3.4): only the baseline's trials of this run's tasks at the same checksum count, whichever rule picked it.
     baseline, new_tasks = per_task_baseline(rows, usage(baseline_ids) if baseline_ids else [], release)
     extra |= signals(baseline_ids) if baseline_ids else {}
@@ -2794,7 +2823,7 @@ def judge(a, spark, mlflow, F) -> dict:
     base_eligible_fallback = sum(1 for r in base_eligible_rows if fell_back(r))
     base_fallback_tripped = base_eligible_fallback > 0 and (len(base_eligible_rows) - base_eligible_fallback) < MIN_VALID * len(base_eligible_rows)
     cand_floor_tripped = bool(planned and sum(n for _, n in cand.values()) < MIN_VALID * planned and cand_fallback_count > 0)
-    gaps = named_gaps + incomplete(
+    gaps = incomplete(
         cand, judged_base, tasks, int(a.attempts) if a.attempts.strip() else None,
         excluded, cand_fallback_count,
         baseline_fallback=base_eligible_fallback, baseline_eligible=len(base_eligible_rows),
@@ -2998,7 +3027,7 @@ def judge(a, spark, mlflow, F) -> dict:
             "(excluded from pass rate; flagged on card.fallback)"
         )
 
-    card = ladder(gaps=gaps, has_baseline=bool(baseline_ids), hack_trials=len(confirmed_hack_ids),
+    card = ladder(gaps=gaps, baseline_gaps=named_gaps, has_baseline=bool(baseline_ids), hack_trials=len(confirmed_hack_ids),
                   hack_trial_ids=confirmed_hack_ids, pending_review_trials=pending_review_ids,
                   expired_review_trials=expired_review_ids, review_expiry_days=review_expiry_days,
                   judge_flagged_trials=judge_flagged_ids,
@@ -3024,7 +3053,7 @@ def judge(a, spark, mlflow, F) -> dict:
     )
     invalid_notes = apply_invalid_attempts_report(card, invalid_attempts, verifier_timeout_trials)
     verdict = legacy_verdict(card)
-    reasons = card["reasons"] + costs_more + fallback_notes + invalid_notes + named_notes + reasons
+    reasons = card["reasons"] + costs_more + fallback_notes + invalid_notes + named_notes + rolling_notes + reasons
     stats = card["stats"]
     valid = sum(n for _, n in cand.values())
 

@@ -1083,11 +1083,12 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                     <AlertTitle>Raw staging lifecycle (OBO PUT only)</AlertTitle>
                     <AlertDescription className="text-xs leading-relaxed">
                       <p>
-                        Uploaded files are written directly under your Databricks identity (<code>WRITE_VOLUME</code>{' '}
-                        only, no read access) to <code>_staging/&lt;example_id&gt;/</code>. Raw bytes are unredacted
-                        briefly until <code>cap-benchmark-intake</code> runs immediately to redact credentials into
-                        ATIF-v1.7 and delete <code>_staging/</code>. Stale staging folders are swept automatically.
-                        Maximum size: <strong>10 MiB</strong>.
+                        Uploaded files are written directly under your Databricks identity to the ephemeral{' '}
+                        <code>cap_evals.upload_inbox/_staging/&lt;example_id&gt;/</code> inbox (stored trajectories in{' '}
+                        <code>benchmark_sessions</code> remain private to <code>cap-eval</code>). Raw bytes are
+                        unredacted briefly until <code>cap-benchmark-intake</code> runs immediately to redact
+                        credentials into ATIF-v1.7 and delete <code>_staging/</code>. Stale staging folders are swept
+                        automatically. Maximum size: <strong>10 MiB</strong>.
                       </p>
                     </AlertDescription>
                   </Alert>

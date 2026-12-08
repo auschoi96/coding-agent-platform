@@ -652,11 +652,13 @@ def test_cap_benchmark_generate_job_contract_and_cli_arg_parity():
     params = wheel["parameters"]
     assert params[0] == "evals/harbor/cap_harbor/benchmark_gen.py"
     assert params[params.index("--volume") + 1] == "/Volumes/${var.catalog}/cap_evals/benchmark_sessions"
+    assert params[params.index("--staging-volume") + 1] == "/Volumes/${var.catalog}/cap_evals/upload_inbox"
     assert "harbor_runs" not in " ".join(params)
     assert "--results-table" not in params and "--kit-commit" not in params
     # Prove every job parameter parses cleanly through benchmark_gen.build_parser().
     parsed = bg.build_parser().parse_args(params[1:])
     assert parsed.volume == "/Volumes/${var.catalog}/cap_evals/benchmark_sessions"
+    assert parsed.staging_volume == "/Volumes/${var.catalog}/cap_evals/upload_inbox"
     bundle = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "databricks.yml").read_text(encoding="utf-8"))
     assert not any("benchmark_gen" in k for k in (bundle.get("variables") or {}))
 
@@ -1932,3 +1934,53 @@ def test_h_upl_checksum_keys_allow_base_and_merge_sha_and_still_catch_hex_secret
     hex_only_issues: list[str] = []
     bg._scan_task_secrets_and_pii(hex_only_dir, hex_only_issues)
     assert any("Hex High Entropy String" in item for item in hex_only_issues), hex_only_issues
+
+
+def test_resolve_allowed_uploaded_task_dir_confines_to_staging_volume_and_refuses_benchmark_sessions(tmp_path):
+    """When --staging-volume (upload_inbox) is passed, prove_uploaded accepts ONLY upload_inbox/_tasks_staging/**
+    (plus @kit/ tasks) and strictly refuses benchmark_sessions/_tasks_staging/** and upload_inbox/_staging/**."""
+    sessions_vol = tmp_path / "benchmark_sessions"
+    inbox_vol = tmp_path / "upload_inbox"
+    inbox_task = inbox_vol / "_tasks_staging" / "0123456789abcdef" / "stg-aaaaaaaaaaaaaaaaaaaaaaaa"
+    inbox_task.mkdir(parents=True)
+    sessions_task = sessions_vol / "_tasks_staging" / "0123456789abcdef" / "stg-aaaaaaaaaaaaaaaaaaaaaaaa"
+    sessions_task.mkdir(parents=True)
+    inbox_raw_session = inbox_vol / "_staging" / "ex-1"
+    inbox_raw_session.mkdir(parents=True)
+
+    resolved = bg.resolve_allowed_uploaded_task_dir(
+        str(inbox_task),
+        code_dir=HARBOR_DIR,
+        volume_root=sessions_vol,
+        staging_volume=inbox_vol,
+    )
+    assert resolved == inbox_task.resolve()
+
+    # benchmark_sessions/_tasks_staging MUST be refused when staging_volume is upload_inbox
+    with pytest.raises(ValueError, match="refused --task-dir"):
+        bg.resolve_allowed_uploaded_task_dir(
+            str(sessions_task),
+            code_dir=HARBOR_DIR,
+            volume_root=sessions_vol,
+            staging_volume=inbox_vol,
+        )
+
+    # upload_inbox/_staging (raw sessions) MUST be refused
+    with pytest.raises(ValueError, match="refused --task-dir"):
+        bg.resolve_allowed_uploaded_task_dir(
+            str(inbox_raw_session),
+            code_dir=HARBOR_DIR,
+            volume_root=sessions_vol,
+            staging_volume=inbox_vol,
+        )
+
+    # Symlinked staging_volume MUST be refused
+    sym_inbox = tmp_path / "sym_inbox"
+    sym_inbox.symlink_to(inbox_vol)
+    with pytest.raises(ValueError, match="symlink not allowed as staging_volume"):
+        bg.resolve_allowed_uploaded_task_dir(
+            str(inbox_task),
+            code_dir=HARBOR_DIR,
+            volume_root=sessions_vol,
+            staging_volume=sym_inbox,
+        )

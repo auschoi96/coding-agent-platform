@@ -297,7 +297,7 @@ export function SkillsUploadCard({ onOpenManageSkills }: { onOpenManageSkills?: 
     <Panel
       title="Skills overlay staging & versioned drafts"
       description="Drop a skill folder, SKILL.md + companion files, or .zip (<= 256 KiB/file, <= 2 MiB total UTF-8 text) to stage under your sign-in and draft skills/<name>/v<N>/<name>/..."
-      source="Unity Catalog Files API (OBO WRITE_VOLUME to cap_evals.benchmark_sessions/_skills_staging) + cap-draft-change"
+      source="Unity Catalog Files API (OBO PUT to cap_evals.upload_inbox/_skills_staging) + cap-draft-change"
       icon={<PackagePlus />}
       iconTone="primary"
       action={

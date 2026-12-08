@@ -7,6 +7,10 @@ export const AWAITING_INTEGRITY_REVIEW_BADGE = 'Awaiting integrity review';
 export const EXPIRED_INTEGRITY_REVIEW_CALLOUT_TITLE = 'Why this is Incomplete';
 export const EXPIRED_INTEGRITY_REVIEW_SUBTITLE =
   'Unreviewed integrity flag(s) passed the 7-day window. The run stays Incomplete (blocking baseline promotion and Change Approve) until a reviewer marks each item in Integrity Review and repairs the gate task.';
+export const BASELINE_INCOMPLETE_BADGE = 'Baseline incomplete';
+export const BASELINE_INCOMPLETE_CALLOUT_TITLE = 'Why this is Incomplete';
+export const BASELINE_INCOMPLETE_SUBTITLE =
+  'The named baseline run was judged incomplete or unusable (for example, held for integrity review). Resolve the baseline run and repair the gate task, or re-run against a valid baseline.';
 export const UNREADABLE_REVIEW_PROVENANCE_TEXT = 'Review answers: unreadable';
 
 export type IntegrityReviewIncompleteState = 'expired_integrity_review' | 'awaiting_integrity_review' | null;
@@ -58,6 +62,36 @@ export function resolveIntegrityReviewIncomplete(
     };
   }
   return null;
+}
+
+export interface BaselineIncompleteDisplay {
+  badgeText: string;
+  calloutTitle: string;
+  subtitle: string;
+  tone: 'warn';
+}
+
+/**
+ * Resolves the amber display metadata when an Incomplete run carries `baseline_incomplete`
+ * in `card.incomplete_kinds` (named baseline was incomplete, passed canary, had no trials, or mismatched).
+ */
+export function resolveBaselineIncomplete(
+  cardIncompleteKinds: string | null | undefined,
+  rung?: string | null
+): BaselineIncompleteDisplay | null {
+  if (rung !== undefined && rung !== null && rung.trim().toLowerCase() !== 'incomplete') {
+    return null;
+  }
+  const kinds = parseIncompleteKinds(cardIncompleteKinds);
+  if (!kinds.includes('baseline_incomplete')) {
+    return null;
+  }
+  return {
+    badgeText: BASELINE_INCOMPLETE_BADGE,
+    calloutTitle: BASELINE_INCOMPLETE_CALLOUT_TITLE,
+    subtitle: BASELINE_INCOMPLETE_SUBTITLE,
+    tone: 'warn',
+  };
 }
 
 export type ReviewProvenanceParseResult =

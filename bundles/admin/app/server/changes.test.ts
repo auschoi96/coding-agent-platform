@@ -1282,6 +1282,37 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
           expect(inserted()).toHaveLength(0);
         });
 
+        it('blocks (409) when card.verdict = incomplete and card.incomplete_kinds contains baseline_incomplete (live 9691564125112-aa E9 replay, alone or with trial_gap)', async () => {
+          const liveReason =
+            'incomplete: named baseline job-9691564125112 was judged incomplete, and an incomplete run is never a baseline';
+          for (const kinds of ['baseline_incomplete', 'baseline_incomplete,trial_gap']) {
+            mockGateRow([
+              'incomplete',
+              'arm:aa',
+              '2026-12-08 13:15:00',
+              JSON.stringify([liveReason]),
+              'incomplete',
+              null,
+              kinds,
+            ]);
+            const res = await approve('job-e9');
+            expect(res.status).toBe(409);
+            const err = (res.body as { error: string }).error;
+            expect(err).toContain('eval run job-e9 compared against an incomplete baseline');
+            expect(err).toContain('job-9691564125112');
+            expect(err).not.toContain('unrecognized kind');
+            expect(inserted()).toHaveLength(0);
+
+            const direct = evaluateLinkedVerdictBlock('job-9691564125112-aa', {
+              cardVerdict: 'incomplete',
+              cardIncompleteKinds: kinds,
+              reasonsJson: JSON.stringify([liveReason]),
+            });
+            expect(direct?.message).toContain('eval run job-9691564125112-aa compared against an incomplete baseline');
+            expect(direct?.message).not.toContain('unrecognized kind');
+          }
+        });
+
         it('owner + 4c 10:37Z/10:39Z: refuses Approve on MCP replay Incomplete kinds and card.mcp_replay blocking statuses/unreadable across Better, Safe, Incomplete, and absent verdicts; passes absent/empty/none/ok and non-blocking kinds', async () => {
           const divergentFull =
             'status=divergent;rule=v1;source=mixed;arms=a1:1/20(0.05),a2:7/20(0.35);gap=0.30;p=0.008;fail_with_miss=a1:0/1,a2:5/7;fail_no_miss=a1:2/19,a2:1/13;clean_tasks=12/20;clean_verdict=worse;escape_rows=0';

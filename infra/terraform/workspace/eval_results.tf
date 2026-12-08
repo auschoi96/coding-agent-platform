@@ -1071,22 +1071,34 @@ resource "databricks_grant" "benchmark_examples_eval" {
   privileges = ["SELECT", "MODIFY"]
 }
 
-# Volume grants for cap_evals.benchmark_sessions live here rather than inline on bundles/core/resources/volumes.yml, because a DAB
-# grants: list revokes principals it doesn't list. On upgrade, removing the inline block from volumes.yml plans a state-only delete
-# in bundles/core (nothing is revoked), and Terraform then manages both principals authoritatively (S6b).
-# cap-eval must list both READ_VOLUME and WRITE_VOLUME (databricks_grant is authoritative per principal).
+# Volume grants for cap_evals.benchmark_sessions and cap_evals.upload_inbox live here rather than inline on
+# bundles/core/resources/volumes.yml, because a DAB grants: list revokes principals it doesn't list.
+# cap-eval must list both READ_VOLUME and WRITE_VOLUME (databricks_grant is authoritative per principal, #203).
+# Approvers hold zero grants on benchmark_sessions so stored trajectories, generated drafts, proof reports, and
+# value-suite exports remain private to cap-eval and catalog admins.
 resource "databricks_grant" "benchmark_sessions_eval" {
   volume     = "${local.kit.catalog}.cap_evals.benchmark_sessions"
   principal  = data.databricks_service_principal.eval.application_id
   privileges = ["READ_VOLUME", "WRITE_VOLUME"]
 }
 
-# Approvers may upload local session exports to _staging/ via cap-admin OBO PUT (files.files scope). WRITE_VOLUME only, never
-# READ_VOLUME, so an uploader cannot read unredacted staged uploads or stored trajectories directly; cap-admin's SP holds no volume grants.
-resource "databricks_grant" "benchmark_sessions_approvers" {
-  volume     = "${local.kit.catalog}.cap_evals.benchmark_sessions"
+# Ephemeral OBO upload staging inbox (_staging/, _tasks_staging/, _skills_staging/).
+# Approvers hold READ_VOLUME + WRITE_VOLUME on upload_inbox ONLY (required by UC Files API PUT ?overwrite=true),
+# and ZERO grants on benchmark_sessions so stored trajectories, generated drafts, proof reports, and value-suite
+# exports remain unreadable to approvers. Because READ_VOLUME is volume-wide, approvers can read each other's
+# in-flight staged uploads in upload_inbox, and abandoned ones for up to about 48 hours (24 h threshold swept daily
+# by cap-benchmark-retention at 06:30 UTC), before cap-benchmark-intake / cap-draft-change deletes them in finally:.
+# cap-eval holds READ_VOLUME + WRITE_VOLUME to read staged files and delete staged folders. cap-admin's SP holds zero volume grants.
+resource "databricks_grant" "upload_inbox_eval" {
+  volume     = "${local.kit.catalog}.cap_evals.upload_inbox"
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["READ_VOLUME", "WRITE_VOLUME"]
+}
+
+resource "databricks_grant" "upload_inbox_approvers" {
+  volume     = "${local.kit.catalog}.cap_evals.upload_inbox"
   principal  = local.approvers_group
-  privileges = ["WRITE_VOLUME"]
+  privileges = ["READ_VOLUME", "WRITE_VOLUME"]
 }
 
 # Approvers read cap_evals.benchmark_examples via OBO SQL in cap-admin (examples list + /generate active-example check).
