@@ -1153,13 +1153,24 @@ async function resolveOboUser(runSql: SqlRunner, req: Request): Promise<string> 
   throw new TaskStagingRefused('signed-in user identity could not be verified for task staging', 401);
 }
 
-function sameOriginGuard(req: Request, res: Response, next: NextFunction): void {
+function stageTaskCsrfGuard(req: Request, res: Response, next: NextFunction): void {
+  const csrfHeader = req.header('x-cap-request');
+  const isJson = Boolean(req.is('application/json'));
+  if (csrfHeader !== '1' || !isJson) {
+    res.status(400).json({
+      error: 'Missing or invalid CSRF header (requires Content-Type: application/json and X-CAP-Request: 1)',
+      nextAction: 'Retry this upload directly from the Command Center UI.',
+    });
+    return;
+  }
+
   const origin = req.header('origin');
-  const host = req.header('host');
-  if (origin && host) {
+  const forwardedHost = (req.header('x-forwarded-host') ?? '').split(',')[0]?.trim();
+  const expectedHost = forwardedHost || (req.header('host') ?? '').trim();
+  if (origin && expectedHost) {
     try {
       const originHost = new URL(origin).host;
-      if (originHost !== host) {
+      if (originHost.toLowerCase() !== expectedHost.toLowerCase()) {
         res.status(403).json({ error: 'Cross-origin POST rejected.' });
         return;
       }
@@ -1219,7 +1230,7 @@ export function registerTaskStagingRoutes(
     }
   });
 
-  app.post('/api/cc/benchmarks/stage-task', sameOriginGuard, async (req, res) => {
+  app.post('/api/cc/benchmarks/stage-task', stageTaskCsrfGuard, async (req, res) => {
     try {
       const body = req.body as unknown;
       if (!isObj(body)) {

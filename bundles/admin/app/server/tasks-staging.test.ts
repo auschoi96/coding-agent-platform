@@ -69,9 +69,17 @@ function makeMockApp() {
     if (!handlers) throw new Error(`No handler for ${method} ${p}`);
     let statusCode = 200;
     let jsonBody: unknown = null;
+    const normalizedHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(headers)) {
+      normalizedHeaders[k.toLowerCase()] = v;
+    }
     const req: Request = {
       body,
-      header: (k: string) => headers[k.toLowerCase()],
+      header: (k: string) => normalizedHeaders[k.toLowerCase()],
+      is: (type: string) => {
+        const ct = normalizedHeaders['content-type'] ?? '';
+        return ct.toLowerCase().includes(type.toLowerCase()) ? type : false;
+      },
     } as never;
     const res: Response = {
       status(code: number) {
@@ -323,7 +331,10 @@ describe('POST /api/cc/benchmarks/stage-task route, StagedTaskStore & draft prep
     const body = {
       files: minimalTaskEntries().map((e) => ({ path: e.path, contentBase64: e.bytes.toString('base64') })),
     };
-    const resp = await invoke('POST', '/api/cc/benchmarks/stage-task', body);
+    const resp = await invoke('POST', '/api/cc/benchmarks/stage-task', body, {
+      'Content-Type': 'application/json',
+      'X-CAP-Request': '1',
+    });
     expect(resp.status).toBe(201);
     const data = resp.body as { staged: { stagingId: string; taskName: string } };
     expect(data.staged.taskName).toBe('custom/sample-task');
@@ -407,6 +418,103 @@ describe('POST /api/cc/benchmarks/stage-task route, StagedTaskStore & draft prep
     const taken = store.takeRunCleanup('run-cleanup-1', 'alice@example.com');
     expect(taken?.runId).toBe('run-cleanup-1');
     expect(store.takeRunCleanup('run-cleanup-1', 'alice@example.com')).toBeNull();
+  });
+
+  it('allows proxy-forwarded same-origin uploads and rejects missing CSRF header, form POSTs, and cross-origin POSTs', async () => {
+    const { app, invoke } = makeMockApp();
+    const store = new StagedTaskStore();
+
+    registerTaskStagingRoutes(
+      app,
+      async (_req, fn) => fn(),
+      {
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        workspaceUrl: 'https://x',
+        probeAppId: '',
+        warehouse: 'wh1',
+      },
+      {
+        stagedTaskStore: store,
+        oboRunSql: () => Promise.resolve([['alice@example.com']]),
+        putVolumeFile: () => Promise.resolve(),
+      }
+    );
+
+    const body = {
+      files: minimalTaskEntries().map((e) => ({ path: e.path, contentBase64: e.bytes.toString('base64') })),
+    };
+
+    // 1. Behind Databricks Apps proxy: Origin matches X-Forwarded-Host while Host is internal -> PASSES (201)
+    const proxied = await invoke('POST', '/api/cc/benchmarks/stage-task', body, {
+      'Content-Type': 'application/json',
+      'X-CAP-Request': '1',
+      Origin: 'https://cap-admin-12345.aws.databricksapps.com',
+      Host: '127.0.0.1:8000',
+      'X-Forwarded-Host': 'cap-admin-12345.aws.databricksapps.com',
+    });
+    expect(proxied.status).toBe(201);
+
+    // 1b. Multi-hop X-Forwarded-Host list: uses first (public) host -> PASSES (201)
+    const multiHop = await invoke('POST', '/api/cc/benchmarks/stage-task', body, {
+      'Content-Type': 'application/json',
+      'X-CAP-Request': '1',
+      Origin: 'https://cap-admin-12345.aws.databricksapps.com',
+      Host: '10.0.0.4:8000',
+      'X-Forwarded-Host': 'cap-admin-12345.aws.databricksapps.com, internal.proxy:8443',
+    });
+    expect(multiHop.status).toBe(201);
+
+    // 2. Missing X-CAP-Request header -> REFUSED (400)
+    const missingCsrf = await invoke('POST', '/api/cc/benchmarks/stage-task', body, {
+      'Content-Type': 'application/json',
+      Origin: 'https://cap-admin-12345.aws.databricksapps.com',
+      Host: '127.0.0.1:8000',
+      'X-Forwarded-Host': 'cap-admin-12345.aws.databricksapps.com',
+    });
+    expect(missingCsrf.status).toBe(400);
+    expect((missingCsrf.body as { error: string }).error).toContain('X-CAP-Request: 1');
+
+    // 3. Cross-site HTML form POST (non-JSON Content-Type, no X-CAP-Request) -> REFUSED (400)
+    const formPost = await invoke('POST', '/api/cc/benchmarks/stage-task', body, {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: 'https://evil.example',
+      Host: '127.0.0.1:8000',
+      'X-Forwarded-Host': 'cap-admin-12345.aws.databricksapps.com',
+    });
+    expect(formPost.status).toBe(400);
+
+    // 4. Different Origin against X-Forwarded-Host even with X-CAP-Request -> REFUSED (403)
+    const crossOriginProxied = await invoke('POST', '/api/cc/benchmarks/stage-task', body, {
+      'Content-Type': 'application/json',
+      'X-CAP-Request': '1',
+      Origin: 'https://evil.example',
+      Host: '127.0.0.1:8000',
+      'X-Forwarded-Host': 'cap-admin-12345.aws.databricksapps.com',
+    });
+    expect(crossOriginProxied.status).toBe(403);
+    expect((crossOriginProxied.body as { error: string }).error).toBe('Cross-origin POST rejected.');
+
+    // 5. Different Origin against direct Host (no X-Forwarded-Host) -> REFUSED (403)
+    const crossOriginDirect = await invoke('POST', '/api/cc/benchmarks/stage-task', body, {
+      'Content-Type': 'application/json',
+      'X-CAP-Request': '1',
+      Origin: 'https://evil.example',
+      Host: 'cap-admin-12345.aws.databricksapps.com',
+    });
+    expect(crossOriginDirect.status).toBe(403);
+    expect((crossOriginDirect.body as { error: string }).error).toBe('Cross-origin POST rejected.');
+
+    // 6. Malformed Origin -> REFUSED (403)
+    const badOrigin = await invoke('POST', '/api/cc/benchmarks/stage-task', body, {
+      'Content-Type': 'application/json',
+      'X-CAP-Request': '1',
+      Origin: 'not a url',
+      Host: 'cap-admin-12345.aws.databricksapps.com',
+    });
+    expect(badOrigin.status).toBe(403);
+    expect((badOrigin.body as { error: string }).error).toBe('Invalid Origin header.');
   });
 });
 
