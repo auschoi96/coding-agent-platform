@@ -237,5 +237,5 @@ def test_e3_check_outcomes_ingested_missing_is_none_and_tf_schema_matches(tmp_pa
     block_match = re.search(r'resource "databricks_sql_table" "harbor_trials" \{(.*?)\n\}', tf_text, re.S)
     assert block_match is not None
     col_names = re.findall(r'column\s*\{\s*name\s*=\s*"([^"]+)"', block_match.group(1))
-    assert col_names[-1] == "check_outcomes"
+    assert col_names[-2:] == ["check_outcomes", "round_id"]
     assert set(rows[0].keys()) <= set(col_names), f"unknown keys: {set(rows[0].keys()) - set(col_names)}"

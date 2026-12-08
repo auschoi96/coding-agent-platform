@@ -80,7 +80,7 @@ from pathlib import Path
 
 # What the gate reads from harbor_trials that its usage view doesn't show (the view's columns were fixed when it was created).
 SIGNALS = ("variant", "labels", "mcp_servers", "initial_context_tokens", "agent_steps", "tool_calls", "tool_hallucinations",
-           "command_calls", "command_failures")
+           "command_calls", "command_failures", "round_id")
 
 STABLE_MIN = 3
 STABLE_FAILS = 2
@@ -1985,6 +1985,45 @@ def format_tested_card(
     return "; ".join(parts)
 
 
+def summarize_interleaving(cand_rows, base_rows, extra_by_trial: dict | None = None) -> dict:
+    """H4 (E1.3a): summarize round_id coverage across candidate and baseline rows (report-only; legacy rows have round_id=None).
+
+    Reads `extra_by_trial[r.trial_id].round_id` first (production `harbor_trials`, since `harbor_trial_usage`'s
+    `SELECT t.*` view schema is frozen at creation and does not project columns added later), falling back to
+    `r.round_id` when present.
+    """
+    def _by_round(rows) -> dict[int, list]:
+        grouped: dict[int, list] = defaultdict(list)
+        for r in rows:
+            sig = (extra_by_trial or {}).get(getattr(r, "trial_id", None))
+            rid = getattr(sig, "round_id", None) if sig is not None else None
+            if rid is None:
+                rid = getattr(r, "round_id", None)
+            if isinstance(rid, int) and not isinstance(rid, bool) and rid >= 1:
+                grouped[rid].append(r)
+        return grouped
+
+    cand_by = _by_round(cand_rows)
+    base_by = _by_round(base_rows)
+    cand_rounds = sorted(cand_by)
+    base_rounds = sorted(base_by)
+    shared = sorted(set(cand_by) & set(base_by))
+    per_round_delta: dict[str, float] = {}
+    for rid in shared:
+        c_pt = per_task(cand_by[rid])
+        b_pt = per_task(base_by[rid])
+        d_r = differences(c_pt, b_pt)
+        if d_r:
+            per_round_delta[str(rid)] = round(statistics.fmean(d_r.values()), 6)
+    return {
+        "interleaved": bool(shared),
+        "candidate_rounds": cand_rounds,
+        "baseline_rounds": base_rounds,
+        "shared_rounds": shared,
+        "per_round_delta": per_round_delta,
+    }
+
+
 def crash_reason(rows, baseline) -> str | None:
     """Broken when the harness failed in at least CRASH_MIN of the run's trials and at a rate CRASH_RISE above its baseline's (plan.md §3.2,
     "the agent-caused crash rate rises"), with the last line of the first failure's message."""
@@ -3266,6 +3305,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "process": process_report,
         "known_answer": known_answer_report,
         "mcp_replay": mcp_replay_report,
+        "interleaving": summarize_interleaving(counted(rows), counted(baseline), extra),
     }
     by_cause = defaultdict(int)
     for cause in report["excluded_trials"].values():

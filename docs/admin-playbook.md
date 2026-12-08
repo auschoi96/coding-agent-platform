@@ -222,7 +222,8 @@ has no error-code column), or the budget block (its response is undocumented). T
 
      Steps 2 and 3 can also run side by side in one Job run, with the parameter `arms`:
      - for example, step 2's parameters plus `arms=[{"name": "next", "skills": "skills/<name>/v<N+1>"}]`;
-     - each arm is its own run, with its own rows (`labels.arm`, `labels.comparison`): `job-<run ID>` for the setup you passed,
+     - multi-arm runs execute **attempt-by-attempt in interleaved rounds** (`round-01` through `round-NN`, one attempt per arm per round, rotating start order across rounds after round 1 caches tasks) and record `round_id` on `cap_evals.harbor_trials`. Interleaving spreads wall-clock time evenly across arms so time-of-day provider drift cancels out, which changes run order and per-round completion timing compared to running all attempts of each arm in one block;
+     - each arm is its own run, with its own rows (`labels.arm`, `labels.comparison`, `round_id`): `job-<run ID>` for the setup you passed,
        `job-<run ID>-next` for the candidate;
      - the `gate` task judges the first against the slot's history, as any run, and each candidate against the first: its own
        `harbor_gate_results` row (`baseline_run_ids` is the first's run, with `card.comparison` and `card.arm` in `labels`, grouped on the
