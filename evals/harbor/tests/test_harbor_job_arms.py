@@ -22,7 +22,8 @@ def fake_harbor(calls: list, lock: bool = True, returncode: int = 0):
     def run(cmd, env=None, cwd=None, stdout=None, **_):
         calls.append({"cmd": list(cmd), "stdout": stdout, "no_color": (env or {}).get("NO_COLOR")})
         out = Path(cmd[cmd.index("-o") + 1])
-        job = out / "2026-01-01__00-00-00"
+        jname = cmd[cmd.index("--job-name") + 1] if "--job-name" in cmd else "2026-01-01__00-00-00"
+        job = out / jname
         job.mkdir(parents=True, exist_ok=True)
         (job / "config.json").write_text("{}")
         if lock:
@@ -61,11 +62,18 @@ def test_two_arms_run_as_two_runs_and_current_runs_exactly_the_single_run(monkey
     code, run_id, volume = main_with(monkeypatch, tmp_path, [*SKILL_ARGS, "--arms", json.dumps(arms)], fake_harbor(calls))
     assert code == 0
     outs = [c["cmd"][c["cmd"].index("-o") + 1] for c in calls]
-    assert outs == [f"/tmp/harbor-jobs/{run_id}", f"/tmp/harbor-jobs/{run_id}-v1", f"/tmp/harbor-jobs/{run_id}-fast"]
-    # current's command is the single run's, as recorded from main before arms existed.
+    # COMMON uses --attempts 2 across 3 arms -> 2 interleaved rounds x 3 arms = 6 invocations.
+    assert len(calls) == 6
+    assert outs[:3] == [f"/tmp/harbor-jobs/{run_id}", f"/tmp/harbor-jobs/{run_id}-v1", f"/tmp/harbor-jobs/{run_id}-fast"]
+    assert set(outs[3:]) == {f"/tmp/harbor-jobs/{run_id}", f"/tmp/harbor-jobs/{run_id}-v1", f"/tmp/harbor-jobs/{run_id}-fast"}
+    assert [c["cmd"][c["cmd"].index("--job-name") + 1] for c in calls[:3]] == ["round-01"] * 3
+    assert [c["cmd"][c["cmd"].index("--job-name") + 1] for c in calls[3:]] == ["round-02"] * 3
+    assert all(c["cmd"][c["cmd"].index("-k") + 1] == "1" for c in calls)
+    # current's command matches the single run's except -k 1 + --job-name round-01 for interleaved rounds.
     single = json.loads(FIXTURE.read_text())["skills-mcp-variant"]["argv"]
+    expected_r1 = harbor_job.round_cmd(single, 1)
     assert [a.replace(f"/tmp/harbor-jobs/{run_id}", "<run>").replace(sys.executable, "<python>").replace(str(REPO), "<repo>")
-            for a in calls[0]["cmd"]] == single
+            for a in calls[0]["cmd"]] == expected_r1
     v1, fast = calls[1]["cmd"], calls[2]["cmd"]
     assert v1[v1.index("--skill") + 1] == str(REPO / "skills" / "release-notes" / "v1")
     assert fast[fast.index("-m") + 1] == "anthropic/c.cap_gateway.coding_fast"
@@ -79,7 +87,7 @@ def test_two_arms_run_as_two_runs_and_current_runs_exactly_the_single_run(monkey
         ("current", run_id, "skill:release-notes@v2"), ("v1", f"{run_id}-v1", "skill:release-notes@v2+arm:v1"),
         ("fast", f"{run_id}-fast", "skill:release-notes@v2+arm:fast")]
     assert len({a["digest"] for a in manifest["arms"]}) == 3
-    assert (volume / f"{run_id}-fast" / "harbor.log").read_text() == "harbor progress line\n"
+    assert (volume / f"{run_id}-fast" / "harbor.log").read_text() == "harbor progress line\nharbor progress line\n"
 
 
 def test_a_single_run_writes_no_manifest_and_keeps_harbors_output(monkeypatch, tmp_path):
@@ -95,7 +103,7 @@ def test_two_arms_run_on_a_dataset_source(monkeypatch, tmp_path, source):
     args = [*source, "--model", "anthropic/c.cap_gateway.coding_default", "--developer-settings", str(DEVELOPER),
             "--arms", '[{"name": "fast", "model": "anthropic/c.cap_gateway.coding_fast"}]']
     code, run_id, volume = main_with(monkeypatch, tmp_path, args, fake_harbor(calls))
-    assert code == 0 and len(calls) == 2
+    assert code == 0 and len(calls) == 4  # 2 arms x 2 interleaved rounds
     assert (volume / f"{run_id}.arms.json").is_file()
 
 
@@ -114,7 +122,7 @@ def test_a_local_task_suite_runs_with_arms(monkeypatch, tmp_path):
     calls = []
     args = ["--suite", "suites/smoke.yaml", "--model", "anthropic/c.cap_gateway.coding_default", "--developer-settings", str(DEVELOPER),
             "--arms", '[{"name": "b"}]']
-    assert main_with(monkeypatch, tmp_path, args, fake_harbor(calls))[0] == 0 and len(calls) == 2
+    assert main_with(monkeypatch, tmp_path, args, fake_harbor(calls))[0] == 0 and len(calls) == 4  # 2 arms x 2 rounds
 
 
 def test_bad_arms_fail_before_the_workspace(monkeypatch, tmp_path, capsys):
@@ -217,7 +225,7 @@ def test_a_harbor_exit_code_is_the_tasks_and_every_arm_still_records(monkeypatch
         return SimpleNamespace(returncode=3) if cmd[cmd.index("-o") + 1].endswith("-b") else out
 
     code, run_id, volume = main_with(monkeypatch, tmp_path, [*SKILL_ARGS, "--arms", '[{"name": "b"}]'], run_b_fails)
-    assert code == 3 and len(calls) == 2 and (volume / f"{run_id}-b").is_dir()
+    assert code == 3 and len(calls) == 4 and (volume / f"{run_id}-b").is_dir()
 
 
 def test_a_leftover_arm_folder_on_this_host_stops_the_run(monkeypatch, tmp_path):

@@ -298,6 +298,20 @@ def model_mismatches(run_dir: Path) -> list[str]:
     return wrong
 
 
+ROUND_DIR_RE = re.compile(r"^(?:excluded-)?round-(\d+)$")
+
+
+def round_id_from_dir(job_dir_name: str) -> int | None:
+    """Parse 1-indexed interleaved round_id from `<run>/round-01/` or `<run>/excluded-round-01/`; None for legacy/single-arm dirs."""
+    if not isinstance(job_dir_name, str):
+        return None
+    m = ROUND_DIR_RE.fullmatch(job_dir_name)
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if val >= 1 else None
+
+
 def check_outcomes(trial_dir: Path) -> dict[str, str] | None:
     """Per-check verifier outcomes from <trial>/verifier/test-results.json (run_tests.py:139-140).
     Returns None (SQL NULL, never 0) when the file is missing, unreadable, malformed, or has no outcomes."""
@@ -401,6 +415,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "mcp_servers": mcp_servers(r.config.agent, r.config.environment),
             "labels": trial_labels,
             "check_outcomes": check_outcomes(trial_dir),
+            "round_id": round_id_from_dir(trial_dir.parent.name),
             **trajectory_signals(trial_dir),
         })
     return rows

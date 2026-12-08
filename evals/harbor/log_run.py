@@ -52,10 +52,14 @@ def log_one(spark, experiment, a, run_id: str, extra_tags: dict) -> bool:
     valid = [r for r in rows if r.reward_valid]
     passed = [r for r in valid if (r.reward or 0) >= 1]
     tasks = {r.task_name for r in rows}
-    # The run directory also holds excluded/ (trials a resume replaced).
-    job_dir = next((d for d in sorted((Path(a.volume) / run_id).iterdir()) if (d / "config.json").exists()), None)
-    lock = json.loads((job_dir / "lock.json").read_text()) if job_dir and (job_dir / "lock.json").exists() else {}
-    stats = json.loads((job_dir / "result.json").read_text()).get("stats", {}) if job_dir and (job_dir / "result.json").exists() else {}
+    # The run directory also holds excluded/ (or excluded-round-NN/) and, for interleaved multi-arm runs, round-01..round-NN.
+    job_dirs = [d for d in sorted((Path(a.volume) / run_id).iterdir()) if (d / "config.json").exists()]
+    job_dir = job_dirs[0] if job_dirs else None
+    locks = [json.loads((d / "lock.json").read_text()) for d in job_dirs if (d / "lock.json").exists()]
+    lock = locks[0] if locks else {}
+    all_stats = [json.loads((d / "result.json").read_text()).get("stats", {}) for d in job_dirs if (d / "result.json").exists()]
+    stats = all_stats[0] if all_stats else {}
+    all_lock_trials = [t for lk in locks for t in (lk.get("trials") or [])]
 
     metrics = {
         "trials": len(rows),
@@ -71,7 +75,7 @@ def log_one(spark, experiment, a, run_id: str, extra_tags: dict) -> bool:
         "input_tokens": sum(r.input_tokens or 0 for r in rows),
         "cache_tokens": sum(r.cache_tokens or 0 for r in rows),
         "output_tokens": sum(r.output_tokens or 0 for r in rows),
-        "n_retries": stats.get("n_retries", 0),
+        "n_retries": sum(s.get("n_retries", 0) for s in all_stats),
     }
     starts = [r.started_at for r in rows if r.started_at]
     ends = [r.finished_at for r in rows if r.finished_at]
@@ -94,7 +98,7 @@ def log_one(spark, experiment, a, run_id: str, extra_tags: dict) -> bool:
         "variant": first.variant,
         "kit_commit": first.kit_commit,
         # The lock lists the planned trials; table rows also count excluded attempts.
-        "attempts_per_task": max(Counter(t["task"]["name"] for t in lock["trials"]).values()) if lock.get("trials") else None,
+        "attempts_per_task": max(Counter(t["task"]["name"] for t in all_lock_trials).values()) if all_lock_trials else None,
     }
     tags = {
         "harbor.run": run_id,

@@ -1113,6 +1113,207 @@ def run_arms(plans: list[ArmPlan], run_one, cap: float | None = None, poll: floa
     return {plan.arm.name: outcomes[plan.arm.name] for plan in plans}
 
 
+def round_job_name(round_id: int) -> str:
+    """Deterministic Harbor --job-name for interleaved round `round_id` (1-indexed)."""
+    if round_id < 1:
+        raise ValueError(f"round_id must be >= 1, got {round_id}")
+    return f"round-{round_id:02d}"
+
+
+def round_cmd(cmd: list[str], round_id: int) -> list[str]:
+    """Rewrite an arm's Harbor command to execute 1 attempt (`-k 1`) for interleaved round `round_id`."""
+    out = list(cmd)
+    if "-k" in out:
+        idx = out.index("-k")
+        if idx + 1 < len(out):
+            out[idx + 1] = "1"
+    else:
+        out += ["-k", "1"]
+    jname = round_job_name(round_id)
+    if "--job-name" in out:
+        idx = out.index("--job-name")
+        if idx + 1 < len(out):
+            out[idx + 1] = jname
+    else:
+        out += ["--job-name", jname]
+    return out
+
+
+def round_arm_order(plans: list[ArmPlan], round_id: int) -> list[ArmPlan]:
+    """Balanced deterministic rotation of arm start order per round (round 1 always starts with plans[0] to cache tasks)."""
+    if len(plans) <= 1:
+        return list(plans)
+    offset = (max(1, round_id) - 1) % len(plans)
+    return plans[offset:] + plans[:offset]
+
+
+def run_interleaved_arms(
+    plans: list[ArmPlan],
+    attempts: int,
+    run_round,
+    finalize_one,
+    cap: float | None = None,
+    poll: float | None = None,
+) -> dict[str, ArmOutcome]:
+    """H4 (E1.3a): execute multi-arm runs attempt-by-attempt in interleaved rounds (`round_id = 1..attempts`).
+
+    Round 1 staggers arm startup on `round-01/lock.json` (preventing Harbor task-cache download races); subsequent
+    rounds rotate start order and synchronize at a round barrier so every arm executes round `r` in the same
+    wall-clock window before round `r + 1` starts. Each arm is scrubbed, copied to the volume, and model-checked once
+    after all its rounds finish.
+    """
+    n_rounds = max(1, int(attempts))
+    cap = STAGGER_CAP_SEC if cap is None else cap
+    poll = STAGGER_POLL_SEC if poll is None else poll
+
+    errors: dict[str, str] = {}
+    returncodes: dict[str, int] = {p.arm.name: 0 for p in plans}
+    resumed_codes: dict[str, int] = {p.arm.name: 0 for p in plans}
+    started_arms: set[str] = set()
+    active: list[ArmPlan] = list(plans)
+
+    def _guarded_round(plan: ArmPlan, round_id: int, log_mode: str) -> tuple[int, int, str]:
+        try:
+            rc, res = run_round(plan, round_id, log_mode)
+            return rc, res, ""
+        except Exception:
+            traceback.print_exc()
+            return 1, 0, "raised (traceback above)"
+
+    for round_id in range(1, n_rounds + 1):
+        ordered = round_arm_order([p for p in active if p.arm.name not in errors], round_id)
+        if not ordered:
+            break
+        log_mode = "w" if round_id == 1 else "a"
+        with ThreadPoolExecutor(max_workers=len(ordered)) as pool:
+            running = {}
+            for i, plan in enumerate(ordered):
+                if round_id == 1 and i:
+                    before, waited, reason = ordered[i - 1], 0.0, ""
+                    while not any(before.local_out.glob("*/lock.json")):
+                        if running[before.arm.name].done():
+                            reason = f"{before.arm.name} exited without caching the tasks (no lock.json)"
+                        elif waited >= cap:
+                            reason = f"{before.arm.name} had no lock.json after {cap:.0f} s"
+                        if reason:
+                            break
+                        time.sleep(poll)
+                        waited += poll
+                    if reason:
+                        for rest in ordered[i:]:
+                            errors[rest.arm.name] = f"not started: {reason}"
+                        print(f"arms {', '.join(r.arm.name for r in ordered[i:])} not started: {reason}")
+                        break
+                started_arms.add(plan.arm.name)
+                running[plan.arm.name] = pool.submit(_guarded_round, plan, round_id, log_mode)
+            for name, future in running.items():
+                rc, res, err = future.result()
+                if err:
+                    errors[name] = err
+                else:
+                    if rc and not returncodes[name]:
+                        returncodes[name] = rc
+                    if res and not resumed_codes[name]:
+                        resumed_codes[name] = res
+
+    outcomes: dict[str, ArmOutcome] = {}
+    to_finalize = [p for p in plans if p.arm.name in started_arms and p.arm.name not in errors]
+
+    def _guarded_finalize(plan: ArmPlan) -> ArmOutcome:
+        try:
+            return finalize_one(plan, returncodes[plan.arm.name], resumed_codes[plan.arm.name])
+        except Exception:
+            traceback.print_exc()
+            return ArmOutcome(returncode=1, error="raised (traceback above)")
+
+    if to_finalize:
+        with ThreadPoolExecutor(max_workers=len(to_finalize)) as pool:
+            futs = {p.arm.name: pool.submit(_guarded_finalize, p) for p in to_finalize}
+            for name, fut in futs.items():
+                outcomes[name] = fut.result()
+
+    for plan in plans:
+        name = plan.arm.name
+        if name not in outcomes:
+            outcomes[name] = ArmOutcome(returncode=1, error=errors.get(name, "not started"))
+    return {plan.arm.name: outcomes[plan.arm.name] for plan in plans}
+
+
+def run_arm_round(plan: ArmPlan, round_id: int, a, env: dict, *, log_mode: str = "a") -> tuple[int, int]:
+    """Run one interleaved round (`round-NN`, `-k 1`) of an arm, plus its per-round excluded-trial resume."""
+    def say(*parts) -> None:
+        print(plan.prefix + f"[round {round_id}] " + " ".join(str(p) for p in parts))
+
+    def harbor(cmd: list[str], mode: str) -> int:
+        if plan.log is None:
+            return subprocess.run(cmd, env=env, cwd=a.code_dir).returncode
+        plan.log.parent.mkdir(parents=True, exist_ok=True)
+        with plan.log.open(mode) as out:
+            return subprocess.run(cmd, env={**env, "NO_COLOR": "1"}, cwd=a.code_dir, stdout=out, stderr=subprocess.STDOUT).returncode
+
+    jname = round_job_name(round_id)
+    pre_existing = (plan.local_out / jname / "config.json").exists()
+    started = time.time()
+    returncode = harbor(round_cmd(plan.cmd, round_id), log_mode)
+    say(f"harbor exit {returncode} after {time.time() - started:.0f}s")
+    resumed = 0
+    job_dir = plan.local_out / jname if (plan.local_out / jname / "config.json").exists() else None
+    if job_dir is None:
+        # Fallback if a stubbed Harbor ignores --job-name and writes a timestamped folder.
+        candidates = [d for d in sorted(plan.local_out.glob("*")) if (d / "config.json").exists()]
+        job_dir = candidates[-1] if candidates else None
+    fp_payload = None
+    if job_dir is not None:
+        if getattr(a, "code_dir", None) and a.code_dir not in sys.path:
+            sys.path.insert(0, a.code_dir)
+        from cap_harbor import resume_guard
+        from cap_harbor.results import digest
+
+        skills_root_raw = getattr(a, "skills_root", None)
+        skills_root = Path(skills_root_raw) if skills_root_raw else None
+        fp_payload = resume_guard.build_fingerprint_payload(
+            suite=getattr(a, "suite", None) or getattr(a, "dataset", None) or getattr(a, "task_path", None) or getattr(a, "task", None),
+            task_checksums=resume_guard.task_checksums_from_job_dir(job_dir),
+            arm_config=arm_config(a, plan, digest),
+            skills=resume_guard.skill_entries(plan.skill_dirs, skills_root=skills_root),
+            image_schema=getattr(a, "image_schema", None),
+            kit_commit=getattr(a, "kit_commit", None),
+            shipped_components=getattr(a, "shipped_components", None),
+            attempts=1,
+        )
+        if not pre_existing and not (job_dir / resume_guard.FINGERPRINT_FILENAME).exists():
+            resume_guard.write_fingerprint(job_dir, fp_payload)
+    if a.rerun_excluded and job_dir and (rerun := to_rerun(job_dir)):
+        resume_guard.verify_resume_fingerprint(job_dir, fp_payload)
+        excl_root = plan.local_out / f"excluded-{jname}"
+        for trial_dir, _ in rerun:
+            shutil.copytree(trial_dir, excl_root / trial_dir.name)
+        types = sorted({t for _, t in rerun})
+        say(f"re-running {len(rerun)} excluded trials ({', '.join(types)})")
+        resumed = harbor([*HARBOR, "job", "resume", "-p", str(job_dir), *[arg for t in types for arg in ("-f", t)]], "a")
+        say(f"harbor resume exit {resumed}")
+    return returncode, resumed
+
+
+def finalize_arm(plan: ArmPlan, a, secrets: tuple[str, ...], model_mismatches, *, returncode: int, resumed: int) -> ArmOutcome:
+    """Scrub secrets, copy all interleaved round outputs to the volume once, and check model mismatches for an arm."""
+    def say(*parts) -> None:
+        print(plan.prefix + " ".join(str(p) for p in parts))
+
+    say(f"removed the run's credentials from {scrub(plan.local_out, *secrets)} output files")
+    if plan.log is not None and plan.log.is_file():
+        for line in plan.log.read_text(errors="replace").splitlines()[-40:]:
+            say("|", line)
+    dest = Path(a.volume) / plan.arm.run_id
+    copy_started = time.time()
+    say(f"copied {copy_out(plan.local_out, dest, workers=plan.copy_workers)} files to the volume in {time.time() - copy_started:.0f}s")
+    for result in sorted(dest.glob("*/result.json")):
+        summary = json.loads(result.read_text())
+        say("result", result.relative_to(dest), json.dumps(summary.get("stats", summary), default=str)[:1500])
+    say("outputs", dest, "run", plan.arm.run_id)
+    return ArmOutcome(returncode, resumed, model_mismatches(plan.local_out))
+
+
 def run_arm(plan: ArmPlan, a, env: dict, secrets: tuple[str, ...], model_mismatches) -> ArmOutcome:
     """One arm: Harbor, the one re-run of excluded trials, the scrub and the copy to the volume, then the model check."""
     def say(*parts) -> None:
@@ -1432,7 +1633,15 @@ def main() -> int:
             print(f"arms: {', '.join(f'{plan.arm.name} as {plan.arm.run_id} (variant {plan.arm.variant or 'as shipped'})' for plan in plans)}; "
                   f"manifest {manifest}")
 
-        outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, scrub_values, model_mismatches))
+        if multi:
+            outcomes = run_interleaved_arms(
+                plans,
+                a.attempts,
+                lambda plan, round_id, mode: run_arm_round(plan, round_id, a, env, log_mode=mode),
+                lambda plan, rc, res: finalize_arm(plan, a, scrub_values, model_mismatches, returncode=rc, resumed=res),
+            )
+        else:
+            outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, scrub_values, model_mismatches))
     finally:
         shutil.rmtree(secret_dir, ignore_errors=True)
         if canary_stage_dir is not None:

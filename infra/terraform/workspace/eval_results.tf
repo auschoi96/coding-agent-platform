@@ -235,6 +235,12 @@ resource "databricks_sql_table" "harbor_trials" {
     type    = "map<string,string>"
     comment = "Per-check verifier outcomes (check_id -> passed/failed/error/skipped) from verifier/test-results.json. Null when the verifier wrote none."
   }
+  # Last, so the provider adds it in place (H4 / E1.3a): 1-indexed interleaved attempt round (1..attempts).
+  column {
+    name    = "round_id"
+    type    = "bigint"
+    comment = "1-indexed attempt round (1..attempts) when multi-arm setups run interleaved round-by-round (E1.3a). Null for single-arm or legacy runs."
+  }
 
   # The provider creates managed Delta tables with CREATE OR REPLACE, so a replacement would swap the history for an empty table. If state
   # is lost, import the table instead of applying (README).
