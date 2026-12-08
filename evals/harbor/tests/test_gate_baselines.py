@@ -1035,7 +1035,7 @@ def test_incomplete_named_baseline_emits_baseline_incomplete_and_replays_live_96
     # 1. Live 9691564125112 replay: current judged incomplete, aa has 100% valid trials compared via --baseline-run-ids.
     runs = [
         ("job-9691564125112", 0, SAME, {"variant": "shakedown-h4-aa"}),
-        ("job-9691564125112-aa", 0, SAME, {"variant": "arm:aa"}),
+        ("job-9691564125112-aa", 0, SAME, {"variant": "shakedown-h4-aa+arm:aa"}),
     ]
     rep_aa, _ = nightly(
         monkeypatch, capsys, tmp_path, runs,
@@ -1097,3 +1097,19 @@ def test_incomplete_named_baseline_emits_baseline_incomplete_and_replays_live_96
     )
     assert rep_both["verdict"] == "incomplete"
     assert rep_both["card"]["card.incomplete_kinds"] == "baseline_incomplete,trial_gap"
+
+    # 5. Canary-passed named baseline (gate.py:1346) also emits baseline_incomplete (not trial_gap).
+    canary = "cap-kit/canary-release-anchor"
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\ncanaries: [cap-kit/canary-*]\n")
+    base_canary = {**SAME, canary: ("c-canary", 1)}
+    cand_canary = {**SAME, canary: ("c-canary", 0)}
+    rep_canary, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [("job-canary-base", 0, base_canary, {}), ("job-canary-cand", 1, cand_canary, {})],
+        verdicts={"job-canary-base": "no_baseline"},
+        argv=("--print-only", "--baseline-run-ids", "job-canary-base"),
+    )
+    assert rep_canary["verdict"] == "incomplete", rep_canary["verdict"]
+    assert rep_canary["card"]["card.verdict"] == "incomplete"
+    assert rep_canary["card"]["card.incomplete_kinds"] == "baseline_incomplete", rep_canary["card"]
+    assert any("passed canary" in r for r in rep_canary["reasons"]), rep_canary["reasons"]
