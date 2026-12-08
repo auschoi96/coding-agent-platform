@@ -66,7 +66,7 @@ describe('client stale-client build guard & StaleBuildBanner', () => {
 
   it('records initial build ID, injects X-CAP-Build on same-origin /api/* requests while preserving CSRF headers, and skips cross-origin/non-API requests', async () => {
     const calls: Array<{ url: string; headers: Record<string, string> }> = [];
-    const baseFetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    const baseFetch: typeof fetch = (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       const headersObj: Record<string, string> = {};
       const hdrs = input instanceof Request ? input.headers : new Headers(init?.headers);
@@ -89,7 +89,7 @@ describe('client stale-client build guard & StaleBuildBanner', () => {
           headers: { 'Content-Type': 'application/json', [CAP_BUILD_HEADER]: 'build-v1' },
         })
       );
-    }) as unknown as typeof fetch;
+    };
 
     const target = { fetch: baseFetch };
     const handle = initBuildGuard({
@@ -140,7 +140,7 @@ describe('client stale-client build guard & StaleBuildBanner', () => {
 
   it('shows non-dismissable StaleBuildBanner with Reload button when response X-CAP-Build differs', async () => {
     let serverBuild = 'build-v1';
-    const baseFetch = vi.fn((input: RequestInfo | URL) => {
+    const baseFetch: typeof fetch = (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
       if (url === CAP_BUILD_ENDPOINT) {
         return Promise.resolve(
@@ -156,7 +156,7 @@ describe('client stale-client build guard & StaleBuildBanner', () => {
           headers: { 'Content-Type': 'application/json', [CAP_BUILD_HEADER]: serverBuild },
         })
       );
-    }) as unknown as typeof fetch;
+    };
 
     const target = { fetch: baseFetch };
     const handle = initBuildGuard({

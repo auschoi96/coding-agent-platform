@@ -50,10 +50,11 @@ interface ExpressLayerLike {
   regexp?: RegExp;
 }
 
-interface ExpressAppWithRouter {
-  _router?: {
-    stack?: ExpressLayerLike[];
-  };
+function readRouterStack(app: Application): ExpressLayerLike[] | null {
+  const router: unknown = Reflect.get(app, '_router');
+  if (typeof router !== 'object' || router === null) return null;
+  const stack: unknown = Reflect.get(router, 'stack');
+  return Array.isArray(stack) ? (stack as ExpressLayerLike[]) : null;
 }
 
 /**
@@ -62,8 +63,8 @@ interface ExpressAppWithRouter {
  * of any mounted /api routers so every /api/* response carries X-CAP-Build.
  */
 function hoistLastLayerBeforeApiRouters(app: Application): void {
-  const stack = (app as unknown as ExpressAppWithRouter)._router?.stack;
-  if (!Array.isArray(stack) || stack.length < 2) return;
+  const stack = readRouterStack(app);
+  if (!stack || stack.length < 2) return;
 
   const firstApiIdx = stack.findIndex((layer, idx) => {
     if (idx === stack.length - 1) return false;
