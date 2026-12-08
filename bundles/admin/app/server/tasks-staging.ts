@@ -5,8 +5,10 @@
 // Security & UC grant invariants:
 // - Approvers hold `WRITE_VOLUME` ONLY (NEVER `READ_VOLUME`) on `cap_evals.benchmark_sessions`,
 //   whereas `cap-eval` (`cap-draft-change`) holds `READ_VOLUME` + `WRITE_VOLUME`.
-// - Every uploaded task file is written as the signed-in user (OBO `putVolumeFileAsUser`, `overwrite=false`)
-//   to `/Volumes/<catalog>/cap_evals/benchmark_sessions/_tasks_staging/<userHash>/<stagingId>/<relPath>`.
+// - Every uploaded task file is written as the signed-in user (OBO `putVolumeFileAsUser`, `overwrite=true`)
+//   to `/Volumes/<catalog>/cap_evals/benchmark_sessions/_tasks_staging/<userHash>/<stagingId>/<relPath>`
+//   (each `stagingId` is random so there is nothing to clobber, and `overwrite=false` needs `READ_VOLUME`
+//   that approvers intentionally do not hold).
 // - The validated bundle + SHA-256 manifest is cached in `StagedTaskStore` bound strictly to OBO `SELECT current_user()`.
 // - Proof status is read-only from existing `cap_evals.harbor_trials` (`harness IN ('oracle', 'nop')`);
 //   zero new tables, zero Terraform changes, zero grant changes.
@@ -1184,6 +1186,25 @@ function stageTaskCsrfGuard(req: Request, res: Response, next: NextFunction): vo
   next();
 }
 
+/** Default OBO volume putter for task staging; forwards `opts.overwrite` explicitly to `putVolumeFileAsUser`. */
+export function makeDefaultTaskVolumePutter(
+  workspaceUrl: string,
+  catalog: string,
+  putImpl: typeof putVolumeFileAsUser = putVolumeFileAsUser,
+  authenticate: (headers: Headers) => Promise<void> | void = (headers) =>
+    getExecutionContext().client.config.authenticate(headers)
+): (volumePath: string, bytes: Buffer, opts?: { overwrite?: boolean }) => Promise<void> {
+  return (volumePath: string, bytes: Buffer, opts?: { overwrite?: boolean }) =>
+    putImpl({
+      workspaceUrl,
+      volumePath,
+      catalog,
+      body: bytes,
+      authenticate,
+      overwrite: opts?.overwrite,
+    });
+}
+
 export function registerTaskStagingRoutes(
   app: Application,
   asUser: AsUser,
@@ -1271,20 +1292,13 @@ export function registerTaskStagingRoutes(
         const userId = deps.getCurrentUser ? await deps.getCurrentUser(runSql, req) : await resolveOboUser(runSql, req);
         const userHash = stagingUserHashOf(userId);
         const stagingId = generateTaskStagingId();
-        const putFile =
-          deps.putVolumeFile ??
-          ((volumePath: string, bytes: Buffer) =>
-            putVolumeFileAsUser({
-              workspaceUrl: env.workspaceUrl,
-              volumePath,
-              catalog: env.catalog,
-              body: bytes,
-              authenticate: (headers) => getExecutionContext().client.config.authenticate(headers),
-            }));
+        const putFile = deps.putVolumeFile ?? makeDefaultTaskVolumePutter(env.workspaceUrl, env.catalog);
 
         for (const f of normalized.files) {
           const volPath = taskStagingVolumePath(env.catalog, userHash, stagingId, f.relPath);
-          await putFile(volPath, f.bytes, { overwrite: false });
+          // Each stagingId is random (nothing to clobber), and overwrite=false needs
+          // READ_VOLUME that approvers intentionally do not hold on cap_evals.benchmark_sessions.
+          await putFile(volPath, f.bytes, { overwrite: true });
         }
 
         const volumePrefix = `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/_tasks_staging/${userHash}/${stagingId}`;

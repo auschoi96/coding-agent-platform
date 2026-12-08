@@ -425,6 +425,47 @@ describe('S6b OBO PUT volume upload helper', () => {
       message: 'User does not have READ VOLUME on Volume',
     });
 
+    // U8: JWT-shaped eyJ... string in server message is redacted in the logged benchmark_upload_failed JSON.
+    const jwtHeader = 'eyJhbGciOiJSUzI1NiJ9';
+    const jwtPayload = 'eyJzdWIiOiJ1c2VyMTIzNCJ9';
+    const jwtSig = 'c2lnbmF0dXJlMTIz';
+    const fakeJwt = [jwtHeader, jwtPayload, jwtSig].join('.');
+    const jwtMockFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error_code: 'PERMISSION_DENIED',
+          message: `User Alice does not have WRITE VOLUME; token=${fakeJwt} and bare ${fakeJwt}`,
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    const jwtErrSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(
+        putVolumeFileAsUser({
+          workspaceUrl: 'https://example.cloud.databricks.com',
+          volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_jwt/session.jsonl',
+          catalog: 'example_cat',
+          body: Buffer.from('test'),
+          principalKind: 'user',
+          authType: 'pat',
+          authenticate: (headers) => {
+            headers.set('Authorization', 'Bearer tok');
+          },
+          fetchImpl: jwtMockFetch,
+        })
+      ).rejects.toBeInstanceOf(Refused);
+      expect(jwtErrSpy).toHaveBeenCalledTimes(1);
+      const jwtLog = String(jwtErrSpy.mock.calls[0][0]);
+      const jwtLogObj = JSON.parse(jwtLog) as Record<string, unknown>;
+      expect(jwtLog).not.toContain('eyJhbGciOiJSUzI1NiJ9');
+      expect(jwtLog).not.toContain('c2lnbmF0dXJlMTIz');
+      expect(String(jwtLogObj.message)).toContain('User Alice does not have WRITE VOLUME');
+      expect(String(jwtLogObj.message)).toContain('[redacted]');
+    } finally {
+      jwtErrSpy.mockRestore();
+    }
+
     // sanitizeUploadErrorMessage redacts tokens, strips control chars/HTML, and caps length.
     const sanitized = sanitizeUploadErrorMessage(
       '<p>Denied\nwith token=secret123 and Authorization: Bearer tok_abc</p>'
@@ -1436,7 +1477,7 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     }
   });
 
-  it('POST /api/cc/benchmarks/upload refuses with 401 before PUT when no user caller context is active (never falls back to SP)', async () => {
+  it('POST /api/cc/benchmarks/upload refuses with 401 before PUT when caller context is missing or not a user (U4; never falls back to SP)', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
     const spAuthMock = vi.fn();
     const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
@@ -1454,23 +1495,38 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
       }
       return Promise.reject(new Error(`Unexpected call: ${path}`));
     });
-    getExecutionContextMock.mockReturnValue({
-      client: { apiClient: { request: requestMock }, config: { authType: 'oauth-m2m', authenticate: spAuthMock } },
-    });
-    // Simulate missing caller context (service-principal scope, not user OBO).
-    getCallerContextMock.mockReturnValue(undefined);
+    const spClient = {
+      apiClient: { request: requestMock },
+      config: { authType: 'oauth-m2m', authenticate: spAuthMock },
+    };
+    getExecutionContextMock.mockReturnValue({ client: spClient });
 
     const { app, invoke } = createTestRouter();
     registerBenchmarks(app, async (_req, fn) => fn(), env);
 
-    const res = await invoke('POST', '/api/cc/benchmarks/upload', {
+    // 1. Missing caller context (undefined) -> 401 before PUT.
+    getCallerContextMock.mockReturnValue(undefined);
+    const resMissing = await invoke('POST', '/api/cc/benchmarks/upload', {
       headers: { 'x-cc-action': 'upload' },
       query: { example_id: 'ex_no_caller', source_kind: 'claude_code', label: 'good' },
       body: Buffer.from('{"type":"user"}\n'),
     });
+    expect(resMissing.status).toBe(401);
+    expect(String((resMissing.json as { error: string }).error)).toContain('signed-in user context');
 
-    expect(res.status).toBe(401);
-    expect(String((res.json as { error: string }).error)).toContain('signed-in user context');
+    // 2. Non-user caller context (e.g. service_principal / missing principal.type !== 'user') -> 401 before PUT.
+    getCallerContextMock.mockReturnValue({
+      principal: { type: 'service_principal', userId: 'sp-1' },
+      client: spClient,
+    });
+    const resNonUser = await invoke('POST', '/api/cc/benchmarks/upload', {
+      headers: { 'x-cc-action': 'upload' },
+      query: { example_id: 'ex_sp_caller', source_kind: 'claude_code', label: 'good' },
+      body: Buffer.from('{"type":"user"}\n'),
+    });
+    expect(resNonUser.status).toBe(401);
+    expect(String((resNonUser.json as { error: string }).error)).toContain('signed-in user context');
+
     expect(spAuthMock).not.toHaveBeenCalled();
     expect(fetchSpy).not.toHaveBeenCalled();
   });

@@ -522,6 +522,8 @@ export async function putVolumeFileAsUser(options: {
       options.principalKind === 'user' || options.principalKind === 'sp' ? options.principalKind : 'unknown';
     const rawAuthType = typeof options.authType === 'string' ? options.authType.trim() : '';
     const safeAuthType = SAFE_ERROR_CODE_RE.test(rawAuthType.toUpperCase()) ? rawAuthType.toLowerCase() : 'unknown';
+    // Note: Databricks's UC error message can carry the principal's display name; we intentionally keep it
+    // because app server logs are readable only by app managers and it directly diagnoses which principal hit 403.
     console.error(
       JSON.stringify({
         event: 'benchmark_upload_failed',
