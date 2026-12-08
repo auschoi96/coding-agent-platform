@@ -3780,10 +3780,12 @@ def test_a_non_approvers_eval_run_is_never_read(ws, kit):
     ("regression", "broken", "crash", "", ["the harness failed in 4 of 10 trials"], True, "the harness failed in too many trials"),
     ("regression", "broken", "crash,stable_task", "", ["the harness failed in 4 of 10 trials", "stable tasks failed: t1"], True, "Fix the cause and re-run the eval, then approve."),
     ("regression", "broken", "mystery_kind", "", ["something new"], True, "unrecognized broken kind (mystery_kind)"),
-    # Blocked incomplete kinds (awaiting_integrity_review, hack, crash, unknown, missing):
+    # Blocked incomplete kinds (awaiting_integrity_review, hack, crash, baseline_incomplete, unknown, missing):
     ("incomplete", "incomplete", "", "awaiting_integrity_review", ["incomplete: awaiting integrity review (2 trials: tr-pend-1, tr-pend-2)"], True, "tr-pend-1, tr-pend-2"),
     ("incomplete", "incomplete", "", "hack,trial_gap", ["incomplete: 10 of 30 planned trials are valid", "a hack in 1 trial: tr-hack-2"], True, "tr-hack-2"),
     ("incomplete", "incomplete", "", "crash,trial_gap", ["incomplete: 10 of 30 planned trials are valid", "the harness failed in 5 of 10 trials"], True, "the harness failed in too many trials"),
+    ("incomplete", "incomplete", "", "baseline_incomplete", ["incomplete: named baseline job-9691564125112 was judged incomplete, and an incomplete run is never a baseline"], True, "incomplete baseline"),
+    ("incomplete", "incomplete", "", "baseline_incomplete,trial_gap", ["incomplete: named baseline job-9691564125112 was judged incomplete, and an incomplete run is never a baseline", "incomplete: 10 of 30 planned trials are valid"], True, "job-9691564125112"),
     ("incomplete", "incomplete", "", "mystery_inc", ["incomplete: mystery"], True, "unrecognized incomplete kind (mystery_inc)"),
     # Legacy fail-closed rows (missing card.verdict, broken missing broken_kinds, incomplete missing incomplete_kinds):
     ("no_detectable_change", "", "", "", ["all clean prose"], True, "predates structured integrity labels; re-gate it by repairing its gate task, then approve."),

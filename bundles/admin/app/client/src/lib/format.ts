@@ -424,6 +424,16 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
           costsMore,
         });
       }
+      if (incKinds.includes('baseline_incomplete')) {
+        return attach({
+          rung: 'incomplete',
+          label: 'Incomplete',
+          tone: 'warn',
+          tooltip:
+            'The named baseline run is incomplete or unusable (for example, awaiting integrity review), so this comparison cannot be judged yet.',
+          costsMore,
+        });
+      }
       return attach({
         rung: 'incomplete',
         label: 'Incomplete',

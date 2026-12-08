@@ -647,6 +647,7 @@ const V32_INCOMPLETE_KINDS = new Set([
   'mcp_escape_unchecked',
   'hack',
   'crash',
+  'baseline_incomplete',
   'trial_gap',
   'no_baseline',
   'insufficient_tasks',
@@ -660,7 +661,7 @@ const NON_BLOCKING_INCOMPLETE_KINDS = new Set(['trial_gap', 'no_baseline', 'insu
  * Blocks (HTTP 409) on:
  * - legacy rows without `card.verdict`, `broken` without `card.broken_kinds`, or `incomplete` without `card.incomplete_kinds` (fail closed);
  * - `card.verdict === 'broken'` with `hack`, `canary`, `crash`, or any unknown kind (ONLY `stable_task` alone passes);
- * - `card.verdict === 'incomplete'` with `awaiting_integrity_review`, `expired_integrity_review`, `hack`, `crash`, or any unknown kind
+ * - `card.verdict === 'incomplete'` with `awaiting_integrity_review`, `expired_integrity_review`, `hack`, `crash`, `baseline_incomplete`, or any unknown kind
  *   (ONLY `trial_gap`, `no_baseline`, and `insufficient_tasks`, alone or together, pass).
  */
 export function evaluateLinkedVerdictBlock(
@@ -845,6 +846,13 @@ export function evaluateLinkedVerdictBlock(
       return {
         message: `eval run ${runId} is broken: the harness failed in too many trials (${displayReason}). Fix the cause and re-run the eval, then approve.`,
         nextAction: 'Fix the harness failure cause, re-run the eval, then retry Approve.',
+      };
+    }
+    if (incompleteKinds.includes('baseline_incomplete')) {
+      return {
+        message: `eval run ${runId} compared against an incomplete baseline (${displayReason}): resolve the baseline run or re-run against a valid baseline before approving.`,
+        nextAction:
+          'Resolve the baseline run (finish any pending Integrity Review and repair its gate task) or re-run against a valid baseline, then retry Approve.',
       };
     }
     const unknownKinds = incompleteKinds.filter((k) => !V32_INCOMPLETE_KINDS.has(k));

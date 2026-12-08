@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   AWAITING_INTEGRITY_REVIEW_BADGE,
+  BASELINE_INCOMPLETE_BADGE,
+  BASELINE_INCOMPLETE_CALLOUT_TITLE,
+  BASELINE_INCOMPLETE_SUBTITLE,
   EXPIRED_INTEGRITY_REVIEW_BADGE,
   EXPIRED_INTEGRITY_REVIEW_CALLOUT_TITLE,
   EXPIRED_INTEGRITY_REVIEW_SUBTITLE,
   UNREADABLE_REVIEW_PROVENANCE_TEXT,
   parseIncompleteKinds,
   parseReviewProvenance,
+  resolveBaselineIncomplete,
   resolveIntegrityReviewIncomplete,
 } from './wp38-display';
 
@@ -44,6 +48,19 @@ describe('wp38-display (WP3.8-lite live display helpers)', () => {
     expect(resolveIntegrityReviewIncomplete('expired_integrity_review', 'safe')).toBeNull();
     expect(resolveIntegrityReviewIncomplete('trial_gap', 'incomplete')).toBeNull();
     expect(resolveIntegrityReviewIncomplete(null, 'incomplete')).toBeNull();
+
+    expect(resolveBaselineIncomplete('baseline_incomplete', 'incomplete')).toEqual({
+      badgeText: BASELINE_INCOMPLETE_BADGE,
+      calloutTitle: BASELINE_INCOMPLETE_CALLOUT_TITLE,
+      subtitle: BASELINE_INCOMPLETE_SUBTITLE,
+      tone: 'warn',
+    });
+    expect(resolveBaselineIncomplete('baseline_incomplete,trial_gap', 'incomplete')?.badgeText).toBe(
+      'Baseline incomplete'
+    );
+    expect(resolveBaselineIncomplete('baseline_incomplete', 'safe')).toBeNull();
+    expect(resolveBaselineIncomplete('trial_gap', 'incomplete')).toBeNull();
+    expect(resolveBaselineIncomplete(null, 'incomplete')).toBeNull();
   });
 
   it('§1.2 (amended 02:45Z): hides on absent/none, formats valid provenance with commas (no "·"), and flags malformed labels as unreadable', () => {

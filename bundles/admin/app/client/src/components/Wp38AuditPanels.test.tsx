@@ -14,6 +14,8 @@ vi.mock('@databricks/appkit-ui/react', () => ({
 }));
 
 import {
+  BaselineIncompleteBadge,
+  BaselineIncompleteCallout,
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
   ReviewProvenancePill,
@@ -61,5 +63,30 @@ describe('Wp38AuditPanels (WP3.8-lite §1 live badges & provenance pill)', () =>
     expect(pillHtml).toContain('1 pending');
     expect(pillHtml).toContain('text-warning-foreground');
     expect(pillHtml).not.toContain('·');
+  });
+
+  it('renders amber Baseline incomplete badge and callout only when card_incomplete_kinds includes baseline_incomplete', () => {
+    const badgeHtml = renderToStaticMarkup(
+      <BaselineIncompleteBadge cardIncompleteKinds="baseline_incomplete" rung="incomplete" />
+    );
+    expect(badgeHtml).toContain('data-testid="baseline-incomplete-badge"');
+    expect(badgeHtml).toContain('Baseline incomplete');
+    expect(badgeHtml).toContain('text-warning-foreground');
+    expect(badgeHtml).not.toContain('text-destructive');
+    expect(badgeHtml).not.toContain('Broken');
+
+    const calloutHtml = renderToStaticMarkup(
+      <BaselineIncompleteCallout cardIncompleteKinds="baseline_incomplete" rung="incomplete" />
+    );
+    expect(calloutHtml).toContain('data-testid="baseline-incomplete-callout"');
+    expect(calloutHtml).toContain('Why this is Incomplete');
+    expect(calloutHtml).toContain('The named baseline run was judged incomplete or unusable');
+
+    expect(renderToStaticMarkup(<BaselineIncompleteBadge cardIncompleteKinds="trial_gap" rung="incomplete" />)).toBe(
+      ''
+    );
+    expect(renderToStaticMarkup(<BaselineIncompleteCallout cardIncompleteKinds="trial_gap" rung="incomplete" />)).toBe(
+      ''
+    );
   });
 });

@@ -568,4 +568,58 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(bothHtml).toContain('data-testid="measurement-detail-invalid-attempts-callout"');
     expect(bothHtml).toContain('Invalid attempts flagged');
   });
+
+  it('baseline_incomplete live 9691564125112-aa replay: renders amber badge, callout, accurate tooltip, and never claims missing trials', async () => {
+    const { gateVerdict } = await import('@/lib/format');
+    const liveReason =
+      'incomplete: named baseline job-9691564125112 was judged incomplete, and an incomplete run is never a baseline';
+
+    const verdictInfo = gateVerdict({
+      verdict: 'incomplete',
+      card_verdict: 'incomplete',
+      card_incomplete_kinds: 'baseline_incomplete',
+    });
+    expect(verdictInfo.rung).toBe('incomplete');
+    expect(verdictInfo.tone).toBe('warn');
+    expect(verdictInfo.tooltip).toContain('named baseline run is incomplete or unusable');
+    expect(verdictInfo.tooltip).not.toContain('Too few valid or shared trials');
+
+    // Contrast: real trial_gap still uses the missing-trials tooltip.
+    const trialGapInfo = gateVerdict({
+      verdict: 'incomplete',
+      card_verdict: 'incomplete',
+      card_incomplete_kinds: 'trial_gap',
+    });
+    expect(trialGapInfo.tooltip).toBe('Too few valid or shared trials to judge reliably.');
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            run_id: 'job-9691564125112-aa',
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_better: 'false',
+            card_incomplete_kinds: 'baseline_incomplete',
+            delta: null,
+            ci_low: null,
+            ci_high: null,
+            reasons: JSON.stringify([liveReason]),
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(html).toContain('data-testid="baseline-incomplete-badge"');
+    expect(html).toContain('Baseline incomplete');
+    expect(html).toContain('data-testid="baseline-incomplete-callout"');
+    expect(html).toContain('Why this is Incomplete');
+    expect(html).toContain('job-9691564125112');
+    expect(html).not.toContain('Too few valid or shared trials');
+    expect(html).not.toContain('data-testid="measurement-interval-chart"');
+  });
 });

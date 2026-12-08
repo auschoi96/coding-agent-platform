@@ -5,6 +5,8 @@ import { KitStat, KitStatStrip } from '@/components/kit';
 import { StatusBadge } from '@/components/ui';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import {
+  BaselineIncompleteBadge,
+  BaselineIncompleteCallout,
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
   ReviewProvenancePill,
@@ -148,7 +150,10 @@ function buildGroupLeadSummary(group: MeasurementGroupSummary): {
         group.children.some(
           (c) =>
             c.rung === 'incomplete' &&
-            (c.hasExpiredIntegrityReview || c.hasAwaitingIntegrityReview || c.hasMcpReplayIncomplete)
+            (c.hasExpiredIntegrityReview ||
+              c.hasAwaitingIntegrityReview ||
+              c.hasBaselineIncomplete ||
+              c.hasMcpReplayIncomplete)
         );
       tone = hasDistinctIncompleteTone ? 'warn' : 'bad';
       detail = group.partialLaunchNotice ?? 'incomplete child suite';
@@ -483,6 +488,7 @@ export function MeasurementDetailView({
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
               <IntegrityReviewIncompleteBadge cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+              <BaselineIncompleteBadge cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
               <McpReplayIncompleteBadge
                 cardMcpReplay={row.card_mcp_replay}
                 cardIncompleteKinds={row.card_incomplete_kinds}
@@ -556,6 +562,7 @@ export function MeasurementDetailView({
                 </div>
               )}
             <IntegrityReviewIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+            <BaselineIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
             {fallbackNotice && (
               <div
                 data-testid="measurement-detail-fallback-callout"

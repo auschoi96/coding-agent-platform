@@ -1,6 +1,6 @@
 import { AlertTriangle } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
-import { parseReviewProvenance, resolveIntegrityReviewIncomplete } from '@/lib/wp38-display';
+import { parseReviewProvenance, resolveBaselineIncomplete, resolveIntegrityReviewIncomplete } from '@/lib/wp38-display';
 
 /**
  * §1.1: Renders the amber badge distinguishing `expired_integrity_review`
@@ -45,6 +45,53 @@ export function IntegrityReviewIncompleteCallout({
       <AlertTriangle className="size-3.5 shrink-0 mt-0.5" aria-hidden="true" />
       <div className="space-y-0.5 leading-relaxed">
         {resolved.calloutTitle && <div className="font-semibold text-foreground">{resolved.calloutTitle}</div>}
+        <div>{resolved.subtitle}</div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Renders the amber badge for `baseline_incomplete` Incomplete runs (`Baseline incomplete`).
+ * Never red Broken, never green Safe/Better.
+ */
+export function BaselineIncompleteBadge({
+  cardIncompleteKinds,
+  rung,
+}: {
+  cardIncompleteKinds: string | null | undefined;
+  rung?: string | null;
+}) {
+  const resolved = resolveBaselineIncomplete(cardIncompleteKinds, rung);
+  if (!resolved) return null;
+  return (
+    <span data-testid="baseline-incomplete-badge">
+      <StatusBadge tone={resolved.tone}>{resolved.badgeText}</StatusBadge>
+    </span>
+  );
+}
+
+/**
+ * Renders the amber callout explaining `baseline_incomplete` Incomplete runs.
+ */
+export function BaselineIncompleteCallout({
+  cardIncompleteKinds,
+  rung,
+}: {
+  cardIncompleteKinds: string | null | undefined;
+  rung?: string | null;
+}) {
+  const resolved = resolveBaselineIncomplete(cardIncompleteKinds, rung);
+  if (!resolved) return null;
+  return (
+    <div
+      role="status"
+      data-testid="baseline-incomplete-callout"
+      className="flex items-start gap-2 rounded-md border border-warning/45 bg-warning-subtle/60 px-3 py-2 text-xs text-warning-foreground"
+    >
+      <AlertTriangle className="size-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+      <div className="space-y-0.5 leading-relaxed">
+        <div className="font-semibold text-foreground">{resolved.calloutTitle}</div>
         <div>{resolved.subtitle}</div>
       </div>
     </div>
