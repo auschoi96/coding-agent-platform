@@ -29,6 +29,10 @@ weak_session_ref = "replace-with-weak-session-export-id-or-none"
 # token_budget_p90 = 500000
 license = "MIT"
 
+# Per-task execution limits (H12 / E1.11): the defaults below fit lightweight Python unit-test tasks.
+# Size timeouts and sandbox resources to match the task's toolchain, build, and original session duration
+# within allowed kit bounds (verifier.timeout_sec: 30..1800, agent.timeout_sec: 60..3600,
+# environment.build_timeout_sec: 60..1800, cpus: 1..8, memory_mb: 512..16384, storage_mb: 1024..32768).
 [verifier]
 timeout_sec = 300.0
 environment_mode = "separate"

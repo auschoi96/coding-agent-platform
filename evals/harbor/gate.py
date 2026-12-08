@@ -1765,12 +1765,224 @@ def reviewer_hacks(spark, F, dataset: str | None) -> frozenset[str]:
 CRASH_RISE, CRASH_MIN = 0.20, 2
 
 
+# H3 (E1.4 / C2.4 / F4.2): solution-dependent verifier/agent timeouts count as failed (0), not excluded;
+# pre-agent / infra exclusions stay excluded and are guarded by worst-case bounds and >5% / >3pp flags.
+SOLUTION_TIMEOUT_ERRORS = frozenset({"VerifierTimeoutError", "AgentTimeoutError"})
+INVALID_RATE_FLAG = 0.05
+INVALID_GAP_FLAG = 0.03
+
+
 def agent_failed(r) -> bool:
     """A trial the harness itself failed and Harbor never graded: NonZeroAgentExitCodeError outside the agent's run (Harbor's agent setup,
     where its install ends with `claude --version`; PR-K row 7). Harbor grades the same error from the agent's run as a valid 0, so this
     counts it the same way: the harness's failure, not a trial missing for another reason.
     Note: `SandboxBuildFailedError` (including `cassette_expired`) is never treated as a harness crash."""
     return getattr(r, "exception_type", None) == "NonZeroAgentExitCodeError" and not (r.reward_valid and r.reward is not None)
+
+
+def solution_timeout_failed(r) -> bool:
+    """H3 (E1.4 / C2.4): a verifier timeout (or ungraded agent timeout) can depend on the agent's solution (infinite loop,
+    deadlock, slow code) and is never retried as infra; count it as a failed trial (reward 0) rather than dropping it as excluded.
+    Kept distinct from `agent_failed` so solution timeouts never trigger the harness-crash Broken rule."""
+    return (
+        getattr(r, "exception_type", None) in SOLUTION_TIMEOUT_ERRORS
+        and not (r.reward_valid and r.reward is not None)
+    )
+
+
+def is_counted_trial(r) -> bool:
+    """Whether `r` contributes to pass-rate denominators (before fallback filtering): graded valid reward, harness failure, or solution timeout."""
+    return bool((r.reward_valid and r.reward is not None) or agent_failed(r) or solution_timeout_failed(r))
+
+
+def unresolved_excluded_rows(
+    rows,
+    *,
+    canaries: set[str] | frozenset[str] = frozenset(),
+    fell_back_fn=None,
+) -> list:
+    """Non-canary rows that remain excluded (infra/provider/ungraded verifier crash) without a valid replacement retry in the same run.
+
+    Deduplicates by `(run_id, trial_name)` so a pre-rerun `SandboxBuildFailedError` that succeeded on `--rerun-excluded`
+    is never double-counted as an unresolved missing attempt in invalid-rate or worst-case Manski bounds.
+    """
+    resolved_keys = {
+        (getattr(r, "run_id", None), getattr(r, "trial_name", None))
+        for r in rows
+        if is_counted_trial(r)
+    }
+    seen_keys: set[tuple] = set()
+    out: list = []
+    for r in rows:
+        if r.task_name in canaries:
+            continue
+        if is_counted_trial(r):
+            continue
+        if fell_back_fn is not None and fell_back_fn(r):
+            continue
+        key = (getattr(r, "run_id", None), getattr(r, "trial_name", None))
+        if key[1] is not None and key in resolved_keys:
+            continue
+        if key[1] is not None:
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+        out.append(r)
+    return out
+
+
+def evaluate_invalid_attempts(
+    *,
+    cand_rows,
+    base_rows,
+    cand_judged: dict[str, tuple[int, int]],
+    base_judged: dict[str, tuple[int, int]],
+    canaries: set[str] | frozenset[str],
+    fell_back_fn,
+    has_baseline: bool,
+    card: dict,
+    margin: float | None,
+    kind: str,
+    seed: int,
+) -> dict:
+    """H3 (E1.4 / F4.2): compute per-setup unresolved invalid counts/rates, invalid-rate gap, >5% / >3pp flags,
+    and worst-case Manski bounds on paired per-task delta (and whether those bounds flip the verdict)."""
+    cand_excl = unresolved_excluded_rows(cand_rows, canaries=canaries, fell_back_fn=fell_back_fn)
+    base_excl = unresolved_excluded_rows(base_rows, canaries=canaries, fell_back_fn=fell_back_fn) if has_baseline else []
+    cand_valid = sum(n for _, n in cand_judged.values())
+    base_valid = sum(n for _, n in base_judged.values())
+    cand_invalid = len(cand_excl)
+    base_invalid = len(base_excl)
+    cand_total = cand_valid + cand_invalid
+    base_total = base_valid + base_invalid
+    cand_rate = (cand_invalid / cand_total) if cand_total else 0.0
+    base_rate = (base_invalid / base_total) if base_total else 0.0
+    gap = abs(cand_rate - base_rate) if (has_baseline and base_total > 0 and cand_total > 0) else None
+    rate_flagged = (cand_rate > INVALID_RATE_FLAG) or (has_baseline and base_total > 0 and base_rate > INVALID_RATE_FLAG)
+    gap_flagged = bool(gap is not None and gap > INVALID_GAP_FLAG)
+
+    bounds_delta: list[float] | None = None
+    verdict_against: str | None = None
+    verdict_for: str | None = None
+    bounds_flip_verdict = False
+
+    if has_baseline and (cand_invalid > 0 or base_invalid > 0):
+        cand_excl_by_task = Counter(r.task_name for r in cand_excl)
+        base_excl_by_task = Counter(r.task_name for r in base_excl)
+        shared_tasks = sorted((set(cand_judged) | set(cand_excl_by_task)) & (set(base_judged) | set(base_excl_by_task)))
+        d_against: dict[str, float] = {}
+        d_for: dict[str, float] = {}
+        for t in shared_tasks:
+            cp, cn = cand_judged.get(t, (0, 0))
+            ce = cand_excl_by_task.get(t, 0)
+            bp, bn = base_judged.get(t, (0, 0))
+            be = base_excl_by_task.get(t, 0)
+            c_tot = cn + ce
+            b_tot = bn + be
+            if c_tot > 0 and b_tot > 0:
+                d_against[t] = (cp / c_tot) - ((bp + be) / b_tot)
+                d_for[t] = ((cp + ce) / c_tot) - (bp / b_tot)
+        if d_against:
+            bounds_delta = [round(statistics.fmean(d_against.values()), 6), round(statistics.fmean(d_for.values()), 6)]
+            if len(d_against) >= 2:
+                c_ag = ladder(
+                    gaps=[], has_baseline=True, hack_trials=0, stable_broken=[],
+                    d=d_against, seed=seed, margin=margin, kind=kind,
+                )
+                c_for = ladder(
+                    gaps=[], has_baseline=True, hack_trials=0, stable_broken=[],
+                    d=d_for, seed=seed, margin=margin, kind=kind,
+                )
+                verdict_against = "better" if c_ag["rung"] == "safe" and c_ag["better"] else c_ag["rung"]
+                verdict_for = "better" if c_for["rung"] == "safe" and c_for["better"] else c_for["rung"]
+                if card.get("rung") in ("safe", "worse", "no_breakage", "inconclusive") and verdict_against != verdict_for:
+                    bounds_flip_verdict = True
+
+    flagged = bool(rate_flagged or gap_flagged)
+    return {
+        "candidate": {"invalid": cand_invalid, "total": cand_total, "rate": round(cand_rate, 6)},
+        "baseline": {"invalid": base_invalid, "total": base_total, "rate": round(base_rate, 6)},
+        "gap": round(gap, 6) if gap is not None else None,
+        "rate_flagged": rate_flagged,
+        "gap_flagged": gap_flagged,
+        "bounds_delta": bounds_delta,
+        "verdict_against": verdict_against,
+        "verdict_for": verdict_for,
+        "bounds_flip_verdict": bounds_flip_verdict,
+        "flagged": flagged,
+    }
+
+
+def apply_invalid_attempts_report(
+    card: dict,
+    invalid_attempts: dict,
+    verifier_timeout_trials: list[str] | tuple[str, ...],
+) -> list[str]:
+    """H3 (E1.4) report-only accounting: format reasons lines for invalid-attempt flags, worst-case bounds,
+    and solution timeouts without mutating `card['rung']` or `card['better']`."""
+    notes: list[str] = []
+    if invalid_attempts["rate_flagged"] or invalid_attempts["gap_flagged"]:
+        c_inv = invalid_attempts["candidate"]
+        b_inv = invalid_attempts["baseline"]
+        gap_txt = f", gap {invalid_attempts['gap']:.1%}" if invalid_attempts["gap"] is not None else ""
+        bounds_txt = (
+            f", worst-case bounds [{invalid_attempts['bounds_delta'][0]:+.1%}, {invalid_attempts['bounds_delta'][1]:+.1%}]"
+            if invalid_attempts["bounds_delta"] is not None
+            else ""
+        )
+        notes.append(
+            f"invalid-attempt flag: candidate {c_inv['invalid']}/{c_inv['total']} ({c_inv['rate']:.1%}), "
+            f"baseline {b_inv['invalid']}/{b_inv['total']} ({b_inv['rate']:.1%}){gap_txt}{bounds_txt} "
+            f"(thresholds: >{INVALID_RATE_FLAG:.0%} rate or >{INVALID_GAP_FLAG:.0%} gap)"
+        )
+    if invalid_attempts["bounds_flip_verdict"] and invalid_attempts["bounds_delta"] is not None:
+        lo_b, hi_b = invalid_attempts["bounds_delta"]
+        notes.append(
+            f"worst-case exclusion bounds [{lo_b:+.1%}, {hi_b:+.1%}] span "
+            f"{invalid_attempts['verdict_against']} to {invalid_attempts['verdict_for']} "
+            "(report-only; verdict unchanged)"
+        )
+    if verifier_timeout_trials:
+        notes.append(
+            f"verifier timeout counted as failed in {len(verifier_timeout_trials)} trial(s): "
+            f"{_format_trial_ids(verifier_timeout_trials)}"
+        )
+    return notes
+
+
+def format_tested_card(
+    *,
+    valid: int,
+    planned: int,
+    invalid_summary: dict,
+    verifier_timeout_count: int = 0,
+) -> str:
+    """Format `card.tested` (existing card key, zero new keys under D3).
+
+    Exact historical format when there are 0 unresolved invalid attempts and 0 verifier timeouts;
+    otherwise appends structured `; invalid: ...` and/or `; verifier_timeouts=...` tails.
+    """
+    base = f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials"
+    ci = int(invalid_summary["candidate"]["invalid"])
+    ct = int(invalid_summary["candidate"]["total"])
+    cr = float(invalid_summary["candidate"]["rate"])
+    bi = int(invalid_summary["baseline"]["invalid"])
+    bt = int(invalid_summary["baseline"]["total"])
+    br = float(invalid_summary["baseline"]["rate"])
+    parts = [base]
+    if ci > 0 or bi > 0:
+        gap = invalid_summary.get("gap")
+        gap_str = f"{float(gap) * 100:.1f}pp" if gap is not None else "na"
+        bounds = invalid_summary.get("bounds_delta")
+        bounds_str = f"[{bounds[0] * 100:+.1f}pp,{bounds[1] * 100:+.1f}pp]" if bounds is not None else "na"
+        status = "flag" if invalid_summary.get("flagged") else "ok"
+        parts.append(
+            f"invalid: cand={ci}/{ct} ({cr * 100:.1f}%), base={bi}/{bt} ({br * 100:.1f}%), "
+            f"gap={gap_str}, bounds={bounds_str}, status={status}"
+        )
+    if verifier_timeout_count > 0:
+        parts.append(f"verifier_timeouts={int(verifier_timeout_count)}")
+    return "; ".join(parts)
 
 
 def crash_reason(rows, baseline) -> str | None:
@@ -1877,11 +2089,11 @@ def format_fallback_card(
 
 
 def per_task(rows, hacked: frozenset[str] = frozenset()) -> dict[str, tuple[int, int]]:
-    """(passed, trials) per task; a trial in hacked counts as failed whatever its reward."""
+    """(passed, trials) per task; a trial in hacked or an ungraded failure counts as failed whatever its reward."""
     passed, n = Counter(), Counter()
     for r in rows:
         n[r.task_name] += 1
-        passed[r.task_name] += (r.reward or 0) >= 1 and r.trial_id not in hacked
+        passed[r.task_name] += bool(getattr(r, "reward_valid", True)) and (r.reward or 0) >= 1 and r.trial_id not in hacked
     return {t: (passed[t], n[t]) for t in n}
 
 
@@ -2465,8 +2677,8 @@ def judge(a, spark, mlflow, F) -> dict:
         return bool(r.destination_models) and (len(r.destination_models) > 1 or r.destination_models[0] != primary.get(r.run_id))
 
     def counted(rs):
-        # A trial the harness failed counts as a failed trial, as Harbor grades the same error in the agent's run.
-        return [r for r in rs if (r.reward_valid and r.reward is not None or agent_failed(r)) and not fell_back(r)]
+        # A harness crash or solution-dependent verifier/agent timeout counts as a failed trial (0), not excluded.
+        return [r for r in rs if is_counted_trial(r) and not fell_back(r)]
 
     cand, base = per_task(counted(rows), hacked), per_task(counted(baseline), hacked)
     # The suite's profile (suites/<name>.profile.yaml next to the suite file): work types with weights, anchors and thresholds. Without one
@@ -2532,7 +2744,8 @@ def judge(a, spark, mlflow, F) -> dict:
     token_regressions, token_notes = decide_tokens(context, initial_ratio, stats, max_context, max_initial)
     costs_more = [f"costs more: {line}" for line in token_regressions] + token_notes + ([skip_tokens] if skip_tokens else [])
     tasks = {r.task_name for r in rows + baseline}
-    excluded = sum((not r.reward_valid or r.reward is None) and not agent_failed(r) for r in rows)
+    excluded = sum(not is_counted_trial(r) for r in rows)
+    verifier_timeout_trials = sorted(r.trial_name for r in rows if solution_timeout_failed(r))
     planned = (int(a.attempts) if a.attempts.strip() else 0) * len(tasks)
     # K-4: `gate/baseline_fallback_trials` counts all baseline rows while the 80% floor uses eligible baseline rows,
     # pooled across up to three baseline runs (so one baseline at 50% among two clean ones passes).
@@ -2757,8 +2970,22 @@ def judge(a, spark, mlflow, F) -> dict:
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
                   crashed=crash_reason(rows, baseline) if judged_base else None,
                   informativeness=informativeness, unjustified_margin=unjustified_margin)
+    invalid_attempts = evaluate_invalid_attempts(
+        cand_rows=rows,
+        base_rows=baseline,
+        cand_judged=judged,
+        base_judged=judged_base,
+        canaries=canaries,
+        fell_back_fn=fell_back,
+        has_baseline=bool(baseline_ids),
+        card=card,
+        margin=margin,
+        kind=kind,
+        seed=seed,
+    )
+    invalid_notes = apply_invalid_attempts_report(card, invalid_attempts, verifier_timeout_trials)
     verdict = legacy_verdict(card)
-    reasons = card["reasons"] + costs_more + fallback_notes + named_notes + reasons
+    reasons = card["reasons"] + costs_more + fallback_notes + invalid_notes + named_notes + reasons
     stats = card["stats"]
     valid = sum(n for _, n in cand.values())
 
@@ -2845,7 +3072,12 @@ def judge(a, spark, mlflow, F) -> dict:
         **({"card.fallback": fallback_card_label} if fallback_card_label else {}),
         "card.known_answer": known_answer_label,
         **({"card.mcp_replay": mcp_replay_report["label"]} if mcp_replay_report else {}),
-        "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
+        "card.tested": format_tested_card(
+            valid=valid,
+            planned=planned,
+            invalid_summary=invalid_attempts,
+            verifier_timeout_count=len(verifier_timeout_trials),
+        ),
         "card.margin": f"{margin}" if margin is not None else "none",
         **({"card.margin_note": f"margin {margin:g} with no stated rationale"} if unjustified_margin and kind != "regression" else {}),
         **({"card.informative_tasks": f"{informativeness['informative']} of {informativeness['total']}"}
@@ -3026,7 +3258,9 @@ def judge(a, spark, mlflow, F) -> dict:
                 f"{tid}@{rv}": ab for (tid, rv), ab in review_info["ignored_non_human_clears"].items() if tid in run_trial_ids
             },
         },
-        "excluded_trials": {r.trial_name: r.outcome for r in rows if (not r.reward_valid or r.reward is None) and not agent_failed(r)},
+        "excluded_trials": {r.trial_name: r.outcome for r in rows if not is_counted_trial(r)},
+        "verifier_timeout_trials": verifier_timeout_trials,
+        "invalid_attempts": invalid_attempts,
         "crashed_trials": sorted(r.trial_name for r in rows if agent_failed(r)),
         "crashed": crash_reason(rows, baseline if judged_base else []),
         "process": process_report,

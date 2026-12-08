@@ -491,4 +491,81 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(flipHtml).toContain('claude-haiku-5-5 flipped to claude-sonnet-5');
     expect(flipHtml).toContain('data-testid="measurement-interval-suppressed"');
   });
+
+  it('H3: renders invalid-attempts badge and worst-case bounds callout from card.tested tail', () => {
+    const flaggedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'no_detectable_change',
+            card_verdict: 'inconclusive',
+            card_better: 'false',
+            card_tested:
+              '47 of 50 planned trials valid; invalid: cand=3/50 (6.0%), base=0/50 (0.0%), gap=6.0pp, bounds=[-4.0pp,+8.0pp], status=flag; verifier_timeouts=1',
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(flaggedHtml).toContain('data-testid="measurement-detail-invalid-attempts-callout"');
+    expect(flaggedHtml).toContain('Invalid attempts flagged');
+    expect(flaggedHtml).toContain('candidate 3/50 (6.0%)');
+    expect(flaggedHtml).toContain('worst-case bounds [-4.0 pp, +8.0 pp]');
+    expect(flaggedHtml).toContain('1 verifier timeout counted as failed');
+
+    // S2: when effect figures are suppressed (Incomplete), plannedTrialsSummary renders card.tested readably, never raw machine tokens.
+    const suppressedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_better: 'false',
+            card_tested:
+              '38 of 50 planned trials valid; invalid: cand=12/50 (24.0%), base=0/50 (0.0%), gap=24.0pp, bounds=[-10.0pp,+14.0pp], status=flag; verifier_timeouts=1',
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(suppressedHtml).toContain(
+      '38 of 50 planned trials valid (12/50 candidate invalid (24.0%), 0/50 baseline invalid (0.0%); 1 verifier timeout counted as failed)'
+    );
+    expect(suppressedHtml).not.toContain('cand=12/50');
+    expect(suppressedHtml).not.toContain('status=flag');
+    expect(suppressedHtml).not.toContain('verifier_timeouts=1');
+
+    // Combined H2 + H3 stacked proof: both card.fallback and card.tested render side by side cleanly.
+    const bothHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'pass',
+            card_verdict: 'safe',
+            card_better: 'false',
+            card_fallback: 'status=warn;cand=0/50;base=2/50;configured=claude-sonnet-5-5;observed=claude-sonnet-5-5',
+            card_tested:
+              '47 of 50 planned trials valid; invalid: cand=3/50 (6.0%), base=0/50 (0.0%), gap=6.0pp, bounds=[-2.0pp,+4.0pp], status=flag',
+          })}
+          promotable
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(bothHtml).toContain('data-testid="measurement-detail-fallback-callout"');
+    expect(bothHtml).toContain('Baseline fallback');
+    expect(bothHtml).toContain('data-testid="measurement-detail-invalid-attempts-callout"');
+    expect(bothHtml).toContain('Invalid attempts flagged');
+  });
 });

@@ -1479,7 +1479,7 @@ def calibration_counts_from_rows(
         dests = getattr(r, "destination_models", None)
         return bool(dests) and (len(dests) > 1 or dests[0] != primary.get(r.run_id))
 
-    kept = [r for r in rows if ((r.reward_valid and r.reward is not None) or gate.agent_failed(r)) and not fell_back(r)]
+    kept = [r for r in rows if gate.is_counted_trial(r) and not fell_back(r)]
     per_task = gate.per_task(kept, frozenset(hacked))
     _, profile = gate.suite_profile(code_dir, suites[0])
     canaries = gate.canaries_of(profile, per_task)

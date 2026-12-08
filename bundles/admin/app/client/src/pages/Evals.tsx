@@ -46,6 +46,7 @@ import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import { formatFallbackCardNotice } from '../../../shared/fallback-card';
+import { formatInvalidAttemptsNotice } from '../../../shared/invalid-attempts';
 import { getSuppressedReplayEffectFigureText, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import {
   IntegrityReviewIncompleteBadge,
@@ -760,6 +761,14 @@ export function EvalsPage() {
               return fb ? (
                 <span title={fb.summary}>
                   <StatusBadge tone={fb.tone}>{fb.badge}</StatusBadge>
+                </span>
+              ) : null;
+            })()}
+            {(() => {
+              const inv = formatInvalidAttemptsNotice(r.card_tested);
+              return inv?.flagged ? (
+                <span title={inv.summary}>
+                  <StatusBadge tone="warn">{inv.badge}</StatusBadge>
                 </span>
               ) : null;
             })()}

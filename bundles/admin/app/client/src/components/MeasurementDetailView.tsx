@@ -25,6 +25,7 @@ import {
 } from '@/lib/format';
 import { formatSignedPtsOneDecimal, isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
 import { formatFallbackCardNotice } from '../../../shared/fallback-card';
+import { formatCardTestedReadable, formatInvalidAttemptsNotice } from '../../../shared/invalid-attempts';
 import {
   getSuppressedReplayEffectFigureText,
   INCOMPLETE_SUPPRESSED_FIGURE_TEXT,
@@ -371,15 +372,14 @@ export function MeasurementDetailView({
 
   const suppressReplayOnly = shouldSuppressReplayEffectFigure(row.card_mcp_replay, row.card_incomplete_kinds);
   const fallbackNotice = formatFallbackCardNotice(row.card_fallback, row.card_incomplete_kinds);
+  const invalidAttemptsNotice = formatInvalidAttemptsNotice(row.card_tested);
   const suppressedEffectText = getSuppressedReplayEffectFigureText(
     row.card_mcp_replay,
     row.card_incomplete_kinds,
     v.rung
   );
   const suppressEffect = suppressedEffectText !== null;
-  const plannedTrialsSummary =
-    (typeof row.card_tested === 'string' && row.card_tested.trim() ? row.card_tested.trim() : null) ??
-    extractPlannedTrialsSummary(reasons);
+  const plannedTrialsSummary = formatCardTestedReadable(row.card_tested) ?? extractPlannedTrialsSummary(reasons);
   const headline = verdictHeadline(v.rung);
   const explanation = buildVerdictExplanation({
     rung: v.rung,
@@ -495,6 +495,7 @@ export function MeasurementDetailView({
               )}
               {v.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
               {fallbackNotice && <StatusBadge tone={fallbackNotice.tone}>{fallbackNotice.badge}</StatusBadge>}
+              {invalidAttemptsNotice?.flagged && <StatusBadge tone="warn">{invalidAttemptsNotice.badge}</StatusBadge>}
             </div>
             {row.card_review_provenance && (
               <div>
@@ -565,6 +566,18 @@ export function MeasurementDetailView({
                 }
               >
                 {fallbackNotice.summary}
+              </div>
+            )}
+            {invalidAttemptsNotice && (
+              <div
+                data-testid="measurement-detail-invalid-attempts-callout"
+                className={
+                  invalidAttemptsNotice.flagged
+                    ? 'rounded-md border border-warning-line bg-warning-subtle px-3 py-1.5 text-xs text-foreground'
+                    : 'rounded-md border border-border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground'
+                }
+              >
+                {invalidAttemptsNotice.summary}
               </div>
             )}
             <McpReplayPanel
