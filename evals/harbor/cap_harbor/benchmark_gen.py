@@ -615,7 +615,9 @@ def _pii_findings(text: str) -> list[str]:
     return found
 
 
-_CHECKSUM_KEY_RE = re.compile(r"(?i)\b[a-z0-9_.-]*(?:sha256|sha_256|checksum|digest|commit_sha|git_sha)\b")
+_CHECKSUM_KEY_RE = re.compile(
+    r"(?i)\b[a-z0-9_.-]*(?:sha256|sha_256|checksum|digest|commit_sha|git_sha|base_sha|merge_sha)\b"
+)
 
 
 def _is_checksum_hex_line(path: Path, line_number: int | None) -> bool:

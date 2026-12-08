@@ -1890,3 +1890,45 @@ def test_generate_and_prove_records_a_crash_as_a_gen_fail_so_it_counts_in_the_yi
         )
     recorded = json.loads((vol / "ex-crash" / "generation_outcomes" / "ex-crash.gen-1.json").read_text(encoding="utf-8"))
     assert recorded["outcome"] == "gen_fail" and recorded["status"] == "failed_generation"
+
+
+def test_h_upl_checksum_keys_allow_base_and_merge_sha_and_still_catch_hex_secret(tmp_path):
+    """H-UPL: base_sha and merge_sha (from-pr task.toml keys) are exempt from Hex High Entropy String,
+    while the exact same high-entropy hex value in a non-checksum key is still caught."""
+    # High-entropy 40-char hex values that detect-secrets flags as Hex High Entropy String.
+    base_hex = "9f4c2a8b7d1e6035a9c4b8e2f1d7036a5c9e8b41"
+    merge_hex = "3b7e91d4f208a6c5e1b947d3a82f60c4e5b19a72"
+
+    # 1. base_sha and merge_sha pass _scan_task_secrets_and_pii cleanly.
+    ok_dir = tmp_path / "task_sha_ok"
+    ok_dir.mkdir()
+    (ok_dir / "task.toml").write_text(
+        f'[metadata]\nbase_sha = "{base_hex}"\nmerge_sha = "{merge_hex}"\n',
+        encoding="utf-8",
+    )
+    ok_issues: list[str] = []
+    bg._scan_task_secrets_and_pii(ok_dir, ok_issues)
+    assert ok_issues == []
+
+    # 2. The exact same hex value on a non-checksum key is STILL caught as a potential secret.
+    bad_dir = tmp_path / "task_hex_secret"
+    bad_dir.mkdir()
+    (bad_dir / "task.toml").write_text(
+        f'[metadata]\nbase_sha = "{base_hex}"\nservice_token = "{merge_hex}"\n',
+        encoding="utf-8",
+    )
+    bad_issues: list[str] = []
+    bg._scan_task_secrets_and_pii(bad_dir, bad_issues)
+    assert any("task.toml: potential secret detected" in item for item in bad_issues), bad_issues
+    assert merge_hex not in " ".join(bad_issues)
+
+    # 3. Also verify a non-secret-keyword key name (e.g. `webhook_value`) with the hex value still trips Hex High Entropy String.
+    hex_only_dir = tmp_path / "task_hex_only"
+    hex_only_dir.mkdir()
+    (hex_only_dir / "task.toml").write_text(
+        f'[metadata]\nwebhook_value = "{merge_hex}"\n',
+        encoding="utf-8",
+    )
+    hex_only_issues: list[str] = []
+    bg._scan_task_secrets_and_pii(hex_only_dir, hex_only_issues)
+    assert any("Hex High Entropy String" in item for item in hex_only_issues), hex_only_issues

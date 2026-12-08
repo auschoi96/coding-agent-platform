@@ -60,6 +60,16 @@ of the failures, and make the suite the canary's: set `eval_suite: "suites/<name
 the Jobs use for the nightly run and the runs after a change (Claude Code only while Codex evals are paused). Keep the suite file versioned: the gate compares runs
 only within the same set of tasks (the suite digest), so adding or changing a task starts a new baseline.
 
+## Uploading tasks vs. repository and change-set paths
+The Command Center's task upload and proof flow accepts **from-session-shaped tasks only**: UTF-8 text base files under `environment/base/`, the from-session `environment/Dockerfile` (single-stage `ubuntu:24.04` with no network fetch or package install), and `tests/verify.sh` and `tests/run_tests.py` byte-identical to `evals/harbor/task-template/from-session/`. Any uploaded task that includes `tests/verify.sh` or `tests/run_tests.py` is validated against the from-session template.
+
+**From-PR tasks** do not fit that uploader shape (they clone or archive a repository, or carry custom Dockerfiles or runners). Add from-PR tasks through one of two governed paths instead:
+- **Repository path:** commit the tasks under `evals/harbor/tasks/<repo>/` and the suite under `evals/harbor/suites/<name>.yaml`, then deploy `bundles/evals` so the eval wheel carries them.
+- **Change-set path:** stage the task and suite files in a governed change set (`cap_ops/changes/<id>`) and plan, approve, and apply it in the Command Center.
+
+## Privacy note for session-based intake (`cap_traces.agent_turns`)
+When you ingest example sessions from workspace traces (`source_kind=agent_turns`, or `source_kind=session_review` which reads `cap_traces.agent_turns`), the stored example carries the developer's loaded context. `cap_traces.agent_turns.prompt` concatenates every user-role text part after the previous assistant reply (truncated to 4,000 characters), so the first turn of a Claude Code session includes `<system-reminder>` blocks such as `CLAUDE.md` text, the developer's name and email, and loaded memory. Credential redaction removes tokens and secrets, not personal data or workspace instructions. For example sessions that should not carry developer context, upload a conversation-only file instead of pulling directly from `cap_traces.agent_turns`.
+
 ## Known limits
 - Public pull requests may be in a model's training data, so the stand-in tasks can overstate what a model does on code it has never seen.
   Your own private history doesn't have this problem.
