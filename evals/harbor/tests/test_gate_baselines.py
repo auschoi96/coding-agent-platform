@@ -1113,3 +1113,75 @@ def test_incomplete_named_baseline_emits_baseline_incomplete_and_replays_live_96
     assert rep_canary["card"]["card.verdict"] == "incomplete"
     assert rep_canary["card"]["card.incomplete_kinds"] == "baseline_incomplete", rep_canary["card"]
     assert any("passed canary" in r for r in rep_canary["reasons"]), rep_canary["reasons"]
+
+
+def test_is_non_baseline_variant_boundaries():
+    for v in ("shakedown", "shakedown-h4-aa", "SHAKEDOWN-1", " shakedown-smoke ", "Shakedown"):
+        assert gate.is_non_baseline_variant(v) is True, v
+    for v in (None, "", "   ", "change:chg-1", "baseline", "prod-shakedown", "shakedownish"):
+        assert gate.is_non_baseline_variant(v) is False, v
+
+
+def test_shakedown_variants_never_become_rolling_or_accepted_baselines_while_named_arms_still_compare(monkeypatch, capsys, tmp_path):
+    """Job 28 Note 2: reusing a shakedown-* variant must never pool an earlier shakedown as a rolling baseline or allow it
+    in accepted.yaml, while within-comparison arms (--baseline-run-ids) still compare against current cleanly."""
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+
+    # 1. Reused shakedown-* variant (including uppercase) skips rolling baseline and reads no_baseline.
+    for variant in ("shakedown-h4-aa", "SHAKEDOWN-H4", "shakedown"):
+        rep, _ = nightly(
+            monkeypatch, capsys, tmp_path,
+            [
+                ("job-9691564125112", 0, SAME, {"variant": variant}),
+                ("job-9691564125113", 1, SAME, {"variant": variant}),
+            ],
+            verdicts={"job-9691564125112": "no_baseline"},
+        )
+        assert rep["baseline_run_ids"] == []
+        assert rep["verdict"] == "no_baseline"
+        assert rep["card"]["card.verdict"] == "incomplete"
+        assert rep["card"]["card.incomplete_kinds"] == "no_baseline"
+        assert any(f"rolling baseline skipped: variant '{variant}'" in r for r in rep["reasons"]), rep["reasons"]
+
+    # 2. Normal variant (and None) still picks the earlier rolling baseline as usual.
+    for variant in ("change:chg-42", None):
+        rep_norm, _ = nightly(
+            monkeypatch, capsys, tmp_path,
+            [
+                ("job-100", 0, SAME, {"variant": variant}),
+                ("job-200", 1, SAME, {"variant": variant}),
+            ],
+            verdicts={"job-100": "no_baseline"},
+        )
+        assert rep_norm["baseline_run_ids"] == ["job-100"]
+        assert rep_norm["verdict"] != "no_baseline"
+
+    # 3. Within-comparison arms (--baseline-run-ids) on a shakedown-* run STILL compare against current (and ignore earlier shakedown).
+    rep_arm, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [
+            ("job-9691564125112", 0, SAME, {"variant": "shakedown-h4-aa"}),
+            ("job-9691564125113", 1, SAME, {"variant": "shakedown-h4-aa"}),
+            ("job-9691564125113-aa", 1, SAME, {"variant": "arm:aa"}),
+        ],
+        verdicts={"job-9691564125112": "no_baseline", "job-9691564125113": "no_baseline"},
+        argv=("--print-only", "--baseline-run-ids", "job-9691564125113"),
+    )
+    assert rep_arm["baseline_run_ids"] == ["job-9691564125113"]
+    assert rep_arm["card"]["card.verdict"] == "inconclusive"
+    assert rep_arm["verdict"] != "no_baseline"
+
+    # 4. accepted.yaml refuses a shakedown-* run before any write.
+    accept_shakedown = "- run_id: job-9691564125112\n  accepted_on: '2026-12-08'\n  reason: oops\n"
+    with pytest.raises(ValueError, match="test/shakedown variant"):
+        nightly(
+            monkeypatch, capsys, tmp_path,
+            [
+                ("job-9691564125112", 0, SAME, {"variant": "shakedown-h4-aa"}),
+                ("job-9691564125113", 1, SAME, {"variant": "shakedown-h4-aa"}),
+            ],
+            accepted=accept_shakedown,
+            argv=("--results-table", "r"),
+        )
+    assert not any(w.startswith(("append", "log_", "set_tags", "start_run")) for w in WRITES[0]), WRITES[0]

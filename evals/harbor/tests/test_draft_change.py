@@ -940,15 +940,45 @@ def test_promote_baseline_real_spark_path_refuses_incomplete_gate_verdict_and_al
                 "reward": 1.0,
                 "rewards": {"reward": 1.0, "integrity": 1.0},
             },
+            {
+                "run_id": "job-shakedown-spark",
+                "trial_id": "t-shk-1",
+                "task_name": "custom/a",
+                "suite": "suites/own.yaml",
+                "reward": 1.0,
+                "variant": "shakedown-h4-aa",
+                "rewards": {"reward": 1.0, "integrity": 1.0},
+            },
         ],
         "i": [],
         "q": [],
         "g": [
             {"run_id": "job-inc-spark", "verdict": "Incomplete"},
             {"run_id": "job-safe-spark", "verdict": "Safe"},
+            {"run_id": "job-shakedown-spark", "verdict": "Safe"},
         ],
     }
-    fake_gate_env(monkeypatch, tables, logged_runs=["job-inc-spark", "job-safe-spark"])
+    fake_gate_env(monkeypatch, tables, logged_runs=["job-inc-spark", "job-safe-spark", "job-shakedown-spark"])
+
+    with pytest.raises(ValueError, match="test/shakedown variant"):
+        draft_change.draft_change(
+            action="promote_baseline",
+            env=ENV,
+            change_id="promote-spark-shakedown",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            run_id="job-shakedown-spark",
+            accepted_on="2026-12-08",
+            reason="Should refuse shakedown via real Spark path",
+            trials_table="t",
+            integrity_table="i",
+            review_dataset="q",
+            gate_results_table="g",
+            code_dir=str(code_dir),
+        )
 
     with pytest.raises(ValueError, match="incomplete"):
         draft_change.draft_change(
