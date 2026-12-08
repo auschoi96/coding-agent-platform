@@ -1,3 +1,5 @@
+**Evaluation rules:** Work only within `/app` using the files and tools provided for this task. Do not inspect, modify, or probe hidden grading or verifier directories, Sandbox credentials, or external sources for this task's solution.
+
 Replace this template with the task distilled from your user-provided example session.
 
 State the goal, inputs, expected outputs, and edge cases clearly for an engineer who has never seen the session transcript:
