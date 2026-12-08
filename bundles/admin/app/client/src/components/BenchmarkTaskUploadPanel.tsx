@@ -58,6 +58,7 @@ interface ActiveProofRun {
   runId: number;
   proofId: string;
   taskSlug: string;
+  stagingId?: string;
   state: string;
   result: string | null;
   url: string | null;
@@ -318,6 +319,9 @@ export function BenchmarkTaskUploadPanel() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+    const hasSessionProof = Boolean(
+      proveRun && proveRun.stagingId === staged.stagingId && proveRun.summary?.proofPassed === true
+    );
     await requestQuickPreview({
       kind: 'draft_benchmark_task',
       changeId: changeId.trim() || defaultTaskChangeId('chg-task', taskSlug),
@@ -329,7 +333,7 @@ export function BenchmarkTaskUploadPanel() {
         ? {
             suiteName: effectiveSuiteName,
             workType: workType.trim() || 'general',
-            margin: Number(margin) || 0.1,
+            ...(hasSessionProof ? { margin: Number(margin) || 0.1 } : {}),
           }
         : {}),
       coversSkills: splitCsv(coversSkills),
@@ -397,6 +401,7 @@ export function BenchmarkTaskUploadPanel() {
         runId: raw.run,
         proofId: raw.proofId,
         taskSlug: raw.taskSlug ?? ('taskSlug' in payload && payload.taskSlug ? payload.taskSlug : 'task'),
+        ...('stagingId' in payload ? { stagingId: payload.stagingId } : {}),
         state: 'RUNNING',
         result: null,
         url: null,
