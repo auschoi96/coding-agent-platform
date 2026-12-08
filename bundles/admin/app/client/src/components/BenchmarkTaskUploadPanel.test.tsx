@@ -926,12 +926,12 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
     type DomNode = {
       tagName?: string;
       childNodes?: unknown[];
-      textContent?: string;
+      textContent?: string | null;
       getAttribute?: (k: string) => string | null;
     };
 
     const findElement = (predicate: (n: DomNode) => boolean): DomNode | null => {
-      const stack: DomNode[] = [dom.container as unknown as DomNode];
+      const stack: DomNode[] = [dom.container];
       while (stack.length > 0) {
         const node = stack.shift()!;
         if (predicate(node)) return node;
