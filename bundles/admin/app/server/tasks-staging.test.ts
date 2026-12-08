@@ -466,6 +466,16 @@ describe('POST /api/cc/benchmarks/stage-task route, StagedTaskStore & draft prep
     });
     expect(multiHop.status).toBe(201);
 
+    // 1c. Mixed-case Origin and X-Forwarded-Host (J6) -> PASSES (201)
+    const mixedCase = await invoke('POST', '/api/cc/benchmarks/stage-task', body, {
+      'Content-Type': 'application/json',
+      'X-CAP-Request': '1',
+      Origin: 'https://Cap-Admin-12345.AWS.DatabricksApps.com',
+      Host: '127.0.0.1:8000',
+      'X-Forwarded-Host': 'CAP-ADMIN-12345.aws.databricksapps.com',
+    });
+    expect(mixedCase.status).toBe(201);
+
     // 2. Missing X-CAP-Request header -> REFUSED (400)
     const missingCsrf = await invoke('POST', '/api/cc/benchmarks/stage-task', body, {
       'Content-Type': 'application/json',
@@ -484,6 +494,17 @@ describe('POST /api/cc/benchmarks/stage-task route, StagedTaskStore & draft prep
       'X-Forwarded-Host': 'cap-admin-12345.aws.databricksapps.com',
     });
     expect(formPost.status).toBe(400);
+
+    // 3b. X-CAP-Request header present with non-JSON Content-Type (J3) -> REFUSED (400)
+    const csrfNonJson = await invoke('POST', '/api/cc/benchmarks/stage-task', body, {
+      'Content-Type': 'text/plain',
+      'X-CAP-Request': '1',
+      Origin: 'https://cap-admin-12345.aws.databricksapps.com',
+      Host: '127.0.0.1:8000',
+      'X-Forwarded-Host': 'cap-admin-12345.aws.databricksapps.com',
+    });
+    expect(csrfNonJson.status).toBe(400);
+    expect((csrfNonJson.body as { error: string }).error).toContain('Content-Type: application/json');
 
     // 4. Different Origin against X-Forwarded-Host even with X-CAP-Request -> REFUSED (403)
     const crossOriginProxied = await invoke('POST', '/api/cc/benchmarks/stage-task', body, {

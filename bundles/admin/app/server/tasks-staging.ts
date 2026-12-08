@@ -22,6 +22,8 @@ import type {
   CustomTaskEntry,
   StagedBenchmarkTaskSummary,
 } from '../shared/benchmark-types';
+import { ActionRefused } from './actions/broker';
+import { checkCsrfAndJson } from './actions/routes';
 import { putVolumeFileAsUser } from './benchmarks';
 import {
   ENV_NAME_RE,
@@ -1154,14 +1156,14 @@ async function resolveOboUser(runSql: SqlRunner, req: Request): Promise<string> 
 }
 
 function stageTaskCsrfGuard(req: Request, res: Response, next: NextFunction): void {
-  const csrfHeader = req.header('x-cap-request');
-  const isJson = Boolean(req.is('application/json'));
-  if (csrfHeader !== '1' || !isJson) {
-    res.status(400).json({
-      error: 'Missing or invalid CSRF header (requires Content-Type: application/json and X-CAP-Request: 1)',
-      nextAction: 'Retry this upload directly from the Command Center UI.',
-    });
-    return;
+  try {
+    checkCsrfAndJson(req);
+  } catch (err) {
+    if (err instanceof ActionRefused) {
+      res.status(err.status).json({ error: err.message, nextAction: err.nextAction });
+      return;
+    }
+    throw err;
   }
 
   const origin = req.header('origin');
