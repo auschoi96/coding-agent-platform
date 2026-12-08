@@ -70,6 +70,10 @@ function makeDeps(overrides: Partial<AssistantToolDeps> = {}): {
 
   const apiCall: AssistantToolDeps['apiCall'] = vi.fn<AssistantToolDeps['apiCall']>((method, path, query) => {
     apiCalls.push({ method, path, query });
+    if (path.startsWith('/api/2.0/preview/scim/v2/')) {
+      const f = query?.filter ?? '';
+      return Promise.resolve({ Resources: f.includes('ghost') || f.includes('missing') ? [] : [{ id: 'scim-1' }] });
+    }
     if (path === '/api/2.0/workspace/export') {
       const payload = {
         release: 'a'.repeat(64),

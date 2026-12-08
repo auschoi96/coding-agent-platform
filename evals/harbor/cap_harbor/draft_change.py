@@ -911,6 +911,45 @@ def _resolve_installed_dir(
     return staged
 
 
+_ACTIVE_EXTERNAL_NAME_API_GET: Callable[[str, dict[str, Any] | None], Any] | None = None
+
+
+def _default_workspace_api_get() -> Callable[[str, dict[str, Any] | None], Any] | None:
+    """Build a bounded Databricks workspace REST GET callable for live `cap-draft-change` runs,
+    returning None when no workspace runtime auth is configured (e.g. offline unit tests)."""
+    try:
+        from databricks.sdk import WorkspaceClient
+
+        client = WorkspaceClient().api_client
+    except Exception:
+        return None
+
+    def _get(path: str, query: dict[str, Any] | None = None) -> Any:
+        return client.do("GET", path, query=query)
+
+    return _get
+
+
+def audit_draft_external_names(
+    *,
+    release: Path,
+    installed: Path,
+    edited: Path,
+    env: str,
+    api_get: Callable[[str, dict[str, Any] | None], Any],
+) -> dict[str, list[str]]:
+    """Run H13's bounded external-name audit against `installed` -> `edited` using Databricks workspace APIs only."""
+    import yaml
+
+    rel_changes = _load_verified_changes_module(release)
+    if not hasattr(rel_changes, "audit_external_names"):
+        from ops.cap_kit_ops import changes as rel_changes  # type: ignore[no-redef]
+    listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
+    old_tree = rel_changes.read_tree(installed, env, listing)
+    new_tree = rel_changes.read_tree(edited, env, listing)
+    return rel_changes.audit_external_names(old_tree, new_tree, env, api_get=api_get, load_yaml=yaml.safe_load)
+
+
 def _invoke_changes_draft(
     *,
     release: Path,
@@ -923,6 +962,19 @@ def _invoke_changes_draft(
     installed_digest: str | None,
     note: str,
 ) -> dict[str, Any]:
+    audit_warnings: list[str] = []
+    if _ACTIVE_EXTERNAL_NAME_API_GET is not None:
+        audit = audit_draft_external_names(
+            release=release,
+            installed=installed,
+            edited=edited,
+            env=env,
+            api_get=_ACTIVE_EXTERNAL_NAME_API_GET,
+        )
+        if audit.get("errors"):
+            raise ValueError("external-name audit failed: " + "; ".join(audit["errors"]))
+        audit_warnings = list(audit.get("warnings") or [])
+
     changes_py = release / "ops" / "cap_kit_ops" / "changes.py"
     cmd = [
         sys.executable, "-I", str(changes_py), "draft",
@@ -938,7 +990,10 @@ def _invoke_changes_draft(
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"changes.py draft failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
-    return json.loads(proc.stdout)
+    summary = json.loads(proc.stdout)
+    if audit_warnings:
+        summary.setdefault("warnings", []).extend(audit_warnings)
+    return summary
 
 
 def _verify_baseline_eligibility(
@@ -5596,8 +5651,107 @@ def draft_change(
     value_export_path: str = "",
     value_plan_path: str = "",
     overwrite_task: bool = False,
+    external_name_api_get: Callable[[str, dict[str, Any] | None], Any] | None = None,
 ) -> dict[str, Any]:
     """Validate all parameters, verify release zip, enforce bounds/containment, and draft the change set."""
+    global _ACTIVE_EXTERNAL_NAME_API_GET
+    prev_api_get = _ACTIVE_EXTERNAL_NAME_API_GET
+    _ACTIVE_EXTERNAL_NAME_API_GET = external_name_api_get
+    try:
+        return _draft_change_impl(
+            action=action,
+            env=env,
+            change_id=change_id,
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note=note,
+            edits_json=edits_json,
+            releases_volume=releases_volume,
+            inputs_volume=inputs_volume,
+            changes_volume=changes_volume,
+            sessions_volume=sessions_volume,
+            primary_example_id=primary_example_id,
+            gen_id=gen_id,
+            task_repo=task_repo,
+            task_slug=task_slug,
+            suite_name=suite_name,
+            work_type=work_type,
+            margin=margin,
+            margin_rationale=margin_rationale,
+            covers_skills=covers_skills,
+            covers_mcp_servers=covers_mcp_servers,
+            covers_harnesses=covers_harnesses,
+            target_digest=target_digest,
+            part_kind=part_kind,
+            part_name=part_name,
+            approvals_table=approvals_table,
+            approved_digests=approved_digests,
+            run_id=run_id,
+            accepted_on=accepted_on,
+            reason=reason,
+            by=by,
+            trials_table=trials_table,
+            integrity_table=integrity_table,
+            gate_results_table=gate_results_table,
+            review_dataset=review_dataset,
+            examples_table=examples_table,
+            retention_spark=retention_spark,
+            code_dir=code_dir,
+            baseline_validator=baseline_validator,
+            value_export_path=value_export_path,
+            value_plan_path=value_plan_path,
+            overwrite_task=overwrite_task,
+        )
+    finally:
+        _ACTIVE_EXTERNAL_NAME_API_GET = prev_api_get
+
+
+def _draft_change_impl(
+    *,
+    action: str,
+    env: str,
+    change_id: str,
+    base_release: str,
+    installed_digest: str = "",
+    note: str = "",
+    edits_json: str = "",
+    releases_volume: Path,
+    inputs_volume: Path,
+    changes_volume: Path,
+    sessions_volume: Path | None = None,
+    primary_example_id: str = "",
+    gen_id: str = "",
+    task_repo: str = "custom",
+    task_slug: str = "",
+    suite_name: str = "own-work",
+    work_type: str = "",
+    margin: str = "0.10",
+    margin_rationale: str = "",
+    covers_skills: list[str] | tuple[str, ...] | None = None,
+    covers_mcp_servers: list[str] | tuple[str, ...] | None = None,
+    covers_harnesses: list[str] | tuple[str, ...] | None = None,
+    target_digest: str = "",
+    part_kind: str = "",
+    part_name: str = "",
+    approvals_table: str = "",
+    approved_digests: set[str] | frozenset[str] | Callable[[str, str], bool] | None = None,
+    run_id: str = "",
+    accepted_on: str = "",
+    reason: str = "",
+    by: str = "",
+    trials_table: str = "",
+    integrity_table: str = "",
+    gate_results_table: str = "",
+    review_dataset: str = "",
+    examples_table: str = "",
+    retention_spark: Any = None,
+    code_dir: str = "",
+    baseline_validator: Callable[[set[str]], None] | None = None,
+    value_export_path: str = "",
+    value_plan_path: str = "",
+    overwrite_task: bool = False,
+) -> dict[str, Any]:
+    """Internal implementation of draft_change."""
     if action not in ACTIONS:
         raise ValueError(f"invalid action {action!r}: expected one of {ACTIONS}")
     _check_regex(ENV_RE, env, "env")
@@ -6090,6 +6244,7 @@ def main(argv: list[str] | None = None) -> None:
             value_export_path=a.value_export_path,
             value_plan_path=a.value_plan_path,
             overwrite_task=_parse_overwrite_task(a.overwrite_task),
+            external_name_api_get=_default_workspace_api_get(),
         )
     except Exception as exc:
         print(json.dumps({"step": "refused", "ok": False, "reason": str(exc)}, sort_keys=True))
