@@ -15,10 +15,13 @@ work_types:
 # trial fails. A 90 to 97% task often passes 15 in a row, and the 2-of-5 bar on every task flagged about 4% of unchanged nights per Job;
 # with two bars it's 0.5 to 1.5%, and a total break is caught as often (m15-calibration.md).
 anchors: [regex-log, prove-plus-comm, constraints-scheduling]
-# The largest drop in pass rate a change may cause and still read Safe (0.10 = 10 points; Austin's provisional yes, 2026-11-23). Safe
-# needs the 95% interval's low end at or above -0.10. With 10 tasks Claude Code's intervals are about +-6 to 8 points wide, with low
-# ends of -3.6 to -8.2 on the recorded runs, so an unchanged run reads Safe; Codex's one run was +-17 (Inconclusive). A 5-point margin needs about 20 to 25 tasks. Revisit after every
-# 10 calibrated runs (docs/plan.md, M16 Status under #180).
+# The largest drop in pass rate a change may cause and still read Safe (0.10 = 10 points). Safe needs the 95% interval's low end at or
+# above -0.10. At 10 tasks (typically only 3 to 4 informative tasks on this starter suite), Inconclusive is an expected reading on an
+# unchanged run: in simulation, unchanged runs at this size read Safe roughly 39% to 45% of the time (simulated), and the smallest
+# detectable change is roughly 10 to 18 points. Treat this starter suite as a breakage and large-drop canary (anchors, harness crashes,
+# hacks, and large drops), not as a small-shift or routine Safe certifier; a Safe with fewer than 5 informative tasks never supports a
+# value claim. Reliable Safe certification at a 5-point margin or detecting 10- to 15-point changes needs roughly 19 to 29+ tasks
+# (simulated; about 110 tasks on a mixed workload for a 5-point gain, simulated).
 margin: 0.10
 # The gate's defaults; set here to change them for this suite only.
 max_context_increase: 0.10
