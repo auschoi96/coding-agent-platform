@@ -1,0 +1,70 @@
+{
+  "fixture_id": "calibrated_aa_pair",
+  "description": "Scrubbed recorded-row golden shape of 10-task calibrated A/A runs (2 baselines at 0.68 and 0.70, candidate at 0.64 -> Inconclusive / no_detectable_change, delta -0.05).",
+  "suite": "suites/calibrated.yaml",
+  "profile_yaml": "work_types:\n  software-engineering:\n    weight: 1\n    tasks: [polyglot-c-py, polyglot-rust-c, torch-tensor-parallelism, prove-plus-comm]\n  debugging-and-files:\n    weight: 1\n    tasks: [merge-diff-arc-agi-task, extract-elf]\n  data-and-science:\n    weight: 1\n    tasks: [adaptive-rejection-sampler, dna-insert, regex-log, constraints-scheduling]\nanchors: [regex-log, prove-plus-comm, constraints-scheduling]\nmargin: 0.10\nmargin_rationale: \"Calibrated 10-point non-inferiority margin.\"\n",
+  "attempts": 5,
+  "candidate_run_id": "job-fixture-aa-cand",
+  "baseline_run_ids": ["job-fixture-aa-base1", "job-fixture-aa-base2"],
+  "runs": [
+    {
+      "run_id": "job-fixture-aa-base1",
+      "day_offset": 0,
+      "model": "claude-sonnet-5-5",
+      "passes_by_task": {
+        "polyglot-c-py": 1,
+        "polyglot-rust-c": 0,
+        "torch-tensor-parallelism": 5,
+        "prove-plus-comm": 5,
+        "merge-diff-arc-agi-task": 5,
+        "extract-elf": 5,
+        "adaptive-rejection-sampler": 3,
+        "dna-insert": 0,
+        "regex-log": 5,
+        "constraints-scheduling": 5
+      }
+    },
+    {
+      "run_id": "job-fixture-aa-base2",
+      "day_offset": 1,
+      "model": "claude-sonnet-5-5",
+      "passes_by_task": {
+        "polyglot-c-py": 1,
+        "polyglot-rust-c": 0,
+        "torch-tensor-parallelism": 5,
+        "prove-plus-comm": 5,
+        "merge-diff-arc-agi-task": 5,
+        "extract-elf": 5,
+        "adaptive-rejection-sampler": 2,
+        "dna-insert": 2,
+        "regex-log": 5,
+        "constraints-scheduling": 5
+      }
+    },
+    {
+      "run_id": "job-fixture-aa-cand",
+      "day_offset": 2,
+      "model": "claude-sonnet-5-5",
+      "passes_by_task": {
+        "polyglot-c-py": 1,
+        "polyglot-rust-c": 0,
+        "torch-tensor-parallelism": 5,
+        "prove-plus-comm": 5,
+        "merge-diff-arc-agi-task": 5,
+        "extract-elf": 5,
+        "adaptive-rejection-sampler": 1,
+        "dna-insert": 0,
+        "regex-log": 5,
+        "constraints-scheduling": 5
+      }
+    }
+  ],
+  "expected": {
+    "verdict": "no_detectable_change",
+    "card_verdict": "inconclusive",
+    "pass_at_1": 0.64,
+    "baseline_pass_at_1": 0.69,
+    "delta": -0.05,
+    "effect_columns_null": false
+  }
+}

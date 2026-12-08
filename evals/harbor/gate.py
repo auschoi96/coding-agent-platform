@@ -757,6 +757,52 @@ def structured_card_labels(card: dict) -> dict[str, str]:
 ABOVE_WORSE = {"not_tested", "incomplete", "broken"}
 
 
+# H8 (E1.9): effect and rate columns suppressed to SQL NULL on persisted `harbor_gate_results` rows
+# when `verdict == "incomplete"` (clean `no_baseline` first runs keep their own `pass_at_1`/`pass_hat_k`,
+# while `delta`/`ci_*`/`mde` are already absent without a baseline).
+INCOMPLETE_SUPPRESSED_COLUMNS = frozenset({
+    "pass_at_1",
+    "baseline_pass_at_1",
+    "pass_hat_k",
+    "delta",
+    "ci_low",
+    "ci_high",
+    "se",
+    "mde",
+    "tokens_per_success",
+    "est_list_cost_per_success",
+    "context_ratio",
+    "context_ratio_ci_low",
+    "context_ratio_ci_high",
+    "initial_context_ratio",
+    "work_types",
+})
+
+
+def suppress_incomplete_effect_columns(row: dict, *, verdict: str) -> dict:
+    """Return a copy of a `harbor_gate_results` row with effect/pass-rate columns set to None when `verdict == 'incomplete'`."""
+    out = dict(row)
+    if verdict == "incomplete":
+        for col in INCOMPLETE_SUPPRESSED_COLUMNS:
+            if col in out:
+                out[col] = None
+    return out
+
+
+def _mlflow_metrics_for_verdict(metrics: dict, *, verdict: str) -> dict:
+    """Filter suppressed effect metrics from MLflow `log_metrics` on `verdict == 'incomplete'` rows."""
+    if verdict != "incomplete":
+        return dict(metrics)
+    return {
+        k: v
+        for k, v in metrics.items()
+        if not (
+            k.removeprefix("gate/") in INCOMPLETE_SUPPRESSED_COLUMNS
+            or k.startswith("gate/pass_hat_")
+        )
+    }
+
+
 def legacy_verdict(card: dict) -> str:
     """harbor_gate_results.verdict as before the ladder, which the alerts, the eval dashboard and the command center read: an incomplete
     run stays incomplete even without a baseline, and a valid run that is only missing a baseline (or shares no task with it) reads no_baseline."""
@@ -2913,6 +2959,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "slot": dict(zip(("suite_digest", "harness", "model", "reasoning_effort", "variant"), slot)),
         "harbor_version": harbor,
         "verdict": verdict,
+        "incomplete_suppressed_columns": sorted(INCOMPLETE_SUPPRESSED_COLUMNS) if verdict == "incomplete" else [],
         "reasons": reasons,
         "card": {
             **card_labels,
@@ -2996,7 +3043,7 @@ def judge(a, spark, mlflow, F) -> dict:
         print(f"print-only: {a.run_id} would read {verdict}; nothing written")
         return report
     with mlflow.start_run(run_id=logged[0].info.run_id):
-        mlflow.log_metrics(metrics)
+        mlflow.log_metrics(_mlflow_metrics_for_verdict(metrics, verdict=verdict))
         mlflow.set_tags({"gate.verdict": verdict, "gate.rung": card["rung"], "gate.reason": "; ".join(reasons)[:5000],
                          "gate.baseline_runs": " ".join(baseline_ids)})
         mlflow.log_dict(report, "gate/report.json")
@@ -3019,6 +3066,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "change_ref": a.change_ref or None, "work_types": json.dumps(work_types_payload) if work_types_payload else None,
         "labels": {**({"harbor_version": harbor} if harbor else {}), **card_labels},
     })
+    row = suppress_incomplete_effect_columns(row, verdict=verdict)
     schema = spark.table(a.results_table).schema
     if missing := set(row) - set(schema.fieldNames()):
         raise RuntimeError(f"{a.results_table} has no column for {sorted(missing)}; add it in infra/terraform/workspace/eval_results.tf first")

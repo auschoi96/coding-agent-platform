@@ -1,0 +1,34 @@
+{
+  "fixture_id": "incomplete_fallback_heavy",
+  "description": "Scrubbed recorded-row golden shape of an Incomplete run where >20% of candidate trials ran on fallback (trial_gap), requiring NULL effect columns in harbor_gate_results.",
+  "suite": "suites/calibrated.yaml",
+  "profile_yaml": "anchors: []\nmargin: 0.10\nmargin_rationale: \"Recorded-row incomplete fallback fixture.\"\n",
+  "attempts": 5,
+  "candidate_run_id": "job-fixture-inc-cand",
+  "baseline_run_ids": ["job-fixture-inc-base"],
+  "runs": [
+    {
+      "run_id": "job-fixture-inc-base",
+      "day_offset": 0,
+      "model": "claude-haiku-5-5",
+      "passes_by_task": {
+        "t0": 5, "t1": 4, "t2": 3, "t3": 2, "t4": 5, "t5": 4
+      }
+    },
+    {
+      "run_id": "job-fixture-inc-cand",
+      "day_offset": 1,
+      "model": "claude-haiku-5-5",
+      "fallback_model": "claude-sonnet-5-5",
+      "fallback_count_per_task": 2,
+      "passes_by_task": {
+        "t0": 5, "t1": 5, "t2": 4, "t3": 3, "t4": 5, "t5": 5
+      }
+    }
+  ],
+  "expected": {
+    "verdict": "incomplete",
+    "card_verdict": "incomplete",
+    "effect_columns_null": true
+  }
+}
