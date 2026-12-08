@@ -54,12 +54,40 @@ run "minimal_file_plans_with_the_old_defaults" {
     error_message = "change_approvals_v1 is created append-only, row-tracked, not auto-compacted and keeping its log 3650 days: approvals.REQUIRED and LOG_RETENTION_DAYS refuse it otherwise, for good. The approvers group is the grant's principal."
   }
   assert {
-    condition     = databricks_grant.benchmark_sessions_eval.volume == "${local.kit.catalog}.cap_evals.benchmark_sessions" && databricks_grant.benchmark_sessions_eval.privileges == toset(["READ_VOLUME", "WRITE_VOLUME"])
-    error_message = "cap-eval's benchmark_sessions grant must list exactly READ_VOLUME and WRITE_VOLUME (databricks_grant is authoritative per principal)."
+    condition = (
+      databricks_grant.benchmark_sessions_eval.volume == "${local.kit.catalog}.cap_evals.benchmark_sessions" &&
+      databricks_grant.benchmark_sessions_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.benchmark_sessions_eval.privileges == toset(["READ_VOLUME", "WRITE_VOLUME"]) &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "benchmark_sessions")
+        ]
+      ])) == toset(["benchmark_sessions_eval"])
+    )
+    error_message = "cap_evals.benchmark_sessions must be granted ONLY to cap-eval (READ_VOLUME, WRITE_VOLUME) — zero grants to approvers, cap-admin, cap-trial, eval_readers, reviewers, or transcript_readers."
   }
   assert {
-    condition     = databricks_grant.benchmark_sessions_approvers.principal == local.approvers_group && databricks_grant.benchmark_sessions_approvers.privileges == toset(["WRITE_VOLUME"]) && databricks_grant.benchmark_examples_approvers.principal == local.approvers_group && databricks_grant.benchmark_examples_approvers.privileges == toset(["SELECT"]) && length(databricks_grant.approvers_evals) == 1
-    error_message = "local.approvers_group gets WRITE_VOLUME only on benchmark_sessions (never READ_VOLUME), plus USE_SCHEMA on cap_evals and SELECT on benchmark_examples."
+    condition = (
+      databricks_grant.upload_inbox_eval.volume == "${local.kit.catalog}.cap_evals.upload_inbox" &&
+      databricks_grant.upload_inbox_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.upload_inbox_eval.privileges == toset(["READ_VOLUME", "WRITE_VOLUME"]) &&
+      databricks_grant.upload_inbox_approvers.volume == "${local.kit.catalog}.cap_evals.upload_inbox" &&
+      databricks_grant.upload_inbox_approvers.principal == local.approvers_group &&
+      databricks_grant.upload_inbox_approvers.privileges == toset(["READ_VOLUME", "WRITE_VOLUME"]) &&
+      databricks_grant.benchmark_examples_approvers.principal == local.approvers_group &&
+      databricks_grant.benchmark_examples_approvers.privileges == toset(["SELECT"]) &&
+      length(databricks_grant.approvers_evals) == 1 &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "upload_inbox")
+        ]
+      ])) == toset(["upload_inbox_eval", "upload_inbox_approvers"])
+    )
+    error_message = "cap_evals.upload_inbox must be granted ONLY to cap-eval (READ_VOLUME, WRITE_VOLUME) and local.approvers_group (READ_VOLUME, WRITE_VOLUME) — zero grants to cap-admin, cap-trial, eval_readers, reviewers, or transcript_readers — and approvers keep USE_SCHEMA on cap_evals and SELECT on benchmark_examples."
   }
   assert {
     condition     = contains(keys(databricks_file.clients), "policies/codex/dev/requirements.toml") && !contains(keys(local.trial_published), "policies/codex/dev/requirements.toml")

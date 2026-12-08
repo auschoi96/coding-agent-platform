@@ -808,7 +808,7 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
       ],
       filesManifest: { 'SKILL.md': sha256Hex(validMd) },
       totalBytes: validMd.byteLength,
-      volumePrefix: '/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/h/s',
+      volumePrefix: '/Volumes/cap_cat/cap_evals/upload_inbox/_skills_staging/h/s',
     });
     expect(ttlStore.getForUser('stg-000000000000000000000099', 'alice@example.com').ok).toBe(true);
     nowMs += 6_000;
@@ -915,7 +915,7 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
     });
     expect(cleanupRes).toEqual({ deleted: 1, failed: 1 });
     expect(deletedPaths).toContain(
-      '/api/2.0/fs/files/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/0123456789abcdef/stg-aaaaaaaaaaaaaaaaaaaaaaaa/SKILL.md'
+      '/api/2.0/fs/files/Volumes/cap_cat/cap_evals/upload_inbox/_skills_staging/0123456789abcdef/stg-aaaaaaaaaaaaaaaaaaaaaaaa/SKILL.md'
     );
     expect(warnings).toHaveLength(1);
 
@@ -937,7 +937,7 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
       filesManifest: { 'SKILL.md': 'a'.repeat(64) },
       totalBytes: 10,
       volumePrefix:
-        '/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/0123456789abcdef/stg-bbbbbbbbbbbbbbbbbbbbbbbb',
+        '/Volumes/cap_cat/cap_evals/upload_inbox/_skills_staging/0123456789abcdef/stg-bbbbbbbbbbbbbbbbbbbbbbbb',
     });
     nowMs = 100_000_000;
     const sweepRes = await sweepOrphanedStagedSkillsObo({
@@ -951,7 +951,7 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
     });
     expect(sweepRes).toEqual({ expiredRecordsCleaned: 1 });
     expect(deletedPaths).toContain(
-      '/api/2.0/fs/files/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/0123456789abcdef/stg-bbbbbbbbbbbbbbbbbbbbbbbb/SKILL.md'
+      '/api/2.0/fs/files/Volumes/cap_cat/cap_evals/upload_inbox/_skills_staging/0123456789abcdef/stg-bbbbbbbbbbbbbbbbbbbbbbbb/SKILL.md'
     );
   });
 

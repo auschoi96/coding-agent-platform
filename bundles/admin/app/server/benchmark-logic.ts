@@ -339,7 +339,7 @@ export function stagingVolumePath(catalog: string, exampleId: string, sourceKind
   if (!PLAIN_CATALOG_RE.test(catalog)) throw new Error('invalid catalog');
   if (!EXAMPLE_ID_RE.test(exampleId)) throw new Error('invalid exampleId');
   const filename = sourceKind === 'mlflow' ? 'trace.json' : 'session.jsonl';
-  return `/Volumes/${catalog}/cap_evals/benchmark_sessions/_staging/${exampleId}/${filename}`;
+  return `/Volumes/${catalog}/cap_evals/upload_inbox/_staging/${exampleId}/${filename}`;
 }
 
 // Minimal fail-closed parser for plain prices.yaml mappings (top-level model key -> indented input/cache_read/output/kind/source).

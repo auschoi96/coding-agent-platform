@@ -1198,6 +1198,8 @@ resources:
               - evals/harbor/cap_harbor/session_intake.py
               - --volume
               - /Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - --staging-volume
+              - /Volumes/${var.catalog}/cap_evals/upload_inbox
               - --table
               - ${var.catalog}.cap_evals.benchmark_examples
               - --cassettes-volume
@@ -1208,9 +1210,10 @@ resources:
       email_notifications: *on_failure_email
       description: >-
         On-demand session normalizer and credential redactor for benchmark examples (S6a, evals/harbor/cap_harbor/session_intake.py --ingest).
-        Converts one staged upload or explicitly named session into a credential-redacted ATIF-v1.7 trajectory under
-        /Volumes/<catalog>/cap_evals/benchmark_sessions/<example_id>/, registers the active row in <catalog>.cap_evals.benchmark_examples,
-        and deletes _staging/<example_id>/ immediately. No Sandbox, no trial_secret, and zero model tokens.
+        Converts one staged upload from /Volumes/<catalog>/cap_evals/upload_inbox/_staging/<example_id>/ or an explicitly named session
+        into a credential-redacted ATIF-v1.7 trajectory under /Volumes/<catalog>/cap_evals/benchmark_sessions/<example_id>/, registers
+        the active row in <catalog>.cap_evals.benchmark_examples, and deletes upload_inbox/_staging/<example_id>/ immediately. No Sandbox,
+        no trial_secret, and zero model tokens.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 2
@@ -1250,6 +1253,7 @@ resources:
               - evals/harbor/cap_harbor/session_intake.py
               - --ingest
               - --volume=/Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - --staging-volume=/Volumes/${var.catalog}/cap_evals/upload_inbox
               - --table=${var.catalog}.cap_evals.benchmark_examples
               - --example-id={{job.parameters.example_id}}
               - --source-kind={{job.parameters.source_kind}}
@@ -1318,6 +1322,8 @@ resources:
               - "@kit/evals/harbor"
               - --volume
               - /Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - --staging-volume
+              - /Volumes/${var.catalog}/cap_evals/upload_inbox
               - --primary-example-id={{job.parameters.primary_example_id}}
               - --example-ids={{job.parameters.example_ids}}
               - --gen-id={{job.parameters.gen_id}}
@@ -1426,6 +1432,7 @@ resources:
               - --inputs-volume=/Volumes/${var.catalog}/cap_ops/inputs
               - --changes-volume=/Volumes/${var.catalog}/cap_ops/changes
               - --sessions-volume=/Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - --staging-volume=/Volumes/${var.catalog}/cap_evals/upload_inbox
               - --trials-table=${var.catalog}.cap_evals.harbor_trials
               - --integrity-table=${var.catalog}.cap_evals.harbor_integrity
               - --gate-results-table=${var.catalog}.cap_evals.harbor_gate_results

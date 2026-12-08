@@ -457,8 +457,13 @@ def test_storage_infra_grants_mutability_and_schema_parity(tmp_path):
     vols = yaml.safe_load((REPO_ROOT / "bundles" / "core" / "resources" / "volumes.yml").read_text(encoding="utf-8"))
     bs = vols["resources"]["volumes"]["benchmark_sessions"]
     assert bs["name"] == "benchmark_sessions" and bs["volume_type"] == "MANAGED"
-    # Inline DAB grants removed (S6b): DAB volume grants revoke unlisted principals; both grants live in eval_results.tf.
+    # Inline DAB grants removed: DAB volume grants revoke unlisted principals; authoritative grants live in eval_results.tf.
     assert "grants" not in bs
+    inbox = vols["resources"]["volumes"]["upload_inbox"]
+    assert inbox["name"] == "upload_inbox" and inbox["volume_type"] == "MANAGED"
+    assert inbox["catalog_name"] == "${var.catalog}"
+    assert inbox["schema_name"] == "${resources.schemas.cap_evals_schema.name}"
+    assert "grants" not in inbox
 
     tf = (REPO_ROOT / "infra" / "terraform" / "workspace" / "eval_results.tf").read_text(encoding="utf-8")
     start = tf.index('resource "databricks_sql_table" "benchmark_examples"')
@@ -469,19 +474,26 @@ def test_storage_infra_grants_mutability_and_schema_parity(tmp_path):
     assert "delta.appendOnly" not in block
     assert 'resource "databricks_grant" "benchmark_examples_eval"' in block
     assert 'resource "databricks_grant" "benchmark_sessions_eval"' in block
-    assert 'resource "databricks_grant" "benchmark_sessions_approvers"' in block
+    assert 'resource "databricks_grant" "benchmark_sessions_approvers"' not in block
+    assert 'resource "databricks_grant" "upload_inbox_eval"' in block
+    assert 'resource "databricks_grant" "upload_inbox_approvers"' in block
     assert 'resource "databricks_grant" "approvers_evals"' in block
     assert 'resource "databricks_grant" "benchmark_examples_approvers"' in block
     assert 'resource "databricks_grant" "harbor_gate_results_approvers"' in block
-    # cap-eval volume grant must list exact READ_VOLUME and WRITE_VOLUME; approvers grant must be WRITE_VOLUME only.
-    eval_vol_block = block[block.index('resource "databricks_grant" "benchmark_sessions_eval"'):block.index('resource "databricks_grant" "benchmark_sessions_approvers"')]
+    # cap-eval gets READ_VOLUME + WRITE_VOLUME on benchmark_sessions (zero approver grants on benchmark_sessions);
+    # upload_inbox grants READ_VOLUME + WRITE_VOLUME to cap-eval and local.approvers_group only.
+    eval_vol_block = block[block.index('resource "databricks_grant" "benchmark_sessions_eval"'):block.index('resource "databricks_grant" "upload_inbox_eval"')]
     assert 'privileges = ["READ_VOLUME", "WRITE_VOLUME"]' in eval_vol_block
-    approvers_vol_block = block[block.index('resource "databricks_grant" "benchmark_sessions_approvers"'):block.index('resource "databricks_grant" "approvers_evals"')]
-    assert 'privileges = ["WRITE_VOLUME"]' in approvers_vol_block
-    assert "READ_VOLUME" not in approvers_vol_block
+    inbox_eval_block = block[block.index('resource "databricks_grant" "upload_inbox_eval"'):block.index('resource "databricks_grant" "upload_inbox_approvers"')]
+    assert 'volume     = "${local.kit.catalog}.cap_evals.upload_inbox"' in inbox_eval_block
+    assert 'privileges = ["READ_VOLUME", "WRITE_VOLUME"]' in inbox_eval_block
+    inbox_approvers_block = block[block.index('resource "databricks_grant" "upload_inbox_approvers"'):block.index('resource "databricks_grant" "approvers_evals"')]
+    assert 'volume     = "${local.kit.catalog}.cap_evals.upload_inbox"' in inbox_approvers_block
+    assert 'principal  = local.approvers_group' in inbox_approvers_block
+    assert 'privileges = ["READ_VOLUME", "WRITE_VOLUME"]' in inbox_approvers_block
     for forbidden in ("trial.application_id", '"admins"', "admin_app_sp", "session_reviewers", "transcript_readers"):
         assert forbidden not in block
-    assert block.count('resource "databricks_grant"') == 6
+    assert block.count('resource "databricks_grant"') == 7
 
     tf_cols = re.findall(r'column\s*\{\s*name\s*=\s*"([^"]+)"', block)
     traj = si.convert_agent_turns([{"time": "2026-11-28T12:00:00Z", "prompt": "Hi", "reply": "Hello"}])
@@ -784,6 +796,7 @@ def test_cap_benchmark_retention_job_is_standalone_daily_and_always_unpaused():
     assert wheel["parameters"] == [
         "evals/harbor/cap_harbor/session_intake.py",
         "--volume", "/Volumes/${var.catalog}/cap_evals/benchmark_sessions",
+        "--staging-volume", "/Volumes/${var.catalog}/cap_evals/upload_inbox",
         "--table", "${var.catalog}.cap_evals.benchmark_examples",
         "--cassettes-volume", "/Volumes/${var.catalog}/cap_evals/mcp_cassettes",
     ]
@@ -1231,6 +1244,7 @@ def test_s6a_benchmark_jobs_and_terraform_group_permissions_contract():
     parsed = si.build_parser().parse_args(params[1:])
     assert parsed.ingest is True
     assert parsed.volume == "/Volumes/${var.catalog}/cap_evals/benchmark_sessions"
+    assert parsed.staging_volume == "/Volumes/${var.catalog}/cap_evals/upload_inbox"
     assert parsed.table == "${var.catalog}.cap_evals.benchmark_examples"
     assert parsed.turns_view == "${var.catalog}.cap_traces.agent_turns"
     assert parsed.session_review_table == "${var.catalog}.cap_evals.session_review"
@@ -1245,6 +1259,7 @@ def test_s6a_benchmark_jobs_and_terraform_group_permissions_contract():
     assert 'display_name = "cap-benchmark-runners-${var.environment}"' in tf
     assert 'resource "databricks_group_member" "admin_app_benchmark_runner"' in tf
     assert "benchmark_sessions" not in tf
+    assert "upload_inbox" not in tf
 
 
 def test_session_intake_ingest_wheel_dispatch_without_evals_harbor_on_sys_path(tmp_path, monkeypatch, capsys):
@@ -1539,3 +1554,80 @@ def test_mark_examples_adopted_in_table_sets_30d_clock_once_and_retention_purges
         assert row["suite_goal"] != ""
         assert row["created_by"] == "admin@example.invalid"
     assert suite_task_file.is_file()
+
+
+def test_upload_inbox_separate_staging_volume_ingest_and_retention_sweep(tmp_path):
+    """Ingest reads & deletes _staging/ from upload_inbox and writes ATIF to benchmark_sessions;
+    retention sweeps _staging/, _skills_staging/, and _tasks_staging/ in upload_inbox only."""
+    import os
+
+    sessions_vol = tmp_path / "benchmark_sessions"
+    inbox_vol = tmp_path / "upload_inbox"
+    sessions_vol.mkdir()
+    inbox_vol.mkdir()
+
+    # Stage a file ONLY in inbox_vol/_staging/ex-inbox-1 (and put a decoy in sessions_vol/_staging/ex-inbox-1
+    # with different content to prove ingest strictly reads staging_volume when passed).
+    inbox_stage = inbox_vol / "_staging" / "ex-inbox-1"
+    inbox_stage.mkdir(parents=True)
+    (inbox_stage / "trace.json").write_text(
+        json.dumps({"info": {"trace_id": "tr-inbox"}, "data": {"spans": [{"name": "t", "span_type": "LLM", "inputs": {"prompt": "from inbox"}, "outputs": {"reply": "ok"}}]}}),
+        encoding="utf-8",
+    )
+    decoy_stage = sessions_vol / "_staging" / "ex-inbox-1"
+    decoy_stage.mkdir(parents=True)
+    (decoy_stage / "trace.json").write_text("{not valid json", encoding="utf-8")
+
+    summary = si.ingest_example(
+        sessions_vol,
+        staging_volume=inbox_vol,
+        example_id="ex-inbox-1",
+        source_kind="mlflow",
+        label="good",
+    )
+    assert summary["example_id"] == "ex-inbox-1"
+    assert not inbox_stage.exists()
+    assert decoy_stage.exists()  # sessions_vol/_staging untouched
+    stored = json.loads((sessions_vol / "ex-inbox-1" / "trajectory.json").read_text(encoding="utf-8"))
+    assert "from inbox" in json.dumps(stored)
+
+    # Retention sweep on inbox_vol cleans stale _staging/, _skills_staging/, and _tasks_staging/
+    now = datetime(2026, 12, 8, 17, 0, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(hours=30)).timestamp()
+    fresh_ts = (now - timedelta(hours=2)).timestamp()
+    uh = "0123456789abcdef"
+    stale_task = inbox_vol / "_tasks_staging" / uh / "stg-111111111111111111111111"
+    fresh_task = inbox_vol / "_tasks_staging" / uh / "stg-222222222222222222222222"
+    stale_skill = inbox_vol / "_skills_staging" / uh / "stg-333333333333333333333333"
+    stale_sess = inbox_vol / "_staging" / "ex-stale-inbox"
+    for d, ts in ((stale_task, old_ts), (fresh_task, fresh_ts), (stale_skill, old_ts), (stale_sess, old_ts)):
+        d.mkdir(parents=True)
+        f = d / "file.txt"
+        f.write_text("x", encoding="utf-8")
+        os.utime(f, (ts, ts))
+
+    removed = si.sweep_stale_staging(inbox_vol, dry_run=False, now=now)
+    assert removed == [
+        "ex-stale-inbox",
+        f"_skills_staging/{uh}/stg-333333333333333333333333",
+        f"_tasks_staging/{uh}/stg-111111111111111111111111",
+    ]
+    assert not stale_task.exists()
+    assert not stale_skill.exists()
+    assert not stale_sess.exists()
+    assert fresh_task.exists()
+
+    # Symlink under _tasks_staging is refused
+    sym_task = inbox_vol / "_tasks_staging" / uh / "stg-444444444444444444444444"
+    sym_task.symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="symlink"):
+        si.sweep_stale_staging(inbox_vol, now=now)
+
+
+def test_upload_inbox_deploy_order_is_safe_on_upgrade():
+    """Pin cap-deploy's real stage order: core (creates upload_inbox) -> admin (files) -> terraform (grants)
+    -> telemetry -> evals (Jobs --staging-volume) -> install_record -> admin_code (new app code)."""
+    deploy_src = (REPO_ROOT / "ops" / "cap_kit_ops" / "deploy.py").read_text(encoding="utf-8")
+    assert 'STAGES = ["core", "admin", "terraform", "telemetry", "evals"]' in deploy_src
+    # admin_code step runs after all STAGES + install_record, so volume & grants & Job flags exist before new app code serves traffic.
+    assert "def admin_code(" in deploy_src and "admin_code_step(" in deploy_src

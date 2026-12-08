@@ -525,7 +525,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   prompt or tool results and the tool calls or reply it got (readers: `transcript_readers`, empty by default, and `cap-eval`);
   note that `agent_turns.prompt` joins every user-role text part after the last reply (cut to 4,000 characters), so a Claude Code
   session's first turn can include `<system-reminder>` blocks (`CLAUDE.md` text, the developer's name and email, and memory). For
-  benchmark example sessions, prefer uploading a conversation-only file over pulling raw turns via `source_kind=agent_turns`;
+  benchmark example sessions, prefer uploading a conversation-only file over pulling raw turns via `source_kind=agent_turns`.
+  Uploaded sessions, tasks, and skills stage briefly in `cap_evals.upload_inbox` (approvers hold `READ_VOLUME` and `WRITE_VOLUME` there,
+  so approvers can read each other's in-flight staged uploads and abandoned ones for up to about 48 hours until daily retention sweeps them;
+  stored trajectories, drafts, proof reports, and exports in `cap_evals.benchmark_sessions` remain readable only by `cap-eval` and catalog admins);
   `cap_obs.agent_requests` and `cap_obs.agent_sessions` keep only names, hashes and flags (readers: `obs_readers`). The same rules run on
   every session:
   - **touched credentials:** a tool call whose arguments match Terraform's `sensitive_tool_pattern` (`~/.databrickscfg`,

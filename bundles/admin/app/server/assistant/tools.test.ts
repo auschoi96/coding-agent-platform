@@ -2806,7 +2806,7 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       ],
       filesManifest: { 'SKILL.md': mdSha, 'references/guide.md': extraSha },
       totalBytes: Buffer.byteLength(md, 'utf8') + Buffer.byteLength(extra, 'utf8'),
-      volumePrefix: `/Volumes/test_cat/cap_evals/benchmark_sessions/_skills_staging/${stagingUserHashOf('alice@example.com')}/stg-1234567890abcdef12345678`,
+      volumePrefix: `/Volumes/test_cat/cap_evals/upload_inbox/_skills_staging/${stagingUserHashOf('alice@example.com')}/stg-1234567890abcdef12345678`,
     });
 
     const base = makeDeps();

@@ -943,7 +943,7 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
       ],
       filesManifest: { 'SKILL.md': stagedSha },
       totalBytes: Buffer.byteLength(stagedMd, 'utf8'),
-      volumePrefix: `/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/${stagingUserHashOf('alice@example.com')}/stg-abcdef0123456789abcdef01`,
+      volumePrefix: `/Volumes/cap_cat/cap_evals/upload_inbox/_skills_staging/${stagingUserHashOf('alice@example.com')}/stg-abcdef0123456789abcdef01`,
     });
     const runNowActions: string[] = [];
     const installPayload = {

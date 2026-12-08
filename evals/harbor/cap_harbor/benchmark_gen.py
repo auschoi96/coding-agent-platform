@@ -1374,13 +1374,15 @@ def resolve_allowed_uploaded_task_dir(
     *,
     code_dir: Path,
     volume_root: Path,
+    staging_volume: Path | None = None,
 ) -> Path:
     """Confine `--task-dir` for prove-only mode to an explicit allowlist of non-symlink task roots (S1).
 
     Allowed roots (strictly inside, never equal to the root):
     - `<kit_root>/evals/harbor/tasks/**` (`@kit/evals/harbor/tasks/...`)
     - `<kit_root>/evals/kit-tests/tasks/**` (`@kit/evals/kit-tests/tasks/...`)
-    - `<volume_root>/_tasks_staging/**` (BYOB upload staging root; never `_staging/` raw sessions or `harbor_runs`)
+    - `<staging_volume>/_tasks_staging/**` (BYOB upload staging root; defaults to `<volume_root>` only when
+      `staging_volume` is omitted; never `_staging/` raw sessions, `benchmark_sessions` when `staging_volume` is set, or `harbor_runs`)
 
     Refuses `@kit/../` traversal, any path outside the allowlist, and any symlink anywhere along the path
     from the allowed root to the target directory.
@@ -1396,8 +1398,11 @@ def resolve_allowed_uploaded_task_dir(
     vol_path = Path(volume_root)
     if vol_path.is_symlink():
         raise ValueError(f"symlink not allowed as volume_root: {vol_path}")
-    vol_resolved = vol_path.resolve()
-    vol_raw = Path(os.path.abspath(str(vol_path)))
+    stage_path = Path(staging_volume) if staging_volume is not None else vol_path
+    if stage_path.is_symlink():
+        raise ValueError(f"symlink not allowed as staging_volume: {stage_path}")
+    stage_resolved = stage_path.resolve()
+    stage_raw = Path(os.path.abspath(str(stage_path)))
 
     if raw_str == "@kit" or raw_str.startswith("@kit/"):
         rel_part = raw_str[len("@kit/"):] if raw_str.startswith("@kit/") else ""
@@ -1416,10 +1421,10 @@ def resolve_allowed_uploaded_task_dir(
     allowed_root_pairs = (
         (kit_root_raw / "evals" / "harbor" / "tasks", (kit_root_resolved / "evals" / "harbor" / "tasks").resolve()),
         (kit_root_raw / "evals" / "kit-tests" / "tasks", (kit_root_resolved / "evals" / "kit-tests" / "tasks").resolve()),
-        (vol_raw / "_tasks_staging", (vol_resolved / "_tasks_staging").resolve()),
+        (stage_raw / "_tasks_staging", (stage_resolved / "_tasks_staging").resolve()),
     )
-    if (vol_resolved / "_tasks_staging").is_symlink():
-        raise ValueError(f"symlink not allowed at staging root: {vol_resolved / '_tasks_staging'}")
+    if (stage_resolved / "_tasks_staging").is_symlink():
+        raise ValueError(f"symlink not allowed at staging root: {stage_resolved / '_tasks_staging'}")
 
     # Match BEFORE resolving so symlinks outside or inside allowed roots can never smuggle a target across roots.
     matched_root: Path | None = None
@@ -1447,7 +1452,7 @@ def resolve_allowed_uploaded_task_dir(
     if matched_root is None:
         raise ValueError(
             f"refused --task-dir {raw_str!r}: must be strictly inside @kit/evals/harbor/tasks/, "
-            f"@kit/evals/kit-tests/tasks/, or {vol_resolved / '_tasks_staging'}/"
+            f"@kit/evals/kit-tests/tasks/, or {stage_resolved / '_tasks_staging'}/"
         )
     resolved = candidate_abs.resolve()
     if resolved == matched_root or matched_root not in resolved.parents:
@@ -1588,7 +1593,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Generate and 3-point-prove a Harbor benchmark task from example sessions (S5).")
     for flag in ("--code-dir", "--volume", "--task-slug", "--model", "--trial-secret", "--trial-client-id"):
         p.add_argument(flag, required=True)
-    for flag in ("--primary-example-id", "--gen-id", "--developer-settings",
+    for flag in ("--primary-example-id", "--gen-id", "--developer-settings", "--staging-volume",
                  "--example-ids", "--agent-version", "--image-schema", "--policy-tier", "--work-type", "--suite-goal",
                  "--metrics-json", "--mode", "--proof-id", "--task-dir"):
         p.add_argument(flag, default="")
@@ -1642,7 +1647,10 @@ def main(argv: list[str] | None = None) -> None:
         if not raw_task_dir:
             p.error("--task-dir is required when --mode prove_uploaded")
         resolved_task_dir = resolve_allowed_uploaded_task_dir(
-            raw_task_dir, code_dir=Path(a.code_dir), volume_root=Path(a.volume)
+            raw_task_dir,
+            code_dir=Path(a.code_dir),
+            volume_root=Path(a.volume),
+            staging_volume=Path(a.staging_volume) if a.staging_volume else None,
         )
         report = prove_uploaded_task(
             volume_root=Path(a.volume), code_dir=Path(a.code_dir), task_dir=resolved_task_dir,

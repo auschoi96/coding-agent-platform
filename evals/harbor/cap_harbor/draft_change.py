@@ -3594,7 +3594,7 @@ def _parse_draft_skill_version_payload(edits_json: str) -> dict[str, Any]:
             "names": clean_names,
         }
 
-    # mode == "stage_version" (overlay built strictly from OBO-staged files in sessions_volume/_skills_staging/)
+    # mode == "stage_version" (overlay built strictly from OBO-staged files in staging_volume/_skills_staging/)
     allowed_keys = {
         "mode",
         "staging_user_hash",
@@ -3700,6 +3700,7 @@ def _run_draft_skill_version(
     note: str,
     payload: dict[str, Any],
     sessions_volume: Path | None = None,
+    staging_volume: Path | None = None,
 ) -> dict[str, Any]:
     _ensure_harbor_path()
     import yaml
@@ -3750,11 +3751,12 @@ def _run_draft_skill_version(
 
         mode = payload["mode"]
         if mode == "stage_version":
-            if sessions_volume is None or sessions_volume.is_symlink() or not sessions_volume.is_dir():
-                raise ValueError("sessions_volume is required as a non-symlink directory for draft_skill_version stage_version")
+            staging_root = staging_volume if staging_volume is not None else sessions_volume
+            if staging_root is None or staging_root.is_symlink() or not staging_root.is_dir():
+                raise ValueError("staging_volume is required as a non-symlink directory for draft_skill_version stage_version")
             staged_dir = _check_contained(
-                sessions_volume,
-                sessions_volume / "_skills_staging" / payload["staging_user_hash"] / payload["staging_id"],
+                staging_root,
+                staging_root / "_skills_staging" / payload["staging_user_hash"] / payload["staging_id"],
                 "staged_skill_dir",
             )
             try:
@@ -3847,9 +3849,9 @@ def _run_draft_skill_version(
                         rendered_cfg = _dump_json_preserving_format(new_cfg, old_cfg_text)
                         cfg_path.write_text(rendered_cfg, encoding="utf-8")
             finally:
-                raw_staged = sessions_volume / "_skills_staging" / payload["staging_user_hash"] / payload["staging_id"]
+                raw_staged = staging_root / "_skills_staging" / payload["staging_user_hash"] / payload["staging_id"]
                 if not raw_staged.is_symlink() and raw_staged.exists():
-                    safe_staged = _check_contained(sessions_volume, raw_staged, "staged_skill_dir")
+                    safe_staged = _check_contained(staging_root, raw_staged, "staged_skill_dir")
                     if safe_staged.is_dir():
                         shutil.rmtree(safe_staged)
         else:
@@ -4203,6 +4205,7 @@ def _run_draft_benchmark_task(
     note: str,
     payload: dict[str, Any],
     sessions_volume: Path | None,
+    staging_volume: Path | None = None,
     code_dir: str = "",
 ) -> dict[str, Any]:
     """Governed import/remove of a hand-authored Harbor task under `evals/harbor/tasks/<repo>/<slug>/`.
@@ -4230,14 +4233,16 @@ def _run_draft_benchmark_task(
     task_rel_path = f"tasks/{task_repo}/{task_slug}"
     mode = payload["mode"]
 
+    staging_root = staging_volume if staging_volume is not None else sessions_volume
+
     def _cleanup_staged_dir() -> None:
-        if mode != "import_task" or sessions_volume is None:
+        if mode != "import_task" or staging_root is None:
             return
-        if sessions_volume.is_symlink() or not sessions_volume.is_dir():
+        if staging_root.is_symlink() or not staging_root.is_dir():
             return
-        raw_staged = sessions_volume / "_tasks_staging" / payload["staging_user_hash"] / payload["staging_id"]
+        raw_staged = staging_root / "_tasks_staging" / payload["staging_user_hash"] / payload["staging_id"]
         if not raw_staged.is_symlink() and raw_staged.exists():
-            safe_staged = _check_contained(sessions_volume, raw_staged, "staged_task_dir")
+            safe_staged = _check_contained(staging_root, raw_staged, "staged_task_dir")
             if safe_staged.is_dir():
                 shutil.rmtree(safe_staged)
 
@@ -4270,11 +4275,11 @@ def _run_draft_benchmark_task(
             proof_status = "not_proven"
 
             if mode == "import_task":
-                if sessions_volume is None or sessions_volume.is_symlink() or not sessions_volume.is_dir():
-                    raise ValueError("sessions_volume is required as a non-symlink directory for draft_benchmark_task import_task")
+                if staging_root is None or staging_root.is_symlink() or not staging_root.is_dir():
+                    raise ValueError("staging_volume is required as a non-symlink directory for draft_benchmark_task import_task")
                 staged_dir = _check_contained(
-                    sessions_volume,
-                    sessions_volume / "_tasks_staging" / payload["staging_user_hash"] / payload["staging_id"],
+                    staging_root,
+                    staging_root / "_tasks_staging" / payload["staging_user_hash"] / payload["staging_id"],
                     "staged_task_dir",
                 )
                 _check_tree_no_symlinks_and_bounds(staged_dir, "staged_task_dir")
@@ -4333,6 +4338,10 @@ def _run_draft_benchmark_task(
                     raise ValueError("uploaded task failed static scan: " + "; ".join(static_issues))
 
                 if payload.get("proof_id"):
+                    if sessions_volume is None or sessions_volume.is_symlink() or not sessions_volume.is_dir():
+                        raise ValueError(
+                            "sessions_volume is required as a non-symlink directory to verify uploaded proof reports"
+                        )
                     proof_dir = _check_contained(
                         sessions_volume,
                         sessions_volume / "_uploaded_proofs" / payload["proof_id"],
@@ -5629,6 +5638,7 @@ def draft_change(
     inputs_volume: Path,
     changes_volume: Path,
     sessions_volume: Path | None = None,
+    staging_volume: Path | None = None,
     primary_example_id: str = "",
     gen_id: str = "",
     task_repo: str = "custom",
@@ -5679,6 +5689,7 @@ def draft_change(
             inputs_volume=inputs_volume,
             changes_volume=changes_volume,
             sessions_volume=sessions_volume,
+            staging_volume=staging_volume,
             primary_example_id=primary_example_id,
             gen_id=gen_id,
             task_repo=task_repo,
@@ -5728,6 +5739,7 @@ def _draft_change_impl(
     inputs_volume: Path,
     changes_volume: Path,
     sessions_volume: Path | None = None,
+    staging_volume: Path | None = None,
     primary_example_id: str = "",
     gen_id: str = "",
     task_repo: str = "custom",
@@ -5873,13 +5885,13 @@ def _draft_change_impl(
     elif action == "draft_skill_version":
         clean_by = _sanitize_audit_text(by, "by")
         parsed_skill_payload = _parse_draft_skill_version_payload(edits_json)
-        if parsed_skill_payload["mode"] == "stage_version" and sessions_volume is None:
-            raise ValueError("sessions_volume is required for action='draft_skill_version' mode='stage_version'")
+        if parsed_skill_payload["mode"] == "stage_version" and staging_volume is None and sessions_volume is None:
+            raise ValueError("staging_volume (or sessions_volume) is required for action='draft_skill_version' mode='stage_version'")
     elif action == "draft_benchmark_task":
         clean_by = _sanitize_audit_text(by, "by")
         parsed_task_payload = _parse_draft_benchmark_task_payload(edits_json)
-        if parsed_task_payload["mode"] == "import_task" and sessions_volume is None:
-            raise ValueError("sessions_volume is required for action='draft_benchmark_task' mode='import_task'")
+        if parsed_task_payload["mode"] == "import_task" and staging_volume is None and sessions_volume is None:
+            raise ValueError("staging_volume (or sessions_volume) is required for action='draft_benchmark_task' mode='import_task'")
     else:  # rollback_part
         clean_by = _sanitize_audit_text(by, "by")
         parsed_rollback_payload = _parse_rollback_part_payload(
@@ -6084,6 +6096,7 @@ def _draft_change_impl(
                 note=_format_change_note(clean_note, clean_by),
                 payload=parsed_skill_payload,
                 sessions_volume=sessions_volume,
+                staging_volume=staging_volume,
             )
         elif action == "draft_benchmark_task":
             summary = _run_draft_benchmark_task(
@@ -6097,6 +6110,7 @@ def _draft_change_impl(
                 note=_format_change_note(clean_note, clean_by),
                 payload=parsed_task_payload,
                 sessions_volume=sessions_volume,
+                staging_volume=staging_volume,
                 code_dir=code_dir,
             )
         else:  # rollback_part
@@ -6162,6 +6176,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--inputs-volume", required=True, type=Path)
     p.add_argument("--changes-volume", required=True, type=Path)
     p.add_argument("--sessions-volume", type=Path, default=None)
+    p.add_argument("--staging-volume", type=Path, default=None)
     p.add_argument("--action", required=True)
     p.add_argument("--change-id", required=True)
     p.add_argument("--base-release", required=True)
@@ -6225,6 +6240,7 @@ def main(argv: list[str] | None = None) -> None:
             inputs_volume=a.inputs_volume,
             changes_volume=a.changes_volume,
             sessions_volume=a.sessions_volume,
+            staging_volume=a.staging_volume,
             primary_example_id=a.primary_example_id,
             gen_id=a.gen_id,
             task_repo=a.task_repo,

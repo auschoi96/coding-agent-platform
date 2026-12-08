@@ -18,7 +18,7 @@ opens its Models tab), `Change sets`, `Benchmarks`, `Deployments` and `Changes`.
 | Every table and view (`cap_evals`, `cap_obs`, `system.lakeflow`) | The signed-in admin | `*.obo.sql` queries through the app's `sql` scope, on the `cap-evals` warehouse |
 | The published coding-agent config | The signed-in admin | `ai-gateway` scope (it has no read-only form; the app only reads) |
 | Each bundle's deployment state in `kit_folder` | The signed-in admin | `workspace.workspace:read` scope |
-| Session benchmark uploads | The signed-in admin | `files.files` OBO scope: PUT uploads to `cap_evals.benchmark_sessions/_staging` (no volume grants on the app SP) |
+| Session, task & skill uploads | The signed-in approver | `files.files` OBO scope: PUT uploads to `cap_evals.upload_inbox` (`_staging`, `_tasks_staging`, `_skills_staging`; no volume grants on the app SP) |
 | In-app kit assistant (`cap_gateway.cap_assistant`, `cap_assistant.assistant_sessions_v1`) | The signed-in approver | Strictly OBO via `ai-gateway` and `sql` scopes (never as the app's SP) |
 | Blind human review (`/review`: `cap_evals.faithfulness_review`, `cap_evals.faithfulness_answers`) | The signed-in reviewer (`cap-reviewers-<workspace_id>-<env>`) | Strictly OBO via `sql` scope (`is_account_group_member` checked first); `cap_evals.faithfulness_item_meta` is read strictly server-side as the app SP outside `asUser` |
 | The kit's model services, their routing and limits, who can call them (effective `EXECUTE`/`ALL_PRIVILEGES`, direct or inherited); kit SP names | The app's service principal | Its read-only grants (`USE_CATALOG`, `USE_SCHEMA`, `READ_METADATA` on `cap_gateway`), from `infra/terraform/workspace` once `admin_app_name = "cap-admin"` |
