@@ -1,6 +1,26 @@
-import { forwardRef, type ReactNode } from 'react';
+import { act, forwardRef, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+
+async function waitFor<T>(check: () => T | null | undefined | false, timeoutMs = 2000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown = null;
+  while (true) {
+    try {
+      const value = check();
+      if (value !== null && value !== undefined && value !== false) return value;
+    } catch (err) {
+      lastError = err;
+    }
+    if (Date.now() >= deadline) {
+      if (lastError instanceof Error) throw lastError;
+      throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+    }
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 5));
+    });
+  }
+}
 
 const dialogHooks: { lastOnCloseAutoFocus?: (event: { preventDefault: () => void }) => void } = {};
 
@@ -186,9 +206,11 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
     expect(d6.eligible).toBe(true);
 
     const dom = installTestDom();
+    let mounted: ReturnType<typeof mountReact> | null = null;
     try {
-      const mounted = mountReact(<ValueStatementExportControl d6={d6} statement={statement} />, dom.container);
-      await new Promise((r) => setTimeout(r, 15));
+      act(() => {
+        mounted = mountReact(<ValueStatementExportControl d6={d6} statement={statement} />, dom.container);
+      });
 
       const findByTestId = (id: string) => {
         const stack: Array<{
@@ -207,25 +229,26 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
         return null;
       };
 
-      const btn = findByTestId('value-statement-export-button');
+      const btn = await waitFor(() => findByTestId('value-statement-export-button'));
       expect(btn).not.toBeNull();
-      expect(btn?.getAttribute?.('disabled')).toBeNull();
-      expect(btn?.getAttribute?.('data-variant')).toBe('outline');
+      expect(btn.getAttribute?.('disabled')).toBeNull();
+      expect(btn.getAttribute?.('data-variant')).toBe('outline');
       expect(findByTestId('appkit-dialog-root')).toBeNull();
 
       const focusSpy = vi.fn();
-      if (btn) btn.focus = focusSpy;
+      btn.focus = focusSpy;
 
       const key = Object.keys(btn as object).find((k) => k.startsWith('__reactProps$'));
       const onClick = (key ? Object.getOwnPropertyDescriptor(btn as object, key)?.value : undefined) as
         | { onClick?: () => void }
         | undefined;
-      onClick?.onClick?.();
-      await new Promise((r) => setTimeout(r, 15));
+      act(() => {
+        onClick?.onClick?.();
+      });
 
-      const dialog = findByTestId('appkit-dialog-root');
+      const dialog = await waitFor(() => findByTestId('appkit-dialog-root'));
       expect(dialog).not.toBeNull();
-      const text = dialog?.textContent ?? '';
+      const text = dialog.textContent ?? '';
       expect(text).toContain('Data Protection');
       expect(text).toContain('40 of 200 eligible sessions (20.0%)');
       expect(text).toContain('+5.0 points [+1.2, +8.8]');
@@ -239,19 +262,30 @@ describe('ValueStatementExport (WP5.2 UI, D6 gating, 4c H1/H2/H3/A1/K1)', () => 
       expect(text).toContain('7. What this claim does not cover');
       expect(text).toContain('Signed:');
 
-      const closeBtn = findByTestId('appkit-dialog-esc-close');
+      const closeBtn = await waitFor(() => findByTestId('appkit-dialog-esc-close'));
       const closeKey = Object.keys(closeBtn as object).find((k) => k.startsWith('__reactProps$'));
       const onClose = (closeKey ? Object.getOwnPropertyDescriptor(closeBtn as object, closeKey)?.value : undefined) as
         | { onClick?: () => void }
         | undefined;
-      onClose?.onClick?.();
-      await new Promise((r) => setTimeout(r, 15));
+      act(() => {
+        onClose?.onClick?.();
+      });
+
+      await waitFor(() => findByTestId('appkit-dialog-root') === null && focusSpy.mock.calls.length > 0);
       expect(findByTestId('appkit-dialog-root')).toBeNull();
       // A1 focus return: closing the Dialog restores focus to the Export trigger button.
       expect(focusSpy).toHaveBeenCalled();
 
-      mounted.unmount();
+      act(() => {
+        mounted?.unmount();
+        mounted = null;
+      });
     } finally {
+      if (mounted) {
+        act(() => {
+          mounted?.unmount();
+        });
+      }
       dom.cleanup();
     }
   });
