@@ -116,37 +116,48 @@ def test_h4_round_id_recorded_by_trial_rows_and_matches_eval_results_tf(tmp_path
 
 
 def test_h4_gate_interleaving_summary_and_legacy_null_compatibility(monkeypatch, capsys, tmp_path: Path):
-    """gate.py reports interleaved round coverage & per-round delta without adding card.* keys, and tolerates
-    legacy rows where round_id is None/absent."""
+    """gate.py reads round_id from harbor_trials (via extra_by_trial/SIGNALS) even when the usage view
+    omits round_id (Databricks view SCHEMA COMPENSATION on SELECT t.*), reports interleaved coverage & per-round
+    delta without adding card.* keys, and tolerates legacy rows where round_id is None/absent."""
     (tmp_path / "suites").mkdir()
     (tmp_path / "suites" / "s.yaml").write_text("tasks: []\n", encoding="utf-8")
     (tmp_path / "suites" / "s.profile.yaml").write_text('margin: 0.10\nmargin_rationale: "t"\nanchors: []\n', encoding="utf-8")
 
-    def _rows(run_id: str, rewards_by_round: dict[int | None, list[float]]):
-        out = []
+    def _view_and_trial_rows(run_id: str, rewards_by_round: dict[int | None, list[float]]):
+        view_rows = []
+        trial_rows = []
         for rid, vals in rewards_by_round.items():
             for ti, rew in enumerate(vals):
-                out.append({
+                base_u = {
                     **usage_row(run_id, f"t{ti}__r{rid}", f"t{ti}", rew),
                     "suite": "suites/s.yaml",
                     "started_at": DAY,
                     "finished_at": DAY + timedelta(minutes=1),
                     "recorded_at": DAY + timedelta(minutes=1),
                     "destination_models": ["claude-sonnet-5-5"],
+                }
+                # Production usage view does NOT project round_id (schema frozen at view creation).
+                assert "round_id" not in base_u
+                view_rows.append(base_u)
+                trial_rows.append({
+                    **base_u,
+                    "labels": {"harbor_version": "0.26.0"},
+                    "initial_context_tokens": 50,
+                    "policy_digest": "pd",
+                    "harness_version": "2.1.312",
+                    "skills": [],
+                    "mcp_servers": [],
+                    "variant": None,
                     "round_id": rid,
+                    **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
                 })
-        return out
+        return view_rows, trial_rows
 
-    # 1. Interleaved 3-round comparison: round 1 delta +0.25, round 2 delta 0.0, round 3 delta +0.50.
-    base_i = _rows("job-base", {1: [1.0, 0.0, 1.0, 0.0], 2: [1.0, 1.0, 0.0, 0.0], 3: [0.0, 0.0, 1.0, 1.0]})
-    cand_i = _rows("job-cand", {1: [1.0, 1.0, 1.0, 0.0], 2: [1.0, 1.0, 0.0, 0.0], 3: [1.0, 1.0, 1.0, 1.0]})
-    trials_i = [
-        {**u, "labels": {"harbor_version": "0.26.0"}, "initial_context_tokens": 50, "policy_digest": "pd",
-         "harness_version": "2.1.312", "skills": [], "mcp_servers": [], "variant": None,
-         **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")}}
-        for u in cand_i + base_i
-    ]
-    fake_gate_env(monkeypatch, {"v": cand_i + base_i, "t": trials_i, "i": [], "q": [], "r": []}, logged_runs=["job-base", "job-cand"])
+    # 1. Interleaved 3-round comparison: view rows omit round_id; harbor_trials rows supply round_id via SIGNALS.
+    #    Round 1 delta +0.25, round 2 delta 0.0, round 3 delta +0.50.
+    base_v, base_t = _view_and_trial_rows("job-base", {1: [1.0, 0.0, 1.0, 0.0], 2: [1.0, 1.0, 0.0, 0.0], 3: [0.0, 0.0, 1.0, 1.0]})
+    cand_v, cand_t = _view_and_trial_rows("job-cand", {1: [1.0, 1.0, 1.0, 0.0], 2: [1.0, 1.0, 0.0, 0.0], 3: [1.0, 1.0, 1.0, 1.0]})
+    fake_gate_env(monkeypatch, {"v": cand_v + base_v, "t": cand_t + base_t, "i": [], "q": [], "r": []}, logged_runs=["job-base", "job-cand"])
     monkeypatch.setattr(sys, "argv", [
         "gate.py", "--run-id", "job-cand", "--trials-table", "t", "--usage-view", "v", "--experiment", "e",
         "--integrity-table", "i", "--review-dataset", "q", "--baseline-run-ids", "job-base",
@@ -164,12 +175,108 @@ def test_h4_gate_interleaving_summary_and_legacy_null_compatibility(monkeypatch,
         "per_round_delta": {"1": 0.25, "2": 0.0, "3": 0.5},
     }
 
-    # 2. Legacy rows without round_id -> cleanly reports interleaved=False.
+    # 2. Direct helper check: view rows without round_id + extra_by_trial carrying round_id -> interleaved=True.
+    direct = gate.summarize_interleaving(
+        [SimpleNamespace(trial_id="c1", task_name="t0", reward=1.0, reward_valid=True, exception_type=None)],
+        [SimpleNamespace(trial_id="b1", task_name="t0", reward=0.0, reward_valid=True, exception_type=None)],
+        extra_by_trial={"c1": SimpleNamespace(round_id=1), "b1": SimpleNamespace(round_id=1)},
+    )
+    assert direct == {
+        "interleaved": True,
+        "candidate_rounds": [1],
+        "baseline_rounds": [1],
+        "shared_rounds": [1],
+        "per_round_delta": {"1": 1.0},
+    }
+
+    # 3. Legacy rows without round_id -> cleanly reports interleaved=False.
     leg = gate.summarize_interleaving(
-        [SimpleNamespace(task_name="t0", reward=1.0, reward_valid=True, exception_type=None)],
-        [SimpleNamespace(task_name="t0", reward=1.0, reward_valid=True, exception_type=None, round_id=None)],
+        [SimpleNamespace(trial_id="c0", task_name="t0", reward=1.0, reward_valid=True, exception_type=None)],
+        [SimpleNamespace(trial_id="b0", task_name="t0", reward=1.0, reward_valid=True, exception_type=None, round_id=None)],
+        extra_by_trial={"c0": SimpleNamespace(round_id=None), "b0": SimpleNamespace(round_id=None)},
     )
     assert leg == {"interleaved": False, "candidate_rounds": [], "baseline_rounds": [], "shared_rounds": [], "per_round_delta": {}}
+
+
+def test_h4_round1_stagger_waits_for_lock_json_and_blocks_next_arm_if_missing(tmp_path: Path):
+    """H4-3 guard: arm 2 must not start round 1 until arm 1 creates round-01/lock.json, and if arm 1 exits
+    round 1 without creating lock.json, subsequent arms are not started and not finalized."""
+    # Case 1: arm 2 waits until arm 1 writes lock.json before starting round 1.
+    plans = _make_plans(tmp_path / "ok", ["current", "cand"])
+    lock_written = threading.Event()
+    cand_saw_lock: list[bool] = []
+
+    def run_round_stagger(plan: harbor_job.ArmPlan, round_id: int, log_mode: str):
+        rdir = plan.local_out / harbor_job.round_job_name(round_id)
+        rdir.mkdir(parents=True, exist_ok=True)
+        if round_id == 1 and plan.arm.name == "current":
+            time.sleep(0.06)
+            lock_written.set()
+            (rdir / "lock.json").write_text("{}")
+        elif round_id == 1 and plan.arm.name == "cand":
+            cand_saw_lock.append(lock_written.is_set() and any(plans[0].local_out.glob("*/lock.json")))
+            (rdir / "lock.json").write_text("{}")
+        return 0, 0
+
+    outcomes = harbor_job.run_interleaved_arms(
+        plans, 2, run_round_stagger,
+        lambda p, rc, res: harbor_job.ArmOutcome(returncode=rc, resumed=res),
+        cap=5, poll=0.005,
+    )
+    assert cand_saw_lock == [True]
+    assert all(o.error == "" and o.returncode == 0 for o in outcomes.values())
+
+    # Case 2: arm 1 exits round 1 without writing lock.json -> arm 2 is never started and never finalized.
+    plans_fail = _make_plans(tmp_path / "nolock", ["current", "cand"])
+    started: list[str] = []
+    finalized: list[str] = []
+
+    def run_round_no_lock(plan: harbor_job.ArmPlan, round_id: int, log_mode: str):
+        started.append(plan.arm.name)
+        return 1, 0
+
+    def finalize_track(plan: harbor_job.ArmPlan, rc: int, res: int):
+        finalized.append(plan.arm.name)
+        return harbor_job.ArmOutcome(returncode=rc, resumed=res)
+
+    outcomes_fail = harbor_job.run_interleaved_arms(plans_fail, 2, run_round_no_lock, finalize_track, cap=5, poll=0.005)
+    assert "cand" not in started
+    assert finalized == ["current"]
+    assert outcomes_fail["cand"].error.startswith("not started:")
+    assert "no lock.json" in outcomes_fail["cand"].error
+
+
+def test_h4_raised_round_drops_failed_arm_without_finalizing_while_healthy_arm_records(tmp_path: Path):
+    """H4-4 guard: an arm whose round raises is dropped from remaining rounds and never finalized,
+    while healthy arms still complete all rounds and finalize cleanly."""
+    plans = _make_plans(tmp_path, ["current", "cand"])
+    rounds_run: dict[str, list[int]] = {"current": [], "cand": []}
+    finalized: list[str] = []
+    lock = threading.Lock()
+
+    def run_round_with_crash(plan: harbor_job.ArmPlan, round_id: int, log_mode: str):
+        with lock:
+            rounds_run[plan.arm.name].append(round_id)
+        rdir = plan.local_out / harbor_job.round_job_name(round_id)
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / "lock.json").write_text("{}")
+        if plan.arm.name == "cand" and round_id == 2:
+            raise RuntimeError("simulated round 2 crash")
+        return 0, 0
+
+    def finalize_track(plan: harbor_job.ArmPlan, rc: int, res: int):
+        with lock:
+            finalized.append(plan.arm.name)
+        return harbor_job.ArmOutcome(returncode=rc, resumed=res)
+
+    outcomes = harbor_job.run_interleaved_arms(plans, 3, run_round_with_crash, finalize_track, cap=5, poll=0.005)
+    assert rounds_run["cand"] == [1, 2]
+    assert rounds_run["current"] == [1, 2, 3]
+    assert finalized == ["current"]
+    assert outcomes["cand"].error == "raised (traceback above)"
+    assert outcomes["cand"].returncode == 1
+    assert outcomes["current"].error == ""
+    assert outcomes["current"].returncode == 0
 
 
 def test_h4_log_run_sums_attempts_and_retries_across_round_dirs(monkeypatch, tmp_path: Path):
