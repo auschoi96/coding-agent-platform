@@ -12,6 +12,7 @@ const capturedButtons: Array<{
   className?: string;
   variant?: string;
   title?: string;
+  testId?: string;
 }> = [];
 
 function extractNodeText(node: ReactNode): string {
@@ -47,6 +48,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
           className: typeof rest.className === 'string' ? rest.className : undefined,
           variant: typeof rest.variant === 'string' ? rest.variant : undefined,
           title: typeof rest.title === 'string' ? rest.title : undefined,
+          testId: typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined,
         });
         return (
           <button type="button" {...domProps}>
@@ -648,6 +650,190 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       expect(stageRequests[0]?.headers['content-type']).toBe('application/json');
       expect(stageRequests[0]?.headers['x-cap-request']).toBe('1');
     } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('omits margin in quick-preview for unproven staged task and includes margin only after a session proof passes', async () => {
+    vi.useFakeTimers();
+    const previewBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/stage-task') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                staged: {
+                  stagingId: 'stg-0123456789abcdef01234567',
+                  taskName: 'custom/sample',
+                  suggestedRepo: 'custom',
+                  suggestedSlug: 'sample',
+                  instructionPreview: 'Fix bug',
+                  taskChecksum: '0'.repeat(64),
+                  hasMetricsJson: false,
+                  files: [],
+                  totalBytes: 10,
+                  stagedAt: '2026-12-08T00:00:00Z',
+                  expiresAt: '2026-12-08T00:30:00Z',
+                },
+              }),
+              { status: 201 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/prove-uploaded') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                run: 9955,
+                proofId: 'proof-session-1',
+                taskSlug: 'sample',
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/runs/9955') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                state: 'TERMINATED',
+                result: 'SUCCESS',
+                url: 'https://x/#job/1/run/9955',
+                generateSummary: {
+                  proofId: 'proof-session-1',
+                  taskSlug: 'sample',
+                  status: 'passed',
+                  proofPassed: true,
+                  advisories: 0,
+                },
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/draft/quick-preview') {
+          if (body) previewBodies.push(body);
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                proposalToken: 'tok-preview-1',
+                changeId: body?.changeId ?? 'chg-1',
+                action: 'draft_benchmark_task',
+                summary: 'Preview ok',
+                diffLines: [],
+                caveats: [],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    const findElement = (
+      predicate: (node: { tagName?: string; getAttribute?: (k: string) => string | null }) => boolean
+    ) => {
+      const stack: Array<{ tagName?: string; childNodes?: unknown[]; getAttribute?: (k: string) => string | null }> = [
+        dom.container,
+      ];
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (predicate(node)) return node;
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as (typeof stack)[number]);
+        }
+      }
+      return null;
+    };
+
+    const getReactProps = (node: object | null) => {
+      if (!node) return undefined;
+      const propsKey = Object.keys(node).find((k) => k.startsWith('__reactProps$'));
+      return (propsKey ? Object.getOwnPropertyDescriptor(node, propsKey)?.value : undefined) as
+        | { onChange?: (e: unknown) => unknown }
+        | undefined;
+    };
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Open upload dialog and stage a zip
+      const openUploadBtn = [...capturedButtons].reverse().find((b) => b.text.includes('Upload task'));
+      act(() => {
+        openUploadBtn!.onClick!();
+      });
+
+      const zipInput = findElement(
+        (n) => n.tagName === 'INPUT' && Boolean(n.getAttribute?.('accept')?.includes('.zip'))
+      );
+      const fakeZip = {
+        name: 'sample.zip',
+        arrayBuffer: () => Promise.resolve(new Uint8Array([80, 75, 5, 6]).buffer),
+      };
+      await act(async () => {
+        await getReactProps(zipInput)?.onChange?.({ target: { files: [fakeZip], value: 'sample.zip' } });
+      });
+
+      // 1. Unproven staged task -> Preview omits margin
+      const previewBtn1 = [...capturedButtons].reverse().find((b) => b.text.includes('Preview governed change set'));
+      expect(previewBtn1).toBeDefined();
+      await act(async () => {
+        await previewBtn1!.onClick!();
+      });
+      expect(previewBodies).toHaveLength(1);
+      expect(previewBodies[0]?.kind).toBe('draft_benchmark_task');
+      expect(previewBodies[0]?.suiteName).toBe('own-work');
+      expect('margin' in (previewBodies[0] ?? {})).toBe(false);
+
+      // 2. Run Prove on the staged task in this session and let polling complete with proofPassed: true
+      const proveBtn = [...capturedButtons].reverse().find((b) => b.testId === 'prove-staged-task-btn');
+      expect(proveBtn).toBeDefined();
+      act(() => {
+        proveBtn!.onClick!();
+      });
+      const startProofBtn = [...capturedButtons].reverse().find((b) => b.text.trim() === 'Start proof');
+      expect(startProofBtn).toBeDefined();
+      await act(async () => {
+        startProofBtn!.onClick!();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // 3. After session proof passes -> Preview includes margin
+      const previewBtn2 = [...capturedButtons].reverse().find((b) => b.text.includes('Preview governed change set'));
+      expect(previewBtn2).toBeDefined();
+      await act(async () => {
+        await previewBtn2!.onClick!();
+      });
+      expect(previewBodies).toHaveLength(2);
+      expect(previewBodies[1]?.margin).toBe(0.1);
+    } finally {
+      vi.useRealTimers();
       mounted.unmount();
       dom.cleanup();
     }

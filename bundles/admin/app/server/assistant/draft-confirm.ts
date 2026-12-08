@@ -9,6 +9,7 @@
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
+  ASSISTANT_DRAFT_ACTIONS,
   SKILL_UC_PUBLISH_NOTICE,
   type AssistantDraftAction,
   type InputEditDiffLine,
@@ -28,19 +29,7 @@ export const DRAFT_RISK_ACK_REQUIRED_ERROR =
 export const DRAFT_FALLBACK_ACK_REQUIRED_ERROR =
   'Explicit fallback compatibility acknowledgement (acknowledgedFallbackCompatibility: true) is required when fallback_model is set';
 
-const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
-  'adopt',
-  'promote_baseline',
-  'edit_inputs',
-  'set_harness_models',
-  'edit_coding_agent_config',
-  'offer_system_ai_model',
-  'edit_prices',
-  'edit_eval_suite',
-  'draft_skill_version',
-  'add_model_service',
-  'rollback_part',
-]);
+export const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>(ASSISTANT_DRAFT_ACTIONS);
 const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['add', 'set', 'delete', 'add_unique', 'remove']);
 
 function isInputEditAction(action: AssistantDraftAction): boolean {
@@ -52,6 +41,7 @@ function isInputEditAction(action: AssistantDraftAction): boolean {
     action === 'edit_prices' ||
     action === 'edit_eval_suite' ||
     action === 'draft_skill_version' ||
+    action === 'draft_benchmark_task' ||
     action === 'add_model_service' ||
     action === 'rollback_part'
   );
@@ -64,6 +54,7 @@ function requiresInstalledDigest(action: AssistantDraftAction): boolean {
     action === 'edit_coding_agent_config' ||
     action === 'offer_system_ai_model' ||
     action === 'draft_skill_version' ||
+    action === 'draft_benchmark_task' ||
     action === 'add_model_service' ||
     action === 'rollback_part'
   );
