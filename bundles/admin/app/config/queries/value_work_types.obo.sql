@@ -38,6 +38,7 @@ WITH gate_runs AS (
     try_element_at(labels, 'card.better') AS card_better,
     try_element_at(labels, 'card.costs_more') AS card_costs_more,
     try_element_at(labels, 'card.faithfulness') AS card_faithfulness,
+    try_element_at(labels, 'card.informative_tasks') AS card_informative_tasks,
     CASE
       WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted'
       WHEN get_json_object(work_types, '$._weighted.pass_at_1_basis') = 'unweighted' THEN 'unweighted'
@@ -92,6 +93,7 @@ recent_per_suite AS (
     card_better,
     card_costs_more,
     card_faithfulness,
+    card_informative_tasks,
     pass_at_1_basis
   FROM gate_runs
   WHERE suite_role = 'value'
@@ -149,6 +151,7 @@ SELECT
   g.card_better,
   g.card_costs_more,
   g.card_faithfulness,
+  g.card_informative_tasks,
   g.pass_at_1_basis,
   l.p50_sec,
   l.p95_sec,

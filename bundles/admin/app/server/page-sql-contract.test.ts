@@ -1056,6 +1056,9 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(workTypesSql).toMatch(
       /try_element_at\s*\(\s*labels\s*,\s*'card\.faithfulness'\s*\)\s+AS\s+card_faithfulness/i
     );
+    expect(workTypesSql).toMatch(
+      /try_element_at\s*\(\s*labels\s*,\s*'card\.informative_tasks'\s*\)\s+AS\s+card_informative_tasks/i
+    );
     const { ctes: wtCtes } = parseTopLevelCtes(workTypesSql, schemas);
     expect(wtCtes.get('recent_per_suite')?.bodyRaw ?? '').toMatch(/\bWHERE\s+suite_role\s*=\s*'value'/i);
     // Panel (a) projects card.suite_role, card.launch_mode, and card.cross_time_caveat on linked gate rows.
