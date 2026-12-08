@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
-import { prepareDraftBenchmarkTask, prepareRemoveBenchmarkTask } from './draft';
+import { DraftConfirmStore } from './assistant/draft-confirm';
+import { prepareDraftBenchmarkTask, prepareRemoveBenchmarkTask, registerDraftRoutes } from './draft';
 import { sha256Hex } from './input-edits';
 import {
   MAX_TASK_FILE_BYTES,
@@ -609,5 +610,252 @@ describe('validateTaskRelPath parity with changes.root_of and cap-draft-change',
 
   it.each(REFUSED)('refuses %j', (rel) => {
     expect(() => validateTaskRelPath(rel, 'files_manifest')).toThrow(TaskStagingRefused);
+  });
+});
+
+describe('draft_benchmark_task real DraftConfirmStore quick-preview -> quick-confirm round trip', () => {
+  it('completes import_task and remove_task round trips with real DraftConfirmStore and exact cap-draft-change launch params', async () => {
+    const { app, invoke } = makeMockApp();
+    const stagedTaskStore = new StagedTaskStore();
+    const realConfirmStore = new DraftConfirmStore();
+    const baseRelease = '1'.repeat(64);
+    const installedDigest = '2'.repeat(64);
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: baseRelease, status: 'installed', inputs_digest: installedDigest }),
+      'utf8'
+    ).toString('base64');
+
+    const runNowCalls: Array<{ job_id: number; job_parameters: Record<string, string> }> = [];
+    let nextRunId = 8801;
+
+    const apiCall = vi.fn((method: string, apiPath: string, _query?: unknown, body?: unknown) => {
+      if (method === 'GET' && apiPath === '/api/2.0/preview/scim/v2/Me') {
+        return Promise.resolve({ userName: 'alice@example.com' });
+      }
+      if (method === 'GET' && apiPath === '/api/2.0/workspace/export') {
+        return Promise.resolve({ content: fakeInstallJson });
+      }
+      if (method === 'GET' && apiPath === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 777, settings: { name: 'cap-draft-change' } }] });
+      }
+      if (method === 'POST' && apiPath === '/api/2.2/jobs/run-now') {
+        runNowCalls.push(body as { job_id: number; job_parameters: Record<string, string> });
+        const run_id = nextRunId++;
+        return Promise.resolve({ run_id, run_page_url: `https://x/#job/777/run/${run_id}` });
+      }
+      throw new Error(`Unexpected API call: ${method} ${apiPath}`);
+    });
+
+    const runSql = vi.fn((statement: string) => {
+      if (statement.toLowerCase().includes('current_user()')) {
+        return Promise.resolve([['alice@example.com']]);
+      }
+      return Promise.resolve([
+        ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+      ]);
+    });
+
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://x',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+
+    registerTaskStagingRoutes(app, async (_req, fn) => fn(), env, {
+      stagedTaskStore,
+      oboRunSql: runSql,
+      putVolumeFile: vi.fn(() => Promise.resolve()),
+    });
+    registerDraftRoutes(app, async (_req, fn) => fn(), env, {
+      draftConfirmStore: realConfirmStore,
+      stagedTaskStore,
+      apiCall,
+      runSql,
+    });
+
+    // 1. Stage a minimal benchmark task as alice@example.com
+    const filesPayload = minimalTaskEntries().map((e) => ({
+      path: e.path,
+      contentBase64: e.bytes.toString('base64'),
+    }));
+    const stageRes = await invoke(
+      'POST',
+      '/api/cc/benchmarks/stage-task',
+      { files: filesPayload },
+      {
+        'content-type': 'application/json',
+        'x-cap-request': '1',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(stageRes.status).toBe(201);
+    const staged = (
+      stageRes.body as {
+        staged: { stagingId: string; files: Array<{ relPath: string; bytes: number; sha256: string }> };
+      }
+    ).staged;
+    const expectedManifest = Object.fromEntries(staged.files.map((f) => [f.relPath, f.sha256]));
+
+    // 2. import_task round trip: quick-preview -> quick-confirm -> cap-draft-change launch
+    const importPreview = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-import-task-1',
+        stagingId: staged.stagingId,
+        taskRepo: 'custom',
+        taskSlug: 'sample-task',
+        note: 'Import sample task',
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(importPreview.status).toBe(200);
+    const importProposal = importPreview.body as {
+      proposalToken: string;
+      action: string;
+      displayAction: string;
+      changeId: string;
+    };
+    expect(importProposal.action).toBe('draft_benchmark_task');
+    expect(importProposal.displayAction).toBe('draft_benchmark_task');
+    expect(importProposal.proposalToken).toContain('.');
+
+    // Cross-user confirm refused (403) without launching or consuming nonce
+    const wrongUser = await invoke(
+      'POST',
+      '/api/cc/draft/quick-confirm',
+      { proposalToken: importProposal.proposalToken },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-confirm',
+        'x-forwarded-email': 'bob@example.com',
+      }
+    );
+    expect(wrongUser.status).toBe(403);
+    expect(runNowCalls).toHaveLength(0);
+
+    // Valid confirm launches cap-draft-change (202)
+    const importConfirm = await invoke(
+      'POST',
+      '/api/cc/draft/quick-confirm',
+      { proposalToken: importProposal.proposalToken },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-confirm',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(importConfirm.status).toBe(202);
+    expect(importConfirm.body).toMatchObject({
+      runId: 8801,
+      jobId: 777,
+      changeId: 'chg-import-task-1',
+      changeUrl: '/change-sets/chg-import-task-1',
+    });
+
+    // Replay refused (409)
+    const importReplay = await invoke(
+      'POST',
+      '/api/cc/draft/quick-confirm',
+      { proposalToken: importProposal.proposalToken },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-confirm',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(importReplay.status).toBe(409);
+
+    // Verify exact launch parameters accepted by bundles/evals/resources/jobs.yml:1368-1401,1435-1451
+    // and evals/harbor/cap_harbor/draft_change.py:6165-6192,5878-5882,3950-4104
+    expect(runNowCalls).toHaveLength(1);
+    const expectedParamKeys = ['action', 'base_release', 'by', 'change_id', 'edits_json', 'installed_digest', 'note'];
+    const importParams = runNowCalls[0].job_parameters;
+    expect(Object.keys(importParams).sort()).toEqual(expectedParamKeys);
+    expect(importParams).toMatchObject({
+      action: 'draft_benchmark_task',
+      change_id: 'chg-import-task-1',
+      base_release: baseRelease,
+      installed_digest: installedDigest,
+      note: 'Import sample task',
+      by: 'alice@example.com',
+    });
+    const importEdits = JSON.parse(importParams.edits_json) as Record<string, unknown>;
+    expect(typeof importEdits.staging_user_hash).toBe('string');
+    expect(importEdits.staging_user_hash).toMatch(/^[0-9a-f]{16}$/);
+    const { staging_user_hash: _hash, ...restImportEdits } = importEdits;
+    expect(restImportEdits).toEqual({
+      mode: 'import_task',
+      staging_id: staged.stagingId,
+      task_repo: 'custom',
+      task_slug: 'sample-task',
+      files_manifest: expectedManifest,
+      overwrite_task: false,
+    });
+    expect(stagedTaskStore.takeRunCleanup('8801', 'alice@example.com')?.stagingId).toBe(staged.stagingId);
+
+    // 3. remove_task round trip: quick-preview -> quick-confirm -> cap-draft-change launch
+    const removePreview = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'remove_benchmark_task',
+        changeId: 'chg-remove-task-1',
+        taskRepo: 'custom',
+        taskSlug: 'sample-task',
+        detachFromSuites: 'all',
+        note: 'Remove sample task',
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(removePreview.status).toBe(200);
+    const removeProposal = removePreview.body as {
+      proposalToken: string;
+      action: string;
+      displayAction: string;
+    };
+    expect(removeProposal.action).toBe('draft_benchmark_task');
+    expect(removeProposal.displayAction).toBe('remove_benchmark_task');
+
+    const removeConfirm = await invoke(
+      'POST',
+      '/api/cc/draft/quick-confirm',
+      { proposalToken: removeProposal.proposalToken },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-confirm',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(removeConfirm.status).toBe(202);
+    expect(runNowCalls).toHaveLength(2);
+    const removeParams = runNowCalls[1].job_parameters;
+    expect(Object.keys(removeParams).sort()).toEqual(expectedParamKeys);
+    expect(removeParams).toMatchObject({
+      action: 'draft_benchmark_task',
+      change_id: 'chg-remove-task-1',
+      base_release: baseRelease,
+      installed_digest: installedDigest,
+      note: 'Remove sample task',
+      by: 'alice@example.com',
+    });
+    expect(JSON.parse(removeParams.edits_json)).toEqual({
+      mode: 'remove_task',
+      task_repo: 'custom',
+      task_slug: 'sample-task',
+      detach_from_suites: 'all',
+    });
   });
 });

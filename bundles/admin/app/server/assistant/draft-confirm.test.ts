@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { DRAFT_EXPIRED_ERROR, DRAFT_PROPOSAL_TTL_MS, DRAFT_REPLAY_ERROR, DraftConfirmStore } from './draft-confirm';
+import { ASSISTANT_DRAFT_ACTIONS, type AssistantDraftAction } from '../../shared/assistant-types';
+import {
+  DRAFT_EXPIRED_ERROR,
+  DRAFT_PROPOSAL_TTL_MS,
+  DRAFT_REPLAY_ERROR,
+  DraftConfirmStore,
+  VALID_ACTIONS,
+} from './draft-confirm';
 
 describe('DraftConfirmStore (ephemeral HMAC-SHA256 & replay protection)', () => {
   it('verifies a valid proposal exactly once and rejects replay', () => {
@@ -364,5 +371,159 @@ describe('DraftConfirmStore (ephemeral HMAC-SHA256 & replay protection)', () => 
       acknowledgedRisks: true,
     });
     expect(replay).toEqual({ ok: false, status: 409, error: DRAFT_REPLAY_ERROR });
+  });
+
+  it('keeps VALID_ACTIONS in exact sync with ASSISTANT_DRAFT_ACTIONS (including draft_benchmark_task)', () => {
+    // Exhaustiveness pin: every AssistantDraftAction union member must appear in ASSISTANT_DRAFT_ACTIONS and VALID_ACTIONS.
+    const exhaustive: Record<AssistantDraftAction, true> = {
+      adopt: true,
+      promote_baseline: true,
+      edit_inputs: true,
+      set_harness_models: true,
+      edit_coding_agent_config: true,
+      offer_system_ai_model: true,
+      edit_prices: true,
+      edit_eval_suite: true,
+      draft_skill_version: true,
+      draft_benchmark_task: true,
+      add_model_service: true,
+      rollback_part: true,
+    };
+    const expected = Object.keys(exhaustive).sort();
+    expect([...ASSISTANT_DRAFT_ACTIONS].sort()).toEqual(expected);
+    expect([...VALID_ACTIONS].sort()).toEqual(expected);
+    expect(VALID_ACTIONS.has('draft_benchmark_task')).toBe(true);
+  });
+
+  it('binds editsJson, installedDigest, baseRelease, diffLines, and kitYamlHasComments for draft_benchmark_task', () => {
+    const store = new DraftConfirmStore();
+    const baseRelease = 'a'.repeat(64);
+    const installedDigest = 'b'.repeat(64);
+    const editsJson = JSON.stringify({
+      mode: 'remove_task',
+      task_repo: 'custom',
+      task_slug: 'sample-task',
+      detach_from_suites: 'all',
+    });
+    const diffLines = [
+      {
+        file: 'evals/harbor/tasks/custom/sample-task',
+        path: 'task directory + referencing suite entries',
+        op: 'delete' as const,
+        oldValue: 'tasks/custom/sample-task',
+        newValue: null,
+        accessImpact: false,
+      },
+    ];
+
+    const proposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'quick-ui',
+      action: 'draft_benchmark_task',
+      displayAction: 'remove_benchmark_task',
+      changeId: 'chg-rm-task-1',
+      summary: 'Remove custom benchmark task custom/sample-task',
+      touchesAccess: false,
+      params: { changeId: 'chg-rm-task-1', mode: 'remove_task', taskRepo: 'custom', taskSlug: 'sample-task' },
+      editsJson,
+      installedDigest,
+      baseRelease,
+      diffLines,
+      kitYamlHasComments: false,
+    });
+
+    const verified = store.verifyDraftProposal(proposal.proposalToken, 'alice@example.com', 'quick-ui');
+    expect(verified.ok).toBe(true);
+    if (verified.ok) {
+      expect(verified.proposal.action).toBe('draft_benchmark_task');
+      expect(verified.proposal.editsJson).toBe(editsJson);
+      expect(verified.proposal.installedDigest).toBe(installedDigest);
+      expect(verified.proposal.baseRelease).toBe(baseRelease);
+      expect(verified.proposal.diffLines).toEqual(diffLines);
+      expect(verified.proposal.kitYamlHasComments).toBe(false);
+    }
+
+    // Must enforce isInputEditAction + requiresInstalledDigest invariants (fail closed if missing)
+    expect(() =>
+      store.signDraftProposal({
+        userId: 'alice@example.com',
+        sessionId: 'quick-ui',
+        action: 'draft_benchmark_task',
+        changeId: 'chg-missing-edits',
+        summary: 'Task draft',
+        touchesAccess: false,
+        params: {},
+        installedDigest,
+        baseRelease,
+        diffLines,
+        kitYamlHasComments: false,
+      })
+    ).toThrow(/editsJson is required/i);
+
+    expect(() =>
+      store.signDraftProposal({
+        userId: 'alice@example.com',
+        sessionId: 'quick-ui',
+        action: 'draft_benchmark_task',
+        changeId: 'chg-empty-digest',
+        summary: 'Task draft',
+        touchesAccess: false,
+        params: {},
+        editsJson,
+        installedDigest: '',
+        baseRelease,
+        diffLines,
+        kitYamlHasComments: false,
+      })
+    ).toThrow(/installedDigest SHA-256 is required/i);
+
+    expect(() =>
+      store.signDraftProposal({
+        userId: 'alice@example.com',
+        sessionId: 'quick-ui',
+        action: 'draft_benchmark_task',
+        changeId: 'chg-missing-base',
+        summary: 'Task draft',
+        touchesAccess: false,
+        params: {},
+        editsJson,
+        installedDigest,
+        diffLines,
+        kitYamlHasComments: false,
+      })
+    ).toThrow(/baseRelease SHA-256 is required/i);
+
+    expect(() =>
+      store.signDraftProposal({
+        userId: 'alice@example.com',
+        sessionId: 'quick-ui',
+        action: 'draft_benchmark_task',
+        changeId: 'chg-empty-diff',
+        summary: 'Task draft',
+        touchesAccess: false,
+        params: {},
+        editsJson,
+        installedDigest,
+        baseRelease,
+        diffLines: [],
+        kitYamlHasComments: false,
+      })
+    ).toThrow(/non-empty diffLines are required/i);
+
+    expect(() =>
+      store.signDraftProposal({
+        userId: 'alice@example.com',
+        sessionId: 'quick-ui',
+        action: 'draft_benchmark_task',
+        changeId: 'chg-missing-comments-flag',
+        summary: 'Task draft',
+        touchesAccess: false,
+        params: {},
+        editsJson,
+        installedDigest,
+        baseRelease,
+        diffLines,
+      })
+    ).toThrow(/kitYamlHasComments boolean is required/i);
   });
 });

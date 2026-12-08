@@ -7,19 +7,22 @@ export interface AssistantPageContext {
   runId?: string | null;
 }
 
-export type AssistantDraftAction =
-  | 'adopt'
-  | 'promote_baseline'
-  | 'edit_inputs'
-  | 'set_harness_models'
-  | 'edit_coding_agent_config'
-  | 'offer_system_ai_model'
-  | 'edit_prices'
-  | 'edit_eval_suite'
-  | 'draft_skill_version'
-  | 'draft_benchmark_task'
-  | 'add_model_service'
-  | 'rollback_part';
+export const ASSISTANT_DRAFT_ACTIONS = [
+  'adopt',
+  'promote_baseline',
+  'edit_inputs',
+  'set_harness_models',
+  'edit_coding_agent_config',
+  'offer_system_ai_model',
+  'edit_prices',
+  'edit_eval_suite',
+  'draft_skill_version',
+  'draft_benchmark_task',
+  'add_model_service',
+  'rollback_part',
+] as const;
+
+export type AssistantDraftAction = (typeof ASSISTANT_DRAFT_ACTIONS)[number];
 
 export const PRICES_UNKNOWN_NOTE = 'Unpriced models remain unknown (never $0).';
 
