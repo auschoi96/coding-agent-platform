@@ -42,7 +42,7 @@ def main_with(monkeypatch, tmp_path, args, run, run_id=None):
         monkeypatch.delenv(key)
     monkeypatch.setattr(sys, "argv", ["harbor_job.py", *args, *COMMON, "--volume", str(volume), "--run-id", run_id])
     monkeypatch.setattr(harbor_job, "WorkspaceClient", FakeWorkspace)
-    monkeypatch.setattr(harbor_job, "Config", lambda **k: SimpleNamespace(**k))
+    monkeypatch.setattr(harbor_job, "Config", type("FakeConfig", (SimpleNamespace,), {}))
     monkeypatch.setattr(subprocess, "run", run)
     try:
         code = harbor_job.main()

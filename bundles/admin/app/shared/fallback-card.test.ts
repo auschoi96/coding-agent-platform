@@ -40,6 +40,17 @@ describe('card.fallback parser and formatter (design-E8 v3.10)', () => {
     expect(notice?.tone).toBe('warn');
     expect(notice?.badge).toBe('Routing not checked');
     expect(notice?.summary).toContain('not checked at launch');
+
+    // A5/A6 guard: routing=unchecked on a non-unchecked status (warn/floor/flip) sets routingUnchecked
+    // and appends the explicit " (Routing not checked at launch.)" suffix.
+    const warnUnchecked =
+      'status=warn;cand=0/50;base=1/50;configured=unknown;observed=claude-sonnet-5-5;routing=unchecked';
+    const parsedWarn = parseFallbackCard(warnUnchecked);
+    expect(parsedWarn?.status).toBe('warn');
+    expect(parsedWarn?.routingUnchecked).toBe(true);
+    const noticeWarn = formatFallbackCardNotice(warnUnchecked, null);
+    expect(noticeWarn?.summary).toContain('1 of 50 baseline trials');
+    expect(noticeWarn?.summary.endsWith(' (Routing not checked at launch.)')).toBe(true);
   });
 
   it('flags candidate and floor breaches and primary flips with configured/observed models', () => {

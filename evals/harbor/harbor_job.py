@@ -120,7 +120,7 @@ def _short_timeout_api_client(w: WorkspaceClient, timeout_seconds: float = PRIMA
     """Return a single-attempt short-timeout ApiClient when `w` carries a real SDK Config (K-3b),
     so SDK 429/5xx retries cannot stall job launch; falls back to `w.api_client` for lightweight stubs."""
     cfg = getattr(w, "config", None)
-    if isinstance(Config, type) and isinstance(cfg, Config):
+    if isinstance(cfg, Config):
         import copy
 
         from databricks.sdk.core import ApiClient
