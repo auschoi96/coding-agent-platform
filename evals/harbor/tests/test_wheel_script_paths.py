@@ -138,3 +138,63 @@ def test_mcp_extract_and_known_answer_start_directly_without_pythonpath(tmp_path
         )
         assert proc.returncode == 0, f"direct launch failed for {rel}: {proc.stderr or proc.stdout}"
         assert "usage:" in proc.stdout.lower(), rel
+
+
+def test_wheel_run_and_known_answer_reach_lazy_cap_harbor_and_gate_imports(tmp_path: Path):
+    """Kills mutants W1 (`cap_kit_evals.run` sys.path insert removed) and W3 (`known_answer.py` top-of-file guard removed):
+    exercises real lazy `from cap_harbor import ...` and `import gate` paths under `python -I` (zero PYTHONPATH)."""
+    site_dir = _build_and_extract_wheel(tmp_path)
+    clean_env = {"HOME": os.environ.get("HOME", str(tmp_path)), "PATH": "/usr/bin:/bin"}
+
+    # 1. W1: invoke `cap_kit_evals.run()` on a script with NO top-of-file sys.path guard (`draft_change.py`)
+    #    reaching its lazy `from cap_harbor.plain_yaml import ...` and verify `cap_harbor` + `gate` are importable.
+    w1_code = (
+        f"import sys\nsys.path.insert(0, {str(site_dir)!r})\n"
+        "import cap_kit_evals\n"
+        "try:\n"
+        "    cap_kit_evals.run()\n"
+        "except SystemExit as e:\n"
+        "    assert e.code in (0, None), e.code\n"
+        "import cap_harbor.plain_yaml, gate\n"
+        "print('W1_OK', cap_harbor.plain_yaml.__file__, gate.__file__)\n"
+    )
+    proc_w1 = subprocess.run(
+        [sys.executable, "-I", "-c", w1_code, "evals/harbor/cap_harbor/draft_change.py", "--help"],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc_w1.returncode == 0, f"W1 wheel sys.path check failed:\n{proc_w1.stderr or proc_w1.stdout}"
+    assert "W1_OK" in proc_w1.stdout
+
+    # 2. W3: direct launch of `known_answer.py` with `--code-dir` pointing to a separate temp dir (NOT evals/harbor)
+    #    and `--dry-run true` so `load_suite_local_tasks` executes lazy `from cap_harbor import plain_yaml` and `import gate`.
+    ext_code = tmp_path / "ext_code"
+    task_dir = ext_code / "tasks" / "t1"
+    (task_dir / "solution").mkdir(parents=True)
+    (task_dir / "task.toml").write_text('[task]\nname = "t1"\n', encoding="utf-8")
+    (task_dir / "solution" / "solve.sh").write_text("#!/bin/bash\necho ok > /app/a.txt\n", encoding="utf-8")
+    (ext_code / "suites").mkdir(parents=True)
+    (ext_code / "suites" / "mini.yaml").write_text("tasks:\n  - path: tasks/t1\n", encoding="utf-8")
+    vol_dir = tmp_path / "vol"
+    vol_dir.mkdir()
+
+    proc_w3 = subprocess.run(
+        [
+            sys.executable, "-I", str(REPO / "evals/harbor/cap_harbor/known_answer.py"),
+            "--code-dir", str(ext_code),
+            "--volume", str(vol_dir),
+            "--suite", "suites/mini.yaml",
+            "--check-id", "chk-w3",
+            "--dry-run", "true",
+        ],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc_w3.returncode == 0, f"W3 known_answer lazy import check failed:\n{proc_w3.stderr or proc_w3.stdout}"
+    assert '"dry_run": true' in proc_w3.stdout
