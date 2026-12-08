@@ -937,6 +937,75 @@ def test_mf_h2a_harbor_job_recording_path_writes_routing_labels_and_q_h2_unknown
     assert any("routing was not checked at launch" in r for r in rep["reasons"])
 
 
+def test_h2_n10_unknown_baseline_does_not_flag_checked_candidate(monkeypatch, tmp_path, capsys):
+    """Mutant N10 guard: a baseline run with configured_routing=unknown must NOT flag a checked candidate."""
+    usage_rows = []
+    trial_rows_in = []
+    for run_id, day_off, lbls in (
+        ("job-1", 0, {"harbor_version": "0.26.0", "configured_routing": "unknown"}),
+        ("job-2", 1, {"harbor_version": "0.26.0", "configured_primary_model": "claude-sonnet-5-5"}),
+    ):
+        for idx in range(50):
+            t = f"t{idx // 5}"
+            a = idx % 5
+            u = {
+                **usage_row(run_id, f"{t}__{a}", t, 1.0),
+                "started_at": DAY + timedelta(days=day_off),
+                "finished_at": DAY + timedelta(days=day_off),
+                "recorded_at": DAY + timedelta(days=day_off),
+                "destination_models": ["claude-sonnet-5-5"],
+            }
+            usage_rows.append(u)
+            trial_rows_in.append({
+                **u,
+                "labels": dict(lbls),
+                "initial_context_tokens": 50,
+                "policy_digest": "pd",
+                "harness_version": "2.1.312",
+                "skills": [],
+                "mcp_servers": [],
+                "variant": None,
+                **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
+            })
+
+    profile_dir = tmp_path / "gate_n10"
+    (profile_dir / "suites").mkdir(parents=True)
+    (profile_dir / "suites" / "x.yaml").write_text("tasks: []\n", encoding="utf-8")
+    (profile_dir / "suites" / "x.profile.yaml").write_text(
+        'margin: 0.10\nmargin_rationale: "t"\nanchors: []\n', encoding="utf-8"
+    )
+    fake_gate_env(
+        monkeypatch,
+        {"v": usage_rows, "t": trial_rows_in, "i": [], "q": [], "r": []},
+        logged_runs=["job-1", "job-2"],
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gate.py",
+            "--run-id", "job-2",
+            "--trials-table", "t",
+            "--usage-view", "v",
+            "--experiment", "e",
+            "--integrity-table", "i",
+            "--review-dataset", "q",
+            "--baseline-run-ids", "job-1",
+            "--attempts", "5",
+            "--code-dir", str(profile_dir),
+            "--print-only",
+        ],
+    )
+    capsys.readouterr()
+    gate.main()
+    out = capsys.readouterr().out
+    rep = json.loads(out[: out.rindex("}") + 1])
+    assert rep["card"]["card.verdict"] == "safe"
+    assert "card.fallback" not in rep["card"]
+    assert rep["configured_routing"] == "checked"
+    assert not any("not checked" in r.lower() for r in rep["reasons"])
+
+
 def test_h2_offline_short_timeout_api_client_config_without_network():
     """Offline proof (zero network / zero DNS): _short_timeout_api_client builds a real SDK ApiClient with
     http_timeout_seconds=10.0 and retry_timeout_seconds=1 without mutating w.config."""
