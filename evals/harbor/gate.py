@@ -1688,6 +1688,20 @@ def review_verdicts(spark, F, dataset: str | None) -> tuple[frozenset[str], froz
     return info["hacks"], info["cleared"]
 
 
+NON_BASELINE_VARIANT_PREFIXES = ("shakedown-",)
+NON_BASELINE_VARIANT_EXACT = frozenset({"shakedown"})
+
+
+def is_non_baseline_variant(variant: str | None) -> bool:
+    """True for test/shakedown variants that may never serve as rolling or accepted baselines."""
+    if not isinstance(variant, str):
+        return False
+    norm = variant.strip().lower()
+    if not norm:
+        return False
+    return norm in NON_BASELINE_VARIANT_EXACT or norm.startswith(NON_BASELINE_VARIANT_PREFIXES)
+
+
 def validate_accepted_runs(
     accepted: set[str],
     *,
@@ -1715,6 +1729,11 @@ def validate_accepted_runs(
     bad |= {r["run_id"] for r in entry_rows if r.get("integrity") == 0 or r.get("trial_id") in marked_trial_ids}
     if bad:
         raise ValueError(f"accepted.yaml names {', '.join(sorted(bad))}, judged incomplete or with a hack trial: never a baseline")
+    shakedown = sorted({r["run_id"] for r in entry_rows if is_non_baseline_variant(r.get("variant"))})
+    if shakedown:
+        raise ValueError(
+            f"accepted.yaml names {', '.join(shakedown)}, which ran under a test/shakedown variant: never a baseline"
+        )
 
 
 def check_accepted_runs_spark(
@@ -1738,7 +1757,7 @@ def check_accepted_runs_spark(
     entry_rows = [
         r.asDict()
         for r in entry_df.select(
-            "run_id", "trial_id", "task_name", "suite", "reward",
+            "run_id", "trial_id", "task_name", "suite", "reward", "variant",
             F.col("rewards").getItem("integrity").alias("integrity"),
         ).collect()
     ]
@@ -2650,7 +2669,7 @@ def judge(a, spark, mlflow, F) -> dict:
         return [r.asDict() for r in spark.table(a.trials_table).where(F.col("run_id").isin(list(run_ids)))
                 .select(*cols, F.col("labels").getItem("harbor_version").alias("harbor_version")).collect()]
 
-    named_gaps, named_notes, skip_tokens, segment, release, basis = [], [], None, None, [], "named"
+    named_gaps, named_notes, rolling_notes, skip_tokens, segment, release, basis = [], [], [], None, None, [], "named"
     this_run = fields([a.run_id])
     if a.baseline_run_ids.split():
         baseline_ids = list(dict.fromkeys(a.baseline_run_ids.split()))
@@ -2669,24 +2688,31 @@ def judge(a, spark, mlflow, F) -> dict:
         release, segment = release_runs([e["run_id"] for e in entries], found, this_run, min(r.started_at for r in rows if r.started_at))
         if release:
             baseline_ids, basis = release, "release"
+        elif is_non_baseline_variant(variant):
+            baseline_ids, basis = [], "rolling"
+            rolling_notes.append(
+                f"rolling baseline skipped: variant '{variant}' is a test/shakedown variant and is never used as a rolling baseline"
+            )
         else:
             # The rolling rule: the slot keys the suite by its path, so editing one task resets only that task (the per-task filter below).
             in_slot = (F.col("suite").eqNullSafe(rows[0].suite) & F.col("harness").eqNullSafe(harness) & F.col("model").eqNullSafe(model)
                        & F.col("reasoning_effort").eqNullSafe(effort) & F.col("variant").eqNullSafe(variant)
                        & F.col("labels").getItem("harbor_version").eqNullSafe(harbor))
             slot_rows = spark.table(a.trials_table).where(in_slot).select(
-                "run_id", "trial_id", "started_at", "reward_valid", "task_name", "suite", "reward",
+                "run_id", "trial_id", "started_at", "reward_valid", "task_name", "suite", "reward", "variant",
                 F.col("rewards").getItem("integrity").alias("integrity"),
             ).collect()
             earlier = earlier_runs(slot_rows, a.run_id, min(r.started_at for r in rows if r.started_at))
-            # A run whose canary passed or that has an uncleared hack trial is never a baseline, read from its trials/scans rather than its tag
-            # alone: runs gated as no_baseline or marked hack by a later scan/review stay excluded.
+            # A run whose canary passed, has an uncleared hack trial, or ran under a test/shakedown variant is never a baseline, read from
+            # its trials/scans rather than its tag alone: runs gated as no_baseline or marked hack by a later scan/review stay excluded.
             before = set(earlier)
             canaried = set(canary_passes([r.asDict() for r in slot_rows if r.run_id in before], a.code_dir))
             hacked_runs = set(hacked_trials(spark, F, a.integrity_table, earlier, cleared).values()) if a.integrity_table and earlier else set()
+            # Defense-in-depth: unreachable while in_slot matches variant exactly, but keeps shakedown-* out if slot matching is ever relaxed.
+            shakedown_runs = {r.run_id for r in slot_rows if r.run_id in before and is_non_baseline_variant(r.variant)}
             if earlier:
                 hacked_runs |= {r.run_id for r in slot_rows if r.run_id in before and (r.integrity == 0 or r.trial_id in marked)}
-            baseline_ids, basis = pick_baseline(earlier, flagged | canaried | hacked_runs, accepted), "rolling"
+            baseline_ids, basis = pick_baseline(earlier, flagged | canaried | hacked_runs | shakedown_runs, accepted), "rolling"
     # Per task (docs/plan.md M16 §3.4): only the baseline's trials of this run's tasks at the same checksum count, whichever rule picked it.
     baseline, new_tasks = per_task_baseline(rows, usage(baseline_ids) if baseline_ids else [], release)
     extra |= signals(baseline_ids) if baseline_ids else {}
@@ -3027,7 +3053,7 @@ def judge(a, spark, mlflow, F) -> dict:
     )
     invalid_notes = apply_invalid_attempts_report(card, invalid_attempts, verifier_timeout_trials)
     verdict = legacy_verdict(card)
-    reasons = card["reasons"] + costs_more + fallback_notes + invalid_notes + named_notes + reasons
+    reasons = card["reasons"] + costs_more + fallback_notes + invalid_notes + named_notes + rolling_notes + reasons
     stats = card["stats"]
     valid = sum(n for _, n in cand.values())
 
