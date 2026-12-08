@@ -2515,7 +2515,7 @@ export async function prepareDraftBenchmarkTask(opts: {
 
   let suiteName: string | null = null;
   let workType = 'general';
-  let margin = 0.1;
+  let margin: number | undefined;
   if (typeof opts.suiteName === 'string' && opts.suiteName.trim()) {
     const cleanSuite = opts.suiteName.trim();
     if (!TASK_SAFE_ID_RE.test(cleanSuite)) {
@@ -2586,7 +2586,7 @@ export async function prepareDraftBenchmarkTask(opts: {
     task_slug: taskSlug,
     files_manifest: staged.filesManifest,
     overwrite_task: overwriteTask,
-    ...(suiteName ? { suite_name: suiteName, work_type: workType, margin } : {}),
+    ...(suiteName ? { suite_name: suiteName, work_type: workType, ...(margin !== undefined ? { margin } : {}) } : {}),
     ...(coversSkills && coversSkills.length > 0 ? { covers_skills: coversSkills } : {}),
     ...(coversMcpServers && coversMcpServers.length > 0 ? { covers_mcp_servers: coversMcpServers } : {}),
     ...(coversHarnesses && coversHarnesses.length > 0 ? { covers_harnesses: coversHarnesses } : {}),

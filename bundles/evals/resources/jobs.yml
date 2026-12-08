@@ -1431,7 +1431,8 @@ resources:
               - --gate-results-table=${var.catalog}.cap_evals.harbor_gate_results
               - --review-dataset=${var.catalog}.cap_evals.integrity_review
               - --examples-table=${var.catalog}.cap_evals.benchmark_examples
-              - --code-dir=@kit/evals/harbor
+              - --code-dir
+              - "@kit/evals/harbor"
               - --action={{job.parameters.action}}
               - --change-id={{job.parameters.change_id}}
               - --base-release={{job.parameters.base_release}}
@@ -1524,7 +1525,8 @@ resources:
               - --trials-table=${var.catalog}.cap_evals.harbor_trial_usage
               - --integrity-table=${var.catalog}.cap_evals.harbor_integrity
               - --review-dataset=${var.catalog}.cap_evals.integrity_review
-              - --code-dir=@kit/evals/harbor
+              - --code-dir
+              - "@kit/evals/harbor"
               - --volume-root=/Volumes/${var.catalog}/cap_evals/benchmark_sessions
 
     cap_judge_score:
