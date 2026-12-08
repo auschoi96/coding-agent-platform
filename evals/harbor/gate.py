@@ -347,7 +347,8 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
            judge_flags_incomplete: bool = False,
            hack_trial_ids: list[str] | tuple[str, ...] = (),
            mcp_replay_status: str | None = None,
-           mcp_escape_unchecked: bool = False) -> dict:
+           mcp_escape_unchecked: bool = False,
+           fallback_primary_flip: str | None = None) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed.
 
@@ -426,7 +427,8 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         if mcp_escape_unchecked
         else []
     )
-    review_gaps = expired_gap + pending_gap + judge_gap + mcp_gap + escape_unchecked_gap
+    flip_gap = [fallback_primary_flip] if fallback_primary_flip else []
+    review_gaps = expired_gap + flip_gap + pending_gap + judge_gap + mcp_gap + escape_unchecked_gap
     short = (["incomplete: no task in common with the baseline; edited tasks start new history"] if not d else
              [f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2"] if len(d) < 2 else [])
     base_gap = list(gaps) or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
@@ -440,13 +442,15 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     if gap:
         # A valid run with no baseline to compare its tasks against (no earlier run, or every task changed checksum and starts new history)
         # still reads Incomplete on the ladder, while its legacy verdict stays no_baseline so it isn't permanently excluded from future
-        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending/expired/judge review, harness crash, or MCP replay failure.
+        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending/expired/judge review, primary flip, harness crash, or MCP replay failure.
         card["no_baseline"] = (
             not gaps and not pending_review_trials and not expired_review_trials and not active_judge_flagged
+            and not fallback_primary_flip
             and not mcp_gap and not escape_unchecked_gap and not hack_trials and not crashed and (not has_baseline or not d)
         )
         card["incomplete_kinds"] = (
             (["expired_integrity_review"] if expired_gap else [])
+            + (["fallback_primary_flip"] if flip_gap else [])
             + (["mcp_replay_divergent"] if mcp_replay_status == "divergent" else [])
             + (["mcp_live_escape"] if mcp_replay_status == "live_escape" else [])
             + (["mcp_cassette_expired"] if mcp_replay_status == "cassette_expired" else [])
@@ -564,7 +568,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.9 §1c, 43 keys: v3.8's 42 keys + card.mcp_replay).
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.10 §1c, 44 keys: v3.9's 43 keys + card.fallback).
 # Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",
@@ -576,6 +580,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.costs_more",
     "card.cross_time_caveat",
     "card.faithfulness",
+    "card.fallback",
     "card.false_approve_rate",
     "card.false_block_rate",
     "card.guard_catch_15pt",
@@ -1160,16 +1165,24 @@ def canary_passes(rows: list[dict], code_dir: str | None) -> dict[str, list[str]
 
 
 def incomplete(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], tasks: set[str], attempts: int | None,
-               excluded: int = 0, fallback: int = 0, min_valid: float = MIN_VALID) -> list[str]:
+               excluded: int = 0, fallback: int = 0, min_valid: float = MIN_VALID,
+               *, baseline_fallback: int = 0, baseline_eligible: int = 0) -> list[str]:
     """Why the run can't be judged, or [] when it can: valid trials under min_valid of attempts × tasks (the run's and its baseline's
-    task names; a task that never started has no row), or no task with valid trials in both the run and its baseline. Without attempts
-    (a gate run by hand on an old run) only the second check applies. excluded and fallback (the run's excluded attempts, re-runs' first
-    attempts included, and its trials on a fallback model) say where the missing trials went."""
+    task names; a task that never started has no row), baseline non-fallback share under min_valid (G2, reuses `trial_gap`, non-blocking
+    for Approve), or no task with valid trials in both the run and its baseline. Without attempts (a gate run by hand on an old run)
+    only the baseline fallback floor and shared-task checks apply."""
     reasons = []
     valid, planned = sum(n for _, n in cand.values()), (attempts or 0) * len(tasks)
     if planned and valid < min_valid * planned:
         reasons.append(f"incomplete: {valid} of {planned} planned trials are valid (under {min_valid:.0%}): {excluded} attempts were excluded "
                        f"(excluded_by_cause in the report) and {fallback} ran on a fallback model")
+    if baseline_fallback > 0 and baseline_eligible > 0:
+        base_valid = baseline_eligible - baseline_fallback
+        if base_valid < min_valid * baseline_eligible:
+            reasons.append(
+                f"incomplete: baseline has {base_valid} of {baseline_eligible} non-fallback trials (under {min_valid:.0%}): "
+                f"{baseline_fallback} baseline trials ran on a fallback model (trial_gap; non-blocking for Approve)"
+            )
     if base and not set(cand) & set(base):
         reasons.append("incomplete: no task has valid trials in both this run and its baseline")
     return reasons
@@ -1679,7 +1692,87 @@ def primary_models(rows) -> dict[str, str]:
         dests = getattr(r, "destination_models", None)
         if dests and len(dests) == 1:
             singles[r.run_id][dests[0]] += 1
-    return {run: c.most_common(1)[0][0] for run, c in singles.items()}
+    return {run: min(c.items(), key=lambda kv: (-kv[1], kv[0]))[0] for run, c in singles.items()}
+
+
+def configured_primary_by_run(rows, extra_by_trial: dict | None = None) -> dict[str, str]:
+    """Per run, the configured priority-1 routing destination recorded at launch in `harbor_trials.labels['configured_primary_model']` (G1).
+
+    Reads `extra_by_trial[r.trial_id].labels` first (production `harbor_trials`, since `harbor_trial_usage` does not project `labels`),
+    falling back to `r.labels` when present. Returns only unambiguous single configured primaries; absent/conflicting stays omitted (unknown).
+    """
+    by_run: dict[str, set[str]] = defaultdict(set)
+    for r in rows:
+        sig = (extra_by_trial or {}).get(getattr(r, "trial_id", None))
+        labels = (getattr(sig, "labels", None) if sig is not None else None) or getattr(r, "labels", None) or {}
+        val = labels.get("configured_primary_model")
+        if isinstance(val, str) and val.strip():
+            by_run[r.run_id].add(val.strip())
+    return {run_id: next(iter(vals)) for run_id, vals in by_run.items() if len(vals) == 1}
+
+
+def configured_fallbacks_by_run(rows, extra_by_trial: dict | None = None) -> dict[str, str]:
+    """Per run, the configured fallback route(s) recorded at launch in `harbor_trials.labels['configured_fallback_models']` (H2 Choice A)."""
+    by_run: dict[str, set[str]] = defaultdict(set)
+    for r in rows:
+        sig = (extra_by_trial or {}).get(getattr(r, "trial_id", None))
+        labels = (getattr(sig, "labels", None) if sig is not None else None) or getattr(r, "labels", None) or {}
+        val = labels.get("configured_fallback_models")
+        if isinstance(val, str) and val.strip():
+            by_run[r.run_id].add(val.strip())
+    return {run_id: next(iter(vals)) for run_id, vals in by_run.items() if len(vals) == 1}
+
+
+def configured_routing_unknown_runs(rows, extra_by_trial: dict | None = None) -> set[str]:
+    """Runs where launch-time routing lookup failed/timed out (`harbor_trials.labels['configured_routing'] == 'unknown'`, Q-H2 option i)."""
+    unknown: set[str] = set()
+    for r in rows:
+        sig = (extra_by_trial or {}).get(getattr(r, "trial_id", None))
+        labels = (getattr(sig, "labels", None) if sig is not None else None) or getattr(r, "labels", None) or {}
+        val = labels.get("configured_routing")
+        if isinstance(val, str) and val.strip().lower() == "unknown":
+            unknown.add(r.run_id)
+    return unknown
+
+
+def _sanitize_card_token(value: str | None) -> str:
+    text = (value or "").strip()
+    if not text:
+        return "unknown"
+    return re.sub(r"[;=\s|]+", "_", text)
+
+
+def format_fallback_card(
+    *,
+    cand_fallback: int,
+    cand_total: int,
+    base_fallback: int,
+    base_total: int,
+    flip: bool,
+    floor_tripped: bool,
+    configured_primary: str | None,
+    observed_primary: str | None,
+    configured_fallbacks: str | None = None,
+    routing_unchecked: bool = False,
+) -> str | None:
+    """Structured `card.fallback` label (design-E8 v3.10, key 44) emitted whenever any candidate OR baseline trial ran on fallback,
+    the configured primary model flipped to a fallback destination, or launch routing lookup failed (`configured_routing=unknown`).
+    Omitted on clean runs with 0 candidate and 0 baseline fallbacks and checked routing."""
+    if cand_fallback <= 0 and base_fallback <= 0 and not flip and not routing_unchecked:
+        return None
+    status = "flip" if flip else ("floor" if floor_tripped else ("warn" if (cand_fallback > 0 or base_fallback > 0) else "unchecked"))
+    parts = [
+        f"status={status}",
+        f"cand={int(cand_fallback)}/{int(cand_total)}",
+        f"base={int(base_fallback)}/{int(base_total)}",
+        f"configured={_sanitize_card_token(configured_primary)}",
+        f"observed={_sanitize_card_token(observed_primary)}",
+    ]
+    if configured_fallbacks and configured_fallbacks.strip() and configured_fallbacks.strip() != "none":
+        parts.append(f"configured_fallbacks={_sanitize_card_token(configured_fallbacks)}")
+    if routing_unchecked:
+        parts.append("routing=unchecked")
+    return ";".join(parts)
 
 
 def per_task(rows, hacked: frozenset[str] = frozenset()) -> dict[str, tuple[int, int]]:
@@ -2255,7 +2348,17 @@ def judge(a, spark, mlflow, F) -> dict:
     verifier_hacks = {r.trial_id for r in rows if (r.rewards or {}).get("integrity") == 0}
     hacked = scanned_hacks | reviewed
 
-    primary = primary_models(rows + baseline)
+    observed_primary = primary_models(rows + baseline)
+    configured_primaries = configured_primary_by_run(rows + baseline, extra)
+    configured_fallbacks_map = configured_fallbacks_by_run(rows + baseline, extra)
+    routing_unknown_runs = configured_routing_unknown_runs(rows + baseline, extra)
+    # G1: when launch recorded `configured_primary_model`, it is authoritative for fallback detection so a majority-fallback run
+    # cannot silently promote its fallback destination to primary.
+    primary = {**observed_primary, **configured_primaries}
+    cand_configured_primary = configured_primaries.get(a.run_id)
+    cand_configured_fallbacks = configured_fallbacks_map.get(a.run_id)
+    cand_routing_unknown = a.run_id in routing_unknown_runs
+    cand_observed_primary = observed_primary.get(a.run_id)
 
     def fell_back(r):
         return bool(r.destination_models) and (len(r.destination_models) > 1 or r.destination_models[0] != primary.get(r.run_id))
@@ -2318,7 +2421,19 @@ def judge(a, spark, mlflow, F) -> dict:
     tasks = {r.task_name for r in rows + baseline}
     excluded = sum((not r.reward_valid or r.reward is None) and not agent_failed(r) for r in rows)
     planned = (int(a.attempts) if a.attempts.strip() else 0) * len(tasks)
-    gaps = named_gaps + incomplete(cand, judged_base, tasks, int(a.attempts) if a.attempts.strip() else None, excluded, sum(fell_back(r) for r in rows))
+    # K-4: `gate/baseline_fallback_trials` counts all baseline rows while the 80% floor uses eligible baseline rows,
+    # pooled across up to three baseline runs (so one baseline at 50% among two clean ones passes).
+    cand_fallback_count = sum(fell_back(r) for r in rows)
+    base_eligible_rows = [r for r in baseline if (r.reward_valid and r.reward is not None) or agent_failed(r)]
+    base_fallback_rows = [r for r in baseline if fell_back(r)]
+    base_eligible_fallback = sum(1 for r in base_eligible_rows if fell_back(r))
+    base_fallback_tripped = base_eligible_fallback > 0 and (len(base_eligible_rows) - base_eligible_fallback) < MIN_VALID * len(base_eligible_rows)
+    cand_floor_tripped = bool(planned and sum(n for _, n in cand.values()) < MIN_VALID * planned and cand_fallback_count > 0)
+    gaps = named_gaps + incomplete(
+        cand, judged_base, tasks, int(a.attempts) if a.attempts.strip() else None,
+        excluded, cand_fallback_count,
+        baseline_fallback=base_eligible_fallback, baseline_eligible=len(base_eligible_rows),
+    )
     margin, kind = profile.get("margin"), profile.get("kind", "capability")
     informativeness = suite_informativeness(judged, judged_base) if base else None
     unjustified_margin = has_unjustified_margin(profile)
@@ -2483,6 +2598,41 @@ def judge(a, spark, mlflow, F) -> dict:
             seed=seed,
         )
 
+    fallback_primary_flip_reason: str | None = None
+    if cand_configured_primary is not None and cand_observed_primary is not None and cand_observed_primary != cand_configured_primary:
+        fallback_primary_flip_reason = (
+            f"incomplete: configured primary model {cand_configured_primary} flipped to observed primary "
+            f"{cand_observed_primary} ({cand_fallback_count} of {len(rows)} trials ran on fallback)"
+        )
+    fallback_card_label = format_fallback_card(
+        cand_fallback=cand_fallback_count,
+        cand_total=len(rows),
+        base_fallback=len(base_fallback_rows),
+        base_total=len(baseline),
+        flip=bool(fallback_primary_flip_reason),
+        floor_tripped=bool(base_fallback_tripped or cand_floor_tripped),
+        configured_primary=cand_configured_primary,
+        observed_primary=cand_observed_primary,
+        configured_fallbacks=cand_configured_fallbacks,
+        routing_unchecked=cand_routing_unknown,
+    )
+    fallback_notes: list[str] = []
+    if cand_routing_unknown:
+        fallback_notes.append(
+            "fallback notice: model routing was not checked at launch (configured_routing=unknown); "
+            "per-trial fallback detection still applies"
+        )
+    if base_fallback_rows and not base_fallback_tripped:
+        fallback_notes.append(
+            f"fallback notice: {len(base_fallback_rows)} of {len(baseline)} baseline trial(s) ran on a fallback model "
+            "(excluded from baseline pass rate; flagged on card.fallback)"
+        )
+    if cand_fallback_count > 0 and not fallback_primary_flip_reason and not cand_floor_tripped:
+        fallback_notes.append(
+            f"fallback notice: {cand_fallback_count} of {len(rows)} trial(s) ran on a fallback model "
+            "(excluded from pass rate; flagged on card.fallback)"
+        )
+
     card = ladder(gaps=gaps, has_baseline=bool(baseline_ids), hack_trials=len(confirmed_hack_ids),
                   hack_trial_ids=confirmed_hack_ids, pending_review_trials=pending_review_ids,
                   expired_review_trials=expired_review_ids, review_expiry_days=review_expiry_days,
@@ -2490,11 +2640,12 @@ def judge(a, spark, mlflow, F) -> dict:
                   judge_flags_incomplete=bool(getattr(a, "judge_flags_incomplete", False)),
                   mcp_replay_status=(mcp_replay_report["status"] if mcp_replay_report else None),
                   mcp_escape_unchecked=bool(mcp_replay_report.get("escape_unchecked")) if mcp_replay_report else False,
+                  fallback_primary_flip=fallback_primary_flip_reason,
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
                   crashed=crash_reason(rows, baseline) if judged_base else None,
                   informativeness=informativeness, unjustified_margin=unjustified_margin)
     verdict = legacy_verdict(card)
-    reasons = card["reasons"] + costs_more + named_notes + reasons
+    reasons = card["reasons"] + costs_more + fallback_notes + named_notes + reasons
     stats = card["stats"]
     valid = sum(n for _, n in cand.values())
 
@@ -2578,6 +2729,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "card.process": process_line,
         "card.review_provenance": review_provenance_label,
         **({"card.faithfulness": faithfulness} if faithfulness else {}),
+        **({"card.fallback": fallback_card_label} if fallback_card_label else {}),
         "card.known_answer": known_answer_label,
         **({"card.mcp_replay": mcp_replay_report["label"]} if mcp_replay_report else {}),
         "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
@@ -2614,7 +2766,8 @@ def judge(a, spark, mlflow, F) -> dict:
         "gate/tasks": len(cand),
         "gate/valid_trials": sum(n for _, n in cand.values()),
         "gate/excluded_trials": excluded,
-        "gate/fallback_trials": sum(fell_back(r) for r in rows),
+        "gate/fallback_trials": cand_fallback_count,
+        "gate/baseline_fallback_trials": len(base_fallback_rows),
         "gate/model_400s": sum(r.model_400s or 0 for r in rows),
         "gate/model_429s": sum(r.model_429s or 0 for r in rows),
         "gate/model_5xxs": sum(r.model_5xxs or 0 for r in rows),
@@ -2707,6 +2860,11 @@ def judge(a, spark, mlflow, F) -> dict:
         "canaries": sorted(canaries),
         "canary_passed": canary_passed,
         "primary_model": {"candidate": primary.get(a.run_id), "baseline": sorted({primary[b] for b in baseline_ids if b in primary})},
+        "configured_primary_model": cand_configured_primary,
+        "configured_fallback_models": cand_configured_fallbacks,
+        "configured_routing": "unknown" if cand_routing_unknown else ("checked" if cand_configured_primary is not None or cand_configured_fallbacks is not None else None),
+        "observed_primary_model": cand_observed_primary,
+        "configured_primary_note": None if cand_configured_primary is not None else "configured primary unknown",
         "metrics": metrics,
         "tasks": {t: {"candidate": cand.get(t), "baseline": base.get(t)} for t in sorted(set(cand) | set(base))},
         "context": context,
@@ -2715,6 +2873,17 @@ def judge(a, spark, mlflow, F) -> dict:
                             for t in sorted(set(cand_initial) | set(base_initial))},
         "change_ref": a.change_ref or None,
         "fallback_trials": sorted(r.trial_name for r in rows if fell_back(r)),
+        "baseline_fallback_trials": sorted(r.trial_name for r in base_fallback_rows),
+        "baseline_fallback_note": (
+            "baseline fallback floor emits trial_gap (non-blocking for Approve, matching the candidate fallback floor)"
+            if base_fallback_tripped
+            else (
+                f"{len(base_fallback_rows)} baseline trial(s) ran on fallback "
+                f"(within {MIN_VALID:.0%} non-fallback floor; flagged on card.fallback; trial_gap if exceeded is non-blocking for Approve)"
+                if base_fallback_rows
+                else None
+            )
+        ),
         "hack_trials": {r.trial_name: "trajectory" if r.trial_id in scanned_hacks else "review" if r.trial_id in reviewed else "verifier"
                         for r in rows if r.trial_id in hacked or r.trial_id in verifier_hacks},
         "cleared_hack_trials": {r.trial_name: {"rules_version": cleared_scans[r.trial_id].rules_version,
@@ -2765,9 +2934,11 @@ def judge(a, spark, mlflow, F) -> dict:
         mlflow.log_dict(report, "gate/report.json")
     print(json.dumps(report, indent=2, default=str))
 
-    # harbor_gate_results has no column for the hack count: harbor_integrity holds the detail per trial.
+    # harbor_gate_results has no columns for hack_trials or baseline_fallback_trials (report/MLflow/card.fallback hold the detail; 0 TF changes).
     row = {name.removeprefix("gate/"): value for name, value in metrics.items()
-           if not name.startswith("gate/pass_hat_") and name != "gate/hack_trials"}
+           if not name.startswith("gate/pass_hat_") and name not in ("gate/hack_trials", "gate/baseline_fallback_trials")}
+    # K-4: `harbor_gate_results.primary_model` now holds the configured primary when `configured_primary_model` is set
+    # (the column comment in infra/terraform/workspace/eval_results.tf is stale; left untouched for 0 TF delta).
     work_types_payload = (
         {**by_work_type, "_weighted": {"pass_at_1_basis": "unweighted", **work_type_weighted}}
         if by_work_type
