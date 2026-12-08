@@ -69,7 +69,7 @@ export function isSameOriginApiUrl(input: RequestInfo | URL, origin: string): bo
   if (!raw || !origin) return false;
   try {
     const parsed = new URL(raw, origin);
-    return parsed.origin === origin && parsed.pathname.startsWith('/api/');
+    return parsed.origin === origin && parsed.pathname.toLowerCase().startsWith('/api/');
   } catch {
     return false;
   }

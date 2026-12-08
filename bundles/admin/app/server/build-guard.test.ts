@@ -37,6 +37,28 @@ describe('computeClientBuildId & isBuildGuardRequired', () => {
     }
   });
 
+  it('prefers built client/dist/index.html over source client/index.html when both exist (S2 / G6)', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-build-guard-priority-'));
+    try {
+      const clientDir = path.join(tmp, 'client');
+      const distDir = path.join(clientDir, 'dist');
+      fs.mkdirSync(distDir, { recursive: true });
+      const sourceHtml = '<!doctype html><script type="module" src="/src/main.tsx"></script>';
+      const builtHtml = '<!doctype html><script type="module" src="/assets/index-built999.js"></script>';
+
+      fs.writeFileSync(path.join(clientDir, 'index.html'), sourceHtml, 'utf8');
+      fs.writeFileSync(path.join(distDir, 'index.html'), builtHtml, 'utf8');
+
+      const expectedBuilt = crypto.createHash('sha256').update(Buffer.from(builtHtml, 'utf8')).digest('hex');
+      const sourceHash = crypto.createHash('sha256').update(Buffer.from(sourceHtml, 'utf8')).digest('hex');
+      const actual = computeClientBuildId(tmp);
+      expect(actual).toBe(expectedBuilt);
+      expect(actual).not.toBe(sourceHash);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it('falls back to a non-empty dev build id when no index.html exists', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-build-guard-empty-'));
     try {
@@ -51,6 +73,8 @@ describe('computeClientBuildId & isBuildGuardRequired', () => {
     for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
       expect(isBuildGuardRequired(method, '/api/cc/draft/quick-preview')).toBe(true);
       expect(isBuildGuardRequired(method, '/api/cc/benchmarks/stage-task?x=1')).toBe(true);
+      expect(isBuildGuardRequired(method, '/API/CC/draft/quick-preview')).toBe(true);
+      expect(isBuildGuardRequired(method, '/api/Cc/draft/quick-preview')).toBe(true);
     }
     expect(isBuildGuardRequired('GET', '/api/cc/context')).toBe(false);
     expect(isBuildGuardRequired('GET', '/api/cc/build')).toBe(false);
@@ -58,6 +82,7 @@ describe('computeClientBuildId & isBuildGuardRequired', () => {
     expect(isBuildGuardRequired('OPTIONS', '/api/cc/draft/quick-preview')).toBe(false);
     expect(isBuildGuardRequired('POST', '/api/analytics/query/overview')).toBe(false);
     expect(isBuildGuardRequired('POST', '/api/analytics/query/service_usage_daily_7d')).toBe(false);
+    expect(isBuildGuardRequired('POST', '/API/ANALYTICS/QUERY/overview')).toBe(false);
   });
 });
 
@@ -230,6 +255,33 @@ describe('registerBuildGuard Express HTTP integration', () => {
         nextAction: STALE_CLIENT_NEXT_ACTION,
       });
       expect(writeHandlerCalls).toBe(before);
+    }
+  });
+
+  it('refuses mixed-case /API/CC/* and /api/Cc/* writes without X-CAP-Build with 409 (S1)', async () => {
+    for (const mixedPath of ['/API/CC/draft/quick-preview', '/api/Cc/draft/quick-preview']) {
+      const before = writeHandlerCalls;
+      const missingRes = await fetch(`${baseUrl}${mixedPath}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ok: true }),
+      });
+      expect(missingRes.status).toBe(409);
+      expect(missingRes.headers.get(CAP_BUILD_HEADER)).toBe(BUILD_ID);
+      expect(await missingRes.json()).toEqual({
+        error: STALE_CLIENT_ERROR,
+        nextAction: STALE_CLIENT_NEXT_ACTION,
+      });
+      expect(writeHandlerCalls).toBe(before);
+
+      const matchingRes = await fetch(`${baseUrl}${mixedPath}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', [CAP_BUILD_HEADER]: BUILD_ID },
+        body: JSON.stringify({ ok: true }),
+      });
+      expect(matchingRes.status).toBe(200);
+      expect(matchingRes.headers.get(CAP_BUILD_HEADER)).toBe(BUILD_ID);
+      expect(writeHandlerCalls).toBe(before + 1);
     }
   });
 

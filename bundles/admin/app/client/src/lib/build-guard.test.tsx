@@ -205,6 +205,77 @@ describe('client stale-client build guard & StaleBuildBanner', () => {
     }
   });
 
+  it('waits for pending GET /api/cc/build probe before issuing a write so current tabs never get 409 or flag stale (S3 / G10)', async () => {
+    let resolveProbe: ((res: Response) => void) | null = null;
+    const probePromise = new Promise<Response>((resolve) => {
+      resolveProbe = resolve;
+    });
+    const dispatchedWrites: Array<{ url: string; buildHeader: string | null }> = [];
+
+    const baseFetch: typeof fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url === CAP_BUILD_ENDPOINT) {
+        return probePromise;
+      }
+      const hdrs = input instanceof Request ? input.headers : new Headers(init?.headers);
+      const sentBuild = hdrs.get(CAP_BUILD_HEADER);
+      dispatchedWrites.push({ url, buildHeader: sentBuild });
+
+      if (sentBuild !== 'build-v1') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'cap-admin was updated; reload this page', nextAction: 'Reload' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json', [CAP_BUILD_HEADER]: 'build-v1' },
+          })
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', [CAP_BUILD_HEADER]: 'build-v1' },
+        })
+      );
+    };
+
+    const target = { fetch: baseFetch };
+    const handle = initBuildGuard({
+      origin: 'https://cap-admin.cloud.databricks.com',
+      baseFetch,
+      target,
+    });
+
+    // Issue a POST immediately while GET /api/cc/build is still pending.
+    const writePromise = target.fetch('/api/cc/draft/quick-preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ok: true }),
+    });
+
+    // Yield microtasks: the write must wait for the build probe rather than firing header-less.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(dispatchedWrites).toHaveLength(0);
+
+    // Resolve the startup probe and verify the write carries build-v1, gets 200, and tab stays non-stale.
+    resolveProbe!(
+      new Response(JSON.stringify({ buildId: 'build-v1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', [CAP_BUILD_HEADER]: 'build-v1' },
+      })
+    );
+
+    const writeRes = await writePromise;
+    await handle.ready;
+
+    expect(dispatchedWrites).toEqual([{ url: '/api/cc/draft/quick-preview', buildHeader: 'build-v1' }]);
+    expect(writeRes.status).toBe(200);
+    expect(getBuildGuardState()).toEqual({
+      loadedBuildId: 'build-v1',
+      serverBuildId: 'build-v1',
+      stale: false,
+    });
+  });
+
   it('pins client/src/main.tsx and client/src/App.tsx startup wiring', () => {
     const libDir = path.dirname(fileURLToPath(import.meta.url));
     const mainSrc = fs.readFileSync(path.resolve(libDir, '../main.tsx'), 'utf8');

@@ -37,7 +37,7 @@ export function isBuildGuardRequired(method: string, rawPath: string): boolean {
   const upperMethod = method.toUpperCase();
   if (!WRITE_METHODS.has(upperMethod)) return false;
 
-  const cleanPath = rawPath.split('?')[0] ?? rawPath;
+  const cleanPath = (rawPath.split('?')[0] ?? rawPath).toLowerCase();
   if (cleanPath === '/api/analytics/query' || cleanPath.startsWith('/api/analytics/query/')) {
     return false;
   }
