@@ -15,10 +15,14 @@ work_types:
 # Binomial tail <= 1% per anchor at p = 0.95); any other task that passed all its baseline trials breaks it only when every
 # trial fails. Re-certify listed anchors on 15+ clean baseline trials whenever the model or harness changes.
 anchors: [regex-log, prove-plus-comm, constraints-scheduling]
-# The largest drop in pass rate a change may cause and still read Safe (0.10 = 10 points; Austin's provisional yes, 2026-11-23). Safe
-# needs the 95% interval's low end at or above -0.10. With 10 tasks Claude Code's intervals are about +-6 to 8 points wide, with low
-# ends of -3.6 to -8.2 on the recorded runs, so an unchanged run reads Safe; Codex's one run was +-17 (Inconclusive). A 5-point margin needs about 20 to 25 tasks. Revisit after every
-# 10 calibrated runs (docs/plan.md, M16 Status under #180).
+# The largest drop in pass rate a change may cause and still read Safe (0.10 = 10 points). Safe needs the 95% interval's low end at or
+# above -0.10. At 10 tasks, Inconclusive is a common reading on an unchanged run: treat this starter suite as a breakage and large-drop
+# canary (anchors, harness crashes, trajectory hacks, and large drops), not as a small-shift detector or routine Safe certifier, and
+# note that a Safe verdict with fewer than 5 informative tasks never supports a value claim. In simulations against the shipped gate
+# (defining power as the Better-verdict rate under a true gain; all figures simulated): at n=46 on customer_mix, simulated power is
+# 97.4% for +10 points (even), 87.4% for +15 points (hard_only), and 95.6% for +20 points (mixed_tradeoff), and an end-to-end planned
+# suite at n=36 reaches 92.4% simulated approval rate for a +10-point gain; a +5-point even gain has 53.2% simulated power at n=46 on
+# customer_mix (82.5% on mostly_easy; 30.5% at n=20 on mostly_easy) and reaches 90.0% on customer_mix and 81.8% on live_mix at n=110.
 margin: 0.10
 # The gate's defaults; set here to change them for this suite only.
 max_context_increase: 0.10
