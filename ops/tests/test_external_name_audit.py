@@ -4,14 +4,22 @@ UC securables & SQL warehouse, workspace-readable principals; zero external-netw
 from __future__ import annotations
 
 import json
-import sys
-from pathlib import Path
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "ops"))
-from cap_kit_ops import changes, model_services_overlay  # noqa: E402
+
+@pytest.fixture(scope="module")
+def changes(kit):
+    import cap_kit_ops.changes as _changes
+
+    return _changes
+
+
+@pytest.fixture(scope="module")
+def model_services_overlay(kit):
+    import cap_kit_ops.model_services_overlay as _overlay
+
+    return _overlay
 
 
 def _tree(files: dict[str, str]) -> dict[str, tuple[str, bytes]]:
@@ -36,7 +44,7 @@ def _base_tree() -> dict[str, tuple[str, bytes]]:
     })
 
 
-def test_h13_audit_catches_missing_jihughf_model_and_suggests_databricks_near_match():
+def test_h13_audit_catches_missing_jihughf_model_and_suggests_databricks_near_match(changes, model_services_overlay):
     """Live jihughf example (`system.ai.databricks-claude-fable-5`) and v3 name (`system.ai.claude-opus-5-5`)
     are caught at draft time via Unity Catalog models API, with zero external-network probes."""
     old = _base_tree()
@@ -69,7 +77,7 @@ def test_h13_audit_catches_missing_jihughf_model_and_suggests_databricks_near_ma
     assert not any("existing-devs" in str(q) for _, q in calls)
 
 
-def test_h13_audit_checks_warehouses_uc_securables_and_principals_and_warns_on_403():
+def test_h13_audit_checks_warehouses_uc_securables_and_principals_and_warns_on_403(changes):
     """Changed warehouse_id, trace_table, skills_schema, and added User/Group/SP principals are audited;
     built-in `account users` is skipped; 403 SCIM degrades cleanly to a warning rather than false-blocking."""
     old = _base_tree()
@@ -117,7 +125,7 @@ def test_h13_audit_checks_warehouses_uc_securables_and_principals_and_warns_on_4
     assert all("permission_denied" in w for w in res403["warnings"])
 
 
-def test_h13_crafted_path_traversal_names_refused_with_zero_requests_and_safe_api_get_enforced():
+def test_h13_crafted_path_traversal_names_refused_with_zero_requests_and_safe_api_get_enforced(changes):
     """Security MUST-fix + mutant N4: crafted names carrying '/', '..', '?', or '%2F' are refused before any
     workspace API call is made, and `_safe_api_get` refuses non-`/api/2.` or traversal/query paths."""
     old = _base_tree()
@@ -173,7 +181,7 @@ def test_h13_crafted_path_traversal_names_refused_with_zero_requests_and_safe_ap
     assert seen == ["/api/2.1/unity-catalog/models/system.ai.x"]
 
 
-def test_h13_extract_external_name_refs_ignores_unchanged_and_builtin_principals():
+def test_h13_extract_external_name_refs_ignores_unchanged_and_builtin_principals(changes):
     old = _base_tree()
     refs = changes.extract_external_name_refs(old, old, "prod")
     assert refs == {

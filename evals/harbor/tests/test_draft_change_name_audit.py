@@ -143,14 +143,10 @@ def test_h13_draft_change_edit_inputs_refuses_missing_principal_and_warns_on_sci
 def test_h13_path_safety_n4_and_missing_ops_advisory_fallback(monkeypatch, tmp_path: Path):
     """Covers path-traversal refusal (zero API requests), `_safe_api_get` `/api/2.` prefix check (kills N4),
     and explicit advisory warning when a target release's changes.py predates H13 (eval wheel does not ship ops/)."""
-    import sys
     from types import SimpleNamespace
 
     repo = Path(__file__).resolve().parents[3]
-    ops_dir = str(repo / "ops")
-    if ops_dir not in sys.path:
-        sys.path.insert(0, ops_dir)
-    from cap_kit_ops import changes
+    changes = draft_change._load_verified_changes_module(repo)
 
     # 1. Path safety: crafted '/', '..', '?', '%2F' names are refused with ZERO API requests.
     old = {
