@@ -26,10 +26,12 @@ import { registerGettingStarted } from './getting-started';
 import { registerActionRoutes } from './actions/routes';
 import { registerPartsRoutes } from './parts';
 import { registerReviewRoutes } from './review';
+import { computeClientBuildId, registerBuildGuard } from './build-guard';
 import { StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
 import { MAX_TASK_JSON_BODY, StagedTaskStore, registerTaskStagingRoutes } from './tasks-staging';
 
 const env = kitEnv();
+const clientBuildId = computeClientBuildId();
 
 // Read-only: every route is a GET against a Databricks GET endpoint. The execution context's client is the signed-in admin's inside
 // appkit.asUser(req).run(), and the app's service principal outside it. (The root export getWorkspaceClient is Lakebase's, AppKit 0.84.0.)
@@ -107,6 +109,7 @@ createApp({
     };
 
     appkit.server.extend((app) => {
+      registerBuildGuard(app, clientBuildId);
       app.get('/api/cc/context', (req, res) => {
         res.json({ ...env, user: req.header('x-forwarded-email') ?? null });
       });

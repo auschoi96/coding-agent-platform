@@ -18,6 +18,12 @@ import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[3]
+HARBOR_DIR = REPO / "evals" / "harbor"
+if str(HARBOR_DIR) not in sys.path:
+    sys.path.insert(0, str(HARBOR_DIR))
+
+import cap_kit_evals  # noqa: E402
+
 EVALS_BUNDLE_DIR = REPO / "bundles" / "evals"
 EVALS_RESOURCES_DIR = EVALS_BUNDLE_DIR / "resources"
 
@@ -114,9 +120,7 @@ def _substitute(raw: str, job_params: dict[str, str], bundle_vars: dict[str, str
         lambda m: bundle_vars.get(m.group(1), f"VAR_{m.group(1)}"),
         text,
     )
-    if text == "@kit" or text.startswith("@kit/"):
-        text = str(REPO) + text[len("@kit"):]
-    return text
+    return cap_kit_evals.expand(text, REPO)
 
 
 def _collect_wheel_tasks() -> list[tuple[str, str, list[str]]]:
@@ -202,3 +206,22 @@ def test_job_wheel_task_default_argv_parses_cleanly(job_name: str, task_key: str
         f"{job_name}.{task_key} ({argv[0]}) failed default-argv parse (rc={proc.returncode}):\n"
         f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
     )
+
+
+def test_substitute_delegates_to_real_cap_kit_evals_expand(monkeypatch: pytest.MonkeyPatch):
+    """_substitute must call cap_kit_evals.expand directly so argv smoke cannot drift from wheel startup."""
+    assert _substitute("@kit", {}, {}) == str(REPO)
+    assert _substitute("@kit/evals/harbor", {}, {}) == str(REPO / "evals" / "harbor")
+    assert _substitute("--x=@kit/evals/harbor", {}, {}) == "--x=@kit/evals/harbor"
+    assert _substitute("--x={{job.parameters.p}}", {"p": "@kit/evals/harbor"}, {}) == "--x=@kit/evals/harbor"
+    assert _substitute("{{job.parameters.p}}", {"p": "@kit/evals/harbor"}, {}) == str(REPO / "evals" / "harbor")
+
+    seen: list[tuple[str, Path]] = []
+
+    def _spy_expand(arg: str, root: Path) -> str:
+        seen.append((arg, root))
+        return f"SPY:{arg}"
+
+    monkeypatch.setattr(cap_kit_evals, "expand", _spy_expand)
+    assert _substitute("--x=@kit/evals/harbor", {}, {}) == "SPY:--x=@kit/evals/harbor"
+    assert seen == [("--x=@kit/evals/harbor", REPO)]

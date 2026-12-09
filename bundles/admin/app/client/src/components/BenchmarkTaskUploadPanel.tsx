@@ -226,6 +226,10 @@ export function BenchmarkTaskUploadPanel() {
     return activeEnvSuiteName !== null && effectiveSuiteName === activeEnvSuiteName;
   }, [suitesRes, activeEnvSuiteName, effectiveSuiteName]);
 
+  const hasSessionProof = Boolean(
+    staged && proveRun && proveRun.stagingId === staged.stagingId && proveRun.summary?.proofPassed === true
+  );
+
   const generalSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'general'), [suitesRes]);
   const targetedSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'targeted'), [suitesRes]);
   const shippedSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'shipped'), [suitesRes]);
@@ -319,9 +323,6 @@ export function BenchmarkTaskUploadPanel() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-    const hasSessionProof = Boolean(
-      proveRun && proveRun.stagingId === staged.stagingId && proveRun.summary?.proofPassed === true
-    );
     await requestQuickPreview({
       kind: 'draft_benchmark_task',
       changeId: changeId.trim() || defaultTaskChangeId('chg-task', taskSlug),
@@ -778,9 +779,19 @@ export function BenchmarkTaskUploadPanel() {
                       type="text"
                       value={margin}
                       onChange={(e) => setMargin(e.target.value)}
-                      disabled={destinationMode === 'standalone'}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                      disabled={destinationMode === 'standalone' || !hasSessionProof}
+                      aria-describedby={!hasSessionProof ? 'byob-margin-unproven-hint' : undefined}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8 disabled:opacity-60 disabled:cursor-not-allowed"
                     />
+                    {!hasSessionProof && (
+                      <p
+                        id="byob-margin-unproven-hint"
+                        data-testid="byob-margin-unproven-hint"
+                        className="text-[11px] text-muted-foreground leading-snug"
+                      >
+                        Unproven tasks join a suite as non-gating diagnostics; prove the task to set a gating margin.
+                      </p>
+                    )}
                   </div>
                   <div className="space-y-1">
                     <label htmlFor="byob-note" className="text-xs font-medium text-foreground">
