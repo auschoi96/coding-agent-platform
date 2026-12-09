@@ -92,6 +92,7 @@ import {
 } from './external-name-audit';
 import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confirm';
 import { StagedSkillStore, cleanupStagedSkillFilesObo, type StagedSkillRecord } from './skills-staging';
+import { makeDefaultOboVolumeReader, type TaskVolumeReader } from './benchmarks';
 import { StagedTaskStore, TASK_SAFE_ID_RE, parseActiveEvalSuiteFromKitYaml } from './tasks-staging';
 import {
   SKILL_ROLLOUT_CAVEATS,
@@ -2692,6 +2693,7 @@ export async function prepareDraftBenchmarkTask(opts: {
   apiCall: ApiCall;
   runSql: SqlRunner;
   stagedTaskStore: StagedTaskStore;
+  volumeReader?: TaskVolumeReader;
   callerUserId: string;
   changeId: unknown;
   stagingId: unknown;
@@ -2723,7 +2725,11 @@ export async function prepareDraftBenchmarkTask(opts: {
       'Upload a UTF-8 text-only Harbor task folder or .zip archive before drafting.'
     );
   }
-  const lookup = opts.stagedTaskStore.getForUser(opts.stagingId.trim(), opts.callerUserId);
+  const lookup = await opts.stagedTaskStore.getOrRehydrateForUser(
+    opts.stagingId.trim(),
+    opts.callerUserId,
+    opts.volumeReader ? { catalog: opts.catalog, target: opts.target, reader: opts.volumeReader } : undefined
+  );
   if (!lookup.ok) {
     throw new DraftRefused(
       lookup.error,
@@ -2918,6 +2924,7 @@ export async function prepareDraftBenchmarkTaskBatch(opts: {
   apiCall: ApiCall;
   runSql: SqlRunner;
   stagedTaskStore: StagedTaskStore;
+  volumeReader?: TaskVolumeReader;
   callerUserId: string;
   changeId: unknown;
   tasks: unknown;
@@ -2979,7 +2986,11 @@ export async function prepareDraftBenchmarkTaskBatch(opts: {
         'Upload and stage every task in the batch before drafting.'
       );
     }
-    const lookup = opts.stagedTaskStore.getForUser(item.stagingId.trim(), opts.callerUserId);
+    const lookup = await opts.stagedTaskStore.getOrRehydrateForUser(
+      item.stagingId.trim(),
+      opts.callerUserId,
+      opts.volumeReader ? { catalog: opts.catalog, target: opts.target, reader: opts.volumeReader } : undefined
+    );
     if (!lookup.ok) {
       throw new DraftRefused(
         `tasks[${i}]: ${lookup.error}`,
@@ -6027,6 +6038,7 @@ export interface DraftRoutesDeps {
   draftConfirmStore?: DraftConfirmStore;
   stagedSkillStore?: StagedSkillStore;
   stagedTaskStore?: StagedTaskStore;
+  taskVolumeReader?: TaskVolumeReader;
   releasePaths?: readonly string[];
   apiCall?: ApiCall;
   spApiCall?: ApiCall;
@@ -6672,6 +6684,7 @@ export function registerDraftRoutes(
       }
 
       if (kind === 'draft_benchmark_task') {
+        const taskVolumeReader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
         const prepared = Array.isArray(body.tasks)
           ? await prepareDraftBenchmarkTaskBatch({
               catalog: env.catalog,
@@ -6680,6 +6693,7 @@ export function registerDraftRoutes(
               apiCall: oboApiCall,
               runSql: oboRunSql,
               stagedTaskStore,
+              volumeReader: taskVolumeReader,
               callerUserId: oboUser,
               changeId: body.changeId,
               tasks: body.tasks,
@@ -6692,6 +6706,7 @@ export function registerDraftRoutes(
               apiCall: oboApiCall,
               runSql: oboRunSql,
               stagedTaskStore,
+              volumeReader: taskVolumeReader,
               callerUserId: oboUser,
               changeId: body.changeId,
               stagingId: body.stagingId,
@@ -7279,9 +7294,9 @@ export function registerDraftRoutes(
             console.warn(`[draft] best-effort staged skill cleanup failed for ${runId}: ${errorMessage(e)}`);
           }
         }
-        const pendingTaskCleanup = stagedTaskStore.takeRunCleanup(runId, oboUserId);
-        if (pendingTaskCleanup) {
-          stagedTaskStore.deleteForUser(pendingTaskCleanup.stagingId, oboUserId);
+        const pendingTaskCleanups = stagedTaskStore.takeRunCleanup(runId, oboUserId);
+        for (const item of pendingTaskCleanups) {
+          stagedTaskStore.deleteForUser(item.stagingId, oboUserId);
         }
       }
 

@@ -1708,4 +1708,326 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       dom.cleanup();
     }
   });
+
+  it('loads 13 volume-staged folders across reloads, dedupes duplicates to 9 unique proven targets (newest passing proof), and lets a 3-item batch set 3 distinct work types', async () => {
+    const previewBodies: Array<Record<string, unknown>> = [];
+
+    // 13 staged folders on volume: 4 copies of access-auditor (2 unproven, 2 proven at t=100 & t=200),
+    // 2 copies of migration-validator (1 unproven, 1 proven at t=150), plus 7 single-copy proven tasks = 9 unique proven targets.
+    const volumeTasks = [
+      {
+        stagingId: 'stg-aa-unproven-1',
+        suggestedRepo: 'custom',
+        suggestedSlug: 'access-auditor',
+        taskName: 'custom/access-auditor',
+        stagedAt: '2026-12-09T07:00:00Z',
+        taskChecksum: null,
+        fileCount: null,
+        totalBytes: null,
+        hasMetricsJson: null,
+        usesFromSessionTemplate: null,
+      },
+      {
+        stagingId: 'stg-aa-unproven-2',
+        suggestedRepo: 'custom',
+        suggestedSlug: 'access-auditor',
+        taskName: 'custom/access-auditor',
+        stagedAt: '2026-12-09T07:05:00Z',
+        taskChecksum: null,
+        fileCount: null,
+        totalBytes: null,
+        hasMetricsJson: null,
+        usesFromSessionTemplate: null,
+      },
+      {
+        stagingId: 'stg-aa-proven-old',
+        suggestedRepo: 'custom',
+        suggestedSlug: 'access-auditor',
+        taskName: 'custom/access-auditor',
+        stagedAt: '2026-12-09T07:10:00Z',
+        taskChecksum: null,
+        fileCount: null,
+        totalBytes: null,
+        hasMetricsJson: null,
+        usesFromSessionTemplate: null,
+      },
+      {
+        stagingId: 'stg-aa-proven-new',
+        suggestedRepo: 'custom',
+        suggestedSlug: 'access-auditor',
+        taskName: 'custom/access-auditor',
+        stagedAt: '2026-12-09T07:20:00Z',
+        taskChecksum: null,
+        fileCount: null,
+        totalBytes: null,
+        hasMetricsJson: null,
+        usesFromSessionTemplate: null,
+      },
+      {
+        stagingId: 'stg-mv-unproven-1',
+        suggestedRepo: 'custom',
+        suggestedSlug: 'migration-validator',
+        taskName: 'custom/migration-validator',
+        stagedAt: '2026-12-09T07:12:00Z',
+        taskChecksum: null,
+        fileCount: null,
+        totalBytes: null,
+        hasMetricsJson: null,
+        usesFromSessionTemplate: null,
+      },
+      {
+        stagingId: 'stg-mv-proven-1',
+        suggestedRepo: 'custom',
+        suggestedSlug: 'migration-validator',
+        taskName: 'custom/migration-validator',
+        stagedAt: '2026-12-09T07:15:00Z',
+        taskChecksum: null,
+        fileCount: null,
+        totalBytes: null,
+        hasMetricsJson: null,
+        usesFromSessionTemplate: null,
+      },
+      ...[
+        'lineage-tracer',
+        'schema-drifter',
+        'policy-checker',
+        'budget-guard',
+        'cost-optimizer',
+        'query-rewriter',
+        'incident-triager',
+      ].map((slug, idx) => ({
+        stagingId: `stg-uniq-${idx + 1}`,
+        suggestedRepo: 'custom',
+        suggestedSlug: slug,
+        taskName: `custom/${slug}`,
+        stagedAt: `2026-12-09T08:0${idx}:00Z`,
+        taskChecksum: null,
+        fileCount: null,
+        totalBytes: null,
+        hasMetricsJson: null,
+        usesFromSessionTemplate: null,
+      })),
+    ];
+
+    const proofRuns = [
+      {
+        run: 9001,
+        proofId: 'proof-aa-old',
+        taskSlug: 'access-auditor',
+        stagingId: 'stg-aa-proven-old',
+        state: 'TERMINATED',
+        result: 'SUCCESS',
+        proofPassed: true,
+        url: null,
+        startedAt: 1700000100000,
+      },
+      {
+        run: 9002,
+        proofId: 'proof-aa-new',
+        taskSlug: 'access-auditor',
+        stagingId: 'stg-aa-proven-new',
+        state: 'TERMINATED',
+        result: 'SUCCESS',
+        proofPassed: true,
+        url: null,
+        startedAt: 1700000200000,
+      },
+      {
+        run: 9003,
+        proofId: 'proof-mv-1',
+        taskSlug: 'migration-validator',
+        stagingId: 'stg-mv-proven-1',
+        state: 'TERMINATED',
+        result: 'SUCCESS',
+        proofPassed: true,
+        url: null,
+        startedAt: 1700000150000,
+      },
+      ...[
+        'lineage-tracer',
+        'schema-drifter',
+        'policy-checker',
+        'budget-guard',
+        'cost-optimizer',
+        'query-rewriter',
+        'incident-triager',
+      ].map((slug, idx) => ({
+        run: 9010 + idx,
+        proofId: `proof-uniq-${idx + 1}`,
+        taskSlug: slug,
+        stagingId: `stg-uniq-${idx + 1}`,
+        state: 'TERMINATED',
+        result: 'SUCCESS',
+        proofPassed: true,
+        url: null,
+        startedAt: 1700000300000 + idx * 1000,
+      })),
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/staged') {
+          return Promise.resolve(new Response(JSON.stringify({ tasks: volumeTasks, problem: null }), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/proof-runs') {
+          return Promise.resolve(new Response(JSON.stringify({ runs: proofRuns }), { status: 200 }));
+        }
+        if (url === '/api/cc/draft/quick-preview') {
+          if (typeof init?.body === 'string') {
+            previewBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                proposalToken: 'tok-vol-batch',
+                changeId: 'chg-vol-batch-1',
+                action: 'draft_benchmark_task',
+                summary: 'Volume batch preview ok',
+                diffLines: [],
+                caveats: [],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    type DomNode = {
+      tagName?: string;
+      childNodes?: unknown[];
+      textContent?: string | null;
+      getAttribute?: (k: string) => string | null;
+    };
+    const findElement = (predicate: (n: DomNode) => boolean): DomNode | null => {
+      const stack: DomNode[] = [dom.container];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        if (predicate(cur)) return cur;
+        if (Array.isArray(cur.childNodes)) {
+          for (const child of cur.childNodes) {
+            if (child && typeof child === 'object') stack.push(child as DomNode);
+          }
+        }
+      }
+      return null;
+    };
+    const getProps = (el: DomNode | null) => {
+      if (!el) return undefined;
+      const propsKey = Object.keys(el as object).find((k) => k.startsWith('__reactProps$'));
+      return (propsKey ? Object.getOwnPropertyDescriptor(el as object, propsKey)?.value : undefined) as
+        | { disabled?: boolean; onChange?: (e: unknown) => unknown; value?: string; checked?: boolean }
+        | undefined;
+    };
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const openUploadBtn = [...capturedButtons].reverse().find((b) => b.testId === 'open-upload-task-dialog');
+      await act(async () => {
+        openUploadBtn!.onClick!();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Heading no longer says "in this session"
+      const stagedPanel = findElement((n) => n.getAttribute?.('data-testid') === 'recent-staged-tasks');
+      expect(stagedPanel).not.toBeNull();
+      expect(stagedPanel?.textContent ?? '').toContain('Staged tasks (9)');
+      expect((stagedPanel?.textContent ?? '').toLowerCase()).not.toContain('in this session');
+
+      // Duplicate unproven/older copies of access-auditor and migration-validator are hidden; newest passing proof wins
+      expect(findElement((n) => n.getAttribute?.('data-testid') === 'recent-staged-row-stg-aa-unproven-1')).toBeNull();
+      expect(findElement((n) => n.getAttribute?.('data-testid') === 'recent-staged-row-stg-aa-proven-old')).toBeNull();
+      expect(findElement((n) => n.getAttribute?.('data-testid') === 'recent-staged-row-stg-mv-unproven-1')).toBeNull();
+      expect(findElement((n) => n.getAttribute?.('data-testid') === 'batch-select-stg-aa-proven-new')).not.toBeNull();
+
+      // 1) Click "Select all proven (9)" and preview -> 1 batch payload with 9 unique targets
+      const selectAllBtn = [...capturedButtons].reverse().find((b) => b.testId === 'select-all-proven-btn');
+      expect(selectAllBtn).toBeDefined();
+      act(() => {
+        selectAllBtn!.onClick!();
+      });
+      const batchPreviewBtn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-batch-adopt-btn');
+      await act(async () => {
+        await batchPreviewBtn!.onClick!();
+      });
+      expect(previewBodies).toHaveLength(1);
+      const nineTasks = previewBodies[0]?.tasks as Array<{
+        stagingId: string;
+        taskRepo: string;
+        taskSlug: string;
+        proofId?: string;
+        workType?: string;
+      }>;
+      expect(nineTasks).toHaveLength(9);
+      expect(new Set(nineTasks.map((t) => `${t.taskRepo}/${t.taskSlug}`)).size).toBe(9);
+      const aaItem = nineTasks.find((t) => t.taskSlug === 'access-auditor');
+      expect(aaItem).toMatchObject({ stagingId: 'stg-aa-proven-new', proofId: 'proof-aa-new' });
+
+      // 2) Clear, check 3 tasks, and set 3 DISTINCT work types via per-row selects
+      const clearBtn = [...capturedButtons].reverse().find((b) => b.testId === 'clear-batch-select-btn');
+      act(() => {
+        clearBtn!.onClick!();
+      });
+      const threeSids = ['stg-aa-proven-new', 'stg-mv-proven-1', 'stg-uniq-1'];
+      for (const sid of threeSids) {
+        const cb = findElement((n) => n.getAttribute?.('data-testid') === `batch-select-${sid}`);
+        act(() => {
+          getProps(cb)?.onChange?.({ target: { checked: true } });
+        });
+      }
+      // Each checked row has a work-type select defaulting to 'general'
+      const sel1 = findElement((n) => n.getAttribute?.('data-testid') === 'batch-work-type-stg-aa-proven-new');
+      const sel2 = findElement((n) => n.getAttribute?.('data-testid') === 'batch-work-type-stg-mv-proven-1');
+      const sel3 = findElement((n) => n.getAttribute?.('data-testid') === 'batch-work-type-stg-uniq-1');
+      expect(sel1).not.toBeNull();
+      expect(sel2).not.toBeNull();
+      expect(sel3).not.toBeNull();
+      expect(getProps(sel1)?.value).toBe('general');
+
+      act(() => {
+        getProps(sel1)?.onChange?.({ target: { value: 'security-and-access' } });
+        getProps(sel2)?.onChange?.({ target: { value: 'migrations-and-ops' } });
+        getProps(sel3)?.onChange?.({ target: { value: 'data-and-science' } });
+      });
+
+      const preview3Btn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-batch-adopt-btn');
+      await act(async () => {
+        await preview3Btn!.onClick!();
+      });
+      expect(previewBodies).toHaveLength(2);
+      const threeTasks = previewBodies[1]?.tasks as Array<{ stagingId: string; workType?: string }>;
+      expect(threeTasks).toHaveLength(3);
+      const wtBySid: Record<string, string | undefined> = Object.fromEntries(
+        threeTasks.map((t) => [t.stagingId, t.workType])
+      );
+      expect(wtBySid).toEqual({
+        'stg-aa-proven-new': 'security-and-access',
+        'stg-mv-proven-1': 'migrations-and-ops',
+        'stg-uniq-1': 'data-and-science',
+      });
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
 });

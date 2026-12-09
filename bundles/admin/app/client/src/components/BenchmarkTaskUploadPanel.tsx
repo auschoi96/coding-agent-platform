@@ -34,6 +34,12 @@ import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { ExternalLink, Failed, Loading, Nothing, Panel, RunningNote, StatusBadge } from '@/components/ui';
 import { formatDiffValue, safeRelativeChangeUrl } from '@/lib/assistant';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
+import {
+  buildWorkTypeOptions,
+  dedupeStagedEntriesForDisplay,
+  mergeStagedEntries,
+  type StagedTaskEntry,
+} from '@/lib/staged-tasks';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
 import {
   BENCHMARK_SAFE_ID_RE,
@@ -42,7 +48,9 @@ import {
   type BenchmarkSuitesResponse,
   type CustomTaskEntry,
   type ParsedGenerateSummary,
+  type StagedBenchmarkTaskListItem,
   type StagedBenchmarkTaskSummary,
+  type StagedBenchmarkTasksResponse,
   type UploadedProofRunSummary,
   type UploadedProofRunsResponse,
 } from '../../../shared/benchmark-types';
@@ -71,11 +79,7 @@ interface ActiveProofRun {
   error: string | null;
 }
 
-interface RecentStagedEntry {
-  staged: StagedBenchmarkTaskSummary;
-  taskRepo: string;
-  taskSlug: string;
-}
+type RecentStagedEntry = StagedTaskEntry;
 
 type SuiteDestinationMode = 'general' | 'targeted' | 'standalone';
 
@@ -132,6 +136,8 @@ export function BenchmarkTaskUploadPanel() {
   const [stageError, setStageError] = useState<{ error: string; nextAction: string | null } | null>(null);
   const [staged, setStaged] = useState<StagedBenchmarkTaskSummary | null>(null);
   const [recentStaged, setRecentStaged] = useState<RecentStagedEntry[]>([]);
+  const [volumeStaged, setVolumeStaged] = useState<StagedBenchmarkTaskListItem[]>([]);
+  const [stagedLoading, setStagedLoading] = useState(false);
 
   const [taskRepo, setTaskRepo] = useState('custom');
   const [taskSlug, setTaskSlug] = useState('');
@@ -140,6 +146,8 @@ export function BenchmarkTaskUploadPanel() {
   const [generalSuiteName, setGeneralSuiteName] = useState('own-work');
   const [targetedSuiteName, setTargetedSuiteName] = useState('');
   const [workType, setWorkType] = useState('general');
+  const [batchWorkTypeByStagingId, setBatchWorkTypeByStagingId] = useState<Record<string, string>>({});
+  const [customBatchWorkTypeIds, setCustomBatchWorkTypeIds] = useState<Record<string, boolean>>({});
   const [margin, setMargin] = useState('0.10');
   const [marginRationale, setMarginRationale] = useState('');
   const [manualProofId, setManualProofId] = useState('');
@@ -206,16 +214,32 @@ export function BenchmarkTaskUploadPanel() {
     }
   }, []);
 
+  const loadStagedTasks = useCallback(async () => {
+    setStagedLoading(true);
+    try {
+      const r = await fetch('/api/cc/benchmarks/staged');
+      const raw = (await r.json().catch(() => null)) as StagedBenchmarkTasksResponse | null;
+      if (!r.ok || !raw || !Array.isArray(raw.tasks)) return;
+      setVolumeStaged(raw.tasks);
+    } catch {
+      // Best-effort sync; keep in-session entries if unavailable.
+    } finally {
+      setStagedLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     void loadSuites();
     void loadProofRuns();
-  }, [loadSuites, loadProofRuns]);
+    void loadStagedTasks();
+  }, [loadSuites, loadProofRuns, loadStagedTasks]);
 
   useEffect(() => {
     if (uploadDialogOpen) {
       void loadProofRuns();
+      void loadStagedTasks();
     }
-  }, [uploadDialogOpen, loadProofRuns]);
+  }, [uploadDialogOpen, loadProofRuns, loadStagedTasks]);
 
   useEffect(() => {
     if (!proveRun || !ACTIVE_PROOF_STATES.has(proveRun.state)) return;
@@ -289,17 +313,34 @@ export function BenchmarkTaskUploadPanel() {
     return null;
   }, [trimmedMarginRationale]);
 
-  const resolvePassingProofIdForEntry = useCallback(
-    (sid: string): string | null => {
+  const resolvePassingProofForEntry = useCallback(
+    (sid: string): { proofId: string; startedAt: number } | null => {
       const savedManual = (manualProofIdByStagingId[sid] ?? '').trim();
-      if (savedManual && BENCHMARK_SAFE_ID_RE.test(savedManual)) return savedManual;
+      if (savedManual && BENCHMARK_SAFE_ID_RE.test(savedManual)) {
+        return { proofId: savedManual, startedAt: Number.MAX_SAFE_INTEGER };
+      }
       const sProof = proveRun?.stagingId === sid ? proveRun : (sessionProofsByStagingId[sid] ?? null);
-      if (sProof && sProof.summary?.proofPassed === true) return sProof.proofId;
-      const srvProof = recentProofRuns.find((r) => r.stagingId === sid && r.proofPassed === true);
-      if (srvProof) return srvProof.proofId;
+      if (sProof && sProof.summary?.proofPassed === true) {
+        return { proofId: sProof.proofId, startedAt: Number.MAX_SAFE_INTEGER - 1 };
+      }
+      let newest: UploadedProofRunSummary | null = null;
+      for (const r of recentProofRuns) {
+        if (r.stagingId !== sid || r.proofPassed !== true) continue;
+        if (!newest || (r.startedAt ?? 0) > (newest.startedAt ?? 0)) {
+          newest = r;
+        }
+      }
+      if (newest) {
+        return { proofId: newest.proofId, startedAt: newest.startedAt ?? 0 };
+      }
       return null;
     },
     [manualProofIdByStagingId, proveRun, sessionProofsByStagingId, recentProofRuns]
+  );
+
+  const resolvePassingProofIdForEntry = useCallback(
+    (sid: string): string | null => resolvePassingProofForEntry(sid)?.proofId ?? null,
+    [resolvePassingProofForEntry]
   );
 
   const activeSessionProof = useMemo(() => {
@@ -311,7 +352,14 @@ export function BenchmarkTaskUploadPanel() {
 
   const matchedServerProof = useMemo(() => {
     if (!staged) return null;
-    return recentProofRuns.find((r) => r.stagingId === staged.stagingId && r.proofPassed === true) ?? null;
+    let newest: UploadedProofRunSummary | null = null;
+    for (const r of recentProofRuns) {
+      if (r.stagingId !== staged.stagingId || r.proofPassed !== true) continue;
+      if (!newest || (r.startedAt ?? 0) > (newest.startedAt ?? 0)) {
+        newest = r;
+      }
+    }
+    return newest;
   }, [staged, recentProofRuns]);
 
   const effectiveProofId = useMemo(() => {
@@ -325,18 +373,27 @@ export function BenchmarkTaskUploadPanel() {
 
   const hasValidProof = Boolean(effectiveProofId) && !proofIdError;
 
+  const allStagedEntries = useMemo(() => mergeStagedEntries(recentStaged, volumeStaged), [recentStaged, volumeStaged]);
+
+  const displayedStagedEntries = useMemo(
+    () =>
+      dedupeStagedEntriesForDisplay({
+        entries: allStagedEntries,
+        resolvePassingProof: resolvePassingProofForEntry,
+        activeStagingId: staged?.stagingId ?? null,
+      }),
+    [allStagedEntries, resolvePassingProofForEntry, staged?.stagingId]
+  );
+
   const provenStagedEntries = useMemo(
-    () => recentStaged.filter((entry) => resolvePassingProofIdForEntry(entry.staged.stagingId) !== null),
-    [recentStaged, resolvePassingProofIdForEntry]
+    () => displayedStagedEntries.filter((d) => d.canSelectForBatch && d.passingProofId !== null),
+    [displayedStagedEntries]
   );
 
   const selectedBatchEntries = useMemo(() => {
     const selectedSet = new Set(selectedBatchIds);
-    return recentStaged.filter(
-      (entry) =>
-        selectedSet.has(entry.staged.stagingId) && resolvePassingProofIdForEntry(entry.staged.stagingId) !== null
-    );
-  }, [recentStaged, selectedBatchIds, resolvePassingProofIdForEntry]);
+    return provenStagedEntries.filter((d) => selectedSet.has(d.entry.staged.stagingId)).map((d) => d.entry);
+  }, [provenStagedEntries, selectedBatchIds]);
 
   const generalSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'general'), [suitesRes]);
   const targetedSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'targeted'), [suitesRes]);
@@ -474,6 +531,7 @@ export function BenchmarkTaskUploadPanel() {
       const sid = entry.staged.stagingId;
       const proofId = resolvePassingProofIdForEntry(sid);
       const isCurrent = staged?.stagingId === sid;
+      const rowWorkType = (batchWorkTypeByStagingId[sid] ?? workType).trim() || 'general';
       return {
         stagingId: sid,
         taskRepo: isCurrent ? taskRepo.trim() || entry.taskRepo : entry.taskRepo,
@@ -483,7 +541,7 @@ export function BenchmarkTaskUploadPanel() {
         ...(effectiveSuiteName
           ? {
               suiteName: effectiveSuiteName,
-              workType: workType.trim() || 'general',
+              workType: rowWorkType,
               ...(proofId ? { margin: Number(margin) || 0.1 } : {}),
               ...(trimmedMarginRationale ? { marginRationale: trimmedMarginRationale } : {}),
             }
@@ -831,15 +889,15 @@ export function BenchmarkTaskUploadPanel() {
               </div>
             )}
 
-            {recentStaged.length > 0 && (
+            {displayedStagedEntries.length > 0 && (
               <div
                 className="rounded-md border border-border/80 bg-muted/15 p-3 space-y-2 text-xs"
                 data-testid="recent-staged-tasks"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="font-semibold text-foreground">
-                    Staged in this session ({recentStaged.length}) — select any task to preview/prove, or check 2+
-                    proven tasks to adopt together
+                    Staged tasks ({displayedStagedEntries.length}){stagedLoading ? ' · syncing…' : ''} — select any task
+                    to preview/prove, or check 2+ proven tasks to adopt together
                   </div>
                   {provenStagedEntries.length >= 2 && (
                     <div className="flex flex-wrap items-center gap-1.5" data-testid="batch-adopt-bar">
@@ -850,14 +908,20 @@ export function BenchmarkTaskUploadPanel() {
                         data-testid="select-all-proven-btn"
                         onClick={() =>
                           setSelectedBatchIds(
-                            provenStagedEntries.slice(0, MAX_BATCH_IMPORT_TASKS).map((e) => e.staged.stagingId)
+                            provenStagedEntries.slice(0, MAX_BATCH_IMPORT_TASKS).map((d) => d.entry.staged.stagingId)
                           )
                         }
                       >
                         Select all proven ({provenStagedEntries.length})
                       </Button>
                       {selectedBatchEntries.length > 0 && (
-                        <Button type="button" size="sm" variant="ghost" onClick={() => setSelectedBatchIds([])}>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          data-testid="clear-batch-select-btn"
+                          onClick={() => setSelectedBatchIds([])}
+                        >
                           Clear
                         </Button>
                       )}
@@ -879,14 +943,21 @@ export function BenchmarkTaskUploadPanel() {
                   )}
                 </div>
                 <div className="space-y-1.5">
-                  {recentStaged.map((entry) => {
+                  {displayedStagedEntries.map((item) => {
+                    const entry = item.entry;
                     const sid = entry.staged.stagingId;
                     const isSelected = staged?.stagingId === sid;
                     const sProof = proveRun?.stagingId === sid ? proveRun : (sessionProofsByStagingId[sid] ?? null);
                     const srvProof = recentProofRuns.find((r) => r.stagingId === sid) ?? null;
-                    const passingProofId = resolvePassingProofIdForEntry(sid);
+                    const passingProofId = item.passingProofId;
                     const displayProofId = passingProofId ?? sProof?.proofId ?? srvProof?.proofId ?? null;
-                    const checkedForBatch = selectedBatchIds.includes(sid) && passingProofId !== null;
+                    const checkedForBatch = selectedBatchIds.includes(sid) && item.canSelectForBatch;
+                    const rowWorkTypeValue = batchWorkTypeByStagingId[sid] ?? (workType.trim() || 'general');
+                    const workTypeOptions = buildWorkTypeOptions({
+                      sharedWorkType: workType.trim() || 'general',
+                      currentRowWorkType: batchWorkTypeByStagingId[sid],
+                    });
+                    const isCustomRowWorkType = Boolean(customBatchWorkTypeIds[sid]);
                     const statusLabel =
                       passingProofId !== null
                         ? 'Proof passed'
@@ -913,14 +984,14 @@ export function BenchmarkTaskUploadPanel() {
                           isSelected ? 'border-primary/50 bg-primary/5' : 'border-border/60 bg-background'
                         }`}
                       >
-                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
                           <input
                             type="checkbox"
                             data-testid={`batch-select-${sid}`}
                             aria-label={`Select ${entry.taskSlug} for batch adopt`}
-                            disabled={passingProofId === null}
+                            disabled={!item.canSelectForBatch}
                             title={
-                              passingProofId === null
+                              !item.canSelectForBatch
                                 ? 'Prove this task (or link a passing Proof ID) to include in a batch change set'
                                 : `Include ${entry.taskSlug} in batch change set`
                             }
@@ -942,6 +1013,55 @@ export function BenchmarkTaskUploadPanel() {
                             <span className="font-mono text-[11px] text-muted-foreground">proof: {displayProofId}</span>
                           )}
                           <StatusBadge tone={statusTone}>{statusLabel}</StatusBadge>
+                          {item.hiddenDuplicateCount > 0 && (
+                            <span data-testid={`deduped-copies-${sid}`} className="text-[11px] text-muted-foreground">
+                              (newest passing proof; {item.hiddenDuplicateCount} older/unproven{' '}
+                              {item.hiddenDuplicateCount === 1 ? 'copy' : 'copies'} hidden)
+                            </span>
+                          )}
+                          {checkedForBatch && destinationMode !== 'standalone' && (
+                            <div className="flex items-center gap-1.5">
+                              <select
+                                data-testid={`batch-work-type-${sid}`}
+                                aria-label={`Work type for ${entry.taskSlug}`}
+                                value={isCustomRowWorkType ? '__custom__' : rowWorkTypeValue}
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  if (nextVal === '__custom__') {
+                                    setCustomBatchWorkTypeIds((prev) => ({ ...prev, [sid]: true }));
+                                    setBatchWorkTypeByStagingId((prev) => ({
+                                      ...prev,
+                                      [sid]: prev[sid] ?? (workType.trim() || 'general'),
+                                    }));
+                                  } else {
+                                    setCustomBatchWorkTypeIds((prev) => ({ ...prev, [sid]: false }));
+                                    setBatchWorkTypeByStagingId((prev) => ({ ...prev, [sid]: nextVal }));
+                                  }
+                                }}
+                                className="rounded border border-border bg-background px-1.5 py-0.5 text-[11px] h-6"
+                              >
+                                {workTypeOptions.map((opt) => (
+                                  <option key={opt} value={opt}>
+                                    {opt}
+                                  </option>
+                                ))}
+                                <option value="__custom__">Custom…</option>
+                              </select>
+                              {isCustomRowWorkType && (
+                                <input
+                                  type="text"
+                                  data-testid={`batch-work-type-custom-${sid}`}
+                                  aria-label={`Custom work type for ${entry.taskSlug}`}
+                                  value={batchWorkTypeByStagingId[sid] ?? ''}
+                                  onChange={(e) =>
+                                    setBatchWorkTypeByStagingId((prev) => ({ ...prev, [sid]: e.target.value }))
+                                  }
+                                  placeholder="custom-work-type"
+                                  className="w-32 rounded border border-border bg-background px-1.5 py-0.5 text-[11px] h-6"
+                                />
+                              )}
+                            </div>
+                          )}
                         </div>
                         {isSelected ? (
                           <Badge variant="secondary" className="text-[10px]">
@@ -981,11 +1101,19 @@ export function BenchmarkTaskUploadPanel() {
                       Staged: <code>{staged.taskName ?? `${staged.suggestedRepo}/${staged.suggestedSlug}`}</code>
                     </div>
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-muted-foreground">
-                      <span>{staged.files.length} UTF-8 files</span>
-                      <span>{(staged.totalBytes / 1024).toFixed(1)} KiB</span>
-                      <span>
-                        checksum <code className="font-mono">{staged.taskChecksum.slice(0, 12)}</code>
-                      </span>
+                      {staged.files.length > 0 ? (
+                        <>
+                          <span>{staged.files.length} UTF-8 files</span>
+                          <span>{(staged.totalBytes / 1024).toFixed(1)} KiB</span>
+                        </>
+                      ) : (
+                        <span>Staged on volume</span>
+                      )}
+                      {staged.taskChecksum && (
+                        <span>
+                          checksum <code className="font-mono">{staged.taskChecksum.slice(0, 12)}</code>
+                        </span>
+                      )}
                       {staged.hasMetricsJson && <span>includes tests/metrics.json</span>}
                       {staged.usesFromSessionTemplate && <span>from-session template</span>}
                     </div>
@@ -1420,6 +1548,7 @@ export function BenchmarkTaskUploadPanel() {
               onClick={() => {
                 void loadSuites();
                 void loadProofRuns();
+                void loadStagedTasks();
               }}
             >
               <RefreshCw className="size-3.5 mr-1.5" />

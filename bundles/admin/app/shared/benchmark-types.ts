@@ -233,3 +233,21 @@ export interface StagedBenchmarkTaskSummary {
   stagedAt: string;
   expiresAt: string;
 }
+
+export interface StagedBenchmarkTaskListItem {
+  stagingId: string;
+  suggestedRepo: string;
+  suggestedSlug: string;
+  taskName: string | null;
+  stagedAt: string;
+  taskChecksum: string | null;
+  fileCount: number | null;
+  totalBytes: number | null;
+  hasMetricsJson: boolean | null;
+  usesFromSessionTemplate: boolean | null;
+}
+
+export interface StagedBenchmarkTasksResponse {
+  tasks: StagedBenchmarkTaskListItem[];
+  problem: string | null;
+}
