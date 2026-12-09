@@ -41,6 +41,12 @@ import {
   parseFaithfulnessLabel,
 } from '@/lib/value-statement';
 import { UNSURE_CAUTION_THRESHOLD, type ReviewSummaryResponse } from '../../../shared/review-types';
+import {
+  isShakedownVariant,
+  PILOT_NO_AUTO_DROP_NOTE,
+  summarizePilotTaskReadout,
+  type PilotTaskRateSqlRow,
+} from '../../../shared/pilot-shakedown';
 
 export interface MeasurementDetailRow {
   run_id: string;
@@ -89,6 +95,7 @@ export interface MeasurementDetailViewProps {
   latency?: { p50_sec: number | null; p95_sec: number | null; trial_count: number } | null;
   metrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
   metricCis?: readonly GateMetricCiRow[];
+  pilotTaskRates?: ReadonlyArray<PilotTaskRateSqlRow>;
   promotable: boolean;
   canMeasureAgain: boolean;
   onBack: () => void;
@@ -352,6 +359,7 @@ export function MeasurementDetailView({
   latency,
   metrics = [],
   metricCis = [],
+  pilotTaskRates = [],
   promotable,
   canMeasureAgain,
   onBack,
@@ -376,7 +384,14 @@ export function MeasurementDetailView({
   const childRole =
     measurementGroup?.children.find((c) => c.runId === row.run_id)?.role ??
     (row.suite_role?.trim() ? row.suite_role.trim() : null);
-  const canPropose = promotable && (!measurementGroup || measurementGroup.canApprove);
+  const isPilotRun = isShakedownVariant(row.variant);
+  const pilotReadout = isPilotRun
+    ? summarizePilotTaskReadout(pilotTaskRates, {
+        selectedRunId: row.run_id,
+        comparisonId: row.card_comparison ?? null,
+      })
+    : null;
+  const canPropose = !isPilotRun && promotable && (!measurementGroup || measurementGroup.canApprove);
 
   const suppressReplayOnly = shouldSuppressReplayEffectFigure(row.card_mcp_replay, row.card_incomplete_kinds);
   const fallbackNotice = formatFallbackCardNotice(row.card_fallback, row.card_incomplete_kinds);
@@ -490,6 +505,11 @@ export function MeasurementDetailView({
             )}
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+              {isPilotRun && (
+                <Badge variant="outline" className="text-xs" data-testid="measurement-detail-pilot-badge">
+                  Pilot (discarded)
+                </Badge>
+              )}
               <IntegrityReviewIncompleteBadge cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
               <BaselineIncompleteBadge cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
               <McpReplayIncompleteBadge
@@ -656,6 +676,83 @@ export function MeasurementDetailView({
           }
         />
       </KitStatStrip>
+
+      {/* Post-pilot per-task readout (discarded shakedown runs only; advisory only, zero auto-drop) */}
+      {isPilotRun && pilotReadout && (
+        <section data-testid="pilot-task-readout" className="rounded-xl border border-border bg-card p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule pb-3">
+            <div className="space-y-0.5">
+              <h3 className="text-sm font-semibold text-foreground">Pilot per-task readout (discarded)</h3>
+              <p className="text-xs text-muted-foreground" data-testid="pilot-no-auto-drop-note">
+                {PILOT_NO_AUTO_DROP_NOTE} Discarded shakedown runs are excluded from rolling and accepted baselines.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {pilotReadout.acedCount > 0 && (
+                <StatusBadge tone="warn">{count(pilotReadout.acedCount)} aced by every arm</StatusBadge>
+              )}
+              {pilotReadout.failedCount > 0 && (
+                <StatusBadge tone="warn">{count(pilotReadout.failedCount)} failed by every arm</StatusBadge>
+              )}
+            </div>
+          </div>
+
+          {pilotReadout.tasks.length === 0 ? (
+            <p className="text-xs text-muted-foreground" data-testid="pilot-task-readout-empty">
+              No valid per-task pilot trials recorded yet.
+            </p>
+          ) : (
+            <div className="w-full overflow-x-auto">
+              <table className="w-full border-collapse text-xs" data-testid="pilot-task-readout-table">
+                <thead>
+                  <tr className="border-b border-rule bg-muted/35 text-left text-muted-foreground">
+                    <th className="px-3 py-2 font-medium">Task</th>
+                    {pilotReadout.arms.map((arm) => (
+                      <th key={arm} className="px-3 py-2 text-right font-mono font-medium whitespace-nowrap">
+                        {escapeInvisibleChars(arm)}
+                      </th>
+                    ))}
+                    <th className="px-3 py-2 font-medium whitespace-nowrap">Advisory</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pilotReadout.tasks.map((task) => (
+                    <tr
+                      key={task.taskName}
+                      data-testid={`pilot-task-row-${task.taskName}`}
+                      className="border-b border-border/60 last:border-b-0"
+                    >
+                      <td className="px-3 py-2 font-mono text-foreground break-all">
+                        {escapeInvisibleChars(task.taskName)}
+                      </td>
+                      {pilotReadout.arms.map((arm) => {
+                        const stat = task.byArm[arm];
+                        return (
+                          <td
+                            key={arm}
+                            className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap text-foreground"
+                          >
+                            {stat && stat.passRate !== null
+                              ? `${pct(stat.passRate)} (${stat.passCount}/${stat.trialCount})`
+                              : '—'}
+                          </td>
+                        );
+                      })}
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        {task.flagLabel ? (
+                          <StatusBadge tone="warn">{task.flagLabel}</StatusBadge>
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Real latency, custom metrics, and gate reasons */}
       <section className="rounded-xl border border-border bg-card p-5 space-y-4">

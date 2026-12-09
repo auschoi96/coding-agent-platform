@@ -1739,4 +1739,214 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
 
     mounted.unmount();
   });
+
+  it('Pilot (discarded) toggle: OFF by default for curated binary suites, pre-ticked only for continuous metrics or value suites, sends shakedown-<slug>-<date> or skip reason through real broker', async () => {
+    const broker = await mountRealBrokerFetch({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      suitesList: [
+        {
+          suitePath: 'suites/binary-curated.yaml',
+          suiteName: 'binary-curated',
+          group: 'general',
+          isActiveDefault: true,
+          isEditable: true,
+          tasks: ['tasks/custom/fold-check'],
+          unprovenTasks: [],
+          hasContinuousMetrics: false,
+          profile: null,
+        },
+        {
+          suitePath: 'suites/structure-pred-cont.yaml',
+          suiteName: 'structure-pred-cont',
+          group: 'targeted',
+          isActiveDefault: false,
+          isEditable: true,
+          tasks: ['tasks/custom/rmsd-eval'],
+          unprovenTasks: [],
+          hasContinuousMetrics: true,
+          profile: null,
+        },
+        {
+          suitePath: 'suites/value-population.yaml',
+          suiteName: 'value-population',
+          group: 'targeted',
+          isActiveDefault: false,
+          isEditable: true,
+          tasks: ['tasks/custom/pop-task'],
+          unprovenTasks: [],
+          hasContinuousMetrics: false,
+          profile: {
+            suite_role: 'value',
+            raw_suite_role: 'value',
+            margin: 0.1,
+            margin_rationale: '10pt business tolerance',
+            power: 0.85,
+            target_gain: 0.12,
+            pre_registration_digest: null,
+            anchors: null,
+            sample_manifest: null,
+            guard_catch_15pt: null,
+            false_approve_rate: null,
+            false_block_rate: null,
+            guard_false_alarm_rate: null,
+          },
+        },
+      ],
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/binary-curated.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="200"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const getPilotCheckbox = () =>
+      findElements(dom.container, (el) => el.getAttribute?.('id') === 'measure-pilot-toggle')[0];
+    const suiteSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Choose benchmark suite'
+    )[0];
+
+    // 1. Curated binary suite: Pilot toggle is OFF by default and shows "Off by default" badge.
+    expect(getPilotCheckbox()).toBeDefined();
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(false);
+    expect(dom.container.textContent).toContain('Off by default');
+    expect(dom.container.textContent).not.toContain('shakedown-binary-curated-');
+
+    // 2. Ticking Pilot ON on curated binary suite sends shakedown-<slug>-<YYYY-MM-DD> through the real broker.
+    await act(async () => {
+      const cb = getPilotCheckbox();
+      (reactPropsOf(cb)?.onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+        target: { checked: true },
+      });
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
+    expect(dom.container.textContent).toMatch(/shakedown-binary-curated-\d{4}-\d{2}-\d{2}/);
+
+    const proposePilotBtn = findButton(dom.container, 'Propose 2-arm evaluation');
+    await act(async () => {
+      clickEl(proposePilotBtn);
+      await flushMicrotasks();
+    });
+    const ackBox1 = findElements(
+      dom.container,
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('id') === 'ack-unknown-cost'
+    )[0];
+    if (ackBox1) {
+      await act(async () => {
+        (reactPropsOf(ackBox1)?.onChange as (() => void) | undefined)?.();
+        await flushMicrotasks();
+      });
+    }
+    const confirmPilotBtn = findButton(dom.container, 'Confirm & Launch');
+    await act(async () => {
+      clickEl(confirmPilotBtn);
+      await flushMicrotasks();
+    });
+    expect(broker.runNowCalls).toHaveLength(1);
+    const pilotParams = broker.runNowCalls[0].job_parameters as Record<string, string>;
+    expect(pilotParams.variant).toMatch(/^shakedown-binary-curated-\d{4}-\d{2}-\d{2}$/);
+
+    mounted.unmount();
+
+    // 3. Continuous-metric suite: Pilot toggle is pre-ticked ("Recommended") by default.
+    const mountedCont = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/structure-pred-cont.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="200"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
+    expect(dom.container.textContent).toContain('Recommended');
+    expect(dom.container.textContent).toMatch(/shakedown-structure-pred-cont-\d{4}-\d{2}-\d{2}/);
+
+    // 4. Switch to population value suite -> stays pre-ticked ("Recommended"); unticking requires a skip reason!
+    const suiteSelect2 = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Choose benchmark suite'
+    )[0];
+    await act(async () => {
+      changeInputValue(suiteSelect2, 'suites/value-population.yaml');
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
+    expect(dom.container.textContent).toContain('Recommended');
+
+    // Untick recommended pilot -> Propose button disabled until skip reason is filled.
+    await act(async () => {
+      const cb = getPilotCheckbox();
+      (reactPropsOf(cb)?.onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+        target: { checked: false },
+      });
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(false);
+    const skipInput = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-pilot-skip-reason'
+    )[0];
+    expect(skipInput).toBeDefined();
+    expect(reactPropsOf(findButton(dom.container, 'Propose 2-arm evaluation'))?.disabled).toBe(true);
+
+    // Fill skip reason -> Propose enables and launches WITHOUT shakedown variant, forwarding skip-pilot reason!
+    await act(async () => {
+      changeInputValue(skipInput, 'already shakedown-checked yesterday');
+      await flushMicrotasks();
+    });
+    const proposeSkipBtn = findButton(dom.container, 'Propose 2-arm evaluation');
+    expect(reactPropsOf(proposeSkipBtn)?.disabled).toBe(false);
+    await act(async () => {
+      clickEl(proposeSkipBtn);
+      await flushMicrotasks();
+    });
+    expect(dom.container.textContent).toContain('skip-pilot: already shakedown-checked yesterday');
+    const ackBox2 = findElements(
+      dom.container,
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('id') === 'ack-unknown-cost'
+    )[0];
+    if (ackBox2) {
+      await act(async () => {
+        (reactPropsOf(ackBox2)?.onChange as (() => void) | undefined)?.();
+        await flushMicrotasks();
+      });
+    }
+    const confirmSkipBtn = findButton(dom.container, 'Confirm & Launch');
+    await act(async () => {
+      clickEl(confirmSkipBtn);
+      await flushMicrotasks();
+    });
+    expect(broker.runNowCalls).toHaveLength(2);
+    const skipParams = broker.runNowCalls[1].job_parameters as Record<string, string>;
+    expect(skipParams.variant).toBeUndefined();
+    expect(suiteSelect).toBeDefined();
+
+    mountedCont.unmount();
+  });
 });

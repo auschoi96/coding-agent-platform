@@ -622,4 +622,104 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).not.toContain('Too few valid or shared trials');
     expect(html).not.toContain('data-testid="measurement-interval-chart"');
   });
+
+  it('renders Pilot (discarded) badge, per-task arm pass-rate readout, aced/failed advisories without auto-drop, and hides Propose on shakedown runs', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            run_id: 'job-7700-cand-fold-v2',
+            variant: 'shakedown-structure-pred-2026-12-09',
+            card_comparison: 'job-7700',
+            card_arm: 'cand-fold-v2',
+          })}
+          pilotTaskRates={[
+            {
+              run_id: 'job-7700',
+              comparison: 'job-7700',
+              arm: 'current',
+              task_name: 'fold-helix-easy',
+              pass_count: 3,
+              trial_count: 3,
+            },
+            {
+              run_id: 'job-7700-cand-fold-v2',
+              comparison: 'job-7700',
+              arm: 'cand-fold-v2',
+              task_name: 'fold-helix-easy',
+              pass_count: 3,
+              trial_count: 3,
+            },
+            {
+              run_id: 'job-7700',
+              comparison: 'job-7700',
+              arm: 'current',
+              task_name: 'fold-knot-hard',
+              pass_count: 0,
+              trial_count: 3,
+            },
+            {
+              run_id: 'job-7700-cand-fold-v2',
+              comparison: 'job-7700',
+              arm: 'cand-fold-v2',
+              task_name: 'fold-knot-hard',
+              pass_count: 0,
+              trial_count: 3,
+            },
+            {
+              run_id: 'job-7700',
+              comparison: 'job-7700',
+              arm: 'current',
+              task_name: 'fold-beta-sheet',
+              pass_count: 1,
+              trial_count: 3,
+            },
+            {
+              run_id: 'job-7700-cand-fold-v2',
+              comparison: 'job-7700',
+              arm: 'cand-fold-v2',
+              task_name: 'fold-beta-sheet',
+              pass_count: 3,
+              trial_count: 3,
+            },
+          ]}
+          promotable={true}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Pilot (discarded)');
+    expect(html).toContain('data-testid="pilot-task-readout"');
+    expect(html).toContain('Advisory only — no task is auto-dropped.');
+    expect(html).toContain('fold-helix-easy');
+    expect(html).toContain('fold-knot-hard');
+    expect(html).toContain('fold-beta-sheet');
+    expect(html).toContain('aced by every arm');
+    expect(html).toContain('failed by every arm');
+    expect(html).toContain('100% (3/3)');
+    expect(html).toContain('0% (0/3)');
+    expect(html).toContain('33% (1/3)');
+    // Even if caller passes promotable=true, shakedown pilots cannot be proposed as baselines.
+    expect(html).not.toContain('data-testid="measurement-detail-propose"');
+
+    // Contrast: normal (non-shakedown) run omits pilot readout and allows Propose.
+    const normalHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({ variant: 'candidate' })}
+          promotable={true}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(normalHtml).not.toContain('data-testid="pilot-task-readout"');
+    expect(normalHtml).toContain('data-testid="measurement-detail-propose"');
+  });
 });

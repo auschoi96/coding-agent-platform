@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 
 const queryState = new Map<string, Record<string, unknown>>();
+const queryAutoStartCalls = new Map<string, Array<boolean | undefined>>();
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
@@ -73,15 +74,19 @@ vi.mock('@/lib/kit', () => ({
 }));
 
 vi.mock('@/lib/swr-query', () => ({
-  useSwrAnalyticsQuery: (queryKey: string) =>
-    queryState.get(queryKey) ?? {
-      data: [],
-      loading: false,
-      warming: false,
-      refreshing: false,
-      asOf: null,
-      error: null,
-    },
+  useSwrAnalyticsQuery: (queryKey: string, _params?: unknown, options?: { autoStart?: boolean }) => {
+    queryAutoStartCalls.set(queryKey, [...(queryAutoStartCalls.get(queryKey) ?? []), options?.autoStart]);
+    return (
+      queryState.get(queryKey) ?? {
+        data: [],
+        loading: false,
+        warming: false,
+        refreshing: false,
+        asOf: null,
+        error: null,
+      }
+    );
+  },
   useSwrReviewQueue: () => ({
     row: null,
     created: false,
@@ -1166,5 +1171,120 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     );
     expect(realListHtml).toContain('job-real-902');
     expect(realListHtml).toContain('Promote to Baseline');
+  });
+
+  it('gates eval_pilot_task_rates on shakedown presence, hides Promote to Baseline on shakedown runs, and renders per-task pilot readout in detail view', () => {
+    queryState.clear();
+    queryAutoStartCalls.clear();
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-normal-1',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: 'candidate',
+          suite: 'suites/general.yaml',
+          trigger: 'one_time',
+          verdict: 'no_detectable_change',
+          reasons: [],
+          mde: 0.1,
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.8,
+          delta: 0,
+          valid_trials: 10,
+          excluded_trials: 0,
+          est_list_cost_per_success: 0.5,
+          gated_at: '2026-12-09T05:00:00Z',
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_comparison: null,
+          card_arm: null,
+        },
+      ])
+    );
+
+    // Without shakedown runs, eval_pilot_task_rates stays paused (autoStart: false).
+    renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(queryAutoStartCalls.get('eval_pilot_task_rates')).toEqual([false]);
+
+    // With a shakedown run, eval_pilot_task_rates auto-starts, Promote is hidden, and detail view renders readout.
+    queryState.clear();
+    queryAutoStartCalls.clear();
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-pilot-99',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: 'shakedown-structure-pred-2026-12-09',
+          suite: 'suites/structure-pred.yaml',
+          trigger: 'one_time',
+          verdict: 'no_baseline',
+          reasons: [],
+          mde: 0.1,
+          pass_at_1: 0.67,
+          baseline_pass_at_1: null,
+          delta: null,
+          valid_trials: 6,
+          excluded_trials: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-09T06:00:00Z',
+          card_verdict: 'no_baseline',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_comparison: 'job-pilot-99',
+          card_arm: 'current',
+        },
+      ])
+    );
+    queryState.set(
+      'eval_pilot_task_rates',
+      okState([
+        {
+          run_id: 'job-pilot-99',
+          comparison: 'job-pilot-99',
+          arm: 'current',
+          task_name: 'fold-helix-easy',
+          pass_count: 2,
+          trial_count: 2,
+        },
+        {
+          run_id: 'job-pilot-99',
+          comparison: 'job-pilot-99',
+          arm: 'current',
+          task_name: 'fold-knot-hard',
+          pass_count: 0,
+          trial_count: 2,
+        },
+      ])
+    );
+
+    const listHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(queryAutoStartCalls.get('eval_pilot_task_rates')).toEqual([true]);
+    expect(listHtml).toContain('Pilot (discarded)');
+    expect(listHtml).not.toContain('Promote to Baseline');
+
+    const detailHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-pilot-99']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(detailHtml).toContain('data-testid="pilot-task-readout"');
+    expect(detailHtml).toContain('aced by every arm');
+    expect(detailHtml).toContain('failed by every arm');
+    expect(detailHtml).not.toContain('Propose this change');
   });
 });

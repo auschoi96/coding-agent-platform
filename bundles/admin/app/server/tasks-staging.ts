@@ -37,6 +37,7 @@ import {
   removeRunIdsFromAcceptedYaml,
   type LockedMetricDeclaration,
 } from '../shared/metric-lock';
+import { hasContinuousMetricInMetricsJson } from '../shared/pilot-shakedown';
 import { ActionRefused } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
 import {
@@ -1454,6 +1455,17 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   const acceptedYamlRel = `evals/harbor/envs/${opts.target}/accepted.yaml`;
   const acceptedYamlPromise = readVolText(`${inputsRoot}/${acceptedYamlRel}`);
 
+  const metricsReadPromise = Promise.all(
+    taskKeys.map(async (key) => {
+      const bucket = taskFilesByKey.get(key);
+      if (!bucket || !bucket.files.has('tests/metrics.json')) {
+        return { key, hasContinuousMetrics: false };
+      }
+      const txt = await readVolText(`${inputsRoot}/evals/harbor/tasks/${key}/tests/metrics.json`);
+      return { key, hasContinuousMetrics: hasContinuousMetricInMetricsJson(txt) };
+    })
+  );
+
   const gateLockRows: Array<{ runId: string; suite: string }> = [];
   let gateLockQueryFailed = false;
   const gateLockPromise = (async () => {
@@ -1518,11 +1530,12 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     }
   })();
 
-  const [suiteContents, shippedProfileEntries, tomlContents, acceptedYamlText] = await Promise.all([
+  const [suiteContents, shippedProfileEntries, tomlContents, acceptedYamlText, metricsContents] = await Promise.all([
     suiteReadPromise,
     shippedProfilePromise,
     tomlReadPromise,
     acceptedYamlPromise,
+    metricsReadPromise,
     proofPromise,
     gateLockPromise,
     approvalsLockPromise,
@@ -1532,6 +1545,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   const taskMetricsByRel = new Map<string, LockedMetricDeclaration[]>(
     tomlContents.map((x) => [`tasks/${x.key}`, x.metrics])
   );
+  const taskHasContinuousByRel = new Map(metricsContents.map((x) => [`tasks/${x.key}`, x.hasContinuousMetrics]));
   const acceptedRunIdSet = new Set(
     acceptedYamlText ? parseAcceptedYamlEntries(acceptedYamlText).map((e) => e.run_id) : []
   );
@@ -1622,6 +1636,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       .map((tp) => customTaskByRel.get(tp))
       .filter((t): t is CustomTaskEntry => Boolean(t && t.proofStatus === 'not_proven'))
       .map((t) => t.taskName ?? t.taskRelPath);
+    const hasContinuousMetrics = sc.tasks.some((tp) => taskHasContinuousByRel.get(tp) === true);
     suites.push({
       suitePath: sc.relSuite,
       suiteName,
@@ -1630,6 +1645,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       isEditable: true,
       tasks: sc.tasks,
       unprovenTasks,
+      hasContinuousMetrics,
       profile: sc.profile,
       metricLock: buildMetricLockForSuite(sc.relSuite, suiteName, sc.tasks),
     });
@@ -1647,6 +1663,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       isEditable: false,
       tasks: [],
       unprovenTasks: [],
+      hasContinuousMetrics: false,
       profile: shippedProfileByPath.get(shipped.suitePath) ?? null,
       metricLock: buildMetricLockForSuite(shipped.suitePath, shipped.suiteName, []),
     });

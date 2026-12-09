@@ -298,6 +298,8 @@ export interface MeasureProposeRequest {
     attempts: number;
     n_concurrent: number;
     model?: string;
+    variant?: string;
+    reason?: string;
   };
 }
 
@@ -344,11 +346,15 @@ export function buildMeasureProposeRequest(opts: {
   nConcurrent: number;
   currentModel?: string | null;
   extraArms?: ReadonlyArray<EvalArmSpec>;
+  variant?: string | null;
+  reason?: string | null;
 }): MeasureProposeRequest {
   const primaryArm = buildCandidateArmSpec(opts.target, opts.jobKey);
   const allArms = [primaryArm, ...(opts.extraArms ?? [])].slice(0, MAX_EVAL_CANDIDATE_ARMS);
   const formattedModel = opts.currentModel?.trim() ? formatHarborModelParam(opts.currentModel, opts.jobKey) : undefined;
   const groupSuites = opts.suites && opts.suites.length > 0 ? [...opts.suites] : undefined;
+  const cleanVariant = opts.variant?.trim() || undefined;
+  const cleanReason = opts.reason?.trim() || undefined;
   return {
     action_name: 'launch_eval_run',
     params: {
@@ -360,6 +366,8 @@ export function buildMeasureProposeRequest(opts: {
       attempts: opts.attempts,
       n_concurrent: opts.nConcurrent,
       ...(formattedModel ? { model: formattedModel } : {}),
+      ...(cleanVariant ? { variant: cleanVariant } : {}),
+      ...(cleanReason ? { reason: cleanReason } : {}),
     },
   };
 }
@@ -378,14 +386,17 @@ export function buildMeasureCliCommand(opts: {
   nConcurrent: number;
   currentModel?: string | null;
   extraArms?: ReadonlyArray<EvalArmSpec>;
+  variant?: string | null;
 }): string {
   const primaryArm = buildCandidateArmSpec(opts.target, opts.jobKey);
   const allArms = [primaryArm, ...(opts.extraArms ?? [])].slice(0, MAX_EVAL_CANDIDATE_ARMS);
   const jobIdPlaceholder = opts.selectedJobId ? Number(opts.selectedJobId) : '<job_id>';
   const formattedModel = opts.currentModel?.trim() ? formatHarborModelParam(opts.currentModel, opts.jobKey) : undefined;
+  const cleanVariant = opts.variant?.trim() || undefined;
   const jobParams: Record<string, string> = {
     suite: opts.suite,
     ...(formattedModel ? { model: formattedModel } : {}),
+    ...(cleanVariant ? { variant: cleanVariant } : {}),
     attempts: String(opts.attempts),
     n_concurrent: String(opts.nConcurrent),
     ...(opts.jobKey !== 'cap_harbor_codex' ? { arms: JSON.stringify(allArms) } : {}),

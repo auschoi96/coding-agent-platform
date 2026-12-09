@@ -306,6 +306,60 @@ describe('listBenchmarkSuitesAndTasks', () => {
     const t2 = res.customTasks.find((t) => t.taskSlug === 'task-two');
     expect(t1?.proofStatus).toBe('proven');
     expect(t2?.proofStatus).toBe('not_proven');
+    expect(general?.hasContinuousMetrics).toBe(false);
+    expect(targeted?.hasContinuousMetrics).toBe(false);
+  });
+
+  it('sets hasContinuousMetrics=true only on suites whose tasks declare kind=continuous in tests/metrics.json', async () => {
+    const contMetricsJson = JSON.stringify({
+      rmsd_angstrom: { description: 'Backbone RMSD', kind: 'continuous', direction: 'lower_is_better', unit: 'Å' },
+    });
+    const binaryMetricsJson = JSON.stringify({
+      valid_structure: { description: 'Valid PDB', kind: 'gating', tests: ['test_valid'] },
+    });
+    const manifestLines = [
+      `100644 ${sha256Hex('[task]\nname = "custom/fold-cont"\n')} evals/harbor/tasks/custom/fold-cont/task.toml`,
+      `100644 ${sha256Hex(contMetricsJson)} evals/harbor/tasks/custom/fold-cont/tests/metrics.json`,
+      `100644 ${sha256Hex('[task]\nname = "custom/fold-bin"\n')} evals/harbor/tasks/custom/fold-bin/task.toml`,
+      `100644 ${sha256Hex(binaryMetricsJson)} evals/harbor/tasks/custom/fold-bin/tests/metrics.json`,
+      `100644 ${'c'.repeat(64)} evals/harbor/envs/prod/suites/structure-cont.yaml`,
+      `100644 ${'d'.repeat(64)} evals/harbor/envs/prod/suites/structure-bin.yaml`,
+    ].join('\n');
+
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+
+    const apiCall = vi.fn(() => Promise.resolve({ content: fakeInstallJson }));
+    const runSql = vi.fn((sql: string) => {
+      if (sql.includes('/kit.yaml')) {
+        return Promise.resolve([['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "suites/calibrated.yaml"\n']]);
+      }
+      if (sql.includes('/INPUTS')) return Promise.resolve([[manifestLines]]);
+      if (sql.includes('structure-cont.yaml')) {
+        return Promise.resolve([['tasks:\n  - path: tasks/custom/fold-cont\n']]);
+      }
+      if (sql.includes('structure-bin.yaml')) {
+        return Promise.resolve([['tasks:\n  - path: tasks/custom/fold-bin\n']]);
+      }
+      if (sql.includes('fold-cont/tests/metrics.json')) return Promise.resolve([[contMetricsJson]]);
+      if (sql.includes('fold-bin/tests/metrics.json')) return Promise.resolve([[binaryMetricsJson]]);
+      return Promise.resolve([]);
+    });
+
+    const res = await listBenchmarkSuitesAndTasks({
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      apiCall,
+      runSql,
+    });
+
+    const contSuite = res.suites.find((s) => s.suitePath === 'envs/prod/suites/structure-cont.yaml');
+    const binSuite = res.suites.find((s) => s.suitePath === 'envs/prod/suites/structure-bin.yaml');
+    expect(contSuite?.hasContinuousMetrics).toBe(true);
+    expect(binSuite?.hasContinuousMetrics).toBe(false);
   });
 
   it('parses active eval_suite from kit.yaml cleanly', () => {

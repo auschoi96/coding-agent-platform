@@ -60,6 +60,12 @@ import {
 } from '../../../shared/action-types';
 import type { BenchmarkSuitesResponse, CostPreviewResponse } from '../../../shared/benchmark-types';
 import { CODEX_MCP_SANDBOX_WARNING, UPGRADE_NOT_FINISHED_NOTE } from '../../../shared/parts-types';
+import {
+  buildShakedownVariant,
+  evaluatePilotRecommendation,
+  formatSkipPilotReason,
+  PILOT_NO_AUTO_DROP_NOTE,
+} from '../../../shared/pilot-shakedown';
 
 export type { CandidatePartKind, MeasureCandidateTarget };
 
@@ -148,6 +154,8 @@ export function MeasureCandidateModal({
   const [nConcurrent, setNConcurrent] = useState(2);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [extraCandidates, setExtraCandidates] = useState<ExtraCandidateDraft[]>([]);
+  const [pilotOverride, setPilotOverride] = useState<boolean | null>(null);
+  const [skipPilotReason, setSkipPilotReason] = useState('');
 
   const [costLoading, setCostLoading] = useState(false);
   const [currentCost, setCurrentCost] = useState<CostPreviewResponse | null>(null);
@@ -200,6 +208,8 @@ export function MeasureCandidateModal({
     setAdvancedOpen(false);
     setExtraCandidates([]);
     setExtraCandidateCosts([]);
+    setPilotOverride(null);
+    setSkipPilotReason('');
     setPrepared(null);
     setConfirmRefused(false);
     setLaunched(null);
@@ -418,6 +428,39 @@ export function MeasureCandidateModal({
     return selectedJobId ? `${base}/jobs/${selectedJobId}` : `${base}/jobs`;
   }, [workspaceUrl, selectedJobId]);
 
+  const selectedGroupSuites: SuiteLaunchSpec[] = useMemo(() => {
+    const out: SuiteLaunchSpec[] = [];
+    if (groupValueSuite.trim()) out.push({ suite: groupValueSuite.trim(), role: 'value' });
+    if (groupGuardSuite.trim()) out.push({ suite: groupGuardSuite.trim(), role: 'guard' });
+    if (groupDiagnosticSuite.trim()) out.push({ suite: groupDiagnosticSuite.trim(), role: 'diagnostic' });
+    return out;
+  }, [groupValueSuite, groupGuardSuite, groupDiagnosticSuite]);
+
+  const allSuites = useMemo(() => suitesData?.suites ?? [], [suitesData]);
+
+  const pilotRecommendation = useMemo(
+    () =>
+      evaluatePilotRecommendation({
+        suiteInfo: selectedSuiteInfo,
+        groupSuites:
+          selectedGroupSuites.length > 0
+            ? selectedGroupSuites.map((spec) => ({
+                role: spec.role,
+                suiteInfo: allSuites.find((s) => s.suitePath === spec.suite) ?? null,
+              }))
+            : undefined,
+      }),
+    [selectedSuiteInfo, selectedGroupSuites, allSuites]
+  );
+
+  const pilotEnabled = pilotOverride ?? pilotRecommendation.recommended;
+  const skippingRecommendedPilot = pilotRecommendation.recommended && !pilotEnabled;
+  const effectiveSuitePath = (selectedGroupSuites[0]?.suite ?? suite.trim()) || defaultSuite;
+  const pilotVariant = useMemo(
+    () => (pilotEnabled ? buildShakedownVariant(effectiveSuitePath) : null),
+    [pilotEnabled, effectiveSuitePath]
+  );
+
   const cliCommand = useMemo(() => {
     if (!target) return '';
     return buildMeasureCliCommand({
@@ -429,8 +472,9 @@ export function MeasureCandidateModal({
       nConcurrent,
       currentModel: currentModel || null,
       ...(extraArmSpecs.length > 0 ? { extraArms: extraArmSpecs } : {}),
+      variant: pilotVariant,
     });
-  }, [target, jobKey, selectedJobId, suite, defaultSuite, attempts, nConcurrent, currentModel, extraArmSpecs]);
+  }, [target, jobKey, selectedJobId, suite, defaultSuite, attempts, nConcurrent, currentModel, extraArmSpecs, pilotVariant]);
 
   const combinedCostDisplay = useMemo(() => {
     const allArmPreviews = [
@@ -447,14 +491,6 @@ export function MeasureCandidateModal({
     }
     return `$${totalUsd.toFixed(2)} across ${totalArmCount} arms (current + ${candidateCount} candidates)`;
   }, [currentCost, candidateCost, extraCandidates, extraCandidateCosts, candidateCount, totalArmCount]);
-
-  const allSuites = suitesData?.suites ?? [];
-  const selectedGroupSuites: SuiteLaunchSpec[] = [];
-  if (groupValueSuite.trim()) selectedGroupSuites.push({ suite: groupValueSuite.trim(), role: 'value' });
-  if (groupGuardSuite.trim()) selectedGroupSuites.push({ suite: groupGuardSuite.trim(), role: 'guard' });
-  if (groupDiagnosticSuite.trim()) {
-    selectedGroupSuites.push({ suite: groupDiagnosticSuite.trim(), role: 'diagnostic' });
-  }
 
   const shippedTaskCount = (suitePath: string): number | null => {
     if (suitePath === 'suites/calibrated.yaml') return 10;
@@ -553,6 +589,8 @@ export function MeasureCandidateModal({
         nConcurrent,
         currentModel: currentModel || null,
         ...(extraArmSpecs.length > 0 ? { extraArms: extraArmSpecs } : {}),
+        variant: pilotVariant,
+        reason: skippingRecommendedPilot ? formatSkipPilotReason(skipPilotReason) : null,
       });
       const res = await prepareAppAction(requestBody);
       if (
@@ -776,6 +814,8 @@ export function MeasureCandidateModal({
                         setAdvancedOpen(true);
                       } else {
                         setSuite(e.target.value);
+                        setPilotOverride(null);
+                        setSkipPilotReason('');
                         setPrepared(null);
                         setConfirmRefused(false);
                       }
@@ -1021,6 +1061,83 @@ export function MeasureCandidateModal({
               )}
             </div>
 
+            <div
+              data-testid="measure-pilot-section"
+              className="min-w-0 rounded-md border border-border/70 bg-muted/15 p-3 space-y-2 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-foreground">
+                  <input
+                    id="measure-pilot-toggle"
+                    type="checkbox"
+                    aria-label="Pilot (discarded)"
+                    checked={pilotEnabled}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setPilotOverride(next);
+                      if (next) setSkipPilotReason('');
+                      setPrepared(null);
+                      setConfirmRefused(false);
+                    }}
+                  />
+                  <span>Pilot (discarded)</span>
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {pilotRecommendation.recommended ? (
+                    <Badge variant="secondary" className="text-[10px]" data-testid="measure-pilot-recommended-badge">
+                      Recommended
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" className="text-[10px]" data-testid="measure-pilot-default-off-badge">
+                      Off by default
+                    </Badge>
+                  )}
+                  {pilotVariant && (
+                    <Badge
+                      variant="outline"
+                      className="font-mono text-[10px]"
+                      data-testid="measure-pilot-variant-badge"
+                    >
+                      {pilotVariant}
+                    </Badge>
+                  )}
+                </div>
+              </div>
+              {pilotEnabled ? (
+                <p className="text-muted-foreground leading-relaxed" data-testid="measure-pilot-enabled-note">
+                  Runs as discarded shakedown <code>{pilotVariant}</code> — excluded from rolling and accepted
+                  baselines. After it finishes, inspect the per-task pass-rate readout with &ldquo;aced by every
+                  arm&rdquo; / &ldquo;failed by every arm&rdquo; flags. {PILOT_NO_AUTO_DROP_NOTE}
+                </p>
+              ) : skippingRecommendedPilot ? (
+                <div className="space-y-1.5" data-testid="measure-pilot-skip-box">
+                  <p className="text-warning-foreground">
+                    Pilot is recommended for this suite ({pilotRecommendation.reasons.join('; ')}). Provide a short
+                    reason to skip it:
+                  </p>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    aria-label="Reason for skipping recommended pilot"
+                    data-testid="measure-pilot-skip-reason"
+                    placeholder="e.g. Already ran a shakedown on this suite version"
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground"
+                    value={skipPilotReason}
+                    onChange={(e) => {
+                      setSkipPilotReason(e.target.value);
+                      setPrepared(null);
+                      setConfirmRefused(false);
+                    }}
+                  />
+                </div>
+              ) : (
+                <p className="text-muted-foreground leading-relaxed" data-testid="measure-pilot-off-note">
+                  Off by default for curated binary suites so you do not spend extra discarded trials. Turn on to run a{' '}
+                  <code>shakedown-*</code> dry run first (cost preview above applies).
+                </p>
+              )}
+            </div>
+
             <details
               open={advancedOpen || undefined}
               onToggle={(e) => setAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
@@ -1083,6 +1200,8 @@ export function MeasureCandidateModal({
                         value={groupValueSuite}
                         onChange={(e) => {
                           setGroupValueSuite(e.target.value);
+                          setPilotOverride(null);
+                          setSkipPilotReason('');
                           setPrepared(null);
                           setConfirmRefused(false);
                         }}
@@ -1425,6 +1544,7 @@ export function MeasureCandidateModal({
                     proposeBusy ||
                     jobKey === 'cap_harbor_codex' ||
                     Boolean(armValidationError) ||
+                    (skippingRecommendedPilot && !skipPilotReason.trim()) ||
                     Boolean(selectedGroupSuites.length > 0 && e6Banner?.disableClaim) ||
                     Boolean(
                       selectedGroupSuites.length > 0 && preRegisteredClaim === 'safe' && e6Banner?.disableSafeClaim

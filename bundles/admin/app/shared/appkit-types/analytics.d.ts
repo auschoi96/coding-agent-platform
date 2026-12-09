@@ -252,6 +252,27 @@ declare module "@databricks/appkit-ui/react" {
           baseline_post_gate_hack: boolean | null;
         }>;
       };
+    eval_pilot_task_rates: {
+        name: "eval_pilot_task_rates";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** job-<Job run ID>: the run's directory in the harbor_runs volume and the harbor.run trace attribute. */
+          run_id: string;
+          /** @sqlType STRING */
+          comparison: string;
+          /** @sqlType STRING */
+          arm: string;
+          /** @sqlType STRING */
+          task_name: string;
+          /** @sqlType BIGINT */
+          pass_count: number;
+          /** @sqlType BIGINT */
+          trial_count: number;
+        }>;
+      };
     eval_run_metrics: {
         name: "eval_run_metrics";
         parameters: {

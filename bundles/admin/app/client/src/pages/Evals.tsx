@@ -73,6 +73,7 @@ import {
 } from '@/components/ui';
 import type { DraftStartResponse } from '../../../shared/draft-types';
 import { extractMeasurementGroups } from '../../../shared/measurement-group';
+import { isShakedownVariant } from '../../../shared/pilot-shakedown';
 import type { PartsOverviewResponse } from '../../../shared/parts-types';
 import type { ReviewSummaryResponse } from '../../../shared/review-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
@@ -324,12 +325,10 @@ const PROMOTABLE_RUNGS = new Set([
   'no_detectable_change',
 ]);
 
-export function isShakedownVariant(variant: string | null | undefined): boolean {
-  if (typeof variant !== 'string') return false;
-  return variant.trim().toLowerCase().startsWith('shakedown');
-}
+export { isShakedownVariant };
 
 export function isPromotableRun(runId: string | null | undefined, rung: string, variant?: string | null): boolean {
+  if (isShakedownVariant(variant)) return false;
   return (
     typeof runId === 'string' &&
     PROMOTABLE_RUN_RE.test(runId) &&
@@ -374,6 +373,8 @@ export function EvalsPage() {
   );
   // Presence-gated OBO read of per-metric paired CIs: skips query on workspaces without harbor_gate_metric_results.
   const gateMetricCis = useSwrAnalyticsQuery('eval_gate_metric_cis', params, { autoStart: hasGateMetricResults });
+  const hasAnyShakedownRun = useMemo(() => (gate.data ?? []).some((r) => isShakedownVariant(r.variant)), [gate.data]);
+  const pilotTaskRates = useSwrAnalyticsQuery('eval_pilot_task_rates', params, { autoStart: hasAnyShakedownRun });
   const partsRes = useJson<PartsOverviewResponse>('/api/cc/parts');
   const reviewSummaryRes = useJson<ReviewSummaryResponse>('/api/cc/review/summary');
   const reviewStatus =
@@ -660,6 +661,7 @@ export function EvalsPage() {
     const primaryReason = v.tone === 'bad' || v.rung === 'incomplete' ? firstReason(r.reasons) : null;
     const isGrouped = Boolean(armMeta);
     const suiteLabel = (typeof r.suite === 'string' ? r.suite : '').replace(/^suites\//, '') || '—';
+    const isPilot = isShakedownVariant(r.variant);
     const promotable = isPromotableRun(r.run_id, v.rung, r.variant);
     const runLatency = latencyByRun.get(r.run_id);
     const latencyLabel = runLatency ? `${durationSec(runLatency.p50_sec)} / ${durationSec(runLatency.p95_sec)}` : '—';
@@ -781,6 +783,11 @@ export function EvalsPage() {
         <TableCell className="max-w-72 whitespace-normal" title={reasonTip}>
           <div className="flex flex-wrap items-center gap-1">
             <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+            {isPilot && (
+              <Badge variant="outline" className="text-xs">
+                Pilot (discarded)
+              </Badge>
+            )}
             <IntegrityReviewIncompleteBadge cardIncompleteKinds={r.card_incomplete_kinds} rung={v.rung} />
             <McpReplayIncompleteBadge
               cardMcpReplay={r.card_mcp_replay}
@@ -906,6 +913,7 @@ export function EvalsPage() {
           latency={latencyByRun.get(selectedRunRow.run_id) ?? null}
           metrics={metricsByRun.get(selectedRunRow.run_id) ?? []}
           metricCis={metricCisByRun.get(selectedRunRow.run_id) ?? []}
+          pilotTaskRates={isShakedownVariant(selectedRunRow.variant) ? (pilotTaskRates.data ?? []) : []}
           promotable={
             isPromotableRun(selectedRunRow.run_id, gateVerdict(selectedRunRow).rung, selectedRunRow.variant) &&
             (!selectedRunGroup || selectedRunGroup.canApprove)
@@ -1043,6 +1051,11 @@ export function EvalsPage() {
                   <div className="flex flex-wrap items-center gap-2">
                     <CardTitle className="text-sm font-semibold">Latest Gate Verdict</CardTitle>
                     <StatusBadge tone={latestVerdict.tone}>{latestVerdict.label}</StatusBadge>
+                    {isShakedownVariant(latest.variant) && (
+                      <Badge variant="outline" className="text-xs">
+                        Pilot (discarded)
+                      </Badge>
+                    )}
                     <IntegrityReviewIncompleteBadge
                       cardIncompleteKinds={latest.card_incomplete_kinds}
                       rung={latestVerdict.rung}

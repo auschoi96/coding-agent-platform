@@ -210,6 +210,7 @@ export interface BenchmarkSuiteSummary {
   isEditable: boolean;
   tasks: string[];
   unprovenTasks: string[];
+  hasContinuousMetrics?: boolean;
   profile?: BenchmarkSuiteProfileSummary | null;
   metricLock?: SuiteMetricLockSummary | null;
 }
