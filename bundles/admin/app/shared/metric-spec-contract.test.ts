@@ -6,6 +6,7 @@ import {
   createMetricDraftRow,
   FORBIDDEN_UNICODE_RE,
   formatMetricDeclarationSummary,
+  GATING_COLLECTOR_PROVENANCES,
   MAX_METRIC_DESCRIPTION_CHARS,
   MAX_METRIC_UNIT_CHARS,
   MAX_METRICS_JSON_BYTES,
@@ -135,26 +136,111 @@ describe('metric-spec-contract (A2b requested metrics v1 + v2 wire shape)', () =
     // Exact 16-char unit succeeds
     expect(validateRequestedMetricsSpec([{ name: 'm1', description: 'ok', unit: '1234567890123456' }]).ok).toBe(true);
 
-    // kind='gating' (explicit or default) with source='collector' is REFUSED until A1b
+    // kind='gating' (explicit or default) with source='collector' and in-container (or omitted) provenance is REFUSED
     const explicitGatingCollector = validateRequestedMetricsSpec([
       { name: 'm1', description: 'ok', kind: 'gating', source: 'collector' },
     ]);
     expect(explicitGatingCollector.ok).toBe(false);
     if (!explicitGatingCollector.ok) expect(explicitGatingCollector.error).toContain("source='collector'");
 
+    const inContainerGatingCollector = validateRequestedMetricsSpec([
+      { name: 'm1', description: 'ok', kind: 'gating', source: 'collector', provenance: 'in-container' },
+    ]);
+    expect(inContainerGatingCollector.ok).toBe(false);
+
     const defaultGatingCollector = validateRequestedMetricsSpec([
       { name: 'm1', description: 'ok', source: 'collector' },
     ]);
     expect(defaultGatingCollector.ok).toBe(false);
 
-    // gating_threshold is REFUSED until A1b
-    for (const withThreshold of [
+    // A1b: kind='gating' + source='collector' WITH parent-process or oracle-recomputed provenance SUCCEEDS (with optional in-range gating_threshold)
+    const parentGating = validateRequestedMetricsSpec([
+      {
+        name: 'latency_gate',
+        description: 'P95 latency measured by parent process',
+        kind: 'gating',
+        direction: 'lower_is_better',
+        range: [0, 500],
+        unit: 'ms',
+        source: 'collector',
+        provenance: 'parent-process',
+        gating_threshold: 100,
+      },
+    ]);
+    expect(parentGating).toEqual({
+      ok: true,
+      value: [
+        {
+          name: 'latency_gate',
+          description: 'P95 latency measured by parent process',
+          kind: 'gating',
+          direction: 'lower_is_better',
+          range: [0, 500],
+          unit: 'ms',
+          source: 'collector',
+          provenance: 'parent-process',
+          gating_threshold: 100,
+        },
+      ],
+    });
+
+    const oracleGating = validateRequestedMetricsSpec([
+      {
+        name: 'accuracy_gate',
+        description: 'Oracle-recomputed accuracy floor',
+        kind: 'gating',
+        source: 'collector',
+        provenance: 'oracle-recomputed',
+        gating_threshold: 0.85,
+      },
+    ]);
+    expect(oracleGating.ok).toBe(true);
+    if (oracleGating.ok) {
+      expect(oracleGating.value[0].provenance).toBe('oracle-recomputed');
+      expect(oracleGating.value[0].gating_threshold).toBe(0.85);
+    }
+
+    // gating_threshold is REFUSED unless kind='gating', source='collector', valid gating provenance, finite, and within range
+    for (const withBadThreshold of [
       { name: 'm1', description: 'ok', kind: 'side', source: 'collector', gating_threshold: 0.5 },
       { name: 'm1', description: 'ok', kind: 'continuous', source: 'collector', gating_threshold: 0.5 },
       { name: 'm1', description: 'ok', kind: 'gating', source: 'tests', gating_threshold: 0.5 },
       { name: 'm1', description: 'ok', kind: 'gating', source: 'collector', gating_threshold: 0.5 },
+      {
+        name: 'm1',
+        description: 'ok',
+        kind: 'gating',
+        source: 'collector',
+        provenance: 'parent-process',
+        range: [0, 100],
+        gating_threshold: 101,
+      },
+      {
+        name: 'm1',
+        description: 'ok',
+        kind: 'gating',
+        source: 'collector',
+        provenance: 'oracle-recomputed',
+        gating_threshold: -0.1,
+      },
+      {
+        name: 'm1',
+        description: 'ok',
+        kind: 'gating',
+        source: 'collector',
+        provenance: 'parent-process',
+        gating_threshold: Number.NaN,
+      },
+      {
+        name: 'm1',
+        description: 'ok',
+        kind: 'gating',
+        source: 'collector',
+        provenance: 'parent-process',
+        gating_threshold: true,
+      },
     ]) {
-      expect(validateRequestedMetricsSpec([withThreshold]).ok).toBe(false);
+      expect(validateRequestedMetricsSpec([withBadThreshold]).ok).toBe(false);
     }
 
     // provenance is allowed ONLY for source='collector' and must be in VALID_COLLECTOR_PROVENANCES ('in-container')
@@ -283,16 +369,75 @@ describe('metric-spec-contract (A2b requested metrics v1 + v2 wire shape)', () =
         ],
       },
       {
+        label: 'v2_gating_collector_parent_process_with_threshold',
+        payload: [
+          {
+            name: 'latency_gate',
+            description: 'Parent-measured p95 latency',
+            kind: 'gating',
+            direction: 'lower_is_better',
+            range: [0, 500],
+            unit: 'ms',
+            source: 'collector',
+            provenance: 'parent-process',
+            gating_threshold: 100,
+          },
+        ],
+      },
+      {
+        label: 'v2_gating_collector_oracle_recomputed_default_range',
+        payload: [
+          {
+            name: 'acc_gate',
+            description: 'Oracle recomputed score',
+            kind: 'gating',
+            source: 'collector',
+            provenance: 'oracle-recomputed',
+            gating_threshold: 0.9,
+          },
+        ],
+      },
+      {
+        label: 'v2_continuous_collector_oracle_recomputed',
+        payload: [
+          {
+            name: 'score_cont',
+            description: 'Oracle recomputed continuous score',
+            kind: 'continuous',
+            source: 'collector',
+            provenance: 'oracle-recomputed',
+          },
+        ],
+      },
+      {
         label: 'refuse_gating_collector_explicit',
         payload: [{ name: 'm1', description: 'ok', kind: 'gating', source: 'collector' }],
+      },
+      {
+        label: 'refuse_gating_collector_in_container',
+        payload: [{ name: 'm1', description: 'ok', kind: 'gating', source: 'collector', provenance: 'in-container' }],
       },
       {
         label: 'refuse_gating_collector_default_kind',
         payload: [{ name: 'm1', description: 'ok', source: 'collector' }],
       },
       {
-        label: 'refuse_gating_threshold',
+        label: 'refuse_gating_threshold_on_side',
         payload: [{ name: 'm1', description: 'ok', kind: 'side', source: 'collector', gating_threshold: 0.5 }],
+      },
+      {
+        label: 'refuse_gating_threshold_out_of_range',
+        payload: [
+          {
+            name: 'm1',
+            description: 'ok',
+            kind: 'gating',
+            source: 'collector',
+            provenance: 'parent-process',
+            range: [0, 100],
+            gating_threshold: 150,
+          },
+        ],
       },
       {
         label: 'refuse_provenance_on_tests',
@@ -341,6 +486,7 @@ print(json.dumps({
         "VALID_METRIC_DIRECTIONS": list(bm.VALID_METRIC_DIRECTIONS),
         "VALID_METRIC_SOURCES": list(bm.VALID_METRIC_SOURCES),
         "VALID_COLLECTOR_PROVENANCES": list(bm.VALID_COLLECTOR_PROVENANCES),
+        "GATING_COLLECTOR_PROVENANCES": list(bm.GATING_COLLECTOR_PROVENANCES),
         "REQUESTED_V2_KEYS": sorted(bm._REQUESTED_V2_KEYS),
         "FORBIDDEN_UNICODE_CATEGORIES": sorted(bm._FORBIDDEN_UNICODE_CATEGORIES),
     },
@@ -362,6 +508,7 @@ print(json.dumps({
         VALID_METRIC_DIRECTIONS: string[];
         VALID_METRIC_SOURCES: string[];
         VALID_COLLECTOR_PROVENANCES: string[];
+        GATING_COLLECTOR_PROVENANCES: string[];
         REQUESTED_V2_KEYS: string[];
         FORBIDDEN_UNICODE_CATEGORIES: string[];
       };
@@ -378,6 +525,7 @@ print(json.dumps({
     expect([...METRIC_DIRECTIONS]).toEqual(py.constants.VALID_METRIC_DIRECTIONS);
     expect([...METRIC_SOURCES]).toEqual(py.constants.VALID_METRIC_SOURCES);
     expect([...METRIC_COLLECTOR_PROVENANCES]).toEqual(py.constants.VALID_COLLECTOR_PROVENANCES);
+    expect([...GATING_COLLECTOR_PROVENANCES]).toEqual(py.constants.GATING_COLLECTOR_PROVENANCES);
     expect([...METRIC_REQUEST_ALLOWED_KEYS].sort()).toEqual(py.constants.REQUESTED_V2_KEYS);
     for (const cat of py.constants.FORBIDDEN_UNICODE_CATEGORIES) {
       expect(FORBIDDEN_UNICODE_RE.source).toContain(`\\p{${cat}}`);

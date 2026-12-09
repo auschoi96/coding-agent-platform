@@ -23,7 +23,15 @@ export const METRIC_DIRECTIONS = [
   'lower_is_better',
 ] as const satisfies readonly BenchmarkMetricDirection[];
 export const METRIC_SOURCES = ['tests', 'collector'] as const satisfies readonly BenchmarkMetricSource[];
-export const METRIC_COLLECTOR_PROVENANCES = ['in-container'] as const satisfies readonly BenchmarkMetricProvenance[];
+export const METRIC_COLLECTOR_PROVENANCES = [
+  'in-container',
+  'parent-process',
+  'oracle-recomputed',
+] as const satisfies readonly BenchmarkMetricProvenance[];
+export const GATING_COLLECTOR_PROVENANCES = [
+  'parent-process',
+  'oracle-recomputed',
+] as const satisfies readonly BenchmarkMetricProvenance[];
 
 export const DEFAULT_METRIC_KIND: BenchmarkMetricKind = 'gating';
 export const DEFAULT_METRIC_DIRECTION: BenchmarkMetricDirection = 'higher_is_better';
@@ -46,6 +54,7 @@ const METRIC_KIND_SET = new Set<string>(METRIC_KINDS);
 const METRIC_DIRECTION_SET = new Set<string>(METRIC_DIRECTIONS);
 const METRIC_SOURCE_SET = new Set<string>(METRIC_SOURCES);
 const METRIC_PROVENANCE_SET = new Set<string>(METRIC_COLLECTOR_PROVENANCES);
+const GATING_PROVENANCE_SET = new Set<string>(GATING_COLLECTOR_PROVENANCES);
 const ALLOWED_KEY_SET = new Set<string>(METRIC_REQUEST_ALLOWED_KEYS);
 
 function codePointLength(text: string): number {
@@ -180,12 +189,6 @@ export function validateRequestedMetricsSpec(
     let provenance: BenchmarkMetricProvenance | undefined;
     const rawProv = Object.prototype.hasOwnProperty.call(rec, 'provenance') ? rec.provenance : undefined;
     if (source === 'collector') {
-      if (effectiveKind === 'gating') {
-        return {
-          ok: false,
-          error: `metrics[${i}]: kind='gating' with source='collector' is refused until parent-side collector provenance (A1b) lands`,
-        };
-      }
       if (rawProv !== undefined && rawProv !== null) {
         if (typeof rawProv !== 'string' || !METRIC_PROVENANCE_SET.has(rawProv)) {
           return {
@@ -197,19 +200,42 @@ export function validateRequestedMetricsSpec(
       } else {
         provenance = 'in-container';
       }
+      if (effectiveKind === 'gating' && !GATING_PROVENANCE_SET.has(provenance)) {
+        return {
+          ok: false,
+          error: `metrics[${i}]: kind='gating' with source='collector' requires provenance in ${GATING_COLLECTOR_PROVENANCES.join(', ')}; '${provenance}' is refused`,
+        };
+      }
     } else if (rawProv !== undefined && rawProv !== null) {
       return { ok: false, error: `metrics[${i}].provenance is only supported for source='collector'` };
     }
 
+    let gatingThreshold: number | undefined;
     if (
       Object.prototype.hasOwnProperty.call(rec, 'gating_threshold') &&
       rec.gating_threshold !== undefined &&
       rec.gating_threshold !== null
     ) {
-      return {
-        ok: false,
-        error: `metrics[${i}].gating_threshold requires kind='gating' and source='collector', which is refused until A1b lands`,
-      };
+      if (source !== 'collector' || effectiveKind !== 'gating') {
+        return {
+          ok: false,
+          error: `metrics[${i}].gating_threshold requires kind='gating' and source='collector'`,
+        };
+      }
+      if (!isFiniteNumber(rec.gating_threshold)) {
+        return {
+          ok: false,
+          error: `metrics[${i}].gating_threshold must be a finite number`,
+        };
+      }
+      const effRange = range ?? DEFAULT_METRIC_RANGE;
+      if (!(effRange[0] <= rec.gating_threshold && rec.gating_threshold <= effRange[1])) {
+        return {
+          ok: false,
+          error: `metrics[${i}].gating_threshold ${rec.gating_threshold} must lie within range [${effRange[0]}, ${effRange[1]}]`,
+        };
+      }
+      gatingThreshold = rec.gating_threshold;
     }
 
     const cleaned: BenchmarkMetricSpec = { name: rec.name, description: desc };
@@ -219,6 +245,7 @@ export function validateRequestedMetricsSpec(
     if (unit !== undefined) cleaned.unit = unit;
     if (source !== undefined) cleaned.source = source;
     if (provenance !== undefined) cleaned.provenance = provenance;
+    if (gatingThreshold !== undefined) cleaned.gating_threshold = gatingThreshold;
     out.push(cleaned);
   }
 
@@ -301,7 +328,7 @@ export function metricDraftRowError(row: MetricDraftRow, idx: number, all: reado
     return `Source must be one of: ${METRIC_SOURCES.join(', ')}.`;
   }
   if (row.kind === 'gating' && row.source === 'collector') {
-    return "Gating metrics cannot use source 'collector' until parent-side collector provenance (A1b) lands; choose 'side' or 'continuous', or use source 'tests'.";
+    return "Gating metrics with source 'collector' require parent-process or oracle-recomputed provenance (configured in custom oracle_eval.py tasks); choose 'side' or 'continuous', or use source 'tests'.";
   }
   const rangeRes = resolveDraftRange(row);
   if (!rangeRes.ok) return rangeRes.error;
@@ -316,7 +343,7 @@ export function metricDraftRowError(row: MetricDraftRow, idx: number, all: reado
 
   const rawThreshold = row.gatingThreshold.trim();
   if (rawThreshold) {
-    return "Gating threshold requires kind='gating' and source='collector', which is refused until A1b lands.";
+    return "Gating threshold requires kind='gating', source='collector', and parent-process or oracle-recomputed provenance.";
   }
   return null;
 }

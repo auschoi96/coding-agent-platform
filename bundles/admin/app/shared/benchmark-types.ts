@@ -101,7 +101,7 @@ export interface CostPreviewResponse {
 export type BenchmarkMetricKind = 'gating' | 'side' | 'continuous';
 export type BenchmarkMetricDirection = 'higher_is_better' | 'lower_is_better';
 export type BenchmarkMetricSource = 'tests' | 'collector';
-export type BenchmarkMetricProvenance = 'in-container';
+export type BenchmarkMetricProvenance = 'in-container' | 'parent-process' | 'oracle-recomputed';
 
 export interface BenchmarkMetricSpec {
   name: string;
