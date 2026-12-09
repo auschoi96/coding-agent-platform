@@ -11,6 +11,7 @@ interface FixtureCase {
   tasks: number;
   attempts: number;
   n_concurrent?: number;
+  rpm_limit?: number | null;
   suite?: string | null;
   history: HistoryRow[];
   expected: {
@@ -25,6 +26,12 @@ interface FixtureCase {
       known: boolean;
       wall_median_sec: number | null;
       wall_p75_sec: number | null;
+    };
+    rate_limit?: {
+      known: boolean;
+      rate_limit_risk: boolean | null;
+      projected_peak_rpm: number | null;
+      recommended_max_n_concurrent: number | null;
     };
   };
 }
@@ -51,6 +58,7 @@ describe('cost-preview Python/TypeScript parity fixture', () => {
         history: tc.history,
         suite: tc.suite ?? null,
         nConcurrent: tc.n_concurrent ?? null,
+        rpmLimit: tc.rpm_limit ?? null,
       });
       expect(out.known).toBe(tc.expected.known);
       expect(out.sample_trials).toBe(tc.expected.sample_trials);
@@ -67,6 +75,14 @@ describe('cost-preview Python/TypeScript parity fixture', () => {
         expect(out.timing?.known).toBe(tc.expected.timing.known);
         expect(out.timing?.wall_median_sec).toBe(tc.expected.timing.wall_median_sec);
         expect(out.timing?.wall_p75_sec).toBe(tc.expected.timing.wall_p75_sec);
+      }
+      if (tc.expected.rate_limit) {
+        expect(out.rate_limit?.known).toBe(tc.expected.rate_limit.known);
+        expect(out.rate_limit?.rate_limit_risk).toBe(tc.expected.rate_limit.rate_limit_risk);
+        expect(out.rate_limit?.projected_peak_rpm).toBe(tc.expected.rate_limit.projected_peak_rpm);
+        expect(out.rate_limit?.recommended_max_n_concurrent).toBe(tc.expected.rate_limit.recommended_max_n_concurrent);
+      } else {
+        expect(out.rate_limit ?? null).toBeNull();
       }
     });
   }

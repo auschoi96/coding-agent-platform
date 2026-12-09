@@ -374,6 +374,7 @@ def test_shared_cost_preview_cases_fixture_parity():
             prices,
             case["history"],
             n_concurrent=case["n_concurrent"],
+            rpm_limit=case.get("rpm_limit"),
         )
         exp = case["expected"]
         assert res["known"] is exp["known"], case["name"]
@@ -386,8 +387,157 @@ def test_shared_cost_preview_cases_fixture_parity():
         assert res["timing"]["known"] is exp_t["known"], case["name"]
         assert res["timing"]["wall_median_sec"] == exp_t["wall_median_sec"], case["name"]
         assert res["timing"]["wall_p75_sec"] == exp_t["wall_p75_sec"], case["name"]
+        if "rate_limit" in exp:
+            exp_rl = exp["rate_limit"]
+            assert res["rate_limit"]["known"] is exp_rl["known"], case["name"]
+            assert res["rate_limit"]["rate_limit_risk"] is exp_rl["rate_limit_risk"], case["name"]
+            assert res["rate_limit"]["projected_peak_rpm"] == exp_rl["projected_peak_rpm"], case["name"]
+            assert res["rate_limit"]["recommended_max_n_concurrent"] == exp_rl["recommended_max_n_concurrent"], case["name"]
+        else:
+            assert res["rate_limit"] is None, case["name"]
         if exp["reason_contains"]:
             assert exp["reason_contains"] in res["reason"], (case["name"], res["reason"])
             assert res["display"] == "unknown", case["name"]
         else:
             assert res["reason"] == "", case["name"]
+
+
+def _obs_with_requests(rows: list[dict], requests_seq: list[int]) -> list[dict]:
+    return [{**r, "requests": req} for r, req in zip(rows, requests_seq, strict=True)]
+
+
+def test_single_arm_rate_limit_risk_and_status_breakdown_fallback():
+    # Per-trial RPMs: 16/2=8, 20/2=10, 24/2=12, 28/2=14 -> median=11.0, p75=12.0 RPM/trial
+    # Using status-code breakdown columns (requests_2xx + requests_429) produces identical RPMs.
+    hist = [
+        {**row(SONNET_SVC, SONNET_DEST, 200_000, 100_000, 10_000, 120.0), "requests_2xx": 15, "requests_429": 1},
+        {**row(SONNET_SVC, SONNET_DEST, 200_000, 100_000, 10_000, 120.0), "requests_2xx": 20, "requests_429": 0},
+        {**row(SONNET_SVC, SONNET_DEST, 200_000, 100_000, 10_000, 120.0), "requests_2xx": 24, "requests_5xx": 0},
+        {**row(SONNET_SVC, SONNET_DEST, 200_000, 100_000, 10_000, 120.0), "requests_2xx": 28},
+    ]
+    # At n=4 workers, burst=1.5, rpm_limit=120: peak = 4 * 12 * 1.5 = 72.0 <= 96.0 (80% of 120) -> SAFE, rec_max=5
+    safe = cp.preview(10, 8, SONNET_SVC, DEV_PRICES, hist, suite=SUITE, n_concurrent=4, rpm_limit=120)
+    rl = safe["rate_limit"]
+    assert rl["known"] is True and rl["rate_limit_risk"] is False
+    assert rl["per_trial_median_rpm"] == 11.0 and rl["per_trial_p75_rpm"] == 12.0
+    assert rl["projected_peak_rpm"] == 72.0 and rl["utilization_peak"] == 0.6
+    assert rl["recommended_max_n_concurrent"] == 5 and rl["reason"] == ""
+
+    # At n=6 workers, peak = 6 * 12 * 1.5 = 108.0 > 96.0 -> RATE LIMIT RISK with recommended <= 5
+    risky = cp.preview(10, 8, SONNET_SVC, DEV_PRICES, hist, suite=SUITE, n_concurrent=6, rpm_limit=120)
+    rl2 = risky["rate_limit"]
+    assert rl2["known"] is True and rl2["rate_limit_risk"] is True
+    assert rl2["projected_peak_rpm"] == 108.0 and rl2["utilization_peak"] == 0.9
+    assert rl2["recommended_max_n_concurrent"] == 5
+    assert "recommend n_concurrent <= 5" in rl2["reason"]
+
+    # Invalid rpm_limit / burst_factor refused cleanly
+    for kwargs in ({"rpm_limit": 0}, {"rpm_limit": -10}, {"rpm_limit": True}, {"rpm_limit": 120, "burst_factor": 0.5}):
+        with pytest.raises(ValueError):
+            cp.preview(10, 8, SONNET_SVC, DEV_PRICES, hist, suite=SUITE, n_concurrent=4, **kwargs)
+
+
+def test_multi_arm_rate_limit_and_asymmetric_throttle_risk_and_shared_service():
+    # Sonnet: 12 RPM/trial p75; Haiku: 6 RPM/trial p75
+    sonnet_hist = _obs_with_requests(
+        [row(SONNET_SVC, SONNET_DEST, 200_000, 100_000, 10_000, 120.0) for _ in range(4)],
+        [16, 20, 24, 28],
+    )
+    haiku_hist = _obs_with_requests(
+        [row(HAIKU_SVC, HAIKU_DEST, 200_000, 100_000, 10_000, 120.0) for _ in range(4)],
+        [8, 10, 12, 14],
+    )
+    hist = sonnet_hist + haiku_hist
+
+    # 1. Symmetric safe arms (both under 300 RPM cap -> 36% and 18% peak util, max < 50% -> neither risk!)
+    sym = cp.preview_arms(
+        10, 8, [SONNET_SVC, HAIKU_SVC], DEV_PRICES, hist, suite=SUITE, n_concurrent=6,
+        rpm_limits={SONNET_SVC: 300, HAIKU_SVC: 300},
+    )
+    assert sym["rate_limit"]["known"] is True
+    assert sym["rate_limit"]["rate_limit_risk"] is False
+    assert sym["rate_limit"]["asymmetric_throttle_risk"] is False
+
+    # 2. Asymmetric arms: Sonnet at 90% of 120 RPM (risk=True) vs Haiku at 45% of 120 RPM (risk=False) -> BOTH flags True!
+    asym = cp.preview_arms(
+        10, 8, [SONNET_SVC, HAIKU_SVC], DEV_PRICES, hist, suite=SUITE, n_concurrent=6,
+        rpm_limits={SONNET_SVC: 120, HAIKU_SVC: 120},
+    )
+    arl = asym["rate_limit"]
+    assert arl["known"] is True
+    assert arl["rate_limit_risk"] is True
+    assert arl["asymmetric_throttle_risk"] is True
+    assert arl["highest_utilization_arm"] == SONNET_SVC
+    assert "asymmetric throttle exposure" in arl["reason"]
+
+    # 3. Sub-80% asymmetric spread: Sonnet at 67.5% of 160 RPM vs Haiku at 33.8% of 160 RPM (spread 33.7pp >= 25pp, max >= 50%)
+    sub_asym = cp.preview_arms(
+        10, 8, [SONNET_SVC, HAIKU_SVC], DEV_PRICES, hist, suite=SUITE, n_concurrent=6,
+        rpm_limits={SONNET_SVC: 160, HAIKU_SVC: 160},
+    )
+    assert sub_asym["rate_limit"]["rate_limit_risk"] is False
+    assert sub_asym["rate_limit"]["asymmetric_throttle_risk"] is True
+
+    # 4. Shared service with concurrent_arms=2: each arm alone is 54% of 200 RPM (safe), but 2 concurrent arms = 108% -> risk!
+    shared = cp.preview_arms(
+        10, 8, [SONNET_SVC, SONNET_SVC], DEV_PRICES, sonnet_hist, suite=SUITE, n_concurrent=6,
+        rpm_limits={SONNET_SVC: 200}, concurrent_arms=2,
+    )
+    srl = shared["rate_limit"]
+    assert srl["known"] is True
+    assert srl["rate_limit_risk"] is True
+    assert srl["asymmetric_throttle_risk"] is False
+    assert srl["service_aggregates"][SONNET_SVC]["projected_peak_rpm"] == 216.0
+    assert "shared service" in srl["reason"]
+
+    # 5. Missing rpm_limit for one arm fails closed to unknown
+    partial = cp.preview_arms(
+        10, 8, [SONNET_SVC, HAIKU_SVC], DEV_PRICES, hist, suite=SUITE, n_concurrent=6,
+        rpm_limits={SONNET_SVC: 300},
+    )
+    assert partial["rate_limit"]["known"] is False
+    assert partial["rate_limit"]["rate_limit_risk"] is None
+    assert partial["rate_limit"]["asymmetric_throttle_risk"] is None
+    assert "no rpm_limit configured" in partial["rate_limit"]["reason"]
+
+
+def test_cli_rate_limit_risk_text_and_json(tmp_path, capsys):
+    sonnet_hist = _obs_with_requests(
+        [row(SONNET_SVC, SONNET_DEST, 200_000, 100_000, 10_000, 120.0) for _ in range(4)],
+        [16, 20, 24, 28],
+    )
+    haiku_hist = _obs_with_requests(
+        [row(HAIKU_SVC, HAIKU_DEST, 200_000, 100_000, 10_000, 120.0) for _ in range(4)],
+        [8, 10, 12, 14],
+    )
+    hist = tmp_path / "hist.json"
+    hist.write_text(json.dumps(sonnet_hist + haiku_hist))
+
+    cp.main([
+        "--from-json", str(hist),
+        "--tasks", "10",
+        "--attempts", "8",
+        "--model", SONNET_SVC,
+        "--model", HAIKU_SVC,
+        "--prices", "envs/dev/prices.yaml",
+        "--code-dir", str(HARBOR_DIR),
+        "--n-concurrent", "6",
+        "--rpm-limit", f"{SONNET_SVC}=120",
+        "--rpm-limit", f"{HAIKU_SVC}=120",
+    ])
+    text = capsys.readouterr().out
+    assert "RATE LIMIT RISK" in text and "ASYMMETRIC THROTTLE RISK" in text
+
+    cp.main([
+        "--from-json", str(hist),
+        "--tasks", "10",
+        "--attempts", "8",
+        "--model", SONNET_SVC,
+        "--prices", "envs/dev/prices.yaml",
+        "--code-dir", str(HARBOR_DIR),
+        "--n-concurrent", "4",
+        "--rpm-limit", "120",
+        "--json",
+    ])
+    out = json.loads(capsys.readouterr().out)
+    assert out["rate_limit"]["known"] is True and out["rate_limit"]["rate_limit_risk"] is False

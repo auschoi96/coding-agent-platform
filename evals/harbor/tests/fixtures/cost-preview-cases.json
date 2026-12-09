@@ -124,6 +124,80 @@
         "reason_contains": "has no price in prices.yaml",
         "timing": {"known": true, "wall_median_sec": 70.0, "wall_p75_sec": 80.0}
       }
+    },
+    {
+      "name": "rate_limit_safe_under_80pct_peak",
+      "model": "cat.cap_gateway.coding_default",
+      "tasks": 10,
+      "attempts": 8,
+      "n_concurrent": 4,
+      "rpm_limit": 120,
+      "history": [
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 100000, "output_tokens": 10000, "duration_sec": 120, "requests": 16},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 100000, "output_tokens": 10000, "duration_sec": 120, "requests": 20},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 100000, "output_tokens": 10000, "duration_sec": 120, "requests": 24},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 100000, "output_tokens": 10000, "duration_sec": 120, "requests": 28}
+      ],
+      "expected": {
+        "known": true,
+        "sample_trials": 4,
+        "destination_model": "synthetic-model-a",
+        "estimated_median_usd": 25.6,
+        "estimated_p75_usd": 25.6,
+        "display_contains": "$25.60 median / $25.60 p75",
+        "reason_contains": "",
+        "timing": {"known": true, "wall_median_sec": 2400.0, "wall_p75_sec": 2400.0},
+        "rate_limit": {"known": true, "rate_limit_risk": false, "projected_peak_rpm": 72.0, "recommended_max_n_concurrent": 5}
+      }
+    },
+    {
+      "name": "rate_limit_risk_above_80pct_peak_with_recommended_workers",
+      "model": "cat.cap_gateway.coding_default",
+      "tasks": 10,
+      "attempts": 8,
+      "n_concurrent": 8,
+      "rpm_limit": 120,
+      "history": [
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 100000, "output_tokens": 10000, "duration_sec": 120, "requests": 16},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 100000, "output_tokens": 10000, "duration_sec": 120, "requests": 20},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 100000, "output_tokens": 10000, "duration_sec": 120, "requests": 24},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 100000, "output_tokens": 10000, "duration_sec": 120, "requests": 28}
+      ],
+      "expected": {
+        "known": true,
+        "sample_trials": 4,
+        "destination_model": "synthetic-model-a",
+        "estimated_median_usd": 25.6,
+        "estimated_p75_usd": 25.6,
+        "display_contains": "$25.60 median / $25.60 p75",
+        "reason_contains": "",
+        "timing": {"known": true, "wall_median_sec": 1200.0, "wall_p75_sec": 1200.0},
+        "rate_limit": {"known": true, "rate_limit_risk": true, "projected_peak_rpm": 144.0, "recommended_max_n_concurrent": 5}
+      }
+    },
+    {
+      "name": "rate_limit_unknown_when_request_history_missing",
+      "model": "cat.cap_gateway.coding_default",
+      "tasks": 10,
+      "attempts": 8,
+      "n_concurrent": 4,
+      "rpm_limit": 120,
+      "history": [
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 100000, "output_tokens": 10000, "duration_sec": 120},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 100000, "output_tokens": 10000, "duration_sec": 120},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 100000, "output_tokens": 10000, "duration_sec": 120}
+      ],
+      "expected": {
+        "known": true,
+        "sample_trials": 3,
+        "destination_model": "synthetic-model-a",
+        "estimated_median_usd": 25.6,
+        "estimated_p75_usd": 25.6,
+        "display_contains": "$25.60 median / $25.60 p75",
+        "reason_contains": "",
+        "timing": {"known": true, "wall_median_sec": 2400.0, "wall_p75_sec": 2400.0},
+        "rate_limit": {"known": false, "rate_limit_risk": null, "projected_peak_rpm": null, "recommended_max_n_concurrent": null}
+      }
     }
   ]
 }
