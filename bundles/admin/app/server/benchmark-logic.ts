@@ -373,9 +373,10 @@ export function parsePricesYaml(yamlText: string): Record<string, PriceEntry> {
 }
 
 const ORACLE_OFF_DISK_MARKER = 'verify: oracle off disk during run_suite';
+const PROOF_FORBIDDEN_UNICODE_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/gu;
 
 function sanitizeProofText(raw: string, maxLen = 200): string {
-  return raw.replace(FORBIDDEN_UNICODE_RE, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+  return raw.replace(PROOF_FORBIDDEN_UNICODE_RE, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
 }
 
 function emptyPoint(status: ProofPointResult['status'] = 'unknown'): ProofPointResult {

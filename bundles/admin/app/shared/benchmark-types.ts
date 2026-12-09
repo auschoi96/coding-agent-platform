@@ -124,8 +124,8 @@ export interface BenchmarkMetricProof {
   nop: number | null;
   kind?: BenchmarkMetricKind;
   direction?: BenchmarkMetricDirection;
-  range?: [number, number] | null;
-  unit?: string | null;
+  range?: [number, number];
+  unit?: string;
   source?: BenchmarkMetricSource;
   gating_threshold?: number;
   provenance?: BenchmarkMetricProvenance;
