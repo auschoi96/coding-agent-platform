@@ -2172,4 +2172,219 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       dom.cleanup();
     }
   });
+
+  it('editing a proven volume-rehydrated staged task under Advanced invalidates its stale server proof, disables Margin and batch checkbox, and omits margin + proofId in quick-preview', async () => {
+    const previewBodies: Array<Record<string, unknown>> = [];
+    const stagedId = 'stg-rehydrated-edit-01';
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/staged') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                tasks: [
+                  {
+                    stagingId: stagedId,
+                    suggestedRepo: 'custom',
+                    suggestedSlug: 'rehydrated-edit-task',
+                    taskName: 'custom/rehydrated-edit-task',
+                    stagedAt: '2026-12-09T09:00:00Z',
+                    taskChecksum: null,
+                    fileCount: null,
+                    totalBytes: null,
+                    hasMetricsJson: null,
+                    usesFromSessionTemplate: null,
+                  },
+                ],
+                problem: null,
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/proof-runs') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                runs: [
+                  {
+                    run: 7701,
+                    proofId: 'proof-rehydrated-stale',
+                    taskSlug: 'rehydrated-edit-task',
+                    stagingId: stagedId,
+                    state: 'TERMINATED',
+                    result: 'SUCCESS',
+                    proofPassed: true,
+                    url: 'https://ws.example/#job/902/run/7701',
+                    startedAt: 1700000200000,
+                  },
+                ],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === `/api/cc/benchmarks/staged-task/${stagedId}/files`) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                stagingId: stagedId,
+                taskChecksum: '1'.repeat(64),
+                files: [{ relPath: 'instruction.md', content: '# Old\n', bytes: 6, sha256: '2'.repeat(64) }],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === `/api/cc/benchmarks/staged-task/${stagedId}/edit`) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                staged: {
+                  stagingId: stagedId,
+                  taskName: 'custom/rehydrated-edit-task',
+                  suggestedRepo: 'custom',
+                  suggestedSlug: 'rehydrated-edit-task',
+                  taskChecksum: '9'.repeat(64),
+                  hasMetricsJson: false,
+                  usesFromSessionTemplate: false,
+                  files: [{ relPath: 'instruction.md', bytes: 14, sha256: '8'.repeat(64) }],
+                  totalBytes: 14,
+                  stagedAt: '2026-12-09T09:00:00Z',
+                  expiresAt: '2026-12-09T10:30:00Z',
+                },
+                changed: true,
+                proofInvalidated: true,
+                previousChecksum: '1'.repeat(64),
+                newChecksum: '9'.repeat(64),
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/draft/quick-preview') {
+          if (typeof init?.body === 'string') {
+            previewBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                proposalToken: 'tok-edit',
+                changeId: 'chg-edit-1',
+                action: 'draft_benchmark_task',
+                summary: 'Preview ok',
+                diffLines: [],
+                caveats: [],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    type DomNode = {
+      tagName?: string;
+      childNodes?: unknown[];
+      textContent?: string | null;
+      getAttribute?: (k: string) => string | null;
+    };
+    const findElement = (predicate: (n: DomNode) => boolean): DomNode | null => {
+      const stack: DomNode[] = [dom.container];
+      while (stack.length > 0) {
+        const cur = stack.shift()!;
+        if (predicate(cur)) return cur;
+        for (const c of cur.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as DomNode);
+        }
+      }
+      return null;
+    };
+    const getProps = (el: DomNode | null) => {
+      if (!el) return undefined;
+      const k = Object.keys(el as object).find((x) => x.startsWith('__reactProps$'));
+      return (k ? Object.getOwnPropertyDescriptor(el as object, k)?.value : undefined) as
+        | Record<string, unknown>
+        | undefined;
+    };
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const openBtn = [...capturedButtons].reverse().find((b) => b.testId === 'open-upload-task-dialog');
+      await act(async () => {
+        openBtn!.onClick!();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Select the volume-rehydrated proven task -> Margin AND batch checkbox are initially enabled!
+      const selectBtn = [...capturedButtons].reverse().find((b) => b.testId === `select-staged-${stagedId}`);
+      expect(selectBtn).toBeDefined();
+      act(() => {
+        selectBtn!.onClick!();
+      });
+      const marginBefore = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(getProps(marginBefore)?.disabled).toBe(false);
+      const batchCbBefore = findElement((n) => n.getAttribute?.('data-testid') === `batch-select-${stagedId}`);
+      expect(getProps(batchCbBefore)?.disabled).toBe(false);
+
+      // Open Advanced task editor, edit instruction.md, and save
+      const editorDetails = findElement((n) => n.getAttribute?.('data-testid') === 'task-advanced-editor');
+      expect(editorDetails).not.toBeNull();
+      await act(async () => {
+        const onToggle = getProps(editorDetails)?.onToggle as
+          | ((e: { currentTarget: { open: boolean } }) => void)
+          | undefined;
+        onToggle?.({ currentTarget: { open: true } });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const textarea = findElement((n) => n.getAttribute?.('data-testid') === 'task-edit-textarea');
+      act(() => {
+        const onChange = getProps(textarea)?.onChange as ((e: { target: { value: string } }) => void) | undefined;
+        onChange?.({ target: { value: '# Edited rehydrated task\n' } });
+      });
+      const saveEditBtn = [...capturedButtons].reverse().find((b) => b.testId === 'save-task-edits-btn');
+      await act(async () => {
+        await saveEditBtn!.onClick!();
+      });
+
+      // Stale server proof MUST be invalidated: banner shown, Margin & batch checkbox disabled, quick-preview omits margin + proofId!
+      expect(findElement((n) => n.getAttribute?.('data-testid') === 'proof-invalidated-banner')).not.toBeNull();
+      const marginAfter = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(getProps(marginAfter)?.disabled).toBe(true);
+      const batchCbAfter = findElement((n) => n.getAttribute?.('data-testid') === `batch-select-${stagedId}`);
+      expect(getProps(batchCbAfter)?.disabled).toBe(true);
+
+      const previewBtn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-upload-draft-btn');
+      await act(async () => {
+        await previewBtn!.onClick!();
+      });
+      expect(previewBodies).toHaveLength(1);
+      expect(previewBodies[0]?.margin).toBeUndefined();
+      expect(previewBodies[0]?.proofId).toBeUndefined();
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
 });

@@ -22,9 +22,12 @@ import type {
   BenchmarkSuiteSummary,
   BenchmarkSuitesResponse,
   CustomTaskEntry,
+  EditableStagedTaskFile,
   StagedBenchmarkTaskListItem,
   StagedBenchmarkTaskSummary,
   StagedBenchmarkTasksResponse,
+  StagedTaskEditResponse,
+  StagedTaskEditableFilesResponse,
 } from '../shared/benchmark-types';
 import { ActionRefused } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
@@ -125,12 +128,31 @@ export interface StagedTaskRecord {
   taskChecksum: string;
   files: StagedTaskFileEntry[];
   filesManifest: Record<string, string>;
+  editableContents?: Record<string, string>;
   totalBytes: number;
   hasMetricsJson: boolean;
   usesFromSessionTemplate: boolean;
   volumePrefix: string;
   stagedAt: string;
   expiresAt: string;
+}
+
+const EDITABLE_EXACT_TASK_PATHS = new Set<string>(['instruction.md', 'tests/metrics.json', 'tests/test.sh']);
+
+/**
+ * Paths allowed for in-place editing under the collapsed Advanced editor before adoption.
+ * Keeps Dockerfile, task.toml, solution/solve.sh, and template-parity tests/verify.sh
+ * immutable in quick edits so core container/identity/template contracts stay explicit.
+ */
+export function isEditableTaskFilePath(relPath: string): boolean {
+  if (EDITABLE_EXACT_TASK_PATHS.has(relPath)) return true;
+  if (!relPath.startsWith('tests/hidden/')) return false;
+  try {
+    validateTaskRelPath(relPath, 'task edit');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export type GetStagedTaskResult =
@@ -411,6 +433,18 @@ export class StagedTaskStore {
     const normCaller = normalizeStagingUserId(callerUserId);
     if (!normCaller || rec.userId !== normCaller) return false;
     return this.records.delete(stagingId);
+  }
+
+  updateForUser(
+    stagingId: string,
+    callerUserId: string,
+    updater: (rec: StagedTaskRecord) => StagedTaskRecord
+  ): GetStagedTaskResult {
+    const found = this.getForUser(stagingId, callerUserId);
+    if (!found.ok) return found;
+    const updated = updater(found.record);
+    this.records.set(stagingId, updated);
+    return { ok: true, record: updated };
   }
 
   registerRunCleanup(entry: PendingTaskRunCleanup): void {
@@ -942,6 +976,12 @@ export async function rehydrateStagedTaskFromVolume(opts: {
   }
 
   const normalized = normalizeUploadedTaskFiles(rawFiles);
+  const editableContents: Record<string, string> = {};
+  for (const f of normalized.files) {
+    if (isEditableTaskFilePath(f.relPath)) {
+      editableContents[f.relPath] = f.bytes.toString('utf8');
+    }
+  }
   return {
     stagingId: opts.stagingId,
     userId: normUser,
@@ -954,6 +994,7 @@ export async function rehydrateStagedTaskFromVolume(opts: {
     taskChecksum: normalized.taskChecksum,
     files: normalized.files.map((f) => ({ relPath: f.relPath, bytes: f.bytes.byteLength, sha256: f.sha256 })),
     filesManifest: normalized.filesManifest,
+    editableContents,
     totalBytes: normalized.totalBytes,
     hasMetricsJson: normalized.hasMetricsJson,
     usesFromSessionTemplate: normalized.usesFromSessionTemplate,
@@ -1732,6 +1773,13 @@ export function registerTaskStagingRoutes(
           await putFile(volPath, f.bytes, { overwrite: true });
         }
 
+        const editableContents: Record<string, string> = {};
+        for (const f of normalized.files) {
+          if (isEditableTaskFilePath(f.relPath)) {
+            editableContents[f.relPath] = f.bytes.toString('utf8');
+          }
+        }
+
         const volumePrefix = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${userHash}/${stagingId}`;
         return stagedTaskStore.put({
           stagingId,
@@ -1745,6 +1793,7 @@ export function registerTaskStagingRoutes(
           taskChecksum: normalized.taskChecksum,
           files: normalized.files.map((f) => ({ relPath: f.relPath, bytes: f.bytes.byteLength, sha256: f.sha256 })),
           filesManifest: normalized.filesManifest,
+          editableContents,
           totalBytes: normalized.totalBytes,
           hasMetricsJson: normalized.hasMetricsJson,
           usesFromSessionTemplate: normalized.usesFromSessionTemplate,
@@ -1772,6 +1821,245 @@ export function registerTaskStagingRoutes(
       if (kind === 'permission_denied') {
         res.status(403).json({
           error: `Permission denied staging benchmark task: ${errorMessage(e)}`,
+          nextAction: `Ask a workspace admin to add your account to the approvers group (grants READ_VOLUME and WRITE_VOLUME on ${env.catalog}.cap_evals.upload_inbox).`,
+        });
+        return;
+      }
+      res.status(502).json({ error: errorMessage(e) });
+    }
+  });
+
+  app.get('/api/cc/benchmarks/staged-task/:stagingId/files', async (req, res) => {
+    try {
+      const stagingId = String(req.params.stagingId ?? '').trim();
+      if (!STAGING_ID_RE.test(stagingId)) {
+        throw new TaskStagingRefused(`invalid stagingId ${JSON.stringify(stagingId)}`, 400);
+      }
+      const payload = await asUser(req, async (): Promise<StagedTaskEditableFilesResponse> => {
+        const runSql = makeOboRunSql();
+        const userId = deps.getCurrentUser ? await deps.getCurrentUser(runSql, req) : await resolveOboUser(runSql, req);
+        const reader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
+        const found = await stagedTaskStore.getOrRehydrateForUser(stagingId, userId, {
+          catalog: env.catalog,
+          target: env.target,
+          reader,
+        });
+        if (!found.ok) {
+          throw new TaskStagingRefused(found.error, found.status);
+        }
+        const rec = found.record;
+        const contents = rec.editableContents ?? {};
+        const files: EditableStagedTaskFile[] = rec.files
+          .filter((f) => isEditableTaskFilePath(f.relPath) && typeof contents[f.relPath] === 'string')
+          .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+          .map((f) => ({
+            relPath: f.relPath,
+            content: contents[f.relPath] ?? '',
+            bytes: f.bytes,
+            sha256: f.sha256,
+          }));
+        return {
+          stagingId: rec.stagingId,
+          taskChecksum: rec.taskChecksum,
+          files,
+        };
+      });
+      res.status(200).json(payload);
+    } catch (e) {
+      if (e instanceof TaskStagingRefused) {
+        res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      if (e instanceof Refused) {
+        res.status(e.status).json({ error: e.message });
+        return;
+      }
+      const kind = classifyDatabricksError(e);
+      res.status(kind === 'permission_denied' ? 403 : 502).json({ error: errorMessage(e) });
+    }
+  });
+
+  app.post('/api/cc/benchmarks/staged-task/:stagingId/edit', stageTaskCsrfGuard, async (req, res) => {
+    try {
+      const stagingId = String(req.params.stagingId ?? '').trim();
+      if (!STAGING_ID_RE.test(stagingId)) {
+        throw new TaskStagingRefused(`invalid stagingId ${JSON.stringify(stagingId)}`, 400);
+      }
+      const body = req.body as unknown;
+      if (!isObj(body) || !Array.isArray(body.edits) || body.edits.length === 0) {
+        throw new TaskStagingRefused('edits must be a non-empty array of { relPath, content } entries', 400);
+      }
+      if (body.edits.length > 32) {
+        throw new TaskStagingRefused('at most 32 files may be edited in a single request', 400);
+      }
+
+      const parsedEdits: Array<{ relPath: string; content: string; bytes: Buffer; sha256: string }> = [];
+      const seenPaths = new Set<string>();
+      for (let i = 0; i < body.edits.length; i++) {
+        const rawEdit: unknown = body.edits[i];
+        if (!isObj(rawEdit) || typeof rawEdit.relPath !== 'string' || typeof rawEdit.content !== 'string') {
+          throw new TaskStagingRefused('each edit entry must have string relPath and content', 400);
+        }
+        const relPath = validateTaskRelPath(rawEdit.relPath, 'task edit');
+        if (!isEditableTaskFilePath(relPath)) {
+          throw new TaskStagingRefused(
+            `${JSON.stringify(relPath)} cannot be edited in-place; editable files are instruction.md, tests/metrics.json, tests/test.sh, and tests/hidden/**`,
+            400
+          );
+        }
+        if (seenPaths.has(relPath)) {
+          throw new TaskStagingRefused(`duplicate edit path ${JSON.stringify(relPath)}`, 400);
+        }
+        seenPaths.add(relPath);
+        const content = rawEdit.content;
+        if (hasDisallowedControlChar(content)) {
+          throw new TaskStagingRefused(
+            `${relPath}: contains disallowed NUL or control characters (UTF-8 text-only)`,
+            400
+          );
+        }
+        if ((relPath === 'instruction.md' || relPath === 'tests/test.sh') && !content.trim()) {
+          throw new TaskStagingRefused(`${relPath} cannot be empty`, 400);
+        }
+        if (relPath === 'tests/metrics.json') {
+          let parsedJson: unknown;
+          try {
+            parsedJson = JSON.parse(content);
+          } catch (err) {
+            throw new TaskStagingRefused(
+              `tests/metrics.json must be valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+              400
+            );
+          }
+          if (!isObj(parsedJson)) {
+            throw new TaskStagingRefused('tests/metrics.json must be a JSON object', 400);
+          }
+          const metricsContainer = 'metrics' in parsedJson ? parsedJson.metrics : parsedJson;
+          if (!isObj(metricsContainer)) {
+            throw new TaskStagingRefused('tests/metrics.json metrics field must be a JSON object', 400);
+          }
+          const metricKeys = Object.keys(metricsContainer).filter((k) => k !== 'schema_version');
+          if (metricKeys.length === 0) {
+            throw new TaskStagingRefused('tests/metrics.json must declare at least one metric before saving', 400);
+          }
+        }
+        const bytes = Buffer.from(content, 'utf8');
+        if (bytes.byteLength > MAX_TASK_FILE_BYTES) {
+          throw new TaskStagingRefused(
+            `file ${JSON.stringify(relPath)} (${bytes.byteLength} bytes) exceeds maximum file size of ${MAX_TASK_FILE_BYTES} bytes`,
+            400
+          );
+        }
+        parsedEdits.push({ relPath, content, bytes, sha256: sha256Hex(bytes) });
+      }
+
+      const result = await asUser(req, async (): Promise<StagedTaskEditResponse> => {
+        const runSql = makeOboRunSql();
+        const userId = deps.getCurrentUser ? await deps.getCurrentUser(runSql, req) : await resolveOboUser(runSql, req);
+        const reader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
+        const found = await stagedTaskStore.getOrRehydrateForUser(stagingId, userId, {
+          catalog: env.catalog,
+          target: env.target,
+          reader,
+        });
+        if (!found.ok) {
+          throw new TaskStagingRefused(found.error, found.status);
+        }
+        const rec = found.record;
+        const previousChecksum = rec.taskChecksum;
+
+        const nextFilesMap = new Map<string, StagedTaskFileEntry>();
+        for (const f of rec.files) {
+          nextFilesMap.set(f.relPath, { ...f });
+        }
+        const nextEditableContents: Record<string, string> = { ...(rec.editableContents ?? {}) };
+        const changedEdits: Array<{ relPath: string; bytes: Buffer }> = [];
+
+        for (const edit of parsedEdits) {
+          const existing = nextFilesMap.get(edit.relPath);
+          if (!existing || existing.sha256 !== edit.sha256) {
+            changedEdits.push({ relPath: edit.relPath, bytes: edit.bytes });
+          }
+          nextFilesMap.set(edit.relPath, {
+            relPath: edit.relPath,
+            bytes: edit.bytes.byteLength,
+            sha256: edit.sha256,
+          });
+          nextEditableContents[edit.relPath] = edit.content;
+        }
+
+        if (changedEdits.length === 0) {
+          return {
+            staged: toStagedTaskSummary(rec),
+            changed: false,
+            proofInvalidated: false,
+            previousChecksum,
+            newChecksum: previousChecksum,
+          };
+        }
+
+        const nextFiles = Array.from(nextFilesMap.values()).sort((a, b) =>
+          a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0
+        );
+        if (nextFiles.length > MAX_TASK_FILES) {
+          throw new TaskStagingRefused(
+            `edited task would have ${nextFiles.length} files; maximum allowed is ${MAX_TASK_FILES}`,
+            400
+          );
+        }
+        const nextTotalBytes = nextFiles.reduce((acc, f) => acc + f.bytes, 0);
+        if (nextTotalBytes > MAX_TASK_TOTAL_BYTES) {
+          throw new TaskStagingRefused(
+            `edited task total size (${nextTotalBytes} bytes) exceeds maximum allowed size of ${MAX_TASK_TOTAL_BYTES} bytes`,
+            400
+          );
+        }
+
+        const putFile = deps.putVolumeFile ?? makeDefaultTaskVolumePutter(env.workspaceUrl, rec.catalog);
+        for (const ch of changedEdits) {
+          const volPath = taskStagingVolumePath(rec.catalog, rec.stagingUserHash, rec.stagingId, ch.relPath);
+          await putFile(volPath, ch.bytes, { overwrite: true });
+        }
+
+        const nextManifest: Record<string, string> = {};
+        for (const f of nextFiles) {
+          nextManifest[f.relPath] = f.sha256;
+        }
+        const nextChecksum = computeHarborTaskChecksum(nextManifest);
+
+        const updatedRes = stagedTaskStore.updateForUser(stagingId, userId, (current) => ({
+          ...current,
+          files: nextFiles,
+          filesManifest: nextManifest,
+          editableContents: nextEditableContents,
+          totalBytes: nextTotalBytes,
+          taskChecksum: nextChecksum,
+          hasMetricsJson: nextFilesMap.has('tests/metrics.json'),
+          usesFromSessionTemplate: nextFilesMap.has('tests/verify.sh') || nextFilesMap.has('tests/run_tests.py'),
+        }));
+        if (!updatedRes.ok) {
+          throw new TaskStagingRefused(updatedRes.error, updatedRes.status);
+        }
+
+        return {
+          staged: toStagedTaskSummary(updatedRes.record),
+          changed: true,
+          proofInvalidated: true,
+          previousChecksum,
+          newChecksum: nextChecksum,
+        };
+      });
+
+      res.status(200).json(result);
+    } catch (e) {
+      if (e instanceof TaskStagingRefused) {
+        res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      const kind = classifyDatabricksError(e);
+      if (kind === 'permission_denied') {
+        res.status(403).json({
+          error: `Permission denied editing staged benchmark task: ${errorMessage(e)}`,
           nextAction: `Ask a workspace admin to add your account to the approvers group (grants READ_VOLUME and WRITE_VOLUME on ${env.catalog}.cap_evals.upload_inbox).`,
         });
         return;

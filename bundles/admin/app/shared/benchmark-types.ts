@@ -251,3 +251,24 @@ export interface StagedBenchmarkTasksResponse {
   tasks: StagedBenchmarkTaskListItem[];
   problem: string | null;
 }
+
+export interface EditableStagedTaskFile {
+  relPath: string;
+  content: string;
+  bytes: number;
+  sha256: string;
+}
+
+export interface StagedTaskEditableFilesResponse {
+  stagingId: string;
+  taskChecksum: string;
+  files: EditableStagedTaskFile[];
+}
+
+export interface StagedTaskEditResponse {
+  staged: StagedBenchmarkTaskSummary;
+  changed: boolean;
+  proofInvalidated: boolean;
+  previousChecksum: string;
+  newChecksum: string;
+}

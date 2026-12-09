@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { TaskAdvancedEditor } from '@/components/TaskAdvancedEditor';
 import { ExternalLink, Failed, Loading, Nothing, Panel, RunningNote, StatusBadge } from '@/components/ui';
 import { formatDiffValue, safeRelativeChangeUrl } from '@/lib/assistant';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
@@ -175,6 +176,9 @@ export function BenchmarkTaskUploadPanel() {
   const [sessionProofsByStagingId, setSessionProofsByStagingId] = useState<Record<string, ActiveProofRun>>({});
   const [recentProofRuns, setRecentProofRuns] = useState<UploadedProofRunSummary[]>([]);
   const [proofRunsLoading, setProofRunsLoading] = useState(false);
+  const [invalidatedProofByStagingId, setInvalidatedProofByStagingId] = useState<
+    Record<string, { at: number; runIds: number[]; showBanner: boolean }>
+  >({});
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const zipInputRef = useRef<HTMLInputElement | null>(null);
@@ -337,9 +341,11 @@ export function BenchmarkTaskUploadPanel() {
       if (sProof && sProof.summary?.proofPassed === true) {
         return { proofId: sProof.proofId, startedAt: Number.MAX_SAFE_INTEGER - 1 };
       }
+      const inv = invalidatedProofByStagingId[sid];
       let newest: UploadedProofRunSummary | null = null;
       for (const r of recentProofRuns) {
         if (r.stagingId !== sid || r.proofPassed !== true) continue;
+        if (inv && (inv.runIds.includes(r.run) || (r.startedAt ?? 0) <= inv.at)) continue;
         if (!newest || (r.startedAt ?? 0) > (newest.startedAt ?? 0)) {
           newest = r;
         }
@@ -349,7 +355,7 @@ export function BenchmarkTaskUploadPanel() {
       }
       return null;
     },
-    [manualProofIdByStagingId, proveRun, sessionProofsByStagingId, recentProofRuns]
+    [manualProofIdByStagingId, proveRun, sessionProofsByStagingId, recentProofRuns, invalidatedProofByStagingId]
   );
 
   const resolvePassingProofIdForEntry = useCallback(
@@ -366,15 +372,17 @@ export function BenchmarkTaskUploadPanel() {
 
   const matchedServerProof = useMemo(() => {
     if (!staged) return null;
+    const inv = invalidatedProofByStagingId[staged.stagingId];
     let newest: UploadedProofRunSummary | null = null;
     for (const r of recentProofRuns) {
       if (r.stagingId !== staged.stagingId || r.proofPassed !== true) continue;
+      if (inv && (inv.runIds.includes(r.run) || (r.startedAt ?? 0) <= inv.at)) continue;
       if (!newest || (r.startedAt ?? 0) > (newest.startedAt ?? 0)) {
         newest = r;
       }
     }
     return newest;
-  }, [staged, recentProofRuns]);
+  }, [staged, recentProofRuns, invalidatedProofByStagingId]);
 
   const effectiveProofId = useMemo(() => {
     if (trimmedManualProofId) {
@@ -642,6 +650,10 @@ export function BenchmarkTaskUploadPanel() {
       if ('stagingId' in payload && payload.stagingId) {
         const sid = payload.stagingId;
         setSessionProofsByStagingId((prev) => ({ ...prev, [sid]: startedRun }));
+        setInvalidatedProofByStagingId((prev) => {
+          const cur = prev[sid];
+          return cur ? { ...prev, [sid]: { ...cur, showBanner: false } } : prev;
+        });
       }
     } catch (e) {
       setProveError(e instanceof Error ? e.message : String(e));
@@ -1442,6 +1454,69 @@ export function BenchmarkTaskUploadPanel() {
                     </div>
                   </div>
                 </details>
+
+                {invalidatedProofByStagingId[staged.stagingId]?.showBanner && (
+                  <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="proof-invalidated-banner">
+                    <AlertTriangle className="size-4 text-warning-foreground" />
+                    <AlertTitle className="text-xs font-semibold">Prior proof invalidated by edit</AlertTitle>
+                    <AlertDescription className="text-[11px] leading-relaxed">
+                      Task files were modified after staging — run <strong>Prove</strong> again before setting a gating
+                      margin.
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+                <TaskAdvancedEditor
+                  staged={staged}
+                  onTaskEdited={(updated, proofInvalidated) => {
+                    setStaged(updated);
+                    setRecentStaged((prev) =>
+                      prev.map((item) =>
+                        item.staged.stagingId === updated.stagingId ? { ...item, staged: updated } : item
+                      )
+                    );
+                    setVolumeStaged((prev) =>
+                      prev.map((item) =>
+                        item.stagingId === updated.stagingId
+                          ? {
+                              ...item,
+                              taskChecksum: updated.taskChecksum,
+                              fileCount: updated.files.length,
+                              totalBytes: updated.totalBytes,
+                              hasMetricsJson: updated.hasMetricsJson,
+                              usesFromSessionTemplate: updated.usesFromSessionTemplate,
+                            }
+                          : item
+                      )
+                    );
+                    if (proofInvalidated) {
+                      const sid = updated.stagingId;
+                      const priorServerRunIds = recentProofRuns.filter((r) => r.stagingId === sid).map((r) => r.run);
+                      setInvalidatedProofByStagingId((prev) => ({
+                        ...prev,
+                        [sid]: {
+                          at: Date.now(),
+                          runIds: Array.from(new Set([...(prev[sid]?.runIds ?? []), ...priorServerRunIds])),
+                          showBanner: true,
+                        },
+                      }));
+                      setProposal(null);
+                      setManualProofId('');
+                      setManualProofIdByStagingId((prev) => {
+                        const next = { ...prev };
+                        delete next[sid];
+                        return next;
+                      });
+                      setSelectedBatchIds((prev) => prev.filter((id) => id !== sid));
+                      setSessionProofsByStagingId((prev) => {
+                        const next = { ...prev };
+                        delete next[sid];
+                        return next;
+                      });
+                      setProveRun((prev) => (prev && prev.stagingId === sid ? null : prev));
+                    }
+                  }}
+                />
 
                 <label className="flex items-center gap-2 text-xs cursor-pointer">
                   <input type="checkbox" checked={overwriteTask} onChange={(e) => setOverwriteTask(e.target.checked)} />

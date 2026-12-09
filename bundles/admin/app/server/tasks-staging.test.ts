@@ -22,6 +22,7 @@ import {
   StagedTaskStore,
   TaskStagingRefused,
   computeHarborTaskChecksum,
+  isEditableTaskFilePath,
   listBenchmarkSuitesAndTasks,
   listStagedTasksFromVolume,
   makeDefaultTaskVolumePutter,
@@ -83,7 +84,31 @@ function makeMockApp() {
   });
 
   async function invoke(method: 'GET' | 'POST', p: string, body: unknown = {}, headers: Record<string, string> = {}) {
-    const handlers = routes.get(`${method} ${p}`);
+    let handlers = routes.get(`${method} ${p}`);
+    const params: Record<string, string> = {};
+    if (!handlers) {
+      const reqParts = p.split('/');
+      for (const [key, h] of routes.entries()) {
+        if (!key.startsWith(`${method} `)) continue;
+        const patParts = key.slice(method.length + 1).split('/');
+        if (patParts.length !== reqParts.length) continue;
+        const matchedParams: Record<string, string> = {};
+        let ok = true;
+        for (let i = 0; i < patParts.length; i++) {
+          if (patParts[i].startsWith(':')) {
+            matchedParams[patParts[i].slice(1)] = decodeURIComponent(reqParts[i]);
+          } else if (patParts[i] !== reqParts[i]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          handlers = h;
+          Object.assign(params, matchedParams);
+          break;
+        }
+      }
+    }
     if (!handlers) throw new Error(`No handler for ${method} ${p}`);
     let statusCode = 200;
     let jsonBody: unknown = null;
@@ -93,6 +118,7 @@ function makeMockApp() {
     }
     const req: Request = {
       body,
+      params,
       header: (k: string) => normalizedHeaders[k.toLowerCase()],
       is: (type: string) => {
         const ct = normalizedHeaders['content-type'] ?? '';
@@ -2440,5 +2466,317 @@ describe('Volume-backed staged task rehydration, listing, caps, and batch cleanu
     );
     expect(preview403.status).toBe(403);
     expect((preview403.body as { error: string }).error).toContain('/.auth/sign_out');
+  });
+});
+
+describe('Advanced in-place staged task editing (GET /files + POST /edit)', () => {
+  it('enforces editable file allowlist cleanly', () => {
+    expect(isEditableTaskFilePath('instruction.md')).toBe(true);
+    expect(isEditableTaskFilePath('tests/metrics.json')).toBe(true);
+    expect(isEditableTaskFilePath('tests/test.sh')).toBe(true);
+    expect(isEditableTaskFilePath('tests/hidden/check.py')).toBe(true);
+
+    // tests/verify.sh is template-parity checked by benchmark_gen.py -> MUST NOT be editable in-place
+    expect(isEditableTaskFilePath('tests/verify.sh')).toBe(false);
+    expect(isEditableTaskFilePath('task.toml')).toBe(false);
+    expect(isEditableTaskFilePath('environment/Dockerfile')).toBe(false);
+    expect(isEditableTaskFilePath('solution/solve.sh')).toBe(false);
+    expect(isEditableTaskFilePath('tests/hidden/tests/collide.py')).toBe(false);
+    expect(isEditableTaskFilePath('../instruction.md')).toBe(false);
+  });
+
+  it('loads editable files OBO, enforces caller ownership & validation, skips no-op writes, and updates checksum/filesManifest for draft preparation', async () => {
+    const { app, invoke } = makeMockApp();
+    const store = new StagedTaskStore();
+    let currentCaller = 'alice@example.com';
+    const putCalls: Array<{ path: string; text: string; overwrite?: boolean }> = [];
+
+    registerTaskStagingRoutes(
+      app,
+      async (_req, fn) => fn(),
+      {
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        workspaceUrl: 'https://ws.example',
+        probeAppId: '',
+        warehouse: 'wh1',
+      },
+      {
+        stagedTaskStore: store,
+        taskVolumeReader: makeExistingFolderVolumeReader(),
+        getCurrentUser: () => Promise.resolve(currentCaller),
+        putVolumeFile: (volumePath, bytes, opts) => {
+          putCalls.push({ path: volumePath, text: bytes.toString('utf8'), overwrite: opts?.overwrite });
+          return Promise.resolve();
+        },
+      }
+    );
+
+    const baseFiles = [
+      { path: 'task.toml', contentBase64: Buffer.from('[task]\nname = "custom/edit-target"\n').toString('base64') },
+      { path: 'instruction.md', contentBase64: Buffer.from('# Initial instruction\n').toString('base64') },
+      { path: 'environment/Dockerfile', contentBase64: Buffer.from('FROM ubuntu:24.04\n').toString('base64') },
+      { path: 'tests/test.sh', contentBase64: Buffer.from('#!/usr/bin/env bash\nexit 0\n').toString('base64') },
+      { path: 'tests/hidden/check.py', contentBase64: Buffer.from('assert True\n').toString('base64') },
+      { path: 'solution/solve.sh', contentBase64: Buffer.from('#!/usr/bin/env bash\nexit 0\n').toString('base64') },
+    ];
+    const stagedRes = await invoke(
+      'POST',
+      '/api/cc/benchmarks/stage-task',
+      { files: baseFiles },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(stagedRes.status).toBe(201);
+    const staged = (stagedRes.body as { staged: { stagingId: string; taskChecksum: string; hasMetricsJson: boolean } })
+      .staged;
+    expect(staged.hasMetricsJson).toBe(false);
+    putCalls.length = 0;
+
+    // 1) Owner loads editable files (excludes task.toml / Dockerfile / solve.sh)
+    const filesRes = await invoke('GET', `/api/cc/benchmarks/staged-task/${staged.stagingId}/files`);
+    expect(filesRes.status).toBe(200);
+    const listedFiles = (filesRes.body as { files: Array<{ relPath: string; content: string }> }).files;
+    expect(listedFiles.map((f) => f.relPath)).toEqual(['instruction.md', 'tests/hidden/check.py', 'tests/test.sh']);
+    expect(listedFiles.find((f) => f.relPath === 'instruction.md')?.content).toBe('# Initial instruction\n');
+
+    // 2) Different user gets 403 on GET /files and POST /edit with 0 volume writes
+    currentCaller = 'bob@example.com';
+    const bobGet = await invoke('GET', `/api/cc/benchmarks/staged-task/${staged.stagingId}/files`);
+    expect(bobGet.status).toBe(403);
+    const bobEdit = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '# Hijack\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(bobEdit.status).toBe(403);
+    expect(putCalls).toHaveLength(0);
+
+    // 3) Back to Alice: non-editable file, empty instruction, and invalid metrics.json are refused 400
+    currentCaller = 'alice@example.com';
+    const badPath = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'environment/Dockerfile', content: 'FROM alpine\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(badPath.status).toBe(400);
+
+    const emptyInst = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '   \n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(emptyInst.status).toBe(400);
+
+    const badJson = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'tests/metrics.json', content: '{not json' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(badJson.status).toBe(400);
+
+    const arrayJson = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'tests/metrics.json', content: '[1, 2]' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(arrayJson.status).toBe(400);
+
+    const emptyMetrics = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'tests/metrics.json', content: JSON.stringify({ schema_version: 2, metrics: {} }) }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(emptyMetrics.status).toBe(400);
+
+    const verifyEdit = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'tests/verify.sh', content: '#!/usr/bin/env bash\nexit 0\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(verifyEdit.status).toBe(400);
+    expect(putCalls).toHaveLength(0);
+
+    // 4) No-op edit (exact same bytes) -> changed: false, proofInvalidated: false, 0 volume writes
+    const noopRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '# Initial instruction\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(noopRes.status).toBe(200);
+    expect(noopRes.body).toMatchObject({
+      changed: false,
+      proofInvalidated: false,
+      previousChecksum: staged.taskChecksum,
+      newChecksum: staged.taskChecksum,
+    });
+    expect(putCalls).toHaveLength(0);
+
+    // 5) Real edit to instruction.md + add tests/metrics.json -> writes both OBO, updates checksum & filesManifest
+    const metricsText = JSON.stringify({
+      schema_version: 2,
+      metrics: { latency_ms: { direction: 'lower_is_better' } },
+    });
+    const editRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      {
+        edits: [
+          { relPath: 'instruction.md', content: '# Updated instruction\nFix edge case.\n' },
+          { relPath: 'tests/metrics.json', content: metricsText },
+        ],
+      },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(editRes.status).toBe(200);
+    const editBody = editRes.body as {
+      changed: boolean;
+      proofInvalidated: boolean;
+      previousChecksum: string;
+      newChecksum: string;
+      staged: { taskChecksum: string; hasMetricsJson: boolean };
+    };
+    expect(editBody.changed).toBe(true);
+    expect(editBody.proofInvalidated).toBe(true);
+    expect(editBody.previousChecksum).toBe(staged.taskChecksum);
+    expect(editBody.newChecksum).not.toBe(staged.taskChecksum);
+    expect(editBody.staged.taskChecksum).toBe(editBody.newChecksum);
+    expect(editBody.staged.hasMetricsJson).toBe(true);
+    expect(putCalls).toHaveLength(2);
+    expect(putCalls.every((c) => c.overwrite === true)).toBe(true);
+
+    // 6) Subsequent prepareDraftBenchmarkTask picks up the exact edited filesManifest
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+    const draft = await prepareDraftBenchmarkTask({
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      apiCall: (_m, reqPath) => {
+        if (reqPath === '/api/2.0/workspace/export') return Promise.resolve({ content: fakeInstallJson });
+        return Promise.reject(new Error(`Unexpected ${reqPath}`));
+      },
+      runSql: () =>
+        Promise.resolve([
+          ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+        ]),
+      stagedTaskStore: store,
+      callerUserId: 'alice@example.com',
+      changeId: 'chg-after-edit-1',
+      stagingId: staged.stagingId,
+      taskRepo: 'custom',
+      taskSlug: 'edit-target',
+    });
+    const parsedDraft = JSON.parse(draft.editsJson) as { files_manifest: Record<string, string> };
+    expect(parsedDraft.files_manifest['instruction.md']).toBe(
+      sha256Hex(Buffer.from('# Updated instruction\nFix edge case.\n', 'utf8'))
+    );
+    expect(parsedDraft.files_manifest['tests/metrics.json']).toBe(sha256Hex(Buffer.from(metricsText, 'utf8')));
+  });
+
+  it('rehydrates a volume-only staged task on GET /files and POST /edit after reload/redeploy and invalidates checksum', async () => {
+    const { app, invoke } = makeMockApp();
+    const emptyStore = new StagedTaskStore();
+    const aliceHash = stagingUserHashOf('alice@example.com');
+    const sid = 'stg-eeeeeeeeeeeeeeeeeeeeeeee';
+    const root = `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${sid}`;
+    const volFiles: Record<string, Buffer> = {
+      [`${root}/task.toml`]: Buffer.from('[task]\nname = "custom/rehydrated-edit"\n', 'utf8'),
+      [`${root}/instruction.md`]: Buffer.from('# Original from volume\n', 'utf8'),
+      [`${root}/environment/Dockerfile`]: Buffer.from('FROM ubuntu:24.04\n', 'utf8'),
+      [`${root}/tests/test.sh`]: Buffer.from('#!/usr/bin/env bash\nexit 0\n', 'utf8'),
+      [`${root}/solution/solve.sh`]: Buffer.from('#!/usr/bin/env bash\nexit 0\n', 'utf8'),
+    };
+    const putCalls: Array<{ path: string; text: string }> = [];
+    const reader: TaskVolumeReader = {
+      listDir: (dir) => {
+        if (dir === root) {
+          return Promise.resolve([
+            { path: `${root}/task.toml`, name: 'task.toml', isDirectory: false, fileSize: 36 },
+            { path: `${root}/instruction.md`, name: 'instruction.md', isDirectory: false, fileSize: 23 },
+            { path: `${root}/environment`, name: 'environment', isDirectory: true },
+            { path: `${root}/tests`, name: 'tests', isDirectory: true },
+            { path: `${root}/solution`, name: 'solution', isDirectory: true },
+          ]);
+        }
+        if (dir === `${root}/environment`) {
+          return Promise.resolve([
+            { path: `${root}/environment/Dockerfile`, name: 'Dockerfile', isDirectory: false, fileSize: 18 },
+          ]);
+        }
+        if (dir === `${root}/tests`) {
+          return Promise.resolve([
+            { path: `${root}/tests/test.sh`, name: 'test.sh', isDirectory: false, fileSize: 26 },
+          ]);
+        }
+        if (dir === `${root}/solution`) {
+          return Promise.resolve([
+            { path: `${root}/solution/solve.sh`, name: 'solve.sh', isDirectory: false, fileSize: 26 },
+          ]);
+        }
+        return Promise.resolve(null);
+      },
+      getFile: (p) => Promise.resolve(volFiles[p] ?? null),
+    };
+
+    registerTaskStagingRoutes(
+      app,
+      async (_req, fn) => fn(),
+      {
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        workspaceUrl: 'https://ws.example',
+        probeAppId: '',
+        warehouse: 'wh1',
+      },
+      {
+        stagedTaskStore: emptyStore,
+        taskVolumeReader: reader,
+        getCurrentUser: () => Promise.resolve('alice@example.com'),
+        putVolumeFile: (volumePath, bytes) => {
+          putCalls.push({ path: volumePath, text: bytes.toString('utf8') });
+          return Promise.resolve();
+        },
+      }
+    );
+
+    // 1) GET /files works on empty store by rehydrating from volume
+    const filesRes = await invoke('GET', `/api/cc/benchmarks/staged-task/${sid}/files`);
+    expect(filesRes.status).toBe(200);
+    const listed = filesRes.body as { files: Array<{ relPath: string; content: string }>; taskChecksum: string };
+    expect(listed.files.find((f) => f.relPath === 'instruction.md')?.content).toBe('# Original from volume\n');
+
+    // 2) Clear store again (simulate second redeploy) and POST /edit directly -> rehydrates, edits, updates checksum!
+    emptyStore.deleteForUser(sid, 'alice@example.com');
+    const editRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${sid}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '# Edited after redeploy\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(editRes.status).toBe(200);
+    const editBody = editRes.body as {
+      changed: boolean;
+      proofInvalidated: boolean;
+      previousChecksum: string;
+      newChecksum: string;
+    };
+    expect(editBody.changed).toBe(true);
+    expect(editBody.proofInvalidated).toBe(true);
+    expect(editBody.previousChecksum).toBe(listed.taskChecksum);
+    expect(editBody.newChecksum).not.toBe(listed.taskChecksum);
+    expect(putCalls).toHaveLength(1);
+    expect(putCalls[0]?.path).toBe(`${root}/instruction.md`);
   });
 });
