@@ -106,12 +106,14 @@ What to do next, in order (the admin playbook, `docs/admin-playbook.md`, has the
    it starts: the gateway's records arrive about 20 minutes late, and the Command Center shows new data within about 5 minutes after that.
 2. **Make your first benchmark** on the Benchmarks page, from a real session: Source, then Label & Intake, then Preview & Generate (it
    shows what generating will cost before it spends anything), then Review Proof, then Adopt, which drafts a change set you approve. In
-   the second step you can name, in plain words, what the benchmark should measure.
+   the second step you can name, in plain words, what the benchmark should measure. Benchmarks created with this wizard populate the
+   **Evals** page; to populate the **Value** home page with an organizational value claim, follow the seeded value-suite flow ("Build a
+   value suite" on the Evals page).
 3. **Run the tests on it.** "Measure it first", on a part in Parts & access, runs one test of a model or setting against what's live.
    It's off until a change set turns it on, and each run spends model tokens, within a cap per run and per day.
 4. **Accept a baseline:** on the Evals page, "Promote to Baseline" a run you trust. Later runs are compared with it.
 5. **Make a change and measure it.** When you approve a change, name the test run you relied on in "Eval run this approval relied on".
-   The Value page then shows the change, the test's verdict on it, and developers' sessions before and after.
+   Once you have a seeded value suite, the Value page shows the change, the test's verdict on it, and developers' sessions before and after.
 
 ## Changing things later
 You change the kit by proposing a change, not by editing settings. A proposal is called a **change set**. A new release of the kit

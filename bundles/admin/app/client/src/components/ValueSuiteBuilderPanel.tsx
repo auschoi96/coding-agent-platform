@@ -11,8 +11,8 @@ import {
   buildAdoptCommandHint,
   buildDrawRunNowCommand,
   buildExportRunNowCommand,
+  buildPlanSuiteRunNowCommand,
   extractAdoptedValueSuites,
-  PLAN_SUITE_CLI_COMMAND,
   resolveValueSuiteBuilderLinks,
 } from '@/lib/value-suite-builder';
 
@@ -79,6 +79,7 @@ export function ValueSuiteBuilderPanel() {
   const valueSuitesQuery = useSwrAnalyticsQuery('value_work_types', params, { autoStart: hasGateResults });
 
   const links = resolveValueSuiteBuilderLinks(kit, bundles.data);
+  const planCommand = buildPlanSuiteRunNowCommand(links.planSuiteJobId);
   const drawCommand = buildDrawRunNowCommand(links.sessionReviewJobId);
   const exportCommand = buildExportRunNowCommand(links.sessionReviewJobId);
   const adoptCommand = buildAdoptCommandHint(links.draftChangeJobId);
@@ -108,19 +109,32 @@ export function ValueSuiteBuilderPanel() {
           <li data-testid="e7-step-1-plan" className="rounded-lg border border-border/75 bg-muted/20 p-3 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-semibold text-foreground">1. Plan N</div>
-              <Badge variant="outline" className="text-[10.5px]">
-                Admin · CLI or kit-admin skill
-              </Badge>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge variant="outline" className="text-[10.5px]">
+                  Workspace admin · cap-plan-suite
+                </Badge>
+                <Button asChild size="sm" variant="outline" className="h-7 text-xs">
+                  <ExternalLink href={links.planSuiteJobUrl}>
+                    Open cap-plan-suite Job
+                    <ExternalLinkIcon className="size-3 ml-1 inline" aria-hidden="true" />
+                  </ExternalLink>
+                </Button>
+              </div>
             </div>
             <p className="text-muted-foreground leading-relaxed">
-              Run <code className="font-mono text-foreground">plan_suite decide</code> (or ask the{' '}
-              <code className="font-mono text-foreground">kit-admin</code> skill) to choose target task count{' '}
-              <code className="font-mono text-foreground">N</code>, planner margin, and your{' '}
+              Run <code className="font-mono text-foreground">cap-plan-suite</code> (or ask the{' '}
+              <code className="font-mono text-foreground">kit-admin</code> skill) with{' '}
+              <code className="font-mono text-foreground">target_gain</code>,{' '}
+              <code className="font-mono text-foreground">margin</code>,{' '}
+              <code className="font-mono text-foreground">sample_seed</code>, and explicit UTC{' '}
+              <code className="font-mono text-foreground">frame_start</code>/
+              <code className="font-mono text-foreground">frame_end</code> to choose target task count{' '}
+              <code className="font-mono text-foreground">N</code> and your{' '}
               <code className="font-mono text-foreground">pre_registration_digest</code> before drawing sessions.
             </p>
             <CopyableCommand
-              label="Copyable CLI command (plan_suite decide)"
-              command={PLAN_SUITE_CLI_COMMAND}
+              label="Copyable run-now JSON (cap-plan-suite)"
+              command={planCommand}
               testId="e7-step-1-command"
             />
           </li>
@@ -143,9 +157,14 @@ export function ValueSuiteBuilderPanel() {
             </div>
             <p className="text-muted-foreground leading-relaxed">
               Run <code className="font-mono text-foreground">cap-session-review</code> with{' '}
-              <code className="font-mono text-foreground">mode=value_sample</code> to append an immutable draw row to{' '}
-              <code className="font-mono text-foreground">cap_evals.value_sample_draws</code> and queue{' '}
-              <code className="font-mono text-foreground">N</code> rank-ordered sessions.
+              <code className="font-mono text-foreground">mode=value_sample</code> and explicit UTC{' '}
+              <code className="font-mono text-foreground">start</code>/
+              <code className="font-mono text-foreground">end</code> bounds matching Step 1&apos;s{' '}
+              <code className="font-mono text-foreground">frame_start</code>/
+              <code className="font-mono text-foreground">frame_end</code> (rolling{' '}
+              <code className="font-mono text-foreground">hours</code> is refused in value-sample mode) to append an
+              immutable draw row to <code className="font-mono text-foreground">cap_evals.value_sample_draws</code> and
+              queue <code className="font-mono text-foreground">N</code> rank-ordered sessions.
             </p>
             <CopyableCommand
               label="Copyable run-now JSON (cap-session-review, mode=value_sample)"
@@ -340,8 +359,12 @@ export function ValueSuiteBuilderPanel() {
               </div>
             </div>
             <p className="text-muted-foreground leading-relaxed">
-              Create a change set to register this value suite and its sampling profile, then review, approve, and apply
-              it in Change sets.
+              Create a change set to register this value suite and its sampling profile (passing{' '}
+              <code className="font-mono text-foreground">value_export_path</code>,{' '}
+              <code className="font-mono text-foreground">value_plan_path</code>, and{' '}
+              <code className="font-mono text-foreground">overwrite_task=true</code> when re-adopting after calibration
+              so the suite carries <code className="font-mono text-foreground">suite_role: value</code>), then review,
+              approve, and apply it in Change sets.
             </p>
             <CopyableCommand
               label="Copyable run-now JSON (cap-draft-change, action=adopt)"
