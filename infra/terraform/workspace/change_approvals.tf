@@ -99,6 +99,15 @@ resource "databricks_grant" "change_approvals" {
   privileges = ["SELECT", "MODIFY"]
 }
 
+# cap-draft-change runs as cap-eval and reads change_approvals_v1 during rollback_part to verify
+# the target digest was previously approved (draft_change.py:_verify_rollback_digest_approved).
+# Read-only SELECT only — NEVER MODIFY (only human direct members of local.approvers_group may insert).
+resource "databricks_grant" "change_approvals_eval" {
+  table      = databricks_sql_table.change_approvals.id
+  principal  = local.kit.eval_client_id
+  privileges = ["SELECT"]
+}
+
 resource "databricks_grant" "approvers_obs" {
   count      = contains(local.kit.obs_readers, local.approvers_group) ? 0 : 1
   schema     = "${local.kit.catalog}.cap_obs"

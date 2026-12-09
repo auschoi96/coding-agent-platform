@@ -55,6 +55,20 @@ run "minimal_file_plans_with_the_old_defaults" {
   }
   assert {
     condition = (
+      databricks_grant.change_approvals_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.change_approvals_eval.privileges == toset(["SELECT"]) &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "databricks_sql_table.change_approvals")
+        ]
+      ])) == toset(["change_approvals", "change_approvals_eval"])
+    )
+    error_message = "change_approvals_v1 must grant ONLY local.approvers_group (SELECT, MODIFY) and cap-eval read-only SELECT (never MODIFY) for rollback_part verification."
+  }
+  assert {
+    condition = (
       databricks_grant.benchmark_sessions_eval.volume == "${local.kit.catalog}.cap_evals.benchmark_sessions" &&
       databricks_grant.benchmark_sessions_eval.principal == local.kit.eval_client_id &&
       databricks_grant.benchmark_sessions_eval.privileges == toset(["READ_VOLUME", "WRITE_VOLUME"]) &&
