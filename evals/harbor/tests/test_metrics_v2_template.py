@@ -426,19 +426,24 @@ def test_prove_three_point_directional_metric_check():
     ok, errs = p3p.evaluate_three_point(good, nop, weak, require_weak=True, metrics=v2_doc)
     assert ok and errs == [], errs
 
-    # 2. Inverted lower_is_better declared wrongly as higher_is_better -> FAILS!
+    # 2. Inverted lower_is_better declared wrongly as higher_is_better -> FAILS specifically on weak:!
+    # Keep nop=0.0 so good (1.5) > nop (0.0) is NOT inverted on nop; only weak: catches good (1.5) < weak (12.0).
     inverted_doc = json.loads(json.dumps(v2_doc))
     inverted_doc["metrics"]["rmsd_angstrom"]["direction"] = "higher_is_better"
-    ok_inv, errs_inv = p3p.evaluate_three_point(good, nop, weak, require_weak=True, metrics=inverted_doc)
+    nop_non_inv = dict(nop)
+    nop_non_inv["metric.rmsd_angstrom"] = 0.0
+    ok_inv, errs_inv = p3p.evaluate_three_point(good, nop_non_inv, weak, require_weak=True, metrics=inverted_doc)
     assert not ok_inv
-    assert any("metric.rmsd_angstrom" in e and "inverted" in e for e in errs_inv), errs_inv
+    assert any(e.startswith("weak:") and "metric.rmsd_angstrom" in e and "inverted" in e for e in errs_inv), errs_inv
 
-    # 3. Inverted higher_is_better declared wrongly as lower_is_better -> FAILS!
+    # 3. Inverted higher_is_better declared wrongly as lower_is_better -> FAILS specifically on weak:!
     inverted_tm = json.loads(json.dumps(v2_doc))
     inverted_tm["metrics"]["tm_score"]["direction"] = "lower_is_better"
-    ok_tm, errs_tm = p3p.evaluate_three_point(good, nop, weak, require_weak=True, metrics=inverted_tm)
+    nop_tm_non_inv = dict(nop)
+    nop_tm_non_inv["metric.tm_score"] = 1.0
+    ok_tm, errs_tm = p3p.evaluate_three_point(good, nop_tm_non_inv, weak, require_weak=True, metrics=inverted_tm)
     assert not ok_tm
-    assert any("metric.tm_score" in e and "inverted" in e for e in errs_tm), errs_tm
+    assert any(e.startswith("weak:") and "metric.tm_score" in e and "inverted" in e for e in errs_tm), errs_tm
 
     # 4. Flat continuous collector (good == weak) -> FAILS!
     weak_flat = dict(weak)
