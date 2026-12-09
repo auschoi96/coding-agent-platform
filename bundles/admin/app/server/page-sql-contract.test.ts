@@ -1468,34 +1468,68 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const bareReads: string[] = [];
     const unknownCardKeys: string[] = [];
 
+    const allowedMetricResultLabelKeys = new Set(['arm', 'comparison']);
+    const badMetricResultLabels: string[] = [];
+
+    const scanSqlLabels = (file: string, rawSql: string) => {
+      const sql = stripSqlComments(rawSql);
+      const readsGateResults = /cap_evals\.harbor_gate_results\b/i.test(sql);
+      const readsMetricResults = /cap_evals\.harbor_gate_metric_results\b/i.test(sql);
+      if (!readsGateResults && !readsMetricResults) return { badMetric: [] as string[] };
+
+      const metricAliases = new Set<string>();
+      for (const am of sql.matchAll(
+        /cap_evals\.harbor_gate_metric_results['"]?\s*\)?\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\b/gi
+      )) {
+        metricAliases.add(am[1].toLowerCase());
+      }
+
+      const badMetric: string[] = [];
+      for (const pattern of [
+        /try_element_at\s*\(\s*(?:([a-zA-Z_][a-zA-Z0-9_]*)\.)?labels\s*,\s*'([^']+)'\s*\)/gi,
+        /\b(?:([a-zA-Z_][a-zA-Z0-9_]*)\.)?labels\s*\[\s*'([^']+)'\s*\]/gi,
+      ]) {
+        for (const m of sql.matchAll(pattern)) {
+          const alias = (m[1] ?? '').toLowerCase();
+          const key = m[2];
+          const isMetricLabel =
+            (alias && metricAliases.has(alias)) || (!alias && readsMetricResults && !readsGateResults);
+          if (isMetricLabel) {
+            if (!allowedMetricResultLabelKeys.has(key)) {
+              badMetric.push(`${file}:${alias || 'unaliased'}.${key}`);
+            }
+            continue;
+          }
+          observedKeys.add(key);
+          if (!key.startsWith('card.')) {
+            bareReads.push(`${file}:${key}`);
+          } else if (!allowedKeys.has(key)) {
+            unknownCardKeys.push(`${file}:${key}`);
+          }
+        }
+      }
+      return { badMetric };
+    };
+
     for (const file of sqlFiles) {
-      const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, file), 'utf8'));
-      if (!/cap_evals\.harbor_gate_results/i.test(sql)) continue;
-
-      const tryAtMatches = sql.matchAll(
-        /try_element_at\s*\(\s*(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?labels\s*,\s*'([^']+)'\s*\)/gi
-      );
-      for (const m of tryAtMatches) {
-        const key = m[1];
-        observedKeys.add(key);
-        if (!key.startsWith('card.')) {
-          bareReads.push(`${file}:${key}`);
-        } else if (!allowedKeys.has(key)) {
-          unknownCardKeys.push(`${file}:${key}`);
-        }
-      }
-
-      const subscriptMatches = sql.matchAll(/\b(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?labels\s*\[\s*'([^']+)'\s*\]/gi);
-      for (const m of subscriptMatches) {
-        const key = m[1];
-        observedKeys.add(key);
-        if (!key.startsWith('card.')) {
-          bareReads.push(`${file}:${key}`);
-        } else if (!allowedKeys.has(key)) {
-          unknownCardKeys.push(`${file}:${key}`);
-        }
-      }
+      const { badMetric } = scanSqlLabels(file, fs.readFileSync(path.join(QUERIES_DIR, file), 'utf8'));
+      badMetricResultLabels.push(...badMetric);
     }
+    expect(badMetricResultLabels).toEqual([]);
+
+    // Prove a standalone query reading ONLY harbor_gate_metric_results cannot bypass the label pin.
+    expect(
+      scanSqlLabels(
+        'synthetic.obo.sql',
+        "SELECT try_element_at(m.labels, 'bogus'), try_element_at(labels, 'bad2') FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_metric_results') m"
+      ).badMetric
+    ).toContain('synthetic.obo.sql:m.bogus');
+    expect(
+      scanSqlLabels(
+        'synthetic_unaliased.obo.sql',
+        "SELECT try_element_at(labels, 'bogus_unaliased') FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_metric_results')"
+      ).badMetric
+    ).toEqual(['synthetic_unaliased.obo.sql:unaliased.bogus_unaliased']);
 
     // Also scan server/changes.ts (E9 linked-verdict Approve block queries harbor_gate_results.labels directly).
     const changesSrc = fs.readFileSync(path.resolve(QUERIES_DIR, '../../server/changes.ts'), 'utf8');

@@ -106,6 +106,7 @@ KEPT_IN_PLACE = {
     "restful_resource.coding_agent_config": "prevent_destroy, and the API has no DELETE: it stays published, and the next install imports it",
     "databricks_sql_table.harbor_trials": "prevent_destroy (append-only): core's schema delete takes it",
     "databricks_sql_table.harbor_gate_results": "prevent_destroy (append-only): core's schema delete takes it",
+    "databricks_sql_table.harbor_gate_metric_results": "prevent_destroy (append-only): core's schema delete takes it",
     "databricks_sql_table.harbor_integrity": "prevent_destroy (append-only): core's schema delete takes it",
     "databricks_sql_table.harbor_quality": "prevent_destroy (append-only): core's schema delete takes it",
     "databricks_sql_table.judge_scores": "prevent_destroy (append-only): core's schema delete takes it",

@@ -3,7 +3,7 @@
 SELECT table_name
 FROM IDENTIFIER(:catalog || '.information_schema.tables')
 WHERE table_schema = 'cap_evals'
-  AND table_name IN ('session_review', 'harbor_gate_results', 'benchmark_examples')
+  AND table_name IN ('session_review', 'harbor_gate_results', 'harbor_gate_metric_results', 'benchmark_examples')
 UNION ALL
 SELECT 'ci_runs_change_id' AS table_name
 FROM IDENTIFIER(:catalog || '.information_schema.columns')
