@@ -184,6 +184,13 @@ describe('TaskAdvancedEditor', () => {
       expect(editPayloads[0]?.headers?.['X-CAP-Request']).toBe('1');
       const sentEdits = editPayloads[0]?.body?.edits as Array<{ relPath: string; content: string }>;
       expect(sentEdits.map((e) => e.relPath).sort()).toEqual(['instruction.md', 'tests/metrics.json']);
+      const seededMetrics = JSON.parse(sentEdits.find((e) => e.relPath === 'tests/metrics.json')?.content ?? '{}') as {
+        schema_version?: number;
+        metrics?: Record<string, { kind?: string; source?: string }>;
+      };
+      expect(seededMetrics.schema_version).toBe(2);
+      expect(seededMetrics.metrics?.example_metric?.kind).toBe('side');
+      expect(seededMetrics.metrics?.example_metric?.source).toBe('collector');
       expect(onTaskEdited).toHaveBeenCalledWith(expect.objectContaining({ taskChecksum: 'c'.repeat(64) }), true);
     } finally {
       mounted.unmount();

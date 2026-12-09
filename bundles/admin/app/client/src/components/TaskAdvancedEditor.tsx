@@ -17,6 +17,7 @@ const DEFAULT_NEW_METRICS_JSON = JSON.stringify(
         kind: 'side',
         direction: 'higher_is_better',
         range: [0, 1],
+        source: 'collector',
         description: 'Replace with your task metric before saving',
       },
     },

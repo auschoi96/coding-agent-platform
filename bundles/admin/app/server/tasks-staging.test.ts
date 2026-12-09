@@ -2779,4 +2779,96 @@ describe('Advanced in-place staged task editing (GET /files + POST /edit)', () =
     expect(putCalls).toHaveLength(1);
     expect(putCalls[0]?.path).toBe(`${root}/instruction.md`);
   });
+
+  it('S2 + S3: POST /edit catches Refused (403/400) from putVolumeFile cleanly and refuses missing CSRF header with 400', async () => {
+    const sid = 'stg-0123456789abcdef01234567';
+    const userHash = stagingUserHashOf('alice@example.com');
+    const makePopulatedStore = () => {
+      const store = new StagedTaskStore();
+      store.put({
+        stagingId: sid,
+        userId: 'alice@example.com',
+        stagingUserHash: userHash,
+        catalog: 'my_cat',
+        target: 'prod',
+        suggestedRepo: 'custom',
+        suggestedSlug: 's2-task',
+        taskName: 'custom/s2-task',
+        taskChecksum: 'a'.repeat(64),
+        files: [{ relPath: 'instruction.md', bytes: 10, sha256: sha256Hex('# Initial\n') }],
+        filesManifest: { 'instruction.md': sha256Hex('# Initial\n') },
+        editableContents: { 'instruction.md': '# Initial\n' },
+        totalBytes: 10,
+        hasMetricsJson: false,
+        usesFromSessionTemplate: false,
+        volumePrefix: `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${userHash}/${sid}`,
+      });
+      return store;
+    };
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://ws.example',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+
+    const existingVolumeReader: TaskVolumeReader = {
+      listDir: () =>
+        Promise.resolve([
+          {
+            path: `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${userHash}/${sid}/instruction.md`,
+            name: 'instruction.md',
+            isDirectory: false,
+            fileSize: 10,
+          },
+        ]),
+      getFile: () => Promise.resolve(Buffer.from('# Initial\n', 'utf8')),
+    };
+
+    // S3: missing CSRF header -> 400 before touching store/volume
+    const m1 = makeMockApp();
+    registerTaskStagingRoutes(m1.app, async (_req, fn) => fn(), env, {
+      stagedTaskStore: makePopulatedStore(),
+      taskVolumeReader: existingVolumeReader,
+      getCurrentUser: () => Promise.resolve('alice@example.com'),
+      putVolumeFile: () => Promise.reject(new Refused('missing scope: visit /.auth/sign_out', 403)),
+    });
+    const noCsrfRes = await m1.invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${sid}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '# Hi\n' }] },
+      { 'content-type': 'application/json' }
+    );
+    expect(noCsrfRes.status).toBe(400);
+
+    // S2: Refused(403) from putVolumeFile preserves 403 + /.auth/sign_out nextAction (never 502)
+    const refused403Res = await m1.invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${sid}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '# Hi\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(refused403Res.status).toBe(403);
+    expect((refused403Res.body as { error: string; nextAction?: string }).error).toContain('/.auth/sign_out');
+    expect((refused403Res.body as { nextAction?: string }).nextAction).toContain('/.auth/sign_out');
+
+    // S2: Refused(400) from putVolumeFile preserves 400 (never 502)
+    const m2 = makeMockApp();
+    registerTaskStagingRoutes(m2.app, async (_req, fn) => fn(), env, {
+      stagedTaskStore: makePopulatedStore(),
+      taskVolumeReader: existingVolumeReader,
+      getCurrentUser: () => Promise.resolve('alice@example.com'),
+      putVolumeFile: () => Promise.reject(new Refused('staged file exceeds cap', 400)),
+    });
+    const refused400Res = await m2.invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${sid}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '# Hi\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(refused400Res.status).toBe(400);
+    expect((refused400Res.body as { error: string }).error).toContain('exceeds cap');
+  });
 });

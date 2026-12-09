@@ -2056,6 +2056,16 @@ export function registerTaskStagingRoutes(
         res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
         return;
       }
+      if (e instanceof Refused) {
+        res.status(e.status).json({
+          error: e.message,
+          nextAction:
+            e.status === 403
+              ? `Sign out via /.auth/sign_out and sign back in, or ask a workspace admin for READ_VOLUME and WRITE_VOLUME on ${env.catalog}.cap_evals.upload_inbox.`
+              : 'Retry or re-upload the benchmark task folder.',
+        });
+        return;
+      }
       const kind = classifyDatabricksError(e);
       if (kind === 'permission_denied') {
         res.status(403).json({
