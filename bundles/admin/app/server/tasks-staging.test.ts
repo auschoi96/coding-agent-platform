@@ -83,33 +83,40 @@ function makeMockApp() {
     },
   });
 
-  async function invoke(method: 'GET' | 'POST', p: string, body: unknown = {}, headers: Record<string, string> = {}) {
-    let handlers = routes.get(`${method} ${p}`);
-    const params: Record<string, string> = {};
-    if (!handlers) {
-      const reqParts = p.split('/');
-      for (const [key, h] of routes.entries()) {
-        if (!key.startsWith(`${method} `)) continue;
-        const patParts = key.slice(method.length + 1).split('/');
-        if (patParts.length !== reqParts.length) continue;
-        const matchedParams: Record<string, string> = {};
-        let ok = true;
-        for (let i = 0; i < patParts.length; i++) {
-          if (patParts[i].startsWith(':')) {
-            matchedParams[patParts[i].slice(1)] = decodeURIComponent(reqParts[i]);
-          } else if (patParts[i] !== reqParts[i]) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok) {
-          handlers = h;
-          Object.assign(params, matchedParams);
+  function matchRoute(
+    method: 'GET' | 'POST',
+    reqPath: string
+  ): { handlers: RouteHandler[]; params: Record<string, string> } | null {
+    const exact = routes.get(`${method} ${reqPath}`);
+    if (exact) return { handlers: exact, params: {} };
+    const reqSegs = reqPath.split('/').filter(Boolean);
+    for (const [key, handlers] of routes.entries()) {
+      const spaceIdx = key.indexOf(' ');
+      if (key.slice(0, spaceIdx) !== method) continue;
+      const patSegs = key
+        .slice(spaceIdx + 1)
+        .split('/')
+        .filter(Boolean);
+      if (patSegs.length !== reqSegs.length) continue;
+      const params: Record<string, string> = {};
+      let ok = true;
+      for (let i = 0; i < patSegs.length; i++) {
+        if (patSegs[i].startsWith(':')) {
+          params[patSegs[i].slice(1)] = decodeURIComponent(reqSegs[i]);
+        } else if (patSegs[i] !== reqSegs[i]) {
+          ok = false;
           break;
         }
       }
+      if (ok) return { handlers, params };
     }
-    if (!handlers) throw new Error(`No handler for ${method} ${p}`);
+    return null;
+  }
+
+  async function invoke(method: 'GET' | 'POST', p: string, body: unknown = {}, headers: Record<string, string> = {}) {
+    const matched = matchRoute(method, p);
+    if (!matched) throw new Error(`No handler for ${method} ${p}`);
+    const { handlers, params } = matched;
     let statusCode = 200;
     let jsonBody: unknown = null;
     const normalizedHeaders: Record<string, string> = {};
@@ -2870,5 +2877,243 @@ describe('Advanced in-place staged task editing (GET /files + POST /edit)', () =
     );
     expect(refused400Res.status).toBe(400);
     expect((refused400Res.body as { error: string }).error).toContain('exceeds cap');
+  });
+});
+
+describe('suite metric lock & discard-draft-baseline (next5 Queue Item 7)', () => {
+  function makeLockFixture(opts: { gateRows: string[][]; approvalRows: string[][] | 'throw'; acceptedYaml: string }) {
+    const metricsJson = JSON.stringify({
+      schema_version: 2,
+      metrics: {
+        latency_ms: { kind: 'side', direction: 'lower_is_better', range: [0, 5000], unit: 'ms' },
+      },
+    });
+    const manifestLines = [
+      `100644 ${'1'.repeat(64)} evals/harbor/tasks/custom/task-a/task.toml`,
+      `100644 ${'2'.repeat(64)} evals/harbor/tasks/custom/task-a/tests/metrics.json`,
+      `100644 ${'3'.repeat(64)} evals/harbor/envs/prod/suites/own-work.yaml`,
+      `100644 ${'4'.repeat(64)} evals/harbor/envs/prod/suites/unlocked-suite.yaml`,
+    ].join('\n');
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: 'a'.repeat(64), status: 'installed', inputs_digest: 'b'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+
+    const apiCall = vi.fn(() => Promise.resolve({ content: fakeInstallJson }));
+    const runSql = vi.fn((sql: string, params?: Record<string, string>) => {
+      const target = `${params?.path ?? ''} ${sql}`;
+      if (target.includes('/kit.yaml')) {
+        return Promise.resolve([
+          ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+        ]);
+      }
+      if (target.includes('/INPUTS')) return Promise.resolve([[manifestLines]]);
+      if (target.includes('/own-work.yaml')) return Promise.resolve([['tasks:\n  - path: tasks/custom/task-a\n']]);
+      if (target.includes('/unlocked-suite.yaml'))
+        return Promise.resolve([['tasks:\n  - path: tasks/custom/task-a\n']]);
+      if (target.includes('/task.toml')) return Promise.resolve([['[task]\nname = "custom/task-a"\n']]);
+      if (target.includes('/metrics.json')) return Promise.resolve([[metricsJson]]);
+      if (target.includes('/accepted.yaml')) return Promise.resolve([[opts.acceptedYaml]]);
+      if (sql.includes('cap_evals.harbor_gate_results')) return Promise.resolve(opts.gateRows);
+      if (sql.includes('cap_obs.change_approvals_v1')) {
+        if (opts.approvalRows === 'throw') return Promise.reject(new Error('PERMISSION_DENIED on change_approvals_v1'));
+        return Promise.resolve(opts.approvalRows);
+      }
+      return Promise.resolve([]);
+    });
+
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://ws.example',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+    return { apiCall, runSql, env };
+  }
+
+  it('reports unlocked, locked_baseline_unlinked (discardable), and locked_change_set via change_approvals_v1', async () => {
+    const acceptedYaml = [
+      '- run_id: job-1001',
+      '  accepted_on: "2026-12-09"',
+      '  note: "first baseline"',
+      '- run_id: job-9999',
+      '  accepted_on: "2026-12-08"',
+      '  note: "other suite baseline"',
+      '',
+    ].join('\n');
+
+    // Case 1: unlinked baseline -> own-work is locked_baseline_unlinked (canDiscardDraftBaseline=true); unlocked-suite is unlocked
+    const fx1 = makeLockFixture({
+      gateRows: [['job-1001', 'envs/prod/suites/own-work.yaml']],
+      approvalRows: [],
+      acceptedYaml,
+    });
+    const list1 = await listBenchmarkSuitesAndTasks({
+      catalog: fx1.env.catalog,
+      target: fx1.env.target,
+      kitFolder: fx1.env.kitFolder,
+      apiCall: fx1.apiCall,
+      runSql: fx1.runSql,
+    });
+    const ownWork1 = list1.suites.find((s) => s.suiteName === 'own-work');
+    const unlocked1 = list1.suites.find((s) => s.suiteName === 'unlocked-suite');
+    expect(ownWork1?.metricLock?.status).toBe('locked_baseline_unlinked');
+    expect(ownWork1?.metricLock?.canDiscardDraftBaseline).toBe(true);
+    expect(ownWork1?.metricLock?.acceptedBaselineRunIds).toEqual(['job-1001']);
+    expect(ownWork1?.metricLock?.lockedMetrics.map((m) => m.metricName)).toEqual(['latency_ms']);
+    expect(unlocked1?.metricLock?.status).toBe('unlocked');
+    expect(unlocked1?.metricLock?.locked).toBe(false);
+
+    // Case 2: linked change set in cap_obs.change_approvals_v1 -> locked_change_set (canDiscardDraftBaseline=false)
+    const fx2 = makeLockFixture({
+      gateRows: [
+        ['job-1001', 'envs/prod/suites/own-work.yaml'],
+        ['job-1002', 'envs/prod/suites/own-work.yaml'],
+      ],
+      approvalRows: [['chg-skill-v1', 'job-1002']],
+      acceptedYaml,
+    });
+    const list2 = await listBenchmarkSuitesAndTasks({
+      catalog: fx2.env.catalog,
+      target: fx2.env.target,
+      kitFolder: fx2.env.kitFolder,
+      apiCall: fx2.apiCall,
+      runSql: fx2.runSql,
+    });
+    const ownWork2 = list2.suites.find((s) => s.suiteName === 'own-work');
+    expect(ownWork2?.metricLock?.status).toBe('locked_change_set');
+    expect(ownWork2?.metricLock?.canDiscardDraftBaseline).toBe(false);
+    expect(ownWork2?.metricLock?.linkedChangeIds).toEqual(['chg-skill-v1']);
+
+    // Case 3: fail-closed when change_approvals_v1 cannot be queried -> canDiscardDraftBaseline=false
+    const fx3 = makeLockFixture({
+      gateRows: [['job-1001', 'envs/prod/suites/own-work.yaml']],
+      approvalRows: 'throw',
+      acceptedYaml,
+    });
+    const list3 = await listBenchmarkSuitesAndTasks({
+      catalog: fx3.env.catalog,
+      target: fx3.env.target,
+      kitFolder: fx3.env.kitFolder,
+      apiCall: fx3.apiCall,
+      runSql: fx3.runSql,
+    });
+    const ownWork3 = list3.suites.find((s) => s.suiteName === 'own-work');
+    expect(ownWork3?.metricLock?.locked).toBe(true);
+    expect(ownWork3?.metricLock?.canDiscardDraftBaseline).toBe(false);
+  });
+
+  it('POST /api/cc/benchmarks/suites/:suiteName/discard-draft-baseline returns 200 when unlinked, 409 when linked or unverifiable, 400 when unlocked, and requires CSRF', async () => {
+    const acceptedYaml = [
+      '- run_id: job-1001',
+      '  accepted_on: "2026-12-09"',
+      '  note: "first baseline"',
+      '- run_id: job-9999',
+      '  accepted_on: "2026-12-08"',
+      '  note: "other suite baseline"',
+      '',
+    ].join('\n');
+    const csrfHeaders = { 'content-type': 'application/json', 'x-cap-request': '1' };
+
+    // 1) Unlinked baseline -> 200 removing only job-1001 and preserving job-9999
+    const fxOk = makeLockFixture({
+      gateRows: [['job-1001', 'envs/prod/suites/own-work.yaml']],
+      approvalRows: [],
+      acceptedYaml,
+    });
+    let asUserCalls = 0;
+    const mOk = makeMockApp();
+    registerTaskStagingRoutes(
+      mOk.app,
+      async (_req, fn) => {
+        asUserCalls += 1;
+        return fn();
+      },
+      fxOk.env,
+      { oboApiCall: fxOk.apiCall, oboRunSql: fxOk.runSql }
+    );
+    const resOk = await mOk.invoke(
+      'POST',
+      '/api/cc/benchmarks/suites/own-work/discard-draft-baseline',
+      {},
+      csrfHeaders
+    );
+    expect(resOk.status).toBe(200);
+    expect(asUserCalls).toBe(1);
+    const bodyOk = resOk.body as {
+      suiteName: string;
+      removedRunIds: string[];
+      remainingCount: number;
+      updatedAcceptedYaml: string;
+    };
+    expect(bodyOk.suiteName).toBe('own-work');
+    expect(bodyOk.removedRunIds).toEqual(['job-1001']);
+    expect(bodyOk.remainingCount).toBe(1);
+    expect(bodyOk.updatedAcceptedYaml).toContain('job-9999');
+    expect(bodyOk.updatedAcceptedYaml).not.toContain('job-1001');
+
+    // Unlocked suite -> 400
+    const resUnlocked = await mOk.invoke(
+      'POST',
+      '/api/cc/benchmarks/suites/unlocked-suite/discard-draft-baseline',
+      {},
+      csrfHeaders
+    );
+    expect(resUnlocked.status).toBe(400);
+
+    // Unknown suite -> 404
+    const resMissing = await mOk.invoke(
+      'POST',
+      '/api/cc/benchmarks/suites/does-not-exist/discard-draft-baseline',
+      {},
+      csrfHeaders
+    );
+    expect(resMissing.status).toBe(404);
+
+    // Missing CSRF header -> 400
+    const resNoCsrf = await mOk.invoke('POST', '/api/cc/benchmarks/suites/own-work/discard-draft-baseline', {}, {});
+    expect(resNoCsrf.status).toBe(400);
+
+    // 2) Linked change set -> 409 Conflict
+    const fxLinked = makeLockFixture({
+      gateRows: [['job-1001', 'envs/prod/suites/own-work.yaml']],
+      approvalRows: [['chg-linked-1', 'job-1001']],
+      acceptedYaml,
+    });
+    const mLinked = makeMockApp();
+    registerTaskStagingRoutes(mLinked.app, async (_req, fn) => fn(), fxLinked.env, {
+      oboApiCall: fxLinked.apiCall,
+      oboRunSql: fxLinked.runSql,
+    });
+    const resLinked = await mLinked.invoke(
+      'POST',
+      '/api/cc/benchmarks/suites/own-work/discard-draft-baseline',
+      {},
+      csrfHeaders
+    );
+    expect(resLinked.status).toBe(409);
+    expect((resLinked.body as { error: string }).error).toContain('chg-linked-1');
+
+    // 3) Approvals table unreadable -> 409 fail-closed
+    const fxFailClosed = makeLockFixture({
+      gateRows: [['job-1001', 'envs/prod/suites/own-work.yaml']],
+      approvalRows: 'throw',
+      acceptedYaml,
+    });
+    const mFail = makeMockApp();
+    registerTaskStagingRoutes(mFail.app, async (_req, fn) => fn(), fxFailClosed.env, {
+      oboApiCall: fxFailClosed.apiCall,
+      oboRunSql: fxFailClosed.runSql,
+    });
+    const resFail = await mFail.invoke(
+      'POST',
+      '/api/cc/benchmarks/suites/own-work/discard-draft-baseline',
+      {},
+      csrfHeaders
+    );
+    expect(resFail.status).toBe(409);
+    expect((resFail.body as { error: string }).error).toContain('change_approvals_v1');
   });
 });

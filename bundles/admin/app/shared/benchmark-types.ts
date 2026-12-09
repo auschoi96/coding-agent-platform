@@ -1,6 +1,8 @@
 // Shared types for the S6b Benchmark Wizard (bundles/admin/app).
 // Never carries secret values or raw session contents in list responses.
 
+import type { SuiteMetricLockSummary } from './metric-lock';
+
 /** Mirrors `evals/harbor/cap_harbor/draft_change.py:SAFE_ID_RE`. */
 export const BENCHMARK_SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -209,6 +211,16 @@ export interface BenchmarkSuiteSummary {
   tasks: string[];
   unprovenTasks: string[];
   profile?: BenchmarkSuiteProfileSummary | null;
+  metricLock?: SuiteMetricLockSummary | null;
+}
+
+export interface DiscardDraftBaselineResponse {
+  suiteName: string;
+  removedRunIds: string[];
+  remainingCount: number;
+  updatedAcceptedYaml: string;
+  draftBaselineChangeIds: string[];
+  nextStep: string;
 }
 
 export interface BenchmarkSuitesResponse {

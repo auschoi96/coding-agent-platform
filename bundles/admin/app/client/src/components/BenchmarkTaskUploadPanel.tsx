@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { SuiteMetricLockBanner } from '@/components/SuiteMetricLockBanner';
 import { TaskAdvancedEditor } from '@/components/TaskAdvancedEditor';
 import { ExternalLink, Failed, Loading, Nothing, Panel, RunningNote, StatusBadge } from '@/components/ui';
 import { formatDiffValue, safeRelativeChangeUrl } from '@/lib/assistant';
@@ -1772,6 +1773,16 @@ export function BenchmarkTaskUploadPanel() {
                   ))}
                 </div>
               </div>
+
+              {suitesRes.suites.some((s) => s.metricLock?.locked) && (
+                <div className="space-y-2" data-testid="suite-metric-lock-list">
+                  {suitesRes.suites
+                    .filter((s) => s.metricLock?.locked)
+                    .map((s) => (
+                      <SuiteMetricLockBanner key={s.suitePath} suiteName={s.suiteName} metricLock={s.metricLock!} />
+                    ))}
+                </div>
+              )}
 
               {/* Installed custom tasks table */}
               {suitesRes.customTasks.length === 0 ? (

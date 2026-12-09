@@ -1,6 +1,9 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
   Badge,
   Button,
   Card,
@@ -32,11 +35,13 @@ import {
   FileCheck2,
   FlaskConical,
   HelpCircle,
+  Lock,
   Plus,
   Rocket,
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { PROMOTE_BASELINE_LOCK_NOTICE } from '../../../shared/metric-lock';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { FailureClustersSection } from '@/components/FailureClustersSection';
@@ -911,6 +916,12 @@ export function EvalsPage() {
                 {promoteTarget.verdictLabel})
               </span>
             </div>
+
+            <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="promote-metric-lock-notice">
+              <Lock className="size-4 text-warning-foreground" />
+              <AlertTitle className="text-xs font-semibold">Metric lock at Promote</AlertTitle>
+              <AlertDescription className="text-xs leading-relaxed">{PROMOTE_BASELINE_LOCK_NOTICE}</AlertDescription>
+            </Alert>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <label className="space-y-1 text-xs">

@@ -22,6 +22,7 @@ import type {
   BenchmarkSuiteSummary,
   BenchmarkSuitesResponse,
   CustomTaskEntry,
+  DiscardDraftBaselineResponse,
   EditableStagedTaskFile,
   StagedBenchmarkTaskListItem,
   StagedBenchmarkTaskSummary,
@@ -29,6 +30,13 @@ import type {
   StagedTaskEditResponse,
   StagedTaskEditableFilesResponse,
 } from '../shared/benchmark-types';
+import {
+  evaluateSuiteMetricLock,
+  parseAcceptedYamlEntries,
+  parseMetricsJsonDeclarations,
+  removeRunIdsFromAcceptedYaml,
+  type LockedMetricDeclaration,
+} from '../shared/metric-lock';
 import { ActionRefused } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
 import {
@@ -1266,6 +1274,21 @@ export const TASK_PROOF_STATUS_SQL =
   'AND task_name IS NOT NULL AND task_checksum IS NOT NULL ' +
   'GROUP BY task_name, task_checksum';
 
+export const SUITE_LOCK_GATE_SQL =
+  "SELECT run_id, suite FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results') WHERE suite IS NOT NULL";
+
+export const SUITE_LOCK_APPROVALS_SQL =
+  "SELECT change_id, verdict_id FROM IDENTIFIER(:catalog || '.cap_obs.change_approvals_v1') " +
+  "WHERE env = :env AND verdict_id IS NOT NULL AND trim(verdict_id) <> ''";
+
+function suiteMatchesGateLabel(suitePath: string, suiteName: string, gateSuiteRaw: string): boolean {
+  const norm = gateSuiteRaw.trim();
+  if (!norm) return false;
+  if (norm === suitePath || norm === suiteName) return true;
+  if (norm === `suites/${suiteName}.yaml` || norm.endsWith(`/${suiteName}.yaml`)) return true;
+  return false;
+}
+
 export async function listBenchmarkSuitesAndTasks(opts: {
   catalog: string;
   target: string;
@@ -1413,10 +1436,58 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   const taskKeys = Array.from(taskFilesByKey.keys()).sort();
   const tomlReadPromise = Promise.all(
     taskKeys.map(async (key) => {
-      const txt = await readVolText(`${inputsRoot}/evals/harbor/tasks/${key}/task.toml`);
-      return { key, taskName: txt ? parseTaskNameFromToml(txt) : null };
+      const bucket = taskFilesByKey.get(key)!;
+      const [txt, metricsTxt] = await Promise.all([
+        readVolText(`${inputsRoot}/evals/harbor/tasks/${key}/task.toml`),
+        bucket.files.has('tests/metrics.json')
+          ? readVolText(`${inputsRoot}/evals/harbor/tasks/${key}/tests/metrics.json`)
+          : Promise.resolve(null),
+      ]);
+      return {
+        key,
+        taskName: txt ? parseTaskNameFromToml(txt) : null,
+        metrics: metricsTxt ? parseMetricsJsonDeclarations(metricsTxt) : [],
+      };
     })
   );
+
+  const acceptedYamlRel = `evals/harbor/envs/${opts.target}/accepted.yaml`;
+  const acceptedYamlPromise = readVolText(`${inputsRoot}/${acceptedYamlRel}`);
+
+  const gateLockRows: Array<{ runId: string; suite: string }> = [];
+  let gateLockQueryFailed = false;
+  const gateLockPromise = (async () => {
+    try {
+      const rows = await opts.runSql(SUITE_LOCK_GATE_SQL, { catalog: opts.catalog });
+      for (const r of rows) {
+        const runId = (r[0] ?? '').trim();
+        const suite = (r[1] ?? '').trim();
+        if (suite) gateLockRows.push({ runId, suite });
+      }
+    } catch {
+      // Fail-open on read-only lock metadata query if harbor_gate_results is not yet populated.
+      gateLockQueryFailed = true;
+    }
+  })();
+
+  const changeIdsByVerdictId = new Map<string, string[]>();
+  let approvalsLockQueryFailed = false;
+  const approvalsLockPromise = (async () => {
+    try {
+      const rows = await opts.runSql(SUITE_LOCK_APPROVALS_SQL, { catalog: opts.catalog, env: opts.target });
+      for (const r of rows) {
+        const changeId = (r[0] ?? '').trim();
+        const verdictId = (r[1] ?? '').trim();
+        if (!changeId || !verdictId) continue;
+        const list = changeIdsByVerdictId.get(verdictId) ?? [];
+        if (!list.includes(changeId)) list.push(changeId);
+        changeIdsByVerdictId.set(verdictId, list);
+      }
+    } catch {
+      // Fail-closed on discard if change_approvals_v1 cannot be verified; keep listing available.
+      approvalsLockQueryFailed = true;
+    }
+  })();
 
   let proofQueryError: string | null = null;
   const proofMap = new Map<string, ProofStatusRow>();
@@ -1447,14 +1518,60 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     }
   })();
 
-  const [suiteContents, shippedProfileEntries, tomlContents] = await Promise.all([
+  const [suiteContents, shippedProfileEntries, tomlContents, acceptedYamlText] = await Promise.all([
     suiteReadPromise,
     shippedProfilePromise,
     tomlReadPromise,
+    acceptedYamlPromise,
     proofPromise,
+    gateLockPromise,
+    approvalsLockPromise,
   ]);
   const shippedProfileByPath = new Map(shippedProfileEntries);
   const taskNameByKey = new Map(tomlContents.map((x) => [x.key, x.taskName]));
+  const taskMetricsByRel = new Map<string, LockedMetricDeclaration[]>(
+    tomlContents.map((x) => [`tasks/${x.key}`, x.metrics])
+  );
+  const acceptedRunIdSet = new Set(
+    acceptedYamlText ? parseAcceptedYamlEntries(acceptedYamlText).map((e) => e.run_id) : []
+  );
+
+  const buildMetricLockForSuite = (suitePath: string, suiteName: string, taskRels: readonly string[]) => {
+    const acceptedBaselineRunIds: string[] = [];
+    const linkedChangeIds: string[] = [];
+    for (const row of gateLockRows) {
+      if (!suiteMatchesGateLabel(suitePath, suiteName, row.suite)) continue;
+      if (row.runId && acceptedRunIdSet.has(row.runId) && !acceptedBaselineRunIds.includes(row.runId)) {
+        acceptedBaselineRunIds.push(row.runId);
+      }
+      if (row.runId) {
+        for (const changeId of changeIdsByVerdictId.get(row.runId) ?? []) {
+          if (!linkedChangeIds.includes(changeId)) {
+            linkedChangeIds.push(changeId);
+          }
+        }
+      }
+    }
+    const metricMap = new Map<string, LockedMetricDeclaration>();
+    for (const tp of taskRels) {
+      for (const m of taskMetricsByRel.get(tp) ?? []) {
+        if (!metricMap.has(m.metricName)) metricMap.set(m.metricName, m);
+      }
+    }
+    const lock = evaluateSuiteMetricLock({
+      acceptedBaselineRunIds,
+      linkedChangeIds,
+      lockedMetrics: Array.from(metricMap.values()),
+    });
+    if ((approvalsLockQueryFailed || gateLockQueryFailed) && lock.canDiscardDraftBaseline) {
+      return {
+        ...lock,
+        canDiscardDraftBaseline: false,
+        summaryText: `${lock.summaryText} (Discard disabled: could not verify linked change sets in cap_obs.change_approvals_v1.)`,
+      };
+    }
+    return lock;
+  };
 
   // Map taskRelPath -> suites containing it
   const suitesByTaskRel = new Map<string, string[]>();
@@ -1514,6 +1631,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       tasks: sc.tasks,
       unprovenTasks,
       profile: sc.profile,
+      metricLock: buildMetricLockForSuite(sc.relSuite, suiteName, sc.tasks),
     });
     seenSuitePaths.add(sc.relSuite);
   }
@@ -1530,6 +1648,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       tasks: [],
       unprovenTasks: [],
       profile: shippedProfileByPath.get(shipped.suitePath) ?? null,
+      metricLock: buildMetricLockForSuite(shipped.suitePath, shipped.suiteName, []),
     });
   }
 
@@ -1862,6 +1981,76 @@ export function registerTaskStagingRoutes(
           stagingId: rec.stagingId,
           taskChecksum: rec.taskChecksum,
           files,
+        };
+      });
+      res.status(200).json(payload);
+    } catch (e) {
+      if (e instanceof TaskStagingRefused) {
+        res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      if (e instanceof Refused) {
+        res.status(e.status).json({ error: e.message });
+        return;
+      }
+      const kind = classifyDatabricksError(e);
+      res.status(kind === 'permission_denied' ? 403 : 502).json({ error: errorMessage(e) });
+    }
+  });
+
+  app.post('/api/cc/benchmarks/suites/:suiteName/discard-draft-baseline', stageTaskCsrfGuard, async (req, res) => {
+    try {
+      const suiteName = String(req.params.suiteName ?? '').trim();
+      if (!TASK_SAFE_ID_RE.test(suiteName)) {
+        throw new TaskStagingRefused(`invalid suiteName ${JSON.stringify(suiteName)}`, 400);
+      }
+      const payload = await asUser(req, async (): Promise<DiscardDraftBaselineResponse> => {
+        const apiCall = makeOboApiCall();
+        const runSql = makeOboRunSql();
+        const listing = await listBenchmarkSuitesAndTasks({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall,
+          runSql,
+        });
+        const suite = listing.suites.find((s) => s.suiteName === suiteName);
+        if (!suite) {
+          throw new TaskStagingRefused(`benchmark suite ${JSON.stringify(suiteName)} not found`, 404);
+        }
+        const lock = suite.metricLock;
+        if (!lock || !lock.locked) {
+          throw new TaskStagingRefused(`suite ${JSON.stringify(suiteName)} metrics are already unlocked`, 400);
+        }
+        if (lock.linkedChangeIds.length > 0 || !lock.canDiscardDraftBaseline) {
+          const reason =
+            lock.linkedChangeIds.length > 0
+              ? `already linked to change set(s) ${lock.linkedChangeIds.join(', ')} — changing a metric declaration creates a new metric version with its own history`
+              : 'could not verify linked change sets in cap_obs.change_approvals_v1';
+          throw new TaskStagingRefused(`cannot discard draft baseline for ${suiteName}: ${reason}`, 409);
+        }
+
+        const acceptedRel = `evals/harbor/envs/${env.target}/accepted.yaml`;
+        let acceptedText = '';
+        if (listing.installInputsDigest && SHA256_RE.test(listing.installInputsDigest)) {
+          const acceptedVolPath = `/Volumes/${env.catalog}/cap_ops/installed/inputs/${listing.installInputsDigest}/${acceptedRel}`;
+          try {
+            const rows = await runSql('SELECT CAST(content AS STRING) FROM read_files(:path, format => "binaryFile")', {
+              path: acceptedVolPath,
+            });
+            acceptedText = typeof rows[0]?.[0] === 'string' ? rows[0][0] : '';
+          } catch {
+            acceptedText = '';
+          }
+        }
+        const removal = removeRunIdsFromAcceptedYaml(acceptedText, new Set(lock.acceptedBaselineRunIds));
+        return {
+          suiteName,
+          removedRunIds: removal.removedRunIds.length > 0 ? removal.removedRunIds : [...lock.acceptedBaselineRunIds],
+          remainingCount: removal.remainingCount,
+          updatedAcceptedYaml: removal.updatedYaml,
+          draftBaselineChangeIds: lock.draftBaselineChangeIds,
+          nextStep: `Apply the updated plain YAML to ${acceptedRel} via a governed change set to unlock metric edits in place before any change set links this suite.`,
         };
       });
       res.status(200).json(payload);
