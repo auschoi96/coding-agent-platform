@@ -1585,6 +1585,11 @@ print(json.dumps({
     }
 
     try {
+      const numericKeyManifest = {
+        '2': '2'.repeat(64),
+        '10': '1'.repeat(64),
+        'a/b': 'a'.repeat(64),
+      };
       const pyOut = execFileSync(
         pyBin,
         [
@@ -1594,6 +1599,7 @@ from cap_harbor import draft_change
 single = draft_change._parse_draft_benchmark_task_payload(sys.argv[1])
 batch = draft_change._parse_draft_benchmark_task_payload(sys.argv[2])
 manifest0 = json.loads(sys.argv[3])
+num_manifest = json.loads(sys.argv[4])
 print(json.dumps({
     "single_margin_rationale": single["margin_rationale"],
     "batch_flag": batch["batch"],
@@ -1602,10 +1608,12 @@ print(json.dumps({
     "batch_digests": [t["manifest_digest"] for t in batch["tasks"]],
     "batch_rationales": [t["margin_rationale"] for t in batch["tasks"]],
     "py_digest_0": draft_change._canonical_manifest_digest(manifest0),
+    "py_digest_numeric_keys": draft_change._canonical_manifest_digest(num_manifest),
 }))`,
           singleEditsJson,
           batchEditsJson,
           JSON.stringify(stagedList[0].filesManifest),
+          JSON.stringify(numericKeyManifest),
         ],
         { env: { ...process.env, PYTHONPATH: pyPath }, encoding: 'utf8' }
       );
@@ -1617,6 +1625,7 @@ print(json.dumps({
         batch_digests: string[];
         batch_rationales: string[];
         py_digest_0: string;
+        py_digest_numeric_keys: string;
       };
       expect(parsed.single_margin_rationale).toBe(rationaleText);
       expect(parsed.batch_flag).toBe(true);
@@ -1624,6 +1633,8 @@ print(json.dumps({
       expect(parsed.batch_proof_ids).toEqual(['proof-fold-1', 'proof-fold-2', 'proof-fold-3']);
       expect(parsed.batch_digests[0]).toBe(parsed.py_digest_0);
       expect(parsed.batch_digests[0]).toBe(canonicalManifestDigest(stagedList[0].filesManifest));
+      // Numeric-index keys ("2", "10", "a/b") MUST sort lexicographically ("10" < "2" < "a/b"), matching Python sort_keys=True
+      expect(canonicalManifestDigest(numericKeyManifest)).toBe(parsed.py_digest_numeric_keys);
       expect(parsed.batch_rationales).toEqual([rationaleText, rationaleText, rationaleText]);
     } finally {
       if (tmpOverlay) fs.rmSync(tmpOverlay, { recursive: true, force: true });

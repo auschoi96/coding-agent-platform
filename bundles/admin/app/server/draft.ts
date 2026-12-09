@@ -2356,13 +2356,13 @@ const TASK_STAGING_USER_HASH_RE = /^[0-9a-f]{16,64}$/;
 const TASK_SHA256_RE = /^[0-9a-f]{64}$/;
 const TASK_BATCH_TOP_KEYS = new Set(['mode', 'tasks', 'staging_user_hash']);
 
-/** Canonical SHA-256 over sorted `{rel_path: sha256}` JSON, matching `draft_change.py:_canonical_manifest_digest`. */
+/** Canonical SHA-256 over lexicographically sorted `{rel_path: sha256}` JSON, matching `draft_change.py:_canonical_manifest_digest`. */
 export function canonicalManifestDigest(filesManifest: Readonly<Record<string, string>>): string {
-  const sorted: Record<string, string> = {};
-  for (const key of Object.keys(filesManifest).sort()) {
-    sorted[key] = filesManifest[key];
-  }
-  return sha256Hex(JSON.stringify(sorted));
+  // Build JSON from explicitly lexicographically sorted keys (avoiding ECMA-262 numeric-index
+  // property ordering on JS objects, which would sort "2" before "10" unlike Python sort_keys=True).
+  const keys = Object.keys(filesManifest).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const canon = `{${keys.map((k) => `${JSON.stringify(k)}:${JSON.stringify(filesManifest[k])}`).join(',')}}`;
+  return sha256Hex(canon);
 }
 
 function normalizeOptionalMarginRationale(raw: unknown): string | undefined {
