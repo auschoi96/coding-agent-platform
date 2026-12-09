@@ -1056,6 +1056,7 @@ def test_hf4_own_service_fallback_shared_predicate_view_gate_and_calibration(
     assert "AS trial_service_name" in view_sql and "instr(model, '/')" in view_sql
     assert "service_name = trial_service_name" in view_sql
     assert "AS own_service_destination_models" in view_sql
+    assert "service_name IS NULL THEN '__unattributed__'" in view_sql
     assert "service_name != trial_service_name" in view_sql
     assert "AS other_service_names" in view_sql
     assert "u.destination_models," in view_sql
@@ -1084,6 +1085,26 @@ def test_hf4_own_service_fallback_shared_predicate_view_gate_and_calibration(
     assert harbor_job.resolve_configured_aux_services(
         "claude-code", [sdir], own_model="anthropic/cat.cap_gateway.coding_fast"
     ) == []
+    # Commit 8 seam fix: merge order matches databricks_sandbox.py (flattened by filename, later dir wins
+    # ONLY on filename clash; Claude Code then merges in sorted filename order!).
+    sdir_later = tmp_path / "trial_settings_later"
+    sdir_later.mkdir()
+    (sdir_later / "10-aux.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "cat.cap_gateway.coding_stale"}}),
+        encoding="utf-8",
+    )
+    # 10-aux.json in later dir sorts BEFORE 50-cap-gateway.json in earlier dir -> 50-cap-gateway.json wins!
+    assert harbor_job.resolve_configured_aux_services(
+        "claude-code", [sdir, sdir_later], own_model="anthropic/cat.cap_gateway.coding_sonnet_eval"
+    ) == ["cat.cap_gateway.coding_fast"]
+    # Same-named 50-cap-gateway.json in later dir DOES override earlier 50-cap-gateway.json!
+    (sdir_later / "50-cap-gateway.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "cat.cap_gateway.coding_fast_v2"}}),
+        encoding="utf-8",
+    )
+    assert harbor_job.resolve_configured_aux_services(
+        "claude-code", [sdir, sdir_later], own_model="anthropic/cat.cap_gateway.coding_sonnet_eval"
+    ) == ["cat.cap_gateway.coding_fast_v2"]
     # Codex declares zero auxiliary services even if settings_dirs has JSON files.
     assert harbor_job.resolve_configured_aux_services(
         "codex", [sdir], own_model="openai/cat.cap_gateway.coding_codex"
@@ -1214,6 +1235,14 @@ def test_hf4_own_service_fallback_shared_predicate_view_gate_and_calibration(
     assert gate.trial_fell_back(r_no_own_match_mixed, primary, aux_claude) is True # (e)
     assert gate.trial_fell_back(r_no_own_match_other, primary, aux_claude) is True # (e)
     assert gate.trial_fell_back(r_clean, {}, aux_claude) is True                   # primary None -> fallback!
+    # Commit 8 seam fix: NULL service_name sentinel '__unattributed__' in other_service_names -> fallback!
+    r_unattributed = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-sonnet-5-5"],
+        own_service_destination_models=["claude-sonnet-5-5"],
+        other_service_names=["__unattributed__"],
+    )
+    assert gate.trial_fell_back(r_unattributed, primary, aux_claude) is True
 
     # Shared predicate parity in plan_suite.calibration_counts_from_rows:
     # 3 clean + 1 authorized aux (a) -> 4 counted; 5 fallback variants excluded (incl. unauth coding_opus)!

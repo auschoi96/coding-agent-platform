@@ -425,23 +425,30 @@ def resolve_configured_aux_services(agent: str, settings_dirs: Sequence[Path], *
     """
     if str(agent).strip().lower() != "claude-code":
         return []
-    merged_env: dict[str, str] = {}
+    # Match databricks_sandbox.py: all *.json drop-ins flatten into one managed-settings.d/
+    # (later settings_dirs win only on a filename clash) and Claude Code merges in sorted filename order.
+    by_name: dict[str, Path] = {}
     for sdir in settings_dirs:
         p = Path(sdir)
         if not p.is_dir():
             continue
         for jf in sorted(p.glob("*.json")):
-            try:
-                doc = json.loads(jf.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(doc, dict):
-                continue
-            env_map = doc.get("env")
-            if isinstance(env_map, dict):
-                for k, v in env_map.items():
-                    if isinstance(k, str) and isinstance(v, str):
-                        merged_env[k] = v
+            if jf.is_file():
+                by_name[jf.name] = jf
+    merged_env: dict[str, str] = {}
+    for name in sorted(by_name):
+        jf = by_name[name]
+        try:
+            doc = json.loads(jf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        env_map = doc.get("env")
+        if isinstance(env_map, dict):
+            for k, v in env_map.items():
+                if isinstance(k, str) and isinstance(v, str):
+                    merged_env[k] = v
     own_svc = _normalize_service_name(own_model) if own_model else ""
     found: set[str] = set()
     for key in CLAUDE_AUX_MODEL_ENV_KEYS:
