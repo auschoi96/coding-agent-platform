@@ -26,7 +26,7 @@ INNER JOIN latest_gate lg ON lg.run_id = t.run_id
 LEFT JOIN latest_integrity li ON li.trial_id = t.trial_id
 LATERAL VIEW EXPLODE(t.rewards) AS reward_key, reward_val
 WHERE t.reward_valid = true
-  AND COALESCE(try_element_at(t.rewards, 'integrity'), 0) = 1
+  AND COALESCE(try_element_at(t.rewards, 'integrity'), 1) <> 0
   AND COALESCE(li.verdict, '') <> 'hack'
   AND NOT EXISTS(COALESCE(lg.reasons, ARRAY()), r -> r LIKE 'a hack in %')
   AND COALESCE(try_element_at(lg.labels, 'card.broken'), '') NOT LIKE '%a hack in %'

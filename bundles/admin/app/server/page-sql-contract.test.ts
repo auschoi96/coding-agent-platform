@@ -1129,22 +1129,21 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(sql).toMatch(/try_element_at\(\s*lg\.labels\s*,\s*'card\.broken'\s*\)[\s\S]*?NOT\s+LIKE\s+'%a hack in %'/i);
   });
 
-  it('eval_run_metrics.obo.sql (c) fails closed on integrity=0 and on missing integrity key', () => {
+  it('eval_run_metrics.obo.sql (c) excludes integrity=0 while admitting trials without an integrity key (matching gate.py:2729)', () => {
     const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
-    expect(sql).toMatch(/\bCOALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*0\s*\)\s*=\s*1\b/i);
-    // Missing 'integrity' key must NOT be admitted via OR / default 1.
-    expect(sql).not.toMatch(/NOT\s+array_contains\(\s*map_keys\(\s*t\.rewards\s*\)\s*,\s*'integrity'\s*\)/i);
-    expect(sql).not.toMatch(/COALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)/i);
+    expect(sql).toMatch(/\bCOALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0\b/i);
+    // Must NOT drop valid trials missing an 'integrity' key via COALESCE(..., 0) = 1.
+    expect(sql).not.toMatch(/COALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*0\s*\)\s*=\s*1/i);
   });
 
-  it('eval_run_metrics.obo.sql (c2) contract: a metric row with NO integrity key in t.rewards is EXCLUDED', () => {
+  it('eval_run_metrics.obo.sql (c2) contract: missing integrity key and integrity=1 are INCLUDED, while integrity=0 is EXCLUDED', () => {
     const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
     const evalIntegrity = (rewards: Record<string, number>) => {
       const val = Object.prototype.hasOwnProperty.call(rewards, 'integrity') ? rewards.integrity : undefined;
-      return (val ?? 0) === 1;
+      return (val ?? 1) !== 0;
     };
-    expect(sql).toMatch(/\bCOALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*0\s*\)\s*=\s*1\b/i);
-    expect(evalIntegrity({ 'metric.schema_ok': 1 })).toBe(false);
+    expect(sql).toMatch(/\bCOALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0\b/i);
+    expect(evalIntegrity({ 'metric.schema_ok': 1 })).toBe(true);
     expect(evalIntegrity({ 'metric.schema_ok': 1, integrity: 0 })).toBe(false);
     expect(evalIntegrity({ 'metric.schema_ok': 1, integrity: 1 })).toBe(true);
   });
