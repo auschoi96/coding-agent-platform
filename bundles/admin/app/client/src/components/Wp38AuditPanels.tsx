@@ -1,5 +1,5 @@
 import { AlertTriangle } from 'lucide-react';
-import { StatusBadge } from '@/components/ui';
+import { ExternalLink, StatusBadge } from '@/components/ui';
 import { parseReviewProvenance, resolveBaselineIncomplete, resolveIntegrityReviewIncomplete } from '@/lib/wp38-display';
 
 /**
@@ -24,28 +24,40 @@ export function IntegrityReviewIncompleteBadge({
 }
 
 /**
- * §1.1: Renders the amber callout subtitle for `expired_integrity_review` Incomplete runs,
- * with distinct title "Why this is Incomplete" (never duplicating the chip text).
+ * §1.1: Renders the amber callout subtitle for `expired_integrity_review` and `awaiting_integrity_review`
+ * Incomplete runs, with distinct title "Why this is Incomplete" (never duplicating the chip text)
+ * and an optional link to the eval experiment's review queues.
  */
 export function IntegrityReviewIncompleteCallout({
   cardIncompleteKinds,
   rung,
+  reviewQueuesHref,
 }: {
   cardIncompleteKinds: string | null | undefined;
   rung?: string | null;
+  reviewQueuesHref?: string | null;
 }) {
   const resolved = resolveIntegrityReviewIncomplete(cardIncompleteKinds, rung);
   if (!resolved || !resolved.subtitle) return null;
+  const testId =
+    resolved.kind === 'expired_integrity_review'
+      ? 'integrity-review-expired-callout'
+      : 'integrity-review-awaiting-callout';
   return (
     <div
       role="status"
-      data-testid="integrity-review-expired-callout"
+      data-testid={testId}
       className="flex items-start gap-2 rounded-md border border-warning/45 bg-warning-subtle/60 px-3 py-2 text-xs text-warning-foreground"
     >
       <AlertTriangle className="size-3.5 shrink-0 mt-0.5" aria-hidden="true" />
       <div className="space-y-0.5 leading-relaxed">
         {resolved.calloutTitle && <div className="font-semibold text-foreground">{resolved.calloutTitle}</div>}
         <div>{resolved.subtitle}</div>
+        {reviewQueuesHref && (
+          <div className="pt-0.5">
+            <ExternalLink href={reviewQueuesHref}>Open eval experiment (review queues)</ExternalLink>
+          </div>
+        )}
       </div>
     </div>
   );

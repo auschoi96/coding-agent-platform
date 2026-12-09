@@ -106,11 +106,13 @@ export function MeasurementGroupCard({
   summary,
   compact = false,
   isStale = false,
+  reviewQueuesHref = null,
 }: {
   summary: MeasurementGroupSummary;
   compact?: boolean;
   /** True when rendered from cached/stale SWR data ("as of ..."); suppresses live busy animation. */
   isStale?: boolean;
+  reviewQueuesHref?: string | null;
 }) {
   const hasIntegrityReviewIncomplete =
     !summary.partialLaunchNotice &&
@@ -311,6 +313,7 @@ export function MeasurementGroupCard({
                 <IntegrityReviewIncompleteCallout
                   cardIncompleteKinds={valueChild.incompleteKinds.join(',')}
                   rung={valueChild.rung}
+                  reviewQueuesHref={reviewQueuesHref}
                 />
               )}
               {valueChild && (
@@ -480,6 +483,7 @@ export function MeasurementGroupCard({
                 <IntegrityReviewIncompleteCallout
                   cardIncompleteKinds={guardChild.incompleteKinds.join(',')}
                   rung={guardChild.rung}
+                  reviewQueuesHref={reviewQueuesHref}
                 />
               )}
               {guardChild && (
@@ -580,6 +584,7 @@ export function MeasurementGroupCard({
                 <IntegrityReviewIncompleteCallout
                   cardIncompleteKinds={diagChild.incompleteKinds.join(',')}
                   rung={diagChild.rung}
+                  reviewQueuesHref={reviewQueuesHref}
                 />
               )}
               {diagChild && (

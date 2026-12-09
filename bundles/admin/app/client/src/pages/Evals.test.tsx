@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 const queryState = new Map<string, Record<string, unknown>>();
 const queryAutoStartCalls = new Map<string, Array<boolean | undefined>>();
+const jsonState = new Map<string, unknown>();
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
@@ -69,7 +70,13 @@ vi.mock('@/lib/kit', () => ({
   NO_PARAMS: {},
   useCatalogParams: () => ({ catalog: { __sqlType: 'STRING', value: 'test_cat' } }),
   useKit: () => ({ workspaceUrl: 'https://example.databricks.com', catalog: 'test_cat', target: 'dev' }),
-  useJson: () => ({ data: [], loading: false, error: null, nextAction: null, reload: () => {} }),
+  useJson: (path: string | null) => ({
+    data: path !== null && jsonState.has(path) ? jsonState.get(path) : [],
+    loading: false,
+    error: null,
+    nextAction: null,
+    reload: () => {},
+  }),
   workspaceLink: (_kit: unknown, p: string) => `https://example.databricks.com${p}`,
 }));
 
@@ -1286,5 +1293,98 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(detailHtml).toContain('aced by every arm');
     expect(detailHtml).toContain('failed by every arm');
     expect(detailHtml).not.toContain('Propose this change');
+  });
+
+  it('links Integrity review queue panel and awaiting_integrity_review surfaces to /ml/experiments/<cap_evals> and covers scanner hack rows', () => {
+    jsonState.clear();
+    jsonState.set('/api/cc/bundles', [
+      {
+        bundle: 'evals',
+        deployed: true,
+        error: null,
+        seq: 1,
+        timestamp: '2026-12-09T12:00:00Z',
+        cliVersion: '0.295.0',
+        commit: 'abc1234',
+        branch: 'main',
+        originUrl: null,
+        ids: { 'experiments.cap_evals': '2914192510510974' },
+      },
+    ]);
+    queryState.set('integrity_summary', okState([{ trials_scanned: 30, hack: 2, suspicious: 4, no_trajectory: 0 }]));
+    queryState.set(
+      'quality_summary',
+      okState([{ trials: 5, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
+    );
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_run_metrics', okState([]));
+    queryState.set('eval_runs', okState([]));
+    queryState.set('session_failure_clusters', okState([]));
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-await-1',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: '',
+          suite: 'suites/starter.yaml',
+          trigger: 'one_time',
+          verdict: 'incomplete',
+          reasons: ['incomplete: awaiting integrity review (2 trials: t1, t2)'],
+          mde: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          valid_trials: 10,
+          excluded_trials: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-09T12:00:00Z',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_incomplete_kinds: 'awaiting_integrity_review',
+          card_review_provenance: 'human=0,rule=0,expired=0,pending=2',
+          card_comparison: null,
+          card_arm: null,
+        },
+      ])
+    );
+
+    const listHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    const expectedHref = 'href="https://example.databricks.com/ml/experiments/2914192510510974"';
+    expect(listHtml).toContain('Scanner hack flags and passed suspicious trials');
+    expect(listHtml).toContain('Open review queues');
+    expect(listHtml).toContain('data-testid="integrity-review-awaiting-callout"');
+    expect(listHtml).toContain('Open eval experiment (review queues)');
+    expect(listHtml).toContain('data-testid="gate-row-review-queues-link"');
+    expect(listHtml).toContain(expectedHref);
+    expect(listHtml).toContain('job_parameters');
+
+    const detailHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-await-1']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(detailHtml).toContain('data-testid="integrity-review-awaiting-callout"');
+    expect(detailHtml).toContain(expectedHref);
+    expect(detailHtml).toContain('Open eval experiment (review queues)');
+
+    // Without experiments.cap_evals ID, callout copy stays visible and no broken /ml/experiments/ link renders
+    jsonState.set('/api/cc/bundles', [{ bundle: 'evals', deployed: true, ids: {} }]);
+    const noLinkHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(noLinkHtml).toContain('data-testid="integrity-review-awaiting-callout"');
+    expect(noLinkHtml).not.toContain('/ml/experiments/');
+    expect(noLinkHtml).not.toContain('Open review queues');
+    jsonState.clear();
   });
 });

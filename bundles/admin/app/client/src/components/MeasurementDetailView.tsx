@@ -92,6 +92,7 @@ export interface MeasurementDetailViewProps {
   row: MeasurementDetailRow;
   measurementGroup?: MeasurementGroupSummary | null;
   reviewStatus?: ReviewSummaryResponse | null;
+  reviewQueuesHref?: string | null;
   latency?: { p50_sec: number | null; p95_sec: number | null; trial_count: number } | null;
   metrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
   metricCis?: readonly GateMetricCiRow[];
@@ -356,6 +357,7 @@ export function MeasurementDetailView({
   row,
   measurementGroup = null,
   reviewStatus = null,
+  reviewQueuesHref = null,
   latency,
   metrics = [],
   metricCis = [],
@@ -569,7 +571,7 @@ export function MeasurementDetailView({
                   to={`/review?queue=${encodeURIComponent(reviewStatus.queue)}`}
                   className="font-medium text-link underline-offset-4 hover:underline"
                 >
-                  Review now
+                  Open faithfulness review
                 </Link>
               </div>
             )}
@@ -584,7 +586,11 @@ export function MeasurementDetailView({
                   {count(reviewStatus.unsureRate.total)}: the requests may be too vague to judge
                 </div>
               )}
-            <IntegrityReviewIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+            <IntegrityReviewIncompleteCallout
+              cardIncompleteKinds={row.card_incomplete_kinds}
+              rung={v.rung}
+              reviewQueuesHref={reviewQueuesHref}
+            />
             <BaselineIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
             {fallbackNotice && (
               <div

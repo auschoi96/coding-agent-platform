@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   AWAITING_INTEGRITY_REVIEW_BADGE,
+  AWAITING_INTEGRITY_REVIEW_CALLOUT_TITLE,
+  AWAITING_INTEGRITY_REVIEW_SUBTITLE,
   BASELINE_INCOMPLETE_BADGE,
   BASELINE_INCOMPLETE_CALLOUT_TITLE,
   BASELINE_INCOMPLETE_SUBTITLE,
@@ -8,9 +10,11 @@ import {
   EXPIRED_INTEGRITY_REVIEW_CALLOUT_TITLE,
   EXPIRED_INTEGRITY_REVIEW_SUBTITLE,
   UNREADABLE_REVIEW_PROVENANCE_TEXT,
+  evalReviewQueuesPath,
   parseIncompleteKinds,
   parseReviewProvenance,
   resolveBaselineIncomplete,
+  resolveEvalExperimentId,
   resolveIntegrityReviewIncomplete,
 } from './wp38-display';
 
@@ -39,11 +43,18 @@ describe('wp38-display (WP3.8-lite live display helpers)', () => {
     expect(awaiting).toEqual({
       kind: 'awaiting_integrity_review',
       badgeText: AWAITING_INTEGRITY_REVIEW_BADGE,
-      calloutTitle: null,
-      subtitle: null,
+      calloutTitle: AWAITING_INTEGRITY_REVIEW_CALLOUT_TITLE,
+      subtitle: AWAITING_INTEGRITY_REVIEW_SUBTITLE,
       tone: 'warn',
     });
     expect(awaiting?.badgeText).toBe('Awaiting integrity review');
+    expect(awaiting?.calloutTitle).toBe('Why this is Incomplete');
+    expect(awaiting?.subtitle).toContain('integrity-review');
+    expect(awaiting?.subtitle).toContain('not_hack');
+    expect(awaiting?.subtitle).toContain('hack');
+    expect(awaiting?.subtitle).toContain('baseline');
+    expect(awaiting?.subtitle).toContain('gate task');
+    expect(awaiting?.subtitle).toContain('job_parameters');
 
     expect(resolveIntegrityReviewIncomplete('expired_integrity_review', 'safe')).toBeNull();
     expect(resolveIntegrityReviewIncomplete('trial_gap', 'incomplete')).toBeNull();
@@ -86,5 +97,19 @@ describe('wp38-display (WP3.8-lite live display helpers)', () => {
       pending: 4,
       text: 'Review answers: 3 human, 2 rule, 1 expired, 4 pending',
     });
+  });
+
+  it('resolves experiments.cap_evals ID and /ml/experiments/<id> path cleanly', () => {
+    expect(
+      resolveEvalExperimentId([{ ids: { 'dashboards.t0': 'd1' } }, { ids: { 'experiments.cap_evals': ' 9001 ' } }])
+    ).toBe('9001');
+    expect(resolveEvalExperimentId([{ ids: { 'experiments.cap_evals': '   ' } }])).toBeUndefined();
+    expect(resolveEvalExperimentId(null)).toBeUndefined();
+    expect(resolveEvalExperimentId(undefined)).toBeUndefined();
+
+    expect(evalReviewQueuesPath('9001')).toBe('/ml/experiments/9001');
+    expect(evalReviewQueuesPath(' 9001 ')).toBe('/ml/experiments/9001');
+    expect(evalReviewQueuesPath('')).toBeNull();
+    expect(evalReviewQueuesPath(undefined)).toBeNull();
   });
 });

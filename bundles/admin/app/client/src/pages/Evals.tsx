@@ -71,6 +71,7 @@ import {
   StatusBadge,
   SwrBadge,
 } from '@/components/ui';
+import type { BundleView } from '../../../shared/cc-types';
 import type { DraftStartResponse } from '../../../shared/draft-types';
 import { extractMeasurementGroups } from '../../../shared/measurement-group';
 import { isShakedownVariant } from '../../../shared/pilot-shakedown';
@@ -85,6 +86,7 @@ import {
 } from '@/lib/measure-candidate';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import { cn } from '@/lib/utils';
+import { evalReviewQueuesPath, resolveEvalExperimentId, resolveIntegrityReviewIncomplete } from '@/lib/wp38-display';
 import {
   formatSignedPtsOneDecimal,
   formatVerdictBasisDetail,
@@ -221,7 +223,7 @@ function JobRuns() {
   );
 }
 
-function Integrity() {
+function Integrity({ reviewQueuesHref }: { reviewQueuesHref?: string }) {
   const params = useCatalogParams();
   const scans = useSwrAnalyticsQuery('integrity_summary', params);
   const reviews = useSwrReviewQueue();
@@ -255,10 +257,17 @@ function Integrity() {
       </Panel>
       <Panel
         title="Integrity review queue"
-        description="Suspicious trials a person marks hack, not hack or unsure. Only the integrity reviewers can read the queue."
+        description="Scanner hack flags and passed suspicious trials a person marks hack, not hack, or unsure. Only the integrity reviewers can read the queue."
         source="cap_evals.integrity_review (the queue's MLflow dataset)"
         icon={<ClipboardCheck />}
         iconTone={rv ? ((rv.pending ?? 0) > 0 ? 'warn' : 'good') : 'neutral'}
+        action={
+          reviewQueuesHref ? (
+            <span className="text-xs font-medium">
+              <ExternalLink href={reviewQueuesHref}>Open review queues</ExternalLink>
+            </span>
+          ) : undefined
+        }
         asOf={reviews.asOf}
         refreshing={reviews.refreshing}
       >
@@ -375,6 +384,10 @@ export function EvalsPage() {
   const gateMetricCis = useSwrAnalyticsQuery('eval_gate_metric_cis', params, { autoStart: hasGateMetricResults });
   const hasAnyShakedownRun = useMemo(() => (gate.data ?? []).some((r) => isShakedownVariant(r.variant)), [gate.data]);
   const pilotTaskRates = useSwrAnalyticsQuery('eval_pilot_task_rates', params, { autoStart: hasAnyShakedownRun });
+  const kit = useKit();
+  const bundlesRes = useJson<BundleView[]>('/api/cc/bundles');
+  const reviewQueuesPath = evalReviewQueuesPath(resolveEvalExperimentId(bundlesRes.data));
+  const reviewQueuesHref = reviewQueuesPath ? workspaceLink(kit, reviewQueuesPath) : undefined;
   const partsRes = useJson<PartsOverviewResponse>('/api/cc/parts');
   const reviewSummaryRes = useJson<ReviewSummaryResponse>('/api/cc/review/summary');
   const reviewStatus =
@@ -789,6 +802,11 @@ export function EvalsPage() {
               </Badge>
             )}
             <IntegrityReviewIncompleteBadge cardIncompleteKinds={r.card_incomplete_kinds} rung={v.rung} />
+            {reviewQueuesHref && resolveIntegrityReviewIncomplete(r.card_incomplete_kinds, v.rung) && (
+              <span className="text-xs font-medium" data-testid="gate-row-review-queues-link">
+                <ExternalLink href={reviewQueuesHref}>Review queues</ExternalLink>
+              </span>
+            )}
             <McpReplayIncompleteBadge
               cardMcpReplay={r.card_mcp_replay}
               cardIncompleteKinds={r.card_incomplete_kinds}
@@ -910,6 +928,7 @@ export function EvalsPage() {
           row={selectedRunRow}
           measurementGroup={selectedRunGroup}
           reviewStatus={reviewStatus}
+          reviewQueuesHref={reviewQueuesHref}
           latency={latencyByRun.get(selectedRunRow.run_id) ?? null}
           metrics={metricsByRun.get(selectedRunRow.run_id) ?? []}
           metricCis={metricCisByRun.get(selectedRunRow.run_id) ?? []}
@@ -1039,7 +1058,12 @@ export function EvalsPage() {
           {measurementGroups.length > 0 && (
             <div className="space-y-3" data-testid="evals-measurement-groups">
               {measurementGroups.map((group) => (
-                <MeasurementGroupCard key={group.groupId} summary={group} isStale={Boolean(gate.asOf)} />
+                <MeasurementGroupCard
+                  key={group.groupId}
+                  summary={group}
+                  isStale={Boolean(gate.asOf)}
+                  reviewQueuesHref={reviewQueuesHref}
+                />
               ))}
             </div>
           )}
@@ -1109,6 +1133,7 @@ export function EvalsPage() {
                 <IntegrityReviewIncompleteCallout
                   cardIncompleteKinds={latest.card_incomplete_kinds}
                   rung={latestVerdict.rung}
+                  reviewQueuesHref={reviewQueuesHref}
                 />
                 <McpReplayPanel
                   cardMcpReplay={latest.card_mcp_replay}
@@ -1228,7 +1253,7 @@ export function EvalsPage() {
             </DataState>
           </Panel>
 
-          <Integrity />
+          <Integrity reviewQueuesHref={reviewQueuesHref} />
 
           <details
             id="build-value-suite"

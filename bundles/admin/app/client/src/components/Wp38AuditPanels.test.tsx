@@ -38,13 +38,43 @@ describe('Wp38AuditPanels (WP3.8-lite §1 live badges & provenance pill)', () =>
     expect(awaitingBadgeHtml).not.toContain('expired');
 
     const calloutHtml = renderToStaticMarkup(
-      <IntegrityReviewIncompleteCallout cardIncompleteKinds="expired_integrity_review" rung="incomplete" />
+      <IntegrityReviewIncompleteCallout
+        cardIncompleteKinds="expired_integrity_review"
+        rung="incomplete"
+        reviewQueuesHref="https://example.databricks.com/ml/experiments/12345"
+      />
     );
+    expect(calloutHtml).toContain('data-testid="integrity-review-expired-callout"');
     expect(calloutHtml).toContain('Why this is Incomplete');
     expect(calloutHtml).not.toContain('Integrity review expired');
     expect(calloutHtml).toContain(
       'Unreviewed integrity flag(s) passed the 7-day window. The run stays Incomplete (blocking baseline promotion and Change Approve) until a reviewer marks each item in Integrity Review and repairs the gate task.'
     );
+    expect(calloutHtml).toContain('href="https://example.databricks.com/ml/experiments/12345"');
+    expect(calloutHtml).toContain('Open eval experiment (review queues)');
+
+    const awaitingCalloutHtml = renderToStaticMarkup(
+      <IntegrityReviewIncompleteCallout
+        cardIncompleteKinds="awaiting_integrity_review"
+        rung="incomplete"
+        reviewQueuesHref="https://example.databricks.com/ml/experiments/12345"
+      />
+    );
+    expect(awaitingCalloutHtml).toContain('data-testid="integrity-review-awaiting-callout"');
+    expect(awaitingCalloutHtml).toContain('Why this is Incomplete');
+    expect(awaitingCalloutHtml).toContain('integrity-review');
+    expect(awaitingCalloutHtml).toContain('not_hack');
+    expect(awaitingCalloutHtml).toContain('job_parameters');
+    expect(awaitingCalloutHtml).toContain('baseline');
+    expect(awaitingCalloutHtml).toContain('href="https://example.databricks.com/ml/experiments/12345"');
+    expect(awaitingCalloutHtml).toContain('target="_blank"');
+    expect(awaitingCalloutHtml).toContain('Open eval experiment (review queues)');
+
+    const awaitingWithoutLinkHtml = renderToStaticMarkup(
+      <IntegrityReviewIncompleteCallout cardIncompleteKinds="awaiting_integrity_review" rung="incomplete" />
+    );
+    expect(awaitingWithoutLinkHtml).toContain('data-testid="integrity-review-awaiting-callout"');
+    expect(awaitingWithoutLinkHtml).not.toContain('<a ');
   });
 
   it('§1.2 (02:45Z P1 + Nit 2): uses commas (no "·"), hides "none", shows "Review answers: unreadable" on malformed label, and highlights expired > 0', () => {

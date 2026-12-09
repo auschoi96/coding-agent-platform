@@ -218,7 +218,7 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).not.toContain('Propose this change');
   });
 
-  it('review-flow-spec §1 & §4.1: shows Review now link only to reviewers, flags >20% unsure rate, and states cutoff + 4-level distribution from card.faithfulness', () => {
+  it('review-flow-spec §1 & §4.1: shows faithfulness review link only to reviewers, flags >20% unsure rate, and states cutoff + 4-level distribution from card.faithfulness', () => {
     const reviewerHtml = renderToStaticMarkup(
       <MemoryRouter>
         <MeasurementDetailView
@@ -246,7 +246,8 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
       </MemoryRouter>
     );
     expect(reviewerHtml).toContain('Grader agreement: needs 14 more answers');
-    expect(reviewerHtml).toContain('Review now');
+    expect(reviewerHtml).toContain('Open faithfulness review');
+    expect(reviewerHtml).not.toContain('>Review now<');
     expect(reviewerHtml).toContain('/review?queue=faithfulness-review');
     expect(reviewerHtml).toContain('Reviewers were unsure on 9 of 30: the requests may be too vague to judge');
     expect(reviewerHtml).toContain('accept cutoff');
@@ -275,8 +276,49 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
         />
       </MemoryRouter>
     );
-    expect(nonReviewerHtml).not.toContain('Review now');
+    expect(nonReviewerHtml).not.toContain('Open faithfulness review');
     expect(nonReviewerHtml).not.toContain('the requests may be too vague to judge');
+  });
+
+  it('renders awaiting_integrity_review callout with MLflow review queues link distinct from faithfulness review link', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_incomplete_kinds: 'awaiting_integrity_review',
+            card_review_provenance: 'human=0,rule=0,expired=0,pending=3',
+            reasons: ['incomplete: awaiting integrity review (3 trials: t1, t2, t3)'],
+          })}
+          reviewQueuesHref="https://example.databricks.com/ml/experiments/2914192510510974"
+          reviewStatus={{
+            queue: 'faithfulness-review',
+            isReviewer: true,
+            pendingForViewer: 2,
+            unassignedPending: 0,
+            estimateMinutes: 5,
+            estimateBasis: 'seeded',
+            needsMoreAnswers: 4,
+            unsureRate: { unsure: 0, total: 10, requestUnclearCount: 0 },
+            week: { done: 2, target: 10 },
+          }}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(html).toContain('data-testid="integrity-review-awaiting-callout"');
+    expect(html).toContain('href="https://example.databricks.com/ml/experiments/2914192510510974"');
+    expect(html).toContain('Open eval experiment (review queues)');
+    expect(html).toContain('integrity-review');
+    expect(html).toContain('not_hack');
+    expect(html).toContain('job_parameters');
+    expect(html).toContain('Open faithfulness review');
+    expect(html).toContain('/review?queue=faithfulness-review');
   });
 
   it('M17 11:38Z: renders "Grader agreement unavailable" with plain reason for faithfulness=unavailable:hmac_secret_missing (never "not measured yet")', () => {

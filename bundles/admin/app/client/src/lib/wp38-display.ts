@@ -7,6 +7,9 @@ export const AWAITING_INTEGRITY_REVIEW_BADGE = 'Awaiting integrity review';
 export const EXPIRED_INTEGRITY_REVIEW_CALLOUT_TITLE = 'Why this is Incomplete';
 export const EXPIRED_INTEGRITY_REVIEW_SUBTITLE =
   'Unreviewed integrity flag(s) passed the 7-day window. The run stays Incomplete (blocking baseline promotion and Change Approve) until a reviewer marks each item in Integrity Review and repairs the gate task.';
+export const AWAITING_INTEGRITY_REVIEW_CALLOUT_TITLE = 'Why this is Incomplete';
+export const AWAITING_INTEGRITY_REVIEW_SUBTITLE =
+  "Unreviewed integrity flag(s) hold this run Incomplete. Open the integrity-review queue, answer not_hack or hack for each item (and clear the baseline run's flags too, if any), then re-run the gate by repairing the gate task with the run's job_parameters.";
 export const BASELINE_INCOMPLETE_BADGE = 'Baseline incomplete';
 export const BASELINE_INCOMPLETE_CALLOUT_TITLE = 'Why this is Incomplete';
 export const BASELINE_INCOMPLETE_SUBTITLE =
@@ -56,12 +59,32 @@ export function resolveIntegrityReviewIncomplete(
     return {
       kind: 'awaiting_integrity_review',
       badgeText: AWAITING_INTEGRITY_REVIEW_BADGE,
-      calloutTitle: null,
-      subtitle: null,
+      calloutTitle: AWAITING_INTEGRITY_REVIEW_CALLOUT_TITLE,
+      subtitle: AWAITING_INTEGRITY_REVIEW_SUBTITLE,
       tone: 'warn',
     };
   }
   return null;
+}
+
+export interface EvalBundleIdsEntry {
+  ids?: Record<string, string | undefined> | null;
+}
+
+export function resolveEvalExperimentId(bundles: readonly EvalBundleIdsEntry[] | null | undefined): string | undefined {
+  if (!bundles || !Array.isArray(bundles)) return undefined;
+  const entries: readonly EvalBundleIdsEntry[] = bundles;
+  for (const bundle of entries) {
+    const raw = bundle?.ids?.['experiments.cap_evals'];
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
+export function evalReviewQueuesPath(experimentId: string | null | undefined): string | null {
+  const trimmed = typeof experimentId === 'string' ? experimentId.trim() : '';
+  return trimmed ? `/ml/experiments/${trimmed}` : null;
 }
 
 export interface BaselineIncompleteDisplay {
