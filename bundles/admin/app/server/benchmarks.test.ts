@@ -725,6 +725,18 @@ incomplete-model:
     expect(jsonIntFail?.proofPoints?.integrity).toBe('fail');
   });
 
+  it('PS4: marks proof_json good point as fail when reward=1.0 and integrity=0.0', () => {
+    const parsed = parseGenerateLogs(
+      [
+        'proof_json={"good":{"reward":1.0,"integrity":0.0}}',
+        'proof_id=proof-ps4-01 task_slug=ps4-task status=failed_proof proof_passed=False advisories=0',
+      ].join('\n')
+    );
+    expect(parsed?.proofPoints?.good.status).toBe('fail');
+    expect(parsed?.proofPoints?.good.reward).toBe(1);
+    expect(parsed?.proofPoints?.good.integrity).toBe(0);
+  });
+
   it('parses session_intake.py --ingest stdout JSON summary', () => {
     const logs = [
       'Starting intake...',
