@@ -16,6 +16,7 @@ export { detectInvisibleUnicode as scanInvisibleUnicode };
 import {
   bindingProblem,
   bindPlanRun,
+  isApplyRefusedBeforeAnyStage,
   isApproverRefusal,
   isValidChangeId,
   nextActionForReason,
@@ -1370,6 +1371,27 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     const lastPlan =
       recent.map(runView).find((r) => r.mode === 'plan' && r.change === id && !ACTIVE.includes(r.state)) ?? null;
     const lastApplyInfo = lastApplyOf(recent, id);
+    let lastApplyPreStage: { refusedBeforeAnyStage: boolean; reason: string | null } = {
+      refusedBeforeAnyStage: false,
+      reason: null,
+    };
+    if (lastApplyInfo && lastApplyInfo.view.result !== 'SUCCESS') {
+      try {
+        const applyRun = (await call('GET', '/api/2.2/jobs/runs/get', {
+          run_id: String(lastApplyInfo.view.run),
+        })) as Json;
+        const tasks = Array.isArray(applyRun.tasks) ? applyRun.tasks : [];
+        const task = tasks.length === 1 && isObj(tasks[0]) ? tasks[0].run_id : null;
+        if (typeof task === 'number') {
+          const outObj = (await call('GET', '/api/2.2/jobs/runs/get-output', {
+            run_id: String(task),
+          })) as Json;
+          lastApplyPreStage = isApplyRefusedBeforeAnyStage(stepsOf(typeof outObj.logs === 'string' ? outObj.logs : ''));
+        }
+      } catch {
+        // Fail-closed: if logs cannot be read, treat failed apply as not safely re-plannable.
+      }
+    }
     // the plan's age is statusOf's (approve: 24 h from its end); apply counts the approval's 24 h, as cap-deploy does
     const planned = lastPlan && lastPlan.result === 'SUCCESS' ? await bind(j.id, change, lastPlan.run, false) : null;
     const approvalRows = rows.get(id) ?? [];
@@ -1388,6 +1410,8 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
             planRun: lastApplyInfo.planRun,
             startedMs: lastApplyInfo.startedMs,
             endedMs: lastApplyInfo.endedMs,
+            refusedBeforeAnyStage: lastApplyPreStage.refusedBeforeAnyStage,
+            refusalReason: lastApplyPreStage.reason,
           }
         : null,
       bound: planned?.bound ?? null,
@@ -1447,7 +1471,19 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       record: rec,
       jobRelease: j.release,
       active,
-      ...(lastApplyInfo ? { lastApply: lastApplyInfo.view } : {}),
+      ...(lastApplyInfo
+        ? {
+            lastApply: {
+              ...lastApplyInfo.view,
+              ...(lastApplyPreStage.refusedBeforeAnyStage
+                ? {
+                    refusedBeforeAnyStage: true,
+                    refusalReason: lastApplyPreStage.reason,
+                  }
+                : {}),
+            },
+          }
+        : {}),
       can: out.can,
     };
   };

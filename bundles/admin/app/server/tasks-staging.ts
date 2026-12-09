@@ -737,7 +737,7 @@ export function normalizeUploadedTaskFiles(
 
   if (normalized.length > MAX_TASK_FILES) {
     throw new TaskStagingRefused(
-      `uploaded task has ${normalized.length} files; maximum allowed is ${MAX_TASK_FILES}`,
+      `uploaded task has ${normalized.length} files; maximum allowed is ${MAX_TASK_FILES}. Pick ONE task folder (the one with task.toml).`,
       400
     );
   }
@@ -1709,7 +1709,7 @@ export function registerTaskStagingRoutes(
       } else if (Array.isArray(body.files) && body.files.length > 0) {
         if (body.files.length > MAX_TASK_FILES) {
           throw new TaskStagingRefused(
-            `uploaded task has ${body.files.length} files; maximum allowed is ${MAX_TASK_FILES}`,
+            `uploaded task has ${body.files.length} files; maximum allowed is ${MAX_TASK_FILES}. Pick ONE task folder (the one with task.toml).`,
             400
           );
         }

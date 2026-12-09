@@ -476,6 +476,40 @@ export interface ApprovalRow {
   verdictId?: string | null;
 }
 
+const APPLY_MUTATING_STEP_RE =
+  /^(?:(?:core|admin|telemetry|evals)_(?:deploy|destroy|unbind|root)|terraform_(?:apply|destroy_apply|import|forget|state_rm|retry)|admin_code|state_project)$/;
+
+/**
+ * Fail-closed check over `cap-deploy` structured JSON step lines for an apply run.
+ * Returns `refusedBeforeAnyStage: true` ONLY when the run emitted a structured `refused` step
+ * with a reason AND zero mutating stage steps (`*_deploy`, `terraform_apply`, `install_record` written, etc.).
+ * Empty logs, crashes/timeouts without a `refused` step, or any mutating step return `false`.
+ */
+export function isApplyRefusedBeforeAnyStage(steps: ReadonlyArray<Step>): {
+  refusedBeforeAnyStage: boolean;
+  reason: string | null;
+} {
+  if (steps.length === 0) return { refusedBeforeAnyStage: false, reason: null };
+  let refusalReason: string | null = null;
+  for (const s of steps) {
+    const stepName = typeof s.step === 'string' ? s.step : '';
+    if (APPLY_MUTATING_STEP_RE.test(stepName)) {
+      return { refusedBeforeAnyStage: false, reason: null };
+    }
+    if (stepName === 'install_record' && s.written === true) {
+      return { refusedBeforeAnyStage: false, reason: null };
+    }
+    if (stepName === 'catalog_access' && ((Array.isArray(s.granted) && s.granted.length > 0) || s.ok === false)) {
+      return { refusedBeforeAnyStage: false, reason: null };
+    }
+    if (stepName === 'refused' && typeof s.reason === 'string' && s.reason.trim()) {
+      refusalReason = s.reason.trim();
+    }
+  }
+  if (!refusalReason) return { refusedBeforeAnyStage: false, reason: null };
+  return { refusedBeforeAnyStage: true, reason: refusalReason };
+}
+
 export interface StatusInput {
   change: ChangeRef;
   user: string | null;
@@ -496,6 +530,8 @@ export interface StatusInput {
     planRun?: number | null;
     startedMs?: number | null;
     endedMs?: number | null;
+    refusedBeforeAnyStage?: boolean;
+    refusalReason?: string | null;
   } | null; // the latest completed apply run of this change
   bound: Bound | null; // the latest plan run, bound (bindPlanRun), when it succeeded
   approvals: ApprovalRow[];
@@ -675,14 +711,30 @@ export function statusOf(s: StatusInput): StatusOut {
   if (valid && valid.approvedMs !== null) {
     const lastApply = s.lastApply ?? null;
     const applyTimeMs = lastApply ? (lastApply.endedMs ?? lastApply.startedMs ?? null) : null;
+    const replannedAfterPreStageRefusal =
+      lastApply !== null &&
+      lastApply.refusedBeforeAnyStage === true &&
+      lastApply.planRun !== plan.run &&
+      applyTimeMs !== null &&
+      bound.endedMs > applyTimeMs;
     const applyFailedForCurrent =
       lastApply !== null &&
       lastApply.result !== 'SUCCESS' &&
+      !replannedAfterPreStageRefusal &&
       (lastApply.planRun === plan.run ||
         (applyTimeMs !== null && valid.approvedMs <= applyTimeMs) ||
         (lastApply.planRun == null && applyTimeMs === null));
     if (applyFailedForCurrent) {
       const applyResult = lastApply.result ?? lastApply.state;
+      if (lastApply.refusedBeforeAnyStage === true) {
+        const reasonSuffix = lastApply.refusalReason ? ` (${lastApply.refusalReason})` : '';
+        const applyWhy = `apply run ${lastApply.run} was refused before any stage ran${reasonSuffix}: run Plan again before applying`;
+        return {
+          status: 'failed',
+          detail: `apply run ${lastApply.run} was refused before any stage ran${reasonSuffix}: re-plan and apply again without redrafting`,
+          can: { plan: planWhy, approve: 'approved already', apply: applyWhy },
+        };
+      }
       const applyWhy = `apply run ${lastApply.run} failed (${applyResult}): inspect the run logs and redraft with updated inputs before applying again`;
       return {
         status: 'failed',

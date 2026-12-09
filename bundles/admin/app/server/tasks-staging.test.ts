@@ -2467,4 +2467,36 @@ describe('Volume-backed staged task rehydration, listing, caps, and batch cleanu
     const withoutWorkTypes = parseSuiteProfileYaml('suite_role: "guard"\nmargin: 0.1\n');
     expect(withoutWorkTypes?.work_types).toBeUndefined();
   });
+
+  it('guides authors to pick ONE task folder (the one with task.toml) when >128 files are uploaded (§3d)', async () => {
+    const many = Array.from({ length: 129 }, (_, i) => ({
+      path: `tasks-root/file-${i}.txt`,
+      bytes: Buffer.from('ok\n', 'utf8'),
+    }));
+    expect(() => normalizeUploadedTaskFiles(many)).toThrow(/Pick ONE task folder \(the one with task\.toml\)/);
+
+    const { app, invoke } = makeMockApp();
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://ws.example',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+    registerTaskStagingRoutes(app, async (_req, fn) => fn(), env, {
+      getCurrentUser: () => Promise.resolve('alice@example.com'),
+      putVolumeFile: () => Promise.resolve(),
+    });
+    const res = await invoke(
+      'POST',
+      '/api/cc/benchmarks/stage-task',
+      {
+        files: many.map((m) => ({ path: m.path, contentBase64: m.bytes.toString('base64') })),
+      },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(res.status).toBe(400);
+    expect((res.body as { error: string }).error).toContain('Pick ONE task folder (the one with task.toml)');
+  });
 });
