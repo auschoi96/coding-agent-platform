@@ -569,4 +569,76 @@ describe('system.ai v3 model picker listing (caller-verified SP), destination re
     });
     expect(editNoSp.warnings?.some((w) => w.includes('unchecked'))).toBe(true);
   });
+
+  it('fails closed on 403 -> v3 fallback destination mismatch (H9) and on 404/500 destination check errors (H11)', async () => {
+    // H9: /models returns 403, v3 service system.ai.<short> routes to a DIFFERENT destination -> fail-closed 403.
+    const spMismatchedV3: ApiCall = vi.fn((_m: string, reqPath: string) => {
+      if (reqPath.startsWith('/api/2.1/unity-catalog/models/')) {
+        return Promise.reject(new Error('403 PERMISSION_DENIED: User does not have USE CATALOG on system'));
+      }
+      if (reqPath === '/api/2.1/unity-catalog/model-services/system.ai.claude-opus-5-5') {
+        return Promise.resolve({
+          name: 'model-services/system.ai.claude-opus-5-5',
+          config: {
+            routing: {
+              destinations: [{ pay_per_token_config: { model: 'models/system.ai.databricks-claude-other-9-9' } }],
+            },
+          },
+        });
+      }
+      return Promise.reject(new Error('404 RESOURCE_DOES_NOT_EXIST'));
+    });
+
+    const mismatchRes = await verifySystemAiDestinationModelExists(
+      spMismatchedV3,
+      'system.ai.databricks-claude-opus-5-5',
+      'primary'
+    );
+    expect(mismatchRes.ok).toBe(false);
+    if (!mismatchRes.ok) {
+      expect(mismatchRes.status).toBe(403);
+      expect(mismatchRes.suggestedDestinationModel).toBeUndefined();
+    }
+
+    // H11: v3 service name resolves, but destination verification on /models/<dest> returns 404 or 500
+    // -> must fail closed with "could not be verified" and NO suggestedDestinationModel.
+    for (const destError of [
+      new Error("404 RESOURCE_DOES_NOT_EXIST: Model 'system.ai.databricks-claude-opus-5-5' does not exist"),
+      new Error('500 INTERNAL_ERROR: transient UC failure'),
+    ]) {
+      const spUnverifiedDest: ApiCall = vi.fn((_m: string, reqPath: string) => {
+        if (reqPath === '/api/2.1/unity-catalog/models/system.ai.claude-opus-5-5') {
+          return Promise.reject(
+            new Error("404 RESOURCE_DOES_NOT_EXIST: Model 'system.ai.claude-opus-5-5' does not exist")
+          );
+        }
+        if (reqPath === '/api/2.1/unity-catalog/model-services/system.ai.claude-opus-5-5') {
+          return Promise.resolve({
+            name: 'model-services/system.ai.claude-opus-5-5',
+            config: {
+              routing: {
+                destinations: [{ pay_per_token_config: { model: 'models/system.ai.databricks-claude-opus-5-5' } }],
+              },
+            },
+          });
+        }
+        if (reqPath === '/api/2.1/unity-catalog/models/system.ai.databricks-claude-opus-5-5') {
+          return Promise.reject(destError);
+        }
+        return Promise.reject(new Error(`Unexpected path: ${reqPath}`));
+      });
+
+      const unverifiedRes = await verifySystemAiDestinationModelExists(
+        spUnverifiedDest,
+        'system.ai.claude-opus-5-5',
+        'primary'
+      );
+      expect(unverifiedRes.ok).toBe(false);
+      if (!unverifiedRes.ok) {
+        expect(unverifiedRes.status).toBe(400);
+        expect(unverifiedRes.error).toContain('could not be verified');
+        expect(unverifiedRes.suggestedDestinationModel).toBeUndefined();
+      }
+    }
+  });
 });
