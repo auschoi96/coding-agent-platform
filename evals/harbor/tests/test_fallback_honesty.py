@@ -1038,3 +1038,230 @@ def test_h2_offline_short_timeout_api_client_config_without_network():
     assert client._cfg.retry_timeout_seconds == 1
     assert orig_cfg.http_timeout_seconds == 60.0
     assert orig_cfg.retry_timeout_seconds == 300
+
+
+def test_hf4_own_service_fallback_shared_predicate_view_gate_and_calibration(
+    monkeypatch, capsys, tmp_path: Path
+):
+    """hf4: calls to another model service (e.g. Claude Code's small-fast-model calls to coding_fast)
+    are NOT fallbacks; only non-primary/multi destinations on the trial's OWN model service are fallbacks.
+    Pins cases (a)-(f) across gate.py, plan_suite.calibration_counts_from_rows, trial_summary, and view SQL."""
+    from cap_harbor import plan_suite
+
+    # View SQL contract: projects both destination_models (cost) and own_service_destination_models (fallback),
+    # with <provider>/ prefix normalization on harbor_trials.model.
+    view_sql = (REPO / "infra/terraform/workspace/eval_results/harbor_trial_usage.sql.tftpl").read_text(encoding="utf-8")
+    assert "AS trial_service_name" in view_sql and "instr(model, '/')" in view_sql
+    assert "service_name = trial_service_name" in view_sql
+    assert "AS own_service_destination_models" in view_sql
+    assert "u.destination_models," in view_sql
+    assert "u.own_service_destination_models," in view_sql
+
+    # Unit matrix (a)-(e) on shared predicate gate.fallback_destinations / gate.primary_models / gate.trial_fell_back
+    r_clean = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-opus-5-5"],
+        own_service_destination_models=["claude-opus-5-5"],
+    )
+    # (a) own primary + other-service aux -> NOT fallback, contributes to primary_models!
+    r_aux = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-haiku-5-5", "claude-opus-5-5"],
+        own_service_destination_models=["claude-opus-5-5"],
+    )
+    # (b) 2 own-service destinations -> fallback!
+    r_own_two = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-haiku-5-5", "claude-opus-5-5"],
+        own_service_destination_models=["claude-opus-5-5", "claude-sonnet-5"],
+    )
+    # (c) 1 non-primary own-service destination -> fallback!
+    r_own_other = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-sonnet-5"],
+        own_service_destination_models=["claude-sonnet-5"],
+    )
+    # (d) own_service_destination_models column missing -> old conservative rule on destination_models
+    r_missing_col_mixed = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-haiku-5-5", "claude-opus-5-5"],
+    )
+    r_missing_col_clean = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-opus-5-5"],
+    )
+    r_missing_col_other = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-sonnet-5"],
+    )
+    # (e) own_service_destination_models empty (no request matched trial's service) while other model requests exist -> old conservative rule
+    r_no_own_match_mixed = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-haiku-5-5", "claude-opus-5-5"],
+        own_service_destination_models=[],
+    )
+    r_no_own_match_other = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-haiku-5-5"],
+        own_service_destination_models=[],
+    )
+
+    # primary_models resolves to claude-opus-5-5 even when every trial had an auxiliary coding_fast call!
+    assert gate.primary_models([r_aux, r_aux, r_aux]) == {"job-1": "claude-opus-5-5"}
+    primary = {"job-1": "claude-opus-5-5"}
+
+    assert gate.trial_fell_back(r_clean, primary) is False
+    assert gate.trial_fell_back(r_aux, primary) is False               # (a)
+    assert gate.trial_fell_back(r_own_two, primary) is True            # (b)
+    assert gate.trial_fell_back(r_own_other, primary) is True          # (c)
+    assert gate.trial_fell_back(r_missing_col_mixed, primary) is True  # (d)
+    assert gate.trial_fell_back(r_missing_col_clean, primary) is False # (d)
+    assert gate.trial_fell_back(r_missing_col_other, primary) is True  # (d)
+    assert gate.trial_fell_back(r_no_own_match_mixed, primary) is True # (e)
+    assert gate.trial_fell_back(r_no_own_match_other, primary) is True # (e)
+
+    # Shared predicate parity in plan_suite.calibration_counts_from_rows:
+    # 3 clean + 1 aux (a) -> 4 counted; 1 own_two (b) + 1 own_other (c) + 1 no_own_match (e) -> 3 excluded!
+    cal_dir = tmp_path / "cal"
+    (cal_dir / "suites").mkdir(parents=True)
+    (cal_dir / "suites" / "val.profile.yaml").write_text("margin: 0.10\nanchors: []\n", encoding="utf-8")
+
+    def _cal_row(tid: str, dests: list[str], own_dests: list[str] | None):
+        ns = SimpleNamespace(
+            run_id="job-99",
+            trial_id=tid,
+            trial_name=f"t1__{tid}",
+            task_name="task-01",
+            suite="suites/val.yaml",
+            reward=1.0,
+            reward_valid=True,
+            exception_type=None,
+            destination_models=dests,
+        )
+        if own_dests is not None:
+            ns.own_service_destination_models = own_dests
+        return ns
+
+    cal_rows = [
+        _cal_row("t1", ["claude-opus-5-5"], ["claude-opus-5-5"]),
+        _cal_row("t2", ["claude-opus-5-5"], ["claude-opus-5-5"]),
+        _cal_row("t3", ["claude-opus-5-5"], ["claude-opus-5-5"]),
+        _cal_row("t4-aux", ["claude-haiku-5-5", "claude-opus-5-5"], ["claude-opus-5-5"]),      # (a) counted
+        _cal_row("t5-own2", ["claude-opus-5-5", "claude-sonnet-5"], ["claude-opus-5-5", "claude-sonnet-5"]),  # (b) excluded
+        _cal_row("t6-own1", ["claude-sonnet-5"], ["claude-sonnet-5"]),                          # (c) excluded
+        _cal_row("t7-miss", ["claude-haiku-5-5", "claude-opus-5-5"], None),                     # (d) excluded
+        _cal_row("t8-empty", ["claude-haiku-5-5", "claude-opus-5-5"], []),                      # (e) excluded
+    ]
+    cal = plan_suite.calibration_counts_from_rows(
+        cal_rows, run_id="job-99", suite_name="val", code_dir=str(cal_dir)
+    )
+    assert cal["trials"] == 8
+    assert cal["counted_trials"] == 4
+    assert cal["excluded_trials"] == 4
+    assert cal["counts"] == [(4, 4)]
+
+    # End-to-end gate.main() with pilot-shaped aux calls + (f) reward counted while cost leaves aux trials out with reason!
+    suites_dir = tmp_path / "e2e"
+    (suites_dir / "suites").mkdir(parents=True)
+    (suites_dir / "suites" / "x.profile.yaml").write_text("margin: 0.10\nanchors: []\n", encoding="utf-8")
+    prices_both = suites_dir / "prices_both.yaml"
+    prices_both.write_text(
+        'claude-opus-5-5:\n  input: 5.0\n  cache_read: 0.5\n  output: 25.0\n  kind: list\n  source: test\n'
+        'claude-haiku-5-5:\n  input: 1.0\n  cache_read: 0.1\n  output: 5.0\n  kind: list\n  source: test\n',
+        encoding="utf-8",
+    )
+    prices_opus_only = suites_dir / "prices_opus_only.yaml"
+    prices_opus_only.write_text(
+        'claude-opus-5-5:\n  input: 5.0\n  cache_read: 0.5\n  output: 25.0\n  kind: list\n  source: test\n',
+        encoding="utf-8",
+    )
+
+    def _run_e2e(prices_file: Path) -> dict:
+        usage, trials = [], []
+        for run_id, day_off in (("job-base", 0), ("job-cand", 1)):
+            idx = 0
+            for t in range(10):
+                task = f"task-{t:02d}"
+                for att in range(3):
+                    is_aux = (run_id == "job-cand" and idx < 3)  # exact pilot ratio: 3/30 aux coding_fast calls!
+                    u = {
+                        **usage_row(run_id, f"{task}__{att}", task, 1.0),
+                        "started_at": DAY + timedelta(days=day_off),
+                        "finished_at": DAY + timedelta(days=day_off, minutes=5),
+                        "recorded_at": DAY + timedelta(days=day_off, minutes=5),
+                        "destination_models": ["claude-haiku-5-5", "claude-opus-5-5"] if is_aux else ["claude-opus-5-5"],
+                        "own_service_destination_models": ["claude-opus-5-5"],
+                        "input_tokens": 100_000,
+                        "cache_tokens": 0,
+                        "output_tokens": 10_000,
+                    }
+                    u.pop("labels", None)
+                    usage.append(u)
+                    trials.append({
+                        **u,
+                        "labels": {"harbor_version": "0.26.0", "configured_primary_model": "claude-opus-5-5"},
+                        "initial_context_tokens": 50,
+                        "policy_digest": "pd",
+                        "harness_version": "2.1.312",
+                        "skills": [],
+                        "mcp_servers": [],
+                        "variant": None,
+                        **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
+                    })
+                    idx += 1
+        fake_gate_env(monkeypatch, {"v": usage, "t": trials, "i": [], "q": [], "r": []}, logged_runs=["job-base", "job-cand"])
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "gate.py",
+                "--run-id", "job-cand",
+                "--trials-table", "t",
+                "--usage-view", "v",
+                "--experiment", "e",
+                "--integrity-table", "i",
+                "--review-dataset", "q",
+                "--baseline-run-ids", "job-base",
+                "--attempts", "3",
+                "--code-dir", str(suites_dir),
+                "--prices", str(prices_file),
+                "--print-only",
+            ],
+        )
+        capsys.readouterr()
+        gate.main()
+        out = capsys.readouterr().out
+        return json.loads(out[: out.rindex("}") + 1])
+
+    # (f) Subcase 1: both opus & haiku priced -> 30/30 counted for reward, 0 fallbacks, 3 aux left out of cost ("mixed models")
+    rep_both = _run_e2e(prices_both)
+    assert rep_both["fallback_trials"] == []
+    assert "card.fallback" not in rep_both["card"]
+    assert rep_both["summary"]["pass"] == 30 and rep_both["summary"]["fail"] == 0
+    assert rep_both["summary"]["fallback"] == 0
+    assert rep_both["summary"]["cost_priced"] == 27
+    assert rep_both["summary"]["cost_left_out"] == 3
+    assert "mixed models" in rep_both["summary"]["cost_left_out_reason"]
+    assert rep_both["summary"]["cost"] is not None
+
+    # (f) Subcase 2: only opus priced (haiku unpriced) -> still 30/30 counted for reward, 0 fallbacks, 3 left out (unpriced haiku)
+    rep_opus = _run_e2e(prices_opus_only)
+    assert rep_opus["fallback_trials"] == []
+    assert rep_opus["summary"]["pass"] == 30 and rep_opus["summary"]["fallback"] == 0
+    assert rep_opus["summary"]["cost_priced"] == 27
+    assert rep_opus["summary"]["cost_left_out"] == 3
+    assert "claude-haiku-5-5" in rep_opus["summary"]["cost_left_out_reason"]
+
+    # Judge blindness (judge.STRIP_KEYS): own_service_destination_models is stripped if a usage row ever reaches the judge.
+    judge_mod = __import__("cap_harbor.judge", fromlist=["STRIP_KEYS", "strip_identifying_fields"])
+    assert "own_service_destination_models" in judge_mod.STRIP_KEYS
+    cleaned = judge_mod.strip_identifying_fields(
+        {
+            "own_service_destination_models": ["claude-opus-5-5"],
+            "destination_models": ["claude-haiku-5-5", "claude-opus-5-5"],
+            "summary": "Agent finished cleanly.",
+        }
+    )
+    assert "own_service_destination_models" not in cleaned
+    assert "destination_models" not in cleaned
+    assert cleaned["summary"] == "Agent finished cleanly."

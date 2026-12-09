@@ -2058,13 +2058,38 @@ def crash_reason(rows, baseline) -> str | None:
     return f"the harness failed in {len(run)} of {len(rows)} trials{base_note}: {tail}"
 
 
+def fallback_destinations(row) -> list[str]:
+    """Destinations used to judge within-service fallback for one trial row (hf4).
+
+    Uses `own_service_destination_models` (requests whose `gateway_requests.service_name` matched the
+    trial's own model service) when present and non-empty so auxiliary calls to another model service
+    (e.g. Claude Code's small-fast-model calls to `coding_fast`) never classify as a fallback.
+    When `own_service_destination_models` is absent or matches no requests while other model requests
+    exist, falls back to the conservative `destination_models` column.
+    """
+    own = [m for m in (getattr(row, "own_service_destination_models", None) or []) if m]
+    if own:
+        return own
+    return [m for m in (getattr(row, "destination_models", None) or []) if m]
+
+
+def trial_fell_back(row, primary_by_run: dict[str, str]) -> bool:
+    """True iff `row` hit a fallback destination on its own model service (or conservatively on
+    `destination_models` when `own_service_destination_models` is absent or empty). Shared predicate
+    used by gate.py and cap_harbor/plan_suite.py."""
+    dests = fallback_destinations(row)
+    return bool(dests) and (len(dests) > 1 or dests[0] != primary_by_run.get(row.run_id))
+
+
 def primary_models(rows) -> dict[str, str]:
-    """Per run, the service's primary model: the most common single destination of its trials. A trial that used another one ran on a
-    fallback. Per run, because a change of the service's primary model is itself something the gate compares."""
+    """Per run, the service's primary model: the most common single own-service destination of its trials
+    (falling back to `destination_models` when `own_service_destination_models` is absent or empty). A trial
+    that used another destination on its own service ran on a fallback. Per run, because a change of the
+    service's primary model is itself something the gate compares."""
     singles = defaultdict(Counter)
     for r in rows:
-        dests = getattr(r, "destination_models", None)
-        if dests and len(dests) == 1:
+        dests = fallback_destinations(r)
+        if len(dests) == 1:
             singles[r.run_id][dests[0]] += 1
     return {run: min(c.items(), key=lambda kv: (-kv[1], kv[0]))[0] for run, c in singles.items()}
 
@@ -2742,7 +2767,7 @@ def judge(a, spark, mlflow, F) -> dict:
     cand_observed_primary = observed_primary.get(a.run_id)
 
     def fell_back(r):
-        return bool(r.destination_models) and (len(r.destination_models) > 1 or r.destination_models[0] != primary.get(r.run_id))
+        return trial_fell_back(r, primary)
 
     def counted(rs):
         # A harness crash or solution-dependent verifier/agent timeout counts as a failed trial (0), not excluded.

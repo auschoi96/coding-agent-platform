@@ -1476,8 +1476,7 @@ def calibration_counts_from_rows(
     primary = gate.primary_models(rows)
 
     def fell_back(r: Any) -> bool:
-        dests = getattr(r, "destination_models", None)
-        return bool(dests) and (len(dests) > 1 or dests[0] != primary.get(r.run_id))
+        return gate.trial_fell_back(r, primary)
 
     kept = [r for r in rows if gate.is_counted_trial(r) and not fell_back(r)]
     per_task = gate.per_task(kept, frozenset(hacked))

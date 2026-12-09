@@ -1,9 +1,12 @@
 WITH trial_sessions AS (
-  SELECT trial_id, explode(session_ids) AS session_id
+  SELECT
+    trial_id,
+    CASE WHEN instr(model, '/') > 0 THEN substr(model, instr(model, '/') + 1) ELSE model END AS trial_service_name,
+    explode(session_ids) AS session_id
   FROM ${catalog}.cap_evals.harbor_trials
 ),
 trial_requests AS (
-  SELECT s.trial_id, r.*
+  SELECT s.trial_id, s.trial_service_name, r.*
   FROM trial_sessions s
   JOIN ${catalog}.cap_obs.gateway_requests r ON r.client_session_id = s.session_id
 ),
@@ -16,6 +19,7 @@ trial_usage AS (
     count_if(service_type = 'MODEL_SERVICE' AND status_code >= 500) AS model_5xxs,
     count_if(service_type = 'MCP_SERVICE') AS mcp_requests,
     array_sort(collect_set(CASE WHEN service_type = 'MODEL_SERVICE' THEN destination_model END)) AS destination_models,
+    array_sort(collect_set(CASE WHEN service_type = 'MODEL_SERVICE' AND service_name = trial_service_name THEN destination_model END)) AS own_service_destination_models,
     sum(CASE WHEN service_type = 'MODEL_SERVICE' THEN input_tokens END) AS gateway_input_tokens,
     sum(CASE WHEN service_type = 'MODEL_SERVICE' THEN output_tokens END) AS gateway_output_tokens
   FROM trial_requests
@@ -69,6 +73,7 @@ SELECT
   u.model_5xxs,
   u.mcp_requests,
   u.destination_models,
+  u.own_service_destination_models,
   u.gateway_input_tokens,
   u.gateway_output_tokens,
   c.est_list_cost
