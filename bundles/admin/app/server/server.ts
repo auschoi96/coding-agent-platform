@@ -131,7 +131,12 @@ createApp({
       registerBenchmarks(app, asUser, { ...env, warehouse }, { stagedTaskStore }); // S6b + prove_uploaded: benchmark wizard & uploaded-task prover
       registerSkillStagingRoutes(app, asUser, { ...env, warehouse }, { stagedSkillStore }); // Family C: OBO skill overlay staging
       registerTaskStagingRoutes(app, asUser, { ...env, warehouse }, { stagedTaskStore }); // Governed bring-your-own-benchmark task staging + suites list
-      registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore, stagedTaskStore }); // Option A + L1c: cap-draft-change
+      registerDraftRoutes(
+        app,
+        asUser,
+        { ...env, warehouse },
+        { draftConfirmStore, stagedSkillStore, stagedTaskStore, spApiCall: (_m, path, query) => get(path, query) }
+      ); // Option A + L1c: cap-draft-change
       registerViewerReadiness(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Ext 3: read-only viewer readiness check
       registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
       registerGettingStarted(app, asUser, { ...env, warehouse }); // M2: First-Time Experience checklist

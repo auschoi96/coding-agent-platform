@@ -70,7 +70,7 @@ import {
   type ResolveModelDestinationResponse,
   type RollbackPartKind,
 } from '../shared/parts-types';
-import { listSystemAiFoundationModelsObo, resolveSystemAiModelDestination } from './system-ai-models';
+import { listSystemAiFoundationModels, resolveSystemAiModelDestination } from './system-ai-models';
 
 type Json = Record<string, unknown>;
 
@@ -764,8 +764,10 @@ export function registerPartsRoutes(
           }
         }
 
-        // Best-effort live coding-agent-configs, cap-evals bundle state, and OBO system.ai model picker list
-        const [liveGatewayCfgRaw, evalBundleIds, foundationList] = await Promise.all([
+        // Best-effort live coding-agent-configs and cap-evals bundle state via OBO (ai-gateway + workspace scopes).
+        // system.ai model-services listing runs strictly AFTER this OBO gate via App SP (`spApiCallImpl`),
+        // because Databricks Apps user tokens cannot request the `unity-catalog` scope.
+        const [liveGatewayCfgRaw, evalBundleIds] = await Promise.all([
           apiCallImpl('GET', '/api/ai-gateway/v2/coding-agent-configs').catch(() => null),
           (async (): Promise<Record<string, string>> => {
             const stateDir = `${env.kitFolder}/.bundle/cap-evals/${env.target}/state`;
@@ -795,7 +797,6 @@ export function registerPartsRoutes(
               return {};
             }
           })(),
-          listSystemAiFoundationModelsObo(apiCallImpl),
         ]);
 
         return {
@@ -809,11 +810,11 @@ export function registerPartsRoutes(
           repoSkills,
           liveGatewayCfgRaw,
           evalBundleIds,
-          foundationList,
         };
       });
 
       // 2. SP reads (executed ONLY AFTER OBO gate above succeeded!)
+      const foundationList = await listSystemAiFoundationModels(spApiCallImpl);
       const repoRoutingMap = parseRepoModelServicesOverlay(oboState.overlayYamlText, env.target);
 
       let liveServicesMap = new Map<string, ServiceView>();
@@ -859,7 +860,7 @@ export function registerPartsRoutes(
       }
 
       // Live system.ai foundation models picker (fetched via caller OBO identity above; never uses SP)
-      const { foundationModels, foundationModelsSource, foundationModelsFallbackReason } = oboState.foundationList;
+      const { foundationModels, foundationModelsSource, foundationModelsFallbackReason } = foundationList;
 
       // Extract active coding-agent config (prefer live AI Gateway response, fallback to applied coding-agent-config.json)
       const liveCfgList = isObj(oboState.liveGatewayCfgRaw) ? oboState.liveGatewayCfgRaw.coding_agent_configs : null;
@@ -1684,8 +1685,9 @@ export function registerPartsRoutes(
   );
 
   // ---- Route 4: GET /api/cc/parts/resolve-model?service=system.ai.<name> ----
-  // Resolves a selected v3 Unity Gateway model service in system.ai to its backing pay-per-token UC
-  // destination model (`system.ai.databricks-<name>`) using the logged-in user's OBO identity. Fails closed.
+  // Verifies the signed-in caller via OBO first, then resolves the selected v3 Unity Gateway model service
+  // in system.ai to its backing pay-per-token UC destination model (`system.ai.databricks-<name>`) via
+  // caller-verified App SP (`spApiCallImpl`). Fails closed.
   app.get('/api/cc/parts/resolve-model', (req: Request, res: Response) =>
     handleRoute(res, async (): Promise<ResolveModelDestinationResponse> => {
       const service = typeof req.query.service === 'string' ? req.query.service.trim() : '';
@@ -1696,23 +1698,21 @@ export function registerPartsRoutes(
           'Select a model from the system.ai dropdown and retry.'
         );
       }
-      return asUser(req, async () => {
-        await requireSignedInCallerObo();
-        const result = await resolveSystemAiModelDestination(apiCallImpl, service);
-        if (!result.ok) {
-          throw new PartsHttpError(
-            result.error,
-            result.status,
-            'Choose another pay-per-token system.ai model or enter a verified destination FQN manually.'
-          );
-        }
-        return {
-          resolved: true,
-          service: result.service,
-          destinationModel: result.destinationModel,
-          apiTypes: result.apiTypes,
-        };
-      });
+      await asUser(req, () => requireSignedInCallerObo());
+      const result = await resolveSystemAiModelDestination(spApiCallImpl, service);
+      if (!result.ok) {
+        throw new PartsHttpError(
+          result.error,
+          result.status,
+          'Choose another pay-per-token system.ai model or enter a verified destination FQN manually.'
+        );
+      }
+      return {
+        resolved: true,
+        service: result.service,
+        destinationModel: result.destinationModel,
+        apiTypes: result.apiTypes,
+      };
     })
   );
 }
