@@ -1198,6 +1198,8 @@ def test_hf4_own_service_fallback_shared_predicate_view_gate_and_calibration(
     assert gate.trial_fell_back(r_aux, primary, aux_claude) is False               # (a) authorized aux haiku
     assert gate.trial_fell_back(r_unauth_opus, primary, aux_claude) is True        # non-aux coding_opus -> fallback
     assert gate.trial_fell_back(r_unauth_same_dest, primary, aux_claude) is True   # non-aux same dest -> fallback
+    assert gate.trial_fell_back(r_unauth_same_dest, primary, aux_unknown) is True  # Referee B2: unknown aux + same-dest other svc -> fallback
+    assert gate.trial_fell_back(r_unauth_same_dest, primary, None) is True         # Referee B2: aux map absent + same-dest other svc -> fallback
     assert gate.trial_fell_back(r_aux, primary, aux_unknown) is True               # label absent -> fallback
     assert gate.trial_fell_back(r_aux, primary, None) is True                      # aux map absent -> fallback
     assert gate.trial_fell_back(r_clean, primary, aux_unknown) is False            # clean legacy row -> counted

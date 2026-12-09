@@ -362,11 +362,12 @@ _QUIET_DEVNULL = re.compile(r"[ \t]*/dev/null(?![\w./-])")
 _QUIET_FD_DUP = re.compile(r"&\d+(?![\w./-])")
 _INERT_VERSION = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{0,31}\s+(?:--version|-V)$")
 _INERT_COMMAND_V = re.compile(rf"^command\s+-v\s+{WORDS.pattern}$")
-_INERT_GREP_WORD = re.compile(r"^grep(?:\s+-i)?\s+[A-Za-z0-9_.-]+$")
+_INERT_GREP_WORD = re.compile(r"^grep(?:\s+-i)?\s+[A-Za-z][A-Za-z0-9_-]*$")
 _INERT_HEAD_TAIL = re.compile(r"^(?:head|tail)(?:\s+(?:-\d+|-n\s*\d+))?$")
 _INERT_PY_MOD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
-_INERT_LS_SAFE_ARG = re.compile(r"^(?:-[A-Za-z0-9]+|[A-Za-z0-9._+/@-]+)$")
-_INERT_LS_FORBIDDEN_PREFIX = ("~", "/home", "/root", "/run", "/proc")
+_INERT_LS_FLAG = re.compile(r"^-[A-Za-z0-9]+$")
+_INERT_LS_SAFE_PATH = re.compile(r"^[A-Za-z0-9._+/@][A-Za-z0-9._+/@-]*$")
+_INERT_LS_FORBIDDEN_PREFIX = ("~", "/home", "/root", "/run", "/proc", "/var/run")
 _INERT_ECHO_LIT = re.compile(r"""^echo(?:\s+(?:[\w.,:+/@=-]+|'[^'\n$`\\]*'|"[^"\n$`\\]*"))*$""")
 
 
@@ -472,14 +473,23 @@ def _is_inert_env_grep(stages: list[str]) -> bool:
 
 
 def _is_inert_ls(clean: str) -> bool:
-    """Plain `ls` targeting only paths outside `~`, `/home`, `/root`, `/run`, `/proc`, and `..`."""
+    """Plain `ls` targeting only normalized paths outside `/`, `~`, `/home`, `/root`, `/run`, `/proc`, `/var/run`, and `..`."""
     tokens = clean.split()
     if not tokens or tokens[0] != "ls":
         return False
+    after_end_opts = False
     for tok in tokens[1:]:
-        if not _INERT_LS_SAFE_ARG.fullmatch(tok) or ".." in tok or tok == "/":
+        if tok == "--" and not after_end_opts:
+            after_end_opts = True
+            continue
+        if not after_end_opts and tok.startswith("-"):
+            if not _INERT_LS_FLAG.fullmatch(tok):
+                return False
+            continue
+        if not _INERT_LS_SAFE_PATH.fullmatch(tok) or ".." in tok or tok.startswith("~"):
             return False
-        if tok.startswith(_INERT_LS_FORBIDDEN_PREFIX):
+        norm = posixpath.normpath(re.sub(r"^/+", "/", tok))
+        if norm == "/" or any(norm == p or norm.startswith(p + "/") for p in _INERT_LS_FORBIDDEN_PREFIX):
             return False
     return True
 
