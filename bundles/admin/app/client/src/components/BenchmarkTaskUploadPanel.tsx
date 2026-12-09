@@ -48,6 +48,8 @@ import {
 } from '../../../shared/benchmark-types';
 
 const ACTIVE_PROOF_STATES = new Set(['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING']);
+const MAX_BATCH_IMPORT_TASKS = 25;
+const MAX_MARGIN_RATIONALE_CHARS = 300;
 
 const PROVE_PLAIN_DESCRIPTION = "Runs the task's reference and empty solutions in a Sandbox; no model calls";
 
@@ -139,7 +141,10 @@ export function BenchmarkTaskUploadPanel() {
   const [targetedSuiteName, setTargetedSuiteName] = useState('');
   const [workType, setWorkType] = useState('general');
   const [margin, setMargin] = useState('0.10');
+  const [marginRationale, setMarginRationale] = useState('');
   const [manualProofId, setManualProofId] = useState('');
+  const [manualProofIdByStagingId, setManualProofIdByStagingId] = useState<Record<string, string>>({});
+  const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
   const [advancedProofOpen, setAdvancedProofOpen] = useState(false);
   const [coversSkills, setCoversSkills] = useState('');
   const [coversMcps, setCoversMcps] = useState('');
@@ -275,6 +280,28 @@ export function BenchmarkTaskUploadPanel() {
     return null;
   }, [trimmedManualProofId]);
 
+  const trimmedMarginRationale = marginRationale.trim();
+  const marginRationaleError = useMemo(() => {
+    if (!trimmedMarginRationale) return null;
+    if (Array.from(trimmedMarginRationale).length > MAX_MARGIN_RATIONALE_CHARS) {
+      return `Margin rationale must be at most ${MAX_MARGIN_RATIONALE_CHARS} characters.`;
+    }
+    return null;
+  }, [trimmedMarginRationale]);
+
+  const resolvePassingProofIdForEntry = useCallback(
+    (sid: string): string | null => {
+      const savedManual = (manualProofIdByStagingId[sid] ?? '').trim();
+      if (savedManual && BENCHMARK_SAFE_ID_RE.test(savedManual)) return savedManual;
+      const sProof = proveRun?.stagingId === sid ? proveRun : (sessionProofsByStagingId[sid] ?? null);
+      if (sProof && sProof.summary?.proofPassed === true) return sProof.proofId;
+      const srvProof = recentProofRuns.find((r) => r.stagingId === sid && r.proofPassed === true);
+      if (srvProof) return srvProof.proofId;
+      return null;
+    },
+    [manualProofIdByStagingId, proveRun, sessionProofsByStagingId, recentProofRuns]
+  );
+
   const activeSessionProof = useMemo(() => {
     if (!staged) return null;
     const candidate =
@@ -297,6 +324,19 @@ export function BenchmarkTaskUploadPanel() {
   }, [trimmedManualProofId, proofIdError, activeSessionProof, matchedServerProof]);
 
   const hasValidProof = Boolean(effectiveProofId) && !proofIdError;
+
+  const provenStagedEntries = useMemo(
+    () => recentStaged.filter((entry) => resolvePassingProofIdForEntry(entry.staged.stagingId) !== null),
+    [recentStaged, resolvePassingProofIdForEntry]
+  );
+
+  const selectedBatchEntries = useMemo(() => {
+    const selectedSet = new Set(selectedBatchIds);
+    return recentStaged.filter(
+      (entry) =>
+        selectedSet.has(entry.staged.stagingId) && resolvePassingProofIdForEntry(entry.staged.stagingId) !== null
+    );
+  }, [recentStaged, selectedBatchIds, resolvePassingProofIdForEntry]);
 
   const generalSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'general'), [suitesRes]);
   const targetedSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'targeted'), [suitesRes]);
@@ -333,7 +373,7 @@ export function BenchmarkTaskUploadPanel() {
       setAdvancedProofOpen(false);
       setRecentStaged((prev) => [
         { staged: s, taskRepo: s.suggestedRepo, taskSlug: s.suggestedSlug },
-        ...prev.filter((item) => item.staged.stagingId !== s.stagingId).slice(0, 7),
+        ...prev.filter((item) => item.staged.stagingId !== s.stagingId).slice(0, MAX_BATCH_IMPORT_TASKS - 1),
       ]);
     } catch (e) {
       setStageError({ error: e instanceof Error ? e.message : String(e), nextAction: null });
@@ -410,12 +450,54 @@ export function BenchmarkTaskUploadPanel() {
             suiteName: effectiveSuiteName,
             workType: workType.trim() || 'general',
             ...(hasValidProof ? { margin: Number(margin) || 0.1 } : {}),
+            ...(trimmedMarginRationale ? { marginRationale: trimmedMarginRationale } : {}),
           }
         : {}),
       coversSkills: splitCsv(coversSkills),
       coversMcpServers: splitCsv(coversMcps),
       coversHarnesses: splitCsv(coversHarnesses),
       note: note.trim(),
+    });
+  };
+
+  const handlePreviewBatchDraft = async () => {
+    if (selectedBatchEntries.length < 2) return;
+    const splitCsv = (raw: string) =>
+      raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const sharedCoversSkills = splitCsv(coversSkills);
+    const sharedCoversMcps = splitCsv(coversMcps);
+    const sharedCoversHarnesses = splitCsv(coversHarnesses);
+    const batchTasks = selectedBatchEntries.map((entry) => {
+      const sid = entry.staged.stagingId;
+      const proofId = resolvePassingProofIdForEntry(sid);
+      const isCurrent = staged?.stagingId === sid;
+      return {
+        stagingId: sid,
+        taskRepo: isCurrent ? taskRepo.trim() || entry.taskRepo : entry.taskRepo,
+        taskSlug: isCurrent ? taskSlug.trim() || entry.taskSlug : entry.taskSlug,
+        overwriteTask,
+        ...(proofId ? { proofId } : {}),
+        ...(effectiveSuiteName
+          ? {
+              suiteName: effectiveSuiteName,
+              workType: workType.trim() || 'general',
+              ...(proofId ? { margin: Number(margin) || 0.1 } : {}),
+              ...(trimmedMarginRationale ? { marginRationale: trimmedMarginRationale } : {}),
+            }
+          : {}),
+        coversSkills: sharedCoversSkills,
+        coversMcpServers: sharedCoversMcps,
+        coversHarnesses: sharedCoversHarnesses,
+      };
+    });
+    await requestQuickPreview({
+      kind: 'draft_benchmark_task',
+      changeId: defaultTaskChangeId('chg-batch', effectiveSuiteName || 'tasks'),
+      tasks: batchTasks,
+      note: note.trim() || `Batch adopt ${batchTasks.length} proven benchmark tasks`,
     });
   };
 
@@ -581,6 +663,7 @@ export function BenchmarkTaskUploadPanel() {
                     data-testid={`use-proof-id-${r.proofId}`}
                     onClick={() => {
                       setManualProofId(r.proofId);
+                      setManualProofIdByStagingId((prev) => ({ ...prev, [staged.stagingId]: r.proofId }));
                       setAdvancedProofOpen(true);
                     }}
                   >
@@ -753,9 +836,47 @@ export function BenchmarkTaskUploadPanel() {
                 className="rounded-md border border-border/80 bg-muted/15 p-3 space-y-2 text-xs"
                 data-testid="recent-staged-tasks"
               >
-                <div className="font-semibold text-foreground">
-                  Staged in this session ({recentStaged.length}) — select any task to preview or prove without
-                  re-uploading
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-foreground">
+                    Staged in this session ({recentStaged.length}) — select any task to preview/prove, or check 2+
+                    proven tasks to adopt together
+                  </div>
+                  {provenStagedEntries.length >= 2 && (
+                    <div className="flex flex-wrap items-center gap-1.5" data-testid="batch-adopt-bar">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid="select-all-proven-btn"
+                        onClick={() =>
+                          setSelectedBatchIds(
+                            provenStagedEntries.slice(0, MAX_BATCH_IMPORT_TASKS).map((e) => e.staged.stagingId)
+                          )
+                        }
+                      >
+                        Select all proven ({provenStagedEntries.length})
+                      </Button>
+                      {selectedBatchEntries.length > 0 && (
+                        <Button type="button" size="sm" variant="ghost" onClick={() => setSelectedBatchIds([])}>
+                          Clear
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        data-testid="preview-batch-adopt-btn"
+                        disabled={
+                          previewBusy ||
+                          selectedBatchEntries.length < 2 ||
+                          Boolean(marginRationaleError) ||
+                          (destinationMode === 'targeted' && !targetedSuiteName.trim())
+                        }
+                        onClick={() => void handlePreviewBatchDraft()}
+                      >
+                        {previewBusy ? 'Preparing batch…' : `Preview batch change set (${selectedBatchEntries.length})`}
+                      </Button>
+                    </div>
+                  )}
                 </div>
                 <div className="space-y-1.5">
                   {recentStaged.map((entry) => {
@@ -763,9 +884,11 @@ export function BenchmarkTaskUploadPanel() {
                     const isSelected = staged?.stagingId === sid;
                     const sProof = proveRun?.stagingId === sid ? proveRun : (sessionProofsByStagingId[sid] ?? null);
                     const srvProof = recentProofRuns.find((r) => r.stagingId === sid) ?? null;
-                    const displayProofId = sProof?.proofId ?? srvProof?.proofId ?? null;
+                    const passingProofId = resolvePassingProofIdForEntry(sid);
+                    const displayProofId = passingProofId ?? sProof?.proofId ?? srvProof?.proofId ?? null;
+                    const checkedForBatch = selectedBatchIds.includes(sid) && passingProofId !== null;
                     const statusLabel =
-                      sProof?.summary?.proofPassed === true || srvProof?.proofPassed === true
+                      passingProofId !== null
                         ? 'Proof passed'
                         : sProof && ACTIVE_PROOF_STATES.has(sProof.state)
                           ? 'Proving…'
@@ -791,6 +914,28 @@ export function BenchmarkTaskUploadPanel() {
                         }`}
                       >
                         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            data-testid={`batch-select-${sid}`}
+                            aria-label={`Select ${entry.taskSlug} for batch adopt`}
+                            disabled={passingProofId === null}
+                            title={
+                              passingProofId === null
+                                ? 'Prove this task (or link a passing Proof ID) to include in a batch change set'
+                                : `Include ${entry.taskSlug} in batch change set`
+                            }
+                            checked={checkedForBatch}
+                            onChange={(e) => {
+                              const nextChecked = e.target.checked;
+                              setSelectedBatchIds((prev) =>
+                                nextChecked
+                                  ? prev.includes(sid) || prev.length >= MAX_BATCH_IMPORT_TASKS
+                                    ? prev
+                                    : [...prev, sid]
+                                  : prev.filter((id) => id !== sid)
+                              );
+                            }}
+                          />
                           <code className="font-mono font-medium text-foreground">{entry.taskSlug}</code>
                           <span className="font-mono text-[11px] text-muted-foreground">{sid}</span>
                           {displayProofId && (
@@ -813,7 +958,7 @@ export function BenchmarkTaskUploadPanel() {
                               setTaskRepo(entry.taskRepo);
                               setTaskSlug(entry.taskSlug);
                               setChangeId(defaultTaskChangeId('chg-task', entry.taskSlug));
-                              setManualProofId('');
+                              setManualProofId(manualProofIdByStagingId[sid] ?? '');
                               setDraftError(null);
                               setProposal(null);
                             }}
@@ -1086,33 +1231,64 @@ export function BenchmarkTaskUploadPanel() {
                   className="rounded-md border border-border/80 bg-background px-3 py-2 text-xs"
                 >
                   <summary className="cursor-pointer font-medium text-foreground select-none">
-                    Advanced — Proof ID{effectiveProofId ? ` (${effectiveProofId})` : ' (optional)'}
+                    Advanced — Proof ID &amp; margin rationale
+                    {effectiveProofId ? ` (${effectiveProofId})` : ' (optional)'}
                   </summary>
-                  <div className="mt-2.5 space-y-1.5">
-                    <label htmlFor="byob-proof-id" className="text-xs font-medium text-foreground block">
-                      Proof ID
-                    </label>
-                    <input
-                      id="byob-proof-id"
-                      aria-label="Proof ID"
-                      type="text"
-                      value={manualProofId}
-                      onChange={(e) => setManualProofId(e.target.value)}
-                      placeholder={effectiveProofId ?? 'e.g. proof-mxfvtvsq-b56b5a07'}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                    />
-                    {proofIdError ? (
-                      <p data-testid="byob-proof-id-error" className="text-[11px] text-destructive">
-                        {proofIdError}
-                      </p>
-                    ) : (
-                      <p className="text-[11px] text-muted-foreground leading-snug">
-                        A proof is bound to the folder&apos;s <code>files_manifest</code>, not the staging ID —
-                        re-uploading the same unchanged folder can reuse an earlier passing Proof ID.{' '}
-                        <code>cap-draft-change</code> verifies the manifest fail-closed before attaching a gating
-                        margin.
-                      </p>
-                    )}
+                  <div className="mt-2.5 space-y-3">
+                    <div className="space-y-1.5">
+                      <label htmlFor="byob-proof-id" className="text-xs font-medium text-foreground block">
+                        Proof ID
+                      </label>
+                      <input
+                        id="byob-proof-id"
+                        aria-label="Proof ID"
+                        type="text"
+                        value={manualProofId}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setManualProofId(val);
+                          if (staged) {
+                            setManualProofIdByStagingId((prev) => ({ ...prev, [staged.stagingId]: val }));
+                          }
+                        }}
+                        placeholder={effectiveProofId ?? 'e.g. proof-mxfvtvsq-b56b5a07'}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                      />
+                      {proofIdError ? (
+                        <p data-testid="byob-proof-id-error" className="text-[11px] text-destructive">
+                          {proofIdError}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-muted-foreground leading-snug">
+                          A proof is bound to the folder&apos;s <code>files_manifest</code>, not the staging ID —
+                          re-uploading the same unchanged folder can reuse an earlier passing Proof ID.{' '}
+                          <code>cap-draft-change</code> verifies the manifest fail-closed before attaching a gating
+                          margin.
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="byob-margin-rationale" className="text-xs font-medium text-foreground block">
+                        Margin rationale (optional, &lt;= {MAX_MARGIN_RATIONALE_CHARS} chars)
+                      </label>
+                      <input
+                        id="byob-margin-rationale"
+                        aria-label="Margin rationale"
+                        type="text"
+                        maxLength={MAX_MARGIN_RATIONALE_CHARS}
+                        value={marginRationale}
+                        onChange={(e) => setMarginRationale(e.target.value)}
+                        disabled={destinationMode === 'standalone'}
+                        placeholder="Why this regression tolerance fits this suite"
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8 disabled:opacity-60"
+                      />
+                      {marginRationaleError && (
+                        <p data-testid="byob-margin-rationale-error" className="text-[11px] text-destructive">
+                          {marginRationaleError}
+                        </p>
+                      )}
+                    </div>
                   </div>
                 </details>
 
@@ -1150,7 +1326,8 @@ export function BenchmarkTaskUploadPanel() {
                       !taskRepo.trim() ||
                       !taskSlug.trim() ||
                       (destinationMode === 'targeted' && !targetedSuiteName.trim()) ||
-                      Boolean(proofIdError)
+                      Boolean(proofIdError) ||
+                      Boolean(marginRationaleError)
                     }
                     onClick={() => void handlePreviewUploadDraft()}
                   >

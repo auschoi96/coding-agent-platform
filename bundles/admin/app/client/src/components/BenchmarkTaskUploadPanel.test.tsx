@@ -1492,4 +1492,220 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       dom.cleanup();
     }
   });
+
+  it('batch-adopt + P1 margin rationale: multi-selects proven staged tasks into ONE draft_benchmark_task preview, disables unproven checkboxes, and forwards marginRationale', async () => {
+    let stageSeq = 0;
+    const previewBodies: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/proof-runs') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                runs: [
+                  {
+                    run: 8001,
+                    proofId: 'proof-batch-1',
+                    taskSlug: 'fold-task-1',
+                    stagingId: 'stg-batch-1',
+                    state: 'TERMINATED',
+                    result: 'SUCCESS',
+                    proofPassed: true,
+                    url: 'https://ws.example/#job/902/run/8001',
+                    startedAt: 1700000500000,
+                  },
+                  {
+                    run: 8002,
+                    proofId: 'proof-batch-2',
+                    taskSlug: 'fold-task-2',
+                    stagingId: 'stg-batch-2',
+                    state: 'TERMINATED',
+                    result: 'SUCCESS',
+                    proofPassed: true,
+                    url: 'https://ws.example/#job/902/run/8002',
+                    startedAt: 1700000400000,
+                  },
+                ],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/stage-task') {
+          stageSeq += 1;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                staged: {
+                  stagingId: `stg-batch-${stageSeq}`,
+                  taskName: `custom/fold-task-${stageSeq}`,
+                  suggestedRepo: 'custom',
+                  suggestedSlug: `fold-task-${stageSeq}`,
+                  instructionPreview: 'Solve structural task',
+                  taskChecksum: String(stageSeq).repeat(64).slice(0, 64),
+                  hasMetricsJson: false,
+                  files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+                  totalBytes: 20,
+                  stagedAt: '2026-12-09T10:00:00Z',
+                  expiresAt: '2026-12-09T10:30:00Z',
+                },
+              }),
+              { status: 201 }
+            )
+          );
+        }
+        if (url === '/api/cc/draft/quick-preview') {
+          if (typeof init?.body === 'string') {
+            previewBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                proposalToken: 'tok-batch',
+                changeId: 'chg-batch-1',
+                action: 'draft_benchmark_task',
+                summary: 'Batch preview ok',
+                diffLines: [],
+                caveats: [],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    type DomNode = {
+      tagName?: string;
+      childNodes?: unknown[];
+      textContent?: string | null;
+      getAttribute?: (k: string) => string | null;
+    };
+
+    const findElement = (predicate: (n: DomNode) => boolean): DomNode | null => {
+      const stack: DomNode[] = [dom.container];
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (predicate(node)) return node;
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as DomNode);
+        }
+      }
+      return null;
+    };
+
+    const getProps = (el: DomNode | null) => {
+      if (!el) return undefined;
+      const propsKey = Object.keys(el as object).find((k) => k.startsWith('__reactProps$'));
+      return (propsKey ? Object.getOwnPropertyDescriptor(el as object, propsKey)?.value : undefined) as
+        | { disabled?: boolean; onChange?: (e: unknown) => unknown; value?: string; checked?: boolean }
+        | undefined;
+    };
+
+    const triggerZipStage = async () => {
+      const zipInput = findElement(
+        (n) => n.tagName === 'INPUT' && Boolean(n.getAttribute?.('accept')?.includes('.zip'))
+      );
+      const fakeZip = {
+        name: 'task.zip',
+        arrayBuffer: () => Promise.resolve(new Uint8Array([80, 75, 5, 6]).buffer),
+      };
+      await act(async () => {
+        await getProps(zipInput)?.onChange?.({ target: { files: [fakeZip], value: 'task.zip' } });
+      });
+    };
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const openUploadBtn = [...capturedButtons].reverse().find((b) => b.testId === 'open-upload-task-dialog');
+      await act(async () => {
+        openUploadBtn!.onClick!();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Stage 3 tasks: stg-batch-1 (proven), stg-batch-2 (proven), stg-batch-3 (unproven)
+      await triggerZipStage();
+      await triggerZipStage();
+      await triggerZipStage();
+
+      const cb1 = findElement((n) => n.getAttribute?.('data-testid') === 'batch-select-stg-batch-1');
+      const cb2 = findElement((n) => n.getAttribute?.('data-testid') === 'batch-select-stg-batch-2');
+      const cb3 = findElement((n) => n.getAttribute?.('data-testid') === 'batch-select-stg-batch-3');
+      expect(getProps(cb1)?.disabled).toBe(false);
+      expect(getProps(cb2)?.disabled).toBe(false);
+      expect(getProps(cb3)?.disabled).toBe(true);
+
+      // Enter Advanced Margin rationale
+      const rationaleInput = findElement(
+        (n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin-rationale'
+      );
+      expect(rationaleInput).not.toBeNull();
+      act(() => {
+        getProps(rationaleInput)?.onChange?.({ target: { value: '10pt margin on fixed structural suite' } });
+      });
+
+      // Select all proven (2) and click "Preview batch change set (2)"
+      const selectAllBtn = [...capturedButtons].reverse().find((b) => b.testId === 'select-all-proven-btn');
+      expect(selectAllBtn).toBeDefined();
+      act(() => {
+        selectAllBtn!.onClick!();
+      });
+
+      const batchPreviewBtn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-batch-adopt-btn');
+      expect(batchPreviewBtn).toBeDefined();
+      expect(batchPreviewBtn?.disabled).toBe(false);
+      await act(async () => {
+        await batchPreviewBtn!.onClick!();
+      });
+
+      expect(previewBodies).toHaveLength(1);
+      expect(previewBodies[0]?.kind).toBe('draft_benchmark_task');
+      const tasks = previewBodies[0]?.tasks as Array<Record<string, unknown>>;
+      expect(Array.isArray(tasks)).toBe(true);
+      expect(tasks).toHaveLength(2);
+      expect(tasks.map((t) => t.stagingId).sort()).toEqual(['stg-batch-1', 'stg-batch-2']);
+      expect(tasks.map((t) => t.proofId).sort()).toEqual(['proof-batch-1', 'proof-batch-2']);
+      for (const t of tasks) {
+        expect(t.margin).toBe(0.1);
+        expect(t.marginRationale).toBe('10pt margin on fixed structural suite');
+      }
+
+      // Single-task preview also forwards marginRationale (Seam-Audit P1)
+      const selectTask1Btn = [...capturedButtons].reverse().find((b) => b.testId === 'select-staged-stg-batch-1');
+      act(() => {
+        selectTask1Btn!.onClick!();
+      });
+      const singlePreviewBtn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-upload-draft-btn');
+      await act(async () => {
+        await singlePreviewBtn!.onClick!();
+      });
+      expect(previewBodies).toHaveLength(2);
+      expect(previewBodies[1]?.marginRationale).toBe('10pt margin on fixed structural suite');
+      expect(previewBodies[1]?.proofId).toBe('proof-batch-1');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
 });

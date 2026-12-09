@@ -4,7 +4,15 @@ import path from 'node:path';
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import { DraftConfirmStore } from './assistant/draft-confirm';
-import { prepareDraftBenchmarkTask, prepareRemoveBenchmarkTask, registerDraftRoutes } from './draft';
+import {
+  canonicalManifestDigest,
+  MAX_BATCH_IMPORT_TASKS,
+  prepareDraftBenchmarkTask,
+  prepareDraftBenchmarkTaskBatch,
+  prepareRemoveBenchmarkTask,
+  registerDraftRoutes,
+  validateDraftBenchmarkTaskInput,
+} from './draft';
 import { sha256Hex } from './input-edits';
 import {
   MAX_TASK_FILE_BYTES,
@@ -1221,5 +1229,404 @@ print(json.dumps({
       margin: 0.1,
       margin_explicit: true,
     });
+  });
+
+  it('batch-adopt + P1 margin_rationale contract: client batch & single payloads survive quick-preview -> quick-confirm -> Python fb58c991 parser, with fail-closed validation', async () => {
+    const { app, invoke } = makeMockApp();
+    const stagedTaskStore = new StagedTaskStore();
+    const realConfirmStore = new DraftConfirmStore();
+    const runNowCalls: Array<{ job_id: number; job_parameters: Record<string, string> }> = [];
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+
+    const apiCall = vi.fn((method: string, apiPath: string, _query?: unknown, body?: unknown) => {
+      if (method === 'GET' && apiPath === '/api/2.0/preview/scim/v2/Me') {
+        return Promise.resolve({ userName: 'alice@example.com' });
+      }
+      if (apiPath === '/api/2.0/workspace/export') return Promise.resolve({ content: fakeInstallJson });
+      if (apiPath === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-draft-change' } }] });
+      }
+      if (method === 'POST' && apiPath === '/api/2.2/jobs/run-now') {
+        runNowCalls.push(body as { job_id: number; job_parameters: Record<string, string> });
+        return Promise.resolve({ run_id: 9900 + runNowCalls.length });
+      }
+      return Promise.resolve({});
+    });
+    const runSql = vi.fn((stmt: string) => {
+      if (stmt.includes('is_account_group_member')) return Promise.resolve([['true']]);
+      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      return Promise.resolve([
+        ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+      ]);
+    });
+
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://x',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+    registerTaskStagingRoutes(app, async (_req, fn) => fn(), env, {
+      stagedTaskStore,
+      oboRunSql: runSql,
+      putVolumeFile: vi.fn(() => Promise.resolve()),
+    });
+    registerDraftRoutes(app, async (_req, fn) => fn(), env, {
+      draftConfirmStore: realConfirmStore,
+      stagedTaskStore,
+      apiCall,
+      runSql,
+    });
+
+    // Stage 3 distinct tasks for Alice
+    const stagedList: Array<{ stagingId: string; filesManifest: Record<string, string> }> = [];
+    for (let i = 1; i <= 3; i++) {
+      const files = minimalTaskEntries().map((e) =>
+        e.path === 'instruction.md'
+          ? { path: e.path, contentBase64: Buffer.from(`Solve fold task ${i}\n`, 'utf8').toString('base64') }
+          : { path: e.path, contentBase64: e.bytes.toString('base64') }
+      );
+      const res = await invoke(
+        'POST',
+        '/api/cc/benchmarks/stage-task',
+        { files },
+        { 'content-type': 'application/json', 'x-cap-request': '1', 'x-forwarded-email': 'alice@example.com' }
+      );
+      expect(res.status).toBe(201);
+      const stg = (res.body as { staged: { stagingId: string } }).staged;
+      const rec = stagedTaskStore.getForUser(stg.stagingId, 'alice@example.com');
+      expect(rec.ok).toBe(true);
+      if (rec.ok) {
+        stagedList.push({ stagingId: stg.stagingId, filesManifest: rec.record.filesManifest });
+      }
+    }
+
+    // 1. Seam-Audit P1: single-task marginRationale > 300 chars or with control char refused with 400
+    for (const badRationale of ['x'.repeat(301), 'bad\u0007control', 123]) {
+      const badRes = await invoke(
+        'POST',
+        '/api/cc/draft/quick-preview',
+        {
+          kind: 'draft_benchmark_task',
+          changeId: 'chg-bad-rat-1',
+          stagingId: stagedList[0].stagingId,
+          taskRepo: 'custom',
+          taskSlug: 'fold-1',
+          suiteName: 'struct-suite',
+          workType: 'general',
+          margin: 0.1,
+          marginRationale: badRationale,
+          proofId: 'proof-fold-1',
+        },
+        {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        }
+      );
+      expect(badRes.status).toBe(400);
+    }
+
+    // Valid single-task marginRationale survives into edits_json
+    const rationaleText = '10pt non-inferiority margin sized for 8-task capability suite';
+    const singlePreview = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-single-rat-1',
+        stagingId: stagedList[0].stagingId,
+        taskRepo: 'custom',
+        taskSlug: 'fold-1',
+        suiteName: 'struct-suite',
+        workType: 'general',
+        margin: 0.1,
+        marginRationale: rationaleText,
+        proofId: 'proof-fold-1',
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(singlePreview.status).toBe(200);
+    const singleConfirm = await invoke(
+      'POST',
+      '/api/cc/draft/quick-confirm',
+      { proposalToken: (singlePreview.body as { proposalToken: string }).proposalToken },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-confirm',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(singleConfirm.status).toBe(202);
+    const singleEditsJson = runNowCalls[0].job_parameters.edits_json;
+    expect((JSON.parse(singleEditsJson) as Record<string, unknown>).margin_rationale).toBe(rationaleText);
+
+    // 2. Batch validation failures (fail-closed 400/403 before any launch)
+    // Duplicate (taskRepo, taskSlug)
+    await expect(
+      prepareDraftBenchmarkTaskBatch({
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        apiCall,
+        runSql,
+        stagedTaskStore,
+        callerUserId: 'alice@example.com',
+        changeId: 'chg-dup-target',
+        tasks: [
+          { stagingId: stagedList[0].stagingId, taskRepo: 'custom', taskSlug: 'same-slug', proofId: 'proof-a' },
+          { stagingId: stagedList[1].stagingId, taskRepo: 'custom', taskSlug: 'same-slug', proofId: 'proof-b' },
+        ],
+      })
+    ).rejects.toThrow(/duplicate task target/);
+
+    // Duplicate stagingId
+    await expect(
+      prepareDraftBenchmarkTaskBatch({
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        apiCall,
+        runSql,
+        stagedTaskStore,
+        callerUserId: 'alice@example.com',
+        changeId: 'chg-dup-stg',
+        tasks: [
+          { stagingId: stagedList[0].stagingId, taskRepo: 'custom', taskSlug: 'slug-a', proofId: 'proof-a' },
+          { stagingId: stagedList[0].stagingId, taskRepo: 'custom', taskSlug: 'slug-b', proofId: 'proof-b' },
+        ],
+      })
+    ).rejects.toThrow(/duplicate stagingId/);
+
+    // Duplicate proofId
+    await expect(
+      prepareDraftBenchmarkTaskBatch({
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        apiCall,
+        runSql,
+        stagedTaskStore,
+        callerUserId: 'alice@example.com',
+        changeId: 'chg-dup-proof',
+        tasks: [
+          { stagingId: stagedList[0].stagingId, taskRepo: 'custom', taskSlug: 'slug-a', proofId: 'proof-same' },
+          { stagingId: stagedList[1].stagingId, taskRepo: 'custom', taskSlug: 'slug-b', proofId: 'proof-same' },
+        ],
+      })
+    ).rejects.toThrow(/duplicate proofId/);
+
+    // > MAX_BATCH_IMPORT_TASKS refused
+    await expect(
+      prepareDraftBenchmarkTaskBatch({
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        apiCall,
+        runSql,
+        stagedTaskStore,
+        callerUserId: 'alice@example.com',
+        changeId: 'chg-too-many',
+        tasks: Array.from({ length: MAX_BATCH_IMPORT_TASKS + 1 }, (_, i) => ({
+          stagingId: stagedList[0].stagingId,
+          taskRepo: 'custom',
+          taskSlug: `slug-${i}`,
+          proofId: `proof-${i}`,
+        })),
+      })
+    ).rejects.toThrow(/exceeds maximum/);
+
+    // Cross-user stagingId refused (403)
+    await expect(
+      prepareDraftBenchmarkTaskBatch({
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        apiCall,
+        runSql,
+        stagedTaskStore,
+        callerUserId: 'bob@example.com',
+        changeId: 'chg-cross-user',
+        tasks: [{ stagingId: stagedList[0].stagingId, taskRepo: 'custom', taskSlug: 'slug-a', proofId: 'proof-a' }],
+      })
+    ).rejects.toThrow(/another user|belong|own|forbidden|not found/i);
+
+    // validateDraftBenchmarkTaskInput refuses mixed single+batch keys and manifest_digest without proof_id
+    expect(
+      validateDraftBenchmarkTaskInput({
+        changeId: 'chg-mixed',
+        editsJson: JSON.stringify({
+          mode: 'import_task',
+          staging_user_hash: 'a'.repeat(16),
+          task_slug: 'illegal-top-level',
+          tasks: [],
+        }),
+        note: '',
+      }).ok
+    ).toBe(false);
+    expect(
+      validateDraftBenchmarkTaskInput({
+        changeId: 'chg-unproven-digest',
+        editsJson: JSON.stringify({
+          mode: 'import_task',
+          staging_user_hash: 'a'.repeat(16),
+          tasks: [
+            {
+              staging_id: stagedList[0].stagingId,
+              task_repo: 'custom',
+              task_slug: 'slug-a',
+              manifest_digest: 'b'.repeat(64),
+            },
+          ],
+        }),
+        note: '',
+      }).ok
+    ).toBe(false);
+
+    // 3. Full batch quick-preview -> quick-confirm -> compact edits_json with manifest_digest + proof_id + margin_rationale
+    const batchPreview = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-batch-struct-1',
+        tasks: stagedList.map((s, idx) => ({
+          stagingId: s.stagingId,
+          taskRepo: 'custom',
+          taskSlug: `fold-task-${idx + 1}`,
+          overwriteTask: false,
+          proofId: `proof-fold-${idx + 1}`,
+          suiteName: 'struct-suite',
+          workType: 'general',
+          margin: 0.1,
+          marginRationale: rationaleText,
+          coversSkills: [],
+          coversMcpServers: [],
+          coversHarnesses: [],
+        })),
+        note: 'Batch adopt 3 proven tasks',
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(batchPreview.status).toBe(200);
+    const batchConfirm = await invoke(
+      'POST',
+      '/api/cc/draft/quick-confirm',
+      { proposalToken: (batchPreview.body as { proposalToken: string }).proposalToken },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-confirm',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(batchConfirm.status).toBe(202);
+    expect(runNowCalls).toHaveLength(2);
+
+    const batchEditsJson = runNowCalls[1].job_parameters.edits_json;
+    const batchEdits = JSON.parse(batchEditsJson) as {
+      mode: string;
+      staging_user_hash: string;
+      tasks: Array<Record<string, unknown>>;
+    };
+    expect(batchEdits.mode).toBe('import_task');
+    expect(batchEdits.tasks).toHaveLength(3);
+    for (let i = 0; i < 3; i++) {
+      expect(batchEdits.tasks[i].proof_id).toBe(`proof-fold-${i + 1}`);
+      expect(batchEdits.tasks[i].manifest_digest).toBe(canonicalManifestDigest(stagedList[i].filesManifest));
+      expect('files_manifest' in batchEdits.tasks[i]).toBe(false);
+      expect(batchEdits.tasks[i].margin_rationale).toBe(rationaleText);
+    }
+
+    // 4. Cross-seam Python parser check against senior agy's batch parser (REPO_ROOT once merged, or fb58c991 fallback)
+    const pyCandidates = [
+      process.env.CAP_HARBOR_PYTHON?.trim(),
+      process.env.HOME ? path.join(process.env.HOME, '.cap-dev/.venv-evals-v026/bin/python') : undefined,
+      '/Library/Frameworks/Python.framework/Versions/3.13/bin/python3',
+      '/opt/anaconda3/bin/python',
+    ].filter((p): p is string => Boolean(p) && fs.existsSync(p!));
+    const pyBin = pyCandidates[0] ?? 'python3';
+    const harborDir = path.join(REPO_ROOT, 'evals/harbor');
+    const localDraftChange = fs.readFileSync(path.join(harborDir, 'cap_harbor/draft_change.py'), 'utf8');
+    let pyPath = harborDir;
+    let tmpOverlay: string | null = null;
+    if (!localDraftChange.includes('MAX_BATCH_IMPORT_TASKS')) {
+      const batchRef = process.env.CAP_BATCH_ADOPT_REF?.trim() || 'fb58c991';
+      const batchPySrc = execFileSync(
+        'git',
+        ['-C', REPO_ROOT, 'show', `${batchRef}:evals/harbor/cap_harbor/draft_change.py`],
+        {
+          encoding: 'utf8',
+        }
+      );
+      tmpOverlay = fs.mkdtempSync(path.join(process.env.TMPDIR || '/tmp', 'cap-batch-seam-'));
+      fs.mkdirSync(path.join(tmpOverlay, 'cap_harbor'), { recursive: true });
+      fs.writeFileSync(path.join(tmpOverlay, 'cap_harbor/draft_change.py'), batchPySrc, 'utf8');
+      for (const fname of fs.readdirSync(path.join(harborDir, 'cap_harbor'))) {
+        if (fname === 'draft_change.py') continue;
+        const src = path.join(harborDir, 'cap_harbor', fname);
+        if (fs.statSync(src).isFile()) {
+          fs.symlinkSync(src, path.join(tmpOverlay, 'cap_harbor', fname));
+        }
+      }
+      pyPath = `${tmpOverlay}:${harborDir}`;
+    }
+
+    try {
+      const pyOut = execFileSync(
+        pyBin,
+        [
+          '-c',
+          `import json, sys
+from cap_harbor import draft_change
+single = draft_change._parse_draft_benchmark_task_payload(sys.argv[1])
+batch = draft_change._parse_draft_benchmark_task_payload(sys.argv[2])
+manifest0 = json.loads(sys.argv[3])
+print(json.dumps({
+    "single_margin_rationale": single["margin_rationale"],
+    "batch_flag": batch["batch"],
+    "batch_count": len(batch["tasks"]),
+    "batch_proof_ids": [t["proof_id"] for t in batch["tasks"]],
+    "batch_digests": [t["manifest_digest"] for t in batch["tasks"]],
+    "batch_rationales": [t["margin_rationale"] for t in batch["tasks"]],
+    "py_digest_0": draft_change._canonical_manifest_digest(manifest0),
+}))`,
+          singleEditsJson,
+          batchEditsJson,
+          JSON.stringify(stagedList[0].filesManifest),
+        ],
+        { env: { ...process.env, PYTHONPATH: pyPath }, encoding: 'utf8' }
+      );
+      const parsed = JSON.parse(pyOut.trim()) as {
+        single_margin_rationale: string | null;
+        batch_flag: boolean;
+        batch_count: number;
+        batch_proof_ids: string[];
+        batch_digests: string[];
+        batch_rationales: string[];
+        py_digest_0: string;
+      };
+      expect(parsed.single_margin_rationale).toBe(rationaleText);
+      expect(parsed.batch_flag).toBe(true);
+      expect(parsed.batch_count).toBe(3);
+      expect(parsed.batch_proof_ids).toEqual(['proof-fold-1', 'proof-fold-2', 'proof-fold-3']);
+      expect(parsed.batch_digests[0]).toBe(parsed.py_digest_0);
+      expect(parsed.batch_digests[0]).toBe(canonicalManifestDigest(stagedList[0].filesManifest));
+      expect(parsed.batch_rationales).toEqual([rationaleText, rationaleText, rationaleText]);
+    } finally {
+      if (tmpOverlay) fs.rmSync(tmpOverlay, { recursive: true, force: true });
+    }
   });
 });

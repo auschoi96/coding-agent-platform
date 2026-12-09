@@ -64,6 +64,8 @@ import {
   parseJsonStrict,
   parsePlainKitYaml,
   parseRollbackPartJson,
+  sha256Hex,
+  STAGING_ID_RE,
   strictEqual,
   validateRollbackPartPayload,
   type AddModelServicePayload,
@@ -2348,6 +2350,69 @@ export async function prepareSetEnabledSkillsDraft(opts: {
 // ---- Governed "Bring Your Own Benchmark" (`draft_benchmark_task`: import_task | remove_task) ----
 
 const MAX_TASK_EDITS_BYTES = 64 * 1024;
+export const MAX_BATCH_IMPORT_TASKS = 25;
+export const MAX_MARGIN_RATIONALE_CHARS = 300;
+const TASK_STAGING_USER_HASH_RE = /^[0-9a-f]{16,64}$/;
+const TASK_SHA256_RE = /^[0-9a-f]{64}$/;
+const TASK_BATCH_TOP_KEYS = new Set(['mode', 'tasks', 'staging_user_hash']);
+
+/** Canonical SHA-256 over sorted `{rel_path: sha256}` JSON, matching `draft_change.py:_canonical_manifest_digest`. */
+export function canonicalManifestDigest(filesManifest: Readonly<Record<string, string>>): string {
+  const sorted: Record<string, string> = {};
+  for (const key of Object.keys(filesManifest).sort()) {
+    sorted[key] = filesManifest[key];
+  }
+  return sha256Hex(JSON.stringify(sorted));
+}
+
+function normalizeOptionalMarginRationale(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    throw new DraftRefused(
+      'marginRationale must be a plain text string (<= 300 chars)',
+      400,
+      'Enter a plain-text margin rationale of at most 300 characters, or leave it blank.'
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (findForbiddenUnicodeChar(raw) !== null) {
+    throw new DraftRefused(
+      'marginRationale contains forbidden control or invisible Unicode characters',
+      400,
+      'Remove control or invisible characters from Margin rationale and retry.'
+    );
+  }
+  if (Array.from(trimmed).length > MAX_MARGIN_RATIONALE_CHARS) {
+    throw new DraftRefused(
+      `marginRationale exceeds ${MAX_MARGIN_RATIONALE_CHARS} characters`,
+      400,
+      `Keep Margin rationale under ${MAX_MARGIN_RATIONALE_CHARS} characters and retry.`
+    );
+  }
+  return trimmed;
+}
+
+function normalizeOptionalProofId(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  if (typeof raw !== 'string') {
+    throw new DraftRefused(
+      `invalid proofId ${JSON.stringify(raw)}: expected a string matching ^[a-z0-9][a-z0-9_-]{0,63}$`,
+      400,
+      'Enter a valid Proof ID (lowercase letters, digits, hyphens, or underscores, max 64 chars) or leave it blank.'
+    );
+  }
+  const cleanProofId = raw.trim();
+  if (!cleanProofId) return undefined;
+  if (!TASK_SAFE_ID_RE.test(cleanProofId)) {
+    throw new DraftRefused(
+      `invalid proofId ${JSON.stringify(cleanProofId)}: expected lowercase letters, digits, hyphens, or underscores`,
+      400,
+      'Enter a valid Proof ID (lowercase letters, digits, hyphens, or underscores, max 64 chars) or leave it blank.'
+    );
+  }
+  return cleanProofId;
+}
 const TASK_WORK_TYPE_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
 const TASK_COVERS_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 
@@ -2367,6 +2432,7 @@ export interface PreparedDraftBenchmarkTask {
   taskSlug: string;
   suiteName: string | null;
   proofId?: string | null;
+  batchTaskCount?: number;
   diffLines: InputEditDiffLine[];
   caveats: string[];
   touchesAccess: boolean;
@@ -2375,6 +2441,21 @@ export interface PreparedDraftBenchmarkTask {
   installedDigest: string;
   note: string;
   summary: string;
+}
+
+export interface BatchBenchmarkTaskItemInput {
+  stagingId: unknown;
+  taskRepo: unknown;
+  taskSlug: unknown;
+  overwriteTask?: unknown;
+  suiteName?: unknown;
+  workType?: unknown;
+  margin?: unknown;
+  marginRationale?: unknown;
+  proofId?: unknown;
+  coversSkills?: unknown;
+  coversMcpServers?: unknown;
+  coversHarnesses?: unknown;
 }
 
 export function validateDraftBenchmarkTaskInput(body: Json): DraftValidationResult<ValidatedDraftBenchmarkTaskInput> {
@@ -2417,19 +2498,146 @@ export function validateDraftBenchmarkTaskInput(body: Json): DraftValidationResu
       nextAction: 'Retry from the Benchmarks page.',
     };
   }
-  if (typeof parsed.task_repo !== 'string' || !TASK_SAFE_ID_RE.test(parsed.task_repo)) {
-    return {
-      ok: false,
-      error: `invalid task_repo ${JSON.stringify(parsed.task_repo)}`,
-      nextAction: 'Use lowercase letters, digits, hyphens, or underscores for task repo.',
-    };
-  }
-  if (typeof parsed.task_slug !== 'string' || !TASK_SAFE_ID_RE.test(parsed.task_slug)) {
-    return {
-      ok: false,
-      error: `invalid task_slug ${JSON.stringify(parsed.task_slug)}`,
-      nextAction: 'Use lowercase letters, digits, hyphens, or underscores for task slug.',
-    };
+  if (parsed.mode === 'import_task' && Object.prototype.hasOwnProperty.call(parsed, 'tasks')) {
+    const extraTop = Object.keys(parsed).filter((k) => !TASK_BATCH_TOP_KEYS.has(k));
+    if (extraTop.length > 0) {
+      return {
+        ok: false,
+        error: `batch import_task has unknown top-level keys: ${extraTop.sort().join(', ')}`,
+        nextAction: 'Do not mix single-task fields with a batch tasks array.',
+      };
+    }
+    let defaultUserHash: string | null = null;
+    if (parsed.staging_user_hash !== undefined && parsed.staging_user_hash !== null) {
+      if (typeof parsed.staging_user_hash !== 'string' || !TASK_STAGING_USER_HASH_RE.test(parsed.staging_user_hash)) {
+        return {
+          ok: false,
+          error: 'invalid top-level staging_user_hash in batch import_task',
+          nextAction: 'Retry from the Benchmarks page.',
+        };
+      }
+      defaultUserHash = parsed.staging_user_hash;
+    }
+    if (!Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
+      return {
+        ok: false,
+        error: "batch import_task 'tasks' must be a non-empty array",
+        nextAction: 'Select at least one staged task and retry.',
+      };
+    }
+    if (parsed.tasks.length > MAX_BATCH_IMPORT_TASKS) {
+      return {
+        ok: false,
+        error: `batch import_task exceeds maximum of ${MAX_BATCH_IMPORT_TASKS} tasks (got ${parsed.tasks.length})`,
+        nextAction: `Select at most ${MAX_BATCH_IMPORT_TASKS} tasks per change set.`,
+      };
+    }
+    const seenTargets = new Set<string>();
+    const seenStaged = new Set<string>();
+    const seenProofs = new Set<string>();
+    for (let i = 0; i < parsed.tasks.length; i++) {
+      const item: unknown = parsed.tasks[i];
+      if (!isObj(item)) {
+        return {
+          ok: false,
+          error: `tasks[${i}] must be a JSON object`,
+          nextAction: 'Retry from the Benchmarks page.',
+        };
+      }
+      const itemUh =
+        item.staging_user_hash !== undefined && item.staging_user_hash !== null
+          ? item.staging_user_hash
+          : defaultUserHash;
+      if (typeof itemUh !== 'string' || !TASK_STAGING_USER_HASH_RE.test(itemUh)) {
+        return {
+          ok: false,
+          error: `tasks[${i}] is missing a valid staging_user_hash`,
+          nextAction: 'Retry from the Benchmarks page.',
+        };
+      }
+      if (typeof item.staging_id !== 'string' || !STAGING_ID_RE.test(item.staging_id)) {
+        return {
+          ok: false,
+          error: `tasks[${i}] has invalid staging_id`,
+          nextAction: 'Re-upload the staged task and retry.',
+        };
+      }
+      if (typeof item.task_repo !== 'string' || !TASK_SAFE_ID_RE.test(item.task_repo)) {
+        return {
+          ok: false,
+          error: `tasks[${i}] has invalid task_repo ${JSON.stringify(item.task_repo)}`,
+          nextAction: 'Use lowercase letters, digits, hyphens, or underscores for task repo.',
+        };
+      }
+      if (typeof item.task_slug !== 'string' || !TASK_SAFE_ID_RE.test(item.task_slug)) {
+        return {
+          ok: false,
+          error: `tasks[${i}] has invalid task_slug ${JSON.stringify(item.task_slug)}`,
+          nextAction: 'Use lowercase letters, digits, hyphens, or underscores for task slug.',
+        };
+      }
+      const hasManifest = isObj(item.files_manifest) && Object.keys(item.files_manifest).length > 0;
+      const hasDigest = typeof item.manifest_digest === 'string' && TASK_SHA256_RE.test(item.manifest_digest);
+      const hasProofId = typeof item.proof_id === 'string' && TASK_SAFE_ID_RE.test(item.proof_id);
+      if (!hasManifest && !hasDigest) {
+        return {
+          ok: false,
+          error: `tasks[${i}] requires files_manifest or manifest_digest`,
+          nextAction: 'Re-upload the staged task and retry.',
+        };
+      }
+      if (!hasManifest && !hasProofId) {
+        return {
+          ok: false,
+          error: `tasks[${i}] manifest_digest without inline files_manifest requires proof_id`,
+          nextAction: 'Prove the task or supply files_manifest.',
+        };
+      }
+      const targetKey = `${item.task_repo}/${item.task_slug}`;
+      if (seenTargets.has(targetKey)) {
+        return {
+          ok: false,
+          error: `duplicate task target in batch import_task: ${targetKey}`,
+          nextAction: 'Give each task in the batch a unique task_repo/task_slug.',
+        };
+      }
+      seenTargets.add(targetKey);
+      const stagedKey = `${itemUh}:${item.staging_id}`;
+      if (seenStaged.has(stagedKey)) {
+        return {
+          ok: false,
+          error: `duplicate staging_id in batch import_task: ${item.staging_id}`,
+          nextAction: 'Each staged upload can only appear once in a batch.',
+        };
+      }
+      seenStaged.add(stagedKey);
+      if (hasProofId) {
+        const pid = item.proof_id as string;
+        if (seenProofs.has(pid)) {
+          return {
+            ok: false,
+            error: `duplicate proof_id in batch import_task: ${pid}`,
+            nextAction: 'Each proven task in a batch must reference its own Proof ID.',
+          };
+        }
+        seenProofs.add(pid);
+      }
+    }
+  } else {
+    if (typeof parsed.task_repo !== 'string' || !TASK_SAFE_ID_RE.test(parsed.task_repo)) {
+      return {
+        ok: false,
+        error: `invalid task_repo ${JSON.stringify(parsed.task_repo)}`,
+        nextAction: 'Use lowercase letters, digits, hyphens, or underscores for task repo.',
+      };
+    }
+    if (typeof parsed.task_slug !== 'string' || !TASK_SAFE_ID_RE.test(parsed.task_slug)) {
+      return {
+        ok: false,
+        error: `invalid task_slug ${JSON.stringify(parsed.task_slug)}`,
+        nextAction: 'Use lowercase letters, digits, hyphens, or underscores for task slug.',
+      };
+    }
   }
   const noteRes = sanitizeAuditText(body.note, 'note', false);
   if (!noteRes.ok) {
@@ -2493,6 +2701,7 @@ export async function prepareDraftBenchmarkTask(opts: {
   suiteName?: unknown;
   workType?: unknown;
   margin?: unknown;
+  marginRationale?: unknown;
   proofId?: unknown;
   coversSkills?: unknown;
   coversMcpServers?: unknown;
@@ -2545,6 +2754,7 @@ export async function prepareDraftBenchmarkTask(opts: {
   let suiteName: string | null = null;
   let workType = 'general';
   let margin: number | undefined;
+  let marginRationale: string | undefined;
   if (typeof opts.suiteName === 'string' && opts.suiteName.trim()) {
     const cleanSuite = opts.suiteName.trim();
     if (!TASK_SAFE_ID_RE.test(cleanSuite)) {
@@ -2577,29 +2787,13 @@ export async function prepareDraftBenchmarkTask(opts: {
       }
       margin = Math.round(mNum * 10000) / 10000;
     }
+    marginRationale = normalizeOptionalMarginRationale(opts.marginRationale);
+  } else if (opts.marginRationale !== undefined && opts.marginRationale !== null && opts.marginRationale !== '') {
+    // Still validate even if standalone so malformed input is never silently ignored.
+    normalizeOptionalMarginRationale(opts.marginRationale);
   }
 
-  let proofId: string | undefined;
-  if (opts.proofId !== undefined && opts.proofId !== null && opts.proofId !== '') {
-    if (typeof opts.proofId !== 'string') {
-      throw new DraftRefused(
-        `invalid proofId ${JSON.stringify(opts.proofId)}: expected a string matching ^[a-z0-9][a-z0-9_-]{0,63}$`,
-        400,
-        'Enter a valid Proof ID (lowercase letters, digits, hyphens, or underscores, max 64 chars) or leave it blank.'
-      );
-    }
-    const cleanProofId = opts.proofId.trim();
-    if (cleanProofId) {
-      if (!TASK_SAFE_ID_RE.test(cleanProofId)) {
-        throw new DraftRefused(
-          `invalid proofId ${JSON.stringify(cleanProofId)}: expected lowercase letters, digits, hyphens, or underscores`,
-          400,
-          'Enter a valid Proof ID (lowercase letters, digits, hyphens, or underscores, max 64 chars) or leave it blank.'
-        );
-      }
-      proofId = cleanProofId;
-    }
-  }
+  const proofId = normalizeOptionalProofId(opts.proofId);
 
   const coversSkills = normalizeOptionalCoversList(opts.coversSkills, 'coversSkills');
   const coversMcpServers = normalizeOptionalCoversList(opts.coversMcpServers, 'coversMcpServers');
@@ -2638,7 +2832,14 @@ export async function prepareDraftBenchmarkTask(opts: {
     files_manifest: staged.filesManifest,
     overwrite_task: overwriteTask,
     ...(proofId ? { proof_id: proofId } : {}),
-    ...(suiteName ? { suite_name: suiteName, work_type: workType, ...(margin !== undefined ? { margin } : {}) } : {}),
+    ...(suiteName
+      ? {
+          suite_name: suiteName,
+          work_type: workType,
+          ...(margin !== undefined ? { margin } : {}),
+          ...(marginRationale ? { margin_rationale: marginRationale } : {}),
+        }
+      : {}),
     ...(coversSkills && coversSkills.length > 0 ? { covers_skills: coversSkills } : {}),
     ...(coversMcpServers && coversMcpServers.length > 0 ? { covers_mcp_servers: coversMcpServers } : {}),
     ...(coversHarnesses && coversHarnesses.length > 0 ? { covers_harnesses: coversHarnesses } : {}),
@@ -2707,6 +2908,322 @@ export async function prepareDraftBenchmarkTask(opts: {
     summary: suiteName
       ? `${overwriteTask ? 'Replace' : 'Add'} benchmark task ${taskRepo}/${taskSlug} and attach to suite ${suiteName}`
       : `${overwriteTask ? 'Replace' : 'Add'} standalone benchmark task ${taskRepo}/${taskSlug}`,
+  };
+}
+
+export async function prepareDraftBenchmarkTaskBatch(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  stagedTaskStore: StagedTaskStore;
+  callerUserId: string;
+  changeId: unknown;
+  tasks: unknown;
+  note?: unknown;
+}): Promise<PreparedDraftBenchmarkTask> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  if (!Array.isArray(opts.tasks) || opts.tasks.length === 0) {
+    throw new DraftRefused(
+      'tasks must be a non-empty array of staged benchmark tasks',
+      400,
+      'Select at least one staged benchmark task and retry.'
+    );
+  }
+  if (opts.tasks.length > MAX_BATCH_IMPORT_TASKS) {
+    throw new DraftRefused(
+      `batch import_task exceeds maximum of ${MAX_BATCH_IMPORT_TASKS} tasks (got ${opts.tasks.length})`,
+      400,
+      `Select at most ${MAX_BATCH_IMPORT_TASKS} tasks per governed change set.`
+    );
+  }
+
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  const seenTargets = new Set<string>();
+  const seenStaged = new Set<string>();
+  const seenProofs = new Set<string>();
+  const resolvedItems: Array<{
+    payloadItem: Record<string, unknown>;
+    taskRepo: string;
+    taskSlug: string;
+    suiteName: string | null;
+    overwriteTask: boolean;
+    proofId?: string;
+    stagedFilesCount: number;
+    stagedTotalBytes: number;
+    stagedTaskName: string | null;
+    stagingUserHash: string;
+  }> = [];
+
+  for (let i = 0; i < opts.tasks.length; i++) {
+    const item: unknown = opts.tasks[i];
+    if (!isObj(item)) {
+      throw new DraftRefused(`tasks[${i}] must be an object`, 400, 'Fix the batch task payload and retry.');
+    }
+    if (typeof item.stagingId !== 'string' || !item.stagingId.trim()) {
+      throw new DraftRefused(
+        `tasks[${i}].stagingId is required`,
+        400,
+        'Upload and stage every task in the batch before drafting.'
+      );
+    }
+    const lookup = opts.stagedTaskStore.getForUser(item.stagingId.trim(), opts.callerUserId);
+    if (!lookup.ok) {
+      throw new DraftRefused(
+        `tasks[${i}]: ${lookup.error}`,
+        lookup.status,
+        'Re-upload the staged task under your signed-in account and retry.'
+      );
+    }
+    const staged = lookup.record;
+    const taskRepo = typeof item.taskRepo === 'string' ? item.taskRepo.trim() : '';
+    const taskSlug = typeof item.taskSlug === 'string' ? item.taskSlug.trim() : '';
+    if (!TASK_SAFE_ID_RE.test(taskRepo)) {
+      throw new DraftRefused(
+        `tasks[${i}] invalid taskRepo ${JSON.stringify(item.taskRepo)}`,
+        400,
+        'Use lowercase letters, digits, hyphens, or underscores for taskRepo.'
+      );
+    }
+    if (!TASK_SAFE_ID_RE.test(taskSlug)) {
+      throw new DraftRefused(
+        `tasks[${i}] invalid taskSlug ${JSON.stringify(item.taskSlug)}`,
+        400,
+        'Use lowercase letters, digits, hyphens, or underscores for taskSlug.'
+      );
+    }
+
+    const targetKey = `${taskRepo}/${taskSlug}`;
+    if (seenTargets.has(targetKey)) {
+      throw new DraftRefused(
+        `duplicate task target in batch: ${targetKey}`,
+        400,
+        'Give each task in the batch a distinct taskRepo/taskSlug.'
+      );
+    }
+    seenTargets.add(targetKey);
+
+    const stagedKey = `${staged.stagingUserHash}:${staged.stagingId}`;
+    if (seenStaged.has(stagedKey)) {
+      throw new DraftRefused(
+        `duplicate stagingId in batch: ${staged.stagingId}`,
+        400,
+        'Each staged task may only be selected once per batch.'
+      );
+    }
+    seenStaged.add(stagedKey);
+
+    const proofId = normalizeOptionalProofId(item.proofId);
+    if (proofId) {
+      if (seenProofs.has(proofId)) {
+        throw new DraftRefused(
+          `duplicate proofId in batch: ${proofId}`,
+          400,
+          'Each proven task in a batch must carry its own distinct Proof ID.'
+        );
+      }
+      seenProofs.add(proofId);
+    }
+
+    const overwriteTask = Boolean(item.overwriteTask);
+    let suiteName: string | null = null;
+    let workType = 'general';
+    let margin: number | undefined;
+    let marginRationale: string | undefined;
+    if (typeof item.suiteName === 'string' && item.suiteName.trim()) {
+      const cleanSuite = item.suiteName.trim();
+      if (!TASK_SAFE_ID_RE.test(cleanSuite)) {
+        throw new DraftRefused(
+          `tasks[${i}] invalid suiteName ${JSON.stringify(cleanSuite)}`,
+          400,
+          'Use lowercase letters, digits, hyphens, or underscores for suiteName.'
+        );
+      }
+      suiteName = cleanSuite;
+      if (typeof item.workType === 'string' && item.workType.trim()) {
+        const cleanWt = item.workType.trim();
+        if (!TASK_WORK_TYPE_RE.test(cleanWt)) {
+          throw new DraftRefused(
+            `tasks[${i}] invalid workType ${JSON.stringify(cleanWt)}`,
+            400,
+            'Use plain letters, digits, spaces, dots, underscores, or hyphens for workType.'
+          );
+        }
+        workType = cleanWt;
+      }
+      if (item.margin !== undefined && item.margin !== null && item.margin !== '') {
+        const mNum = Number(item.margin);
+        if (!Number.isFinite(mNum) || mNum <= 0 || mNum >= 1) {
+          throw new DraftRefused(
+            `tasks[${i}].margin must be a finite number strictly between 0 and 1`,
+            400,
+            'Enter a margin strictly between 0 and 1 (for example 0.10).'
+          );
+        }
+        margin = Math.round(mNum * 10000) / 10000;
+      }
+      marginRationale = normalizeOptionalMarginRationale(item.marginRationale);
+    } else if (item.marginRationale !== undefined && item.marginRationale !== null && item.marginRationale !== '') {
+      normalizeOptionalMarginRationale(item.marginRationale);
+    }
+
+    const coversSkills = normalizeOptionalCoversList(item.coversSkills, `tasks[${i}].coversSkills`);
+    const coversMcpServers = normalizeOptionalCoversList(item.coversMcpServers, `tasks[${i}].coversMcpServers`);
+    const coversHarnesses = normalizeOptionalCoversList(item.coversHarnesses, `tasks[${i}].coversHarnesses`);
+
+    // Compact manifest_digest when proof_id is present (keeps 10-25 task batches well under 64 KiB);
+    // unproven tasks keep inline files_manifest per draft_change.py contract.
+    const manifestFields: Record<string, unknown> = proofId
+      ? { manifest_digest: canonicalManifestDigest(staged.filesManifest) }
+      : { files_manifest: staged.filesManifest };
+
+    const payloadItem: Record<string, unknown> = {
+      staging_id: staged.stagingId,
+      task_repo: taskRepo,
+      task_slug: taskSlug,
+      ...manifestFields,
+      overwrite_task: overwriteTask,
+      ...(proofId ? { proof_id: proofId } : {}),
+      ...(suiteName
+        ? {
+            suite_name: suiteName,
+            work_type: workType,
+            ...(margin !== undefined ? { margin } : {}),
+            ...(marginRationale ? { margin_rationale: marginRationale } : {}),
+          }
+        : {}),
+      ...(coversSkills && coversSkills.length > 0 ? { covers_skills: coversSkills } : {}),
+      ...(coversMcpServers && coversMcpServers.length > 0 ? { covers_mcp_servers: coversMcpServers } : {}),
+      ...(coversHarnesses && coversHarnesses.length > 0 ? { covers_harnesses: coversHarnesses } : {}),
+    };
+
+    resolvedItems.push({
+      payloadItem,
+      taskRepo,
+      taskSlug,
+      suiteName,
+      overwriteTask,
+      proofId,
+      stagedFilesCount: staged.files.length,
+      stagedTotalBytes: staged.totalBytes,
+      stagedTaskName: staged.taskName,
+      stagingUserHash: staged.stagingUserHash,
+    });
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: false,
+      includeCodingAgentConfig: false,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const activeEvalSuite = parseActiveEvalSuiteFromKitYaml(snapshot.kitYamlText);
+  const topUserHash = resolvedItems[0].stagingUserHash;
+  const payloadObj: Record<string, unknown> = {
+    mode: 'import_task',
+    staging_user_hash: topUserHash,
+    tasks: resolvedItems.map((entry) =>
+      entry.stagingUserHash === topUserHash
+        ? entry.payloadItem
+        : { staging_user_hash: entry.stagingUserHash, ...entry.payloadItem }
+    ),
+  };
+
+  const editsJson = JSON.stringify(payloadObj);
+  if (Buffer.byteLength(editsJson, 'utf8') > MAX_TASK_EDITS_BYTES) {
+    throw new DraftRefused(
+      `edits_json exceeds ${MAX_TASK_EDITS_BYTES} bytes`,
+      400,
+      'Split the batch into smaller groups or prove tasks so compact manifest_digest can be used.'
+    );
+  }
+
+  const diffLines: InputEditDiffLine[] = [];
+  let touchesActiveDefault = false;
+  let allProven = true;
+  for (const entry of resolvedItems) {
+    if (!entry.proofId) allProven = false;
+    diffLines.push({
+      file: `evals/harbor/tasks/${entry.taskRepo}/${entry.taskSlug}`,
+      path: `${entry.stagedFilesCount} UTF-8 text files (${entry.stagedTotalBytes} B)`,
+      op: entry.overwriteTask ? 'set' : 'add',
+      oldValue: entry.overwriteTask ? '(existing custom task)' : null,
+      newValue: entry.stagedTaskName ?? `${entry.taskRepo}/${entry.taskSlug}`,
+      accessImpact: false,
+    });
+    if (entry.suiteName) {
+      const targetSuiteRel = `envs/${opts.target}/suites/${entry.suiteName}.yaml`;
+      if (targetSuiteRel === activeEvalSuite) touchesActiveDefault = true;
+      diffLines.push({
+        file: `evals/harbor/${targetSuiteRel}`,
+        path: 'tasks',
+        op: 'add_unique',
+        oldValue: null,
+        newValue: `tasks/${entry.taskRepo}/${entry.taskSlug}`,
+        accessImpact: false,
+      });
+    }
+  }
+
+  const caveats: string[] = [
+    allProven
+      ? `All-or-nothing batch draft (${resolvedItems.length} proven tasks): cap-draft-change verifies every proof report against its canonical manifest_digest before writing one governed change set (fail-closed).`
+      : `All-or-nothing batch draft (${resolvedItems.length} tasks, mixed proof status): unproven tasks join as non-gating diagnostics until oracle PASS and nop FAIL trials are recorded.`,
+  ];
+  if (touchesActiveDefault && activeEvalSuite) {
+    caveats.push(
+      `One or more tasks target the active default suite (${activeEvalSuite}): older named --baseline-run-ids will not match the updated suite_digest.`
+    );
+  }
+
+  const first = resolvedItems[0];
+  const uniqueSuites = [...new Set(resolvedItems.map((r) => r.suiteName).filter((s): s is string => Boolean(s)))];
+  const suiteSummary =
+    uniqueSuites.length === 1 ? uniqueSuites[0] : uniqueSuites.length > 1 ? `${uniqueSuites.length} suites` : null;
+
+  return {
+    changeId: opts.changeId as string,
+    mode: 'import_task',
+    editsJson,
+    taskRepo: first.taskRepo,
+    taskSlug: first.taskSlug,
+    suiteName: uniqueSuites.length === 1 ? uniqueSuites[0] : null,
+    proofId: null,
+    batchTaskCount: resolvedItems.length,
+    diffLines,
+    caveats,
+    touchesAccess: false,
+    kitYamlHasComments: false,
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary: suiteSummary
+      ? `Add ${resolvedItems.length} benchmark tasks in one governed change set (${suiteSummary})`
+      : `Add ${resolvedItems.length} standalone benchmark tasks in one governed change set`,
   };
 }
 
@@ -6155,28 +6672,42 @@ export function registerDraftRoutes(
       }
 
       if (kind === 'draft_benchmark_task') {
-        const prepared = await prepareDraftBenchmarkTask({
-          catalog: env.catalog,
-          target: env.target,
-          kitFolder: env.kitFolder,
-          apiCall: oboApiCall,
-          runSql: oboRunSql,
-          stagedTaskStore,
-          callerUserId: oboUser,
-          changeId: body.changeId,
-          stagingId: body.stagingId,
-          taskRepo: body.taskRepo,
-          taskSlug: body.taskSlug,
-          overwriteTask: body.overwriteTask,
-          suiteName: body.suiteName,
-          workType: body.workType,
-          margin: body.margin,
-          proofId: body.proofId,
-          coversSkills: body.coversSkills,
-          coversMcpServers: body.coversMcpServers,
-          coversHarnesses: body.coversHarnesses,
-          note: body.note,
-        });
+        const prepared = Array.isArray(body.tasks)
+          ? await prepareDraftBenchmarkTaskBatch({
+              catalog: env.catalog,
+              target: env.target,
+              kitFolder: env.kitFolder,
+              apiCall: oboApiCall,
+              runSql: oboRunSql,
+              stagedTaskStore,
+              callerUserId: oboUser,
+              changeId: body.changeId,
+              tasks: body.tasks,
+              note: body.note,
+            })
+          : await prepareDraftBenchmarkTask({
+              catalog: env.catalog,
+              target: env.target,
+              kitFolder: env.kitFolder,
+              apiCall: oboApiCall,
+              runSql: oboRunSql,
+              stagedTaskStore,
+              callerUserId: oboUser,
+              changeId: body.changeId,
+              stagingId: body.stagingId,
+              taskRepo: body.taskRepo,
+              taskSlug: body.taskSlug,
+              overwriteTask: body.overwriteTask,
+              suiteName: body.suiteName,
+              workType: body.workType,
+              margin: body.margin,
+              marginRationale: body.marginRationale,
+              proofId: body.proofId,
+              coversSkills: body.coversSkills,
+              coversMcpServers: body.coversMcpServers,
+              coversHarnesses: body.coversHarnesses,
+              note: body.note,
+            });
         return draftConfirmStore.signDraftProposal({
           userId,
           sessionId: QUICK_UI_SESSION_ID,
@@ -6190,6 +6721,7 @@ export function registerDraftRoutes(
             mode: 'import_task',
             taskRepo: prepared.taskRepo,
             taskSlug: prepared.taskSlug,
+            ...(prepared.batchTaskCount ? { batchTaskCount: prepared.batchTaskCount } : {}),
             ...(prepared.suiteName ? { suiteName: prepared.suiteName } : {}),
             ...(prepared.proofId ? { proofId: prepared.proofId } : {}),
             ...(prepared.note ? { note: prepared.note } : {}),
@@ -6572,25 +7104,44 @@ export function registerDraftRoutes(
         launched = await launcher.launchDraftBenchmarkTask(req, asUser, checked.value);
         try {
           const parsedEdits = JSON.parse(checked.value.editsJson) as Json;
-          if (
-            isObj(parsedEdits) &&
-            parsedEdits.mode === 'import_task' &&
-            typeof parsedEdits.staging_user_hash === 'string' &&
-            typeof parsedEdits.staging_id === 'string' &&
-            isObj(parsedEdits.files_manifest)
-          ) {
-            stagedTaskStore.registerRunCleanup({
-              runId: String(launched.runId),
-              stagingId: parsedEdits.staging_id,
-              userId,
-              stagingUserHash: parsedEdits.staging_user_hash,
-              catalog: env.catalog,
-              files: Object.keys(parsedEdits.files_manifest).map((relPath) => ({
-                relPath,
-                bytes: 0,
-                sha256: '',
-              })),
-            });
+          if (isObj(parsedEdits) && parsedEdits.mode === 'import_task') {
+            if (Array.isArray(parsedEdits.tasks)) {
+              const topUh = typeof parsedEdits.staging_user_hash === 'string' ? parsedEdits.staging_user_hash : '';
+              for (const rawItem of parsedEdits.tasks) {
+                if (!isObj(rawItem) || typeof rawItem.staging_id !== 'string') continue;
+                const itemUh =
+                  typeof rawItem.staging_user_hash === 'string' && rawItem.staging_user_hash
+                    ? rawItem.staging_user_hash
+                    : topUh;
+                if (!itemUh) continue;
+                const relPaths = isObj(rawItem.files_manifest) ? Object.keys(rawItem.files_manifest) : [];
+                stagedTaskStore.registerRunCleanup({
+                  runId: String(launched.runId),
+                  stagingId: rawItem.staging_id,
+                  userId,
+                  stagingUserHash: itemUh,
+                  catalog: env.catalog,
+                  files: relPaths.map((relPath) => ({ relPath, bytes: 0, sha256: '' })),
+                });
+              }
+            } else if (
+              typeof parsedEdits.staging_user_hash === 'string' &&
+              typeof parsedEdits.staging_id === 'string' &&
+              isObj(parsedEdits.files_manifest)
+            ) {
+              stagedTaskStore.registerRunCleanup({
+                runId: String(launched.runId),
+                stagingId: parsedEdits.staging_id,
+                userId,
+                stagingUserHash: parsedEdits.staging_user_hash,
+                catalog: env.catalog,
+                files: Object.keys(parsedEdits.files_manifest).map((relPath) => ({
+                  relPath,
+                  bytes: 0,
+                  sha256: '',
+                })),
+              });
+            }
           }
         } catch {
           // Best-effort memory cleanup registration only (cap-draft-change cleans volume in finally).
