@@ -14,6 +14,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from test_deploy import CI, HOST, KIT_FOLDER, RECORD_AT, Client, Workspace, deploy_run, real_terraform, record
 import test_deploy_change
@@ -105,7 +106,7 @@ def an_install_with_an_overlay(kit, tmp_path):
     return config, digest, tree, workspace
 
 
-def drafted(kit, name, digest, tree, edits):
+def drafted(kit, name, digest, tree, edits, *, base_release: str | None = None):
     """A change set on the applied tree `tree` (digest), by `edits` (path -> bytes, or None to delete), at the drafts' path."""
     changes, folder = kit["changes"], draft(kit, name)
     new, files = dict(tree), []
@@ -118,7 +119,7 @@ def drafted(kit, name, digest, tree, edits):
         (folder / "files" / path).parent.mkdir(parents=True, exist_ok=True)
         (folder / "files" / path).write_bytes(data)
         new[path] = ("100644", data)
-    body = {"format": 1, "id": name, "env": ENV, "base": {"release": kit["anchor"], "inputs": digest},
+    body = {"format": 1, "id": name, "env": ENV, "base": {"release": base_release or kit["anchor"], "inputs": digest},
             "tree": {"release": kit["anchor"], "inputs": changes.digest(new)}, "files": files}
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "change.json").write_text(json.dumps(body))
@@ -143,16 +144,24 @@ def planned_ok(kit, tools, tmp_path, config, workspace, runner, *args):
 CLIENT = {f"config/{ENV}/client.json": b"{}\n\n"}
 
 
+def upgraded_overlay(kit, *services: str) -> bytes:
+    """Expected staged bytes after cap-deploy upgrades a 2-entry legacy overlay with the cap-trial SP entry."""
+    doc = yaml.safe_load(overlay(*services).decode("utf-8"))
+    rendered, _ = kit["deploy"].model_services_overlay.ensure_trial_rate_limit(doc, ENV)
+    assert rendered is not None
+    return rendered.encode("utf-8")
+
+
 # ---- the install with an overlay ----
 
 @needs_terraform
 def test_a_plain_plan_of_the_install_with_an_overlay_passes(kit_changes, tools, tmp_path):
-    """The control: no change, so main puts the whole applied tree (the overlay too) before the first checked read of the values. The
-    first read only locates the catalog and kit folder (nothing is checked on it)."""
+    """The control: no change, so main puts the whole applied tree (the overlay too, upgraded with cap-trial rate limit)
+    before the first checked read of the values. The first read only locates the catalog and kit folder."""
     kit = kit_changes
     config, _, _, workspace = an_install_with_an_overlay(kit, tmp_path)
     runner = planned_ok(kit, tools, tmp_path, config, workspace, RealModule(prod_values(kit["commit"])))
-    assert runner.overlay_seen == [None, overlay(OPUS)]
+    assert runner.overlay_seen == [None, upgraded_overlay(kit, OPUS)]
 
 
 @needs_terraform
@@ -162,7 +171,8 @@ def test_a_change_plan_of_the_install_with_an_overlay_is_not_refused_before_the_
     config, digest, tree, workspace = an_install_with_an_overlay(kit, tmp_path)
     folder = drafted(kit, "chg", digest, tree, CLIENT)
     runner = planned_ok(kit, tools, tmp_path, config, workspace, RealModule(prod_values(kit["commit"])), "--change", str(folder))
-    assert runner.overlay_seen == [None, overlay(OPUS), overlay(OPUS)]  # located; the installed values, checked; the change's tree
+    # located; installed values (rest=False raw); change's tree (rest=True upgraded with cap-trial rate limit)
+    assert runner.overlay_seen == [None, overlay(OPUS), upgraded_overlay(kit, OPUS)]
     [change] = steps(capsys.readouterr().out, "change")
     assert change["id"] == "chg" and not change["problems"]
 
@@ -174,7 +184,7 @@ def test_the_jobs_change_id_form_is_the_same(kit_changes, tools, tmp_path, capsy
     config, digest, tree, workspace = an_install_with_an_overlay(kit, tmp_path)
     drafted(kit, "chg", digest, tree, CLIENT)
     runner = planned_ok(kit, tools, tmp_path, config, workspace, RealModule(prod_values(kit["commit"])), "--change-id", "chg")
-    assert runner.overlay_seen == [None, overlay(OPUS), overlay(OPUS)]
+    assert runner.overlay_seen == [None, overlay(OPUS), upgraded_overlay(kit, OPUS)]
     assert [s["id"] for s in steps(capsys.readouterr().out, "change")] == ["chg"]
 
 
@@ -194,7 +204,7 @@ def test_a_change_that_edits_the_overlay_plans_with_the_edit(kit_changes, tools,
     config, digest, tree, workspace = an_install_with_an_overlay(kit, tmp_path)
     folder = drafted(kit, "edit", digest, tree, {OVERLAY: overlay(OPUS_EDITED)})
     runner = planned_ok(kit, tools, tmp_path, config, workspace, RealModule(prod_values(kit["commit"])), "--change", str(folder))
-    assert runner.overlay_seen == [None, overlay(OPUS), overlay(OPUS_EDITED)]
+    assert runner.overlay_seen == [None, overlay(OPUS), upgraded_overlay(kit, OPUS_EDITED)]
 
 
 @needs_terraform
@@ -207,7 +217,54 @@ def test_a_second_add_on_an_install_that_has_an_overlay(kit_changes, tools, tmp_
             CONFIG_PATH: config_naming("coding_opus", "coding_sonnet_x")}
     folder = drafted(kit, "second", digest, tree, both)
     runner = planned_ok(kit, tools, tmp_path, config, workspace, RealModule(prod_values(kit["commit"])), "--change", str(folder))
-    assert runner.overlay_seen == [None, overlay(OPUS), overlay(OPUS, SECOND)]
+    assert runner.overlay_seen == [None, overlay(OPUS), upgraded_overlay(kit, OPUS, SECOND)]
+
+
+@needs_terraform
+def test_upgrade_change_migrates_legacy_two_entry_overlay_with_trial_rate_limit_idempotently(kit_changes, tools, tmp_path, capsys):
+    """Verifier MUST on next5: a zero-file release upgrade over a legacy 2-entry prod overlay (coding_opus + coding_sonnet_eval)
+    injects `${var.trial_requests_per_minute}` for `${var.trial_application_id}` into every coding overlay service without
+    requiring a dummy add_model_service, and is idempotent on already-migrated 3-entry overlays."""
+    old_release = "1" * 64
+    kit = kit_changes
+    sonnet_eval = service("coding_sonnet_eval", "claude-sonnet-5-5")
+    legacy_two = overlay(OPUS, sonnet_eval)
+    config = applied(tmp_path / "inst1", kit_yaml(kit, "coding_opus", "coding_sonnet_eval").decode())
+    (config / "coding-agent-config.json").write_text(config_naming("coding_opus", "coding_sonnet_eval").decode())
+    digest, tree = applied_folder(kit, config, {OVERLAY: legacy_two})
+    workspace = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", release=old_release, inputs_digest=digest)})
+
+    # Zero-file release upgrade change set (exact shape of a release upgrade `up-*` from old_release -> kit["anchor"])
+    drafted(kit, "up-next5", digest, tree, {}, base_release=old_release)
+    (tmp_path / "run1").mkdir()
+    runner = planned_ok(kit, tools, tmp_path / "run1", config, workspace, RealModule(prod_values(kit["commit"])), "--change-id", "up-next5")
+    out1 = capsys.readouterr().out
+    upgraded_seen = runner.overlay_seen[-1]
+    assert upgraded_seen is not None
+    parsed = yaml.safe_load(upgraded_seen.decode("utf-8"))
+    for svc_name in ("coding_opus", "coding_sonnet_eval"):
+        rls = parsed["targets"]["kit"]["resources"]["model_services"][svc_name]["config"]["rate_limits"]
+        assert len(rls) == 3
+        assert rls[2] == {
+            "key": "RATE_LIMIT_KEY_SERVICE_PRINCIPAL",
+            "principal": "${var.trial_application_id}",
+            "renewal_period": "RATE_LIMIT_RENEWAL_PERIOD_MINUTE",
+            "requests": "${var.trial_requests_per_minute}",
+        }
+    [mig_step] = steps(out1, "overlay_trial_rate_limit")
+    assert mig_step["services"] == ["coding_opus", "coding_sonnet_eval"]
+
+    # Idempotency: an install whose overlay already carries the 3rd cap-trial entry produces byte-identical output and zero migration event
+    config2 = applied(tmp_path / "inst2", kit_yaml(kit, "coding_opus", "coding_sonnet_eval").decode())
+    (config2 / "coding-agent-config.json").write_text(config_naming("coding_opus", "coding_sonnet_eval").decode())
+    digest2, tree2 = applied_folder(kit, config2, {OVERLAY: upgraded_seen})
+    workspace2 = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", release=old_release, inputs_digest=digest2)})
+    drafted(kit, "up-next5-again", digest2, tree2, {}, base_release=old_release)
+    (tmp_path / "run2").mkdir()
+    runner2 = planned_ok(kit, tools, tmp_path / "run2", config2, workspace2, RealModule(prod_values(kit["commit"])), "--change-id", "up-next5-again")
+    out2 = capsys.readouterr().out
+    assert runner2.overlay_seen[-1] == upgraded_seen
+    assert steps(out2, "overlay_trial_rate_limit") == []
 
 
 # ---- the staging itself ----

@@ -4,11 +4,19 @@ Python 3.10 standard-library only (shipped in `cap_kit_ops` wheel and verified r
 """
 from __future__ import annotations
 
+import copy
 import json
 import re
 from typing import Any
 
 BASE_SERVICES = frozenset({"coding_default", "coding_fast", "coding_codex", "cap_assistant", "cap_judge"})
+NON_CODING_SERVICES = frozenset({"cap_assistant", "cap_judge"})
+TRIAL_RATE_LIMIT_ENTRY: dict[str, Any] = {
+    "key": "RATE_LIMIT_KEY_SERVICE_PRINCIPAL",
+    "principal": "${var.trial_application_id}",
+    "renewal_period": "RATE_LIMIT_RENEWAL_PERIOD_MINUTE",
+    "requests": "${var.trial_requests_per_minute}",
+}
 SERVICE_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,62}$")
 DEST_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 SYSTEM_AI_MODEL_RE = re.compile(r"^system\.ai\.[a-zA-Z0-9._-]+$")
@@ -451,31 +459,29 @@ def render_model_services_overlay(env: str, services: dict[str, dict[str, Any]])
                 ]
             }
 
+        rate_limits: list[dict[str, Any]] = [
+            {
+                "key": "RATE_LIMIT_KEY_USER_DEFAULT",
+                "renewal_period": "RATE_LIMIT_RENEWAL_PERIOD_MINUTE",
+                "requests": "${var.user_requests_per_minute}",
+            },
+            {
+                "key": "RATE_LIMIT_KEY_SERVICE_PRINCIPAL",
+                "principal": "${var.probe_application_id}",
+                "renewal_period": "RATE_LIMIT_RENEWAL_PERIOD_MINUTE",
+                "requests": "${var.probe_requests_per_minute}",
+            },
+        ]
+        if svc_key not in NON_CODING_SERVICES:
+            rate_limits.append(dict(TRIAL_RATE_LIMIT_ENTRY))
+
         svc_obj: dict[str, Any] = {
             "parent": EXPECTED_PARENT,
             "model_service_id": svc_key,
             "comment": comment_str,
             "config": {
                 "routing": routing,
-                "rate_limits": [
-                    {
-                        "key": "RATE_LIMIT_KEY_USER_DEFAULT",
-                        "renewal_period": "RATE_LIMIT_RENEWAL_PERIOD_MINUTE",
-                        "requests": "${var.user_requests_per_minute}",
-                    },
-                    {
-                        "key": "RATE_LIMIT_KEY_SERVICE_PRINCIPAL",
-                        "principal": "${var.probe_application_id}",
-                        "renewal_period": "RATE_LIMIT_RENEWAL_PERIOD_MINUTE",
-                        "requests": "${var.probe_requests_per_minute}",
-                    },
-                    {
-                        "key": "RATE_LIMIT_KEY_SERVICE_PRINCIPAL",
-                        "principal": "${var.trial_application_id}",
-                        "renewal_period": "RATE_LIMIT_RENEWAL_PERIOD_MINUTE",
-                        "requests": "${var.trial_requests_per_minute}",
-                    },
-                ],
+                "rate_limits": rate_limits,
             },
         }
         lifecycle = spec.get("lifecycle")
@@ -496,3 +502,48 @@ def render_model_services_overlay(env: str, services: dict[str, dict[str, Any]])
     if problems:
         raise ValueError("; ".join(problems))
     return "\n".join(_render_plain_yaml(doc)) + "\n"
+
+
+def overlay_rel_path(env: str) -> str:
+    """Canonical repo-relative path for `<env>`'s model_services overlay."""
+    return f"bundles/core/resources/model_services_{env}.yml"
+
+
+def _has_trial_rate_limit(rate_limits: Any) -> bool:
+    if not isinstance(rate_limits, list):
+        return False
+    return any(
+        isinstance(entry, dict)
+        and entry.get("key") == "RATE_LIMIT_KEY_SERVICE_PRINCIPAL"
+        and entry.get("principal") == "${var.trial_application_id}"
+        for entry in rate_limits
+    )
+
+
+def ensure_trial_rate_limit(doc: Any, env: str) -> tuple[str | None, list[str]]:
+    """Upgrade a valid legacy `model_services_<env>.yml` overlay doc so every non-assistant, non-judge
+    coding service carries the `cap-trial` SP rate-limit entry (`${var.trial_requests_per_minute}`), idempotently.
+
+    Returns `(rendered_plain_yaml, upgraded_service_keys)` when at least one service gained the entry,
+    or `(None, [])` when every eligible service already has a `${var.trial_application_id}` entry (or when
+    `doc` is invalid, leaving refusal to `check_overlay`).
+    """
+    if check_overlay(doc, env):
+        return None, []
+    upgraded_doc = copy.deepcopy(doc)
+    svcs = upgraded_doc["targets"]["kit"]["resources"]["model_services"]
+    upgraded: list[str] = []
+    for svc_key in sorted(svcs):
+        if svc_key in NON_CODING_SERVICES:
+            continue
+        rate_limits = svcs[svc_key]["config"]["rate_limits"]
+        if _has_trial_rate_limit(rate_limits):
+            continue
+        rate_limits.append(dict(TRIAL_RATE_LIMIT_ENTRY))
+        upgraded.append(svc_key)
+    if not upgraded:
+        return None, []
+    problems = check_overlay(upgraded_doc, env)
+    if problems:
+        raise ValueError("; ".join(problems))
+    return "\n".join(_render_plain_yaml(upgraded_doc)) + "\n", upgraded
