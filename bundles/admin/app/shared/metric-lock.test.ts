@@ -9,6 +9,7 @@ import {
   canonicalMetricSpecSha256,
   evaluateLockedMetricChanges,
   evaluateSuiteMetricLock,
+  formatPythonFloatJson,
   parseAcceptedYamlEntries,
   parseMetricsJsonDeclarations,
   removeRunIdsFromAcceptedYaml,
@@ -40,6 +41,18 @@ describe('shared/metric-lock', () => {
         spec: { kind: 'continuous', direction: 'lower_is_better', range_min: 0, range_max: 25, unit: 'USD' },
       },
       { name: 'temp_c', spec: { kind: 'side', direction: 'lower_is_better', range: [-10, 100], unit: '°C' } },
+      { name: 'tiny_err', spec: { kind: 'continuous', direction: 'lower_is_better', range: [1e-7, 1e-5], unit: null } },
+      { name: 'huge_16', spec: { kind: 'continuous', direction: 'higher_is_better', range: [0, 1e16], unit: null } },
+      { name: 'huge_17', spec: { kind: 'continuous', direction: 'higher_is_better', range: [0, 1e17], unit: null } },
+      { name: 'neg_sci', spec: { kind: 'side', direction: 'higher_is_better', range: [-1e16, -1e-5], unit: 'u' } },
+      {
+        name: 'boundary_fixed',
+        spec: { kind: 'side', direction: 'higher_is_better', range: [1e-4, 1e15], unit: null },
+      },
+      {
+        name: 'extreme_sci',
+        spec: { kind: 'continuous', direction: 'higher_is_better', range: [1e-100, 1e100], unit: null },
+      },
     ];
 
     const pyBin = findPythonBin();
@@ -73,6 +86,26 @@ print(json.dumps(out))`,
     const pyHashes = JSON.parse(pyOut.trim()) as string[];
     for (let i = 0; i < cases.length; i++) {
       expect(canonicalMetricSpecSha256(cases[i].name, cases[i].spec)).toBe(pyHashes[i]);
+    }
+
+    // Also pin formatPythonFloatJson directly against Python json.dumps(float(v)) across threshold boundaries
+    const floatSamples = [
+      0, 1, -1, 1.5, 1e-4, 9.9999e-5, 1e-5, 1.23e-5, 1e-6, 1e-7, 1e-100, 1e15, 1e16, 1.23e16, 1e17, 1e20, 1e21, 1e100,
+      -1e-5, -1e16,
+    ];
+    const pyFloats = JSON.parse(
+      execFileSync(
+        pyBin,
+        [
+          '-c',
+          'import json, sys; print(json.dumps([json.dumps(float(v)) for v in json.loads(sys.argv[1])]))',
+          JSON.stringify(floatSamples),
+        ],
+        { encoding: 'utf8' }
+      ).trim()
+    ) as string[];
+    for (let i = 0; i < floatSamples.length; i++) {
+      expect(formatPythonFloatJson(floatSamples[i])).toBe(pyFloats[i]);
     }
   });
 
@@ -186,5 +219,27 @@ print(json.dumps(out))`,
     const removedAll = removeRunIdsFromAcceptedYaml(yaml, new Set(['job-1001', 'job-1002']));
     expect(removedAll.remainingCount).toBe(0);
     expect(removedAll.updatedYaml).toBe('[]\n');
+
+    // SHOULD 1: `#` inside quoted scalars (e.g. `reason: "Release Y baseline — fix #123"`) is preserved intact
+    const yamlWithHash = [
+      '- run_id: "job-1001"',
+      '  accepted_on: "2026-12-08"',
+      '  reason: "Draft baseline for suite A" # trailing comment',
+      '- run_id: "job-9999"',
+      '  accepted_on: "2026-12-09"',
+      '  reason: "Release Y baseline — fix #123"',
+      '  by: "admin@example.com"',
+      '',
+    ].join('\n');
+    const parsedHash = parseAcceptedYamlEntries(yamlWithHash);
+    expect(parsedHash[0]?.reason).toBe('Draft baseline for suite A');
+    expect(parsedHash[1]?.reason).toBe('Release Y baseline — fix #123');
+
+    const keptHash = removeRunIdsFromAcceptedYaml(yamlWithHash, new Set(['job-1001']));
+    expect(keptHash.removedRunIds).toEqual(['job-1001']);
+    expect(keptHash.remainingCount).toBe(1);
+    expect(keptHash.updatedYaml).toContain('reason: "Release Y baseline — fix #123"');
+    expect(keptHash.updatedYaml).toContain('by: "admin@example.com"');
+    expect(parseAcceptedYamlEntries(keptHash.updatedYaml)[0]?.reason).toBe('Release Y baseline — fix #123');
   });
 });

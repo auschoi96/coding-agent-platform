@@ -222,14 +222,50 @@ export function normalizeMetricDeclaration(
   };
 }
 
-/** Matches Python's `json.dumps(float(v))` for finite numbers (e.g. `0` -> `"0.0"`, `1.5` -> `"1.5"`). */
-function formatPythonFloatJson(value: number): string {
+/**
+ * Matches Python 3's `json.dumps(float(v))` (CPython shortest round-trip repr) for all finite numbers:
+ * - switches to scientific notation (`e+NN` / `e-NN`, 2-digit zero-padded exponent) when `0 < |v| < 1e-4` or `|v| >= 1e16`;
+ * - appends `.0` to fixed-point integers (`0` -> `"0.0"`, `1000` -> `"1000.0"`).
+ */
+export function formatPythonFloatJson(value: number): string {
   const normalized = Object.is(value, -0) ? 0 : value;
-  const s = JSON.stringify(normalized);
-  if (!s.includes('.') && !s.includes('e') && !s.includes('E')) {
-    return `${s}.0`;
+  const abs = Math.abs(normalized);
+  if (abs === 0) return '0.0';
+
+  const sign = normalized < 0 ? '-' : '';
+  const absStr = String(abs);
+
+  if (abs < 1e-4 || abs >= 1e16) {
+    let digits: string;
+    let exp: number;
+    const eIdx = absStr.search(/[eE]/);
+    if (eIdx !== -1) {
+      const mant = absStr.slice(0, eIdx);
+      const baseExp = Number.parseInt(absStr.slice(eIdx + 1), 10);
+      const dotIdx = mant.indexOf('.');
+      const rawDigits = dotIdx === -1 ? mant : mant.slice(0, dotIdx) + mant.slice(dotIdx + 1);
+      const firstNonZero = rawDigits.search(/[1-9]/);
+      const intLen = dotIdx === -1 ? mant.length : dotIdx;
+      digits = rawDigits.slice(firstNonZero).replace(/0+$/, '');
+      exp = baseExp + (intLen - 1 - firstNonZero);
+    } else {
+      const dotIdx = absStr.indexOf('.');
+      const rawDigits = dotIdx === -1 ? absStr : absStr.slice(0, dotIdx) + absStr.slice(dotIdx + 1);
+      const firstNonZero = rawDigits.search(/[1-9]/);
+      const intLen = dotIdx === -1 ? absStr.length : dotIdx;
+      digits = rawDigits.slice(firstNonZero).replace(/0+$/, '');
+      exp = intLen - 1 - firstNonZero;
+    }
+    const mantissa = digits.length === 1 ? digits : `${digits[0]}.${digits.slice(1)}`;
+    const expSign = exp >= 0 ? '+' : '-';
+    const expMag = String(Math.abs(exp)).padStart(2, '0');
+    return `${sign}${mantissa}e${expSign}${expMag}`;
   }
-  return s;
+
+  if (!absStr.includes('.')) {
+    return `${sign}${absStr}.0`;
+  }
+  return `${sign}${absStr}`;
 }
 
 /**
@@ -434,8 +470,44 @@ export interface AcceptedYamlEntry {
 }
 
 /**
+ * Strip an inline YAML `# ...` comment ONLY when `#` occurs at column 0 or after whitespace OUTSIDE quotes.
+ */
+function stripYamlInlineComment(rawLine: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < rawLine.length; i++) {
+    const ch = rawLine[i];
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < rawLine.length) {
+        i += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'" && rawLine[i + 1] === "'") {
+        i += 1;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '#' && (i === 0 || /\s/.test(rawLine[i - 1]))) {
+      return rawLine.slice(0, i);
+    }
+  }
+  return rawLine;
+}
+
+/**
  * Parse plain-YAML `accepted.yaml` (list of `{ run_id, accepted_on, reason, by? }`).
  * Handles both `- run_id: ...` block list entries and empty `[]`.
+ * Quote-aware: `#` inside quoted scalars (e.g. `reason: "Release Y — fix #123"`) is preserved intact.
  */
 export function parseAcceptedYamlEntries(rawText: string): AcceptedYamlEntry[] {
   const trimmed = rawText.trim();
@@ -445,8 +517,8 @@ export function parseAcceptedYamlEntries(rawText: string): AcceptedYamlEntry[] {
   let current: Record<string, string> | null = null;
 
   for (const rawLine of rawText.split(/\r?\n/)) {
-    const line = rawLine.replace(/\s+#.*$/, '');
-    if (!line.trim() || line.trim().startsWith('#')) continue;
+    const line = stripYamlInlineComment(rawLine);
+    if (!line.trim()) continue;
 
     const itemMatch = /^\s*-\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/.exec(line);
     if (itemMatch) {
@@ -477,46 +549,77 @@ export function parseAcceptedYamlEntries(rawText: string): AcceptedYamlEntry[] {
 
 function unquoteYamlScalar(raw: string): string {
   const s = raw.trim();
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-    return s.slice(1, -1).replace(/\\"/g, '"').replace(/''/g, "'");
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    try {
+      const parsed: unknown = JSON.parse(s);
+      if (typeof parsed === 'string') return parsed;
+    } catch {
+      // Fallback if non-JSON double-quoted escape
+    }
+    return s.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  }
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return s.slice(1, -1).replace(/''/g, "'");
   }
   return s;
 }
 
-function quoteYamlScalar(value: string): string {
-  return JSON.stringify(value);
-}
-
 /**
- * Remove ONLY the specified `runIdsToRemove` from `accepted.yaml`, preserving all other entries in plain YAML.
+ * Remove ONLY the specified `runIdsToRemove` from `accepted.yaml`, preserving all other entries verbatim
+ * (so comments, `note`/`reason` with `#` inside quotes, and all fields of other suites stay untouched).
  */
 export function removeRunIdsFromAcceptedYaml(
   rawText: string,
   runIdsToRemove: ReadonlySet<string>
 ): { updatedYaml: string; removedRunIds: string[]; remainingCount: number } {
-  const entries = parseAcceptedYamlEntries(rawText);
-  const kept: AcceptedYamlEntry[] = [];
-  const removedRunIds: string[] = [];
-  for (const entry of entries) {
-    if (runIdsToRemove.has(entry.run_id)) {
-      removedRunIds.push(entry.run_id);
-    } else {
-      kept.push(entry);
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed === '[]') {
+    return { updatedYaml: '[]\n', removedRunIds: [], remainingCount: 0 };
+  }
+
+  interface RawYamlBlock {
+    runId: string | null;
+    lines: string[];
+  }
+  const blocks: RawYamlBlock[] = [];
+  let current: RawYamlBlock | null = null;
+
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    const stripped = stripYamlInlineComment(rawLine);
+    const itemMatch = /^\s*-\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/.exec(stripped);
+    if (itemMatch) {
+      if (current) blocks.push(current);
+      const runId = itemMatch[1] === 'run_id' ? unquoteYamlScalar(itemMatch[2]) : null;
+      current = { runId, lines: [rawLine] };
+      continue;
+    }
+    if (current) {
+      const kvMatch = /^\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$/.exec(stripped);
+      if (kvMatch && kvMatch[1] === 'run_id') {
+        current.runId = unquoteYamlScalar(kvMatch[2]);
+      }
+      if (rawLine.trim() !== '') {
+        current.lines.push(rawLine);
+      }
     }
   }
-  if (kept.length === 0) {
+  if (current) blocks.push(current);
+
+  const keptBlocks: string[] = [];
+  const removedRunIds: string[] = [];
+  for (const b of blocks) {
+    if (b.runId && runIdsToRemove.has(b.runId)) {
+      removedRunIds.push(b.runId);
+    } else if (b.runId && b.runId.startsWith('job-')) {
+      keptBlocks.push(b.lines.join('\n'));
+    }
+  }
+  if (keptBlocks.length === 0) {
     return { updatedYaml: '[]\n', removedRunIds, remainingCount: 0 };
   }
-  const lines: string[] = [];
-  for (const e of kept) {
-    lines.push(`- run_id: ${quoteYamlScalar(e.run_id)}`);
-    if (e.accepted_on) lines.push(`  accepted_on: ${quoteYamlScalar(e.accepted_on)}`);
-    if (e.reason) lines.push(`  reason: ${quoteYamlScalar(e.reason)}`);
-    if (e.by) lines.push(`  by: ${quoteYamlScalar(e.by)}`);
-  }
   return {
-    updatedYaml: `${lines.join('\n')}\n`,
+    updatedYaml: `${keptBlocks.join('\n')}\n`,
     removedRunIds,
-    remainingCount: kept.length,
+    remainingCount: keptBlocks.length,
   };
 }

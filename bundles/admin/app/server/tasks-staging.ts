@@ -2031,22 +2031,38 @@ export function registerTaskStagingRoutes(
         }
 
         const acceptedRel = `evals/harbor/envs/${env.target}/accepted.yaml`;
-        let acceptedText = '';
-        if (listing.installInputsDigest && SHA256_RE.test(listing.installInputsDigest)) {
-          const acceptedVolPath = `/Volumes/${env.catalog}/cap_ops/installed/inputs/${listing.installInputsDigest}/${acceptedRel}`;
-          try {
-            const rows = await runSql('SELECT CAST(content AS STRING) FROM read_files(:path, format => "binaryFile")', {
-              path: acceptedVolPath,
-            });
-            acceptedText = typeof rows[0]?.[0] === 'string' ? rows[0][0] : '';
-          } catch {
-            acceptedText = '';
-          }
+        if (
+          !PLAIN_CATALOG_RE.test(env.catalog) ||
+          !ENV_NAME_RE.test(env.target) ||
+          !listing.installInputsDigest ||
+          !SHA256_RE.test(listing.installInputsDigest)
+        ) {
+          throw new TaskStagingRefused(
+            `cannot discard draft baseline for ${suiteName}: installed inputs digest or environment path could not be verified`,
+            502
+          );
+        }
+        const acceptedVolPath = `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${listing.installInputsDigest}/${acceptedRel}`;
+        const rows = await runSql('SELECT CAST(content AS STRING) FROM read_files(:path, format => "binaryFile")', {
+          path: acceptedVolPath,
+        });
+        const acceptedText = typeof rows[0]?.[0] === 'string' ? rows[0][0] : '';
+        if (!acceptedText.trim()) {
+          throw new TaskStagingRefused(
+            `cannot discard draft baseline for ${suiteName}: ${acceptedRel} at ${acceptedVolPath} could not be read or is empty`,
+            502
+          );
         }
         const removal = removeRunIdsFromAcceptedYaml(acceptedText, new Set(lock.acceptedBaselineRunIds));
+        if (removal.removedRunIds.length === 0) {
+          throw new TaskStagingRefused(
+            `cannot discard draft baseline for ${suiteName}: none of ${lock.acceptedBaselineRunIds.join(', ')} were found in ${acceptedRel}`,
+            409
+          );
+        }
         return {
           suiteName,
-          removedRunIds: removal.removedRunIds.length > 0 ? removal.removedRunIds : [...lock.acceptedBaselineRunIds],
+          removedRunIds: removal.removedRunIds,
           remainingCount: removal.remainingCount,
           updatedAcceptedYaml: removal.updatedYaml,
           draftBaselineChangeIds: lock.draftBaselineChangeIds,

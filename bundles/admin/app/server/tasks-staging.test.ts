@@ -2881,7 +2881,13 @@ describe('Advanced in-place staged task editing (GET /files + POST /edit)', () =
 });
 
 describe('suite metric lock & discard-draft-baseline (next5 Queue Item 7)', () => {
-  function makeLockFixture(opts: { gateRows: string[][]; approvalRows: string[][] | 'throw'; acceptedYaml: string }) {
+  function makeLockFixture(opts: {
+    gateRows: string[][];
+    approvalRows: string[][] | 'throw';
+    acceptedYaml: string;
+    failAcceptedRead?: 'not_found' | 'permission_denied' | 'empty';
+  }) {
+    const expectedAcceptedPath = `/Volumes/my_cat/cap_ops/inputs/prod/${'b'.repeat(64)}/evals/harbor/envs/prod/accepted.yaml`;
     const metricsJson = JSON.stringify({
       schema_version: 2,
       metrics: {
@@ -2902,6 +2908,9 @@ describe('suite metric lock & discard-draft-baseline (next5 Queue Item 7)', () =
     const apiCall = vi.fn(() => Promise.resolve({ content: fakeInstallJson }));
     const runSql = vi.fn((sql: string, params?: Record<string, string>) => {
       const target = `${params?.path ?? ''} ${sql}`;
+      if (target.includes('/cap_ops/installed/')) {
+        return Promise.reject(new Error('[UC_VOLUME_NOT_FOUND] Volume my_cat.cap_ops.installed does not exist'));
+      }
       if (target.includes('/kit.yaml')) {
         return Promise.resolve([
           ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
@@ -2913,7 +2922,21 @@ describe('suite metric lock & discard-draft-baseline (next5 Queue Item 7)', () =
         return Promise.resolve([['tasks:\n  - path: tasks/custom/task-a\n']]);
       if (target.includes('/task.toml')) return Promise.resolve([['[task]\nname = "custom/task-a"\n']]);
       if (target.includes('/metrics.json')) return Promise.resolve([[metricsJson]]);
-      if (target.includes('/accepted.yaml')) return Promise.resolve([[opts.acceptedYaml]]);
+      if (params?.path === expectedAcceptedPath) {
+        if (opts.failAcceptedRead === 'not_found') {
+          return Promise.reject(new Error('[UC_VOLUME_NOT_FOUND] accepted.yaml missing'));
+        }
+        if (opts.failAcceptedRead === 'permission_denied') {
+          return Promise.reject(new Error('PERMISSION_DENIED: missing READ_VOLUME on cap_ops.inputs'));
+        }
+        if (opts.failAcceptedRead === 'empty') {
+          return Promise.resolve([['']]);
+        }
+        return Promise.resolve([[opts.acceptedYaml]]);
+      }
+      if (sql.includes(`'${expectedAcceptedPath}'`)) {
+        return Promise.resolve([[opts.acceptedYaml]]);
+      }
       if (sql.includes('cap_evals.harbor_gate_results')) return Promise.resolve(opts.gateRows);
       if (sql.includes('cap_obs.change_approvals_v1')) {
         if (opts.approvalRows === 'throw') return Promise.reject(new Error('PERMISSION_DENIED on change_approvals_v1'));
@@ -3115,5 +3138,32 @@ describe('suite metric lock & discard-draft-baseline (next5 Queue Item 7)', () =
     );
     expect(resFail.status).toBe(409);
     expect((resFail.body as { error: string }).error).toContain('change_approvals_v1');
+
+    // 4) MUST 1: fail-closed when reading accepted.yaml fails (never return 200 with "[]" wiping other suites!)
+    for (const [mode, expectedStatus] of [
+      ['not_found', 502],
+      ['permission_denied', 403],
+      ['empty', 502],
+    ] as const) {
+      const fxReadFail = makeLockFixture({
+        gateRows: [['job-1001', 'envs/prod/suites/own-work.yaml']],
+        approvalRows: [],
+        acceptedYaml,
+        failAcceptedRead: mode,
+      });
+      const mReadFail = makeMockApp();
+      registerTaskStagingRoutes(mReadFail.app, async (_req, fn) => fn(), fxReadFail.env, {
+        oboApiCall: fxReadFail.apiCall,
+        oboRunSql: fxReadFail.runSql,
+      });
+      const resReadFail = await mReadFail.invoke(
+        'POST',
+        '/api/cc/benchmarks/suites/own-work/discard-draft-baseline',
+        {},
+        csrfHeaders
+      );
+      expect(resReadFail.status).toBe(expectedStatus);
+      expect((resReadFail.body as { updatedAcceptedYaml?: string }).updatedAcceptedYaml).toBeUndefined();
+    }
   });
 });
