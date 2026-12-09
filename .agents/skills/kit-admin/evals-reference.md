@@ -64,7 +64,12 @@ and the coding-agent config, so developers never get it.
 4. **Cost and time, before every run with a real agent.**
    - Preview cost (median and p75) and wall-clock time with `evals/harbor/cap_harbor/cost_preview.py` ("Cost preview" below), using
      exported `$KIT_CATALOG.cap_evals.harbor_trial_usage` rows and `evals/harbor/envs/$KIT_ENV/prices.yaml`. Codex evals are paused
-     (playbook section 7), so a night or after-change run is Claude Code only. When usage history has fewer than 3 valid non-fallback
+     (playbook section 7), so a night or after-change run is Claude Code only. Only switches inside the trial's own model service,
+     model requests with no service name, or calls to an undeclared other service (`labels['configured_aux_services']`) count as
+     fallback — when a run's auxiliary set is unknown or conflicting, any call to another model service counts as fallback (the older
+     all-destinations rule applies only when the own-service or other-service columns are absent). Authorized auxiliary calls (such as
+     Claude Code's small-fast model) stay counted in pass rate, while mixed-destination trials are left out of cost with a reason. When
+     usage history has fewer than 3 valid non-fallback
      trials for a model or `envs/$KIT_ENV/prices.yaml` lacks a price for its destination model, show **`unknown`** with the reason —
      never a guessed dollar figure and never the usage view's `est_list_cost` (which splits each day's bill by total tokens and can be
      off roughly five times either way for one run).
