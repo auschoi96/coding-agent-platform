@@ -132,10 +132,28 @@ def test_v2_schema_validation_and_fail_closed_rules():
     assert norm["rmsd_angstrom"]["range"] == [0.0, 20.0]
     assert norm["rmsd_angstrom"]["direction"] == "lower_is_better"
     assert norm["rmsd_angstrom"]["source"] == "collector"
+    assert norm["rmsd_angstrom"]["provenance"] == "in-container"
+    assert validated["metrics"]["rmsd_angstrom"]["provenance"] == "in-container"
     assert norm["valid_backbone"]["kind"] == "gating"
+    assert norm["valid_backbone"]["provenance"] is None
     assert norm["style_notes"]["kind"] == "side"
 
-    # Fail-closed rejections: bad version, inverted range, bool range, unknown kind/dir, collector+tests, bad threshold
+    # Explicit unknown-key refusal on v2 entry in benchmark_metrics (kills V7)
+    with pytest.raises(ValueError, match="unknown key"):
+        benchmark_metrics.validate_metrics_doc(
+            {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "continuous", "source": "collector", "extra_field": 123}}},
+            expected,
+        )
+
+    # Explicit refusal of kind='gating' with source='collector' until A1b lands (with or without gating_threshold)
+    for bad_gating_collector in (
+        {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "gating", "source": "collector"}}},
+        {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "gating", "source": "collector", "gating_threshold": 0.9}}},
+    ):
+        with pytest.raises(ValueError, match="kind='gating' with source='collector' is refused"):
+            benchmark_metrics.validate_metrics_doc(bad_gating_collector, expected)
+
+    # Fail-closed rejections: bad version, inverted range, bool range, unknown kind/dir, collector+tests, bad provenance, bad unit
     bad_docs = [
         {"schema_version": 3, "metrics": doc["metrics"]},
         {"schema_version": True, "metrics": doc["metrics"]},
@@ -147,7 +165,9 @@ def test_v2_schema_validation_and_fail_closed_rules():
         {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "continuous", "range": [0.0, 20.0], "tests": [expected[0]]}}},
         {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "continuous", "source": "collector", "tests": [expected[0]]}}},
         {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "side", "source": "collector", "gating_threshold": 0.5}}},
-        {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "gating", "source": "collector", "range": [0.0, 20.0], "gating_threshold": 25.0}}},
+        {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "continuous", "source": "collector", "provenance": "parent-process"}}},
+        {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "gating", "tests": [expected[0]], "provenance": "in-container"}}},
+        {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "continuous", "source": "collector", "unit": "u" * 17}}},
     ]
     for bad in bad_docs:
         with pytest.raises(ValueError):
@@ -216,14 +236,24 @@ def test_structure_prediction_toy_task_gating_side_and_generality_variations(tmp
     )
     assert rew_oor == {"reward": 0, "integrity": 1}, out_oor
 
-    # 5. M17 variation: flipped direction + gating_threshold (lower_is_better <= 3.0 vs higher_is_better >= 15.0)
-    doc_low_thr = _toy_structure_prediction_metrics(rmsd_kind="gating", rmsd_direction="lower_is_better", rmsd_threshold=3.0)
-    assert _run_verify_scorer(tmp_path, outcomes=all_pass, expected=expected, metrics_doc=doc_low_thr, collector_values={"rmsd_angstrom": 2.9, "tm_score": 0.8})[0]["reward"] == 1
-    assert _run_verify_scorer(tmp_path, outcomes=all_pass, expected=expected, metrics_doc=doc_low_thr, collector_values={"rmsd_angstrom": 3.1, "tm_score": 0.8})[0]["reward"] == 0
+    # 5. Pre-A1b safety rule: verify.sh refuses kind='gating' with source='collector' fail-closed;
+    #    side and continuous collector metrics carry provenance='in-container' in metric-provenance.json.
+    doc_gating_collector = _toy_structure_prediction_metrics(rmsd_kind="gating", rmsd_direction="lower_is_better", rmsd_threshold=3.0)
+    rew_gc, out_gc = _run_verify_scorer(
+        tmp_path, outcomes=all_pass, expected=expected, metrics_doc=doc_gating_collector, collector_values={"rmsd_angstrom": 2.9, "tm_score": 0.8}
+    )
+    assert rew_gc == {"reward": 0, "integrity": 1}, out_gc
+    assert "kind='gating' with source='collector' is refused" in out_gc
 
-    doc_hi_thr = _toy_structure_prediction_metrics(rmsd_kind="gating", rmsd_direction="higher_is_better", rmsd_threshold=15.0)
-    assert _run_verify_scorer(tmp_path, outcomes=all_pass, expected=expected, metrics_doc=doc_hi_thr, collector_values={"rmsd_angstrom": 15.5, "tm_score": 0.8})[0]["reward"] == 1
-    assert _run_verify_scorer(tmp_path, outcomes=all_pass, expected=expected, metrics_doc=doc_hi_thr, collector_values={"rmsd_angstrom": 14.5, "tm_score": 0.8})[0]["reward"] == 0
+    doc_side_collector = _toy_structure_prediction_metrics(rmsd_kind="side", rmsd_direction="lower_is_better")
+    rew_sc, out_sc = _run_verify_scorer(
+        tmp_path, outcomes=all_pass, expected=expected, metrics_doc=doc_side_collector, collector_values={"rmsd_angstrom": 2.9, "tm_score": 0.8}
+    )
+    assert rew_sc["reward"] == 1 and rew_sc["metric.rmsd_angstrom"] == 2.9
+    prov_file = tmp_path / "metric-provenance.json"
+    assert prov_file.is_file()
+    assert json.loads(prov_file.read_text(encoding="utf-8")) == {"rmsd_angstrom": "in-container", "tm_score": "in-container"}
+    assert "provenance=in-container" in out_sc
 
     # 6. M17 variation: ZERO hard gates (no kind='gating' metric at all) -> no crash, clean reward=1
     exp_no_gate = [
@@ -470,3 +500,255 @@ def test_prove_three_point_directional_metric_check():
     )
     assert not ok_tie
     assert any("no declared non-side metric separated" in e for e in errs_tie), errs_tie
+
+
+def test_continuous_test_metric_does_not_gate_binary_reward(tmp_path):
+    """Pin A1a rule (kills V1): tests belonging only to kind='continuous' (or 'side') metrics do NOT gate binary reward;
+    tests owned by kind='gating' (even if also referenced by a continuous metric) DO gate binary reward."""
+    expected = [
+        "toy_verify.test_mod.Suite.test_gate_core",
+        "toy_verify.test_mod.Suite.test_cont_a",
+        "toy_verify.test_mod.Suite.test_cont_b",
+        "toy_verify.test_mod.Suite.test_side_note",
+    ]
+    doc = {
+        "schema_version": 2,
+        "metrics": {
+            "core_gate": {"description": "must pass", "kind": "gating", "tests": [expected[0]]},
+            "cont_quality": {"description": "continuous pass fraction", "kind": "continuous", "tests": [expected[1], expected[2]]},
+            "style_side": {"description": "report-only side", "kind": "side", "tests": [expected[3]]},
+        },
+    }
+    # 1. One continuous test fails while gating passes -> binary reward stays 1!
+    rew, _ = _run_verify_scorer(
+        tmp_path,
+        outcomes={expected[0]: "passed", expected[1]: "passed", expected[2]: "failed", expected[3]: "passed"},
+        expected=expected,
+        metrics_doc=doc,
+    )
+    assert rew == {
+        "reward": 1,
+        "integrity": 1,
+        "metric.core_gate": 1.0,
+        "metric.cont_quality": 0.5,
+        "metric.style_side": 1.0,
+    }
+
+    # 2. Both continuous tests fail while gating passes -> binary reward STILL 1!
+    rew_zero, _ = _run_verify_scorer(
+        tmp_path,
+        outcomes={expected[0]: "passed", expected[1]: "failed", expected[2]: "failed", expected[3]: "failed"},
+        expected=expected,
+        metrics_doc=doc,
+    )
+    assert rew_zero["reward"] == 1 and rew_zero["metric.cont_quality"] == 0.0 and rew_zero["metric.style_side"] == 0.0
+
+    # 3. Gating test fails -> reward 0
+    rew_gate_fail, _ = _run_verify_scorer(
+        tmp_path,
+        outcomes={expected[0]: "failed", expected[1]: "passed", expected[2]: "passed", expected[3]: "passed"},
+        expected=expected,
+        metrics_doc=doc,
+    )
+    assert rew_gate_fail["reward"] == 0 and rew_gate_fail["metric.core_gate"] == 0.0
+
+    # 4. Overlap: test owned by BOTH gating and continuous still gates reward!
+    overlap_doc = {
+        "schema_version": 2,
+        "metrics": {
+            "core_gate": {"description": "must pass", "kind": "gating", "tests": [expected[0], expected[1]]},
+            "cont_quality": {"description": "continuous", "kind": "continuous", "tests": [expected[1], expected[2]]},
+        },
+    }
+    rew_ov, _ = _run_verify_scorer(
+        tmp_path,
+        outcomes={expected[0]: "passed", expected[1]: "failed", expected[2]: "passed", expected[3]: "passed"},
+        expected=expected,
+        metrics_doc=overlap_doc,
+    )
+    assert rew_ov["reward"] == 0
+
+
+def test_verify_sh_clears_preplanted_metric_values_before_tests(tmp_path):
+    """M17 MUST fix: verify.sh must rm -f $logs/metric-values.json before run_tests.py so a pre-planted file
+    from an agent or earlier run cannot forge a collector metric value."""
+    app = tmp_path / "app"
+    base = tmp_path / "base"
+    hidden = tmp_path / "hidden"
+    logs = tmp_path / "logs"
+    tests_dir = tmp_path / "tests"
+    for d in (app, base, hidden / "toy_verify", logs, tests_dir):
+        d.mkdir(parents=True)
+
+    (base / "pkg.py").write_text("X = 1\n", encoding="utf-8")
+    (app / "pkg.py").write_text("X = 2\n", encoding="utf-8")
+    # Build base.sha256 in the exact format verify.sh expects (`sha256sum ./pkg.py`)
+    import hashlib
+    base_sha = hashlib.sha256((base / "pkg.py").read_bytes()).hexdigest()
+    (tmp_path / "base.sha256").write_text(f"{base_sha}  ./pkg.py\n", encoding="utf-8")
+
+    (hidden / "toy_verify" / "__init__.py").write_text("", encoding="utf-8")
+    (hidden / "toy_verify" / "test_plant.py").write_text(
+        "import os, json, unittest\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_core(self):\n"
+        "        self.assertTrue(True)\n"
+        "        if os.environ.get('WRITE_LEGIT_COLLECTOR') == '1':\n"
+        "            with open(os.path.join(os.environ['CAP_LOGS'], 'metric-values.json'), 'w') as f:\n"
+        "                json.dump({'speed_score': 0.85}, f)\n",
+        encoding="utf-8",
+    )
+    shutil.copy2(VERIFY_SH, tests_dir / "verify.sh")
+    shutil.copy2(RUN_TESTS_PY, tests_dir / "run_tests.py")
+    (tests_dir / "expected_tests.json").write_text(
+        json.dumps({"tests": ["toy_verify.test_plant.T.test_core"]}),
+        encoding="utf-8",
+    )
+    (tests_dir / "metrics.json").write_text(
+        json.dumps({
+            "schema_version": 2,
+            "metrics": {
+                "core": {"description": "core check", "kind": "gating", "tests": ["toy_verify.test_plant.T.test_core"]},
+                "speed_score": {"description": "in-container speed", "kind": "continuous", "source": "collector", "range": [0.0, 1.0]},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    env = {
+        **os.environ,
+        "PATH": f"{Path(sys.executable).parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "CAP_LANGUAGE": "python",
+        "CAP_TEST_RUNNER": "unittest",
+        "CAP_IMPORT_ROOTS": ".",
+        "CAP_TESTS": "toy_verify.test_plant",
+        "CAP_APP": str(app),
+        "CAP_BASE": str(base),
+        "CAP_HIDDEN": str(hidden),
+        "CAP_LOGS": str(logs),
+    }
+
+    # 1. Pre-plant metric-values.json BEFORE verify.sh with NO collector writing during test -> MUST be deleted & fail closed!
+    (logs / "metric-values.json").write_text(json.dumps({"speed_score": 1.0}), encoding="utf-8")
+    proc_plant = subprocess.run(["bash", str(tests_dir / "verify.sh")], env=env, capture_output=True, text=True, check=True)
+    rew_plant = json.loads((logs / "reward.json").read_text(encoding="utf-8"))
+    assert rew_plant == {"reward": 0, "integrity": 1}, proc_plant.stdout + proc_plant.stderr
+    assert "missing collector values file" in proc_plant.stdout
+    assert not (logs / "metric-values.json").exists()
+    assert not (logs / "metric-provenance.json").exists()
+
+    # 2. Legitimate collector write DURING run_tests -> succeeds and records provenance='in-container'
+    (logs / "metric-values.json").write_text(json.dumps({"speed_score": 0.1}), encoding="utf-8")
+    proc_ok = subprocess.run(
+        ["bash", str(tests_dir / "verify.sh")],
+        env={**env, "WRITE_LEGIT_COLLECTOR": "1"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    rew_ok = json.loads((logs / "reward.json").read_text(encoding="utf-8"))
+    assert rew_ok == {"reward": 1, "integrity": 1, "metric.core": 1.0, "metric.speed_score": 0.85}, proc_ok.stdout + proc_ok.stderr
+    assert json.loads((logs / "metric-provenance.json").read_text(encoding="utf-8")) == {"speed_score": "in-container"}
+
+
+def test_verify_sh_and_benchmark_metrics_v2_parser_parity_corpus():
+    """M17 SHOULD #2 (kills V6, V7, V8, V11): verify.sh's inline _parse_metrics and benchmark_metrics.validate_metrics_doc
+    must accept and reject an identical corpus of v1 and v2 metric declarations."""
+    expected = ["toy.T.test_a", "toy.T.test_b"]
+    expected_set = set(expected)
+
+    # Extract _parse_metrics directly from verify.sh's inline Python block (up to `results_path,`)
+    inline_src = _extract_verify_python()
+    parser_src = inline_src.split("results_path, expected_path", 1)[0]
+    ns: dict = {}
+    exec(compile(parser_src, str(VERIFY_SH), "exec"), ns)
+    verify_parse = ns["_parse_metrics"]
+
+    corpus: list[tuple[str, object, bool]] = [
+        # --- VALID ---
+        ("v1_valid", {"m1": {"description": "ok", "tests": ["toy.T.test_a"]}}, True),
+        ("v2_gating_tests", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "tests": ["toy.T.test_a"]}}}, True),
+        ("v2_side_tests", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "side", "tests": ["toy.T.test_a"]}}}, True),
+        ("v2_cont_tests", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "tests": ["toy.T.test_a", "toy.T.test_b"]}}}, True),
+        ("v2_cont_collector_default_prov", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "range": [0.0, 50.0], "direction": "lower_is_better", "unit": "u" * 16}}}, True),
+        ("v2_side_collector_explicit_prov", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "side", "source": "collector", "provenance": "in-container", "unit": "ms"}}}, True),
+        ("v2_tests_explicit_source", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "source": "tests", "tests": ["toy.T.test_a"], "unit": "ratio"}}}, True),
+        # --- INVALID (including exact V6, V7, V8, V11, and pre-A1b collector-gating kills) ---
+        ("v2_unknown_entry_key_V6_V7", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "unexpected": 1}}}, False),
+        ("v2_unit_len_17_V8_V11", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "unit": "u" * 17}}}, False),
+        ("v2_unit_len_25_V8_V11", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "unit": "u" * 25}}}, False),
+        ("v2_unit_empty", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "unit": "   "}}}, False),
+        ("v2_gating_collector_refused", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "source": "collector"}}}, False),
+        ("v2_gating_collector_with_thr_refused", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "source": "collector", "gating_threshold": 0.9}}}, False),
+        ("v2_side_collector_with_thr_refused", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "side", "source": "collector", "gating_threshold": 0.5}}}, False),
+        ("v2_tests_with_thr_refused", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "tests": ["toy.T.test_a"], "gating_threshold": 0.5}}}, False),
+        ("v2_bad_provenance", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "provenance": "parent-process"}}}, False),
+        ("v2_provenance_on_tests", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "tests": ["toy.T.test_a"], "provenance": "in-container"}}}, False),
+        ("v2_bad_schema_version", {"schema_version": 3, "metrics": {"m1": {"description": "ok", "kind": "gating", "tests": ["toy.T.test_a"]}}}, False),
+        ("v2_bool_schema_version", {"schema_version": True, "metrics": {"m1": {"description": "ok", "kind": "gating", "tests": ["toy.T.test_a"]}}}, False),
+        ("v2_extra_top_key", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "tests": ["toy.T.test_a"]}}, "extra": 1}, False),
+        ("v2_empty_metrics", {"schema_version": 2, "metrics": {}}, False),
+        ("v2_too_many_metrics", {"schema_version": 2, "metrics": {f"m{i}": {"description": "ok", "kind": "side", "source": "collector"} for i in range(11)}}, False),
+        ("v2_bad_name", {"schema_version": 2, "metrics": {"BadName": {"description": "ok", "kind": "side", "source": "collector"}}}, False),
+        ("v2_bad_kind", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "invalid", "source": "collector"}}}, False),
+        ("v2_bad_direction", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "direction": "up", "source": "collector"}}}, False),
+        ("v2_inverted_range", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "range": [5.0, 5.0], "source": "collector"}}}, False),
+        ("v2_bool_range", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "range": [False, 1.0], "source": "collector"}}}, False),
+        ("v2_tests_non_unit_range", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "range": [0.0, 10.0], "tests": ["toy.T.test_a"]}}}, False),
+        ("v2_collector_with_tests", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "tests": ["toy.T.test_a"]}}}, False),
+        ("v2_neither_tests_nor_collector", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous"}}}, False),
+        ("v2_unknown_test_id", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "tests": ["toy.T.missing"]}}}, False),
+        ("v2_duplicate_test_id", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "tests": ["toy.T.test_a", "toy.T.test_a"]}}}, False),
+        ("v2_control_char_desc", {"schema_version": 2, "metrics": {"m1": {"description": "bad\x00desc", "kind": "side", "source": "collector"}}}, False),
+        ("v1_extra_key", {"m1": {"description": "ok", "tests": ["toy.T.test_a"], "kind": "gating"}}, False),
+        ("not_a_dict", ["bad"], False),
+    ]
+
+    for label, doc, expected_ok in corpus:
+        try:
+            bm_out = benchmark_metrics.validate_metrics_doc(doc, expected)
+            bm_ok = True
+            bm_err = ""
+        except ValueError as exc:
+            bm_out = None
+            bm_ok = False
+            bm_err = str(exc)
+
+        parsed, _is_v2, sh_err = verify_parse(doc, expected_set)
+        sh_ok = (parsed is not None and sh_err is None)
+
+        assert bm_ok == expected_ok, f"{label}: benchmark_metrics ok={bm_ok} (expected {expected_ok}, err={bm_err!r})"
+        assert sh_ok == expected_ok, f"{label}: verify.sh ok={sh_ok} (expected {expected_ok}, err={sh_err!r})"
+        assert bm_ok == sh_ok, f"{label}: parser drift! bm_ok={bm_ok} vs sh_ok={sh_ok}"
+        if expected_ok and isinstance(doc, dict) and doc.get("schema_version") == 2:
+            assert isinstance(bm_out, dict)
+            for m_name, m_spec in bm_out["metrics"].items():
+                if m_spec.get("source") == "collector":
+                    assert m_spec.get("provenance") == "in-container"
+                    assert parsed[m_name].get("provenance") == "in-container"
+
+
+def test_collector_provenance_marker_and_gating_collector_refusal():
+    """Verify validate_requested_metrics and normalize_metric_declaration both refuse kind='gating'+source='collector'
+    and attach provenance='in-container' on allowed side/continuous collectors."""
+    req = benchmark_metrics.validate_requested_metrics([
+        {"name": "latency_p95", "description": "p95 latency", "kind": "continuous", "source": "collector", "range": [0.0, 1000.0], "unit": "ms"},
+        {"name": "style_score", "description": "style", "kind": "side", "source": "collector"},
+    ])
+    assert req[0]["provenance"] == "in-container"
+    assert req[1]["provenance"] == "in-container"
+
+    with pytest.raises(ValueError, match="kind='gating' with source='collector' is refused"):
+        benchmark_metrics.validate_requested_metrics([
+            {"name": "lat_gate", "description": "p95", "kind": "gating", "source": "collector"},
+        ])
+    with pytest.raises(ValueError, match="kind='gating' with source='collector' is refused"):
+        benchmark_metrics.validate_requested_metrics([
+            {"name": "lat_gate_default", "description": "p95", "source": "collector"},
+        ])
+    with pytest.raises(ValueError, match="kind='gating' with source='collector' is refused"):
+        benchmark_metrics.normalize_metric_declaration({"kind": "gating", "source": "collector"})
+
+    norm_c = benchmark_metrics.normalize_metric_declaration({"kind": "continuous", "source": "collector", "range": [0, 50], "unit": "ms"})
+    assert norm_c["provenance"] == "in-container"
+

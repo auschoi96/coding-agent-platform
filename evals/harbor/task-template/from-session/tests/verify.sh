@@ -94,7 +94,7 @@ case "$lang:${CAP_TEST_RUNNER:-}" in
 esac
 cp -r "$hidden/." "$app/"
 results=$logs/test-results.json expected=${CAP_EXPECTED:-$here/expected_tests.json} metrics=${CAP_METRICS:-$here/metrics.json}
-rm -f "$results"
+rm -f "$results" "$logs/metric-values.json" "$logs/metric-provenance.json"
 read -r -a targets <<< "${CAP_TESTS:-}"
 # -I: no working directory, PYTHONPATH or user site on sys.path, so /tests and /app can't put modules ahead of the real ones.
 python3 -I "$here/run_tests.py" "${CAP_TEST_RUNNER:-}" "$app" "$results" "${targets[@]}"
@@ -111,7 +111,8 @@ FORBIDDEN_CATS = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 VALID_KINDS = ("gating", "side", "continuous")
 VALID_DIRS = ("higher_is_better", "lower_is_better")
 VALID_SOURCES = ("tests", "collector")
-V2_ENTRY_KEYS = frozenset({"description", "kind", "direction", "range", "unit", "tests", "source", "gating_threshold"})
+VALID_PROVENANCES = ("in-container",)
+V2_ENTRY_KEYS = frozenset({"description", "kind", "direction", "range", "unit", "tests", "source", "gating_threshold", "provenance"})
 
 
 def _plain(val, max_len=200):
@@ -198,27 +199,30 @@ def _parse_metrics(doc, expected_set):
         raw_source = entry.get("source")
         if raw_source is not None and (not isinstance(raw_source, str) or raw_source not in VALID_SOURCES):
             return None, True, f"metric {m_name!r} has invalid source {raw_source!r}"
+        raw_prov = entry.get("provenance")
         if raw_source == "collector":
             if "tests" in entry:
                 return None, True, f"metric {m_name!r} with source='collector' must not declare 'tests'"
-            thr = None
+            if kind == "gating":
+                return None, True, f"metric {m_name!r}: kind='gating' with source='collector' is refused until parent-side collector provenance (A1b) lands"
+            if raw_prov is not None and (not isinstance(raw_prov, str) or raw_prov not in VALID_PROVENANCES):
+                return None, True, f"metric {m_name!r} has invalid provenance {raw_prov!r}"
             if "gating_threshold" in entry and entry["gating_threshold"] is not None:
-                if kind != "gating":
-                    return None, True, f"metric {m_name!r} gating_threshold requires kind='gating'"
-                thr = _finite_num(entry["gating_threshold"])
-                if thr is None or not (lo <= thr <= hi):
-                    return None, True, f"metric {m_name!r} gating_threshold outside range"
+                return None, True, f"metric {m_name!r} gating_threshold requires kind='gating'"
             parsed[m_name] = {
                 "kind": kind,
                 "direction": direction,
                 "range": [lo, hi],
                 "source": "collector",
+                "provenance": raw_prov or "in-container",
                 "tests": [],
-                "gating_threshold": thr,
+                "gating_threshold": None,
             }
         else:
             if "tests" not in entry:
                 return None, True, f"metric {m_name!r} must declare 'tests' or source='collector'"
+            if raw_prov is not None:
+                return None, True, f"metric {m_name!r} provenance requires source='collector'"
             if "gating_threshold" in entry and entry["gating_threshold"] is not None:
                 return None, True, f"metric {m_name!r} gating_threshold requires source='collector'"
             if [lo, hi] != [0.0, 1.0]:
@@ -339,26 +343,22 @@ else:
                     reward = 0
                     metric_scores = {}
                 else:
+                    collector_prov = {}
                     for m_name, spec in parsed_metrics.items():
                         if spec["source"] == "collector":
                             val = collector_vals[m_name]
                             metric_scores[f"metric.{m_name}"] = val
-                            if spec["kind"] == "gating":
-                                thr = spec["gating_threshold"]
-                                lo, hi = spec["range"]
-                                if thr is None:
-                                    target = hi if spec["direction"] == "higher_is_better" else lo
-                                    gate_ok = abs(val - target) <= 1e-12
-                                elif spec["direction"] == "higher_is_better":
-                                    gate_ok = val >= thr
-                                else:
-                                    gate_ok = val <= thr
-                                if not gate_ok:
-                                    reward = 0
+                            prov = spec.get("provenance") or "in-container"
+                            collector_prov[m_name] = prov
+                            print(f"verify: collector metric {m_name!r} provenance={prov}")
                         else:
                             m_tests = spec["tests"]
                             passed_cnt = sum(1 for t in m_tests if outcomes.get(t) == "passed")
                             metric_scores[f"metric.{m_name}"] = round(passed_cnt / len(m_tests), 6)
+                    if collector_prov:
+                        prov_path = os.path.join(os.path.dirname(reward_path), "metric-provenance.json")
+                        with open(prov_path, "w") as f:
+                            json.dump(collector_prov, f, sort_keys=True)
 payload = {"reward": reward, "integrity": integrity, **metric_scores}
 with open(reward_path, "w") as f:
     json.dump(payload, f)
