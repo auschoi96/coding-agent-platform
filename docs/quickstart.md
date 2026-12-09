@@ -363,7 +363,7 @@ Terraform renders them from this folder (`infra/terraform/workspace/modules/clie
 
 ```bash
 cp -R config/dev config/$KIT_ENV
-find config/$KIT_ENV -type f -exec perl -pi -e "s#austin_choi_coding_agent_sandbox#$KIT_CATALOG#g; s#https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com#$KIT_HOST#g" {} +
+find config/$KIT_ENV -type f -exec perl -pi -e "s#cap_dev_catalog#$KIT_CATALOG#g; s#https://example-dev.cloud.databricks.com#$KIT_HOST#g" {} +
 ```
 
 The copy brought the kit workspace's `kit.yaml` along: replace it with your values. Terraform reads this file in step 4

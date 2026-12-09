@@ -11,11 +11,11 @@ run "dev_renders_byte_for_byte" {
   command = plan
   assert {
     condition = { for p, t in output.files : p => md5(t) if p != "policies/codex/dev/requirements.toml" } == {
-      "policies/claude/dev/managed-settings.d/50-cap-gateway.json"                    = "f88c947c0916a6767ea640981fbefa0d"
+      "policies/claude/dev/managed-settings.d/50-cap-gateway.json"                    = "8859d692c5f3f365034cf2e977771c4e"
       "policies/claude/dev/managed-settings.d/55-cap-mcp.json"                        = "295783fef09ead3385f7ed8170b80edf"
-      "policies/claude/tracing/dev/managed-settings.d/66-cap-mlflow-tracing-dev.json" = "92a03d151d4aed940eaf21c96135d52b"
-      "policies/codex/dev/managed_config.toml"                                        = "376e4f795553e4d3b43b8ec15e735632"
-      "policies/codex/dev/model-catalog.json"                                         = "fd23f74c5fd29cdadaae45c8817b2336"
+      "policies/claude/tracing/dev/managed-settings.d/66-cap-mlflow-tracing-dev.json" = "78c1d9c684936a05d66557b10e6048eb"
+      "policies/codex/dev/managed_config.toml"                                        = "5e7d63e41ce8cd6c073e350cfc660f0c"
+      "policies/codex/dev/model-catalog.json"                                         = "beb69fc6a1a3b47d06233f1e12123f13"
     }
     error_message = "Dev's client files must render exactly as published before (md5s in this file's header)."
   }

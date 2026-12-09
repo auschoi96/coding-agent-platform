@@ -6,16 +6,16 @@
       "config": {
         "models": {
           "model_services": [
-            "austin_choi_coding_agent_sandbox.cap_gateway.coding_default",
-            "austin_choi_coding_agent_sandbox.cap_gateway.coding_fast",
-            "austin_choi_coding_agent_sandbox.cap_gateway.coding_opus"
+            "cap_dev_catalog.cap_gateway.coding_default",
+            "cap_dev_catalog.cap_gateway.coding_fast",
+            "cap_dev_catalog.cap_gateway.coding_opus"
           ]
         },
         "default_models": {
-          "default_model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_default",
-          "default_opus_model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_opus",
-          "default_sonnet_model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_default",
-          "default_haiku_model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_fast"
+          "default_model": "cap_dev_catalog.cap_gateway.coding_default",
+          "default_opus_model": "cap_dev_catalog.cap_gateway.coding_opus",
+          "default_sonnet_model": "cap_dev_catalog.cap_gateway.coding_default",
+          "default_haiku_model": "cap_dev_catalog.cap_gateway.coding_fast"
         },
         "tracing": {
           "enabled": true
@@ -27,11 +27,11 @@
       "config": {
         "models": {
           "model_services": [
-            "austin_choi_coding_agent_sandbox.cap_gateway.coding_codex"
+            "cap_dev_catalog.cap_gateway.coding_codex"
           ]
         },
         "default_models": {
-          "default_model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_codex"
+          "default_model": "cap_dev_catalog.cap_gateway.coding_codex"
         },
         "tracing": {
           "enabled": true

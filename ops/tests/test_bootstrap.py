@@ -1366,7 +1366,7 @@ def test_the_render_is_the_quickstarts_step_2(ws, kit, tmp_path):
     assert json.loads(files["coding-agent-config.json"]) == json.loads((made / "coding-agent-config.json").read_text())
     assert files["kill-switch.json"] == (made / "kill-switch.json").read_bytes()
     assert files["client.json"] == (made / "client.json").read_bytes()
-    assert CATALOG in files["coding-agent-config.json"].decode() and "austin_choi" not in files["coding-agent-config.json"].decode()
+    assert CATALOG in files["coding-agent-config.json"].decode() and "austin_choi" not in files["coding-agent-config.json"].decode() and "cap_dev_catalog" not in files["coding-agent-config.json"].decode()
     assert changes  # dev's own extra service and the default naming it
     # The kit.yaml a fresh install stores is plain YAML (PR-10b's rule), or every --change plan on it would be refused (the owner, #247)
     assert kit["deploy"].changes.check_plain_yaml((made / "kit.yaml").read_text()) == []

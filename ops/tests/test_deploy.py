@@ -20,7 +20,7 @@ from conftest import REPO, commit_of_this_tree, release_of
 
 CI = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
 CI_ID = "4711"  # cap-ci's workspace user ID, which query history filters on
-HOST = "https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com"
+HOST = "https://example-dev.cloud.databricks.com"
 BUNDLE_KEYS = {"PATH", "HOME", "DATABRICKS_HOST", "DATABRICKS_CONFIG_FILE", "TF_IN_AUTOMATION", "CHECKPOINT_DISABLE",
                "DATABRICKS_CLI_DISABLE_TELEMETRY", "DATABRICKS_TOKEN", "DATABRICKS_AUTH_TYPE"}
 

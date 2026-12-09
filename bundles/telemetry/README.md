@@ -41,7 +41,7 @@ Limits:
 - **Every alert is late by the data lag.** Usage rows land about 25 minutes after the request, so no alert here beats that.
 - **A killed service isn't visible.** Refusals after the kill switch (`404`) aren't logged in the usage table
   (`docs/evidence/m2-kill-switch.md`), so no alert here sees them. The scheduled probes failing is the signal.
-- **There is no probe-absence alert.** It was removed (Austin, 2026-11-02): in dev it flapped whenever the scheduled probes were
+- **There is no probe-absence alert.** It was removed: in dev it flapped whenever the scheduled probes were
   skipped or the runner was offline, and it said nothing about the gateway. The freshness alert still fires when all traffic stops.
 - **Version mix is a dashboard panel, not an alert.** Cost and config drift aren't alerts either. Spend limits are in
   `infra/terraform/account`.

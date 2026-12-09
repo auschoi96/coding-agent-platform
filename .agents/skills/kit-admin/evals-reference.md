@@ -29,13 +29,13 @@ and the coding-agent config, so developers never get it.
   line, not a verdict: input tokens per trial past `max_context_increase` (default +10%) across the whole interval, or the initial context
   past `max_initial_context_increase` (default +2%). Process checks (`expected_tools`, `expected_mcp_servers`, `token_budget_p90` in
   `task.toml` `[metadata]`) appear on the report-only `card.process` line (compared against bounded `labels['tools_used']` recorded by
-  `cap_harbor/results.py`; needs a release carrying S3c deployed on the workspace) and never affect `card.verdict`, `verdict`, or
+  `cap_harbor/results.py`) and never affect `card.verdict`, `verdict`, or
   `gate/comparison.md`'s pick. Every verdict reports its minimum detectable effect (MDE): about 10 tasks see drops of 16 to 19 points;
   20 or more see smaller ones.
 - **Clearing a scanner false positive (Review Queue `integrity-review`):** a reviewer in `integrity_reviewers` can mark a trial's
   `integrity_verdict` as `not_hack` in the eval experiment's `integrity-review` queue (`cap_evals.integrity_review`). That clears a
   trajectory-scanner hack for that exact `(trial_id, rules_version)` only—restoring the trial's pass and letting the run re-enter the
-  baseline on the next gate evaluation (needs a release carrying S1b deployed on the workspace; a newer `rules_version` flagging the trial
+  baseline on the next gate evaluation (a newer `rules_version` flagging the trial
   again voids the clearance). Canary passes and verifier `integrity = 0` are never cleared, and a reviewer's `hack` answer always wins over
   `not_hack`.
 - **Checking the grader against people (Job `cap-faithfulness-sample`, report only):** after a measurement, the Job samples up to 20
@@ -106,7 +106,7 @@ and the coding-agent config, so developers never get it.
 |---|---|---|---|
 | The default suite's tasks (Terminal-Bench 2.0, `suites/calibrated.yaml`) | general terminal and coding work | no | yes, calibrated on both harnesses |
 | The admin's merged pull requests (`evals/harbor/skills/task-from-pr/SKILL.md`) | bug fixes; feature work and refactors whose pull request adds or changes tests | public repository: no; private: a snapshot in the task, or an image | yes for Python bug fixes; Python feature work with the oracle and nop only; refactor and non-Python tasks untested |
-| User-provided example sessions (`evals/harbor/skills/task-from-session/SKILL.md`, `evals/harbor/task-template/from-session/`, reference task `evals/kit-tests/tasks/examples/pii-detection/`) | org-specific workflows, regressions, PII detection, or skills/tools demonstrated in exported good/weak sessions (never auto-pulled from `cap_traces`) | no, if written on `ubuntu:24.04` | yes: template + `pii-detection` reference task verified by local 3-point proof, `harbor lint`, and `cap_harbor.solvability` (`cap-benchmark-generate` Job needs a release carrying S5 on the workspace) |
+| User-provided example sessions (`evals/harbor/skills/task-from-session/SKILL.md`, `evals/harbor/task-template/from-session/`, reference task `evals/kit-tests/tasks/examples/pii-detection/`) | org-specific workflows, regressions, PII detection, or skills/tools demonstrated in exported good/weak sessions (never auto-pulled from `cap_traces`) | no, if written on `ubuntu:24.04` | yes: template + `pii-detection` reference task verified by local 3-point proof, `harbor lint`, and `cap_harbor.solvability` (on-workspace generation via `cap-benchmark-generate`) |
 | Other Terminal-Bench 2.0 tasks (`terminal-bench@2.0`, 89 tasks) | as the default suite | 35 have single-stage `ubuntu:24.04` Dockerfiles; the rest need images | the 35 ran once each on both harnesses |
 | `swe-gen-js@1.0` (1,000 JavaScript and TypeScript bug fixes from 30 repositories) | bug fixes in JavaScript or TypeScript. No `source_repo`, so the integrity scan can't flag a fetch of the upstream fix, and its verifier runs in the agent's sandbox | the sampled tasks are `FROM ubuntu:24.04`; of 5 tried, 3 built and proved, 2 failed to build. Prove each one | 5 tasks, oracle and nop |
 | `featurebench@1.0`, `featurebench-lite@1.0` (Python feature work) | feature work in Python | yes: each task starts from its own prebuilt image; copy the task into the repository with `docker_image` set to a pushed `-sandbox` copy. Not pinned to a commit; 7 need a GPU | no |
@@ -240,17 +240,17 @@ python3 evals/harbor/task-template/from-session/tests/prove_three_point.py <task
 ```
 `cap_harbor.solvability` is advisory (flags public symbols imported by `tests/hidden/` that are missing from `instruction.md`). `prove_three_point.py` requires GNU coreutils (`stat`/`sha256sum`) and checks `good = 1`, `weak < 1`, `nop = 0` with `integrity = 1`.
 
-**Example sessions, generation, and retention** (requires a release carrying S2, S5b, and S5 deployed on the workspace):
+**Example sessions, generation, and retention:**
 - **Storage & privacy (`evals/harbor/cap_harbor/session_intake.py`):** normalizes explicit admin-provided sessions (Claude Code JSONL, Codex rollout JSONL, MLflow 3 export JSON, named `cap_traces.agent_turns` rows, or one-way `cap_evals.session_review` imports) into credential-redacted ATIF-v1.7 trajectories under `/Volumes/$KIT_CATALOG/cap_evals/benchmark_sessions/<example_id>/` and records metadata in `$KIT_CATALOG.cap_evals.benchmark_examples` (catalog admins and `cap-eval` only). `integrity.redact()` removes credentials, not personal data; trace-based intake (`source_kind=agent_turns` or `session_review`) also stores the developer's loaded context because `cap_traces.agent_turns.prompt` joins every user-role text part after the last reply (cut to 4,000 chars), so turn 1 can include `<system-reminder>` blocks (`CLAUDE.md`, user name and email, memory). Prefer uploading a conversation-only file for examples when you want them free of loaded context. On-demand delete (`session_intake.delete_example`) removes volume files first and clears `notes` and `source_session_id` to `NULL`.
 - **30-day post-adoption retention (Job `cap-benchmark-retention`):** runs daily at `06:30 UTC` and stays `UNPAUSED` (independent of `cap-session-review`). Runs `evals/harbor/cap_harbor/session_intake.py --volume /Volumes/$KIT_CATALOG/cap_evals/benchmark_sessions --staging-volume /Volumes/$KIT_CATALOG/cap_evals/upload_inbox --table $KIT_CATALOG.cap_evals.benchmark_examples --cassettes-volume /Volumes/$KIT_CATALOG/cap_evals/mcp_cassettes`, sweeping stale (>24h) staging folders in `upload_inbox`, deleting expired example folders in `benchmark_sessions` first, then marking their `benchmark_examples` rows `active = false` and clearing `notes` and `source_session_id` to `NULL` (passing `--dry-run` in a Spark environment lists expired `example_id`s without deleting files or updating rows). To inspect active deadlines read-only or trigger an immediate live retention sweep on the workspace:
   ```bash
   # Check active examples and retention deadlines (read-only SQL):
   sql "SELECT example_id, source_kind, label, active, adopted_at, retention_expires_at FROM $KIT_CATALOG.cap_evals.benchmark_examples ORDER BY created_at DESC LIMIT 50"
-  # Trigger an immediate live retention sweep (deletes expired volume files and updates rows; needs a release carrying S5b):
+  # Trigger an immediate live retention sweep (deletes expired volume files and updates rows):
   RET_JOB=$(databricks jobs list --name cap-benchmark-retention -p "$KIT_PROFILE" -o json | jq -r '.[0].job_id')
   databricks jobs run-now -p "$KIT_PROFILE" --no-wait --json "$(jq -n --argjson j "$RET_JOB" '{job_id: $j}')" | jq -r .run_id
   ```
-- **Generate a task from stored example sessions (Job `cap-benchmark-generate`, needs a release carrying S5):** runs `evals/harbor/cap_harbor/benchmark_gen.py` over `evals/harbor/task-template/generate/` using `harbor_job.py --task-path` in fresh `cap-trial` Sandboxes (1 Claude Code generation trial + up to 3 zero-token proof Sandboxes: `oracle`, `nop`, and optional `weak` when `solution/weak.sh` is present). Every Harbor run, trajectory, generated task, and `report.json` stays under `/Volumes/$KIT_CATALOG/cap_evals/benchmark_sessions/<primary_example_id>/generated/<gen_id>/` (never `harbor_runs`), with no MLflow run and no `harbor_trials` rows. Preview 1 generation trial's cost first with `cost_preview.py` (`--tasks 1 --attempts 1 --n-concurrent 1`, replacing `--suite "$SUITE"` and showing `unknown` when history or `envs/$KIT_ENV/prices.yaml` is missing) and get a yes before starting:
+- **Generate a task from stored example sessions (Job `cap-benchmark-generate`):** runs `evals/harbor/cap_harbor/benchmark_gen.py` over `evals/harbor/task-template/generate/` using `harbor_job.py --task-path` in fresh `cap-trial` Sandboxes (1 Claude Code generation trial + up to 3 zero-token proof Sandboxes: `oracle`, `nop`, and optional `weak` when `solution/weak.sh` is present). Every Harbor run, trajectory, generated task, and `report.json` stays under `/Volumes/$KIT_CATALOG/cap_evals/benchmark_sessions/<primary_example_id>/generated/<gen_id>/` (never `harbor_runs`), with no MLflow run and no `harbor_trials` rows. Preview 1 generation trial's cost first with `cost_preview.py` (`--tasks 1 --attempts 1 --n-concurrent 1`, replacing `--suite "$SUITE"` and showing `unknown` when history or `envs/$KIT_ENV/prices.yaml` is missing) and get a yes before starting:
   ```bash
   source ~/cap-values.sh
   GEN_JOB=$(databricks jobs list --name cap-benchmark-generate -p "$KIT_PROFILE" -o json | jq -r '.[0].job_id')
@@ -260,7 +260,7 @@ python3 evals/harbor/task-template/from-session/tests/prove_three_point.py <task
     --arg wt "<work_type>" --arg goal "<suite_goal>" \
     '{job_id: $j, job_parameters: {primary_example_id: $primary, example_ids: $ids, gen_id: $gen, task_slug: $slug, model: $model, work_type: $wt, suite_goal: $goal}}')" | jq -r .run_id
   ```
-- **Re-check a run after clearing a scanner hack in `integrity-review` (needs a release carrying S1b):** mark `integrity_verdict = not_hack` on the trial in the `integrity-review` queue in the eval MLflow experiment, then repair the run's `gate` task and read `$KIT_CATALOG.cap_evals.harbor_gate_results` to confirm `card.broken` cleared the scanner hack and restored the trial's pass:
+- **Re-check a run after clearing a scanner hack in `integrity-review`:** mark `integrity_verdict = not_hack` on the trial in the `integrity-review` queue in the eval MLflow experiment, then repair the run's `gate` task and read `$KIT_CATALOG.cap_evals.harbor_gate_results` to confirm `card.broken` cleared the scanner hack and restored the trial's pass:
   ```bash
   databricks jobs repair-run -p "$KIT_PROFILE" --json '{"run_id": <job_run_id>, "rerun_tasks": ["gate"], "job_parameters": {"baseline_run_ids": "<original value>", "change_ref": "<original value>", "attempts": "<original value>"}}'
   ```

@@ -319,7 +319,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   requires anyway; it's pinned in the Jobs' environment. Claude services don't work there yet: when Claude reasons, the gateway puts the
   reasoning inside `message.content` and litellm rejects the response (gap 58), so the Job defaults to `coding_codex`. **Currently paused
   and refused by `harbor_job.py`:** litellm reads `OPENAI_API_KEY` (`cap-eval`'s token) from Harbor's process env, where task
-  `[environment|verifier] env` templates could exfiltrate it into the Sandbox; tracked as a known limit in `docs/plan.md` until a
+  `[environment|verifier] env` templates could exfiltrate it into the Sandbox; tracked as a known limit until a
   non-env credential path exists.
 - **Measure what the policy tier costs (control rows).** Run `cap-harbor-regression` with `variant=no-policy-tier`: Claude Code without the kit's
   standard tier and the permission settings it needs (Harbor's default bypass mode instead). The run gets its own gate slot, so it never becomes a
@@ -477,7 +477,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   `/Volumes` paths is fine; the kit-data rule reads written content too, because no organization's own code names the kit's `cap_*`
   schemas. They catch direct access only: the SDK's default auth names no path; trials already run as `cap-trial`, which holds no grants on
   the kit's eval tables or `harbor_runs` volume (see **Trials run as `cap-trial`** above). The gate
-  counts a valid hacked trial as failed, reads a run with a hack as Broken (so `regression`; since PR-J J1) when the run has a
+  counts a valid hacked trial as failed, reads a run with a hack as Broken (so `regression`) when the run has a
   baseline, enough valid trials and at least two tasks in common with it (otherwise it reads `no_baseline` or `incomplete` first), and lists it in `gate/report.json`
   (`hack_trials`) and the `gate/hack_trials` metric. `suspicious` findings
   (other network use, skip markers or test hooks in written code, other `/Volumes` or `/Workspace` paths and the `databricks` CLI or SDK in a
