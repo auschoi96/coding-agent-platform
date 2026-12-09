@@ -57,7 +57,7 @@ import {
   FIRST_TIMER_STARTER_PROMPTS,
   OPERATIONAL_STARTER_PROMPTS,
 } from '../../../shared/tour-content';
-import { formatFallbackCompatibilityAckLabel } from '../../../shared/parts-types';
+import { EVAL_BASELINE_LISTED_NOTICE, formatFallbackCompatibilityAckLabel } from '../../../shared/parts-types';
 import {
   AssistantApiError,
   DRAFT_EXPIRED_MESSAGE,
@@ -380,6 +380,15 @@ export function DraftProposalCard({
       {proposal.action === 'edit_prices' && (
         <p className="rounded border border-border/60 bg-muted/40 px-2.5 py-1.5 text-[11px] font-medium text-foreground">
           {PRICES_UNKNOWN_NOTE}
+        </p>
+      )}
+
+      {proposal.action === 'add_model_service' && (
+        <p
+          data-testid="add-model-service-eval-listed-note"
+          className="rounded border border-border/60 bg-muted/40 px-2.5 py-1.5 text-[11px] text-foreground"
+        >
+          {EVAL_BASELINE_LISTED_NOTICE}
         </p>
       )}
 

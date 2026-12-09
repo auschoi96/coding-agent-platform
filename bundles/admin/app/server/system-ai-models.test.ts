@@ -1,14 +1,18 @@
 import type { Application } from 'express';
 import { describe, expect, it, vi } from 'vitest';
-import { DraftRefused, prepareAddModelServiceDraft } from './draft';
+import { DraftRefused, prepareAddModelServiceDraft, prepareEditInputsDraft } from './draft';
 import type { ApiCall, AsUser, SqlRunner } from './install-record';
 import { registerPartsRoutes } from './parts';
 import {
-  listSystemAiFoundationModelsObo,
+  listSystemAiFoundationModels,
   resolveSystemAiModelDestination,
-  verifySystemAiDestinationModelExistsObo,
+  verifySystemAiDestinationModelExists,
 } from './system-ai-models';
-import type { PartsOverviewResponse, ResolveModelDestinationResponse } from '../shared/parts-types';
+import {
+  EVAL_BASELINE_LISTED_NOTICE,
+  type PartsOverviewResponse,
+  type ResolveModelDestinationResponse,
+} from '../shared/parts-types';
 
 type RouteHandler = (req: unknown, res: unknown) => Promise<void> | void;
 
@@ -108,11 +112,25 @@ function makeCodingAgentConfigJson(): string {
   });
 }
 
-describe('system.ai v3 model picker listing (OBO), destination resolution, and preview verification', () => {
-  it('lists v3 Unity Gateway model services via OBO (Claude first, no databricks- prefix, embeddings filtered, paginated, 0 SP calls for system.ai)', async () => {
-    const oboCalls: Array<{ path: string; query?: Record<string, string> }> = [];
-    const apiCall: ApiCall = vi.fn((_m: string, reqPath: string, query?: Record<string, string>) => {
-      oboCalls.push({ path: reqPath, query });
+describe('system.ai v3 model picker listing (caller-verified SP), destination resolution, and preview verification', () => {
+  it('lists v3 Unity Gateway model services via caller-verified SP strictly after OBO gate (0 OBO unity-catalog calls, Claude first, paginated)', async () => {
+    const callOrder: string[] = [];
+    const spCalls: Array<{ path: string; query?: Record<string, string> }> = [];
+    const apiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+      callOrder.push(`obo:${reqPath}`);
+      if (reqPath.startsWith('/api/2.1/unity-catalog/')) {
+        return Promise.reject(new Error('403 Provided OAuth token does not have required scopes: unity-catalog'));
+      }
+      if (reqPath === '/api/2.0/workspace/export') {
+        return Promise.resolve(
+          b64Json({ environment: 'prod', release: RELEASE_SHA, status: 'finished', inputs_digest: CURRENT_DIGEST })
+        );
+      }
+      return Promise.resolve({});
+    });
+    const spApiCall: ApiCall = vi.fn((_m: string, reqPath: string, query?: Record<string, string>) => {
+      callOrder.push(`sp:${reqPath}`);
+      spCalls.push({ path: reqPath, query });
       if (reqPath === '/api/2.1/unity-catalog/model-services' && query?.parent === 'schemas/system.ai') {
         if (!query.page_token) {
           return Promise.resolve({
@@ -131,21 +149,13 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
           ],
         });
       }
-      if (reqPath === '/api/2.0/workspace/export') {
-        return Promise.resolve(
-          b64Json({ environment: 'prod', release: RELEASE_SHA, status: 'finished', inputs_digest: CURRENT_DIGEST })
-        );
-      }
-      return Promise.resolve({});
-    });
-    const spApiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
-      if (reqPath === '/api/2.1/unity-catalog/models') {
-        throw new Error('SP must never be called to list system.ai models');
-      }
       return Promise.resolve({});
     });
     const runSql: SqlRunner = vi.fn((stmt: string) => {
-      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      if (stmt.includes('SELECT current_user()')) {
+        callOrder.push('obo:current_user');
+        return Promise.resolve([['alice@example.com']]);
+      }
       if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml()]]);
       throw new Error('PATH_NOT_FOUND');
     });
@@ -166,15 +176,19 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
     ]);
     expect(fqns.some((f) => f.includes('databricks-'))).toBe(false);
     expect(
-      oboCalls.filter(
+      spCalls.filter(
         (c) => c.path === '/api/2.1/unity-catalog/model-services' && c.query?.parent === 'schemas/system.ai'
       )
     ).toHaveLength(2);
-    expect(spApiCall).not.toHaveBeenCalledWith('GET', '/api/2.1/unity-catalog/models', expect.anything());
+    // OBO must run before the first SP call.
+    const firstSpIdx = callOrder.findIndex((x) => x.startsWith('sp:'));
+    const oboUserIdx = callOrder.indexOf('obo:current_user');
+    expect(oboUserIdx).toBeGreaterThanOrEqual(0);
+    expect(firstSpIdx).toBeGreaterThan(oboUserIdx);
   });
 
-  it('falls back from v3 model-services to OBO registered-models with a visible reason and v3 labels (no databricks- prefix)', async () => {
-    const apiCall: ApiCall = vi.fn((_m: string, reqPath: string, query?: Record<string, string>) => {
+  it('falls back from v3 model-services to SP registered-models with a visible reason and v3 labels (no databricks- prefix)', async () => {
+    const spApiCall: ApiCall = vi.fn((_m: string, reqPath: string, query?: Record<string, string>) => {
       if (reqPath === '/api/2.1/unity-catalog/model-services' && query?.parent === 'schemas/system.ai') {
         return Promise.reject(new Error('PERMISSION_DENIED: cannot list model services in system.ai'));
       }
@@ -194,7 +208,7 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
       return Promise.resolve({});
     });
 
-    const out = await listSystemAiFoundationModelsObo(apiCall);
+    const out = await listSystemAiFoundationModels(spApiCall);
     expect(out.foundationModelsSource).toBe('registered_models');
     expect(out.foundationModelsFallbackReason).toContain('PERMISSION_DENIED');
     expect(out.foundationModelsFallbackReason).toContain('registered models');
@@ -217,8 +231,8 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
     expect(out.foundationModels.every((m) => !m.fqn.includes('databricks-'))).toBe(true);
   });
 
-  it('falls back to manual mode with a visible reason naming both failures when both OBO lists fail', async () => {
-    const apiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+  it('falls back to manual mode with a visible reason naming both failures when both SP lists fail', async () => {
+    const spApiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
       if (reqPath === '/api/2.1/unity-catalog/model-services') {
         return Promise.reject(new Error('403 v3 service list denied'));
       }
@@ -228,15 +242,21 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
       return Promise.resolve({});
     });
 
-    const out = await listSystemAiFoundationModelsObo(apiCall);
+    const out = await listSystemAiFoundationModels(spApiCall);
     expect(out.foundationModels).toEqual([]);
     expect(out.foundationModelsSource).toBe('manual');
     expect(out.foundationModelsFallbackReason).toContain('403 v3 service list denied');
     expect(out.foundationModelsFallbackReason).toContain('403 registered models denied');
   });
 
-  it('resolves a selected v3 service via OBO get-model-service and fails closed when not found or lacking pay-per-token destination', async () => {
+  it('resolves a selected v3 service via caller-verified SP get-model-service (0 OBO UC calls, 0 SP calls when OBO fails) and fails closed', async () => {
     const apiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+      if (reqPath.startsWith('/api/2.1/unity-catalog/')) {
+        return Promise.reject(new Error('403 Provided OAuth token does not have required scopes: unity-catalog'));
+      }
+      return Promise.resolve({});
+    });
+    const spApiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
       if (reqPath === '/api/2.1/unity-catalog/model-services/system.ai.claude-opus-5-5') {
         return Promise.resolve({
           name: 'model-services/system.ai.claude-opus-5-5',
@@ -258,9 +278,6 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
         });
       }
       return Promise.reject(new Error(`Unexpected path: ${reqPath}`));
-    });
-    const spApiCall: ApiCall = vi.fn(() => {
-      throw new Error('SP must not be called on resolve-model');
     });
     const runSql: SqlRunner = vi.fn((stmt: string) => {
       if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
@@ -293,18 +310,35 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
     expect(noPptRes.body.error).toContain('no pay-per-token');
 
     // Direct helper check: never guesses databricks-<name> on failure
-    const directMissing = await resolveSystemAiModelDestination(apiCall, 'system.ai.missing-model');
+    const directMissing = await resolveSystemAiModelDestination(spApiCall, 'system.ai.missing-model');
     expect(directMissing.ok).toBe(false);
-    expect(spApiCall).not.toHaveBeenCalled();
+    expect(apiCall).not.toHaveBeenCalled();
+
+    // OBO caller verification failure blocks SP completely (0 SP calls).
+    const spDenied = vi.fn(() => Promise.resolve({}));
+    const failingSql: SqlRunner = vi.fn(() => Promise.reject(new Error('403 PERMISSION_DENIED')));
+    const { invoke: invokeDenied } = makePartsRouter({ apiCall, spApiCall: spDenied, runSql: failingSql });
+    const deniedRes = await invokeDenied('GET', '/api/cc/parts/resolve-model', {
+      query: { service: 'system.ai.claude-opus-5-5' },
+    });
+    expect(deniedRes.status).toBe(403);
+    expect(spDenied).not.toHaveBeenCalled();
   });
 
-  it('at preview time, refuses Austin 07:21Z live failure (v3 service name typed as primary/fallback) and offers the verified destination model', async () => {
-    const apiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+  it('at preview time, uses caller-verified SP (never OBO UC), refuses v3 service names with suggested destination, and verifies via Unity Gateway if /models returns 403', async () => {
+    // OBO client strictly refuses any /api/2.1/unity-catalog/ or SCIM path (mirrors real Databricks Apps OBO scopes).
+    const oboApiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+      if (reqPath.startsWith('/api/2.1/unity-catalog/') || reqPath.startsWith('/api/2.0/preview/scim/')) {
+        return Promise.reject(new Error('403 Provided OAuth token does not have required scopes: unity-catalog'));
+      }
       if (reqPath === '/api/2.0/workspace/export') {
         return Promise.resolve(
           b64Json({ environment: 'prod', release: RELEASE_SHA, status: 'finished', inputs_digest: CURRENT_DIGEST })
         );
       }
+      return Promise.resolve({});
+    });
+    const spApiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
       if (reqPath === '/api/2.1/unity-catalog/models/system.ai.claude-opus-5-5') {
         return Promise.reject(
           new Error("RESOURCE_DOES_NOT_EXIST: Routine or Model 'system.ai.claude-opus-5-5' does not exist.")
@@ -349,11 +383,15 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
       if (reqPath === '/api/2.1/unity-catalog/model-services/system.ai.nonexistent-999') {
         return Promise.reject(new Error('404 RESOURCE_DOES_NOT_EXIST: model service does not exist'));
       }
+      if (reqPath === '/api/2.0/preview/scim/v2/Users') {
+        return Promise.resolve({ Resources: [{ userName: 'pilot@example.com' }] });
+      }
       return Promise.resolve({});
     });
     const runSql: SqlRunner = vi.fn((stmt: string) => {
       if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
       if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml()]]);
+      if (stmt.includes('/kill-switch.json')) return Promise.resolve([['{"killed_model_services":[]}']]);
       if (stmt.includes('/coding-agent-config.json')) return Promise.resolve([[makeCodingAgentConfigJson()]]);
       return Promise.resolve([]);
     });
@@ -365,7 +403,8 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
         catalog: 'cap_cat',
         target: 'prod',
         kitFolder: '/Workspace/cap-kit',
-        apiCall,
+        apiCall: oboApiCall,
+        spApiCall,
         runSql,
         changeId: 'chg-coding-opus',
         payload: {
@@ -395,7 +434,8 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
         catalog: 'cap_cat',
         target: 'prod',
         kitFolder: '/Workspace/cap-kit',
-        apiCall,
+        apiCall: oboApiCall,
+        spApiCall,
         runSql,
         changeId: 'chg-coding-opus-fb',
         payload: {
@@ -421,19 +461,20 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
     });
 
     // 3. Completely nonexistent model refuses without guessing
-    const unknownRes = await verifySystemAiDestinationModelExistsObo(apiCall, 'system.ai.nonexistent-999', 'primary');
+    const unknownRes = await verifySystemAiDestinationModelExists(spApiCall, 'system.ai.nonexistent-999', 'primary');
     expect(unknownRes.ok).toBe(false);
     if (!unknownRes.ok) {
       expect(unknownRes.error).toContain("Destination primary model 'system.ai.nonexistent-999' does not exist");
       expect(unknownRes.suggestedDestinationModel).toBeUndefined();
     }
 
-    // 4. Verified destination models pass preview cleanly
+    // 4. Verified destination models pass preview cleanly (plus pilot_principals checked via SP SCIM, 0 OBO UC/SCIM calls!)
     const prepared = await prepareAddModelServiceDraft({
       catalog: 'cap_cat',
       target: 'prod',
       kitFolder: '/Workspace/cap-kit',
-      apiCall,
+      apiCall: oboApiCall,
+      spApiCall,
       runSql,
       changeId: 'chg-coding-opus-ok',
       payload: {
@@ -441,20 +482,58 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
         primary_model: 'system.ai.databricks-claude-opus-5-5',
         fallback_model: 'system.ai.databricks-claude-sonnet-5-5',
         acknowledged_fallback_compatibility: true,
+        pilot_principals: ['pilot@example.com'],
       },
     });
     expect(prepared.payload.primary_model).toBe('system.ai.databricks-claude-opus-5-5');
     expect(prepared.payload.fallback_model).toBe('system.ai.databricks-claude-sonnet-5-5');
-    // Default (unticked add_to_claude_models & add_to_codex_models): preview summary and warnings plainly mark eval-only.
+    // Default (unticked add_to_claude_models & add_to_codex_models): preview summary and warnings plainly mark eval-only + eval baseline rule.
     expect(prepared.summary).toContain("eval-only: not in developers' model picker");
     expect(prepared.warnings.some((w) => w.includes("eval-only: not in developers' model picker"))).toBe(true);
+    expect(prepared.warnings).toContain(EVAL_BASELINE_LISTED_NOTICE);
 
-    // When explicitly adding to Claude Code model_services, eval-only notice is omitted.
+    // 5. When SP /unity-catalog/models returns 403 (zero new grants on system.ai), verification succeeds via live v3 model-services!
+    const spV3Only: ApiCall = vi.fn((_m: string, reqPath: string) => {
+      if (reqPath.startsWith('/api/2.1/unity-catalog/models/')) {
+        return Promise.reject(new Error('403 PERMISSION_DENIED: User does not have USE CATALOG on system'));
+      }
+      if (reqPath === '/api/2.1/unity-catalog/model-services/system.ai.claude-opus-5-5') {
+        return Promise.resolve({
+          name: 'model-services/system.ai.claude-opus-5-5',
+          config: {
+            routing: {
+              destinations: [{ pay_per_token_config: { model: 'models/system.ai.databricks-claude-opus-5-5' } }],
+            },
+          },
+        });
+      }
+      return Promise.reject(new Error('404 RESOURCE_DOES_NOT_EXIST'));
+    });
+    const viaV3Ok = await verifySystemAiDestinationModelExists(
+      spV3Only,
+      'system.ai.databricks-claude-opus-5-5',
+      'primary'
+    );
+    expect(viaV3Ok).toEqual({ ok: true, model: 'system.ai.databricks-claude-opus-5-5' });
+    // And v3 service name still refuses with suggested destination even when /models is 403!
+    const viaV3ServiceRefused = await verifySystemAiDestinationModelExists(
+      spV3Only,
+      'system.ai.claude-opus-5-5',
+      'primary'
+    );
+    expect(viaV3ServiceRefused.ok).toBe(false);
+    if (!viaV3ServiceRefused.ok) {
+      expect(viaV3ServiceRefused.status).toBe(400);
+      expect(viaV3ServiceRefused.suggestedDestinationModel).toBe('system.ai.databricks-claude-opus-5-5');
+    }
+
+    // 6. When explicitly adding to Claude Code model_services, eval-only notice is omitted.
     const offered = await prepareAddModelServiceDraft({
       catalog: 'cap_cat',
       target: 'prod',
       kitFolder: '/Workspace/cap-kit',
-      apiCall,
+      apiCall: oboApiCall,
+      spApiCall,
       runSql,
       changeId: 'chg-coding-opus-offered',
       payload: {
@@ -465,5 +544,29 @@ describe('system.ai v3 model picker listing (OBO), destination resolution, and p
     });
     expect(offered.summary).not.toContain("eval-only: not in developers' model picker");
     expect(offered.warnings.some((w) => w.includes("eval-only: not in developers' model picker"))).toBe(false);
+
+    // 7. Group 4: prepareEditInputsDraft routes UC/SCIM external-name audit via SP (never OBO) and surfaces unchecked warnings cleanly when SP is absent.
+    const editWithSp = await prepareEditInputsDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap-kit',
+      apiCall: oboApiCall,
+      spApiCall,
+      runSql,
+      changeId: 'chg-edit-ext-sp',
+      ops: [{ file: 'kit.yaml', op: 'add_unique', path: ['terraform', 'obs_readers'], value: 'pilot@example.com' }],
+    });
+    expect(editWithSp.warnings).toBeUndefined();
+
+    const editNoSp = await prepareEditInputsDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap-kit',
+      apiCall: oboApiCall,
+      runSql,
+      changeId: 'chg-edit-ext-nosp',
+      ops: [{ file: 'kit.yaml', op: 'add_unique', path: ['terraform', 'obs_readers'], value: 'pilot@example.com' }],
+    });
+    expect(editNoSp.warnings?.some((w) => w.includes('unchecked'))).toBe(true);
   });
 });

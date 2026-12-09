@@ -1,7 +1,10 @@
-// Bounded OBO external-name audit for Command Center draft previews (H13 / E1.20).
+// Bounded caller-verified App SP external-name audit for Command Center draft previews (H13 / E1.20).
 // Checks ONLY Databricks workspace REST APIs (SQL warehouse, UC table/schema, workspace-readable SCIM
-// principals); model destinations are already verified by `verifySystemAiDestinationModelExistsObo`.
-// Zero external-network probes. 404/0-resources -> error (refuses preview); 403/permission-denied -> warning.
+// principals); model destinations are already verified by `verifySystemAiDestinationModelExists`.
+// Zero external-network probes. 404/0-resources -> error (refuses preview); non-404 -> plain unchecked warning.
+//
+// Security note: Databricks Apps user OBO tokens lack `unity-catalog` and SCIM scopes (`resources/app.yml`),
+// so UC/SCIM checks MUST run via the caller-verified App SP client (`spApiCall`) after OBO verification succeeds.
 
 import { isNotFoundDatabricksError } from './system-ai-models';
 import type { ApiCall } from './install-record';
@@ -123,8 +126,8 @@ function isPermissionError(err: unknown): boolean {
   );
 }
 
-export async function auditExternalNamesObo(
-  apiCall: ApiCall,
+export async function auditExternalNames(
+  spApiCall: ApiCall,
   refs: ExternalNameAuditRefs
 ): Promise<ExternalNameAuditResult> {
   const errors: string[] = [];
@@ -134,7 +137,7 @@ export async function auditExternalNamesObo(
   for (const wh of refs.warehouses ?? []) {
     checked.push(`warehouse:${wh}`);
     try {
-      await apiCall('GET', `/api/2.0/sql/warehouses/${encodeURIComponent(wh)}`);
+      await spApiCall('GET', `/api/2.0/sql/warehouses/${encodeURIComponent(wh)}`);
     } catch (err) {
       if (isNotFoundDatabricksError(err)) {
         errors.push(`SQL warehouse '${wh}' does not exist in this workspace`);
@@ -149,7 +152,7 @@ export async function auditExternalNamesObo(
   for (const tbl of refs.ucTables ?? []) {
     checked.push(`table:${tbl}`);
     try {
-      await apiCall('GET', `/api/2.1/unity-catalog/tables/${encodeURIComponent(tbl)}`);
+      await spApiCall('GET', `/api/2.1/unity-catalog/tables/${encodeURIComponent(tbl)}`);
     } catch (err) {
       if (isNotFoundDatabricksError(err)) {
         errors.push(`Unity Catalog table '${tbl}' does not exist`);
@@ -164,7 +167,7 @@ export async function auditExternalNamesObo(
   for (const sch of refs.ucSchemas ?? []) {
     checked.push(`schema:${sch}`);
     try {
-      await apiCall('GET', `/api/2.1/unity-catalog/schemas/${encodeURIComponent(sch)}`);
+      await spApiCall('GET', `/api/2.1/unity-catalog/schemas/${encodeURIComponent(sch)}`);
     } catch (err) {
       if (isNotFoundDatabricksError(err)) {
         errors.push(`Unity Catalog schema '${sch}' does not exist`);
@@ -187,7 +190,7 @@ export async function auditExternalNamesObo(
         ? ['/api/2.0/preview/scim/v2/Users', `userName eq "${esc}"`]
         : ['/api/2.0/preview/scim/v2/Groups', `displayName eq "${esc}"`];
     try {
-      const resp = await apiCall('GET', path, { filter });
+      const resp = await spApiCall('GET', path, { filter });
       const resources = isObj(resp) && Array.isArray(resp.Resources) ? resp.Resources : [];
       if (resources.length === 0) {
         errors.push(`principal '${principal}' was not found in this workspace`);
@@ -204,4 +207,33 @@ export async function auditExternalNamesObo(
   }
 
   return { errors, warnings, checked };
+}
+
+/** @deprecated Alias preserved for existing imports; MUST be called with caller-verified `spApiCall` (not OBO). */
+export const auditExternalNamesObo = auditExternalNames;
+
+/**
+ * Plain unchecked warnings emitted when no App SP client (`spApiCall`) is available, so UC/SCIM
+ * external names are never silently sent over an OBO token that lacks `unity-catalog`/SCIM scopes.
+ */
+export function buildUncheckedExternalNameWarnings(refs: ExternalNameAuditRefs): string[] {
+  const warnings: string[] = [];
+  for (const tbl of refs.ucTables ?? []) {
+    warnings.push(
+      `Unity Catalog table '${tbl}' was not checked (unchecked — app service principal client unavailable)`
+    );
+  }
+  for (const sch of refs.ucSchemas ?? []) {
+    warnings.push(
+      `Unity Catalog schema '${sch}' was not checked (unchecked — app service principal client unavailable)`
+    );
+  }
+  for (const rawPrincipal of refs.principals ?? []) {
+    const principal = rawPrincipal.trim();
+    if (!principal || BUILTIN_PRINCIPALS.has(principal.toLowerCase())) continue;
+    warnings.push(
+      `principal '${principal}' was not checked via SCIM (unchecked — app service principal client unavailable)`
+    );
+  }
+  return warnings;
 }

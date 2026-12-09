@@ -120,6 +120,7 @@ export interface AssistantRouteDeps {
   draftConfirmStore?: DraftConfirmStore;
   stagedSkillStore?: StagedSkillStore;
   apiCall?: ApiCall;
+  spApiCall?: ApiCall;
   runSql?: SqlRunner;
   getOboToken?: (req: Request, asUser: AsUser) => Promise<string>;
   loadPrices?: (oboRunSql: SqlRunner, oboApiCall: ApiCall) => Promise<Record<string, PriceEntry>>;
@@ -368,6 +369,14 @@ export function registerAssistantRoutes(
         raw: false,
         query,
       }));
+  const spApiCallImpl: ApiCall =
+    deps.spApiCall ??
+    (deps.spGet
+      ? (method, path, query, payload) => {
+          if (method === 'GET' && payload === undefined) return spGetImpl(path, query);
+          return apiCallImpl(method, path, query, payload);
+        }
+      : apiCallImpl);
   let destCache: { model: string | null; expiresAt: number } | null = null;
 
   const resolveDestinationModel = async (): Promise<string | null> => {
@@ -657,7 +666,7 @@ export function registerAssistantRoutes(
         releasePageUrl: process.env.CAP_RELEASE_PAGE_URL,
         stagedSkillStore: deps.stagedSkillStore,
         apiCall: oboApiCall,
-        spApiCall: apiCallImpl,
+        spApiCall: spApiCallImpl,
         runSql: oboRunSql,
         proposeDraft: (input) => {
           const proposal = draftConfirmStore.signDraftProposal({

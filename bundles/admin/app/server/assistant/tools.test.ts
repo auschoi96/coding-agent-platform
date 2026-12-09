@@ -70,9 +70,8 @@ function makeDeps(overrides: Partial<AssistantToolDeps> = {}): {
 
   const apiCall: AssistantToolDeps['apiCall'] = vi.fn<AssistantToolDeps['apiCall']>((method, path, query) => {
     apiCalls.push({ method, path, query });
-    if (path.startsWith('/api/2.0/preview/scim/v2/')) {
-      const f = query?.filter ?? '';
-      return Promise.resolve({ Resources: f.includes('ghost') || f.includes('missing') ? [] : [{ id: 'scim-1' }] });
+    if (path.startsWith('/api/2.0/preview/scim/v2/') || path.startsWith('/api/2.1/unity-catalog/')) {
+      return Promise.reject(new Error('403 Provided OAuth token does not have required scopes: unity-catalog'));
     }
     if (path === '/api/2.0/workspace/export') {
       const payload = {
@@ -104,6 +103,17 @@ function makeDeps(overrides: Partial<AssistantToolDeps> = {}): {
           },
         ],
       });
+    }
+    if (path.startsWith('/api/2.1/unity-catalog/')) {
+      return Promise.reject(new Error('403 Provided OAuth token does not have required scopes: unity-catalog'));
+    }
+    return Promise.resolve({});
+  });
+
+  const spApiCall: AssistantToolDeps['apiCall'] = vi.fn<AssistantToolDeps['apiCall']>((_method, path, query) => {
+    if (path.startsWith('/api/2.0/preview/scim/v2/')) {
+      const f = query?.filter ?? '';
+      return Promise.resolve({ Resources: f.includes('ghost') || f.includes('missing') ? [] : [{ id: 'scim-1' }] });
     }
     if (path === '/api/2.1/unity-catalog/model-services') {
       return Promise.resolve({
@@ -323,6 +333,7 @@ function makeDeps(overrides: Partial<AssistantToolDeps> = {}): {
     target: 'prod',
     warehouse: 'wh-123',
     apiCall,
+    spApiCall,
     runSql,
     proposeDraft,
     ...overrides,
@@ -2438,6 +2449,12 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
         if (path === '/api/2.0/workspace/export') {
           return Promise.resolve({ content: v0Record });
         }
+        if (path.startsWith('/api/2.1/unity-catalog/')) {
+          return Promise.reject(new Error('403 Provided OAuth token does not have required scopes: unity-catalog'));
+        }
+        return Promise.resolve({});
+      }),
+      spApiCall: vi.fn((_method: string, path: string) => {
         if (path === '/api/2.1/unity-catalog/model-services') {
           return Promise.resolve({
             model_services: [{ name: 'model-services/test_cat.cap_gateway.coding_default' }],
@@ -2478,6 +2495,12 @@ describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suite
     const { deps } = makeDeps({
       apiCall: vi.fn((_method: string, path: string) => {
         if (path === '/api/2.0/workspace/export') return Promise.resolve({ content: rec });
+        if (path.startsWith('/api/2.1/unity-catalog/')) {
+          return Promise.reject(new Error('403 Provided OAuth token does not have required scopes: unity-catalog'));
+        }
+        return Promise.resolve({});
+      }),
+      spApiCall: vi.fn((_method: string, path: string) => {
         if (path === '/api/2.1/unity-catalog/model-services') {
           return Promise.resolve({
             model_services: [
@@ -3268,5 +3291,68 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       runs: Array<Record<string, unknown>>;
     };
     expect(legacyListed.runs[0]?.passAt1Basis).toBe('work-type weighted (older gate)');
+  });
+
+  it('hotfix uc-obo (Group 3 + 06:43Z copy): get_models_and_access and read_eval_prices verify caller OBO first and route UC calls strictly to spApiCall; propose_draft_add_model_service states eval baseline/arm listing rule', async () => {
+    // 1. OBO failure on coding-agent-configs blocks SP completely (0 SP calls).
+    const spDenied = vi.fn(() => Promise.resolve({}));
+    const { deps: deniedDeps } = makeDeps({
+      apiCall: vi.fn(() => Promise.reject(new Error('403 PERMISSION_DENIED'))),
+      spApiCall: spDenied,
+    });
+    const deniedTools = createAssistantTools(deniedDeps);
+    const deniedRes = await callTool(deniedTools, 'get_models_and_access');
+    expect(deniedRes.isError).toBe(true);
+    expect(spDenied).not.toHaveBeenCalled();
+
+    // 2. Missing spApiCall fails closed (never falls back to OBO apiCall for /api/2.1/unity-catalog/).
+    const oboNeverUc = vi.fn((_m: string, p: string) => {
+      if (p === '/api/ai-gateway/v2/coding-agent-configs') {
+        return Promise.resolve({ coding_agent_configs: [{ spec_version: '1', enabled_agents: [] }] });
+      }
+      if (p.startsWith('/api/2.1/unity-catalog/')) {
+        throw new Error('OBO apiCall must never be called for /api/2.1/unity-catalog/');
+      }
+      return Promise.resolve({});
+    });
+    const { deps: noSpDeps } = makeDeps({ apiCall: oboNeverUc, spApiCall: undefined });
+    const noSpTools = createAssistantTools(noSpDeps);
+    const noSpRes = await callTool(noSpTools, 'get_models_and_access');
+    expect(noSpRes.isError).toBe(true);
+    expect(noSpRes.content[0]?.text).toContain('spApiCall');
+
+    // 3. With OBO + SP separated, get_models_and_access succeeds while OBO strictly rejects unity-catalog scope!
+    const spPaths: string[] = [];
+    const { deps: okDeps } = makeDeps({
+      apiCall: oboNeverUc,
+      spApiCall: vi.fn((_m: string, p: string) => {
+        spPaths.push(p);
+        if (p === '/api/2.1/unity-catalog/model-services') {
+          return Promise.resolve({ model_services: [{ name: 'model-services/test_cat.cap_gateway.coding_default' }] });
+        }
+        if (p === '/api/2.1/unity-catalog/model-services/test_cat.cap_gateway.coding_default') {
+          return Promise.resolve({ effective_owner: 'cap-owners', supported_api_types: ['ANTHROPIC_MESSAGES'] });
+        }
+        if (p === '/api/2.1/unity-catalog/effective-permissions/model_service/test_cat.cap_gateway.coding_default') {
+          return Promise.resolve({ privilege_assignments: [] });
+        }
+        return Promise.resolve({});
+      }),
+    });
+    const okTools = createAssistantTools(okDeps);
+    const okModels = unwrapUntrusted(await callTool(okTools, 'get_models_and_access'), 'get_models_and_access');
+    expect(okModels.services).toHaveLength(1);
+    expect(spPaths).toEqual([
+      '/api/2.1/unity-catalog/model-services',
+      '/api/2.1/unity-catalog/model-services/test_cat.cap_gateway.coding_default',
+      '/api/2.1/unity-catalog/effective-permissions/model_service/test_cat.cap_gateway.coding_default',
+    ]);
+
+    // 4. 06:43Z tool description copy for propose_draft_add_model_service:
+    const addModelTool = okTools.find((t) => t.name === 'propose_draft_add_model_service');
+    expect(addModelTool).toBeDefined();
+    expect(addModelTool!.description).toContain(
+      "a service you'll use as an eval baseline or arm must be listed (addToClaudeModels/addToCodexModels), so it can't be pilot-only"
+    );
   });
 });

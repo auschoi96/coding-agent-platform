@@ -1630,4 +1630,25 @@ describe('I-6 edit_prices & I-7 edit_eval_suite confirm card escaping', () => {
     expect(tightenedHtml).not.toContain('This weakens the gate');
     expect(tightenedHtml).not.toContain('Weakens eval quality gate');
   });
+
+  it('06:43Z copy: add_model_service confirm card plainly states that eval baselines/arms must be listed and cannot be pilot-only', () => {
+    const html = renderCard({
+      proposalToken: 'tok-add-model-eval-rule',
+      action: 'add_model_service',
+      changeId: 'add-cand-model-1',
+      summary: "Add org model service 'coding_cand' (system.ai.databricks-claude-opus-5-5)",
+      touchesAccess: true,
+      params: {
+        changeId: 'add-cand-model-1',
+        serviceName: 'coding_cand',
+        primaryModel: 'system.ai.databricks-claude-opus-5-5',
+      },
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    const normalized = html.replace(/&#x27;/g, "'").replace(/&#39;/g, "'");
+    expect(html).toContain('data-testid="add-model-service-eval-listed-note"');
+    expect(normalized).toContain(
+      "A service you'll use as an eval baseline or arm must be listed (addToClaudeModels/addToCodexModels), so it can't be pilot-only."
+    );
+  });
 });
