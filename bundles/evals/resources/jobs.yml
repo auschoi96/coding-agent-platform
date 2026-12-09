@@ -180,9 +180,12 @@ resources:
           disable_auto_optimization: true
           # The regression suite at 5 attempts per task took 34 to 37 minutes on 2026-11-03, including one re-run round after 360-second
           # agent-setup timeouts. The 21-task customer suite at 3 attempts took 37 to 47 minutes, plus about 14 minutes to copy the run
-          # to the volume (2026-11-04); at 5 attempts that is about 85 minutes. Time in the queue counts against this timeout
-          # (2026-11-04: a run queued behind max_concurrent_runs timed out unstarted). eval_alert_cron assumes this value.
-          timeout_seconds: 7200
+          # to the volume (2026-11-04); at 5 attempts that is about 85 minutes. On a 10-task multi-arm suite with per-round barriers, the
+          # pilot took 2229 s (37.1 min, 12.4 min/round) at k=3, n=10 with 2 arms; k=8 with 3 arms at n=8 (2 waves/round) projects to
+          # 105 to 135 minutes, which exceeds 7200 s. Time in the queue counts against this timeout (2026-11-04: a run queued behind
+          # max_concurrent_runs timed out unstarted). Note: eval_alert_cron (default 11:00 UTC) assumes 120 + 15 + 60 min after 07:00 UTC
+          # canary_cron; a normal single-arm nightly canary finishes well before 11:00 UTC, while a full 240-min timeout would end at 12:15 UTC.
+          timeout_seconds: 14400
           python_wheel_task:
             package_name: cap_kit_evals
             entry_point: run
