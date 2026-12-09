@@ -248,6 +248,8 @@ declare module "@databricks/appkit-ui/react" {
           comparison: string | null;
           /** @sqlType BOOLEAN */
           post_gate_hack: boolean | null;
+          /** @sqlType BOOLEAN */
+          baseline_post_gate_hack: boolean | null;
         }>;
       };
     eval_run_metrics: {

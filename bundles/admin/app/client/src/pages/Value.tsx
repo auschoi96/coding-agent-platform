@@ -822,7 +822,7 @@ export function ValuePage() {
             metricCiByRunAndName.has(`${m.latest.run_id}::${m.metricName}`)
           );
           const metricsPopoverSource = hasVisibleMetricCis
-            ? "cap_evals.harbor_trials (metric.*) and cap_evals.harbor_gate_metric_results. Named metrics are report-only. The gate judges the pass rate, not this metric. Per-metric CIs compare this run against the gate's baseline runs (named, accepted, or rolling last 3)."
+            ? "cap_evals.harbor_trials (metric.*) and cap_evals.harbor_gate_metric_results. Per-metric CIs are report-only; the gate judges the pass rate. Per-metric CIs compare this run against the gate's baseline runs (named, accepted, or rolling last 3)."
             : 'cap_evals.harbor_trials (metric.*). Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous seeded run of this group.';
           return (
             <section
@@ -906,7 +906,9 @@ export function ValuePage() {
                                 {ciSummary.effectText}
                               </div>
                             )}
-                            <div className="text-[11px] tabular-nums text-muted-foreground">{ciSummary.sampleText}</div>
+                            <div className="text-[11px] tabular-nums text-muted-foreground">
+                              {ciSummary.sampleText} · {ciSummary.multiplicityNote}
+                            </div>
                           </>
                         ) : (
                           <>

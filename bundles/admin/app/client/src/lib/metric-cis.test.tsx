@@ -88,14 +88,20 @@ function makeMetricRow(overrides: Partial<GateMetricCiRow> = {}): GateMetricCiRo
 describe('metric-cis (A3b per-metric paired 95% CIs SQL contract, formatting, and UI)', () => {
   it('SQL contract: eval_gate_metric_cis.obo.sql INNER JOINs latest_gate on (run_id, gated_at), suppresses post-gate hacks, bounds history, and is SWR-allowlisted', () => {
     const sql = readFileSync(resolve(QUERIES_DIR, 'eval_gate_metric_cis.obo.sql'), 'utf8');
-    expect(sql).toMatch(/INNER\s+JOIN\s+latest_gate\s+lg/i);
+    const latestGateJoins = sql.match(/INNER\s+JOIN\s+latest_gate\s+lg/gi) ?? [];
+    const gatedAtMatches = sql.match(/lg\.gated_at\s*=\s*m\.gated_at/gi) ?? [];
+    expect(latestGateJoins.length).toBeGreaterThanOrEqual(2);
+    expect(gatedAtMatches.length).toBe(latestGateJoins.length);
     expect(sql).toMatch(/lg\.run_id\s*=\s*m\.run_id/i);
-    expect(sql).toMatch(/lg\.gated_at\s*=\s*m\.gated_at/i);
     expect(sql).toContain("'.cap_evals.harbor_gate_metric_results'");
     expect(sql).toContain("'.cap_evals.harbor_integrity'");
     expect(sql).toMatch(/li\.verdict\s*=\s*'hack'/i);
-    expect(sql).toMatch(/li\.scanned_at\s*>\s*lg\.gated_at/i);
+    expect(sql).toMatch(/lrh\.latest_hack_at\s*>\s*lg\.gated_at/i);
+    expect(sql).toMatch(/ARRAY_CONTAINS\s*\(\s*COALESCE\s*\(\s*m\.baseline_run_ids/i);
+    expect(sql).toMatch(/brh\.latest_hack_at\s*>\s*lg\.gated_at/i);
     expect(sql).toContain('integrity verdict changed after gating');
+    expect(sql).toContain("a baseline run''s integrity verdict changed after gating");
+    expect(sql).toContain('baseline_post_gate_hack');
     expect(sql).toMatch(/\bLIMIT\s+\d+/i);
     expect(sql).toContain('m.unit');
     expect(sql).toContain('m.ci_status');
@@ -122,12 +128,36 @@ describe('metric-cis (A3b per-metric paired 95% CIs SQL contract, formatting, an
     expect(badKind.effectText).not.toContain('+18.0');
     expect(badKind.tone).toBe('warn');
 
-    // Post-gate hack fails closed to suppressed with exact reason even if raw row had ci_status='ok'
+    // Post-gate hack on candidate run fails closed to suppressed with exact reason even if raw row had ci_status='ok'
     const postHack = formatMetricCiSummary(makeMetricRow({ ci_status: 'ok', post_gate_hack: true }));
     expect(postHack.status).toBe('suppressed');
     expect(postHack.beforeAfterText).toBeNull();
     expect(postHack.effectText).toBe('Suppressed (integrity verdict changed after gating)');
     expect(postHack.tone).toBe('warn');
+
+    // Post-gate hack on a BASELINE run fails closed to suppressed with baseline reason even if raw row had ci_status='ok'
+    const basePostHack = formatMetricCiSummary(makeMetricRow({ ci_status: 'ok', baseline_post_gate_hack: true }));
+    expect(basePostHack.status).toBe('suppressed');
+    expect(basePostHack.beforeAfterText).toBeNull();
+    expect(basePostHack.effectText).toBe("Suppressed (a baseline run's integrity verdict changed after gating)");
+    expect(basePostHack.tone).toBe('warn');
+
+    // Claim-eligibility tone bar (reusing MIN_INFORMATIVE_TASKS_FOR_SAFE_VALUE_CLAIM = 5):
+    // below 5 tasks stays neutral for both positive and negative CIs; >= 5 tasks colors good/bad.
+    const smallPos = formatMetricCiSummary(makeMetricRow({ n_tasks: 4, ci_low: 0.1, ci_high: 0.3 }));
+    expect(smallPos.status).toBe('ok');
+    expect(smallPos.tone).toBe('neutral');
+    expect(metricToneClass(smallPos.tone)).toBe('text-muted-foreground');
+    expect(smallPos.multiplicityNote).toBe('per metric, not adjusted for multiple metrics');
+
+    const smallNeg = formatMetricCiSummary(makeMetricRow({ n_tasks: 4, delta: -0.2, ci_low: -0.3, ci_high: -0.1 }));
+    expect(smallNeg.status).toBe('ok');
+    expect(smallNeg.tone).toBe('neutral');
+
+    const atBarPos = formatMetricCiSummary(makeMetricRow({ n_tasks: 5, ci_low: 0.1, ci_high: 0.3 }));
+    expect(atBarPos.tone).toBe('good');
+    const atBarNeg = formatMetricCiSummary(makeMetricRow({ n_tasks: 5, delta: -0.2, ci_low: -0.3, ci_high: -0.1 }));
+    expect(atBarNeg.tone).toBe('bad');
 
     // Empty labels ({} -> arm: null, comparison: null) format cleanly with zero error
     const emptyLabels = formatMetricCiSummary(makeMetricRow({ arm: null, comparison: null }));
@@ -360,6 +390,7 @@ describe('metric-cis (A3b per-metric paired 95% CIs SQL contract, formatting, an
     expect(html).toContain('+18.0 pp [+6.0, +30.0 pp]');
     expect(html).toContain('text-success');
     expect(html).toContain('n=8 tasks · k≥5 · 40 trials');
+    expect(html).toContain('per metric, not adjusted for multiple metrics');
     expect(html).toContain('metric.rmsd_angstrom');
     expect(html).toContain('↓ lower is better');
     expect(html).toContain('Range [0, 20] Å — CI unsupported');
@@ -382,6 +413,23 @@ describe('metric-cis (A3b per-metric paired 95% CIs SQL contract, formatting, an
     );
     expect(postHackHtml).toContain('Suppressed (integrity verdict changed after gating)');
     expect(postHackHtml).not.toContain('+18.0 pp');
+
+    // Baseline post-gate hack suppresses too
+    const basePostHackHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={baseDetailRow}
+          metricCis={[makeMetricRow({ metric_name: 'tm_score', baseline_post_gate_hack: true })]}
+          promotable={false}
+          canMeasureAgain={false}
+          onBack={() => {}}
+          onMeasureAgain={() => {}}
+          onProposeChange={() => {}}
+        />
+      </MemoryRouter>
+    );
+    expect(basePostHackHtml).toContain('Suppressed (a baseline run&#x27;s integrity verdict changed after gating)');
+    expect(basePostHackHtml).not.toContain('+18.0 pp');
 
     // Incomplete gate row suppresses metric CIs too
     const incompleteHtml = renderToStaticMarkup(

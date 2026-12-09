@@ -703,7 +703,9 @@ export function MeasurementDetailView({
                           <span className="text-[11px] text-muted-foreground">{summary.directionHint}</span>
                         )}
                       </div>
-                      <div className="text-[11px] text-muted-foreground">{summary.sampleText}</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {summary.sampleText} · {summary.multiplicityNote}
+                      </div>
                     </div>
                     <div className="shrink-0 text-right space-y-0.5 tabular-nums">
                       {summary.beforeAfterText && (

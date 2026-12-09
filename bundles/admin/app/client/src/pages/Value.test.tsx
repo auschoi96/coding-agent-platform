@@ -3490,6 +3490,7 @@ describe('ValuePage', () => {
     expect(yourMetrics).toContain('60.0% → 78.0%');
     expect(yourMetrics).toContain('+18.0 pp [+6.0, +30.0 pp]');
     expect(yourMetrics).toContain('n=8 tasks · k≥5 · 40 trials');
+    expect(yourMetrics).toContain('per metric, not adjusted for multiple metrics');
     expect(yourMetrics).toContain('↓ lower is better');
     expect(yourMetrics).toContain('Range [0, 20] Å — CI unsupported');
     expect(yourMetrics).toContain('Gating component');
@@ -3497,8 +3498,10 @@ describe('ValuePage', () => {
     expect(yourMetrics).toContain('no cross-task variance (no CI)');
     expect(yourMetrics).toContain('Unavailable (unrecognized CI status)');
     expect(yourMetrics).not.toContain('+40.0 pp');
-    // Popover wording when CI rows are shown must reference the gate's baseline runs (not previous seeded run)
+    // Popover wording when CI rows are shown must say Per-metric CIs are report-only and reference the gate's baseline runs
+    expect(yourMetrics).toContain('Per-metric CIs are report-only; the gate judges the pass rate.');
     expect(yourMetrics).toContain('compare this run against the gate&#x27;s baseline runs');
+    expect(yourMetrics).not.toContain('Named metrics are report-only');
     expect(yourMetrics).not.toContain('previous seeded run of this group');
 
     // When no CI rows match (older workspace / fallback), popover falls back to previous seeded run wording

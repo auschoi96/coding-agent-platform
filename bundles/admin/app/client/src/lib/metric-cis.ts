@@ -1,4 +1,7 @@
 import { count, escapeInvisibleChars, n, type Tone } from '@/lib/format';
+import { MIN_INFORMATIVE_TASKS_FOR_SAFE_VALUE_CLAIM } from '../../../shared/claim-eligibility';
+
+export const METRIC_CI_MULTIPLICITY_NOTE = 'per metric, not adjusted for multiple metrics';
 
 export const KNOWN_METRIC_CI_STATUSES = new Set([
   'ok',
@@ -54,6 +57,7 @@ export interface GateMetricCiRow {
   arm?: string | null;
   comparison?: string | null;
   post_gate_hack?: boolean | null;
+  baseline_post_gate_hack?: boolean | null;
 }
 
 export interface FormattedMetricCi {
@@ -63,6 +67,7 @@ export interface FormattedMetricCi {
   beforeAfterText: string | null;
   effectText: string;
   sampleText: string;
+  multiplicityNote: string;
   tone: Tone;
 }
 
@@ -190,11 +195,9 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
   if (candTrials > 0) sampleParts.push(`${count(candTrials)} trials`);
   const sampleText = sampleParts.join(' · ');
 
-  // Fail closed when a post-gate integrity scan/review flagged any trial in the run as a hack.
-  const isPostGateHack =
-    row.post_gate_hack === true ||
-    (typeof row.post_gate_hack === 'string' && String(row.post_gate_hack).trim().toLowerCase() === 'true');
-  if (isPostGateHack) {
+  // Fail closed when a post-gate integrity scan/review flagged any trial in the run (or a baseline run) as a hack.
+  const isFlagTrue = (val: unknown) => val === true || (typeof val === 'string' && val.trim().toLowerCase() === 'true');
+  if (isFlagTrue(row.post_gate_hack)) {
     return {
       status: 'suppressed',
       kindBadge,
@@ -202,6 +205,19 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       beforeAfterText: null,
       effectText: 'Suppressed (integrity verdict changed after gating)',
       sampleText,
+      multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
+      tone: 'warn',
+    };
+  }
+  if (isFlagTrue(row.baseline_post_gate_hack)) {
+    return {
+      status: 'suppressed',
+      kindBadge,
+      directionHint,
+      beforeAfterText: null,
+      effectText: "Suppressed (a baseline run's integrity verdict changed after gating)",
+      sampleText,
+      multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
       tone: 'warn',
     };
   }
@@ -215,6 +231,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       beforeAfterText: null,
       effectText: 'Unavailable (unrecognized metric kind)',
       sampleText,
+      multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
       tone: 'warn',
     };
   }
@@ -235,16 +252,21 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
         beforeAfterText: null,
         effectText: 'Unavailable (incomplete CI fields)',
         sampleText,
+        multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
         tone: 'neutral',
       };
     }
+    // Keep tone neutral below the shared claim-eligibility bar (MIN_INFORMATIVE_TASKS_FOR_SAFE_VALUE_CLAIM = 5)
+    // because small-n t-intervals under-cover.
     let tone: Tone = 'neutral';
-    if (isLowerBetter) {
-      if (ciHi < 0) tone = 'good';
-      else if (ciLo > 0) tone = 'bad';
-    } else {
-      if (ciLo > 0) tone = 'good';
-      else if (ciHi < 0) tone = 'bad';
+    if (nTasks >= MIN_INFORMATIVE_TASKS_FOR_SAFE_VALUE_CLAIM) {
+      if (isLowerBetter) {
+        if (ciHi < 0) tone = 'good';
+        else if (ciLo > 0) tone = 'bad';
+      } else {
+        if (ciLo > 0) tone = 'good';
+        else if (ciHi < 0) tone = 'bad';
+      }
     }
     const beforeAfterText = baseStr && armStr ? `${baseStr} → ${armStr}` : armStr;
     return {
@@ -254,6 +276,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       beforeAfterText,
       effectText: `${deltaStr} ${ciStr}`,
       sampleText,
+      multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
       tone,
     };
   }
@@ -267,6 +290,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       beforeAfterText,
       effectText: deltaStr ? `${deltaStr} — no cross-task variance (no CI)` : 'No cross-task variance (no CI)',
       sampleText,
+      multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
       tone: 'neutral',
     };
   }
@@ -282,6 +306,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
         ? `${deltaStr} (single-task delta, no cross-task CI)`
         : 'Single-task delta (no cross-task CI)',
       sampleText,
+      multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
       tone: 'neutral',
     };
   }
@@ -294,6 +319,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       beforeAfterText: armStr,
       effectText: 'No baseline yet (report-only)',
       sampleText,
+      multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
       tone: 'neutral',
     };
   }
@@ -307,6 +333,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       beforeAfterText: null,
       effectText: `Suppressed (${why})`,
       sampleText,
+      multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
       tone: 'warn',
     };
   }
@@ -319,6 +346,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       beforeAfterText: null,
       effectText: 'Mixed metric declarations across tasks (no CI)',
       sampleText,
+      multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
       tone: 'warn',
     };
   }
@@ -336,6 +364,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       beforeAfterText: null,
       effectText: `Range ${rangeLabel} — CI unsupported`,
       sampleText,
+      multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
       tone: 'neutral',
     };
   }
@@ -348,6 +377,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       beforeAfterText: null,
       effectText: 'Out-of-range value observed (no CI)',
       sampleText,
+      multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
       tone: 'warn',
     };
   }
@@ -360,6 +390,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     beforeAfterText: null,
     effectText: 'Unavailable (unrecognized CI status)',
     sampleText,
+    multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
     tone: 'warn',
   };
 }
