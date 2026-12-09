@@ -16,6 +16,7 @@ import {
   verifyPreviewDigest,
 } from './benchmark-logic';
 import {
+  PROOF_RUNS_PAGE_LIMIT,
   Refused,
   SESSION_REVIEW_LIST_SQL,
   assertCanAccessBenchmarks,
@@ -23,7 +24,9 @@ import {
   assertCanReadSession,
   assertExampleIdAvailable,
   classifyUploadFailure,
+  getVolumeFileAsUser,
   listActiveExamples,
+  listVolumeDirectoryAsUser,
   loadPricesAsUser,
   putVolumeFileAsUser,
   readRawBody,
@@ -2060,7 +2063,14 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
       volumePrefix: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${bobUserHash}/${bobStagingId}`,
     });
     const withStoreRouter = createTestRouter();
-    registerBenchmarks(withStoreRouter.app, async (_req, fn) => fn(), env, { stagedTaskStore: store });
+    registerBenchmarks(withStoreRouter.app, async (_req, fn) => fn(), env, {
+      stagedTaskStore: store,
+      taskVolumeReader: {
+        listDir: (dirPath) =>
+          Promise.resolve([{ path: `${dirPath}/task.toml`, name: 'task.toml', isDirectory: false, fileSize: 20 }]),
+        getFile: () => Promise.resolve(null),
+      },
+    });
 
     // 4) Another user's stagingId is refused (alice cannot prove bob's staged upload)
     activeUser = 'alice@example.invalid';
@@ -2084,5 +2094,520 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
       `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${bobUserHash}/${bobStagingId}`
     );
     expect(lastRunNowParams?.task_slug).toBe('bob-task');
+  });
+
+  it('GET /api/cc/benchmarks/proof-runs enforces OBO access, isolates staged runs by caller hash, and parses proofPassed fail-closed', async () => {
+    const { stagingUserHashOf } = await import('./skills-staging');
+    const aliceHash = stagingUserHashOf('alice@example.invalid');
+    const bobHash = stagingUserHashOf('bob@example.invalid');
+    let canAccess = false;
+    let jobsListCalls = 0;
+
+    const requestMock = vi
+      .fn<(arg: MockRequestArg) => Promise<unknown>>()
+      .mockImplementation(({ path, query, payload }) => {
+        if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('IDENTIFIER(:tbl)')) {
+          if (!canAccess) {
+            return Promise.resolve(sqlFailed('PERMISSION_DENIED', 'User lacks SELECT on benchmark_examples'));
+          }
+          return Promise.resolve(sqlSucceeded([]));
+        }
+        if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+          return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+        }
+        if (path === '/api/2.2/jobs/list') {
+          jobsListCalls += 1;
+          return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-benchmark-generate' } }] });
+        }
+        if (path === '/api/2.2/jobs/runs/list') {
+          return Promise.resolve({
+            runs: [
+              // 1) Alice's passed staged proof
+              {
+                run_id: 7001,
+                start_time: 1700000400000,
+                run_page_url: 'https://ws.example/#job/902/run/7001',
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-alice-pass' },
+                  { name: 'task_slug', value: 'struct-fold-01' },
+                  {
+                    name: 'task_dir',
+                    value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/stg-alice-01`,
+                  },
+                ],
+                tasks: [{ run_id: 7101 }],
+              },
+              // 2) Bob's staged proof -> MUST NOT be exposed to Alice
+              {
+                run_id: 7002,
+                start_time: 1700000500000,
+                run_page_url: 'https://ws.example/#job/902/run/7002',
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-bob-secret' },
+                  { name: 'task_slug', value: 'bob-private-task' },
+                  {
+                    name: 'task_dir',
+                    value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${bobHash}/stg-bob-99`,
+                  },
+                ],
+                tasks: [{ run_id: 7102 }],
+              },
+              // 3) Alice's lint-failed run that exited 0 (result=SUCCESS) with proof_passed=False -> MUST report proofPassed: false
+              {
+                run_id: 7003,
+                start_time: 1700000300000,
+                run_page_url: 'https://ws.example/#job/902/run/7003',
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-alice-lint-fail' },
+                  { name: 'task_slug', value: 'struct-fold-02' },
+                  {
+                    name: 'task_dir',
+                    value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/stg-alice-02`,
+                  },
+                ],
+                tasks: [{ run_id: 7103 }],
+              },
+              // 4) Alice's terminated SUCCESS run with unparseable logs -> fail-closed proofPassed: null (NOT true)
+              {
+                run_id: 7004,
+                start_time: 1700000200000,
+                run_page_url: 'https://ws.example/#job/902/run/7004',
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-alice-unparsed' },
+                  { name: 'task_slug', value: 'struct-fold-03' },
+                  {
+                    name: 'task_dir',
+                    value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/stg-alice-03`,
+                  },
+                ],
+                tasks: [{ run_id: 7104 }],
+              },
+              // 5) Installed @kit task still RUNNING
+              {
+                run_id: 7005,
+                start_time: 1700000450000,
+                run_page_url: 'https://ws.example/#job/902/run/7005',
+                status: { state: 'RUNNING' },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-kit-running' },
+                  { name: 'task_slug', value: 'installed-task' },
+                  { name: 'task_dir', value: '@kit/evals/harbor/tasks/custom/installed-task' },
+                ],
+                tasks: [{ run_id: 7105 }],
+              },
+              // 6) Non-prove_uploaded generate run -> ignored
+              {
+                run_id: 7006,
+                start_time: 1700000600000,
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'generate' },
+                  { name: 'gen_id', value: 'gen-1' },
+                  { name: 'task_slug', value: 'gen-task' },
+                ],
+                tasks: [{ run_id: 7106 }],
+              },
+              // 7) H4: Terminated non-SUCCESS run (result='FAILED') -> MUST force proofPassed: false without calling get-output
+              {
+                run_id: 7007,
+                start_time: 1700000250000,
+                run_page_url: 'https://ws.example/#job/902/run/7007',
+                status: { state: 'TERMINATED', termination_details: { code: 'FAILED' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-alice-job-failed' },
+                  { name: 'task_slug', value: 'struct-fold-04' },
+                  {
+                    name: 'task_dir',
+                    value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/stg-alice-04`,
+                  },
+                ],
+                tasks: [{ run_id: 7107 }],
+              },
+              // 8) Path-traversal `..` escaping caller prefix into Bob's folder -> MUST be rejected
+              {
+                run_id: 7008,
+                start_time: 1700000550000,
+                run_page_url: 'https://ws.example/#job/902/run/7008',
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-dotdot-escape' },
+                  { name: 'task_slug', value: 'escape-task' },
+                  {
+                    name: 'task_dir',
+                    value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/../${bobHash}/stg-bob-99`,
+                  },
+                ],
+                tasks: [{ run_id: 7108 }],
+              },
+              // 9) Path-traversal `..` inside @kit prefix -> MUST be rejected
+              {
+                run_id: 7009,
+                start_time: 1700000560000,
+                run_page_url: 'https://ws.example/#job/902/run/7009',
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-kit-dotdot' },
+                  { name: 'task_slug', value: 'kit-escape-task' },
+                  {
+                    name: 'task_dir',
+                    value: '@kit/evals/harbor/tasks/../../../etc/passwd',
+                  },
+                ],
+                tasks: [{ run_id: 7109 }],
+              },
+            ],
+          });
+        }
+        if (path === '/api/2.2/jobs/runs/get-output') {
+          const rid = query?.run_id;
+          if (rid === '7101') {
+            return Promise.resolve({
+              logs: 'proof_id=proof-alice-pass task_slug=struct-fold-01 status=passed proof_passed=True advisories=0\n',
+            });
+          }
+          if (rid === '7103') {
+            return Promise.resolve({
+              logs: 'proof_id=proof-alice-lint-fail task_slug=struct-fold-02 status=failed_lint proof_passed=False advisories=0\n',
+            });
+          }
+          if (rid === '7104') {
+            return Promise.resolve({ logs: 'truncated log output without summary line\n' });
+          }
+          if (rid === '7107') {
+            // Even if logs existed with proof_passed=True, a non-SUCCESS run must NEVER be marked passed
+            return Promise.resolve({
+              logs: 'proof_id=proof-alice-job-failed task_slug=struct-fold-04 status=passed proof_passed=True advisories=0\n',
+            });
+          }
+          return Promise.resolve({ logs: '' });
+        }
+        return Promise.reject(new Error(`Unexpected call: ${path} ${payload?.statement ?? ''}`));
+      });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const router = createTestRouter();
+    registerBenchmarks(router.app, async (_req, fn) => fn(), env);
+
+    // 1) OBO access denied -> 403 and 0 SP jobs/list calls
+    const denied = await router.invoke('GET', '/api/cc/benchmarks/proof-runs');
+    expect(denied.status).toBe(403);
+    expect(jobsListCalls).toBe(0);
+
+    // 2) Authorized caller sees own staged runs + @kit runs, never Bob's, with fail-closed proofPassed
+    canAccess = true;
+    const ok = await router.invoke('GET', '/api/cc/benchmarks/proof-runs');
+    expect(ok.status).toBe(200);
+    const body = ok.json as {
+      runs: Array<{
+        run: number;
+        proofId: string;
+        taskSlug: string;
+        stagingId: string | null;
+        state: string;
+        proofPassed: boolean | null;
+      }>;
+    };
+    expect(body.runs.map((r) => r.proofId)).toEqual([
+      'proof-kit-running',
+      'proof-alice-pass',
+      'proof-alice-lint-fail',
+      'proof-alice-job-failed',
+      'proof-alice-unparsed',
+    ]);
+    expect(body.runs.find((r) => r.proofId === 'proof-bob-secret')).toBeUndefined();
+    expect(body.runs.find((r) => r.proofId === 'proof-dotdot-escape')).toBeUndefined();
+    expect(body.runs.find((r) => r.proofId === 'proof-kit-dotdot')).toBeUndefined();
+    expect(body.runs.find((r) => r.proofId === 'proof-alice-job-failed')).toMatchObject({
+      stagingId: 'stg-alice-04',
+      result: 'FAILED',
+      proofPassed: false,
+    });
+    expect(body.runs.find((r) => r.proofId === 'proof-alice-pass')).toMatchObject({
+      stagingId: 'stg-alice-01',
+      proofPassed: true,
+    });
+    expect(body.runs.find((r) => r.proofId === 'proof-alice-lint-fail')).toMatchObject({
+      stagingId: 'stg-alice-02',
+      proofPassed: false,
+    });
+    expect(body.runs.find((r) => r.proofId === 'proof-alice-unparsed')).toMatchObject({
+      stagingId: 'stg-alice-03',
+      proofPassed: null,
+    });
+    expect(body.runs.find((r) => r.proofId === 'proof-kit-running')).toMatchObject({
+      stagingId: null,
+      state: 'RUNNING',
+      proofPassed: null,
+    });
+  });
+
+  it('paginates GET /api/cc/benchmarks/proof-runs with page_token and finds caller passing proof on page 2', async () => {
+    const { stagingUserHashOf } = await import('./skills-staging');
+    const aliceHash = stagingUserHashOf('alice@example.com');
+    const bobHash = stagingUserHashOf('bob@example.com');
+    const runsListCalls: Array<Record<string, string> | undefined> = [];
+
+    const requestMock = vi
+      .fn()
+      .mockImplementation(
+        (opts: { path: string; query?: Record<string, string>; payload?: { statement?: string } }) => {
+          const { path, query, payload } = opts;
+          if (path === '/api/2.0/sql/statements') {
+            const sql = payload?.statement ?? '';
+            if (sql.includes('SELECT current_user()')) {
+              return Promise.resolve({
+                status: { state: 'SUCCEEDED' },
+                result: { data_array: [['alice@example.com']] },
+              });
+            }
+            return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [] } });
+          }
+          if (path === '/api/2.2/jobs/list') {
+            return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-benchmark-generate' } }] });
+          }
+          if (path === '/api/2.2/jobs/runs/list') {
+            runsListCalls.push(query);
+            if (!query?.page_token) {
+              // Page 1: 25 runs belonging to Bob (different user) + next_page_token
+              return Promise.resolve({
+                runs: Array.from({ length: 25 }, (_, idx) => ({
+                  run_id: 8000 + idx,
+                  start_time: 1700000900000 - idx * 1000,
+                  status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                  job_parameters: [
+                    { name: 'mode', value: 'prove_uploaded' },
+                    { name: 'proof_id', value: `proof-bob-${idx}` },
+                    { name: 'task_slug', value: `bob-task-${idx}` },
+                    {
+                      name: 'task_dir',
+                      value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${bobHash}/stg-bob-${idx}`,
+                    },
+                  ],
+                  tasks: [{ run_id: 8100 + idx }],
+                })),
+                next_page_token: 'tok-page-2',
+              });
+            }
+            if (query.page_token === 'tok-page-2') {
+              // Page 2: Alice's passing proof!
+              return Promise.resolve({
+                runs: [
+                  {
+                    run_id: 8201,
+                    start_time: 1700000100000,
+                    run_page_url: 'https://ws.example/#job/902/run/8201',
+                    status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                    job_parameters: [
+                      { name: 'mode', value: 'prove_uploaded' },
+                      { name: 'proof_id', value: 'proof-alice-page2' },
+                      { name: 'task_slug', value: 'page2-task' },
+                      {
+                        name: 'task_dir',
+                        value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/stg-alice-p2`,
+                      },
+                    ],
+                    tasks: [{ run_id: 8301 }],
+                  },
+                ],
+              });
+            }
+          }
+          if (path === '/api/2.2/jobs/runs/get-output' && query?.run_id === '8301') {
+            return Promise.resolve({
+              logs: 'proof_id=proof-alice-page2 task_slug=page2-task status=passed proof_passed=True advisories=0\n',
+            });
+          }
+          return Promise.reject(new Error(`Unexpected call: ${path}`));
+        }
+      );
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const router = createTestRouter();
+    registerBenchmarks(router.app, async (_req, fn) => fn(), env);
+    const resp = await router.invoke('GET', '/api/cc/benchmarks/proof-runs');
+    expect(resp.status).toBe(200);
+    expect(runsListCalls).toHaveLength(2);
+    expect(runsListCalls[0]?.limit).toBe(String(PROOF_RUNS_PAGE_LIMIT));
+    expect(runsListCalls[1]?.page_token).toBe('tok-page-2');
+    const body = resp.json as {
+      runs: Array<{ proofId: string; stagingId: string | null; proofPassed: boolean | null }>;
+    };
+    expect(body.runs).toEqual([
+      expect.objectContaining({
+        proofId: 'proof-alice-page2',
+        stagingId: 'stg-alice-p2',
+        proofPassed: true,
+      }),
+    ]);
+  });
+
+  it('listVolumeDirectoryAsUser and getVolumeFileAsUser omit overwrite param, paginate, and enforce maxBytes', async () => {
+    const fetchedUrls: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      fetchedUrls.push(url);
+      if (url.includes('/api/2.0/fs/directories') && !url.includes('page_token=')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              contents: [{ path: '/Volumes/cat/s/v/a', name: 'a', is_directory: true, last_modified: 100 }],
+              next_page_token: 'p2',
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.includes('page_token=p2')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              contents: [{ path: '/Volumes/cat/s/v/b', name: 'b', is_directory: false, file_size: 12 }],
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.includes('/api/2.0/fs/files/Volumes/cat/s/v/small.txt')) {
+        return Promise.resolve(new Response('hello', { status: 200, headers: { 'content-length': '5' } }));
+      }
+      if (url.includes('/api/2.0/fs/files/Volumes/cat/s/v/big.txt')) {
+        return Promise.resolve(new Response('x'.repeat(100), { status: 200, headers: { 'content-length': '100' } }));
+      }
+      return Promise.resolve(new Response('', { status: 404 }));
+    });
+
+    const entries = await listVolumeDirectoryAsUser({
+      workspaceUrl: 'https://ws.example',
+      directoryPath: '/Volumes/cat/s/v',
+      catalog: 'cat',
+      authenticate: () => {},
+      fetchImpl,
+    });
+    expect(entries?.map((e) => e.name)).toEqual(['a', 'b']);
+
+    const bytes = await getVolumeFileAsUser({
+      workspaceUrl: 'https://ws.example',
+      volumePath: '/Volumes/cat/s/v/small.txt',
+      catalog: 'cat',
+      authenticate: () => {},
+      maxBytes: 10,
+      fetchImpl,
+    });
+    expect(bytes?.toString('utf8')).toBe('hello');
+
+    await expect(
+      getVolumeFileAsUser({
+        workspaceUrl: 'https://ws.example',
+        volumePath: '/Volumes/cat/s/v/big.txt',
+        catalog: 'cat',
+        authenticate: () => {},
+        maxBytes: 10,
+        fetchImpl,
+      })
+    ).rejects.toThrow(/exceeds maximum allowed size/i);
+
+    for (const u of fetchedUrls) {
+      expect(u).not.toContain('overwrite=');
+    }
+  });
+
+  it('POST /api/cc/benchmarks/prove-uploaded rehydrates a volume-only staged task when in-memory store is empty', async () => {
+    const { stagingUserHashOf } = await import('./skills-staging');
+    const aliceHash = stagingUserHashOf('alice@example.com');
+    const sid = 'stg-999999999999999999999999';
+    const root = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${sid}`;
+    const files: Record<string, Buffer> = {
+      [`${root}/task.toml`]: Buffer.from('[task]\nname = "custom/rehydrated-prove"\n', 'utf8'),
+      [`${root}/instruction.md`]: Buffer.from('# Solve\n', 'utf8'),
+      [`${root}/environment/Dockerfile`]: Buffer.from('FROM ubuntu:24.04\n', 'utf8'),
+      [`${root}/tests/test.sh`]: Buffer.from('#!/usr/bin/env bash\nexit 0\n', 'utf8'),
+      [`${root}/solution/solve.sh`]: Buffer.from('#!/usr/bin/env bash\nexit 0\n', 'utf8'),
+    };
+    const volumeReader = {
+      listDir: (dir: string) => {
+        if (dir === root) {
+          return Promise.resolve([
+            { path: `${root}/task.toml`, name: 'task.toml', isDirectory: false, fileSize: 36 },
+            { path: `${root}/instruction.md`, name: 'instruction.md', isDirectory: false, fileSize: 8 },
+            { path: `${root}/environment`, name: 'environment', isDirectory: true },
+            { path: `${root}/tests`, name: 'tests', isDirectory: true },
+            { path: `${root}/solution`, name: 'solution', isDirectory: true },
+          ]);
+        }
+        if (dir === `${root}/environment`) {
+          return Promise.resolve([
+            { path: `${root}/environment/Dockerfile`, name: 'Dockerfile', isDirectory: false, fileSize: 18 },
+          ]);
+        }
+        if (dir === `${root}/tests`) {
+          return Promise.resolve([
+            { path: `${root}/tests/test.sh`, name: 'test.sh', isDirectory: false, fileSize: 26 },
+          ]);
+        }
+        if (dir === `${root}/solution`) {
+          return Promise.resolve([
+            { path: `${root}/solution/solve.sh`, name: 'solve.sh', isDirectory: false, fileSize: 26 },
+          ]);
+        }
+        return Promise.resolve(null);
+      },
+      getFile: (p: string) => Promise.resolve(files[p] ?? null),
+    };
+
+    const runNowPayloads: Array<Record<string, unknown>> = [];
+    const requestMock = vi.fn().mockImplementation((opts: { path: string; payload?: Record<string, unknown> }) => {
+      if (opts.path === '/api/2.0/sql/statements') {
+        const sql = typeof opts.payload?.statement === 'string' ? opts.payload.statement : '';
+        if (sql.includes('SELECT current_user()')) {
+          return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [['alice@example.com']] } });
+        }
+        if (sql.includes('is_account_group_member')) {
+          return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [['true']] } });
+        }
+        return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [] } });
+      }
+      if (opts.path === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-benchmark-generate' } }] });
+      }
+      if (opts.path === '/api/2.2/jobs/run-now') {
+        runNowPayloads.push(opts.payload ?? {});
+        return Promise.resolve({ run_id: 5511 });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${opts.path}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const emptyStore = new StagedTaskStore();
+    const router = createTestRouter();
+    registerBenchmarks(router.app, async (_req, fn) => fn(), env, {
+      stagedTaskStore: emptyStore,
+      taskVolumeReader: volumeReader,
+    });
+    const resp = await router.invoke('POST', '/api/cc/benchmarks/prove-uploaded', {
+      headers: { 'x-cc-action': 'prove-uploaded', 'content-type': 'application/json' },
+      body: { stagingId: sid },
+    });
+    expect(resp.status).toBe(200);
+    expect(resp.json).toMatchObject({ run: 5511, taskSlug: 'rehydrated-prove', taskDir: root });
+    expect(runNowPayloads).toHaveLength(1);
+    expect(emptyStore.getForUser(sid, 'alice@example.com').ok).toBe(true);
   });
 });

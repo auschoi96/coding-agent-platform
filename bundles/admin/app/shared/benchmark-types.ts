@@ -1,6 +1,9 @@
 // Shared types for the S6b Benchmark Wizard (bundles/admin/app).
 // Never carries secret values or raw session contents in list responses.
 
+/** Mirrors `evals/harbor/cap_harbor/draft_change.py:SAFE_ID_RE`. */
+export const BENCHMARK_SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
 export type BenchmarkSourceKind = 'claude_code' | 'codex' | 'mlflow' | 'agent_turns' | 'session_review';
 export type UploadSourceKind = 'claude_code' | 'codex' | 'mlflow';
 export type WorkspaceSourceKind = 'agent_turns' | 'session_review';
@@ -142,6 +145,23 @@ export interface BenchmarkRunStatusResponse {
   error: string | null;
 }
 
+export interface UploadedProofRunSummary {
+  run: number;
+  proofId: string;
+  taskSlug: string;
+  stagingId: string | null;
+  state: string;
+  result: string | null;
+  proofPassed: boolean | null;
+  url: string | null;
+  startedAt: number | null;
+}
+
+export interface UploadedProofRunsResponse {
+  runs: UploadedProofRunSummary[];
+  problem?: string | null;
+}
+
 export type TaskProofStatus = 'proven' | 'not_proven';
 
 export type SuiteGroup = 'general' | 'targeted' | 'shipped';
@@ -212,4 +232,22 @@ export interface StagedBenchmarkTaskSummary {
   usesFromSessionTemplate: boolean;
   stagedAt: string;
   expiresAt: string;
+}
+
+export interface StagedBenchmarkTaskListItem {
+  stagingId: string;
+  suggestedRepo: string;
+  suggestedSlug: string;
+  taskName: string | null;
+  stagedAt: string;
+  taskChecksum: string | null;
+  fileCount: number | null;
+  totalBytes: number | null;
+  hasMetricsJson: boolean | null;
+  usesFromSessionTemplate: boolean | null;
+}
+
+export interface StagedBenchmarkTasksResponse {
+  tasks: StagedBenchmarkTaskListItem[];
+  problem: string | null;
 }

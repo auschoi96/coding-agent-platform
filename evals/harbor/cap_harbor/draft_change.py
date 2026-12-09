@@ -64,6 +64,7 @@ MAX_TASK_FILES = 128
 MAX_TASK_FILE_BYTES = 1 << 20           # 1,048,576 bytes (1 MiB)
 MAX_TASK_TOTAL_BYTES = 3 * 1024 * 1024  # 3,145,728 bytes (3 MiB)
 MAX_TASK_EDITS_BYTES = 64 * 1024
+MAX_BATCH_IMPORT_TASKS = 25
 TASK_REL_SEG_RE = re.compile(r"^[A-Za-z0-9._@+-]{1,128}\Z")
 ROLLBACK_PART_KINDS = (
     "model_service",
@@ -3949,11 +3950,167 @@ def _validate_task_rel_path(rel_path: str, where: str) -> str:
     return norm
 
 
-def _parse_draft_benchmark_task_payload(edits_json: str) -> dict[str, Any]:
-    """Parse and validate `edits_json` for `action='draft_benchmark_task'` (`import_task` | `remove_task`)."""
+def _canonical_manifest_digest(files_manifest: dict[str, str]) -> str:
+    """Canonical SHA-256 digest over a validated `{rel_path: sha256}` files_manifest."""
+    canon = json.dumps(dict(sorted(files_manifest.items())), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canon).hexdigest()
+
+
+def _validate_files_manifest_mapping(raw_manifest: Any, label: str = "files_manifest") -> dict[str, str]:
+    if not isinstance(raw_manifest, dict) or not raw_manifest:
+        raise ValueError(f"{label} must be a non-empty JSON object mapping relative paths to SHA-256 digests")
+    if len(raw_manifest) > MAX_TASK_FILES:
+        raise ValueError(f"{label} exceeds maximum of {MAX_TASK_FILES} files (got {len(raw_manifest)})")
+    files_manifest: dict[str, str] = {}
+    for rel_key, digest_val in sorted(raw_manifest.items()):
+        norm_rel = _validate_task_rel_path(rel_key, label)
+        if norm_rel in files_manifest:
+            raise ValueError(f"duplicate normalized path in {label}: {norm_rel!r}")
+        if _type_tag(digest_val) != "str" or not SHA256_RE.fullmatch(digest_val):
+            raise ValueError(f"{label}[{norm_rel!r}] must be a 64-character lowercase hex SHA-256")
+        files_manifest[norm_rel] = digest_val
+    return files_manifest
+
+
+def _parse_import_task_item(
+    parsed: dict[str, Any],
+    *,
+    default_user_hash: str | None = None,
+    allow_mode_key: bool = False,
+    label: str = "edits_json for draft_benchmark_task import_task",
+) -> dict[str, Any]:
     _ensure_harbor_path()
     from cap_harbor import adopt_benchmark
 
+    allowed_keys = {
+        "staging_user_hash",
+        "staging_id",
+        "task_repo",
+        "task_slug",
+        "files_manifest",
+        "manifest_digest",
+        "overwrite_task",
+        "suite_name",
+        "work_type",
+        "margin",
+        "margin_rationale",
+        "proof_id",
+        "covers_skills",
+        "covers_mcp_servers",
+        "covers_harnesses",
+    }
+    if allow_mode_key:
+        allowed_keys.add("mode")
+    if extra := sorted(set(parsed) - allowed_keys):
+        raise ValueError(f"{label} has unknown keys: {', '.join(extra)}")
+    for req in ("staging_id", "task_repo", "task_slug"):
+        if req not in parsed:
+            raise ValueError(f"{label} is missing required key {req!r}")
+
+    user_hash = parsed.get("staging_user_hash", default_user_hash)
+    if user_hash is None:
+        raise ValueError(f"{label} is missing required key 'staging_user_hash'")
+    staging_id = parsed["staging_id"]
+    task_repo = parsed["task_repo"]
+    task_slug = parsed["task_slug"]
+    _check_regex(STAGING_USER_HASH_RE, user_hash if _type_tag(user_hash) == "str" else "", "staging_user_hash")
+    _check_regex(STAGING_ID_RE, staging_id if _type_tag(staging_id) == "str" else "", "staging_id")
+    _check_regex(SAFE_ID_RE, task_repo if _type_tag(task_repo) == "str" else "", "task_repo")
+    _check_regex(SAFE_ID_RE, task_slug if _type_tag(task_slug) == "str" else "", "task_slug")
+
+    proof_id: str | None = None
+    if "proof_id" in parsed and parsed["proof_id"] is not None and parsed["proof_id"] != "":
+        raw_pid = parsed["proof_id"]
+        _check_regex(SAFE_ID_RE, raw_pid if _type_tag(raw_pid) == "str" else "", "proof_id")
+        proof_id = raw_pid
+
+    has_manifest = "files_manifest" in parsed and parsed["files_manifest"] is not None
+    has_digest = "manifest_digest" in parsed and parsed["manifest_digest"] is not None and parsed["manifest_digest"] != ""
+    files_manifest: dict[str, str] | None = None
+    manifest_digest: str | None = None
+
+    if has_manifest:
+        files_manifest = _validate_files_manifest_mapping(parsed["files_manifest"], "files_manifest")
+    if has_digest:
+        raw_md = parsed["manifest_digest"]
+        if _type_tag(raw_md) != "str" or not SHA256_RE.fullmatch(raw_md):
+            raise ValueError(f"{label}: manifest_digest must be a 64-character lowercase hex SHA-256")
+        manifest_digest = raw_md
+    if files_manifest is None and manifest_digest is None:
+        raise ValueError(f"{label} is missing required key 'files_manifest'")
+    if files_manifest is None and proof_id is None:
+        raise ValueError(f"{label}: manifest_digest without inline files_manifest requires proof_id")
+    if files_manifest is not None and manifest_digest is not None:
+        actual_digest = _canonical_manifest_digest(files_manifest)
+        if actual_digest != manifest_digest:
+            raise ValueError(
+                f"{label}: manifest_digest ({manifest_digest[:12]}) does not match files_manifest ({actual_digest[:12]})"
+            )
+
+    overwrite_task = parsed.get("overwrite_task", False)
+    if _type_tag(overwrite_task) != "bool":
+        raise ValueError("overwrite_task must be a boolean")
+
+    suite_name_raw = parsed.get("suite_name")
+    suite_name: str | None = None
+    work_type = "general"
+    margin = 0.10
+    margin_explicit = False
+    margin_rationale: str | None = None
+    if suite_name_raw is not None and suite_name_raw != "":
+        if _type_tag(suite_name_raw) != "str":
+            raise ValueError("suite_name must be a string or null")
+        _check_regex(SAFE_ID_RE, suite_name_raw, "suite_name")
+        suite_name = suite_name_raw
+        wt_raw = parsed.get("work_type", "general")
+        if _type_tag(wt_raw) != "str" or not wt_raw.strip():
+            raise ValueError("work_type must be a non-empty string when suite_name is set")
+        _check_regex(WORK_TYPE_RE, wt_raw.strip(), "work_type")
+        work_type = wt_raw.strip()
+        if "margin" in parsed and parsed["margin"] is not None:
+            raw_margin = parsed["margin"]
+            if _type_tag(raw_margin) in ("int", "float"):
+                margin = _check_margin(str(raw_margin))
+            elif _type_tag(raw_margin) == "str":
+                margin = _check_margin(raw_margin)
+            else:
+                raise ValueError(f"invalid margin {raw_margin!r}: expected float in (0.0, 1.0)")
+            margin_explicit = True
+        if "margin_rationale" in parsed and parsed["margin_rationale"] is not None:
+            raw_mr = _check_safe_text(parsed["margin_rationale"], "margin_rationale", max_len=300)
+            if not raw_mr.strip():
+                raise ValueError("margin_rationale must be a non-empty string (<= 300 chars)")
+            margin_rationale = raw_mr.strip()
+
+    clean_skills, clean_mcps, clean_harnesses = adopt_benchmark.validate_covers_metadata(
+        covers_skills=parsed.get("covers_skills"),
+        covers_mcp_servers=parsed.get("covers_mcp_servers"),
+        covers_harnesses=parsed.get("covers_harnesses"),
+    )
+
+    return {
+        "mode": "import_task",
+        "staging_user_hash": user_hash,
+        "staging_id": staging_id,
+        "task_repo": task_repo,
+        "task_slug": task_slug,
+        "files_manifest": files_manifest,
+        "manifest_digest": manifest_digest,
+        "overwrite_task": overwrite_task,
+        "suite_name": suite_name,
+        "work_type": work_type,
+        "margin": margin,
+        "margin_explicit": margin_explicit,
+        "margin_rationale": margin_rationale,
+        "proof_id": proof_id,
+        "covers_skills": clean_skills,
+        "covers_mcp_servers": clean_mcps,
+        "covers_harnesses": clean_harnesses,
+    }
+
+
+def _parse_draft_benchmark_task_payload(edits_json: str) -> dict[str, Any]:
+    """Parse and validate `edits_json` for `action='draft_benchmark_task'` (`import_task` single/batch | `remove_task`)."""
     if _type_tag(edits_json) != "str" or not edits_json.strip():
         raise ValueError("edits_json is required for action='draft_benchmark_task'")
     if len(edits_json.encode("utf-8")) > MAX_TASK_EDITS_BYTES:
@@ -3993,117 +4150,63 @@ def _parse_draft_benchmark_task_payload(edits_json: str) -> dict[str, Any]:
             "detach_from_suites": detach_from_suites,
         }
 
-    # mode == "import_task"
-    allowed_keys = {
-        "mode",
-        "staging_user_hash",
-        "staging_id",
-        "task_repo",
-        "task_slug",
-        "files_manifest",
-        "overwrite_task",
-        "suite_name",
-        "work_type",
-        "margin",
-        "margin_rationale",
-        "proof_id",
-        "covers_skills",
-        "covers_mcp_servers",
-        "covers_harnesses",
-    }
-    if extra := sorted(set(parsed) - allowed_keys):
-        raise ValueError(f"edits_json for draft_benchmark_task import_task has unknown keys: {', '.join(extra)}")
-    for req in ("staging_user_hash", "staging_id", "task_repo", "task_slug", "files_manifest"):
-        if req not in parsed:
-            raise ValueError(f"edits_json for draft_benchmark_task import_task is missing required key {req!r}")
+    # mode == "import_task" (batch list OR backwards-compatible single-task object)
+    if "tasks" in parsed:
+        batch_top_keys = {"mode", "tasks", "staging_user_hash"}
+        if extra := sorted(set(parsed) - batch_top_keys):
+            raise ValueError(f"edits_json for draft_benchmark_task import_task batch has unknown keys: {', '.join(extra)}")
+        default_uh: str | None = None
+        if "staging_user_hash" in parsed and parsed["staging_user_hash"] is not None:
+            raw_uh = parsed["staging_user_hash"]
+            _check_regex(STAGING_USER_HASH_RE, raw_uh if _type_tag(raw_uh) == "str" else "", "staging_user_hash")
+            default_uh = raw_uh
+        raw_tasks = parsed["tasks"]
+        if not isinstance(raw_tasks, list) or not raw_tasks:
+            raise ValueError("edits_json for draft_benchmark_task import_task 'tasks' must be a non-empty list")
+        if len(raw_tasks) > MAX_BATCH_IMPORT_TASKS:
+            raise ValueError(
+                f"edits_json for draft_benchmark_task import_task exceeds maximum of {MAX_BATCH_IMPORT_TASKS} tasks (got {len(raw_tasks)})"
+            )
+        items: list[dict[str, Any]] = []
+        seen_targets: set[tuple[str, str]] = set()
+        seen_staged: set[tuple[str, str]] = set()
+        seen_proofs: set[str] = set()
+        for idx, raw_item in enumerate(raw_tasks):
+            if not isinstance(raw_item, dict):
+                raise ValueError(f"tasks[{idx}] must be a JSON object")
+            item = _parse_import_task_item(
+                raw_item,
+                default_user_hash=default_uh,
+                allow_mode_key=False,
+                label=f"edits_json for draft_benchmark_task import_task tasks[{idx}]",
+            )
+            target_key = (item["task_repo"], item["task_slug"])
+            if target_key in seen_targets:
+                raise ValueError(f"duplicate task target in batch import_task: {item['task_repo']}/{item['task_slug']}")
+            seen_targets.add(target_key)
+            staged_key = (item["staging_user_hash"], item["staging_id"])
+            if staged_key in seen_staged:
+                raise ValueError(f"duplicate staging_id in batch import_task: {item['staging_id']}")
+            seen_staged.add(staged_key)
+            if item["proof_id"] is not None:
+                if item["proof_id"] in seen_proofs:
+                    raise ValueError(f"duplicate proof_id in batch import_task: {item['proof_id']}")
+                seen_proofs.add(item["proof_id"])
+            items.append(item)
+        return {
+            "mode": "import_task",
+            "batch": True,
+            "tasks": items,
+        }
 
-    user_hash = parsed["staging_user_hash"]
-    staging_id = parsed["staging_id"]
-    task_repo = parsed["task_repo"]
-    task_slug = parsed["task_slug"]
-    _check_regex(STAGING_USER_HASH_RE, user_hash if _type_tag(user_hash) == "str" else "", "staging_user_hash")
-    _check_regex(STAGING_ID_RE, staging_id if _type_tag(staging_id) == "str" else "", "staging_id")
-    _check_regex(SAFE_ID_RE, task_repo if _type_tag(task_repo) == "str" else "", "task_repo")
-    _check_regex(SAFE_ID_RE, task_slug if _type_tag(task_slug) == "str" else "", "task_slug")
-
-    raw_manifest = parsed["files_manifest"]
-    if not isinstance(raw_manifest, dict) or not raw_manifest:
-        raise ValueError("files_manifest must be a non-empty JSON object mapping relative paths to SHA-256 digests")
-    if len(raw_manifest) > MAX_TASK_FILES:
-        raise ValueError(f"files_manifest exceeds maximum of {MAX_TASK_FILES} files (got {len(raw_manifest)})")
-    files_manifest: dict[str, str] = {}
-    for rel_key, digest_val in sorted(raw_manifest.items()):
-        norm_rel = _validate_task_rel_path(rel_key, "files_manifest")
-        if norm_rel in files_manifest:
-            raise ValueError(f"duplicate normalized path in files_manifest: {norm_rel!r}")
-        if _type_tag(digest_val) != "str" or not SHA256_RE.fullmatch(digest_val):
-            raise ValueError(f"files_manifest[{norm_rel!r}] must be a 64-character lowercase hex SHA-256")
-        files_manifest[norm_rel] = digest_val
-
-    overwrite_task = parsed.get("overwrite_task", False)
-    if _type_tag(overwrite_task) != "bool":
-        raise ValueError("overwrite_task must be a boolean")
-
-    suite_name_raw = parsed.get("suite_name")
-    suite_name: str | None = None
-    work_type = "general"
-    margin = 0.10
-    margin_explicit = False
-    margin_rationale: str | None = None
-    proof_id: str | None = None
-    if "proof_id" in parsed and parsed["proof_id"] is not None and parsed["proof_id"] != "":
-        raw_pid = parsed["proof_id"]
-        _check_regex(SAFE_ID_RE, raw_pid if _type_tag(raw_pid) == "str" else "", "proof_id")
-        proof_id = raw_pid
-    if suite_name_raw is not None and suite_name_raw != "":
-        if _type_tag(suite_name_raw) != "str":
-            raise ValueError("suite_name must be a string or null")
-        _check_regex(SAFE_ID_RE, suite_name_raw, "suite_name")
-        suite_name = suite_name_raw
-        wt_raw = parsed.get("work_type", "general")
-        if _type_tag(wt_raw) != "str" or not wt_raw.strip():
-            raise ValueError("work_type must be a non-empty string when suite_name is set")
-        _check_regex(WORK_TYPE_RE, wt_raw.strip(), "work_type")
-        work_type = wt_raw.strip()
-        if "margin" in parsed and parsed["margin"] is not None:
-            raw_margin = parsed["margin"]
-            if _type_tag(raw_margin) in ("int", "float"):
-                margin = _check_margin(str(raw_margin))
-            elif _type_tag(raw_margin) == "str":
-                margin = _check_margin(raw_margin)
-            else:
-                raise ValueError(f"invalid margin {raw_margin!r}: expected float in (0.0, 1.0)")
-            margin_explicit = True
-        if "margin_rationale" in parsed and parsed["margin_rationale"] is not None:
-            raw_mr = _check_safe_text(parsed["margin_rationale"], "margin_rationale", max_len=300)
-            if not raw_mr.strip():
-                raise ValueError("margin_rationale must be a non-empty string (<= 300 chars)")
-            margin_rationale = raw_mr.strip()
-
-    clean_skills, clean_mcps, clean_harnesses = adopt_benchmark.validate_covers_metadata(
-        covers_skills=parsed.get("covers_skills"),
-        covers_mcp_servers=parsed.get("covers_mcp_servers"),
-        covers_harnesses=parsed.get("covers_harnesses"),
+    single = _parse_import_task_item(
+        parsed,
+        default_user_hash=None,
+        allow_mode_key=True,
+        label="edits_json for draft_benchmark_task import_task",
     )
-
-    return {
-        "mode": "import_task",
-        "staging_user_hash": user_hash,
-        "staging_id": staging_id,
-        "task_repo": task_repo,
-        "task_slug": task_slug,
-        "files_manifest": files_manifest,
-        "overwrite_task": overwrite_task,
-        "suite_name": suite_name,
-        "work_type": work_type,
-        "margin": margin,
-        "margin_explicit": margin_explicit,
-        "margin_rationale": margin_rationale,
-        "proof_id": proof_id,
-        "covers_skills": clean_skills,
-        "covers_mcp_servers": clean_mcps,
-        "covers_harnesses": clean_harnesses,
-    }
+    single["batch"] = False
+    return single
 
 
 def _detach_task_from_suites(
@@ -4193,6 +4296,215 @@ def _detach_task_from_suites(
     return detached_suites, removed_suites
 
 
+def _resolve_manifest_from_proof(
+    *,
+    sessions_volume: Path | None,
+    proof_id: str,
+    expected_manifest_digest: str,
+) -> dict[str, str]:
+    """Read `<sessions_volume>/_uploaded_proofs/<proof_id>/report.json`, validate its `files_manifest`,
+    and assert its canonical SHA-256 equals `expected_manifest_digest` (fail closed)."""
+    if sessions_volume is None or sessions_volume.is_symlink() or not sessions_volume.is_dir():
+        raise ValueError(
+            "sessions_volume is required as a non-symlink directory to verify uploaded proof reports"
+        )
+    proof_dir = _check_contained(
+        sessions_volume,
+        sessions_volume / "_uploaded_proofs" / proof_id,
+        "uploaded_proof_dir",
+    )
+    report_path = proof_dir / "report.json"
+    if report_path.is_symlink() or not report_path.is_file():
+        raise ValueError(f"uploaded proof report not found: {report_path}")
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"invalid uploaded proof report {report_path}: {exc}") from None
+    if not isinstance(report, dict) or not isinstance(report.get("files_manifest"), dict):
+        raise ValueError(f"uploaded proof report missing valid files_manifest: {report_path}")
+    proven_manifest = _validate_files_manifest_mapping(report["files_manifest"], f"proof({proof_id}).files_manifest")
+    actual_digest = _canonical_manifest_digest(proven_manifest)
+    if actual_digest != expected_manifest_digest:
+        raise ValueError(
+            f"uploaded proof {proof_id!r} files_manifest digest mismatch: "
+            f"expected {expected_manifest_digest[:12]}, got {actual_digest[:12]}"
+        )
+    return proven_manifest
+
+
+def _import_one_benchmark_task(
+    *,
+    item: dict[str, Any],
+    idx: int,
+    tmp_root: Path,
+    edited: Path,
+    env: str,
+    active_eval_suite: str,
+    release_paths: set[str],
+    staging_root: Path | None,
+    sessions_volume: Path | None,
+    resolved_code_dir: Path,
+    template_dir: Path,
+) -> dict[str, Any]:
+    _ensure_harbor_path()
+    from cap_harbor import adopt_benchmark, benchmark_gen
+
+    task_repo: str = item["task_repo"]
+    task_slug: str = item["task_slug"]
+    task_prefix = f"evals/harbor/tasks/{task_repo}/{task_slug}/"
+    task_rel_path = f"tasks/{task_repo}/{task_slug}"
+    if any(p.startswith(task_prefix) for p in release_paths):
+        raise ValueError(
+            f"cannot modify {task_prefix}: release MANIFEST already ships this task path"
+        )
+    if staging_root is None or staging_root.is_symlink() or not staging_root.is_dir():
+        raise ValueError("staging_volume is required as a non-symlink directory for draft_benchmark_task import_task")
+
+    staged_dir = _check_contained(
+        staging_root,
+        staging_root / "_tasks_staging" / item["staging_user_hash"] / item["staging_id"],
+        "staged_task_dir",
+    )
+    _check_tree_no_symlinks_and_bounds(staged_dir, "staged_task_dir")
+
+    files_manifest: dict[str, str] | None = item["files_manifest"]
+    if files_manifest is None:
+        assert item.get("proof_id") and item.get("manifest_digest")
+        files_manifest = _resolve_manifest_from_proof(
+            sessions_volume=sessions_volume,
+            proof_id=item["proof_id"],
+            expected_manifest_digest=item["manifest_digest"],
+        )
+
+    present_rels: set[str] = set()
+    for walk_top, _dirs, walk_files in os.walk(staged_dir, followlinks=False, onerror=_raise_walk_error):
+        top_p = Path(walk_top)
+        for fname in walk_files:
+            present_rels.add((top_p / fname).relative_to(staged_dir).as_posix())
+    if missing_staged := sorted(set(files_manifest) - present_rels):
+        raise ValueError(f"staged task folder missing expected file(s): {', '.join(missing_staged)}")
+    if extra_staged := sorted(present_rels - set(files_manifest)):
+        raise ValueError(f"staged task folder contains unexpected file(s): {', '.join(extra_staged)}")
+
+    staged_copy = tmp_root / f"task_src_{idx}"
+    staged_copy.mkdir(parents=True, exist_ok=True)
+    total_bytes = 0
+    for rel_key, expected_sha in sorted(files_manifest.items()):
+        if rel_key == "tests/hidden/tests" or rel_key.startswith("tests/hidden/tests/"):
+            raise ValueError(
+                f"{rel_key}: top-level hidden verifier package must not be named 'tests' "
+                "(collides with Databricks Sandbox site-packages/tests; use a distinct package name)"
+            )
+        src_file = _check_contained(staged_dir, staged_dir / rel_key, f"staged:{rel_key}")
+        raw_bytes = src_file.read_bytes()
+        if len(raw_bytes) > MAX_TASK_FILE_BYTES:
+            raise ValueError(
+                f"staged task file {rel_key!r} ({len(raw_bytes)} bytes) exceeds maximum file size "
+                f"of {MAX_TASK_FILE_BYTES} bytes"
+            )
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"staged task file {rel_key!r} SHA-256 mismatch: expected {expected_sha[:12]}, got {actual_sha[:12]}"
+            )
+        total_bytes += len(raw_bytes)
+        if total_bytes > MAX_TASK_TOTAL_BYTES:
+            raise ValueError(
+                f"staged task total size ({total_bytes} bytes) exceeds maximum allowed size "
+                f"of {MAX_TASK_TOTAL_BYTES} bytes"
+            )
+        dst_tmp = _check_contained(staged_copy, staged_copy / rel_key, f"task_src:{rel_key}")
+        dst_tmp.parent.mkdir(parents=True, exist_ok=True)
+        dst_tmp.write_bytes(raw_bytes)
+
+    static_issues = benchmark_gen.scan_uploaded_task(
+        staged_copy,
+        template_dir,
+        code_dir=resolved_code_dir,
+    )
+    if static_issues:
+        raise ValueError("uploaded task failed static scan: " + "; ".join(static_issues))
+
+    solvability_checked = False
+    proof_status = "not_proven"
+    if item.get("proof_id"):
+        if sessions_volume is None or sessions_volume.is_symlink() or not sessions_volume.is_dir():
+            raise ValueError(
+                "sessions_volume is required as a non-symlink directory to verify uploaded proof reports"
+            )
+        proof_dir = _check_contained(
+            sessions_volume,
+            sessions_volume / "_uploaded_proofs" / item["proof_id"],
+            "uploaded_proof_dir",
+        )
+        adopt_benchmark.verify_uploaded_proof_report(
+            proof_dir,
+            expected_files_manifest=files_manifest,
+        )
+        solvability_checked = True
+        proof_status = "proven"
+
+    task_name = adopt_benchmark._read_task_name(staged_copy)
+    task_dst = _check_contained(edited, edited / "evals" / "harbor" / "tasks" / task_repo / task_slug, "task_dst")
+    if task_dst.exists():
+        if not item["overwrite_task"]:
+            raise ValueError(
+                f"task already exists in installed inputs: {task_rel_path} "
+                "(pass overwrite_task=true to replace it)"
+            )
+        shutil.rmtree(task_dst)
+    _copy_no_symlinks(staged_copy, task_dst)
+    adopt_benchmark._apply_covers_metadata_to_task_toml(
+        task_dst / "task.toml",
+        covers_skills=item["covers_skills"],
+        covers_mcp_servers=item["covers_mcp_servers"],
+        covers_harnesses=item["covers_harnesses"],
+    )
+    adopt_benchmark._apply_proof_status_to_task_toml(task_dst / "task.toml", proof_status)
+    for rel in adopt_benchmark.EXEC_TASK_FILES:
+        if (p := task_dst / rel).is_file():
+            os.chmod(p, 0o755)
+    if item["suite_name"]:
+        if not solvability_checked:
+            norm_active = active_eval_suite.lstrip("./")
+            if norm_active in (
+                f"envs/{env}/suites/{item['suite_name']}.yaml",
+                f"suites/{item['suite_name']}.yaml",
+            ):
+                raise ValueError(
+                    f"cannot attach unproven uploaded task to active eval_suite {active_eval_suite!r}: "
+                    f"{adopt_benchmark.PROVE_UPLOADED_GUIDANCE}, or target a non-gating diagnostic suite"
+                )
+            if item.get("margin_explicit"):
+                raise ValueError(
+                    f"cannot attach unproven uploaded task to suite {item['suite_name']!r} with a gating margin: "
+                    f"omit margin for a non-gating diagnostic suite, or {adopt_benchmark.PROVE_UPLOADED_GUIDANCE}"
+                )
+        adopt_benchmark._update_suite_files(
+            edited,
+            env=env,
+            suite_name=item["suite_name"],
+            task_rel_path=task_rel_path,
+            task_name=task_name,
+            work_type=item["work_type"],
+            margin=item["margin"],
+            margin_rationale=item.get("margin_rationale"),
+            diagnostic_unproven=not solvability_checked,
+        )
+
+    return {
+        "task_repo": task_repo,
+        "task_slug": task_slug,
+        "task_name": task_name,
+        "task_path": task_rel_path,
+        "suite_name": item["suite_name"],
+        "work_type": item["work_type"],
+        "proof_id": item.get("proof_id"),
+        "proof_status": proof_status,
+        "solvability_checked": solvability_checked,
+    }
+
+
 def _run_draft_benchmark_task(
     *,
     installed: Path,
@@ -4208,13 +4520,10 @@ def _run_draft_benchmark_task(
     staging_volume: Path | None = None,
     code_dir: str = "",
 ) -> dict[str, Any]:
-    """Governed import/remove of a hand-authored Harbor task under `evals/harbor/tasks/<repo>/<slug>/`.
-
-    Never claims a Sandbox oracle/nop proof ran during drafting (`solvability_checked=False`).
-    """
+    """Governed import (single or all-or-nothing batch) / remove of hand-authored Harbor task(s) under `evals/harbor/tasks/<repo>/<slug>/`."""
     _ensure_harbor_path()
     import yaml
-    from cap_harbor import adopt_benchmark, benchmark_gen
+    from cap_harbor import adopt_benchmark
 
     rel_changes = _load_verified_changes_module(release)
     listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
@@ -4227,30 +4536,41 @@ def _run_draft_benchmark_task(
         )
     release_paths = rel_changes.release_paths_of(release)
 
-    task_repo: str = payload["task_repo"]
-    task_slug: str = payload["task_slug"]
-    task_prefix = f"evals/harbor/tasks/{task_repo}/{task_slug}/"
-    task_rel_path = f"tasks/{task_repo}/{task_slug}"
     mode = payload["mode"]
+    is_batch = mode == "import_task" and bool(payload.get("batch"))
+    import_items: list[dict[str, Any]] = payload["tasks"] if is_batch else ([payload] if mode == "import_task" else [])
 
     staging_root = staging_volume if staging_volume is not None else sessions_volume
 
-    def _cleanup_staged_dir() -> None:
+    def _cleanup_staged_dirs() -> None:
         if mode != "import_task" or staging_root is None:
             return
         if staging_root.is_symlink() or not staging_root.is_dir():
             return
-        raw_staged = staging_root / "_tasks_staging" / payload["staging_user_hash"] / payload["staging_id"]
-        if not raw_staged.is_symlink() and raw_staged.exists():
-            safe_staged = _check_contained(staging_root, raw_staged, "staged_task_dir")
-            if safe_staged.is_dir():
-                shutil.rmtree(safe_staged)
+        for item in import_items:
+            raw_staged = staging_root / "_tasks_staging" / item["staging_user_hash"] / item["staging_id"]
+            if not raw_staged.is_symlink() and raw_staged.exists():
+                safe_staged = _check_contained(staging_root, raw_staged, "staged_task_dir")
+                if safe_staged.is_dir():
+                    shutil.rmtree(safe_staged)
 
     try:
-        if any(p.startswith(task_prefix) for p in release_paths):
-            raise ValueError(
-                f"cannot modify {task_prefix}: release MANIFEST already ships this task path"
-            )
+        if mode == "remove_task":
+            task_repo: str = payload["task_repo"]
+            task_slug: str = payload["task_slug"]
+            task_prefix = f"evals/harbor/tasks/{task_repo}/{task_slug}/"
+            task_rel_path = f"tasks/{task_repo}/{task_slug}"
+            if any(p.startswith(task_prefix) for p in release_paths):
+                raise ValueError(
+                    f"cannot modify {task_prefix}: release MANIFEST already ships this task path"
+                )
+        else:
+            for item in import_items:
+                task_prefix = f"evals/harbor/tasks/{item['task_repo']}/{item['task_slug']}/"
+                if any(p.startswith(task_prefix) for p in release_paths):
+                    raise ValueError(
+                        f"cannot modify {task_prefix}: release MANIFEST already ships this task path"
+                    )
 
         with tempfile.TemporaryDirectory(prefix="cap-draft-task-") as tmp:
             tmp_root = Path(tmp)
@@ -4270,136 +4590,29 @@ def _run_draft_benchmark_task(
 
             detached_suites: list[str] = []
             removed_suites: list[str] = []
+            imported_results: list[dict[str, Any]] = []
             task_name: str | None = None
-            solvability_checked = False
-            proof_status = "not_proven"
 
             if mode == "import_task":
-                if staging_root is None or staging_root.is_symlink() or not staging_root.is_dir():
-                    raise ValueError("staging_volume is required as a non-symlink directory for draft_benchmark_task import_task")
-                staged_dir = _check_contained(
-                    staging_root,
-                    staging_root / "_tasks_staging" / payload["staging_user_hash"] / payload["staging_id"],
-                    "staged_task_dir",
-                )
-                _check_tree_no_symlinks_and_bounds(staged_dir, "staged_task_dir")
-                files_manifest: dict[str, str] = payload["files_manifest"]
-                present_rels: set[str] = set()
-                for walk_top, _dirs, walk_files in os.walk(staged_dir, followlinks=False, onerror=_raise_walk_error):
-                    top_p = Path(walk_top)
-                    for fname in walk_files:
-                        present_rels.add((top_p / fname).relative_to(staged_dir).as_posix())
-                if missing_staged := sorted(set(files_manifest) - present_rels):
-                    raise ValueError(f"staged task folder missing expected file(s): {', '.join(missing_staged)}")
-                if extra_staged := sorted(present_rels - set(files_manifest)):
-                    raise ValueError(f"staged task folder contains unexpected file(s): {', '.join(extra_staged)}")
-
-                staged_copy = tmp_root / "task_src"
-                staged_copy.mkdir(parents=True, exist_ok=True)
-                total_bytes = 0
-                for rel_key, expected_sha in sorted(files_manifest.items()):
-                    if rel_key == "tests/hidden/tests" or rel_key.startswith("tests/hidden/tests/"):
-                        raise ValueError(
-                            f"{rel_key}: top-level hidden verifier package must not be named 'tests' "
-                            "(collides with Databricks Sandbox site-packages/tests; use a distinct package name)"
-                        )
-                    src_file = _check_contained(staged_dir, staged_dir / rel_key, f"staged:{rel_key}")
-                    raw_bytes = src_file.read_bytes()
-                    if len(raw_bytes) > MAX_TASK_FILE_BYTES:
-                        raise ValueError(
-                            f"staged task file {rel_key!r} ({len(raw_bytes)} bytes) exceeds maximum file size "
-                            f"of {MAX_TASK_FILE_BYTES} bytes"
-                        )
-                    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-                    if actual_sha != expected_sha:
-                        raise ValueError(
-                            f"staged task file {rel_key!r} SHA-256 mismatch: expected {expected_sha[:12]}, got {actual_sha[:12]}"
-                        )
-                    total_bytes += len(raw_bytes)
-                    if total_bytes > MAX_TASK_TOTAL_BYTES:
-                        raise ValueError(
-                            f"staged task total size ({total_bytes} bytes) exceeds maximum allowed size "
-                            f"of {MAX_TASK_TOTAL_BYTES} bytes"
-                        )
-                    dst_tmp = _check_contained(staged_copy, staged_copy / rel_key, f"task_src:{rel_key}")
-                    dst_tmp.parent.mkdir(parents=True, exist_ok=True)
-                    dst_tmp.write_bytes(raw_bytes)
-
                 resolved_code_dir = Path(code_dir) if code_dir else Path(__file__).resolve().parent.parent
                 template_dir = resolved_code_dir / "task-template" / "from-session"
                 if not template_dir.is_dir():
                     raise ValueError(f"task template directory not found: {template_dir}")
-                static_issues = benchmark_gen.scan_uploaded_task(
-                    staged_copy,
-                    template_dir,
-                    code_dir=resolved_code_dir,
-                )
-                if static_issues:
-                    raise ValueError("uploaded task failed static scan: " + "; ".join(static_issues))
-
-                if payload.get("proof_id"):
-                    if sessions_volume is None or sessions_volume.is_symlink() or not sessions_volume.is_dir():
-                        raise ValueError(
-                            "sessions_volume is required as a non-symlink directory to verify uploaded proof reports"
+                for idx, item in enumerate(import_items):
+                    imported_results.append(
+                        _import_one_benchmark_task(
+                            item=item,
+                            idx=idx,
+                            tmp_root=tmp_root,
+                            edited=edited,
+                            env=env,
+                            active_eval_suite=active_eval_suite,
+                            release_paths=release_paths,
+                            staging_root=staging_root,
+                            sessions_volume=sessions_volume,
+                            resolved_code_dir=resolved_code_dir,
+                            template_dir=template_dir,
                         )
-                    proof_dir = _check_contained(
-                        sessions_volume,
-                        sessions_volume / "_uploaded_proofs" / payload["proof_id"],
-                        "uploaded_proof_dir",
-                    )
-                    adopt_benchmark.verify_uploaded_proof_report(
-                        proof_dir,
-                        expected_files_manifest=files_manifest,
-                    )
-                    solvability_checked = True
-                    proof_status = "proven"
-
-                task_name = adopt_benchmark._read_task_name(staged_copy)
-                task_dst = _check_contained(edited, edited / "evals" / "harbor" / "tasks" / task_repo / task_slug, "task_dst")
-                if task_dst.exists():
-                    if not payload["overwrite_task"]:
-                        raise ValueError(
-                            f"task already exists in installed inputs: {task_rel_path} "
-                            "(pass overwrite_task=true to replace it)"
-                        )
-                    shutil.rmtree(task_dst)
-                _copy_no_symlinks(staged_copy, task_dst)
-                adopt_benchmark._apply_covers_metadata_to_task_toml(
-                    task_dst / "task.toml",
-                    covers_skills=payload["covers_skills"],
-                    covers_mcp_servers=payload["covers_mcp_servers"],
-                    covers_harnesses=payload["covers_harnesses"],
-                )
-                adopt_benchmark._apply_proof_status_to_task_toml(task_dst / "task.toml", proof_status)
-                for rel in adopt_benchmark.EXEC_TASK_FILES:
-                    if (p := task_dst / rel).is_file():
-                        os.chmod(p, 0o755)
-                if payload["suite_name"]:
-                    if not solvability_checked:
-                        norm_active = active_eval_suite.lstrip("./")
-                        if norm_active in (
-                            f"envs/{env}/suites/{payload['suite_name']}.yaml",
-                            f"suites/{payload['suite_name']}.yaml",
-                        ):
-                            raise ValueError(
-                                f"cannot attach unproven uploaded task to active eval_suite {active_eval_suite!r}: "
-                                f"{adopt_benchmark.PROVE_UPLOADED_GUIDANCE}, or target a non-gating diagnostic suite"
-                            )
-                        if payload.get("margin_explicit"):
-                            raise ValueError(
-                                f"cannot attach unproven uploaded task to suite {payload['suite_name']!r} with a gating margin: "
-                                f"omit margin for a non-gating diagnostic suite, or {adopt_benchmark.PROVE_UPLOADED_GUIDANCE}"
-                            )
-                    adopt_benchmark._update_suite_files(
-                        edited,
-                        env=env,
-                        suite_name=payload["suite_name"],
-                        task_rel_path=task_rel_path,
-                        task_name=task_name,
-                        work_type=payload["work_type"],
-                        margin=payload["margin"],
-                        margin_rationale=payload.get("margin_rationale"),
-                        diagnostic_unproven=not solvability_checked,
                     )
             else:
                 # mode == "remove_task"
@@ -4446,18 +4659,44 @@ def _run_draft_benchmark_task(
                 installed_digest=installed_digest,
                 note=note,
             )
+            if is_batch:
+                n_proven = sum(1 for r in imported_results if r["solvability_checked"])
+                all_proven = n_proven == len(imported_results)
+                batch_proof_status = "proven" if all_proven else ("not_proven" if n_proven == 0 else "mixed")
+                return {
+                    **drafted,
+                    "source": "uploaded_task_batch",
+                    "task_count": len(imported_results),
+                    "solvability_checked": all_proven,
+                    "proof_status": batch_proof_status,
+                    "tasks": imported_results,
+                    "detached_suites": detached_suites,
+                    "removed_suites": removed_suites,
+                }
+            if mode == "import_task":
+                only = imported_results[0]
+                return {
+                    **drafted,
+                    "source": "uploaded_task",
+                    "solvability_checked": only["solvability_checked"],
+                    "proof_status": only["proof_status"],
+                    "task_name": only["task_name"],
+                    "task_path": only["task_path"],
+                    "detached_suites": detached_suites,
+                    "removed_suites": removed_suites,
+                }
             return {
                 **drafted,
-                "source": "uploaded_task" if mode == "import_task" else "removed_task",
-                "solvability_checked": solvability_checked if mode == "import_task" else False,
-                "proof_status": proof_status if mode == "import_task" else None,
+                "source": "removed_task",
+                "solvability_checked": False,
+                "proof_status": None,
                 "task_name": task_name,
                 "task_path": task_rel_path,
                 "detached_suites": detached_suites,
                 "removed_suites": removed_suites,
             }
     finally:
-        _cleanup_staged_dir()
+        _cleanup_staged_dirs()
 
 
 def _parse_adopt_metadata_payload(
@@ -6150,6 +6389,8 @@ def _draft_change_impl(
         "source",
         "solvability_checked",
         "proof_status",
+        "task_count",
+        "tasks",
         "retention_marked_example_ids",
         "retention_purge_date",
         "retention_notice",

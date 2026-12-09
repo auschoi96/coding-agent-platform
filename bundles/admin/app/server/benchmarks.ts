@@ -2,10 +2,10 @@
 // preview generation cost with server-recomputed digest confirmation, start cap-benchmark-generate, and watch run status.
 //
 // Identity & grant boundaries:
-// - Raw uploads use OBO PUT ONLY (`files.files` scope via verified getCallerContext().client.config.authenticate(headers) + global fetch,
-//   Content-Type: application/octet-stream, raw binary body, overwrite=true after assertExampleIdAvailable, NEVER falling back to the app SP
-//   and NEVER logging or returning auth headers or payloads). Zero volume grants on cap-admin's SP.
-// - Never uses `files.files` GET or DELETE (M17 Part 4 check left GET/DELETE inconclusive; reads go through OBO SQL and Jobs get-output).
+// - Raw uploads and caller-owned task-staging reads use OBO `files.files` scope via verified
+//   getExecutionContext().client.config.authenticate(headers) + global fetch, NEVER falling back to the app SP
+//   and NEVER logging or returning auth headers or payloads. Zero volume grants on cap-admin's SP.
+// - Never passes `?overwrite=true` on GET calls (Databricks Files API accepts `overwrite` on PUT only).
 // - `created_by` comes strictly from verified OBO identity (SELECT current_user(), fallback x-forwarded-email), never client input.
 // - Starting and watching cap-benchmark-intake / cap-benchmark-generate runs uses cap-admin's SP (CAN_MANAGE_RUN via
 //   cap-benchmark-runners-<env>, S6a), strictly scoped to those two Job names only.
@@ -33,6 +33,7 @@ import {
   verifyPreviewDigest,
 } from './benchmark-logic';
 import { ActionRefused, verifyApproverObo } from './actions/broker';
+import { stagingUserHashOf } from './skills-staging';
 import type { StagedTaskStore } from './tasks-staging';
 import { runParams, runState } from './change-binding';
 import {
@@ -52,6 +53,8 @@ import type {
   BenchmarkRunStatusResponse,
   BenchmarkRunView,
   CostPreviewResponse,
+  UploadedProofRunSummary,
+  UploadedProofRunsResponse,
   WorkspaceSessionOption,
   WorkspaceSessionsResponse,
 } from '../shared/benchmark-types';
@@ -565,6 +568,211 @@ export async function putVolumeFileAsUser(options: {
   }
 }
 
+export const PROOF_RUNS_PAGE_LIMIT = 25;
+export const PROOF_RUNS_MAX_MATCHED = 50;
+export const PROOF_RUNS_MAX_PAGES = 4;
+const PROOF_RUNS_OUTPUT_CONCURRENCY = 8;
+
+export interface VolumeDirectoryEntry {
+  path: string;
+  name: string;
+  isDirectory: boolean;
+  isSymlink?: boolean;
+  fileSize?: number;
+  lastModified?: number;
+}
+
+export type VolumeDirLister = (dirPath: string) => Promise<VolumeDirectoryEntry[] | null>;
+export type VolumeFileGetter = (filePath: string, opts?: { maxBytes?: number }) => Promise<Buffer | null>;
+
+export interface TaskVolumeReader {
+  listDir: VolumeDirLister;
+  getFile: VolumeFileGetter;
+}
+
+function encodeVolumePath(volumePath: string): string {
+  return volumePath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+/**
+ * OBO Files API directory listing (`GET /api/2.0/fs/directories<path>`), using the signed-in user's
+ * `files.files` token. Returns `null` on HTTP 404 (directory does not exist yet), and paginates
+ * `next_page_token` up to `maxPages`. Never passes `overwrite` query params.
+ */
+export async function listVolumeDirectoryAsUser(options: {
+  workspaceUrl: string;
+  directoryPath: string;
+  catalog: string;
+  authenticate: (headers: Headers) => Promise<void> | void;
+  orgId?: string;
+  fetchImpl?: typeof fetch;
+  maxPages?: number;
+}): Promise<VolumeDirectoryEntry[] | null> {
+  const base = options.workspaceUrl.replace(/\/+$/, '');
+  if (!base.startsWith('https://') && !base.startsWith('http://')) {
+    throw new Refused('workspace URL is not configured for volume listing', 500);
+  }
+  const encodedPath = encodeVolumePath(options.directoryPath);
+  const doFetch = options.fetchImpl ?? fetch;
+  const maxPages = Math.max(1, options.maxPages ?? 10);
+  const out: VolumeDirectoryEntry[] = [];
+  let pageToken: string | null = null;
+
+  for (let page = 0; page < maxPages; page++) {
+    const headers = new Headers({ Accept: 'application/json' });
+    await options.authenticate(headers);
+    if (options.orgId && options.orgId.trim()) {
+      headers.set('X-Databricks-Org-Id', options.orgId.trim());
+    }
+    const qs = pageToken ? `?page_token=${encodeURIComponent(pageToken)}` : '';
+    const url = `${base}/api/2.0/fs/directories${encodedPath}${qs}`;
+    const resp = await doFetch(url, { method: 'GET', headers });
+    if (resp.status === 404) {
+      return page === 0 ? null : out;
+    }
+    if (!resp.ok) {
+      const rawBody = await resp.text().catch(() => '');
+      const info = classifyUploadFailure(resp.status, rawBody);
+      if (resp.status === 403 && info.kind === 'missing_scope') {
+        throw new Refused(
+          'your cap-admin session is missing the required permission scope: sign out of cap-admin and back in (visit /.auth/sign_out), or open it in a new window, then accept the consent prompt',
+          403
+        );
+      }
+      if (resp.status === 403 && info.kind === 'permission_denied') {
+        throw new Refused(
+          `permission denied (PERMISSION_DENIED) reading ${options.directoryPath}: your account needs READ_VOLUME on ${options.catalog}.cap_evals.upload_inbox`,
+          403
+        );
+      }
+      throw new Refused(
+        `volume directory listing failed (HTTP ${resp.status}, ${info.errorCode}) for ${options.directoryPath}`,
+        resp.status >= 400 && resp.status < 500 ? resp.status : 502
+      );
+    }
+    const raw: unknown = await resp.json().catch(() => null);
+    const contents = isObj(raw) && Array.isArray(raw.contents) ? raw.contents : [];
+    for (let i = 0; i < contents.length; i++) {
+      const item: unknown = contents[i];
+      if (!isObj(item)) continue;
+      const itemPath = typeof item.path === 'string' ? item.path : '';
+      const itemName = typeof item.name === 'string' ? item.name : (itemPath.split('/').pop() ?? '');
+      if (!itemPath && !itemName) continue;
+      const isSymlink = item.is_symlink === true || item.symlink === true;
+      out.push({
+        path: itemPath || `${options.directoryPath.replace(/\/+$/, '')}/${itemName}`,
+        name: itemName,
+        isDirectory: item.is_directory === true,
+        ...(isSymlink ? { isSymlink: true } : {}),
+        ...(typeof item.file_size === 'number' && Number.isFinite(item.file_size) ? { fileSize: item.file_size } : {}),
+        ...(typeof item.last_modified === 'number' && Number.isFinite(item.last_modified)
+          ? { lastModified: item.last_modified }
+          : {}),
+      });
+    }
+    const nextToken = isObj(raw) && typeof raw.next_page_token === 'string' ? raw.next_page_token.trim() : '';
+    if (!nextToken) break;
+    pageToken = nextToken;
+  }
+  return out;
+}
+
+/**
+ * OBO Files API raw download (`GET /api/2.0/fs/files<path>`), using the signed-in user's
+ * `files.files` token. Returns `null` on HTTP 404. Never passes `overwrite` query params.
+ */
+export async function getVolumeFileAsUser(options: {
+  workspaceUrl: string;
+  volumePath: string;
+  catalog: string;
+  authenticate: (headers: Headers) => Promise<void> | void;
+  maxBytes?: number;
+  orgId?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<Buffer | null> {
+  const base = options.workspaceUrl.replace(/\/+$/, '');
+  if (!base.startsWith('https://') && !base.startsWith('http://')) {
+    throw new Refused('workspace URL is not configured for volume download', 500);
+  }
+  const headers = new Headers();
+  await options.authenticate(headers);
+  if (options.orgId && options.orgId.trim()) {
+    headers.set('X-Databricks-Org-Id', options.orgId.trim());
+  }
+  const encodedPath = encodeVolumePath(options.volumePath);
+  const url = `${base}/api/2.0/fs/files${encodedPath}`;
+  const doFetch = options.fetchImpl ?? fetch;
+  const resp = await doFetch(url, { method: 'GET', headers });
+  if (resp.status === 404) return null;
+  if (!resp.ok) {
+    const rawBody = await resp.text().catch(() => '');
+    const info = classifyUploadFailure(resp.status, rawBody);
+    if (resp.status === 403 && info.kind === 'missing_scope') {
+      throw new Refused(
+        'your cap-admin session is missing the required permission scope: sign out of cap-admin and back in (visit /.auth/sign_out), or open it in a new window, then accept the consent prompt',
+        403
+      );
+    }
+    if (resp.status === 403 && info.kind === 'permission_denied') {
+      throw new Refused(
+        `permission denied (PERMISSION_DENIED) reading ${options.volumePath}: your account needs READ_VOLUME on ${options.catalog}.cap_evals.upload_inbox`,
+        403
+      );
+    }
+    throw new Refused(
+      `volume file read failed (HTTP ${resp.status}, ${info.errorCode}) for ${options.volumePath}`,
+      resp.status >= 400 && resp.status < 500 ? resp.status : 502
+    );
+  }
+  const maxBytes = options.maxBytes ?? 1024 * 1024;
+  const contentLengthHeader = resp.headers.get('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Refused(
+        `staged file ${options.volumePath} (${declared} bytes) exceeds maximum allowed size of ${maxBytes} bytes`,
+        400
+      );
+    }
+  }
+  const buf = Buffer.from(await resp.arrayBuffer());
+  if (buf.byteLength > maxBytes) {
+    throw new Refused(
+      `staged file ${options.volumePath} (${buf.byteLength} bytes) exceeds maximum allowed size of ${maxBytes} bytes`,
+      400
+    );
+  }
+  return buf;
+}
+
+export function makeDefaultOboVolumeReader(
+  workspaceUrl: string,
+  catalog: string,
+  authenticate: (headers: Headers) => Promise<void> | void = (headers) =>
+    getExecutionContext().client.config.authenticate(headers)
+): TaskVolumeReader {
+  return {
+    listDir: (directoryPath) =>
+      listVolumeDirectoryAsUser({
+        workspaceUrl,
+        directoryPath,
+        catalog,
+        authenticate,
+      }),
+    getFile: (volumePath, opts) =>
+      getVolumeFileAsUser({
+        workspaceUrl,
+        volumePath,
+        catalog,
+        authenticate,
+        maxBytes: opts?.maxBytes,
+      }),
+  };
+}
+
 function toBenchmarkExample(row: SqlCell[]): BenchmarkExample {
   return {
     exampleId: text(row[0]),
@@ -625,7 +833,7 @@ export function registerBenchmarks(
   app: Application,
   asUser: AsUser,
   env: KitEnv & { warehouse: string },
-  deps?: { stagedTaskStore?: StagedTaskStore }
+  deps?: { stagedTaskStore?: StagedTaskStore; taskVolumeReader?: TaskVolumeReader }
 ): void {
   const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.warehouse !== '';
   const examplesTable = `${env.catalog}.cap_evals.benchmark_examples`;
@@ -1137,7 +1345,12 @@ export function registerBenchmarks(
           if (!deps?.stagedTaskStore) {
             throw new Refused('staged task store is unavailable on this server', 503);
           }
-          const found = deps.stagedTaskStore.getForUser(v.stagingId, who);
+          const volumeReader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
+          const found = await deps.stagedTaskStore.getOrRehydrateForUser(v.stagingId, who, {
+            catalog: env.catalog,
+            target: env.target,
+            reader: volumeReader,
+          });
           if (!found.ok) {
             throw new Refused(found.error, found.status);
           }
@@ -1214,6 +1427,141 @@ export function registerBenchmarks(
         generateSummary,
         error,
       };
+    })
+  );
+
+  // Recent `mode=prove_uploaded` runs for the signed-in caller's staged tasks (plus installed @kit tasks).
+  // Caller-verified via OBO first, then reads cap-benchmark-generate runs via SP; NEVER exposes another user's staged tasks.
+  app.get('/api/cc/benchmarks/proof-runs', (req, res) =>
+    send(res, async (): Promise<UploadedProofRunsResponse> => {
+      const caller = await asUser(req, async () => {
+        await assertCanAccessBenchmarks(runSql, examplesTable);
+        const who = await currentUser(req);
+        if (!who) throw new Refused('cannot determine signed-in user identity', 401);
+        return who;
+      });
+      const callerHash = stagingUserHashOf(caller);
+      const userStagePrefix = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${callerHash}/`;
+      const kitTaskPrefix = '@kit/evals/harbor/tasks/';
+
+      let genId: number;
+      try {
+        genId = await findJobId(GENERATE_JOB_NAME);
+      } catch (e) {
+        return { runs: [], problem: errorMessage(e) };
+      }
+
+      const matched: Array<{
+        run: number;
+        proofId: string;
+        taskSlug: string;
+        stagingId: string | null;
+        state: string;
+        result: string | null;
+        url: string | null;
+        startedAt: number | null;
+        taskRunId: number | null;
+      }> = [];
+
+      let pageToken: string | null = null;
+      for (let page = 0; page < PROOF_RUNS_MAX_PAGES && matched.length < PROOF_RUNS_MAX_MATCHED; page++) {
+        const listQuery: Record<string, string> = {
+          job_id: String(genId),
+          limit: String(PROOF_RUNS_PAGE_LIMIT),
+          expand_tasks: 'true',
+          ...(pageToken ? { page_token: pageToken } : {}),
+        };
+        const listed = (await call('GET', '/api/2.2/jobs/runs/list', listQuery)) as Json;
+        const rawRuns = (Array.isArray(listed?.runs) ? listed.runs : []).filter(isObj);
+
+        for (const r of rawRuns) {
+          const params = runParams(r);
+          if (params.mode !== 'prove_uploaded') continue;
+          const proofId = (params.proof_id ?? '').trim();
+          if (!proofId) continue;
+          const taskDir = (params.task_dir ?? '').trim();
+          // Explicitly reject path traversal segments (e.g. `..` or backslashes) alongside prefix confinement.
+          if (taskDir.includes('\\') || taskDir.split('/').includes('..')) {
+            continue;
+          }
+          let stagingId: string | null = null;
+          if (taskDir.startsWith(userStagePrefix)) {
+            const rest = taskDir.slice(userStagePrefix.length).split('/').filter(Boolean);
+            const seg = rest[0]?.trim() ?? '';
+            if (!seg || seg === '.' || seg === '..') continue;
+            stagingId = seg;
+          } else if (!taskDir.startsWith(kitTaskPrefix)) {
+            // Belongs to another user's staging prefix or unrecognized location: never expose.
+            continue;
+          }
+          const [state, result] = runState(r);
+          const tasks = Array.isArray(r.tasks) ? r.tasks : [];
+          const taskRunId = isObj(tasks[0]) && typeof tasks[0].run_id === 'number' ? tasks[0].run_id : null;
+          matched.push({
+            run: Number(r.run_id),
+            proofId,
+            taskSlug: (params.task_slug ?? '').trim() || 'task',
+            stagingId,
+            state,
+            result,
+            url: typeof r.run_page_url === 'string' ? r.run_page_url : null,
+            startedAt: typeof r.start_time === 'number' ? r.start_time : null,
+            taskRunId,
+          });
+          if (matched.length >= PROOF_RUNS_MAX_MATCHED) break;
+        }
+
+        const nextToken = typeof listed?.next_page_token === 'string' ? listed.next_page_token.trim() : '';
+        if (!nextToken) break;
+        pageToken = nextToken;
+      }
+
+      const runs: UploadedProofRunSummary[] = new Array<UploadedProofRunSummary>(matched.length);
+      for (let offset = 0; offset < matched.length; offset += PROOF_RUNS_OUTPUT_CONCURRENCY) {
+        const chunk = matched.slice(offset, offset + PROOF_RUNS_OUTPUT_CONCURRENCY);
+        const resolvedChunk = await Promise.all(
+          chunk.map(async (item): Promise<UploadedProofRunSummary> => {
+            const done = !ACTIVE_STATES.includes(item.state);
+            let proofPassed: boolean | null = null;
+            if (done) {
+              if (item.result !== 'SUCCESS') {
+                proofPassed = false;
+              } else if (item.taskRunId !== null) {
+                try {
+                  const output = (await call('GET', '/api/2.2/jobs/runs/get-output', {
+                    run_id: String(item.taskRunId),
+                  })) as Json;
+                  const logs = typeof output.logs === 'string' ? output.logs : '';
+                  const parsed = parseGenerateLogs(logs);
+                  // Fail-closed: only mark passed when stdout explicitly reports proof_passed=True
+                  // (rejected_integrity / failed_lint exit 0 with proof_passed=False).
+                  proofPassed = parsed ? parsed.proofPassed : null;
+                } catch {
+                  // Fail-closed: if output could not be inspected, do not mark passed.
+                  proofPassed = null;
+                }
+              }
+            }
+            return {
+              run: item.run,
+              proofId: item.proofId,
+              taskSlug: item.taskSlug,
+              stagingId: item.stagingId,
+              state: item.state,
+              result: item.result,
+              proofPassed,
+              url: item.url,
+              startedAt: item.startedAt,
+            };
+          })
+        );
+        for (let i = 0; i < resolvedChunk.length; i++) {
+          runs[offset + i] = resolvedChunk[i];
+        }
+      }
+
+      runs.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+      return { runs };
     })
   );
 }
