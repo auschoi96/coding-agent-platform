@@ -695,12 +695,22 @@ export function MeasurementDetailView({
                           metric.{escapeInvisibleChars(mc.metric_name)}
                         </span>
                         {summary.kindBadge && (
-                          <Badge variant="outline" className="text-[10.5px]">
-                            {summary.kindBadge}
-                          </Badge>
+                          <span title={summary.kindBadgeTooltip ?? undefined}>
+                            <Badge variant="outline" className="text-[10.5px]">
+                              {summary.kindBadge}
+                            </Badge>
+                          </span>
                         )}
                         {summary.directionHint && (
                           <span className="text-[11px] text-muted-foreground">{summary.directionHint}</span>
+                        )}
+                        {summary.provenanceNote && (
+                          <span
+                            data-testid="measurement-metric-provenance"
+                            className="text-[11px] text-warning-foreground"
+                          >
+                            {summary.provenanceNote}
+                          </span>
                         )}
                       </div>
                       <div className="text-[11px] text-muted-foreground">

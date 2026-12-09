@@ -2,6 +2,8 @@ import { count, escapeInvisibleChars, n, type Tone } from '@/lib/format';
 import { MIN_INFORMATIVE_TASKS_FOR_SAFE_VALUE_CLAIM } from '../../../shared/claim-eligibility';
 
 export const METRIC_CI_MULTIPLICITY_NOTE = 'per metric, not adjusted for multiple metrics';
+export const CONTINUOUS_KIND_BADGE_TOOLTIP = "doesn't gate the pass/fail reward";
+export const IN_CONTAINER_PROVENANCE_NOTE = 'measured inside the task container, not tamper-proof';
 
 export const KNOWN_METRIC_CI_STATUSES = new Set([
   'ok',
@@ -58,11 +60,15 @@ export interface GateMetricCiRow {
   comparison?: string | null;
   post_gate_hack?: boolean | null;
   baseline_post_gate_hack?: boolean | null;
+  /** Optional provenance (e.g. 'in-container' once A1a/A3a adds the column; not yet on the 26-col table). */
+  provenance?: string | null;
 }
 
 export interface FormattedMetricCi {
   status: MetricCiStatus;
   kindBadge: string | null;
+  kindBadgeTooltip: string | null;
+  provenanceNote: string | null;
   directionHint: string | null;
   beforeAfterText: string | null;
   effectText: string;
@@ -173,6 +179,14 @@ export function metricKindBadge(kind: string | null | undefined): string | null 
   return 'Unknown kind';
 }
 
+export function metricKindBadgeTooltip(kind: string | null | undefined): string | null {
+  return (kind ?? '').trim() === 'continuous' ? CONTINUOUS_KIND_BADGE_TOOLTIP : null;
+}
+
+export function metricProvenanceNote(provenance: string | null | undefined): string | null {
+  return (provenance ?? '').trim() === 'in-container' ? IN_CONTAINER_PROVENANCE_NOTE : null;
+}
+
 export function metricToneClass(tone: Tone): string {
   if (tone === 'good') return 'text-success';
   if (tone === 'bad') return 'text-destructive';
@@ -183,6 +197,8 @@ export function metricToneClass(tone: Tone): string {
 export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
   const status = normalizeMetricCiStatus(row.ci_status);
   const kindBadge = metricKindBadge(row.kind);
+  const kindBadgeTooltip = metricKindBadgeTooltip(row.kind);
+  const provenanceNote = metricProvenanceNote(row.provenance);
   const isLowerBetter = (row.direction ?? '').trim() === 'lower_is_better';
   const directionHint = isLowerBetter ? '↓ lower is better' : null;
   const nTasks = n(row.n_tasks) ?? 0;
@@ -201,6 +217,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     return {
       status: 'suppressed',
       kindBadge,
+      kindBadgeTooltip,
+      provenanceNote,
       directionHint,
       beforeAfterText: null,
       effectText: 'Suppressed (integrity verdict changed after gating)',
@@ -213,6 +231,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     return {
       status: 'suppressed',
       kindBadge,
+      kindBadgeTooltip,
+      provenanceNote,
       directionHint,
       beforeAfterText: null,
       effectText: 'Suppressed (integrity verdict of a baseline run changed after gating)',
@@ -227,6 +247,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     return {
       status: 'unknown',
       kindBadge: 'Unknown kind',
+      kindBadgeTooltip: null,
+      provenanceNote,
       directionHint: null,
       beforeAfterText: null,
       effectText: 'Unavailable (unrecognized metric kind)',
@@ -248,6 +270,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       return {
         status: 'unknown',
         kindBadge,
+        kindBadgeTooltip,
+        provenanceNote,
         directionHint,
         beforeAfterText: null,
         effectText: 'Unavailable (incomplete CI fields)',
@@ -273,6 +297,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     return {
       status,
       kindBadge,
+      kindBadgeTooltip,
+      provenanceNote,
       directionHint,
       beforeAfterText,
       effectText: `${deltaStr} ${ciStr}`,
@@ -287,6 +313,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     return {
       status,
       kindBadge,
+      kindBadgeTooltip,
+      provenanceNote,
       directionHint,
       beforeAfterText,
       effectText: deltaStr ? `${deltaStr} — no cross-task variance (no CI)` : 'No cross-task variance (no CI)',
@@ -301,6 +329,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     return {
       status,
       kindBadge,
+      kindBadgeTooltip,
+      provenanceNote,
       directionHint,
       beforeAfterText,
       effectText: deltaStr
@@ -316,6 +346,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     return {
       status,
       kindBadge,
+      kindBadgeTooltip,
+      provenanceNote,
       directionHint,
       beforeAfterText: armStr,
       effectText: 'No baseline yet (report-only)',
@@ -330,6 +362,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     return {
       status,
       kindBadge,
+      kindBadgeTooltip,
+      provenanceNote,
       directionHint,
       beforeAfterText: null,
       effectText: `Suppressed (${why})`,
@@ -343,6 +377,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     return {
       status,
       kindBadge,
+      kindBadgeTooltip,
+      provenanceNote,
       directionHint: null,
       beforeAfterText: null,
       effectText: 'Mixed metric declarations across tasks (no CI)',
@@ -361,6 +397,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     return {
       status,
       kindBadge,
+      kindBadgeTooltip,
+      provenanceNote,
       directionHint,
       beforeAfterText: null,
       effectText: `Range ${rangeLabel} — CI unsupported`,
@@ -374,6 +412,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     return {
       status,
       kindBadge,
+      kindBadgeTooltip,
+      provenanceNote,
       directionHint,
       beforeAfterText: null,
       effectText: 'Out-of-range value observed (no CI)',
@@ -387,6 +427,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
   return {
     status: 'unknown',
     kindBadge,
+    kindBadgeTooltip,
+    provenanceNote,
     directionHint,
     beforeAfterText: null,
     effectText: 'Unavailable (unrecognized CI status)',

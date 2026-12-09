@@ -41,11 +41,15 @@ vi.mock('@databricks/appkit-ui/react', () => {
 import { MeasurementDetailView, type MeasurementDetailRow } from '@/components/MeasurementDetailView';
 import { SWR_ALLOWED_QUERY_KEYS } from '@/lib/swr-cache';
 import {
+  CONTINUOUS_KIND_BADGE_TOOLTIP,
   formatMetricCiSummary,
   formatMetricDelta,
   formatMetricValue,
+  IN_CONTAINER_PROVENANCE_NOTE,
   KNOWN_METRIC_CI_STATUSES,
   metricKindBadge,
+  metricKindBadgeTooltip,
+  metricProvenanceNote,
   metricToneClass,
   normalizeMetricCiStatus,
   type GateMetricCiRow,
@@ -118,6 +122,19 @@ describe('metric-cis (A3b per-metric paired 95% CIs SQL contract, formatting, an
     expect(metricKindBadge(null)).toBeNull();
     expect(metricKindBadge('')).toBeNull();
     expect(metricKindBadge('unrecognized_kind')).toBe('Unknown kind');
+
+    expect(metricKindBadgeTooltip('continuous')).toBe(CONTINUOUS_KIND_BADGE_TOOLTIP);
+    expect(CONTINUOUS_KIND_BADGE_TOOLTIP).toBe("doesn't gate the pass/fail reward");
+    expect(metricKindBadgeTooltip('gating')).toBeNull();
+    expect(metricKindBadgeTooltip('side')).toBeNull();
+    expect(metricKindBadgeTooltip(null)).toBeNull();
+    expect(metricKindBadgeTooltip('unrecognized_kind')).toBeNull();
+
+    expect(metricProvenanceNote('in-container')).toBe(IN_CONTAINER_PROVENANCE_NOTE);
+    expect(IN_CONTAINER_PROVENANCE_NOTE).toBe('measured inside the task container, not tamper-proof');
+    expect(metricProvenanceNote(null)).toBeNull();
+    expect(metricProvenanceNote(undefined)).toBeNull();
+    expect(metricProvenanceNote('verifier')).toBeNull();
 
     // Unknown kind fails closed even when ci_status is ok and numbers are present
     const badKind = formatMetricCiSummary(makeMetricRow({ kind: 'unrecognized_kind' }));
@@ -386,6 +403,8 @@ describe('metric-cis (A3b per-metric paired 95% CIs SQL contract, formatting, an
     expect(html).toContain('data-testid="measurement-detail-metric-cis"');
     expect(html).toContain('metric.tm_score');
     expect(html).toContain('Continuous');
+    expect(html).toContain('title="doesn&#x27;t gate the pass/fail reward"');
+    expect(html).not.toContain('measured inside the task container, not tamper-proof');
     expect(html).toContain('60.0% → 78.0%');
     expect(html).toContain('+18.0 pp [+6.0, +30.0 pp]');
     expect(html).toContain('text-success');
@@ -430,6 +449,23 @@ describe('metric-cis (A3b per-metric paired 95% CIs SQL contract, formatting, an
     );
     expect(basePostHackHtml).toContain('Suppressed (integrity verdict of a baseline run changed after gating)');
     expect(basePostHackHtml).not.toContain('+18.0 pp');
+
+    // Row carrying provenance: 'in-container' surfaces the tamper-proof caution note; non-continuous badge has no continuous tooltip
+    const inContainerHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={baseDetailRow}
+          metricCis={[makeMetricRow({ metric_name: 'tm_score', kind: 'gating', provenance: 'in-container' })]}
+          promotable={false}
+          canMeasureAgain={false}
+          onBack={() => {}}
+          onMeasureAgain={() => {}}
+          onProposeChange={() => {}}
+        />
+      </MemoryRouter>
+    );
+    expect(inContainerHtml).toContain('measured inside the task container, not tamper-proof');
+    expect(inContainerHtml).not.toContain('title="doesn&#x27;t gate the pass/fail reward"');
 
     // Incomplete gate row suppresses metric CIs too
     const incompleteHtml = renderToStaticMarkup(

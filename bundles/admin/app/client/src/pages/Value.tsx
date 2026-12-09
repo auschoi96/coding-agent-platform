@@ -865,12 +865,19 @@ export function ValuePage() {
                             {escapeInvisibleChars(m.metricName)}
                           </span>
                           {ciSummary?.kindBadge && (
-                            <Badge variant="outline" className="text-[10.5px]">
-                              {ciSummary.kindBadge}
-                            </Badge>
+                            <span title={ciSummary.kindBadgeTooltip ?? undefined}>
+                              <Badge variant="outline" className="text-[10.5px]">
+                                {ciSummary.kindBadge}
+                              </Badge>
+                            </span>
                           )}
                           {ciSummary?.directionHint && (
                             <span className="text-[11px] text-muted-foreground">{ciSummary.directionHint}</span>
+                          )}
+                          {ciSummary?.provenanceNote && (
+                            <span data-testid="home-metric-provenance" className="text-[11px] text-warning-foreground">
+                              {ciSummary.provenanceNote}
+                            </span>
                           )}
                         </div>
                         <div className="text-xs text-muted-foreground">{escapeInvisibleChars(m.suiteName)}</div>
