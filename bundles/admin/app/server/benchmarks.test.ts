@@ -1914,6 +1914,69 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(runNowParams?.metrics_json).toBe(
       JSON.stringify([{ name: 'schema_ok', description: 'Checks UC view schema' }])
     );
+
+    // v2 metrics payload (synthetic structure-prediction fixture) validates and forwards with collector provenance
+    const v2Metrics = [
+      {
+        name: 'rmsd_angstrom',
+        description: 'Backbone RMSD against reference fold',
+        kind: 'continuous',
+        direction: 'lower_is_better',
+        range: [0, 20],
+        unit: 'Å',
+        source: 'collector',
+        provenance: 'in-container',
+      },
+      {
+        name: 'clash_notes',
+        description: 'Report-only count of minor steric warnings',
+        kind: 'side',
+        direction: 'lower_is_better',
+        range: [0, 50],
+        unit: 'clashes',
+        source: 'collector',
+        provenance: 'in-container',
+      },
+    ];
+    const v2Res = await invoke('POST', '/api/cc/benchmarks/generate', {
+      headers: { 'x-cc-action': 'generate', 'content-type': 'application/json' },
+      body: {
+        confirmed: true,
+        previewDigest,
+        primaryExampleId: 'ex-1',
+        exampleIds: ['ex-1'],
+        taskSlug: 'fold-check',
+        model: 'anthropic/example_cat.cap_gateway.coding_default',
+        metrics: v2Metrics,
+      },
+    });
+    expect(v2Res.status).toBe(200);
+    expect(runNowParams?.metrics_json).toBe(JSON.stringify(v2Metrics));
+
+    // Unknown key, >16 char unit, gating+collector (refused until A1b), gating_threshold, and provenance on tests are refused with 400
+    for (const badMetrics of [
+      [{ name: 'm1', description: 'ok', extra_key: 1 }],
+      [{ name: 'm1', description: 'ok', unit: '12345678901234567' }],
+      [{ name: 'm1', description: 'ok', kind: 'gating', source: 'collector' }],
+      [{ name: 'm1', description: 'ok', source: 'collector' }],
+      [{ name: 'm1', description: 'ok', kind: 'side', source: 'collector', gating_threshold: 0.5 }],
+      [{ name: 'm1', description: 'ok', kind: 'gating', source: 'tests', provenance: 'in-container' }],
+      [{ name: 'm1', description: 'ok', kind: 'continuous', source: 'collector', provenance: 'parent' }],
+    ]) {
+      const badRes = await invoke('POST', '/api/cc/benchmarks/generate', {
+        headers: { 'x-cc-action': 'generate', 'content-type': 'application/json' },
+        body: {
+          confirmed: true,
+          previewDigest,
+          primaryExampleId: 'ex-1',
+          exampleIds: ['ex-1'],
+          taskSlug: 'fold-check',
+          model: 'anthropic/example_cat.cap_gateway.coding_default',
+          metrics: badMetrics,
+        },
+      });
+      expect(badRes.status).toBe(400);
+    }
   });
 
   it('POST /api/cc/benchmarks/prove-uploaded launches cap-benchmark-generate with mode=prove_uploaded for installed custom tasks and parses proof_id logs', async () => {

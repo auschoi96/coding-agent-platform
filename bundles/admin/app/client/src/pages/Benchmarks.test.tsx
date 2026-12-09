@@ -718,4 +718,114 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     dom.cleanup();
     vi.unstubAllGlobals();
   });
+
+  it('A2b: collapses v2 metric controls under per-metric Advanced disclosure by default, refuses gating+collector, and formats raw unit proofs', () => {
+    const htmlStep2 = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 2,
+            metrics: [
+              {
+                name: 'rmsd_angstrom',
+                description: 'Heavy-atom backbone RMSD',
+                kind: 'continuous',
+                direction: 'lower_is_better',
+                range: [0, 20],
+                unit: 'Å',
+                source: 'collector',
+                provenance: 'in-container',
+              },
+              {
+                name: 'valid_structure',
+                description: 'Output parses with zero clashes',
+                kind: 'gating',
+                direction: 'higher_is_better',
+                range: [0, 1],
+                source: 'tests',
+              },
+            ],
+          }}
+        />
+      </MemoryRouter>
+    );
+
+    // Per-metric Advanced disclosure is collapsed by default (no `open` attribute on <details>)
+    expect(htmlStep2).toContain('<details data-testid="metric-advanced-0"');
+    expect(htmlStep2).not.toContain('<details open="" data-testid="metric-advanced-0"');
+    expect(htmlStep2).toContain('<details data-testid="metric-advanced-1"');
+    expect(htmlStep2).not.toContain('<details open="" data-testid="metric-advanced-1"');
+    expect(htmlStep2).toContain('aria-label="Metric 1 kind"');
+    expect(htmlStep2).toContain('aria-label="Metric 1 direction"');
+    expect(htmlStep2).toContain('aria-label="Metric 1 source"');
+    expect(htmlStep2).toContain('aria-label="Metric 1 range min"');
+    expect(htmlStep2).toContain('aria-label="Metric 1 range max"');
+    expect(htmlStep2).toContain('aria-label="Metric 1 unit"');
+    expect(htmlStep2).toContain('value="Å"');
+    // Collector provenance note appears for collector metric (Metric 1), NOT tests metric (Metric 2)
+    expect(htmlStep2).toContain('data-testid="metric-collector-provenance-0"');
+    expect(htmlStep2).toContain('provenance: in-container');
+    expect(htmlStep2).not.toContain('data-testid="metric-collector-provenance-1"');
+
+    // Step 3 shows configured metrics summary and blocks launch if kind='gating' && source='collector'
+    const htmlStep3Bad = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 3,
+            metrics: [
+              {
+                name: 'energy_gate',
+                description: 'Collector gating refused until A1b',
+                kind: 'gating',
+                source: 'collector',
+                range: [-100, 0],
+                unit: 'kcal/mol',
+              },
+            ],
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(htmlStep3Bad).toContain('data-testid="step3-metrics-summary"');
+    expect(htmlStep3Bad).toContain('Fix the named metric validation errors in Step 2 before starting generation.');
+
+    // Step 4 formats raw unit proof scores without multiplying by 100% or falsely warning on lower_is_better nop >= 1
+    const htmlStep4 = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            genSummary: {
+              genId: 'gen-fold',
+              taskSlug: 'fold-check',
+              status: 'passed',
+              proofPassed: true,
+              advisories: 0,
+              metrics: [
+                {
+                  name: 'rmsd_angstrom',
+                  description: 'Heavy-atom RMSD',
+                  kind: 'continuous',
+                  direction: 'lower_is_better',
+                  range: [0, 20],
+                  unit: 'Å',
+                  source: 'collector',
+                  provenance: 'in-container',
+                  tests: [],
+                  good: 1.45,
+                  weak: 4.2,
+                  nop: 12.5,
+                },
+              ],
+            },
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(htmlStep4).toContain('1.45 Å');
+    expect(htmlStep4).toContain('4.20 Å');
+    expect(htmlStep4).toContain('12.50 Å');
+    expect(htmlStep4).not.toContain('this metric passes even with no change');
+  });
 });

@@ -98,9 +98,21 @@ export interface CostPreviewResponse {
   pricesWarning?: string | null;
 }
 
+export type BenchmarkMetricKind = 'gating' | 'side' | 'continuous';
+export type BenchmarkMetricDirection = 'higher_is_better' | 'lower_is_better';
+export type BenchmarkMetricSource = 'tests' | 'collector';
+export type BenchmarkMetricProvenance = 'in-container';
+
 export interface BenchmarkMetricSpec {
   name: string;
   description: string;
+  kind?: BenchmarkMetricKind;
+  direction?: BenchmarkMetricDirection;
+  range?: [number, number];
+  unit?: string;
+  source?: BenchmarkMetricSource;
+  gating_threshold?: number;
+  provenance?: BenchmarkMetricProvenance;
 }
 
 export interface BenchmarkMetricProof {
@@ -110,6 +122,13 @@ export interface BenchmarkMetricProof {
   good: number | null;
   weak: number | null;
   nop: number | null;
+  kind?: BenchmarkMetricKind;
+  direction?: BenchmarkMetricDirection;
+  range?: [number, number];
+  unit?: string;
+  source?: BenchmarkMetricSource;
+  gating_threshold?: number;
+  provenance?: BenchmarkMetricProvenance;
 }
 
 export interface ParsedGenerateSummary {
