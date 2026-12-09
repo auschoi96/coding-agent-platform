@@ -1,16 +1,6 @@
 import type { StagedBenchmarkTaskListItem, StagedBenchmarkTaskSummary } from '../../../shared/benchmark-types';
 
-export const DEFAULT_WORK_TYPE_OPTIONS: readonly string[] = [
-  'general',
-  'software-engineering',
-  'debugging-and-files',
-  'data-and-science',
-  'security-and-access',
-  'migrations-and-ops',
-  'code-review',
-  'testing-and-qa',
-  'documentation',
-];
+export const DEFAULT_WORK_TYPE_OPTIONS: readonly string[] = ['general'];
 
 export interface StagedTaskEntry {
   staged: StagedBenchmarkTaskSummary;

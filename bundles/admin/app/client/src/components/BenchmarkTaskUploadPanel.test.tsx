@@ -1869,7 +1869,33 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         if (url === '/api/cc/benchmarks/suites') {
-          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+          const suitesWithWorkTypes = {
+            ...SAMPLE_SUITES_RESPONSE,
+            suites: SAMPLE_SUITES_RESPONSE.suites.map((s) =>
+              s.isActiveDefault
+                ? {
+                    ...s,
+                    profile: {
+                      suite_role: 'value' as const,
+                      raw_suite_role: 'value',
+                      margin: 0.1,
+                      margin_rationale: null,
+                      power: null,
+                      target_gain: null,
+                      pre_registration_digest: null,
+                      anchors: null,
+                      sample_manifest: null,
+                      guard_catch_15pt: null,
+                      false_approve_rate: null,
+                      false_block_rate: null,
+                      guard_false_alarm_rate: null,
+                      work_types: ['sql', 'ops', 'feature', 'refactor'],
+                    },
+                  }
+                : s
+            ),
+          };
+          return Promise.resolve(new Response(JSON.stringify(suitesWithWorkTypes), { status: 200 }));
         }
         if (url === '/api/cc/benchmarks/staged') {
           return Promise.resolve(new Response(JSON.stringify({ tasks: volumeTasks, problem: null }), { status: 200 }));
@@ -2004,10 +2030,17 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       expect(sel3).not.toBeNull();
       expect(getProps(sel1)?.value).toBe('general');
 
+      // Dropdown options come strictly from target suite profile work_types + general + Custom... (no invented presets)
+      const optionValues = ((sel1?.childNodes ?? []) as DomNode[]).map((opt) => getProps(opt)?.value ?? '');
+      expect(optionValues).toEqual(['general', 'sql', 'ops', 'feature', 'refactor', '__custom__']);
+      expect(optionValues.includes('security-and-access')).toBe(false);
+      expect(optionValues.includes('migrations-and-ops')).toBe(false);
+      expect(optionValues.includes('data-and-science')).toBe(false);
+
       act(() => {
-        getProps(sel1)?.onChange?.({ target: { value: 'security-and-access' } });
-        getProps(sel2)?.onChange?.({ target: { value: 'migrations-and-ops' } });
-        getProps(sel3)?.onChange?.({ target: { value: 'data-and-science' } });
+        getProps(sel1)?.onChange?.({ target: { value: 'sql' } });
+        getProps(sel2)?.onChange?.({ target: { value: 'ops' } });
+        getProps(sel3)?.onChange?.({ target: { value: 'feature' } });
       });
 
       const preview3Btn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-batch-adopt-btn');
@@ -2021,9 +2054,9 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
         threeTasks.map((t) => [t.stagingId, t.workType])
       );
       expect(wtBySid).toEqual({
-        'stg-aa-proven-new': 'security-and-access',
-        'stg-mv-proven-1': 'migrations-and-ops',
-        'stg-uniq-1': 'data-and-science',
+        'stg-aa-proven-new': 'sql',
+        'stg-mv-proven-1': 'ops',
+        'stg-uniq-1': 'feature',
       });
     } finally {
       mounted.unmount();

@@ -2441,4 +2441,30 @@ describe('Volume-backed staged task rehydration, listing, caps, and batch cleanu
     expect(preview403.status).toBe(403);
     expect((preview403.body as { error: string }).error).toContain('/.auth/sign_out');
   });
+
+  it('parses suite profile work_types keys from .profile.yaml and returns null when absent (next5 work-type vocabulary)', () => {
+    const withWorkTypes = parseSuiteProfileYaml(
+      [
+        'suite_role: "value"',
+        'margin: 0.1',
+        'work_types:',
+        '  sql:',
+        '    weight: 2',
+        '    tasks:',
+        '      - tasks/custom/t1',
+        '  ops:',
+        '    weight: 1',
+        '    tasks:',
+        '      - tasks/custom/t2',
+        '  feature:',
+        '    weight: 1',
+        '    tasks: []',
+        '',
+      ].join('\n')
+    );
+    expect(withWorkTypes?.work_types).toEqual(['sql', 'ops', 'feature']);
+
+    const withoutWorkTypes = parseSuiteProfileYaml('suite_role: "guard"\nmargin: 0.1\n');
+    expect(withoutWorkTypes?.work_types).toBeUndefined();
+  });
 });

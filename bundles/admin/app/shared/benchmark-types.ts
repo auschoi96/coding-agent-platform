@@ -198,6 +198,7 @@ export interface BenchmarkSuiteProfileSummary {
   false_approve_rate: number | null;
   false_block_rate: number | null;
   guard_false_alarm_rate: number | null;
+  work_types?: string[] | null;
 }
 
 export interface BenchmarkSuiteSummary {

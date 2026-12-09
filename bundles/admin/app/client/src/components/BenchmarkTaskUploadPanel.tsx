@@ -309,6 +309,15 @@ export function BenchmarkTaskUploadPanel() {
     return activeEnvSuiteName !== null && effectiveSuiteName === activeEnvSuiteName;
   }, [suitesRes, activeEnvSuiteName, effectiveSuiteName]);
 
+  const targetSuiteWorkTypes = useMemo(() => {
+    if (!suitesRes) return undefined;
+    const match =
+      (effectiveSuiteName
+        ? suitesRes.suites.find((s) => s.suiteName === effectiveSuiteName)
+        : suitesRes.suites.find((s) => s.isActiveDefault)) ?? null;
+    return match?.profile?.work_types ?? undefined;
+  }, [suitesRes, effectiveSuiteName]);
+
   const trimmedManualProofId = manualProofId.trim();
   const proofIdError = useMemo(() => {
     if (!trimmedManualProofId) return null;
@@ -978,6 +987,7 @@ export function BenchmarkTaskUploadPanel() {
                     const rowWorkTypeValue = batchWorkTypeByStagingId[sid] ?? (workType.trim() || 'general');
                     const workTypeOptions = buildWorkTypeOptions({
                       sharedWorkType: workType.trim() || 'general',
+                      suiteWorkTypes: targetSuiteWorkTypes,
                       currentRowWorkType: batchWorkTypeByStagingId[sid],
                     });
                     const isCustomRowWorkType = Boolean(customBatchWorkTypeIds[sid]);
