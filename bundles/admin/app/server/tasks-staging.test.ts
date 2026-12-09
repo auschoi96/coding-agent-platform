@@ -4,21 +4,36 @@ import path from 'node:path';
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import { DraftConfirmStore } from './assistant/draft-confirm';
-import { prepareDraftBenchmarkTask, prepareRemoveBenchmarkTask, registerDraftRoutes } from './draft';
+import {
+  canonicalManifestDigest,
+  MAX_BATCH_IMPORT_TASKS,
+  prepareDraftBenchmarkTask,
+  prepareDraftBenchmarkTaskBatch,
+  prepareRemoveBenchmarkTask,
+  registerDraftRoutes,
+  validateDraftBenchmarkTaskInput,
+} from './draft';
 import { sha256Hex } from './input-edits';
 import {
+  MAX_STAGED_TASKS_PER_USER,
   MAX_TASK_FILE_BYTES,
+  MAX_TASK_TOTAL_BYTES,
+  STAGED_TASK_TTL_MS,
   StagedTaskStore,
   TaskStagingRefused,
   computeHarborTaskChecksum,
   listBenchmarkSuitesAndTasks,
+  listStagedTasksFromVolume,
   makeDefaultTaskVolumePutter,
   normalizeUploadedTaskFiles,
   parseActiveEvalSuiteFromKitYaml,
   parseSuiteProfileYaml,
   registerTaskStagingRoutes,
+  rehydrateStagedTaskFromVolume,
   validateTaskRelPath,
 } from './tasks-staging';
+import { PROOF_RUNS_MAX_MATCHED, Refused, type TaskVolumeReader, type VolumeDirectoryEntry } from './benchmarks';
+import { stagingUserHashOf } from './skills-staging';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
 
@@ -106,6 +121,14 @@ function makeMockApp() {
   }
 
   return { app, invoke };
+}
+
+function makeExistingFolderVolumeReader(): TaskVolumeReader {
+  return {
+    listDir: (dirPath) =>
+      Promise.resolve([{ path: `${dirPath}/task.toml`, name: 'task.toml', isDirectory: false, fileSize: 20 }]),
+    getFile: () => Promise.resolve(null),
+  };
 }
 
 describe('computeHarborTaskChecksum', () => {
@@ -423,11 +446,12 @@ describe('POST /api/cc/benchmarks/stage-task route, StagedTaskStore & draft prep
       catalog: 'my_cat',
       files: [{ relPath: 'task.toml', bytes: 10, sha256: '0'.repeat(64) }],
     });
-    expect(store.takeRunCleanup('run-cleanup-1', 'bob@example.com')).toBeNull();
-    expect(store.takeRunCleanup('run-cleanup-1', '')).toBeNull();
+    expect(store.takeRunCleanup('run-cleanup-1', 'bob@example.com')).toEqual([]);
+    expect(store.takeRunCleanup('run-cleanup-1', '')).toEqual([]);
     const taken = store.takeRunCleanup('run-cleanup-1', 'alice@example.com');
-    expect(taken?.runId).toBe('run-cleanup-1');
-    expect(store.takeRunCleanup('run-cleanup-1', 'alice@example.com')).toBeNull();
+    expect(taken).toHaveLength(1);
+    expect(taken[0]?.runId).toBe('run-cleanup-1');
+    expect(store.takeRunCleanup('run-cleanup-1', 'alice@example.com')).toEqual([]);
   });
 
   it('allows proxy-forwarded same-origin uploads and rejects missing CSRF header, form POSTs, and cross-origin POSTs', async () => {
@@ -680,6 +704,7 @@ describe('draft_benchmark_task real DraftConfirmStore quick-preview -> quick-con
     registerDraftRoutes(app, async (_req, fn) => fn(), env, {
       draftConfirmStore: realConfirmStore,
       stagedTaskStore,
+      taskVolumeReader: makeExistingFolderVolumeReader(),
       apiCall,
       runSql,
     });
@@ -808,7 +833,9 @@ describe('draft_benchmark_task real DraftConfirmStore quick-preview -> quick-con
       files_manifest: expectedManifest,
       overwrite_task: false,
     });
-    expect(stagedTaskStore.takeRunCleanup('8801', 'alice@example.com')?.stagingId).toBe(staged.stagingId);
+    expect(stagedTaskStore.takeRunCleanup('8801', 'alice@example.com').map((c) => c.stagingId)).toEqual([
+      staged.stagingId,
+    ]);
 
     // 3. remove_task round trip: quick-preview -> quick-confirm -> cap-draft-change launch
     const removePreview = await invoke(
@@ -920,6 +947,7 @@ describe('draft_benchmark_task real DraftConfirmStore quick-preview -> quick-con
     registerDraftRoutes(app, async (_req, fn) => fn(), env, {
       draftConfirmStore: realConfirmStore,
       stagedTaskStore,
+      taskVolumeReader: makeExistingFolderVolumeReader(),
       apiCall,
       runSql,
     });
@@ -1043,5 +1071,1374 @@ print(json.dumps(out))`,
     if (process.env.CAP_HARBOR_PYTHON?.trim()) {
       expect(seamResult.payload_checked).toBe(true);
     }
+  });
+
+  it('hf3 contract: client proofId + margin survives quick-preview -> quick-confirm -> Python draft_change._parse_draft_benchmark_task_payload, and rejects invalid proofId', async () => {
+    const { app, invoke } = makeMockApp();
+    const stagedTaskStore = new StagedTaskStore();
+    const realConfirmStore = new DraftConfirmStore();
+    const runNowCalls: Array<{ job_id: number; job_parameters: Record<string, string> }> = [];
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+
+    const apiCall = vi.fn((method: string, apiPath: string, _query?: unknown, body?: unknown) => {
+      if (method === 'GET' && apiPath === '/api/2.0/preview/scim/v2/Me') {
+        return Promise.resolve({ userName: 'alice@example.com' });
+      }
+      if (apiPath === '/api/2.0/workspace/export') return Promise.resolve({ content: fakeInstallJson });
+      if (apiPath === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-draft-change' } }] });
+      }
+      if (method === 'POST' && apiPath === '/api/2.2/jobs/run-now') {
+        runNowCalls.push(body as { job_id: number; job_parameters: Record<string, string> });
+        return Promise.resolve({ run_id: 8809 });
+      }
+      return Promise.resolve({});
+    });
+    const runSql = vi.fn((stmt: string) => {
+      if (stmt.includes('is_account_group_member')) return Promise.resolve([['true']]);
+      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      return Promise.resolve([
+        ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+      ]);
+    });
+
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://x',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+    registerTaskStagingRoutes(app, async (_req, fn) => fn(), env, {
+      stagedTaskStore,
+      oboRunSql: runSql,
+      putVolumeFile: vi.fn(() => Promise.resolve()),
+    });
+    registerDraftRoutes(app, async (_req, fn) => fn(), env, {
+      draftConfirmStore: realConfirmStore,
+      stagedTaskStore,
+      taskVolumeReader: makeExistingFolderVolumeReader(),
+      apiCall,
+      runSql,
+    });
+
+    const stageRes = await invoke(
+      'POST',
+      '/api/cc/benchmarks/stage-task',
+      { files: minimalTaskEntries().map((e) => ({ path: e.path, contentBase64: e.bytes.toString('base64') })) },
+      { 'content-type': 'application/json', 'x-cap-request': '1', 'x-forwarded-email': 'alice@example.com' }
+    );
+    expect(stageRes.status).toBe(201);
+    const staged = (stageRes.body as { staged: { stagingId: string } }).staged;
+
+    // 1. Invalid proofId is refused with 400 (matching draft_change.py SAFE_ID_RE)
+    for (const badProofId of ['../escape', 'UPPER_PROOF', 'bad space', 42]) {
+      const badPreview = await invoke(
+        'POST',
+        '/api/cc/draft/quick-preview',
+        {
+          kind: 'draft_benchmark_task',
+          changeId: 'chg-bad-proof-1',
+          stagingId: staged.stagingId,
+          taskRepo: 'custom',
+          taskSlug: 'sample-task',
+          suiteName: 'targeted-tool',
+          workType: 'general',
+          margin: 0.1,
+          proofId: badProofId,
+        },
+        {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        }
+      );
+      expect(badPreview.status).toBe(400);
+    }
+
+    // 2. Exact client payload with proofId + margin goes through real quick-preview -> quick-confirm -> edits_json
+    const proofId = 'proof-struct01-b56b5a07';
+    const preview = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-proven-task-1',
+        stagingId: staged.stagingId,
+        taskRepo: 'custom',
+        taskSlug: 'sample-task',
+        overwriteTask: false,
+        proofId,
+        suiteName: 'targeted-tool',
+        workType: 'general',
+        margin: 0.1,
+        coversSkills: [],
+        coversMcpServers: [],
+        coversHarnesses: [],
+        note: 'Proven gating attach',
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(preview.status).toBe(200);
+    const previewBody = preview.body as { proposalToken: string; caveats: string[] };
+    expect(previewBody.caveats.some((c) => c.includes(`proof_id=${proofId}`))).toBe(true);
+
+    const confirm = await invoke(
+      'POST',
+      '/api/cc/draft/quick-confirm',
+      { proposalToken: previewBody.proposalToken },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-confirm',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(confirm.status).toBe(202);
+    expect(runNowCalls).toHaveLength(1);
+
+    const jobParams = runNowCalls[0].job_parameters;
+    const edits = JSON.parse(jobParams.edits_json) as Record<string, unknown>;
+    expect(edits.proof_id).toBe(proofId);
+    expect(edits.margin).toBe(0.1);
+
+    // 3. Python cap_harbor.draft_change._parse_draft_benchmark_task_payload parses edits_json cleanly with proof_id intact
+    const pyCandidates = [
+      process.env.CAP_HARBOR_PYTHON?.trim(),
+      process.env.HOME ? path.join(process.env.HOME, '.cap-dev/.venv-evals-v026/bin/python') : undefined,
+      '/Library/Frameworks/Python.framework/Versions/3.13/bin/python3',
+      '/opt/anaconda3/bin/python',
+    ].filter((p): p is string => Boolean(p) && fs.existsSync(p!));
+    const pyBin = pyCandidates[0] ?? 'python3';
+    const harborDir = path.join(REPO_ROOT, 'evals/harbor');
+    const pyOut = execFileSync(
+      pyBin,
+      [
+        '-c',
+        `import json, sys
+from cap_harbor import draft_change
+parsed = draft_change._parse_draft_benchmark_task_payload(sys.argv[1])
+print(json.dumps({
+    "mode": parsed["mode"],
+    "proof_id": parsed["proof_id"],
+    "suite_name": parsed["suite_name"],
+    "margin": parsed["margin"],
+    "margin_explicit": parsed["margin_explicit"],
+}))`,
+        jobParams.edits_json,
+      ],
+      { env: { ...process.env, PYTHONPATH: harborDir }, encoding: 'utf8' }
+    );
+    const parsed = JSON.parse(pyOut.trim()) as {
+      mode: string;
+      proof_id: string | null;
+      suite_name: string | null;
+      margin: number;
+      margin_explicit: boolean;
+    };
+    expect(parsed).toEqual({
+      mode: 'import_task',
+      proof_id: proofId,
+      suite_name: 'targeted-tool',
+      margin: 0.1,
+      margin_explicit: true,
+    });
+  });
+
+  it('batch-adopt + P1 margin_rationale contract: client batch & single payloads survive quick-preview -> quick-confirm -> Python fb58c991 parser, with fail-closed validation', async () => {
+    const { app, invoke } = makeMockApp();
+    const stagedTaskStore = new StagedTaskStore();
+    const realConfirmStore = new DraftConfirmStore();
+    const runNowCalls: Array<{ job_id: number; job_parameters: Record<string, string> }> = [];
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+
+    const apiCall = vi.fn((method: string, apiPath: string, _query?: unknown, body?: unknown) => {
+      if (method === 'GET' && apiPath === '/api/2.0/preview/scim/v2/Me') {
+        return Promise.resolve({ userName: 'alice@example.com' });
+      }
+      if (apiPath === '/api/2.0/workspace/export') return Promise.resolve({ content: fakeInstallJson });
+      if (apiPath === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-draft-change' } }] });
+      }
+      if (method === 'POST' && apiPath === '/api/2.2/jobs/run-now') {
+        runNowCalls.push(body as { job_id: number; job_parameters: Record<string, string> });
+        return Promise.resolve({ run_id: 9900 + runNowCalls.length });
+      }
+      return Promise.resolve({});
+    });
+    const runSql = vi.fn((stmt: string) => {
+      if (stmt.includes('is_account_group_member')) return Promise.resolve([['true']]);
+      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      return Promise.resolve([
+        ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+      ]);
+    });
+
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://x',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+    registerTaskStagingRoutes(app, async (_req, fn) => fn(), env, {
+      stagedTaskStore,
+      oboRunSql: runSql,
+      putVolumeFile: vi.fn(() => Promise.resolve()),
+    });
+    registerDraftRoutes(app, async (_req, fn) => fn(), env, {
+      draftConfirmStore: realConfirmStore,
+      stagedTaskStore,
+      taskVolumeReader: makeExistingFolderVolumeReader(),
+      apiCall,
+      runSql,
+    });
+
+    // Stage 3 distinct tasks for Alice
+    const stagedList: Array<{ stagingId: string; filesManifest: Record<string, string> }> = [];
+    for (let i = 1; i <= 3; i++) {
+      const files = minimalTaskEntries().map((e) =>
+        e.path === 'instruction.md'
+          ? { path: e.path, contentBase64: Buffer.from(`Solve fold task ${i}\n`, 'utf8').toString('base64') }
+          : { path: e.path, contentBase64: e.bytes.toString('base64') }
+      );
+      const res = await invoke(
+        'POST',
+        '/api/cc/benchmarks/stage-task',
+        { files },
+        { 'content-type': 'application/json', 'x-cap-request': '1', 'x-forwarded-email': 'alice@example.com' }
+      );
+      expect(res.status).toBe(201);
+      const stg = (res.body as { staged: { stagingId: string } }).staged;
+      const rec = stagedTaskStore.getForUser(stg.stagingId, 'alice@example.com');
+      expect(rec.ok).toBe(true);
+      if (rec.ok) {
+        stagedList.push({ stagingId: stg.stagingId, filesManifest: rec.record.filesManifest });
+      }
+    }
+
+    // 1. Seam-Audit P1: single-task marginRationale > 300 chars or with control char refused with 400
+    for (const badRationale of ['x'.repeat(301), 'bad\u0007control', 123]) {
+      const badRes = await invoke(
+        'POST',
+        '/api/cc/draft/quick-preview',
+        {
+          kind: 'draft_benchmark_task',
+          changeId: 'chg-bad-rat-1',
+          stagingId: stagedList[0].stagingId,
+          taskRepo: 'custom',
+          taskSlug: 'fold-1',
+          suiteName: 'struct-suite',
+          workType: 'general',
+          margin: 0.1,
+          marginRationale: badRationale,
+          proofId: 'proof-fold-1',
+        },
+        {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        }
+      );
+      expect(badRes.status).toBe(400);
+    }
+
+    // Valid single-task marginRationale survives into edits_json
+    const rationaleText = '10pt non-inferiority margin sized for 8-task capability suite';
+    const singlePreview = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-single-rat-1',
+        stagingId: stagedList[0].stagingId,
+        taskRepo: 'custom',
+        taskSlug: 'fold-1',
+        suiteName: 'struct-suite',
+        workType: 'general',
+        margin: 0.1,
+        marginRationale: rationaleText,
+        proofId: 'proof-fold-1',
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(singlePreview.status).toBe(200);
+    const singleConfirm = await invoke(
+      'POST',
+      '/api/cc/draft/quick-confirm',
+      { proposalToken: (singlePreview.body as { proposalToken: string }).proposalToken },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-confirm',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(singleConfirm.status).toBe(202);
+    const singleEditsJson = runNowCalls[0].job_parameters.edits_json;
+    expect((JSON.parse(singleEditsJson) as Record<string, unknown>).margin_rationale).toBe(rationaleText);
+
+    // 2. Batch validation failures (fail-closed 400/403 before any launch)
+    // Duplicate (taskRepo, taskSlug)
+    await expect(
+      prepareDraftBenchmarkTaskBatch({
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        apiCall,
+        runSql,
+        stagedTaskStore,
+        callerUserId: 'alice@example.com',
+        changeId: 'chg-dup-target',
+        tasks: [
+          { stagingId: stagedList[0].stagingId, taskRepo: 'custom', taskSlug: 'same-slug', proofId: 'proof-a' },
+          { stagingId: stagedList[1].stagingId, taskRepo: 'custom', taskSlug: 'same-slug', proofId: 'proof-b' },
+        ],
+      })
+    ).rejects.toThrow(/duplicate task target/);
+
+    // Duplicate stagingId
+    await expect(
+      prepareDraftBenchmarkTaskBatch({
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        apiCall,
+        runSql,
+        stagedTaskStore,
+        callerUserId: 'alice@example.com',
+        changeId: 'chg-dup-stg',
+        tasks: [
+          { stagingId: stagedList[0].stagingId, taskRepo: 'custom', taskSlug: 'slug-a', proofId: 'proof-a' },
+          { stagingId: stagedList[0].stagingId, taskRepo: 'custom', taskSlug: 'slug-b', proofId: 'proof-b' },
+        ],
+      })
+    ).rejects.toThrow(/duplicate stagingId/);
+
+    // Duplicate proofId
+    await expect(
+      prepareDraftBenchmarkTaskBatch({
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        apiCall,
+        runSql,
+        stagedTaskStore,
+        callerUserId: 'alice@example.com',
+        changeId: 'chg-dup-proof',
+        tasks: [
+          { stagingId: stagedList[0].stagingId, taskRepo: 'custom', taskSlug: 'slug-a', proofId: 'proof-same' },
+          { stagingId: stagedList[1].stagingId, taskRepo: 'custom', taskSlug: 'slug-b', proofId: 'proof-same' },
+        ],
+      })
+    ).rejects.toThrow(/duplicate proofId/);
+
+    // > MAX_BATCH_IMPORT_TASKS refused
+    await expect(
+      prepareDraftBenchmarkTaskBatch({
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        apiCall,
+        runSql,
+        stagedTaskStore,
+        callerUserId: 'alice@example.com',
+        changeId: 'chg-too-many',
+        tasks: Array.from({ length: MAX_BATCH_IMPORT_TASKS + 1 }, (_, i) => ({
+          stagingId: stagedList[0].stagingId,
+          taskRepo: 'custom',
+          taskSlug: `slug-${i}`,
+          proofId: `proof-${i}`,
+        })),
+      })
+    ).rejects.toThrow(/exceeds maximum/);
+
+    // Cross-user stagingId refused (403)
+    await expect(
+      prepareDraftBenchmarkTaskBatch({
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        apiCall,
+        runSql,
+        stagedTaskStore,
+        callerUserId: 'bob@example.com',
+        changeId: 'chg-cross-user',
+        tasks: [{ stagingId: stagedList[0].stagingId, taskRepo: 'custom', taskSlug: 'slug-a', proofId: 'proof-a' }],
+      })
+    ).rejects.toThrow(/another user|belong|own|forbidden|not found/i);
+
+    // validateDraftBenchmarkTaskInput refuses mixed single+batch keys and manifest_digest without proof_id
+    expect(
+      validateDraftBenchmarkTaskInput({
+        changeId: 'chg-mixed',
+        editsJson: JSON.stringify({
+          mode: 'import_task',
+          staging_user_hash: 'a'.repeat(16),
+          task_slug: 'illegal-top-level',
+          tasks: [],
+        }),
+        note: '',
+      }).ok
+    ).toBe(false);
+    expect(
+      validateDraftBenchmarkTaskInput({
+        changeId: 'chg-unproven-digest',
+        editsJson: JSON.stringify({
+          mode: 'import_task',
+          staging_user_hash: 'a'.repeat(16),
+          tasks: [
+            {
+              staging_id: stagedList[0].stagingId,
+              task_repo: 'custom',
+              task_slug: 'slug-a',
+              manifest_digest: 'b'.repeat(64),
+            },
+          ],
+        }),
+        note: '',
+      }).ok
+    ).toBe(false);
+
+    // 3. Full batch quick-preview -> quick-confirm -> compact edits_json with manifest_digest + proof_id + margin_rationale
+    const batchPreview = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-batch-struct-1',
+        tasks: stagedList.map((s, idx) => ({
+          stagingId: s.stagingId,
+          taskRepo: 'custom',
+          taskSlug: `fold-task-${idx + 1}`,
+          overwriteTask: false,
+          proofId: `proof-fold-${idx + 1}`,
+          suiteName: 'struct-suite',
+          workType: 'general',
+          margin: 0.1,
+          marginRationale: rationaleText,
+          coversSkills: [],
+          coversMcpServers: [],
+          coversHarnesses: [],
+        })),
+        note: 'Batch adopt 3 proven tasks',
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(batchPreview.status).toBe(200);
+    const batchConfirm = await invoke(
+      'POST',
+      '/api/cc/draft/quick-confirm',
+      { proposalToken: (batchPreview.body as { proposalToken: string }).proposalToken },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-confirm',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(batchConfirm.status).toBe(202);
+    expect(runNowCalls).toHaveLength(2);
+
+    const batchEditsJson = runNowCalls[1].job_parameters.edits_json;
+    const batchEdits = JSON.parse(batchEditsJson) as {
+      mode: string;
+      staging_user_hash: string;
+      tasks: Array<Record<string, unknown>>;
+    };
+    expect(batchEdits.mode).toBe('import_task');
+    expect(batchEdits.tasks).toHaveLength(3);
+    for (let i = 0; i < 3; i++) {
+      expect(batchEdits.tasks[i].proof_id).toBe(`proof-fold-${i + 1}`);
+      expect(batchEdits.tasks[i].manifest_digest).toBe(canonicalManifestDigest(stagedList[i].filesManifest));
+      expect('files_manifest' in batchEdits.tasks[i]).toBe(false);
+      expect(batchEdits.tasks[i].margin_rationale).toBe(rationaleText);
+    }
+
+    // 4. Cross-seam Python parser check against senior agy's batch parser (REPO_ROOT once merged, or fb58c991 fallback)
+    const pyCandidates = [
+      process.env.CAP_HARBOR_PYTHON?.trim(),
+      process.env.HOME ? path.join(process.env.HOME, '.cap-dev/.venv-evals-v026/bin/python') : undefined,
+      '/Library/Frameworks/Python.framework/Versions/3.13/bin/python3',
+      '/opt/anaconda3/bin/python',
+    ].filter((p): p is string => Boolean(p) && fs.existsSync(p!));
+    const pyBin = pyCandidates[0] ?? 'python3';
+    const harborDir = path.join(REPO_ROOT, 'evals/harbor');
+    const localDraftChange = fs.readFileSync(path.join(harborDir, 'cap_harbor/draft_change.py'), 'utf8');
+    let pyPath = harborDir;
+    let tmpOverlay: string | null = null;
+    if (!localDraftChange.includes('MAX_BATCH_IMPORT_TASKS')) {
+      const batchRef = process.env.CAP_BATCH_ADOPT_REF?.trim() || 'fb58c991';
+      const batchPySrc = execFileSync(
+        'git',
+        ['-C', REPO_ROOT, 'show', `${batchRef}:evals/harbor/cap_harbor/draft_change.py`],
+        {
+          encoding: 'utf8',
+        }
+      );
+      tmpOverlay = fs.mkdtempSync(path.join(process.env.TMPDIR || '/tmp', 'cap-batch-seam-'));
+      fs.mkdirSync(path.join(tmpOverlay, 'cap_harbor'), { recursive: true });
+      fs.writeFileSync(path.join(tmpOverlay, 'cap_harbor/draft_change.py'), batchPySrc, 'utf8');
+      for (const fname of fs.readdirSync(path.join(harborDir, 'cap_harbor'))) {
+        if (fname === 'draft_change.py') continue;
+        const src = path.join(harborDir, 'cap_harbor', fname);
+        if (fs.statSync(src).isFile()) {
+          fs.symlinkSync(src, path.join(tmpOverlay, 'cap_harbor', fname));
+        }
+      }
+      pyPath = `${tmpOverlay}:${harborDir}`;
+    }
+
+    try {
+      const numericKeyManifest = {
+        '2': '2'.repeat(64),
+        '10': '1'.repeat(64),
+        'a/b': 'a'.repeat(64),
+      };
+      const pyOut = execFileSync(
+        pyBin,
+        [
+          '-c',
+          `import json, sys
+from cap_harbor import draft_change
+single = draft_change._parse_draft_benchmark_task_payload(sys.argv[1])
+batch = draft_change._parse_draft_benchmark_task_payload(sys.argv[2])
+manifest0 = json.loads(sys.argv[3])
+num_manifest = json.loads(sys.argv[4])
+print(json.dumps({
+    "single_margin_rationale": single["margin_rationale"],
+    "batch_flag": batch["batch"],
+    "batch_count": len(batch["tasks"]),
+    "batch_proof_ids": [t["proof_id"] for t in batch["tasks"]],
+    "batch_digests": [t["manifest_digest"] for t in batch["tasks"]],
+    "batch_rationales": [t["margin_rationale"] for t in batch["tasks"]],
+    "py_digest_0": draft_change._canonical_manifest_digest(manifest0),
+    "py_digest_numeric_keys": draft_change._canonical_manifest_digest(num_manifest),
+}))`,
+          singleEditsJson,
+          batchEditsJson,
+          JSON.stringify(stagedList[0].filesManifest),
+          JSON.stringify(numericKeyManifest),
+        ],
+        { env: { ...process.env, PYTHONPATH: pyPath }, encoding: 'utf8' }
+      );
+      const parsed = JSON.parse(pyOut.trim()) as {
+        single_margin_rationale: string | null;
+        batch_flag: boolean;
+        batch_count: number;
+        batch_proof_ids: string[];
+        batch_digests: string[];
+        batch_rationales: string[];
+        py_digest_0: string;
+        py_digest_numeric_keys: string;
+      };
+      expect(parsed.single_margin_rationale).toBe(rationaleText);
+      expect(parsed.batch_flag).toBe(true);
+      expect(parsed.batch_count).toBe(3);
+      expect(parsed.batch_proof_ids).toEqual(['proof-fold-1', 'proof-fold-2', 'proof-fold-3']);
+      expect(parsed.batch_digests[0]).toBe(parsed.py_digest_0);
+      expect(parsed.batch_digests[0]).toBe(canonicalManifestDigest(stagedList[0].filesManifest));
+      // Numeric-index keys ("2", "10", "a/b") MUST sort lexicographically ("10" < "2" < "a/b"), matching Python sort_keys=True
+      expect(canonicalManifestDigest(numericKeyManifest)).toBe(parsed.py_digest_numeric_keys);
+      expect(parsed.batch_rationales).toEqual([rationaleText, rationaleText, rationaleText]);
+    } finally {
+      if (tmpOverlay) fs.rmSync(tmpOverlay, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Volume-backed staged task rehydration, listing, caps, and batch cleanup', () => {
+  function makeInMemoryVolumeReader(
+    tree: Record<string, Buffer>,
+    opts?: {
+      lastModifiedByDir?: Record<string, number>;
+      extraEntriesByDir?: Record<string, VolumeDirectoryEntry[]>;
+    }
+  ): TaskVolumeReader {
+    const dirMap = new Map<string, Map<string, VolumeDirectoryEntry>>();
+    const ensureDir = (dir: string) => {
+      let m = dirMap.get(dir);
+      if (!m) {
+        m = new Map();
+        dirMap.set(dir, m);
+      }
+      return m;
+    };
+    for (const [fullPath, bytes] of Object.entries(tree)) {
+      const parts = fullPath.split('/');
+      for (let i = 2; i < parts.length - 1; i++) {
+        const parent = parts.slice(0, i).join('/');
+        const sub = parts.slice(0, i + 1).join('/');
+        const name = parts[i];
+        ensureDir(parent).set(sub, {
+          path: sub,
+          name,
+          isDirectory: true,
+          lastModified: opts?.lastModifiedByDir?.[sub] ?? 1700000000000,
+        });
+      }
+      const parentDir = parts.slice(0, -1).join('/');
+      const fileName = parts[parts.length - 1];
+      ensureDir(parentDir).set(fullPath, {
+        path: fullPath,
+        name: fileName,
+        isDirectory: false,
+        fileSize: bytes.byteLength,
+        lastModified: opts?.lastModifiedByDir?.[parentDir] ?? 1700000000000,
+      });
+    }
+    for (const [dir, extras] of Object.entries(opts?.extraEntriesByDir ?? {})) {
+      const m = ensureDir(dir);
+      for (const ex of extras) {
+        m.set(ex.path || `${dir}/${ex.name}`, ex);
+      }
+    }
+    return {
+      listDir: (dirPath: string) => {
+        const norm = dirPath.replace(/\/+$/, '');
+        const entries = dirMap.get(norm);
+        return Promise.resolve(entries ? Array.from(entries.values()) : null);
+      },
+      getFile: (filePath: string) => {
+        const buf = tree[filePath];
+        return Promise.resolve(buf ? Buffer.from(buf) : null);
+      },
+    };
+  }
+
+  function addTaskFilesToTree(
+    tree: Record<string, Buffer>,
+    catalog: string,
+    userHash: string,
+    stagingId: string,
+    taskName: string
+  ): void {
+    const root = `/Volumes/${catalog}/cap_evals/upload_inbox/_tasks_staging/${userHash}/${stagingId}`;
+    tree[`${root}/task.toml`] = Buffer.from(`[task]\nname = "${taskName}"\n`, 'utf8');
+    tree[`${root}/instruction.md`] = Buffer.from(`# Solve ${taskName}\n`, 'utf8');
+    tree[`${root}/environment/Dockerfile`] = Buffer.from('FROM ubuntu:24.04\n', 'utf8');
+    tree[`${root}/tests/test.sh`] = Buffer.from('#!/usr/bin/env bash\nexit 0\n', 'utf8');
+    tree[`${root}/solution/solve.sh`] = Buffer.from('#!/usr/bin/env bash\nexit 0\n', 'utf8');
+  }
+
+  it('pins store and proof-runs caps >= MAX_BATCH_IMPORT_TASKS (25)', () => {
+    expect(MAX_STAGED_TASKS_PER_USER).toBeGreaterThanOrEqual(MAX_BATCH_IMPORT_TASKS);
+    expect(PROOF_RUNS_MAX_MATCHED).toBeGreaterThanOrEqual(MAX_BATCH_IMPORT_TASKS);
+  });
+
+  it('rehydrates expired tasks after TTL and across a fresh store (redeploy), adopting 9 proven volume tasks in one batch', async () => {
+    let clock = 1_700_000_000_000;
+    const store = new StagedTaskStore({ now: () => clock });
+    const aliceHash = stagingUserHashOf('alice@example.com');
+    const tree: Record<string, Buffer> = {};
+    const lastMod: Record<string, number> = {};
+
+    const nineSlugs = [
+      'access-auditor',
+      'migration-validator',
+      'lineage-tracer',
+      'schema-drifter',
+      'policy-checker',
+      'budget-guard',
+      'cost-optimizer',
+      'query-rewriter',
+      'incident-triager',
+    ];
+    const stagingIds: string[] = [];
+    for (let i = 0; i < nineSlugs.length; i++) {
+      const sid = `stg-${String(i + 1).padStart(24, 'a')}`;
+      stagingIds.push(sid);
+      addTaskFilesToTree(tree, 'my_cat', aliceHash, sid, `custom/${nineSlugs[i]}`);
+      lastMod[`/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${sid}`] = clock + i * 1000;
+    }
+    const reader = makeInMemoryVolumeReader(tree, { lastModifiedByDir: lastMod });
+
+    // 1) Rehydrate after TTL expiry (stage at t=0, advance past STAGED_TASK_TTL_MS)
+    const firstSid = stagingIds[0];
+    const firstRehydrated = await rehydrateStagedTaskFromVolume({
+      catalog: 'my_cat',
+      target: 'prod',
+      callerUserId: 'alice@example.com',
+      stagingId: firstSid,
+      reader,
+    });
+    expect(firstRehydrated).not.toBeNull();
+    store.put(firstRehydrated!);
+    expect(store.getForUser(firstSid, 'alice@example.com').ok).toBe(true);
+
+    // Advance past 30-min TTL -> memory getForUser misses with 404, getOrRehydrateForUser recovers from volume
+    clock += STAGED_TASK_TTL_MS + 60_000;
+    expect(store.getForUser(firstSid, 'alice@example.com')).toMatchObject({ ok: false, status: 404 });
+    const recovered = await store.getOrRehydrateForUser(firstSid, 'alice@example.com', {
+      catalog: 'my_cat',
+      target: 'prod',
+      reader,
+    });
+    expect(recovered.ok).toBe(true);
+    if (recovered.ok) {
+      expect(recovered.record.taskChecksum).toBe(firstRehydrated!.taskChecksum);
+      expect(recovered.record.filesManifest).toEqual(firstRehydrated!.filesManifest);
+    }
+
+    // 2) Brand-new empty store (simulates app redeploy): batch adopt 9 proven volume tasks into ONE payload
+    const freshStore = new StagedTaskStore();
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+    const apiCall = vi.fn((_m: string, reqPath: string) => {
+      if (reqPath === '/api/2.0/workspace/export') return Promise.resolve({ content: fakeInstallJson });
+      return Promise.reject(new Error(`Unexpected API call ${reqPath}`));
+    });
+    const runSql = vi.fn((sql: string) => {
+      if (sql.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      return Promise.resolve([
+        ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+      ]);
+    });
+
+    const batch = await prepareDraftBenchmarkTaskBatch({
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      apiCall,
+      runSql,
+      stagedTaskStore: freshStore,
+      volumeReader: reader,
+      callerUserId: 'alice@example.com',
+      changeId: 'chg-batch-nine-01',
+      tasks: nineSlugs.map((slug, idx) => ({
+        stagingId: stagingIds[idx],
+        taskRepo: 'custom',
+        taskSlug: slug,
+        proofId: `proof-nine-${idx + 1}`,
+        suiteName: 'own-work',
+        workType: idx % 3 === 0 ? 'security-and-access' : idx % 3 === 1 ? 'migrations-and-ops' : 'software-engineering',
+        margin: 0.1,
+      })),
+    });
+
+    const parsed = JSON.parse(batch.editsJson) as {
+      mode: string;
+      tasks: Array<{
+        staging_id: string;
+        task_slug: string;
+        proof_id: string;
+        work_type: string;
+        manifest_digest: string;
+      }>;
+    };
+    expect(parsed.mode).toBe('import_task');
+    expect(parsed.tasks).toHaveLength(9);
+    expect(new Set(parsed.tasks.map((t) => t.task_slug)).size).toBe(9);
+    expect(parsed.tasks.map((t) => t.proof_id)).toEqual(nineSlugs.map((_, idx) => `proof-nine-${idx + 1}`));
+  });
+
+  it('refuses another user hash prefix, symlinks, and oversize files during volume rehydration', async () => {
+    const aliceHash = stagingUserHashOf('alice@example.com');
+    const bobHash = stagingUserHashOf('bob@example.com');
+    const sid = 'stg-bbbbbbbbbbbbbbbbbbbbbbbb';
+
+    // 1) Volume only has Alice's folder -> Bob cannot rehydrate it (server derives Bob's hash)
+    const aliceOnlyTree: Record<string, Buffer> = {};
+    addTaskFilesToTree(aliceOnlyTree, 'my_cat', aliceHash, sid, 'custom/alice-task');
+    const aliceOnlyReader = makeInMemoryVolumeReader(aliceOnlyTree);
+    expect(
+      await rehydrateStagedTaskFromVolume({
+        catalog: 'my_cat',
+        target: 'prod',
+        callerUserId: 'bob@example.com',
+        stagingId: sid,
+        reader: aliceOnlyReader,
+      })
+    ).toBeNull();
+
+    // 2) Prefix-escape entry pointing at Bob's hash -> refused 403
+    const escapeRoot = `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${sid}`;
+    const escapeReader = makeInMemoryVolumeReader(
+      {},
+      {
+        extraEntriesByDir: {
+          [escapeRoot]: [
+            {
+              path: `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${bobHash}/${sid}/task.toml`,
+              name: 'task.toml',
+              isDirectory: false,
+              fileSize: 20,
+            },
+          ],
+        },
+      }
+    );
+    await expect(
+      rehydrateStagedTaskFromVolume({
+        catalog: 'my_cat',
+        target: 'prod',
+        callerUserId: 'alice@example.com',
+        stagingId: sid,
+        reader: escapeReader,
+      })
+    ).rejects.toMatchObject({ status: 403 });
+
+    // 3) Symlink entry on volume -> refused 400
+    const symlinkReader = makeInMemoryVolumeReader(
+      {},
+      {
+        extraEntriesByDir: {
+          [escapeRoot]: [
+            {
+              path: `${escapeRoot}/evil-link`,
+              name: 'evil-link',
+              isDirectory: false,
+              isSymlink: true,
+              fileSize: 10,
+            },
+          ],
+        },
+      }
+    );
+    await expect(
+      rehydrateStagedTaskFromVolume({
+        catalog: 'my_cat',
+        target: 'prod',
+        callerUserId: 'alice@example.com',
+        stagingId: sid,
+        reader: symlinkReader,
+      })
+    ).rejects.toThrow(/symbolic link/i);
+
+    // 4) Oversize file (> 1 MiB) -> refused 400 BEFORE getFile is even called
+    const getFileSpy = vi.fn(() => Promise.resolve(Buffer.from('x')));
+    const oversizeReader: TaskVolumeReader = {
+      listDir: (p) =>
+        Promise.resolve(
+          p === escapeRoot
+            ? [
+                {
+                  path: `${escapeRoot}/instruction.md`,
+                  name: 'instruction.md',
+                  isDirectory: false,
+                  fileSize: MAX_TASK_FILE_BYTES + 1,
+                },
+              ]
+            : null
+        ),
+      getFile: getFileSpy,
+    };
+    await expect(
+      rehydrateStagedTaskFromVolume({
+        catalog: 'my_cat',
+        target: 'prod',
+        callerUserId: 'alice@example.com',
+        stagingId: sid,
+        reader: oversizeReader,
+      })
+    ).rejects.toThrow(/exceeds maximum file size/i);
+    expect(getFileSpy).not.toHaveBeenCalled();
+
+    // 5) Total declared size > 3 MiB across 4 files -> refused 400
+    const totalOversizeReader: TaskVolumeReader = {
+      listDir: (p) =>
+        Promise.resolve(
+          p === escapeRoot
+            ? [0, 1, 2, 3].map((idx) => ({
+                path: `${escapeRoot}/chunk-${idx}.txt`,
+                name: `chunk-${idx}.txt`,
+                isDirectory: false,
+                fileSize: Math.floor(MAX_TASK_TOTAL_BYTES / 3),
+              }))
+            : null
+        ),
+      getFile: getFileSpy,
+    };
+    await expect(
+      rehydrateStagedTaskFromVolume({
+        catalog: 'my_cat',
+        target: 'prod',
+        callerUserId: 'alice@example.com',
+        stagingId: sid,
+        reader: totalOversizeReader,
+      })
+    ).rejects.toThrow(/exceeds maximum allowed size/i);
+  });
+
+  it('lists caller staged folders directly from UC Volume via GET /api/cc/benchmarks/staged', async () => {
+    const aliceHash = stagingUserHashOf('alice@example.com');
+    const tree: Record<string, Buffer> = {};
+    const sid1 = 'stg-111111111111111111111111';
+    const sid2 = 'stg-222222222222222222222222';
+    addTaskFilesToTree(tree, 'my_cat', aliceHash, sid1, 'custom/access-auditor');
+    addTaskFilesToTree(tree, 'my_cat', aliceHash, sid2, 'custom/migration-validator');
+    const reader = makeInMemoryVolumeReader(tree, {
+      lastModifiedByDir: {
+        [`/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${sid1}`]: 1700000100000,
+        [`/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${sid2}`]: 1700000200000,
+      },
+    });
+
+    const listed = await listStagedTasksFromVolume({
+      catalog: 'my_cat',
+      target: 'prod',
+      callerUserId: 'alice@example.com',
+      reader,
+    });
+    expect(listed.tasks.map((t) => ({ id: t.stagingId, slug: t.suggestedSlug }))).toEqual([
+      { id: sid2, slug: 'migration-validator' },
+      { id: sid1, slug: 'access-auditor' },
+    ]);
+
+    const { app, invoke } = makeMockApp();
+    registerTaskStagingRoutes(
+      app,
+      async (_req, fn) => fn(),
+      {
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        workspaceUrl: 'https://ws.example',
+        probeAppId: '',
+        warehouse: 'wh1',
+      },
+      {
+        taskVolumeReader: reader,
+        getCurrentUser: () => Promise.resolve('alice@example.com'),
+      }
+    );
+    const resp = await invoke('GET', '/api/cc/benchmarks/staged');
+    expect(resp.status).toBe(200);
+    const body = resp.body as { tasks: Array<{ stagingId: string; suggestedSlug: string }> };
+    expect(body.tasks.map((t) => t.stagingId)).toEqual([sid2, sid1]);
+  });
+
+  it('registers and cleans up ALL 3 staging IDs for a 3-item batch draft on run SUCCESS', async () => {
+    const store = new StagedTaskStore();
+    const aliceHash = stagingUserHashOf('alice@example.com');
+    const sids = ['stg-c11111111111111111111111', 'stg-c22222222222222222222222', 'stg-c33333333333333333333333'];
+    for (let i = 0; i < sids.length; i++) {
+      store.put({
+        stagingId: sids[i],
+        userId: 'alice@example.com',
+        stagingUserHash: aliceHash,
+        catalog: 'my_cat',
+        target: 'prod',
+        suggestedRepo: 'custom',
+        suggestedSlug: `clean-task-${i + 1}`,
+        taskName: `custom/clean-task-${i + 1}`,
+        taskChecksum: String(i + 1)
+          .repeat(64)
+          .slice(0, 64),
+        files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+        filesManifest: { 'task.toml': 'a'.repeat(64) },
+        totalBytes: 20,
+        hasMetricsJson: false,
+        usesFromSessionTemplate: false,
+        volumePrefix: `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${sids[i]}`,
+      });
+    }
+
+    // Register 3 items under the SAME runId -> all 3 must survive (not overwritten by last)
+    for (const sid of sids) {
+      store.registerRunCleanup({
+        runId: '9911',
+        stagingId: sid,
+        userId: 'alice@example.com',
+        stagingUserHash: aliceHash,
+        catalog: 'my_cat',
+        files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+      });
+    }
+    // Wrong user cannot consume any of Alice's batch cleanups
+    expect(store.takeRunCleanup('9911', 'bob@example.com')).toEqual([]);
+
+    const taken = store.takeRunCleanup('9911', 'alice@example.com');
+    expect(taken.map((c) => c.stagingId)).toEqual(sids);
+    for (const item of taken) {
+      store.deleteForUser(item.stagingId, 'alice@example.com');
+    }
+    for (const sid of sids) {
+      expect(store.getForUser(sid, 'alice@example.com').ok).toBe(false);
+    }
+    // Second take returns empty
+    expect(store.takeRunCleanup('9911', 'alice@example.com')).toEqual([]);
+
+    // Route-level 3-item batch quick-confirm -> GET /api/cc/draft/runs/:run SUCCESS deletes ALL 3 from store
+    const { app, invoke } = makeMockApp();
+    const routeStore = new StagedTaskStore();
+    const confirmStore = new DraftConfirmStore();
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+    for (let i = 0; i < sids.length; i++) {
+      routeStore.put({
+        stagingId: sids[i],
+        userId: 'alice@example.com',
+        stagingUserHash: aliceHash,
+        catalog: 'my_cat',
+        target: 'prod',
+        suggestedRepo: 'custom',
+        suggestedSlug: `clean-task-${i + 1}`,
+        taskName: `custom/clean-task-${i + 1}`,
+        taskChecksum: String(i + 1)
+          .repeat(64)
+          .slice(0, 64),
+        files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+        filesManifest: { 'task.toml': 'a'.repeat(64) },
+        totalBytes: 20,
+        hasMetricsJson: false,
+        usesFromSessionTemplate: false,
+        volumePrefix: `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${sids[i]}`,
+      });
+    }
+    const routeApiCall = vi.fn((method: string, apiPath: string) => {
+      if (method === 'GET' && apiPath === '/api/2.0/preview/scim/v2/Me') {
+        return Promise.resolve({ userName: 'alice@example.com' });
+      }
+      if (apiPath === '/api/2.0/workspace/export') return Promise.resolve({ content: fakeInstallJson });
+      if (apiPath === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-draft-change' } }] });
+      }
+      if (method === 'POST' && apiPath === '/api/2.2/jobs/run-now') {
+        return Promise.resolve({ run_id: 9922 });
+      }
+      return Promise.resolve({});
+    });
+    const routeRunSql = vi.fn((stmt: string) => {
+      if (stmt.includes('is_account_group_member')) return Promise.resolve([['true']]);
+      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      return Promise.resolve([
+        ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+      ]);
+    });
+    registerDraftRoutes(
+      app,
+      async (_req, fn) => fn(),
+      {
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        workspaceUrl: 'https://ws.example',
+        probeAppId: '',
+        warehouse: 'wh1',
+      },
+      {
+        draftConfirmStore: confirmStore,
+        stagedTaskStore: routeStore,
+        taskVolumeReader: makeExistingFolderVolumeReader(),
+        apiCall: routeApiCall,
+        spApiCall: routeApiCall,
+        runSql: routeRunSql,
+      }
+    );
+
+    const preview = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-clean-batch-3',
+        tasks: sids.map((sid, idx) => ({
+          stagingId: sid,
+          taskRepo: 'custom',
+          taskSlug: `clean-task-${idx + 1}`,
+          proofId: `proof-clean-${idx + 1}`,
+          suiteName: 'own-work',
+          workType: 'general',
+          margin: 0.1,
+        })),
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(preview.status).toBe(200);
+    const token = (preview.body as { proposalToken: string }).proposalToken;
+    const confirm = await invoke(
+      'POST',
+      '/api/cc/draft/quick-confirm',
+      { proposalToken: token },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-confirm',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(confirm.status).toBe(202);
+    // All 3 staging IDs registered under the SAME runId '9922'
+    const registered = routeStore.takeRunCleanup('9922', 'alice@example.com');
+    expect(registered.map((r) => r.stagingId)).toEqual(sids);
+  });
+
+  it('MUST 1: executes taskVolumeReader.listDir and getFile strictly INSIDE asUser(req, ...) on quick-preview (single and batch)', async () => {
+    const aliceHash = stagingUserHashOf('alice@example.com');
+    const sid1 = 'stg-d11111111111111111111111';
+    const sid2 = 'stg-d22222222222222222222222';
+    const tree: Record<string, Buffer> = {};
+    addTaskFilesToTree(tree, 'my_cat', aliceHash, sid1, 'custom/obo-task-1');
+    addTaskFilesToTree(tree, 'my_cat', aliceHash, sid2, 'custom/obo-task-2');
+    const baseReader = makeInMemoryVolumeReader(tree);
+
+    let inAsUserDepth = 0;
+    let listDirCallsInsideAsUser = 0;
+    let getFileCallsInsideAsUser = 0;
+
+    const guardedAsUser = async <T>(_req: Request, fn: () => Promise<T>): Promise<T> => {
+      inAsUserDepth += 1;
+      try {
+        return await fn();
+      } finally {
+        inAsUserDepth -= 1;
+      }
+    };
+    const strictOboReader: TaskVolumeReader = {
+      listDir: (dirPath) => {
+        if (inAsUserDepth <= 0) {
+          return Promise.reject(new Error(`listDir(${dirPath}) ran OUTSIDE asUser — would 403 as SP in prod`));
+        }
+        listDirCallsInsideAsUser += 1;
+        return baseReader.listDir(dirPath);
+      },
+      getFile: (filePath, opts) => {
+        if (inAsUserDepth <= 0) {
+          return Promise.reject(new Error(`getFile(${filePath}) ran OUTSIDE asUser — would 403 as SP in prod`));
+        }
+        getFileCallsInsideAsUser += 1;
+        return baseReader.getFile(filePath, opts);
+      },
+    };
+
+    const { app, invoke } = makeMockApp();
+    const emptyStore = new StagedTaskStore();
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+    const apiCall = vi.fn((_m: string, reqPath: string) => {
+      if (reqPath === '/api/2.0/workspace/export') return Promise.resolve({ content: fakeInstallJson });
+      return Promise.resolve({});
+    });
+    const runSql = vi.fn((stmt: string) => {
+      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      return Promise.resolve([
+        ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+      ]);
+    });
+
+    registerDraftRoutes(
+      app,
+      guardedAsUser,
+      {
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        workspaceUrl: 'https://ws.example',
+        probeAppId: '',
+        warehouse: 'wh1',
+      },
+      {
+        stagedTaskStore: emptyStore,
+        taskVolumeReader: strictOboReader,
+        apiCall,
+        spApiCall: apiCall,
+        runSql,
+      }
+    );
+
+    // 1) Single rehydrated task quick-preview
+    const single = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-obo-single-1',
+        stagingId: sid1,
+        taskRepo: 'custom',
+        taskSlug: 'obo-task-1',
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(single.status).toBe(200);
+    expect(listDirCallsInsideAsUser).toBeGreaterThan(0);
+    expect(getFileCallsInsideAsUser).toBeGreaterThan(0);
+
+    // 2) Batch rehydrated tasks quick-preview (sid2 still uncached; sid1 verified on volume)
+    const beforeList = listDirCallsInsideAsUser;
+    const beforeGet = getFileCallsInsideAsUser;
+    const batch = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-obo-batch-1',
+        tasks: [
+          {
+            stagingId: sid1,
+            taskRepo: 'custom',
+            taskSlug: 'obo-task-1',
+            proofId: 'proof-obo-1',
+            suiteName: 'own-work',
+            workType: 'general',
+            margin: 0.1,
+          },
+          {
+            stagingId: sid2,
+            taskRepo: 'custom',
+            taskSlug: 'obo-task-2',
+            proofId: 'proof-obo-2',
+            suiteName: 'own-work',
+            workType: 'general',
+            margin: 0.1,
+          },
+        ],
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(batch.status).toBe(200);
+    expect(listDirCallsInsideAsUser).toBeGreaterThan(beforeList);
+    expect(getFileCallsInsideAsUser).toBeGreaterThan(beforeGet);
+  });
+
+  it('MUST 2 + SHOULD 1: evicts stale store records when volume folder is deleted, refuses re-adopt with 404, and maps Refused 403/400 cleanly', async () => {
+    const aliceHash = stagingUserHashOf('alice@example.com');
+    const deletedSid = 'stg-deadbeefdeadbeefdeadbeef';
+    const store = new StagedTaskStore();
+    store.put({
+      stagingId: deletedSid,
+      userId: 'alice@example.com',
+      stagingUserHash: aliceHash,
+      catalog: 'my_cat',
+      target: 'prod',
+      suggestedRepo: 'custom',
+      suggestedSlug: 'deleted-task',
+      taskName: 'custom/deleted-task',
+      taskChecksum: 'f'.repeat(64),
+      files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+      filesManifest: { 'task.toml': 'a'.repeat(64) },
+      totalBytes: 20,
+      hasMetricsJson: false,
+      usesFromSessionTemplate: false,
+      volumePrefix: `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${deletedSid}`,
+    });
+
+    // Volume folder was deleted by Python in finally -> listDir returns [] / null
+    const emptyVolumeReader: TaskVolumeReader = {
+      listDir: () => Promise.resolve([]),
+      getFile: () => Promise.resolve(null),
+    };
+
+    // 1) listStagedTasksFromVolume omits the deleted folder AND evicts it from stagedTaskStore
+    const listed = await listStagedTasksFromVolume({
+      catalog: 'my_cat',
+      target: 'prod',
+      callerUserId: 'alice@example.com',
+      reader: emptyVolumeReader,
+      stagedTaskStore: store,
+    });
+    expect(listed.tasks).toEqual([]);
+    expect(store.getForUser(deletedSid, 'alice@example.com')).toMatchObject({ ok: false, status: 404 });
+
+    // 2) Re-insert stale record -> getOrRehydrateForUser checks volume, evicts, and refuses 404!
+    store.put({
+      stagingId: deletedSid,
+      userId: 'alice@example.com',
+      stagingUserHash: aliceHash,
+      catalog: 'my_cat',
+      target: 'prod',
+      suggestedRepo: 'custom',
+      suggestedSlug: 'deleted-task',
+      taskName: 'custom/deleted-task',
+      taskChecksum: 'f'.repeat(64),
+      files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+      filesManifest: { 'task.toml': 'a'.repeat(64) },
+      totalBytes: 20,
+      hasMetricsJson: false,
+      usesFromSessionTemplate: false,
+      volumePrefix: `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${deletedSid}`,
+    });
+    const staleLookup = await store.getOrRehydrateForUser(deletedSid, 'alice@example.com', {
+      catalog: 'my_cat',
+      target: 'prod',
+      reader: emptyVolumeReader,
+    });
+    expect(staleLookup).toMatchObject({ ok: false, status: 404 });
+    expect(store.getForUser(deletedSid, 'alice@example.com')).toMatchObject({ ok: false, status: 404 });
+
+    // 3) SHOULD 1: Refused(403 missing_scope) surfaces as HTTP 403 (never 502) on GET /staged and POST /quick-preview
+    const scopeReader: TaskVolumeReader = {
+      listDir: () =>
+        Promise.reject(
+          new Refused('your cap-admin session is missing the required permission scope: visit /.auth/sign_out', 403)
+        ),
+      getFile: () => Promise.resolve(null),
+    };
+    const { app, invoke } = makeMockApp();
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://ws.example',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+    registerTaskStagingRoutes(app, async (_req, fn) => fn(), env, {
+      stagedTaskStore: store,
+      taskVolumeReader: scopeReader,
+      getCurrentUser: () => Promise.resolve('alice@example.com'),
+    });
+    registerDraftRoutes(app, async (_req, fn) => fn(), env, {
+      stagedTaskStore: store,
+      taskVolumeReader: scopeReader,
+      runSql: () => Promise.resolve([['alice@example.com']]),
+    });
+
+    const staged403 = await invoke('GET', '/api/cc/benchmarks/staged');
+    expect(staged403.status).toBe(403);
+    expect((staged403.body as { error: string }).error).toContain('/.auth/sign_out');
+
+    const preview403 = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-scope-403',
+        stagingId: deletedSid,
+        taskRepo: 'custom',
+        taskSlug: 'deleted-task',
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(preview403.status).toBe(403);
+    expect((preview403.body as { error: string }).error).toContain('/.auth/sign_out');
   });
 });
