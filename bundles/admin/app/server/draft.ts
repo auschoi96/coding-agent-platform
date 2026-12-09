@@ -2366,6 +2366,7 @@ export interface PreparedDraftBenchmarkTask {
   taskRepo: string;
   taskSlug: string;
   suiteName: string | null;
+  proofId?: string | null;
   diffLines: InputEditDiffLine[];
   caveats: string[];
   touchesAccess: boolean;
@@ -2492,6 +2493,7 @@ export async function prepareDraftBenchmarkTask(opts: {
   suiteName?: unknown;
   workType?: unknown;
   margin?: unknown;
+  proofId?: unknown;
   coversSkills?: unknown;
   coversMcpServers?: unknown;
   coversHarnesses?: unknown;
@@ -2577,6 +2579,28 @@ export async function prepareDraftBenchmarkTask(opts: {
     }
   }
 
+  let proofId: string | undefined;
+  if (opts.proofId !== undefined && opts.proofId !== null && opts.proofId !== '') {
+    if (typeof opts.proofId !== 'string') {
+      throw new DraftRefused(
+        `invalid proofId ${JSON.stringify(opts.proofId)}: expected a string matching ^[a-z0-9][a-z0-9_-]{0,63}$`,
+        400,
+        'Enter a valid Proof ID (lowercase letters, digits, hyphens, or underscores, max 64 chars) or leave it blank.'
+      );
+    }
+    const cleanProofId = opts.proofId.trim();
+    if (cleanProofId) {
+      if (!TASK_SAFE_ID_RE.test(cleanProofId)) {
+        throw new DraftRefused(
+          `invalid proofId ${JSON.stringify(cleanProofId)}: expected lowercase letters, digits, hyphens, or underscores`,
+          400,
+          'Enter a valid Proof ID (lowercase letters, digits, hyphens, or underscores, max 64 chars) or leave it blank.'
+        );
+      }
+      proofId = cleanProofId;
+    }
+  }
+
   const coversSkills = normalizeOptionalCoversList(opts.coversSkills, 'coversSkills');
   const coversMcpServers = normalizeOptionalCoversList(opts.coversMcpServers, 'coversMcpServers');
   const coversHarnesses = normalizeOptionalCoversList(opts.coversHarnesses, 'coversHarnesses');
@@ -2613,6 +2637,7 @@ export async function prepareDraftBenchmarkTask(opts: {
     task_slug: taskSlug,
     files_manifest: staged.filesManifest,
     overwrite_task: overwriteTask,
+    ...(proofId ? { proof_id: proofId } : {}),
     ...(suiteName ? { suite_name: suiteName, work_type: workType, ...(margin !== undefined ? { margin } : {}) } : {}),
     ...(coversSkills && coversSkills.length > 0 ? { covers_skills: coversSkills } : {}),
     ...(coversMcpServers && coversMcpServers.length > 0 ? { covers_mcp_servers: coversMcpServers } : {}),
@@ -2652,7 +2677,9 @@ export async function prepareDraftBenchmarkTask(opts: {
   }
 
   const caveats: string[] = [
-    'Drafting runs static validation only (solvability_checked: false). This task will show "not proven" until oracle PASS and nop FAIL trials are recorded for its checksum in cap_evals.harbor_trials.',
+    proofId
+      ? `Drafting passes proof_id=${proofId}; cap-draft-change verifies _uploaded_proofs/${proofId}/report.json against files_manifest before attaching the task with a gating margin (fail-closed).`
+      : 'Drafting runs static validation only (solvability_checked: false). This task will show "not proven" until oracle PASS and nop FAIL trials are recorded for its checksum in cap_evals.harbor_trials.',
   ];
   if (targetSuiteRel && targetSuiteRel === activeEvalSuite) {
     caveats.push(
@@ -2669,6 +2696,7 @@ export async function prepareDraftBenchmarkTask(opts: {
     taskRepo,
     taskSlug,
     suiteName,
+    proofId: proofId ?? null,
     diffLines,
     caveats,
     touchesAccess: false,
@@ -6143,6 +6171,7 @@ export function registerDraftRoutes(
           suiteName: body.suiteName,
           workType: body.workType,
           margin: body.margin,
+          proofId: body.proofId,
           coversSkills: body.coversSkills,
           coversMcpServers: body.coversMcpServers,
           coversHarnesses: body.coversHarnesses,
@@ -6162,6 +6191,7 @@ export function registerDraftRoutes(
             taskRepo: prepared.taskRepo,
             taskSlug: prepared.taskSlug,
             ...(prepared.suiteName ? { suiteName: prepared.suiteName } : {}),
+            ...(prepared.proofId ? { proofId: prepared.proofId } : {}),
             ...(prepared.note ? { note: prepared.note } : {}),
           },
           editsJson: prepared.editsJson,

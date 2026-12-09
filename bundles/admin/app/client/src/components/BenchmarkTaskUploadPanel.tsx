@@ -35,13 +35,16 @@ import { ExternalLink, Failed, Loading, Nothing, Panel, RunningNote, StatusBadge
 import { formatDiffValue, safeRelativeChangeUrl } from '@/lib/assistant';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
-import type {
-  BenchmarkRunStatusResponse,
-  BenchmarkSuiteSummary,
-  BenchmarkSuitesResponse,
-  CustomTaskEntry,
-  ParsedGenerateSummary,
-  StagedBenchmarkTaskSummary,
+import {
+  BENCHMARK_SAFE_ID_RE,
+  type BenchmarkRunStatusResponse,
+  type BenchmarkSuiteSummary,
+  type BenchmarkSuitesResponse,
+  type CustomTaskEntry,
+  type ParsedGenerateSummary,
+  type StagedBenchmarkTaskSummary,
+  type UploadedProofRunSummary,
+  type UploadedProofRunsResponse,
 } from '../../../shared/benchmark-types';
 
 const ACTIVE_PROOF_STATES = new Set(['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING']);
@@ -64,6 +67,12 @@ interface ActiveProofRun {
   url: string | null;
   summary: ParsedGenerateSummary | null;
   error: string | null;
+}
+
+interface RecentStagedEntry {
+  staged: StagedBenchmarkTaskSummary;
+  taskRepo: string;
+  taskSlug: string;
 }
 
 type SuiteDestinationMode = 'general' | 'targeted' | 'standalone';
@@ -120,6 +129,7 @@ export function BenchmarkTaskUploadPanel() {
   const [stagingBusy, setStagingBusy] = useState(false);
   const [stageError, setStageError] = useState<{ error: string; nextAction: string | null } | null>(null);
   const [staged, setStaged] = useState<StagedBenchmarkTaskSummary | null>(null);
+  const [recentStaged, setRecentStaged] = useState<RecentStagedEntry[]>([]);
 
   const [taskRepo, setTaskRepo] = useState('custom');
   const [taskSlug, setTaskSlug] = useState('');
@@ -129,6 +139,8 @@ export function BenchmarkTaskUploadPanel() {
   const [targetedSuiteName, setTargetedSuiteName] = useState('');
   const [workType, setWorkType] = useState('general');
   const [margin, setMargin] = useState('0.10');
+  const [manualProofId, setManualProofId] = useState('');
+  const [advancedProofOpen, setAdvancedProofOpen] = useState(false);
   const [coversSkills, setCoversSkills] = useState('');
   const [coversMcps, setCoversMcps] = useState('');
   const [coversHarnesses, setCoversHarnesses] = useState('');
@@ -146,6 +158,9 @@ export function BenchmarkTaskUploadPanel() {
   const [proveBusyKey, setProveBusyKey] = useState<string | null>(null);
   const [proveError, setProveError] = useState<string | null>(null);
   const [proveRun, setProveRun] = useState<ActiveProofRun | null>(null);
+  const [sessionProofsByStagingId, setSessionProofsByStagingId] = useState<Record<string, ActiveProofRun>>({});
+  const [recentProofRuns, setRecentProofRuns] = useState<UploadedProofRunSummary[]>([]);
+  const [proofRunsLoading, setProofRunsLoading] = useState(false);
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const zipInputRef = useRef<HTMLInputElement | null>(null);
@@ -172,9 +187,30 @@ export function BenchmarkTaskUploadPanel() {
     }
   }, []);
 
+  const loadProofRuns = useCallback(async () => {
+    setProofRunsLoading(true);
+    try {
+      const r = await fetch('/api/cc/benchmarks/proof-runs');
+      const raw = (await r.json().catch(() => null)) as UploadedProofRunsResponse | null;
+      if (!r.ok || !raw || !Array.isArray(raw.runs)) return;
+      setRecentProofRuns(raw.runs);
+    } catch {
+      // Best-effort sync; keep existing list if unavailable.
+    } finally {
+      setProofRunsLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     void loadSuites();
-  }, [loadSuites]);
+    void loadProofRuns();
+  }, [loadSuites, loadProofRuns]);
+
+  useEffect(() => {
+    if (uploadDialogOpen) {
+      void loadProofRuns();
+    }
+  }, [uploadDialogOpen, loadProofRuns]);
 
   useEffect(() => {
     if (!proveRun || !ACTIVE_PROOF_STATES.has(proveRun.state)) return;
@@ -186,19 +222,23 @@ export function BenchmarkTaskUploadPanel() {
           const raw = (await r.json().catch(() => null)) as BenchmarkRunStatusResponse | null;
           if (cancelled || !r.ok || !raw) return;
           const done = !ACTIVE_PROOF_STATES.has(raw.state);
-          setProveRun((prev) =>
-            prev && prev.runId === proveRun.runId
-              ? {
-                  ...prev,
-                  state: raw.state,
-                  result: raw.result,
-                  url: raw.url ?? prev.url,
-                  summary: raw.generateSummary ?? prev.summary,
-                  error: raw.error ?? prev.error,
-                }
-              : prev
-          );
-          if (done) void loadSuites();
+          const updatedRun: ActiveProofRun = {
+            ...proveRun,
+            state: raw.state,
+            result: raw.result,
+            url: raw.url ?? proveRun.url,
+            summary: raw.generateSummary ?? proveRun.summary,
+            error: raw.error ?? proveRun.error,
+          };
+          setProveRun((prev) => (prev && prev.runId === proveRun.runId ? updatedRun : prev));
+          if (proveRun.stagingId) {
+            const sid = proveRun.stagingId;
+            setSessionProofsByStagingId((prev) => ({ ...prev, [sid]: updatedRun }));
+          }
+          if (done) {
+            void loadSuites();
+            void loadProofRuns();
+          }
         } catch {
           // Keep last known status; user can Refresh suites manually.
         }
@@ -208,7 +248,7 @@ export function BenchmarkTaskUploadPanel() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [proveRun, loadSuites]);
+  }, [proveRun, loadSuites, loadProofRuns]);
 
   const activeEnvSuiteName = useMemo(
     () => (suitesRes ? suiteNameFromEnvPath(suitesRes.activeEvalSuite) : null),
@@ -226,9 +266,37 @@ export function BenchmarkTaskUploadPanel() {
     return activeEnvSuiteName !== null && effectiveSuiteName === activeEnvSuiteName;
   }, [suitesRes, activeEnvSuiteName, effectiveSuiteName]);
 
-  const hasSessionProof = Boolean(
-    staged && proveRun && proveRun.stagingId === staged.stagingId && proveRun.summary?.proofPassed === true
-  );
+  const trimmedManualProofId = manualProofId.trim();
+  const proofIdError = useMemo(() => {
+    if (!trimmedManualProofId) return null;
+    if (!BENCHMARK_SAFE_ID_RE.test(trimmedManualProofId)) {
+      return 'Proof ID must start with a lowercase letter or digit and use only a-z, 0-9, -, or _ (max 64 chars).';
+    }
+    return null;
+  }, [trimmedManualProofId]);
+
+  const activeSessionProof = useMemo(() => {
+    if (!staged) return null;
+    const candidate =
+      proveRun?.stagingId === staged.stagingId ? proveRun : (sessionProofsByStagingId[staged.stagingId] ?? null);
+    return candidate && candidate.summary?.proofPassed === true ? candidate : null;
+  }, [staged, proveRun, sessionProofsByStagingId]);
+
+  const matchedServerProof = useMemo(() => {
+    if (!staged) return null;
+    return recentProofRuns.find((r) => r.stagingId === staged.stagingId && r.proofPassed === true) ?? null;
+  }, [staged, recentProofRuns]);
+
+  const effectiveProofId = useMemo(() => {
+    if (trimmedManualProofId) {
+      return proofIdError ? null : trimmedManualProofId;
+    }
+    if (activeSessionProof) return activeSessionProof.proofId;
+    if (matchedServerProof) return matchedServerProof.proofId;
+    return null;
+  }, [trimmedManualProofId, proofIdError, activeSessionProof, matchedServerProof]);
+
+  const hasValidProof = Boolean(effectiveProofId) && !proofIdError;
 
   const generalSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'general'), [suitesRes]);
   const targetedSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'targeted'), [suitesRes]);
@@ -261,6 +329,12 @@ export function BenchmarkTaskUploadPanel() {
       setTaskRepo(s.suggestedRepo);
       setTaskSlug(s.suggestedSlug);
       setChangeId(defaultTaskChangeId('chg-task', s.suggestedSlug));
+      setManualProofId('');
+      setAdvancedProofOpen(false);
+      setRecentStaged((prev) => [
+        { staged: s, taskRepo: s.suggestedRepo, taskSlug: s.suggestedSlug },
+        ...prev.filter((item) => item.staged.stagingId !== s.stagingId).slice(0, 7),
+      ]);
     } catch (e) {
       setStageError({ error: e instanceof Error ? e.message : String(e), nextAction: null });
     } finally {
@@ -330,11 +404,12 @@ export function BenchmarkTaskUploadPanel() {
       taskRepo: taskRepo.trim(),
       taskSlug: taskSlug.trim(),
       overwriteTask,
+      ...(effectiveProofId ? { proofId: effectiveProofId } : {}),
       ...(effectiveSuiteName
         ? {
             suiteName: effectiveSuiteName,
             workType: workType.trim() || 'general',
-            ...(hasSessionProof ? { margin: Number(margin) || 0.1 } : {}),
+            ...(hasValidProof ? { margin: Number(margin) || 0.1 } : {}),
           }
         : {}),
       coversSkills: splitCsv(coversSkills),
@@ -398,7 +473,7 @@ export function BenchmarkTaskUploadPanel() {
         setProveError(raw?.error ?? `Could not start proof run (HTTP ${r.status}).`);
         return;
       }
-      setProveRun({
+      const startedRun: ActiveProofRun = {
         runId: raw.run,
         proofId: raw.proofId,
         taskSlug: raw.taskSlug ?? ('taskSlug' in payload && payload.taskSlug ? payload.taskSlug : 'task'),
@@ -408,7 +483,12 @@ export function BenchmarkTaskUploadPanel() {
         url: null,
         summary: null,
         error: null,
-      });
+      };
+      setProveRun(startedRun);
+      if ('stagingId' in payload && payload.stagingId) {
+        const sid = payload.stagingId;
+        setSessionProofsByStagingId((prev) => ({ ...prev, [sid]: startedRun }));
+      }
     } catch (e) {
       setProveError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -442,6 +522,77 @@ export function BenchmarkTaskUploadPanel() {
     } finally {
       setConfirmBusy(false);
     }
+  };
+
+  const renderRecentProofRuns = (allowPick: boolean) => {
+    if (recentProofRuns.length === 0) return null;
+    return (
+      <div
+        className="rounded-md border border-border/80 bg-muted/15 p-3 space-y-2 text-xs"
+        data-testid="recent-proof-runs"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="font-semibold text-foreground">Your recent proof runs (synced from Databricks Jobs)</div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={proofRunsLoading}
+            onClick={() => void loadProofRuns()}
+          >
+            <RefreshCw className="size-3 mr-1" />
+            {proofRunsLoading ? 'Syncing…' : 'Sync runs'}
+          </Button>
+        </div>
+        <div className="space-y-1.5">
+          {recentProofRuns.map((r) => {
+            const isRunning = ACTIVE_PROOF_STATES.has(r.state);
+            const tone =
+              r.proofPassed === true ? 'good' : r.proofPassed === false ? 'bad' : isRunning ? 'info' : 'neutral';
+            const label =
+              r.proofPassed === true
+                ? 'Passed'
+                : r.proofPassed === false
+                  ? 'Failed'
+                  : isRunning
+                    ? r.state
+                    : r.result
+                      ? `${r.state} (${r.result})`
+                      : r.state;
+            return (
+              <div
+                key={r.run}
+                data-testid={`recent-proof-run-${r.proofId}`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/60 bg-background px-2.5 py-1.5"
+              >
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0">
+                  <code className="font-mono font-medium text-foreground">{r.taskSlug}</code>
+                  <code className="font-mono text-[11px] text-muted-foreground">{r.proofId}</code>
+                  <StatusBadge tone={tone} busy={isRunning}>
+                    {label}
+                  </StatusBadge>
+                  {r.url && <ExternalLink href={r.url}>Open Databricks Job run</ExternalLink>}
+                </div>
+                {allowPick && staged && r.proofPassed === true && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid={`use-proof-id-${r.proofId}`}
+                    onClick={() => {
+                      setManualProofId(r.proofId);
+                      setAdvancedProofOpen(true);
+                    }}
+                  >
+                    Use proof ID
+                  </Button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
   };
 
   const renderProposalStatus = () => (
@@ -597,6 +748,86 @@ export function BenchmarkTaskUploadPanel() {
               </div>
             )}
 
+            {recentStaged.length > 0 && (
+              <div
+                className="rounded-md border border-border/80 bg-muted/15 p-3 space-y-2 text-xs"
+                data-testid="recent-staged-tasks"
+              >
+                <div className="font-semibold text-foreground">
+                  Staged in this session ({recentStaged.length}) — select any task to preview or prove without
+                  re-uploading
+                </div>
+                <div className="space-y-1.5">
+                  {recentStaged.map((entry) => {
+                    const sid = entry.staged.stagingId;
+                    const isSelected = staged?.stagingId === sid;
+                    const sProof = proveRun?.stagingId === sid ? proveRun : (sessionProofsByStagingId[sid] ?? null);
+                    const srvProof = recentProofRuns.find((r) => r.stagingId === sid) ?? null;
+                    const displayProofId = sProof?.proofId ?? srvProof?.proofId ?? null;
+                    const statusLabel =
+                      sProof?.summary?.proofPassed === true || srvProof?.proofPassed === true
+                        ? 'Proof passed'
+                        : sProof && ACTIVE_PROOF_STATES.has(sProof.state)
+                          ? 'Proving…'
+                          : srvProof && ACTIVE_PROOF_STATES.has(srvProof.state)
+                            ? 'Proving…'
+                            : sProof?.summary?.proofPassed === false || srvProof?.proofPassed === false
+                              ? 'Proof failed'
+                              : 'Not proven';
+                    const statusTone =
+                      statusLabel === 'Proof passed'
+                        ? 'good'
+                        : statusLabel === 'Proof failed'
+                          ? 'bad'
+                          : statusLabel === 'Proving…'
+                            ? 'info'
+                            : 'neutral';
+                    return (
+                      <div
+                        key={sid}
+                        data-testid={`recent-staged-row-${sid}`}
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-1.5 ${
+                          isSelected ? 'border-primary/50 bg-primary/5' : 'border-border/60 bg-background'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0">
+                          <code className="font-mono font-medium text-foreground">{entry.taskSlug}</code>
+                          <span className="font-mono text-[11px] text-muted-foreground">{sid}</span>
+                          {displayProofId && (
+                            <span className="font-mono text-[11px] text-muted-foreground">proof: {displayProofId}</span>
+                          )}
+                          <StatusBadge tone={statusTone}>{statusLabel}</StatusBadge>
+                        </div>
+                        {isSelected ? (
+                          <Badge variant="secondary" className="text-[10px]">
+                            Selected
+                          </Badge>
+                        ) : (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid={`select-staged-${sid}`}
+                            onClick={() => {
+                              setStaged(entry.staged);
+                              setTaskRepo(entry.taskRepo);
+                              setTaskSlug(entry.taskSlug);
+                              setChangeId(defaultTaskChangeId('chg-task', entry.taskSlug));
+                              setManualProofId('');
+                              setDraftError(null);
+                              setProposal(null);
+                            }}
+                          >
+                            Select
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {staged && (
               <div className="rounded-lg border border-border bg-muted/20 p-4 space-y-4" data-testid="staged-task-form">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -615,7 +846,7 @@ export function BenchmarkTaskUploadPanel() {
                     </div>
                   </div>
                   <Badge variant="outline" className="text-xs">
-                    Not proven yet (static scan only)
+                    {hasValidProof ? `Proof linked (${effectiveProofId})` : 'Not proven yet (static scan only)'}
                   </Badge>
                 </div>
 
@@ -779,17 +1010,18 @@ export function BenchmarkTaskUploadPanel() {
                       type="text"
                       value={margin}
                       onChange={(e) => setMargin(e.target.value)}
-                      disabled={destinationMode === 'standalone' || !hasSessionProof}
-                      aria-describedby={!hasSessionProof ? 'byob-margin-unproven-hint' : undefined}
+                      disabled={destinationMode === 'standalone' || !hasValidProof}
+                      aria-describedby={!hasValidProof ? 'byob-margin-unproven-hint' : undefined}
                       className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8 disabled:opacity-60 disabled:cursor-not-allowed"
                     />
-                    {!hasSessionProof && (
+                    {!hasValidProof && (
                       <p
                         id="byob-margin-unproven-hint"
                         data-testid="byob-margin-unproven-hint"
                         className="text-[11px] text-muted-foreground leading-snug"
                       >
-                        Unproven tasks join a suite as non-gating diagnostics; prove the task to set a gating margin.
+                        Unproven tasks join a suite as non-gating diagnostics; prove the task to set a gating margin. Or
+                        paste a passing Proof ID under Advanced below.
                       </p>
                     )}
                   </div>
@@ -847,6 +1079,43 @@ export function BenchmarkTaskUploadPanel() {
                   </div>
                 </div>
 
+                <details
+                  open={advancedProofOpen}
+                  onToggle={(e) => setAdvancedProofOpen((e.currentTarget as HTMLDetailsElement).open)}
+                  data-testid="byob-advanced-proof-id"
+                  className="rounded-md border border-border/80 bg-background px-3 py-2 text-xs"
+                >
+                  <summary className="cursor-pointer font-medium text-foreground select-none">
+                    Advanced — Proof ID{effectiveProofId ? ` (${effectiveProofId})` : ' (optional)'}
+                  </summary>
+                  <div className="mt-2.5 space-y-1.5">
+                    <label htmlFor="byob-proof-id" className="text-xs font-medium text-foreground block">
+                      Proof ID
+                    </label>
+                    <input
+                      id="byob-proof-id"
+                      aria-label="Proof ID"
+                      type="text"
+                      value={manualProofId}
+                      onChange={(e) => setManualProofId(e.target.value)}
+                      placeholder={effectiveProofId ?? 'e.g. proof-mxfvtvsq-b56b5a07'}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                    />
+                    {proofIdError ? (
+                      <p data-testid="byob-proof-id-error" className="text-[11px] text-destructive">
+                        {proofIdError}
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-muted-foreground leading-snug">
+                        A proof is bound to the folder&apos;s <code>files_manifest</code>, not the staging ID —
+                        re-uploading the same unchanged folder can reuse an earlier passing Proof ID.{' '}
+                        <code>cap-draft-change</code> verifies the manifest fail-closed before attaching a gating
+                        margin.
+                      </p>
+                    )}
+                  </div>
+                </details>
+
                 <label className="flex items-center gap-2 text-xs cursor-pointer">
                   <input type="checkbox" checked={overwriteTask} onChange={(e) => setOverwriteTask(e.target.checked)} />
                   <span>Overwrite if this custom task path already exists in installed inputs</span>
@@ -858,7 +1127,7 @@ export function BenchmarkTaskUploadPanel() {
                     variant="outline"
                     data-testid="prove-staged-task-btn"
                     title={PROVE_PLAIN_DESCRIPTION}
-                    disabled={proveBusyKey !== null || previewBusy}
+                    disabled={proveBusyKey === `staged:${staged.stagingId}` || previewBusy}
                     onClick={() =>
                       setProvePending({
                         payload: {
@@ -875,11 +1144,13 @@ export function BenchmarkTaskUploadPanel() {
                   </Button>
                   <Button
                     type="button"
+                    data-testid="preview-upload-draft-btn"
                     disabled={
                       previewBusy ||
                       !taskRepo.trim() ||
                       !taskSlug.trim() ||
-                      (destinationMode === 'targeted' && !targetedSuiteName.trim())
+                      (destinationMode === 'targeted' && !targetedSuiteName.trim()) ||
+                      Boolean(proofIdError)
                     }
                     onClick={() => void handlePreviewUploadDraft()}
                   >
@@ -889,6 +1160,7 @@ export function BenchmarkTaskUploadPanel() {
               </div>
             )}
 
+            {uploadDialogOpen && renderRecentProofRuns(true)}
             {uploadDialogOpen && proveError && <Failed title="Prove refused" error={proveError} />}
             {uploadDialogOpen && proveRun && (
               <div
@@ -964,7 +1236,15 @@ export function BenchmarkTaskUploadPanel() {
               <Plus className="size-3.5 mr-1" />
               Upload task
             </Button>
-            <Button type="button" size="sm" variant="outline" onClick={() => void loadSuites()}>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                void loadSuites();
+                void loadProofRuns();
+              }}
+            >
               <RefreshCw className="size-3.5 mr-1.5" />
               Refresh
             </Button>
@@ -973,6 +1253,7 @@ export function BenchmarkTaskUploadPanel() {
       >
         <div className="space-y-4">
           {!uploadDialogOpen && renderProposalStatus()}
+          {!uploadDialogOpen && renderRecentProofRuns(false)}
           {proveError && <Failed title="Prove refused" error={proveError} />}
           {proveRun && (
             <div
@@ -1168,7 +1449,7 @@ export function BenchmarkTaskUploadPanel() {
                                   size="sm"
                                   variant="outline"
                                   data-testid={`prove-task-${task.taskSlug}`}
-                                  disabled={proveBusyKey !== null || previewBusy}
+                                  disabled={proveBusyKey === `task:${task.taskRelPath}` || previewBusy}
                                   title={PROVE_PLAIN_DESCRIPTION}
                                   onClick={() =>
                                     setProvePending({

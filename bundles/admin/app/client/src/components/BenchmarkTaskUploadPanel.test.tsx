@@ -824,13 +824,15 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
         await Promise.resolve();
       });
 
-      // 3. After session proof passes -> Preview includes margin
+      // 3. After session proof passes -> Preview includes BOTH proofId and margin
       const previewBtn2 = [...capturedButtons].reverse().find((b) => b.text.includes('Preview governed change set'));
       expect(previewBtn2).toBeDefined();
       await act(async () => {
         await previewBtn2!.onClick!();
       });
       expect(previewBodies).toHaveLength(2);
+      expect(previewBodies[0]?.proofId).toBeUndefined();
+      expect(previewBodies[1]?.proofId).toBe('proof-session-1');
       expect(previewBodies[1]?.margin).toBe(0.1);
     } finally {
       vi.useRealTimers();
@@ -1057,6 +1059,275 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       expect(findElement((n) => n.getAttribute?.('id') === 'byob-margin-unproven-hint')?.textContent).toContain(
         UNPROVEN_HINT
       );
+    } finally {
+      vi.useRealTimers();
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('hf3: Advanced Proof ID validates SAFE_ID, enables Margin, syncs server proof runs, keeps Preview enabled across tasks, and preserves earlier staged tasks', async () => {
+    vi.useFakeTimers();
+    let stageSeq = 0;
+    const previewBodies: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/proof-runs') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                runs: [
+                  {
+                    run: 5501,
+                    proofId: 'proof-srv-passed-01',
+                    taskSlug: 'struct-fold-a',
+                    stagingId: 'stg-old-fold',
+                    state: 'TERMINATED',
+                    result: 'SUCCESS',
+                    proofPassed: true,
+                    url: 'https://ws.example/#job/902/run/5501',
+                    startedAt: 1700000500000,
+                  },
+                  {
+                    run: 5502,
+                    proofId: 'proof-srv-failed-02',
+                    taskSlug: 'struct-fold-b',
+                    stagingId: 'stg-old-fail',
+                    state: 'TERMINATED',
+                    result: 'FAILED',
+                    proofPassed: false,
+                    url: 'https://ws.example/#job/902/run/5502',
+                    startedAt: 1700000400000,
+                  },
+                ],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/stage-task') {
+          stageSeq += 1;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                staged: {
+                  stagingId: `stg-task-${stageSeq}`,
+                  taskName: `custom/struct-task-${stageSeq}`,
+                  suggestedRepo: 'custom',
+                  suggestedSlug: `struct-task-${stageSeq}`,
+                  instructionPreview: 'Solve structural task',
+                  taskChecksum: String(stageSeq).repeat(64).slice(0, 64),
+                  hasMetricsJson: false,
+                  files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+                  totalBytes: 20,
+                  stagedAt: '2026-12-09T09:00:00Z',
+                  expiresAt: '2026-12-09T09:30:00Z',
+                },
+              }),
+              { status: 201 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/prove-uploaded') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                run: 6601,
+                proofId: 'proof-running-a',
+                taskSlug: 'struct-task-1',
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/runs/6601') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                run: 6601,
+                job: 'generate',
+                state: 'RUNNING',
+                result: null,
+                url: 'https://ws.example/#job/902/run/6601',
+                intakeSummary: null,
+                generateSummary: null,
+                error: null,
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/draft/quick-preview') {
+          if (typeof init?.body === 'string') {
+            previewBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                proposalToken: 'tok-hf3',
+                changeId: 'chg-hf3',
+                action: 'draft_benchmark_task',
+                summary: 'Preview ok',
+                diffLines: [],
+                caveats: [],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    type DomNode = {
+      tagName?: string;
+      childNodes?: unknown[];
+      textContent?: string | null;
+      getAttribute?: (k: string) => string | null;
+    };
+
+    const findElement = (predicate: (n: DomNode) => boolean): DomNode | null => {
+      const stack: DomNode[] = [dom.container];
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (predicate(node)) return node;
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as DomNode);
+        }
+      }
+      return null;
+    };
+
+    const getProps = (el: DomNode | null) => {
+      if (!el) return undefined;
+      const propsKey = Object.keys(el as object).find((k) => k.startsWith('__reactProps$'));
+      return (propsKey ? Object.getOwnPropertyDescriptor(el as object, propsKey)?.value : undefined) as
+        | { disabled?: boolean; onChange?: (e: unknown) => unknown; value?: string; open?: boolean }
+        | undefined;
+    };
+
+    const triggerZipStage = async () => {
+      const zipInput = findElement(
+        (n) => n.tagName === 'INPUT' && Boolean(n.getAttribute?.('accept')?.includes('.zip'))
+      );
+      const fakeZip = {
+        name: 'task.zip',
+        arrayBuffer: () => Promise.resolve(new Uint8Array([80, 75, 5, 6]).buffer),
+      };
+      await act(async () => {
+        await getProps(zipInput)?.onChange?.({ target: { files: [fakeZip], value: 'task.zip' } });
+      });
+    };
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // 1. On initial load (before opening Upload dialog), server proof runs are synced and shown
+      const initialTxt = dom.container.textContent ?? '';
+      expect(initialTxt).toContain('proof-srv-passed-01');
+      expect(initialTxt).toContain('proof-srv-failed-02');
+
+      // Open upload dialog and stage Task 1
+      const openUploadBtn = [...capturedButtons].reverse().find((b) => b.testId === 'open-upload-task-dialog');
+      await act(async () => {
+        openUploadBtn!.onClick!();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await triggerZipStage();
+
+      // Failed server proof run does NOT offer "Use proof ID"; passed server proof run DOES
+      expect(capturedButtons.find((b) => b.testId === 'use-proof-id-proof-srv-failed-02')).toBeUndefined();
+      const usePassedBtn = [...capturedButtons].reverse().find((b) => b.testId === 'use-proof-id-proof-srv-passed-01');
+      expect(usePassedBtn).toBeDefined();
+
+      // 2. Start Prove on Task 1 (remains RUNNING)
+      const proveBtn1 = [...capturedButtons].reverse().find((b) => b.testId === 'prove-staged-task-btn');
+      act(() => {
+        proveBtn1!.onClick!();
+      });
+      const confirmProveBtn = [...capturedButtons].reverse().find((b) => b.testId === 'prove-confirm-submit');
+      await act(async () => {
+        confirmProveBtn!.onClick!();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // 3. Stage Task 2 while Task 1's proof is RUNNING:
+      //    - Task 1 survives in recent-staged-tasks with its stagingId, proofId, and Proving… status
+      //    - Preview governed change set on Task 2 is NOT disabled by Task 1's running proof
+      await triggerZipStage();
+      const recentList = findElement((n) => n.getAttribute?.('data-testid') === 'recent-staged-tasks');
+      expect(recentList?.textContent).toContain('stg-task-1');
+      expect(recentList?.textContent).toContain('proof-running-a');
+      expect(recentList?.textContent).toContain('Proving…');
+      expect(recentList?.textContent).toContain('stg-task-2');
+
+      const previewBtnTask2 = [...capturedButtons].reverse().find((b) => b.testId === 'preview-upload-draft-btn');
+      expect(previewBtnTask2?.disabled).toBe(false);
+
+      // 4. Invalid manual Proof ID shows error, keeps Margin disabled, and disables Preview
+      const proofInput = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-proof-id');
+      expect(proofInput).not.toBeNull();
+      act(() => {
+        getProps(proofInput)?.onChange?.({ target: { value: 'BAD PROOF!' } });
+      });
+      expect(findElement((n) => n.getAttribute?.('data-testid') === 'byob-proof-id-error')).not.toBeNull();
+      const marginWithBadProof = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(getProps(marginWithBadProof)?.disabled).toBe(true);
+      const previewDisabled = [...capturedButtons].reverse().find((b) => b.testId === 'preview-upload-draft-btn');
+      expect(previewDisabled?.disabled).toBe(true);
+
+      // 5. Clicking "Use proof ID" on the passed server run fills Proof ID, enables Margin, and sends proofId + margin
+      const useBtn2 = [...capturedButtons].reverse().find((b) => b.testId === 'use-proof-id-proof-srv-passed-01');
+      act(() => {
+        useBtn2!.onClick!();
+      });
+      const proofInputAfterPick = findElement(
+        (n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-proof-id'
+      );
+      expect(getProps(proofInputAfterPick)?.value).toBe('proof-srv-passed-01');
+      const marginAfterPick = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(getProps(marginAfterPick)?.disabled).toBe(false);
+
+      const previewReady = [...capturedButtons].reverse().find((b) => b.testId === 'preview-upload-draft-btn');
+      expect(previewReady?.disabled).toBe(false);
+      await act(async () => {
+        await previewReady!.onClick!();
+      });
+      expect(previewBodies).toHaveLength(1);
+      expect(previewBodies[0]).toMatchObject({
+        kind: 'draft_benchmark_task',
+        stagingId: 'stg-task-2',
+        proofId: 'proof-srv-passed-01',
+        margin: 0.1,
+      });
+
+      // 6. Clicking "Select" on Task 1 in recent-staged-tasks switches back to Task 1 without re-uploading
+      const selectTask1Btn = [...capturedButtons].reverse().find((b) => b.testId === 'select-staged-stg-task-1');
+      expect(selectTask1Btn).toBeDefined();
+      act(() => {
+        selectTask1Btn!.onClick!();
+      });
+      expect(dom.container.textContent).toContain('Staged: custom/struct-task-1');
     } finally {
       vi.useRealTimers();
       mounted.unmount();

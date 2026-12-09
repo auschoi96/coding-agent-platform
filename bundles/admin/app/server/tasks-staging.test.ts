@@ -1044,4 +1044,182 @@ print(json.dumps(out))`,
       expect(seamResult.payload_checked).toBe(true);
     }
   });
+
+  it('hf3 contract: client proofId + margin survives quick-preview -> quick-confirm -> Python draft_change._parse_draft_benchmark_task_payload, and rejects invalid proofId', async () => {
+    const { app, invoke } = makeMockApp();
+    const stagedTaskStore = new StagedTaskStore();
+    const realConfirmStore = new DraftConfirmStore();
+    const runNowCalls: Array<{ job_id: number; job_parameters: Record<string, string> }> = [];
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+
+    const apiCall = vi.fn((method: string, apiPath: string, _query?: unknown, body?: unknown) => {
+      if (method === 'GET' && apiPath === '/api/2.0/preview/scim/v2/Me') {
+        return Promise.resolve({ userName: 'alice@example.com' });
+      }
+      if (apiPath === '/api/2.0/workspace/export') return Promise.resolve({ content: fakeInstallJson });
+      if (apiPath === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-draft-change' } }] });
+      }
+      if (method === 'POST' && apiPath === '/api/2.2/jobs/run-now') {
+        runNowCalls.push(body as { job_id: number; job_parameters: Record<string, string> });
+        return Promise.resolve({ run_id: 8809 });
+      }
+      return Promise.resolve({});
+    });
+    const runSql = vi.fn((stmt: string) => {
+      if (stmt.includes('is_account_group_member')) return Promise.resolve([['true']]);
+      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      return Promise.resolve([
+        ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+      ]);
+    });
+
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://x',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+    registerTaskStagingRoutes(app, async (_req, fn) => fn(), env, {
+      stagedTaskStore,
+      oboRunSql: runSql,
+      putVolumeFile: vi.fn(() => Promise.resolve()),
+    });
+    registerDraftRoutes(app, async (_req, fn) => fn(), env, {
+      draftConfirmStore: realConfirmStore,
+      stagedTaskStore,
+      apiCall,
+      runSql,
+    });
+
+    const stageRes = await invoke(
+      'POST',
+      '/api/cc/benchmarks/stage-task',
+      { files: minimalTaskEntries().map((e) => ({ path: e.path, contentBase64: e.bytes.toString('base64') })) },
+      { 'content-type': 'application/json', 'x-cap-request': '1', 'x-forwarded-email': 'alice@example.com' }
+    );
+    expect(stageRes.status).toBe(201);
+    const staged = (stageRes.body as { staged: { stagingId: string } }).staged;
+
+    // 1. Invalid proofId is refused with 400 (matching draft_change.py SAFE_ID_RE)
+    for (const badProofId of ['../escape', 'UPPER_PROOF', 'bad space', 42]) {
+      const badPreview = await invoke(
+        'POST',
+        '/api/cc/draft/quick-preview',
+        {
+          kind: 'draft_benchmark_task',
+          changeId: 'chg-bad-proof-1',
+          stagingId: staged.stagingId,
+          taskRepo: 'custom',
+          taskSlug: 'sample-task',
+          suiteName: 'targeted-tool',
+          workType: 'general',
+          margin: 0.1,
+          proofId: badProofId,
+        },
+        {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        }
+      );
+      expect(badPreview.status).toBe(400);
+    }
+
+    // 2. Exact client payload with proofId + margin goes through real quick-preview -> quick-confirm -> edits_json
+    const proofId = 'proof-struct01-b56b5a07';
+    const preview = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-proven-task-1',
+        stagingId: staged.stagingId,
+        taskRepo: 'custom',
+        taskSlug: 'sample-task',
+        overwriteTask: false,
+        proofId,
+        suiteName: 'targeted-tool',
+        workType: 'general',
+        margin: 0.1,
+        coversSkills: [],
+        coversMcpServers: [],
+        coversHarnesses: [],
+        note: 'Proven gating attach',
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(preview.status).toBe(200);
+    const previewBody = preview.body as { proposalToken: string; caveats: string[] };
+    expect(previewBody.caveats.some((c) => c.includes(`proof_id=${proofId}`))).toBe(true);
+
+    const confirm = await invoke(
+      'POST',
+      '/api/cc/draft/quick-confirm',
+      { proposalToken: previewBody.proposalToken },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-confirm',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(confirm.status).toBe(202);
+    expect(runNowCalls).toHaveLength(1);
+
+    const jobParams = runNowCalls[0].job_parameters;
+    const edits = JSON.parse(jobParams.edits_json) as Record<string, unknown>;
+    expect(edits.proof_id).toBe(proofId);
+    expect(edits.margin).toBe(0.1);
+
+    // 3. Python cap_harbor.draft_change._parse_draft_benchmark_task_payload parses edits_json cleanly with proof_id intact
+    const pyCandidates = [
+      process.env.CAP_HARBOR_PYTHON?.trim(),
+      process.env.HOME ? path.join(process.env.HOME, '.cap-dev/.venv-evals-v026/bin/python') : undefined,
+      '/Library/Frameworks/Python.framework/Versions/3.13/bin/python3',
+      '/opt/anaconda3/bin/python',
+    ].filter((p): p is string => Boolean(p) && fs.existsSync(p!));
+    const pyBin = pyCandidates[0] ?? 'python3';
+    const harborDir = path.join(REPO_ROOT, 'evals/harbor');
+    const pyOut = execFileSync(
+      pyBin,
+      [
+        '-c',
+        `import json, sys
+from cap_harbor import draft_change
+parsed = draft_change._parse_draft_benchmark_task_payload(sys.argv[1])
+print(json.dumps({
+    "mode": parsed["mode"],
+    "proof_id": parsed["proof_id"],
+    "suite_name": parsed["suite_name"],
+    "margin": parsed["margin"],
+    "margin_explicit": parsed["margin_explicit"],
+}))`,
+        jobParams.edits_json,
+      ],
+      { env: { ...process.env, PYTHONPATH: harborDir }, encoding: 'utf8' }
+    );
+    const parsed = JSON.parse(pyOut.trim()) as {
+      mode: string;
+      proof_id: string | null;
+      suite_name: string | null;
+      margin: number;
+      margin_explicit: boolean;
+    };
+    expect(parsed).toEqual({
+      mode: 'import_task',
+      proof_id: proofId,
+      suite_name: 'targeted-tool',
+      margin: 0.1,
+      margin_explicit: true,
+    });
+  });
 });

@@ -2085,4 +2085,198 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     );
     expect(lastRunNowParams?.task_slug).toBe('bob-task');
   });
+
+  it('GET /api/cc/benchmarks/proof-runs enforces OBO access, isolates staged runs by caller hash, and parses proofPassed fail-closed', async () => {
+    const { stagingUserHashOf } = await import('./skills-staging');
+    const aliceHash = stagingUserHashOf('alice@example.invalid');
+    const bobHash = stagingUserHashOf('bob@example.invalid');
+    let canAccess = false;
+    let jobsListCalls = 0;
+
+    const requestMock = vi
+      .fn<(arg: MockRequestArg) => Promise<unknown>>()
+      .mockImplementation(({ path, query, payload }) => {
+        if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('IDENTIFIER(:tbl)')) {
+          if (!canAccess) {
+            return Promise.resolve(sqlFailed('PERMISSION_DENIED', 'User lacks SELECT on benchmark_examples'));
+          }
+          return Promise.resolve(sqlSucceeded([]));
+        }
+        if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+          return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+        }
+        if (path === '/api/2.2/jobs/list') {
+          jobsListCalls += 1;
+          return Promise.resolve({ jobs: [{ job_id: 902, settings: { name: 'cap-benchmark-generate' } }] });
+        }
+        if (path === '/api/2.2/jobs/runs/list') {
+          return Promise.resolve({
+            runs: [
+              // 1) Alice's passed staged proof
+              {
+                run_id: 7001,
+                start_time: 1700000400000,
+                run_page_url: 'https://ws.example/#job/902/run/7001',
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-alice-pass' },
+                  { name: 'task_slug', value: 'struct-fold-01' },
+                  {
+                    name: 'task_dir',
+                    value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/stg-alice-01`,
+                  },
+                ],
+                tasks: [{ run_id: 7101 }],
+              },
+              // 2) Bob's staged proof -> MUST NOT be exposed to Alice
+              {
+                run_id: 7002,
+                start_time: 1700000500000,
+                run_page_url: 'https://ws.example/#job/902/run/7002',
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-bob-secret' },
+                  { name: 'task_slug', value: 'bob-private-task' },
+                  {
+                    name: 'task_dir',
+                    value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${bobHash}/stg-bob-99`,
+                  },
+                ],
+                tasks: [{ run_id: 7102 }],
+              },
+              // 3) Alice's lint-failed run that exited 0 (result=SUCCESS) with proof_passed=False -> MUST report proofPassed: false
+              {
+                run_id: 7003,
+                start_time: 1700000300000,
+                run_page_url: 'https://ws.example/#job/902/run/7003',
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-alice-lint-fail' },
+                  { name: 'task_slug', value: 'struct-fold-02' },
+                  {
+                    name: 'task_dir',
+                    value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/stg-alice-02`,
+                  },
+                ],
+                tasks: [{ run_id: 7103 }],
+              },
+              // 4) Alice's terminated SUCCESS run with unparseable logs -> fail-closed proofPassed: null (NOT true)
+              {
+                run_id: 7004,
+                start_time: 1700000200000,
+                run_page_url: 'https://ws.example/#job/902/run/7004',
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-alice-unparsed' },
+                  { name: 'task_slug', value: 'struct-fold-03' },
+                  {
+                    name: 'task_dir',
+                    value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/stg-alice-03`,
+                  },
+                ],
+                tasks: [{ run_id: 7104 }],
+              },
+              // 5) Installed @kit task still RUNNING
+              {
+                run_id: 7005,
+                start_time: 1700000450000,
+                run_page_url: 'https://ws.example/#job/902/run/7005',
+                status: { state: 'RUNNING' },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-kit-running' },
+                  { name: 'task_slug', value: 'installed-task' },
+                  { name: 'task_dir', value: '@kit/evals/harbor/tasks/custom/installed-task' },
+                ],
+                tasks: [{ run_id: 7105 }],
+              },
+              // 6) Non-prove_uploaded generate run -> ignored
+              {
+                run_id: 7006,
+                start_time: 1700000600000,
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'generate' },
+                  { name: 'gen_id', value: 'gen-1' },
+                  { name: 'task_slug', value: 'gen-task' },
+                ],
+                tasks: [{ run_id: 7106 }],
+              },
+            ],
+          });
+        }
+        if (path === '/api/2.2/jobs/runs/get-output') {
+          const rid = query?.run_id;
+          if (rid === '7101') {
+            return Promise.resolve({
+              logs: 'proof_id=proof-alice-pass task_slug=struct-fold-01 status=passed proof_passed=True advisories=0\n',
+            });
+          }
+          if (rid === '7103') {
+            return Promise.resolve({
+              logs: 'proof_id=proof-alice-lint-fail task_slug=struct-fold-02 status=failed_lint proof_passed=False advisories=0\n',
+            });
+          }
+          if (rid === '7104') {
+            return Promise.resolve({ logs: 'truncated log output without summary line\n' });
+          }
+          return Promise.resolve({ logs: '' });
+        }
+        return Promise.reject(new Error(`Unexpected call: ${path} ${payload?.statement ?? ''}`));
+      });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const router = createTestRouter();
+    registerBenchmarks(router.app, async (_req, fn) => fn(), env);
+
+    // 1) OBO access denied -> 403 and 0 SP jobs/list calls
+    const denied = await router.invoke('GET', '/api/cc/benchmarks/proof-runs');
+    expect(denied.status).toBe(403);
+    expect(jobsListCalls).toBe(0);
+
+    // 2) Authorized caller sees own staged runs + @kit runs, never Bob's, with fail-closed proofPassed
+    canAccess = true;
+    const ok = await router.invoke('GET', '/api/cc/benchmarks/proof-runs');
+    expect(ok.status).toBe(200);
+    const body = ok.json as {
+      runs: Array<{
+        run: number;
+        proofId: string;
+        taskSlug: string;
+        stagingId: string | null;
+        state: string;
+        proofPassed: boolean | null;
+      }>;
+    };
+    expect(body.runs.map((r) => r.proofId)).toEqual([
+      'proof-kit-running',
+      'proof-alice-pass',
+      'proof-alice-lint-fail',
+      'proof-alice-unparsed',
+    ]);
+    expect(body.runs.find((r) => r.proofId === 'proof-bob-secret')).toBeUndefined();
+    expect(body.runs.find((r) => r.proofId === 'proof-alice-pass')).toMatchObject({
+      stagingId: 'stg-alice-01',
+      proofPassed: true,
+    });
+    expect(body.runs.find((r) => r.proofId === 'proof-alice-lint-fail')).toMatchObject({
+      stagingId: 'stg-alice-02',
+      proofPassed: false,
+    });
+    expect(body.runs.find((r) => r.proofId === 'proof-alice-unparsed')).toMatchObject({
+      stagingId: 'stg-alice-03',
+      proofPassed: null,
+    });
+    expect(body.runs.find((r) => r.proofId === 'proof-kit-running')).toMatchObject({
+      stagingId: null,
+      state: 'RUNNING',
+      proofPassed: null,
+    });
+  });
 });

@@ -33,6 +33,7 @@ import {
   verifyPreviewDigest,
 } from './benchmark-logic';
 import { ActionRefused, verifyApproverObo } from './actions/broker';
+import { stagingUserHashOf } from './skills-staging';
 import type { StagedTaskStore } from './tasks-staging';
 import { runParams, runState } from './change-binding';
 import {
@@ -52,6 +53,8 @@ import type {
   BenchmarkRunStatusResponse,
   BenchmarkRunView,
   CostPreviewResponse,
+  UploadedProofRunSummary,
+  UploadedProofRunsResponse,
   WorkspaceSessionOption,
   WorkspaceSessionsResponse,
 } from '../shared/benchmark-types';
@@ -1214,6 +1217,119 @@ export function registerBenchmarks(
         generateSummary,
         error,
       };
+    })
+  );
+
+  // Recent `mode=prove_uploaded` runs for the signed-in caller's staged tasks (plus installed @kit tasks).
+  // Caller-verified via OBO first, then reads cap-benchmark-generate runs via SP; NEVER exposes another user's staged tasks.
+  app.get('/api/cc/benchmarks/proof-runs', (req, res) =>
+    send(res, async (): Promise<UploadedProofRunsResponse> => {
+      const caller = await asUser(req, async () => {
+        await assertCanAccessBenchmarks(runSql, examplesTable);
+        const who = await currentUser(req);
+        if (!who) throw new Refused('cannot determine signed-in user identity', 401);
+        return who;
+      });
+      const callerHash = stagingUserHashOf(caller);
+      const userStagePrefix = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${callerHash}/`;
+      const kitTaskPrefix = '@kit/evals/harbor/tasks/';
+
+      let genId: number;
+      try {
+        genId = await findJobId(GENERATE_JOB_NAME);
+      } catch (e) {
+        return { runs: [], problem: errorMessage(e) };
+      }
+
+      const listed = (await call('GET', '/api/2.2/jobs/runs/list', {
+        job_id: String(genId),
+        limit: '20',
+        expand_tasks: 'true',
+      })) as Json;
+
+      const rawRuns = (Array.isArray(listed.runs) ? listed.runs : []).filter(isObj);
+      const matched: Array<{
+        run: number;
+        proofId: string;
+        taskSlug: string;
+        stagingId: string | null;
+        state: string;
+        result: string | null;
+        url: string | null;
+        startedAt: number | null;
+        taskRunId: number | null;
+      }> = [];
+
+      for (const r of rawRuns) {
+        const params = runParams(r);
+        if (params.mode !== 'prove_uploaded') continue;
+        const proofId = (params.proof_id ?? '').trim();
+        if (!proofId) continue;
+        const taskDir = (params.task_dir ?? '').trim();
+        let stagingId: string | null = null;
+        if (taskDir.startsWith(userStagePrefix)) {
+          const seg = taskDir.slice(userStagePrefix.length).split('/')[0]?.trim() ?? '';
+          stagingId = seg || null;
+        } else if (!taskDir.startsWith(kitTaskPrefix)) {
+          // Belongs to another user's staging prefix or unrecognized location: never expose.
+          continue;
+        }
+        const [state, result] = runState(r);
+        const tasks = Array.isArray(r.tasks) ? r.tasks : [];
+        const taskRunId = isObj(tasks[0]) && typeof tasks[0].run_id === 'number' ? tasks[0].run_id : null;
+        matched.push({
+          run: Number(r.run_id),
+          proofId,
+          taskSlug: (params.task_slug ?? '').trim() || 'task',
+          stagingId,
+          state,
+          result,
+          url: typeof r.run_page_url === 'string' ? r.run_page_url : null,
+          startedAt: typeof r.start_time === 'number' ? r.start_time : null,
+          taskRunId,
+        });
+        if (matched.length >= 12) break;
+      }
+
+      const runs: UploadedProofRunSummary[] = await Promise.all(
+        matched.map(async (item) => {
+          const done = !ACTIVE_STATES.includes(item.state);
+          let proofPassed: boolean | null = null;
+          if (done) {
+            if (item.result !== 'SUCCESS') {
+              proofPassed = false;
+            } else if (item.taskRunId !== null) {
+              try {
+                const output = (await call('GET', '/api/2.2/jobs/runs/get-output', {
+                  run_id: String(item.taskRunId),
+                })) as Json;
+                const logs = typeof output.logs === 'string' ? output.logs : '';
+                const parsed = parseGenerateLogs(logs);
+                // Fail-closed: only mark passed when stdout explicitly reports proof_passed=True
+                // (rejected_integrity / failed_lint exit 0 with proof_passed=False).
+                proofPassed = parsed ? parsed.proofPassed : null;
+              } catch {
+                // Fail-closed: if output could not be inspected, do not mark passed.
+                proofPassed = null;
+              }
+            }
+          }
+          return {
+            run: item.run,
+            proofId: item.proofId,
+            taskSlug: item.taskSlug,
+            stagingId: item.stagingId,
+            state: item.state,
+            result: item.result,
+            proofPassed,
+            url: item.url,
+            startedAt: item.startedAt,
+          };
+        })
+      );
+
+      runs.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+      return { runs };
     })
   );
 }
