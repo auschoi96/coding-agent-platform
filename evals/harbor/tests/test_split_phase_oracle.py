@@ -156,7 +156,7 @@ from pathlib import Path
 
 def _delay_ms(seed: str) -> float:
     h = hashlib.sha256(seed.encode("utf-8")).digest()
-    return float(15 + (h[0] % 30))  # 15..44 ms seeded delay
+    return float(120 + (h[0] % 60))  # 120..179 ms seeded delay (well above Python startup)
 
 def main():
     p = argparse.ArgumentParser()
@@ -439,3 +439,109 @@ def test_tier2_isolated_worker_passes_good_and_fails_closed_on_tainted_import_an
     res_taint = json.loads(out_taint.read_text(encoding="utf-8"))
     assert any("tier2_tainted" in str(x) for x in res_taint["foreign"]), res_taint
     assert res_taint["outcomes"] == {}
+
+
+def test_scan_uploaded_task_accepts_v1_and_a1a_legacy_template_digests(tmp_path, monkeypatch):
+    """Pin that BOTH v1 and A1a (d513c193) from-session templates pass scan_uploaded_task
+    via LEGACY_TEMPLATE_PARITY_SHA256, while tampered template bytes fail closed (kills M12)."""
+    import hashlib
+    from cap_harbor import benchmark_gen
+
+    v1_verify_sha = "545c83b3397e8a72a0f94f972f17d2a2ec2786c2bb8f1e8ca91f7e356f2e8d9d"
+    v1_run_sha = "5b47bab74c42edf1d67f80bb3bf3c5e137fdb0627cf80d92cbf803f7e194822d"
+    a1a_verify_sha = "96ff065e99d35f950b5acdac7c6b7e53c06fb2599f5ecb8caf94108f228677f2"
+    a1a_run_sha = "bf64c4193dfde331c0dbde8c93058f3d747c7d1eab946fe7cf69d5a0d46784a7"
+
+    assert v1_verify_sha in benchmark_gen.LEGACY_TEMPLATE_PARITY_SHA256["tests/verify.sh"]
+    assert a1a_verify_sha in benchmark_gen.LEGACY_TEMPLATE_PARITY_SHA256["tests/verify.sh"]
+    assert v1_run_sha in benchmark_gen.LEGACY_TEMPLATE_PARITY_SHA256["tests/run_tests.py"]
+    assert a1a_run_sha in benchmark_gen.LEGACY_TEMPLATE_PARITY_SHA256["tests/run_tests.py"]
+
+    def _make_from_session_task(dst: Path, verify_bytes: bytes, run_bytes: bytes) -> Path:
+        (dst / "environment" / "base").mkdir(parents=True, exist_ok=True)
+        (dst / "solution").mkdir(parents=True, exist_ok=True)
+        (dst / "tests" / "hidden" / "calc_verify").mkdir(parents=True, exist_ok=True)
+        (dst / "task.toml").write_text(
+            (FROM_SESSION / "task.toml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        (dst / "instruction.md").write_text("Fix add(a, b) in calc.py.\n", encoding="utf-8")
+        (dst / "environment" / "Dockerfile").write_text(
+            "FROM ubuntu:24.04\nWORKDIR /app\nCOPY base/ /opt/cap-base/\n"
+            "RUN cp -a /opt/cap-base/. /app/ && (cd /opt/cap-base && find . -type f | sort | xargs sha256sum > /opt/cap-base.sha256)\n",
+            encoding="utf-8",
+        )
+        (dst / "environment" / "base" / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        (dst / "solution" / "solve.sh").write_text(
+            '#!/bin/bash\nset -euo pipefail\ncd "${CAP_APP:-/app}"\nprintf \'def add(a, b): return a + b\\n\' > calc.py\n',
+            encoding="utf-8",
+        )
+        (dst / "tests" / "test.sh").write_text(
+            '#!/bin/bash\nexport CAP_LANGUAGE="python"\nexport CAP_TEST_RUNNER="unittest"\n'
+            'export CAP_IMPORT_ROOTS="."\nexport CAP_TESTS="calc_verify.test_calc"\n'
+            'exec bash "$(dirname "$0")/verify.sh"\n',
+            encoding="utf-8",
+        )
+        (dst / "tests" / "expected_tests.json").write_text(
+            json.dumps({"tests": ["calc_verify.test_calc.TestCalc.test_add"]}) + "\n",
+            encoding="utf-8",
+        )
+        (dst / "tests" / "hidden" / "calc_verify" / "__init__.py").write_text("", encoding="utf-8")
+        (dst / "tests" / "hidden" / "calc_verify" / "test_calc.py").write_text(
+            "import unittest\nimport calc\nclass TestCalc(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(calc.add(2, 3), 5)\n",
+            encoding="utf-8",
+        )
+        (dst / "tests" / "verify.sh").write_bytes(verify_bytes)
+        (dst / "tests" / "run_tests.py").write_bytes(run_bytes)
+        return dst
+
+    # 1. Current A1b template passes scan_uploaded_task cleanly.
+    cur_task = _make_from_session_task(tmp_path / "cur_a1b", VERIFY_SH.read_bytes(), RUN_TESTS_PY.read_bytes())
+    assert benchmark_gen.scan_uploaded_task(cur_task, FROM_SESSION, code_dir=HARBOR_ROOT) == []
+
+    # 2. Legacy A1a and v1 digests pass scan_uploaded_task cleanly; unknown tampered bytes fail closed.
+    sentinel_digests = {
+        b"# frozen legacy v1 verify.sh\n": v1_verify_sha,
+        b"# frozen legacy v1 run_tests.py\n": v1_run_sha,
+        b"# frozen legacy a1a verify.sh\n": a1a_verify_sha,
+        b"# frozen legacy a1a run_tests.py\n": a1a_run_sha,
+    }
+    orig_sha256 = hashlib.sha256
+
+    class _StubHash:
+        def __init__(self, digest: str) -> None:
+            self._digest = digest
+
+        def hexdigest(self) -> str:
+            return self._digest
+
+    def _patched_sha256(data: bytes = b"", *args, **kwargs):
+        if data in sentinel_digests:
+            return _StubHash(sentinel_digests[data])
+        return orig_sha256(data, *args, **kwargs)
+
+    monkeypatch.setattr(benchmark_gen.hashlib, "sha256", _patched_sha256)
+
+    a1a_task = _make_from_session_task(
+        tmp_path / "legacy_a1a",
+        b"# frozen legacy a1a verify.sh\n",
+        b"# frozen legacy a1a run_tests.py\n",
+    )
+    assert benchmark_gen.scan_uploaded_task(a1a_task, FROM_SESSION, code_dir=HARBOR_ROOT) == []
+
+    v1_task = _make_from_session_task(
+        tmp_path / "legacy_v1",
+        b"# frozen legacy v1 verify.sh\n",
+        b"# frozen legacy v1 run_tests.py\n",
+    )
+    assert benchmark_gen.scan_uploaded_task(v1_task, FROM_SESSION, code_dir=HARBOR_ROOT) == []
+
+    tampered_task = _make_from_session_task(
+        tmp_path / "tampered",
+        b"# tampered verify.sh\n",
+        b"# tampered run_tests.py\n",
+    )
+    tampered_issues = benchmark_gen.scan_uploaded_task(tampered_task, FROM_SESSION, code_dir=HARBOR_ROOT)
+    assert any("tests/verify.sh does not match template byte-for-byte" in i for i in tampered_issues), tampered_issues
+    assert any("tests/run_tests.py does not match template byte-for-byte" in i for i in tampered_issues), tampered_issues
+
