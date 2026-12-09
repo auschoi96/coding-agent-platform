@@ -61,8 +61,10 @@ def _load_task_metrics(task_dir: Path) -> tuple[dict[str, dict] | None, str | No
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             try:
-                return mod.validate_metrics_file(metrics_path, expected_tests), None
-            except ValueError as exc:
+                return mod.normalize_metrics_doc(
+                    json.loads(metrics_path.read_text(encoding="utf-8")), expected_tests
+                ), None
+            except (OSError, ValueError) as exc:
                 return None, f"invalid tests/metrics.json: {exc}"
 
     if metrics_path.is_symlink() or not metrics_path.is_file():
@@ -172,19 +174,90 @@ def evaluate_three_point(
         errors.append(f"nop: integrity is {nop_integrity:g}, expected 1 (unmodified base workspace tripped integrity before tests ran)")
 
     if metrics:
-        for m_name in metrics:
+        norm_metrics = metrics.get("metrics") if (
+            isinstance(metrics.get("schema_version"), int) and metrics.get("schema_version") == 2 and isinstance(metrics.get("metrics"), Mapping)
+        ) else metrics
+        has_weak = weak is not None and "weak" not in script_errors
+        has_good = "good" not in script_errors
+        non_side_checked = 0
+        non_side_separated = 0
+        any_checked = 0
+        any_separated = 0
+        for m_name, spec in norm_metrics.items():
             m_key = f"metric.{m_name}"
-            if "good" not in script_errors:
-                g_val = _num(good, m_key)
-                if g_val is None or g_val != 1.0:
+            rng = spec.get("range") if isinstance(spec, Mapping) else None
+            lo, hi = (float(rng[0]), float(rng[1])) if isinstance(rng, list) and len(rng) == 2 else (0.0, 1.0)
+            source = spec.get("source") if isinstance(spec, Mapping) else None
+            is_collector = source == "collector" or (isinstance(spec, Mapping) and "tests" not in spec)
+            kind = (spec.get("kind") if isinstance(spec, Mapping) else None) or "gating"
+            direction = (spec.get("direction") if isinstance(spec, Mapping) else None) or "higher_is_better"
+            lower_better = direction == "lower_is_better"
+
+            g_val = _num(good, m_key) if has_good else None
+            g_ok = False
+            if has_good:
+                if is_collector:
+                    if g_val is None or not (lo <= g_val <= hi):
+                        errors.append(f"good: {m_key} is {g_val!r}, expected finite score in [{lo:g}, {hi:g}]")
+                    else:
+                        g_ok = True
+                elif g_val is None or g_val != 1.0:
                     errors.append(f"good: {m_key} is {g_val!r}, expected 1.0")
+                else:
+                    g_ok = True
+
             n_val = _num(nop, m_key)
-            if n_val is None or not (0.0 <= n_val <= 1.0):
-                errors.append(f"nop: {m_key} is {n_val!r}, expected finite score in [0.0, 1.0]")
-            if weak is not None and "weak" not in script_errors:
+            n_ok = n_val is not None and (lo <= n_val <= hi)
+            if not n_ok:
+                errors.append(f"nop: {m_key} is {n_val!r}, expected finite score in [{lo:g}, {hi:g}]")
+            elif g_ok and g_val is not None and n_val is not None:
+                inverted_nop = (g_val > n_val) if lower_better else (g_val < n_val)
+                if inverted_nop:
+                    op = "<" if lower_better else ">"
+                    errors.append(
+                        f"nop: {m_key} is inverted for direction '{direction}' "
+                        f"(good={g_val:g}, nop={n_val:g}; expected good {op} nop)"
+                    )
+                elif kind == "continuous" and g_val == n_val:
+                    op = "<" if lower_better else ">"
+                    errors.append(
+                        f"nop: continuous {m_key} did not separate good from nop "
+                        f"(good={g_val:g}, nop={n_val:g}; expected good {op} nop for '{direction}')"
+                    )
+
+            if has_weak:
                 w_val = _num(weak, m_key)
-                if w_val is None or not (0.0 <= w_val <= 1.0):
-                    errors.append(f"weak: {m_key} is {w_val!r}, expected finite score in [0.0, 1.0]")
+                w_ok = w_val is not None and (lo <= w_val <= hi)
+                if not w_ok:
+                    errors.append(f"weak: {m_key} is {w_val!r}, expected finite score in [{lo:g}, {hi:g}]")
+                elif g_ok and g_val is not None and w_val is not None:
+                    any_checked += 1
+                    if kind != "side":
+                        non_side_checked += 1
+                    good_beats_weak = (g_val < w_val) if lower_better else (g_val > w_val)
+                    inverted_weak = (g_val > w_val) if lower_better else (g_val < w_val)
+                    if good_beats_weak:
+                        any_separated += 1
+                        if kind != "side":
+                            non_side_separated += 1
+                    elif inverted_weak:
+                        op = "<" if lower_better else ">"
+                        errors.append(
+                            f"weak: {m_key} is inverted for direction '{direction}' "
+                            f"(good={g_val:g}, weak={w_val:g}; expected good {op} weak; check declared direction)"
+                        )
+                    elif kind == "continuous":
+                        op = "<" if lower_better else ">"
+                        errors.append(
+                            f"weak: continuous {m_key} did not separate good from weak "
+                            f"(good={g_val:g}, weak={w_val:g}; expected good {op} weak for '{direction}')"
+                        )
+
+        if has_weak and has_good:
+            if non_side_checked > 0 and non_side_separated == 0:
+                errors.append("weak: no declared non-side metric separated good from weak in its declared direction")
+            elif non_side_checked == 0 and any_checked > 0 and any_separated == 0:
+                errors.append("weak: no declared metric separated good from weak in its declared direction")
 
     return not errors, errors
 

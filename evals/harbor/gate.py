@@ -258,56 +258,18 @@ def _mask_metric_reason(text: str, *, max_len: int = METRIC_REASON_MAX_CHARS) ->
 
 
 def validate_metric_unit(unit: Any) -> str | None:
-    """Validate optional metric unit: None or plain text <= 16 chars with no control/format characters.
-    Fails closed (raises ValueError) on any invalid value."""
-    if unit is None:
-        return None
-    if not isinstance(unit, str):
-        raise ValueError(f"metric unit must be a string or None, got {type(unit).__name__}")
-    if any(unicodedata.category(ch) in _FORBIDDEN_UNIT_CATEGORIES for ch in unit):
-        raise ValueError("metric unit contains control or format Unicode characters")
-    cleaned = unit.strip()
-    if not cleaned:
-        raise ValueError("metric unit must not be empty or whitespace-only (use None for unitless)")
-    if len(cleaned) > METRIC_UNIT_MAX_CHARS:
-        raise ValueError(f"metric unit exceeds {METRIC_UNIT_MAX_CHARS} characters (got {len(cleaned)})")
-    return cleaned
+    """Validate optional metric unit via cap_harbor.benchmark_metrics (single source of truth)."""
+    from cap_harbor import benchmark_metrics as _bm
+
+    return _bm.validate_metric_unit(unit)
 
 
 def normalize_metric_declaration(raw: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Normalize a metric declaration to canonical (kind, direction, range_min, range_max, unit).
+    """Normalize a metric declaration via cap_harbor.benchmark_metrics (single source of truth).
     V1 entries without schema v2 fields default to gating, higher_is_better, [0.0, 1.0], unit=None."""
-    entry = raw if isinstance(raw, Mapping) else {}
-    kind = entry.get("kind", "gating")
-    if not isinstance(kind, str) or kind not in METRIC_KINDS:
-        raise ValueError(f"metric kind must be one of {sorted(METRIC_KINDS)}, got {kind!r}")
-    direction = entry.get("direction", "higher_is_better")
-    if not isinstance(direction, str) or direction not in METRIC_DIRECTIONS:
-        raise ValueError(f"metric direction must be one of {sorted(METRIC_DIRECTIONS)}, got {direction!r}")
-    if "range" in entry and entry["range"] is not None:
-        rng = entry["range"]
-        if not isinstance(rng, (list, tuple)) or len(rng) != 2:
-            raise ValueError(f"metric range must be a 2-element [min, max] list, got {rng!r}")
-        if isinstance(rng[0], bool) or isinstance(rng[1], bool):
-            raise ValueError(f"metric range bounds must be numeric, not bool: {rng!r}")
-        lo, hi = float(rng[0]), float(rng[1])
-    elif "range_min" in entry or "range_max" in entry:
-        raw_lo, raw_hi = entry.get("range_min"), entry.get("range_max")
-        if raw_lo is None or raw_hi is None or isinstance(raw_lo, bool) or isinstance(raw_hi, bool):
-            raise ValueError(f"metric range_min/range_max must both be finite numbers, got ({raw_lo!r}, {raw_hi!r})")
-        lo, hi = float(raw_lo), float(raw_hi)
-    else:
-        lo, hi = 0.0, 1.0
-    if not (isfinite(lo) and isfinite(hi) and lo < hi):
-        raise ValueError(f"metric range must satisfy finite min < max, got [{lo!r}, {hi!r}]")
-    unit = validate_metric_unit(entry.get("unit"))
-    return {
-        "kind": kind,
-        "direction": direction,
-        "range_min": lo,
-        "range_max": hi,
-        "unit": unit,
-    }
+    from cap_harbor import benchmark_metrics as _bm
+
+    return _bm.normalize_metric_declaration(raw)
 
 
 def canonical_metric_spec_sha256(metric_name: str, spec: Mapping[str, Any]) -> str:
