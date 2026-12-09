@@ -37,6 +37,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
+import { ProofLogSummary } from '@/components/ProofLogSummary';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
@@ -2024,6 +2025,8 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                         </div>
                       )}
                     </div>
+
+                    <ProofLogSummary summary={genSummary} jobRunUrl={genStatus?.url} showMetrics={false} />
 
                     {genSummary.metrics && genSummary.metrics.length > 0 && (
                       <div className="rounded-md border border-border p-3 space-y-2">

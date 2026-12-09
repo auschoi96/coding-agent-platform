@@ -124,11 +124,28 @@ export interface BenchmarkMetricProof {
   nop: number | null;
   kind?: BenchmarkMetricKind;
   direction?: BenchmarkMetricDirection;
-  range?: [number, number];
-  unit?: string;
+  range?: [number, number] | null;
+  unit?: string | null;
   source?: BenchmarkMetricSource;
   gating_threshold?: number;
   provenance?: BenchmarkMetricProvenance;
+}
+
+export type ProofPointStatus = 'pass' | 'fail' | 'not_run' | 'unknown';
+
+export interface ProofPointResult {
+  status: ProofPointStatus;
+  reward: number | null;
+  integrity: number | null;
+  detail?: string | null;
+}
+
+export interface ProofPointsSummary {
+  good: ProofPointResult;
+  weak: ProofPointResult;
+  nop: ProofPointResult;
+  integrity: 'pass' | 'fail' | 'unknown';
+  integrityDetail?: string | null;
 }
 
 export interface ParsedGenerateSummary {
@@ -138,6 +155,9 @@ export interface ParsedGenerateSummary {
   proofPassed: boolean;
   advisories: number;
   metrics?: BenchmarkMetricProof[];
+  proofPoints?: ProofPointsSummary;
+  oracleOffDiskLine?: string | null;
+  proofErrors?: string[];
 }
 
 export interface ParsedIntakeSummary {
