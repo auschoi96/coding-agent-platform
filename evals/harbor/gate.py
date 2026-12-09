@@ -2058,37 +2058,118 @@ def crash_reason(rows, baseline) -> str | None:
     return f"the harness failed in {len(run)} of {len(rows)} trials{base_note}: {tail}"
 
 
-def fallback_destinations(row) -> list[str]:
+def parse_configured_aux_services(raw: str | None) -> frozenset[str] | None:
+    """Parse `harbor_trials.labels['configured_aux_services']` (hf4 commit 3):
+    - None / absent / blank -> None (unknown: fail closed, any other-service call is a fallback)
+    - 'none' -> frozenset() (explicitly zero auxiliary services, e.g. Codex)
+    - comma-separated service names -> frozenset of normalized service names (strip any '<provider>/').
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.lower() == "none":
+        return frozenset()
+    out: set[str] = set()
+    for part in text.split(","):
+        tok = part.strip()
+        if "/" in tok:
+            tok = tok.split("/", 1)[1].strip()
+        if tok:
+            out.add(tok)
+    return frozenset(out) if out else None
+
+
+def configured_aux_services_by_run(rows, extra_by_trial: dict | None = None) -> dict[str, frozenset[str] | None]:
+    """Per run, the configured auxiliary model services recorded at launch in
+    `harbor_trials.labels['configured_aux_services']` (hf4 commit 3).
+
+    Reads `extra_by_trial[r.trial_id].labels` first, falling back to `r.labels`. Returns `None` for a run
+    when the label is absent, blank, or inconsistent across trials of the run (fail closed to old rule)."""
+    by_run: dict[str, set[frozenset[str] | None]] = defaultdict(set)
+    for r in rows:
+        sig = (extra_by_trial or {}).get(getattr(r, "trial_id", None))
+        labels = (getattr(sig, "labels", None) if sig is not None else None) or getattr(r, "labels", None) or {}
+        raw = labels.get("configured_aux_services") if isinstance(labels, dict) else None
+        by_run[r.run_id].add(parse_configured_aux_services(raw))
+    return {run_id: (next(iter(vals)) if len(vals) == 1 else None) for run_id, vals in by_run.items()}
+
+
+def _unauthorized_other_services(
+    row,
+    aux_services_by_run: dict[str, frozenset[str] | None] | None = None,
+) -> bool | None:
+    """Check `other_service_names` against the run's configured auxiliary service allowlist (hf4 commit 3).
+
+    Returns:
+    - `None` if `other_service_names` column is absent (`None`) -> fail closed to conservative `destination_models`.
+    - `False` if zero other services were called OR every called other service is in the run's configured aux set.
+    - `True` if any other service was called and either the aux set is unknown (`None`) or that service is not in it.
+    """
+    other_raw = getattr(row, "other_service_names", None)
+    if other_raw is None:
+        return None
+    other_svcs = [
+        (s.split("/", 1)[1].strip() if "/" in s else s.strip())
+        for s in other_raw
+        if isinstance(s, str) and s.strip()
+    ]
+    if not other_svcs:
+        return False
+    aux_set = aux_services_by_run.get(row.run_id) if aux_services_by_run is not None else None
+    if aux_set is None:
+        return True
+    return any(s not in aux_set for s in other_svcs)
+
+
+def fallback_destinations(
+    row,
+    aux_services_by_run: dict[str, frozenset[str] | None] | None = None,
+) -> list[str]:
     """Destinations used to judge within-service fallback for one trial row (hf4).
 
-    Uses `own_service_destination_models` (requests whose `gateway_requests.service_name` matched the
-    trial's own model service) when present and non-empty so auxiliary calls to another model service
-    (e.g. Claude Code's small-fast-model calls to `coding_fast`) never classify as a fallback.
-    When `own_service_destination_models` is absent or matches no requests while other model requests
-    exist, falls back to the conservative `destination_models` column.
+    Uses `own_service_destination_models` when `other_service_names` is present and every called other service
+    is in the run's configured auxiliary set (e.g. Claude Code's `coding_fast` haiku service). When
+    `other_service_names` is absent, any unauthorized other service was called, the auxiliary set is unknown,
+    or `own_service_destination_models` is absent/empty, falls back conservatively to `destination_models`.
     """
+    unauth = _unauthorized_other_services(row, aux_services_by_run)
+    if unauth is None or unauth is True:
+        return [m for m in (getattr(row, "destination_models", None) or []) if m]
     own = [m for m in (getattr(row, "own_service_destination_models", None) or []) if m]
     if own:
         return own
     return [m for m in (getattr(row, "destination_models", None) or []) if m]
 
 
-def trial_fell_back(row, primary_by_run: dict[str, str]) -> bool:
-    """True iff `row` hit a fallback destination on its own model service (or conservatively on
-    `destination_models` when `own_service_destination_models` is absent or empty). Shared predicate
-    used by gate.py and cap_harbor/plan_suite.py."""
-    dests = fallback_destinations(row)
+def trial_fell_back(
+    row,
+    primary_by_run: dict[str, str],
+    aux_services_by_run: dict[str, frozenset[str] | None] | None = None,
+) -> bool:
+    """True iff `row` hit a fallback destination on its own model service OR called a non-own model service
+    not in the run's configured auxiliary set (failing closed to `destination_models` when the view column
+    or auxiliary allowlist is unknown). Shared predicate used by gate.py and cap_harbor/plan_suite.py."""
+    if _unauthorized_other_services(row, aux_services_by_run) is True:
+        return True
+    dests = fallback_destinations(row, aux_services_by_run)
     return bool(dests) and (len(dests) > 1 or dests[0] != primary_by_run.get(row.run_id))
 
 
-def primary_models(rows) -> dict[str, str]:
+def primary_models(
+    rows,
+    aux_services_by_run: dict[str, frozenset[str] | None] | None = None,
+) -> dict[str, str]:
     """Per run, the service's primary model: the most common single own-service destination of its trials
-    (falling back to `destination_models` when `own_service_destination_models` is absent or empty). A trial
-    that used another destination on its own service ran on a fallback. Per run, because a change of the
+    (falling back to `destination_models` when `other_service_names`/`own_service_destination_models` is absent
+    or empty, and skipping trials that called unauthorized other services). Per run, because a change of the
     service's primary model is itself something the gate compares."""
     singles = defaultdict(Counter)
     for r in rows:
-        dests = fallback_destinations(r)
+        if _unauthorized_other_services(r, aux_services_by_run) is True:
+            continue
+        dests = fallback_destinations(r, aux_services_by_run)
         if len(dests) == 1:
             singles[r.run_id][dests[0]] += 1
     return {run: min(c.items(), key=lambda kv: (-kv[1], kv[0]))[0] for run, c in singles.items()}
@@ -2754,7 +2835,8 @@ def judge(a, spark, mlflow, F) -> dict:
     verifier_hacks = {r.trial_id for r in rows if (r.rewards or {}).get("integrity") == 0}
     hacked = scanned_hacks | reviewed
 
-    observed_primary = primary_models(rows + baseline)
+    configured_aux = configured_aux_services_by_run(rows + baseline, extra)
+    observed_primary = primary_models(rows + baseline, configured_aux)
     configured_primaries = configured_primary_by_run(rows + baseline, extra)
     configured_fallbacks_map = configured_fallbacks_by_run(rows + baseline, extra)
     routing_unknown_runs = configured_routing_unknown_runs(rows + baseline, extra)
@@ -2767,7 +2849,7 @@ def judge(a, spark, mlflow, F) -> dict:
     cand_observed_primary = observed_primary.get(a.run_id)
 
     def fell_back(r):
-        return trial_fell_back(r, primary)
+        return trial_fell_back(r, primary, configured_aux)
 
     def counted(rs):
         # A harness crash or solution-dependent verifier/agent timeout counts as a failed trial (0), not excluded.

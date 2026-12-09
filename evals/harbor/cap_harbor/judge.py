@@ -93,6 +93,7 @@ STRIP_KEYS = frozenset({
     "destination_model",
     "destination_models",
     "own_service_destination_models",
+    "other_service_names",
     "run_id",
     "trial",
     "trial_id",

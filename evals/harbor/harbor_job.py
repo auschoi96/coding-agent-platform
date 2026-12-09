@@ -15,7 +15,7 @@ import tempfile
 import time
 import tomllib
 import traceback
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -399,6 +399,56 @@ def write_trial_settings(developer_dir: Path, out: Path, token_command: str, mcp
             json.dumps({"availableModels": [model], "env": {"ANTHROPIC_MODEL": model}}, indent=2) + "\n"
         )
     return out
+
+
+# Auxiliary small-fast model env keys that Claude Code may call legitimately alongside the arm's primary model service
+# (hf4 commit 3). Main-tier aliases (ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_SONNET_MODEL) are intentionally
+# excluded so a Sonnet trial reaching coding_opus is never exempt from fallback detection.
+CLAUDE_AUX_MODEL_ENV_KEYS = ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL")
+
+
+def _normalize_service_name(raw: str) -> str:
+    text = str(raw).strip()
+    if "/" in text:
+        text = text.split("/", 1)[1].strip()
+    return text
+
+
+def resolve_configured_aux_services(agent: str, settings_dirs: Sequence[Path], *, own_model: str = "") -> list[str]:
+    """Harness-agnostic launch-time discovery of configured auxiliary model services (hf4 commit 3).
+
+    - Claude Code: reads the staged managed-settings JSON drop-ins in merge order (`settings_dirs`, sorted `*.json`)
+      and extracts the effective values of `CLAUDE_AUX_MODEL_ENV_KEYS` (`ANTHROPIC_DEFAULT_HAIKU_MODEL`,
+      `ANTHROPIC_SMALL_FAST_MODEL`). Never includes main-tier aliases (opus/sonnet) or the arm's own service.
+    - Codex and other harnesses: declare no auxiliary services (`[]`, recorded as `"none"` in
+      `harbor_trials.labels['configured_aux_services']`).
+    """
+    if str(agent).strip().lower() != "claude-code":
+        return []
+    merged_env: dict[str, str] = {}
+    for sdir in settings_dirs:
+        p = Path(sdir)
+        if not p.is_dir():
+            continue
+        for jf in sorted(p.glob("*.json")):
+            try:
+                doc = json.loads(jf.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            env_map = doc.get("env")
+            if isinstance(env_map, dict):
+                for k, v in env_map.items():
+                    if isinstance(k, str) and isinstance(v, str):
+                        merged_env[k] = v
+    own_svc = _normalize_service_name(own_model) if own_model else ""
+    found: set[str] = set()
+    for key in CLAUDE_AUX_MODEL_ENV_KEYS:
+        val = _normalize_service_name(merged_env.get(key, ""))
+        if val and val != own_svc:
+            found.add(val)
+    return sorted(found)
 
 
 def copy_settings(src: Path, out: Path) -> Path:
@@ -1676,6 +1726,7 @@ def main() -> int:
             cfg_primary = cfg_info.get("primary")
             cfg_fallbacks = cfg_info.get("fallbacks") or []
             cfg_lookup_ok = bool(cfg_info.get("lookup_ok"))
+            aux_services = resolve_configured_aux_services(a.agent, plan.settings_dirs, own_model=plan.arm.model)
             run_labels = {
                 **({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}),
                 **(
@@ -1686,6 +1737,7 @@ def main() -> int:
                     if cfg_lookup_ok
                     else {"configured_routing": "unknown"}
                 ),
+                "configured_aux_services": (",".join(aux_services) if aux_services else "none"),
                 **group_labels,
             } or None
             rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,

@@ -20,6 +20,7 @@ trial_usage AS (
     count_if(service_type = 'MCP_SERVICE') AS mcp_requests,
     array_sort(collect_set(CASE WHEN service_type = 'MODEL_SERVICE' THEN destination_model END)) AS destination_models,
     array_sort(collect_set(CASE WHEN service_type = 'MODEL_SERVICE' AND service_name = trial_service_name THEN destination_model END)) AS own_service_destination_models,
+    array_sort(collect_set(CASE WHEN service_type = 'MODEL_SERVICE' AND service_name IS NOT NULL AND service_name != trial_service_name THEN service_name END)) AS other_service_names,
     sum(CASE WHEN service_type = 'MODEL_SERVICE' THEN input_tokens END) AS gateway_input_tokens,
     sum(CASE WHEN service_type = 'MODEL_SERVICE' THEN output_tokens END) AS gateway_output_tokens
   FROM trial_requests
@@ -74,6 +75,7 @@ SELECT
   u.mcp_requests,
   u.destination_models,
   u.own_service_destination_models,
+  u.other_service_names,
   u.gateway_input_tokens,
   u.gateway_output_tokens,
   c.est_list_cost

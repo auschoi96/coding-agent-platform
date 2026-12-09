@@ -1473,10 +1473,11 @@ def calibration_counts_from_rows(
     if suite_path is None or suite_path.name != f"{suite_name}.yaml" or suite_path.parent.name != "suites":
         raise ValueError(f"run {run_id} ran {suites}, not suites/{suite_name}.yaml: calibrate the value suite's own run")
 
-    primary = gate.primary_models(rows)
+    aux_services = gate.configured_aux_services_by_run(rows)
+    primary = gate.primary_models(rows, aux_services)
 
     def fell_back(r: Any) -> bool:
-        return gate.trial_fell_back(r, primary)
+        return gate.trial_fell_back(r, primary, aux_services)
 
     kept = [r for r in rows if gate.is_counted_trial(r) and not fell_back(r)]
     per_task = gate.per_task(kept, frozenset(hacked))
