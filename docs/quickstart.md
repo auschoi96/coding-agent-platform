@@ -1010,7 +1010,7 @@ Export anything you want to keep first. Without MDM, have each developer remove 
 
 Work backwards through the install, in the `cap-ci` terminal from step 3. For step 2 below, also set `PGPASSWORD`, `PG_CONN_STR`,
 `TF_VAR_ci_client_secret` and `TF_VAR_environment` as in step 4. A plain destroy doesn't remove everything: Terraform protects the
-coding-agent config (it has no delete API, gap 1), the four eval tables, the command center's two feed tables, the approvals table, the app actions audit table and the assistant sessions table, and `bundles/core` protects the state project.
+coding-agent config (it has no delete API, gap 1), the ten eval tables, the command center's two feed tables, the approvals table, the app actions audit table and the assistant sessions table, and `bundles/core` protects the state project.
 
 1. **Evals and telemetry:**
    ```bash
@@ -1021,7 +1021,10 @@ coding-agent config (it has no delete API, gap 1), the four eval tables, the com
    ```bash
    terraform -chdir=infra/terraform/workspace state rm restful_resource.coding_agent_config databricks_group_member.ci_admin \
      databricks_grant.catalog_ci databricks_grant.obs_ci databricks_grant.gateway_ci databricks_grant.evals_ci \
-     databricks_sql_table.harbor_trials databricks_sql_table.harbor_gate_results databricks_sql_table.harbor_integrity databricks_sql_table.harbor_quality \
+     databricks_sql_table.harbor_trials databricks_sql_table.harbor_gate_results databricks_sql_table.harbor_gate_metric_results \
+     databricks_sql_table.harbor_integrity databricks_sql_table.harbor_quality \
+     databricks_sql_table.judge_scores databricks_sql_table.faithfulness_answers databricks_sql_table.faithfulness_item_meta \
+     databricks_sql_table.benchmark_examples databricks_sql_table.value_sample_draws \
      databricks_sql_table.ci_runs databricks_sql_table.secret_expiry databricks_sql_table.change_approvals databricks_sql_table.app_actions databricks_sql_table.assistant_sessions
    terraform -chdir=infra/terraform/workspace destroy
    ```
