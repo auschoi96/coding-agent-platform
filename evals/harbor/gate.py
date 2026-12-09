@@ -72,11 +72,14 @@ import re
 import statistics
 import time
 import tomllib
+import unicodedata
 from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from fnmatch import fnmatch
 from datetime import datetime, timedelta, timezone
 from math import ceil, comb, exp, isfinite, log
 from pathlib import Path
+from typing import Any
 
 # What the gate reads from harbor_trials that its usage view doesn't show (the view's columns were fixed when it was created).
 SIGNALS = ("variant", "labels", "mcp_servers", "initial_context_tokens", "agent_steps", "tool_calls", "tool_hallucinations",
@@ -193,6 +196,399 @@ def interval(d: list[float]) -> dict:
     t = t975(len(d) - 1)
     return {"tasks": len(d), "delta": mean, "ci_low": max(-1.0, mean - t * se), "ci_high": min(1.0, mean + t * se), "se": se,
             "mde": (t + Z_80) * se}
+
+
+# ---- Per-metric paired 95% CIs (report-only; harbor_gate_metric_results) --------------------------
+METRIC_CI_STATUSES = frozenset({
+    "ok",
+    "zero_variance_tie",
+    "single_task",
+    "no_baseline",
+    "suppressed",
+    "mixed_declaration",
+    "unsupported_range",
+    "out_of_range",
+})
+METRIC_DIRECTIONS = frozenset({"higher_is_better", "lower_is_better"})
+METRIC_UNIT_MAX_CHARS = 16
+_FORBIDDEN_UNIT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+METRIC_RESULT_COLUMNS = (
+    "run_id",
+    "gated_at",
+    "metric_name",
+    "kind",
+    "direction",
+    "range_min",
+    "range_max",
+    "unit",
+    "metric_spec_sha256",
+    "suite_digest",
+    "arm_mean",
+    "baseline_mean",
+    "delta",
+    "ci_low",
+    "ci_high",
+    "se",
+    "mde",
+    "n_tasks",
+    "cand_tasks",
+    "cand_trials",
+    "baseline_trials",
+    "k_min",
+    "ci_status",
+    "reason",
+    "baseline_run_ids",
+    "labels",
+)
+
+
+def validate_metric_unit(unit: Any) -> str | None:
+    """Validate optional metric unit: None or plain text <= 16 chars with no control/format characters.
+    Fails closed (raises ValueError) on any invalid value."""
+    if unit is None:
+        return None
+    if not isinstance(unit, str):
+        raise ValueError(f"metric unit must be a string or None, got {type(unit).__name__}")
+    if any(unicodedata.category(ch) in _FORBIDDEN_UNIT_CATEGORIES for ch in unit):
+        raise ValueError(f"metric unit {unit!r} contains control or format Unicode characters")
+    cleaned = unit.strip()
+    if not cleaned:
+        raise ValueError("metric unit must not be empty or whitespace-only (use None for unitless)")
+    if len(cleaned) > METRIC_UNIT_MAX_CHARS:
+        raise ValueError(f"metric unit {cleaned!r} exceeds {METRIC_UNIT_MAX_CHARS} characters (got {len(cleaned)})")
+    return cleaned
+
+
+def normalize_metric_declaration(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Normalize a metric declaration to canonical (kind, direction, range_min, range_max, unit).
+    V1 entries without schema v2 fields default to gating, higher_is_better, [0.0, 1.0], unit=None."""
+    entry = raw if isinstance(raw, Mapping) else {}
+    kind = entry.get("kind", "gating")
+    if not isinstance(kind, str) or not kind.strip():
+        raise ValueError(f"metric kind must be a non-empty string, got {kind!r}")
+    kind = kind.strip()
+    direction = entry.get("direction", "higher_is_better")
+    if not isinstance(direction, str) or direction not in METRIC_DIRECTIONS:
+        raise ValueError(f"metric direction must be one of {sorted(METRIC_DIRECTIONS)}, got {direction!r}")
+    if "range" in entry and entry["range"] is not None:
+        rng = entry["range"]
+        if not isinstance(rng, (list, tuple)) or len(rng) != 2:
+            raise ValueError(f"metric range must be a 2-element [min, max] list, got {rng!r}")
+        if isinstance(rng[0], bool) or isinstance(rng[1], bool):
+            raise ValueError(f"metric range bounds must be numeric, not bool: {rng!r}")
+        lo, hi = float(rng[0]), float(rng[1])
+    elif "range_min" in entry or "range_max" in entry:
+        raw_lo, raw_hi = entry.get("range_min"), entry.get("range_max")
+        if raw_lo is None or raw_hi is None or isinstance(raw_lo, bool) or isinstance(raw_hi, bool):
+            raise ValueError(f"metric range_min/range_max must both be finite numbers, got ({raw_lo!r}, {raw_hi!r})")
+        lo, hi = float(raw_lo), float(raw_hi)
+    else:
+        lo, hi = 0.0, 1.0
+    if not (isfinite(lo) and isfinite(hi) and lo < hi):
+        raise ValueError(f"metric range must satisfy finite min < max, got [{lo!r}, {hi!r}]")
+    unit = validate_metric_unit(entry.get("unit"))
+    return {
+        "kind": kind,
+        "direction": direction,
+        "range_min": lo,
+        "range_max": hi,
+        "unit": unit,
+    }
+
+
+def canonical_metric_spec_sha256(metric_name: str, spec: Mapping[str, Any]) -> str:
+    """SHA-256 of the canonical metric declaration (name, kind, direction, range, unit)."""
+    norm = normalize_metric_declaration(spec)
+    payload = json.dumps(
+        {
+            "direction": norm["direction"],
+            "kind": norm["kind"],
+            "name": metric_name,
+            "range_max": norm["range_max"],
+            "range_min": norm["range_min"],
+            "unit": norm["unit"],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _parse_metrics_json_doc(doc: Any) -> dict[str, dict[str, Any]]:
+    """Parse a tests/metrics.json v1 or v2 object into {metric_name: normalized_spec}."""
+    if not isinstance(doc, Mapping):
+        return {}
+    metrics_map = doc.get("metrics") if isinstance(doc.get("metrics"), Mapping) else doc
+    out: dict[str, dict[str, Any]] = {}
+    for name, entry in metrics_map.items():
+        if name == "schema_version" or not isinstance(name, str) or not isinstance(entry, Mapping):
+            continue
+        out[name] = normalize_metric_declaration(entry)
+    return out
+
+
+def load_suite_metric_declarations(code_dir: str | None, suite: str | None) -> dict[str, dict[str, dict[str, Any]]]:
+    """Read tests/metrics.json declarations per local task in a suite YAML under code_dir.
+    Returns {task_name: {metric_name: normalized_spec}}. Invalid declarations fail closed."""
+    if not code_dir or not suite or not str(suite).endswith(".yaml"):
+        return {}
+    import yaml
+    from cap_harbor import plain_yaml
+
+    try:
+        base = Path(code_dir).resolve()
+        evals_root = base.parent if (base.name == "harbor" and base.parent.name == "evals") else base
+        suite_path = (base / suite).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    if not _contained_in(suite_path, evals_root) or not suite_path.is_file():
+        return {}
+    try:
+        text = suite_path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return {}
+    if plain_yaml.problems(text):
+        return {}
+    try:
+        doc = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return {}
+    tasks = doc.get("tasks") if isinstance(doc, dict) else None
+    if not isinstance(tasks, list):
+        return {}
+
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for entry in tasks:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            continue
+        try:
+            task_dir = (base / entry["path"]).resolve()
+            metrics_path = (task_dir / "tests" / "metrics.json").resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if not _contained_in(task_dir, evals_root) or not _contained_in(metrics_path, evals_root):
+            continue
+        if not metrics_path.is_file():
+            continue
+        name = task_dir.name
+        toml_path = (task_dir / "task.toml").resolve()
+        if _contained_in(toml_path, evals_root) and toml_path.is_file():
+            try:
+                parsed_toml = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+                task_tbl = parsed_toml.get("task") if isinstance(parsed_toml.get("task"), dict) else {}
+                raw_name = task_tbl.get("name")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    name = raw_name.strip()
+            except (OSError, ValueError):
+                pass
+        raw_doc = json.loads(metrics_path.read_text(encoding="utf-8"))
+        parsed_metrics = _parse_metrics_json_doc(raw_doc)
+        if parsed_metrics:
+            out[name] = parsed_metrics
+    return out
+
+
+def _trial_attr(row: Any, key: str, default: Any = None) -> Any:
+    if isinstance(row, Mapping):
+        return row.get(key, default)
+    return getattr(row, key, default)
+
+
+def compute_metric_ci_rows(
+    *,
+    run_id: str,
+    gated_at: datetime,
+    suite_digest: str | None,
+    cand_rows: Sequence[Any],
+    base_rows: Sequence[Any],
+    canaries: set[str] | frozenset[str] = frozenset(),
+    baseline_run_ids: Sequence[str] = (),
+    declarations: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
+    suppressed_reason: str | None = None,
+    labels: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Compute one report-only row per metric.<name> present in counted non-canary candidate or baseline trials.
+
+    Strict counting rule: a trial counts for metric.<name> ONLY if its rewards map contains key
+    'metric.<name>' with a non-None value (missing keys are excluded, never treated as 0).
+    Reuses interval() verbatim for range [0, 1] only; never applies AM-GM to continuous ties;
+    always writes a row for every metric discovered (never omits)."""
+    cand_filtered = [r for r in cand_rows if _trial_attr(r, "task_name") not in canaries]
+    base_filtered = [r for r in base_rows if _trial_attr(r, "task_name") not in canaries]
+
+    metric_names: set[str] = set()
+    for r in (*cand_filtered, *base_filtered):
+        rewards = _trial_attr(r, "rewards")
+        if isinstance(rewards, Mapping):
+            for k, v in rewards.items():
+                if isinstance(k, str) and k.startswith("metric.") and v is not None:
+                    bare = k.removeprefix("metric.")
+                    if bare:
+                        metric_names.add(bare)
+
+    if not metric_names:
+        return []
+
+    row_labels = {str(k): str(v) for k, v in (labels or {}).items() if v is not None}
+    base_ids_list = list(baseline_run_ids)
+    out: list[dict[str, Any]] = []
+
+    for metric_name in sorted(metric_names):
+        reward_key = f"metric.{metric_name}"
+        cand_by_task: dict[str, list[float]] = defaultdict(list)
+        base_by_task: dict[str, list[float]] = defaultdict(list)
+
+        for r in cand_filtered:
+            rewards = _trial_attr(r, "rewards")
+            if isinstance(rewards, Mapping) and reward_key in rewards and rewards[reward_key] is not None:
+                cand_by_task[str(_trial_attr(r, "task_name"))].append(float(rewards[reward_key]))
+        for r in base_filtered:
+            rewards = _trial_attr(r, "rewards")
+            if isinstance(rewards, Mapping) and reward_key in rewards and rewards[reward_key] is not None:
+                base_by_task[str(_trial_attr(r, "task_name"))].append(float(rewards[reward_key]))
+
+        cand_tasks = len(cand_by_task)
+        cand_trials = sum(len(vs) for vs in cand_by_task.values())
+        baseline_trials = sum(len(vs) for vs in base_by_task.values())
+        shared_tasks = sorted(set(cand_by_task) & set(base_by_task))
+        n_tasks = len(shared_tasks)
+        if shared_tasks:
+            k_min: int | None = min(min(len(cand_by_task[t]), len(base_by_task[t])) for t in shared_tasks)
+        elif cand_by_task:
+            k_min = min(len(vs) for vs in cand_by_task.values())
+        else:
+            k_min = None
+
+        contributing_tasks = sorted(set(cand_by_task) | set(base_by_task))
+        resolved_specs: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for task in contributing_tasks:
+            raw_decl = (declarations or {}).get(task, {}).get(metric_name)
+            norm = normalize_metric_declaration(raw_decl)
+            sig = (norm["kind"], norm["direction"], norm["range_min"], norm["range_max"], norm["unit"])
+            resolved_specs[sig] = norm
+
+        mixed = len(resolved_specs) > 1
+        if mixed:
+            kind = direction = range_min = range_max = unit = spec_sha = None
+        else:
+            spec = next(iter(resolved_specs.values()))
+            kind = spec["kind"]
+            direction = spec["direction"]
+            range_min = spec["range_min"]
+            range_max = spec["range_max"]
+            unit = spec["unit"]
+            spec_sha = canonical_metric_spec_sha256(metric_name, spec)
+
+        arm_mean: float | None = None
+        baseline_mean: float | None = None
+        delta: float | None = None
+        ci_low: float | None = None
+        ci_high: float | None = None
+        se: float | None = None
+        mde: float | None = None
+        reason: str | None = None
+
+        if suppressed_reason is not None:
+            ci_status = "suppressed"
+            reason = suppressed_reason
+        elif mixed:
+            ci_status = "mixed_declaration"
+            reason = "contributing tasks disagree on metric declaration"
+        else:
+            assert range_min is not None and range_max is not None
+            all_values = [v for vs in (*cand_by_task.values(), *base_by_task.values()) for v in vs]
+            if any((not isfinite(v)) or v < range_min - 1e-12 or v > range_max + 1e-12 for v in all_values):
+                ci_status = "out_of_range"
+                reason = f"value outside declared range [{range_min:g}, {range_max:g}]"
+            elif not (abs(range_min - 0.0) <= 1e-12 and abs(range_max - 1.0) <= 1e-12):
+                ci_status = "unsupported_range"
+                reason = f"range [{range_min:g}, {range_max:g}] is not [0, 1]"
+            elif n_tasks == 0:
+                ci_status = "no_baseline"
+                reason = "no shared baseline tasks for metric"
+                if cand_by_task:
+                    arm_mean = statistics.fmean(statistics.fmean(cand_by_task[t]) for t in sorted(cand_by_task))
+            elif n_tasks == 1:
+                t0 = shared_tasks[0]
+                arm_mean = statistics.fmean(cand_by_task[t0])
+                baseline_mean = statistics.fmean(base_by_task[t0])
+                delta = arm_mean - baseline_mean
+                ci_status = "single_task"
+                reason = "only 1 shared task; paired t-interval requires >= 2"
+            else:
+                arm_means = [statistics.fmean(cand_by_task[t]) for t in shared_tasks]
+                base_means = [statistics.fmean(base_by_task[t]) for t in shared_tasks]
+                diffs = [c - b for c, b in zip(arm_means, base_means)]
+                stats = interval(diffs)
+                arm_mean = statistics.fmean(arm_means)
+                baseline_mean = statistics.fmean(base_means)
+                delta = stats["delta"]
+                se = stats["se"]
+                mde = stats["mde"]
+                if se <= 1e-15:
+                    ci_status = "zero_variance_tie"
+                    reason = "zero variance across paired task differences"
+                else:
+                    ci_status = "ok"
+                    ci_low = stats["ci_low"]
+                    ci_high = stats["ci_high"]
+
+        out.append({
+            "run_id": run_id,
+            "gated_at": gated_at,
+            "metric_name": metric_name,
+            "kind": kind,
+            "direction": direction,
+            "range_min": range_min,
+            "range_max": range_max,
+            "unit": unit,
+            "metric_spec_sha256": spec_sha,
+            "suite_digest": suite_digest,
+            "arm_mean": arm_mean,
+            "baseline_mean": baseline_mean,
+            "delta": delta,
+            "ci_low": ci_low,
+            "ci_high": ci_high,
+            "se": se,
+            "mde": mde,
+            "n_tasks": n_tasks,
+            "cand_tasks": cand_tasks,
+            "cand_trials": cand_trials,
+            "baseline_trials": baseline_trials,
+            "k_min": k_min,
+            "ci_status": ci_status,
+            "reason": reason,
+            "baseline_run_ids": base_ids_list,
+            "labels": dict(row_labels),
+        })
+    return out
+
+
+def write_metric_ci_rows(spark: Any, table: str, rows: Sequence[Mapping[str, Any]]) -> int:
+    """Validate and append per-metric CI rows to cap_evals.harbor_gate_metric_results.
+    Fails closed on unknown columns, invalid ci_status, or invalid unit."""
+    if not rows:
+        return 0
+    allowed_cols = set(METRIC_RESULT_COLUMNS)
+    for r in rows:
+        unknown = set(r) - allowed_cols
+        if unknown:
+            raise ValueError(f"unknown column(s) for {table}: {sorted(unknown)}")
+        status = r.get("ci_status")
+        if status not in METRIC_CI_STATUSES:
+            raise ValueError(f"invalid ci_status {status!r} for {table}")
+        validate_metric_unit(r.get("unit"))
+    schema = spark.table(table).schema
+    field_names = schema.fieldNames()
+    row_keys = set().union(*(r.keys() for r in rows))
+    if missing := row_keys - set(field_names):
+        raise RuntimeError(
+            f"{table} has no column for {sorted(missing)}; add it in infra/terraform/workspace/eval_results.tf first"
+        )
+    tuples = [tuple(r.get(name) for name in field_names) for r in rows]
+    spark.createDataFrame(tuples, schema).write.mode("append").saveAsTable(table)
+    return len(tuples)
 
 
 def anchor_fail_threshold(
@@ -2493,6 +2889,8 @@ def main() -> None:
     p.add_argument("--trials-table", required=True, help="cap_evals.harbor_trials")
     p.add_argument("--usage-view", required=True, help="cap_evals.harbor_trial_usage")
     p.add_argument("--results-table", help="cap_evals.harbor_gate_results (required unless --print-only)")
+    p.add_argument("--metric-results-table", default="",
+                   help="cap_evals.harbor_gate_metric_results (optional; appends report-only per-metric CIs after --results-table succeeds)")
     p.add_argument("--print-only", action="store_true",
                    help="Compute and print the verdict and its report, and write nothing (no MLflow tags or metrics, no results row): for "
                         "re-gating a recorded run, whose own verdict stays as it was")
@@ -3341,6 +3739,37 @@ def judge(a, spark, mlflow, F) -> dict:
         by_cause[cause] += 1
     report["excluded_by_cause"] = dict(by_cause)
 
+    gated_at = datetime.now(timezone.utc)
+    suppressed_reason = (
+        "canary" if canary_passed
+        else "hack" if (metrics.get("gate/hack_trials") or 0) > 0
+        else "incomplete" if verdict == "incomplete"
+        else None
+    )
+    metric_row_labels = {}
+    if "card.arm" in arm_labels:
+        metric_row_labels["arm"] = arm_labels["card.arm"]
+    if "card.comparison" in arm_labels:
+        metric_row_labels["comparison"] = arm_labels["card.comparison"]
+    metric_declarations = load_suite_metric_declarations(a.code_dir, rows[0].suite)
+    clean_base_rows = [
+        r for r in counted(baseline)
+        if r.trial_id not in hacked and (r.rewards or {}).get("integrity") != 0
+    ]
+    metric_ci_rows = compute_metric_ci_rows(
+        run_id=a.run_id,
+        gated_at=gated_at,
+        suite_digest=report["slot"].get("suite_digest"),
+        cand_rows=counted(rows),
+        base_rows=clean_base_rows,
+        canaries=canaries,
+        baseline_run_ids=baseline_ids,
+        declarations=metric_declarations,
+        suppressed_reason=suppressed_reason,
+        labels=metric_row_labels,
+    )
+    report["metric_cis"] = metric_ci_rows
+
     if a.print_only:
         print(json.dumps(report, indent=2, default=str))
         print(f"print-only: {a.run_id} would read {verdict}; nothing written")
@@ -3363,7 +3792,7 @@ def judge(a, spark, mlflow, F) -> dict:
         else None
     )
     row.update({
-        "run_id": a.run_id, "gated_at": datetime.now(timezone.utc), "trigger": a.trigger or None, "mlflow_run_id": logged[0].info.run_id,
+        "run_id": a.run_id, "gated_at": gated_at, "trigger": a.trigger or None, "mlflow_run_id": logged[0].info.run_id,
         "suite": rows[0].suite, **report["slot"], "primary_model": primary.get(a.run_id), "verdict": verdict, "reasons": reasons,
         "baseline_run_ids": baseline_ids, "stable_tasks_broken": stable_broken, "k": k if cand else None, "pass_hat_k": metrics.get(f"gate/pass_hat_{k}"),
         "change_ref": a.change_ref or None, "work_types": json.dumps(work_types_payload) if work_types_payload else None,
@@ -3374,6 +3803,9 @@ def judge(a, spark, mlflow, F) -> dict:
     if missing := set(row) - set(schema.fieldNames()):
         raise RuntimeError(f"{a.results_table} has no column for {sorted(missing)}; add it in infra/terraform/workspace/eval_results.tf first")
     spark.createDataFrame([tuple(row.get(name) for name in schema.fieldNames())], schema).write.mode("append").saveAsTable(a.results_table)
+    metric_table = getattr(a, "metric_results_table", "")
+    if metric_table and metric_ci_rows:
+        write_metric_ci_rows(spark, metric_table, metric_ci_rows)
     return report
 
 
