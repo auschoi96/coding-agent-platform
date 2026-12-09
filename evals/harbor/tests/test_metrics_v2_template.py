@@ -663,6 +663,12 @@ def test_verify_sh_and_benchmark_metrics_v2_parser_parity_corpus():
     ns: dict = {}
     exec(compile(parser_src, str(VERIFY_SH), "exec"), ns)
     verify_parse = ns["_parse_metrics"]
+    # Direct constant parity (kills V6: adding an extra key to verify.sh's V2_ENTRY_KEYS alone).
+    assert ns["V2_ENTRY_KEYS"] == benchmark_metrics._V2_ENTRY_KEYS
+    assert ns["VALID_KINDS"] == benchmark_metrics.VALID_METRIC_KINDS
+    assert ns["VALID_DIRS"] == benchmark_metrics.VALID_METRIC_DIRECTIONS
+    assert ns["VALID_SOURCES"] == benchmark_metrics.VALID_METRIC_SOURCES
+    assert ns["VALID_PROVENANCES"] == benchmark_metrics.VALID_COLLECTOR_PROVENANCES
 
     corpus: list[tuple[str, object, bool]] = [
         # --- VALID ---
@@ -748,6 +754,19 @@ def test_collector_provenance_marker_and_gating_collector_refusal():
         ])
     with pytest.raises(ValueError, match="kind='gating' with source='collector' is refused"):
         benchmark_metrics.normalize_metric_declaration({"kind": "gating", "source": "collector"})
+    # Direct normalize_metric_declaration provenance checks (kills V15)
+    with pytest.raises(ValueError, match="metric provenance must be one of"):
+        benchmark_metrics.normalize_metric_declaration(
+            {"kind": "continuous", "source": "collector", "provenance": "forged-source"}
+        )
+    with pytest.raises(ValueError, match="metric provenance must be one of"):
+        benchmark_metrics.normalize_metric_declaration(
+            {"kind": "side", "source": "collector", "provenance": 123}
+        )
+    with pytest.raises(ValueError, match="metric provenance is only supported for source='collector'"):
+        benchmark_metrics.normalize_metric_declaration(
+            {"kind": "gating", "source": "tests", "provenance": "in-container"}
+        )
 
     norm_c = benchmark_metrics.normalize_metric_declaration({"kind": "continuous", "source": "collector", "range": [0, 50], "unit": "ms"})
     assert norm_c["provenance"] == "in-container"
