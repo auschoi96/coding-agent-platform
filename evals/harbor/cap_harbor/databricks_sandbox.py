@@ -78,6 +78,30 @@ _CODEX_CONFIG = f"{_CODEX_ETC_DIR}/config.toml"
 _CODEX_MANAGED_CONFIG = f"{_CODEX_ETC_DIR}/managed_config.toml"
 _CODEX_REQUIREMENTS = f"{_CODEX_ETC_DIR}/requirements.toml"
 _CODEX_MODEL_CATALOG = f"{_CODEX_ETC_DIR}/model-catalog.json"
+# Transient Ubuntu mirror-sync failures during Dockerfile RUN apt-get replay (exit 100 only).
+_APT_RETRY_BACKOFFS_SEC: tuple[int, ...] = (5, 15)
+_APT_TRANSIENT_MARKERS: tuple[str, ...] = (
+    "mirror sync in progress",
+    "hash sum mismatch",
+    "file has unexpected size",
+)
+_APT_GET_STEP_RE = re.compile(r"(?:^|[\s;&|()])(?:/usr/bin/)?apt-get(?=\s)")
+_APT_RETRIES_OPT = "-o Acquire::Retries=5"
+_APT_RETRIES_WRAPPER = f'apt-get() {{ command apt-get {_APT_RETRIES_OPT} "$@"; }}\n'
+_APT_CLEAR_PARTIALS = "rm -rf /var/lib/apt/lists/partial/* 2>/dev/null || true\n"
+
+
+def _is_apt_get_step(command: str) -> bool:
+    return bool(_APT_GET_STEP_RE.search(command))
+
+
+def _is_transient_apt_failure(command: str, result: ExecResult) -> bool:
+    if not _is_apt_get_step(command) or result.return_code != 100:
+        return False
+    combined = f"{result.stderr or ''}\n{result.stdout or ''}".lower()
+    return any(marker in combined for marker in _APT_TRANSIENT_MARKERS)
+
+
 # Prints the Sandbox's own token: the platform writes its creator's credential there, a 1-hour token it rewrites about every 30
 # minutes, on default and custom images alike (docs/evidence/m16-spikes.md, S3 and S4).
 SANDBOX_TOKEN_COMMAND = "sed -nE 's/^[[:space:]]*token[[:space:]]*=[[:space:]]*//p' /run/lakebox/databrickscfg | head -1"
@@ -570,15 +594,35 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         self._image_env = dict(plan.env)
         for step in plan.steps:
             if isinstance(step, RunStep):
-                result = await self.exec(step.command, cwd=step.workdir, env=step.env, user=step.user or "root")
-                if result.return_code != 0:
-                    raise SandboxBuildFailedError(
-                        f"Dockerfile RUN failed ({result.return_code}): {step.command[:200]}\n"
-                        f"{(result.stderr or result.stdout or '')[-2000:]}"
-                    )
+                await self._replay_run(step)
             elif isinstance(step, CopyStep):
                 await self._replay_copy(step)
         self._workdir = plan.workdir if plan.workdir != "/" else None
+
+    async def _replay_run(self, step: RunStep) -> None:
+        is_apt = _is_apt_get_step(step.command)
+        max_attempts = 1 + len(_APT_RETRY_BACKOFFS_SEC) if is_apt else 1
+        user = step.user or "root"
+        for attempt in range(1, max_attempts + 1):
+            cmd = step.command
+            if is_apt:
+                prefix = _APT_CLEAR_PARTIALS if attempt > 1 else ""
+                cmd = f"{prefix}{_APT_RETRIES_WRAPPER}{step.command}"
+            result = await self.exec(cmd, cwd=step.workdir, env=step.env, user=user)
+            if result.return_code == 0:
+                return
+            if attempt < max_attempts and _is_transient_apt_failure(step.command, result):
+                delay = _APT_RETRY_BACKOFFS_SEC[attempt - 1]
+                self.logger.warning(
+                    "Transient apt-get failure during Dockerfile replay "
+                    f"(attempt {attempt}/{max_attempts}, exit {result.return_code}); retrying in {delay}s"
+                )
+                await asyncio.sleep(delay)
+                continue
+            raise SandboxBuildFailedError(
+                f"Dockerfile RUN failed ({result.return_code}): {step.command[:200]}\n"
+                f"{(result.stderr or result.stdout or '')[-2000:]}"
+            )
 
     async def _replay_copy(self, step: CopyStep) -> None:
         context = self.environment_dir.resolve()
