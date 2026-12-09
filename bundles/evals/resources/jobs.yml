@@ -355,7 +355,8 @@ resources:
           environment_key: quality
           max_retries: 0
           disable_auto_optimization: true
-          timeout_seconds: 1800
+          # Scans trials sequentially (about 12.4 s/trial: 742 s for 60 trials in the 2-arm pilot); a 3-arm, 240-trial run projects to ~2970 s.
+          timeout_seconds: 5400
           python_wheel_task:
             package_name: cap_kit_evals
             entry_point: run
@@ -377,8 +378,9 @@ resources:
           environment_key: mlflow
           max_retries: 0
           disable_auto_optimization: true
-          # It waits up to 45 minutes after the last trial for the gateway usage rows.
-          timeout_seconds: 3600
+          # Waits up to 45 minutes after the last trial for the gateway usage rows; the 2-arm, 60-trial pilot took 1105 s, and a 3-arm,
+          # 240-trial run projects to 1650 to 4400 s (scaling between per-arm and per-trial).
+          timeout_seconds: 7200
           python_wheel_task:
             package_name: cap_kit_evals
             entry_point: run
