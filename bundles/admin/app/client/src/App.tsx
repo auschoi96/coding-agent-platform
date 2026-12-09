@@ -46,6 +46,7 @@ import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { GuidedTour } from '@/components/GuidedTour';
 import { HubTabs } from '@/components/HubTabs';
 import { KitProvider } from '@/components/KitProvider';
+import { StaleBuildBanner } from '@/components/StaleBuildBanner';
 import { Failed, Loading } from '@/components/ui';
 import { AssistantAvailabilityProvider } from '@/lib/assistant-availability';
 import { shouldToggleAssistantShortcut } from '@/lib/assistant';
@@ -374,22 +375,25 @@ const router = createBrowserRouter([
 
 export default function App() {
   return (
-    <KitProvider
-      fallback={({ data, error }) => (
-        <div className="max-w-xl mx-auto mt-16 px-4">
-          {error ? (
-            <Failed error={error} />
-          ) : data ? (
-            <Failed error="The app has no catalog configured (CAP_CATALOG); redeploy bundles/admin." />
-          ) : (
-            <Loading />
-          )}
-        </div>
-      )}
-    >
-      <AssistantAvailabilityProvider>
-        <RouterProvider router={router} />
-      </AssistantAvailabilityProvider>
-    </KitProvider>
+    <>
+      <StaleBuildBanner />
+      <KitProvider
+        fallback={({ data, error }) => (
+          <div className="max-w-xl mx-auto mt-16 px-4">
+            {error ? (
+              <Failed error={error} />
+            ) : data ? (
+              <Failed error="The app has no catalog configured (CAP_CATALOG); redeploy bundles/admin." />
+            ) : (
+              <Loading />
+            )}
+          </div>
+        )}
+      >
+        <AssistantAvailabilityProvider>
+          <RouterProvider router={router} />
+        </AssistantAvailabilityProvider>
+      </KitProvider>
+    </>
   );
 }
