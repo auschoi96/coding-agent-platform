@@ -325,6 +325,9 @@ export interface ValidatedAdoptInput {
   coversSkills?: string[];
   coversMcpServers?: string[];
   coversHarnesses?: string[];
+  overwriteTask?: boolean;
+  valueExportPath?: string;
+  valuePlanPath?: string;
 }
 
 export interface ValidatedPromoteInput {
@@ -505,6 +508,47 @@ export interface PreparedRollbackPartDraft {
   summary: string;
 }
 
+const VALUE_INPUT_PATH_RE = /^\/Volumes\/[A-Za-z0-9_]+\/cap_evals\/benchmark_sessions\/.+$/;
+const VALUE_INPUT_EXT_RE = /\.(json|yaml|yml)$/i;
+
+function validateOptionalValueInputPath(
+  raw: unknown,
+  label: string
+): { ok: true; value: string | undefined } | { ok: false; error: string; nextAction: string } {
+  if (raw === undefined || raw === null || raw === '') return { ok: true, value: undefined };
+  if (typeof raw !== 'string') {
+    return {
+      ok: false,
+      error: `${label} must be an absolute volume path string`,
+      nextAction: `Provide a .json or .yaml file path under /Volumes/<catalog>/cap_evals/benchmark_sessions/.`,
+    };
+  }
+  const text = raw.trim();
+  if (!text) return { ok: true, value: undefined };
+  if (findForbiddenUnicodeChar(text) !== null || text.includes('\\') || text.split('/').includes('..')) {
+    return {
+      ok: false,
+      error: `${label} contains forbidden characters or path traversal`,
+      nextAction: `Use a clean absolute path under /Volumes/<catalog>/cap_evals/benchmark_sessions/ without '..'.`,
+    };
+  }
+  if (!VALUE_INPUT_PATH_RE.test(text)) {
+    return {
+      ok: false,
+      error: `${label} must be an absolute path under /Volumes/<catalog>/cap_evals/benchmark_sessions/`,
+      nextAction: `Pass the path under /Volumes/<catalog>/cap_evals/benchmark_sessions/ produced by cap-session-review / cap-plan-suite.`,
+    };
+  }
+  if (!VALUE_INPUT_EXT_RE.test(text)) {
+    return {
+      ok: false,
+      error: `${label} must be a .json or .yaml file`,
+      nextAction: `Point ${label} at a .json, .yaml, or .yml file.`,
+    };
+  }
+  return { ok: true, value: text };
+}
+
 export function validateAdoptInput(body: Json): DraftValidationResult<ValidatedAdoptInput> {
   const changeIdErr = validateChangeIdField(body.changeId);
   if (changeIdErr) {
@@ -615,6 +659,37 @@ export function validateAdoptInput(body: Json): DraftValidationResult<ValidatedA
     };
   }
 
+  const rawOverwrite = body.overwriteTask !== undefined ? body.overwriteTask : body.overwrite_task;
+  let overwriteTask: boolean | undefined;
+  if (rawOverwrite !== undefined && rawOverwrite !== null) {
+    if (typeof rawOverwrite !== 'boolean') {
+      return {
+        ok: false,
+        error: 'overwriteTask must be a boolean',
+        nextAction: 'Pass true or false for overwriteTask.',
+      };
+    }
+    overwriteTask = rawOverwrite;
+  }
+
+  const exportRes = validateOptionalValueInputPath(
+    body.valueExportPath !== undefined ? body.valueExportPath : body.value_export_path,
+    'valueExportPath'
+  );
+  if (!exportRes.ok) return exportRes;
+  const planRes = validateOptionalValueInputPath(
+    body.valuePlanPath !== undefined ? body.valuePlanPath : body.value_plan_path,
+    'valuePlanPath'
+  );
+  if (!planRes.ok) return planRes;
+  if (Boolean(exportRes.value) !== Boolean(planRes.value)) {
+    return {
+      ok: false,
+      error: 'valueExportPath and valuePlanPath must be given together: a value suite needs both',
+      nextAction: 'Provide both valueExportPath and valuePlanPath, or omit both.',
+    };
+  }
+
   return {
     ok: true,
     value: {
@@ -630,6 +705,9 @@ export function validateAdoptInput(body: Json): DraftValidationResult<ValidatedA
       ...(skillsRes.value.length > 0 ? { coversSkills: skillsRes.value } : {}),
       ...(mcpsRes.value.length > 0 ? { coversMcpServers: mcpsRes.value } : {}),
       ...(harnessesRes.value.length > 0 ? { coversHarnesses: harnessesRes.value } : {}),
+      ...(overwriteTask !== undefined ? { overwriteTask } : {}),
+      ...(exportRes.value ? { valueExportPath: exportRes.value } : {}),
+      ...(planRes.value ? { valuePlanPath: planRes.value } : {}),
     },
   };
 }
@@ -4906,6 +4984,22 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
         })
       : null;
 
+    const sessionsPrefix = `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/`;
+    if (v.valueExportPath && !v.valueExportPath.startsWith(sessionsPrefix)) {
+      throw new DraftRefused(
+        `valueExportPath must lie under ${sessionsPrefix}`,
+        400,
+        `Use a value export file under ${sessionsPrefix}.`
+      );
+    }
+    if (v.valuePlanPath && !v.valuePlanPath.startsWith(sessionsPrefix)) {
+      throw new DraftRefused(
+        `valuePlanPath must lie under ${sessionsPrefix}`,
+        400,
+        `Use a value plan file under ${sessionsPrefix}.`
+      );
+    }
+
     const jobId = await findDraftJobId();
     const started = await launchDraftJob(jobId, {
       action: 'adopt',
@@ -4922,6 +5016,9 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
       note: v.note,
       by: me,
       ...(adoptEditsJson ? { edits_json: adoptEditsJson } : {}),
+      ...(v.overwriteTask ? { overwrite_task: 'true' } : {}),
+      ...(v.valueExportPath ? { value_export_path: v.valueExportPath } : {}),
+      ...(v.valuePlanPath ? { value_plan_path: v.valuePlanPath } : {}),
     });
 
     return {

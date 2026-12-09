@@ -2,6 +2,9 @@
 // Covers all 3 routes: CSRF/Content-Type, strict OBO gating (zero SP fallback), path-traversal guards on every
 // path-forming parameter, forced OBO `by` identity, Job lookup (0 / >1 -> 409), GET /runs/:run job scoping (404),
 // step=draft & step=refused log parsing, and v0 (inputsDigest: null -> "") vs applied inputsDigest.
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Application, Request, Response } from 'express';
 
@@ -38,6 +41,7 @@ import {
   prepareSetHarnessSettingsDraft,
   prepareSetModelServiceUsersDraft,
   registerDraftRoutes,
+  validateAdoptInput,
   validateEditEvalSuiteDraftInput,
   validateEditPricesDraftInput,
   verifyPrincipalsExistScim,
@@ -2858,5 +2862,177 @@ describe('Ext 1 v3 draft preparers: pilot_model_service_users bidirectional & li
     });
     expect(ok.changeId).toBe('e13-valid-native');
     expect(ok.diffLines[0].path).toBe('enabled_agents[CODING_AGENT_CLAUDE_CODE].config.agent_native_config');
+  });
+
+  it('Seam-Audit P2 #5: POST /api/cc/draft/adopt validates and forwards overwrite_task, value_export_path, and value_plan_path to cap-draft-change & Python draft_change parser', async () => {
+    const baseBody = {
+      changeId: 'adopt-value-task-1',
+      primaryExampleId: 'ex-fold-1',
+      genId: 'gen-fold-1',
+      taskRepo: 'custom',
+      taskSlug: 'fold-check',
+      suiteName: 'struct-value',
+      workType: 'general',
+      margin: '0.10',
+      note: 'Re-adopt with value export and plan',
+    };
+
+    // 1. Validation rules mirror draft_change.py fail-closed
+    expect(validateAdoptInput({ ...baseBody, overwriteTask: 'true' }).ok).toBe(false);
+    expect(
+      validateAdoptInput({
+        ...baseBody,
+        valueExportPath: '/Volumes/example_cat/cap_evals/benchmark_sessions/value_export.json',
+      }).ok
+    ).toBe(false);
+    expect(
+      validateAdoptInput({
+        ...baseBody,
+        valuePlanPath: '/Volumes/example_cat/cap_evals/benchmark_sessions/value_plan.yaml',
+      }).ok
+    ).toBe(false);
+    expect(
+      validateAdoptInput({
+        ...baseBody,
+        valueExportPath: '/Volumes/example_cat/cap_evals/benchmark_sessions/../other/export.json',
+        valuePlanPath: '/Volumes/example_cat/cap_evals/benchmark_sessions/plan.yaml',
+      }).ok
+    ).toBe(false);
+    expect(
+      validateAdoptInput({
+        ...baseBody,
+        valueExportPath: '/Volumes/example_cat/cap_evals/benchmark_sessions/export.txt',
+        valuePlanPath: '/Volumes/example_cat/cap_evals/benchmark_sessions/plan.yaml',
+      }).ok
+    ).toBe(false);
+
+    // 2. Real POST /api/cc/draft/adopt route wiring
+    const runNowPayloads: Array<Record<string, string>> = [];
+    const installJsonB64 = Buffer.from(
+      JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: 'b'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+
+    apiMock.mockImplementation((req) => {
+      if (req.path === '/api/2.0/sql/statements') {
+        const stmt = (req.payload as { statement?: string } | undefined)?.statement ?? '';
+        if (stmt === 'SELECT current_user()') {
+          return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [['alice@example.com']] } });
+        }
+        return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [['1']] } });
+      }
+      if (req.path === '/api/2.0/workspace/export') {
+        return Promise.resolve({ content: installJsonB64 });
+      }
+      if (req.path === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 404, settings: { name: DRAFT_JOB_NAME } }] });
+      }
+      if (req.path === '/api/2.2/jobs/run-now') {
+        const jp = (req.payload as { job_parameters?: Record<string, string> } | undefined)?.job_parameters ?? {};
+        runNowPayloads.push(jp);
+        return Promise.resolve({ run_id: 9091 });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${req.path}`));
+    });
+
+    const { invoke } = makeApp();
+    const invokeAdopt = (body: Record<string, unknown>) =>
+      invoke('POST', '/api/cc/draft/adopt', {
+        headers: { 'content-type': 'application/json', 'x-cc-action': 'draft-adopt' },
+        body,
+      });
+
+    // Wrong-catalog paths (either export OR plan independently) refused at route level (400) before Jobs API
+    const exportPath = `/Volumes/${ENV.catalog}/cap_evals/benchmark_sessions/runs/value_export.json`;
+    const planPath = `/Volumes/${ENV.catalog}/cap_evals/benchmark_sessions/runs/value_plan.yaml`;
+    const wrongCatExport = await invokeAdopt({
+      ...baseBody,
+      valueExportPath: '/Volumes/other_cat/cap_evals/benchmark_sessions/export.json',
+      valuePlanPath: planPath,
+    });
+    expect(wrongCatExport.status).toBe(400);
+    const wrongCatPlan = await invokeAdopt({
+      ...baseBody,
+      valueExportPath: exportPath,
+      valuePlanPath: '/Volumes/other_cat/cap_evals/benchmark_sessions/plan.yaml',
+    });
+    expect(wrongCatPlan.status).toBe(400);
+    expect(runNowPayloads).toHaveLength(0);
+
+    // Valid overwriteTask=true + valueExportPath + valuePlanPath forwarded cleanly
+    const ok = await invokeAdopt({
+      ...baseBody,
+      overwriteTask: true,
+      valueExportPath: exportPath,
+      valuePlanPath: planPath,
+    });
+    expect(ok.status).toBe(202);
+    expect(runNowPayloads).toHaveLength(1);
+    expect(runNowPayloads[0]).toMatchObject({
+      action: 'adopt',
+      overwrite_task: 'true',
+      value_export_path: exportPath,
+      value_plan_path: planPath,
+    });
+
+    // overwriteTask=false omits overwrite_task (draft_change._parse_overwrite_task accepts ONLY '' or 'true')
+    const okNoOverwrite = await invokeAdopt({ ...baseBody, overwriteTask: false });
+    expect(okNoOverwrite.status).toBe(202);
+    expect(runNowPayloads).toHaveLength(2);
+    expect('overwrite_task' in runNowPayloads[1]).toBe(false);
+
+    // 3. Real Python draft_change.py parser contract check
+    const repoRoot = path.resolve(__dirname, '../../../..');
+    const pyCandidates = [
+      process.env.CAP_HARBOR_PYTHON?.trim(),
+      process.env.HOME ? path.join(process.env.HOME, '.cap-dev/.venv-evals-v026/bin/python') : undefined,
+      '/Library/Frameworks/Python.framework/Versions/3.13/bin/python3',
+      '/opt/anaconda3/bin/python',
+    ].filter((p): p is string => Boolean(p) && fs.existsSync(p!));
+    const pyBin = pyCandidates[0] ?? 'python3';
+    const pyOut = execFileSync(
+      pyBin,
+      [
+        '-c',
+        `import json, sys
+from cap_harbor import draft_change
+jp = json.loads(sys.argv[1])
+args = draft_change.build_parser().parse_args([
+    "--env", "prod",
+    "--releases-volume", "/r",
+    "--inputs-volume", "/i",
+    "--changes-volume", "/c",
+    "--sessions-volume", "/s",
+    "--action", jp["action"],
+    "--change-id", jp["change_id"],
+    "--base-release", jp["base_release"],
+    "--installed-digest", jp["installed_digest"],
+    "--primary-example-id", jp["primary_example_id"],
+    "--gen-id", jp["gen_id"],
+    "--task-repo", jp["task_repo"],
+    "--task-slug", jp["task_slug"],
+    "--suite-name", jp["suite_name"],
+    "--work-type", jp["work_type"],
+    "--margin", jp["margin"],
+    "--note", jp["note"],
+    "--by", jp["by"],
+    "--overwrite-task", jp.get("overwrite_task", ""),
+    "--value-export-path", jp.get("value_export_path", ""),
+    "--value-plan-path", jp.get("value_plan_path", ""),
+])
+print(json.dumps({
+    "overwrite_bool": draft_change._parse_overwrite_task(args.overwrite_task),
+    "value_export_path": args.value_export_path,
+    "value_plan_path": args.value_plan_path,
+}))`,
+        JSON.stringify(runNowPayloads[0]),
+      ],
+      { env: { ...process.env, PYTHONPATH: path.join(repoRoot, 'evals/harbor') }, encoding: 'utf8' }
+    );
+    expect(JSON.parse(pyOut.trim())).toEqual({
+      overwrite_bool: true,
+      value_export_path: exportPath,
+      value_plan_path: planPath,
+    });
   });
 });
