@@ -593,6 +593,7 @@ def put_inputs(
     for name in INPUTS:
         (kit / "config" / env / name).write_bytes(tree[f"config/{env}/{name}"][1])
     staged = []
+    staged_tree = dict(tree)
     for path, (mode, data) in sorted(tree.items()):
         target = kit / path
         root = changes.root_of(path, env)
@@ -607,12 +608,13 @@ def put_inputs(
             )
             if upgraded:
                 say("overlay_trial_rate_limit", path=path, services=upgraded)
+                staged_tree[path] = (mode, out_data)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(out_data)
         target.chmod(0o755 if mode == "100755" else 0o644)
         staged.append(target)
     if rest:
-        (kit / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(tree))
+        (kit / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(staged_tree))
     return staged
 
 

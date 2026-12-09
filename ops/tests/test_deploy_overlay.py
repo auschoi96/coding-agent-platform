@@ -267,6 +267,45 @@ def test_upgrade_change_migrates_legacy_two_entry_overlay_with_trial_rate_limit_
     assert steps(out2, "overlay_trial_rate_limit") == []
 
 
+def test_put_inputs_migrated_overlay_matches_inputs_manifest_for_build_wheel(kit_changes, tmp_path):
+    """Verifier MUST on 0e635904: when put_inputs(rest=True) migrates a legacy 2-entry overlay (coding_opus +
+    coding_sonnet_eval), INPUTS must record the migrated overlay's SHA-256 so build_wheel.input_files() passes
+    without aborting on a SHA-256 mismatch, while the caller's tree / stored inputs_digest stays untouched."""
+    kit = kit_changes
+    release = tmp_path / "kit"
+    (release / "config" / ENV).mkdir(parents=True)
+    sonnet_eval = service("coding_sonnet_eval", "claude-sonnet-5-5")
+    legacy_two = overlay(OPUS, sonnet_eval)
+    suite_path = f"evals/harbor/envs/{ENV}/suites/own.yaml"
+    suite_bytes = b"tasks: []\n"
+    tree = tree_of(kit, **{OVERLAY: legacy_two, suite_path: suite_bytes})
+    digest_before = kit["changes"].digest(tree)
+    legacy_doc = yaml.safe_load(legacy_two.decode("utf-8"))
+
+    staged = kit["deploy"].put_inputs(release, ENV, tree, "upgrade", rest=True, overlay_doc=legacy_doc)
+    assert (release / OVERLAY) in staged
+
+    # Caller's tree and inputs_digest must NOT be mutated
+    assert tree[OVERLAY][1] == legacy_two
+    assert kit["changes"].digest(tree) == digest_before
+
+    # Staged overlay on disk is migrated to 3 entries
+    staged_bytes = (release / OVERLAY).read_bytes()
+    assert staged_bytes != legacy_two
+    staged_doc = yaml.safe_load(staged_bytes.decode("utf-8"))
+    for svc_name in ("coding_opus", "coding_sonnet_eval"):
+        assert len(staged_doc["targets"]["kit"]["resources"]["model_services"][svc_name]["config"]["rate_limits"]) == 3
+
+    # End-to-end build_wheel.input_files() check passes (checked_file verifies EVERY listed entry including OVERLAY!)
+    build_wheel = kit["deploy"].build_wheel
+    wheel_inputs = build_wheel.input_files(release, release.resolve(), build_wheel.ROOTS, set())
+    by_path = {p: data for p, _, data in wheel_inputs}
+    assert by_path[OVERLAY] == staged_bytes
+    assert by_path[suite_path] == suite_bytes
+    manifest_entries = dict((p, d) for p, _, d in build_wheel.read_manifest(release, build_wheel.INPUTS_FILE))
+    assert manifest_entries[OVERLAY] == hashlib.sha256(staged_bytes).hexdigest()
+
+
 # ---- the staging itself ----
 
 def tree_of(kit, **extra):
