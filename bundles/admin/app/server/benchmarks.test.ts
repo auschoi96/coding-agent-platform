@@ -2206,6 +2206,57 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
                 ],
                 tasks: [{ run_id: 7106 }],
               },
+              // 7) H4: Terminated non-SUCCESS run (result='FAILED') -> MUST force proofPassed: false without calling get-output
+              {
+                run_id: 7007,
+                start_time: 1700000250000,
+                run_page_url: 'https://ws.example/#job/902/run/7007',
+                status: { state: 'TERMINATED', termination_details: { code: 'FAILED' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-alice-job-failed' },
+                  { name: 'task_slug', value: 'struct-fold-04' },
+                  {
+                    name: 'task_dir',
+                    value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/stg-alice-04`,
+                  },
+                ],
+                tasks: [{ run_id: 7107 }],
+              },
+              // 8) Path-traversal `..` escaping caller prefix into Bob's folder -> MUST be rejected
+              {
+                run_id: 7008,
+                start_time: 1700000550000,
+                run_page_url: 'https://ws.example/#job/902/run/7008',
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-dotdot-escape' },
+                  { name: 'task_slug', value: 'escape-task' },
+                  {
+                    name: 'task_dir',
+                    value: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/../${bobHash}/stg-bob-99`,
+                  },
+                ],
+                tasks: [{ run_id: 7108 }],
+              },
+              // 9) Path-traversal `..` inside @kit prefix -> MUST be rejected
+              {
+                run_id: 7009,
+                start_time: 1700000560000,
+                run_page_url: 'https://ws.example/#job/902/run/7009',
+                status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                job_parameters: [
+                  { name: 'mode', value: 'prove_uploaded' },
+                  { name: 'proof_id', value: 'proof-kit-dotdot' },
+                  { name: 'task_slug', value: 'kit-escape-task' },
+                  {
+                    name: 'task_dir',
+                    value: '@kit/evals/harbor/tasks/../../../etc/passwd',
+                  },
+                ],
+                tasks: [{ run_id: 7109 }],
+              },
             ],
           });
         }
@@ -2223,6 +2274,12 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
           }
           if (rid === '7104') {
             return Promise.resolve({ logs: 'truncated log output without summary line\n' });
+          }
+          if (rid === '7107') {
+            // Even if logs existed with proof_passed=True, a non-SUCCESS run must NEVER be marked passed
+            return Promise.resolve({
+              logs: 'proof_id=proof-alice-job-failed task_slug=struct-fold-04 status=passed proof_passed=True advisories=0\n',
+            });
           }
           return Promise.resolve({ logs: '' });
         }
@@ -2258,9 +2315,17 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
       'proof-kit-running',
       'proof-alice-pass',
       'proof-alice-lint-fail',
+      'proof-alice-job-failed',
       'proof-alice-unparsed',
     ]);
     expect(body.runs.find((r) => r.proofId === 'proof-bob-secret')).toBeUndefined();
+    expect(body.runs.find((r) => r.proofId === 'proof-dotdot-escape')).toBeUndefined();
+    expect(body.runs.find((r) => r.proofId === 'proof-kit-dotdot')).toBeUndefined();
+    expect(body.runs.find((r) => r.proofId === 'proof-alice-job-failed')).toMatchObject({
+      stagingId: 'stg-alice-04',
+      result: 'FAILED',
+      proofPassed: false,
+    });
     expect(body.runs.find((r) => r.proofId === 'proof-alice-pass')).toMatchObject({
       stagingId: 'stg-alice-01',
       proofPassed: true,

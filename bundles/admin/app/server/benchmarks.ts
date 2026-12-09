@@ -1266,10 +1266,16 @@ export function registerBenchmarks(
         const proofId = (params.proof_id ?? '').trim();
         if (!proofId) continue;
         const taskDir = (params.task_dir ?? '').trim();
+        // Explicitly reject path traversal segments (e.g. `..` or backslashes) alongside prefix confinement.
+        if (taskDir.includes('\\') || taskDir.split('/').includes('..')) {
+          continue;
+        }
         let stagingId: string | null = null;
         if (taskDir.startsWith(userStagePrefix)) {
-          const seg = taskDir.slice(userStagePrefix.length).split('/')[0]?.trim() ?? '';
-          stagingId = seg || null;
+          const rest = taskDir.slice(userStagePrefix.length).split('/').filter(Boolean);
+          const seg = rest[0]?.trim() ?? '';
+          if (!seg || seg === '.' || seg === '..') continue;
+          stagingId = seg;
         } else if (!taskDir.startsWith(kitTaskPrefix)) {
           // Belongs to another user's staging prefix or unrecognized location: never expose.
           continue;

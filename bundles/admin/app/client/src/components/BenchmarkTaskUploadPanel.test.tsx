@@ -1334,4 +1334,162 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       dom.cleanup();
     }
   });
+
+  it('H10: auto-picks matchedServerProof.proofId when proveRun is empty, enabling Margin and forwarding proofId + margin', async () => {
+    const previewBodies: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/proof-runs') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                runs: [
+                  {
+                    run: 9101,
+                    proofId: 'proof-server-auto-01',
+                    taskSlug: 'auto-matched-task',
+                    stagingId: 'stg-auto-match-01',
+                    state: 'TERMINATED',
+                    result: 'SUCCESS',
+                    proofPassed: true,
+                    url: 'https://ws.example/#job/902/run/9101',
+                    startedAt: 1700000700000,
+                  },
+                ],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/stage-task') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                staged: {
+                  stagingId: 'stg-auto-match-01',
+                  taskName: 'custom/auto-matched-task',
+                  suggestedRepo: 'custom',
+                  suggestedSlug: 'auto-matched-task',
+                  instructionPreview: 'Solve structural check',
+                  taskChecksum: 'c'.repeat(64),
+                  hasMetricsJson: false,
+                  files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+                  totalBytes: 20,
+                  stagedAt: '2026-12-09T10:00:00Z',
+                  expiresAt: '2026-12-09T10:30:00Z',
+                },
+              }),
+              { status: 201 }
+            )
+          );
+        }
+        if (url === '/api/cc/draft/quick-preview') {
+          if (typeof init?.body === 'string') {
+            previewBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                proposalToken: 'tok-auto',
+                changeId: 'chg-auto',
+                action: 'draft_benchmark_task',
+                summary: 'Preview ok',
+                diffLines: [],
+                caveats: [],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    type DomNode = {
+      tagName?: string;
+      childNodes?: unknown[];
+      getAttribute?: (k: string) => string | null;
+    };
+
+    const findElement = (predicate: (n: DomNode) => boolean): DomNode | null => {
+      const stack: DomNode[] = [dom.container];
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (predicate(node)) return node;
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as DomNode);
+        }
+      }
+      return null;
+    };
+
+    const getProps = (el: DomNode | null) => {
+      if (!el) return undefined;
+      const propsKey = Object.keys(el as object).find((k) => k.startsWith('__reactProps$'));
+      return (propsKey ? Object.getOwnPropertyDescriptor(el as object, propsKey)?.value : undefined) as
+        | { disabled?: boolean; onChange?: (e: unknown) => unknown }
+        | undefined;
+    };
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const openUploadBtn = [...capturedButtons].reverse().find((b) => b.testId === 'open-upload-task-dialog');
+      await act(async () => {
+        openUploadBtn!.onClick!();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Stage task matching stg-auto-match-01 — WITHOUT running proveRun in this session or clicking "Use proof ID"
+      const zipInput = findElement(
+        (n) => n.tagName === 'INPUT' && Boolean(n.getAttribute?.('accept')?.includes('.zip'))
+      );
+      const fakeZip = {
+        name: 'auto.zip',
+        arrayBuffer: () => Promise.resolve(new Uint8Array([80, 75, 5, 6]).buffer),
+      };
+      await act(async () => {
+        await getProps(zipInput)?.onChange?.({ target: { files: [fakeZip], value: 'auto.zip' } });
+      });
+
+      // Margin input is automatically enabled by matchedServerProof
+      const marginEl = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(getProps(marginEl)?.disabled).toBe(false);
+
+      // Preview automatically sends matchedServerProof.proofId + margin
+      const previewBtn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-upload-draft-btn');
+      await act(async () => {
+        await previewBtn!.onClick!();
+      });
+      expect(previewBodies).toHaveLength(1);
+      expect(previewBodies[0]).toMatchObject({
+        kind: 'draft_benchmark_task',
+        stagingId: 'stg-auto-match-01',
+        proofId: 'proof-server-auto-01',
+        margin: 0.1,
+      });
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
 });
