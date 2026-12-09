@@ -246,9 +246,14 @@ def _timing_preview(
     }
 
 
+def _pct_round_half_up(ratio: float) -> int:
+    """Half-up integer percentage rounding (parity with JS/TS `Math.floor(ratio * 100 + 0.5 + 1e-12)`)."""
+    return math.floor(ratio * 100.0 + 0.5 + 1e-12)
+
+
 def _trial_requests(row: dict) -> float | None:
     """Extract total gateway requests for one trial row (positive finite number, or None if unavailable)."""
-    for key in ("requests", "gateway_requests", "total_requests"):
+    for key in ("model_requests", "requests", "gateway_requests", "total_requests"):
         val = row.get(key)
         if val is not None and not isinstance(val, bool):
             try:
@@ -354,10 +359,10 @@ def _rate_limit_preview(
         "sample_trials": len(rpms),
         "display": (
             f"{proj_p50:.1f} median / {proj_p75:.1f} p75 / {proj_peak:.1f} peak RPM "
-            f"vs {limit_f:g} RPM limit ({util_peak:.0%} peak; {n_concurrent} workers)"
+            f"vs {limit_f:g} RPM limit ({_pct_round_half_up(util_peak)}% peak; {n_concurrent} workers)"
         ),
         "reason": (
-            f"projected peak RPM ({proj_peak:.1f}) exceeds {RATE_LIMIT_RISK_FRACTION:.0%} of {limit_f:g} RPM limit "
+            f"projected peak RPM ({proj_peak:.1f}) exceeds {_pct_round_half_up(RATE_LIMIT_RISK_FRACTION)}% of {limit_f:g} RPM limit "
             f"(recommend n_concurrent <= {rec_max})"
             if risk else ""
         ),
@@ -692,14 +697,24 @@ def preview_arms(
                     "utilization_peak": agg_util,
                     "rate_limit_risk": svc_risk,
                 }
-            highest = max(arms, key=lambda a: (a["rate_limit"]["utilization_peak"], a["rate_limit"]["projected_peak_rpm"]))
-            utils = [a["rate_limit"]["utilization_peak"] for a in arms]
+            # Effective per-arm utilization and risk account for shared-service concurrency under concurrent_arms:
+            # when multiple concurrent arms share a model service, each arm faces the service's aggregate utilization/risk.
+            def _arm_effective(a: dict) -> tuple[float, float, bool]:
+                agg = service_aggregates[a["model"]]
+                if agg["active_arms"] > 1:
+                    return (agg["utilization_peak"], agg["projected_peak_rpm"], bool(agg["rate_limit_risk"]))
+                rl = a["rate_limit"]
+                return (rl["utilization_peak"], rl["projected_peak_rpm"], bool(rl["rate_limit_risk"]))
+
+            effective = [(a, *_arm_effective(a)) for a in arms]
+            highest_arm, _, _, _ = max(effective, key=lambda item: (item[1], item[2]))
+            utils = [item[1] for item in effective]
             max_u = max(utils)
             min_u = min(utils)
             any_arm_risk = any(a["rate_limit"]["rate_limit_risk"] for a in arms)
             any_svc_risk = any(s["rate_limit_risk"] for s in service_aggregates.values())
             rl_risk = any_arm_risk or any_svc_risk
-            distinct_arm_risks = {bool(a["rate_limit"]["rate_limit_risk"]) for a in arms}
+            distinct_arm_risks = {item[3] for item in effective}
             asym_risk = len(arms) >= 2 and (
                 len(distinct_arm_risks) > 1
                 or ((max_u - min_u) >= ASYMMETRIC_THROTTLE_SPREAD and max_u >= ASYMMETRIC_THROTTLE_MIN_PEAK_UTIL)
@@ -714,12 +729,12 @@ def preview_arms(
                     if agg["rate_limit_risk"]:
                         reasons.append(
                             f"shared service {svc_name} aggregate peak RPM ({agg['projected_peak_rpm']:.1f}) across "
-                            f"{agg['active_arms']} concurrent arms exceeds {RATE_LIMIT_RISK_FRACTION:.0%} of "
+                            f"{agg['active_arms']} concurrent arms exceeds {_pct_round_half_up(RATE_LIMIT_RISK_FRACTION)}% of "
                             f"{agg['rpm_limit']:g} RPM limit"
                         )
             if asym_risk:
                 reasons.append(
-                    f"asymmetric throttle exposure across arms ({min_u:.0%}..{max_u:.0%} peak RPM utilization; "
+                    f"asymmetric throttle exposure across arms ({_pct_round_half_up(min_u)}%..{_pct_round_half_up(max_u)}% peak RPM utilization; "
                     "unequal 429/retry rates break paired arm exchangeability)"
                 )
             rate_limit = {
@@ -727,14 +742,15 @@ def preview_arms(
                 "n_concurrent": n_concurrent,
                 "concurrent_arms": concurrent_arms,
                 "burst_factor": float(burst_factor),
-                "highest_utilization_arm": highest["model"],
+                "highest_utilization_arm": highest_arm["model"],
                 "max_utilization_peak": max_u,
                 "min_utilization_peak": min_u,
                 "rate_limit_risk": rl_risk,
                 "asymmetric_throttle_risk": asym_risk,
                 "service_aggregates": service_aggregates,
                 "display": (
-                    f"{max_u:.0%} max peak RPM utilization ({highest['model']}; range {min_u:.0%}..{max_u:.0%}, "
+                    f"{_pct_round_half_up(max_u)}% max peak RPM utilization ({highest_arm['model']}; "
+                    f"range {_pct_round_half_up(min_u)}%..{_pct_round_half_up(max_u)}%, "
                     f"{concurrent_arms} concurrent arm{'s' if concurrent_arms != 1 else ''})"
                 ),
                 "reason": "; ".join(reasons),

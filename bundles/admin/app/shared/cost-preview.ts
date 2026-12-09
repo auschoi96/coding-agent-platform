@@ -30,6 +30,7 @@ export interface HistoryRow {
   duration_sec?: unknown;
   started_at?: unknown;
   finished_at?: unknown;
+  model_requests?: unknown;
   requests?: unknown;
   gateway_requests?: unknown;
   total_requests?: unknown;
@@ -61,6 +62,17 @@ const roundTo = (v: number, digits: number): number => {
   return Math.round((v + Number.EPSILON) * factor) / factor;
 };
 
+// Half-up integer percentage rounding matching Python cost_preview._pct_round_half_up.
+const pctRoundHalfUp = (ratio: number): number => Math.floor(ratio * 100 + 0.5 + 1e-12);
+
+// Parse finite numeric value matching Python float(): rejects booleans and empty/whitespace strings.
+function parseFiniteNum(raw: unknown): number | null {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : null;
+}
+
 const median = (sorted: number[]): number => {
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
@@ -86,8 +98,8 @@ function singleDestination(row: HistoryRow): string | null {
 
 function durationSec(row: HistoryRow): number | null {
   if (row.duration_sec !== undefined && row.duration_sec !== null && typeof row.duration_sec !== 'boolean') {
-    const val = Number(row.duration_sec);
-    return Number.isFinite(val) && val >= 0 ? val : null;
+    const val = parseFiniteNum(row.duration_sec);
+    return val !== null && val >= 0 ? val : null;
   }
   if (typeof row.started_at === 'string' && typeof row.finished_at === 'string') {
     const start = Date.parse(row.started_at);
@@ -182,10 +194,10 @@ function timingPreview(
 }
 
 function trialRequests(row: HistoryRow): number | null {
-  for (const raw of [row.requests, row.gateway_requests, row.total_requests]) {
+  for (const raw of [row.model_requests, row.requests, row.gateway_requests, row.total_requests]) {
     if (raw !== undefined && raw !== null && typeof raw !== 'boolean') {
-      const num = Number(raw);
-      return Number.isFinite(num) && num > 0 ? num : null;
+      const num = parseFiniteNum(raw);
+      return num !== null && num > 0 ? num : null;
     }
   }
   const parts = [row.requests_2xx, row.requests_4xx, row.requests_429, row.requests_5xx];
@@ -193,9 +205,8 @@ function trialRequests(row: HistoryRow): number | null {
     let total = 0;
     for (const p of parts) {
       if (p === undefined || p === null) continue;
-      if (typeof p === 'boolean') return null;
-      const num = Number(p);
-      if (!Number.isFinite(num) || num < 0) return null;
+      const num = parseFiniteNum(p);
+      if (num === null || num < 0) return null;
       total += num;
     }
     return total > 0 ? total : null;
@@ -264,7 +275,7 @@ function rateLimitPreview(
   const utilPeak = roundTo(projPeakRaw / rpmLimit, 3);
   const risk = projPeakRaw > RATE_LIMIT_RISK_FRACTION * rpmLimit;
   const recMax = Math.max(1, Math.floor((RATE_LIMIT_RISK_FRACTION * rpmLimit) / (p75 * burstFactor)));
-  const utilPct = Math.round(utilPeak * 100);
+  const utilPct = pctRoundHalfUp(utilPeak);
   return {
     known: true,
     n_concurrent: nConcurrent,
@@ -282,7 +293,7 @@ function rateLimitPreview(
     sample_trials: rpms.length,
     display: `${projP50.toFixed(1)} median / ${projP75.toFixed(1)} p75 / ${projPeak.toFixed(1)} peak RPM vs ${rpmLimit} RPM limit (${utilPct}% peak; ${nConcurrent} workers)`,
     reason: risk
-      ? `projected peak RPM (${projPeak.toFixed(1)}) exceeds ${Math.round(RATE_LIMIT_RISK_FRACTION * 100)}% of ${rpmLimit} RPM limit (recommend n_concurrent <= ${recMax})`
+      ? `projected peak RPM (${projPeak.toFixed(1)}) exceeds ${pctRoundHalfUp(RATE_LIMIT_RISK_FRACTION)}% of ${rpmLimit} RPM limit (recommend n_concurrent <= ${recMax})`
       : '',
   };
 }

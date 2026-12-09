@@ -393,6 +393,10 @@ def test_shared_cost_preview_cases_fixture_parity():
             assert res["rate_limit"]["rate_limit_risk"] is exp_rl["rate_limit_risk"], case["name"]
             assert res["rate_limit"]["projected_peak_rpm"] == exp_rl["projected_peak_rpm"], case["name"]
             assert res["rate_limit"]["recommended_max_n_concurrent"] == exp_rl["recommended_max_n_concurrent"], case["name"]
+            if "sample_trials" in exp_rl:
+                assert res["rate_limit"]["sample_trials"] == exp_rl["sample_trials"], case["name"]
+            if "display_contains" in exp_rl:
+                assert exp_rl["display_contains"] in res["rate_limit"]["display"], (case["name"], res["rate_limit"]["display"])
         else:
             assert res["rate_limit"] is None, case["name"]
         if exp["reason_contains"]:
@@ -487,8 +491,44 @@ def test_multi_arm_rate_limit_and_asymmetric_throttle_risk_and_shared_service():
     assert srl["known"] is True
     assert srl["rate_limit_risk"] is True
     assert srl["asymmetric_throttle_risk"] is False
+    assert srl["max_utilization_peak"] == 1.08
+    assert srl["min_utilization_peak"] == 1.08
     assert srl["service_aggregates"][SONNET_SVC]["projected_peak_rpm"] == 216.0
     assert "shared service" in srl["reason"]
+
+    # 4b. Verifier MUST 2 repro: ["svc_a", "svc_a", "svc_b"] with concurrent_arms=2:
+    # Each svc_a arm alone is 50% (60/120 RPM, safe) -> shared aggregate is 100% (120/120 RPM, rate_limit_risk=True);
+    # svc_b is 30% (36/120 RPM, rate_limit_risk=False). Must surface max_utilization_peak=1.0 AND asymmetric_throttle_risk=True!
+    svc_a_hist = [
+        {**row("svc_a", SONNET_DEST, 200_000, 100_000, 10_000, 60.0), "model_requests": 10.0}
+        for _ in range(4)
+    ]
+    svc_b_hist = [
+        {**row("svc_b", HAIKU_DEST, 200_000, 100_000, 10_000, 60.0), "model_requests": 6.0}
+        for _ in range(4)
+    ]
+    mixed_shared = cp.preview_arms(
+        10, 8, ["svc_a", "svc_a", "svc_b"], DEV_PRICES, svc_a_hist + svc_b_hist, suite=SUITE, n_concurrent=4,
+        rpm_limits={"svc_a": 120, "svc_b": 120}, concurrent_arms=2,
+    )
+    mrl = mixed_shared["rate_limit"]
+    assert mrl["known"] is True
+    assert mrl["rate_limit_risk"] is True
+    assert mrl["asymmetric_throttle_risk"] is True
+    assert mrl["highest_utilization_arm"] == "svc_a"
+    assert mrl["max_utilization_peak"] == 1.0
+    assert mrl["min_utilization_peak"] == 0.3
+    assert mrl["display"] == "100% max peak RPM utilization (svc_a; range 30%..100%, 2 concurrent arms)"
+    assert "asymmetric throttle exposure" in mrl["reason"] and "shared service svc_a" in mrl["reason"]
+
+    # 4c. Same ["svc_a", "svc_a", "svc_b"] sequentially (concurrent_arms=1): svc_a stays 50% (safe), spread 20pp < 25pp -> safe & symmetric!
+    seq_shared = cp.preview_arms(
+        10, 8, ["svc_a", "svc_a", "svc_b"], DEV_PRICES, svc_a_hist + svc_b_hist, suite=SUITE, n_concurrent=4,
+        rpm_limits={"svc_a": 120, "svc_b": 120}, concurrent_arms=1,
+    )
+    assert seq_shared["rate_limit"]["rate_limit_risk"] is False
+    assert seq_shared["rate_limit"]["asymmetric_throttle_risk"] is False
+    assert seq_shared["rate_limit"]["max_utilization_peak"] == 0.5
 
     # 5. Missing rpm_limit for one arm fails closed to unknown
     partial = cp.preview_arms(
@@ -499,6 +539,34 @@ def test_multi_arm_rate_limit_and_asymmetric_throttle_risk_and_shared_service():
     assert partial["rate_limit"]["rate_limit_risk"] is None
     assert partial["rate_limit"]["asymmetric_throttle_risk"] is None
     assert "no rpm_limit configured" in partial["rate_limit"]["reason"]
+
+
+def test_rate_limit_insufficient_one_and_two_rows_and_harbor_trial_usage_model_requests():
+    # Verifier MUST 1 (live harbor_trial_usage schema): 5 real-shaped rows with `model_requests`
+    live_rows = [
+        {**row(SONNET_SVC, SONNET_DEST, 200_000, 100_000, 10_000, 60.0), "model_requests": mreq}
+        for mreq in (3.0, 2.0, 2.0, 3.0, 3.0)
+    ]
+    live_res = cp.preview(10, 8, SONNET_SVC, DEV_PRICES, live_rows, suite=SUITE, n_concurrent=4, rpm_limit=300)
+    assert live_res["rate_limit"]["known"] is True
+    assert live_res["rate_limit"]["sample_trials"] == 5
+    assert live_res["rate_limit"]["rate_limit_risk"] is False
+    assert live_res["rate_limit"]["projected_peak_rpm"] == 18.0
+
+    # Verifier SHOULD 2 (kills H2_M2 `len(rpms) < 1` mutant): 1 or 2 request-rate rows (< min_trials=3) -> unknown!
+    for n_req_rows in (1, 2):
+        mixed_rows = [
+            ({**row(SONNET_SVC, SONNET_DEST, 200_000, 100_000, 10_000, 60.0), "model_requests": 10.0}
+             if idx < n_req_rows
+             else row(SONNET_SVC, SONNET_DEST, 200_000, 100_000, 10_000, 60.0))
+            for idx in range(4)
+        ]
+        res = cp.preview(10, 8, SONNET_SVC, DEV_PRICES, mixed_rows, suite=SUITE, n_concurrent=4, rpm_limit=120)
+        assert res["known"] is True
+        assert res["rate_limit"]["known"] is False
+        assert res["rate_limit"]["rate_limit_risk"] is None
+        assert res["rate_limit"]["sample_trials"] == n_req_rows
+        assert "need at least 3" in res["rate_limit"]["reason"]
 
 
 def test_cli_rate_limit_risk_text_and_json(tmp_path, capsys):

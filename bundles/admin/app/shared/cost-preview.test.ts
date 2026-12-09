@@ -32,6 +32,8 @@ interface FixtureCase {
       rate_limit_risk: boolean | null;
       projected_peak_rpm: number | null;
       recommended_max_n_concurrent: number | null;
+      sample_trials?: number;
+      display_contains?: string;
     };
   };
 }
@@ -81,6 +83,12 @@ describe('cost-preview Python/TypeScript parity fixture', () => {
         expect(out.rate_limit?.rate_limit_risk).toBe(tc.expected.rate_limit.rate_limit_risk);
         expect(out.rate_limit?.projected_peak_rpm).toBe(tc.expected.rate_limit.projected_peak_rpm);
         expect(out.rate_limit?.recommended_max_n_concurrent).toBe(tc.expected.rate_limit.recommended_max_n_concurrent);
+        if (tc.expected.rate_limit.sample_trials !== undefined) {
+          expect(out.rate_limit?.sample_trials).toBe(tc.expected.rate_limit.sample_trials);
+        }
+        if (tc.expected.rate_limit.display_contains !== undefined) {
+          expect(out.rate_limit?.display).toContain(tc.expected.rate_limit.display_contains);
+        }
       } else {
         expect(out.rate_limit ?? null).toBeNull();
       }
