@@ -838,4 +838,229 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       dom.cleanup();
     }
   });
+
+  it('disables Margin (0-1) with explanation until this staged task has a passing session proof', async () => {
+    vi.useFakeTimers();
+    let stageSeq = 0;
+    let proofStatusResponse: Record<string, unknown> = {
+      runId: 901,
+      state: 'TERMINATED',
+      result: 'FAILED',
+      url: null,
+      generateSummary: {
+        kind: 'prove',
+        proofPassed: false,
+        proofChecks: { oraclePassed: false, nopPassed: false, agentRan: true },
+        reasons: ['oracle failed'],
+      },
+      error: null,
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(
+            new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          );
+        }
+        if (url === '/api/cc/benchmarks/stage-task') {
+          stageSeq += 1;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                staged: {
+                  stagingId: `tsk-margin-${stageSeq}`,
+                  taskName: `custom/margin-task-${stageSeq}`,
+                  suggestedRepo: 'custom',
+                  suggestedSlug: `margin-task-${stageSeq}`,
+                  instructionPreview: 'Fix query',
+                  taskChecksum: String(stageSeq).repeat(64).slice(0, 64),
+                  hasMetricsJson: false,
+                  files: [],
+                  totalBytes: 42,
+                  stagedAt: '2026-12-08T00:00:00Z',
+                  expiresAt: '2026-12-08T00:30:00Z',
+                },
+              }),
+              { status: 201, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/prove-uploaded') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                run: 901,
+                proofId: 'prf-901',
+                taskSlug: 'margin-task-1',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/runs/901') {
+          return Promise.resolve(
+            new Response(JSON.stringify(proofStatusResponse), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            })
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    type DomNode = {
+      tagName?: string;
+      childNodes?: unknown[];
+      textContent?: string | null;
+      getAttribute?: (k: string) => string | null;
+    };
+
+    const findElement = (predicate: (n: DomNode) => boolean): DomNode | null => {
+      const stack: DomNode[] = [dom.container];
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (predicate(node)) return node;
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as DomNode);
+        }
+      }
+      return null;
+    };
+
+    const isInputDisabled = (el: DomNode | null): boolean => {
+      if (!el) return false;
+      if (el.getAttribute?.('disabled') !== null) return true;
+      const propsKey = Object.keys(el as object).find((k) => k.startsWith('__reactProps$'));
+      const reactProps = (propsKey ? Object.getOwnPropertyDescriptor(el as object, propsKey)?.value : undefined) as
+        | { disabled?: boolean }
+        | undefined;
+      return reactProps?.disabled === true;
+    };
+
+    const triggerZipStage = async () => {
+      const zipInput = findElement(
+        (n) => n.tagName === 'INPUT' && Boolean(n.getAttribute?.('accept')?.includes('.zip'))
+      );
+      expect(zipInput).not.toBeNull();
+      const propsKey = Object.keys(zipInput as object).find((k) => k.startsWith('__reactProps$'));
+      const inputProps = (
+        propsKey ? Object.getOwnPropertyDescriptor(zipInput as object, propsKey)?.value : undefined
+      ) as { onChange?: (e: unknown) => Promise<void> } | undefined;
+      expect(typeof inputProps?.onChange).toBe('function');
+      const fakeZip = {
+        name: 'sample.zip',
+        arrayBuffer: () => Promise.resolve(new Uint8Array([80, 75, 5, 6]).buffer),
+      };
+      await act(async () => {
+        await inputProps!.onChange!({ target: { files: [fakeZip], value: 'sample.zip' } });
+      });
+    };
+
+    const UNPROVEN_HINT =
+      'Unproven tasks join a suite as non-gating diagnostics; prove the task to set a gating margin.';
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const openUploadBtn = capturedButtons.find((b) => b.text.includes('Upload task'));
+      expect(openUploadBtn?.onClick).toBeDefined();
+      act(() => {
+        openUploadBtn!.onClick!();
+      });
+
+      // 1. Newly staged unproven task: Margin (0-1) is disabled and explains why.
+      await triggerZipStage();
+
+      const marginBefore = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(marginBefore).not.toBeNull();
+      expect(isInputDisabled(marginBefore)).toBe(true);
+      expect(marginBefore?.getAttribute?.('aria-describedby')).toBe('byob-margin-unproven-hint');
+      const hintBefore = findElement((n) => n.getAttribute?.('id') === 'byob-margin-unproven-hint');
+      expect(hintBefore).not.toBeNull();
+      expect(hintBefore?.textContent).toContain(UNPROVEN_HINT);
+
+      // 2. A failed proof does NOT enable the Margin field.
+      const proveBtn = [...capturedButtons].reverse().find((b) => b.testId === 'prove-staged-task-btn');
+      expect(proveBtn?.onClick).toBeDefined();
+      act(() => {
+        proveBtn!.onClick!();
+      });
+      const startProofBtn = [...capturedButtons].reverse().find((b) => b.testId === 'prove-confirm-submit');
+      expect(startProofBtn?.onClick).toBeDefined();
+      await act(async () => {
+        await startProofBtn!.onClick!();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+        await Promise.resolve();
+      });
+
+      const marginAfterFail = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(isInputDisabled(marginAfterFail)).toBe(true);
+      expect(findElement((n) => n.getAttribute?.('id') === 'byob-margin-unproven-hint')).not.toBeNull();
+
+      // 3. A passing session proof for THIS staged task enables Margin (0-1) and hides the hint.
+      proofStatusResponse = {
+        runId: 901,
+        state: 'TERMINATED',
+        result: 'SUCCESS',
+        url: null,
+        generateSummary: {
+          kind: 'prove',
+          proofPassed: true,
+          proofChecks: { oraclePassed: true, nopPassed: true, agentRan: true },
+          reasons: [],
+        },
+        error: null,
+      };
+      const proveBtn2 = [...capturedButtons].reverse().find((b) => b.testId === 'prove-staged-task-btn');
+      act(() => {
+        proveBtn2!.onClick!();
+      });
+      const startProofBtn2 = [...capturedButtons].reverse().find((b) => b.testId === 'prove-confirm-submit');
+      await act(async () => {
+        await startProofBtn2!.onClick!();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+        await Promise.resolve();
+      });
+
+      const marginAfterPass = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(marginAfterPass).not.toBeNull();
+      expect(isInputDisabled(marginAfterPass)).toBe(false);
+      expect(marginAfterPass?.getAttribute?.('aria-describedby')).toBeNull();
+      expect(findElement((n) => n.getAttribute?.('id') === 'byob-margin-unproven-hint')).toBeNull();
+
+      // 4. Staging a different task invalidates the old stagingId proof and disables Margin again.
+      await triggerZipStage();
+      const marginAfterRestage = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(isInputDisabled(marginAfterRestage)).toBe(true);
+      expect(findElement((n) => n.getAttribute?.('id') === 'byob-margin-unproven-hint')?.textContent).toContain(
+        UNPROVEN_HINT
+      );
+    } finally {
+      vi.useRealTimers();
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
 });
