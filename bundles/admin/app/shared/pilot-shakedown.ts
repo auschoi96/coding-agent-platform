@@ -2,10 +2,14 @@
 // Matches `evals/harbor/gate.py` (`NON_BASELINE_VARIANT_PREFIXES = ("shakedown-",)`)
 // and `server/actions/broker.ts` (`VARIANT_RE = /^[a-z0-9][a-z0-9._:@/+-]{0,79}$/`).
 
-import { MAX_REASON_CHARS } from './action-types';
+import { MAX_ARM_NAME_CHARS, MAX_REASON_CHARS } from './action-types';
 
 export const SHAKEDOWN_VARIANT_PREFIX = 'shakedown-';
-export const MAX_SHAKEDOWN_VARIANT_CHARS = 80;
+/**
+ * Capped at 35 chars (slug <= 14) so `arms.py:76` `f"{variant}+arm:{name}"`
+ * (up to `+5 + MAX_ARM_NAME_CHARS (40) = +45` chars) always stays within `harbor_job.py:98`'s 80-char total limit.
+ */
+export const MAX_SHAKEDOWN_VARIANT_CHARS = 80 - ('+arm:'.length + MAX_ARM_NAME_CHARS);
 export const PILOT_SKIP_REASON_PREFIX = 'skip-pilot: ';
 export const PILOT_NO_AUTO_DROP_NOTE = 'Advisory only — no task is auto-dropped.';
 
@@ -70,7 +74,7 @@ export function isShakedownVariant(variant: string | null | undefined): boolean 
 
 /**
  * Formats the canonical discarded pilot variant `shakedown-<suite-slug>-<YYYY-MM-DD>` (UTC).
- * Guaranteed to stay within 80 chars and match `broker.ts:VARIANT_RE`.
+ * Capped at `MAX_SHAKEDOWN_VARIANT_CHARS` (35 chars, slug <= 14) so `arms.py` `+arm:<name>` stays <= 80 chars.
  */
 export function buildShakedownVariant(suitePath: string, now: Date = new Date()): string {
   const utcDate = now.toISOString().slice(0, 10);
@@ -84,6 +88,17 @@ export function buildShakedownVariant(suitePath: string, now: Date = new Date())
   const maxSlugLen = MAX_SHAKEDOWN_VARIANT_CHARS - SHAKEDOWN_VARIANT_PREFIX.length - 1 - utcDate.length;
   const boundedSlug = (rawSlug || 'suite').slice(0, maxSlugLen).replace(/-+$/g, '') || 'suite';
   return `${SHAKEDOWN_VARIANT_PREFIX}${boundedSlug}-${utcDate}`;
+}
+
+/**
+ * Mirrors `eval_pilot_task_rates.obo.sql` (`COALESCE(try_element_at(t.rewards, 'integrity'), 1) <> 0`)
+ * and `gate.py:2729`: only explicit `integrity === 0` is a failure; a missing `integrity` key is valid.
+ */
+export function isPilotTrialIntegrityValid(rewards: Readonly<Record<string, number>> | null | undefined): boolean {
+  if (!rewards || !('integrity' in rewards) || rewards.integrity === undefined || rewards.integrity === null) {
+    return true;
+  }
+  return rewards.integrity !== 0;
 }
 
 /**

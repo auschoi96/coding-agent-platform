@@ -32,7 +32,7 @@ WHERE (
   )
   AND t.reward_valid = true
   AND t.reward IS NOT NULL
-  AND COALESCE(try_element_at(t.rewards, 'integrity'), 0) = 1
+  AND COALESCE(try_element_at(t.rewards, 'integrity'), 1) <> 0
   AND COALESCE(li.verdict, '') <> 'hack'
   AND NOT EXISTS(COALESCE(lg.reasons, ARRAY()), r -> r LIKE 'a hack in %')
   AND COALESCE(try_element_at(lg.labels, 'card.broken'), '') NOT LIKE '%a hack in %'

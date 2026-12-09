@@ -1167,6 +1167,8 @@ export function MeasureCandidateModal({
                     value={suite}
                     onChange={(e) => {
                       setSuite(e.target.value);
+                      setPilotOverride(null);
+                      setSkipPilotReason('');
                       setPrepared(null);
                       setConfirmRefused(false);
                     }}
@@ -1222,6 +1224,8 @@ export function MeasureCandidateModal({
                         value={groupGuardSuite}
                         onChange={(e) => {
                           setGroupGuardSuite(e.target.value);
+                          setPilotOverride(null);
+                          setSkipPilotReason('');
                           setPrepared(null);
                           setConfirmRefused(false);
                         }}
@@ -1242,6 +1246,8 @@ export function MeasureCandidateModal({
                         value={groupDiagnosticSuite}
                         onChange={(e) => {
                           setGroupDiagnosticSuite(e.target.value);
+                          setPilotOverride(null);
+                          setSkipPilotReason('');
                           setPrepared(null);
                           setConfirmRefused(false);
                         }}

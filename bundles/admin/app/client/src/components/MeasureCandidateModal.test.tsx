@@ -1885,7 +1885,7 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     });
     expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
     expect(dom.container.textContent).toContain('Recommended');
-    expect(dom.container.textContent).toMatch(/shakedown-structure-pred-cont-\d{4}-\d{2}-\d{2}/);
+    expect(dom.container.textContent).toMatch(/shakedown-structure-pred-\d{4}-\d{2}-\d{2}/);
 
     // 4. Switch to population value suite -> stays pre-ticked ("Recommended"); unticking requires a skip reason!
     const suiteSelect2 = findElements(
@@ -1922,8 +1922,106 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     });
     const proposeSkipBtn = findButton(dom.container, 'Propose 2-arm evaluation');
     expect(reactPropsOf(proposeSkipBtn)?.disabled).toBe(false);
+
+    // SHOULD 2: editing custom suite path, groupGuardSuite, or groupDiagnosticSuite resets stale pilotOverride & skipPilotReason!
+    const customSuiteInput = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Evaluation suite path'
+    )[0];
+    expect(customSuiteInput).toBeDefined();
     await act(async () => {
-      clickEl(proposeSkipBtn);
+      changeInputValue(customSuiteInput, 'suites/structure-pred-cont.yaml');
+      await flushMicrotasks();
+    });
+    // Back to recommended default (checked = true) and skip reason cleared
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
+
+    // Re-untick + fill skip reason, then change Guard suite -> resets pilotOverride & skipPilotReason
+    await act(async () => {
+      const cb = getPilotCheckbox();
+      (reactPropsOf(cb)?.onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+        target: { checked: false },
+      });
+      await flushMicrotasks();
+    });
+    const skipInputGuard = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-pilot-skip-reason'
+    )[0];
+    await act(async () => {
+      changeInputValue(skipInputGuard, 'stale guard skip');
+      await flushMicrotasks();
+    });
+    const guardSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Measurement group guard suite'
+    )[0];
+    await act(async () => {
+      changeInputValue(guardSelect, 'suites/binary-curated.yaml');
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(false);
+    // Reset guard to none (back to continuous single-suite recommendation -> checked = true!)
+    await act(async () => {
+      changeInputValue(guardSelect, '');
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
+
+    // Re-untick + fill skip reason, then change Diagnostic suite -> resets pilotOverride & skipPilotReason
+    await act(async () => {
+      const cb = getPilotCheckbox();
+      (reactPropsOf(cb)?.onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+        target: { checked: false },
+      });
+      await flushMicrotasks();
+    });
+    const skipInputDiag = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-pilot-skip-reason'
+    )[0];
+    await act(async () => {
+      changeInputValue(skipInputDiag, 'stale diag skip');
+      await flushMicrotasks();
+    });
+    const diagSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Measurement group diagnostic suite'
+    )[0];
+    await act(async () => {
+      changeInputValue(diagSelect, 'suites/binary-curated.yaml');
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      changeInputValue(diagSelect, '');
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
+
+    // Re-switch to value-population, untick, fill skip reason for the final launch check below
+    await act(async () => {
+      changeInputValue(suiteSelect2, 'suites/value-population.yaml');
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      const cb = getPilotCheckbox();
+      (reactPropsOf(cb)?.onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+        target: { checked: false },
+      });
+      await flushMicrotasks();
+    });
+    const skipInputFinal = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-pilot-skip-reason'
+    )[0];
+    await act(async () => {
+      changeInputValue(skipInputFinal, 'already shakedown-checked yesterday');
+      await flushMicrotasks();
+    });
+    const proposeSkipBtnFinal = findButton(dom.container, 'Propose 2-arm evaluation');
+    expect(reactPropsOf(proposeSkipBtnFinal)?.disabled).toBe(false);
+    await act(async () => {
+      clickEl(proposeSkipBtnFinal);
       await flushMicrotasks();
     });
     expect(dom.container.textContent).toContain('skip-pilot: already shakedown-checked yesterday');

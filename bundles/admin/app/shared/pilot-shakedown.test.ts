@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { MAX_REASON_CHARS } from './action-types';
+import { MAX_ARM_NAME_CHARS, MAX_REASON_CHARS } from './action-types';
 import {
   buildShakedownVariant,
   evaluatePilotRecommendation,
   formatSkipPilotReason,
   hasContinuousMetricInMetricsJson,
+  isPilotTrialIntegrityValid,
   isShakedownVariant,
   MAX_SHAKEDOWN_VARIANT_CHARS,
   PILOT_NO_AUTO_DROP_NOTE,
@@ -20,18 +21,24 @@ describe('pilot-shakedown helpers', () => {
   it('formats shakedown-<suite-slug>-<UTC date> matching broker VARIANT_RE and gate non-baseline prefix', () => {
     const fixedDate = new Date('2026-12-09T23:59:59Z');
     const v = buildShakedownVariant('envs/prod/suites/Structure_Pred.v2.yaml', fixedDate);
-    expect(v).toBe('shakedown-structure-pred-v2-2026-12-09');
+    expect(MAX_SHAKEDOWN_VARIANT_CHARS).toBe(35);
+    expect(v).toBe('shakedown-structure-pred-2026-12-09');
     expect(v.length).toBeLessThanOrEqual(MAX_SHAKEDOWN_VARIANT_CHARS);
     expect(BROKER_VARIANT_RE.test(v)).toBe(true);
     expect(isShakedownVariant(v)).toBe(true);
 
-    // Long suite name is truncated cleanly within 80 chars without trailing hyphen.
-    const longSuite = `envs/prod/suites/${'protein-folding-benchmark-'.repeat(5)}.yaml`;
+    // Long suite name is truncated cleanly within 35 chars (slug <= 14) without trailing hyphen,
+    // so arms.py:76 `f"{variant}+arm:{name}"` with a max-length 40-char arm name fits within 80 chars!
+    const longSuite = `envs/prod/suites/${'structure-prediction-benchmark-'.repeat(5)}.yaml`;
     const vLong = buildShakedownVariant(longSuite, fixedDate);
-    expect(vLong.length).toBeLessThanOrEqual(MAX_SHAKEDOWN_VARIANT_CHARS);
+    expect(vLong.length).toBeLessThanOrEqual(35);
     expect(vLong.endsWith('-2026-12-09')).toBe(true);
     expect(vLong.includes('--2026-12-09')).toBe(false);
     expect(BROKER_VARIANT_RE.test(vLong)).toBe(true);
+    const longestArmName = `c${'a'.repeat(MAX_ARM_NAME_CHARS - 1)}`;
+    const combinedArmVariant = `${vLong}+arm:${longestArmName}`;
+    expect(combinedArmVariant.length).toBeLessThanOrEqual(80);
+    expect(BROKER_VARIANT_RE.test(combinedArmVariant)).toBe(true);
 
     // Empty / punctuation-only suite falls back cleanly to "suite".
     expect(buildShakedownVariant('///---.yaml', fixedDate)).toBe('shakedown-suite-2026-12-09');
@@ -248,8 +255,15 @@ describe('pilot-shakedown helpers', () => {
     const sql = fs.readFileSync(sqlPath, 'utf8');
     expect(sql).toMatch(/LOWER\(COALESCE\(lg\.variant,\s*''\)\)\s*=\s*'shakedown'/);
     expect(sql).toMatch(/LOWER\(COALESCE\(lg\.variant,\s*''\)\)\s*LIKE\s*'shakedown-%'/);
+    // MUST: missing integrity key in rewards map MUST be counted (only integrity == 0 is a failure, matching gate.py:2729).
+    expect(sql).toMatch(/COALESCE\(try_element_at\(t\.rewards,\s*'integrity'\),\s*1\)\s*<>\s*0/);
+    expect(sql).not.toMatch(/COALESCE\(try_element_at\(t\.rewards,\s*'integrity'\),\s*0\)\s*=\s*1/);
+
+    expect(isPilotTrialIntegrityValid({ reward: 1 })).toBe(true);
+    expect(isPilotTrialIntegrityValid({ reward: 1, integrity: 1 })).toBe(true);
+    expect(isPilotTrialIntegrityValid({ reward: 1, integrity: 0 })).toBe(false);
     expect(sql).toContain('t.reward_valid = true');
-    expect(sql).toContain("COALESCE(try_element_at(t.rewards, 'integrity'), 0) = 1");
+    expect(sql).toContain("COALESCE(try_element_at(t.rewards, 'integrity'), 1) <> 0");
     expect(sql).toContain("COALESCE(li.verdict, '') <> 'hack'");
     expect(sql).not.toMatch(/LATERAL\s+VIEW/i);
   });

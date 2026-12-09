@@ -1742,4 +1742,14 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       expect(sql, `${file} must not select card.worse into browser payloads`).not.toMatch(/card\.worse/i);
     }
   });
+
+  it('eval_pilot_task_rates.obo.sql treats missing rewards.integrity key as valid (COALESCE(..., 1) <> 0, matching gate.py:2729)', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_pilot_task_rates.obo.sql'), 'utf8'));
+    expect(sql).toMatch(
+      /COALESCE\s*\(\s*try_element_at\s*\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0/i
+    );
+    expect(sql).not.toMatch(
+      /COALESCE\s*\(\s*try_element_at\s*\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*0\s*\)\s*=\s*1/i
+    );
+  });
 });
