@@ -1,6 +1,9 @@
-// OBO helpers for listing v3 Unity Gateway model services in `system.ai`, resolving a v3 service to its
-// backing pay-per-token UC destination model (`models/system.ai.databricks-<name>`), and verifying that a
+// Caller-verified App SP helpers for listing v3 Unity Gateway model services in `system.ai`, resolving a v3 service
+// to its backing pay-per-token UC destination model (`models/system.ai.databricks-<name>`), and verifying that a
 // destination model exists in Unity Catalog before previewing a change set.
+//
+// Security note: Databricks Apps user OBO tokens cannot request the `unity-catalog` scope (`resources/app.yml`).
+// Every caller MUST verify the signed-in user via OBO first, then pass the App SP client (`spApiCall`) here.
 
 import {
   EMBEDDING_MODEL_NAME_RE,
@@ -162,15 +165,15 @@ async function listSystemAiV3ServicesPaginated(apiCall: ApiCall, maxPages = 5): 
 }
 
 /**
- * List available `system.ai` foundation models using the LOGGED-IN USER's OBO identity:
+ * List available `system.ai` foundation models using the caller-verified App SP identity (`spApiCall`):
  * 1. Primary: Unity Gateway v3 model services (`GET /api/2.1/unity-catalog/model-services?parent=schemas/system.ai`)
  * 2. Fallback 1: Unity Catalog registered models (`GET /api/2.1/unity-catalog/models?catalog_name=system&schema_name=ai`)
  * 3. Fallback 2: Manual FQN entry (with visible reason explaining both failures)
  */
-export async function listSystemAiFoundationModelsObo(apiCall: ApiCall): Promise<SystemAiFoundationListResult> {
+export async function listSystemAiFoundationModels(spApiCall: ApiCall): Promise<SystemAiFoundationListResult> {
   let v3Reason: string | null = null;
   try {
-    const rawEntries = await listSystemAiV3ServicesPaginated(apiCall);
+    const rawEntries = await listSystemAiV3ServicesPaginated(spApiCall);
     const v3Models = parseV3SystemAiModelServices(rawEntries);
     if (v3Models.length > 0) {
       return {
@@ -186,7 +189,7 @@ export async function listSystemAiFoundationModelsObo(apiCall: ApiCall): Promise
 
   let regReason: string | null = null;
   try {
-    const sysAiRaw = await apiCall('GET', '/api/2.1/unity-catalog/models', {
+    const sysAiRaw = await spApiCall('GET', '/api/2.1/unity-catalog/models', {
       catalog_name: 'system',
       schema_name: 'ai',
       max_results: '200',
@@ -210,6 +213,9 @@ export async function listSystemAiFoundationModelsObo(apiCall: ApiCall): Promise
     foundationModelsFallbackReason: `Live system.ai v3 model services listing failed (${v3Reason}) and Unity Catalog registered models fallback failed (${regReason}); enter a system.ai.<name> model FQN manually.`,
   };
 }
+
+/** @deprecated Alias preserved for existing imports; MUST be called with caller-verified `spApiCall` (not OBO). */
+export const listSystemAiFoundationModelsObo = listSystemAiFoundationModels;
 
 /**
  * Extract the primary pay-per-token UC destination model FQN (`system.ai.databricks-<name>`) from a
@@ -303,14 +309,20 @@ export async function resolveSystemAiModelDestination(
 }
 
 /**
- * Verify at preview time (before the confirm card) that a backing destination model EXISTS in Unity Catalog
- * via OBO `GET /api/2.1/unity-catalog/models/<full_name>`.
- * If it does not exist, checks whether the caller entered a Unity Gateway v3 service name (e.g.
- * `system.ai.claude-opus-5-5`) and, if so, resolves its verified destination model and offers it as the fix
- * while failing closed.
+ * Verify at preview time (before the confirm card) that a backing destination model EXISTS in `system.ai`
+ * using the caller-verified App SP client (`spApiCall`, NEVER OBO user token).
+ *
+ * 1. Primary check: `GET /api/2.1/unity-catalog/models/<full_name>`.
+ * 2. If `/models/<full_name>` returns 404: checks whether the caller entered a v3 Unity Gateway service name
+ *    (e.g. `system.ai.claude-opus-5-5`) via `GET /api/2.1/unity-catalog/model-services/<name>` and, if so,
+ *    resolves its verified backing destination model and fails closed with `suggestedDestinationModel`.
+ * 3. If `/models/<full_name>` returns `permission_denied` (no explicit grant on `system.ai`): falls back to
+ *    live Unity Gateway v3 service resolution (`GET /api/2.1/unity-catalog/model-services/system.ai.<short>`)
+ *    so zero new grants on `system` / `system.ai` are required, while still failing closed on unknown models
+ *    or v3 service names.
  */
-export async function verifySystemAiDestinationModelExistsObo(
-  apiCall: ApiCall,
+export async function verifySystemAiDestinationModelExists(
+  spApiCall: ApiCall,
   rawModel: string,
   roleLabel: 'primary' | 'fallback'
 ): Promise<VerifyDestinationModelResult> {
@@ -324,29 +336,42 @@ export async function verifySystemAiDestinationModelExistsObo(
     };
   }
 
+  let modelsApiErr: unknown = null;
+  let modelsApiPermissionDenied = false;
   try {
-    await apiCall('GET', `/api/2.1/unity-catalog/models/${model}`);
+    await spApiCall('GET', `/api/2.1/unity-catalog/models/${model}`);
     return { ok: true, model };
   } catch (e) {
+    modelsApiErr = e;
     if (!isNotFoundDatabricksError(e)) {
       const kind = classifyDatabricksError(e);
-      return {
-        ok: false,
-        status: kind === 'permission_denied' ? 403 : 502,
-        error: `Could not verify that ${roleLabel} destination model '${model}' exists in Unity Catalog: ${errorMessage(e)}`,
-        nextAction:
-          kind === 'permission_denied'
-            ? 'Ensure your user account can read models in system.ai, then retry.'
-            : 'Retry once Unity Catalog is reachable.',
-      };
+      if (kind !== 'permission_denied') {
+        return {
+          ok: false,
+          status: 502,
+          error: `Could not verify that ${roleLabel} destination model '${model}' exists in Unity Catalog: ${errorMessage(e)}`,
+          nextAction: 'Retry once Unity Catalog is reachable.',
+        };
+      }
+      modelsApiPermissionDenied = true;
     }
   }
 
-  // Not a UC registered model. Check whether the caller typed a v3 Unity Gateway model service name.
-  const resolved = await resolveSystemAiModelDestination(apiCall, model);
+  // Check whether the caller typed a v3 Unity Gateway model service name (e.g. system.ai.claude-opus-5-5).
+  const resolved = await resolveSystemAiModelDestination(spApiCall, model);
   if (resolved.ok) {
+    let destinationVerified = false;
     try {
-      await apiCall('GET', `/api/2.1/unity-catalog/models/${resolved.destinationModel}`);
+      await spApiCall('GET', `/api/2.1/unity-catalog/models/${resolved.destinationModel}`);
+      destinationVerified = true;
+    } catch (destErr) {
+      // If `/models` is permission-denied for the app SP (no grants on system.ai), Unity Gateway's live
+      // `get-model-service` routing already proved `resolved.destinationModel` is the backing destination.
+      if (classifyDatabricksError(destErr) === 'permission_denied') {
+        destinationVerified = true;
+      }
+    }
+    if (destinationVerified) {
       return {
         ok: false,
         status: 400,
@@ -354,14 +379,34 @@ export async function verifySystemAiDestinationModelExistsObo(
         nextAction: `Use \`${resolved.destinationModel}\` as the ${roleLabel} model (or pick \`${model}\` from the dropdown so its destination is resolved automatically).`,
         suggestedDestinationModel: resolved.destinationModel,
       };
-    } catch {
-      return {
-        ok: false,
-        status: 400,
-        error: `\`${model}\` is a Unity Gateway service whose destination \`${resolved.destinationModel}\` could not be verified in Unity Catalog.`,
-        nextAction: 'Select a model from the system.ai dropdown or verify the backing UC model exists in system.ai.',
-      };
     }
+    return {
+      ok: false,
+      status: 400,
+      error: `\`${model}\` is a Unity Gateway service whose destination \`${resolved.destinationModel}\` could not be verified in Unity Catalog.`,
+      nextAction: 'Select a model from the system.ai dropdown or verify the backing UC model exists in system.ai.',
+    };
+  }
+
+  // If `/models` returned permission_denied (no grant on system.ai), verify `system.ai.databricks-<short>` via
+  // its live Unity Gateway v3 service `system.ai.<short>` (`pay_per_token_config.model === model`).
+  if (modelsApiPermissionDenied) {
+    const rawShort = model.slice('system.ai.'.length);
+    const strippedShort = stripDatabricksModelPrefix(rawShort);
+    if (strippedShort && strippedShort !== rawShort) {
+      const candidateService = `system.ai.${strippedShort}`;
+      const viaV3 = await resolveSystemAiModelDestination(spApiCall, candidateService);
+      if (viaV3.ok && viaV3.destinationModel === model) {
+        return { ok: true, model };
+      }
+    }
+    return {
+      ok: false,
+      status: 403,
+      error: `Could not verify that ${roleLabel} destination model '${model}' exists in Unity Catalog: ${errorMessage(modelsApiErr)}`,
+      nextAction:
+        'Select a model from the system.ai dropdown or confirm the app service principal can read Unity Gateway system.ai model services.',
+    };
   }
 
   return {
@@ -371,3 +416,6 @@ export async function verifySystemAiDestinationModelExistsObo(
     nextAction: 'Select a model from the system.ai dropdown or enter an existing pay-per-token system.ai model FQN.',
   };
 }
+
+/** @deprecated Alias preserved for existing imports; MUST be called with caller-verified `spApiCall` (not OBO). */
+export const verifySystemAiDestinationModelExistsObo = verifySystemAiDestinationModelExists;

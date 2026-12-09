@@ -444,6 +444,7 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
       target: ENV.target,
       warehouse: ENV.warehouse,
       apiCall,
+      spApiCall: apiCall,
       runSql,
       proposeDraft: (p) => {
         capturedToolProposals.push(p);
@@ -498,6 +499,7 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         target: ENV.target,
         kitFolder: ENV.kitFolder,
         apiCall,
+        spApiCall: apiCall,
         runSql,
         changeId: 'chg-bad-cap',
         payload: { service_name: 'cap_assistant', primary_model: 'system.ai.databricks-claude-sonnet-5-5' },
@@ -1266,6 +1268,7 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         target: ENV.target,
         kitFolder: ENV.kitFolder,
         apiCall,
+        spApiCall: apiCall,
         runSql,
         changeId: 'chg-no-fb',
         payload: {

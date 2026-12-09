@@ -82,8 +82,12 @@ import {
   type SqlRunner,
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
-import { verifySystemAiDestinationModelExistsObo } from './system-ai-models';
-import { auditExternalNamesObo, extractKitYamlExternalNameDiff } from './external-name-audit';
+import { verifySystemAiDestinationModelExists } from './system-ai-models';
+import {
+  auditExternalNames,
+  buildUncheckedExternalNameWarnings,
+  extractKitYamlExternalNameDiff,
+} from './external-name-audit';
 import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confirm';
 import { StagedSkillStore, cleanupStagedSkillFilesObo, type StagedSkillRecord } from './skills-staging';
 import { StagedTaskStore, TASK_SAFE_ID_RE, parseActiveEvalSuiteFromKitYaml } from './tasks-staging';
@@ -438,6 +442,7 @@ export interface PreparedEditInputsDraft {
   installedDigest: string;
   note: string;
   summary: string;
+  warnings?: string[];
 }
 
 export interface PreparedSetHarnessModelsDraft {
@@ -1053,6 +1058,7 @@ export async function prepareEditInputsDraft(opts: {
   target: string;
   kitFolder: string;
   apiCall: ApiCall;
+  spApiCall?: ApiCall;
   runSql: SqlRunner;
   changeId: unknown;
   ops: unknown;
@@ -1102,14 +1108,34 @@ export async function prepareEditInputsDraft(opts: {
 
   // H13 (E1.20): bounded workspace-API audit of newly added/changed warehouses, UC tables/schemas,
   // and workspace-readable principals at preview time (zero external-network probes).
+  // Runs via caller-verified App SP (`spApiCall`) strictly after OBO `readInstalledInputsObo` succeeded,
+  // because Databricks Apps user OBO tokens lack `unity-catalog` and SCIM scopes.
   const extRefs = extractKitYamlExternalNameDiff(snapshot.kitDoc, evaluated.newKitDoc);
-  const extAudit = await auditExternalNamesObo(opts.apiCall, extRefs);
-  if (extAudit.errors.length > 0) {
-    throw new DraftRefused(
-      `External-name audit failed: ${extAudit.errors.join('; ')}`,
-      400,
-      'Fix the missing warehouse, Unity Catalog securable, or workspace principal name and retry.'
-    );
+  const extWarnings: string[] = [];
+  if (opts.spApiCall) {
+    const extAudit = await auditExternalNames(opts.spApiCall, extRefs);
+    if (extAudit.errors.length > 0) {
+      throw new DraftRefused(
+        `External-name audit failed: ${extAudit.errors.join('; ')}`,
+        400,
+        'Fix the missing warehouse, Unity Catalog securable, or workspace principal name and retry.'
+      );
+    }
+    extWarnings.push(...extAudit.warnings);
+  } else {
+    // Only SQL warehouse checks use the OBO `sql` scope; UC tables/schemas and SCIM principals stay plainly unchecked.
+    if (extRefs.warehouses && extRefs.warehouses.length > 0) {
+      const whAudit = await auditExternalNames(opts.apiCall, { warehouses: extRefs.warehouses });
+      if (whAudit.errors.length > 0) {
+        throw new DraftRefused(
+          `External-name audit failed: ${whAudit.errors.join('; ')}`,
+          400,
+          'Fix the missing warehouse, Unity Catalog securable, or workspace principal name and retry.'
+        );
+      }
+      extWarnings.push(...whAudit.warnings);
+    }
+    extWarnings.push(...buildUncheckedExternalNameWarnings(extRefs));
   }
 
   const changeId = opts.changeId as string;
@@ -1129,6 +1155,7 @@ export async function prepareEditInputsDraft(opts: {
     installedDigest: snapshot.installedDigest,
     note: noteRes.value,
     summary,
+    ...(extWarnings.length > 0 ? { warnings: extWarnings } : {}),
   };
 }
 
@@ -2967,6 +2994,7 @@ export async function prepareAddModelServiceDraft(opts: {
   target: string;
   kitFolder: string;
   apiCall: ApiCall;
+  spApiCall?: ApiCall;
   runSql: SqlRunner;
   changeId: unknown;
   payload: unknown;
@@ -3058,14 +3086,19 @@ export async function prepareAddModelServiceDraft(opts: {
     }
   }
 
-  // Verify at preview (before the confirm card) that both backing destination models EXIST in Unity Catalog
-  // (`GET /api/2.1/unity-catalog/models/<full_name>`). Fails closed and offers the resolved destination model
-  // when the caller manually entered a v3 Unity Gateway service name instead of its backing UC model.
-  const primaryCheck = await verifySystemAiDestinationModelExistsObo(
-    opts.apiCall,
-    evaluated.payload.primary_model,
-    'primary'
-  );
+  // Verify at preview (before the confirm card) that both backing destination models EXIST in `system.ai`
+  // via the caller-verified App SP client (`spApiCall`, NEVER OBO user token — Databricks Apps user tokens
+  // cannot request `unity-catalog` scope). Runs strictly AFTER OBO `readInstalledInputsObo` succeeded.
+  if (!opts.spApiCall) {
+    throw new DraftRefused(
+      'App service principal client (spApiCall) is required to verify system.ai destination models (user OBO tokens lack unity-catalog scope).',
+      503,
+      'Retry through the deployed Command Center server route or assistant.'
+    );
+  }
+  const spApi = opts.spApiCall;
+
+  const primaryCheck = await verifySystemAiDestinationModelExists(spApi, evaluated.payload.primary_model, 'primary');
   if (!primaryCheck.ok) {
     throw new DraftRefused(
       primaryCheck.error,
@@ -3082,8 +3115,8 @@ export async function prepareAddModelServiceDraft(opts: {
   }
 
   if (evaluated.payload.fallback_model) {
-    const fallbackCheck = await verifySystemAiDestinationModelExistsObo(
-      opts.apiCall,
+    const fallbackCheck = await verifySystemAiDestinationModelExists(
+      spApi,
       evaluated.payload.fallback_model,
       'fallback'
     );
@@ -3104,7 +3137,7 @@ export async function prepareAddModelServiceDraft(opts: {
   }
 
   if (evaluated.payload.pilot_principals && evaluated.payload.pilot_principals.length > 0) {
-    const pilotAudit = await auditExternalNamesObo(opts.apiCall, {
+    const pilotAudit = await auditExternalNames(spApi, {
       principals: evaluated.payload.pilot_principals,
     });
     if (pilotAudit.errors.length > 0) {
@@ -5558,7 +5591,7 @@ export function registerDraftRoutes(
         kitFolder: env.kitFolder,
         apiCall: oboApiCall,
         runSql: oboRunSql,
-        spApiCall: apiCallImpl,
+        spApiCall: spApiCallImpl,
         parent,
       });
     })
@@ -6183,6 +6216,7 @@ export function registerDraftRoutes(
           target: env.target,
           kitFolder: env.kitFolder,
           apiCall: oboApiCall,
+          spApiCall: spApiCallImpl,
           runSql: oboRunSql,
           changeId: body.changeId,
           payload: {
