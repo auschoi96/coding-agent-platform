@@ -1704,3 +1704,291 @@ def test_import_task_separate_upload_inbox_and_benchmark_sessions_proofs(tmp_pat
             code_dir=str(HARBOR_ROOT),
         )
     assert staged_wrong.exists()  # untouched in sessions_vol
+
+
+def _write_passed_proof_report(sessions_vol: Path, proof_id: str, manifest: dict[str, str]) -> Path:
+    proof_dir = sessions_vol / "_uploaded_proofs" / proof_id
+    proof_dir.mkdir(parents=True, exist_ok=True)
+    (proof_dir / "report.json").write_text(
+        json.dumps({
+            "proof_id": proof_id,
+            "source": "uploaded_task",
+            "status": "passed",
+            "static_issues": [],
+            "lint_errors": [],
+            "files_manifest": manifest,
+            "proof": {
+                "passed": True,
+                "errors": [],
+                "good": {"reward": 1.0},
+                "nop": {"reward": 0.0},
+                "weak": {"reward": 0.0},
+            },
+        }),
+        encoding="utf-8",
+    )
+    return proof_dir
+
+
+def test_batch_import_task_happy_path_inline_and_manifest_digest_one_change_folder(tmp_path):
+    """Batch adopt: 3 proven tasks (mixing inline files_manifest and compact manifest_digest) draft into
+    ONE change folder, update one suite + profile with all 3 work types, and clean up all 3 staged dirs."""
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "benchmark_sessions"
+    inbox_vol = tmp_path / "upload_inbox"
+    for d in (releases_vol, inputs_vol, changes_vol, sessions_vol, inbox_vol):
+        d.mkdir(parents=True)
+
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+
+    f1 = _standard_task_files("custom/batch-alpha")
+    f2 = _standard_task_files("custom/batch-beta")
+    f3 = _standard_task_files("custom/batch-gamma")
+    s1, uh, sid1, m1 = _stage_task(inbox_vol, tag="batch-alpha", files=f1)
+    s2, _, sid2, m2 = _stage_task(inbox_vol, tag="batch-beta", files=f2)
+    s3, _, sid3, m3 = _stage_task(inbox_vol, tag="batch-gamma", files=f3)
+
+    _write_passed_proof_report(sessions_vol, "proof-batch-1", m1)
+    _write_passed_proof_report(sessions_vol, "proof-batch-2", m2)
+    _write_passed_proof_report(sessions_vol, "proof-batch-3", m3)
+
+    d2 = draft_change._canonical_manifest_digest(m2)
+    d3 = draft_change._canonical_manifest_digest(m3)
+
+    res = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="batch-adopt-3-tasks",
+        base_release=base_release,
+        installed_digest=installed_digest,
+        note="Adopt 3 proven tasks in one change set",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": uh,
+            "tasks": [
+                {
+                    "staging_id": sid1,
+                    "task_repo": "custom",
+                    "task_slug": "batch-alpha",
+                    "files_manifest": m1,
+                    "proof_id": "proof-batch-1",
+                    "suite_name": "batch-suite",
+                    "work_type": "sql",
+                    "margin": 0.10,
+                    "covers_skills": ["sample-skill"],
+                },
+                {
+                    "staging_id": sid2,
+                    "task_repo": "custom",
+                    "task_slug": "batch-beta",
+                    "manifest_digest": d2,
+                    "proof_id": "proof-batch-2",
+                    "suite_name": "batch-suite",
+                    "work_type": "feature",
+                    "margin": 0.10,
+                    "covers_skills": ["sample-skill"],
+                },
+                {
+                    "staging_id": sid3,
+                    "task_repo": "custom",
+                    "task_slug": "batch-gamma",
+                    "files_manifest": m3,
+                    "manifest_digest": d3,
+                    "proof_id": "proof-batch-3",
+                    "suite_name": "batch-suite",
+                    "work_type": "ops",
+                    "margin": 0.10,
+                },
+            ],
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+        staging_volume=inbox_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+
+    assert res["ok"] is True
+    assert res["source"] == "uploaded_task_batch"
+    assert res["task_count"] == 3
+    assert res["solvability_checked"] is True
+    assert res["proof_status"] == "proven"
+    assert [t["task_slug"] for t in res["tasks"]] == ["batch-alpha", "batch-beta", "batch-gamma"]
+
+    # Exactly ONE change folder written containing all 3 tasks + suite + profile
+    change_dirs = [p.name for p in changes_vol.iterdir()]
+    assert change_dirs == ["batch-adopt-3-tasks"]
+    files_dir = changes_vol / "batch-adopt-3-tasks" / "files"
+    for slug in ("batch-alpha", "batch-beta", "batch-gamma"):
+        toml_p = files_dir / "evals" / "harbor" / "tasks" / "custom" / slug / "task.toml"
+        assert toml_p.is_file()
+        assert 'proof_status = "proven"' in toml_p.read_text(encoding="utf-8")
+
+    suite_doc = yaml.safe_load((files_dir / "evals" / "harbor" / "envs" / ENV / "suites" / "batch-suite.yaml").read_text(encoding="utf-8"))
+    assert [t["path"] for t in suite_doc["tasks"]] == [
+        "tasks/custom/batch-alpha",
+        "tasks/custom/batch-beta",
+        "tasks/custom/batch-gamma",
+    ]
+    prof_doc = yaml.safe_load((files_dir / "evals" / "harbor" / "envs" / ENV / "suites" / "batch-suite.profile.yaml").read_text(encoding="utf-8"))
+    assert prof_doc["work_types"]["sql"]["tasks"] == ["custom/batch-alpha"]
+    assert prof_doc["work_types"]["feature"]["tasks"] == ["custom/batch-beta"]
+    assert prof_doc["work_types"]["ops"]["tasks"] == ["custom/batch-gamma"]
+
+    # All 3 staged directories cleaned up from upload_inbox
+    assert not s1.exists() and not s2.exists() and not s3.exists()
+
+
+def test_batch_import_task_is_all_or_nothing_on_item_failure_and_tampering(tmp_path):
+    """If ANY item in a batch fails proof verification, manifest digest check, or staged file tamper,
+    ZERO change folder is written and all staged dirs are cleaned up."""
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "benchmark_sessions"
+    inbox_vol = tmp_path / "upload_inbox"
+    for d in (releases_vol, inputs_vol, changes_vol, sessions_vol, inbox_vol):
+        d.mkdir(parents=True)
+
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+
+    # Case 1: Item 2 has a tampered staged file vs its proof's files_manifest (using manifest_digest)
+    f1 = _standard_task_files("custom/atom-1")
+    f2 = _standard_task_files("custom/atom-2")
+    s1, uh, sid1, m1 = _stage_task(inbox_vol, tag="atom-1", files=f1)
+    s2, _, sid2, m2 = _stage_task(inbox_vol, tag="atom-2", files=f2)
+    _write_passed_proof_report(sessions_vol, "proof-atom-1", m1)
+    _write_passed_proof_report(sessions_vol, "proof-atom-2", m2)
+    # Tamper staged file in s2 AFTER proof
+    (s2 / "instruction.md").write_text("tampered after proof\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="batch-atom-fail-1",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="Should fail atomically",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "tasks": [
+                    {"staging_id": sid1, "task_repo": "custom", "task_slug": "atom-1", "files_manifest": m1, "proof_id": "proof-atom-1", "suite_name": "s1", "work_type": "feature"},
+                    {"staging_id": sid2, "task_repo": "custom", "task_slug": "atom-2", "manifest_digest": draft_change._canonical_manifest_digest(m2), "proof_id": "proof-atom-2", "suite_name": "s1", "work_type": "feature"},
+                ],
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            staging_volume=inbox_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert list(changes_vol.iterdir()) == []
+    assert not s1.exists() and not s2.exists()
+
+    # Case 2: Item 2 has a failed proof status -> zero change folder written
+    s3, _, sid3, m3 = _stage_task(inbox_vol, tag="atom-3", files=f1)
+    s4, _, sid4, m4 = _stage_task(inbox_vol, tag="atom-4", files=f2)
+    _write_passed_proof_report(sessions_vol, "proof-atom-3", m3)
+    bad_pdir = sessions_vol / "_uploaded_proofs" / "proof-atom-4-bad"
+    bad_pdir.mkdir(parents=True, exist_ok=True)
+    (bad_pdir / "report.json").write_text(
+        json.dumps({"proof_id": "proof-atom-4-bad", "source": "uploaded_task", "status": "failed_proof", "static_issues": [], "lint_errors": [], "files_manifest": m4, "proof": {"passed": False, "errors": ["weak passed"]}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="proof status='failed_proof'"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="batch-atom-fail-2",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="Should fail atomically on failed proof",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "tasks": [
+                    {"staging_id": sid3, "task_repo": "custom", "task_slug": "atom-3", "files_manifest": m3, "proof_id": "proof-atom-3", "suite_name": "s1", "work_type": "feature"},
+                    {"staging_id": sid4, "task_repo": "custom", "task_slug": "atom-4", "manifest_digest": draft_change._canonical_manifest_digest(m4), "proof_id": "proof-atom-4-bad", "suite_name": "s1", "work_type": "feature"},
+                ],
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            staging_volume=inbox_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert list(changes_vol.iterdir()) == []
+    assert not s3.exists() and not s4.exists()
+
+    # Case 3: manifest_digest mismatch vs proof's report.json -> refused!
+    s5, _, sid5, m5 = _stage_task(inbox_vol, tag="atom-5", files=f1)
+    _write_passed_proof_report(sessions_vol, "proof-atom-5", m5)
+    with pytest.raises(ValueError, match="files_manifest digest mismatch"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="batch-atom-fail-3",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="Bad manifest_digest",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "tasks": [
+                    {"staging_id": sid5, "task_repo": "custom", "task_slug": "atom-5", "manifest_digest": "0" * 64, "proof_id": "proof-atom-5"},
+                ],
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            staging_volume=inbox_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert list(changes_vol.iterdir()) == []
+
+
+def test_batch_import_task_payload_validation_refusals():
+    """Fail-closed validation on batch import_task payloads: bounds, mixing top-level keys, duplicates, manifest_digest rules."""
+    uh = "0123456789abcdef"
+    m = {"task.toml": "a" * 64}
+    d = draft_change._canonical_manifest_digest(m)
+    base_item = {"staging_id": "stg-" + "1" * 24, "task_repo": "custom", "task_slug": "t1", "files_manifest": m, "proof_id": "proof-1"}
+
+    bad_payloads = [
+        # Empty tasks list
+        ({"mode": "import_task", "staging_user_hash": uh, "tasks": []}, "non-empty list"),
+        # Too many tasks (> 25)
+        ({"mode": "import_task", "staging_user_hash": uh, "tasks": [{**base_item, "staging_id": f"stg-{i:024x}", "task_slug": f"t{i}", "proof_id": f"proof-{i}"} for i in range(26)]}, "exceeds maximum of 25"),
+        # Mixing single-task top-level key with tasks
+        ({"mode": "import_task", "staging_user_hash": uh, "task_slug": "bad", "tasks": [base_item]}, "unknown keys"),
+        # Duplicate (task_repo, task_slug)
+        ({"mode": "import_task", "staging_user_hash": uh, "tasks": [base_item, {**base_item, "staging_id": "stg-" + "2" * 24, "proof_id": "proof-2"}]}, "duplicate task target"),
+        # Duplicate staging_id
+        ({"mode": "import_task", "staging_user_hash": uh, "tasks": [base_item, {**base_item, "task_slug": "t2", "proof_id": "proof-2"}]}, "duplicate staging_id"),
+        # Duplicate proof_id
+        ({"mode": "import_task", "staging_user_hash": uh, "tasks": [base_item, {**base_item, "staging_id": "stg-" + "2" * 24, "task_slug": "t2"}]}, "duplicate proof_id"),
+        # manifest_digest without proof_id
+        ({"mode": "import_task", "staging_user_hash": uh, "tasks": [{"staging_id": "stg-" + "1" * 24, "task_repo": "custom", "task_slug": "t1", "manifest_digest": d}]}, "requires proof_id"),
+        # manifest_digest disagrees with inline files_manifest
+        ({"mode": "import_task", "staging_user_hash": uh, "tasks": [{**base_item, "manifest_digest": "f" * 64}]}, "does not match files_manifest"),
+        # Missing staging_user_hash at both top level and item
+        ({"mode": "import_task", "tasks": [base_item]}, "missing required key 'staging_user_hash'"),
+    ]
+    for payload, match_str in bad_payloads:
+        with pytest.raises(ValueError, match=match_str):
+            draft_change._parse_draft_benchmark_task_payload(json.dumps(payload))
+
