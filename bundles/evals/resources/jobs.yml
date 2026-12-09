@@ -132,6 +132,8 @@ resources:
             environment_version: "4"
             dependencies:
               - mlflow==3.17.2
+              # Pinned to match *harbor_env: serverless v4's default SDK lacks WorkspaceClient.secrets_uc (needed for card.faithfulness HMAC).
+              - databricks-sdk==0.168.0
               - ../dist/cap_kit_evals-*.whl
         # MLflow's evaluation datasets need databricks-agents on Databricks.
         - environment_key: review
@@ -140,6 +142,8 @@ resources:
             dependencies:
               - mlflow==3.17.2
               - databricks-agents==1.13.0
+              # Pinned to match *harbor_env: serverless v4's default SDK lacks WorkspaceClient.secrets_uc (needed for faithfulness HMAC).
+              - databricks-sdk==0.168.0
               - ../dist/cap_kit_evals-*.whl
         # The quality task's tools; detect-secrets runs with --no-verify (by default it sends found secrets to the vendors' APIs).
         - environment_key: quality
