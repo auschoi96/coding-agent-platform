@@ -70,6 +70,7 @@ import json
 import random
 import re
 import statistics
+import sys
 import time
 import tomllib
 import unicodedata
@@ -209,9 +210,13 @@ METRIC_CI_STATUSES = frozenset({
     "unsupported_range",
     "out_of_range",
 })
+METRIC_KINDS = frozenset({"gating", "side", "continuous"})
 METRIC_DIRECTIONS = frozenset({"higher_is_better", "lower_is_better"})
 METRIC_UNIT_MAX_CHARS = 16
+METRIC_REASON_MAX_CHARS = 200
 _FORBIDDEN_UNIT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+_METRIC_DECL_ERROR_KEY = "_error"
+_METRIC_TASK_ERROR_KEY = "*"
 METRIC_RESULT_COLUMNS = (
     "run_id",
     "gated_at",
@@ -242,6 +247,16 @@ METRIC_RESULT_COLUMNS = (
 )
 
 
+def _mask_metric_reason(text: str, *, max_len: int = METRIC_REASON_MAX_CHARS) -> str:
+    """Mask secrets BEFORE truncating, then strip control/format Unicode so reasons stay plain text <= max_len."""
+    from cap_harbor import integrity as _integrity
+
+    masked = _integrity.redact(str(text))
+    plain = "".join(" " if unicodedata.category(ch) in _FORBIDDEN_UNIT_CATEGORIES else ch for ch in masked)
+    collapsed = " ".join(plain.split())
+    return collapsed[:max_len]
+
+
 def validate_metric_unit(unit: Any) -> str | None:
     """Validate optional metric unit: None or plain text <= 16 chars with no control/format characters.
     Fails closed (raises ValueError) on any invalid value."""
@@ -250,12 +265,12 @@ def validate_metric_unit(unit: Any) -> str | None:
     if not isinstance(unit, str):
         raise ValueError(f"metric unit must be a string or None, got {type(unit).__name__}")
     if any(unicodedata.category(ch) in _FORBIDDEN_UNIT_CATEGORIES for ch in unit):
-        raise ValueError(f"metric unit {unit!r} contains control or format Unicode characters")
+        raise ValueError("metric unit contains control or format Unicode characters")
     cleaned = unit.strip()
     if not cleaned:
         raise ValueError("metric unit must not be empty or whitespace-only (use None for unitless)")
     if len(cleaned) > METRIC_UNIT_MAX_CHARS:
-        raise ValueError(f"metric unit {cleaned!r} exceeds {METRIC_UNIT_MAX_CHARS} characters (got {len(cleaned)})")
+        raise ValueError(f"metric unit exceeds {METRIC_UNIT_MAX_CHARS} characters (got {len(cleaned)})")
     return cleaned
 
 
@@ -264,9 +279,8 @@ def normalize_metric_declaration(raw: Mapping[str, Any] | None) -> dict[str, Any
     V1 entries without schema v2 fields default to gating, higher_is_better, [0.0, 1.0], unit=None."""
     entry = raw if isinstance(raw, Mapping) else {}
     kind = entry.get("kind", "gating")
-    if not isinstance(kind, str) or not kind.strip():
-        raise ValueError(f"metric kind must be a non-empty string, got {kind!r}")
-    kind = kind.strip()
+    if not isinstance(kind, str) or kind not in METRIC_KINDS:
+        raise ValueError(f"metric kind must be one of {sorted(METRIC_KINDS)}, got {kind!r}")
     direction = entry.get("direction", "higher_is_better")
     if not isinstance(direction, str) or direction not in METRIC_DIRECTIONS:
         raise ValueError(f"metric direction must be one of {sorted(METRIC_DIRECTIONS)}, got {direction!r}")
@@ -315,22 +329,43 @@ def canonical_metric_spec_sha256(metric_name: str, spec: Mapping[str, Any]) -> s
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _parse_metrics_json_doc(doc: Any) -> dict[str, dict[str, Any]]:
-    """Parse a tests/metrics.json v1 or v2 object into {metric_name: normalized_spec}."""
+def _parse_metrics_json_doc(doc: Any, *, task_name: str = "") -> dict[str, dict[str, Any]]:
+    """Parse a tests/metrics.json v1 or v2 object into {metric_name: normalized_spec}.
+    Invalid per-metric or file-level entries are recorded as {_error: masked_reason} rather than raising."""
+    prefix = f"invalid declaration in {task_name}: " if task_name else "invalid declaration: "
     if not isinstance(doc, Mapping):
-        return {}
+        return {
+            _METRIC_TASK_ERROR_KEY: {
+                _METRIC_DECL_ERROR_KEY: _mask_metric_reason(
+                    f"{prefix}ValueError: tests/metrics.json must be a JSON object"
+                ),
+            }
+        }
     metrics_map = doc.get("metrics") if isinstance(doc.get("metrics"), Mapping) else doc
     out: dict[str, dict[str, Any]] = {}
     for name, entry in metrics_map.items():
-        if name == "schema_version" or not isinstance(name, str) or not isinstance(entry, Mapping):
+        if name == "schema_version" or not isinstance(name, str):
             continue
-        out[name] = normalize_metric_declaration(entry)
+        if not isinstance(entry, Mapping):
+            out[name] = {
+                _METRIC_DECL_ERROR_KEY: _mask_metric_reason(
+                    f"{prefix}ValueError: metric {name!r} declaration must be an object"
+                ),
+            }
+            continue
+        try:
+            out[name] = normalize_metric_declaration(entry)
+        except Exception as exc:
+            out[name] = {
+                _METRIC_DECL_ERROR_KEY: _mask_metric_reason(f"{prefix}{type(exc).__name__}: {exc}"),
+            }
     return out
 
 
 def load_suite_metric_declarations(code_dir: str | None, suite: str | None) -> dict[str, dict[str, dict[str, Any]]]:
     """Read tests/metrics.json declarations per local task in a suite YAML under code_dir.
-    Returns {task_name: {metric_name: normalized_spec}}. Invalid declarations fail closed."""
+    Returns {task_name: {metric_name: normalized_spec}} (or {_error: masked_reason} on invalid declarations).
+    Never raises on malformed task files so the report-only metric path cannot stop the gate verdict."""
     if not code_dir or not suite or not str(suite).endswith(".yaml"):
         return {}
     import yaml
@@ -382,8 +417,28 @@ def load_suite_metric_declarations(code_dir: str | None, suite: str | None) -> d
                     name = raw_name.strip()
             except (OSError, ValueError):
                 pass
-        raw_doc = json.loads(metrics_path.read_text(encoding="utf-8"))
-        parsed_metrics = _parse_metrics_json_doc(raw_doc)
+        try:
+            raw_text = metrics_path.read_text(encoding="utf-8")
+            raw_doc = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            out[name] = {
+                _METRIC_TASK_ERROR_KEY: {
+                    _METRIC_DECL_ERROR_KEY: _mask_metric_reason(
+                        f"invalid declaration in {name}: JSONDecodeError: {exc.msg} (line {exc.lineno} col {exc.colno})"
+                    ),
+                }
+            }
+            continue
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            out[name] = {
+                _METRIC_TASK_ERROR_KEY: {
+                    _METRIC_DECL_ERROR_KEY: _mask_metric_reason(
+                        f"invalid declaration in {name}: {type(exc).__name__}: {exc}"
+                    ),
+                }
+            }
+            continue
+        parsed_metrics = _parse_metrics_json_doc(raw_doc, task_name=name)
         if parsed_metrics:
             out[name] = parsed_metrics
     return out
@@ -462,14 +517,27 @@ def compute_metric_ci_rows(
 
         contributing_tasks = sorted(set(cand_by_task) | set(base_by_task))
         resolved_specs: dict[tuple[Any, ...], dict[str, Any]] = {}
+        invalid_reason: str | None = None
         for task in contributing_tasks:
-            raw_decl = (declarations or {}).get(task, {}).get(metric_name)
-            norm = normalize_metric_declaration(raw_decl)
+            task_decls = (declarations or {}).get(task, {})
+            task_err = task_decls.get(_METRIC_TASK_ERROR_KEY) if isinstance(task_decls, Mapping) else None
+            if isinstance(task_err, Mapping) and _METRIC_DECL_ERROR_KEY in task_err:
+                invalid_reason = _mask_metric_reason(str(task_err[_METRIC_DECL_ERROR_KEY]))
+                break
+            raw_decl = task_decls.get(metric_name) if isinstance(task_decls, Mapping) else None
+            if isinstance(raw_decl, Mapping) and _METRIC_DECL_ERROR_KEY in raw_decl:
+                invalid_reason = _mask_metric_reason(str(raw_decl[_METRIC_DECL_ERROR_KEY]))
+                break
+            try:
+                norm = normalize_metric_declaration(raw_decl)
+            except Exception as exc:
+                invalid_reason = _mask_metric_reason(f"invalid declaration in {task}: {type(exc).__name__}: {exc}")
+                break
             sig = (norm["kind"], norm["direction"], norm["range_min"], norm["range_max"], norm["unit"])
             resolved_specs[sig] = norm
 
-        mixed = len(resolved_specs) > 1
-        if mixed:
+        mixed = invalid_reason is None and len(resolved_specs) > 1
+        if invalid_reason is not None or mixed:
             kind = direction = range_min = range_max = unit = spec_sha = None
         else:
             spec = next(iter(resolved_specs.values()))
@@ -492,6 +560,9 @@ def compute_metric_ci_rows(
         if suppressed_reason is not None:
             ci_status = "suppressed"
             reason = suppressed_reason
+        elif invalid_reason is not None:
+            ci_status = "suppressed"
+            reason = invalid_reason
         elif mixed:
             ci_status = "mixed_declaration"
             reason = "contributing tasks disagree on metric declaration"
@@ -525,7 +596,6 @@ def compute_metric_ci_rows(
                 baseline_mean = statistics.fmean(base_means)
                 delta = stats["delta"]
                 se = stats["se"]
-                mde = stats["mde"]
                 if se <= 1e-15:
                     ci_status = "zero_variance_tie"
                     reason = "zero variance across paired task differences"
@@ -533,6 +603,7 @@ def compute_metric_ci_rows(
                     ci_status = "ok"
                     ci_low = stats["ci_low"]
                     ci_high = stats["ci_high"]
+                    mde = stats["mde"]
 
         out.append({
             "run_id": run_id,
@@ -3751,23 +3822,29 @@ def judge(a, spark, mlflow, F) -> dict:
         metric_row_labels["arm"] = arm_labels["card.arm"]
     if "card.comparison" in arm_labels:
         metric_row_labels["comparison"] = arm_labels["card.comparison"]
-    metric_declarations = load_suite_metric_declarations(a.code_dir, rows[0].suite)
-    clean_base_rows = [
-        r for r in counted(baseline)
-        if r.trial_id not in hacked and (r.rewards or {}).get("integrity") != 0
-    ]
-    metric_ci_rows = compute_metric_ci_rows(
-        run_id=a.run_id,
-        gated_at=gated_at,
-        suite_digest=report["slot"].get("suite_digest"),
-        cand_rows=counted(rows),
-        base_rows=clean_base_rows,
-        canaries=canaries,
-        baseline_run_ids=baseline_ids,
-        declarations=metric_declarations,
-        suppressed_reason=suppressed_reason,
-        labels=metric_row_labels,
-    )
+    metric_ci_rows: list[dict[str, Any]] = []
+    try:
+        metric_declarations = load_suite_metric_declarations(a.code_dir, rows[0].suite)
+        clean_base_rows = [
+            r for r in counted(baseline)
+            if r.trial_id not in hacked and (r.rewards or {}).get("integrity") != 0
+        ]
+        metric_ci_rows = compute_metric_ci_rows(
+            run_id=a.run_id,
+            gated_at=gated_at,
+            suite_digest=report["slot"].get("suite_digest"),
+            cand_rows=counted(rows),
+            base_rows=clean_base_rows,
+            canaries=canaries,
+            baseline_run_ids=baseline_ids,
+            declarations=metric_declarations,
+            suppressed_reason=suppressed_reason,
+            labels=metric_row_labels,
+        )
+    except Exception as exc:
+        masked_err = _mask_metric_reason(f"{type(exc).__name__}: {exc}")
+        report["metric_cis_error"] = masked_err
+        print(f"warning: failed to compute per-metric CIs (verdict unaffected): {masked_err}", file=sys.stderr)
     report["metric_cis"] = metric_ci_rows
 
     if a.print_only:
@@ -3805,7 +3882,21 @@ def judge(a, spark, mlflow, F) -> dict:
     spark.createDataFrame([tuple(row.get(name) for name in schema.fieldNames())], schema).write.mode("append").saveAsTable(a.results_table)
     metric_table = getattr(a, "metric_results_table", "")
     if metric_table and metric_ci_rows:
-        write_metric_ci_rows(spark, metric_table, metric_ci_rows)
+        try:
+            write_metric_ci_rows(spark, metric_table, metric_ci_rows)
+        except Exception as exc:
+            masked_err = _mask_metric_reason(f"{type(exc).__name__}: {exc}")
+            report["metric_rows_error"] = masked_err
+            print(
+                f"warning: failed to write {metric_table} (verdict already recorded): {masked_err}",
+                file=sys.stderr,
+            )
+            try:
+                with mlflow.start_run(run_id=logged[0].info.run_id):
+                    mlflow.set_tags({"cap.metric_rows_error": masked_err})
+                    mlflow.log_dict(report, "gate/report.json")
+            except Exception:
+                pass
     return report
 
 

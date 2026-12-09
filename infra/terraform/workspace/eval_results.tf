@@ -1639,7 +1639,7 @@ resource "databricks_sql_table" "harbor_gate_metric_results" {
   column {
     name    = "mde"
     type    = "double"
-    comment = "Minimum detectable effect at 5% two-sided, 80% power."
+    comment = "Minimum detectable effect at 5% two-sided, 80% power; null unless ci_status is ok."
   }
   column {
     name     = "n_tasks"

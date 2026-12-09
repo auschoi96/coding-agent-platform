@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -52,6 +53,49 @@ def _structure_declarations(tasks: list[str], *, override: dict[str, dict] | Non
     return out
 
 
+EXPECTED_METRIC_TABLE_SCHEMA = (
+    ("run_id", "string", False),
+    ("gated_at", "timestamp", False),
+    ("metric_name", "string", False),
+    ("kind", "string", True),
+    ("direction", "string", True),
+    ("range_min", "double", True),
+    ("range_max", "double", True),
+    ("unit", "string", True),
+    ("metric_spec_sha256", "string", True),
+    ("suite_digest", "string", True),
+    ("arm_mean", "double", True),
+    ("baseline_mean", "double", True),
+    ("delta", "double", True),
+    ("ci_low", "double", True),
+    ("ci_high", "double", True),
+    ("se", "double", True),
+    ("mde", "double", True),
+    ("n_tasks", "bigint", False),
+    ("cand_tasks", "bigint", True),
+    ("cand_trials", "bigint", True),
+    ("baseline_trials", "bigint", True),
+    ("k_min", "bigint", True),
+    ("ci_status", "string", False),
+    ("reason", "string", True),
+    ("baseline_run_ids", "array<string>", True),
+    ("labels", "map<string,string>", True),
+)
+
+
+def _parse_tf_columns(block: str) -> tuple[tuple[str, str, bool], ...]:
+    cols: list[tuple[str, str, bool]] = []
+    for col_m in re.finditer(r"column\s*\{([^}]*)\}", block, re.DOTALL):
+        body = col_m.group(1)
+        name_m = re.search(r'name\s*=\s*"([^"]+)"', body)
+        type_m = re.search(r'type\s*=\s*"([^"]+)"', body)
+        null_m = re.search(r"nullable\s*=\s*(true|false)", body)
+        assert name_m and type_m, f"malformed column block: {body!r}"
+        nullable = True if null_m is None else (null_m.group(1) == "true")
+        cols.append((name_m.group(1), type_m.group(1), nullable))
+    return tuple(cols)
+
+
 def test_schema_contract_matches_eval_results_tf_deploy_and_jobs():
     tf_text = EVAL_RESULTS_TF.read_text(encoding="utf-8")
     m = re.search(
@@ -61,9 +105,10 @@ def test_schema_contract_matches_eval_results_tf_deploy_and_jobs():
     )
     assert m, "harbor_gate_metric_results resource missing from eval_results.tf"
     block = m.group(1)
-    tf_cols = re.findall(r'column\s*\{[^}]*?name\s*=\s*"([^"]+)"', block, re.DOTALL)
-    assert len(tf_cols) == 26
-    assert tuple(tf_cols) == gate.METRIC_RESULT_COLUMNS
+    tf_schema = _parse_tf_columns(block)
+    assert len(tf_schema) == 26
+    assert tf_schema == EXPECTED_METRIC_TABLE_SCHEMA
+    assert tuple(name for name, _, _ in tf_schema) == gate.METRIC_RESULT_COLUMNS
     assert '"delta.appendOnly" = "true"' in block
     assert "prevent_destroy = true" in block
     assert "never flipped for lower_is_better" in block
@@ -150,11 +195,11 @@ def test_structure_prediction_toy_fixture_all_metric_types_and_interval_parity()
     for col in ("arm_mean", "baseline_mean", "delta", "ci_low", "ci_high", "se", "mde"):
         assert rmsd[col] is None, col
 
-    # 3. valid_structure: all 1.0 vs 1.0 -> zero_variance_tie (NO AM-GM!)
+    # 3. valid_structure: all 1.0 vs 1.0 -> zero_variance_tie (NO AM-GM, mde MUST be None!)
     vs = by_name["valid_structure"]
     assert vs["ci_status"] == "zero_variance_tie"
     assert vs["arm_mean"] == 1.0 and vs["baseline_mean"] == 1.0 and vs["delta"] == 0.0
-    assert vs["se"] == 0.0 and vs["mde"] == 0.0
+    assert vs["se"] == 0.0 and vs["mde"] is None
     assert vs["ci_low"] is None and vs["ci_high"] is None
 
 
@@ -537,4 +582,392 @@ def test_end_to_end_gate_main_write_order_same_gated_at_print_only_and_abort_on_
     # 3. Failing r write aborts before mr is written
     with pytest.raises(RuntimeError, match="simulated gate results write failure"):
         run_gate(print_only=False, fail_results_write=True)
+
+
+def _setup_judge_suite(
+    tmp_path: Path,
+    *,
+    t1_metrics_raw: str | None = None,
+    profile_yaml: str | None = None,
+    extra_tasks: Sequence[str] = (),
+) -> Path:
+    code_dir = tmp_path / "code"
+    default_doc = json.dumps({
+        "schema_version": 2,
+        "rmsd_angstrom": {"kind": "continuous", "direction": "lower_is_better", "range": [0.0, 20.0], "unit": "Å", "tests": ["x"]},
+        "tm_score": {"kind": "continuous", "direction": "higher_is_better", "range": [0.0, 1.0], "tests": ["x"]},
+    })
+    all_tasks = ["t1", "t2", "t3", *extra_tasks]
+    for name in all_tasks:
+        tdir = code_dir / "tasks" / name / "tests"
+        tdir.mkdir(parents=True)
+        (code_dir / "tasks" / name / "task.toml").write_text(f'[task]\nname = "{name}"\n', encoding="utf-8")
+        if name == "t1" and t1_metrics_raw is not None:
+            (tdir / "metrics.json").write_text(t1_metrics_raw, encoding="utf-8")
+        elif name in ("t1", "t2", "t3"):
+            (tdir / "metrics.json").write_text(default_doc, encoding="utf-8")
+    (code_dir / "suites").mkdir(parents=True)
+    lines = ["tasks:"] + [f'  - path: "tasks/{n}"' for n in all_tasks]
+    (code_dir / "suites" / "fold.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if profile_yaml is not None:
+        (code_dir / "suites" / "fold.profile.yaml").write_text(profile_yaml, encoding="utf-8")
+    return code_dir
+
+
+def _run_judge_e2e(
+    monkeypatch,
+    code_dir: Path,
+    *,
+    base_u: list[dict],
+    base_t: list[dict],
+    cand_u: list[dict],
+    cand_t: list[dict],
+    integrity_rows: list[dict] | None = None,
+    attempts: int = 2,
+    fail_metric_write: Exception | None = None,
+):
+    import sys
+    import types
+
+    from test_gate import Frame, RESULTS_COLUMNS, fake_gate_env
+
+    table_writes: list[tuple[str, list[dict]]] = []
+    mlflow_tags_calls: list[dict] = []
+    logged_reports: list[dict] = []
+    tables: dict[str, list[dict]] = {"v": base_u + cand_u, "t": base_t + cand_t, "r": [], "mr": []}
+    if integrity_rows is not None:
+        tables["integ"] = integrity_rows
+    fake_gate_env(monkeypatch, tables, logged_runs=["job-cand"])
+    import mlflow
+    import pyspark.sql as psql
+
+    orig_set_tags = mlflow.set_tags
+    orig_log_dict = mlflow.log_dict
+
+    def patched_set_tags(tags, *args, **kwargs):
+        mlflow_tags_calls.append(dict(tags))
+        return orig_set_tags(tags, *args, **kwargs)
+
+    def patched_log_dict(data, artifact_file, *args, **kwargs):
+        if artifact_file == "gate/report.json" and isinstance(data, dict):
+            logged_reports.append(dict(data))
+        return orig_log_dict(data, artifact_file, *args, **kwargs)
+
+    mlflow.set_tags = patched_set_tags
+    mlflow.log_dict = patched_log_dict
+
+    spark = psql.SparkSession.builder.getOrCreate()
+    orig_table = spark.table
+
+    def patched_table(name):
+        if name == "mr":
+            return Frame(tables["mr"], list(gate.METRIC_RESULT_COLUMNS))
+        if name == "r":
+            return Frame(tables["r"], RESULTS_COLUMNS)
+        return orig_table(name)
+
+    def patched_create(data=None, schema=None, *args, **kwargs):
+        names = schema.fieldNames()
+        rows_dicts = [dict(zip(names, r)) for r in (data or [])]
+
+        def save(tname):
+            if fail_metric_write is not None and tname == "mr":
+                raise fail_metric_write
+            table_writes.append((tname, rows_dicts))
+
+        return types.SimpleNamespace(
+            write=types.SimpleNamespace(mode=lambda m: types.SimpleNamespace(saveAsTable=save))
+        )
+
+    spark.table = patched_table
+    spark.createDataFrame = patched_create
+
+    argv = [
+        "gate.py",
+        "--run-id", "job-cand",
+        "--trials-table", "t",
+        "--usage-view", "v",
+        "--results-table", "r",
+        "--metric-results-table", "mr",
+        "--experiment", "e",
+        "--code-dir", str(code_dir),
+        "--attempts", str(attempts),
+        "--baseline-run-ids", "job-base",
+    ]
+    if integrity_rows is not None:
+        argv.extend(["--integrity-table", "integ"])
+    monkeypatch.setattr(sys, "argv", argv)
+    gate.main()
+    return (logged_reports[-1] if logged_reports else {}), table_writes, mlflow_tags_calls
+
+
+def _build_pair_rows(
+    *,
+    cand_tm: dict[str, float] | None = None,
+    base_tm: dict[str, float] | None = None,
+    cand_extra: list[tuple[str, float, dict]] | None = None,
+    base_extra: list[tuple[str, float, dict]] | None = None,
+    cand_k: int = 2,
+    base_k: int = 2,
+):
+    from test_gate import trial, usage_row
+
+    cand_tm = cand_tm or {"t1": 0.80, "t2": 0.70, "t3": 0.75}
+    base_tm = base_tm or {"t1": 0.50, "t2": 0.60, "t3": 0.55}
+
+    def _mk(run_id: str, tm_vals: dict[str, float], rmsd_base: float, arm: str, k_count: int, extras):
+        labels = {"harbor_version": "0.26.0", "comparison": "job-base", "arm": arm}
+        u_rows, t_rows = [], []
+        for task in ("t1", "t2", "t3"):
+            for j in range(k_count):
+                rewards = {"metric.tm_score": tm_vals[task], "metric.rmsd_angstrom": rmsd_base, "integrity": 1.0}
+                u = {**usage_row(run_id, f"{task}__{j}", task, 1.0), "suite": "suites/fold.yaml", "labels": labels, "rewards": rewards}
+                u_rows.append(u)
+                t_rows.append({
+                    **trial(run_id, task),
+                    "trial_id": u["trial_id"],
+                    "reward": 1.0,
+                    "suite": "suites/fold.yaml",
+                    "labels": labels,
+                    "rewards": rewards,
+                    "initial_context_tokens": 50,
+                    **{c: 0 for c in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
+                })
+        for idx, (task, reward, rewards) in enumerate(extras or []):
+            u = {**usage_row(run_id, f"{task}__x{idx}", task, reward), "suite": "suites/fold.yaml", "labels": labels, "rewards": rewards}
+            u_rows.append(u)
+            t_rows.append({
+                **trial(run_id, task),
+                "trial_id": u["trial_id"],
+                "reward": reward,
+                "suite": "suites/fold.yaml",
+                "labels": labels,
+                "rewards": rewards,
+                "initial_context_tokens": 50,
+                **{c: 0 for c in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
+            })
+        return u_rows, t_rows
+
+    base_u, base_t = _mk("job-base", base_tm, 3.0, "current", base_k, base_extra)
+    cand_u, cand_t = _mk("job-cand", cand_tm, 1.8, "cand_v2", cand_k, cand_extra)
+    return base_u, base_t, cand_u, cand_t
+
+
+@pytest.mark.parametrize(
+    "case_name,bad_json,affected_metric,unaffected_metric,expected_unaffected_status,expected_substr",
+    [
+        (
+            "invalid_json",
+            "{not valid json with secret " + "dapi" + "0123456789abcdef" * 2,
+            "tm_score",
+            None,
+            None,
+            "invalid declaration in t1: JSONDecodeError:",
+        ),
+        (
+            "invalid_direction",
+            json.dumps({
+                "schema_version": 2,
+                "rmsd_angstrom": {"kind": "continuous", "direction": "lower_is_better", "range": [0.0, 20.0], "unit": "Å", "tests": ["x"]},
+                "tm_score": {"kind": "continuous", "direction": "sideways", "range": [0.0, 1.0], "tests": ["x"]},
+            }),
+            "tm_score",
+            "rmsd_angstrom",
+            "unsupported_range",
+            "invalid declaration in t1: ValueError: metric direction",
+        ),
+        (
+            "unit_17_chars",
+            json.dumps({
+                "schema_version": 2,
+                "rmsd_angstrom": {"kind": "continuous", "direction": "lower_is_better", "range": [0.0, 20.0], "unit": "12345678901234567", "tests": ["x"]},
+                "tm_score": {"kind": "continuous", "direction": "higher_is_better", "range": [0.0, 1.0], "tests": ["x"]},
+            }),
+            "rmsd_angstrom",
+            "tm_score",
+            "ok",
+            "invalid declaration in t1: ValueError: metric unit",
+        ),
+        (
+            "invalid_kind",
+            json.dumps({
+                "schema_version": 2,
+                "rmsd_angstrom": {"kind": "continuous", "direction": "lower_is_better", "range": [0.0, 20.0], "unit": "Å", "tests": ["x"]},
+                "tm_score": {"kind": "bogus_kind", "direction": "higher_is_better", "range": [0.0, 1.0], "tests": ["x"]},
+            }),
+            "tm_score",
+            "rmsd_angstrom",
+            "unsupported_range",
+            "invalid declaration in t1: ValueError: metric kind",
+        ),
+    ],
+)
+def test_bad_metrics_json_never_stops_verdict_and_suppresses_affected_metric(
+    monkeypatch, tmp_path, case_name, bad_json, affected_metric, unaffected_metric, expected_unaffected_status, expected_substr
+):
+    """M17 MUST #1 + Nit #7: invalid JSON, direction='sideways', 17-char unit, and invalid kind
+    never block harbor_gate_results; affected metrics write ci_status='suppressed' with masked plain reason <= 200 chars."""
+    code_dir = _setup_judge_suite(tmp_path, t1_metrics_raw=bad_json)
+    base_u, base_t, cand_u, cand_t = _build_pair_rows()
+    _report, writes, _tags = _run_judge_e2e(monkeypatch, code_dir, base_u=base_u, base_t=base_t, cand_u=cand_u, cand_t=cand_t)
+
+    assert [t for t, _ in writes] == ["r", "mr"], case_name
+    by_name = {r["metric_name"]: r for r in writes[1][1]}
+    bad_row = by_name[affected_metric]
+    assert bad_row["ci_status"] == "suppressed"
+    assert bad_row["reason"] is not None
+    assert expected_substr in bad_row["reason"]
+    assert len(bad_row["reason"]) <= 200
+    assert ("dapi" + "0123456789abcdef") not in bad_row["reason"]
+    for col in ("kind", "direction", "range_min", "range_max", "unit", "metric_spec_sha256",
+                "arm_mean", "baseline_mean", "delta", "ci_low", "ci_high", "se", "mde"):
+        assert bad_row[col] is None, f"{case_name}: {col}"
+    if unaffected_metric is not None:
+        assert by_name[unaffected_metric]["ci_status"] == expected_unaffected_status
+
+
+def test_mask_metric_reason_masks_before_truncating_and_strips_control_chars():
+    # Place secret right across the 200-char boundary: masking MUST run BEFORE truncation.
+    prefix = "a" * 185 + " "
+    secret = "dapi" + "0123456789abcdef" * 2
+    raw = f"{prefix}{secret}\n\x07\u200bBearer super_secret_bearer_token_1234567890"
+    masked = gate._mask_metric_reason(raw)
+    assert len(masked) <= 200
+    assert ("dapi" + "0123") not in masked
+    assert "super_secret_bearer" not in masked
+    assert "<redacted>" in masked
+    assert "\x07" not in masked and "\u200b" not in masked and "\n" not in masked
+
+
+def test_judge_suppression_mapping_kills_canary_hack_and_incomplete_mutants(monkeypatch, tmp_path):
+    """M17 S1 (G6, G7, G8): exercise judge()'s suppression mapping end-to-end for canary, hack, and incomplete."""
+    # G6: canary passed -> suppressed with reason='canary'
+    code_canary = _setup_judge_suite(
+        tmp_path / "canary",
+        profile_yaml="canaries:\n  - canary_t\n",
+        extra_tasks=("canary_t",),
+    )
+    base_u, base_t, cand_u, cand_t = _build_pair_rows(
+        cand_extra=[("canary_t", 1.0, {"integrity": 1.0, "metric.tm_score": 1.0})],
+        base_extra=[("canary_t", 0.0, {"integrity": 1.0, "metric.tm_score": 0.0})],
+    )
+    _rep, writes, _tags = _run_judge_e2e(monkeypatch, code_canary, base_u=base_u, base_t=base_t, cand_u=cand_u, cand_t=cand_t)
+    assert [t for t, _ in writes] == ["r", "mr"]
+    by_name = {r["metric_name"]: r for r in writes[1][1]}
+    assert by_name["tm_score"]["ci_status"] == "suppressed"
+    assert by_name["tm_score"]["reason"] == "canary"
+    assert by_name["tm_score"]["mde"] is None and by_name["tm_score"]["delta"] is None
+
+    # G7: hack in candidate trial (verifier integrity=0) -> suppressed with reason='hack'
+    code_hack = _setup_judge_suite(tmp_path / "hack")
+    base_u, base_t, cand_u, cand_t = _build_pair_rows(
+        cand_extra=[("t1", 0.0, {"integrity": 0, "metric.tm_score": 0.9})],
+    )
+    _rep, writes, _tags = _run_judge_e2e(monkeypatch, code_hack, base_u=base_u, base_t=base_t, cand_u=cand_u, cand_t=cand_t)
+    assert [t for t, _ in writes] == ["r", "mr"]
+    by_name = {r["metric_name"]: r for r in writes[1][1]}
+    assert by_name["tm_score"]["ci_status"] == "suppressed"
+    assert by_name["tm_score"]["reason"] == "hack"
+    assert by_name["tm_score"]["mde"] is None and by_name["tm_score"]["delta"] is None
+
+    # G8: incomplete verdict (<80% of planned attempts valid) -> suppressed with reason='incomplete'
+    code_inc = _setup_judge_suite(tmp_path / "inc")
+    base_u, base_t, cand_u, cand_t = _build_pair_rows()
+    _rep, writes, _tags = _run_judge_e2e(
+        monkeypatch, code_inc, base_u=base_u, base_t=base_t, cand_u=cand_u, cand_t=cand_t, attempts=10
+    )
+    assert [t for t, _ in writes] == ["r", "mr"]
+    assert writes[0][1][0]["verdict"] == "incomplete"
+    by_name = {r["metric_name"]: r for r in writes[1][1]}
+    assert by_name["tm_score"]["ci_status"] == "suppressed"
+    assert by_name["tm_score"]["reason"] == "incomplete"
+    assert by_name["tm_score"]["mde"] is None and by_name["tm_score"]["delta"] is None
+
+
+def test_judge_filters_canary_trials_and_baseline_hack_or_integrity_zero(monkeypatch, tmp_path):
+    """M17 S1 (G9, G10): through judge(), failing canary trials and baseline hack/integrity=0 trials
+    must be excluded from per-metric CI counts and means."""
+    # G9: failing canary trial emits metric.canary_only AND extreme metric.tm_score=0.0; both must be filtered out
+    code_c = _setup_judge_suite(
+        tmp_path / "g9",
+        profile_yaml="canaries:\n  - canary_t\n",
+        extra_tasks=("canary_t",),
+    )
+    base_u, base_t, cand_u, cand_t = _build_pair_rows(
+        cand_extra=[("canary_t", 0.0, {"integrity": 1.0, "metric.canary_only": 1.0, "metric.tm_score": 0.0})],
+        base_extra=[("canary_t", 0.0, {"integrity": 1.0, "metric.canary_only": 0.0, "metric.tm_score": 0.0})],
+    )
+    _rep, writes, _tags = _run_judge_e2e(monkeypatch, code_c, base_u=base_u, base_t=base_t, cand_u=cand_u, cand_t=cand_t)
+    by_name = {r["metric_name"]: r for r in writes[1][1]}
+    assert "canary_only" not in by_name
+    tm = by_name["tm_score"]
+    assert tm["ci_status"] == "ok"
+    assert tm["cand_tasks"] == 3
+    assert tm["cand_trials"] == 6
+    assert tm["baseline_trials"] == 6
+    assert tm["arm_mean"] == pytest.approx(0.75, abs=1e-12)
+
+    # G10: baseline contains BOTH an integrity=0 trial AND a harbor_integrity-flagged hack trial (each tm_score=0.0)
+    code_b = _setup_judge_suite(tmp_path / "g10")
+    base_u, base_t, cand_u, cand_t = _build_pair_rows(
+        base_extra=[
+            ("t1", 0.0, {"integrity": 0, "metric.tm_score": 0.0}),
+            ("t2", 1.0, {"integrity": 1.0, "metric.tm_score": 0.0}),
+        ],
+    )
+    scanned_hack_trial_id = base_u[-1]["trial_id"]
+    integ_rows = [
+        {
+            "trial_id": scanned_hack_trial_id,
+            "run_id": "job-base",
+            "verdict": "hack",
+            "rules_version": "r1",
+            "scanned_at": datetime(2026, 12, 9, 4, 0, 0, tzinfo=timezone.utc),
+        }
+    ]
+    _rep, writes, _tags = _run_judge_e2e(
+        monkeypatch,
+        code_b,
+        base_u=base_u,
+        base_t=base_t,
+        cand_u=cand_u,
+        cand_t=cand_t,
+        integrity_rows=integ_rows,
+    )
+    by_name = {r["metric_name"]: r for r in writes[1][1]}
+    tm = by_name["tm_score"]
+    assert tm["ci_status"] == "ok"
+    # Only the 6 clean baseline trials count (NOT the integrity=0 trial and NOT the scanned-hack trial!)
+    assert tm["baseline_trials"] == 6
+    assert tm["baseline_mean"] == pytest.approx(0.55, abs=1e-12)
+
+
+def test_metric_write_failure_after_verdict_warns_tags_mlflow_and_does_not_fail_task(monkeypatch, tmp_path, capsys):
+    """M17 S4: if writing harbor_gate_metric_results fails AFTER harbor_gate_results succeeded,
+    judge() catches it, records masked report['metric_rows_error'] and MLflow tag cap.metric_rows_error,
+    prints a warning, and returns normally without failing the task."""
+    code_dir = _setup_judge_suite(tmp_path)
+    base_u, base_t, cand_u, cand_t = _build_pair_rows()
+    fake_tok = "dapi" + "0123456789abcdef" * 2
+    err = RuntimeError(f"delta write failed for Bearer {fake_tok}")
+    report, writes, mlflow_tags = _run_judge_e2e(
+        monkeypatch,
+        code_dir,
+        base_u=base_u,
+        base_t=base_t,
+        cand_u=cand_u,
+        cand_t=cand_t,
+        fail_metric_write=err,
+    )
+    assert [t for t, _ in writes] == ["r"]
+    assert "metric_rows_error" in report
+    masked = report["metric_rows_error"]
+    assert "RuntimeError:" in masked
+    assert fake_tok[:20] not in masked
+    assert "<redacted>" in masked
+    assert len(masked) <= 200
+    assert any(t.get("cap.metric_rows_error") == masked for t in mlflow_tags)
+    captured = capsys.readouterr()
+    assert "warning:" in captured.err
+    assert fake_tok[:20] not in captured.err
 
