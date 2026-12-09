@@ -171,3 +171,52 @@ export function buildWorkTypeOptions(opts: {
   for (const wt of DEFAULT_WORK_TYPE_OPTIONS) add(wt);
   return out;
 }
+
+export type BatchDestinationMode = 'general' | 'targeted' | 'standalone';
+
+/**
+ * True ONLY when the user has explicitly chosen a batch suite placement and the chosen mode has
+ * a non-empty target suite name (when not standalone). Prevents silently drafting batches into
+ * the default `own-work` suite.
+ */
+export function isBatchPlacementReady(opts: {
+  placementChosen: boolean;
+  destinationMode: BatchDestinationMode;
+  generalSuiteName: string;
+  targetedSuiteName: string;
+}): boolean {
+  if (!opts.placementChosen) return false;
+  if (opts.destinationMode === 'standalone') return true;
+  if (opts.destinationMode === 'general') return Boolean(opts.generalSuiteName.trim());
+  return Boolean(opts.targetedSuiteName.trim());
+}
+
+/**
+ * Returns displayed proven staging IDs that are eligible for batch adoption but not yet in
+ * `selectedBatchIds` (for example, a task that became proven after the user clicked
+ * "Select all proven").
+ */
+export function findUnselectedProvenIds(
+  provenEntries: readonly DisplayedStagedTaskEntry[],
+  selectedBatchIds: readonly string[]
+): string[] {
+  const selected = new Set(selectedBatchIds);
+  return provenEntries
+    .filter((d) => d.canSelectForBatch && d.passingProofId !== null && !selected.has(d.entry.staged.stagingId))
+    .map((d) => d.entry.staged.stagingId);
+}
+
+/**
+ * Prominent target-suite confirmation line rendered in the draft preview/confirm step.
+ */
+export function formatDraftTargetSuiteHeading(opts: {
+  destinationMode: BatchDestinationMode;
+  suiteName: string | null;
+  taskCount: number;
+}): string {
+  const countLabel = opts.taskCount === 1 ? '1 task' : `${opts.taskCount} tasks`;
+  if (opts.destinationMode === 'standalone' || !opts.suiteName?.trim()) {
+    return `Adopting ${countLabel} as standalone (no suite)`;
+  }
+  return `Adopting ${countLabel} into suite ${opts.suiteName.trim()}`;
+}

@@ -1665,11 +1665,22 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
         getProps(rationaleInput)?.onChange?.({ target: { value: '10pt margin on fixed structural suite' } });
       });
 
-      // Select all proven (2) and click "Preview batch change set (2)"
+      // Select all proven (2): preview button MUST stay disabled until suite placement is explicitly chosen
       const selectAllBtn = [...capturedButtons].reverse().find((b) => b.testId === 'select-all-proven-btn');
       expect(selectAllBtn).toBeDefined();
       act(() => {
         selectAllBtn!.onClick!();
+      });
+
+      const batchPreviewDisabled = [...capturedButtons].reverse().find((b) => b.testId === 'preview-batch-adopt-btn');
+      expect(batchPreviewDisabled).toBeDefined();
+      expect(batchPreviewDisabled?.disabled).toBe(true);
+
+      // Explicitly choose suite placement in the batch bar
+      const batchPlacementSel = findElement((n) => n.getAttribute?.('data-testid') === 'batch-placement-mode');
+      expect(batchPlacementSel).not.toBeNull();
+      act(() => {
+        getProps(batchPlacementSel)?.onChange?.({ target: { value: 'general' } });
       });
 
       const batchPreviewBtn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-batch-adopt-btn');
@@ -1986,13 +1997,25 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       expect(findElement((n) => n.getAttribute?.('data-testid') === 'recent-staged-row-stg-mv-unproven-1')).toBeNull();
       expect(findElement((n) => n.getAttribute?.('data-testid') === 'batch-select-stg-aa-proven-new')).not.toBeNull();
 
-      // 1) Click "Select all proven (9)" and preview -> 1 batch payload with 9 unique targets
+      // 1) Click "Select all proven (9)", explicitly choose general suite placement in batch bar, and preview
       const selectAllBtn = [...capturedButtons].reverse().find((b) => b.testId === 'select-all-proven-btn');
       expect(selectAllBtn).toBeDefined();
       act(() => {
         selectAllBtn!.onClick!();
       });
+      const batchPreviewBeforePlacement = [...capturedButtons]
+        .reverse()
+        .find((b) => b.testId === 'preview-batch-adopt-btn');
+      expect(batchPreviewBeforePlacement?.disabled).toBe(true);
+
+      const batchPlacementSel = findElement((n) => n.getAttribute?.('data-testid') === 'batch-placement-mode');
+      expect(batchPlacementSel).not.toBeNull();
+      act(() => {
+        getProps(batchPlacementSel)?.onChange?.({ target: { value: 'general' } });
+      });
+
       const batchPreviewBtn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-batch-adopt-btn');
+      expect(batchPreviewBtn?.disabled).toBe(false);
       await act(async () => {
         await batchPreviewBtn!.onClick!();
       });
