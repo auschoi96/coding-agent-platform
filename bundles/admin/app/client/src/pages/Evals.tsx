@@ -42,6 +42,7 @@ import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { FailureClustersSection } from '@/components/FailureClustersSection';
 import { MeasureCandidateModal, type MeasureCandidateTarget } from '@/components/MeasureCandidateModal';
 import { MeasurementDetailView } from '@/components/MeasurementDetailView';
+import type { GateMetricCiRow } from '@/lib/metric-cis';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
@@ -352,6 +353,13 @@ export function EvalsPage() {
   const partialLaunches = useSwrAnalyticsQuery('partial_group_launches', params);
   const latency = useSwrAnalyticsQuery('eval_arm_latency', params);
   const runMetrics = useSwrAnalyticsQuery('eval_run_metrics', params);
+  const tablePresence = useSwrAnalyticsQuery('value_table_presence', params);
+  const hasGateMetricResults = useMemo(
+    () => (tablePresence.data ?? []).some((r) => r.table_name === 'harbor_gate_metric_results'),
+    [tablePresence.data]
+  );
+  // Presence-gated OBO read of per-metric paired CIs: skips query on workspaces without harbor_gate_metric_results.
+  const gateMetricCis = useSwrAnalyticsQuery('eval_gate_metric_cis', params, { autoStart: hasGateMetricResults });
   const partsRes = useJson<PartsOverviewResponse>('/api/cc/parts');
   const reviewSummaryRes = useJson<ReviewSummaryResponse>('/api/cc/review/summary');
   const reviewStatus =
@@ -379,6 +387,20 @@ export function EvalsPage() {
     }
     return map;
   }, [runMetrics.data]);
+
+  const metricCisByRun = useMemo(() => {
+    const map = new Map<string, GateMetricCiRow[]>();
+    if (gateMetricCis.error || !gateMetricCis.data) return map;
+    for (const row of gateMetricCis.data) {
+      const list = map.get(row.run_id) ?? [];
+      list.push(row);
+      map.set(row.run_id, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.metric_name.localeCompare(b.metric_name));
+    }
+    return map;
+  }, [gateMetricCis.data, gateMetricCis.error]);
 
   const latest = gate.data?.[0];
   const latestVerdict = latest ? gateVerdict(latest) : null;
@@ -869,6 +891,7 @@ export function EvalsPage() {
           reviewStatus={reviewStatus}
           latency={latencyByRun.get(selectedRunRow.run_id) ?? null}
           metrics={metricsByRun.get(selectedRunRow.run_id) ?? []}
+          metricCis={metricCisByRun.get(selectedRunRow.run_id) ?? []}
           promotable={
             isPromotableRun(selectedRunRow.run_id, gateVerdict(selectedRunRow).rung) &&
             (!selectedRunGroup || selectedRunGroup.canApprove)

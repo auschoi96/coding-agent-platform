@@ -3299,4 +3299,217 @@ describe('ValuePage', () => {
     expect(erroredFallbackCard).toContain('last 7 days incl. today UTC, list price');
     expect(erroredFallbackCard).not.toContain('last 7 completed UTC days');
   });
+
+  it('A3b: renders paired 95% CIs, before/after, n=, direction arrow, kind badges, and fail-closed unknown status in Your metrics', () => {
+    queryState.set(
+      'value_table_presence',
+      ok([{ table_name: 'harbor_gate_results' }, { table_name: 'harbor_gate_metric_results' }])
+    );
+    queryState.set(
+      'value_work_types',
+      ok([
+        {
+          suite: 'suites/fold-value.yaml',
+          suite_slug: 'fold-value',
+          suite_digest: 'dig-fold',
+          run_id: 'job-fold-200',
+          gated_at: '2026-12-09T04:00:00Z',
+          harness: 'claude-code',
+          model: 'cat.cap_gateway.coding_default',
+          reasoning_effort: 'high',
+          variant: null,
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_margin: '0.1',
+          card_costs_more: null,
+          card_faithfulness: null,
+          card_incomplete_kinds: null,
+          card_mcp_replay: null,
+          card_fallback: null,
+          pass_at_1: 0.85,
+          baseline_pass_at_1: 0.7,
+          delta: 0.15,
+          ci_low: 0.05,
+          ci_high: 0.25,
+          tasks: 8,
+          valid_trials: 40,
+          excluded_trials: 0,
+          est_list_cost_per_success: null,
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          sample_seed: 'seed-fold',
+          sample_draws: '1',
+          cross_time_caveat: null,
+          pre_registered_claim: 'better',
+          planned_power: '0.80',
+          work_types: null,
+        },
+      ])
+    );
+    queryState.set(
+      'eval_run_metrics',
+      ok([
+        { run_id: 'job-fold-200', metric_name: 'tm_score', avg_score: 0.78, trial_count: 40 },
+        { run_id: 'job-fold-200', metric_name: 'rmsd_angstrom', avg_score: 1.85, trial_count: 40 },
+        { run_id: 'job-fold-200', metric_name: 'valid_structure', avg_score: 1.0, trial_count: 40 },
+        { run_id: 'job-fold-200', metric_name: 'unknown_metric', avg_score: 0.9, trial_count: 40 },
+      ])
+    );
+    queryState.set(
+      'eval_gate_metric_cis',
+      ok([
+        {
+          run_id: 'job-fold-200',
+          gated_at: '2026-12-09T04:00:00Z',
+          metric_name: 'tm_score',
+          kind: 'continuous',
+          direction: 'higher_is_better',
+          range_min: 0,
+          range_max: 1,
+          unit: null,
+          metric_spec_sha256: 'a'.repeat(64),
+          suite_digest: 'dig-fold',
+          arm_mean: 0.78,
+          baseline_mean: 0.6,
+          delta: 0.18,
+          ci_low: 0.06,
+          ci_high: 0.3,
+          se: 0.04,
+          mde: 0.12,
+          n_tasks: 8,
+          cand_tasks: 8,
+          cand_trials: 40,
+          baseline_trials: 40,
+          k_min: 5,
+          ci_status: 'ok',
+          reason: null,
+          arm: 'cand_v2',
+          comparison: 'job-fold-199',
+        },
+        {
+          run_id: 'job-fold-200',
+          gated_at: '2026-12-09T04:00:00Z',
+          metric_name: 'rmsd_angstrom',
+          kind: 'continuous',
+          direction: 'lower_is_better',
+          range_min: 0,
+          range_max: 20,
+          unit: 'Å',
+          metric_spec_sha256: 'b'.repeat(64),
+          suite_digest: 'dig-fold',
+          arm_mean: null,
+          baseline_mean: null,
+          delta: null,
+          ci_low: null,
+          ci_high: null,
+          se: null,
+          mde: null,
+          n_tasks: 8,
+          cand_tasks: 8,
+          cand_trials: 40,
+          baseline_trials: 40,
+          k_min: 5,
+          ci_status: 'unsupported_range',
+          reason: 'range [0, 20] is not [0, 1]',
+          arm: 'cand_v2',
+          comparison: 'job-fold-199',
+        },
+        {
+          run_id: 'job-fold-200',
+          gated_at: '2026-12-09T04:00:00Z',
+          metric_name: 'valid_structure',
+          kind: 'gating',
+          direction: 'higher_is_better',
+          range_min: 0,
+          range_max: 1,
+          unit: null,
+          metric_spec_sha256: 'c'.repeat(64),
+          suite_digest: 'dig-fold',
+          arm_mean: 1,
+          baseline_mean: 1,
+          delta: 0,
+          ci_low: null,
+          ci_high: null,
+          se: 0,
+          mde: 0,
+          n_tasks: 8,
+          cand_tasks: 8,
+          cand_trials: 40,
+          baseline_trials: 40,
+          k_min: 5,
+          ci_status: 'zero_variance_tie',
+          reason: 'zero variance across paired task differences',
+          arm: 'cand_v2',
+          comparison: 'job-fold-199',
+        },
+        {
+          run_id: 'job-fold-200',
+          gated_at: '2026-12-09T04:00:00Z',
+          metric_name: 'unknown_metric',
+          kind: 'side',
+          direction: 'higher_is_better',
+          range_min: 0,
+          range_max: 1,
+          unit: null,
+          metric_spec_sha256: 'd'.repeat(64),
+          suite_digest: 'dig-fold',
+          arm_mean: 0.9,
+          baseline_mean: 0.5,
+          delta: 0.4,
+          ci_low: 0.2,
+          ci_high: 0.6,
+          se: 0.05,
+          mde: 0.1,
+          n_tasks: 8,
+          cand_tasks: 8,
+          cand_trials: 40,
+          baseline_trials: 40,
+          k_min: 5,
+          ci_status: 'future_unrecognized',
+          reason: null,
+          arm: 'cand_v2',
+          comparison: 'job-fold-199',
+        },
+      ])
+    );
+    queryState.set('value_non_value_counts', ok([]));
+    queryState.set('value_adoption_7d', ok([]));
+    queryState.set('service_usage_7d', ok([]));
+    queryState.set('service_usage_daily_7d', ok([]));
+    queryState.set('gateway_24h', ok([]));
+    queryState.set('sessions_7d', ok([]));
+    queryState.set('drift_check_latest', ok([]));
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    const yourMetrics = html.slice(html.indexOf('data-testid="home-your-metrics"'));
+    expect(yourMetrics).toContain('60.0% → 78.0%');
+    expect(yourMetrics).toContain('+18.0 pp [+6.0, +30.0 pp]');
+    expect(yourMetrics).toContain('n=8 tasks · k≥5 · 40 trials');
+    expect(yourMetrics).toContain('↓ lower is better');
+    expect(yourMetrics).toContain('Range [0, 20] Å — CI unsupported');
+    expect(yourMetrics).toContain('Gating component');
+    expect(yourMetrics).toContain('Continuous');
+    expect(yourMetrics).toContain('no cross-task variance (no CI)');
+    expect(yourMetrics).toContain('Unavailable (unrecognized CI status)');
+    expect(yourMetrics).not.toContain('+40.0 pp');
+    // Popover wording when CI rows are shown must reference the gate's baseline runs (not previous seeded run)
+    expect(yourMetrics).toContain('compare this run against the gate&#x27;s baseline runs');
+    expect(yourMetrics).not.toContain('previous seeded run of this group');
+
+    // When no CI rows match (older workspace / fallback), popover falls back to previous seeded run wording
+    queryState.set('eval_gate_metric_cis', ok([]));
+    const fallbackHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    const fallbackMetrics = fallbackHtml.slice(fallbackHtml.indexOf('data-testid="home-your-metrics"'));
+    expect(fallbackMetrics).toContain('The change is from the previous seeded run of this group.');
+    expect(fallbackMetrics).not.toContain('baseline runs');
+  });
 });
