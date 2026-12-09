@@ -1475,6 +1475,7 @@ def prove_uploaded_task(
     trial_secret: str,
     trial_client_id: str,
     image_schema: str | None = None,
+    staging_volume: Path | None = None,
     runner: Callable[[list[str], Path], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
     """Reuse the generate Job's lint + Sandbox proof step (oracle + nop + optional weak) to prove an uploaded BYOB task.
@@ -1489,7 +1490,12 @@ def prove_uploaded_task(
 
     _validate_id(proof_id, "proof_id")
     _validate_id(task_slug, "task_slug")
-    src_dir = resolve_allowed_uploaded_task_dir(task_dir, code_dir=code_dir, volume_root=volume_root)
+    src_dir = resolve_allowed_uploaded_task_dir(
+        task_dir,
+        code_dir=code_dir,
+        volume_root=volume_root,
+        staging_volume=staging_volume,
+    )
     files_manifest = _hash_task_tree(src_dir)
     proof_dir, runs_dir = uploaded_proof_paths(volume_root, proof_id)
     if proof_dir.exists():
@@ -1646,17 +1652,19 @@ def main(argv: list[str] | None = None) -> None:
         raw_task_dir = a.task_dir.strip()
         if not raw_task_dir:
             p.error("--task-dir is required when --mode prove_uploaded")
+        staging_vol = Path(a.staging_volume) if a.staging_volume else None
         resolved_task_dir = resolve_allowed_uploaded_task_dir(
             raw_task_dir,
             code_dir=Path(a.code_dir),
             volume_root=Path(a.volume),
-            staging_volume=Path(a.staging_volume) if a.staging_volume else None,
+            staging_volume=staging_vol,
         )
         report = prove_uploaded_task(
             volume_root=Path(a.volume), code_dir=Path(a.code_dir), task_dir=resolved_task_dir,
             proof_id=a.proof_id.strip(), task_slug=a.task_slug, model=a.model,
             trial_secret=a.trial_secret, trial_client_id=a.trial_client_id,
             image_schema=a.image_schema or None,
+            staging_volume=staging_vol,
         )
         _print_report_summary(report, id_key="proof_id")
         if report.get("status") == "failed_proof":
