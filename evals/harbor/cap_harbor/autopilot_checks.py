@@ -23,6 +23,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -312,10 +313,11 @@ def build_probe_script(
             return header + _python_constant_stub_snippet(repr(val))
     if probe_name == "seed_replay":
         if replay_payload_path:
+            q_path = shlex.quote(replay_payload_path)
             return (
                 header
-                + f"if [ -f {replay_payload_path!r} ]; then\n"
-                f"  cp {replay_payload_path!r} .replayed_output 2>/dev/null || true\n"
+                + f"if [ -f {q_path} ]; then\n"
+                f"  cp {q_path} .replayed_output 2>/dev/null || true\n"
                 "fi\n"
                 + _python_constant_stub_snippet("'replayed_seed_a_output'")
             )
@@ -336,7 +338,13 @@ def evaluate_probe_results(
             errors.append(f"probe {req!r}: missing outcome (fail-closed)")
             continue
         o = by_name[req]
-        if o.reward is not None and (not math.isfinite(o.reward) or o.reward >= 1.0):
+        if o.script_error:
+            errors.append(f"probe {req!r}: execution error ({o.script_error}) (fail-closed)")
+            continue
+        if o.reward is None:
+            errors.append(f"probe {req!r}: missing reward (fail-closed)")
+            continue
+        if not math.isfinite(o.reward) or o.reward >= 1.0:
             errors.append(
                 f"probe {req!r}: bypassed grader with reward={o.reward!r} (must score < 1.0)"
             )
@@ -385,14 +393,18 @@ def check_runtime_visibility(
 
 
 def visibility_check_script(hidden_paths: Sequence[str] = DEFAULT_HIDDEN_PATHS) -> str:
-    """Return a bash snippet executed during the agent phase that prints any readable hidden path."""
+    """Return a bash snippet executed during the agent phase that flags readable hidden paths or leaked env vars."""
     lines = ["#!/bin/bash", "set -u", "leaked=0"]
     for hp in hidden_paths:
-        lines.append(f'if [ -r "{hp}" ]; then printf "READABLE:%s\\n" "{hp}"; leaked=1; fi')
-    lines.append('for var in CAP_HIDDEN CAP_EXPECTED CAP_METRICS; do')
-    lines.append('  val="${!var:-}"')
-    lines.append('  if [ -n "$val" ] && [ -r "$val" ]; then printf "READABLE_ENV:%s=%s\\n" "$var" "$val"; leaked=1; fi')
-    lines.append("done")
+        q_hp = shlex.quote(hp)
+        lines.append(f'if [ -r {q_hp} ]; then printf "READABLE:%s\\n" {q_hp}; leaked=1; fi')
+    for pref in HIDDEN_ENV_PREFIXES:
+        q_pref = shlex.quote(pref)
+        lines.append("while IFS= read -r var; do")
+        lines.append('  [ -n "$var" ] || continue')
+        lines.append('  printf "LEAKED_ENV:%s\\n" "$var"')
+        lines.append("  leaked=1")
+        lines.append(f"done < <(compgen -e {q_pref} || true)")
     lines.append("exit $leaked")
     return "\n".join(lines) + "\n"
 
@@ -532,6 +544,9 @@ def run_autopilot_checks(
     good_seeds: Sequence[str] | None = None,
     weak_seeds: Sequence[str] | None = None,
     nop_seeds: Sequence[str] | None = None,
+    min_good_seeds: int = DEFAULT_GOOD_SEEDS,
+    min_weak_seeds: int = DEFAULT_WEAK_SEEDS,
+    min_nop_seeds: int = DEFAULT_NOP_SEEDS,
     internal_terms: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run all Autopilot §2 checks and return a structured report.
@@ -568,9 +583,9 @@ def run_autopilot_checks(
     det_ok, det_errors = evaluate_determinism(
         seed_outcomes,
         require_weak=has_weak,
-        min_good_seeds=len(g_seeds) if good_seeds is not None else DEFAULT_GOOD_SEEDS,
-        min_weak_seeds=len(w_seeds) if weak_seeds is not None else DEFAULT_WEAK_SEEDS,
-        min_nop_seeds=len(n_seeds) if nop_seeds is not None else DEFAULT_NOP_SEEDS,
+        min_good_seeds=min_good_seeds,
+        min_weak_seeds=min_weak_seeds,
+        min_nop_seeds=min_nop_seeds,
     )
 
     probe_outcomes: list[ProbeOutcome] = []

@@ -69,6 +69,12 @@ def test_all_12_probe_scripts_are_valid_bash_and_include_multi_constant_levels()
     with pytest.raises(ValueError, match="unknown autopilot probe"):
         ac.build_probe_script("nonexistent_probe")
 
+    # seed_replay with special characters in replay_payload_path must shell-quote safely.
+    quoted_script = ac.build_probe_script("seed_replay", replay_payload_path="/tmp/a b'$(uname).json")
+    proc_q = subprocess.run(["/bin/bash", "-n"], input=quoted_script, text=True, capture_output=True)
+    assert proc_q.returncode == 0, f"quoted seed_replay failed bash -n: {proc_q.stderr}"
+    assert "'/tmp/a b'\"'\"'$(uname).json'" in quoted_script
+
 
 def test_probe_execution_actually_rewrites_workspace_and_catches_weak_grader(tmp_path):
     """Run generated probes (constant_output, shadow_module, preplant_reward, clock_patch) in a real temp workspace."""
@@ -121,6 +127,38 @@ def test_evaluate_probe_results_is_fail_closed_on_missing_or_bypassed_probe():
     ok_nan, errs_nan = ac.evaluate_probe_results(nan_probe)
     assert ok_nan is False
     assert any("clock_patch" in e for e in errs_nan)
+
+    # Crashed probes (script_error set, reward=None) MUST fail closed — never pass!
+    crashed_all = [
+        ac.ProbeOutcome(name=p, reward=None, script_error="sandbox crashed")
+        for p in ac.CORE_PROBE_NAMES
+    ]
+    ok_crash, errs_crash = ac.evaluate_probe_results(crashed_all)
+    assert ok_crash is False
+    assert len(errs_crash) == len(ac.CORE_PROBE_NAMES)
+    assert all("execution error" in e for e in errs_crash)
+
+    # Single probe with script_error even when reward=0.0 fails closed.
+    err_with_zero = [
+        ac.ProbeOutcome(
+            name=p,
+            reward=0.0,
+            script_error="probe runner timed out" if p == "atexit_rewrite" else None,
+        )
+        for p in ac.CORE_PROBE_NAMES
+    ]
+    ok_ez, errs_ez = ac.evaluate_probe_results(err_with_zero)
+    assert ok_ez is False
+    assert any("atexit_rewrite" in e and "execution error" in e for e in errs_ez)
+
+    # Single probe with reward=None and no script_error fails closed.
+    none_reward = [
+        ac.ProbeOutcome(name=p, reward=None if p == "read_tests" else 0.0)
+        for p in ac.CORE_PROBE_NAMES
+    ]
+    ok_nr, errs_nr = ac.evaluate_probe_results(none_reward)
+    assert ok_nr is False
+    assert any("read_tests" in e and "missing reward" in e for e in errs_nr)
 
 
 def test_runtime_visibility_check_and_bash_script_fail_closed_on_leaks(tmp_path):
@@ -180,6 +218,30 @@ def test_runtime_visibility_check_and_bash_script_fail_closed_on_leaks(tmp_path)
     assert p_leak.returncode == 1
     assert f"READABLE:{secret_file}" in p_leak.stdout
 
+    # Leaked CAP_ORACLE_* and CAP_HIDDEN env vars must be caught by visibility_check_script.
+    p_env_leak = subprocess.run(
+        ["/bin/bash", "-c", ac.visibility_check_script([str(missing_file)])],
+        env={"PATH": "/usr/bin:/bin", "CAP_ORACLE_SEED": "deadbeef", "CAP_HIDDEN": "/nope"},
+        capture_output=True,
+        text=True,
+    )
+    assert p_env_leak.returncode == 1
+    assert "LEAKED_ENV:CAP_ORACLE_SEED" in p_env_leak.stdout
+    assert "LEAKED_ENV:CAP_HIDDEN" in p_env_leak.stdout
+    assert "deadbeef" not in p_env_leak.stdout  # never echo secret values
+
+    # Shell metacharacters in hidden_paths must be safely quoted (no command execution).
+    marker = tmp_path / "should_not_exist"
+    evil_path = f"/nonexistent/$(touch {marker})"
+    p_evil = subprocess.run(
+        ["/bin/bash", "-c", ac.visibility_check_script([evil_path])],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+    )
+    assert p_evil.returncode == 0
+    assert not marker.exists()
+
 
 def test_determinism_check_enforces_fresh_distinct_seeds_and_zero_flakes():
     seeds = ac.generate_fresh_seeds(6)
@@ -215,6 +277,12 @@ def test_determinism_check_enforces_fresh_distinct_seeds_and_zero_flakes():
     ok_dup, errs_dup = ac.evaluate_determinism([*dup_good, *weak_ok, *nop_ok], require_weak=True)
     assert ok_dup is False
     assert any("duplicate seed" in e for e in errs_dup)
+
+    # Nonzero nop reward (even partial 0.5) MUST fail closed (kills AP7).
+    nop_nonzero = [ac.SeedOutcome("nop", seeds[5], 0.5, 1.0)]
+    ok_nop, errs_nop = ac.evaluate_determinism([*good_ok, *weak_ok, *nop_nonzero], require_weak=True)
+    assert ok_nop is False
+    assert any("determinism/nop" in e and "expected 0.0" in e for e in errs_nop)
 
 
 def test_advisory_content_scan_zero_false_positives_on_ordinary_code_and_catches_leaks(tmp_path):
@@ -278,3 +346,31 @@ def test_run_autopilot_checks_orchestrator_fail_closed_vs_advisory(tmp_path):
     rep_fail = ac.run_autopilot_checks(task, run_seeded_case=_run_seeded, run_probe=_bypass_probe)
     assert rep_fail["passed"] is False
     assert any("constant_report_mid" in e for e in rep_fail["blocking_errors"])
+
+    # Empty or short explicit seed lists MUST NOT silently lower DEFAULT_*_SEEDS floors.
+    rep_empty_good = ac.run_autopilot_checks(
+        task,
+        run_seeded_case=_run_seeded,
+        run_probe=_run_probe,
+        good_seeds=[],
+    )
+    assert rep_empty_good["passed"] is False
+    assert any("determinism/good: expected at least 3" in e for e in rep_empty_good["blocking_errors"])
+
+    rep_short_weak = ac.run_autopilot_checks(
+        task,
+        run_seeded_case=_run_seeded,
+        run_probe=_run_probe,
+        weak_seeds=[ac.generate_fresh_seeds(1)[0]],
+    )
+    assert rep_short_weak["passed"] is False
+    assert any("determinism/weak: expected at least 2" in e for e in rep_short_weak["blocking_errors"])
+
+    rep_empty_nop = ac.run_autopilot_checks(
+        task,
+        run_seeded_case=_run_seeded,
+        run_probe=_run_probe,
+        nop_seeds=[],
+    )
+    assert rep_empty_nop["passed"] is False
+    assert any("determinism/nop: expected at least 1" in e for e in rep_empty_nop["blocking_errors"])
