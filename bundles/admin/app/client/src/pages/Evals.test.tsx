@@ -94,7 +94,7 @@ vi.mock('@/lib/swr-query', () => ({
 }));
 
 import { isClaudeCodeCandidateModelRow, isCodexOnlyModelRow } from '@/lib/measure-candidate';
-import { EvalsPage } from './Evals';
+import { EvalsPage, isPromotableRun, isShakedownVariant } from './Evals';
 
 function okState<T>(data: T[]) {
   return { data, loading: false, warming: false, refreshing: false, asOf: null, error: null };
@@ -1055,5 +1055,116 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(detailHtml).toContain('Integrity review expired (&gt;7d)');
     expect(detailHtml).toContain('Review answers:');
     expect(detailHtml).not.toContain('Propose this change');
+  });
+
+  it('excludes shakedown pilot variants from baseline promotion in hero, table, and measurement detail', () => {
+    expect(isShakedownVariant('shakedown')).toBe(true);
+    expect(isShakedownVariant('shakedown-pilot-20261209')).toBe(true);
+    expect(isShakedownVariant('  SHAKEDOWN-pilot+arm:candidate  ')).toBe(true);
+    expect(isShakedownVariant(null)).toBe(false);
+    expect(isShakedownVariant('')).toBe(false);
+    expect(isShakedownVariant('arm:candidate')).toBe(false);
+
+    expect(isPromotableRun('job-pilot-1', 'better', 'shakedown-pilot-20261209')).toBe(false);
+    expect(isPromotableRun('job-pilot-1', 'safe', 'shakedown')).toBe(false);
+    expect(isPromotableRun('job-pilot-1', 'no_baseline', 'SHAKEDOWN-1')).toBe(false);
+    expect(isPromotableRun('job-real-1', 'better', null)).toBe(true);
+    expect(isPromotableRun('job-real-1', 'safe', 'arm:candidate')).toBe(true);
+
+    queryState.set('integrity_summary', okState([{ trials_scanned: 10, hack: 0, suspicious: 0, no_trajectory: 0 }]));
+    queryState.set(
+      'quality_summary',
+      okState([{ trials: 10, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
+    );
+    queryState.set('partial_group_launches', okState([]));
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_run_metrics', okState([]));
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-pilot-901',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: 'shakedown-pilot-20261209',
+          suite: 'suites/team-evals.yaml',
+          trigger: 'one_time',
+          verdict: 'better',
+          reasons: [],
+          mde: 0.1,
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.7,
+          delta: 0.2,
+          valid_trials: 10,
+          excluded_trials: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-09T16:00:00Z',
+          card_verdict: 'better',
+          card_better: 'true',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_incomplete_kinds: null,
+          card_review_provenance: null,
+          card_comparison: null,
+          card_arm: null,
+        },
+      ])
+    );
+
+    const pilotListHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(pilotListHtml).toContain('job-pilot-901');
+    expect(pilotListHtml).not.toContain('Promote to Baseline');
+
+    const pilotDetailHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-pilot-901']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(pilotDetailHtml).toContain('job-pilot-901');
+    expect(pilotDetailHtml).not.toContain('Propose this change');
+
+    // Control check: same Safe/Better verdict without shakedown variant still shows Promote to Baseline.
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-real-902',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: null,
+          suite: 'suites/team-evals.yaml',
+          trigger: 'one_time',
+          verdict: 'better',
+          reasons: [],
+          mde: 0.1,
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.7,
+          delta: 0.2,
+          valid_trials: 10,
+          excluded_trials: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-09T16:10:00Z',
+          card_verdict: 'better',
+          card_better: 'true',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_incomplete_kinds: null,
+          card_review_provenance: null,
+          card_comparison: null,
+          card_arm: null,
+        },
+      ])
+    );
+    const realListHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(realListHtml).toContain('job-real-902');
+    expect(realListHtml).toContain('Promote to Baseline');
   });
 });

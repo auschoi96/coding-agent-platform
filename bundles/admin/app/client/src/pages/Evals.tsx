@@ -323,9 +323,18 @@ const PROMOTABLE_RUNGS = new Set([
   'no_detectable_change',
 ]);
 
-function isPromotableRun(runId: string | null | undefined, rung: string): boolean {
+export function isShakedownVariant(variant: string | null | undefined): boolean {
+  if (typeof variant !== 'string') return false;
+  return variant.trim().toLowerCase().startsWith('shakedown');
+}
+
+export function isPromotableRun(runId: string | null | undefined, rung: string, variant?: string | null): boolean {
   return (
-    typeof runId === 'string' && PROMOTABLE_RUN_RE.test(runId) && !runId.includes('..') && PROMOTABLE_RUNGS.has(rung)
+    typeof runId === 'string' &&
+    PROMOTABLE_RUN_RE.test(runId) &&
+    !runId.includes('..') &&
+    PROMOTABLE_RUNGS.has(rung) &&
+    !isShakedownVariant(variant)
   );
 }
 
@@ -629,7 +638,7 @@ export function EvalsPage() {
     const primaryReason = v.tone === 'bad' || v.rung === 'incomplete' ? firstReason(r.reasons) : null;
     const isGrouped = Boolean(armMeta);
     const suiteLabel = (typeof r.suite === 'string' ? r.suite : '').replace(/^suites\//, '') || '—';
-    const promotable = isPromotableRun(r.run_id, v.rung);
+    const promotable = isPromotableRun(r.run_id, v.rung, r.variant);
     const runLatency = latencyByRun.get(r.run_id);
     const latencyLabel = runLatency ? `${durationSec(runLatency.p50_sec)} / ${durationSec(runLatency.p95_sec)}` : '—';
     const costLabel = suppressEffect ? '—' : costPerPass(r.est_list_cost_per_success);
@@ -875,7 +884,7 @@ export function EvalsPage() {
           latency={latencyByRun.get(selectedRunRow.run_id) ?? null}
           metrics={metricsByRun.get(selectedRunRow.run_id) ?? []}
           promotable={
-            isPromotableRun(selectedRunRow.run_id, gateVerdict(selectedRunRow).rung) &&
+            isPromotableRun(selectedRunRow.run_id, gateVerdict(selectedRunRow).rung, selectedRunRow.variant) &&
             (!selectedRunGroup || selectedRunGroup.canApprove)
           }
           canMeasureAgain
@@ -1049,7 +1058,7 @@ export function EvalsPage() {
                   >
                     Inspect measurement
                   </Button>
-                  {isPromotableRun(latest.run_id, latestVerdict.rung) && (
+                  {isPromotableRun(latest.run_id, latestVerdict.rung, latest.variant) && (
                     <Button size="sm" variant="outline" onClick={() => openPromoteDrawer(latest, latestVerdict.label)}>
                       <Award className="size-3.5 mr-1.5" />
                       Promote to Baseline

@@ -1176,6 +1176,36 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(sql).toMatch(/\breward_key\s+LIKE\s+'metric\.%'/i);
   });
 
+  it('eval_run_metrics.obo.sql (h) excludes shakedown pilot variants on both gate and trial rows', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8');
+    const sql = stripSqlComments(rawSql);
+    expect(validatePageSqlAgainstTerraform(rawSql, schemas)).toEqual([]);
+    const { ctes } = parseTopLevelCtes(sql, schemas);
+    expect(ctes.get('latest_gate')?.bodyRaw ?? '').toMatch(/\bvariant\b/i);
+    expect(sql).toMatch(
+      /lower\s*\(\s*trim\s*\(\s*coalesce\s*\(\s*lg\.variant\s*,\s*''\s*\)\s*\)\s*\)\s+NOT\s+LIKE\s+'shakedown%'/i
+    );
+    expect(sql).toMatch(
+      /lower\s*\(\s*trim\s*\(\s*coalesce\s*\(\s*t\.variant\s*,\s*''\s*\)\s*\)\s*\)\s+NOT\s+LIKE\s+'shakedown%'/i
+    );
+  });
+
+  it('value_work_types.obo.sql excludes shakedown pilot variants before top-10 per-suite selection', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'value_work_types.obo.sql'), 'utf8');
+    const sql = stripSqlComments(rawSql);
+    expect(validatePageSqlAgainstTerraform(rawSql, schemas)).toEqual([]);
+    const { ctes } = parseTopLevelCtes(sql, schemas);
+    const recentBody = ctes.get('recent_per_suite')?.bodyRaw ?? '';
+    expect(recentBody).toMatch(
+      /lower\s*\(\s*trim\s*\(\s*coalesce\s*\(\s*variant\s*,\s*''\s*\)\s*\)\s*\)\s+NOT\s+LIKE\s+'shakedown%'/i
+    );
+    // Filter must appear before QUALIFY so shakedown runs never consume sparkline slots.
+    const filterIdx = recentBody.search(/NOT\s+LIKE\s+'shakedown%'/i);
+    const qualifyIdx = recentBody.search(/\bQUALIFY\b/i);
+    expect(filterIdx).toBeGreaterThan(-1);
+    expect(qualifyIdx).toBeGreaterThan(filterIdx);
+  });
+
   it('pins Value.tsx Panel (e) to reuse eval_run_metrics directly (zero duplicated SQL)', () => {
     const valueTsx = fs.readFileSync(path.resolve(QUERIES_DIR, '../../client/src/pages/Value.tsx'), 'utf8');
     expect(valueTsx).toMatch(/useSwrAnalyticsQuery\s*\(\s*'eval_run_metrics'/);
