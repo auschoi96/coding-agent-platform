@@ -1369,21 +1369,29 @@ def test_hf4_own_service_fallback_shared_predicate_view_gate_and_calibration(
     assert len(rep_legacy["fallback_trials"]) == 3
     assert rep_legacy["summary"]["pass"] == 27 and rep_legacy["summary"]["fallback"] == 3
 
-    # Judge blindness (judge.STRIP_KEYS): both own_service_destination_models and other_service_names are stripped!
+    # Judge blindness (judge.STRIP_KEYS): own_service_destination_models, other_service_names,
+    # and configured_aux_services are all stripped!
     judge_mod = __import__("cap_harbor.judge", fromlist=["STRIP_KEYS", "strip_identifying_fields"])
     assert "own_service_destination_models" in judge_mod.STRIP_KEYS
     assert "other_service_names" in judge_mod.STRIP_KEYS
+    assert "configured_aux_services" in judge_mod.STRIP_KEYS
     cleaned = judge_mod.strip_identifying_fields(
         {
             "own_service_destination_models": ["claude-opus-5-5"],
             "other_service_names": ["cat.cap_gateway.coding_fast"],
             "destination_models": ["claude-haiku-5-5", "claude-opus-5-5"],
+            "labels": {
+                "configured_aux_services": "cat.cap_gateway.coding_fast",
+                "note": "keep",
+            },
             "summary": "Agent finished cleanly.",
         }
     )
     assert "own_service_destination_models" not in cleaned
     assert "other_service_names" not in cleaned
     assert "destination_models" not in cleaned
+    assert "configured_aux_services" not in cleaned["labels"]
+    assert cleaned["labels"]["note"] == "keep"
     assert cleaned["summary"] == "Agent finished cleanly."
 
 
