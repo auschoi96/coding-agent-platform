@@ -29,6 +29,9 @@ export type AppActionErrorCode =
 
 export const MAX_EVAL_ATTEMPTS = 5;
 export const MAX_EVAL_CONCURRENT = 4;
+/** Mirrors `evals/harbor/cap_harbor/arms.py:MAX_CANDIDATES` (up to 3 candidate arms + 1 `current` arm = 4 total). */
+export const MAX_EVAL_CANDIDATE_ARMS = 3;
+export const MULTI_ARM_TRADEOFF_NOTE = 'More arms mean more trials and a stricter regression test.';
 export const MAX_EVAL_SPEND_CAP_USD = 1000;
 export const MAX_SUITE_PATH_CHARS = 200;
 export const MAX_REASON_CHARS = 160;

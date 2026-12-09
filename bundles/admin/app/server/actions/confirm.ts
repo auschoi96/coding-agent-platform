@@ -15,6 +15,7 @@ import {
   ALLOWED_EVAL_SUITE_ROLES,
   ALLOWED_PRE_REGISTERED_CLAIMS,
   ALLOWED_REASONING_EFFORTS,
+  MAX_EVAL_CANDIDATE_ARMS,
   MAX_MEASUREMENT_GROUP_SUITES,
   type AppActionName,
   type EvalArmSpec,
@@ -121,10 +122,13 @@ function parseChildMetaList(raw: unknown): SignedChildProfileMeta[] | null {
 }
 
 function parseArmSpecs(rawArms: unknown): EvalArmSpec[] | null {
-  if (!Array.isArray(rawArms) || rawArms.length > 1) return null;
+  if (!Array.isArray(rawArms) || rawArms.length > MAX_EVAL_CANDIDATE_ARMS) return null;
   const out: EvalArmSpec[] = [];
+  const seen = new Set<string>();
   for (const item of rawArms) {
     if (!isPlainObject(item) || typeof item.name !== 'string' || !item.name) return null;
+    if (seen.has(item.name)) return null;
+    seen.add(item.name);
     for (const k of Object.keys(item)) {
       if (!ARM_KEYS.has(k)) return null;
       if (typeof item[k] !== 'string') return null;
