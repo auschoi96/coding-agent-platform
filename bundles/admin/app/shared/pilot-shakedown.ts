@@ -188,7 +188,7 @@ export function formatSkipPilotReason(rawReason: string): string {
 /**
  * Aggregates per-task pass rates across all arms of a discarded pilot run and computes
  * advisory "aced by every arm" / "failed by every arm" flags.
- * Never drops or filters out any task (Austin's 00:56Z rule).
+ * Never auto-drops or filters out any task; advisory only.
  */
 export function summarizePilotTaskReadout(
   rows: ReadonlyArray<PilotTaskRateSqlRow>,
