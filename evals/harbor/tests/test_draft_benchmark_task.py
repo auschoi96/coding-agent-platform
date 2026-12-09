@@ -553,7 +553,7 @@ def test_import_from_session_task_with_optional_metrics(tmp_path: Path) -> None:
             sessions_volume=sessions_vol,
             code_dir=str(HARBOR_ROOT),
         )
-    assert not staged_bad.exists()
+    assert staged_bad.exists()  # non-tamper static scan failure keeps staged folder for inspection/retry
 
 
 def test_import_overwrite_guard_and_release_shadow_refusal(tmp_path: Path) -> None:
@@ -575,7 +575,7 @@ def test_import_overwrite_guard_and_release_shadow_refusal(tmp_path: Path) -> No
         extra_files={f"evals/harbor/tasks/custom/existing/{k}": v for k, v in existing_files.items()},
     )
 
-    # 1. Refused shadowing release path (and staging dir cleaned in finally!)
+    # 1. Refused shadowing release path (non-tamper: staged folder preserved)
     staged_rel, user_hash, stg_rel, manifest_rel = _stage_task(
         sessions_vol, tag="rel-shadow", files=_standard_task_files("shipped/existing-task")
     )
@@ -603,9 +603,9 @@ def test_import_overwrite_guard_and_release_shadow_refusal(tmp_path: Path) -> No
             sessions_volume=sessions_vol,
             code_dir=str(HARBOR_ROOT),
         )
-    assert not staged_rel.exists()
+    assert staged_rel.exists()
 
-    # 2. Refused overwrite without overwrite_task=true
+    # 2. Refused overwrite without overwrite_task=true (non-tamper: staged folder preserved for retry)
     staged_no_ow, user_hash, stg_no_ow, manifest_no_ow = _stage_task(
         sessions_vol, tag="no-ow", files=_standard_task_files("custom/existing")
     )
@@ -632,7 +632,7 @@ def test_import_overwrite_guard_and_release_shadow_refusal(tmp_path: Path) -> No
             sessions_volume=sessions_vol,
             code_dir=str(HARBOR_ROOT),
         )
-    assert not staged_no_ow.exists()
+    assert staged_no_ow.exists()
 
     # 3. Succeeds with overwrite_task=true
     updated = _standard_task_files("custom/existing")
@@ -1378,7 +1378,7 @@ def test_draft_benchmark_task_refuses_kit_yaml_modification(tmp_path: Path, monk
             sessions_volume=sessions_vol,
             code_dir=str(HARBOR_ROOT),
         )
-    assert not staged_dir.exists()
+    assert staged_dir.exists()  # non-tamper kit.yaml guard preserves staged folder
 
 
 def test_unproven_uploaded_task_refused_in_value_guard_active_or_gating_suites(tmp_path: Path) -> None:
@@ -1459,7 +1459,7 @@ def test_unproven_uploaded_task_refused_in_value_guard_active_or_gating_suites(t
         assert "mode=prove_uploaded" in str(exc_info.value)
         assert "cap-benchmark-generate" in str(exc_info.value)
         assert "proof_id=" in str(exc_info.value)
-        assert not staged_dir.exists()
+        assert staged_dir.exists()  # non-tamper suite refusal preserves staged folder for retry/proof
 
     # Backdoor check: edit_eval_suite cannot promote a diagnostic suite with an unproven task to a gating/value profile.
     with pytest.raises(ValueError, match="suite_role='value'|gating suite") as promote_exc:
@@ -1608,7 +1608,7 @@ def test_proven_uploaded_task_with_proof_id_adopts_into_gating_suite_and_rejects
             sessions_volume=sessions_vol,
             code_dir=str(HARBOR_ROOT),
         )
-    assert not staged_bad.exists()
+    assert not staged_bad.exists()  # post-proof manifest tamper deletes offending staged folder
 
 
 def test_import_task_separate_upload_inbox_and_benchmark_sessions_proofs(tmp_path: Path) -> None:
@@ -1846,7 +1846,8 @@ def test_batch_import_task_happy_path_inline_and_manifest_digest_one_change_fold
 
 def test_batch_import_task_is_all_or_nothing_on_item_failure_and_tampering(tmp_path):
     """If ANY item in a batch fails proof verification, manifest digest check, or staged file tamper,
-    ZERO change folder is written and all staged dirs are cleaned up."""
+    ZERO change folder is written; ONLY folders that failed a security bound are deleted while
+    clean / non-tampered staged folders are preserved for retry without re-uploading."""
     releases_vol = tmp_path / "releases"
     inputs_vol = tmp_path / "inputs"
     changes_vol = tmp_path / "changes"
@@ -1893,7 +1894,7 @@ def test_batch_import_task_is_all_or_nothing_on_item_failure_and_tampering(tmp_p
             code_dir=str(HARBOR_ROOT),
         )
     assert list(changes_vol.iterdir()) == []
-    assert not s1.exists() and not s2.exists()
+    assert s1.exists() and not s2.exists()  # clean s1 preserved; tampered s2 deleted
 
     # Case 2: Item 2 has a failed proof status -> zero change folder written
     s3, _, sid3, m3 = _stage_task(inbox_vol, tag="atom-3", files=f1)
@@ -1930,9 +1931,9 @@ def test_batch_import_task_is_all_or_nothing_on_item_failure_and_tampering(tmp_p
             code_dir=str(HARBOR_ROOT),
         )
     assert list(changes_vol.iterdir()) == []
-    assert not s3.exists() and not s4.exists()
+    assert s3.exists() and s4.exists()  # non-tamper proof failure preserves all staged folders
 
-    # Case 3: manifest_digest mismatch vs proof's report.json -> refused!
+    # Case 3: manifest_digest mismatch vs proof's report.json -> refused + tampered folder deleted!
     s5, _, sid5, m5 = _stage_task(inbox_vol, tag="atom-5", files=f1)
     _write_passed_proof_report(sessions_vol, "proof-atom-5", m5)
     with pytest.raises(ValueError, match="files_manifest digest mismatch"):
@@ -1959,6 +1960,183 @@ def test_batch_import_task_is_all_or_nothing_on_item_failure_and_tampering(tmp_p
             code_dir=str(HARBOR_ROOT),
         )
     assert list(changes_vol.iterdir()) == []
+    assert not s5.exists()
+
+
+def test_batch_selective_staged_retention_and_retry_without_reupload(tmp_path):
+    """Non-tamper failures (scan, exists, suite) keep all staged folders; per-folder security-bound
+    failures (symlink, binary, oversize, manifest_digest mismatch) delete ONLY the offending folder
+    while preserving sibling clean folders so the author can retry without re-uploading."""
+    releases_vol = tmp_path / "releases"
+    inputs_vol = tmp_path / "inputs"
+    changes_vol = tmp_path / "changes"
+    sessions_vol = tmp_path / "benchmark_sessions"
+    inbox_vol = tmp_path / "upload_inbox"
+    for d in (releases_vol, inputs_vol, changes_vol, sessions_vol, inbox_vol):
+        d.mkdir(parents=True)
+
+    base_release = _make_release_zip(releases_vol)
+    existing_files = _standard_task_files("custom/already-here")
+    installed_digest = _make_installed_inputs(
+        inputs_vol,
+        extra_files={f"evals/harbor/tasks/custom/already-here/{k}": v for k, v in existing_files.items()},
+    )
+
+    f_clean1 = _standard_task_files("custom/keep-1")
+    f_clean3 = _standard_task_files("custom/keep-3")
+    s1, uh, sid1, m1 = _stage_task(inbox_vol, tag="keep-1", files=f_clean1)
+    s3, _, sid3, m3 = _stage_task(inbox_vol, tag="keep-3", files=f_clean3)
+    _write_passed_proof_report(sessions_vol, "proof-keep-1", m1)
+    _write_passed_proof_report(sessions_vol, "proof-keep-3", m3)
+
+    # 1. Non-tamper: item 2 already exists without overwrite_task -> BOTH s1 and s_exist KEPT
+    s_exist, _, sid_exist, m_exist = _stage_task(inbox_vol, tag="exist-2", files=existing_files)
+    _write_passed_proof_report(sessions_vol, "proof-exist-2", m_exist)
+    with pytest.raises(ValueError, match="overwrite_task=true"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="batch-keep-exist",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="exists failure",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "tasks": [
+                    {"staging_id": sid1, "task_repo": "custom", "task_slug": "keep-1", "files_manifest": m1, "proof_id": "proof-keep-1", "suite_name": "s1", "work_type": "feature"},
+                    {"staging_id": sid_exist, "task_repo": "custom", "task_slug": "already-here", "files_manifest": m_exist, "proof_id": "proof-exist-2", "suite_name": "s1", "work_type": "feature"},
+                ],
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            staging_volume=inbox_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert list(changes_vol.iterdir()) == []
+    assert s1.exists() and s_exist.exists()
+
+    # 2. Security bound (symlink) on middle item in 3-item batch -> ONLY s_sym deleted; s1 and s3 KEPT
+    s_sym, _, sid_sym, m_sym = _stage_task(inbox_vol, tag="sym-2", files=_standard_task_files("custom/sym-mid"))
+    (s_sym / "escape_link").symlink_to(s_sym / "instruction.md")
+    with pytest.raises(ValueError, match="symlink"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="batch-sym-mid",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="symlink failure",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "tasks": [
+                    {"staging_id": sid1, "task_repo": "custom", "task_slug": "keep-1", "files_manifest": m1, "proof_id": "proof-keep-1", "suite_name": "s1", "work_type": "feature"},
+                    {"staging_id": sid_sym, "task_repo": "custom", "task_slug": "sym-mid", "files_manifest": m_sym, "suite_name": "s1", "work_type": "feature"},
+                    {"staging_id": sid3, "task_repo": "custom", "task_slug": "keep-3", "files_manifest": m3, "proof_id": "proof-keep-3", "suite_name": "s1", "work_type": "feature"},
+                ],
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            staging_volume=inbox_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert list(changes_vol.iterdir()) == []
+    assert s1.exists() and not s_sym.exists() and s3.exists()
+
+    # 3. Security bound (binary file) on item 2 -> ONLY s_bin deleted; s1 KEPT
+    bin_files = {**_standard_task_files("custom/bin-mid"), "environment/blob.bin": b"\x89PNG\r\n\x1a\n\x00\xff"}
+    s_bin, _, sid_bin, m_bin = _stage_task(inbox_vol, tag="bin-2", files=bin_files)
+    with pytest.raises(ValueError, match="must be valid UTF-8 text"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="batch-bin-mid",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="binary failure",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "tasks": [
+                    {"staging_id": sid1, "task_repo": "custom", "task_slug": "keep-1", "files_manifest": m1, "proof_id": "proof-keep-1", "suite_name": "s1", "work_type": "feature"},
+                    {"staging_id": sid_bin, "task_repo": "custom", "task_slug": "bin-mid", "files_manifest": m_bin, "suite_name": "s1", "work_type": "feature"},
+                ],
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            staging_volume=inbox_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert list(changes_vol.iterdir()) == []
+    assert s1.exists() and not s_bin.exists()
+
+    # 4. Security bound (manifest_digest mismatch) on item 2 -> ONLY s_dig deleted; s1 KEPT
+    s_dig, _, sid_dig, m_dig = _stage_task(inbox_vol, tag="dig-2", files=_standard_task_files("custom/dig-mid"))
+    _write_passed_proof_report(sessions_vol, "proof-dig-2", m_dig)
+    with pytest.raises(ValueError, match="files_manifest digest mismatch"):
+        draft_change.draft_change(
+            action="draft_benchmark_task",
+            env=ENV,
+            change_id="batch-dig-mid",
+            base_release=base_release,
+            installed_digest=installed_digest,
+            note="digest mismatch",
+            by=ACTOR,
+            edits_json=json.dumps({
+                "mode": "import_task",
+                "staging_user_hash": uh,
+                "tasks": [
+                    {"staging_id": sid1, "task_repo": "custom", "task_slug": "keep-1", "files_manifest": m1, "proof_id": "proof-keep-1", "suite_name": "s1", "work_type": "feature"},
+                    {"staging_id": sid_dig, "task_repo": "custom", "task_slug": "dig-mid", "manifest_digest": "0" * 64, "proof_id": "proof-dig-2", "suite_name": "s1", "work_type": "feature"},
+                ],
+            }),
+            releases_volume=releases_vol,
+            inputs_volume=inputs_vol,
+            changes_volume=changes_vol,
+            sessions_volume=sessions_vol,
+            staging_volume=inbox_vol,
+            code_dir=str(HARBOR_ROOT),
+        )
+    assert list(changes_vol.iterdir()) == []
+    assert s1.exists() and not s_dig.exists()
+
+    # 5. Immediate retry with the preserved clean staged folders (s1 + s3) SUCCEEDS and deletes both!
+    res = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="batch-retry-ok",
+        base_release=base_release,
+        installed_digest=installed_digest,
+        note="Retry preserved folders",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": uh,
+            "tasks": [
+                {"staging_id": sid1, "task_repo": "custom", "task_slug": "keep-1", "files_manifest": m1, "proof_id": "proof-keep-1", "suite_name": "s1", "work_type": "feature"},
+                {"staging_id": sid3, "task_repo": "custom", "task_slug": "keep-3", "files_manifest": m3, "proof_id": "proof-keep-3", "suite_name": "s1", "work_type": "feature"},
+            ],
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+        staging_volume=inbox_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+    assert res["ok"] is True
+    assert res["task_count"] == 2
+    assert not s1.exists() and not s3.exists()
 
 
 def test_batch_import_task_payload_validation_refusals():
