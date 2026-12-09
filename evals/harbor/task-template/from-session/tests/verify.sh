@@ -111,7 +111,8 @@ FORBIDDEN_CATS = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 VALID_KINDS = ("gating", "side", "continuous")
 VALID_DIRS = ("higher_is_better", "lower_is_better")
 VALID_SOURCES = ("tests", "collector")
-VALID_PROVENANCES = ("in-container",)
+VALID_PROVENANCES = ("in-container", "parent-process", "oracle-recomputed")
+GATING_PROVENANCES = ("parent-process", "oracle-recomputed")
 V2_ENTRY_KEYS = frozenset({"description", "kind", "direction", "range", "unit", "tests", "source", "gating_threshold", "provenance"})
 
 
@@ -203,20 +204,27 @@ def _parse_metrics(doc, expected_set):
         if raw_source == "collector":
             if "tests" in entry:
                 return None, True, f"metric {m_name!r} with source='collector' must not declare 'tests'"
-            if kind == "gating":
-                return None, True, f"metric {m_name!r}: kind='gating' with source='collector' is refused until parent-side collector provenance (A1b) lands"
             if raw_prov is not None and (not isinstance(raw_prov, str) or raw_prov not in VALID_PROVENANCES):
                 return None, True, f"metric {m_name!r} has invalid provenance {raw_prov!r}"
+            eff_prov = raw_prov or "in-container"
+            if kind == "gating" and eff_prov not in GATING_PROVENANCES:
+                return None, True, f"metric {m_name!r}: kind='gating' with source='collector' requires provenance in {list(GATING_PROVENANCES)}; {eff_prov!r} is refused"
+            gating_thr = None
             if "gating_threshold" in entry and entry["gating_threshold"] is not None:
-                return None, True, f"metric {m_name!r} gating_threshold requires kind='gating'"
+                if kind != "gating":
+                    return None, True, f"metric {m_name!r} gating_threshold requires kind='gating'"
+                thr = _finite_num(entry["gating_threshold"])
+                if thr is None or not (lo <= thr <= hi):
+                    return None, True, f"metric {m_name!r} gating_threshold {entry['gating_threshold']!r} outside [{lo}, {hi}]"
+                gating_thr = thr
             parsed[m_name] = {
                 "kind": kind,
                 "direction": direction,
                 "range": [lo, hi],
                 "source": "collector",
-                "provenance": raw_prov or "in-container",
+                "provenance": eff_prov,
                 "tests": [],
-                "gating_threshold": None,
+                "gating_threshold": gating_thr,
             }
         else:
             if "tests" not in entry:
@@ -338,6 +346,30 @@ else:
                                         val_err = f"collector metric {m_name!r} value {raw_vals[m_name]!r} outside [{lo}, {hi}]"
                                         break
                                     collector_vals[m_name] = round(fval, 6)
+                if val_err is None and any(s["kind"] == "gating" for s in collector_specs.values()):
+                    prov_path = os.path.join(os.path.dirname(reward_path), "metric-provenance.json")
+                    if os.path.islink(prov_path) or not os.path.isfile(prov_path):
+                        val_err = f"missing runtime provenance file {prov_path} for gating collector metric"
+                    else:
+                        try:
+                            with open(prov_path) as f:
+                                runtime_prov = json.load(f)
+                        except (OSError, ValueError) as exc:
+                            val_err = f"invalid metric-provenance.json ({exc})"
+                        else:
+                            if not isinstance(runtime_prov, dict):
+                                val_err = "metric-provenance.json must be a JSON object"
+                            else:
+                                for m_name, spec in collector_specs.items():
+                                    if spec["kind"] != "gating":
+                                        continue
+                                    got_prov = runtime_prov.get(m_name)
+                                    if got_prov != spec["provenance"] or got_prov not in GATING_PROVENANCES:
+                                        val_err = (
+                                            f"gating collector metric {m_name!r} provenance mismatch: "
+                                            f"expected {spec['provenance']!r}, got {got_prov!r}"
+                                        )
+                                        break
                 if val_err is not None:
                     print(f"verify: invalid metric values: {val_err}")
                     reward = 0
@@ -351,6 +383,12 @@ else:
                             prov = spec.get("provenance") or "in-container"
                             collector_prov[m_name] = prov
                             print(f"verify: collector metric {m_name!r} provenance={prov}")
+                            if spec["kind"] == "gating" and spec.get("gating_threshold") is not None:
+                                thr = spec["gating_threshold"]
+                                ok_thr = (val >= thr) if spec["direction"] == "higher_is_better" else (val <= thr)
+                                if not ok_thr:
+                                    print(f"verify: gating collector metric {m_name!r} value {val} missed threshold {thr} ({spec['direction']})")
+                                    reward = 0
                         else:
                             m_tests = spec["tests"]
                             passed_cnt = sum(1 for t in m_tests if outcomes.get(t) == "passed")
