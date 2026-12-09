@@ -971,3 +971,35 @@ def test_metric_write_failure_after_verdict_warns_tags_mlflow_and_does_not_fail_
     assert "warning:" in captured.err
     assert fake_tok[:20] not in captured.err
 
+
+def test_judge_outer_guard_catches_unexpected_metric_ci_error_and_still_writes_verdict(monkeypatch, tmp_path, capsys):
+    """M17 F1: if compute_metric_ci_rows raises an unexpected exception inside judge(), the outer guard
+    catches it, records masked report['metric_cis_error'], warns on stderr, writes harbor_gate_results,
+    and skips harbor_gate_metric_results without failing the gate task."""
+    code_dir = _setup_judge_suite(tmp_path)
+    base_u, base_t, cand_u, cand_t = _build_pair_rows()
+    fake_tok = "dapi" + "fedcba9876543210" * 2
+
+    def boom(**_kwargs):
+        raise RuntimeError(f"unexpected metric crash with Bearer {fake_tok}")
+
+    monkeypatch.setattr(gate, "compute_metric_ci_rows", boom)
+    report, writes, _mlflow_tags = _run_judge_e2e(
+        monkeypatch,
+        code_dir,
+        base_u=base_u,
+        base_t=base_t,
+        cand_u=cand_u,
+        cand_t=cand_t,
+    )
+    assert [t for t, _ in writes] == ["r"]
+    assert "metric_cis_error" in report
+    assert "RuntimeError:" in report["metric_cis_error"]
+    assert fake_tok[:20] not in report["metric_cis_error"]
+    assert "<redacted>" in report["metric_cis_error"]
+    assert len(report["metric_cis_error"]) <= 200
+    assert report["metric_cis"] == []
+    captured = capsys.readouterr()
+    assert "warning:" in captured.err
+    assert fake_tok[:20] not in captured.err
+
