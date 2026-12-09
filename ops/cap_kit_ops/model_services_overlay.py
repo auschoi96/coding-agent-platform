@@ -39,6 +39,7 @@ ALLOWED_DABS_VARS = frozenset({
     "var.trial_application_id",
     "var.user_requests_per_minute",
     "var.probe_requests_per_minute",
+    "var.trial_requests_per_minute",
 })
 
 ALLOWED_SP_PRINCIPALS = frozenset({
@@ -49,7 +50,7 @@ ALLOWED_SP_PRINCIPALS = frozenset({
 })
 
 ALLOWED_USER_REQUESTS = frozenset({"${var.user_requests_per_minute}"})
-ALLOWED_SP_REQUESTS = frozenset({"${var.probe_requests_per_minute}"})
+ALLOWED_SP_REQUESTS = frozenset({"${var.probe_requests_per_minute}", "${var.trial_requests_per_minute}"})
 
 RULE_204_FALLBACK_WARNING = (
     "Every fallback must accept every client parameter the primary gets, including adaptive thinking "
@@ -187,7 +188,7 @@ def _check_rate_limits(rate_limits: Any, where: str) -> list[str]:
                 or (type(req) is int and 1 <= req <= MAX_SP_REQUESTS_PER_MINUTE)
             ):
                 problems.append(
-                    f"{loc}.requests {req!r} must be an integer in 1..{MAX_SP_REQUESTS_PER_MINUTE} or '${{var.probe_requests_per_minute}}'"
+                    f"{loc}.requests {req!r} must be an integer in 1..{MAX_SP_REQUESTS_PER_MINUTE} or one of {sorted(ALLOWED_SP_REQUESTS)}"
                 )
         else:
             problems.append(f"{loc}.key {key!r} is not an allowlisted rate limit key")
@@ -467,6 +468,12 @@ def render_model_services_overlay(env: str, services: dict[str, dict[str, Any]])
                         "principal": "${var.probe_application_id}",
                         "renewal_period": "RATE_LIMIT_RENEWAL_PERIOD_MINUTE",
                         "requests": "${var.probe_requests_per_minute}",
+                    },
+                    {
+                        "key": "RATE_LIMIT_KEY_SERVICE_PRINCIPAL",
+                        "principal": "${var.trial_application_id}",
+                        "renewal_period": "RATE_LIMIT_RENEWAL_PERIOD_MINUTE",
+                        "requests": "${var.trial_requests_per_minute}",
                     },
                 ],
             },

@@ -320,24 +320,66 @@ def test_refuses_embedding_models(model_services_overlay, embed_model: str) -> N
     assert any("embedding" in p for p in model_services_overlay.check_overlay(doc, ENV))
 
 
-def test_rate_limits_pinned_against_base_model_services_yml(model_services_overlay) -> None:
+def test_rate_limits_pinned_against_base_model_services_yml(model_services_overlay, changes) -> None:
     core_bundle = yaml.safe_load((REPO / "bundles" / "core" / "databricks.yml").read_text())
     user_default = core_bundle["variables"]["user_requests_per_minute"]["default"]
     probe_default = core_bundle["variables"]["probe_requests_per_minute"]["default"]
+    trial_default = core_bundle["variables"]["trial_requests_per_minute"]["default"]
     assert 1 <= user_default <= model_services_overlay.MAX_USER_REQUESTS_PER_MINUTE
     assert 1 <= probe_default <= model_services_overlay.MAX_SP_REQUESTS_PER_MINUTE
+    assert trial_default == 300
+    assert 1 <= trial_default <= model_services_overlay.MAX_SP_REQUESTS_PER_MINUTE
+    assert "trial_requests_per_minute" not in changes.BUNDLE_IMMUTABLE
+
+    base_svcs = yaml.safe_load((REPO / "bundles" / "core" / "resources" / "model_services.yml").read_text())["resources"]["model_services"]
+    expected_trial_entry = {
+        "key": "RATE_LIMIT_KEY_SERVICE_PRINCIPAL",
+        "principal": "${var.trial_application_id}",
+        "renewal_period": "RATE_LIMIT_RENEWAL_PERIOD_MINUTE",
+        "requests": "${var.trial_requests_per_minute}",
+    }
+    for svc_name in ("coding_default", "coding_fast", "coding_codex"):
+        assert expected_trial_entry in base_svcs[svc_name]["config"]["rate_limits"]
+    for non_coding in ("cap_assistant", "cap_judge"):
+        assert all(
+            rl.get("principal") != "${var.trial_application_id}"
+            for rl in base_svcs[non_coding]["config"]["rate_limits"]
+        )
+    dev_svcs = yaml.safe_load((REPO / "bundles" / "core" / "resources" / "model_services_dev.yml").read_text())["targets"]["dev"]["resources"]["model_services"]
+    assert expected_trial_entry in dev_svcs["coding_opus"]["config"]["rate_limits"]
 
     rendered = model_services_overlay.render_model_services_overlay(
         ENV, {"coding_opus": {"primary_model": "system.ai.databricks-claude-opus-5-5"}}
     )
+    rendered_doc = yaml.safe_load(rendered)
+    rendered_rls = rendered_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"]
+    assert len(rendered_rls) == 3
+    assert rendered_rls[2] == expected_trial_entry
+    assert model_services_overlay.check_overlay(rendered_doc, ENV) == []
+
+    # Backward compatibility: legacy 2-entry overlay (user default + probe SP only) still passes check_overlay
+    legacy_doc = yaml.safe_load(rendered)
+    legacy_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"] = rendered_rls[:2]
+    assert model_services_overlay.check_overlay(legacy_doc, ENV) == []
+
+    # Duplicate trial SP entry and unknown SP request variable are refused
+    dup_doc = yaml.safe_load(rendered)
+    dup_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"].append(dict(expected_trial_entry))
+    assert any("duplicate" in p for p in model_services_overlay.check_overlay(dup_doc, ENV))
+
+    bad_var_doc = yaml.safe_load(rendered)
+    bad_var_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][2]["requests"] = "${var.evil_rpm}"
+    assert any("disallowed variable" in p or "requests" in p for p in model_services_overlay.check_overlay(bad_var_doc, ENV))
+
     for bad_req in (0, -5, model_services_overlay.MAX_USER_REQUESTS_PER_MINUTE + 1):
         doc = yaml.safe_load(rendered)
         doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][0]["requests"] = bad_req
         assert any("requests" in p for p in model_services_overlay.check_overlay(doc, ENV))
     for bad_sp in (0, -1, model_services_overlay.MAX_SP_REQUESTS_PER_MINUTE + 1):
-        doc = yaml.safe_load(rendered)
-        doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][1]["requests"] = bad_sp
-        assert any("requests" in p for p in model_services_overlay.check_overlay(doc, ENV))
+        for idx in (1, 2):
+            doc = yaml.safe_load(rendered)
+            doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][idx]["requests"] = bad_sp
+            assert any("requests" in p for p in model_services_overlay.check_overlay(doc, ENV))
 
 
 def test_plain_yaml_checks_yml_in_overlay_root(changes) -> None:
