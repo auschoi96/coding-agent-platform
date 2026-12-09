@@ -209,9 +209,14 @@ def test_s3a_template_skill_and_evals_md_contracts():
     pr_text = (from_pr / "verify.sh").read_text(encoding="utf-8")
     sess_text = (from_sess / "verify.sh").read_text(encoding="utf-8")
     assert runner_marker in pr_text and runner_marker in sess_text
+    assert 'rm -f "$results" "$logs/metric-values.json" "$logs/metric-provenance.json"\n' in sess_text
     assert (
         sess_text.split(runner_marker, 1)[0] + runner_marker
-    ).replace(" metrics=${CAP_METRICS:-$here/metrics.json}\n", "\n", 1) == pr_text.split(runner_marker, 1)[0] + runner_marker
+    ).replace(" metrics=${CAP_METRICS:-$here/metrics.json}\n", "\n", 1).replace(
+        'rm -f "$results" "$logs/metric-values.json" "$logs/metric-provenance.json"\n',
+        'rm -f "$results"\n',
+        1,
+    ) == pr_text.split(runner_marker, 1)[0] + runner_marker
 
     toml_text = (HARBOR_DIR / "task-template" / "from-session" / "task.toml").read_text(encoding="utf-8")
     parsed = tomllib.loads(toml_text)
