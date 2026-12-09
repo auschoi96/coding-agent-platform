@@ -215,7 +215,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       kindBadge,
       directionHint,
       beforeAfterText: null,
-      effectText: "Suppressed (a baseline run's integrity verdict changed after gating)",
+      effectText: 'Suppressed (integrity verdict of a baseline run changed after gating)',
       sampleText,
       multiplicityNote: METRIC_CI_MULTIPLICITY_NOTE,
       tone: 'warn',
@@ -257,7 +257,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       };
     }
     // Keep tone neutral below the shared claim-eligibility bar (MIN_INFORMATIVE_TASKS_FOR_SAFE_VALUE_CLAIM = 5)
-    // because small-n t-intervals under-cover.
+    // because small-n t-intervals under-cover. Note: compares n_tasks rather than informative tasks because
+    // the 26-column harbor_gate_metric_results schema does not store per-metric informativeness.
     let tone: Tone = 'neutral';
     if (nTasks >= MIN_INFORMATIVE_TASKS_FOR_SAFE_VALUE_CLAIM) {
       if (isLowerBetter) {

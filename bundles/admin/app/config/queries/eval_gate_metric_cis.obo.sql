@@ -77,7 +77,7 @@ SELECT
   END AS ci_status,
   CASE
     WHEN pgh.run_id IS NOT NULL THEN 'integrity verdict changed after gating'
-    WHEN bpgh.run_id IS NOT NULL THEN 'a baseline run''s integrity verdict changed after gating'
+    WHEN bpgh.run_id IS NOT NULL THEN 'integrity verdict of a baseline run changed after gating'
     ELSE m.reason
   END AS reason,
   try_element_at(m.labels, 'arm') AS arm,

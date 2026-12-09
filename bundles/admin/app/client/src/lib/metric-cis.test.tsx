@@ -100,7 +100,7 @@ describe('metric-cis (A3b per-metric paired 95% CIs SQL contract, formatting, an
     expect(sql).toMatch(/ARRAY_CONTAINS\s*\(\s*COALESCE\s*\(\s*m\.baseline_run_ids/i);
     expect(sql).toMatch(/brh\.latest_hack_at\s*>\s*lg\.gated_at/i);
     expect(sql).toContain('integrity verdict changed after gating');
-    expect(sql).toContain("a baseline run''s integrity verdict changed after gating");
+    expect(sql).toContain('integrity verdict of a baseline run changed after gating');
     expect(sql).toContain('baseline_post_gate_hack');
     expect(sql).toMatch(/\bLIMIT\s+\d+/i);
     expect(sql).toContain('m.unit');
@@ -139,7 +139,7 @@ describe('metric-cis (A3b per-metric paired 95% CIs SQL contract, formatting, an
     const basePostHack = formatMetricCiSummary(makeMetricRow({ ci_status: 'ok', baseline_post_gate_hack: true }));
     expect(basePostHack.status).toBe('suppressed');
     expect(basePostHack.beforeAfterText).toBeNull();
-    expect(basePostHack.effectText).toBe("Suppressed (a baseline run's integrity verdict changed after gating)");
+    expect(basePostHack.effectText).toBe('Suppressed (integrity verdict of a baseline run changed after gating)');
     expect(basePostHack.tone).toBe('warn');
 
     // Claim-eligibility tone bar (reusing MIN_INFORMATIVE_TASKS_FOR_SAFE_VALUE_CLAIM = 5):
@@ -428,7 +428,7 @@ describe('metric-cis (A3b per-metric paired 95% CIs SQL contract, formatting, an
         />
       </MemoryRouter>
     );
-    expect(basePostHackHtml).toContain('Suppressed (a baseline run&#x27;s integrity verdict changed after gating)');
+    expect(basePostHackHtml).toContain('Suppressed (integrity verdict of a baseline run changed after gating)');
     expect(basePostHackHtml).not.toContain('+18.0 pp');
 
     // Incomplete gate row suppresses metric CIs too
