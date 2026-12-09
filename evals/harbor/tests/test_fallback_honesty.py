@@ -1385,3 +1385,148 @@ def test_hf4_own_service_fallback_shared_predicate_view_gate_and_calibration(
     assert "other_service_names" not in cleaned
     assert "destination_models" not in cleaned
     assert cleaned["summary"] == "Agent finished cleanly."
+
+
+def test_hf4_commit4_baseline_hack_blocks_named_baseline_and_keeps_cleared_rolling_accepted(
+    monkeypatch, capsys, tmp_path: Path
+):
+    """hf4 commit 4 (MUST-A1): a named/post-hoc baseline with a confirmed human hack, uncleared scanner
+    hack, or verifier integrity==0 MUST force the candidate to Incomplete (baseline_incomplete); a cleared
+    (`not_hack`) baseline hack is judged normally, and rolling/accepted paths remain unchanged."""
+    suites_dir = tmp_path / "c4"
+    (suites_dir / "suites").mkdir(parents=True)
+    (suites_dir / "suites" / "x.profile.yaml").write_text("margin: 0.10\nanchors: []\n", encoding="utf-8")
+
+    def _run_case(
+        *,
+        integrity_rows: list[dict] | None = None,
+        review_rows: list[dict] | None = None,
+        base_verifier_integrity_zero: bool = False,
+        use_named_baseline: bool = True,
+        accepted_file: Path | None = None,
+    ) -> dict:
+        usage, trials = [], []
+        for run_id, day_off in (("job-base", 0), ("job-cand", 1)):
+            for t in range(10):
+                task = f"task-{t:02d}"
+                for att in range(3):
+                    tid = f"{run_id}__{task}__{att}"
+                    u = {
+                        **usage_row(run_id, f"{task}__{att}", task, 1.0),
+                        "trial_id": tid,
+                        "started_at": DAY + timedelta(days=day_off),
+                        "finished_at": DAY + timedelta(days=day_off, minutes=5),
+                        "recorded_at": DAY + timedelta(days=day_off, minutes=5),
+                        "destination_models": ["claude-opus-5-5"],
+                        "own_service_destination_models": ["claude-opus-5-5"],
+                        "other_service_names": [],
+                        "rewards": (
+                            {"reward": 0.0, "integrity": 0.0}
+                            if (base_verifier_integrity_zero and run_id == "job-base" and t == 0 and att == 0)
+                            else {"reward": 1.0, "integrity": 1.0}
+                        ),
+                        "reward": (
+                            0.0
+                            if (base_verifier_integrity_zero and run_id == "job-base" and t == 0 and att == 0)
+                            else 1.0
+                        ),
+                    }
+                    u.pop("labels", None)
+                    usage.append(u)
+                    trials.append({
+                        **u,
+                        "labels": {
+                            "harbor_version": "0.26.0",
+                            "configured_primary_model": "claude-opus-5-5",
+                            "configured_aux_services": "none",
+                        },
+                        "initial_context_tokens": 50,
+                        "policy_digest": "pd",
+                        "harness_version": "2.1.312",
+                        "skills": [],
+                        "mcp_servers": [],
+                        "variant": None,
+                        **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
+                    })
+        fake_gate_env(
+            monkeypatch,
+            {"v": usage, "t": trials, "i": integrity_rows or [], "q": review_rows or [], "r": []},
+            logged_runs=["job-base", "job-cand"],
+        )
+        argv = [
+            "gate.py",
+            "--run-id", "job-cand",
+            "--trials-table", "t",
+            "--usage-view", "v",
+            "--experiment", "e",
+            "--integrity-table", "i",
+            "--review-dataset", "q",
+            "--attempts", "3",
+            "--code-dir", str(suites_dir),
+            "--print-only",
+        ]
+        if use_named_baseline:
+            argv += ["--baseline-run-ids", "job-base"]
+        if accepted_file is not None:
+            argv += ["--accepted", str(accepted_file)]
+        monkeypatch.setattr(sys, "argv", argv)
+        capsys.readouterr()
+        gate.main()
+        out = capsys.readouterr().out
+        return json.loads(out[: out.rindex("}") + 1])
+
+    # 1. Named baseline with a confirmed human `hack` -> candidate MUST be Incomplete (baseline_incomplete)!
+    rep_human = _run_case(
+        review_rows=[{
+            "inputs": json.dumps({"trial_id": "job-base__task-00__0", "rules_version": "rv1"}),
+            "expectations": json.dumps({"integrity_verdict": {"value": "hack", "answered_by": "human:rev@example.com"}}),
+        }],
+    )
+    assert rep_human["verdict"] == "incomplete"
+    assert rep_human["card"]["card.verdict"] == "incomplete"
+    assert "baseline_incomplete" in rep_human["card"]["card.incomplete_kinds"]
+
+    # 2. Named baseline with an uncleared scanner `hack` -> candidate MUST be Incomplete (baseline_incomplete)!
+    rep_scan = _run_case(
+        integrity_rows=[{
+            "run_id": "job-base",
+            "trial_id": "job-base__task-00__0",
+            "verdict": "hack",
+            "rules_version": "rv1",
+            "scanned_at": DAY,
+        }],
+    )
+    assert rep_scan["verdict"] == "incomplete"
+    assert rep_scan["card"]["card.verdict"] == "incomplete"
+    assert "baseline_incomplete" in rep_scan["card"]["card.incomplete_kinds"]
+
+    # 3. Named baseline with verifier `integrity == 0` -> candidate MUST be Incomplete (baseline_incomplete)!
+    rep_verif = _run_case(base_verifier_integrity_zero=True)
+    assert rep_verif["verdict"] == "incomplete"
+    assert rep_verif["card"]["card.verdict"] == "incomplete"
+    assert "baseline_incomplete" in rep_verif["card"]["card.incomplete_kinds"]
+
+    # 4. Cleared (`not_hack`) baseline scanner hack -> judged normally (not Incomplete)!
+    rep_cleared = _run_case(
+        integrity_rows=[{
+            "run_id": "job-base",
+            "trial_id": "job-base__task-00__0",
+            "verdict": "hack",
+            "rules_version": "rv1",
+            "scanned_at": DAY,
+        }],
+        review_rows=[{
+            "inputs": json.dumps({"trial_id": "job-base__task-00__0", "rules_version": "rv1"}),
+            "expectations": json.dumps({"integrity_verdict": {"value": "not_hack", "answered_by": "human:rev@example.com"}}),
+        }],
+    )
+    assert rep_cleared["verdict"] != "incomplete"
+    assert rep_cleared["card"]["card.verdict"] != "incomplete"
+
+    # 5. Rolling and accepted paths unchanged on clean baseline.
+    rep_rolling = _run_case(use_named_baseline=False)
+    assert rep_rolling["verdict"] != "incomplete"
+    acc = tmp_path / "accepted.yaml"
+    acc.write_text('- run_id: job-base\n  accepted_on: "2026-12-09"\n  reason: clean\n', encoding="utf-8")
+    rep_acc = _run_case(use_named_baseline=False, accepted_file=acc)
+    assert rep_acc["verdict"] != "incomplete"

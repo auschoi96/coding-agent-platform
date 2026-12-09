@@ -2820,7 +2820,8 @@ def judge(a, spark, mlflow, F) -> dict:
                 hacked_runs |= {r.run_id for r in slot_rows if r.run_id in before and (r.integrity == 0 or r.trial_id in marked)}
             baseline_ids, basis = pick_baseline(earlier, flagged | canaried | hacked_runs | shakedown_runs, accepted), "rolling"
     # Per task (docs/plan.md M16 §3.4): only the baseline's trials of this run's tasks at the same checksum count, whichever rule picked it.
-    baseline, new_tasks = per_task_baseline(rows, usage(baseline_ids) if baseline_ids else [], release)
+    baseline_all = usage(baseline_ids) if baseline_ids else []
+    baseline, new_tasks = per_task_baseline(rows, baseline_all, release)
     extra |= signals(baseline_ids) if baseline_ids else {}
     unfiled = []
     if basis == "release" and variant is None:
@@ -2830,10 +2831,28 @@ def judge(a, spark, mlflow, F) -> dict:
     latest_scans = latest_integrity(spark, F, a.integrity_table, [a.run_id, *baseline_ids]) if a.integrity_table else {}
     scanned_hacks = frozenset(t for t, r in latest_scans.items() if r.verdict == "hack" and not is_cleared_scan(r, cleared))
     cleared_scans = {t: r for t, r in latest_scans.items() if r.verdict == "hack" and is_cleared_scan(r, cleared)}
-    reviewed = marked & {r.trial_id for r in rows + baseline}
+    reviewed = marked & {r.trial_id for r in rows + baseline_all}
     # Hacks the verifier caught itself (integrity 0) already scored 0; they are counted here so the report shows every hack.
     verifier_hacks = {r.trial_id for r in rows if (r.rewards or {}).get("integrity") == 0}
+    baseline_verifier_hacks = {r.trial_id for r in baseline_all if (r.rewards or {}).get("integrity") == 0}
     hacked = scanned_hacks | reviewed
+    # hf4 commit 4 (MUST-A1): a hacked baseline (human hack, verifier integrity==0, or uncleared scanner hack)
+    # can NEVER be judged against — blocks named/post-hoc baselines via `named_gaps` -> `incomplete`/`baseline_incomplete`.
+    base_confirmed_hacks = sorted({
+        r.run_id for r in baseline_all if r.trial_id in reviewed or r.trial_id in baseline_verifier_hacks
+    })
+    base_uncleared_scans = sorted({
+        r.run_id for r in baseline_all
+        if r.trial_id in scanned_hacks and r.trial_id not in reviewed and r.trial_id not in baseline_verifier_hacks
+    })
+    for bid in base_confirmed_hacks:
+        named_gaps.append(
+            f"incomplete: baseline {bid} has a confirmed hack trial; hacked runs can never be baselines"
+        )
+    for bid in base_uncleared_scans:
+        named_gaps.append(
+            f"incomplete: baseline {bid} has an uncleared integrity scan hack awaiting review; hacked runs can never be baselines"
+        )
 
     configured_aux = configured_aux_services_by_run(rows + baseline, extra)
     observed_primary = primary_models(rows + baseline, configured_aux)
