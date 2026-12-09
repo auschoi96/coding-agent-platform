@@ -3442,6 +3442,7 @@ describe('ValuePage', () => {
           reason: 'zero variance across paired task differences',
           arm: 'cand_v2',
           comparison: 'job-fold-199',
+          provenance: 'in-container',
         },
         {
           run_id: 'job-fold-200',
@@ -3495,6 +3496,23 @@ describe('ValuePage', () => {
     expect(yourMetrics).toContain('Range [0, 20] Å — CI unsupported');
     expect(yourMetrics).toContain('Gating component');
     expect(yourMetrics).toContain('Continuous');
+    // D9: Continuous badge on ValuePage carries the "doesn't gate the pass/fail reward" tooltip
+    expect(yourMetrics).toContain('title="doesn&#x27;t gate the pass/fail reward"');
+    // D10: in-container provenance row on ValuePage surfaces the tamper-proof caution note (and non-in-container tm_score omits it)
+    expect(yourMetrics).toContain('data-testid="home-metric-provenance"');
+    expect(yourMetrics).toContain('measured inside the task container, not tamper-proof');
+    const sliceRow = (metricName: string) => {
+      const start = yourMetrics.indexOf(`data-testid="home-metric-row-${metricName}"`);
+      expect(start).toBeGreaterThan(-1);
+      const end = yourMetrics.indexOf('</li>', start);
+      return yourMetrics.slice(start, end);
+    };
+    const tmRowSlice = sliceRow('tm_score');
+    expect(tmRowSlice).toContain('title="doesn&#x27;t gate the pass/fail reward"');
+    expect(tmRowSlice).not.toContain('measured inside the task container, not tamper-proof');
+    const validRowSlice = sliceRow('valid_structure');
+    expect(validRowSlice).not.toContain('title="doesn&#x27;t gate the pass/fail reward"');
+    expect(validRowSlice).toContain('measured inside the task container, not tamper-proof');
     expect(yourMetrics).toContain('no cross-task variance (no CI)');
     expect(yourMetrics).toContain('Unavailable (unrecognized CI status)');
     expect(yourMetrics).not.toContain('+40.0 pp');
