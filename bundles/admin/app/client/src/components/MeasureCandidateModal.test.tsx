@@ -197,6 +197,7 @@ interface RealBrokerHarnessOpts {
   runNowHandler?: (callIndex: number, body: Record<string, unknown>) => Promise<unknown>;
   suitesList?: Array<Record<string, unknown>>;
   profilesByPath?: Record<string, string>;
+  costPreviewUsd?: number;
 }
 
 const DEFAULT_APPLIED_CONFIG_JSON = JSON.stringify({
@@ -375,6 +376,22 @@ async function mountRealBrokerFetch(opts: RealBrokerHarnessOpts = {}) {
     fetchedRequests.push({ method, url, body: parsedBody });
 
     if (url.startsWith('/api/cc/benchmarks/cost-preview')) {
+      if (typeof opts.costPreviewUsd === 'number') {
+        const usd = opts.costPreviewUsd;
+        return new Response(
+          JSON.stringify({
+            preview: {
+              known: true,
+              estimated_median_usd: usd,
+              estimated_p75_usd: Math.round(usd * 1.25 * 100) / 100,
+              per_trial_median_usd: Math.round((usd / 10) * 1000) / 1000,
+              display: `$${usd.toFixed(2)}`,
+              reason: '',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       return new Response(
         JSON.stringify({
           preview: {
@@ -1522,6 +1539,203 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     const proposeSingle = findButton(dom.container, 'Propose 2-arm evaluation');
     expect(proposeSingle).toBeDefined();
     expect(reactPropsOf(proposeSingle)?.disabled).toBe(false);
+
+    mounted.unmount();
+  });
+
+  it('next5 multi-arm: defaults to 1 candidate (2 arms), adds up to 3 candidates under Advanced, scales cost & planned power, shows tradeoff note, and launches 3-arm run via real broker', async () => {
+    const broker = await mountRealBrokerFetch({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      runNowRunId: '888444',
+      costPreviewUsd: 1.2,
+      modelDestinations: {
+        'cap_cat.cap_gateway.coding_default': ['models/claude-sonnet-5-5'],
+        'cap_cat.cap_gateway.coding_alt': ['models/claude-sonnet-5-5'],
+        'cap_cat.cap_gateway.coding_fast': ['models/claude-sonnet-5-5'],
+      },
+      suitesList: [
+        {
+          suitePath: 'suites/calibrated.yaml',
+          suiteName: 'calibrated',
+          group: 'general',
+          isActiveDefault: true,
+          isEditable: false,
+          tasks: [],
+          unprovenTasks: [],
+          profile: {
+            suite_role: 'value',
+            raw_suite_role: 'value',
+            margin: 0.1,
+            margin_rationale: '10pt tolerance',
+            power: 0.84,
+            target_gain: 0.12,
+            pre_registration_digest: 'b'.repeat(64),
+            anchors: [],
+            sample_manifest: { seed: 'seed-struct', draw_count: 1, selection_rule: 'rank' },
+            guard_catch_15pt: null,
+            false_approve_rate: 0.02,
+            false_block_rate: 0.05,
+            guard_false_alarm_rate: null,
+          },
+        },
+      ],
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'skill',
+            name: 'struct-lint',
+            candidateValue: 'cap_cat.cap_skills.struct-lint-v2',
+            livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 10,
+            declaredTasks: ['custom/struct-1'],
+          }}
+          defaultSuite="suites/calibrated.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="200"
+          modelOptions={[
+            {
+              fqn: 'cap_cat.cap_gateway.coding_default',
+              shortName: 'coding_default',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_alt',
+              shortName: 'coding_alt',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_fast',
+              shortName: 'coding_fast',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+          ]}
+          installedHarnessDefaults={{
+            cap_harbor_regression: 'cap_cat.cap_gateway.coding_default',
+          }}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // 1. Default is strictly 1 candidate (2 arms), never 3; Add candidate lives inside collapsed Advanced options
+    expect(dom.container.textContent).toContain('Estimated 2-arm token cost');
+    expect(dom.container.textContent).toContain('$2.40 across 2 arms (current + candidate)');
+    expect(findButton(dom.container, 'Propose 2-arm evaluation')).toBeDefined();
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid')?.startsWith('extra-candidate-row-') ?? false)
+    ).toHaveLength(0);
+
+    const advancedDetails = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-advanced-options'
+    )[0];
+    expect(advancedDetails).toBeDefined();
+    expect(advancedDetails.getAttribute?.('open')).toBeNull();
+    const addBtn = findButton(advancedDetails, 'Add candidate');
+    expect(addBtn).toBeDefined();
+    expect(isBtnDisabled(addBtn)).toBe(false);
+
+    // Baseline planned power at 1 candidate is exact 0.84 (84%) with no multiplicity suffix
+    const powerBefore = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'e6-planned-power')[0];
+    expect(powerBefore?.textContent).toContain('about 0.84 (84%)');
+    expect(powerBefore?.textContent).not.toContain('adjusted for');
+
+    // 2. Click "Add candidate" once -> 2 candidates (3 arms total)
+    await act(async () => {
+      clickEl(addBtn);
+      await flushMicrotasks();
+    });
+
+    expect(dom.container.textContent).toContain('Estimated 3-arm token cost');
+    expect(dom.container.textContent).toContain('$3.60 across 3 arms (current + 2 candidates)');
+    expect(dom.container.textContent).toContain('More arms mean more trials and a stricter regression test.');
+    expect(findButton(dom.container, 'Propose 3-arm evaluation')).toBeDefined();
+    const power2 = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'e6-planned-power')[0];
+    expect(power2?.textContent).toContain('(adjusted for 2 candidates)');
+    expect(power2?.textContent).not.toContain('about 0.84 (84%)');
+
+    // 3. Click "Add candidate" a second time -> 3 candidates (4 arms total), and Add button becomes DISABLED at MAX_CANDIDATES=3
+    const addBtn2 = findButton(advancedDetails, 'Add candidate');
+    await act(async () => {
+      clickEl(addBtn2);
+      await flushMicrotasks();
+    });
+
+    expect(dom.container.textContent).toContain('Estimated 4-arm token cost');
+    expect(dom.container.textContent).toContain('$4.80 across 4 arms (current + 3 candidates)');
+    expect(findButton(dom.container, 'Propose 4-arm evaluation')).toBeDefined();
+    const addBtnAtCap = findButton(advancedDetails, 'Add candidate');
+    expect(isBtnDisabled(addBtnAtCap)).toBe(true);
+    const power3 = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'e6-planned-power')[0];
+    expect(power3?.textContent).toContain('(adjusted for 3 candidates)');
+
+    // 4. Duplicate arm name disables Propose and shows validation error
+    const nameInput2 = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Extra candidate 2 arm name'
+    )[0];
+    const nameInput3 = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Extra candidate 3 arm name'
+    )[0];
+    expect(nameInput2).toBeDefined();
+    expect(nameInput3).toBeDefined();
+    const rawName2 = reactPropsOf(nameInput2)?.value;
+    const dupTargetName = typeof rawName2 === 'string' ? rawName2 : 'candidate';
+    await act(async () => {
+      changeInputValue(nameInput3, dupTargetName);
+      await flushMicrotasks();
+    });
+    expect(dom.container.textContent).toContain('Duplicate candidate arm name');
+    expect(isBtnDisabled(findButton(dom.container, 'Propose 4-arm evaluation'))).toBe(true);
+
+    // 5. Remove the 3rd candidate -> back to 2 candidates (3 arms), Add button re-enabled, Propose enabled
+    const extraRow2 = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'extra-candidate-row-1'
+    )[0];
+    expect(extraRow2).toBeDefined();
+    const removeThird = findButton(extraRow2, 'Remove');
+    await act(async () => {
+      clickEl(removeThird);
+      await flushMicrotasks();
+    });
+    expect(isBtnDisabled(findButton(advancedDetails, 'Add candidate'))).toBe(false);
+    expect(dom.container.textContent).not.toContain('Duplicate candidate arm name');
+
+    // 6. Real broker end-to-end 3-arm launch (prepare -> confirm) sends BOTH candidate arms to jobs/run-now
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Propose 3-arm evaluation'));
+      await flushMicrotasks();
+    });
+    expect(dom.container.textContent).toContain('Confirm Eval Launch (cap_harbor_regression)');
+    const prepCall = broker.fetchedRequests.find((r) => r.method === 'POST' && r.url === '/api/cc/actions/prepare');
+    const sentArms = (prepCall?.body as { params?: { arms?: Array<{ name: string }> } })?.params?.arms ?? [];
+    expect(sentArms).toHaveLength(2);
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Confirm & Launch'));
+      await flushMicrotasks();
+    });
+    expect(dom.container.textContent).toContain('Started 3-arm comparison run');
+    expect(dom.container.textContent).toContain('888444');
+    expect(broker.runNowCalls).toHaveLength(1);
+    const launchedArms = JSON.parse(
+      String((broker.runNowCalls[0] as { job_parameters?: { arms?: string } }).job_parameters?.arms ?? '[]')
+    ) as Array<{ name: string }>;
+    expect(launchedArms).toHaveLength(2);
 
     mounted.unmount();
   });
