@@ -474,7 +474,18 @@ export function MeasureCandidateModal({
       ...(extraArmSpecs.length > 0 ? { extraArms: extraArmSpecs } : {}),
       variant: pilotVariant,
     });
-  }, [target, jobKey, selectedJobId, suite, defaultSuite, attempts, nConcurrent, currentModel, extraArmSpecs, pilotVariant]);
+  }, [
+    target,
+    jobKey,
+    selectedJobId,
+    suite,
+    defaultSuite,
+    attempts,
+    nConcurrent,
+    currentModel,
+    extraArmSpecs,
+    pilotVariant,
+  ]);
 
   const combinedCostDisplay = useMemo(() => {
     const allArmPreviews = [
