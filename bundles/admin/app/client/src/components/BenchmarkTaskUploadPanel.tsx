@@ -138,6 +138,7 @@ export function BenchmarkTaskUploadPanel() {
   const [recentStaged, setRecentStaged] = useState<RecentStagedEntry[]>([]);
   const [volumeStaged, setVolumeStaged] = useState<StagedBenchmarkTaskListItem[]>([]);
   const [stagedLoading, setStagedLoading] = useState(false);
+  const [stagedError, setStagedError] = useState<{ error: string; nextAction: string | null } | null>(null);
 
   const [taskRepo, setTaskRepo] = useState('custom');
   const [taskSlug, setTaskSlug] = useState('');
@@ -218,9 +219,22 @@ export function BenchmarkTaskUploadPanel() {
     setStagedLoading(true);
     try {
       const r = await fetch('/api/cc/benchmarks/staged');
-      const raw = (await r.json().catch(() => null)) as StagedBenchmarkTasksResponse | null;
-      if (!r.ok || !raw || !Array.isArray(raw.tasks)) return;
+      const raw = (await r.json().catch(() => null)) as
+        | (StagedBenchmarkTasksResponse & { error?: string; nextAction?: string })
+        | null;
+      if (!r.ok) {
+        if (r.status === 403 || (typeof raw?.error === 'string' && raw.error.trim())) {
+          setStagedError(extractApiError(raw, `Could not list staged tasks (HTTP ${r.status}).`));
+        }
+        return;
+      }
+      if (!raw || !Array.isArray(raw.tasks)) return;
+      setStagedError(null);
       setVolumeStaged(raw.tasks);
+      const volumeIdSet = new Set(raw.tasks.map((t) => t.stagingId));
+      setRecentStaged((prev) => prev.filter((item) => volumeIdSet.has(item.staged.stagingId)));
+      setSelectedBatchIds((prev) => prev.filter((id) => volumeIdSet.has(id)));
+      setStaged((prev) => (prev && !volumeIdSet.has(prev.stagingId) ? null : prev));
     } catch {
       // Best-effort sync; keep in-session entries if unavailable.
     } finally {
@@ -886,6 +900,15 @@ export function BenchmarkTaskUploadPanel() {
               <div className="space-y-1">
                 <Failed error={stageError.error} />
                 {stageError.nextAction && <div className="text-xs text-muted-foreground">{stageError.nextAction}</div>}
+              </div>
+            )}
+
+            {stagedError && (
+              <div className="space-y-1" data-testid="staged-list-error">
+                <Failed error={stagedError.error} />
+                {stagedError.nextAction && (
+                  <div className="text-xs text-muted-foreground">{stagedError.nextAction}</div>
+                )}
               </div>
             )}
 

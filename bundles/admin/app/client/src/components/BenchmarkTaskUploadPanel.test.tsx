@@ -2030,4 +2030,146 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       dom.cleanup();
     }
   });
+
+  it('MUST 2 + SHOULD 2: prunes deleted in-tab staged tasks on GET /staged refresh and surfaces 403 scope errors', async () => {
+    let stagedApiMode: 'initial' | 'deleted' | 'forbidden' = 'initial';
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/proof-runs') {
+          return Promise.resolve(new Response(JSON.stringify({ runs: [] }), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/stage-task') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                staged: {
+                  stagingId: 'stg-in-tab-ephemeral',
+                  taskName: 'custom/ephemeral-task',
+                  suggestedRepo: 'custom',
+                  suggestedSlug: 'ephemeral-task',
+                  taskChecksum: 'e'.repeat(64),
+                  hasMetricsJson: false,
+                  usesFromSessionTemplate: false,
+                  files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+                  totalBytes: 20,
+                  stagedAt: '2026-12-09T10:00:00Z',
+                  expiresAt: '2026-12-09T10:30:00Z',
+                },
+              }),
+              { status: 201 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/staged') {
+          if (stagedApiMode === 'forbidden') {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  error: 'your cap-admin session is missing the required permission scope: visit /.auth/sign_out',
+                  nextAction: 'Sign out via /.auth/sign_out and sign back in.',
+                }),
+                { status: 403 }
+              )
+            );
+          }
+          if (stagedApiMode === 'deleted') {
+            return Promise.resolve(new Response(JSON.stringify({ tasks: [], problem: null }), { status: 200 }));
+          }
+          return Promise.resolve(new Response(JSON.stringify({ tasks: [], problem: null }), { status: 200 }));
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    type DomNode = {
+      tagName?: string;
+      childNodes?: unknown[];
+      textContent?: string | null;
+      getAttribute?: (k: string) => string | null;
+    };
+    const findElement = (predicate: (n: DomNode) => boolean): DomNode | null => {
+      const stack: DomNode[] = [dom.container];
+      while (stack.length > 0) {
+        const cur = stack.shift()!;
+        if (predicate(cur)) return cur;
+        for (const c of cur.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as DomNode);
+        }
+      }
+      return null;
+    };
+    const getProps = (el: DomNode | null) => {
+      if (!el) return undefined;
+      const k = Object.keys(el as object).find((x) => x.startsWith('__reactProps$'));
+      return (k ? Object.getOwnPropertyDescriptor(el as object, k)?.value : undefined) as
+        | { onChange?: (e: unknown) => Promise<void> }
+        | undefined;
+    };
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const openBtn = [...capturedButtons].reverse().find((b) => b.testId === 'open-upload-task-dialog');
+      await act(async () => {
+        openBtn!.onClick!();
+        await Promise.resolve();
+      });
+
+      // Stage an in-tab task -> appears in Staged tasks
+      const zipInput = findElement(
+        (n) => n.tagName === 'INPUT' && Boolean(n.getAttribute?.('accept')?.includes('.zip'))
+      );
+      const fakeZip = { arrayBuffer: () => Promise.resolve(new Uint8Array([0x50, 0x4b, 0x05, 0x06]).buffer) };
+      await act(async () => {
+        await getProps(zipInput)?.onChange?.({ target: { files: [fakeZip], value: 'task.zip' } });
+      });
+      expect(
+        findElement((n) => n.getAttribute?.('data-testid') === 'recent-staged-row-stg-in-tab-ephemeral')
+      ).not.toBeNull();
+
+      // Now Python deletes the folder -> Refresh triggers GET /staged returning [] -> UI prunes stg-in-tab-ephemeral!
+      stagedApiMode = 'deleted';
+      const refreshBtn = [...capturedButtons].reverse().find((b) => b.text.includes('Refresh'));
+      expect(refreshBtn).toBeDefined();
+      await act(async () => {
+        refreshBtn!.onClick!();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(
+        findElement((n) => n.getAttribute?.('data-testid') === 'recent-staged-row-stg-in-tab-ephemeral')
+      ).toBeNull();
+
+      // SHOULD 2: 403 from GET /staged surfaces staged-list-error with /.auth/sign_out hint (not swallowed)
+      stagedApiMode = 'forbidden';
+      const refreshBtn2 = [...capturedButtons].reverse().find((b) => b.text.includes('Refresh'));
+      await act(async () => {
+        refreshBtn2!.onClick!();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const errNode = findElement((n) => n.getAttribute?.('data-testid') === 'staged-list-error');
+      expect(errNode).not.toBeNull();
+      expect(errNode?.textContent ?? '').toContain('/.auth/sign_out');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
 });

@@ -28,6 +28,7 @@ vi.mock('@databricks/appkit', () => ({
 import {
   DRAFT_JOB_NAME,
   MAX_SCIM_PRINCIPALS,
+  type DraftRoutesDeps,
   escapeScimFilterValue,
   parseDraftSteps,
   prepareEditEvalSuiteDraft,
@@ -56,9 +57,11 @@ const RELEASE_SHA = 'a'.repeat(64);
 const INPUTS_SHA = 'b'.repeat(64);
 const DRAFT_JOB_ID = 777;
 
+import { StagedTaskStore } from './tasks-staging';
+
 type RouteHandler = (req: Request, res: Response) => unknown;
 
-function makeApp(asUserImpl?: <T>(req: Request, fn: () => Promise<T>) => Promise<T>) {
+function makeApp(asUserImpl?: <T>(req: Request, fn: () => Promise<T>) => Promise<T>, deps?: DraftRoutesDeps) {
   const routes = new Map<string, RouteHandler>();
   const appStub = {
     get: (path: string, handler: RouteHandler) => {
@@ -77,7 +80,7 @@ function makeApp(asUserImpl?: <T>(req: Request, fn: () => Promise<T>) => Promise
       inAsUser = prev;
     }
   };
-  registerDraftRoutes(appStub as Application, asUserImpl ?? defaultAsUser, ENV);
+  registerDraftRoutes(appStub as Application, asUserImpl ?? defaultAsUser, ENV, deps);
 
   async function invoke(
     method: 'GET' | 'POST',
@@ -707,6 +710,59 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
     expect(res.body.changeUrl).toBeNull();
     expect(String(res.body.refusedReason)).toMatch(/already exists/);
     expect(String(res.body.nextAction)).toMatch(/Choose a new Change ID/i);
+  });
+
+  it('MUST 2: evicts ALL pending batch stagedTaskStore entries on terminal FAILED run (not only SUCCESS)', async () => {
+    const store = new StagedTaskStore();
+    const sids = ['stg-f11111111111111111111111', 'stg-f22222222222222222222222', 'stg-f33333333333333333333333'];
+    for (let i = 0; i < sids.length; i++) {
+      store.put({
+        stagingId: sids[i],
+        userId: 'admin@example.com',
+        stagingUserHash: 'a'.repeat(16),
+        catalog: ENV.catalog,
+        target: ENV.target,
+        suggestedRepo: 'custom',
+        suggestedSlug: `failed-task-${i + 1}`,
+        taskName: `custom/failed-task-${i + 1}`,
+        taskChecksum: String(i + 1)
+          .repeat(64)
+          .slice(0, 64),
+        files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+        filesManifest: { 'task.toml': 'a'.repeat(64) },
+        totalBytes: 20,
+        hasMetricsJson: false,
+        usesFromSessionTemplate: false,
+        volumePrefix: `/Volumes/${ENV.catalog}/cap_evals/upload_inbox/_tasks_staging/${'a'.repeat(16)}/${sids[i]}`,
+      });
+      store.registerRunCleanup({
+        runId: '9001',
+        stagingId: sids[i],
+        userId: 'admin@example.com',
+        stagingUserHash: 'a'.repeat(16),
+        catalog: ENV.catalog,
+        files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+      });
+    }
+    mockDatabricks({
+      user: 'admin@example.com',
+      runGet: {
+        job_id: DRAFT_JOB_ID,
+        run_id: 9001,
+        status: { state: 'TERMINATED', termination_details: { code: 'FAILED' } },
+        job_parameters: [{ name: 'change_id', value: 'chg-batch-fail' }],
+        tasks: [{ run_id: 9002 }],
+      },
+      runOutput: {
+        logs: JSON.stringify({ step: 'refused', ok: false, reason: 'duplicate task target' }) + '\n',
+      },
+    });
+    const { invoke } = makeApp(undefined, { stagedTaskStore: store });
+    const res = await invoke('GET', '/api/cc/draft/runs/:run', { params: { run: '9001' } });
+    expect(res.status).toBe(200);
+    for (const sid of sids) {
+      expect(store.getForUser(sid, 'admin@example.com')).toMatchObject({ ok: false, status: 404 });
+    }
   });
 
   it('sanitizes unsafe change_url from logs back to /change-sets/<changeId>', async () => {

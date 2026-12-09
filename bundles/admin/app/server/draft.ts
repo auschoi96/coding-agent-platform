@@ -92,7 +92,7 @@ import {
 } from './external-name-audit';
 import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confirm';
 import { StagedSkillStore, cleanupStagedSkillFilesObo, type StagedSkillRecord } from './skills-staging';
-import { makeDefaultOboVolumeReader, type TaskVolumeReader } from './benchmarks';
+import { Refused, makeDefaultOboVolumeReader, type TaskVolumeReader } from './benchmarks';
 import { StagedTaskStore, TASK_SAFE_ID_RE, parseActiveEvalSuiteFromKitYaml } from './tasks-staging';
 import {
   SKILL_ROLLOUT_CAVEATS,
@@ -6083,6 +6083,16 @@ export function registerDraftRoutes(
         });
         return;
       }
+      if (e instanceof Refused) {
+        res.status(e.status).json({
+          error: errorMessage(e),
+          nextAction:
+            e.status === 403
+              ? `Sign out via /.auth/sign_out and sign back in, or ask a workspace admin for READ_VOLUME on ${env.catalog}.cap_evals.upload_inbox.`
+              : 'Fix the staged benchmark task files and retry.',
+        });
+        return;
+      }
       if (classifyDatabricksError(e) === 'permission_denied') {
         res.status(403).json({
           error: errorMessage(e),
@@ -6684,7 +6694,11 @@ export function registerDraftRoutes(
       }
 
       if (kind === 'draft_benchmark_task') {
-        const taskVolumeReader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
+        const rawVolumeReader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
+        const oboTaskVolumeReader: TaskVolumeReader = {
+          listDir: (dirPath) => asUser(req, () => rawVolumeReader.listDir(dirPath)),
+          getFile: (filePath, opts) => asUser(req, () => rawVolumeReader.getFile(filePath, opts)),
+        };
         const prepared = Array.isArray(body.tasks)
           ? await prepareDraftBenchmarkTaskBatch({
               catalog: env.catalog,
@@ -6693,7 +6707,7 @@ export function registerDraftRoutes(
               apiCall: oboApiCall,
               runSql: oboRunSql,
               stagedTaskStore,
-              volumeReader: taskVolumeReader,
+              volumeReader: oboTaskVolumeReader,
               callerUserId: oboUser,
               changeId: body.changeId,
               tasks: body.tasks,
@@ -6706,7 +6720,7 @@ export function registerDraftRoutes(
               apiCall: oboApiCall,
               runSql: oboRunSql,
               stagedTaskStore,
-              volumeReader: taskVolumeReader,
+              volumeReader: oboTaskVolumeReader,
               callerUserId: oboUser,
               changeId: body.changeId,
               stagingId: body.stagingId,
@@ -6944,6 +6958,16 @@ export function registerDraftRoutes(
           error: errorMessage(e),
           nextAction: e.nextAction,
           ...(e.suggestedModel ? { suggestedModel: e.suggestedModel } : {}),
+        });
+        return;
+      }
+      if (e instanceof Refused) {
+        res.status(e.status).json({
+          error: errorMessage(e),
+          nextAction:
+            e.status === 403
+              ? `Sign out via /.auth/sign_out and sign back in, or ask a workspace admin for READ_VOLUME on ${env.catalog}.cap_evals.upload_inbox.`
+              : 'Fix the staged benchmark task files and retry.',
         });
         return;
       }
@@ -7215,6 +7239,16 @@ export function registerDraftRoutes(
         });
         return;
       }
+      if (e instanceof Refused) {
+        res.status(e.status).json({
+          error: errorMessage(e),
+          nextAction:
+            e.status === 403
+              ? `Sign out via /.auth/sign_out and sign back in, or ask a workspace admin for READ_VOLUME on ${env.catalog}.cap_evals.upload_inbox.`
+              : 'Fix the staged benchmark task files and retry.',
+        });
+        return;
+      }
       if (classifyDatabricksError(e) === 'permission_denied') {
         res.status(403).json({
           error: errorMessage(e),
@@ -7294,6 +7328,12 @@ export function registerDraftRoutes(
             console.warn(`[draft] best-effort staged skill cleanup failed for ${runId}: ${errorMessage(e)}`);
           }
         }
+      }
+
+      // cap-draft-change deletes staged task folders in its finally block on ANY terminal run
+      // (pass or fail); because stagedTaskStore rehydrates from volume on demand, evicting the
+      // cache on any terminal state is always safe and prevents stale re-adopt attempts.
+      if (done) {
         const pendingTaskCleanups = stagedTaskStore.takeRunCleanup(runId, oboUserId);
         for (const item of pendingTaskCleanups) {
           stagedTaskStore.deleteForUser(item.stagingId, oboUserId);

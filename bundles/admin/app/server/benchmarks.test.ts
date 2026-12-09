@@ -2063,7 +2063,14 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
       volumePrefix: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${bobUserHash}/${bobStagingId}`,
     });
     const withStoreRouter = createTestRouter();
-    registerBenchmarks(withStoreRouter.app, async (_req, fn) => fn(), env, { stagedTaskStore: store });
+    registerBenchmarks(withStoreRouter.app, async (_req, fn) => fn(), env, {
+      stagedTaskStore: store,
+      taskVolumeReader: {
+        listDir: (dirPath) =>
+          Promise.resolve([{ path: `${dirPath}/task.toml`, name: 'task.toml', isDirectory: false, fileSize: 20 }]),
+        getFile: () => Promise.resolve(null),
+      },
+    });
 
     // 4) Another user's stagingId is refused (alice cannot prove bob's staged upload)
     activeUser = 'alice@example.invalid';

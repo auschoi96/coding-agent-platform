@@ -32,7 +32,7 @@ import {
   rehydrateStagedTaskFromVolume,
   validateTaskRelPath,
 } from './tasks-staging';
-import { PROOF_RUNS_MAX_MATCHED, type TaskVolumeReader, type VolumeDirectoryEntry } from './benchmarks';
+import { PROOF_RUNS_MAX_MATCHED, Refused, type TaskVolumeReader, type VolumeDirectoryEntry } from './benchmarks';
 import { stagingUserHashOf } from './skills-staging';
 
 const REPO_ROOT = path.resolve(__dirname, '../../../..');
@@ -121,6 +121,14 @@ function makeMockApp() {
   }
 
   return { app, invoke };
+}
+
+function makeExistingFolderVolumeReader(): TaskVolumeReader {
+  return {
+    listDir: (dirPath) =>
+      Promise.resolve([{ path: `${dirPath}/task.toml`, name: 'task.toml', isDirectory: false, fileSize: 20 }]),
+    getFile: () => Promise.resolve(null),
+  };
 }
 
 describe('computeHarborTaskChecksum', () => {
@@ -696,6 +704,7 @@ describe('draft_benchmark_task real DraftConfirmStore quick-preview -> quick-con
     registerDraftRoutes(app, async (_req, fn) => fn(), env, {
       draftConfirmStore: realConfirmStore,
       stagedTaskStore,
+      taskVolumeReader: makeExistingFolderVolumeReader(),
       apiCall,
       runSql,
     });
@@ -938,6 +947,7 @@ describe('draft_benchmark_task real DraftConfirmStore quick-preview -> quick-con
     registerDraftRoutes(app, async (_req, fn) => fn(), env, {
       draftConfirmStore: realConfirmStore,
       stagedTaskStore,
+      taskVolumeReader: makeExistingFolderVolumeReader(),
       apiCall,
       runSql,
     });
@@ -1111,6 +1121,7 @@ print(json.dumps(out))`,
     registerDraftRoutes(app, async (_req, fn) => fn(), env, {
       draftConfirmStore: realConfirmStore,
       stagedTaskStore,
+      taskVolumeReader: makeExistingFolderVolumeReader(),
       apiCall,
       runSql,
     });
@@ -1289,6 +1300,7 @@ print(json.dumps({
     registerDraftRoutes(app, async (_req, fn) => fn(), env, {
       draftConfirmStore: realConfirmStore,
       stagedTaskStore,
+      taskVolumeReader: makeExistingFolderVolumeReader(),
       apiCall,
       runSql,
     });
@@ -2129,6 +2141,7 @@ describe('Volume-backed staged task rehydration, listing, caps, and batch cleanu
       {
         draftConfirmStore: confirmStore,
         stagedTaskStore: routeStore,
+        taskVolumeReader: makeExistingFolderVolumeReader(),
         apiCall: routeApiCall,
         spApiCall: routeApiCall,
         runSql: routeRunSql,
@@ -2173,5 +2186,259 @@ describe('Volume-backed staged task rehydration, listing, caps, and batch cleanu
     // All 3 staging IDs registered under the SAME runId '9922'
     const registered = routeStore.takeRunCleanup('9922', 'alice@example.com');
     expect(registered.map((r) => r.stagingId)).toEqual(sids);
+  });
+
+  it('MUST 1: executes taskVolumeReader.listDir and getFile strictly INSIDE asUser(req, ...) on quick-preview (single and batch)', async () => {
+    const aliceHash = stagingUserHashOf('alice@example.com');
+    const sid1 = 'stg-d11111111111111111111111';
+    const sid2 = 'stg-d22222222222222222222222';
+    const tree: Record<string, Buffer> = {};
+    addTaskFilesToTree(tree, 'my_cat', aliceHash, sid1, 'custom/obo-task-1');
+    addTaskFilesToTree(tree, 'my_cat', aliceHash, sid2, 'custom/obo-task-2');
+    const baseReader = makeInMemoryVolumeReader(tree);
+
+    let inAsUserDepth = 0;
+    let listDirCallsInsideAsUser = 0;
+    let getFileCallsInsideAsUser = 0;
+
+    const guardedAsUser = async <T>(_req: Request, fn: () => Promise<T>): Promise<T> => {
+      inAsUserDepth += 1;
+      try {
+        return await fn();
+      } finally {
+        inAsUserDepth -= 1;
+      }
+    };
+    const strictOboReader: TaskVolumeReader = {
+      listDir: (dirPath) => {
+        if (inAsUserDepth <= 0) {
+          return Promise.reject(new Error(`listDir(${dirPath}) ran OUTSIDE asUser — would 403 as SP in prod`));
+        }
+        listDirCallsInsideAsUser += 1;
+        return baseReader.listDir(dirPath);
+      },
+      getFile: (filePath, opts) => {
+        if (inAsUserDepth <= 0) {
+          return Promise.reject(new Error(`getFile(${filePath}) ran OUTSIDE asUser — would 403 as SP in prod`));
+        }
+        getFileCallsInsideAsUser += 1;
+        return baseReader.getFile(filePath, opts);
+      },
+    };
+
+    const { app, invoke } = makeMockApp();
+    const emptyStore = new StagedTaskStore();
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+    const apiCall = vi.fn((_m: string, reqPath: string) => {
+      if (reqPath === '/api/2.0/workspace/export') return Promise.resolve({ content: fakeInstallJson });
+      return Promise.resolve({});
+    });
+    const runSql = vi.fn((stmt: string) => {
+      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      return Promise.resolve([
+        ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+      ]);
+    });
+
+    registerDraftRoutes(
+      app,
+      guardedAsUser,
+      {
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        workspaceUrl: 'https://ws.example',
+        probeAppId: '',
+        warehouse: 'wh1',
+      },
+      {
+        stagedTaskStore: emptyStore,
+        taskVolumeReader: strictOboReader,
+        apiCall,
+        spApiCall: apiCall,
+        runSql,
+      }
+    );
+
+    // 1) Single rehydrated task quick-preview
+    const single = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-obo-single-1',
+        stagingId: sid1,
+        taskRepo: 'custom',
+        taskSlug: 'obo-task-1',
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(single.status).toBe(200);
+    expect(listDirCallsInsideAsUser).toBeGreaterThan(0);
+    expect(getFileCallsInsideAsUser).toBeGreaterThan(0);
+
+    // 2) Batch rehydrated tasks quick-preview (sid2 still uncached; sid1 verified on volume)
+    const beforeList = listDirCallsInsideAsUser;
+    const beforeGet = getFileCallsInsideAsUser;
+    const batch = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-obo-batch-1',
+        tasks: [
+          {
+            stagingId: sid1,
+            taskRepo: 'custom',
+            taskSlug: 'obo-task-1',
+            proofId: 'proof-obo-1',
+            suiteName: 'own-work',
+            workType: 'general',
+            margin: 0.1,
+          },
+          {
+            stagingId: sid2,
+            taskRepo: 'custom',
+            taskSlug: 'obo-task-2',
+            proofId: 'proof-obo-2',
+            suiteName: 'own-work',
+            workType: 'general',
+            margin: 0.1,
+          },
+        ],
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(batch.status).toBe(200);
+    expect(listDirCallsInsideAsUser).toBeGreaterThan(beforeList);
+    expect(getFileCallsInsideAsUser).toBeGreaterThan(beforeGet);
+  });
+
+  it('MUST 2 + SHOULD 1: evicts stale store records when volume folder is deleted, refuses re-adopt with 404, and maps Refused 403/400 cleanly', async () => {
+    const aliceHash = stagingUserHashOf('alice@example.com');
+    const deletedSid = 'stg-deadbeefdeadbeefdeadbeef';
+    const store = new StagedTaskStore();
+    store.put({
+      stagingId: deletedSid,
+      userId: 'alice@example.com',
+      stagingUserHash: aliceHash,
+      catalog: 'my_cat',
+      target: 'prod',
+      suggestedRepo: 'custom',
+      suggestedSlug: 'deleted-task',
+      taskName: 'custom/deleted-task',
+      taskChecksum: 'f'.repeat(64),
+      files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+      filesManifest: { 'task.toml': 'a'.repeat(64) },
+      totalBytes: 20,
+      hasMetricsJson: false,
+      usesFromSessionTemplate: false,
+      volumePrefix: `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${deletedSid}`,
+    });
+
+    // Volume folder was deleted by Python in finally -> listDir returns [] / null
+    const emptyVolumeReader: TaskVolumeReader = {
+      listDir: () => Promise.resolve([]),
+      getFile: () => Promise.resolve(null),
+    };
+
+    // 1) listStagedTasksFromVolume omits the deleted folder AND evicts it from stagedTaskStore
+    const listed = await listStagedTasksFromVolume({
+      catalog: 'my_cat',
+      target: 'prod',
+      callerUserId: 'alice@example.com',
+      reader: emptyVolumeReader,
+      stagedTaskStore: store,
+    });
+    expect(listed.tasks).toEqual([]);
+    expect(store.getForUser(deletedSid, 'alice@example.com')).toMatchObject({ ok: false, status: 404 });
+
+    // 2) Re-insert stale record -> getOrRehydrateForUser checks volume, evicts, and refuses 404!
+    store.put({
+      stagingId: deletedSid,
+      userId: 'alice@example.com',
+      stagingUserHash: aliceHash,
+      catalog: 'my_cat',
+      target: 'prod',
+      suggestedRepo: 'custom',
+      suggestedSlug: 'deleted-task',
+      taskName: 'custom/deleted-task',
+      taskChecksum: 'f'.repeat(64),
+      files: [{ relPath: 'task.toml', bytes: 20, sha256: 'a'.repeat(64) }],
+      filesManifest: { 'task.toml': 'a'.repeat(64) },
+      totalBytes: 20,
+      hasMetricsJson: false,
+      usesFromSessionTemplate: false,
+      volumePrefix: `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${deletedSid}`,
+    });
+    const staleLookup = await store.getOrRehydrateForUser(deletedSid, 'alice@example.com', {
+      catalog: 'my_cat',
+      target: 'prod',
+      reader: emptyVolumeReader,
+    });
+    expect(staleLookup).toMatchObject({ ok: false, status: 404 });
+    expect(store.getForUser(deletedSid, 'alice@example.com')).toMatchObject({ ok: false, status: 404 });
+
+    // 3) SHOULD 1: Refused(403 missing_scope) surfaces as HTTP 403 (never 502) on GET /staged and POST /quick-preview
+    const scopeReader: TaskVolumeReader = {
+      listDir: () =>
+        Promise.reject(
+          new Refused('your cap-admin session is missing the required permission scope: visit /.auth/sign_out', 403)
+        ),
+      getFile: () => Promise.resolve(null),
+    };
+    const { app, invoke } = makeMockApp();
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://ws.example',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+    registerTaskStagingRoutes(app, async (_req, fn) => fn(), env, {
+      stagedTaskStore: store,
+      taskVolumeReader: scopeReader,
+      getCurrentUser: () => Promise.resolve('alice@example.com'),
+    });
+    registerDraftRoutes(app, async (_req, fn) => fn(), env, {
+      stagedTaskStore: store,
+      taskVolumeReader: scopeReader,
+      runSql: () => Promise.resolve([['alice@example.com']]),
+    });
+
+    const staged403 = await invoke('GET', '/api/cc/benchmarks/staged');
+    expect(staged403.status).toBe(403);
+    expect((staged403.body as { error: string }).error).toContain('/.auth/sign_out');
+
+    const preview403 = await invoke(
+      'POST',
+      '/api/cc/draft/quick-preview',
+      {
+        kind: 'draft_benchmark_task',
+        changeId: 'chg-scope-403',
+        stagingId: deletedSid,
+        taskRepo: 'custom',
+        taskSlug: 'deleted-task',
+      },
+      {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      }
+    );
+    expect(preview403.status).toBe(403);
+    expect((preview403.body as { error: string }).error).toContain('/.auth/sign_out');
   });
 });

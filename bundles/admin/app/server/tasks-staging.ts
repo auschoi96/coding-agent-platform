@@ -29,6 +29,7 @@ import type {
 import { ActionRefused } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
 import {
+  Refused,
   makeDefaultOboVolumeReader,
   putVolumeFileAsUser,
   type TaskVolumeReader,
@@ -354,7 +355,32 @@ export class StagedTaskStore {
     rehydrateOpts?: RehydrateStagedTaskOptions
   ): Promise<GetStagedTaskResult> {
     const cached = this.getForUser(stagingId, callerUserId);
-    if (cached.ok || cached.status !== 404 || !rehydrateOpts) {
+    if (!rehydrateOpts) {
+      return cached;
+    }
+    if (cached.ok) {
+      // Verify the staged folder still exists on the volume (Python deletes staged folders in finally).
+      try {
+        const entries = await rehydrateOpts.reader.listDir(cached.record.volumePrefix);
+        if (!entries || entries.length === 0) {
+          this.deleteForUser(stagingId, callerUserId);
+          return {
+            ok: false,
+            status: 404,
+            error:
+              'staged benchmark task not found on volume (already adopted or cleaned) — re-upload the task folder or .zip archive',
+          };
+        }
+        return cached;
+      } catch (e) {
+        if (e instanceof TaskStagingRefused || e instanceof Refused) {
+          const status: 400 | 403 | 404 = e.status === 403 ? 403 : e.status === 404 ? 404 : 400;
+          return { ok: false, status, error: e.message };
+        }
+        throw e;
+      }
+    }
+    if (cached.status !== 404) {
       return cached;
     }
     try {
@@ -371,7 +397,7 @@ export class StagedTaskStore {
       const stored = this.put(rehydrated);
       return { ok: true, record: stored };
     } catch (e) {
-      if (e instanceof TaskStagingRefused) {
+      if (e instanceof TaskStagingRefused || e instanceof Refused) {
         const status: 400 | 403 | 404 = e.status === 403 ? 403 : e.status === 404 ? 404 : 400;
         return { ok: false, status, error: e.message };
       }
@@ -1028,21 +1054,13 @@ export async function listStagedTasksFromVolume(opts: {
     }
   }
 
-  // Merge any in-memory cached records for this user not returned by volume listing.
-  for (const rec of opts.stagedTaskStore?.listForUser(normUser) ?? []) {
-    if (!itemsById.has(rec.stagingId)) {
-      itemsById.set(rec.stagingId, {
-        stagingId: rec.stagingId,
-        suggestedRepo: rec.suggestedRepo,
-        suggestedSlug: rec.suggestedSlug,
-        taskName: rec.taskName,
-        stagedAt: rec.stagedAt,
-        taskChecksum: rec.taskChecksum,
-        fileCount: rec.files.length,
-        totalBytes: rec.totalBytes,
-        hasMetricsJson: rec.hasMetricsJson,
-        usesFromSessionTemplate: rec.usesFromSessionTemplate,
-      });
+  // Volume is the source of truth: when listing is not truncated, evict any cached store records
+  // whose volume folder has been deleted (e.g. cleaned by cap-draft-change in finally).
+  if (opts.stagedTaskStore && folders.length < MAX_LISTED_STAGED_FOLDERS) {
+    for (const rec of opts.stagedTaskStore.listForUser(normUser)) {
+      if (!itemsById.has(rec.stagingId)) {
+        opts.stagedTaskStore.deleteForUser(rec.stagingId, normUser);
+      }
     }
   }
 
@@ -1601,6 +1619,16 @@ export function registerTaskStagingRoutes(
         res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
         return;
       }
+      if (e instanceof Refused) {
+        res.status(e.status).json({
+          error: e.message,
+          nextAction:
+            e.status === 403
+              ? `Sign out via /.auth/sign_out and sign back in, or ask a workspace admin for READ_VOLUME on ${env.catalog}.cap_evals.upload_inbox.`
+              : 'Retry or re-upload the benchmark task folder.',
+        });
+        return;
+      }
       const kind = classifyDatabricksError(e);
       res.status(kind === 'permission_denied' ? 403 : 502).json({
         error: errorMessage(e),
@@ -1633,6 +1661,16 @@ export function registerTaskStagingRoutes(
     } catch (e) {
       if (e instanceof TaskStagingRefused) {
         res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      if (e instanceof Refused) {
+        res.status(e.status).json({
+          error: e.message,
+          nextAction:
+            e.status === 403
+              ? `Sign out via /.auth/sign_out and sign back in, or ask a workspace admin for READ_VOLUME on ${env.catalog}.cap_evals.upload_inbox.`
+              : 'Retry or re-upload the benchmark task folder.',
+        });
         return;
       }
       const kind = classifyDatabricksError(e);
@@ -1718,6 +1756,16 @@ export function registerTaskStagingRoutes(
     } catch (e) {
       if (e instanceof TaskStagingRefused) {
         res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      if (e instanceof Refused) {
+        res.status(e.status).json({
+          error: e.message,
+          nextAction:
+            e.status === 403
+              ? `Sign out via /.auth/sign_out and sign back in, or ask a workspace admin for READ_VOLUME on ${env.catalog}.cap_evals.upload_inbox.`
+              : 'Retry or re-upload the benchmark task folder.',
+        });
         return;
       }
       const kind = classifyDatabricksError(e);
