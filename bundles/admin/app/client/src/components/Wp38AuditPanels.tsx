@@ -1,6 +1,14 @@
 import { AlertTriangle } from 'lucide-react';
 import { ExternalLink, StatusBadge } from '@/components/ui';
-import { parseReviewProvenance, resolveBaselineIncomplete, resolveIntegrityReviewIncomplete } from '@/lib/wp38-display';
+import { ago, utc } from '@/lib/format';
+import {
+  INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE,
+  isIntegrityFlagAnswered,
+  parseReviewProvenance,
+  resolveBaselineIncomplete,
+  resolveIntegrityReviewIncomplete,
+  type IntegrityRunFlagsState,
+} from '@/lib/wp38-display';
 
 /**
  * §1.1: Renders the amber badge distinguishing `expired_integrity_review`
@@ -146,6 +154,129 @@ export function ReviewProvenancePill({ provenance }: { provenance: string | null
         {parsed.expired} expired,
       </span>
       <span>{parsed.pending} pending</span>
+    </div>
+  );
+}
+
+/**
+ * Per-run list of integrity-review items (from `cap_evals.integrity_review` via OBO query
+ * `integrity_run_flags`). Renders every flagged trial ID without a 5-item cap, and degrades
+ * cleanly to a reviewer-only note when the viewer cannot read the dataset.
+ */
+export function IntegrityRunFlagsPanel({
+  state,
+  showWhenEmpty = false,
+}: {
+  state: IntegrityRunFlagsState | null | undefined;
+  showWhenEmpty?: boolean;
+}) {
+  if (!state) return null;
+  if (state.status === 'loading') {
+    if (!showWhenEmpty) return null;
+    return (
+      <div
+        role="status"
+        data-testid="integrity-run-flags-loading"
+        className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+      >
+        Loading integrity review items…
+      </div>
+    );
+  }
+  if (state.status === 'restricted') {
+    if (!showWhenEmpty) return null;
+    return (
+      <div
+        role="note"
+        data-testid="integrity-run-flags-restricted"
+        className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
+      >
+        {INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE}
+      </div>
+    );
+  }
+  if (state.rows.length === 0) {
+    if (!showWhenEmpty) return null;
+    return (
+      <div
+        role="status"
+        data-testid="integrity-run-flags-empty"
+        className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+      >
+        No queued integrity review items found for this run yet.
+      </div>
+    );
+  }
+
+  const pendingCount = state.rows.filter((r) => !isIntegrityFlagAnswered(r.answered)).length;
+  return (
+    <div
+      data-testid="integrity-run-flags-list"
+      className="rounded-md border border-border bg-card/70 px-3 py-2.5 text-xs space-y-2"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-semibold text-foreground">
+          Integrity review flags ({pendingCount} pending, {state.rows.length} total)
+        </span>
+        <span className="text-[11px] text-muted-foreground">Showing all {state.rows.length} items</span>
+      </div>
+      <div className="max-h-72 overflow-auto rounded border border-border/70">
+        <table className="w-full text-left border-collapse text-[11px]">
+          <thead className="bg-muted/45 text-muted-foreground">
+            <tr>
+              <th className="px-2 py-1.5 font-medium">Trial ID</th>
+              <th className="px-2 py-1.5 font-medium">Run / Arm</th>
+              <th className="px-2 py-1.5 font-medium">Task</th>
+              <th className="px-2 py-1.5 font-medium">Verdict &amp; hack rule(s)</th>
+              <th className="px-2 py-1.5 font-medium">Rules version</th>
+              <th className="px-2 py-1.5 font-medium">Queued</th>
+              <th className="px-2 py-1.5 font-medium">Review</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border/60">
+            {state.rows.map((row) => {
+              const answered = isIntegrityFlagAnswered(row.answered);
+              const verdictNorm = (row.verdict ?? '').trim().toLowerCase();
+              const answerNorm = (row.answer ?? '').trim();
+              const rulesText = (row.hack_rules ?? '').trim();
+              const key = `${row.run_id ?? ''}:${row.trial_id ?? ''}:${row.rules_version ?? ''}`;
+              return (
+                <tr key={key} data-testid="integrity-run-flag-row" className="align-top">
+                  <td className="px-2 py-1.5 font-mono text-foreground whitespace-nowrap">{row.trial_id ?? '—'}</td>
+                  <td className="px-2 py-1.5 font-mono text-muted-foreground whitespace-nowrap">{row.run_id ?? '—'}</td>
+                  <td className="px-2 py-1.5 text-foreground break-words">{row.task ?? '—'}</td>
+                  <td className="px-2 py-1.5 whitespace-nowrap">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <StatusBadge tone={verdictNorm === 'hack' ? 'warn' : 'neutral'}>
+                        {row.verdict ?? 'unknown'}
+                      </StatusBadge>
+                      {rulesText && <span className="font-mono text-muted-foreground">{rulesText}</span>}
+                    </div>
+                  </td>
+                  <td className="px-2 py-1.5 font-mono text-muted-foreground whitespace-nowrap">
+                    {row.rules_version ?? '—'}
+                  </td>
+                  <td
+                    className="px-2 py-1.5 text-muted-foreground whitespace-nowrap"
+                    title={row.queued_at ? utc(row.queued_at) : undefined}
+                  >
+                    {row.queued_at ? ago(row.queued_at) : '—'}
+                  </td>
+                  <td className="px-2 py-1.5 whitespace-nowrap">
+                    {answered ? (
+                      <StatusBadge tone={answerNorm === 'hack' ? 'bad' : 'good'}>
+                        {answerNorm ? `Answered: ${answerNorm}` : 'Answered'}
+                      </StatusBadge>
+                    ) : (
+                      <StatusBadge tone="warn">Pending</StatusBadge>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

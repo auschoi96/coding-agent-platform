@@ -1387,4 +1387,109 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(noLinkHtml).not.toContain('Open review queues');
     jsonState.clear();
   });
+
+  it('renders full per-run integrity flags list (>5 trial IDs) for reviewers and reviewer-only notice when restricted in MeasurementDetailView', () => {
+    queryState.set('integrity_summary', okState([{ trials_scanned: 30, hack: 8, suspicious: 2, no_trajectory: 0 }]));
+    queryState.set(
+      'quality_summary',
+      okState([{ trials: 5, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
+    );
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_run_metrics', okState([]));
+    queryState.set('eval_runs', okState([]));
+    queryState.set('session_failure_clusters', okState([]));
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-flags-8',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: '',
+          suite: 'suites/starter.yaml',
+          trigger: 'one_time',
+          verdict: 'incomplete',
+          reasons: ['incomplete: awaiting integrity review (8 trials: tid-1, tid-2, tid-3, tid-4, tid-5, +3 more)'],
+          mde: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          valid_trials: 10,
+          excluded_trials: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-09T12:00:00Z',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_incomplete_kinds: 'awaiting_integrity_review',
+          card_review_provenance: 'human=0,rule=0,expired=0,pending=8',
+          card_comparison: 'job-flags-8',
+          card_arm: 'current',
+        },
+      ])
+    );
+
+    // Non-reviewer: review_dataset reports present=0 -> calm reviewer-only notice, no error banner
+    queryState.set('review_dataset', okState([{ present: 0 }]));
+    queryState.set('integrity_run_flags', okState([]));
+    const restrictedHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-flags-8']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(restrictedHtml).toContain('data-testid="integrity-review-awaiting-callout"');
+    expect(restrictedHtml).toContain('data-testid="integrity-run-flags-restricted"');
+    expect(restrictedHtml).toContain('Only integrity reviewers can see this list.');
+    expect(restrictedHtml).not.toContain('Query failed');
+
+    // Permission-denied error on integrity_run_flags also degrades cleanly
+    queryState.set('review_dataset', okState([{ present: 1 }]));
+    queryState.set('integrity_run_flags', {
+      data: null,
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: 'PERMISSION_DENIED',
+    });
+    const permDeniedHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-flags-8']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(permDeniedHtml).toContain('data-testid="integrity-run-flags-restricted"');
+    expect(permDeniedHtml).toContain('Only integrity reviewers can see this list.');
+    expect(permDeniedHtml).not.toContain('PERMISSION_DENIED');
+
+    // Reviewer with 8 flagged trials across baseline + candidate arm -> all 8 trial IDs rendered (beyond 5-id cap)
+    queryState.set(
+      'integrity_run_flags',
+      okState(
+        Array.from({ length: 8 }, (_, idx) => ({
+          run_id: idx < 2 ? 'job-flags-8' : 'job-flags-8-cand',
+          trial_id: `full-trial-id-${idx + 1}`,
+          task: `suite/task-${idx + 1}`,
+          verdict: 'hack',
+          hack_rules: 'credential_access',
+          rules_version: 'rv-abc123',
+          queued_at: '2026-12-09T19:50:11Z',
+          answered: idx === 7 ? 'true' : 'false',
+          answer: idx === 7 ? 'not_hack' : null,
+        }))
+      )
+    );
+    const reviewerHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-flags-8']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(reviewerHtml).toContain('data-testid="integrity-run-flags-list"');
+    expect(reviewerHtml).toContain('Integrity review flags (7 pending, 8 total)');
+    for (let i = 1; i <= 8; i++) {
+      expect(reviewerHtml).toContain(`full-trial-id-${i}`);
+    }
+    expect(reviewerHtml).toContain('job-flags-8-cand');
+    expect(reviewerHtml).toContain('Answered: not_hack');
+  });
 });

@@ -87,6 +87,65 @@ export function evalReviewQueuesPath(experimentId: string | null | undefined): s
   return trimmed ? `/ml/experiments/${trimmed}` : null;
 }
 
+export const INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE = 'Only integrity reviewers can see this list.';
+
+export interface IntegrityRunFlagRow {
+  run_id: string | null;
+  trial_id: string | null;
+  task: string | null;
+  verdict: string | null;
+  hack_rules: string | null;
+  rules_version: string | null;
+  queued_at: string | null;
+  answered: boolean | string | number | null;
+  answer: string | null;
+}
+
+export type IntegrityRunFlagsState =
+  | { status: 'loading' }
+  | { status: 'restricted' }
+  | { status: 'ready'; rows: readonly IntegrityRunFlagRow[] };
+
+/**
+ * Parses Databricks SQL `JSON_ARRAY` boolean cells (`true`/`false` or `"true"`/`"false"`).
+ */
+export function isIntegrityFlagAnswered(raw: boolean | string | number | null | undefined): boolean {
+  if (raw === true || raw === 1) return true;
+  if (typeof raw === 'string') {
+    const norm = raw.trim().toLowerCase();
+    return norm === 'true' || norm === '1';
+  }
+  return false;
+}
+
+/**
+ * Resolves the per-run integrity flags panel state so non-reviewers (who lack SELECT on
+ * `cap_evals.integrity_review` and therefore see `review_dataset.present === 0` or a permission
+ * error) get a calm reviewer-only notice instead of a red query error.
+ */
+export function resolveIntegrityRunFlagsState(input: {
+  datasetLoading: boolean;
+  datasetCreated: boolean;
+  datasetError: string | null;
+  flagsLoading: boolean;
+  flagsError: string | null;
+  flagsData: readonly IntegrityRunFlagRow[] | null | undefined;
+}): IntegrityRunFlagsState {
+  if (input.datasetError || input.flagsError) {
+    return { status: 'restricted' };
+  }
+  if (input.datasetLoading) {
+    return { status: 'loading' };
+  }
+  if (!input.datasetCreated) {
+    return { status: 'restricted' };
+  }
+  if (input.flagsLoading && !input.flagsData) {
+    return { status: 'loading' };
+  }
+  return { status: 'ready', rows: input.flagsData ?? [] };
+}
+
 export interface BaselineIncompleteDisplay {
   badgeText: string;
   calloutTitle: string;

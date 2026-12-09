@@ -9,13 +9,16 @@ import {
   EXPIRED_INTEGRITY_REVIEW_BADGE,
   EXPIRED_INTEGRITY_REVIEW_CALLOUT_TITLE,
   EXPIRED_INTEGRITY_REVIEW_SUBTITLE,
+  INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE,
   UNREADABLE_REVIEW_PROVENANCE_TEXT,
   evalReviewQueuesPath,
+  isIntegrityFlagAnswered,
   parseIncompleteKinds,
   parseReviewProvenance,
   resolveBaselineIncomplete,
   resolveEvalExperimentId,
   resolveIntegrityReviewIncomplete,
+  resolveIntegrityRunFlagsState,
 } from './wp38-display';
 
 describe('wp38-display (WP3.8-lite live display helpers)', () => {
@@ -111,5 +114,85 @@ describe('wp38-display (WP3.8-lite live display helpers)', () => {
     expect(evalReviewQueuesPath(' 9001 ')).toBe('/ml/experiments/9001');
     expect(evalReviewQueuesPath('')).toBeNull();
     expect(evalReviewQueuesPath(undefined)).toBeNull();
+  });
+
+  it('parses SQL JSON_ARRAY boolean answered cells and degrades permission-denied / non-reviewer flag queries cleanly', () => {
+    expect(isIntegrityFlagAnswered(true)).toBe(true);
+    expect(isIntegrityFlagAnswered('true')).toBe(true);
+    expect(isIntegrityFlagAnswered('TRUE')).toBe(true);
+    expect(isIntegrityFlagAnswered(1)).toBe(true);
+    expect(isIntegrityFlagAnswered(false)).toBe(false);
+    expect(isIntegrityFlagAnswered('false')).toBe(false);
+    expect(isIntegrityFlagAnswered(0)).toBe(false);
+    expect(isIntegrityFlagAnswered(null)).toBe(false);
+
+    expect(INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE).toBe('Only integrity reviewers can see this list.');
+    expect(
+      resolveIntegrityRunFlagsState({
+        datasetLoading: false,
+        datasetCreated: false,
+        datasetError: null,
+        flagsLoading: false,
+        flagsError: null,
+        flagsData: null,
+      })
+    ).toEqual({ status: 'restricted' });
+    expect(
+      resolveIntegrityRunFlagsState({
+        datasetLoading: false,
+        datasetCreated: true,
+        datasetError: null,
+        flagsLoading: false,
+        flagsError: 'PERMISSION_DENIED: User does not have SELECT on cap_evals.integrity_review',
+        flagsData: null,
+      })
+    ).toEqual({ status: 'restricted' });
+    expect(
+      resolveIntegrityRunFlagsState({
+        datasetLoading: true,
+        datasetCreated: false,
+        datasetError: null,
+        flagsLoading: false,
+        flagsError: null,
+        flagsData: null,
+      })
+    ).toEqual({ status: 'loading' });
+    expect(
+      resolveIntegrityRunFlagsState({
+        datasetLoading: false,
+        datasetCreated: true,
+        datasetError: null,
+        flagsLoading: false,
+        flagsError: null,
+        flagsData: [
+          {
+            run_id: 'job-1',
+            trial_id: 't-1',
+            task: 'task-a',
+            verdict: 'hack',
+            hack_rules: 'credential_access',
+            rules_version: 'abc123',
+            queued_at: '2026-12-09T19:50:11Z',
+            answered: 'false',
+            answer: null,
+          },
+        ],
+      })
+    ).toEqual({
+      status: 'ready',
+      rows: [
+        {
+          run_id: 'job-1',
+          trial_id: 't-1',
+          task: 'task-a',
+          verdict: 'hack',
+          hack_rules: 'credential_access',
+          rules_version: 'abc123',
+          queued_at: '2026-12-09T19:50:11Z',
+          answered: 'false',
+          answer: null,
+        },
+      ],
+    });
   });
 });

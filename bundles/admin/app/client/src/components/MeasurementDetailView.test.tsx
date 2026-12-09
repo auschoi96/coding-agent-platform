@@ -321,6 +321,68 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).toContain('/review?queue=faithfulness-review');
   });
 
+  it('shows full per-run integrity flags (>5 IDs) and reviewer-only notice beside the F1 callout in MeasurementDetailView', () => {
+    const restrictedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_incomplete_kinds: 'awaiting_integrity_review',
+            reasons: ['incomplete: awaiting integrity review (7 trials: t1, t2, t3, t4, t5, +2 more)'],
+          })}
+          reviewQueuesHref="https://example.databricks.com/ml/experiments/2914192510510974"
+          integrityFlags={{ status: 'restricted' }}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(restrictedHtml).toContain('data-testid="integrity-review-awaiting-callout"');
+    expect(restrictedHtml).toContain('data-testid="integrity-run-flags-restricted"');
+    expect(restrictedHtml).toContain('Only integrity reviewers can see this list.');
+
+    const fullRows = Array.from({ length: 7 }, (_, i) => ({
+      run_id: i === 0 ? 'job-77' : 'job-77-arm',
+      trial_id: `detail-trial-${i + 1}`,
+      task: `suite/task-${i + 1}`,
+      verdict: 'hack',
+      hack_rules: 'credential_access',
+      rules_version: 'rv-1234',
+      queued_at: '2026-12-09T19:50:11Z',
+      answered: 'false',
+      answer: null,
+    }));
+    const fullHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_incomplete_kinds: 'awaiting_integrity_review',
+            reasons: [
+              'incomplete: awaiting integrity review (7 trials: detail-trial-1, detail-trial-2, detail-trial-3, detail-trial-4, detail-trial-5, +2 more)',
+            ],
+          })}
+          reviewQueuesHref="https://example.databricks.com/ml/experiments/2914192510510974"
+          integrityFlags={{ status: 'ready', rows: fullRows }}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(fullHtml).toContain('data-testid="integrity-run-flags-list"');
+    for (let i = 1; i <= 7; i++) {
+      expect(fullHtml).toContain(`detail-trial-${i}`);
+    }
+  });
+
   it('M17 11:38Z: renders "Grader agreement unavailable" with plain reason for faithfulness=unavailable:hmac_secret_missing (never "not measured yet")', () => {
     const html = renderToStaticMarkup(
       <MemoryRouter>

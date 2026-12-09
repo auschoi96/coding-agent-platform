@@ -1751,4 +1751,41 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       /COALESCE\s*\(\s*try_element_at\s*\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*0\s*\)\s*=\s*1/i
     );
   });
+
+  it('pins integrity_run_flags.obo.sql: scoped to run_id + -* arms over cap_evals.integrity_review, metadata-only (no tool calls/output), no 5-item cap, and analytics.d.ts parity', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'integrity_run_flags.obo.sql'), 'utf8');
+    expect(rawSql).toMatch(/--\s*@param\s+catalog\s+STRING/);
+    expect(rawSql).toMatch(/--\s*@param\s+run_id\s+STRING/);
+
+    const sql = stripSqlComments(rawSql);
+    expect(sql).toContain("IDENTIFIER(:catalog || '.cap_evals.integrity_review')");
+    expect(sql).toMatch(/get_json_object\s*\(\s*inputs\s*,\s*'\$\.run_id'\s*\)\s*=\s*:run_id/i);
+    expect(sql).toMatch(
+      /startswith\s*\(\s*get_json_object\s*\(\s*inputs\s*,\s*'\$\.run_id'\s*\)\s*,\s*concat\s*\(\s*:run_id\s*,\s*'-'\s*\)\s*\)/i
+    );
+    expect(sql).not.toMatch(/tool_calls|observation/i);
+    expect(sql).not.toMatch(/\bLIMIT\b/i);
+    expect(sql).toMatch(/QUALIFY\s+row_number\s*\(\s*\)\s+OVER\s*\(\s*PARTITION\s+BY\s+trial_id\s*,\s*rules_version/i);
+    expect(validatePageSqlAgainstTerraform(rawSql, schemas)).toEqual([]);
+
+    const expectedCols = [
+      'answer',
+      'answered',
+      'hack_rules',
+      'queued_at',
+      'rules_version',
+      'run_id',
+      'task',
+      'trial_id',
+      'verdict',
+    ];
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/integrity_run_flags:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch, 'Missing integrity_run_flags in analytics.d.ts').not.toBeNull();
+    const block = blockMatch![1];
+    for (const col of expectedCols) {
+      expect(block).toMatch(new RegExp(`\\b${col}:`));
+    }
+    expect(analyticsDts).toMatch(/integrity_run_flags:\s*\{[\s\S]*?parameters:\s*\{[\s\S]*?run_id:\s*SQLStringMarker/);
+  });
 });

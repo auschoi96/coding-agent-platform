@@ -517,6 +517,35 @@ declare module "@databricks/appkit-ui/react" {
           last_seen_at: string;
         }>;
       };
+    integrity_run_flags: {
+        name: "integrity_run_flags";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+          /** STRING - use sql.string() */
+          run_id: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          run_id: string | null;
+          /** @sqlType STRING */
+          trial_id: string | null;
+          /** @sqlType STRING */
+          task: string | null;
+          /** @sqlType STRING */
+          verdict: string | null;
+          /** @sqlType STRING */
+          hack_rules: string;
+          /** @sqlType STRING */
+          rules_version: string | null;
+          /** @sqlType STRING */
+          queued_at: string | null;
+          /** @sqlType BOOLEAN */
+          answered: boolean;
+          /** @sqlType STRING */
+          answer: string | null;
+        }>;
+      };
     integrity_summary: {
         name: "integrity_summary";
         parameters: {

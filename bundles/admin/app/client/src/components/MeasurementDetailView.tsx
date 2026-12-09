@@ -9,8 +9,10 @@ import {
   BaselineIncompleteCallout,
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
+  IntegrityRunFlagsPanel,
   ReviewProvenancePill,
 } from '@/components/Wp38AuditPanels';
+import { resolveIntegrityReviewIncomplete, type IntegrityRunFlagsState } from '@/lib/wp38-display';
 import {
   ago,
   costPerPass,
@@ -93,6 +95,7 @@ export interface MeasurementDetailViewProps {
   measurementGroup?: MeasurementGroupSummary | null;
   reviewStatus?: ReviewSummaryResponse | null;
   reviewQueuesHref?: string | null;
+  integrityFlags?: IntegrityRunFlagsState | null;
   latency?: { p50_sec: number | null; p95_sec: number | null; trial_count: number } | null;
   metrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
   metricCis?: readonly GateMetricCiRow[];
@@ -358,6 +361,7 @@ export function MeasurementDetailView({
   measurementGroup = null,
   reviewStatus = null,
   reviewQueuesHref = null,
+  integrityFlags = null,
   latency,
   metrics = [],
   metricCis = [],
@@ -590,6 +594,10 @@ export function MeasurementDetailView({
               cardIncompleteKinds={row.card_incomplete_kinds}
               rung={v.rung}
               reviewQueuesHref={reviewQueuesHref}
+            />
+            <IntegrityRunFlagsPanel
+              state={integrityFlags}
+              showWhenEmpty={resolveIntegrityReviewIncomplete(row.card_incomplete_kinds, v.rung) !== null}
             />
             <BaselineIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
             {fallbackNotice && (

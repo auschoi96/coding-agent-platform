@@ -18,6 +18,7 @@ import {
   BaselineIncompleteCallout,
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
+  IntegrityRunFlagsPanel,
   ReviewProvenancePill,
 } from './Wp38AuditPanels';
 
@@ -118,5 +119,39 @@ describe('Wp38AuditPanels (WP3.8-lite §1 live badges & provenance pill)', () =>
     expect(renderToStaticMarkup(<BaselineIncompleteCallout cardIncompleteKinds="trial_gap" rung="incomplete" />)).toBe(
       ''
     );
+  });
+
+  it('IntegrityRunFlagsPanel renders full list beyond 5 trial IDs and degrades restricted state cleanly (no error banner)', () => {
+    const restrictedHtml = renderToStaticMarkup(
+      <IntegrityRunFlagsPanel state={{ status: 'restricted' }} showWhenEmpty />
+    );
+    expect(restrictedHtml).toContain('data-testid="integrity-run-flags-restricted"');
+    expect(restrictedHtml).toContain('Only integrity reviewers can see this list.');
+    expect(restrictedHtml).not.toContain('role="alert"');
+    expect(restrictedHtml).not.toContain('text-destructive');
+
+    const rows = Array.from({ length: 9 }, (_, i) => ({
+      run_id: i === 0 ? 'job-500' : 'job-500-cand',
+      trial_id: `trial-uuid-00${i + 1}`,
+      task: `suite/task-${i + 1}`,
+      verdict: 'hack',
+      hack_rules: 'credential_access',
+      rules_version: 'rv-7206915e',
+      queued_at: '2026-12-09T19:50:11Z',
+      answered: i === 8 ? 'true' : 'false',
+      answer: i === 8 ? 'not_hack' : null,
+    }));
+    const listHtml = renderToStaticMarkup(<IntegrityRunFlagsPanel state={{ status: 'ready', rows }} showWhenEmpty />);
+    expect(listHtml).toContain('data-testid="integrity-run-flags-list"');
+    expect(listHtml).toContain('Integrity review flags (8 pending, 9 total)');
+    expect(listHtml).toContain('Showing all 9 items');
+    for (let i = 1; i <= 9; i++) {
+      expect(listHtml).toContain(`trial-uuid-00${i}`);
+    }
+    expect(listHtml).toContain('job-500-cand');
+    expect(listHtml).toContain('credential_access');
+    expect(listHtml).toContain('rv-7206915e');
+    expect(listHtml).toContain('Pending');
+    expect(listHtml).toContain('Answered: not_hack');
   });
 });

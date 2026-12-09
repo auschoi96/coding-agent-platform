@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
+import { sql } from '@databricks/appkit-ui/js';
 import {
   Alert,
   AlertDescription,
@@ -86,7 +87,13 @@ import {
 } from '@/lib/measure-candidate';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import { cn } from '@/lib/utils';
-import { evalReviewQueuesPath, resolveEvalExperimentId, resolveIntegrityReviewIncomplete } from '@/lib/wp38-display';
+import {
+  evalReviewQueuesPath,
+  parseReviewProvenance,
+  resolveEvalExperimentId,
+  resolveIntegrityReviewIncomplete,
+  resolveIntegrityRunFlagsState,
+} from '@/lib/wp38-display';
 import {
   formatSignedPtsOneDecimal,
   formatVerdictBasisDetail,
@@ -568,6 +575,46 @@ export function EvalsPage() {
     () => (selectedRunId ? ((gate.data ?? []).find((r) => r.run_id === selectedRunId) ?? null) : null),
     [gate.data, selectedRunId]
   );
+  const selectedRunNeedsFlags = useMemo(() => {
+    if (!selectedRunRow) return false;
+    const rung = gateVerdict(selectedRunRow).rung;
+    return (
+      resolveIntegrityReviewIncomplete(selectedRunRow.card_incomplete_kinds, rung) !== null ||
+      parseReviewProvenance(selectedRunRow.card_review_provenance) !== null
+    );
+  }, [selectedRunRow]);
+  const detailReviewDataset = useSwrAnalyticsQuery('review_dataset', params, { autoStart: selectedRunNeedsFlags });
+  const detailReviewDatasetCreated = (detailReviewDataset.data?.[0]?.present ?? 0) > 0;
+  const detailFlagParams = useMemo(
+    () => ({ catalog: sql.string(kit.catalog), run_id: sql.string(selectedRunRow?.run_id ?? '') }),
+    [kit.catalog, selectedRunRow?.run_id]
+  );
+  const detailIntegrityFlagsQuery = useSwrAnalyticsQuery('integrity_run_flags', detailFlagParams, {
+    autoStart: selectedRunNeedsFlags && detailReviewDatasetCreated && Boolean(selectedRunRow?.run_id),
+  });
+  const selectedRunIntegrityFlags = useMemo(
+    () =>
+      selectedRunNeedsFlags
+        ? resolveIntegrityRunFlagsState({
+            datasetLoading: detailReviewDataset.loading || !detailReviewDataset.data,
+            datasetCreated: detailReviewDatasetCreated,
+            datasetError: detailReviewDataset.error,
+            flagsLoading: detailIntegrityFlagsQuery.loading,
+            flagsError: detailIntegrityFlagsQuery.error,
+            flagsData: detailIntegrityFlagsQuery.data,
+          })
+        : null,
+    [
+      selectedRunNeedsFlags,
+      detailReviewDataset.loading,
+      detailReviewDataset.data,
+      detailReviewDatasetCreated,
+      detailReviewDataset.error,
+      detailIntegrityFlagsQuery.loading,
+      detailIntegrityFlagsQuery.error,
+      detailIntegrityFlagsQuery.data,
+    ]
+  );
   const selectedRunGroup = useMemo(() => {
     const groupId = selectedRunRow?.measurement_group?.trim();
     if (!groupId) return null;
@@ -929,6 +976,7 @@ export function EvalsPage() {
           measurementGroup={selectedRunGroup}
           reviewStatus={reviewStatus}
           reviewQueuesHref={reviewQueuesHref}
+          integrityFlags={selectedRunIntegrityFlags}
           latency={latencyByRun.get(selectedRunRow.run_id) ?? null}
           metrics={metricsByRun.get(selectedRunRow.run_id) ?? []}
           metricCis={metricCisByRun.get(selectedRunRow.run_id) ?? []}
