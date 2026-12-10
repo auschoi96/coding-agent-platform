@@ -11,6 +11,7 @@ import {
 } from '@/lib/quick-edit-payloads';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
 import {
+  EVAL_BASELINE_LISTED_NOTICE,
   sortFoundationModelOptions,
   stripDatabricksModelPrefix,
   type FoundationModelOption,
@@ -574,10 +575,13 @@ export function AddModelServiceForm({
         {!addToClaudeModels && !addToCodexModels && (
           <div
             data-testid="eval-only-picker-note"
-            className="rounded border border-border/70 bg-muted/30 px-2.5 py-1.5 text-[11px] text-muted-foreground"
+            className="rounded border border-border/70 bg-muted/30 px-2.5 py-1.5 text-[11px] text-muted-foreground space-y-1"
           >
-            <span className="font-medium text-foreground">eval-only: not in developers&apos; model picker</span> —
-            select a harness checkbox above if you want to offer it to developers now.
+            <div>
+              <span className="font-medium text-foreground">eval-only: not in developers&apos; model picker</span> —
+              select a harness checkbox above if you want to offer it to developers now.
+            </div>
+            <div>{EVAL_BASELINE_LISTED_NOTICE}</div>
           </div>
         )}
       </div>

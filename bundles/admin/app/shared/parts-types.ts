@@ -117,6 +117,8 @@ export const EMBEDDING_MODEL_NAME_RE = /(?:^|[._-])(?:bge|gte|embed|embedding|em
 export const ALL_DEVELOPERS_MODEL_WARNING = 'Every developer gets this model.';
 export const EVAL_ONLY_MODEL_PICKER_NOTICE =
   "eval-only: not in developers' model picker (anyone in model_service_users can still call it by its full name).";
+export const EVAL_BASELINE_LISTED_NOTICE =
+  "A service you'll use as an eval baseline or arm must be listed (addToClaudeModels/addToCodexModels), so it can't be pilot-only.";
 export const GAP_71_INSTALLER_NOTICE =
   'On machines without MDM, developers pick up the updated routing at their next ug launch (or within 15 minutes, from the updater), with nothing to run; MDM-managed machines get it at the next MDM run.';
 export const KIT_BASE_AND_ADMIN_SERVICES: ReadonlySet<string> = new Set([
@@ -404,6 +406,7 @@ export function buildAddModelServiceOperations(opts: {
   }
   if (!payload.add_to_claude_models && !payload.add_to_codex_models) {
     warnings.push(EVAL_ONLY_MODEL_PICKER_NOTICE);
+    warnings.push(EVAL_BASELINE_LISTED_NOTICE);
   }
   if (payload.fallback_model) {
     warnings.push(RULE_204_FALLBACK_WARNING);

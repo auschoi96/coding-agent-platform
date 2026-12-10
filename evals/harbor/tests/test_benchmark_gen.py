@@ -1984,3 +1984,121 @@ def test_resolve_allowed_uploaded_task_dir_confines_to_staging_volume_and_refuse
             volume_root=sessions_vol,
             staging_volume=sym_inbox,
         )
+
+
+def test_prove_uploaded_main_threads_staging_volume_into_proof_step(tmp_path, monkeypatch, capsys):
+    """Hotfix regression: driving main() with the exact cap_benchmark_generate jobs.yml flags
+    (--volume <benchmark_sessions> --staging-volume <upload_inbox> --mode=prove_uploaded
+    --task-dir=<upload_inbox>/_tasks_staging/<user>/<stg>) must thread staging_volume through
+    prove_uploaded_task so upload_inbox paths reach the proof step and write report.json under
+    <benchmark_sessions>/_uploaded_proofs/<proof_id>/, while benchmark_sessions/_tasks_staging
+    remains refused when --staging-volume is set."""
+    sessions_vol = tmp_path / "benchmark_sessions"
+    sessions_vol.mkdir()
+    inbox_vol = tmp_path / "upload_inbox"
+    staged_task = inbox_vol / "_tasks_staging" / "0123456789abcdef" / "stg-1111222233334444"
+    (staged_task / "environment" / "app").mkdir(parents=True)
+    (staged_task / "solution").mkdir()
+    (staged_task / "tests").mkdir()
+    (staged_task / "task.toml").write_text(
+        'schema_version = "1.4"\nartifacts = ["/app"]\n\n[task]\nname = "custom/staged-calc"\n'
+        'version = "1.0.0"\n\n[verifier]\ntimeout_sec = 120.0\nenvironment_mode = "separate"\n'
+        '\n[agent]\ntimeout_sec = 300.0\n\n[environment]\ncpus = 1\nmemory_mb = 2048\nstorage_mb = 10240\n',
+        encoding="utf-8",
+    )
+    (staged_task / "instruction.md").write_text("Fix add(a, b) in /app/calc.py.\n", encoding="utf-8")
+    (staged_task / "environment" / "Dockerfile").write_text(
+        "FROM ubuntu:24.04\nWORKDIR /app\nCOPY app/ /app/\n", encoding="utf-8"
+    )
+    (staged_task / "environment" / "app" / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (staged_task / "solution" / "solve.sh").write_text("#!/bin/bash\necho fixed\n", encoding="utf-8")
+    (staged_task / "solution" / "weak.sh").write_text("#!/bin/bash\necho weak\n", encoding="utf-8")
+    (staged_task / "tests" / "test.sh").write_text("#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8")
+
+    # Also create a task under benchmark_sessions/_tasks_staging to verify refusal when staging_volume is set.
+    wrong_vol_task = sessions_vol / "_tasks_staging" / "0123456789abcdef" / "stg-wrong"
+    wrong_vol_task.mkdir(parents=True)
+
+    calls: list[list[str]] = []
+
+    def _runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if "lint" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+        vol_arg = Path(_arg_value(cmd, "--volume"))
+        run_id = _arg_value(cmd, "--run-id")
+        trial_dir = vol_arg / run_id / "ts" / f"t__{run_id}"
+        (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+        val = "1" if run_id.endswith("-good") else "0"
+        (trial_dir / "verifier" / "reward.txt").write_text(val + "\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(bg, "_default_runner", _runner)
+
+    # Exact jobs.yml:1320-1353 parameter shape (minus the leading script path consumed by entry_point).
+    bg.main([
+        "--code-dir", str(HARBOR_DIR),
+        "--volume", str(sessions_vol),
+        "--staging-volume", str(inbox_vol),
+        "--primary-example-id=",
+        "--example-ids=",
+        "--gen-id=",
+        "--task-slug=staged-calc",
+        "--model=anthropic/cat.cap_gateway.coding_default",
+        "--agent-version", "2.1.76",
+        "--image-schema", "cat.cap_images",
+        "--trial-secret", "s",
+        "--trial-client-id", "c",
+        "--developer-settings", str(tmp_path / "dev-settings"),
+        "--policy-tier", str(tmp_path / "policy-tier"),
+        "--policy-tier-kwarg", "permission_mode=dontAsk",
+        "--policy-tier-kwarg", "allowed_tools=Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite,Agent,WebFetch,Skill",
+        "--work-type=",
+        "--suite-goal=",
+        "--metrics-json=",
+        "--mode=prove_uploaded",
+        "--proof-id=proof-inbox-ok",
+        f"--task-dir={staged_task}",
+    ])
+
+    out = capsys.readouterr().out
+    assert "proof_id=proof-inbox-ok task_slug=staged-calc status=passed proof_passed=True" in out
+    assert len(calls) == 4  # lint + good + nop + weak
+    report_path = sessions_vol / "_uploaded_proofs" / "proof-inbox-ok" / "report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "passed"
+    assert report["proof"]["passed"] is True
+    assert report["task_dir"] == str(staged_task.resolve())
+
+    # Direct prove_uploaded_task call with staging_volume also succeeds (kills dropping staging_volume at :1492).
+    direct = bg.prove_uploaded_task(
+        volume_root=sessions_vol,
+        code_dir=HARBOR_DIR,
+        task_dir=staged_task,
+        proof_id="proof-inbox-direct",
+        task_slug="staged-calc",
+        model="anthropic/cat.cap_gateway.coding_default",
+        trial_secret="s",
+        trial_client_id="c",
+        staging_volume=inbox_vol,
+        runner=_runner,
+    )
+    assert direct["status"] == "passed"
+    assert direct["proof"]["passed"] is True
+
+    # benchmark_sessions/_tasks_staging remains refused when --staging-volume points at upload_inbox.
+    with pytest.raises(ValueError, match="refused --task-dir"):
+        bg.main([
+            "--code-dir", str(HARBOR_DIR),
+            "--volume", str(sessions_vol),
+            "--staging-volume", str(inbox_vol),
+            "--task-slug=staged-calc",
+            "--model=anthropic/cat.cap_gateway.coding_default",
+            "--trial-secret", "s",
+            "--trial-client-id", "c",
+            "--mode=prove_uploaded",
+            "--proof-id=proof-wrong-vol",
+            f"--task-dir={wrong_vol_task}",
+        ])
+

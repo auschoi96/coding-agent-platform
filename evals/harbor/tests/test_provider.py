@@ -282,3 +282,270 @@ def test_invalid_dockerfile_fails_before_creating_sandbox(tmp_path):
     with pytest.raises(SandboxBuildFailedError, match="UnsupportedDockerfileError"):
         asyncio.run(env.start(force_build=False))
     assert env.created_specs == []
+
+
+class _SequencedExecSandbox(_RecordingSandbox):
+    """Recording sandbox whose exec() returns a scripted sequence of ExecResults for RUN commands."""
+
+    def __init__(self, env_dir, *, plan, responses):
+        super().__init__(env_dir, plan=plan, image_schema=None)
+        self._mcp_replay_active = False
+        self._responses = list(responses)
+
+    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
+        from harbor.environments.base import ExecResult
+
+        body, _ = self._wrap(command, cwd, env, user)
+        self.exec_calls.append({"command": command, "cwd": cwd, "body": body, "user": user})
+        if command.startswith(("mkdir -p ", "test -d ")):
+            return ExecResult(stdout="", stderr="", return_code=1 if command.startswith("test -d ") else 0)
+        assert self._responses, f"Unexpected exec call: {command}"
+        return self._responses.pop(0)
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "E: Failed to fetch ... File has unexpected size (123 != 456). Mirror sync in progress?",
+        "E: Failed to fetch ... Hash Sum mismatch",
+        "E: Failed to fetch ... File has unexpected size (100 != 200)",
+    ],
+)
+def test_apt_get_transient_failure_retries_with_backoff_and_succeeds(tmp_path, monkeypatch, caplog, marker):
+    from harbor.environments.base import ExecResult
+    from harbor.environments.snowflake.dockerfile_replay import ReplayPlan, RunStep
+
+    (tmp_path / "Dockerfile").write_text("FROM ubuntu:24.04\n")
+    apt_cmd = "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git"
+    plan = ReplayPlan(base_image="ubuntu:24.04", workdir="/app", steps=[RunStep(command=apt_cmd, workdir="/", env={}, user=None)])
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("cap_harbor.databricks_sandbox.asyncio.sleep", fake_sleep)
+    env = _SequencedExecSandbox(
+        tmp_path,
+        plan=plan,
+        responses=[
+            ExecResult(stdout="", stderr=marker, return_code=100),
+            ExecResult(stdout=marker, stderr="", return_code=100),
+            ExecResult(stdout="ok", stderr="", return_code=0),
+        ],
+    )
+    with caplog.at_level("WARNING", logger="test.provider"):
+        asyncio.run(env.start(force_build=False))
+
+    run_calls = [c["command"] for c in env.exec_calls if "apt-get update" in c["command"]]
+    assert len(run_calls) == 3
+    assert sleeps == [5, 15]
+    # Every apt-get attempt injects Acquire::Retries=5 via wrapper; retries clear partial lists first.
+    assert all("-o Acquire::Retries=5" in c for c in run_calls)
+    assert "/var/lib/apt/lists/partial/*" not in run_calls[0]
+    assert "/var/lib/apt/lists/partial/*" in run_calls[1]
+    assert "/var/lib/apt/lists/partial/*" in run_calls[2]
+    assert len([r for r in caplog.records if "Transient apt-get failure" in r.message]) == 2
+    assert env.deleted == []
+
+
+def test_apt_get_transient_failure_exhausts_three_attempts_and_raises(tmp_path, monkeypatch):
+    from harbor.environments.base import ExecResult, SandboxBuildFailedError
+    from harbor.environments.snowflake.dockerfile_replay import ReplayPlan, RunStep
+
+    (tmp_path / "Dockerfile").write_text("FROM ubuntu:24.04\n")
+    apt_cmd = "apt-get update && apt-get install -y python3"
+    plan = ReplayPlan(base_image="ubuntu:24.04", workdir="/app", steps=[RunStep(command=apt_cmd, workdir="/", env={}, user=None)])
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("cap_harbor.databricks_sandbox.asyncio.sleep", fake_sleep)
+    env = _SequencedExecSandbox(
+        tmp_path,
+        plan=plan,
+        responses=[
+            ExecResult(stdout="", stderr="Mirror sync in progress?", return_code=100),
+            ExecResult(stdout="", stderr="Hash Sum mismatch", return_code=100),
+            ExecResult(stdout="", stderr="File has unexpected size", return_code=100),
+        ],
+    )
+    with pytest.raises(SandboxBuildFailedError, match=r"Dockerfile RUN failed \(100\): apt-get update && apt-get install -y python3"):
+        asyncio.run(env.start(force_build=False))
+    run_calls = [c["command"] for c in env.exec_calls if "apt-get update" in c["command"]]
+    assert len(run_calls) == 3
+    assert sleeps == [5, 15]
+    assert len(env.deleted) == 1
+
+
+@pytest.mark.parametrize(
+    "cmd,rc,stderr",
+    [
+        # Wrong exit code even with a transient marker.
+        ("apt-get update && apt-get install -y git", 1, "Hash Sum mismatch"),
+        ("apt-get update && apt-get install -y git", 2, "Mirror sync in progress"),
+        # Deterministic apt error (exit 100, non-transient message).
+        ("apt-get update && apt-get install -y no-such-pkg", 100, "E: Unable to locate package no-such-pkg"),
+        # Non-apt command printing a transient string with exit 100 must NOT be retried or wrapped.
+        ("python3 -c 'import sys; sys.exit(100)'", 100, "Mirror sync in progress"),
+    ],
+)
+def test_non_transient_or_non_apt_failures_are_not_retried(tmp_path, monkeypatch, cmd, rc, stderr):
+    from harbor.environments.base import ExecResult, SandboxBuildFailedError
+    from harbor.environments.snowflake.dockerfile_replay import ReplayPlan, RunStep
+
+    (tmp_path / "Dockerfile").write_text("FROM ubuntu:24.04\n")
+    plan = ReplayPlan(base_image="ubuntu:24.04", workdir="/", steps=[RunStep(command=cmd, workdir="/", env={}, user=None)])
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("cap_harbor.databricks_sandbox.asyncio.sleep", fake_sleep)
+    env = _SequencedExecSandbox(tmp_path, plan=plan, responses=[ExecResult(stdout="", stderr=stderr, return_code=rc)])
+    with pytest.raises(SandboxBuildFailedError, match=f"Dockerfile RUN failed \\({rc}\\)"):
+        asyncio.run(env.start(force_build=False))
+    assert sleeps == []
+    assert len(env.exec_calls) == 1
+    if "apt-get" not in cmd:
+        assert env.exec_calls[0]["command"] == cmd
+        assert "Acquire::Retries" not in env.exec_calls[0]["command"]
+
+
+def test_transient_then_deterministic_apt_failure_stops_immediately(tmp_path, monkeypatch):
+    from harbor.environments.base import ExecResult, SandboxBuildFailedError
+    from harbor.environments.snowflake.dockerfile_replay import ReplayPlan, RunStep
+
+    (tmp_path / "Dockerfile").write_text("FROM ubuntu:24.04\n")
+    apt_cmd = "apt-get update && apt-get install -y missing-pkg"
+    plan = ReplayPlan(base_image="ubuntu:24.04", workdir="/", steps=[RunStep(command=apt_cmd, workdir="/", env={}, user=None)])
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("cap_harbor.databricks_sandbox.asyncio.sleep", fake_sleep)
+    env = _SequencedExecSandbox(
+        tmp_path,
+        plan=plan,
+        responses=[
+            ExecResult(stdout="", stderr="Mirror sync in progress?", return_code=100),
+            ExecResult(stdout="", stderr="E: Unable to locate package missing-pkg", return_code=100),
+        ],
+    )
+    with pytest.raises(SandboxBuildFailedError, match="Unable to locate package missing-pkg"):
+        asyncio.run(env.start(force_build=False))
+    assert sleeps == [5]
+    assert len(env.exec_calls) == 2
+
+
+def test_apt_retries_wrapper_executes_valid_bash_and_passes_acquire_retries(tmp_path):
+    """Prove the bash function wrapper passes -o Acquire::Retries=5 without altering step.command."""
+    import subprocess
+    from cap_harbor.databricks_sandbox import _APT_RETRIES_WRAPPER
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_apt = fake_bin / "apt-get"
+    fake_apt.write_text("#!/bin/bash\nprintf 'ARGS:%s|DF:%s\\n' \"$*\" \"${DEBIAN_FRONTEND:-}\"\n")
+    fake_apt.chmod(0o755)
+    script = _APT_RETRIES_WRAPPER + "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git\n"
+    proc = subprocess.run(
+        ["/bin/bash", "-e", "-c", script],
+        env={"PATH": f"{fake_bin}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = proc.stdout.strip().splitlines()
+    assert lines == [
+        "ARGS:-o Acquire::Retries=5 update|DF:",
+        "ARGS:-o Acquire::Retries=5 install -y git|DF:noninteractive",
+    ]
+
+
+def test_retried_then_successful_build_leaves_zero_failed_rows_in_harbor_trials(tmp_path, monkeypatch):
+    """A transient apt-get mirror flake absorbed inside _replay never reaches Harbor or harbor_trials."""
+    from datetime import datetime, timezone
+    import harbor_job
+    from cap_harbor import results
+    from harbor.environments.base import ExecResult
+    from harbor.environments.snowflake.dockerfile_replay import ReplayPlan, RunStep
+    from harbor.models.trial.config import AgentConfig, EnvironmentConfig, TaskConfig, TrialConfig
+    from harbor.models.trial.result import AgentContext, AgentInfo, LocalTaskId, TimingInfo, TrialResult, VerifierResult
+
+    (tmp_path / "Dockerfile").write_text("FROM ubuntu:24.04\n")
+    plan = ReplayPlan(
+        base_image="ubuntu:24.04",
+        workdir="/app",
+        steps=[RunStep(command="apt-get update && apt-get install -y python3", workdir="/", env={}, user=None)],
+    )
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr("cap_harbor.databricks_sandbox.asyncio.sleep", fake_sleep)
+    env = _SequencedExecSandbox(
+        tmp_path,
+        plan=plan,
+        responses=[
+            ExecResult(stdout="", stderr="File has unexpected size ... Mirror sync in progress?", return_code=100),
+            ExecResult(stdout="done", stderr="", return_code=0),
+        ],
+    )
+    # Step 1: start() absorbs the mirror flake inside _replay without raising SandboxBuildFailedError.
+    asyncio.run(env.start(force_build=False))
+    assert sleeps == [5]
+    assert env.deleted == []
+
+    # Step 2: Harbor records a single normal TrialResult (no exception_info, no excluded/ copy).
+    run_dir = tmp_path / "run"
+    job_dir = run_dir / "job-1"
+    trial_dir = job_dir / "sample-task__abc123"
+    trial_dir.mkdir(parents=True)
+    now = datetime.now(timezone.utc)
+    result = TrialResult(
+        trial_name="sample-task__abc123",
+        task_name="sample-task",
+        task_id=LocalTaskId(path=tmp_path),
+        trial_uri=trial_dir.as_uri(),
+        task_checksum="a" * 64,
+        config=TrialConfig(
+            task=TaskConfig(path=tmp_path),
+            agent=AgentConfig(name="claude-code", model_name="coding_default"),
+            environment=EnvironmentConfig(),
+        ),
+        agent_info=AgentInfo(name="claude-code", version="1.0.0"),
+        agent_result=AgentContext(n_input_tokens=100, n_output_tokens=20),
+        verifier_result=VerifierResult(rewards={"reward": 1.0}),
+        exception_info=None,
+        started_at=now,
+        finished_at=now,
+        environment_setup=TimingInfo(started_at=now, finished_at=now),
+        agent_execution=TimingInfo(started_at=now, finished_at=now),
+        verifier=TimingInfo(started_at=now, finished_at=now),
+    )
+    (trial_dir / "result.json").write_text(result.model_dump_json())
+
+    # Neither to_rerun nor trial_rows sees any failed or SandboxBuildFailedError attempt.
+    assert harbor_job.to_rerun(job_dir) == []
+    rows = results.trial_rows(run_dir, run_id="run-1", suite="suites/demo.yaml", kit_commit="c" * 40, policy_digest=None)
+    assert len(rows) == 1
+    assert rows[0]["reward_valid"] is True
+    assert rows[0]["exception_type"] is None
+    assert rows[0]["reward"] == 1.0
+
+
+def test_is_transient_apt_failure_rejects_non_apt_commands_directly():
+    from cap_harbor.databricks_sandbox import _is_apt_get_step, _is_transient_apt_failure
+    from harbor.environments.base import ExecResult
+
+    err = ExecResult(stdout="", stderr="Mirror sync in progress?", return_code=100)
+    assert _is_apt_get_step("apt-get update") is True
+    assert _is_apt_get_step("/usr/bin/apt-get install -y git") is True
+    assert _is_apt_get_step("apt-get-wrapper update") is False
+    assert _is_apt_get_step("python3 -c 'print(1)'") is False
+    assert _is_transient_apt_failure("apt-get update", err) is True
+    assert _is_transient_apt_failure("apt-get-wrapper update", err) is False
+    assert _is_transient_apt_failure("python3 -c 'print(1)'", err) is False

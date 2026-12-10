@@ -1103,23 +1103,29 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
 
   const getModelsAndAccess = tool(
     'get_models_and_access',
-    'Read coding-agent gateway config and kit model services with effective caller permissions.',
+    'Read coding-agent gateway config (OBO) and kit model services with effective caller permissions (caller-verified App SP).',
     {},
     async () => {
       try {
         assertCatalog(deps.catalog);
-        const [configRaw, listRaw] = await Promise.all([
-          deps.apiCall('GET', '/api/ai-gateway/v2/coding-agent-configs'),
-          deps.apiCall('GET', '/api/2.1/unity-catalog/model-services', { max_results: '1000' }),
-        ]);
+        // 1. OBO caller verification via ai-gateway scope (if this fails, never call SP).
+        const configRaw = await deps.apiCall('GET', '/api/ai-gateway/v2/coding-agent-configs');
         const config = trimConfig(configRaw);
+        // 2. Unity Catalog reads run strictly via App SP after OBO verification (OBO tokens lack unity-catalog scope).
+        if (!deps.spApiCall) {
+          throw new Error(
+            'App service principal client (spApiCall) is required to read Unity Catalog model services and permissions.'
+          );
+        }
+        const spApi = deps.spApiCall;
+        const listRaw = await spApi('GET', '/api/2.1/unity-catalog/model-services', { max_results: '1000' });
         const names = kitServiceNames(listRaw, deps.catalog);
         const services = await Promise.all(
           names.map(async (name) => {
             try {
               const [service, permissions] = await Promise.all([
-                deps.apiCall('GET', `/api/2.1/unity-catalog/model-services/${name}`),
-                deps.apiCall('GET', `/api/2.1/unity-catalog/effective-permissions/model_service/${name}`),
+                spApi('GET', `/api/2.1/unity-catalog/model-services/${name}`),
+                spApi('GET', `/api/2.1/unity-catalog/effective-permissions/model_service/${name}`),
               ]);
               return summarizeService(name, service, permissions);
             } catch (e) {
@@ -1496,6 +1502,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           target: deps.target,
           kitFolder: deps.kitFolder,
           apiCall: deps.apiCall,
+          spApiCall: deps.spApiCall,
           runSql: deps.runSql,
           changeId: args.changeId,
           ops: args.ops,
@@ -1506,6 +1513,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           changeId: prepared.changeId,
           summary: prepared.summary,
           touchesAccess: prepared.touchesAccess,
+          ...(prepared.warnings?.length ? { warnings: prepared.warnings } : {}),
           params: {
             changeId: prepared.changeId,
             files: prepared.filesTouched,
@@ -2112,6 +2120,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
   const proposeDraftAddModelService = tool(
     'propose_draft_add_model_service',
     'Propose drafting a change set that adds a new pay-per-token system.ai.* org model service via bundles/core/resources/model_services_<env>.yml (never dev, never overrides base services or cap_assistant) and optionally adds it to terraform.extra_model_services, terraform.pilot_model_service_users, model_labels, and Claude/Codex model_services (config listing defaults to false). ' +
+      "Important: a service you'll use as an eval baseline or arm must be listed (addToClaudeModels/addToCodexModels), so it can't be pilot-only (Measure refuses unlisted current baseline models and Claude Code silently swaps unlisted models — gap 77). " +
       'When fallbackModel is specified, you must verify parameter compatibility (adaptive thinking included) and pass acknowledgedFallbackCompatibility: true; the human operator must also check the acknowledgement checkbox on the confirmation card.',
     {
       changeId: z.string().min(1).max(64),
@@ -2135,6 +2144,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           target: deps.target,
           kitFolder: deps.kitFolder,
           apiCall: deps.apiCall,
+          spApiCall: deps.spApiCall,
           runSql: deps.runSql,
           changeId: args.changeId,
           payload: {
@@ -2277,16 +2287,21 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         });
 
         let missingInstalledModels: string[] = [];
-        try {
-          const listRaw = await deps.apiCall('GET', '/api/2.1/unity-catalog/model-services', { max_results: '1000' });
-          const installedServices = kitServiceNames(listRaw, deps.catalog);
-          const pricedKeys = new Set(Object.keys(priceResult.prices));
-          missingInstalledModels = installedServices.filter((svc) => {
-            const shortName = svc.split('.').pop() ?? svc;
-            return !pricedKeys.has(svc) && !pricedKeys.has(shortName);
-          });
-        } catch {
-          // Best-effort enrichment only; fresh install or limited caller still gets prices.yaml cleanly.
+        if (deps.spApiCall) {
+          try {
+            // Caller already verified via OBO loadPricesAsUser above; UC model-services list uses App SP.
+            const listRaw = await deps.spApiCall('GET', '/api/2.1/unity-catalog/model-services', {
+              max_results: '1000',
+            });
+            const installedServices = kitServiceNames(listRaw, deps.catalog);
+            const pricedKeys = new Set(Object.keys(priceResult.prices));
+            missingInstalledModels = installedServices.filter((svc) => {
+              const shortName = svc.split('.').pop() ?? svc;
+              return !pricedKeys.has(svc) && !pricedKeys.has(shortName);
+            });
+          } catch {
+            // Best-effort enrichment only; fresh install or limited caller still gets prices.yaml cleanly.
+          }
         }
 
         const entries = Object.entries(priceResult.prices)

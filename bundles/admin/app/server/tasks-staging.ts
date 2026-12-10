@@ -22,11 +22,19 @@ import type {
   BenchmarkSuiteSummary,
   BenchmarkSuitesResponse,
   CustomTaskEntry,
+  StagedBenchmarkTaskListItem,
   StagedBenchmarkTaskSummary,
+  StagedBenchmarkTasksResponse,
 } from '../shared/benchmark-types';
 import { ActionRefused } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
-import { putVolumeFileAsUser } from './benchmarks';
+import {
+  Refused,
+  makeDefaultOboVolumeReader,
+  putVolumeFileAsUser,
+  type TaskVolumeReader,
+  type VolumeDirectoryEntry,
+} from './benchmarks';
 import {
   ENV_NAME_RE,
   SHA256_RE,
@@ -57,7 +65,9 @@ export const MAX_TASK_ZIP_BYTES = 4 * 1024 * 1024; // 4 MB
 export const MAX_TASK_JSON_BODY = '6mb';
 export const MAX_TASK_JSON_BODY_BYTES = 6 * 1024 * 1024;
 export const STAGED_TASK_TTL_MS = 30 * 60 * 1000;
-export const MAX_STAGED_TASKS_PER_USER = 8;
+export const MAX_STAGED_TASKS_PER_USER = 32;
+export const MAX_LISTED_STAGED_FOLDERS = 50;
+const STAGED_LIST_CONCURRENCY = 6;
 
 export const TASK_SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const TASK_REL_SEG_RE = /^[A-Za-z0-9._@+-]{1,128}$/;
@@ -266,12 +276,18 @@ export function computeHarborTaskChecksum(
   return hashDir(root);
 }
 
+export interface RehydrateStagedTaskOptions {
+  catalog: string;
+  target: string;
+  reader: TaskVolumeReader;
+}
+
 export class StagedTaskStore {
   private readonly ttlMs: number;
   private readonly maxPerUser: number;
   private readonly now: () => number;
   private readonly records = new Map<string, StagedTaskRecord>();
-  private readonly runCleanups = new Map<string, PendingTaskRunCleanup>();
+  private readonly runCleanups = new Map<string, PendingTaskRunCleanup[]>();
 
   constructor(opts: StagedTaskStoreOptions = {}) {
     this.ttlMs = opts.ttlMs ?? STAGED_TASK_TTL_MS;
@@ -279,14 +295,14 @@ export class StagedTaskStore {
     this.now = opts.now ?? (() => Date.now());
   }
 
-  put(record: Omit<StagedTaskRecord, 'stagedAt' | 'expiresAt'>): StagedTaskRecord {
+  put(record: Omit<StagedTaskRecord, 'stagedAt' | 'expiresAt'> & { stagedAt?: string }): StagedTaskRecord {
     this.pruneExpired();
     const normUser = normalizeStagingUserId(record.userId);
     const nowMs = this.now();
     const full: StagedTaskRecord = {
       ...record,
       userId: normUser,
-      stagedAt: new Date(nowMs).toISOString(),
+      stagedAt: record.stagedAt ?? new Date(nowMs).toISOString(),
       expiresAt: new Date(nowMs + this.ttlMs).toISOString(),
     };
     const userRecords = Array.from(this.records.values())
@@ -298,6 +314,15 @@ export class StagedTaskStore {
     }
     this.records.set(full.stagingId, full);
     return full;
+  }
+
+  listForUser(callerUserId: string): StagedTaskRecord[] {
+    this.pruneExpired();
+    const normCaller = normalizeStagingUserId(callerUserId);
+    if (!normCaller) return [];
+    return Array.from(this.records.values())
+      .filter((r) => r.userId === normCaller)
+      .sort((a, b) => Date.parse(b.stagedAt) - Date.parse(a.stagedAt));
   }
 
   getForUser(stagingId: string, callerUserId: string): GetStagedTaskResult {
@@ -324,6 +349,62 @@ export class StagedTaskStore {
     return { ok: true, record: rec };
   }
 
+  async getOrRehydrateForUser(
+    stagingId: string,
+    callerUserId: string,
+    rehydrateOpts?: RehydrateStagedTaskOptions
+  ): Promise<GetStagedTaskResult> {
+    const cached = this.getForUser(stagingId, callerUserId);
+    if (!rehydrateOpts) {
+      return cached;
+    }
+    if (cached.ok) {
+      // Verify the staged folder still exists on the volume (Python deletes staged folders in finally).
+      try {
+        const entries = await rehydrateOpts.reader.listDir(cached.record.volumePrefix);
+        if (!entries || entries.length === 0) {
+          this.deleteForUser(stagingId, callerUserId);
+          return {
+            ok: false,
+            status: 404,
+            error:
+              'staged benchmark task not found on volume (already adopted or cleaned) — re-upload the task folder or .zip archive',
+          };
+        }
+        return cached;
+      } catch (e) {
+        if (e instanceof TaskStagingRefused || e instanceof Refused) {
+          const status: 400 | 403 | 404 = e.status === 403 ? 403 : e.status === 404 ? 404 : 400;
+          return { ok: false, status, error: e.message };
+        }
+        throw e;
+      }
+    }
+    if (cached.status !== 404) {
+      return cached;
+    }
+    try {
+      const rehydrated = await rehydrateStagedTaskFromVolume({
+        catalog: rehydrateOpts.catalog,
+        target: rehydrateOpts.target,
+        callerUserId,
+        stagingId,
+        reader: rehydrateOpts.reader,
+      });
+      if (!rehydrated) {
+        return cached;
+      }
+      const stored = this.put(rehydrated);
+      return { ok: true, record: stored };
+    } catch (e) {
+      if (e instanceof TaskStagingRefused || e instanceof Refused) {
+        const status: 400 | 403 | 404 = e.status === 403 ? 403 : e.status === 404 ? 404 : 400;
+        return { ok: false, status, error: e.message };
+      }
+      throw e;
+    }
+  }
+
   deleteForUser(stagingId: string, callerUserId: string): boolean {
     const rec = this.records.get(stagingId);
     if (!rec) return false;
@@ -333,19 +414,31 @@ export class StagedTaskStore {
   }
 
   registerRunCleanup(entry: PendingTaskRunCleanup): void {
-    this.runCleanups.set(entry.runId, {
+    const normalized: PendingTaskRunCleanup = {
       ...entry,
       userId: normalizeStagingUserId(entry.userId),
-    });
+    };
+    const existing = this.runCleanups.get(entry.runId) ?? [];
+    if (!existing.some((item) => item.stagingId === normalized.stagingId && item.userId === normalized.userId)) {
+      existing.push(normalized);
+      this.runCleanups.set(entry.runId, existing);
+    }
   }
 
-  takeRunCleanup(runId: string, callerUserId: string): PendingTaskRunCleanup | null {
-    const entry = this.runCleanups.get(runId);
-    if (!entry) return null;
+  takeRunCleanup(runId: string, callerUserId: string): PendingTaskRunCleanup[] {
+    const entries = this.runCleanups.get(runId);
+    if (!entries || entries.length === 0) return [];
     const normCaller = normalizeStagingUserId(callerUserId);
-    if (!normCaller || entry.userId !== normCaller) return null;
-    this.runCleanups.delete(runId);
-    return entry;
+    if (!normCaller) return [];
+    const matched = entries.filter((item) => item.userId === normCaller);
+    if (matched.length === 0) return [];
+    const remaining = entries.filter((item) => item.userId !== normCaller);
+    if (remaining.length === 0) {
+      this.runCleanups.delete(runId);
+    } else {
+      this.runCleanups.set(runId, remaining);
+    }
+    return matched;
   }
 
   private pruneExpired(): void {
@@ -690,6 +783,289 @@ export function normalizeUploadedTaskFiles(
     hasMetricsJson: seen.has('tests/metrics.json'),
     usesFromSessionTemplate: seen.has('tests/verify.sh') || seen.has('tests/run_tests.py'),
   };
+}
+
+function deriveSuggestedIdsFromTaskName(
+  taskName: string | null,
+  fallbackSlug = 'custom-task'
+): { suggestedRepo: string; suggestedSlug: string } {
+  let suggestedRepo = 'custom';
+  let suggestedSlug = fallbackSlug;
+  if (taskName && taskName.includes('/')) {
+    const [rawRepo, rawSlug] = taskName.split('/', 2);
+    suggestedRepo = slugifySafeId(rawRepo, 'custom');
+    suggestedSlug = slugifySafeId(rawSlug, suggestedSlug);
+  } else if (taskName) {
+    suggestedSlug = slugifySafeId(taskName, suggestedSlug);
+  }
+  return { suggestedRepo, suggestedSlug };
+}
+
+function confineEntryToPrefix(entry: VolumeDirectoryEntry, expectedPrefix: string): string {
+  const normPrefix = expectedPrefix.replace(/\/+$/, '');
+  const rawPath = (entry.path || `${normPrefix}/${entry.name}`).replace(/\/+$/, '');
+  if (rawPath.includes('\\') || rawPath.split('/').includes('..') || !rawPath.startsWith(`${normPrefix}/`)) {
+    throw new TaskStagingRefused(
+      `volume entry ${JSON.stringify(rawPath)} escapes caller staging prefix ${JSON.stringify(normPrefix)}`,
+      403
+    );
+  }
+  return rawPath;
+}
+
+/**
+ * Rebuilds a StagedTaskRecord directly from the caller's own UC Volume staging folder
+ * (`/Volumes/<catalog>/cap_evals/upload_inbox/_tasks_staging/<callerHash>/<stagingId>/`).
+ * Always derives `<callerHash>` server-side from verified OBO `callerUserId`, and enforces
+ * every upload bound (128 files, 1 MiB/file, 3 MiB total, UTF-8 text-only, no symlinks).
+ */
+export async function rehydrateStagedTaskFromVolume(opts: {
+  catalog: string;
+  target: string;
+  callerUserId: string;
+  stagingId: string;
+  reader: TaskVolumeReader;
+}): Promise<(Omit<StagedTaskRecord, 'stagedAt' | 'expiresAt'> & { stagedAt?: string }) | null> {
+  if (!PLAIN_CATALOG_RE.test(opts.catalog)) {
+    throw new TaskStagingRefused(`invalid catalog ${JSON.stringify(opts.catalog)}`, 400);
+  }
+  if (!STAGING_ID_RE.test(opts.stagingId)) {
+    throw new TaskStagingRefused(`invalid stagingId ${JSON.stringify(opts.stagingId)}`, 400);
+  }
+  const normUser = normalizeStagingUserId(opts.callerUserId);
+  if (!normUser) {
+    throw new TaskStagingRefused('signed-in user identity is required to rehydrate staged task', 401);
+  }
+  const userHash = stagingUserHashOf(normUser);
+  if (!STAGING_USER_HASH_RE.test(userHash)) {
+    throw new TaskStagingRefused('invalid caller staging hash', 400);
+  }
+
+  const rootDir = `/Volumes/${opts.catalog}/cap_evals/upload_inbox/_tasks_staging/${userHash}/${opts.stagingId}`;
+  const rootEntries = await opts.reader.listDir(rootDir);
+  if (!rootEntries || rootEntries.length === 0) {
+    return null;
+  }
+
+  const fileEntries: Array<{ fullPath: string; relPath: string; fileSize?: number; lastModified?: number }> = [];
+  const queue: Array<{ dirPath: string; entries: VolumeDirectoryEntry[]; depth: number }> = [
+    { dirPath: rootDir, entries: rootEntries, depth: 1 },
+  ];
+  let declaredBytes = 0;
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const entry of current.entries) {
+      if (entry.isSymlink) {
+        throw new TaskStagingRefused(
+          `symbolic link entry ${JSON.stringify(entry.name || entry.path)} is forbidden in benchmark tasks`,
+          400
+        );
+      }
+      const fullPath = confineEntryToPrefix(entry, rootDir);
+      const relPath = fullPath.slice(rootDir.length + 1);
+      if (!relPath || isIgnoredOsNoisePath(relPath)) continue;
+      validateTaskRelPath(relPath, 'rehydrated task');
+
+      if (entry.isDirectory) {
+        if (current.depth >= 10) {
+          throw new TaskStagingRefused(
+            `rehydrated task: path ${JSON.stringify(relPath)} exceeds maximum directory depth (10)`,
+            400
+          );
+        }
+        const subEntries = await opts.reader.listDir(fullPath);
+        if (subEntries && subEntries.length > 0) {
+          queue.push({ dirPath: fullPath, entries: subEntries, depth: current.depth + 1 });
+        }
+      } else {
+        if (fileEntries.length + 1 > MAX_TASK_FILES) {
+          throw new TaskStagingRefused(`rehydrated task exceeds maximum allowed ${MAX_TASK_FILES} files`, 400);
+        }
+        if (typeof entry.fileSize === 'number') {
+          if (entry.fileSize > MAX_TASK_FILE_BYTES) {
+            throw new TaskStagingRefused(
+              `file ${JSON.stringify(relPath)} (${entry.fileSize} bytes) exceeds maximum file size of ${MAX_TASK_FILE_BYTES} bytes`,
+              400
+            );
+          }
+          declaredBytes += entry.fileSize;
+          if (declaredBytes > MAX_TASK_TOTAL_BYTES) {
+            throw new TaskStagingRefused(
+              `rehydrated task total size (${declaredBytes} bytes) exceeds maximum allowed size of ${MAX_TASK_TOTAL_BYTES} bytes`,
+              400
+            );
+          }
+        }
+        fileEntries.push({
+          fullPath,
+          relPath,
+          fileSize: entry.fileSize,
+          lastModified: entry.lastModified,
+        });
+      }
+    }
+  }
+
+  if (fileEntries.length === 0) {
+    return null;
+  }
+
+  const rawFiles: Array<{ path: string; bytes: Buffer }> = [];
+  let totalReadBytes = 0;
+  let maxLastModified = 0;
+
+  for (const fe of fileEntries) {
+    const bytes = await opts.reader.getFile(fe.fullPath, { maxBytes: MAX_TASK_FILE_BYTES });
+    if (!bytes) continue;
+    if (bytes.byteLength > MAX_TASK_FILE_BYTES) {
+      throw new TaskStagingRefused(
+        `file ${JSON.stringify(fe.relPath)} (${bytes.byteLength} bytes) exceeds maximum file size of ${MAX_TASK_FILE_BYTES} bytes`,
+        400
+      );
+    }
+    totalReadBytes += bytes.byteLength;
+    if (totalReadBytes > MAX_TASK_TOTAL_BYTES) {
+      throw new TaskStagingRefused(
+        `rehydrated task total size (${totalReadBytes} bytes) exceeds maximum allowed size of ${MAX_TASK_TOTAL_BYTES} bytes`,
+        400
+      );
+    }
+    if (typeof fe.lastModified === 'number' && fe.lastModified > maxLastModified) {
+      maxLastModified = fe.lastModified;
+    }
+    rawFiles.push({ path: fe.relPath, bytes });
+  }
+
+  if (rawFiles.length === 0) {
+    return null;
+  }
+
+  const normalized = normalizeUploadedTaskFiles(rawFiles);
+  return {
+    stagingId: opts.stagingId,
+    userId: normUser,
+    stagingUserHash: userHash,
+    catalog: opts.catalog,
+    target: opts.target,
+    suggestedRepo: normalized.suggestedRepo,
+    suggestedSlug: normalized.suggestedSlug,
+    taskName: normalized.taskName,
+    taskChecksum: normalized.taskChecksum,
+    files: normalized.files.map((f) => ({ relPath: f.relPath, bytes: f.bytes.byteLength, sha256: f.sha256 })),
+    filesManifest: normalized.filesManifest,
+    totalBytes: normalized.totalBytes,
+    hasMetricsJson: normalized.hasMetricsJson,
+    usesFromSessionTemplate: normalized.usesFromSessionTemplate,
+    volumePrefix: rootDir,
+    ...(maxLastModified > 0 ? { stagedAt: new Date(maxLastModified).toISOString() } : {}),
+  };
+}
+
+/**
+ * Lists the signed-in caller's staged task folders directly from the UC Volume
+ * (`/Volumes/<catalog>/cap_evals/upload_inbox/_tasks_staging/<callerHash>/`), reading `task.toml`
+ * for uncached folders so staged uploads survive TTL expiry, reloads, and app redeploys.
+ */
+export async function listStagedTasksFromVolume(opts: {
+  catalog: string;
+  target: string;
+  callerUserId: string;
+  reader: TaskVolumeReader;
+  stagedTaskStore?: StagedTaskStore;
+}): Promise<StagedBenchmarkTasksResponse> {
+  if (!PLAIN_CATALOG_RE.test(opts.catalog)) {
+    throw new TaskStagingRefused(`invalid catalog ${JSON.stringify(opts.catalog)}`, 400);
+  }
+  const normUser = normalizeStagingUserId(opts.callerUserId);
+  if (!normUser) {
+    throw new TaskStagingRefused('signed-in user identity is required to list staged tasks', 401);
+  }
+  const userHash = stagingUserHashOf(normUser);
+  const userRoot = `/Volumes/${opts.catalog}/cap_evals/upload_inbox/_tasks_staging/${userHash}`;
+
+  const entries = await opts.reader.listDir(userRoot);
+  const folders: Array<{ stagingId: string; folderPath: string; lastModified: number }> = [];
+  for (const entry of entries ?? []) {
+    if (!entry.isDirectory || entry.isSymlink) continue;
+    const sid = (entry.name || entry.path.split('/').pop() || '').trim();
+    if (!STAGING_ID_RE.test(sid)) continue;
+    const folderPath = confineEntryToPrefix(entry, userRoot);
+    folders.push({
+      stagingId: sid,
+      folderPath,
+      lastModified:
+        typeof entry.lastModified === 'number' && Number.isFinite(entry.lastModified) ? entry.lastModified : 0,
+    });
+  }
+
+  folders.sort((a, b) => b.lastModified - a.lastModified);
+  const limited = folders.slice(0, MAX_LISTED_STAGED_FOLDERS);
+
+  const itemsById = new Map<string, StagedBenchmarkTaskListItem>();
+  for (let offset = 0; offset < limited.length; offset += STAGED_LIST_CONCURRENCY) {
+    const chunk = limited.slice(offset, offset + STAGED_LIST_CONCURRENCY);
+    const resolved = await Promise.all(
+      chunk.map(async (folder): Promise<StagedBenchmarkTaskListItem | null> => {
+        const cached = opts.stagedTaskStore?.getForUser(folder.stagingId, normUser);
+        if (cached?.ok) {
+          const rec = cached.record;
+          return {
+            stagingId: rec.stagingId,
+            suggestedRepo: rec.suggestedRepo,
+            suggestedSlug: rec.suggestedSlug,
+            taskName: rec.taskName,
+            stagedAt: rec.stagedAt,
+            taskChecksum: rec.taskChecksum,
+            fileCount: rec.files.length,
+            totalBytes: rec.totalBytes,
+            hasMetricsJson: rec.hasMetricsJson,
+            usesFromSessionTemplate: rec.usesFromSessionTemplate,
+          };
+        }
+        try {
+          const tomlBuf = await opts.reader.getFile(`${folder.folderPath}/task.toml`, {
+            maxBytes: MAX_TASK_FILE_BYTES,
+          });
+          if (!tomlBuf) return null;
+          const tomlText = utf8StrictDecoder.decode(tomlBuf);
+          const taskName = parseTaskNameFromToml(tomlText);
+          const { suggestedRepo, suggestedSlug } = deriveSuggestedIdsFromTaskName(taskName, folder.stagingId);
+          return {
+            stagingId: folder.stagingId,
+            suggestedRepo,
+            suggestedSlug,
+            taskName,
+            stagedAt: folder.lastModified > 0 ? new Date(folder.lastModified).toISOString() : new Date().toISOString(),
+            taskChecksum: null,
+            fileCount: null,
+            totalBytes: null,
+            hasMetricsJson: null,
+            usesFromSessionTemplate: null,
+          };
+        } catch {
+          // Skip corrupt or partially cleaned folders without failing the whole listing.
+          return null;
+        }
+      })
+    );
+    for (const item of resolved) {
+      if (item) itemsById.set(item.stagingId, item);
+    }
+  }
+
+  // Volume is the source of truth: when listing is not truncated, evict any cached store records
+  // whose volume folder has been deleted (e.g. cleaned by cap-draft-change in finally).
+  if (opts.stagedTaskStore && folders.length < MAX_LISTED_STAGED_FOLDERS) {
+    for (const rec of opts.stagedTaskStore.listForUser(normUser)) {
+      if (!itemsById.has(rec.stagingId)) {
+        opts.stagedTaskStore.deleteForUser(rec.stagingId, normUser);
+      }
+    }
+  }
+
+  const tasks = Array.from(itemsById.values()).sort((a, b) => Date.parse(b.stagedAt) - Date.parse(a.stagedAt));
+  return { tasks, problem: null };
 }
 
 // ---- Suites & Custom Tasks listing (with honest proof status from harbor_trials) ----
@@ -1141,6 +1517,7 @@ export interface TaskStagingRouteDeps {
   oboApiCall?: ApiCall;
   oboRunSql?: SqlRunner;
   putVolumeFile?: (volumePath: string, bytes: Buffer, opts?: { overwrite?: boolean }) => Promise<void>;
+  taskVolumeReader?: TaskVolumeReader;
   getCurrentUser?: (runSql: SqlRunner, req: Request) => Promise<string>;
 }
 
@@ -1242,6 +1619,16 @@ export function registerTaskStagingRoutes(
         res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
         return;
       }
+      if (e instanceof Refused) {
+        res.status(e.status).json({
+          error: e.message,
+          nextAction:
+            e.status === 403
+              ? `Sign out via /.auth/sign_out and sign back in, or ask a workspace admin for READ_VOLUME on ${env.catalog}.cap_evals.upload_inbox.`
+              : 'Retry or re-upload the benchmark task folder.',
+        });
+        return;
+      }
       const kind = classifyDatabricksError(e);
       res.status(kind === 'permission_denied' ? 403 : 502).json({
         error: errorMessage(e),
@@ -1250,6 +1637,51 @@ export function registerTaskStagingRoutes(
             ? nextActionForPermission(e, { catalog: env.catalog, kitFolder: env.kitFolder })
             : undefined,
       });
+    }
+  });
+
+  app.get('/api/cc/benchmarks/staged', async (req, res) => {
+    try {
+      if (!PLAIN_CATALOG_RE.test(env.catalog)) {
+        throw new TaskStagingRefused(`invalid catalog ${JSON.stringify(env.catalog)}`, 400);
+      }
+      const payload = await asUser(req, async (): Promise<StagedBenchmarkTasksResponse> => {
+        const runSql = makeOboRunSql();
+        const userId = deps.getCurrentUser ? await deps.getCurrentUser(runSql, req) : await resolveOboUser(runSql, req);
+        const reader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
+        return listStagedTasksFromVolume({
+          catalog: env.catalog,
+          target: env.target,
+          callerUserId: userId,
+          reader,
+          stagedTaskStore,
+        });
+      });
+      res.status(200).json(payload);
+    } catch (e) {
+      if (e instanceof TaskStagingRefused) {
+        res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      if (e instanceof Refused) {
+        res.status(e.status).json({
+          error: e.message,
+          nextAction:
+            e.status === 403
+              ? `Sign out via /.auth/sign_out and sign back in, or ask a workspace admin for READ_VOLUME on ${env.catalog}.cap_evals.upload_inbox.`
+              : 'Retry or re-upload the benchmark task folder.',
+        });
+        return;
+      }
+      const kind = classifyDatabricksError(e);
+      if (kind === 'permission_denied') {
+        res.status(403).json({
+          error: `Permission denied listing staged benchmark tasks: ${errorMessage(e)}`,
+          nextAction: `Ask a workspace admin to add your account to the approvers group (grants READ_VOLUME on ${env.catalog}.cap_evals.upload_inbox).`,
+        });
+        return;
+      }
+      res.status(502).json({ error: errorMessage(e) });
     }
   });
 
@@ -1324,6 +1756,16 @@ export function registerTaskStagingRoutes(
     } catch (e) {
       if (e instanceof TaskStagingRefused) {
         res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      if (e instanceof Refused) {
+        res.status(e.status).json({
+          error: e.message,
+          nextAction:
+            e.status === 403
+              ? `Sign out via /.auth/sign_out and sign back in, or ask a workspace admin for READ_VOLUME on ${env.catalog}.cap_evals.upload_inbox.`
+              : 'Retry or re-upload the benchmark task folder.',
+        });
         return;
       }
       const kind = classifyDatabricksError(e);

@@ -210,9 +210,10 @@ def test_an_arm_that_ran_another_model_is_not_recorded_and_fails_the_task_after_
     with pytest.raises(RuntimeError, match="b: 1 trials ran another model"):
         main_with(monkeypatch, tmp_path, [*SKILL_ARGS, "--results-table", "c.cap_evals.harbor_trials", "--arms",
                                           '[{"name": "b"}, {"name": "c"}]'], fake_harbor(calls), run_id="job-mm")
+    expected_aux = ",".join(harbor_job.resolve_configured_aux_services("claude-code", [DEVELOPER])) or "none"
     assert [(r["run_id"], r["labels"]) for r in recorded] == [
-        ("job-mm", {"arm": "current", "comparison": "job-mm", "configured_routing": "unknown"}),
-        ("job-mm-c", {"arm": "c", "comparison": "job-mm", "configured_routing": "unknown"}),
+        ("job-mm", {"arm": "current", "comparison": "job-mm", "configured_routing": "unknown", "configured_aux_services": expected_aux}),
+        ("job-mm-c", {"arm": "c", "comparison": "job-mm", "configured_routing": "unknown", "configured_aux_services": expected_aux}),
     ]
 
 

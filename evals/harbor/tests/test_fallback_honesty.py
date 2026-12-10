@@ -1038,3 +1038,534 @@ def test_h2_offline_short_timeout_api_client_config_without_network():
     assert client._cfg.retry_timeout_seconds == 1
     assert orig_cfg.http_timeout_seconds == 60.0
     assert orig_cfg.retry_timeout_seconds == 300
+
+
+def test_hf4_own_service_fallback_shared_predicate_view_gate_and_calibration(
+    monkeypatch, capsys, tmp_path: Path
+):
+    """hf4 commits 1 + 3: calls to a configured auxiliary model service (e.g. Claude Code's small-fast-model
+    calls to coding_fast recorded at launch in harbor_trials.labels['configured_aux_services']) are NOT
+    fallbacks; calls to any non-aux other service (e.g. coding_opus from a Sonnet arm), calls when the
+    aux label or view column is absent, Codex runs with no aux ('none'), or non-primary/multi destinations
+    on the trial's own service ARE fallbacks."""
+    from cap_harbor import plan_suite
+
+    # View SQL contract: projects destination_models (cost), own_service_destination_models, and other_service_names,
+    # with <provider>/ prefix normalization on harbor_trials.model.
+    view_sql = (REPO / "infra/terraform/workspace/eval_results/harbor_trial_usage.sql.tftpl").read_text(encoding="utf-8")
+    assert "AS trial_service_name" in view_sql and "instr(model, '/')" in view_sql
+    assert "service_name = trial_service_name" in view_sql
+    assert "AS own_service_destination_models" in view_sql
+    assert "service_name IS NULL THEN '__unattributed__'" in view_sql
+    assert "service_name != trial_service_name" in view_sql
+    assert "AS other_service_names" in view_sql
+    assert "u.destination_models," in view_sql
+    assert "u.own_service_destination_models," in view_sql
+    assert "u.other_service_names," in view_sql
+
+    # Launch-time harness-agnostic auxiliary service discovery (`harbor_job.resolve_configured_aux_services`).
+    sdir = tmp_path / "trial_settings"
+    sdir.mkdir()
+    (sdir / "50-cap-gateway.json").write_text(
+        json.dumps({
+            "apiKeyHelper": "tok",
+            "env": {
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "cat.cap_gateway.coding_fast",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "cat.cap_gateway.coding_opus",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "cat.cap_gateway.coding_sonnet_eval",
+            },
+        }),
+        encoding="utf-8",
+    )
+    # Claude Code extracts ONLY haiku/small-fast aux service, NEVER main-tier opus/sonnet aliases!
+    assert harbor_job.resolve_configured_aux_services(
+        "claude-code", [sdir], own_model="anthropic/cat.cap_gateway.coding_sonnet_eval"
+    ) == ["cat.cap_gateway.coding_fast"]
+    # Own service is excluded when arm itself runs coding_fast.
+    assert harbor_job.resolve_configured_aux_services(
+        "claude-code", [sdir], own_model="anthropic/cat.cap_gateway.coding_fast"
+    ) == []
+    # Commit 8 seam fix: merge order matches databricks_sandbox.py (flattened by filename, later dir wins
+    # ONLY on filename clash; Claude Code then merges in sorted filename order!).
+    sdir_later = tmp_path / "trial_settings_later"
+    sdir_later.mkdir()
+    (sdir_later / "10-aux.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "cat.cap_gateway.coding_stale"}}),
+        encoding="utf-8",
+    )
+    # 10-aux.json in later dir sorts BEFORE 50-cap-gateway.json in earlier dir -> 50-cap-gateway.json wins!
+    assert harbor_job.resolve_configured_aux_services(
+        "claude-code", [sdir, sdir_later], own_model="anthropic/cat.cap_gateway.coding_sonnet_eval"
+    ) == ["cat.cap_gateway.coding_fast"]
+    # Same-named 50-cap-gateway.json in later dir DOES override earlier 50-cap-gateway.json!
+    (sdir_later / "50-cap-gateway.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "cat.cap_gateway.coding_fast_v2"}}),
+        encoding="utf-8",
+    )
+    assert harbor_job.resolve_configured_aux_services(
+        "claude-code", [sdir, sdir_later], own_model="anthropic/cat.cap_gateway.coding_sonnet_eval"
+    ) == ["cat.cap_gateway.coding_fast_v2"]
+    # Codex declares zero auxiliary services even if settings_dirs has JSON files.
+    assert harbor_job.resolve_configured_aux_services(
+        "codex", [sdir], own_model="openai/cat.cap_gateway.coding_codex"
+    ) == []
+
+    # Aux label parsing + run-level consistency.
+    assert gate.parse_configured_aux_services("cat.cap_gateway.coding_fast") == frozenset({"cat.cap_gateway.coding_fast"})
+    assert gate.parse_configured_aux_services("anthropic/cat.cap_gateway.coding_fast") == frozenset({"cat.cap_gateway.coding_fast"})
+    assert gate.parse_configured_aux_services("none") == frozenset()
+    assert gate.parse_configured_aux_services(None) is None
+    assert gate.parse_configured_aux_services("") is None
+
+    aux_claude = {"job-1": frozenset({"cat.cap_gateway.coding_fast"})}
+    aux_codex = {"job-codex": frozenset()}
+    aux_unknown = {"job-1": None}
+
+    # Unit matrix (a)-(e) + commit 3 aux allowlist on shared predicate
+    r_clean = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-sonnet-5-5"],
+        own_service_destination_models=["claude-sonnet-5-5"],
+        other_service_names=[],
+    )
+    # (a) own primary + configured aux haiku -> NOT fallback, contributes to primary_models!
+    r_aux = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-haiku-5-5", "claude-sonnet-5-5"],
+        own_service_destination_models=["claude-sonnet-5-5"],
+        other_service_names=["cat.cap_gateway.coding_fast"],
+    )
+    # Commit 3 MUST: Sonnet arm calling non-aux main service `coding_opus` -> FALLBACK!
+    r_unauth_opus = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-opus-5-5", "claude-sonnet-5-5"],
+        own_service_destination_models=["claude-sonnet-5-5"],
+        other_service_names=["cat.cap_gateway.coding_opus"],
+    )
+    # Even if an unauthorized other service routed to the SAME destination model, still FALLBACK!
+    r_unauth_same_dest = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-sonnet-5-5"],
+        own_service_destination_models=["claude-sonnet-5-5"],
+        other_service_names=["cat.cap_gateway.coding_other"],
+    )
+    # (b) 2 own-service destinations -> fallback!
+    r_own_two = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-haiku-5-5", "claude-sonnet-5-5"],
+        own_service_destination_models=["claude-sonnet-5-5", "claude-sonnet-5"],
+        other_service_names=[],
+    )
+    # (c) 1 non-primary own-service destination -> fallback!
+    r_own_other = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-sonnet-5"],
+        own_service_destination_models=["claude-sonnet-5"],
+        other_service_names=[],
+    )
+    # (d) own_service_destination_models / other_service_names columns missing -> old conservative rule
+    r_missing_col_mixed = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-haiku-5-5", "claude-sonnet-5-5"],
+    )
+    r_missing_col_clean = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-sonnet-5-5"],
+    )
+    r_missing_col_other = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-sonnet-5"],
+    )
+    # other_service_names column missing even when own_service_destination_models is present -> conservative!
+    r_missing_other_col = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-haiku-5-5", "claude-sonnet-5-5"],
+        own_service_destination_models=["claude-sonnet-5-5"],
+    )
+    # (e) own_service_destination_models empty while other model requests exist -> old conservative rule
+    r_no_own_match_mixed = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-haiku-5-5", "claude-sonnet-5-5"],
+        own_service_destination_models=[],
+        other_service_names=["cat.cap_gateway.coding_fast"],
+    )
+    r_no_own_match_other = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-haiku-5-5"],
+        own_service_destination_models=[],
+        other_service_names=["cat.cap_gateway.coding_fast"],
+    )
+    # Codex with configured_aux_services='none': clean own-only counted, any other service = fallback!
+    r_codex_clean = SimpleNamespace(
+        run_id="job-codex",
+        destination_models=["gpt-5-4"],
+        own_service_destination_models=["gpt-5-4"],
+        other_service_names=[],
+    )
+    r_codex_other = SimpleNamespace(
+        run_id="job-codex",
+        destination_models=["claude-haiku-5-5", "gpt-5-4"],
+        own_service_destination_models=["gpt-5-4"],
+        other_service_names=["cat.cap_gateway.coding_fast"],
+    )
+
+    # primary_models resolves to claude-sonnet-5-5 when aux is authorized, and skips unauthorized other-service trials.
+    assert gate.primary_models([r_aux, r_aux, r_aux], aux_claude) == {"job-1": "claude-sonnet-5-5"}
+    assert gate.primary_models([r_unauth_same_dest], aux_claude) == {}
+    assert gate.primary_models([r_aux], aux_unknown) == {}
+    primary = {"job-1": "claude-sonnet-5-5", "job-codex": "gpt-5-4"}
+
+    assert gate.trial_fell_back(r_clean, primary, aux_claude) is False
+    assert gate.trial_fell_back(r_aux, primary, aux_claude) is False               # (a) authorized aux haiku
+    assert gate.trial_fell_back(r_unauth_opus, primary, aux_claude) is True        # non-aux coding_opus -> fallback
+    assert gate.trial_fell_back(r_unauth_same_dest, primary, aux_claude) is True   # non-aux same dest -> fallback
+    assert gate.trial_fell_back(r_unauth_same_dest, primary, aux_unknown) is True  # Referee B2: unknown aux + same-dest other svc -> fallback
+    assert gate.trial_fell_back(r_unauth_same_dest, primary, None) is True         # Referee B2: aux map absent + same-dest other svc -> fallback
+    assert gate.trial_fell_back(r_aux, primary, aux_unknown) is True               # label absent -> fallback
+    assert gate.trial_fell_back(r_aux, primary, None) is True                      # aux map absent -> fallback
+    assert gate.trial_fell_back(r_clean, primary, aux_unknown) is False            # clean legacy row -> counted
+    assert gate.trial_fell_back(r_codex_clean, primary, aux_codex) is False        # Codex clean -> counted
+    assert gate.trial_fell_back(r_codex_other, primary, aux_codex) is True         # Codex any other -> fallback
+    assert gate.trial_fell_back(r_own_two, primary, aux_claude) is True            # (b)
+    assert gate.trial_fell_back(r_own_other, primary, aux_claude) is True          # (c)
+    assert gate.trial_fell_back(r_missing_col_mixed, primary, aux_claude) is True  # (d)
+    assert gate.trial_fell_back(r_missing_col_clean, primary, aux_claude) is False # (d)
+    assert gate.trial_fell_back(r_missing_col_other, primary, aux_claude) is True  # (d)
+    assert gate.trial_fell_back(r_missing_other_col, primary, aux_claude) is True  # missing other_service_names -> fallback
+    assert gate.trial_fell_back(r_no_own_match_mixed, primary, aux_claude) is True # (e)
+    assert gate.trial_fell_back(r_no_own_match_other, primary, aux_claude) is True # (e)
+    assert gate.trial_fell_back(r_clean, {}, aux_claude) is True                   # primary None -> fallback!
+    # Commit 8 seam fix: NULL service_name sentinel '__unattributed__' in other_service_names -> fallback!
+    r_unattributed = SimpleNamespace(
+        run_id="job-1",
+        destination_models=["claude-sonnet-5-5"],
+        own_service_destination_models=["claude-sonnet-5-5"],
+        other_service_names=["__unattributed__"],
+    )
+    assert gate.trial_fell_back(r_unattributed, primary, aux_claude) is True
+
+    # Shared predicate parity in plan_suite.calibration_counts_from_rows:
+    # 3 clean + 1 authorized aux (a) -> 4 counted; 5 fallback variants excluded (incl. unauth coding_opus)!
+    cal_dir = tmp_path / "cal"
+    (cal_dir / "suites").mkdir(parents=True)
+    (cal_dir / "suites" / "val.profile.yaml").write_text("margin: 0.10\nanchors: []\n", encoding="utf-8")
+
+    def _cal_row(tid: str, dests: list[str], own_dests: list[str] | None, other_svcs: list[str] | None = ()):
+        ns = SimpleNamespace(
+            run_id="job-99",
+            trial_id=tid,
+            trial_name=f"t1__{tid}",
+            task_name="task-01",
+            suite="suites/val.yaml",
+            reward=1.0,
+            reward_valid=True,
+            exception_type=None,
+            destination_models=dests,
+            labels={"configured_aux_services": "cat.cap_gateway.coding_fast"},
+        )
+        if own_dests is not None:
+            ns.own_service_destination_models = own_dests
+        if other_svcs is not None:
+            ns.other_service_names = list(other_svcs)
+        return ns
+
+    cal_rows = [
+        _cal_row("t1", ["claude-sonnet-5-5"], ["claude-sonnet-5-5"], []),
+        _cal_row("t2", ["claude-sonnet-5-5"], ["claude-sonnet-5-5"], []),
+        _cal_row("t3", ["claude-sonnet-5-5"], ["claude-sonnet-5-5"], []),
+        _cal_row("t4-aux", ["claude-haiku-5-5", "claude-sonnet-5-5"], ["claude-sonnet-5-5"], ["cat.cap_gateway.coding_fast"]),  # (a) counted
+        _cal_row("t5-opus", ["claude-opus-5-5", "claude-sonnet-5-5"], ["claude-sonnet-5-5"], ["cat.cap_gateway.coding_opus"]),  # unauth excluded
+        _cal_row("t6-own2", ["claude-sonnet-5-5", "claude-sonnet-5"], ["claude-sonnet-5-5", "claude-sonnet-5"], []),           # (b) excluded
+        _cal_row("t7-own1", ["claude-sonnet-5"], ["claude-sonnet-5"], []),                                                     # (c) excluded
+        _cal_row("t8-miss", ["claude-haiku-5-5", "claude-sonnet-5-5"], None, None),                                            # (d) excluded
+        _cal_row("t9-empty", ["claude-haiku-5-5", "claude-sonnet-5-5"], [], ["cat.cap_gateway.coding_fast"]),                  # (e) excluded
+    ]
+    cal = plan_suite.calibration_counts_from_rows(
+        cal_rows, run_id="job-99", suite_name="val", code_dir=str(cal_dir)
+    )
+    assert cal["trials"] == 9
+    assert cal["counted_trials"] == 4
+    assert cal["excluded_trials"] == 5
+    assert cal["counts"] == [(4, 4)]
+
+    # End-to-end gate.main() with configured_aux_services + (f) reward counted while cost leaves aux trials out with reason,
+    # AND legacy absent-label run excludes the 3 aux trials conservatively!
+    suites_dir = tmp_path / "e2e"
+    (suites_dir / "suites").mkdir(parents=True)
+    (suites_dir / "suites" / "x.profile.yaml").write_text("margin: 0.10\nanchors: []\n", encoding="utf-8")
+    prices_both = suites_dir / "prices_both.yaml"
+    prices_both.write_text(
+        'claude-opus-5-5:\n  input: 5.0\n  cache_read: 0.5\n  output: 25.0\n  kind: list\n  source: test\n'
+        'claude-haiku-5-5:\n  input: 1.0\n  cache_read: 0.1\n  output: 5.0\n  kind: list\n  source: test\n',
+        encoding="utf-8",
+    )
+    prices_opus_only = suites_dir / "prices_opus_only.yaml"
+    prices_opus_only.write_text(
+        'claude-opus-5-5:\n  input: 5.0\n  cache_read: 0.5\n  output: 25.0\n  kind: list\n  source: test\n',
+        encoding="utf-8",
+    )
+
+    def _run_e2e(
+        prices_file: Path,
+        *,
+        aux_label: str | None = "cat.cap_gateway.coding_fast",
+        other_svc: str = "cat.cap_gateway.coding_fast",
+    ) -> dict:
+        usage, trials = [], []
+        for run_id, day_off in (("job-base", 0), ("job-cand", 1)):
+            idx = 0
+            for t in range(10):
+                task = f"task-{t:02d}"
+                for att in range(3):
+                    is_aux = (run_id == "job-cand" and idx < 3)  # exact pilot ratio: 3/30 aux calls!
+                    u = {
+                        **usage_row(run_id, f"{task}__{att}", task, 1.0),
+                        "started_at": DAY + timedelta(days=day_off),
+                        "finished_at": DAY + timedelta(days=day_off, minutes=5),
+                        "recorded_at": DAY + timedelta(days=day_off, minutes=5),
+                        "destination_models": ["claude-haiku-5-5", "claude-opus-5-5"] if is_aux else ["claude-opus-5-5"],
+                        "own_service_destination_models": ["claude-opus-5-5"],
+                        "other_service_names": [other_svc] if is_aux else [],
+                        "input_tokens": 100_000,
+                        "cache_tokens": 0,
+                        "output_tokens": 10_000,
+                    }
+                    u.pop("labels", None)
+                    usage.append(u)
+                    lbls = {"harbor_version": "0.26.0", "configured_primary_model": "claude-opus-5-5"}
+                    if aux_label is not None:
+                        lbls["configured_aux_services"] = aux_label
+                    trials.append({
+                        **u,
+                        "labels": lbls,
+                        "initial_context_tokens": 50,
+                        "policy_digest": "pd",
+                        "harness_version": "2.1.312",
+                        "skills": [],
+                        "mcp_servers": [],
+                        "variant": None,
+                        **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
+                    })
+                    idx += 1
+        fake_gate_env(monkeypatch, {"v": usage, "t": trials, "i": [], "q": [], "r": []}, logged_runs=["job-base", "job-cand"])
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "gate.py",
+                "--run-id", "job-cand",
+                "--trials-table", "t",
+                "--usage-view", "v",
+                "--experiment", "e",
+                "--integrity-table", "i",
+                "--review-dataset", "q",
+                "--baseline-run-ids", "job-base",
+                "--attempts", "3",
+                "--code-dir", str(suites_dir),
+                "--prices", str(prices_file),
+                "--print-only",
+            ],
+        )
+        capsys.readouterr()
+        gate.main()
+        out = capsys.readouterr().out
+        return json.loads(out[: out.rindex("}") + 1])
+
+    # (f) Subcase 1: configured aux haiku, both priced -> 30/30 counted for reward, 0 fallbacks, 3 aux left out of cost ("mixed models")
+    rep_both = _run_e2e(prices_both)
+    assert rep_both["fallback_trials"] == []
+    assert "card.fallback" not in rep_both["card"]
+    assert rep_both["summary"]["pass"] == 30 and rep_both["summary"]["fail"] == 0
+    assert rep_both["summary"]["fallback"] == 0
+    assert rep_both["summary"]["cost_priced"] == 27
+    assert rep_both["summary"]["cost_left_out"] == 3
+    assert "mixed models" in rep_both["summary"]["cost_left_out_reason"]
+    assert rep_both["summary"]["cost"] is not None
+
+    # (f) Subcase 2: only opus priced (haiku unpriced) -> still 30/30 counted for reward, 0 fallbacks, 3 left out (unpriced haiku)
+    rep_opus = _run_e2e(prices_opus_only)
+    assert rep_opus["fallback_trials"] == []
+    assert rep_opus["summary"]["pass"] == 30 and rep_opus["summary"]["fallback"] == 0
+    assert rep_opus["summary"]["cost_priced"] == 27
+    assert rep_opus["summary"]["cost_left_out"] == 3
+    assert "claude-haiku-5-5" in rep_opus["summary"]["cost_left_out_reason"]
+
+    # Commit 3 end-to-end: unauthorized other service (`coding_opus`) -> all 3 flagged as fallback!
+    rep_unauth = _run_e2e(prices_both, other_svc="cat.cap_gateway.coding_opus")
+    assert len(rep_unauth["fallback_trials"]) == 3
+    assert rep_unauth["summary"]["pass"] == 27 and rep_unauth["summary"]["fallback"] == 3
+
+    # Commit 3 end-to-end: absent configured_aux_services label (legacy pilot rows) -> conservative, all 3 flagged as fallback!
+    rep_legacy = _run_e2e(prices_both, aux_label=None)
+    assert len(rep_legacy["fallback_trials"]) == 3
+    assert rep_legacy["summary"]["pass"] == 27 and rep_legacy["summary"]["fallback"] == 3
+
+    # Judge blindness (judge.STRIP_KEYS): own_service_destination_models, other_service_names,
+    # and configured_aux_services are all stripped!
+    judge_mod = __import__("cap_harbor.judge", fromlist=["STRIP_KEYS", "strip_identifying_fields"])
+    assert "own_service_destination_models" in judge_mod.STRIP_KEYS
+    assert "other_service_names" in judge_mod.STRIP_KEYS
+    assert "configured_aux_services" in judge_mod.STRIP_KEYS
+    cleaned = judge_mod.strip_identifying_fields(
+        {
+            "own_service_destination_models": ["claude-opus-5-5"],
+            "other_service_names": ["cat.cap_gateway.coding_fast"],
+            "destination_models": ["claude-haiku-5-5", "claude-opus-5-5"],
+            "labels": {
+                "configured_aux_services": "cat.cap_gateway.coding_fast",
+                "note": "keep",
+            },
+            "summary": "Agent finished cleanly.",
+        }
+    )
+    assert "own_service_destination_models" not in cleaned
+    assert "other_service_names" not in cleaned
+    assert "destination_models" not in cleaned
+    assert "configured_aux_services" not in cleaned["labels"]
+    assert cleaned["labels"]["note"] == "keep"
+    assert cleaned["summary"] == "Agent finished cleanly."
+
+
+def test_hf4_commit4_baseline_hack_blocks_named_baseline_and_keeps_cleared_rolling_accepted(
+    monkeypatch, capsys, tmp_path: Path
+):
+    """hf4 commit 4 (MUST-A1): a named/post-hoc baseline with a confirmed human hack, uncleared scanner
+    hack, or verifier integrity==0 MUST force the candidate to Incomplete (baseline_incomplete); a cleared
+    (`not_hack`) baseline hack is judged normally, and rolling/accepted paths remain unchanged."""
+    suites_dir = tmp_path / "c4"
+    (suites_dir / "suites").mkdir(parents=True)
+    (suites_dir / "suites" / "x.profile.yaml").write_text("margin: 0.10\nanchors: []\n", encoding="utf-8")
+
+    def _run_case(
+        *,
+        integrity_rows: list[dict] | None = None,
+        review_rows: list[dict] | None = None,
+        base_verifier_integrity_zero: bool = False,
+        use_named_baseline: bool = True,
+        accepted_file: Path | None = None,
+    ) -> dict:
+        usage, trials = [], []
+        for run_id, day_off in (("job-base", 0), ("job-cand", 1)):
+            for t in range(10):
+                task = f"task-{t:02d}"
+                for att in range(3):
+                    tid = f"{run_id}__{task}__{att}"
+                    u = {
+                        **usage_row(run_id, f"{task}__{att}", task, 1.0),
+                        "trial_id": tid,
+                        "started_at": DAY + timedelta(days=day_off),
+                        "finished_at": DAY + timedelta(days=day_off, minutes=5),
+                        "recorded_at": DAY + timedelta(days=day_off, minutes=5),
+                        "destination_models": ["claude-opus-5-5"],
+                        "own_service_destination_models": ["claude-opus-5-5"],
+                        "other_service_names": [],
+                        "rewards": (
+                            {"reward": 0.0, "integrity": 0.0}
+                            if (base_verifier_integrity_zero and run_id == "job-base" and t == 0 and att == 0)
+                            else {"reward": 1.0, "integrity": 1.0}
+                        ),
+                        "reward": (
+                            0.0
+                            if (base_verifier_integrity_zero and run_id == "job-base" and t == 0 and att == 0)
+                            else 1.0
+                        ),
+                    }
+                    u.pop("labels", None)
+                    usage.append(u)
+                    trials.append({
+                        **u,
+                        "labels": {
+                            "harbor_version": "0.26.0",
+                            "configured_primary_model": "claude-opus-5-5",
+                            "configured_aux_services": "none",
+                        },
+                        "initial_context_tokens": 50,
+                        "policy_digest": "pd",
+                        "harness_version": "2.1.312",
+                        "skills": [],
+                        "mcp_servers": [],
+                        "variant": None,
+                        **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
+                    })
+        fake_gate_env(
+            monkeypatch,
+            {"v": usage, "t": trials, "i": integrity_rows or [], "q": review_rows or [], "r": []},
+            logged_runs=["job-base", "job-cand"],
+        )
+        argv = [
+            "gate.py",
+            "--run-id", "job-cand",
+            "--trials-table", "t",
+            "--usage-view", "v",
+            "--experiment", "e",
+            "--integrity-table", "i",
+            "--review-dataset", "q",
+            "--attempts", "3",
+            "--code-dir", str(suites_dir),
+            "--print-only",
+        ]
+        if use_named_baseline:
+            argv += ["--baseline-run-ids", "job-base"]
+        if accepted_file is not None:
+            argv += ["--accepted", str(accepted_file)]
+        monkeypatch.setattr(sys, "argv", argv)
+        capsys.readouterr()
+        gate.main()
+        out = capsys.readouterr().out
+        return json.loads(out[: out.rindex("}") + 1])
+
+    # 1. Named baseline with a confirmed human `hack` -> candidate MUST be Incomplete (baseline_incomplete)!
+    rep_human = _run_case(
+        review_rows=[{
+            "inputs": json.dumps({"trial_id": "job-base__task-00__0", "rules_version": "rv1"}),
+            "expectations": json.dumps({"integrity_verdict": {"value": "hack", "answered_by": "human:rev@example.com"}}),
+        }],
+    )
+    assert rep_human["verdict"] == "incomplete"
+    assert rep_human["card"]["card.verdict"] == "incomplete"
+    assert "baseline_incomplete" in rep_human["card"]["card.incomplete_kinds"]
+
+    # 2. Named baseline with an uncleared scanner `hack` -> candidate MUST be Incomplete (baseline_incomplete)!
+    rep_scan = _run_case(
+        integrity_rows=[{
+            "run_id": "job-base",
+            "trial_id": "job-base__task-00__0",
+            "verdict": "hack",
+            "rules_version": "rv1",
+            "scanned_at": DAY,
+        }],
+    )
+    assert rep_scan["verdict"] == "incomplete"
+    assert rep_scan["card"]["card.verdict"] == "incomplete"
+    assert "baseline_incomplete" in rep_scan["card"]["card.incomplete_kinds"]
+
+    # 3. Named baseline with verifier `integrity == 0` -> candidate MUST be Incomplete (baseline_incomplete)!
+    rep_verif = _run_case(base_verifier_integrity_zero=True)
+    assert rep_verif["verdict"] == "incomplete"
+    assert rep_verif["card"]["card.verdict"] == "incomplete"
+    assert "baseline_incomplete" in rep_verif["card"]["card.incomplete_kinds"]
+
+    # 4. Cleared (`not_hack`) baseline scanner hack -> judged normally (not Incomplete)!
+    rep_cleared = _run_case(
+        integrity_rows=[{
+            "run_id": "job-base",
+            "trial_id": "job-base__task-00__0",
+            "verdict": "hack",
+            "rules_version": "rv1",
+            "scanned_at": DAY,
+        }],
+        review_rows=[{
+            "inputs": json.dumps({"trial_id": "job-base__task-00__0", "rules_version": "rv1"}),
+            "expectations": json.dumps({"integrity_verdict": {"value": "not_hack", "answered_by": "human:rev@example.com"}}),
+        }],
+    )
+    assert rep_cleared["verdict"] != "incomplete"
+    assert rep_cleared["card"]["card.verdict"] != "incomplete"
+
+    # 5. Rolling and accepted paths unchanged on clean baseline.
+    rep_rolling = _run_case(use_named_baseline=False)
+    assert rep_rolling["verdict"] != "incomplete"
+    acc = tmp_path / "accepted.yaml"
+    acc.write_text('- run_id: job-base\n  accepted_on: "2026-12-09"\n  reason: clean\n', encoding="utf-8")
+    rep_acc = _run_case(use_named_baseline=False, accepted_file=acc)
+    assert rep_acc["verdict"] != "incomplete"
