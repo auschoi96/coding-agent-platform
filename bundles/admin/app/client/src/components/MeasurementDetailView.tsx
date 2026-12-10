@@ -43,6 +43,7 @@ import {
   type Tone,
 } from '@/lib/format';
 import { resolveIncompleteReason } from '@/lib/verdict-reasons';
+import { parseCostBasis } from '@/lib/cost-basis';
 import { formatMetricCiSummary, metricToneClass, type GateMetricCiRow } from '@/lib/metric-cis';
 import { formatPassingPendingIntegrityNote } from '@/lib/evals-study';
 import type { ChecksMatrixArmInput } from '@/lib/checks-matrix';
@@ -114,6 +115,11 @@ export interface MeasurementDetailRow {
   card_total_tokens_per_trial?: string | null;
   card_tool_calls_per_trial?: string | null;
   card_task_movement?: string | null;
+  card_cost_basis?: string | null;
+  card_cost_priced?: string | null;
+  card_cost_left_out?: string | null;
+  card_cost_left_out_reason?: string | null;
+  card_price_list_version?: string | null;
   card_faithfulness?: string | null;
   card_comparison?: string | null;
   card_arm?: string | null;
@@ -523,6 +529,7 @@ export function MeasurementDetailView({
     (n(latency?.tool_calls_sum) ?? 0) > 0 ||
     Boolean(row.card_total_tokens_per_trial) ||
     Boolean(row.card_tool_calls_per_trial);
+  const candCostBasis = parseCostBasis(row);
   const whatElse = hasR1ExtendedTelemetry
     ? buildWhatElseChangedSections({
         refLabel: refArmLabel,
@@ -540,6 +547,8 @@ export function MeasurementDetailView({
         candCardToolCalls: row.card_tool_calls_per_trial,
         refCostPerPass: referenceRow?.est_list_cost_per_success,
         candCostPerPass: row.est_list_cost_per_success,
+        refCostBasis: referenceRow,
+        candCostBasis: row,
       })
     : null;
   const reliabilityInfo = buildReliabilityIntegritySentence({
@@ -874,7 +883,9 @@ export function MeasurementDetailView({
           comparison={
             suppressEffect
               ? (suppressedEffectText ?? undefined)
-              : `Est. list cost / pass: ${costPerPass(row.est_list_cost_per_success)}`
+              : candCostBasis.summary && row.est_list_cost_per_success !== null
+                ? `Cost / pass: ${costPerPass(row.est_list_cost_per_success)} (${candCostBasis.summary})`
+                : `Est. list cost / pass: ${costPerPass(row.est_list_cost_per_success)}`
           }
         />
       </KitStatStrip>
@@ -1017,11 +1028,17 @@ export function MeasurementDetailView({
                 {latency ? `${durationSec(latency.p50_sec)} / ${durationSec(latency.p95_sec)}` : '—'}
               </span>
             </span>
-            <span title={suppressEffect ? (suppressedEffectText ?? undefined) : undefined}>
-              List cost / solved task:{' '}
+            <span
+              data-testid="measurement-detail-cost-basis"
+              title={suppressEffect ? (suppressedEffectText ?? undefined) : (candCostBasis.tooltip ?? undefined)}
+            >
+              {candCostBasis.kind === 'legacy' ? 'List cost / solved task: ' : 'Cost / solved task: '}
               <span className="font-mono text-foreground">
                 {suppressEffect ? '—' : costPerPass(row.est_list_cost_per_success)}
               </span>
+              {!suppressEffect && row.est_list_cost_per_success !== null && candCostBasis.summary && (
+                <span className="ml-1 text-muted-foreground">({candCostBasis.summary})</span>
+              )}
             </span>
           </div>
         </div>

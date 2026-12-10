@@ -8,6 +8,7 @@
 // - Formatting the single reliability/integrity summary sentence.
 
 import { count, durationSec, n, pct } from '@/lib/format';
+import { parseCostBasis, type CostBasisInput } from '@/lib/cost-basis';
 import { meetsPerSuccessRatioFloor } from '@/lib/evals-study';
 import { parseReviewProvenance } from '@/lib/wp38-display';
 
@@ -70,10 +71,13 @@ export interface WhatElseRow {
   key: string;
   label: string;
   subtitle?: string;
+  subtitleTitle?: string;
   refDisplay: string;
   refSub?: string;
+  refTitle?: string;
   candDisplay: string;
   candSub?: string;
+  candTitle?: string;
   /** Always neutral ("no interval yet", "No change. Every trial passed in both arms.", or R5 floor notice). Never a verdict or color. */
   note: string;
 }
@@ -276,6 +280,8 @@ export function buildWhatElseChangedSections(input: {
   candCardToolCalls?: string | null;
   refCostPerPass?: number | null;
   candCostPerPass?: number | null;
+  refCostBasis?: CostBasisInput | null;
+  candCostBasis?: CostBasisInput | null;
 }): {
   checks: WhatElseRow[];
   efficiency: WhatElseRow[];
@@ -432,14 +438,28 @@ export function buildWhatElseChangedSections(input: {
     return `$${x.toFixed(2)}`;
   };
   if (n(input.refCostPerPass) !== null || n(input.candCostPerPass) !== null) {
+    const refBasis = parseCostBasis(input.refCostBasis);
+    const candBasis = parseCostBasis(input.candCostBasis);
+    const joinSub = (passes: number | null, basis: ReturnType<typeof parseCostBasis>): string | undefined => {
+      const parts: string[] = [];
+      if (passes !== null) parts.push(`${Math.round(passes)} ${passes === 1 ? 'pass' : 'passes'}`);
+      if (basis.coverageLabel) parts.push(basis.coverageLabel);
+      else if (basis.basisLabel && basis.basisLabel !== candBasis.basisLabel) parts.push(basis.basisLabel);
+      return parts.length > 0 ? parts.join(' · ') : undefined;
+    };
+    const activeBasis = candBasis.basisLabel ?? refBasis.basisLabel;
+    const basisSubtitle = activeBasis ?? 'Shown as Unknown when unpriced';
     efficiency.push({
       key: 'cost-per-pass',
       label: 'Cost per passing trial',
-      subtitle: 'Shown as Unknown when unpriced',
+      subtitle: basisSubtitle,
+      subtitleTitle: candBasis.tooltip ?? refBasis.tooltip ?? undefined,
       refDisplay: fmtCost(input.refCostPerPass),
-      refSub: refPasses !== null ? `${Math.round(refPasses)} ${refPasses === 1 ? 'pass' : 'passes'}` : undefined,
+      refSub: joinSub(refPasses, refBasis),
+      refTitle: refBasis.tooltip ?? undefined,
       candDisplay: fmtCost(input.candCostPerPass),
-      candSub: candPasses !== null ? `${Math.round(candPasses)} ${candPasses === 1 ? 'pass' : 'passes'}` : undefined,
+      candSub: joinSub(candPasses, candBasis),
+      candTitle: candBasis.tooltip ?? undefined,
       note: formatPerSuccessFloorNote({
         refLabel,
         candLabel,

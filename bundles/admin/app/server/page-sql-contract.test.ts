@@ -1435,6 +1435,10 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.broken',
       'card.broken_kinds',
       'card.comparison',
+      'card.cost_basis',
+      'card.cost_left_out',
+      'card.cost_left_out_reason',
+      'card.cost_priced',
       'card.costs_more',
       'card.cross_time_caveat',
       'card.faithfulness',
@@ -1456,6 +1460,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.plan_check',
       'card.planned_power',
       'card.pre_registered_claim',
+      'card.price_list_version',
       'card.process',
       'card.review_provenance',
       'card.sample_draws',
@@ -1479,7 +1484,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     ] as const;
 
     const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(47);
+    expect(allowedKeys.size).toBe(52);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)
@@ -1930,6 +1935,32 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       /COALESCE\s*\(\s*try_element_at\s*\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0/i
     );
     expect(taskRatesSql).not.toMatch(/prompt|trajectory|tool_calls/i);
+
+    const gateSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'gate_results.obo.sql'), 'utf8'));
+    for (const [labelKey, alias] of [
+      ['card.cost_basis', 'card_cost_basis'],
+      ['card.cost_priced', 'card_cost_priced'],
+      ['card.cost_left_out', 'card_cost_left_out'],
+      ['card.cost_left_out_reason', 'card_cost_left_out_reason'],
+      ['card.price_list_version', 'card_price_list_version'],
+    ] as const) {
+      expect(gateSql).toContain(`try_element_at(labels, '${labelKey}') AS ${alias}`);
+    }
+    const gateAnalyticsDts = fs.readFileSync(
+      path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'),
+      'utf8'
+    );
+    const gateBlock = gateAnalyticsDts.match(/gate_results:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(gateBlock, 'Missing gate_results in analytics.d.ts').not.toBeNull();
+    for (const col of [
+      'card_cost_basis',
+      'card_cost_priced',
+      'card_cost_left_out',
+      'card_cost_left_out_reason',
+      'card_price_list_version',
+    ]) {
+      expect(gateBlock![1]).toMatch(new RegExp(`\\b${col}:\\s*string\\s*\\|\\s*null;`));
+    }
 
     const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
     const trMatch = analyticsDts.match(/eval_run_task_rates:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);

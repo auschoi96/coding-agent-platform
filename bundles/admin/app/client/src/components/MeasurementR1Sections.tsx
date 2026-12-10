@@ -163,15 +163,19 @@ export function WhatElseChangedCard({
           <TableRow key={row.key} data-testid={`r1-measure-${row.key}`}>
             <TableCell className="px-4 py-2.5 align-top">
               <div className="text-xs font-medium text-foreground">{escapeInvisibleChars(row.label)}</div>
-              {row.subtitle && <div className="text-[11px] text-muted-foreground">{row.subtitle}</div>}
+              {row.subtitle && (
+                <div className="text-[11px] text-muted-foreground" title={row.subtitleTitle}>
+                  {row.subtitle}
+                </div>
+              )}
             </TableCell>
             {hasTwoArms && (
-              <TableCell className="px-3 py-2.5 align-top font-mono text-xs tabular-nums">
+              <TableCell className="px-3 py-2.5 align-top font-mono text-xs tabular-nums" title={row.refTitle}>
                 <div className="text-foreground">{row.refDisplay}</div>
                 {row.refSub && <div className="text-[11px] font-sans text-muted-foreground">{row.refSub}</div>}
               </TableCell>
             )}
-            <TableCell className="px-3 py-2.5 align-top font-mono text-xs tabular-nums">
+            <TableCell className="px-3 py-2.5 align-top font-mono text-xs tabular-nums" title={row.candTitle}>
               <div className="text-foreground">{row.candDisplay}</div>
               {row.candSub && <div className="text-[11px] font-sans text-muted-foreground">{row.candSub}</div>}
             </TableCell>

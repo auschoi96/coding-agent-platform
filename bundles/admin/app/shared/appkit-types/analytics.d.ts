@@ -538,6 +538,16 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_task_movement: string | null;
           /** @sqlType STRING */
+          card_cost_basis: string | null;
+          /** @sqlType STRING */
+          card_cost_priced: string | null;
+          /** @sqlType STRING */
+          card_cost_left_out: string | null;
+          /** @sqlType STRING */
+          card_cost_left_out_reason: string | null;
+          /** @sqlType STRING */
+          card_price_list_version: string | null;
+          /** @sqlType STRING */
           pass_at_1_basis: string | null;
         }>;
       };

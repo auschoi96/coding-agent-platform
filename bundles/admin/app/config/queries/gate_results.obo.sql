@@ -39,6 +39,11 @@ SELECT run_id, mlflow_run_id, harness, model, variant, suite, trigger, verdict, 
   try_element_at(labels, 'card.total_tokens_per_trial') AS card_total_tokens_per_trial,
   try_element_at(labels, 'card.tool_calls_per_trial') AS card_tool_calls_per_trial,
   try_element_at(labels, 'card.task_movement') AS card_task_movement,
+  try_element_at(labels, 'card.cost_basis') AS card_cost_basis,
+  try_element_at(labels, 'card.cost_priced') AS card_cost_priced,
+  try_element_at(labels, 'card.cost_left_out') AS card_cost_left_out,
+  try_element_at(labels, 'card.cost_left_out_reason') AS card_cost_left_out_reason,
+  try_element_at(labels, 'card.price_list_version') AS card_price_list_version,
   CASE
     WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted'
     WHEN get_json_object(work_types, '$._weighted.pass_at_1_basis') = 'unweighted' THEN 'unweighted'
