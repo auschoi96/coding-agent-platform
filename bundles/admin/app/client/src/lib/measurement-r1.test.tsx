@@ -21,12 +21,14 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   TableRow: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => <tr {...rest}>{children}</tr>,
 }));
 
+import { MemoryRouter } from 'react-router';
 import {
   PassHatKAndMovementStrip,
   StudyRunSwitcher,
   TasksDifferentResultCard,
   WhatElseChangedCard,
 } from '@/components/MeasurementR1Sections';
+import { MeasurementDetailView } from '@/components/MeasurementDetailView';
 import {
   buildReliabilityIntegritySentence,
   buildWhatElseChangedSections,
@@ -258,5 +260,66 @@ describe('Fable R1 Measurement Detail (pass^k, task movement, What else changed,
     expect(diffHtml).toContain('Show all 4 tasks');
     expect(diffHtml).toContain('Compare traces');
     expect(diffHtml.indexOf('task-alpha')).toBeLessThan(diffHtml.indexOf('task-gamma'));
+  });
+
+  it('hides Costs more badge and note on Incomplete in MeasurementDetailView, preserves §10 Source & SwrBadge footer, and withholds No-change note on Incomplete leads', () => {
+    const withheldSections = buildWhatElseChangedSections({
+      refLabel: 'raw model',
+      candLabel: 'with skill',
+      comparisonWithheld: true,
+      refMetrics: [{ metric_name: 'check_a', avg_score: 1.0, trial_count: 20 }],
+      candMetrics: [{ metric_name: 'check_a', avg_score: 1.0, trial_count: 20 }],
+      refTelemetry: null,
+      candTelemetry: null,
+      refPassHatK: null,
+      candPassHatK: null,
+    });
+    expect(withheldSections.checks[0].note).toBe('Descriptive only; comparison withheld.');
+    expect(withheldSections.checks[0].note).not.toContain('No change');
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={{
+            run_id: 'job-detail-inc',
+            harness: 'claude-code',
+            model: 'cat.cap_models.coding_sonnet',
+            variant: 'skill',
+            suite: 'suites/value.yaml',
+            trigger: 'manual',
+            verdict: 'incomplete',
+            reasons: ['awaiting integrity review'],
+            mde: null,
+            pass_at_1: 0.7,
+            baseline_pass_at_1: 0.2,
+            delta: 0.5,
+            ci_low: 0.2,
+            ci_high: 0.8,
+            tasks: 10,
+            valid_trials: 40,
+            excluded_trials: 0,
+            est_list_cost_per_success: null,
+            gated_at: '2026-12-10T08:00:00Z',
+            card_verdict: 'incomplete',
+            card_better: null,
+            card_costs_more: 'costs more: +32% input tokens',
+            card_margin: null,
+            card_incomplete_kinds: 'awaiting_integrity_review',
+          }}
+          asOf="3m ago"
+          refreshing
+          promotable={false}
+          canMeasureAgain={false}
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(html).not.toContain('Costs more');
+    expect(html).not.toContain('+32% input tokens');
+    expect(html).toContain('data-testid="measurement-detail-source-footer"');
+    expect(html).toContain('Source: cap_evals.harbor_gate_results, cap_evals.harbor_trials');
+    expect(html).toContain('3m ago');
   });
 });

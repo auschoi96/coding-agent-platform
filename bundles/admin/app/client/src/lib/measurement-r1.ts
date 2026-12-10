@@ -301,7 +301,7 @@ export function buildWhatElseChangedSections(input: {
       refSub: rm ? `n=${rm.trial_count}` : undefined,
       candDisplay: cm ? pct(cm.avg_score) : '—',
       candSub: cm ? `n=${cm.trial_count}` : undefined,
-      note: bothPerfect ? 'No change. Every trial passed in both arms.' : noIntervalNote,
+      note: !comparisonWithheld && bothPerfect ? 'No change. Every trial passed in both arms.' : noIntervalNote,
     };
   });
 

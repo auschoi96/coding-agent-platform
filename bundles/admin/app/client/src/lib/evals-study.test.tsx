@@ -15,6 +15,9 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   Card: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => <div {...rest}>{children}</div>,
   CardContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   CardDescription: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CardFooter: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
+    <div {...rest}>{children}</div>
+  ),
   CardHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   CardTitle: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => <h3 {...rest}>{children}</h3>,
   Empty: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -415,5 +418,191 @@ describe('Kit §9.4 Evals studies, 5-case headline, Austin R3 descriptive facts 
     expect(meetsPerSuccessRatioFloor({ refPasses: 12, refPassingTasks: 4, candPasses: 25, candPassingTasks: 8 })).toBe(
       false
     );
+  });
+
+  it('restores §10 Source & SwrBadge freshness on LatestStudyCard and AllMeasurementsList, hides Costs more on Incomplete, skips suppressed/withheld arms in computeChecksSummary, and avoids single-arm duplicate/0-differ copy', () => {
+    const incWithCost = makeGateRow({
+      run_id: 'job-cost-inc',
+      card_comparison: 'cmp-cost',
+      card_arm: 'candidate',
+      variant: 'skill',
+      verdict: 'incomplete',
+      card_verdict: 'incomplete',
+      card_incomplete_kinds: 'awaiting_integrity_review',
+      card_costs_more: 'costs more: +32% input tokens',
+    });
+    const refWithCost = makeGateRow({
+      run_id: 'job-cost-ref',
+      card_comparison: 'cmp-cost',
+      card_arm: 'current',
+      variant: 'raw',
+      verdict: 'no_baseline',
+      card_verdict: 'incomplete',
+      card_incomplete_kinds: 'no_baseline',
+    });
+    const costStudies = buildEvalStudies([refWithCost, incWithCost], {
+      metricsByRun: new Map([
+        ['job-cost-ref', [{ metric_name: 'check_x', avg_score: 0.2, trial_count: 20 }]],
+        ['job-cost-inc', [{ metric_name: 'check_x', avg_score: 0.9, trial_count: 20 }]],
+      ]),
+    });
+
+    // Incomplete candidate arm is skipped from differingChecks!
+    expect(costStudies[0].measurements[0].checksSummary).toEqual({ totalChecks: 1, differingChecks: 0 });
+
+    const latestHtml = renderToStaticMarkup(
+      <LatestStudyCard study={costStudies[0]} asOf="2m ago" refreshing onOpenRun={vi.fn()} />
+    );
+    expect(latestHtml).toContain('data-testid="latest-study-source-footer"');
+    expect(latestHtml).toContain('Source: cap_evals.harbor_gate_results (latest study; advisory)');
+    expect(latestHtml).toContain('2m ago');
+    expect(latestHtml).not.toContain('Costs more');
+    expect(latestHtml).not.toContain('+32% input tokens');
+
+    const listHtml = renderToStaticMarkup(
+      <AllMeasurementsList
+        studies={costStudies}
+        totalRunCount={2}
+        filter="all"
+        onFilterChange={vi.fn()}
+        resolveMlflowRunHref={() => undefined}
+        asOf="2m ago"
+        refreshing
+        onOpenRun={vi.fn()}
+        onOpenChecks={vi.fn()}
+        onPromoteRun={vi.fn()}
+        isPromotable={() => false}
+      />
+    );
+    expect(listHtml).toContain('data-testid="all-measurements-source-footer"');
+    expect(listHtml).toContain('Source: cap_evals.harbor_gate_results (latest row per run)');
+    expect(listHtml).toContain('2m ago');
+    const listBody = listHtml.slice(listHtml.indexOf('<tbody>'));
+    expect(listBody).not.toContain('Costs more');
+    expect(listBody).not.toContain('+32% input tokens');
+
+    // Valid (non-Incomplete) comparison with card_costs_more DOES still show Costs more.
+    const validWithCost = buildEvalStudies([
+      makeGateRow({
+        run_id: 'job-cost-ok',
+        verdict: 'safe',
+        card_verdict: 'safe',
+        card_better: 'false',
+        card_costs_more: 'costs more: +32% input tokens',
+      }),
+    ]);
+    const validHtml = renderToStaticMarkup(
+      <AllMeasurementsList
+        studies={validWithCost}
+        totalRunCount={1}
+        filter="all"
+        onFilterChange={vi.fn()}
+        resolveMlflowRunHref={() => undefined}
+        onOpenRun={vi.fn()}
+        onOpenChecks={vi.fn()}
+        onPromoteRun={vi.fn()}
+        isPromotable={() => false}
+      />
+    );
+    expect(validHtml).toContain('Costs more');
+    expect(validHtml).toContain('+32% input tokens');
+
+    // Untrusted MCP replay arms (descriptiveSuppressed) are skipped completely in computeChecksSummary.
+    const mcpReplayStudies = buildEvalStudies(
+      [
+        makeGateRow({
+          run_id: 'job-mcp-ref',
+          card_comparison: 'cmp-mcp',
+          card_arm: 'current',
+          verdict: 'incomplete',
+          card_verdict: 'incomplete',
+          card_incomplete_kinds: 'mcp_replay_divergent',
+        }),
+        makeGateRow({
+          run_id: 'job-mcp-cand',
+          card_comparison: 'cmp-mcp',
+          card_arm: 'candidate',
+          verdict: 'incomplete',
+          card_verdict: 'incomplete',
+          card_incomplete_kinds: 'mcp_replay_divergent',
+        }),
+      ],
+      {
+        metricsByRun: new Map([
+          ['job-mcp-ref', [{ metric_name: 'check_a', avg_score: 0.1, trial_count: 10 }]],
+          ['job-mcp-cand', [{ metric_name: 'check_a', avg_score: 0.9, trial_count: 10 }]],
+        ]),
+      }
+    );
+    expect(mcpReplayStudies[0].measurements[0].checksSummary).toEqual({ totalChecks: 0, differingChecks: 0 });
+
+    // 3-arm study where candA matches ref and candB is Incomplete with a differing metric: candB is skipped!
+    const threeArmStudies = buildEvalStudies(
+      [
+        makeGateRow({
+          run_id: 'job-3a-ref',
+          card_comparison: 'cmp-3a',
+          card_arm: 'current',
+          verdict: 'no_baseline',
+          card_verdict: 'incomplete',
+        }),
+        makeGateRow({
+          run_id: 'job-3a-ok',
+          card_comparison: 'cmp-3a',
+          card_arm: 'cand-a',
+          verdict: 'safe',
+          card_verdict: 'safe',
+          card_better: 'false',
+        }),
+        makeGateRow({
+          run_id: 'job-3a-inc',
+          card_comparison: 'cmp-3a',
+          card_arm: 'cand-b',
+          verdict: 'incomplete',
+          card_verdict: 'incomplete',
+          card_incomplete_kinds: 'trial_gap',
+        }),
+      ],
+      {
+        metricsByRun: new Map([
+          ['job-3a-ref', [{ metric_name: 'check_a', avg_score: 0.5, trial_count: 20 }]],
+          ['job-3a-ok', [{ metric_name: 'check_a', avg_score: 0.5, trial_count: 20 }]],
+          ['job-3a-inc', [{ metric_name: 'check_a', avg_score: 0.95, trial_count: 20 }]],
+        ]),
+      }
+    );
+    expect(threeArmStudies[0].measurements[0].checksSummary).toEqual({ totalChecks: 1, differingChecks: 0 });
+
+    // Single-arm valid run with 2 metrics: count shown ONCE (no duplicate) and NEVER "0 differ between the arms".
+    const soloStudies = buildEvalStudies(
+      [makeGateRow({ run_id: 'job-solo-checks', verdict: 'improvement', card_verdict: 'safe', card_better: 'true' })],
+      {
+        metricsByRun: new Map([
+          [
+            'job-solo-checks',
+            [
+              { metric_name: 'check_1', avg_score: 0.8, trial_count: 20 },
+              { metric_name: 'check_2', avg_score: 0.9, trial_count: 20 },
+            ],
+          ],
+        ]),
+      }
+    );
+    const soloHtml = renderToStaticMarkup(
+      <AllMeasurementsList
+        studies={soloStudies}
+        totalRunCount={1}
+        filter="all"
+        onFilterChange={vi.fn()}
+        resolveMlflowRunHref={() => undefined}
+        onOpenRun={vi.fn()}
+        onOpenChecks={vi.fn()}
+        onPromoteRun={vi.fn()}
+        isPromotable={() => false}
+      />
+    );
+    expect(soloHtml.match(/2 checks, report-only/g)?.length).toBe(1);
+    expect(soloHtml).not.toContain('differ between the arms');
+    expect(soloHtml).not.toContain('differs between the arms');
   });
 });

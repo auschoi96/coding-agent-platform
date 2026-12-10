@@ -832,6 +832,8 @@ export function EvalsPage() {
               runTaskRates={taskRatesByRun.get(selectedRunRow.run_id) ?? []}
               referenceTaskRates={referenceArm ? (taskRatesByRun.get(referenceArm.run_id) ?? []) : []}
               passingPendingIntegrityCount={passingPendingByRun.get(selectedRunRow.run_id) ?? null}
+              asOf={gate.asOf}
+              refreshing={gate.refreshing}
               promotable={
                 isPromotableRun(selectedRunRow.run_id, gateVerdict(selectedRunRow).rung, selectedRunRow.variant) &&
                 (!selectedRunGroup || selectedRunGroup.canApprove)
@@ -973,6 +975,8 @@ export function EvalsPage() {
               study={latestStudy}
               pendingReviewCount={reviewQueueSummary.created ? Number(reviewQueueSummary.row?.pending ?? 0) : 0}
               reviewQueuesHref={reviewQueuesHref}
+              asOf={gate.asOf}
+              refreshing={gate.refreshing}
               onOpenRun={openRunDetail}
               onPromoteRun={openPromoteDrawer}
               isPromotable={(r, rung) => isPromotableRun(r.run_id, rung, r.variant)}
@@ -998,6 +1002,8 @@ export function EvalsPage() {
                   return p ? workspaceLink(kit, p) : undefined;
                 }}
                 metricsByRun={metricsByRun}
+                asOf={gate.asOf}
+                refreshing={gate.refreshing}
                 onOpenRun={openRunDetail}
                 onOpenChecks={openRunChecks}
                 onPromoteRun={openPromoteDrawer}

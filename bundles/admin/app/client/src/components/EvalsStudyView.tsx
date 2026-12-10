@@ -10,6 +10,7 @@ import {
   Button,
   Card,
   CardContent,
+  CardFooter,
   CardHeader,
   CardTitle,
   Table,
@@ -31,7 +32,7 @@ import {
   IntegrityReviewIncompleteCallout,
   ReviewProvenancePill,
 } from '@/components/Wp38AuditPanels';
-import { ExternalLink, StatusBadge } from '@/components/ui';
+import { ExternalLink, StatusBadge, SwrBadge } from '@/components/ui';
 import {
   formatArmTrialCount,
   formatPassingPendingIntegrityNote,
@@ -168,6 +169,8 @@ export function LatestStudyCard<T extends GateRowLike>({
   study,
   pendingReviewCount = 0,
   reviewQueuesHref,
+  asOf,
+  refreshing = false,
   onOpenRun,
   onPromoteRun,
   isPromotable,
@@ -175,6 +178,8 @@ export function LatestStudyCard<T extends GateRowLike>({
   study: EvalStudy<T>;
   pendingReviewCount?: number;
   reviewQueuesHref?: string;
+  asOf?: string | null;
+  refreshing?: boolean;
   onOpenRun: (runId: string) => void;
   onPromoteRun?: (row: T, verdictLabel: string) => void;
   isPromotable?: (row: T, rung: string) => boolean;
@@ -337,7 +342,7 @@ export function LatestStudyCard<T extends GateRowLike>({
                             cardIncompleteKinds={r.card_incomplete_kinds}
                             rung={v.rung}
                           />
-                          {v.costsMore && (
+                          {!arm.comparisonWithheld && v.costsMore && (
                             <span title={v.costsMore}>
                               <StatusBadge tone="warn">Costs more</StatusBadge>
                             </span>
@@ -382,6 +387,13 @@ export function LatestStudyCard<T extends GateRowLike>({
             </div>
           )}
         </CardContent>
+        <CardFooter
+          data-testid="latest-study-source-footer"
+          className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-1.5 text-xs text-muted-foreground"
+        >
+          <span className="truncate">Source: cap_evals.harbor_gate_results (latest study; advisory)</span>
+          <SwrBadge asOf={asOf} refreshing={refreshing} />
+        </CardFooter>
       </Card>
 
       {hasAnyPendingBanner && reviewQueuesHref && (
@@ -412,7 +424,8 @@ export function AllMeasurementsList<T extends GateRowLike>({
   onFilterChange,
   reviewQueuesHref,
   resolveMlflowRunHref,
-  metricsByRun,
+  asOf,
+  refreshing = false,
   onOpenRun,
   onOpenChecks,
   onPromoteRun,
@@ -424,7 +437,9 @@ export function AllMeasurementsList<T extends GateRowLike>({
   onFilterChange: (next: EvalsListFilter) => void;
   reviewQueuesHref?: string;
   resolveMlflowRunHref: (row: T) => string | undefined;
-  metricsByRun: ReadonlyMap<string, readonly ArmMetricLike[]>;
+  metricsByRun?: ReadonlyMap<string, readonly ArmMetricLike[]>;
+  asOf?: string | null;
+  refreshing?: boolean;
   onOpenRun: (runId: string) => void;
   onOpenChecks: (runId: string) => void;
   onPromoteRun: (row: T, verdictLabel: string) => void;
@@ -448,7 +463,6 @@ export function AllMeasurementsList<T extends GateRowLike>({
     const showPerArmReason = arm.comparisonWithheld && !measurement.sharedIncompleteReason && arm.incompleteReason;
     const fb = formatFallbackCardNotice(r.card_fallback, r.card_incomplete_kinds);
     const inv = formatInvalidAttemptsNotice(r.card_tested);
-    const rowMetrics = metricsByRun.get(r.run_id) ?? [];
 
     return (
       <TableRow key={r.run_id} data-testid={`measurement-arm-row-${r.run_id}`} className="hover:bg-muted/30">
@@ -595,7 +609,7 @@ export function AllMeasurementsList<T extends GateRowLike>({
               cardIncompleteKinds={r.card_incomplete_kinds}
               rung={v.rung}
             />
-            {v.costsMore && (
+            {!arm.comparisonWithheld && v.costsMore && (
               <span title={v.costsMore}>
                 <StatusBadge tone="warn">Costs more</StatusBadge>
               </span>
@@ -622,18 +636,13 @@ export function AllMeasurementsList<T extends GateRowLike>({
               <ReviewProvenancePill provenance={r.card_review_provenance} />
             </div>
           )}
-          {v.costsMore && (
+          {!arm.comparisonWithheld && v.costsMore && (
             <div className="text-xs text-muted-foreground text-right truncate mt-0.5" title={v.costsMore}>
               {v.costsMore}
             </div>
           )}
           {primaryBadReason && (
             <div className="text-xs text-muted-foreground text-right truncate mt-0.5">{primaryBadReason}</div>
-          )}
-          {!arm.descriptiveSuppressed && rowMetrics.length > 0 && measurement.arms.length === 1 && (
-            <div className="mt-1 text-right text-xs text-muted-foreground">
-              {rowMetrics.length} {rowMetrics.length === 1 ? 'check' : 'checks'}, report-only
-            </div>
           )}
         </TableCell>
       </TableRow>
@@ -771,7 +780,7 @@ export function AllMeasurementsList<T extends GateRowLike>({
                                 <span>
                                   {m.checksSummary.totalChecks} {m.checksSummary.totalChecks === 1 ? 'check' : 'checks'}
                                   , report-only.
-                                  {m.hasResult && (
+                                  {m.hasResult && m.arms.filter((a) => !a.descriptiveSuppressed).length >= 2 && (
                                     <>
                                       {' '}
                                       {m.checksSummary.differingChecks}{' '}
@@ -800,6 +809,13 @@ export function AllMeasurementsList<T extends GateRowLike>({
           </div>
         )}
       </CardContent>
+      <CardFooter
+        data-testid="all-measurements-source-footer"
+        className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-1.5 text-xs text-muted-foreground"
+      >
+        <span className="truncate">Source: cap_evals.harbor_gate_results (latest row per run)</span>
+        <SwrBadge asOf={asOf} refreshing={refreshing} />
+      </CardFooter>
     </Card>
   );
 }

@@ -1,12 +1,20 @@
 -- @param catalog STRING
--- Per-run count of PASSING trials (reward >= 1, valid) that currently have an unresolved
+-- Per-run count of PASSING trials (reward >= 1, valid, integrity <> 0) that currently have an unresolved
 -- integrity review item (pending or answered 'unsure') in cap_evals.integrity_review.
 -- Strictly aggregate counts only (zero transcripts, tool calls, or PII).
 -- Presence-gated on review_dataset (only integrity reviewers hold SELECT on integrity_review).
-WITH recent_runs AS (
-  SELECT run_id
+WITH latest_gate AS (
+  SELECT
+    run_id,
+    gated_at
   FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')
-  QUALIFY row_number() OVER (ORDER BY gated_at DESC) <= 25
+  QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
+),
+recent_runs AS (
+  SELECT run_id
+  FROM latest_gate
+  ORDER BY gated_at DESC
+  LIMIT 25
 ),
 passing_trials AS (
   SELECT DISTINCT
@@ -14,8 +22,10 @@ passing_trials AS (
     t.trial_id AS trial_id
   FROM IDENTIFIER(:catalog || '.cap_evals.harbor_trials') t
   INNER JOIN recent_runs r ON r.run_id = t.run_id
-  WHERE coalesce(t.reward_valid, true)
+  WHERE t.reward_valid = true
+    AND t.reward IS NOT NULL
     AND coalesce(t.reward, 0) >= 1
+    AND COALESCE(try_element_at(t.rewards, 'integrity'), 1) <> 0
 ),
 latest_review AS (
   SELECT

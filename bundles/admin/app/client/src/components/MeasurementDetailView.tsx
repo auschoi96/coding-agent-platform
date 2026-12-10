@@ -10,7 +10,7 @@ import {
   type StudyRunSwitchOption,
 } from '@/components/MeasurementR1Sections';
 import { KitStat, KitStatStrip } from '@/components/kit';
-import { ExternalLink, StatusBadge } from '@/components/ui';
+import { ExternalLink, StatusBadge, SwrBadge } from '@/components/ui';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import {
   BaselineIncompleteBadge,
@@ -144,6 +144,8 @@ export interface MeasurementDetailViewProps {
   referenceTaskRates?: readonly RunTaskRateRow[];
   /** Count of passing trials in this run awaiting integrity review (Austin R3 narrow owner rule #3). */
   passingPendingIntegrityCount?: number | null;
+  asOf?: string | null;
+  refreshing?: boolean;
   promotable: boolean;
   canMeasureAgain: boolean;
   onBack: () => void;
@@ -410,6 +412,8 @@ export function MeasurementDetailView({
   runTaskRates = [],
   referenceTaskRates = [],
   passingPendingIntegrityCount = null,
+  asOf = null,
+  refreshing = false,
   promotable,
   canMeasureAgain,
   onBack,
@@ -656,7 +660,7 @@ export function MeasurementDetailView({
                   Not a proven gain
                 </Badge>
               )}
-              {v.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
+              {!suppressEffect && v.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
               {fallbackNotice && <StatusBadge tone={fallbackNotice.tone}>{fallbackNotice.badge}</StatusBadge>}
               {invalidAttemptsNotice?.flagged && <StatusBadge tone="warn">{invalidAttemptsNotice.badge}</StatusBadge>}
             </div>
@@ -803,13 +807,15 @@ export function MeasurementDetailView({
           </div>
         </div>
 
-        <PassHatKAndMovementStrip
-          candPassHatK={candPassHatK}
-          refPassHatK={refPassHatK}
-          refLabel={refArmLabel}
-          movement={taskMovement}
-          comparisonWithheld={suppressEffect}
-        />
+        {!suppressReplayOnly && (
+          <PassHatKAndMovementStrip
+            candPassHatK={candPassHatK}
+            refPassHatK={refPassHatK}
+            refLabel={refArmLabel}
+            movement={taskMovement}
+            comparisonWithheld={suppressEffect}
+          />
+        )}
 
         <AttemptsExplainerBlock
           testId="measurement-detail-attempts-explainer"
@@ -1061,7 +1067,7 @@ export function MeasurementDetailView({
           )
         )}
 
-        {reasons.length > 0 || v.costsMore ? (
+        {reasons.length > 0 || (!suppressEffect && v.costsMore) ? (
           <div className="space-y-1.5">
             <div className="text-xs font-medium text-foreground">Gate notes</div>
             <ul className="list-disc pl-5 space-y-1 text-xs text-muted-foreground">
@@ -1070,12 +1076,20 @@ export function MeasurementDetailView({
                   {line}
                 </li>
               ))}
-              {v.costsMore && <li className="break-words">{v.costsMore}</li>}
+              {!suppressEffect && v.costsMore && <li className="break-words">{v.costsMore}</li>}
             </ul>
           </div>
         ) : (
           <p className="text-xs text-muted-foreground">No additional gate warnings or notes recorded for this run.</p>
         )}
+
+        <div
+          data-testid="measurement-detail-source-footer"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-rule pt-3 text-xs text-muted-foreground"
+        >
+          <span className="truncate">Source: cap_evals.harbor_gate_results, cap_evals.harbor_trials</span>
+          <SwrBadge asOf={asOf} refreshing={refreshing} />
+        </div>
       </section>
     </div>
   );

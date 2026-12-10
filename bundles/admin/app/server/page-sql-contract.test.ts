@@ -1833,7 +1833,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(blockMatch![1]).toMatch(/\bmlflow_run_id:\s*string;/);
   });
 
-  it('pins eval_passing_pending_integrity.obo.sql: aggregate-only count of passing trials with pending/unsure integrity review', () => {
+  it('pins eval_passing_pending_integrity.obo.sql: deduplicates gate rows per run_id before LIMIT 25 and counts valid non-hacked passing trials with pending/unsure integrity review', () => {
     const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'eval_passing_pending_integrity.obo.sql'), 'utf8');
     expect(rawSql).toMatch(/--\s*@param\s+catalog\s+STRING/);
     const sql = stripSqlComments(rawSql);
@@ -1843,6 +1843,61 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(sql).toMatch(/NOT\s+answered\s+OR\s+answer\s*=\s*'unsure'/i);
     expect(sql).toMatch(/AS\s+passing_pending_count\b/i);
     expect(sql).not.toMatch(/tool_calls|trajectory|prompt|output/i);
+
+    // Must deduplicate append-only harbor_gate_results per run_id BEFORE taking the latest 25 runs
+    // so re-judged runs (2+ rows for one run_id) never evict earlier live runs from the window.
+    const { ctes } = parseTopLevelCtes(sql, schemas);
+    const latestGateBody = ctes.get('latest_gate')?.bodyRaw ?? '';
+    expect(latestGateBody).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')");
+    expect(latestGateBody).toMatch(
+      /QUALIFY\s+row_number\s*\(\s*\)\s+OVER\s*\(\s*PARTITION\s+BY\s+run_id\s+ORDER\s+BY\s+gated_at\s+DESC\s*\)\s*=\s*1/i
+    );
+    const recentRunsBody = ctes.get('recent_runs')?.bodyRaw ?? '';
+    expect(recentRunsBody).toMatch(/\bFROM\s+latest_gate\b/i);
+    expect(recentRunsBody).toMatch(/\bORDER\s+BY\s+gated_at\s+DESC\b/i);
+    expect(recentRunsBody).toMatch(/\bLIMIT\s+25\b/i);
+    expect(recentRunsBody).not.toMatch(/QUALIFY\s+row_number\s*\(\s*\)\s+OVER\s*\(\s*ORDER\s+BY\s+gated_at/i);
+
+    // Simulate 26 append-only gate rows across 25 distinct run_ids (2 rows for run-01, 1 row each for run-02..run-25):
+    // deduplicating by run_id before LIMIT 25 preserves the 25th distinct run (e.g. a live run awaiting review).
+    const simulatedGateRows: Array<{ run_id: string; gated_at: number }> = [
+      { run_id: 'job-dup-01', gated_at: 200 },
+      { run_id: 'job-dup-01', gated_at: 199 },
+      ...Array.from({ length: 24 }, (_, idx) => ({
+        run_id: `job-run-${String(idx + 2).padStart(2, '0')}`,
+        gated_at: 198 - idx,
+      })),
+    ];
+    const hasDedupBeforeCut =
+      /PARTITION\s+BY\s+run_id\s+ORDER\s+BY\s+gated_at\s+DESC\s*\)\s*=\s*1/i.test(latestGateBody) &&
+      /\bFROM\s+latest_gate\b/i.test(recentRunsBody);
+    const selectedRuns = (
+      hasDedupBeforeCut
+        ? Array.from(
+            simulatedGateRows
+              .reduce((map, row) => {
+                const prev = map.get(row.run_id);
+                if (!prev || row.gated_at > prev.gated_at) map.set(row.run_id, row);
+                return map;
+              }, new Map<string, { run_id: string; gated_at: number }>())
+              .values()
+          )
+        : simulatedGateRows
+    )
+      .sort((a, b) => b.gated_at - a.gated_at)
+      .slice(0, 25)
+      .map((r) => r.run_id);
+    expect(selectedRuns).toHaveLength(25);
+    expect(selectedRuns).toContain('job-dup-01');
+    expect(selectedRuns).toContain('job-run-25');
+
+    // Must match eval_run_task_rates.obo.sql validity & integrity predicates (never coalesce(reward_valid, true)).
+    const passingBody = ctes.get('passing_trials')?.bodyRaw ?? '';
+    expect(passingBody).toMatch(/\bt\.reward_valid\s*=\s*true\b/i);
+    expect(passingBody).not.toMatch(/coalesce\s*\(\s*t\.reward_valid\s*,\s*true\s*\)/i);
+    expect(passingBody).toMatch(
+      /COALESCE\s*\(\s*try_element_at\s*\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0/i
+    );
 
     const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
     const blockMatch = analyticsDts.match(

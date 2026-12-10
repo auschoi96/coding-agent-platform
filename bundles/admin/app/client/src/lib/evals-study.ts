@@ -191,17 +191,19 @@ function computeChecksSummary(
   arms: readonly StudyArm[],
   metricsByRun: ReadonlyMap<string, readonly ArmMetricLike[]>
 ): { totalChecks: number; differingChecks: number } {
+  const visibleArms = arms.filter((a) => !a.descriptiveSuppressed);
   const allMetricNames = new Set<string>();
-  for (const arm of arms) {
+  for (const arm of visibleArms) {
     for (const m of metricsByRun.get(arm.row.run_id) ?? []) {
       allMetricNames.add(m.metric_name);
     }
   }
   if (allMetricNames.size === 0) return { totalChecks: 0, differingChecks: 0 };
 
-  const refArm = arms.find((a) => a.isReference) ?? arms[0];
-  const candArms = arms.filter((a) => a !== refArm);
-  if (!refArm || candArms.length === 0) {
+  const refArm = visibleArms.find((a) => a.isReference) ?? visibleArms[0];
+  const refUsable = Boolean(refArm) && (!refArm.comparisonWithheld || refArm.verdict.rung === 'no_baseline');
+  const candArms = visibleArms.filter((a) => a !== refArm && !a.comparisonWithheld);
+  if (!refArm || !refUsable || candArms.length === 0) {
     return { totalChecks: allMetricNames.size, differingChecks: 0 };
   }
   const refMap = new Map((metricsByRun.get(refArm.row.run_id) ?? []).map((m) => [m.metric_name, m.avg_score]));
