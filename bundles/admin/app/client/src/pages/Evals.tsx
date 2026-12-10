@@ -88,6 +88,7 @@ import {
 } from '@/lib/measure-candidate';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import { cn } from '@/lib/utils';
+import { resolveIncompleteReason } from '@/lib/verdict-reasons';
 import {
   evalMlflowRunPath,
   evalReviewQueuesPath,
@@ -722,7 +723,18 @@ export function EvalsPage() {
     const suppressEffect = suppressedEffectText !== null;
     const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
     const missable = missableDrop(v.rung, r.mde);
-    const primaryReason = v.tone === 'bad' || v.rung === 'incomplete' ? firstReason(r.reasons) : null;
+    const incompleteResolution = resolveIncompleteReason({
+      rung: v.rung,
+      verdict: r.verdict,
+      card_incomplete_kinds: r.card_incomplete_kinds,
+      card_review_provenance: r.card_review_provenance,
+      card_mcp_replay: r.card_mcp_replay,
+      card_tested: r.card_tested,
+      reasons: r.reasons,
+      valid_trials: r.valid_trials,
+      excluded_trials: r.excluded_trials,
+    });
+    const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
     const isGrouped = Boolean(armMeta);
     const suiteLabel = (typeof r.suite === 'string' ? r.suite : '').replace(/^suites\//, '') || '—';
     const isPilot = isShakedownVariant(r.variant);
@@ -855,7 +867,9 @@ export function EvalsPage() {
         </TableCell>
         <TableCell className="max-w-72 whitespace-normal" title={reasonTip}>
           <div className="flex flex-wrap items-center gap-1">
-            <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+            <StatusBadge tone={v.tone} icon={v.isVerdict ? 'default' : 'clock'}>
+              {v.label}
+            </StatusBadge>
             {isPilot && (
               <Badge variant="outline" className="text-xs">
                 Pilot (discarded)
@@ -903,6 +917,26 @@ export function EvalsPage() {
           {v.costsMore && (
             <div className="text-xs text-muted-foreground truncate mt-0.5" title={v.costsMore}>
               {v.costsMore}
+            </div>
+          )}
+          {incompleteResolution && (
+            <div
+              data-testid={`eval-row-next-step-${r.run_id}`}
+              className="text-xs text-muted-foreground mt-0.5 leading-snug"
+            >
+              {incompleteResolution.nextStep}
+              {incompleteResolution.extraCount > 0 && (
+                <>
+                  {' '}
+                  <button
+                    type="button"
+                    onClick={() => openRunDetail(r.run_id)}
+                    className="font-medium text-link underline-offset-4 hover:underline cursor-pointer"
+                  >
+                    and {incompleteResolution.extraCount} more
+                  </button>
+                </>
+              )}
             </div>
           )}
           {primaryReason && <div className="text-xs text-muted-foreground truncate mt-0.5">{primaryReason}</div>}
@@ -1139,7 +1173,9 @@ export function EvalsPage() {
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <CardTitle className="text-sm font-semibold">Latest Gate Verdict</CardTitle>
-                    <StatusBadge tone={latestVerdict.tone}>{latestVerdict.label}</StatusBadge>
+                    <StatusBadge tone={latestVerdict.tone} icon={latestVerdict.isVerdict ? 'default' : 'clock'}>
+                      {latestVerdict.label}
+                    </StatusBadge>
                     {isShakedownVariant(latest.variant) && (
                       <Badge variant="outline" className="text-xs">
                         Pilot (discarded)
@@ -1200,6 +1236,27 @@ export function EvalsPage() {
                   rung={latestVerdict.rung}
                   reviewQueuesHref={reviewQueuesHref}
                 />
+                {(() => {
+                  const latestNext = resolveIncompleteReason({
+                    rung: latestVerdict.rung,
+                    verdict: latest.verdict,
+                    card_incomplete_kinds: latest.card_incomplete_kinds,
+                    card_review_provenance: latest.card_review_provenance,
+                    card_mcp_replay: latest.card_mcp_replay,
+                    card_tested: latest.card_tested,
+                    reasons: latest.reasons,
+                    valid_trials: latest.valid_trials,
+                    excluded_trials: latest.excluded_trials,
+                  });
+                  return latestNext ? (
+                    <div
+                      data-testid="latest-incomplete-next-step"
+                      className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-foreground leading-relaxed"
+                    >
+                      <span className="font-semibold">Next step:</span> {latestNext.nextStep}
+                    </div>
+                  ) : null;
+                })()}
                 <McpReplayPanel
                   cardMcpReplay={latest.card_mcp_replay}
                   cardIncompleteKinds={latest.card_incomplete_kinds}

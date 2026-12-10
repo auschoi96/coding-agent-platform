@@ -684,7 +684,8 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
       card_incomplete_kinds: 'baseline_incomplete',
     });
     expect(verdictInfo.rung).toBe('incomplete');
-    expect(verdictInfo.tone).toBe('warn');
+    expect(verdictInfo.tone).toBe('neutral');
+    expect(verdictInfo.isVerdict).toBe(false);
     expect(verdictInfo.tooltip).toContain('named baseline run is incomplete or unusable');
     expect(verdictInfo.tooltip).not.toContain('Too few valid or shared trials');
 
@@ -722,6 +723,9 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).toContain('Baseline incomplete');
     expect(html).toContain('data-testid="baseline-incomplete-callout"');
     expect(html).toContain('Why this is Incomplete');
+    expect(html).toContain('data-testid="incomplete-next-step"');
+    expect(html).toContain('The baseline can&#x27;t be used');
+    expect(html).toContain('data-testid="status-badge-clock"');
     expect(html).toContain('job-9691564125112');
     expect(html).not.toContain('Too few valid or shared trials');
     expect(html).not.toContain('data-testid="measurement-interval-chart"');

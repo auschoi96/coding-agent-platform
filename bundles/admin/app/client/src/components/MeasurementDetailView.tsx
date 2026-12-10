@@ -25,6 +25,7 @@ import {
   durationSec,
   escapeInvisibleChars,
   gateVerdict,
+  isNonVerdictRung,
   n,
   pct,
   reasonLines,
@@ -32,6 +33,7 @@ import {
   utc,
   type Tone,
 } from '@/lib/format';
+import { resolveIncompleteReason } from '@/lib/verdict-reasons';
 import { formatMetricCiSummary, metricToneClass, type GateMetricCiRow } from '@/lib/metric-cis';
 import { formatSignedPtsOneDecimal, isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
 import { formatFallbackCardNotice } from '../../../shared/fallback-card';
@@ -166,17 +168,7 @@ function buildGroupLeadSummary(group: MeasurementGroupSummary): {
       break;
     case 'incomplete': {
       statusLabel = 'Incomplete';
-      const hasDistinctIncompleteTone =
-        !group.partialLaunchNotice &&
-        group.children.some(
-          (c) =>
-            c.rung === 'incomplete' &&
-            (c.hasExpiredIntegrityReview ||
-              c.hasAwaitingIntegrityReview ||
-              c.hasBaselineIncomplete ||
-              c.hasMcpReplayIncomplete)
-        );
-      tone = hasDistinctIncompleteTone ? 'warn' : 'bad';
+      tone = 'neutral';
       detail = group.partialLaunchNotice ?? 'incomplete child suite';
       break;
     }
@@ -419,6 +411,31 @@ export function MeasurementDetailView({
   const suppressEffect = suppressedEffectText !== null;
   const plannedTrialsSummary = formatCardTestedReadable(row.card_tested) ?? extractPlannedTrialsSummary(reasons);
   const headline = verdictHeadline(v.rung);
+  const pendingFlagCount =
+    integrityFlags?.status === 'ready'
+      ? integrityFlags.rows.filter((f) => {
+          const raw = f.answered;
+          return (
+            raw !== true &&
+            raw !== 1 &&
+            String(raw ?? '')
+              .trim()
+              .toLowerCase() !== 'true'
+          );
+        }).length
+      : null;
+  const incompleteResolution = resolveIncompleteReason({
+    rung: v.rung,
+    verdict: row.verdict,
+    card_incomplete_kinds: row.card_incomplete_kinds,
+    card_review_provenance: row.card_review_provenance,
+    card_mcp_replay: row.card_mcp_replay,
+    card_tested: row.card_tested,
+    reasons: row.reasons,
+    valid_trials: row.valid_trials,
+    excluded_trials: row.excluded_trials,
+    pendingIntegrityCount: pendingFlagCount,
+  });
   const explanation = buildVerdictExplanation({
     rung: v.rung,
     ciLowPts: suppressEffect || ciLow === null ? null : ciLow * 100,
@@ -501,7 +518,9 @@ export function MeasurementDetailView({
             data-testid="measurement-detail-group-status"
             className="flex flex-wrap items-center gap-2.5 border-b border-rule pb-3"
           >
-            <StatusBadge tone={groupLead.tone}>{groupLead.statusLabel}</StatusBadge>
+            <StatusBadge tone={groupLead.tone} icon={isNonVerdictRung(measurementGroup?.status) ? 'clock' : 'default'}>
+              {groupLead.statusLabel}
+            </StatusBadge>
             <p className="text-sm font-semibold text-foreground break-words">{groupLead.headline}</p>
           </div>
         ) : fallbackGroupId ? (
@@ -524,7 +543,9 @@ export function MeasurementDetailView({
               </div>
             )}
             <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+              <StatusBadge tone={v.tone} icon={v.isVerdict ? 'default' : 'clock'}>
+                {v.label}
+              </StatusBadge>
               {isPilotRun && (
                 <Badge variant="outline" className="text-xs" data-testid="measurement-detail-pilot-badge">
                   Pilot (discarded)
@@ -645,6 +666,22 @@ export function MeasurementDetailView({
               verdictLabel={v.label}
             />
             <h3 className="text-lg font-semibold leading-snug text-foreground">{headline}</h3>
+            {incompleteResolution && (
+              <div
+                data-testid="incomplete-next-step"
+                data-incomplete-kind={incompleteResolution.kind}
+                className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-foreground space-y-1"
+              >
+                <p className="leading-relaxed">
+                  <span className="font-semibold">Next step:</span> {incompleteResolution.nextStep}
+                </p>
+                {incompleteResolution.action.kind === 'review_queue' && reviewQueuesHref && (
+                  <div>
+                    <ExternalLink href={reviewQueuesHref}>{incompleteResolution.action.label}</ExternalLink>
+                  </div>
+                )}
+              </div>
+            )}
             {!suppressReplayOnly && (
               <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
             )}

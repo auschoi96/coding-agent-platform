@@ -198,24 +198,30 @@ export function formatRoutingSummary(
   return `${primary.join(', ')}, then ${fb.join(', ')}`;
 }
 
-// Green for Safe / Better (and legacy improvement). Amber for Inconclusive / No breakage / Incomplete (and legacy no_detectable_change).
-// Red for Worse, Broken (and legacy regression). Grey for No baseline / Not tested.
+// §8.3 Verdicts and the absence of one:
+// Green for Safe / Better (and legacy improvement).
+// Amber for Inconclusive / No breakage (and legacy no_detectable_change), plus Costs more.
+// Red for Worse, Broken (and legacy regression).
+// Neutral (with clock icon) for non-verdict states: Incomplete, No baseline, Running, Not tested.
 export function verdictTone(verdict: string | null | undefined): Tone {
   if (verdict === 'regression' || verdict === 'worse' || verdict === 'broken') return 'bad';
   if (verdict === 'improvement' || verdict === 'safe' || verdict === 'better') return 'good';
-  if (
-    verdict === 'no_detectable_change' ||
-    verdict === 'no_breakage' ||
-    verdict === 'inconclusive' ||
-    verdict === 'incomplete'
-  ) {
+  if (verdict === 'no_detectable_change' || verdict === 'no_breakage' || verdict === 'inconclusive') {
     return 'warn';
   }
   return 'neutral';
 }
 
+export function isNonVerdictRung(rung: string | null | undefined): boolean {
+  if (!rung) return false;
+  const norm = rung.trim().toLowerCase();
+  return (
+    norm === 'incomplete' || norm === 'no_baseline' || norm === 'running' || norm === 'waiting' || norm === 'not_tested'
+  );
+}
+
 export const VERDICT_LEGEND =
-  'Green: Safe (within margin) or Better. Amber: Inconclusive (interval wider than margin), No breakage (no margin set), or Incomplete (unusable or awaiting review), plus Costs more when token volume spikes. Red: Worse or Broken. Grey: No baseline yet.';
+  'Green: Safe (within margin) or Better. Amber: Inconclusive (interval wider than margin), No breakage (no margin set), or Costs more when token volume spikes. Red: Worse or Broken. Neutral (clock): Incomplete or No baseline (not a verdict yet).';
 
 export interface GateVerdictInput {
   verdict: string | null | undefined;
@@ -231,6 +237,8 @@ export interface GateVerdictDisplay {
   rung: string;
   label: string;
   tone: Tone;
+  /** True for verdicts (`better`, `safe`, `no_breakage`, `inconclusive`, `worse`, `broken`, legacy verdicts); false for non-verdict states (`incomplete`, `no_baseline`, `not_tested`, `running`). */
+  isVerdict: boolean;
   tooltip: string;
   costsMore: string | null;
   tokenNote?: string | null;
@@ -293,8 +301,15 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
   const { costsMore, tokenNote } = splitCostsMoreNotes(row.card_costs_more);
   const rawRung = typeof row.card_verdict === 'string' ? row.card_verdict.trim().toLowerCase() || null : null;
   const marginPts = marginPoints(row.card_margin);
-  const attach = (d: Omit<GateVerdictDisplay, 'tokenNote'>): GateVerdictDisplay =>
-    tokenNote ? { ...d, tokenNote } : d;
+  const attach = (
+    d: Omit<GateVerdictDisplay, 'tokenNote' | 'isVerdict'> & { isVerdict?: boolean }
+  ): GateVerdictDisplay => {
+    const resolved: GateVerdictDisplay = {
+      ...d,
+      isVerdict: d.isVerdict ?? !isNonVerdictRung(d.rung),
+    };
+    return tokenNote ? { ...resolved, tokenNote } : resolved;
+  };
 
   if (rawRung) {
     if (rawRung === 'safe') {
@@ -380,7 +395,8 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
         return attach({
           rung: 'incomplete',
           label: 'Incomplete',
-          tone: 'warn',
+          tone: 'neutral',
+          isVerdict: false,
           tooltip:
             'Unreviewed integrity flag(s) passed the 7-day window. The run stays Incomplete (blocking baseline promotion and Change Approve) until a reviewer marks each item in Integrity Review and repairs the gate task.',
           costsMore,
@@ -390,7 +406,8 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
         return attach({
           rung: 'incomplete',
           label: 'Incomplete',
-          tone: 'warn',
+          tone: 'neutral',
+          isVerdict: false,
           tooltip:
             'The configured primary model flipped to a fallback destination. The run stays Incomplete and blocks Change Approve until re-run.',
           costsMore,
@@ -400,7 +417,8 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
         return attach({
           rung: 'incomplete',
           label: 'Incomplete',
-          tone: 'warn',
+          tone: 'neutral',
+          isVerdict: false,
           tooltip: 'Awaiting integrity review before this run can be judged or approved.',
           costsMore,
         });
@@ -410,7 +428,8 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
         return attach({
           rung: 'incomplete',
           label: 'Incomplete',
-          tone: 'warn',
+          tone: 'neutral',
+          isVerdict: false,
           tooltip: mcpIncomplete.subtitle,
           costsMore,
         });
@@ -419,7 +438,8 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
         return attach({
           rung: 'incomplete',
           label: 'Incomplete',
-          tone: 'warn',
+          tone: 'neutral',
+          isVerdict: false,
           tooltip: 'MCP replay did not produce a usable comparison; this run stays Incomplete.',
           costsMore,
         });
@@ -428,7 +448,8 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
         return attach({
           rung: 'incomplete',
           label: 'Incomplete',
-          tone: 'warn',
+          tone: 'neutral',
+          isVerdict: false,
           tooltip:
             'The named baseline run is incomplete or unusable (for example, awaiting integrity review), so this comparison cannot be judged yet.',
           costsMore,
@@ -437,7 +458,8 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
       return attach({
         rung: 'incomplete',
         label: 'Incomplete',
-        tone: 'warn',
+        tone: 'neutral',
+        isVerdict: false,
         tooltip: 'Too few valid or shared trials to judge reliably.',
         costsMore,
       });
@@ -473,10 +495,12 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
     no_baseline: { label: 'No baseline', tooltip: 'No earlier baseline run in this slot yet.' },
   };
   const info = legacyLabels[legacy];
+  const rung = legacy || 'unknown';
   return {
-    rung: legacy || 'unknown',
+    rung,
     label: info?.label ?? (legacy ? legacy.replace(/_/g, ' ') : '—'),
     tone: verdictTone(legacy || null),
+    isVerdict: Boolean(legacy) && !isNonVerdictRung(rung),
     tooltip: info?.tooltip ?? 'Gate verdict.',
     costsMore,
   };

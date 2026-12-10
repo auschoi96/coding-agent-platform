@@ -204,7 +204,7 @@ describe('DraftRunWatch status tones', () => {
         },
         run: 202,
         expectedText: 'TERMINATED · FAILED',
-        expectedClass: 'bg-destructive/12',
+        expectedClass: 'bg-destructive-subtle',
       },
       {
         name: 'retrying',
@@ -215,7 +215,7 @@ describe('DraftRunWatch status tones', () => {
         },
         run: 203,
         expectedText: 'Retrying',
-        expectedClass: 'bg-warning/15',
+        expectedClass: 'bg-warning-subtle',
       },
     ];
 

@@ -11,7 +11,7 @@ import {
   IntegrityReviewIncompleteCallout,
   ReviewProvenancePill,
 } from '@/components/Wp38AuditPanels';
-import { escapeInvisibleChars, type Tone } from '@/lib/format';
+import { escapeInvisibleChars, isNonVerdictRung, type Tone } from '@/lib/format';
 import {
   BETTER_INTERVAL_CAVEAT,
   DIAGNOSTIC_ISOLATION_CAVEAT,
@@ -32,34 +32,30 @@ import {
 } from '../../../shared/measurement-group';
 import { cn } from '@/lib/utils';
 
-function groupHeaderMeta(
-  status: MeasurementGroupSummary['status'],
-  hasIntegrityReviewIncomplete: boolean
-): {
+function groupHeaderMeta(status: MeasurementGroupSummary['status']): {
   label: string;
   tone: Tone;
   borderClass: string;
+  isNonVerdict: boolean;
 } {
   switch (status) {
     case 'approve':
-      return { label: 'Approve-eligible', tone: 'good', borderClass: 'border-l-success' };
+      return { label: 'Approve-eligible', tone: 'good', borderClass: 'border-l-success', isNonVerdict: false };
     case 'blocked':
-      return { label: 'Blocked', tone: 'bad', borderClass: 'border-l-destructive' };
+      return { label: 'Blocked', tone: 'bad', borderClass: 'border-l-destructive', isNonVerdict: false };
     case 'incomplete':
-      return hasIntegrityReviewIncomplete
-        ? { label: 'Incomplete', tone: 'warn', borderClass: 'border-l-warning' }
-        : { label: 'Incomplete', tone: 'bad', borderClass: 'border-l-destructive' };
+      return { label: 'Incomplete', tone: 'neutral', borderClass: 'border-l-border', isNonVerdict: true };
     case 'running':
-      return { label: 'Waiting', tone: 'neutral', borderClass: 'border-l-border' };
+      return { label: 'Waiting', tone: 'neutral', borderClass: 'border-l-border', isNonVerdict: true };
     case 'no_decision':
-      return { label: 'No decision', tone: 'warn', borderClass: 'border-l-warning' };
+      return { label: 'No decision', tone: 'warn', borderClass: 'border-l-warning', isNonVerdict: false };
   }
 }
 
 function childRungTone(child: MeasurementChildSummary): Tone {
   if (child.rung === 'better' || child.rung === 'safe') return 'good';
   if (child.rung === 'worse' || child.rung === 'broken') return 'bad';
-  if (child.rung === 'inconclusive' || child.rung === 'no_breakage' || child.rung === 'incomplete') return 'warn';
+  if (child.rung === 'inconclusive' || child.rung === 'no_breakage') return 'warn';
   return 'neutral';
 }
 
@@ -125,7 +121,7 @@ export function MeasurementGroupCard({
           c.hasBaselineIncomplete ||
           c.hasMcpReplayIncomplete)
     );
-  const header = groupHeaderMeta(summary.status, hasIntegrityReviewIncomplete);
+  const header = groupHeaderMeta(summary.status);
   const isLiveRunning = summary.status === 'running' && !isStale && !summary.rosterDisagreed && !summary.rosterMissing;
   const validShareChips = summary.children.map((c) => formatValidTrialShare(c)).filter((s): s is string => s !== null);
 
@@ -156,7 +152,7 @@ export function MeasurementGroupCard({
               <Badge variant="secondary" className="font-mono text-[11px]">
                 {escapeInvisibleChars(summary.groupId)}
               </Badge>
-              <StatusBadge tone={header.tone} busy={isLiveRunning}>
+              <StatusBadge tone={header.tone} busy={isLiveRunning} icon={header.isNonVerdict ? 'clock' : 'default'}>
                 {header.label}
               </StatusBadge>
               <Badge variant="outline" className="text-[11px]">
@@ -274,7 +270,12 @@ export function MeasurementGroupCard({
                   <span className="font-semibold text-foreground">1. Decision (value):</span>
                   {valueChild ? (
                     <>
-                      <StatusBadge tone={childRungTone(valueChild)}>{valueChild.rungLabel}</StatusBadge>
+                      <StatusBadge
+                        tone={childRungTone(valueChild)}
+                        icon={isNonVerdictRung(valueChild.rung) ? 'clock' : 'default'}
+                      >
+                        {valueChild.rungLabel}
+                      </StatusBadge>
                       <IntegrityReviewIncompleteBadge
                         cardIncompleteKinds={valueChild.incompleteKinds.join(',')}
                         rung={valueChild.rung}
@@ -473,7 +474,12 @@ export function MeasurementGroupCard({
                     </>
                   ) : guardChild.rung === 'incomplete' ? (
                     <>
-                      <StatusBadge tone={childRungTone(guardChild)}>{guardChild.rungLabel}</StatusBadge>
+                      <StatusBadge
+                        tone={childRungTone(guardChild)}
+                        icon={isNonVerdictRung(guardChild.rung) ? 'clock' : 'default'}
+                      >
+                        {guardChild.rungLabel}
+                      </StatusBadge>
                       <IntegrityReviewIncompleteBadge
                         cardIncompleteKinds={guardChild.incompleteKinds.join(',')}
                         rung={guardChild.rung}

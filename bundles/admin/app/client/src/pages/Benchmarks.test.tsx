@@ -553,12 +553,12 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     expect(html).toContain('Unknown');
     // Non-error terminal states (USER_CANCELED, SKIPPED, CANCELED) must NOT render with destructive (red) classes,
     // and non-terminal active states (RUNNING) render with the info tone (blue), not warn (amber).
-    expect(html).toMatch(/bg-secondary[^>]*>Canceled</);
+    expect(html).toMatch(/bg-muted[^>]*>Canceled</);
     expect(html).toMatch(/bg-info-subtle[^>]*>.*?Running</);
-    expect(html).not.toMatch(/bg-warning\/15[^>]*>.*?Running</);
-    expect(html).toMatch(/bg-warning\/15[^>]*>.*?Not run</);
-    expect(html).toMatch(/bg-warning\/15[^>]*>.*?Canceled by Databricks</);
-    expect(html).toMatch(/bg-destructive\/12[^>]*>.*?Failed</);
+    expect(html).not.toMatch(/bg-warning-subtle[^>]*>.*?Running</);
+    expect(html).toMatch(/bg-warning-subtle[^>]*>.*?Not run</);
+    expect(html).toMatch(/bg-warning-subtle[^>]*>.*?Canceled by Databricks</);
+    expect(html).toMatch(/bg-destructive-subtle[^>]*>.*?Failed</);
     // Raw Jobs 2.2 codes stay in title attributes, never as visible table status text.
     const runsTableMatch = html.match(/<table[^>]*>[\s\S]*?<\/table>/g)?.pop() ?? '';
     const visibleTableText = runsTableMatch.replace(/<[^>]+>/g, ' ');

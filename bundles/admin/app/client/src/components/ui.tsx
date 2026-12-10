@@ -19,7 +19,7 @@ import {
   PopoverTrigger,
   Skeleton,
 } from '@databricks/appkit-ui/react';
-import { AlertCircle, AlertTriangle, Check, Info, Loader2, Moon, RefreshCw, Sun } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Check, Clock, Info, Loader2, Moon, RefreshCw, Sun } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import { cn } from '@/lib/utils';
 import type { Tone } from '@/lib/format';
@@ -27,55 +27,84 @@ import { KitStat } from '@/components/kit/KitStat';
 
 const toneClass: Record<Tone | 'info', string> = {
   good: 'bg-success-subtle text-foreground border-success-line',
-  bad: 'bg-destructive/12 text-destructive border-destructive/30 hover:bg-destructive/15',
-  warn: 'bg-warning/15 text-warning-foreground border-warning/35 hover:bg-warning/20',
+  bad: 'bg-destructive-subtle text-destructive border-destructive-line',
+  warn: 'bg-warning-subtle text-warning-foreground border-warning-line',
   info: 'bg-info-subtle text-link border-info-line',
-  neutral: 'bg-secondary text-secondary-foreground border-border',
-};
-
-const toneDotClass: Record<Exclude<Tone | 'info', 'neutral'>, string> = {
-  good: 'bg-success',
-  bad: 'bg-current',
-  warn: 'bg-current',
-  info: 'bg-link',
+  neutral: 'bg-muted text-text-on-muted border-border',
 };
 
 export function StatusBadge({
   tone,
   busy = false,
+  icon = 'default',
   children,
   title,
   'data-testid': testId,
 }: {
   tone: Tone | 'info';
-  /** Show an indeterminate spinner (motion-safe) instead of the static tone dot while a fresh active run is in progress. */
+  /** Show an indeterminate spinner (motion-safe) instead of the static icon while a fresh active run is in progress. */
   busy?: boolean;
+  /** Icon style: `'default'` shows semantic verdict/status icons on colored tones; `'clock'` shows a clock icon for non-verdict states (Incomplete, No baseline, Running); `'none'` suppresses icons. */
+  icon?: 'default' | 'clock' | 'none';
   children: ReactNode;
   title?: string;
   'data-testid'?: string;
 }) {
+  const renderIcon = () => {
+    if (busy) {
+      return (
+        <Loader2
+          className="size-3 shrink-0 motion-safe:animate-spin"
+          aria-hidden="true"
+          data-testid="status-badge-spinner"
+        />
+      );
+    }
+    if (icon === 'none') return null;
+    if (icon === 'clock') {
+      return <Clock className="size-3 shrink-0" aria-hidden="true" data-testid="status-badge-clock" />;
+    }
+    switch (tone) {
+      case 'good':
+        return (
+          <Check className="size-3 shrink-0 text-success" aria-hidden="true" data-testid="status-badge-icon-good" />
+        );
+      case 'warn':
+        return (
+          <AlertTriangle
+            className="size-3 shrink-0 text-warning"
+            aria-hidden="true"
+            data-testid="status-badge-icon-warn"
+          />
+        );
+      case 'bad':
+        return (
+          <AlertCircle
+            className="size-3 shrink-0 text-destructive"
+            aria-hidden="true"
+            data-testid="status-badge-icon-bad"
+          />
+        );
+      case 'info':
+        return <Info className="size-3 shrink-0 text-link" aria-hidden="true" data-testid="status-badge-icon-info" />;
+      case 'neutral':
+        return null;
+    }
+  };
+
   return (
     <Badge
       variant="outline"
       title={title}
       data-testid={testId}
+      data-tone={tone}
       data-busy={busy ? 'true' : undefined}
       className={cn(
         'inline-flex h-6 items-center gap-1.5 rounded-full px-2.5 font-sans text-xs font-medium whitespace-nowrap',
         toneClass[tone]
       )}
     >
-      {busy ? (
-        <Loader2
-          className="size-3 shrink-0 motion-safe:animate-spin"
-          aria-hidden="true"
-          data-testid="status-badge-spinner"
-        />
-      ) : (
-        tone !== 'neutral' && (
-          <span className={cn('size-1.5 shrink-0 rounded-full', toneDotClass[tone])} aria-hidden="true" />
-        )
-      )}
+      {renderIcon()}
       {children}
     </Badge>
   );
