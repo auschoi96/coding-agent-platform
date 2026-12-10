@@ -59,18 +59,26 @@ const median = (sorted: number[]): number => {
 const percentile = (sorted: number[], pct: number): number =>
   sorted[Math.max(0, Math.ceil((pct * sorted.length) / 100) - 1)];
 
-function singleDestination(row: HistoryRow): string | null {
+function inspectDestinations(row: HistoryRow): { single: string | null; isMixed: boolean; models: string[] } {
   let raw = row.destination_models;
   if (typeof raw === 'string') {
     try {
       raw = JSON.parse(raw) as unknown;
     } catch {
-      return null;
+      return { single: null, isMixed: false, models: [] };
     }
   }
-  if (!Array.isArray(raw) || raw.length !== 1) return null;
-  const dest: unknown = raw[0];
-  return typeof dest === 'string' && dest.trim() ? dest : null;
+  if (!Array.isArray(raw)) return { single: null, isMixed: false, models: [] };
+  if (raw.length === 1) {
+    const dest: unknown = raw[0];
+    return {
+      single: typeof dest === 'string' && dest.trim() ? dest : null,
+      isMixed: false,
+      models: typeof dest === 'string' && dest.trim() ? [dest] : [],
+    };
+  }
+  const models = raw.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+  return { single: null, isMixed: models.length > 1, models };
 }
 
 function durationSec(row: HistoryRow): number | null {
@@ -185,12 +193,18 @@ export function previewCost({
   const plannedTrials = tasks * attempts;
   const byService: Array<{ row: HistoryRow; dest: string }> = [];
   const byDest: Array<{ row: HistoryRow; dest: string }> = [];
+  let mixedModelsSkipped = 0;
   for (const row of history) {
     if (row.reward_valid !== true || !isFiniteNum(row.reward)) continue;
-    const dest = singleDestination(row);
-    if (!dest) continue;
     if (!isFiniteNum(row.input_tokens, true) || !isFiniteNum(row.output_tokens, true)) continue;
     if (row.cache_tokens !== null && row.cache_tokens !== undefined && !isFiniteNum(row.cache_tokens, true)) continue;
+    const { single: dest, isMixed, models } = inspectDestinations(row);
+    if (!dest) {
+      if (isMixed && (row.model === m || models.includes(m))) {
+        mixedModelsSkipped += 1;
+      }
+      continue;
+    }
     if (row.model === m) byService.push({ row, dest });
     else if (dest === m) byDest.push({ row, dest });
   }
@@ -231,6 +245,11 @@ export function previewCost({
   }
 
   const timing = timingPreview(matched, plannedTrials, minTrials, nConcurrent, timeoutSeconds, scopeReason);
+  const validRewards = matched.map((r) => Number(r.reward)).filter((v) => Number.isFinite(v) && v >= 0 && v <= 1);
+  const basePassRate =
+    !scopeReason && validRewards.length >= minTrials
+      ? roundTo(validRewards.reduce((acc, v) => acc + v, 0) / validRewards.length, 4)
+      : null;
   const base = {
     model: m,
     destination_model: destModel,
@@ -239,6 +258,7 @@ export function previewCost({
     attempts,
     planned_trials: plannedTrials,
     sample_trials: matched.length,
+    base_pass_rate: basePassRate,
     history_scope: scope,
     timing,
   };
@@ -256,7 +276,7 @@ export function previewCost({
       display: 'unknown',
       reason:
         scopeReason ||
-        `insufficient usage history for ${m} (${matched.length} valid non-fallback trial${matched.length === 1 ? '' : 's'}; need at least ${minTrials})`,
+        `insufficient usage history for ${m} (${matched.length} valid single-model trial${matched.length === 1 ? '' : 's'}${mixedModelsSkipped > 0 ? `; ${mixedModelsSkipped} skipped for mixed models` : ''}; need at least ${minTrials})`,
     };
   }
 

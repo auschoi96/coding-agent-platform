@@ -1,16 +1,32 @@
 import { Link } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, Award, FlaskConical } from 'lucide-react';
+import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
+import { ChecksByArmMatrix } from '@/components/ChecksByArmMatrix';
+import {
+  PassHatKAndMovementStrip,
+  StudyRunSwitcher,
+  TasksDifferentResultCard,
+  WhatElseChangedCard,
+  type StudyRunSwitchOption,
+} from '@/components/MeasurementR1Sections';
 import { KitStat, KitStatStrip } from '@/components/kit';
-import { StatusBadge } from '@/components/ui';
+import { ExternalLink, StatusBadge, SwrBadge } from '@/components/ui';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import {
   BaselineIncompleteBadge,
   BaselineIncompleteCallout,
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
+  IntegrityRunFlagsPanel,
   ReviewProvenancePill,
 } from '@/components/Wp38AuditPanels';
+import {
+  MLFLOW_RUN_LINK_LABEL,
+  resolveIntegrityReviewIncomplete,
+  type IntegrityRunFlagRow,
+  type IntegrityRunFlagsState,
+} from '@/lib/wp38-display';
 import {
   ago,
   costPerPass,
@@ -18,6 +34,7 @@ import {
   durationSec,
   escapeInvisibleChars,
   gateVerdict,
+  isNonVerdictRung,
   n,
   pct,
   reasonLines,
@@ -25,7 +42,20 @@ import {
   utc,
   type Tone,
 } from '@/lib/format';
+import { resolveIncompleteReason } from '@/lib/verdict-reasons';
+import { parseCostBasis } from '@/lib/cost-basis';
 import { formatMetricCiSummary, metricToneClass, type GateMetricCiRow } from '@/lib/metric-cis';
+import { formatPassingPendingIntegrityNote } from '@/lib/evals-study';
+import type { ChecksMatrixArmInput } from '@/lib/checks-matrix';
+import {
+  buildReliabilityIntegritySentence,
+  buildWhatElseChangedSections,
+  computePassHatK,
+  computeTaskComparison,
+  parseTaskMovementLabel,
+  type ArmTelemetryRow,
+  type RunTaskRateRow,
+} from '@/lib/measurement-r1';
 import { formatSignedPtsOneDecimal, isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
 import { formatFallbackCardNotice } from '../../../shared/fallback-card';
 import { formatCardTestedReadable, formatInvalidAttemptsNotice } from '../../../shared/invalid-attempts';
@@ -41,9 +71,16 @@ import {
   parseFaithfulnessLabel,
 } from '@/lib/value-statement';
 import { UNSURE_CAUTION_THRESHOLD, type ReviewSummaryResponse } from '../../../shared/review-types';
+import {
+  isShakedownVariant,
+  PILOT_NO_AUTO_DROP_NOTE,
+  summarizePilotTaskReadout,
+  type PilotTaskRateSqlRow,
+} from '../../../shared/pilot-shakedown';
 
 export interface MeasurementDetailRow {
   run_id: string;
+  mlflow_run_id?: string | null;
   harness: string | null;
   model: string | null;
   variant: string | null;
@@ -74,6 +111,15 @@ export interface MeasurementDetailRow {
   card_mcp_replay?: string | null;
   card_fallback?: string | null;
   card_tested?: string | null;
+  card_informative_tasks?: string | null;
+  card_total_tokens_per_trial?: string | null;
+  card_tool_calls_per_trial?: string | null;
+  card_task_movement?: string | null;
+  card_cost_basis?: string | null;
+  card_cost_priced?: string | null;
+  card_cost_left_out?: string | null;
+  card_cost_left_out_reason?: string | null;
+  card_price_list_version?: string | null;
   card_faithfulness?: string | null;
   card_comparison?: string | null;
   card_arm?: string | null;
@@ -86,9 +132,30 @@ export interface MeasurementDetailViewProps {
   row: MeasurementDetailRow;
   measurementGroup?: MeasurementGroupSummary | null;
   reviewStatus?: ReviewSummaryResponse | null;
-  latency?: { p50_sec: number | null; p95_sec: number | null; trial_count: number } | null;
+  reviewQueuesHref?: string | null;
+  mlflowRunHref?: string | null;
+  integrityFlags?: IntegrityRunFlagsState | null;
+  resolveIntegrityFlagHref?: (row: IntegrityRunFlagRow) => { href: string; isExactItem: boolean } | null;
+  latency?: ArmTelemetryRow | null;
   metrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
   metricCis?: readonly GateMetricCiRow[];
+  pilotTaskRates?: ReadonlyArray<PilotTaskRateSqlRow>;
+  /** R1 study run switcher options (e.g. Sonnet / Opus runs within the same study). */
+  studyRunOptions?: readonly StudyRunSwitchOption[];
+  onSelectStudyRun?: (runId: string) => void;
+  /** Optional paired reference arm (for 2-arm comparisons in the R1 view). */
+  referenceRow?: MeasurementDetailRow | null;
+  referenceLatency?: ArmTelemetryRow | null;
+  referenceMetrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
+  /** All arms in this measurement (2 or 3+ arms) for the Kit §9.4 Checks by arm matrix. */
+  measurementArms?: readonly ChecksMatrixArmInput[];
+  /** Aggregate per-task pass rates for this run and its reference arm (pass^k, task movement, different-result table). */
+  runTaskRates?: readonly RunTaskRateRow[];
+  referenceTaskRates?: readonly RunTaskRateRow[];
+  /** Count of passing trials in this run awaiting integrity review (Austin R3 narrow owner rule #3). */
+  passingPendingIntegrityCount?: number | null;
+  asOf?: string | null;
+  refreshing?: boolean;
   promotable: boolean;
   canMeasureAgain: boolean;
   onBack: () => void;
@@ -147,17 +214,7 @@ function buildGroupLeadSummary(group: MeasurementGroupSummary): {
       break;
     case 'incomplete': {
       statusLabel = 'Incomplete';
-      const hasDistinctIncompleteTone =
-        !group.partialLaunchNotice &&
-        group.children.some(
-          (c) =>
-            c.rung === 'incomplete' &&
-            (c.hasExpiredIntegrityReview ||
-              c.hasAwaitingIntegrityReview ||
-              c.hasBaselineIncomplete ||
-              c.hasMcpReplayIncomplete)
-        );
-      tone = hasDistinctIncompleteTone ? 'warn' : 'bad';
+      tone = 'neutral';
       detail = group.partialLaunchNotice ?? 'incomplete child suite';
       break;
     }
@@ -349,9 +406,25 @@ export function MeasurementDetailView({
   row,
   measurementGroup = null,
   reviewStatus = null,
+  reviewQueuesHref = null,
+  mlflowRunHref = null,
+  integrityFlags = null,
+  resolveIntegrityFlagHref,
   latency,
   metrics = [],
   metricCis = [],
+  pilotTaskRates = [],
+  studyRunOptions = [],
+  onSelectStudyRun,
+  referenceRow = null,
+  referenceLatency = null,
+  referenceMetrics = [],
+  measurementArms,
+  runTaskRates = [],
+  referenceTaskRates = [],
+  passingPendingIntegrityCount = null,
+  asOf = null,
+  refreshing = false,
   promotable,
   canMeasureAgain,
   onBack,
@@ -376,7 +449,14 @@ export function MeasurementDetailView({
   const childRole =
     measurementGroup?.children.find((c) => c.runId === row.run_id)?.role ??
     (row.suite_role?.trim() ? row.suite_role.trim() : null);
-  const canPropose = promotable && (!measurementGroup || measurementGroup.canApprove);
+  const isPilotRun = isShakedownVariant(row.variant);
+  const pilotReadout = isPilotRun
+    ? summarizePilotTaskReadout(pilotTaskRates, {
+        selectedRunId: row.run_id,
+        comparisonId: row.card_comparison ?? null,
+      })
+    : null;
+  const canPropose = !isPilotRun && promotable && (!measurementGroup || measurementGroup.canApprove);
 
   const suppressReplayOnly = shouldSuppressReplayEffectFigure(row.card_mcp_replay, row.card_incomplete_kinds);
   const fallbackNotice = formatFallbackCardNotice(row.card_fallback, row.card_incomplete_kinds);
@@ -389,6 +469,31 @@ export function MeasurementDetailView({
   const suppressEffect = suppressedEffectText !== null;
   const plannedTrialsSummary = formatCardTestedReadable(row.card_tested) ?? extractPlannedTrialsSummary(reasons);
   const headline = verdictHeadline(v.rung);
+  const pendingFlagCount =
+    integrityFlags?.status === 'ready'
+      ? integrityFlags.rows.filter((f) => {
+          const raw = f.answered;
+          return (
+            raw !== true &&
+            raw !== 1 &&
+            String(raw ?? '')
+              .trim()
+              .toLowerCase() !== 'true'
+          );
+        }).length
+      : null;
+  const incompleteResolution = resolveIncompleteReason({
+    rung: v.rung,
+    verdict: row.verdict,
+    card_incomplete_kinds: row.card_incomplete_kinds,
+    card_review_provenance: row.card_review_provenance,
+    card_mcp_replay: row.card_mcp_replay,
+    card_tested: row.card_tested,
+    reasons: row.reasons,
+    valid_trials: row.valid_trials,
+    excluded_trials: row.excluded_trials,
+    pendingIntegrityCount: pendingFlagCount,
+  });
   const explanation = buildVerdictExplanation({
     rung: v.rung,
     ciLowPts: suppressEffect || ciLow === null ? null : ciLow * 100,
@@ -402,6 +507,56 @@ export function MeasurementDetailView({
     : typeof row.stable_tasks_broken === 'number' && Number.isFinite(row.stable_tasks_broken)
       ? row.stable_tasks_broken
       : 0;
+
+  // Fable R1 derived summaries (reading gate labels when present, else falling back descriptively to harbor_trials aggregates).
+  const hasTwoArms = Boolean(referenceRow && referenceRow.run_id !== row.run_id);
+  const refArmLabel = referenceRow?.variant?.trim() || referenceRow?.card_arm?.trim() || 'raw model';
+  const candArmLabel = row.variant?.trim() || row.card_arm?.trim() || shortModel(row.model);
+  const candPassHatK = computePassHatK(runTaskRates);
+  const refPassHatK = computePassHatK(referenceTaskRates);
+  const taskComp = computeTaskComparison(referenceTaskRates, runTaskRates);
+  const gateTaskMovement = parseTaskMovementLabel(row.card_task_movement, suppressEffect);
+  const taskMovement = gateTaskMovement ?? (hasTwoArms ? taskComp.movement : null);
+  const passingPendingNote = formatPassingPendingIntegrityNote(passingPendingIntegrityCount);
+  const hasR1ExtendedTelemetry =
+    Boolean(hasTwoArms) ||
+    runTaskRates.length > 0 ||
+    referenceTaskRates.length > 0 ||
+    n(latency?.agent_p50_sec) !== null ||
+    n(latency?.avg_total_tokens) !== null ||
+    n(latency?.avg_agent_steps) !== null ||
+    (n(latency?.command_calls_sum) ?? 0) > 0 ||
+    (n(latency?.tool_calls_sum) ?? 0) > 0 ||
+    Boolean(row.card_total_tokens_per_trial) ||
+    Boolean(row.card_tool_calls_per_trial);
+  const candCostBasis = parseCostBasis(row);
+  const whatElse = hasR1ExtendedTelemetry
+    ? buildWhatElseChangedSections({
+        refLabel: refArmLabel,
+        candLabel: candArmLabel,
+        comparisonWithheld: suppressEffect,
+        refMetrics: referenceMetrics,
+        candMetrics: metrics,
+        refTelemetry: referenceLatency,
+        candTelemetry: latency ?? null,
+        refPassHatK,
+        candPassHatK,
+        refCardTotalTokens: referenceRow?.card_total_tokens_per_trial,
+        candCardTotalTokens: row.card_total_tokens_per_trial,
+        refCardToolCalls: referenceRow?.card_tool_calls_per_trial,
+        candCardToolCalls: row.card_tool_calls_per_trial,
+        refCostPerPass: referenceRow?.est_list_cost_per_success,
+        candCostPerPass: row.est_list_cost_per_success,
+        refCostBasis: referenceRow,
+        candCostBasis: row,
+      })
+    : null;
+  const reliabilityInfo = buildReliabilityIntegritySentence({
+    excludedTrials: row.excluded_trials,
+    cardReviewProvenance: row.card_review_provenance,
+    hasFallback: Boolean(fallbackNotice),
+    passingPendingIntegrityCount,
+  });
 
   return (
     <div className="min-w-0 max-w-full space-y-5" data-testid="measurement-detail-view">
@@ -428,10 +583,18 @@ export function MeasurementDetailView({
             <span>
               Run <span className="font-mono text-foreground">{row.run_id}</span>
             </span>
+            {mlflowRunHref && (
+              <span data-testid="measurement-detail-mlflow-link">
+                <ExternalLink href={mlflowRunHref}>{MLFLOW_RUN_LINK_LABEL}</ExternalLink>
+              </span>
+            )}
             {row.gated_at && <span title={utc(row.gated_at)}>Gated {ago(row.gated_at)}</span>}
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {onSelectStudyRun && studyRunOptions.length >= 2 && (
+            <StudyRunSwitcher options={studyRunOptions} onSelectRun={onSelectStudyRun} />
+          )}
           {canMeasureAgain && (
             <Button
               type="button"
@@ -466,7 +629,9 @@ export function MeasurementDetailView({
             data-testid="measurement-detail-group-status"
             className="flex flex-wrap items-center gap-2.5 border-b border-rule pb-3"
           >
-            <StatusBadge tone={groupLead.tone}>{groupLead.statusLabel}</StatusBadge>
+            <StatusBadge tone={groupLead.tone} icon={isNonVerdictRung(measurementGroup?.status) ? 'clock' : 'default'}>
+              {groupLead.statusLabel}
+            </StatusBadge>
             <p className="text-sm font-semibold text-foreground break-words">{groupLead.headline}</p>
           </div>
         ) : fallbackGroupId ? (
@@ -489,7 +654,14 @@ export function MeasurementDetailView({
               </div>
             )}
             <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+              <StatusBadge tone={v.tone} icon={v.isVerdict ? 'default' : 'clock'}>
+                {v.label}
+              </StatusBadge>
+              {isPilotRun && (
+                <Badge variant="outline" className="text-xs" data-testid="measurement-detail-pilot-badge">
+                  Pilot (discarded)
+                </Badge>
+              )}
               <IntegrityReviewIncompleteBadge cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
               <BaselineIncompleteBadge cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
               <McpReplayIncompleteBadge
@@ -502,7 +674,7 @@ export function MeasurementDetailView({
                   Not a proven gain
                 </Badge>
               )}
-              {v.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
+              {!suppressEffect && v.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
               {fallbackNotice && <StatusBadge tone={fallbackNotice.tone}>{fallbackNotice.badge}</StatusBadge>}
               {invalidAttemptsNotice?.flagged && <StatusBadge tone="warn">{invalidAttemptsNotice.badge}</StatusBadge>}
             </div>
@@ -549,7 +721,7 @@ export function MeasurementDetailView({
                   to={`/review?queue=${encodeURIComponent(reviewStatus.queue)}`}
                   className="font-medium text-link underline-offset-4 hover:underline"
                 >
-                  Review now
+                  Open faithfulness review
                 </Link>
               </div>
             )}
@@ -564,7 +736,19 @@ export function MeasurementDetailView({
                   {count(reviewStatus.unsureRate.total)}: the requests may be too vague to judge
                 </div>
               )}
-            <IntegrityReviewIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
+            <IntegrityReviewIncompleteCallout
+              cardIncompleteKinds={row.card_incomplete_kinds}
+              rung={v.rung}
+              reviewQueuesHref={reviewQueuesHref}
+            />
+            <IntegrityRunFlagsPanel
+              state={integrityFlags}
+              showWhenEmpty={resolveIntegrityReviewIncomplete(row.card_incomplete_kinds, v.rung) !== null}
+              resolveItemHref={
+                resolveIntegrityFlagHref ??
+                (reviewQueuesHref ? () => ({ href: reviewQueuesHref, isExactItem: false }) : undefined)
+              }
+            />
             <BaselineIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
             {fallbackNotice && (
               <div
@@ -597,8 +781,29 @@ export function MeasurementDetailView({
               verdictLabel={v.label}
             />
             <h3 className="text-lg font-semibold leading-snug text-foreground">{headline}</h3>
+            {incompleteResolution && (
+              <div
+                data-testid="incomplete-next-step"
+                data-incomplete-kind={incompleteResolution.kind}
+                className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-foreground space-y-1"
+              >
+                <p className="leading-relaxed">
+                  <span className="font-semibold">Next step:</span> {incompleteResolution.nextStep}
+                </p>
+                {incompleteResolution.action.kind === 'review_queue' && reviewQueuesHref && (
+                  <div>
+                    <ExternalLink href={reviewQueuesHref}>{incompleteResolution.action.label}</ExternalLink>
+                  </div>
+                )}
+              </div>
+            )}
             {!suppressReplayOnly && (
               <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
+            )}
+            {passingPendingNote && (
+              <p data-testid="detail-passing-pending-integrity" className="text-xs font-medium text-warning-foreground">
+                {passingPendingNote}
+              </p>
             )}
           </div>
 
@@ -615,6 +820,32 @@ export function MeasurementDetailView({
             )}
           </div>
         </div>
+
+        {!suppressReplayOnly && (
+          <PassHatKAndMovementStrip
+            candPassHatK={candPassHatK}
+            refPassHatK={refPassHatK}
+            refLabel={refArmLabel}
+            movement={taskMovement}
+            comparisonWithheld={suppressEffect}
+          />
+        )}
+
+        <AttemptsExplainerBlock
+          testId="measurement-detail-attempts-explainer"
+          input={{
+            tasks: row.tasks,
+            validTrials: row.valid_trials,
+            basePassRate: row.baseline_pass_at_1 ?? row.pass_at_1,
+            measuredCiLow: ciLow,
+            measuredCiHigh: ciHigh,
+            measuredMde: row.mde,
+            margin,
+            cardInformativeTasks: row.card_informative_tasks,
+            reasons: row.reasons,
+            suppressMeasuredEffect: suppressEffect,
+          }}
+        />
       </section>
 
       {/* Three-stat strip */}
@@ -652,10 +883,139 @@ export function MeasurementDetailView({
           comparison={
             suppressEffect
               ? (suppressedEffectText ?? undefined)
-              : `Est. list cost / pass: ${costPerPass(row.est_list_cost_per_success)}`
+              : candCostBasis.summary && row.est_list_cost_per_success !== null
+                ? `Cost / pass: ${costPerPass(row.est_list_cost_per_success)} (${candCostBasis.summary})`
+                : `Est. list cost / pass: ${costPerPass(row.est_list_cost_per_success)}`
           }
         />
       </KitStatStrip>
+
+      {/* Fable R1: What else changed (Checks -> Efficiency -> Behavior + single Reliability sentence) & Tasks with a different result */}
+      {whatElse && !suppressReplayOnly && (
+        <WhatElseChangedCard
+          refLabel={refArmLabel}
+          candLabel={candArmLabel}
+          hasTwoArms={hasTwoArms}
+          checks={whatElse.checks}
+          efficiency={whatElse.efficiency}
+          behavior={whatElse.behavior}
+          reliabilitySentence={reliabilityInfo.sentence}
+          reliabilityClean={reliabilityInfo.isClean}
+          reviewQueuesHref={reviewQueuesHref}
+          comparisonWithheld={suppressEffect}
+        />
+      )}
+
+      {!suppressReplayOnly &&
+        (() => {
+          const matrixArms: readonly ChecksMatrixArmInput[] =
+            measurementArms && measurementArms.length > 0
+              ? measurementArms
+              : hasTwoArms && referenceRow
+                ? [
+                    { runId: referenceRow.run_id, label: refArmLabel, isReference: true, metrics: referenceMetrics },
+                    { runId: row.run_id, label: candArmLabel, isReference: false, metrics },
+                  ]
+                : [];
+          return matrixArms.length >= 2 ? (
+            <ChecksByArmMatrix
+              id="checks"
+              arms={matrixArms}
+              comparisonWithheld={suppressEffect}
+              metricCis={metricCis}
+              asOf={asOf}
+              refreshing={refreshing}
+            />
+          ) : null;
+        })()}
+
+      {!suppressReplayOnly && taskComp.allTasks.length > 0 && (
+        <TasksDifferentResultCard
+          refLabel={refArmLabel}
+          candLabel={candArmLabel}
+          allTasks={taskComp.allTasks}
+          differentTasks={taskComp.differentTasks}
+          comparisonWithheld={suppressEffect}
+          mlflowRunHref={mlflowRunHref}
+        />
+      )}
+
+      {/* Post-pilot per-task readout (discarded shakedown runs only; advisory only, zero auto-drop) */}
+      {isPilotRun && pilotReadout && (
+        <section data-testid="pilot-task-readout" className="rounded-xl border border-border bg-card p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule pb-3">
+            <div className="space-y-0.5">
+              <h3 className="text-sm font-semibold text-foreground">Pilot per-task readout (discarded)</h3>
+              <p className="text-xs text-muted-foreground" data-testid="pilot-no-auto-drop-note">
+                {PILOT_NO_AUTO_DROP_NOTE} Discarded shakedown runs are excluded from rolling and accepted baselines.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {pilotReadout.acedCount > 0 && (
+                <StatusBadge tone="warn">{count(pilotReadout.acedCount)} aced by every arm</StatusBadge>
+              )}
+              {pilotReadout.failedCount > 0 && (
+                <StatusBadge tone="warn">{count(pilotReadout.failedCount)} failed by every arm</StatusBadge>
+              )}
+            </div>
+          </div>
+
+          {pilotReadout.tasks.length === 0 ? (
+            <p className="text-xs text-muted-foreground" data-testid="pilot-task-readout-empty">
+              No valid per-task pilot trials recorded yet.
+            </p>
+          ) : (
+            <div className="w-full overflow-x-auto">
+              <table className="w-full border-collapse text-xs" data-testid="pilot-task-readout-table">
+                <thead>
+                  <tr className="border-b border-rule bg-muted/35 text-left text-muted-foreground">
+                    <th className="px-3 py-2 font-medium">Task</th>
+                    {pilotReadout.arms.map((arm) => (
+                      <th key={arm} className="px-3 py-2 text-right font-mono font-medium whitespace-nowrap">
+                        {escapeInvisibleChars(arm)}
+                      </th>
+                    ))}
+                    <th className="px-3 py-2 font-medium whitespace-nowrap">Advisory</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pilotReadout.tasks.map((task) => (
+                    <tr
+                      key={task.taskName}
+                      data-testid={`pilot-task-row-${task.taskName}`}
+                      className="border-b border-border/60 last:border-b-0"
+                    >
+                      <td className="px-3 py-2 font-mono text-foreground break-all">
+                        {escapeInvisibleChars(task.taskName)}
+                      </td>
+                      {pilotReadout.arms.map((arm) => {
+                        const stat = task.byArm[arm];
+                        return (
+                          <td
+                            key={arm}
+                            className="px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap text-foreground"
+                          >
+                            {stat && stat.passRate !== null
+                              ? `${pct(stat.passRate)} (${stat.passCount}/${stat.trialCount})`
+                              : '—'}
+                          </td>
+                        );
+                      })}
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        {task.flagLabel ? (
+                          <StatusBadge tone="warn">{task.flagLabel}</StatusBadge>
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Real latency, custom metrics, and gate reasons */}
       <section className="rounded-xl border border-border bg-card p-5 space-y-4">
@@ -668,11 +1028,17 @@ export function MeasurementDetailView({
                 {latency ? `${durationSec(latency.p50_sec)} / ${durationSec(latency.p95_sec)}` : '—'}
               </span>
             </span>
-            <span title={suppressEffect ? (suppressedEffectText ?? undefined) : undefined}>
-              List cost / solved task:{' '}
+            <span
+              data-testid="measurement-detail-cost-basis"
+              title={suppressEffect ? (suppressedEffectText ?? undefined) : (candCostBasis.tooltip ?? undefined)}
+            >
+              {candCostBasis.kind === 'legacy' ? 'List cost / solved task: ' : 'Cost / solved task: '}
               <span className="font-mono text-foreground">
                 {suppressEffect ? '—' : costPerPass(row.est_list_cost_per_success)}
               </span>
+              {!suppressEffect && row.est_list_cost_per_success !== null && candCostBasis.summary && (
+                <span className="ml-1 text-muted-foreground">({candCostBasis.summary})</span>
+              )}
             </span>
           </div>
         </div>
@@ -746,7 +1112,7 @@ export function MeasurementDetailView({
           )
         )}
 
-        {reasons.length > 0 || v.costsMore ? (
+        {reasons.length > 0 || (!suppressEffect && v.costsMore) ? (
           <div className="space-y-1.5">
             <div className="text-xs font-medium text-foreground">Gate notes</div>
             <ul className="list-disc pl-5 space-y-1 text-xs text-muted-foreground">
@@ -755,12 +1121,20 @@ export function MeasurementDetailView({
                   {line}
                 </li>
               ))}
-              {v.costsMore && <li className="break-words">{v.costsMore}</li>}
+              {!suppressEffect && v.costsMore && <li className="break-words">{v.costsMore}</li>}
             </ul>
           </div>
         ) : (
           <p className="text-xs text-muted-foreground">No additional gate warnings or notes recorded for this run.</p>
         )}
+
+        <div
+          data-testid="measurement-detail-source-footer"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-rule pt-3 text-xs text-muted-foreground"
+        >
+          <span className="truncate">Source: cap_evals.harbor_gate_results, cap_evals.harbor_trials</span>
+          <SwrBadge asOf={asOf} refreshing={refreshing} />
+        </div>
       </section>
     </div>
   );

@@ -3355,4 +3355,55 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
       "a service you'll use as an eval baseline or arm must be listed (addToClaudeModels/addToCodexModels), so it can't be pilot-only"
     );
   });
+
+  it('get_gate_verdict selects card.fallback from harbor_gate_results and returns gate.cardFallback', async () => {
+    const NULL_CELL: string = null as never;
+    const sqlQueries: string[] = [];
+    const fallbackLabel = 'status=warn;cand=2/30;base=0/30;configured=claude-opus-5-5;observed=claude-opus-5-5';
+    const { deps } = makeDeps({
+      runSql: vi.fn<AssistantToolDeps['runSql']>((sql, params) => {
+        sqlQueries.push(sql);
+        if (params?.tbl?.includes('harbor_gate_results')) {
+          return Promise.resolve([
+            [
+              'job-777',
+              'claude-code',
+              'test_cat.cap_gateway.coding_opus',
+              'arm:cand',
+              'suites/calibrated.yaml',
+              'no_detectable_change',
+              'safe',
+              NULL_CELL,
+              '["ok"]',
+              '0.14',
+              '0.75',
+              '0.74',
+              '0.01',
+              '28',
+              '2',
+              '2026-12-10T05:00:00Z',
+              '-0.08',
+              '0.10',
+              NULL_CELL,
+              NULL_CELL,
+              NULL_CELL,
+              'unweighted',
+              fallbackLabel,
+            ],
+          ]);
+        }
+        return Promise.resolve([]);
+      }),
+    });
+    const tools = createAssistantTools(deps);
+    const rawRes = await callTool(tools, 'get_gate_verdict', { runId: 'job-777' });
+    expect(rawRes.isError).toBeUndefined();
+    const res = unwrapUntrusted(rawRes, 'get_gate_verdict') as {
+      gate: Record<string, unknown>;
+    };
+    const gateQuery = sqlQueries.find((q) => q.includes('WHERE run_id = :runId ORDER BY gated_at DESC LIMIT 1'));
+    expect(gateQuery).toBeDefined();
+    expect(gateQuery).toContain("try_element_at(labels, 'card.fallback') AS card_fallback");
+    expect(res.gate.cardFallback).toBe(fallbackLabel);
+  });
 });

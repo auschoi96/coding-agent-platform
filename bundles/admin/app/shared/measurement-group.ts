@@ -64,8 +64,12 @@ export interface MeasurementGroupChildRow {
   card_tie_n?: string | number | null;
   card_tie_n_min?: string | number | null;
   card_tie_margin_points?: string | number | null;
+  card_informative_tasks?: string | null;
   reasons?: readonly unknown[] | string | null;
   stable_tasks_broken?: readonly unknown[] | string | null;
+  mde?: number | null;
+  pass_at_1?: number | null;
+  baseline_pass_at_1?: number | null;
   delta?: number | null;
   ci_low?: number | null;
   ci_high?: number | null;
@@ -104,6 +108,10 @@ export interface MeasurementChildSummary {
   reviewProvenanceRaw: string | null;
   mcpReplayRaw: string | null;
   reasons: string[];
+  mde: number | null;
+  passAt1: number | null;
+  baselinePassAt1: number | null;
+  cardInformativeTasks: string | null;
   delta: number | null;
   ciLow: number | null;
   ciHigh: number | null;
@@ -471,6 +479,10 @@ function summarizeChild(row: MeasurementGroupChildRow, role: MeasurementSuiteRol
     reviewProvenanceRaw,
     mcpReplayRaw,
     reasons,
+    mde: suppressEffect ? null : parseOptionalNumber(row.mde),
+    passAt1: suppressEffect ? null : parseOptionalNumber(row.pass_at_1),
+    baselinePassAt1: suppressEffect ? null : parseOptionalNumber(row.baseline_pass_at_1),
+    cardInformativeTasks: safeTrim(row.card_informative_tasks) || null,
     delta: suppressEffect ? null : parseOptionalNumber(row.delta),
     ciLow: suppressEffect ? null : parseOptionalNumber(row.ci_low),
     ciHigh: suppressEffect ? null : parseOptionalNumber(row.ci_high),

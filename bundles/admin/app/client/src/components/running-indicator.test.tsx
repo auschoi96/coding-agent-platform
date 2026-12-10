@@ -104,7 +104,7 @@ describe('Shared running primitives (StatusBadge busy + RunningNote) & freshness
     expect(staticHtml).not.toContain('data-busy="true"');
     expect(staticHtml).not.toContain('status-badge-spinner');
     expect(staticHtml).not.toContain('animate-spin');
-    expect(staticHtml).toContain('bg-link');
+    expect(staticHtml).toContain('status-badge-icon-info');
   });
 
   it('RunningNote renders aria-live="polite" with motion-safe indeterminate bar (and omits bar when showBar=false)', () => {

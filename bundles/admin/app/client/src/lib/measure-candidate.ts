@@ -1,9 +1,10 @@
-import type {
-  EvalArmSpec,
-  EvalJobKey,
-  EvalPreRegisteredClaim,
-  EvalSuiteRole,
-  SuiteLaunchSpec,
+import {
+  MAX_EVAL_CANDIDATE_ARMS,
+  type EvalArmSpec,
+  type EvalJobKey,
+  type EvalPreRegisteredClaim,
+  type EvalSuiteRole,
+  type SuiteLaunchSpec,
 } from '../../../shared/action-types';
 import type { BenchmarkSuiteSummary } from '../../../shared/benchmark-types';
 
@@ -297,7 +298,38 @@ export interface MeasureProposeRequest {
     attempts: number;
     n_concurrent: number;
     model?: string;
+    variant?: string;
+    reason?: string;
   };
+}
+
+export function makeUniqueCandidateArmName(rawName: string, existingNames: ReadonlySet<string>): string {
+  const base = sanitizeCandidateArmName(rawName);
+  if (!existingNames.has(base)) return base;
+  for (let i = 2; i <= 99; i++) {
+    const suffix = `-${i}`;
+    const candidate = `${base.slice(0, 40 - suffix.length)}${suffix}`;
+    if (!existingNames.has(candidate)) return candidate;
+  }
+  return `${base.slice(0, 36)}-alt`;
+}
+
+export function validateCandidateArmSpecs(arms: ReadonlyArray<EvalArmSpec>): string | null {
+  if (arms.length > MAX_EVAL_CANDIDATE_ARMS) {
+    return `At most ${MAX_EVAL_CANDIDATE_ARMS} candidate arms are allowed (${1 + MAX_EVAL_CANDIDATE_ARMS} arms total including current).`;
+  }
+  const seen = new Set<string>();
+  for (const arm of arms) {
+    const clean = arm.name.trim();
+    if (!clean || !/^[a-z][a-z0-9-]{0,39}$/.test(clean) || clean === 'current') {
+      return `Invalid candidate arm name "${arm.name}". Use lowercase letters, digits, and hyphens (not "current").`;
+    }
+    if (seen.has(clean)) {
+      return `Duplicate candidate arm name "${clean}". Give each candidate arm a distinct name.`;
+    }
+    seen.add(clean);
+  }
+  return null;
 }
 
 /**
@@ -313,10 +345,16 @@ export function buildMeasureProposeRequest(opts: {
   attempts: number;
   nConcurrent: number;
   currentModel?: string | null;
+  extraArms?: ReadonlyArray<EvalArmSpec>;
+  variant?: string | null;
+  reason?: string | null;
 }): MeasureProposeRequest {
-  const armSpec = buildCandidateArmSpec(opts.target, opts.jobKey);
+  const primaryArm = buildCandidateArmSpec(opts.target, opts.jobKey);
+  const allArms = [primaryArm, ...(opts.extraArms ?? [])].slice(0, MAX_EVAL_CANDIDATE_ARMS);
   const formattedModel = opts.currentModel?.trim() ? formatHarborModelParam(opts.currentModel, opts.jobKey) : undefined;
   const groupSuites = opts.suites && opts.suites.length > 0 ? [...opts.suites] : undefined;
+  const cleanVariant = opts.variant?.trim() || undefined;
+  const cleanReason = opts.reason?.trim() || undefined;
   return {
     action_name: 'launch_eval_run',
     params: {
@@ -324,10 +362,12 @@ export function buildMeasureProposeRequest(opts: {
       suite: groupSuites ? groupSuites[0].suite : opts.suite,
       ...(groupSuites ? { suites: groupSuites } : {}),
       ...(groupSuites && opts.preRegisteredClaim ? { pre_registered_claim: opts.preRegisteredClaim } : {}),
-      arms: opts.jobKey === 'cap_harbor_codex' ? [] : [armSpec],
+      arms: opts.jobKey === 'cap_harbor_codex' ? [] : allArms,
       attempts: opts.attempts,
       n_concurrent: opts.nConcurrent,
       ...(formattedModel ? { model: formattedModel } : {}),
+      ...(cleanVariant ? { variant: cleanVariant } : {}),
+      ...(cleanReason ? { reason: cleanReason } : {}),
     },
   };
 }
@@ -345,16 +385,21 @@ export function buildMeasureCliCommand(opts: {
   attempts: number;
   nConcurrent: number;
   currentModel?: string | null;
+  extraArms?: ReadonlyArray<EvalArmSpec>;
+  variant?: string | null;
 }): string {
-  const armSpec = buildCandidateArmSpec(opts.target, opts.jobKey);
+  const primaryArm = buildCandidateArmSpec(opts.target, opts.jobKey);
+  const allArms = [primaryArm, ...(opts.extraArms ?? [])].slice(0, MAX_EVAL_CANDIDATE_ARMS);
   const jobIdPlaceholder = opts.selectedJobId ? Number(opts.selectedJobId) : '<job_id>';
   const formattedModel = opts.currentModel?.trim() ? formatHarborModelParam(opts.currentModel, opts.jobKey) : undefined;
+  const cleanVariant = opts.variant?.trim() || undefined;
   const jobParams: Record<string, string> = {
     suite: opts.suite,
     ...(formattedModel ? { model: formattedModel } : {}),
+    ...(cleanVariant ? { variant: cleanVariant } : {}),
     attempts: String(opts.attempts),
     n_concurrent: String(opts.nConcurrent),
-    ...(opts.jobKey !== 'cap_harbor_codex' ? { arms: JSON.stringify([armSpec]) } : {}),
+    ...(opts.jobKey !== 'cap_harbor_codex' ? { arms: JSON.stringify(allArms) } : {}),
   };
   const jsonPayload = JSON.stringify({
     job_id: jobIdPlaceholder,

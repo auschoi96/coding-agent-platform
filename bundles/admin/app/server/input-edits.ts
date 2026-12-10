@@ -1220,6 +1220,12 @@ export function parsePlainKitYaml(raw: string): Record<string, unknown> {
           entry[key] = parseYamlInlineValue(rhs, line.lineNum);
         } else if (cursor < logicalLines.length && logicalLines[cursor].indent > itemIndent) {
           entry[key] = parseBlock(itemIndent + 1);
+        } else if (
+          cursor < logicalLines.length &&
+          logicalLines[cursor].indent === itemIndent &&
+          (logicalLines[cursor].content === '-' || logicalLines[cursor].content.startsWith('- '))
+        ) {
+          entry[key] = parseSequence(itemIndent);
         } else {
           entry[key] = null;
         }
@@ -1244,6 +1250,12 @@ export function parsePlainKitYaml(raw: string): Record<string, unknown> {
             entry[cKey] = parseYamlInlineValue(cRhs, cont.lineNum);
           } else if (cursor < logicalLines.length && logicalLines[cursor].indent > itemIndent) {
             entry[cKey] = parseBlock(itemIndent + 1);
+          } else if (
+            cursor < logicalLines.length &&
+            logicalLines[cursor].indent === itemIndent &&
+            (logicalLines[cursor].content === '-' || logicalLines[cursor].content.startsWith('- '))
+          ) {
+            entry[cKey] = parseSequence(itemIndent);
           } else {
             entry[cKey] = null;
           }
@@ -4765,6 +4777,78 @@ export function parseEditEvalSuiteJson(editsJson: string): { payload: EditEvalSu
     throw new InputEditError(`canonical edits_json exceeds ${MAX_EDITS_BYTES} UTF-8 bytes`);
   }
   return { payload, editsJson: canonical };
+}
+
+/**
+ * Toggles a single local task path on/off in an installed eval suite YAML while preserving
+ * every existing task entry (both `{ path }` and `{ name }` hub tasks and all their fields)
+ * and every suite-level key (`datasets`, `environment`, etc.) verbatim. Fails closed if the
+ * suite YAML is missing, unreadable, contains disallowed keys that `edit_eval_suite` cannot
+ * preserve, or if the toggle is a no-op or would empty a suite with no datasets.
+ * Always leaves `profile: null` so the companion `.profile.yaml` (`work_types`, `canaries`,
+ * `anchors`, `margin`, etc.) is untouched byte-for-byte.
+ */
+export function buildToggledEvalSuitePayload(opts: {
+  suiteName: unknown;
+  taskRelPath: unknown;
+  enable: unknown;
+  oldSuiteYaml: string | null;
+}): { payload: EditEvalSuitePayload; editsJson: string } {
+  const suiteName = opts.suiteName;
+  if (typeof suiteName !== 'string' || !SUITE_NAME_RE.test(suiteName)) {
+    throw new InputEditError('suiteName must match ^[a-z0-9][a-z0-9_-]{0,63}$');
+  }
+  assertNoForbiddenUnicode(suiteName, 'suiteName');
+  const taskRelPath = checkSuiteTaskPath(opts.taskRelPath, 'taskRelPath');
+  if (typeof opts.enable !== 'boolean') {
+    throw new InputEditError('enable must be a boolean');
+  }
+  if (typeof opts.oldSuiteYaml !== 'string' || !opts.oldSuiteYaml.trim()) {
+    throw new InputEditError(`installed suite '${suiteName}.yaml' was not found; cannot toggle task in place`, 404);
+  }
+
+  const parsedSuite = parsePlainKitYaml(opts.oldSuiteYaml);
+  const nextSuite: Record<string, unknown> = { ...parsedSuite };
+
+  let existingTasks: unknown[] = [];
+  if (parsedSuite.tasks !== undefined && parsedSuite.tasks !== null) {
+    if (!Array.isArray(parsedSuite.tasks)) {
+      throw new InputEditError(`installed suite '${suiteName}.yaml' has non-list tasks field`);
+    }
+    existingTasks = (parsedSuite.tasks as unknown[]).map((item: unknown): unknown =>
+      isPlainObject(item) ? { ...item } : item
+    );
+  }
+
+  const hasTask = existingTasks.some((item) => isPlainObject(item) && item.path === taskRelPath);
+  if (opts.enable) {
+    if (hasTask) {
+      throw new InputEditError(`task '${taskRelPath}' is already enabled in suite '${suiteName}'`, 409);
+    }
+    nextSuite.tasks = [...existingTasks, { path: taskRelPath }];
+  } else {
+    if (!hasTask) {
+      throw new InputEditError(`task '${taskRelPath}' is not present in suite '${suiteName}'`, 409);
+    }
+    const remaining = existingTasks.filter((item) => !(isPlainObject(item) && item.path === taskRelPath));
+    const hasDatasets = Array.isArray(parsedSuite.datasets) && parsedSuite.datasets.length > 0;
+    if (remaining.length === 0) {
+      if (!hasDatasets) {
+        throw new InputEditError(`cannot disable the last task in suite '${suiteName}' (no datasets configured)`, 400);
+      }
+      delete nextSuite.tasks;
+    } else {
+      nextSuite.tasks = remaining;
+    }
+  }
+
+  return parseEditEvalSuiteJson(
+    JSON.stringify({
+      suite_name: suiteName,
+      suite: nextSuite,
+      profile: null,
+    })
+  );
 }
 
 export const GATE_WEAKENING_PREFIX = 'This weakens the gate:';

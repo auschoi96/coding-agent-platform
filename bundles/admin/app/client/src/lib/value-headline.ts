@@ -131,6 +131,7 @@ export interface ValueHeadlineGateRow {
   suite_slug: string;
   run_id: string;
   verdict: string;
+  reasons?: readonly unknown[] | string | null;
   pass_at_1: number;
   baseline_pass_at_1: number | null;
   delta: number | null;
@@ -148,6 +149,10 @@ export interface ValueHeadlineGateRow {
   card_verdict: string | null;
   card_better?: string | null;
   card_costs_more: string | null;
+  card_margin?: string | null;
+  card_informative_tasks?: string | null;
+  card_mcp_replay?: string | null;
+  card_incomplete_kinds?: string | null;
   pass_at_1_basis?: string | null;
   p50_sec: number | null;
   trial_count: number | null;
@@ -196,6 +201,16 @@ export interface ValueHeadlineItem {
   crossTimeCaveat: string | null;
   sampleSeed: string | null;
   sampleBasisLabel: string | null;
+  tasks: number | null;
+  validTrials: number | null;
+  basePassRate: number | null;
+  measuredCiLow: number | null;
+  measuredCiHigh: number | null;
+  measuredMde: number | null;
+  margin: number | null;
+  cardInformativeTasks: string | null;
+  reasons: readonly unknown[] | string | null;
+  suppressMeasuredEffect: boolean;
 }
 
 export interface UnseededValueSuiteItem {
@@ -446,7 +461,12 @@ function classifyLatestRun(
     ? ` (${[`per-task change ${deltaPts1}`, ...uncertainty].join('; ')})`
     : uncertaintyParens;
   const sampleSizeLabel = formatSampleSizeLabel(tasks, measuredTrials);
-  const estListCostLabel = shouldSuppressReplayEffectFigure(null, null, v.rung)
+  const suppressMeasuredEffect = shouldSuppressReplayEffectFigure(
+    row.card_mcp_replay,
+    row.card_incomplete_kinds,
+    v.rung
+  );
+  const estListCostLabel = suppressMeasuredEffect
     ? 'Est. list cost per solved task: —'
     : `Est. list cost per solved task: ${costPerPass(row.est_list_cost_per_success)}`;
   const launchMode = (row.launch_mode ?? '').trim().toLowerCase() || null;
@@ -520,7 +540,7 @@ function classifyLatestRun(
       (hasDelta && !basesAgree) || isLegacyWeighted
         ? `On ${subject} tasks, agents held steady within the margin${deltaDetailParens}, ${trialsText}.`
         : `On ${subject} tasks, agents held steady at ${passText} (${baselineText} before, within the margin), ${trialsText}.`;
-  } else if (shouldSuppressReplayEffectFigure(null, null, v.rung)) {
+  } else if (suppressMeasuredEffect) {
     kind = 'inconclusive';
     tone = v.tone;
     verdictLabel = v.label;
@@ -567,6 +587,29 @@ function classifyLatestRun(
     crossTimeCaveat,
     sampleSeed,
     sampleBasisLabel,
+    tasks: row.tasks !== null && row.tasks !== undefined && Number.isFinite(row.tasks) ? row.tasks : null,
+    validTrials:
+      measuredTrials !== null && measuredTrials !== undefined && Number.isFinite(measuredTrials)
+        ? measuredTrials
+        : null,
+    basePassRate: row.baseline_pass_at_1 ?? row.pass_at_1 ?? null,
+    measuredCiLow:
+      !suppressMeasuredEffect && row.ci_low !== null && row.ci_low !== undefined && Number.isFinite(row.ci_low)
+        ? row.ci_low
+        : null,
+    measuredCiHigh:
+      !suppressMeasuredEffect && row.ci_high !== null && row.ci_high !== undefined && Number.isFinite(row.ci_high)
+        ? row.ci_high
+        : null,
+    measuredMde:
+      !suppressMeasuredEffect && row.mde !== null && row.mde !== undefined && Number.isFinite(row.mde) ? row.mde : null,
+    margin:
+      row.card_margin && row.card_margin !== 'none' && Number.isFinite(Number(row.card_margin))
+        ? Number(row.card_margin)
+        : null,
+    cardInformativeTasks: row.card_informative_tasks ?? null,
+    reasons: row.reasons ?? null,
+    suppressMeasuredEffect,
   };
 }
 

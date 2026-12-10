@@ -5,7 +5,9 @@ import {
   describeArmModels,
   filterHarnessOfferedModels,
   formatHarborModelParam,
+  makeUniqueCandidateArmName,
   resolveInstalledHarnessDefaultModel,
+  validateCandidateArmSpecs,
   type MeasureCandidateTarget,
 } from './measure-candidate';
 
@@ -286,5 +288,52 @@ describe('measure-candidate: current arm follows installed harness default', () 
       fqn: '',
       pricingDestinationModel: null,
     });
+  });
+
+  it('validates multi-arm candidate specs (1-3 valid, rejects 4th, current, invalid chars, duplicates) and forwards extraArms to request & CLI', () => {
+    expect(makeUniqueCandidateArmName('candidate', new Set(['cand-candidate']))).toBe('cand-candidate-2');
+    expect(makeUniqueCandidateArmName('candidate', new Set(['cand-candidate', 'cand-candidate-2']))).toBe(
+      'cand-candidate-3'
+    );
+
+    expect(validateCandidateArmSpecs([{ name: 'cand-a' }, { name: 'cand-b' }, { name: 'cand-c' }])).toBeNull();
+    expect(validateCandidateArmSpecs([{ name: 'a' }, { name: 'b' }, { name: 'c' }, { name: 'd' }])).toContain(
+      'At most 3 candidate arms'
+    );
+    expect(validateCandidateArmSpecs([{ name: 'current' }])).toContain('Invalid candidate arm name');
+    expect(validateCandidateArmSpecs([{ name: 'BadName' }])).toContain('Invalid candidate arm name');
+    expect(validateCandidateArmSpecs([{ name: 'cand-a' }, { name: 'cand-a' }])).toContain(
+      'Duplicate candidate arm name'
+    );
+
+    const extraArms = [
+      { name: 'candidate-2', model: 'anthropic/my_cat.cap_gateway.coding_alt' },
+      { name: 'candidate-3', skills: 'skills/struct-v3' },
+    ];
+    const req = buildMeasureProposeRequest({
+      target: SKILL_TARGET,
+      jobKey: 'cap_harbor_regression',
+      suite: 'suites/calibrated.yaml',
+      attempts: 3,
+      nConcurrent: 2,
+      currentModel: 'my_cat.cap_gateway.coding_default',
+      extraArms,
+    });
+    expect(req.params.arms).toHaveLength(3);
+    expect(req.params.arms[1]).toEqual(extraArms[0]);
+    expect(req.params.arms[2]).toEqual(extraArms[1]);
+
+    const cli = buildMeasureCliCommand({
+      target: SKILL_TARGET,
+      jobKey: 'cap_harbor_regression',
+      selectedJobId: '777',
+      suite: 'suites/calibrated.yaml',
+      attempts: 3,
+      nConcurrent: 2,
+      currentModel: 'my_cat.cap_gateway.coding_default',
+      extraArms,
+    });
+    expect(cli).toContain('candidate-2');
+    expect(cli).toContain('candidate-3');
   });
 });

@@ -6,7 +6,7 @@ import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import type { ApiCall, AsUser, SqlRunner } from '../install-record';
 import type { AppActionsEnv, KitEnv } from '../kit';
-import { ALLOWED_APP_ACTIONS } from '../../shared/action-types';
+import { ALLOWED_APP_ACTIONS, MAX_EVAL_CANDIDATE_ARMS } from '../../shared/action-types';
 import {
   SHIPPED_SUITE_COUNTS,
   buildJobParameters,
@@ -95,6 +95,7 @@ interface HarnessOptions {
   inputsDigest?: string | null;
   installRecordError?: Error;
   modelDestination?: string | null;
+  modelDestinations?: Record<string, string>;
   activeRuns?: Array<Record<string, unknown>> | Array<Array<Record<string, unknown>>>;
   activeRunsError?: Error;
   selectError?: Error;
@@ -270,8 +271,11 @@ function startHarness(opts: HarnessOptions = {}) {
       if (opts.modelDestination === null) {
         throw Object.assign(new Error('RESOURCE_DOES_NOT_EXIST'), { errorCode: 'RESOURCE_DOES_NOT_EXIST' });
       }
+      const fqn = decodeURIComponent(apiPath.slice('/api/2.1/unity-catalog/model-services/'.length));
       const dest =
-        opts.modelDestination ?? (apiPath.includes('coding_codex') ? 'models/gpt-6-1-sol' : 'models/claude-sonnet-5-5');
+        opts.modelDestinations?.[fqn] ??
+        opts.modelDestination ??
+        (apiPath.includes('coding_codex') ? 'models/gpt-6-1-sol' : 'models/claude-sonnet-5-5');
       return { config: { routing: { destinations: [{ name: dest }] } } };
     }
     if (apiPath === '/api/2.2/jobs/list') {
@@ -524,7 +528,10 @@ describe('App Actions Broker (launch_eval_run)', () => {
       validLaunchBody({ suite: '/abs/suites/a.yaml' }),
       validLaunchBody({ suite: 'suites\\a.yaml' }),
       validLaunchBody({ suite: 'suites/a\u200B.yaml' }),
-      validLaunchBody({ arms: [{ name: 'a' }, { name: 'b' }] }),
+      validLaunchBody({
+        arms: [{ name: 'a' }, { name: 'b' }, { name: 'c' }, { name: 'd' }],
+      }),
+      validLaunchBody({ arms: [{ name: 'a' }, { name: 'a' }] }),
       validLaunchBody({ arms: [{ name: 'current' }] }),
       validLaunchBody({ arms: [{ name: 'BadName' }] }),
       validLaunchBody({ arms: [{ name: 'v2', variant: 'no-policy-tier' }] }),
@@ -1775,5 +1782,146 @@ describe('App Actions Broker (launch_eval_run)', () => {
     expect(deniedKsRes.status).toBe(403);
     expect(String(deniedKsRes.body.error)).toContain('Permission denied reading applied kill-switch.json');
     expect(deniedKs.calls.spApi.filter((c) => c.path.includes('run-now'))).toHaveLength(0);
+  });
+
+  it('multi-arm (next5): matches arms.py MAX_CANDIDATES=3, accepts 2-3 candidates, sums per-arm costs (fail-closed on any unpriced arm), and refuses 4th or duplicate', async () => {
+    // 1. Constant parity with evals/harbor/cap_harbor/arms.py
+    const armsPyPath = path.join(REPO_ROOT, 'evals/harbor/cap_harbor/arms.py');
+    const armsPy = fs.readFileSync(armsPyPath, 'utf8');
+    const match = armsPy.match(/^MAX_CANDIDATES\s*=\s*(\d+)/m);
+    expect(match).not.toBeNull();
+    expect(Number(match?.[1])).toBe(MAX_EVAL_CANDIDATE_ARMS);
+    expect(MAX_EVAL_CANDIDATE_ARMS).toBe(3);
+
+    // 2. 1-arm baseline cost vs 2-arm, 3-arm, 4-arm cost scaling
+    const hSingle = startHarness({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+    });
+    const prep1 = await hSingle.request('POST', '/api/cc/actions/prepare', validLaunchBody({ attempts: 1, arms: [] }));
+    expect(prep1.status).toBe(200);
+    const cost1 = (prep1.body.card as Record<string, unknown>).estimated_cost_usd as number;
+    expect(cost1).toBeGreaterThan(0);
+
+    const appliedMultiCfg = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: {
+              model_services: [
+                'test_cat.cap_gateway.coding_default',
+                'test_cat.cap_gateway.coding_alt',
+                'test_cat.cap_gateway.coding_mystery',
+              ],
+            },
+            default_models: {
+              default_model: 'test_cat.cap_gateway.coding_default',
+            },
+          },
+        },
+      ],
+    });
+
+    // 3 candidate arms (4 arms total: current + cand-1 + cand-2 + cand-3) accepted & costs summed across all 4 arms
+    const hFour = startHarness({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      codingAgentConfigJson: appliedMultiCfg,
+    });
+    const threeArms = [
+      { name: 'cand-1', skills: 'skills/struct-lint/v1' },
+      { name: 'cand-2', skills: 'skills/struct-lint/v2' },
+      { name: 'cand-3', model: 'anthropic/test_cat.cap_gateway.coding_alt' },
+    ];
+    const prep4 = await hFour.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({ attempts: 1, arms: threeArms })
+    );
+    expect(prep4.status).toBe(200);
+    const card4 = prep4.body.card as Record<string, unknown>;
+    const cost4 = card4.estimated_cost_usd as number;
+    expect(cost4).toBeCloseTo(cost1 * 4, 1);
+    expect(card4.arms).toEqual(threeArms);
+
+    const conf4 = await hFour.request('POST', '/api/cc/actions/confirm', {
+      confirm_token: prep4.body.confirm_token,
+    });
+    expect(conf4.status).toBe(200);
+    const runNow4 = hFour.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now');
+    expect(runNow4).toHaveLength(1);
+    const jobParams4 = (runNow4[0].payload as { job_parameters: Record<string, string> }).job_parameters;
+    expect(JSON.parse(jobParams4.arms)).toEqual(threeArms);
+
+    // 3. Summary names all candidate arms cleanly
+    const summary4 = buildParamsSummary(
+      {
+        job_key: 'cap_harbor_regression',
+        suite: 'suites/calibrated.yaml',
+        arms: threeArms,
+        attempts: 1,
+        n_concurrent: 2,
+        model: 'anthropic/test_cat.cap_gateway.coding_default',
+      },
+      cost4
+    );
+    expect(summary4.summary).toContain('arms=current,cand-1,cand-2,cand-3');
+    expect(summary4.summary).toContain('arm[cand-3]_model=anthropic/test_cat.cap_gateway.coding_alt');
+
+    // 4. Fail-closed to unknown (null, never $0) when current + cand-1 ARE priced, but extra candidate arm is unpriced
+    const hUnpricedExtra = startHarness({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      codingAgentConfigJson: appliedMultiCfg,
+      pricesYaml: [
+        'claude-sonnet-5-5:',
+        '  input: 4.2965',
+        '  cache_read: 0.1190',
+        '  output: 10.8822',
+        '  kind: list',
+        '  source: "Databricks list rate"',
+      ].join('\n'),
+      modelDestinations: {
+        'test_cat.cap_gateway.coding_default': 'models/claude-sonnet-5-5',
+        'test_cat.cap_gateway.coding_mystery': 'models/system.ai.databricks-unpriced-mystery-9',
+      },
+    });
+    const prepUnpriced = await hUnpricedExtra.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        attempts: 1,
+        arms: [
+          { name: 'cand-1', skills: 'skills/struct-lint/v1' },
+          { name: 'cand-unpriced', model: 'anthropic/test_cat.cap_gateway.coding_mystery' },
+        ],
+      })
+    );
+    expect(prepUnpriced.status).toBe(200);
+    const cardUnpriced = prepUnpriced.body.card as Record<string, unknown>;
+    expect(cardUnpriced.estimated_cost_usd).toBeNull();
+    expect(cardUnpriced.requires_unknown_cost_ack).toBe(true);
+
+    // 5. 4 candidate arms refused (400) and duplicate candidate name refused (400)
+    const tooManyRes = await hFour.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        attempts: 1,
+        arms: [{ name: 'a' }, { name: 'b' }, { name: 'c' }, { name: 'd' }],
+      })
+    );
+    expect(tooManyRes.status).toBe(400);
+    expect(String(tooManyRes.body.error)).toContain('to 3 candidate arms');
+
+    const dupRes = await hFour.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        attempts: 1,
+        arms: [{ name: 'cand-dup' }, { name: 'cand-dup' }],
+      })
+    );
+    expect(dupRes.status).toBe(400);
+    expect(String(dupRes.body.error)).toContain('Duplicate candidate arm name');
   });
 });

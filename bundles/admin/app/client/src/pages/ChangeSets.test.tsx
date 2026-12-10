@@ -642,7 +642,7 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(findByTestId(dialog!, 'start-change-set-row-mcp')?.getAttribute?.('href')).toBe('/catalog?tab=mcp');
     expect(findByTestId(dialog!, 'start-change-set-row-skills')?.getAttribute?.('href')).toBe('/catalog?tab=skills');
     expect(findByTestId(dialog!, 'start-change-set-row-benchmarks')?.getAttribute?.('href')).toBe(
-      '/evals?view=benchmarks'
+      '/evals?view=benchmarks&tab=create'
     );
     expect(findByTestId(dialog!, 'start-change-set-row-evals')?.getAttribute?.('href')).toBe('/evals');
 

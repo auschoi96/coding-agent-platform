@@ -17,7 +17,7 @@ import { StartChangeSetDialog } from '@/components/StartChangeSetDialog';
 import { TableRowOverflowMenu } from '@/components/kit/TableConventions';
 import { Failed, Loading, Nothing, PlainInlineCode, SourceInfoPopover, StatusBadge, SwrBadge } from '@/components/ui';
 import { useAssistantAvailability } from '@/lib/assistant-availability';
-import { ago, gateVerdict, utc, type Tone } from '@/lib/format';
+import { ago, gateVerdict, isNonVerdictRung, utc, type Tone } from '@/lib/format';
 import { useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery, useSwrJson } from '@/lib/swr-query';
 import { STATUS, extractEvalRunIdFromNote, isDuplicateStatusDetail, short, statusDetailFallback } from '@/lib/changes';
@@ -28,18 +28,22 @@ import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const EXPLAIN_CHANGE_SETS_PROMPT = 'Explain how a change set works, in plain words';
 
-function groupChipMeta(status: MeasurementGroupSummary['status']): { label: string; tone: Tone } {
+function groupChipMeta(status: MeasurementGroupSummary['status']): {
+  label: string;
+  tone: Tone;
+  isNonVerdict: boolean;
+} {
   switch (status) {
     case 'approve':
-      return { label: 'Approve-eligible', tone: 'good' };
+      return { label: 'Approve-eligible', tone: 'good', isNonVerdict: false };
     case 'blocked':
-      return { label: 'Blocked', tone: 'bad' };
+      return { label: 'Blocked', tone: 'bad', isNonVerdict: false };
     case 'incomplete':
-      return { label: 'Incomplete', tone: 'bad' };
+      return { label: 'Incomplete', tone: 'neutral', isNonVerdict: true };
     case 'running':
-      return { label: 'Waiting', tone: 'neutral' };
+      return { label: 'Waiting', tone: 'neutral', isNonVerdict: true };
     case 'no_decision':
-      return { label: 'No decision', tone: 'warn' };
+      return { label: 'No decision', tone: 'warn', isNonVerdict: false };
   }
 }
 
@@ -403,14 +407,17 @@ export function ChangeSetsPage() {
                         className="inline-flex flex-wrap items-center gap-1 hover:opacity-90"
                         title={evalTooltip}
                       >
-                        <StatusBadge tone={groupChip.tone}>
+                        <StatusBadge tone={groupChip.tone} icon={groupChip.isNonVerdict ? 'clock' : 'default'}>
                           {groupChip.label}
                           {fromNoteSuffix}
                         </StatusBadge>
                       </Link>
                     ) : evalVerdict && linkedVerdictId ? (
                       <Link to={evalRunHref} className="inline-flex items-center hover:opacity-90" title={evalTooltip}>
-                        <StatusBadge tone={evalVerdict.tone}>
+                        <StatusBadge
+                          tone={evalVerdict.tone}
+                          icon={isNonVerdictRung(evalVerdict.rung) ? 'clock' : 'default'}
+                        >
                           {evalVerdict.label}
                           {fromNoteSuffix}
                         </StatusBadge>

@@ -218,7 +218,7 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).not.toContain('Propose this change');
   });
 
-  it('review-flow-spec §1 & §4.1: shows Review now link only to reviewers, flags >20% unsure rate, and states cutoff + 4-level distribution from card.faithfulness', () => {
+  it('review-flow-spec §1 & §4.1: shows faithfulness review link only to reviewers, flags >20% unsure rate, and states cutoff + 4-level distribution from card.faithfulness', () => {
     const reviewerHtml = renderToStaticMarkup(
       <MemoryRouter>
         <MeasurementDetailView
@@ -246,7 +246,8 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
       </MemoryRouter>
     );
     expect(reviewerHtml).toContain('Grader agreement: needs 14 more answers');
-    expect(reviewerHtml).toContain('Review now');
+    expect(reviewerHtml).toContain('Open faithfulness review');
+    expect(reviewerHtml).not.toContain('>Review now<');
     expect(reviewerHtml).toContain('/review?queue=faithfulness-review');
     expect(reviewerHtml).toContain('Reviewers were unsure on 9 of 30: the requests may be too vague to judge');
     expect(reviewerHtml).toContain('accept cutoff');
@@ -275,8 +276,111 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
         />
       </MemoryRouter>
     );
-    expect(nonReviewerHtml).not.toContain('Review now');
+    expect(nonReviewerHtml).not.toContain('Open faithfulness review');
     expect(nonReviewerHtml).not.toContain('the requests may be too vague to judge');
+  });
+
+  it('renders awaiting_integrity_review callout with MLflow review queues link distinct from faithfulness review link', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_incomplete_kinds: 'awaiting_integrity_review',
+            card_review_provenance: 'human=0,rule=0,expired=0,pending=3',
+            reasons: ['incomplete: awaiting integrity review (3 trials: t1, t2, t3)'],
+          })}
+          reviewQueuesHref="https://example.databricks.com/ml/experiments/2914192510510974"
+          reviewStatus={{
+            queue: 'faithfulness-review',
+            isReviewer: true,
+            pendingForViewer: 2,
+            unassignedPending: 0,
+            estimateMinutes: 5,
+            estimateBasis: 'seeded',
+            needsMoreAnswers: 4,
+            unsureRate: { unsure: 0, total: 10, requestUnclearCount: 0 },
+            week: { done: 2, target: 10 },
+          }}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(html).toContain('data-testid="integrity-review-awaiting-callout"');
+    expect(html).toContain('href="https://example.databricks.com/ml/experiments/2914192510510974"');
+    expect(html).toContain('Open eval experiment (review queues)');
+    expect(html).toContain('integrity-review');
+    expect(html).toContain('not_hack');
+    expect(html).toContain('job_parameters');
+    expect(html).toContain('Open faithfulness review');
+    expect(html).toContain('/review?queue=faithfulness-review');
+  });
+
+  it('shows full per-run integrity flags (>5 IDs) and reviewer-only notice beside the F1 callout in MeasurementDetailView', () => {
+    const restrictedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_incomplete_kinds: 'awaiting_integrity_review',
+            reasons: ['incomplete: awaiting integrity review (7 trials: t1, t2, t3, t4, t5, +2 more)'],
+          })}
+          reviewQueuesHref="https://example.databricks.com/ml/experiments/2914192510510974"
+          integrityFlags={{ status: 'restricted' }}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(restrictedHtml).toContain('data-testid="integrity-review-awaiting-callout"');
+    expect(restrictedHtml).toContain('data-testid="integrity-run-flags-restricted"');
+    expect(restrictedHtml).toContain('Only integrity reviewers can see this list.');
+
+    const fullRows = Array.from({ length: 7 }, (_, i) => ({
+      run_id: i === 0 ? 'job-77' : 'job-77-arm',
+      trial_id: `detail-trial-${i + 1}`,
+      task: `suite/task-${i + 1}`,
+      verdict: 'hack',
+      hack_rules: 'credential_access',
+      rules_version: 'rv-1234',
+      queued_at: '2026-12-09T19:50:11Z',
+      answered: 'false',
+      answer: null,
+    }));
+    const fullHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_incomplete_kinds: 'awaiting_integrity_review',
+            reasons: [
+              'incomplete: awaiting integrity review (7 trials: detail-trial-1, detail-trial-2, detail-trial-3, detail-trial-4, detail-trial-5, +2 more)',
+            ],
+          })}
+          reviewQueuesHref="https://example.databricks.com/ml/experiments/2914192510510974"
+          integrityFlags={{ status: 'ready', rows: fullRows }}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(fullHtml).toContain('data-testid="integrity-run-flags-list"');
+    for (let i = 1; i <= 7; i++) {
+      expect(fullHtml).toContain(`detail-trial-${i}`);
+    }
   });
 
   it('M17 11:38Z: renders "Grader agreement unavailable" with plain reason for faithfulness=unavailable:hmac_secret_missing (never "not measured yet")', () => {
@@ -580,7 +684,8 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
       card_incomplete_kinds: 'baseline_incomplete',
     });
     expect(verdictInfo.rung).toBe('incomplete');
-    expect(verdictInfo.tone).toBe('warn');
+    expect(verdictInfo.tone).toBe('neutral');
+    expect(verdictInfo.isVerdict).toBe(false);
     expect(verdictInfo.tooltip).toContain('named baseline run is incomplete or unusable');
     expect(verdictInfo.tooltip).not.toContain('Too few valid or shared trials');
 
@@ -618,8 +723,148 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).toContain('Baseline incomplete');
     expect(html).toContain('data-testid="baseline-incomplete-callout"');
     expect(html).toContain('Why this is Incomplete');
+    expect(html).toContain('data-testid="incomplete-next-step"');
+    expect(html).toContain('The baseline can&#x27;t be used');
+    expect(html).toContain('data-testid="status-badge-clock"');
     expect(html).toContain('job-9691564125112');
     expect(html).not.toContain('Too few valid or shared trials');
     expect(html).not.toContain('data-testid="measurement-interval-chart"');
+  });
+
+  it('renders Pilot (discarded) badge, per-task arm pass-rate readout, aced/failed advisories without auto-drop, and hides Propose on shakedown runs', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            run_id: 'job-7700-cand-fold-v2',
+            variant: 'shakedown-structure-pred-2026-12-09',
+            card_comparison: 'job-7700',
+            card_arm: 'cand-fold-v2',
+          })}
+          pilotTaskRates={[
+            {
+              run_id: 'job-7700',
+              comparison: 'job-7700',
+              arm: 'current',
+              task_name: 'fold-helix-easy',
+              pass_count: 3,
+              trial_count: 3,
+            },
+            {
+              run_id: 'job-7700-cand-fold-v2',
+              comparison: 'job-7700',
+              arm: 'cand-fold-v2',
+              task_name: 'fold-helix-easy',
+              pass_count: 3,
+              trial_count: 3,
+            },
+            {
+              run_id: 'job-7700',
+              comparison: 'job-7700',
+              arm: 'current',
+              task_name: 'fold-knot-hard',
+              pass_count: 0,
+              trial_count: 3,
+            },
+            {
+              run_id: 'job-7700-cand-fold-v2',
+              comparison: 'job-7700',
+              arm: 'cand-fold-v2',
+              task_name: 'fold-knot-hard',
+              pass_count: 0,
+              trial_count: 3,
+            },
+            {
+              run_id: 'job-7700',
+              comparison: 'job-7700',
+              arm: 'current',
+              task_name: 'fold-beta-sheet',
+              pass_count: 1,
+              trial_count: 3,
+            },
+            {
+              run_id: 'job-7700-cand-fold-v2',
+              comparison: 'job-7700',
+              arm: 'cand-fold-v2',
+              task_name: 'fold-beta-sheet',
+              pass_count: 3,
+              trial_count: 3,
+            },
+          ]}
+          promotable={true}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('Pilot (discarded)');
+    expect(html).toContain('data-testid="pilot-task-readout"');
+    expect(html).toContain('Advisory only — no task is auto-dropped.');
+    expect(html).toContain('fold-helix-easy');
+    expect(html).toContain('fold-knot-hard');
+    expect(html).toContain('fold-beta-sheet');
+    expect(html).toContain('aced by every arm');
+    expect(html).toContain('failed by every arm');
+    expect(html).toContain('100% (3/3)');
+    expect(html).toContain('0% (0/3)');
+    expect(html).toContain('33% (1/3)');
+    // Even if caller passes promotable=true, shakedown pilots cannot be proposed as baselines.
+    expect(html).not.toContain('data-testid="measurement-detail-propose"');
+
+    // Contrast: normal (non-shakedown) run omits pilot readout and allows Propose.
+    const normalHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({ variant: 'candidate' })}
+          promotable={true}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(normalHtml).not.toContain('data-testid="pilot-task-readout"');
+    expect(normalHtml).toContain('data-testid="measurement-detail-propose"');
+  });
+
+  it('renders labeled MLflow run link when mlflowRunHref is provided and hides it when absent', () => {
+    const withLink = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({ mlflow_run_id: 'mlflow-run-abc123def456' })}
+          mlflowRunHref="https://example.databricks.com/ml/experiments/9001/runs/mlflow-run-abc123def456"
+          promotable
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(withLink).toContain('data-testid="measurement-detail-mlflow-link"');
+    expect(withLink).toContain('MLflow run (gate report under Artifacts → gate/)');
+    expect(withLink).toContain(
+      'href="https://example.databricks.com/ml/experiments/9001/runs/mlflow-run-abc123def456"'
+    );
+
+    const withoutLink = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({ mlflow_run_id: null })}
+          mlflowRunHref={null}
+          promotable
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(withoutLink).not.toContain('data-testid="measurement-detail-mlflow-link"');
+    expect(withoutLink).not.toContain('MLflow run (gate report under Artifacts → gate/)');
   });
 });

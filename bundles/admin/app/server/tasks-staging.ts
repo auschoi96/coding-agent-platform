@@ -22,10 +22,22 @@ import type {
   BenchmarkSuiteSummary,
   BenchmarkSuitesResponse,
   CustomTaskEntry,
+  DiscardDraftBaselineResponse,
+  EditableStagedTaskFile,
   StagedBenchmarkTaskListItem,
   StagedBenchmarkTaskSummary,
   StagedBenchmarkTasksResponse,
+  StagedTaskEditResponse,
+  StagedTaskEditableFilesResponse,
 } from '../shared/benchmark-types';
+import {
+  evaluateSuiteMetricLock,
+  parseAcceptedYamlEntries,
+  parseMetricsJsonDeclarations,
+  removeRunIdsFromAcceptedYaml,
+  type LockedMetricDeclaration,
+} from '../shared/metric-lock';
+import { hasContinuousMetricInMetricsJson } from '../shared/pilot-shakedown';
 import { ActionRefused } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
 import {
@@ -125,12 +137,31 @@ export interface StagedTaskRecord {
   taskChecksum: string;
   files: StagedTaskFileEntry[];
   filesManifest: Record<string, string>;
+  editableContents?: Record<string, string>;
   totalBytes: number;
   hasMetricsJson: boolean;
   usesFromSessionTemplate: boolean;
   volumePrefix: string;
   stagedAt: string;
   expiresAt: string;
+}
+
+const EDITABLE_EXACT_TASK_PATHS = new Set<string>(['instruction.md', 'tests/metrics.json', 'tests/test.sh']);
+
+/**
+ * Paths allowed for in-place editing under the collapsed Advanced editor before adoption.
+ * Keeps Dockerfile, task.toml, solution/solve.sh, and template-parity tests/verify.sh
+ * immutable in quick edits so core container/identity/template contracts stay explicit.
+ */
+export function isEditableTaskFilePath(relPath: string): boolean {
+  if (EDITABLE_EXACT_TASK_PATHS.has(relPath)) return true;
+  if (!relPath.startsWith('tests/hidden/')) return false;
+  try {
+    validateTaskRelPath(relPath, 'task edit');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export type GetStagedTaskResult =
@@ -411,6 +442,18 @@ export class StagedTaskStore {
     const normCaller = normalizeStagingUserId(callerUserId);
     if (!normCaller || rec.userId !== normCaller) return false;
     return this.records.delete(stagingId);
+  }
+
+  updateForUser(
+    stagingId: string,
+    callerUserId: string,
+    updater: (rec: StagedTaskRecord) => StagedTaskRecord
+  ): GetStagedTaskResult {
+    const found = this.getForUser(stagingId, callerUserId);
+    if (!found.ok) return found;
+    const updated = updater(found.record);
+    this.records.set(stagingId, updated);
+    return { ok: true, record: updated };
   }
 
   registerRunCleanup(entry: PendingTaskRunCleanup): void {
@@ -942,6 +985,12 @@ export async function rehydrateStagedTaskFromVolume(opts: {
   }
 
   const normalized = normalizeUploadedTaskFiles(rawFiles);
+  const editableContents: Record<string, string> = {};
+  for (const f of normalized.files) {
+    if (isEditableTaskFilePath(f.relPath)) {
+      editableContents[f.relPath] = f.bytes.toString('utf8');
+    }
+  }
   return {
     stagingId: opts.stagingId,
     userId: normUser,
@@ -954,6 +1003,7 @@ export async function rehydrateStagedTaskFromVolume(opts: {
     taskChecksum: normalized.taskChecksum,
     files: normalized.files.map((f) => ({ relPath: f.relPath, bytes: f.bytes.byteLength, sha256: f.sha256 })),
     filesManifest: normalized.filesManifest,
+    editableContents,
     totalBytes: normalized.totalBytes,
     hasMetricsJson: normalized.hasMetricsJson,
     usesFromSessionTemplate: normalized.usesFromSessionTemplate,
@@ -1225,6 +1275,21 @@ export const TASK_PROOF_STATUS_SQL =
   'AND task_name IS NOT NULL AND task_checksum IS NOT NULL ' +
   'GROUP BY task_name, task_checksum';
 
+export const SUITE_LOCK_GATE_SQL =
+  "SELECT run_id, suite FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results') WHERE suite IS NOT NULL";
+
+export const SUITE_LOCK_APPROVALS_SQL =
+  "SELECT change_id, verdict_id FROM IDENTIFIER(:catalog || '.cap_obs.change_approvals_v1') " +
+  "WHERE env = :env AND verdict_id IS NOT NULL AND trim(verdict_id) <> ''";
+
+function suiteMatchesGateLabel(suitePath: string, suiteName: string, gateSuiteRaw: string): boolean {
+  const norm = gateSuiteRaw.trim();
+  if (!norm) return false;
+  if (norm === suitePath || norm === suiteName) return true;
+  if (norm === `suites/${suiteName}.yaml` || norm.endsWith(`/${suiteName}.yaml`)) return true;
+  return false;
+}
+
 export async function listBenchmarkSuitesAndTasks(opts: {
   catalog: string;
   target: string;
@@ -1372,10 +1437,69 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   const taskKeys = Array.from(taskFilesByKey.keys()).sort();
   const tomlReadPromise = Promise.all(
     taskKeys.map(async (key) => {
-      const txt = await readVolText(`${inputsRoot}/evals/harbor/tasks/${key}/task.toml`);
-      return { key, taskName: txt ? parseTaskNameFromToml(txt) : null };
+      const bucket = taskFilesByKey.get(key)!;
+      const [txt, metricsTxt] = await Promise.all([
+        readVolText(`${inputsRoot}/evals/harbor/tasks/${key}/task.toml`),
+        bucket.files.has('tests/metrics.json')
+          ? readVolText(`${inputsRoot}/evals/harbor/tasks/${key}/tests/metrics.json`)
+          : Promise.resolve(null),
+      ]);
+      return {
+        key,
+        taskName: txt ? parseTaskNameFromToml(txt) : null,
+        metrics: metricsTxt ? parseMetricsJsonDeclarations(metricsTxt) : [],
+      };
     })
   );
+
+  const acceptedYamlRel = `evals/harbor/envs/${opts.target}/accepted.yaml`;
+  const acceptedYamlPromise = readVolText(`${inputsRoot}/${acceptedYamlRel}`);
+
+  const metricsReadPromise = Promise.all(
+    taskKeys.map(async (key) => {
+      const bucket = taskFilesByKey.get(key);
+      if (!bucket || !bucket.files.has('tests/metrics.json')) {
+        return { key, hasContinuousMetrics: false };
+      }
+      const txt = await readVolText(`${inputsRoot}/evals/harbor/tasks/${key}/tests/metrics.json`);
+      return { key, hasContinuousMetrics: hasContinuousMetricInMetricsJson(txt) };
+    })
+  );
+
+  const gateLockRows: Array<{ runId: string; suite: string }> = [];
+  let gateLockQueryFailed = false;
+  const gateLockPromise = (async () => {
+    try {
+      const rows = await opts.runSql(SUITE_LOCK_GATE_SQL, { catalog: opts.catalog });
+      for (const r of rows) {
+        const runId = (r[0] ?? '').trim();
+        const suite = (r[1] ?? '').trim();
+        if (suite) gateLockRows.push({ runId, suite });
+      }
+    } catch {
+      // Fail-open on read-only lock metadata query if harbor_gate_results is not yet populated.
+      gateLockQueryFailed = true;
+    }
+  })();
+
+  const changeIdsByVerdictId = new Map<string, string[]>();
+  let approvalsLockQueryFailed = false;
+  const approvalsLockPromise = (async () => {
+    try {
+      const rows = await opts.runSql(SUITE_LOCK_APPROVALS_SQL, { catalog: opts.catalog, env: opts.target });
+      for (const r of rows) {
+        const changeId = (r[0] ?? '').trim();
+        const verdictId = (r[1] ?? '').trim();
+        if (!changeId || !verdictId) continue;
+        const list = changeIdsByVerdictId.get(verdictId) ?? [];
+        if (!list.includes(changeId)) list.push(changeId);
+        changeIdsByVerdictId.set(verdictId, list);
+      }
+    } catch {
+      // Fail-closed on discard if change_approvals_v1 cannot be verified; keep listing available.
+      approvalsLockQueryFailed = true;
+    }
+  })();
 
   let proofQueryError: string | null = null;
   const proofMap = new Map<string, ProofStatusRow>();
@@ -1406,14 +1530,62 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     }
   })();
 
-  const [suiteContents, shippedProfileEntries, tomlContents] = await Promise.all([
+  const [suiteContents, shippedProfileEntries, tomlContents, acceptedYamlText, metricsContents] = await Promise.all([
     suiteReadPromise,
     shippedProfilePromise,
     tomlReadPromise,
+    acceptedYamlPromise,
+    metricsReadPromise,
     proofPromise,
+    gateLockPromise,
+    approvalsLockPromise,
   ]);
   const shippedProfileByPath = new Map(shippedProfileEntries);
   const taskNameByKey = new Map(tomlContents.map((x) => [x.key, x.taskName]));
+  const taskMetricsByRel = new Map<string, LockedMetricDeclaration[]>(
+    tomlContents.map((x) => [`tasks/${x.key}`, x.metrics])
+  );
+  const taskHasContinuousByRel = new Map(metricsContents.map((x) => [`tasks/${x.key}`, x.hasContinuousMetrics]));
+  const acceptedRunIdSet = new Set(
+    acceptedYamlText ? parseAcceptedYamlEntries(acceptedYamlText).map((e) => e.run_id) : []
+  );
+
+  const buildMetricLockForSuite = (suitePath: string, suiteName: string, taskRels: readonly string[]) => {
+    const acceptedBaselineRunIds: string[] = [];
+    const linkedChangeIds: string[] = [];
+    for (const row of gateLockRows) {
+      if (!suiteMatchesGateLabel(suitePath, suiteName, row.suite)) continue;
+      if (row.runId && acceptedRunIdSet.has(row.runId) && !acceptedBaselineRunIds.includes(row.runId)) {
+        acceptedBaselineRunIds.push(row.runId);
+      }
+      if (row.runId) {
+        for (const changeId of changeIdsByVerdictId.get(row.runId) ?? []) {
+          if (!linkedChangeIds.includes(changeId)) {
+            linkedChangeIds.push(changeId);
+          }
+        }
+      }
+    }
+    const metricMap = new Map<string, LockedMetricDeclaration>();
+    for (const tp of taskRels) {
+      for (const m of taskMetricsByRel.get(tp) ?? []) {
+        if (!metricMap.has(m.metricName)) metricMap.set(m.metricName, m);
+      }
+    }
+    const lock = evaluateSuiteMetricLock({
+      acceptedBaselineRunIds,
+      linkedChangeIds,
+      lockedMetrics: Array.from(metricMap.values()),
+    });
+    if ((approvalsLockQueryFailed || gateLockQueryFailed) && lock.canDiscardDraftBaseline) {
+      return {
+        ...lock,
+        canDiscardDraftBaseline: false,
+        summaryText: `${lock.summaryText} (Discard disabled: could not verify linked change sets in cap_obs.change_approvals_v1.)`,
+      };
+    }
+    return lock;
+  };
 
   // Map taskRelPath -> suites containing it
   const suitesByTaskRel = new Map<string, string[]>();
@@ -1464,6 +1636,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       .map((tp) => customTaskByRel.get(tp))
       .filter((t): t is CustomTaskEntry => Boolean(t && t.proofStatus === 'not_proven'))
       .map((t) => t.taskName ?? t.taskRelPath);
+    const hasContinuousMetrics = sc.tasks.some((tp) => taskHasContinuousByRel.get(tp) === true);
     suites.push({
       suitePath: sc.relSuite,
       suiteName,
@@ -1472,7 +1645,9 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       isEditable: true,
       tasks: sc.tasks,
       unprovenTasks,
+      hasContinuousMetrics,
       profile: sc.profile,
+      metricLock: buildMetricLockForSuite(sc.relSuite, suiteName, sc.tasks),
     });
     seenSuitePaths.add(sc.relSuite);
   }
@@ -1488,7 +1663,9 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       isEditable: false,
       tasks: [],
       unprovenTasks: [],
+      hasContinuousMetrics: false,
       profile: shippedProfileByPath.get(shipped.suitePath) ?? null,
+      metricLock: buildMetricLockForSuite(shipped.suitePath, shipped.suiteName, []),
     });
   }
 
@@ -1732,6 +1909,13 @@ export function registerTaskStagingRoutes(
           await putFile(volPath, f.bytes, { overwrite: true });
         }
 
+        const editableContents: Record<string, string> = {};
+        for (const f of normalized.files) {
+          if (isEditableTaskFilePath(f.relPath)) {
+            editableContents[f.relPath] = f.bytes.toString('utf8');
+          }
+        }
+
         const volumePrefix = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${userHash}/${stagingId}`;
         return stagedTaskStore.put({
           stagingId,
@@ -1745,6 +1929,7 @@ export function registerTaskStagingRoutes(
           taskChecksum: normalized.taskChecksum,
           files: normalized.files.map((f) => ({ relPath: f.relPath, bytes: f.bytes.byteLength, sha256: f.sha256 })),
           filesManifest: normalized.filesManifest,
+          editableContents,
           totalBytes: normalized.totalBytes,
           hasMetricsJson: normalized.hasMetricsJson,
           usesFromSessionTemplate: normalized.usesFromSessionTemplate,
@@ -1772,6 +1957,341 @@ export function registerTaskStagingRoutes(
       if (kind === 'permission_denied') {
         res.status(403).json({
           error: `Permission denied staging benchmark task: ${errorMessage(e)}`,
+          nextAction: `Ask a workspace admin to add your account to the approvers group (grants READ_VOLUME and WRITE_VOLUME on ${env.catalog}.cap_evals.upload_inbox).`,
+        });
+        return;
+      }
+      res.status(502).json({ error: errorMessage(e) });
+    }
+  });
+
+  app.get('/api/cc/benchmarks/staged-task/:stagingId/files', async (req, res) => {
+    try {
+      const stagingId = String(req.params.stagingId ?? '').trim();
+      if (!STAGING_ID_RE.test(stagingId)) {
+        throw new TaskStagingRefused(`invalid stagingId ${JSON.stringify(stagingId)}`, 400);
+      }
+      const payload = await asUser(req, async (): Promise<StagedTaskEditableFilesResponse> => {
+        const runSql = makeOboRunSql();
+        const userId = deps.getCurrentUser ? await deps.getCurrentUser(runSql, req) : await resolveOboUser(runSql, req);
+        const reader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
+        const found = await stagedTaskStore.getOrRehydrateForUser(stagingId, userId, {
+          catalog: env.catalog,
+          target: env.target,
+          reader,
+        });
+        if (!found.ok) {
+          throw new TaskStagingRefused(found.error, found.status);
+        }
+        const rec = found.record;
+        const contents = rec.editableContents ?? {};
+        const files: EditableStagedTaskFile[] = rec.files
+          .filter((f) => isEditableTaskFilePath(f.relPath) && typeof contents[f.relPath] === 'string')
+          .sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
+          .map((f) => ({
+            relPath: f.relPath,
+            content: contents[f.relPath] ?? '',
+            bytes: f.bytes,
+            sha256: f.sha256,
+          }));
+        return {
+          stagingId: rec.stagingId,
+          taskChecksum: rec.taskChecksum,
+          files,
+        };
+      });
+      res.status(200).json(payload);
+    } catch (e) {
+      if (e instanceof TaskStagingRefused) {
+        res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      if (e instanceof Refused) {
+        res.status(e.status).json({ error: e.message });
+        return;
+      }
+      const kind = classifyDatabricksError(e);
+      res.status(kind === 'permission_denied' ? 403 : 502).json({ error: errorMessage(e) });
+    }
+  });
+
+  app.post('/api/cc/benchmarks/suites/:suiteName/discard-draft-baseline', stageTaskCsrfGuard, async (req, res) => {
+    try {
+      const suiteName = String(req.params.suiteName ?? '').trim();
+      if (!TASK_SAFE_ID_RE.test(suiteName)) {
+        throw new TaskStagingRefused(`invalid suiteName ${JSON.stringify(suiteName)}`, 400);
+      }
+      const payload = await asUser(req, async (): Promise<DiscardDraftBaselineResponse> => {
+        const apiCall = makeOboApiCall();
+        const runSql = makeOboRunSql();
+        const listing = await listBenchmarkSuitesAndTasks({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall,
+          runSql,
+        });
+        const suite = listing.suites.find((s) => s.suiteName === suiteName);
+        if (!suite) {
+          throw new TaskStagingRefused(`benchmark suite ${JSON.stringify(suiteName)} not found`, 404);
+        }
+        const lock = suite.metricLock;
+        if (!lock || !lock.locked) {
+          throw new TaskStagingRefused(`suite ${JSON.stringify(suiteName)} metrics are already unlocked`, 400);
+        }
+        if (lock.linkedChangeIds.length > 0 || !lock.canDiscardDraftBaseline) {
+          const reason =
+            lock.linkedChangeIds.length > 0
+              ? `already linked to change set(s) ${lock.linkedChangeIds.join(', ')} — changing a metric declaration creates a new metric version with its own history`
+              : 'could not verify linked change sets in cap_obs.change_approvals_v1';
+          throw new TaskStagingRefused(`cannot discard draft baseline for ${suiteName}: ${reason}`, 409);
+        }
+
+        const acceptedRel = `evals/harbor/envs/${env.target}/accepted.yaml`;
+        if (
+          !PLAIN_CATALOG_RE.test(env.catalog) ||
+          !ENV_NAME_RE.test(env.target) ||
+          !listing.installInputsDigest ||
+          !SHA256_RE.test(listing.installInputsDigest)
+        ) {
+          throw new TaskStagingRefused(
+            `cannot discard draft baseline for ${suiteName}: installed inputs digest or environment path could not be verified`,
+            502
+          );
+        }
+        const acceptedVolPath = `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${listing.installInputsDigest}/${acceptedRel}`;
+        const rows = await runSql('SELECT CAST(content AS STRING) FROM read_files(:path, format => "binaryFile")', {
+          path: acceptedVolPath,
+        });
+        const acceptedText = typeof rows[0]?.[0] === 'string' ? rows[0][0] : '';
+        if (!acceptedText.trim()) {
+          throw new TaskStagingRefused(
+            `cannot discard draft baseline for ${suiteName}: ${acceptedRel} at ${acceptedVolPath} could not be read or is empty`,
+            502
+          );
+        }
+        const removal = removeRunIdsFromAcceptedYaml(acceptedText, new Set(lock.acceptedBaselineRunIds));
+        if (removal.removedRunIds.length === 0) {
+          throw new TaskStagingRefused(
+            `cannot discard draft baseline for ${suiteName}: none of ${lock.acceptedBaselineRunIds.join(', ')} were found in ${acceptedRel}`,
+            409
+          );
+        }
+        return {
+          suiteName,
+          removedRunIds: removal.removedRunIds,
+          remainingCount: removal.remainingCount,
+          updatedAcceptedYaml: removal.updatedYaml,
+          draftBaselineChangeIds: lock.draftBaselineChangeIds,
+          nextStep: `Apply the updated plain YAML to ${acceptedRel} via a governed change set to unlock metric edits in place before any change set links this suite.`,
+        };
+      });
+      res.status(200).json(payload);
+    } catch (e) {
+      if (e instanceof TaskStagingRefused) {
+        res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      if (e instanceof Refused) {
+        res.status(e.status).json({ error: e.message });
+        return;
+      }
+      const kind = classifyDatabricksError(e);
+      res.status(kind === 'permission_denied' ? 403 : 502).json({ error: errorMessage(e) });
+    }
+  });
+
+  app.post('/api/cc/benchmarks/staged-task/:stagingId/edit', stageTaskCsrfGuard, async (req, res) => {
+    try {
+      const stagingId = String(req.params.stagingId ?? '').trim();
+      if (!STAGING_ID_RE.test(stagingId)) {
+        throw new TaskStagingRefused(`invalid stagingId ${JSON.stringify(stagingId)}`, 400);
+      }
+      const body = req.body as unknown;
+      if (!isObj(body) || !Array.isArray(body.edits) || body.edits.length === 0) {
+        throw new TaskStagingRefused('edits must be a non-empty array of { relPath, content } entries', 400);
+      }
+      if (body.edits.length > 32) {
+        throw new TaskStagingRefused('at most 32 files may be edited in a single request', 400);
+      }
+
+      const parsedEdits: Array<{ relPath: string; content: string; bytes: Buffer; sha256: string }> = [];
+      const seenPaths = new Set<string>();
+      for (let i = 0; i < body.edits.length; i++) {
+        const rawEdit: unknown = body.edits[i];
+        if (!isObj(rawEdit) || typeof rawEdit.relPath !== 'string' || typeof rawEdit.content !== 'string') {
+          throw new TaskStagingRefused('each edit entry must have string relPath and content', 400);
+        }
+        const relPath = validateTaskRelPath(rawEdit.relPath, 'task edit');
+        if (!isEditableTaskFilePath(relPath)) {
+          throw new TaskStagingRefused(
+            `${JSON.stringify(relPath)} cannot be edited in-place; editable files are instruction.md, tests/metrics.json, tests/test.sh, and tests/hidden/**`,
+            400
+          );
+        }
+        if (seenPaths.has(relPath)) {
+          throw new TaskStagingRefused(`duplicate edit path ${JSON.stringify(relPath)}`, 400);
+        }
+        seenPaths.add(relPath);
+        const content = rawEdit.content;
+        if (hasDisallowedControlChar(content)) {
+          throw new TaskStagingRefused(
+            `${relPath}: contains disallowed NUL or control characters (UTF-8 text-only)`,
+            400
+          );
+        }
+        if ((relPath === 'instruction.md' || relPath === 'tests/test.sh') && !content.trim()) {
+          throw new TaskStagingRefused(`${relPath} cannot be empty`, 400);
+        }
+        if (relPath === 'tests/metrics.json') {
+          let parsedJson: unknown;
+          try {
+            parsedJson = JSON.parse(content);
+          } catch (err) {
+            throw new TaskStagingRefused(
+              `tests/metrics.json must be valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+              400
+            );
+          }
+          if (!isObj(parsedJson)) {
+            throw new TaskStagingRefused('tests/metrics.json must be a JSON object', 400);
+          }
+          const metricsContainer = 'metrics' in parsedJson ? parsedJson.metrics : parsedJson;
+          if (!isObj(metricsContainer)) {
+            throw new TaskStagingRefused('tests/metrics.json metrics field must be a JSON object', 400);
+          }
+          const metricKeys = Object.keys(metricsContainer).filter((k) => k !== 'schema_version');
+          if (metricKeys.length === 0) {
+            throw new TaskStagingRefused('tests/metrics.json must declare at least one metric before saving', 400);
+          }
+        }
+        const bytes = Buffer.from(content, 'utf8');
+        if (bytes.byteLength > MAX_TASK_FILE_BYTES) {
+          throw new TaskStagingRefused(
+            `file ${JSON.stringify(relPath)} (${bytes.byteLength} bytes) exceeds maximum file size of ${MAX_TASK_FILE_BYTES} bytes`,
+            400
+          );
+        }
+        parsedEdits.push({ relPath, content, bytes, sha256: sha256Hex(bytes) });
+      }
+
+      const result = await asUser(req, async (): Promise<StagedTaskEditResponse> => {
+        const runSql = makeOboRunSql();
+        const userId = deps.getCurrentUser ? await deps.getCurrentUser(runSql, req) : await resolveOboUser(runSql, req);
+        const reader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
+        const found = await stagedTaskStore.getOrRehydrateForUser(stagingId, userId, {
+          catalog: env.catalog,
+          target: env.target,
+          reader,
+        });
+        if (!found.ok) {
+          throw new TaskStagingRefused(found.error, found.status);
+        }
+        const rec = found.record;
+        const previousChecksum = rec.taskChecksum;
+
+        const nextFilesMap = new Map<string, StagedTaskFileEntry>();
+        for (const f of rec.files) {
+          nextFilesMap.set(f.relPath, { ...f });
+        }
+        const nextEditableContents: Record<string, string> = { ...(rec.editableContents ?? {}) };
+        const changedEdits: Array<{ relPath: string; bytes: Buffer }> = [];
+
+        for (const edit of parsedEdits) {
+          const existing = nextFilesMap.get(edit.relPath);
+          if (!existing || existing.sha256 !== edit.sha256) {
+            changedEdits.push({ relPath: edit.relPath, bytes: edit.bytes });
+          }
+          nextFilesMap.set(edit.relPath, {
+            relPath: edit.relPath,
+            bytes: edit.bytes.byteLength,
+            sha256: edit.sha256,
+          });
+          nextEditableContents[edit.relPath] = edit.content;
+        }
+
+        if (changedEdits.length === 0) {
+          return {
+            staged: toStagedTaskSummary(rec),
+            changed: false,
+            proofInvalidated: false,
+            previousChecksum,
+            newChecksum: previousChecksum,
+          };
+        }
+
+        const nextFiles = Array.from(nextFilesMap.values()).sort((a, b) =>
+          a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0
+        );
+        if (nextFiles.length > MAX_TASK_FILES) {
+          throw new TaskStagingRefused(
+            `edited task would have ${nextFiles.length} files; maximum allowed is ${MAX_TASK_FILES}`,
+            400
+          );
+        }
+        const nextTotalBytes = nextFiles.reduce((acc, f) => acc + f.bytes, 0);
+        if (nextTotalBytes > MAX_TASK_TOTAL_BYTES) {
+          throw new TaskStagingRefused(
+            `edited task total size (${nextTotalBytes} bytes) exceeds maximum allowed size of ${MAX_TASK_TOTAL_BYTES} bytes`,
+            400
+          );
+        }
+
+        const putFile = deps.putVolumeFile ?? makeDefaultTaskVolumePutter(env.workspaceUrl, rec.catalog);
+        for (const ch of changedEdits) {
+          const volPath = taskStagingVolumePath(rec.catalog, rec.stagingUserHash, rec.stagingId, ch.relPath);
+          await putFile(volPath, ch.bytes, { overwrite: true });
+        }
+
+        const nextManifest: Record<string, string> = {};
+        for (const f of nextFiles) {
+          nextManifest[f.relPath] = f.sha256;
+        }
+        const nextChecksum = computeHarborTaskChecksum(nextManifest);
+
+        const updatedRes = stagedTaskStore.updateForUser(stagingId, userId, (current) => ({
+          ...current,
+          files: nextFiles,
+          filesManifest: nextManifest,
+          editableContents: nextEditableContents,
+          totalBytes: nextTotalBytes,
+          taskChecksum: nextChecksum,
+          hasMetricsJson: nextFilesMap.has('tests/metrics.json'),
+          usesFromSessionTemplate: nextFilesMap.has('tests/verify.sh') || nextFilesMap.has('tests/run_tests.py'),
+        }));
+        if (!updatedRes.ok) {
+          throw new TaskStagingRefused(updatedRes.error, updatedRes.status);
+        }
+
+        return {
+          staged: toStagedTaskSummary(updatedRes.record),
+          changed: true,
+          proofInvalidated: true,
+          previousChecksum,
+          newChecksum: nextChecksum,
+        };
+      });
+
+      res.status(200).json(result);
+    } catch (e) {
+      if (e instanceof TaskStagingRefused) {
+        res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      if (e instanceof Refused) {
+        res.status(e.status).json({
+          error: e.message,
+          nextAction:
+            e.status === 403
+              ? `Sign out via /.auth/sign_out and sign back in, or ask a workspace admin for READ_VOLUME and WRITE_VOLUME on ${env.catalog}.cap_evals.upload_inbox.`
+              : 'Retry or re-upload the benchmark task folder.',
+        });
+        return;
+      }
+      const kind = classifyDatabricksError(e);
+      if (kind === 'permission_denied') {
+        res.status(403).json({
+          error: `Permission denied editing staged benchmark task: ${errorMessage(e)}`,
           nextAction: `Ask a workspace admin to add your account to the approvers group (grants READ_VOLUME and WRITE_VOLUME on ${env.catalog}.cap_evals.upload_inbox).`,
         });
         return;

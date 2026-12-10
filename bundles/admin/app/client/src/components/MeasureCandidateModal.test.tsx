@@ -197,6 +197,7 @@ interface RealBrokerHarnessOpts {
   runNowHandler?: (callIndex: number, body: Record<string, unknown>) => Promise<unknown>;
   suitesList?: Array<Record<string, unknown>>;
   profilesByPath?: Record<string, string>;
+  costPreviewUsd?: number;
 }
 
 const DEFAULT_APPLIED_CONFIG_JSON = JSON.stringify({
@@ -375,6 +376,22 @@ async function mountRealBrokerFetch(opts: RealBrokerHarnessOpts = {}) {
     fetchedRequests.push({ method, url, body: parsedBody });
 
     if (url.startsWith('/api/cc/benchmarks/cost-preview')) {
+      if (typeof opts.costPreviewUsd === 'number') {
+        const usd = opts.costPreviewUsd;
+        return new Response(
+          JSON.stringify({
+            preview: {
+              known: true,
+              estimated_median_usd: usd,
+              estimated_p75_usd: Math.round(usd * 1.25 * 100) / 100,
+              per_trial_median_usd: Math.round((usd / 10) * 1000) / 1000,
+              display: `$${usd.toFixed(2)}`,
+              reason: '',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       return new Response(
         JSON.stringify({
           preview: {
@@ -1524,5 +1541,644 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     expect(reactPropsOf(proposeSingle)?.disabled).toBe(false);
 
     mounted.unmount();
+  });
+
+  it('next5 multi-arm: defaults to 1 candidate (2 arms), adds up to 3 candidates under Advanced, scales cost & planned power, shows tradeoff note, and launches 3-arm run via real broker', async () => {
+    const broker = await mountRealBrokerFetch({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      runNowRunId: '888444',
+      costPreviewUsd: 1.2,
+      modelDestinations: {
+        'cap_cat.cap_gateway.coding_default': ['models/claude-sonnet-5-5'],
+        'cap_cat.cap_gateway.coding_alt': ['models/claude-sonnet-5-5'],
+        'cap_cat.cap_gateway.coding_fast': ['models/claude-sonnet-5-5'],
+      },
+      suitesList: [
+        {
+          suitePath: 'suites/calibrated.yaml',
+          suiteName: 'calibrated',
+          group: 'general',
+          isActiveDefault: true,
+          isEditable: false,
+          tasks: [],
+          unprovenTasks: [],
+          profile: {
+            suite_role: 'value',
+            raw_suite_role: 'value',
+            margin: 0.1,
+            margin_rationale: '10pt tolerance',
+            power: 0.84,
+            target_gain: 0.12,
+            pre_registration_digest: 'b'.repeat(64),
+            anchors: [],
+            sample_manifest: { seed: 'seed-struct', draw_count: 1, selection_rule: 'rank' },
+            guard_catch_15pt: null,
+            false_approve_rate: 0.02,
+            false_block_rate: 0.05,
+            guard_false_alarm_rate: null,
+          },
+        },
+      ],
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'skill',
+            name: 'struct-lint',
+            candidateValue: 'cap_cat.cap_skills.struct-lint-v2',
+            livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 10,
+            declaredTasks: ['custom/struct-1'],
+          }}
+          defaultSuite="suites/calibrated.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="200"
+          modelOptions={[
+            {
+              fqn: 'cap_cat.cap_gateway.coding_default',
+              shortName: 'coding_default',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_alt',
+              shortName: 'coding_alt',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_fast',
+              shortName: 'coding_fast',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+          ]}
+          installedHarnessDefaults={{
+            cap_harbor_regression: 'cap_cat.cap_gateway.coding_default',
+          }}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // 1. Default is strictly 1 candidate (2 arms), never 3; Add candidate lives inside collapsed Advanced options
+    expect(dom.container.textContent).toContain('Estimated 2-arm token cost');
+    expect(dom.container.textContent).toContain('$2.40 across 2 arms (current + candidate)');
+    expect(findButton(dom.container, 'Propose 2-arm evaluation')).toBeDefined();
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid')?.startsWith('extra-candidate-row-') ?? false)
+    ).toHaveLength(0);
+
+    const advancedDetails = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-advanced-options'
+    )[0];
+    expect(advancedDetails).toBeDefined();
+    expect(advancedDetails.getAttribute?.('open')).toBeNull();
+    const addBtn = findButton(advancedDetails, 'Add candidate');
+    expect(addBtn).toBeDefined();
+    expect(isBtnDisabled(addBtn)).toBe(false);
+
+    // Baseline planned power at 1 candidate is exact 0.84 (84%) with no multiplicity suffix
+    const powerBefore = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'e6-planned-power')[0];
+    expect(powerBefore?.textContent).toContain('about 0.84 (84%)');
+    expect(powerBefore?.textContent).not.toContain('adjusted for');
+
+    // 2. Click "Add candidate" once -> 2 candidates (3 arms total)
+    await act(async () => {
+      clickEl(addBtn);
+      await flushMicrotasks();
+    });
+
+    expect(dom.container.textContent).toContain('Estimated 3-arm token cost');
+    expect(dom.container.textContent).toContain('$3.60 across 3 arms (current + 2 candidates)');
+    expect(dom.container.textContent).toContain('More arms mean more trials and a stricter regression test.');
+    expect(findButton(dom.container, 'Propose 3-arm evaluation')).toBeDefined();
+    const power2 = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'e6-planned-power')[0];
+    expect(power2?.textContent).toContain('(adjusted for 2 candidates)');
+    expect(power2?.textContent).not.toContain('about 0.84 (84%)');
+
+    // 3. Click "Add candidate" a second time -> 3 candidates (4 arms total), and Add button becomes DISABLED at MAX_CANDIDATES=3
+    const addBtn2 = findButton(advancedDetails, 'Add candidate');
+    await act(async () => {
+      clickEl(addBtn2);
+      await flushMicrotasks();
+    });
+
+    expect(dom.container.textContent).toContain('Estimated 4-arm token cost');
+    expect(dom.container.textContent).toContain('$4.80 across 4 arms (current + 3 candidates)');
+    expect(findButton(dom.container, 'Propose 4-arm evaluation')).toBeDefined();
+    const addBtnAtCap = findButton(advancedDetails, 'Add candidate');
+    expect(isBtnDisabled(addBtnAtCap)).toBe(true);
+    const power3 = findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'e6-planned-power')[0];
+    expect(power3?.textContent).toContain('(adjusted for 3 candidates)');
+
+    // 4. Duplicate arm name disables Propose and shows validation error
+    const nameInput2 = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Extra candidate 2 arm name'
+    )[0];
+    const nameInput3 = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Extra candidate 3 arm name'
+    )[0];
+    expect(nameInput2).toBeDefined();
+    expect(nameInput3).toBeDefined();
+    const rawName2 = reactPropsOf(nameInput2)?.value;
+    const dupTargetName = typeof rawName2 === 'string' ? rawName2 : 'candidate';
+    await act(async () => {
+      changeInputValue(nameInput3, dupTargetName);
+      await flushMicrotasks();
+    });
+    expect(dom.container.textContent).toContain('Duplicate candidate arm name');
+    expect(isBtnDisabled(findButton(dom.container, 'Propose 4-arm evaluation'))).toBe(true);
+
+    // 5. Remove the 3rd candidate -> back to 2 candidates (3 arms), Add button re-enabled, Propose enabled
+    const extraRow2 = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'extra-candidate-row-1'
+    )[0];
+    expect(extraRow2).toBeDefined();
+    const removeThird = findButton(extraRow2, 'Remove');
+    await act(async () => {
+      clickEl(removeThird);
+      await flushMicrotasks();
+    });
+    expect(isBtnDisabled(findButton(advancedDetails, 'Add candidate'))).toBe(false);
+    expect(dom.container.textContent).not.toContain('Duplicate candidate arm name');
+
+    // 6. Real broker end-to-end 3-arm launch (prepare -> confirm) sends BOTH candidate arms to jobs/run-now
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Propose 3-arm evaluation'));
+      await flushMicrotasks();
+    });
+    expect(dom.container.textContent).toContain('Confirm Eval Launch (cap_harbor_regression)');
+    const prepCall = broker.fetchedRequests.find((r) => r.method === 'POST' && r.url === '/api/cc/actions/prepare');
+    const sentArms = (prepCall?.body as { params?: { arms?: Array<{ name: string }> } })?.params?.arms ?? [];
+    expect(sentArms).toHaveLength(2);
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Confirm & Launch'));
+      await flushMicrotasks();
+    });
+    expect(dom.container.textContent).toContain('Started 3-arm comparison run');
+    expect(dom.container.textContent).toContain('888444');
+    expect(broker.runNowCalls).toHaveLength(1);
+    const launchedArms = JSON.parse(
+      String((broker.runNowCalls[0] as { job_parameters?: { arms?: string } }).job_parameters?.arms ?? '[]')
+    ) as Array<{ name: string }>;
+    expect(launchedArms).toHaveLength(2);
+
+    mounted.unmount();
+  });
+
+  it('Pilot (discarded) toggle: OFF by default for curated binary suites, pre-ticked only for continuous metrics or value suites, sends shakedown-<slug>-<date> or skip reason through real broker', async () => {
+    const broker = await mountRealBrokerFetch({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      suitesList: [
+        {
+          suitePath: 'suites/binary-curated.yaml',
+          suiteName: 'binary-curated',
+          group: 'general',
+          isActiveDefault: true,
+          isEditable: true,
+          tasks: ['tasks/custom/fold-check'],
+          unprovenTasks: [],
+          hasContinuousMetrics: false,
+          profile: null,
+        },
+        {
+          suitePath: 'suites/structure-pred-cont.yaml',
+          suiteName: 'structure-pred-cont',
+          group: 'targeted',
+          isActiveDefault: false,
+          isEditable: true,
+          tasks: ['tasks/custom/rmsd-eval'],
+          unprovenTasks: [],
+          hasContinuousMetrics: true,
+          profile: null,
+        },
+        {
+          suitePath: 'suites/value-population.yaml',
+          suiteName: 'value-population',
+          group: 'targeted',
+          isActiveDefault: false,
+          isEditable: true,
+          tasks: ['tasks/custom/pop-task'],
+          unprovenTasks: [],
+          hasContinuousMetrics: false,
+          profile: {
+            suite_role: 'value',
+            raw_suite_role: 'value',
+            margin: 0.1,
+            margin_rationale: '10pt business tolerance',
+            power: 0.85,
+            target_gain: 0.12,
+            pre_registration_digest: null,
+            anchors: null,
+            sample_manifest: null,
+            guard_catch_15pt: null,
+            false_approve_rate: null,
+            false_block_rate: null,
+            guard_false_alarm_rate: null,
+          },
+        },
+      ],
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/binary-curated.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="200"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const getPilotCheckbox = () =>
+      findElements(dom.container, (el) => el.getAttribute?.('id') === 'measure-pilot-toggle')[0];
+    const suiteSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Choose benchmark suite'
+    )[0];
+
+    // 1. Curated binary suite: Pilot toggle is OFF by default and shows "Off by default" badge.
+    expect(getPilotCheckbox()).toBeDefined();
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(false);
+    expect(dom.container.textContent).toContain('Off by default');
+    expect(dom.container.textContent).not.toContain('shakedown-binary-curated-');
+
+    // 2. Ticking Pilot ON on curated binary suite sends shakedown-<slug>-<YYYY-MM-DD> through the real broker.
+    await act(async () => {
+      const cb = getPilotCheckbox();
+      (reactPropsOf(cb)?.onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+        target: { checked: true },
+      });
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
+    expect(dom.container.textContent).toMatch(/shakedown-binary-curated-\d{4}-\d{2}-\d{2}/);
+
+    const proposePilotBtn = findButton(dom.container, 'Propose 2-arm evaluation');
+    await act(async () => {
+      clickEl(proposePilotBtn);
+      await flushMicrotasks();
+    });
+    const ackBox1 = findElements(
+      dom.container,
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('id') === 'ack-unknown-cost'
+    )[0];
+    if (ackBox1) {
+      await act(async () => {
+        (reactPropsOf(ackBox1)?.onChange as (() => void) | undefined)?.();
+        await flushMicrotasks();
+      });
+    }
+    const confirmPilotBtn = findButton(dom.container, 'Confirm & Launch');
+    await act(async () => {
+      clickEl(confirmPilotBtn);
+      await flushMicrotasks();
+    });
+    expect(broker.runNowCalls).toHaveLength(1);
+    const pilotParams = broker.runNowCalls[0].job_parameters as Record<string, string>;
+    expect(pilotParams.variant).toMatch(/^shakedown-binary-curated-\d{4}-\d{2}-\d{2}$/);
+
+    mounted.unmount();
+
+    // 3. Continuous-metric suite: Pilot toggle is pre-ticked ("Recommended") by default.
+    const mountedCont = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={pricedTarget}
+          defaultSuite="suites/structure-pred-cont.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="200"
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
+    expect(dom.container.textContent).toContain('Recommended');
+    expect(dom.container.textContent).toMatch(/shakedown-structure-pred-\d{4}-\d{2}-\d{2}/);
+
+    // 4. Switch to population value suite -> stays pre-ticked ("Recommended"); unticking requires a skip reason!
+    const suiteSelect2 = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Choose benchmark suite'
+    )[0];
+    await act(async () => {
+      changeInputValue(suiteSelect2, 'suites/value-population.yaml');
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
+    expect(dom.container.textContent).toContain('Recommended');
+
+    // Untick recommended pilot -> Propose button disabled until skip reason is filled.
+    await act(async () => {
+      const cb = getPilotCheckbox();
+      (reactPropsOf(cb)?.onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+        target: { checked: false },
+      });
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(false);
+    const skipInput = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-pilot-skip-reason'
+    )[0];
+    expect(skipInput).toBeDefined();
+    expect(reactPropsOf(findButton(dom.container, 'Propose 2-arm evaluation'))?.disabled).toBe(true);
+
+    // Fill skip reason -> Propose enables and launches WITHOUT shakedown variant, forwarding skip-pilot reason!
+    await act(async () => {
+      changeInputValue(skipInput, 'already shakedown-checked yesterday');
+      await flushMicrotasks();
+    });
+    const proposeSkipBtn = findButton(dom.container, 'Propose 2-arm evaluation');
+    expect(reactPropsOf(proposeSkipBtn)?.disabled).toBe(false);
+
+    // SHOULD 2: editing custom suite path, groupGuardSuite, or groupDiagnosticSuite resets stale pilotOverride & skipPilotReason!
+    const customSuiteInput = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Evaluation suite path'
+    )[0];
+    expect(customSuiteInput).toBeDefined();
+    await act(async () => {
+      changeInputValue(customSuiteInput, 'suites/structure-pred-cont.yaml');
+      await flushMicrotasks();
+    });
+    // Back to recommended default (checked = true) and skip reason cleared
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
+
+    // Re-untick + fill skip reason, then change Guard suite -> resets pilotOverride & skipPilotReason
+    await act(async () => {
+      const cb = getPilotCheckbox();
+      (reactPropsOf(cb)?.onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+        target: { checked: false },
+      });
+      await flushMicrotasks();
+    });
+    const skipInputGuard = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-pilot-skip-reason'
+    )[0];
+    await act(async () => {
+      changeInputValue(skipInputGuard, 'stale guard skip');
+      await flushMicrotasks();
+    });
+    const guardSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Measurement group guard suite'
+    )[0];
+    await act(async () => {
+      changeInputValue(guardSelect, 'suites/binary-curated.yaml');
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(false);
+    // Reset guard to none (back to continuous single-suite recommendation -> checked = true!)
+    await act(async () => {
+      changeInputValue(guardSelect, '');
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
+
+    // Re-untick + fill skip reason, then change Diagnostic suite -> resets pilotOverride & skipPilotReason
+    await act(async () => {
+      const cb = getPilotCheckbox();
+      (reactPropsOf(cb)?.onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+        target: { checked: false },
+      });
+      await flushMicrotasks();
+    });
+    const skipInputDiag = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-pilot-skip-reason'
+    )[0];
+    await act(async () => {
+      changeInputValue(skipInputDiag, 'stale diag skip');
+      await flushMicrotasks();
+    });
+    const diagSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Measurement group diagnostic suite'
+    )[0];
+    await act(async () => {
+      changeInputValue(diagSelect, 'suites/binary-curated.yaml');
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      changeInputValue(diagSelect, '');
+      await flushMicrotasks();
+    });
+    expect(Boolean(reactPropsOf(getPilotCheckbox())?.checked)).toBe(true);
+
+    // Re-switch to value-population, untick, fill skip reason for the final launch check below
+    await act(async () => {
+      changeInputValue(suiteSelect2, 'suites/value-population.yaml');
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      const cb = getPilotCheckbox();
+      (reactPropsOf(cb)?.onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+        target: { checked: false },
+      });
+      await flushMicrotasks();
+    });
+    const skipInputFinal = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-pilot-skip-reason'
+    )[0];
+    await act(async () => {
+      changeInputValue(skipInputFinal, 'already shakedown-checked yesterday');
+      await flushMicrotasks();
+    });
+    const proposeSkipBtnFinal = findButton(dom.container, 'Propose 2-arm evaluation');
+    expect(reactPropsOf(proposeSkipBtnFinal)?.disabled).toBe(false);
+    await act(async () => {
+      clickEl(proposeSkipBtnFinal);
+      await flushMicrotasks();
+    });
+    expect(dom.container.textContent).toContain('skip-pilot: already shakedown-checked yesterday');
+    const ackBox2 = findElements(
+      dom.container,
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('id') === 'ack-unknown-cost'
+    )[0];
+    if (ackBox2) {
+      await act(async () => {
+        (reactPropsOf(ackBox2)?.onChange as (() => void) | undefined)?.();
+        await flushMicrotasks();
+      });
+    }
+    const confirmSkipBtn = findButton(dom.container, 'Confirm & Launch');
+    await act(async () => {
+      clickEl(confirmSkipBtn);
+      await flushMicrotasks();
+    });
+    expect(broker.runNowCalls).toHaveLength(2);
+    const skipParams = broker.runNowCalls[1].job_parameters as Record<string, string>;
+    expect(skipParams.variant).toBeUndefined();
+    expect(suiteSelect).toBeDefined();
+
+    mountedCont.unmount();
+  });
+
+  it('renders Why this many attempts in the cost preview, updates across the Safe-check floor, and never fabricates 3 tasks when task count is unknown', async () => {
+    const broker = await mountRealBrokerFetch({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      costPreviewUsd: 1.2,
+      suitesList: [
+        {
+          suitePath: 'suites/calibrated.yaml',
+          suiteName: 'calibrated',
+          group: 'general',
+          isActiveDefault: true,
+          isEditable: false,
+          tasks: [],
+          unprovenTasks: [],
+          profile: {
+            suite_role: 'value',
+            raw_suite_role: 'value',
+            margin: 0.1,
+            margin_rationale: '10pt tolerance',
+            power: 0.8,
+            target_gain: 0.12,
+            pre_registration_digest: 'c'.repeat(64),
+            anchors: [],
+            sample_manifest: { seed: 'seed-explainer', draw_count: 1, selection_rule: 'rank' },
+            guard_catch_15pt: null,
+            false_approve_rate: 0.02,
+            false_block_rate: 0.05,
+            guard_false_alarm_rate: null,
+          },
+        },
+      ],
+    });
+    expect(broker).toBeDefined();
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'skill',
+            name: 'format-check',
+            candidateValue: 'cap_cat.cap_skills.format-check-v2',
+            livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 10,
+            declaredTasks: ['custom/fmt-1'],
+          }}
+          defaultSuite="suites/calibrated.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="101"
+          codexJobId={null}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const explainerBefore = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-attempts-explainer'
+    )[0];
+    expect(explainerBefore).toBeDefined();
+    expect(explainerBefore.getAttribute?.('data-safe-floor-met')).toBe('false');
+    expect(explainerBefore.textContent).toContain('Why this many attempts');
+    expect(explainerBefore.textContent).toContain('10 tasks × 1 attempt = 10 per arm');
+    expect(explainerBefore.textContent).toContain('Too few attempts for a boundary-tie Safe check (10 < 36 per arm');
+    expect(explainerBefore.textContent?.toLowerCase()).not.toContain('hygiene');
+    expect(explainerBefore.textContent).toContain('planning estimate');
+    expect(explainerBefore.textContent).toContain('Adding tasks narrows the range faster than adding attempts');
+
+    // Raising attempts from 1 to 4 brings 10 × 4 = 40 >= 36 -> Safe-check floor met.
+    const attemptsInput = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Attempts per task'
+    )[0];
+    expect(attemptsInput).toBeDefined();
+    await act(async () => {
+      changeInputValue(attemptsInput, '4');
+      await flushMicrotasks();
+    });
+
+    const explainerAfter = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-attempts-explainer'
+    )[0];
+    expect(explainerAfter.getAttribute?.('data-safe-floor-met')).toBe('true');
+    expect(explainerAfter.textContent).toContain('10 tasks × 4 attempts = 40 per arm');
+    expect(explainerAfter.textContent).toContain('Enough attempts for a boundary-tie Safe check (40 ≥ 36 per arm)');
+
+    mounted.unmount();
+
+    // When suite and target both report unknown/0 tasks, the modal passes null and never fabricates "3 tasks".
+    const mountedUnknown = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'skill',
+            name: 'format-check',
+            candidateValue: 'cap_cat.cap_skills.format-check-v2',
+            livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 0,
+            declaredTasks: [],
+          }}
+          defaultSuite="suites/custom-unknown.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="101"
+          codexJobId={null}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const explainerUnknown = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-attempts-explainer'
+    )[0];
+    expect(explainerUnknown).toBeUndefined();
+    expect(dom.container.textContent).not.toContain('3 tasks ×');
+
+    mountedUnknown.unmount();
   });
 });

@@ -63,7 +63,7 @@ describe('format', () => {
 
   it('maps verdicts, conclusions and expiry to tones', () => {
     expect(verdictTone('regression')).toBe('bad');
-    expect(verdictTone('incomplete')).toBe('warn');
+    expect(verdictTone('incomplete')).toBe('neutral');
     expect(verdictTone('worse')).toBe('bad');
     expect(verdictTone('broken')).toBe('bad');
     expect(verdictTone('improvement')).toBe('good');
@@ -72,9 +72,9 @@ describe('format', () => {
     expect(verdictTone('no_detectable_change')).toBe('warn');
     expect(verdictTone('no_breakage')).toBe('warn');
     expect(verdictTone('inconclusive')).toBe('warn');
-    // Legend matches actual badge colors and keeps Incomplete distinct from Worse/Broken
+    // §8.3: Legend matches actual badge colors and keeps Incomplete neutral (not a verdict)
     expect(VERDICT_LEGEND).toContain('Amber: Inconclusive');
-    expect(VERDICT_LEGEND).toContain('or Incomplete');
+    expect(VERDICT_LEGEND).toContain('Neutral (clock): Incomplete or No baseline');
     expect(VERDICT_LEGEND).toContain('Red: Worse or Broken.');
     expect(VERDICT_LEGEND).not.toContain('Red: Worse, Broken, or Incomplete');
     expect(verdictTone('no_baseline')).toBe('neutral');
@@ -143,7 +143,8 @@ describe('format', () => {
     expect(gateVerdict({ verdict: 'incomplete', card_verdict: 'incomplete' })).toMatchObject({
       rung: 'incomplete',
       label: 'Incomplete',
-      tone: 'warn',
+      tone: 'neutral',
+      isVerdict: false,
     });
     expect(
       gateVerdict({
@@ -154,7 +155,8 @@ describe('format', () => {
     ).toMatchObject({
       rung: 'incomplete',
       label: 'Incomplete',
-      tone: 'warn',
+      tone: 'neutral',
+      isVerdict: false,
     });
     expect(
       gateVerdict({
@@ -165,9 +167,10 @@ describe('format', () => {
     ).toMatchObject({
       rung: 'incomplete',
       label: 'Incomplete',
-      tone: 'warn',
+      tone: 'neutral',
+      isVerdict: false,
     });
-    // MCP replay divergent / live_escape / cassette_expired: Incomplete gets its own amber tone (never Better's 'good' or Worse's 'bad')
+    // MCP replay divergent / live_escape / cassette_expired: Incomplete is neutral (not a verdict — never Better's 'good', Worse's 'bad', or Inconclusive's 'warn')
     expect(
       gateVerdict({
         verdict: 'incomplete',
@@ -178,7 +181,8 @@ describe('format', () => {
     ).toMatchObject({
       rung: 'incomplete',
       label: 'Incomplete',
-      tone: 'warn',
+      tone: 'neutral',
+      isVerdict: false,
     });
     expect(
       gateVerdict({
@@ -189,7 +193,8 @@ describe('format', () => {
     ).toMatchObject({
       rung: 'incomplete',
       label: 'Incomplete',
-      tone: 'warn',
+      tone: 'neutral',
+      isVerdict: false,
     });
     expect(
       gateVerdict({
@@ -200,7 +205,8 @@ describe('format', () => {
     ).toMatchObject({
       rung: 'incomplete',
       label: 'Incomplete',
-      tone: 'warn',
+      tone: 'neutral',
+      isVerdict: false,
     });
     expect(
       gateVerdict({
@@ -211,7 +217,8 @@ describe('format', () => {
     ).toMatchObject({
       rung: 'incomplete',
       label: 'Incomplete',
-      tone: 'warn',
+      tone: 'neutral',
+      isVerdict: false,
     });
     expect(
       gateVerdict({
@@ -222,7 +229,8 @@ describe('format', () => {
     ).toMatchObject({
       rung: 'incomplete',
       label: 'Incomplete',
-      tone: 'warn',
+      tone: 'neutral',
+      isVerdict: false,
     });
     expect(gateVerdict({ verdict: 'no_baseline', card_verdict: 'incomplete' })).toMatchObject({
       rung: 'no_baseline',
@@ -274,7 +282,8 @@ describe('format', () => {
     expect(gateVerdict({ verdict: 'incomplete' })).toMatchObject({
       rung: 'incomplete',
       label: 'Incomplete',
-      tone: 'warn',
+      tone: 'neutral',
+      isVerdict: false,
     });
     expect(gateVerdict({ verdict: 'no_baseline' })).toMatchObject({
       rung: 'no_baseline',

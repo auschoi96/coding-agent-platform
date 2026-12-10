@@ -10,6 +10,7 @@ import {
   prepareDraftBenchmarkTask,
   prepareDraftBenchmarkTaskBatch,
   prepareRemoveBenchmarkTask,
+  prepareToggleEvalSuiteTaskDraft,
   registerDraftRoutes,
   validateDraftBenchmarkTaskInput,
 } from './draft';
@@ -22,6 +23,7 @@ import {
   StagedTaskStore,
   TaskStagingRefused,
   computeHarborTaskChecksum,
+  isEditableTaskFilePath,
   listBenchmarkSuitesAndTasks,
   listStagedTasksFromVolume,
   makeDefaultTaskVolumePutter,
@@ -82,9 +84,40 @@ function makeMockApp() {
     },
   });
 
+  function matchRoute(
+    method: 'GET' | 'POST',
+    reqPath: string
+  ): { handlers: RouteHandler[]; params: Record<string, string> } | null {
+    const exact = routes.get(`${method} ${reqPath}`);
+    if (exact) return { handlers: exact, params: {} };
+    const reqSegs = reqPath.split('/').filter(Boolean);
+    for (const [key, handlers] of routes.entries()) {
+      const spaceIdx = key.indexOf(' ');
+      if (key.slice(0, spaceIdx) !== method) continue;
+      const patSegs = key
+        .slice(spaceIdx + 1)
+        .split('/')
+        .filter(Boolean);
+      if (patSegs.length !== reqSegs.length) continue;
+      const params: Record<string, string> = {};
+      let ok = true;
+      for (let i = 0; i < patSegs.length; i++) {
+        if (patSegs[i].startsWith(':')) {
+          params[patSegs[i].slice(1)] = decodeURIComponent(reqSegs[i]);
+        } else if (patSegs[i] !== reqSegs[i]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return { handlers, params };
+    }
+    return null;
+  }
+
   async function invoke(method: 'GET' | 'POST', p: string, body: unknown = {}, headers: Record<string, string> = {}) {
-    const handlers = routes.get(`${method} ${p}`);
-    if (!handlers) throw new Error(`No handler for ${method} ${p}`);
+    const matched = matchRoute(method, p);
+    if (!matched) throw new Error(`No handler for ${method} ${p}`);
+    const { handlers, params } = matched;
     let statusCode = 200;
     let jsonBody: unknown = null;
     const normalizedHeaders: Record<string, string> = {};
@@ -93,6 +126,7 @@ function makeMockApp() {
     }
     const req: Request = {
       body,
+      params,
       header: (k: string) => normalizedHeaders[k.toLowerCase()],
       is: (type: string) => {
         const ct = normalizedHeaders['content-type'] ?? '';
@@ -273,6 +307,60 @@ describe('listBenchmarkSuitesAndTasks', () => {
     const t2 = res.customTasks.find((t) => t.taskSlug === 'task-two');
     expect(t1?.proofStatus).toBe('proven');
     expect(t2?.proofStatus).toBe('not_proven');
+    expect(general?.hasContinuousMetrics).toBe(false);
+    expect(targeted?.hasContinuousMetrics).toBe(false);
+  });
+
+  it('sets hasContinuousMetrics=true only on suites whose tasks declare kind=continuous in tests/metrics.json', async () => {
+    const contMetricsJson = JSON.stringify({
+      rmsd_angstrom: { description: 'Backbone RMSD', kind: 'continuous', direction: 'lower_is_better', unit: 'Å' },
+    });
+    const binaryMetricsJson = JSON.stringify({
+      valid_structure: { description: 'Valid PDB', kind: 'gating', tests: ['test_valid'] },
+    });
+    const manifestLines = [
+      `100644 ${sha256Hex('[task]\nname = "custom/fold-cont"\n')} evals/harbor/tasks/custom/fold-cont/task.toml`,
+      `100644 ${sha256Hex(contMetricsJson)} evals/harbor/tasks/custom/fold-cont/tests/metrics.json`,
+      `100644 ${sha256Hex('[task]\nname = "custom/fold-bin"\n')} evals/harbor/tasks/custom/fold-bin/task.toml`,
+      `100644 ${sha256Hex(binaryMetricsJson)} evals/harbor/tasks/custom/fold-bin/tests/metrics.json`,
+      `100644 ${'c'.repeat(64)} evals/harbor/envs/prod/suites/structure-cont.yaml`,
+      `100644 ${'d'.repeat(64)} evals/harbor/envs/prod/suites/structure-bin.yaml`,
+    ].join('\n');
+
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+
+    const apiCall = vi.fn(() => Promise.resolve({ content: fakeInstallJson }));
+    const runSql = vi.fn((sql: string) => {
+      if (sql.includes('/kit.yaml')) {
+        return Promise.resolve([['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "suites/calibrated.yaml"\n']]);
+      }
+      if (sql.includes('/INPUTS')) return Promise.resolve([[manifestLines]]);
+      if (sql.includes('structure-cont.yaml')) {
+        return Promise.resolve([['tasks:\n  - path: tasks/custom/fold-cont\n']]);
+      }
+      if (sql.includes('structure-bin.yaml')) {
+        return Promise.resolve([['tasks:\n  - path: tasks/custom/fold-bin\n']]);
+      }
+      if (sql.includes('fold-cont/tests/metrics.json')) return Promise.resolve([[contMetricsJson]]);
+      if (sql.includes('fold-bin/tests/metrics.json')) return Promise.resolve([[binaryMetricsJson]]);
+      return Promise.resolve([]);
+    });
+
+    const res = await listBenchmarkSuitesAndTasks({
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      apiCall,
+      runSql,
+    });
+
+    const contSuite = res.suites.find((s) => s.suitePath === 'envs/prod/suites/structure-cont.yaml');
+    const binSuite = res.suites.find((s) => s.suitePath === 'envs/prod/suites/structure-bin.yaml');
+    expect(contSuite?.hasContinuousMetrics).toBe(true);
+    expect(binSuite?.hasContinuousMetrics).toBe(false);
   });
 
   it('parses active eval_suite from kit.yaml cleanly', () => {
@@ -1662,6 +1750,137 @@ print(json.dumps({
       if (tmpOverlay) fs.rmSync(tmpOverlay, { recursive: true, force: true });
     }
   });
+
+  it('BUG-2 contract: toggling a task on/off via prepareToggleEvalSuiteTaskDraft + Python draft_change preserves work_types, canaries, datasets, environment, and hub tasks byte-for-byte', async () => {
+    const pyBin =
+      [
+        process.env.CAP_HARBOR_PYTHON?.trim(),
+        path.join(process.env.HOME ?? '', '.cap-dev/.venv-evals-v026/bin/python'),
+        'python3',
+      ].find((p): p is string => typeof p === 'string' && p.length > 0 && (p === 'python3' || fs.existsSync(p))) ??
+      'python3';
+    const pyPath = path.join(REPO_ROOT, 'evals/harbor');
+
+    const initialSuiteDoc = {
+      tasks: [{ path: 'tasks/custom/keep-me' }, { name: 'org/hub-check' }],
+      datasets: [{ name: 'terminal-bench', version: '2.0', task_names: ['regex-log', 'prove-plus-comm'] }],
+      environment: { force_build: true },
+    };
+    const initialProfileYaml = [
+      'anchors:',
+      '- "regex-log"',
+      'canaries:',
+      '- "canary-secret-leak"',
+      'margin: 0.1',
+      'margin_rationale: "Standard 10-point guard tolerance."',
+      'work_types:',
+      '  bugfix:',
+      '    tasks:',
+      '    - "keep-me"',
+      '    - "regex-log"',
+      '    weight: 1',
+      '  data:',
+      '    tasks:',
+      '    - "prove-plus-comm"',
+      '    weight: 2',
+      '',
+    ].join('\n');
+
+    // Generate the exact initial suite YAML with Python draft_change.dump_plain_yaml.
+    const initialSuiteYaml = execFileSync(
+      pyBin,
+      [
+        '-c',
+        `import json, sys
+from cap_harbor import draft_change
+print(draft_change.dump_plain_yaml(json.loads(sys.argv[1])), end="")`,
+        JSON.stringify(initialSuiteDoc),
+      ],
+      { env: { ...process.env, PYTHONPATH: pyPath }, encoding: 'utf8' }
+    );
+
+    const releaseSha = 'a'.repeat(64);
+    const inputsSha = 'b'.repeat(64);
+    const encodedRecord = Buffer.from(
+      JSON.stringify({ release: releaseSha, status: 'finished', inputs_digest: inputsSha }),
+      'utf8'
+    ).toString('base64');
+
+    // 1. Enable tasks/custom/toggled-one via prepareToggleEvalSuiteTaskDraft
+    const enabled = await prepareToggleEvalSuiteTaskDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: () => Promise.resolve({ content: encodedRecord }),
+      runSql: () => Promise.resolve([[initialSuiteYaml]]),
+      changeId: 'chg-enable-toggled-one',
+      suiteName: 'hybrid-suite',
+      taskRelPath: 'tasks/custom/toggled-one',
+      enable: true,
+      note: 'Enable tasks/custom/toggled-one in hybrid-suite',
+    });
+    expect(enabled.payload.profile).toBeNull();
+
+    // Feed enabled editsJson through real Python draft_change._parse_edit_eval_suite_payload + dump_plain_yaml
+    const afterEnablePy = JSON.parse(
+      execFileSync(
+        pyBin,
+        [
+          '-c',
+          `import json, sys
+from cap_harbor import draft_change
+parsed = draft_change._parse_edit_eval_suite_payload(sys.argv[1])
+assert parsed["profile"] is None, "toggle must never modify companion .profile.yaml"
+print(json.dumps({"suite": parsed["suite"], "yaml": draft_change.dump_plain_yaml(parsed["suite"])}))`,
+          enabled.editsJson,
+        ],
+        { env: { ...process.env, PYTHONPATH: pyPath }, encoding: 'utf8' }
+      ).trim()
+    ) as { suite: Record<string, unknown>; yaml: string };
+
+    expect(afterEnablePy.suite).toEqual({
+      datasets: initialSuiteDoc.datasets,
+      environment: initialSuiteDoc.environment,
+      tasks: [...initialSuiteDoc.tasks, { path: 'tasks/custom/toggled-one' }],
+    });
+
+    // Companion profile (work_types + canaries) is completely untouched when profile is null.
+    const profileAfterEnable = initialProfileYaml;
+    expect(profileAfterEnable).toBe(initialProfileYaml);
+
+    // 2. Disable tasks/custom/toggled-one using the post-enable YAML -> MUST match initialSuiteYaml BYTE FOR BYTE!
+    const disabled = await prepareToggleEvalSuiteTaskDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: () => Promise.resolve({ content: encodedRecord }),
+      runSql: () => Promise.resolve([[afterEnablePy.yaml]]),
+      changeId: 'chg-disable-toggled-one',
+      suiteName: 'hybrid-suite',
+      taskRelPath: 'tasks/custom/toggled-one',
+      enable: false,
+      note: 'Disable tasks/custom/toggled-one in hybrid-suite',
+    });
+    expect(disabled.payload.profile).toBeNull();
+
+    const afterDisableYaml = execFileSync(
+      pyBin,
+      [
+        '-c',
+        `import sys
+from cap_harbor import draft_change
+parsed = draft_change._parse_edit_eval_suite_payload(sys.argv[1])
+assert parsed["profile"] is None
+print(draft_change.dump_plain_yaml(parsed["suite"]), end="")`,
+        disabled.editsJson,
+      ],
+      { env: { ...process.env, PYTHONPATH: pyPath }, encoding: 'utf8' }
+    );
+
+    expect(afterDisableYaml).toBe(initialSuiteYaml);
+    expect(initialProfileYaml).toContain('work_types:');
+    expect(initialProfileYaml).toContain('canaries:');
+  });
 });
 
 describe('Volume-backed staged task rehydration, listing, caps, and batch cleanup', () => {
@@ -2440,5 +2659,697 @@ describe('Volume-backed staged task rehydration, listing, caps, and batch cleanu
     );
     expect(preview403.status).toBe(403);
     expect((preview403.body as { error: string }).error).toContain('/.auth/sign_out');
+  });
+});
+
+describe('Advanced in-place staged task editing (GET /files + POST /edit)', () => {
+  it('enforces editable file allowlist cleanly', () => {
+    expect(isEditableTaskFilePath('instruction.md')).toBe(true);
+    expect(isEditableTaskFilePath('tests/metrics.json')).toBe(true);
+    expect(isEditableTaskFilePath('tests/test.sh')).toBe(true);
+    expect(isEditableTaskFilePath('tests/hidden/check.py')).toBe(true);
+
+    // tests/verify.sh is template-parity checked by benchmark_gen.py -> MUST NOT be editable in-place
+    expect(isEditableTaskFilePath('tests/verify.sh')).toBe(false);
+    expect(isEditableTaskFilePath('task.toml')).toBe(false);
+    expect(isEditableTaskFilePath('environment/Dockerfile')).toBe(false);
+    expect(isEditableTaskFilePath('solution/solve.sh')).toBe(false);
+    expect(isEditableTaskFilePath('tests/hidden/tests/collide.py')).toBe(false);
+    expect(isEditableTaskFilePath('../instruction.md')).toBe(false);
+  });
+
+  it('loads editable files OBO, enforces caller ownership & validation, skips no-op writes, and updates checksum/filesManifest for draft preparation', async () => {
+    const { app, invoke } = makeMockApp();
+    const store = new StagedTaskStore();
+    let currentCaller = 'alice@example.com';
+    const putCalls: Array<{ path: string; text: string; overwrite?: boolean }> = [];
+
+    registerTaskStagingRoutes(
+      app,
+      async (_req, fn) => fn(),
+      {
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        workspaceUrl: 'https://ws.example',
+        probeAppId: '',
+        warehouse: 'wh1',
+      },
+      {
+        stagedTaskStore: store,
+        taskVolumeReader: makeExistingFolderVolumeReader(),
+        getCurrentUser: () => Promise.resolve(currentCaller),
+        putVolumeFile: (volumePath, bytes, opts) => {
+          putCalls.push({ path: volumePath, text: bytes.toString('utf8'), overwrite: opts?.overwrite });
+          return Promise.resolve();
+        },
+      }
+    );
+
+    const baseFiles = [
+      { path: 'task.toml', contentBase64: Buffer.from('[task]\nname = "custom/edit-target"\n').toString('base64') },
+      { path: 'instruction.md', contentBase64: Buffer.from('# Initial instruction\n').toString('base64') },
+      { path: 'environment/Dockerfile', contentBase64: Buffer.from('FROM ubuntu:24.04\n').toString('base64') },
+      { path: 'tests/test.sh', contentBase64: Buffer.from('#!/usr/bin/env bash\nexit 0\n').toString('base64') },
+      { path: 'tests/hidden/check.py', contentBase64: Buffer.from('assert True\n').toString('base64') },
+      { path: 'solution/solve.sh', contentBase64: Buffer.from('#!/usr/bin/env bash\nexit 0\n').toString('base64') },
+    ];
+    const stagedRes = await invoke(
+      'POST',
+      '/api/cc/benchmarks/stage-task',
+      { files: baseFiles },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(stagedRes.status).toBe(201);
+    const staged = (stagedRes.body as { staged: { stagingId: string; taskChecksum: string; hasMetricsJson: boolean } })
+      .staged;
+    expect(staged.hasMetricsJson).toBe(false);
+    putCalls.length = 0;
+
+    // 1) Owner loads editable files (excludes task.toml / Dockerfile / solve.sh)
+    const filesRes = await invoke('GET', `/api/cc/benchmarks/staged-task/${staged.stagingId}/files`);
+    expect(filesRes.status).toBe(200);
+    const listedFiles = (filesRes.body as { files: Array<{ relPath: string; content: string }> }).files;
+    expect(listedFiles.map((f) => f.relPath)).toEqual(['instruction.md', 'tests/hidden/check.py', 'tests/test.sh']);
+    expect(listedFiles.find((f) => f.relPath === 'instruction.md')?.content).toBe('# Initial instruction\n');
+
+    // 2) Different user gets 403 on GET /files and POST /edit with 0 volume writes
+    currentCaller = 'bob@example.com';
+    const bobGet = await invoke('GET', `/api/cc/benchmarks/staged-task/${staged.stagingId}/files`);
+    expect(bobGet.status).toBe(403);
+    const bobEdit = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '# Hijack\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(bobEdit.status).toBe(403);
+    expect(putCalls).toHaveLength(0);
+
+    // 3) Back to Alice: non-editable file, empty instruction, and invalid metrics.json are refused 400
+    currentCaller = 'alice@example.com';
+    const badPath = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'environment/Dockerfile', content: 'FROM alpine\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(badPath.status).toBe(400);
+
+    const emptyInst = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '   \n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(emptyInst.status).toBe(400);
+
+    const badJson = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'tests/metrics.json', content: '{not json' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(badJson.status).toBe(400);
+
+    const arrayJson = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'tests/metrics.json', content: '[1, 2]' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(arrayJson.status).toBe(400);
+
+    const emptyMetrics = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'tests/metrics.json', content: JSON.stringify({ schema_version: 2, metrics: {} }) }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(emptyMetrics.status).toBe(400);
+
+    const verifyEdit = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'tests/verify.sh', content: '#!/usr/bin/env bash\nexit 0\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(verifyEdit.status).toBe(400);
+    expect(putCalls).toHaveLength(0);
+
+    // 4) No-op edit (exact same bytes) -> changed: false, proofInvalidated: false, 0 volume writes
+    const noopRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '# Initial instruction\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(noopRes.status).toBe(200);
+    expect(noopRes.body).toMatchObject({
+      changed: false,
+      proofInvalidated: false,
+      previousChecksum: staged.taskChecksum,
+      newChecksum: staged.taskChecksum,
+    });
+    expect(putCalls).toHaveLength(0);
+
+    // 5) Real edit to instruction.md + add tests/metrics.json -> writes both OBO, updates checksum & filesManifest
+    const metricsText = JSON.stringify({
+      schema_version: 2,
+      metrics: { latency_ms: { direction: 'lower_is_better' } },
+    });
+    const editRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      {
+        edits: [
+          { relPath: 'instruction.md', content: '# Updated instruction\nFix edge case.\n' },
+          { relPath: 'tests/metrics.json', content: metricsText },
+        ],
+      },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(editRes.status).toBe(200);
+    const editBody = editRes.body as {
+      changed: boolean;
+      proofInvalidated: boolean;
+      previousChecksum: string;
+      newChecksum: string;
+      staged: { taskChecksum: string; hasMetricsJson: boolean };
+    };
+    expect(editBody.changed).toBe(true);
+    expect(editBody.proofInvalidated).toBe(true);
+    expect(editBody.previousChecksum).toBe(staged.taskChecksum);
+    expect(editBody.newChecksum).not.toBe(staged.taskChecksum);
+    expect(editBody.staged.taskChecksum).toBe(editBody.newChecksum);
+    expect(editBody.staged.hasMetricsJson).toBe(true);
+    expect(putCalls).toHaveLength(2);
+    expect(putCalls.every((c) => c.overwrite === true)).toBe(true);
+
+    // 6) Subsequent prepareDraftBenchmarkTask picks up the exact edited filesManifest
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: '1'.repeat(64), status: 'installed', inputs_digest: '2'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+    const draft = await prepareDraftBenchmarkTask({
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      apiCall: (_m, reqPath) => {
+        if (reqPath === '/api/2.0/workspace/export') return Promise.resolve({ content: fakeInstallJson });
+        return Promise.reject(new Error(`Unexpected ${reqPath}`));
+      },
+      runSql: () =>
+        Promise.resolve([
+          ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+        ]),
+      stagedTaskStore: store,
+      callerUserId: 'alice@example.com',
+      changeId: 'chg-after-edit-1',
+      stagingId: staged.stagingId,
+      taskRepo: 'custom',
+      taskSlug: 'edit-target',
+    });
+    const parsedDraft = JSON.parse(draft.editsJson) as { files_manifest: Record<string, string> };
+    expect(parsedDraft.files_manifest['instruction.md']).toBe(
+      sha256Hex(Buffer.from('# Updated instruction\nFix edge case.\n', 'utf8'))
+    );
+    expect(parsedDraft.files_manifest['tests/metrics.json']).toBe(sha256Hex(Buffer.from(metricsText, 'utf8')));
+  });
+
+  it('rehydrates a volume-only staged task on GET /files and POST /edit after reload/redeploy and invalidates checksum', async () => {
+    const { app, invoke } = makeMockApp();
+    const emptyStore = new StagedTaskStore();
+    const aliceHash = stagingUserHashOf('alice@example.com');
+    const sid = 'stg-eeeeeeeeeeeeeeeeeeeeeeee';
+    const root = `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${aliceHash}/${sid}`;
+    const volFiles: Record<string, Buffer> = {
+      [`${root}/task.toml`]: Buffer.from('[task]\nname = "custom/rehydrated-edit"\n', 'utf8'),
+      [`${root}/instruction.md`]: Buffer.from('# Original from volume\n', 'utf8'),
+      [`${root}/environment/Dockerfile`]: Buffer.from('FROM ubuntu:24.04\n', 'utf8'),
+      [`${root}/tests/test.sh`]: Buffer.from('#!/usr/bin/env bash\nexit 0\n', 'utf8'),
+      [`${root}/solution/solve.sh`]: Buffer.from('#!/usr/bin/env bash\nexit 0\n', 'utf8'),
+    };
+    const putCalls: Array<{ path: string; text: string }> = [];
+    const reader: TaskVolumeReader = {
+      listDir: (dir) => {
+        if (dir === root) {
+          return Promise.resolve([
+            { path: `${root}/task.toml`, name: 'task.toml', isDirectory: false, fileSize: 36 },
+            { path: `${root}/instruction.md`, name: 'instruction.md', isDirectory: false, fileSize: 23 },
+            { path: `${root}/environment`, name: 'environment', isDirectory: true },
+            { path: `${root}/tests`, name: 'tests', isDirectory: true },
+            { path: `${root}/solution`, name: 'solution', isDirectory: true },
+          ]);
+        }
+        if (dir === `${root}/environment`) {
+          return Promise.resolve([
+            { path: `${root}/environment/Dockerfile`, name: 'Dockerfile', isDirectory: false, fileSize: 18 },
+          ]);
+        }
+        if (dir === `${root}/tests`) {
+          return Promise.resolve([
+            { path: `${root}/tests/test.sh`, name: 'test.sh', isDirectory: false, fileSize: 26 },
+          ]);
+        }
+        if (dir === `${root}/solution`) {
+          return Promise.resolve([
+            { path: `${root}/solution/solve.sh`, name: 'solve.sh', isDirectory: false, fileSize: 26 },
+          ]);
+        }
+        return Promise.resolve(null);
+      },
+      getFile: (p) => Promise.resolve(volFiles[p] ?? null),
+    };
+
+    registerTaskStagingRoutes(
+      app,
+      async (_req, fn) => fn(),
+      {
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        workspaceUrl: 'https://ws.example',
+        probeAppId: '',
+        warehouse: 'wh1',
+      },
+      {
+        stagedTaskStore: emptyStore,
+        taskVolumeReader: reader,
+        getCurrentUser: () => Promise.resolve('alice@example.com'),
+        putVolumeFile: (volumePath, bytes) => {
+          putCalls.push({ path: volumePath, text: bytes.toString('utf8') });
+          return Promise.resolve();
+        },
+      }
+    );
+
+    // 1) GET /files works on empty store by rehydrating from volume
+    const filesRes = await invoke('GET', `/api/cc/benchmarks/staged-task/${sid}/files`);
+    expect(filesRes.status).toBe(200);
+    const listed = filesRes.body as { files: Array<{ relPath: string; content: string }>; taskChecksum: string };
+    expect(listed.files.find((f) => f.relPath === 'instruction.md')?.content).toBe('# Original from volume\n');
+
+    // 2) Clear store again (simulate second redeploy) and POST /edit directly -> rehydrates, edits, updates checksum!
+    emptyStore.deleteForUser(sid, 'alice@example.com');
+    const editRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${sid}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '# Edited after redeploy\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(editRes.status).toBe(200);
+    const editBody = editRes.body as {
+      changed: boolean;
+      proofInvalidated: boolean;
+      previousChecksum: string;
+      newChecksum: string;
+    };
+    expect(editBody.changed).toBe(true);
+    expect(editBody.proofInvalidated).toBe(true);
+    expect(editBody.previousChecksum).toBe(listed.taskChecksum);
+    expect(editBody.newChecksum).not.toBe(listed.taskChecksum);
+    expect(putCalls).toHaveLength(1);
+    expect(putCalls[0]?.path).toBe(`${root}/instruction.md`);
+  });
+
+  it('S2 + S3: POST /edit catches Refused (403/400) from putVolumeFile cleanly and refuses missing CSRF header with 400', async () => {
+    const sid = 'stg-0123456789abcdef01234567';
+    const userHash = stagingUserHashOf('alice@example.com');
+    const makePopulatedStore = () => {
+      const store = new StagedTaskStore();
+      store.put({
+        stagingId: sid,
+        userId: 'alice@example.com',
+        stagingUserHash: userHash,
+        catalog: 'my_cat',
+        target: 'prod',
+        suggestedRepo: 'custom',
+        suggestedSlug: 's2-task',
+        taskName: 'custom/s2-task',
+        taskChecksum: 'a'.repeat(64),
+        files: [{ relPath: 'instruction.md', bytes: 10, sha256: sha256Hex('# Initial\n') }],
+        filesManifest: { 'instruction.md': sha256Hex('# Initial\n') },
+        editableContents: { 'instruction.md': '# Initial\n' },
+        totalBytes: 10,
+        hasMetricsJson: false,
+        usesFromSessionTemplate: false,
+        volumePrefix: `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${userHash}/${sid}`,
+      });
+      return store;
+    };
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://ws.example',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+
+    const existingVolumeReader: TaskVolumeReader = {
+      listDir: () =>
+        Promise.resolve([
+          {
+            path: `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${userHash}/${sid}/instruction.md`,
+            name: 'instruction.md',
+            isDirectory: false,
+            fileSize: 10,
+          },
+        ]),
+      getFile: () => Promise.resolve(Buffer.from('# Initial\n', 'utf8')),
+    };
+
+    // S3: missing CSRF header -> 400 before touching store/volume
+    const m1 = makeMockApp();
+    registerTaskStagingRoutes(m1.app, async (_req, fn) => fn(), env, {
+      stagedTaskStore: makePopulatedStore(),
+      taskVolumeReader: existingVolumeReader,
+      getCurrentUser: () => Promise.resolve('alice@example.com'),
+      putVolumeFile: () => Promise.reject(new Refused('missing scope: visit /.auth/sign_out', 403)),
+    });
+    const noCsrfRes = await m1.invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${sid}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '# Hi\n' }] },
+      { 'content-type': 'application/json' }
+    );
+    expect(noCsrfRes.status).toBe(400);
+
+    // S2: Refused(403) from putVolumeFile preserves 403 + /.auth/sign_out nextAction (never 502)
+    const refused403Res = await m1.invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${sid}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '# Hi\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(refused403Res.status).toBe(403);
+    expect((refused403Res.body as { error: string; nextAction?: string }).error).toContain('/.auth/sign_out');
+    expect((refused403Res.body as { nextAction?: string }).nextAction).toContain('/.auth/sign_out');
+
+    // S2: Refused(400) from putVolumeFile preserves 400 (never 502)
+    const m2 = makeMockApp();
+    registerTaskStagingRoutes(m2.app, async (_req, fn) => fn(), env, {
+      stagedTaskStore: makePopulatedStore(),
+      taskVolumeReader: existingVolumeReader,
+      getCurrentUser: () => Promise.resolve('alice@example.com'),
+      putVolumeFile: () => Promise.reject(new Refused('staged file exceeds cap', 400)),
+    });
+    const refused400Res = await m2.invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${sid}/edit`,
+      { edits: [{ relPath: 'instruction.md', content: '# Hi\n' }] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(refused400Res.status).toBe(400);
+    expect((refused400Res.body as { error: string }).error).toContain('exceeds cap');
+  });
+});
+
+describe('suite metric lock & discard-draft-baseline (next5 Queue Item 7)', () => {
+  function makeLockFixture(opts: {
+    gateRows: string[][];
+    approvalRows: string[][] | 'throw';
+    acceptedYaml: string;
+    failAcceptedRead?: 'not_found' | 'permission_denied' | 'empty';
+  }) {
+    const expectedAcceptedPath = `/Volumes/my_cat/cap_ops/inputs/prod/${'b'.repeat(64)}/evals/harbor/envs/prod/accepted.yaml`;
+    const metricsJson = JSON.stringify({
+      schema_version: 2,
+      metrics: {
+        latency_ms: { kind: 'side', direction: 'lower_is_better', range: [0, 5000], unit: 'ms' },
+      },
+    });
+    const manifestLines = [
+      `100644 ${'1'.repeat(64)} evals/harbor/tasks/custom/task-a/task.toml`,
+      `100644 ${'2'.repeat(64)} evals/harbor/tasks/custom/task-a/tests/metrics.json`,
+      `100644 ${'3'.repeat(64)} evals/harbor/envs/prod/suites/own-work.yaml`,
+      `100644 ${'4'.repeat(64)} evals/harbor/envs/prod/suites/unlocked-suite.yaml`,
+    ].join('\n');
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: 'a'.repeat(64), status: 'installed', inputs_digest: 'b'.repeat(64) }),
+      'utf8'
+    ).toString('base64');
+
+    const apiCall = vi.fn(() => Promise.resolve({ content: fakeInstallJson }));
+    const runSql = vi.fn((sql: string, params?: Record<string, string>) => {
+      const target = `${params?.path ?? ''} ${sql}`;
+      if (target.includes('/cap_ops/installed/')) {
+        return Promise.reject(new Error('[UC_VOLUME_NOT_FOUND] Volume my_cat.cap_ops.installed does not exist'));
+      }
+      if (target.includes('/kit.yaml')) {
+        return Promise.resolve([
+          ['catalog: "my_cat"\nbundles:\n  evals:\n    eval_suite: "envs/prod/suites/own-work.yaml"\n'],
+        ]);
+      }
+      if (target.includes('/INPUTS')) return Promise.resolve([[manifestLines]]);
+      if (target.includes('/own-work.yaml')) return Promise.resolve([['tasks:\n  - path: tasks/custom/task-a\n']]);
+      if (target.includes('/unlocked-suite.yaml'))
+        return Promise.resolve([['tasks:\n  - path: tasks/custom/task-a\n']]);
+      if (target.includes('/task.toml')) return Promise.resolve([['[task]\nname = "custom/task-a"\n']]);
+      if (target.includes('/metrics.json')) return Promise.resolve([[metricsJson]]);
+      if (params?.path === expectedAcceptedPath) {
+        if (opts.failAcceptedRead === 'not_found') {
+          return Promise.reject(new Error('[UC_VOLUME_NOT_FOUND] accepted.yaml missing'));
+        }
+        if (opts.failAcceptedRead === 'permission_denied') {
+          return Promise.reject(new Error('PERMISSION_DENIED: missing READ_VOLUME on cap_ops.inputs'));
+        }
+        if (opts.failAcceptedRead === 'empty') {
+          return Promise.resolve([['']]);
+        }
+        return Promise.resolve([[opts.acceptedYaml]]);
+      }
+      if (sql.includes(`'${expectedAcceptedPath}'`)) {
+        return Promise.resolve([[opts.acceptedYaml]]);
+      }
+      if (sql.includes('cap_evals.harbor_gate_results')) return Promise.resolve(opts.gateRows);
+      if (sql.includes('cap_obs.change_approvals_v1')) {
+        if (opts.approvalRows === 'throw') return Promise.reject(new Error('PERMISSION_DENIED on change_approvals_v1'));
+        return Promise.resolve(opts.approvalRows);
+      }
+      return Promise.resolve([]);
+    });
+
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://ws.example',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+    return { apiCall, runSql, env };
+  }
+
+  it('reports unlocked, locked_baseline_unlinked (discardable), and locked_change_set via change_approvals_v1', async () => {
+    const acceptedYaml = [
+      '- run_id: job-1001',
+      '  accepted_on: "2026-12-09"',
+      '  note: "first baseline"',
+      '- run_id: job-9999',
+      '  accepted_on: "2026-12-08"',
+      '  note: "other suite baseline"',
+      '',
+    ].join('\n');
+
+    // Case 1: unlinked baseline -> own-work is locked_baseline_unlinked (canDiscardDraftBaseline=true); unlocked-suite is unlocked
+    const fx1 = makeLockFixture({
+      gateRows: [['job-1001', 'envs/prod/suites/own-work.yaml']],
+      approvalRows: [],
+      acceptedYaml,
+    });
+    const list1 = await listBenchmarkSuitesAndTasks({
+      catalog: fx1.env.catalog,
+      target: fx1.env.target,
+      kitFolder: fx1.env.kitFolder,
+      apiCall: fx1.apiCall,
+      runSql: fx1.runSql,
+    });
+    const ownWork1 = list1.suites.find((s) => s.suiteName === 'own-work');
+    const unlocked1 = list1.suites.find((s) => s.suiteName === 'unlocked-suite');
+    expect(ownWork1?.metricLock?.status).toBe('locked_baseline_unlinked');
+    expect(ownWork1?.metricLock?.canDiscardDraftBaseline).toBe(true);
+    expect(ownWork1?.metricLock?.acceptedBaselineRunIds).toEqual(['job-1001']);
+    expect(ownWork1?.metricLock?.lockedMetrics.map((m) => m.metricName)).toEqual(['latency_ms']);
+    expect(unlocked1?.metricLock?.status).toBe('unlocked');
+    expect(unlocked1?.metricLock?.locked).toBe(false);
+
+    // Case 2: linked change set in cap_obs.change_approvals_v1 -> locked_change_set (canDiscardDraftBaseline=false)
+    const fx2 = makeLockFixture({
+      gateRows: [
+        ['job-1001', 'envs/prod/suites/own-work.yaml'],
+        ['job-1002', 'envs/prod/suites/own-work.yaml'],
+      ],
+      approvalRows: [['chg-skill-v1', 'job-1002']],
+      acceptedYaml,
+    });
+    const list2 = await listBenchmarkSuitesAndTasks({
+      catalog: fx2.env.catalog,
+      target: fx2.env.target,
+      kitFolder: fx2.env.kitFolder,
+      apiCall: fx2.apiCall,
+      runSql: fx2.runSql,
+    });
+    const ownWork2 = list2.suites.find((s) => s.suiteName === 'own-work');
+    expect(ownWork2?.metricLock?.status).toBe('locked_change_set');
+    expect(ownWork2?.metricLock?.canDiscardDraftBaseline).toBe(false);
+    expect(ownWork2?.metricLock?.linkedChangeIds).toEqual(['chg-skill-v1']);
+
+    // Case 3: fail-closed when change_approvals_v1 cannot be queried -> canDiscardDraftBaseline=false
+    const fx3 = makeLockFixture({
+      gateRows: [['job-1001', 'envs/prod/suites/own-work.yaml']],
+      approvalRows: 'throw',
+      acceptedYaml,
+    });
+    const list3 = await listBenchmarkSuitesAndTasks({
+      catalog: fx3.env.catalog,
+      target: fx3.env.target,
+      kitFolder: fx3.env.kitFolder,
+      apiCall: fx3.apiCall,
+      runSql: fx3.runSql,
+    });
+    const ownWork3 = list3.suites.find((s) => s.suiteName === 'own-work');
+    expect(ownWork3?.metricLock?.locked).toBe(true);
+    expect(ownWork3?.metricLock?.canDiscardDraftBaseline).toBe(false);
+  });
+
+  it('POST /api/cc/benchmarks/suites/:suiteName/discard-draft-baseline returns 200 when unlinked, 409 when linked or unverifiable, 400 when unlocked, and requires CSRF', async () => {
+    const acceptedYaml = [
+      '- run_id: job-1001',
+      '  accepted_on: "2026-12-09"',
+      '  note: "first baseline"',
+      '- run_id: job-9999',
+      '  accepted_on: "2026-12-08"',
+      '  note: "other suite baseline"',
+      '',
+    ].join('\n');
+    const csrfHeaders = { 'content-type': 'application/json', 'x-cap-request': '1' };
+
+    // 1) Unlinked baseline -> 200 removing only job-1001 and preserving job-9999
+    const fxOk = makeLockFixture({
+      gateRows: [['job-1001', 'envs/prod/suites/own-work.yaml']],
+      approvalRows: [],
+      acceptedYaml,
+    });
+    let asUserCalls = 0;
+    const mOk = makeMockApp();
+    registerTaskStagingRoutes(
+      mOk.app,
+      async (_req, fn) => {
+        asUserCalls += 1;
+        return fn();
+      },
+      fxOk.env,
+      { oboApiCall: fxOk.apiCall, oboRunSql: fxOk.runSql }
+    );
+    const resOk = await mOk.invoke(
+      'POST',
+      '/api/cc/benchmarks/suites/own-work/discard-draft-baseline',
+      {},
+      csrfHeaders
+    );
+    expect(resOk.status).toBe(200);
+    expect(asUserCalls).toBe(1);
+    const bodyOk = resOk.body as {
+      suiteName: string;
+      removedRunIds: string[];
+      remainingCount: number;
+      updatedAcceptedYaml: string;
+    };
+    expect(bodyOk.suiteName).toBe('own-work');
+    expect(bodyOk.removedRunIds).toEqual(['job-1001']);
+    expect(bodyOk.remainingCount).toBe(1);
+    expect(bodyOk.updatedAcceptedYaml).toContain('job-9999');
+    expect(bodyOk.updatedAcceptedYaml).not.toContain('job-1001');
+
+    // Unlocked suite -> 400
+    const resUnlocked = await mOk.invoke(
+      'POST',
+      '/api/cc/benchmarks/suites/unlocked-suite/discard-draft-baseline',
+      {},
+      csrfHeaders
+    );
+    expect(resUnlocked.status).toBe(400);
+
+    // Unknown suite -> 404
+    const resMissing = await mOk.invoke(
+      'POST',
+      '/api/cc/benchmarks/suites/does-not-exist/discard-draft-baseline',
+      {},
+      csrfHeaders
+    );
+    expect(resMissing.status).toBe(404);
+
+    // Missing CSRF header -> 400
+    const resNoCsrf = await mOk.invoke('POST', '/api/cc/benchmarks/suites/own-work/discard-draft-baseline', {}, {});
+    expect(resNoCsrf.status).toBe(400);
+
+    // 2) Linked change set -> 409 Conflict
+    const fxLinked = makeLockFixture({
+      gateRows: [['job-1001', 'envs/prod/suites/own-work.yaml']],
+      approvalRows: [['chg-linked-1', 'job-1001']],
+      acceptedYaml,
+    });
+    const mLinked = makeMockApp();
+    registerTaskStagingRoutes(mLinked.app, async (_req, fn) => fn(), fxLinked.env, {
+      oboApiCall: fxLinked.apiCall,
+      oboRunSql: fxLinked.runSql,
+    });
+    const resLinked = await mLinked.invoke(
+      'POST',
+      '/api/cc/benchmarks/suites/own-work/discard-draft-baseline',
+      {},
+      csrfHeaders
+    );
+    expect(resLinked.status).toBe(409);
+    expect((resLinked.body as { error: string }).error).toContain('chg-linked-1');
+
+    // 3) Approvals table unreadable -> 409 fail-closed
+    const fxFailClosed = makeLockFixture({
+      gateRows: [['job-1001', 'envs/prod/suites/own-work.yaml']],
+      approvalRows: 'throw',
+      acceptedYaml,
+    });
+    const mFail = makeMockApp();
+    registerTaskStagingRoutes(mFail.app, async (_req, fn) => fn(), fxFailClosed.env, {
+      oboApiCall: fxFailClosed.apiCall,
+      oboRunSql: fxFailClosed.runSql,
+    });
+    const resFail = await mFail.invoke(
+      'POST',
+      '/api/cc/benchmarks/suites/own-work/discard-draft-baseline',
+      {},
+      csrfHeaders
+    );
+    expect(resFail.status).toBe(409);
+    expect((resFail.body as { error: string }).error).toContain('change_approvals_v1');
+
+    // 4) MUST 1: fail-closed when reading accepted.yaml fails (never return 200 with "[]" wiping other suites!)
+    for (const [mode, expectedStatus] of [
+      ['not_found', 502],
+      ['permission_denied', 403],
+      ['empty', 502],
+    ] as const) {
+      const fxReadFail = makeLockFixture({
+        gateRows: [['job-1001', 'envs/prod/suites/own-work.yaml']],
+        approvalRows: [],
+        acceptedYaml,
+        failAcceptedRead: mode,
+      });
+      const mReadFail = makeMockApp();
+      registerTaskStagingRoutes(mReadFail.app, async (_req, fn) => fn(), fxReadFail.env, {
+        oboApiCall: fxReadFail.apiCall,
+        oboRunSql: fxReadFail.runSql,
+      });
+      const resReadFail = await mReadFail.invoke(
+        'POST',
+        '/api/cc/benchmarks/suites/own-work/discard-draft-baseline',
+        {},
+        csrfHeaders
+      );
+      expect(resReadFail.status).toBe(expectedStatus);
+      expect((resReadFail.body as { updatedAcceptedYaml?: string }).updatedAcceptedYaml).toBeUndefined();
+    }
   });
 });

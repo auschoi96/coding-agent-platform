@@ -23,6 +23,7 @@ import {
   Play,
 } from 'lucide-react';
 import { ActionConfirmCard } from '@/components/ActionConfirmCard';
+import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { EvalLaunchOffPointer } from '@/components/EvalLaunchOffPointer';
 import { ExternalLink, Failed, Loading } from '@/components/ui';
 import { AppActionError, prepareAppAction } from '@/lib/actions';
@@ -34,6 +35,9 @@ import {
   describeArmModels,
   filterHarnessOfferedModels,
   filterSuitesForRole,
+  formatHarborModelParam,
+  makeUniqueCandidateArmName,
+  validateCandidateArmSpecs,
   type CandidatePartKind,
   type HarnessAgentDefaultsInput,
   type HarnessModelOption,
@@ -42,11 +46,14 @@ import {
 } from '@/lib/measure-candidate';
 import {
   MAX_EVAL_ATTEMPTS,
+  MAX_EVAL_CANDIDATE_ARMS,
   MAX_EVAL_CONCURRENT,
+  MULTI_ARM_TRADEOFF_NOTE,
   type AppActionsStatusResponse,
   type ChildCancelResult,
   type ChildRunResult,
   type ConfirmActionResponse,
+  type EvalArmSpec,
   type EvalPreRegisteredClaim,
   type FailedChildLaunch,
   type PrepareActionResponse,
@@ -54,6 +61,12 @@ import {
 } from '../../../shared/action-types';
 import type { BenchmarkSuitesResponse, CostPreviewResponse } from '../../../shared/benchmark-types';
 import { CODEX_MCP_SANDBOX_WARNING, UPGRADE_NOT_FINISHED_NOTE } from '../../../shared/parts-types';
+import {
+  buildShakedownVariant,
+  evaluatePilotRecommendation,
+  formatSkipPilotReason,
+  PILOT_NO_AUTO_DROP_NOTE,
+} from '../../../shared/pilot-shakedown';
 
 export type { CandidatePartKind, MeasureCandidateTarget };
 
@@ -68,6 +81,22 @@ function formatUsdRange(preview: CostPreviewResponse['preview'] | null): string 
     return `${pt} (p75 $${preview.estimated_p75_usd.toFixed(2)})`;
   }
   return pt;
+}
+
+interface ExtraCandidateDraft {
+  id: string;
+  name: string;
+  model: string;
+  skillsRaw: string;
+  mcpRaw: string;
+}
+
+function normalizeCsvOverride(raw: string): string | undefined {
+  const parts = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts.join(',') : undefined;
 }
 
 interface RefusalBannerState {
@@ -125,10 +154,14 @@ export function MeasureCandidateModal({
   const [attempts, setAttempts] = useState(1);
   const [nConcurrent, setNConcurrent] = useState(2);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [extraCandidates, setExtraCandidates] = useState<ExtraCandidateDraft[]>([]);
+  const [pilotOverride, setPilotOverride] = useState<boolean | null>(null);
+  const [skipPilotReason, setSkipPilotReason] = useState('');
 
   const [costLoading, setCostLoading] = useState(false);
   const [currentCost, setCurrentCost] = useState<CostPreviewResponse | null>(null);
   const [candidateCost, setCandidateCost] = useState<CostPreviewResponse | null>(null);
+  const [extraCandidateCosts, setExtraCandidateCosts] = useState<Array<CostPreviewResponse | null>>([]);
 
   const [proposeBusy, setProposeBusy] = useState(false);
   const [prepared, setPrepared] = useState<PrepareActionResponse | null>(null);
@@ -174,6 +207,10 @@ export function MeasureCandidateModal({
     setAttempts(1);
     setNConcurrent(2);
     setAdvancedOpen(false);
+    setExtraCandidates([]);
+    setExtraCandidateCosts([]);
+    setPilotOverride(null);
+    setSkipPilotReason('');
     setPrepared(null);
     setConfirmRefused(false);
     setLaunched(null);
@@ -203,6 +240,31 @@ export function MeasureCandidateModal({
     if (target.kind === 'model') return target.livePricingModel ?? effectiveCurrentLivePricingModel;
     return effectiveCurrentLivePricingModel ?? target.livePricingModel;
   }, [target, effectiveCurrentLivePricingModel]);
+
+  const extraArmSpecs = useMemo<EvalArmSpec[]>(() => {
+    return extraCandidates.map((draft) => {
+      const spec: EvalArmSpec = { name: draft.name.trim() };
+      const trimmedModel = draft.model.trim();
+      if (trimmedModel) spec.model = formatHarborModelParam(trimmedModel, jobKey);
+      const skills = normalizeCsvOverride(draft.skillsRaw);
+      if (skills) spec.skills = skills;
+      const mcp = normalizeCsvOverride(draft.mcpRaw);
+      if (mcp) spec.mcp_servers = mcp;
+      return spec;
+    });
+  }, [extraCandidates, jobKey]);
+
+  const extraCandidatePricingModels = useMemo<Array<string | null>>(() => {
+    return extraCandidates.map((draft) => {
+      const trimmed = draft.model.trim();
+      if (!trimmed) return effectiveCurrentLivePricingModel;
+      const stripped = trimmed.includes('/') ? trimmed.slice(trimmed.indexOf('/') + 1) : trimmed;
+      const match = selectableModels.find((m) => m.fqn === stripped || m.shortName === stripped);
+      return match?.pricingDestinationModel ?? null;
+    });
+  }, [extraCandidates, selectableModels, effectiveCurrentLivePricingModel]);
+
+  const extraPricingKey = extraCandidatePricingModels.map((m) => m ?? '').join('|');
 
   // Fetch grouped suites (general default vs opt-in targeted) + unproven task advisories
   useEffect(() => {
@@ -268,16 +330,22 @@ export function MeasureCandidateModal({
     };
 
     setCostLoading(true);
-    Promise.all([loadOne(effectiveCurrentLivePricingModel), loadOne(effectiveCandidateLivePricingModel)])
-      .then(([cur, cand]) => {
+    Promise.all([
+      loadOne(effectiveCurrentLivePricingModel),
+      loadOne(effectiveCandidateLivePricingModel),
+      ...extraCandidatePricingModels.map((m) => loadOne(m)),
+    ])
+      .then(([cur, cand, ...extras]) => {
         if (cancelled) return;
         setCurrentCost(cur);
         setCandidateCost(cand);
+        setExtraCandidateCosts(extras);
       })
       .catch(() => {
         if (!cancelled) {
           setCurrentCost(null);
           setCandidateCost(null);
+          setExtraCandidateCosts([]);
         }
       })
       .finally(() => {
@@ -296,9 +364,55 @@ export function MeasureCandidateModal({
     defaultSuite,
     effectiveCurrentLivePricingModel,
     effectiveCandidateLivePricingModel,
+    extraPricingKey,
   ]);
 
   const armSpec = useMemo(() => (target ? buildCandidateArmSpec(target, jobKey) : null), [target, jobKey]);
+  const allCandidateArmSpecs = useMemo<EvalArmSpec[]>(
+    () => (armSpec ? [armSpec, ...extraArmSpecs] : []),
+    [armSpec, extraArmSpecs]
+  );
+  const candidateCount = Math.max(1, allCandidateArmSpecs.length);
+  const totalArmCount = 1 + candidateCount;
+  const armValidationError = useMemo(
+    () => (allCandidateArmSpecs.length > 0 ? validateCandidateArmSpecs(allCandidateArmSpecs) : null),
+    [allCandidateArmSpecs]
+  );
+  const canAddCandidate = candidateCount < MAX_EVAL_CANDIDATE_ARMS && jobKey !== 'cap_harbor_codex';
+
+  const handleAddCandidate = () => {
+    if (!canAddCandidate) return;
+    const existingNames = new Set(allCandidateArmSpecs.map((a) => a.name));
+    const nextName = makeUniqueCandidateArmName('candidate', existingNames);
+    const usedModels = new Set(
+      [currentModel, armSpec?.model ?? '', ...extraCandidates.map((c) => c.model)].map((s) => s.trim()).filter(Boolean)
+    );
+    const alternateModel = selectableModels.find((m) => !usedModels.has(m.fqn) && !usedModels.has(m.shortName));
+    setExtraCandidates((prev) => [
+      ...prev,
+      {
+        id: `${Date.now()}-${prev.length}-${nextName}`,
+        name: nextName,
+        model: alternateModel?.fqn ?? '',
+        skillsRaw: '',
+        mcpRaw: '',
+      },
+    ]);
+    setPrepared(null);
+    setConfirmRefused(false);
+  };
+
+  const handleRemoveCandidate = (id: string) => {
+    setExtraCandidates((prev) => prev.filter((c) => c.id !== id));
+    setPrepared(null);
+    setConfirmRefused(false);
+  };
+
+  const handleUpdateCandidate = (id: string, patch: Partial<Omit<ExtraCandidateDraft, 'id'>>) => {
+    setExtraCandidates((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+    setPrepared(null);
+    setConfirmRefused(false);
+  };
   const armLabels = useMemo(
     () => (target ? describeArmModels({ target, jobKey, currentModel }) : null),
     [target, jobKey, currentModel]
@@ -315,6 +429,39 @@ export function MeasureCandidateModal({
     return selectedJobId ? `${base}/jobs/${selectedJobId}` : `${base}/jobs`;
   }, [workspaceUrl, selectedJobId]);
 
+  const selectedGroupSuites: SuiteLaunchSpec[] = useMemo(() => {
+    const out: SuiteLaunchSpec[] = [];
+    if (groupValueSuite.trim()) out.push({ suite: groupValueSuite.trim(), role: 'value' });
+    if (groupGuardSuite.trim()) out.push({ suite: groupGuardSuite.trim(), role: 'guard' });
+    if (groupDiagnosticSuite.trim()) out.push({ suite: groupDiagnosticSuite.trim(), role: 'diagnostic' });
+    return out;
+  }, [groupValueSuite, groupGuardSuite, groupDiagnosticSuite]);
+
+  const allSuites = useMemo(() => suitesData?.suites ?? [], [suitesData]);
+
+  const pilotRecommendation = useMemo(
+    () =>
+      evaluatePilotRecommendation({
+        suiteInfo: selectedSuiteInfo,
+        groupSuites:
+          selectedGroupSuites.length > 0
+            ? selectedGroupSuites.map((spec) => ({
+                role: spec.role,
+                suiteInfo: allSuites.find((s) => s.suitePath === spec.suite) ?? null,
+              }))
+            : undefined,
+      }),
+    [selectedSuiteInfo, selectedGroupSuites, allSuites]
+  );
+
+  const pilotEnabled = pilotOverride ?? pilotRecommendation.recommended;
+  const skippingRecommendedPilot = pilotRecommendation.recommended && !pilotEnabled;
+  const effectiveSuitePath = (selectedGroupSuites[0]?.suite ?? suite.trim()) || defaultSuite;
+  const pilotVariant = useMemo(
+    () => (pilotEnabled ? buildShakedownVariant(effectiveSuitePath) : null),
+    [pilotEnabled, effectiveSuitePath]
+  );
+
   const cliCommand = useMemo(() => {
     if (!target) return '';
     return buildMeasureCliCommand({
@@ -325,39 +472,63 @@ export function MeasureCandidateModal({
       attempts,
       nConcurrent,
       currentModel: currentModel || null,
+      ...(extraArmSpecs.length > 0 ? { extraArms: extraArmSpecs } : {}),
+      variant: pilotVariant,
     });
-  }, [target, jobKey, selectedJobId, suite, defaultSuite, attempts, nConcurrent, currentModel]);
+  }, [
+    target,
+    jobKey,
+    selectedJobId,
+    suite,
+    defaultSuite,
+    attempts,
+    nConcurrent,
+    currentModel,
+    extraArmSpecs,
+    pilotVariant,
+  ]);
 
   const combinedCostDisplay = useMemo(() => {
-    const p1 = currentCost?.preview;
-    const p2 = candidateCost?.preview;
-    if (!p1 || !p2 || !p1.known || !p2.known || p1.estimated_median_usd === null || p2.estimated_median_usd === null) {
+    const allArmPreviews = [
+      currentCost?.preview ?? null,
+      candidateCost?.preview ?? null,
+      ...extraCandidates.map((_, idx) => extraCandidateCosts[idx]?.preview ?? null),
+    ];
+    if (allArmPreviews.some((p) => !p || !p.known || p.estimated_median_usd === null)) {
       return 'unknown (list price unavailable — never $0)';
     }
-    return `$${(p1.estimated_median_usd + p2.estimated_median_usd).toFixed(2)} across 2 arms (current + candidate)`;
-  }, [currentCost, candidateCost]);
-
-  const allSuites = suitesData?.suites ?? [];
-  const selectedGroupSuites: SuiteLaunchSpec[] = [];
-  if (groupValueSuite.trim()) selectedGroupSuites.push({ suite: groupValueSuite.trim(), role: 'value' });
-  if (groupGuardSuite.trim()) selectedGroupSuites.push({ suite: groupGuardSuite.trim(), role: 'guard' });
-  if (groupDiagnosticSuite.trim()) {
-    selectedGroupSuites.push({ suite: groupDiagnosticSuite.trim(), role: 'diagnostic' });
-  }
+    const totalUsd = allArmPreviews.reduce((acc, p) => acc + (p?.estimated_median_usd ?? 0), 0);
+    if (candidateCount === 1) {
+      return `$${totalUsd.toFixed(2)} across 2 arms (current + candidate)`;
+    }
+    return `$${totalUsd.toFixed(2)} across ${totalArmCount} arms (current + ${candidateCount} candidates)`;
+  }, [currentCost, candidateCost, extraCandidates, extraCandidateCosts, candidateCount, totalArmCount]);
 
   const shippedTaskCount = (suitePath: string): number | null => {
     if (suitePath === 'suites/calibrated.yaml') return 10;
     if (suitePath === 'suites/smoke.yaml') return 1;
     return null;
   };
-  const perTrialCombinedUsd =
-    currentCost?.preview?.known &&
-    currentCost.preview.per_trial_median_usd !== null &&
-    (jobKey === 'cap_harbor_codex' ||
-      (candidateCost?.preview?.known && candidateCost.preview.per_trial_median_usd !== null))
-      ? currentCost.preview.per_trial_median_usd +
-        (jobKey === 'cap_harbor_codex' ? 0 : (candidateCost?.preview?.per_trial_median_usd ?? 0))
-      : null;
+  const perTrialCombinedUsd = useMemo(() => {
+    const curPerTrial =
+      currentCost?.preview?.known && currentCost.preview.per_trial_median_usd !== null
+        ? currentCost.preview.per_trial_median_usd
+        : null;
+    if (curPerTrial === null) return null;
+    if (jobKey === 'cap_harbor_codex') return curPerTrial;
+    const candPerTrial =
+      candidateCost?.preview?.known && candidateCost.preview.per_trial_median_usd !== null
+        ? candidateCost.preview.per_trial_median_usd
+        : null;
+    if (candPerTrial === null) return null;
+    let total = curPerTrial + candPerTrial;
+    for (let i = 0; i < extraCandidates.length; i += 1) {
+      const p = extraCandidateCosts[i]?.preview;
+      if (!p || !p.known || p.per_trial_median_usd === null) return null;
+      total += p.per_trial_median_usd;
+    }
+    return total;
+  }, [currentCost, candidateCost, extraCandidates, extraCandidateCosts, jobKey]);
 
   const capMaxLaunch = actionsStatus?.maxLaunchUsd ?? null;
   const groupCapRows = selectedGroupSuites.map((spec) => {
@@ -410,11 +581,12 @@ export function MeasureCandidateModal({
         taskCount: bannerTaskCount,
         attempts,
         claim: preRegisteredClaim,
+        candidateCount,
       })
     : null;
 
   const handlePropose = async () => {
-    if (!target || !armSpec) return;
+    if (!target || !armSpec || armValidationError) return;
     setGuardrailRefusal(null);
     setConfirmRefused(false);
     setPrepared(null);
@@ -428,6 +600,9 @@ export function MeasureCandidateModal({
         attempts,
         nConcurrent,
         currentModel: currentModel || null,
+        ...(extraArmSpecs.length > 0 ? { extraArms: extraArmSpecs } : {}),
+        variant: pilotVariant,
+        reason: skippingRecommendedPilot ? formatSkipPilotReason(skipPilotReason) : null,
       });
       const res = await prepareAppAction(requestBody);
       if (
@@ -557,7 +732,7 @@ export function MeasureCandidateModal({
                 ) : (
                   <>
                     <div>
-                      Started 2-arm comparison run <code>{launched.runId}</code>.
+                      Started {totalArmCount}-arm comparison run <code>{launched.runId}</code>.
                     </div>
                     {launched.runUrl && (
                       <div>
@@ -651,6 +826,8 @@ export function MeasureCandidateModal({
                         setAdvancedOpen(true);
                       } else {
                         setSuite(e.target.value);
+                        setPilotOverride(null);
+                        setSkipPilotReason('');
                         setPrepared(null);
                         setConfirmRefused(false);
                       }
@@ -738,9 +915,10 @@ export function MeasureCandidateModal({
                     </span>
                   )}
                   {e6Banner.plannedPower !== null && (
-                    <span>
+                    <span data-testid="e6-planned-power">
                       <strong className="text-foreground">Planned power:</strong> about{' '}
                       {e6Banner.plannedPower.toFixed(2)} ({Math.round(e6Banner.plannedPower * 100)}%)
+                      {e6Banner.candidateCount > 1 ? ` (adjusted for ${e6Banner.candidateCount} candidates)` : ''}
                     </span>
                   )}
                   {e6Banner.preRegistrationDigestPrefix && (
@@ -840,7 +1018,7 @@ export function MeasureCandidateModal({
 
             <div className="min-w-0 rounded-md border border-border/70 bg-background p-3 space-y-1.5 break-words">
               <div className="font-medium text-foreground">
-                Estimated 2-arm token cost (from LIVE destination routing)
+                Estimated {totalArmCount}-arm token cost (from LIVE destination routing)
               </div>
               {armLabels && (
                 <div
@@ -853,6 +1031,12 @@ export function MeasureCandidateModal({
                   <span>
                     <strong>candidate:</strong> <code className="text-foreground">{armLabels.candidateModelLabel}</code>
                   </span>
+                  {extraCandidates.map((extra) => (
+                    <span key={extra.id}>
+                      <strong>{extra.name.trim() || 'extra candidate'}:</strong>{' '}
+                      <code className="text-foreground">{extra.model.trim() || armLabels.currentModelLabel}</code>
+                    </span>
+                  ))}
                 </div>
               )}
               {costLoading ? (
@@ -869,11 +1053,111 @@ export function MeasureCandidateModal({
                     {effectiveCandidateLivePricingModel ?? 'live destination unavailable'}):{' '}
                     <span className="font-mono">{formatUsdRange(candidateCost?.preview ?? null)}</span>
                   </div>
+                  {extraCandidates.map((extra, idx) => (
+                    <div key={extra.id} data-testid={`extra-candidate-cost-${idx}`}>
+                      <strong>Extra candidate</strong> (<code>{extra.name.trim() || `candidate-${idx + 2}`}</code> ·{' '}
+                      {extraCandidatePricingModels[idx] ?? 'live destination unavailable'}):{' '}
+                      <span className="font-mono">{formatUsdRange(extraCandidateCosts[idx]?.preview ?? null)}</span>
+                    </div>
+                  ))}
                   <div className="pt-0.5 text-muted-foreground">
                     <strong>Total preview:</strong>{' '}
                     <span className="font-mono text-foreground">{combinedCostDisplay}</span>
                   </div>
+                  {candidateCount > 1 && (
+                    <div className="text-[11px] text-muted-foreground" data-testid="measure-multi-arm-note">
+                      {MULTI_ARM_TRADEOFF_NOTE}
+                    </div>
+                  )}
                 </div>
+              )}
+              <AttemptsExplainerBlock
+                testId="measure-attempts-explainer"
+                compact
+                className="mt-1.5"
+                input={{
+                  tasks: bannerTaskCount ?? (target && target.declaredTaskCount > 0 ? target.declaredTaskCount : null),
+                  attempts,
+                  basePassRate: currentCost?.preview?.base_pass_rate ?? null,
+                  margin: bannerSuiteInfo?.profile?.margin ?? null,
+                }}
+              />
+            </div>
+
+            <div
+              data-testid="measure-pilot-section"
+              className="min-w-0 rounded-md border border-border/70 bg-muted/15 p-3 space-y-2 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-2 cursor-pointer font-medium text-foreground">
+                  <input
+                    id="measure-pilot-toggle"
+                    type="checkbox"
+                    aria-label="Pilot (discarded)"
+                    checked={pilotEnabled}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setPilotOverride(next);
+                      if (next) setSkipPilotReason('');
+                      setPrepared(null);
+                      setConfirmRefused(false);
+                    }}
+                  />
+                  <span>Pilot (discarded)</span>
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {pilotRecommendation.recommended ? (
+                    <Badge variant="secondary" className="text-[10px]" data-testid="measure-pilot-recommended-badge">
+                      Recommended
+                    </Badge>
+                  ) : (
+                    <Badge variant="outline" className="text-[10px]" data-testid="measure-pilot-default-off-badge">
+                      Off by default
+                    </Badge>
+                  )}
+                  {pilotVariant && (
+                    <Badge
+                      variant="outline"
+                      className="font-mono text-[10px]"
+                      data-testid="measure-pilot-variant-badge"
+                    >
+                      {pilotVariant}
+                    </Badge>
+                  )}
+                </div>
+              </div>
+              {pilotEnabled ? (
+                <p className="text-muted-foreground leading-relaxed" data-testid="measure-pilot-enabled-note">
+                  Runs as discarded shakedown <code>{pilotVariant}</code> — excluded from rolling and accepted
+                  baselines. After it finishes, inspect the per-task pass-rate readout with &ldquo;aced by every
+                  arm&rdquo; / &ldquo;failed by every arm&rdquo; flags. {PILOT_NO_AUTO_DROP_NOTE}
+                </p>
+              ) : skippingRecommendedPilot ? (
+                <div className="space-y-1.5" data-testid="measure-pilot-skip-box">
+                  <p className="text-warning-foreground">
+                    Pilot is recommended for this suite ({pilotRecommendation.reasons.join('; ')}). Provide a short
+                    reason to skip it:
+                  </p>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    aria-label="Reason for skipping recommended pilot"
+                    data-testid="measure-pilot-skip-reason"
+                    placeholder="e.g. Already ran a shakedown on this suite version"
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground"
+                    value={skipPilotReason}
+                    onChange={(e) => {
+                      setSkipPilotReason(e.target.value);
+                      setPrepared(null);
+                      setConfirmRefused(false);
+                    }}
+                  />
+                </div>
+              ) : (
+                <p className="text-muted-foreground leading-relaxed" data-testid="measure-pilot-off-note">
+                  Off by default for curated binary suites so you do not spend extra discarded trials. Turn on to run a{' '}
+                  <code>shakedown-*</code> dry run first (cost preview above applies).
+                </p>
               )}
             </div>
 
@@ -888,6 +1172,7 @@ export function MeasureCandidateModal({
                 <span className="flex items-center gap-1.5 text-[11px] font-normal text-muted-foreground min-w-0 truncate">
                   <span className="truncate font-mono">
                     {attempts} {attempts === 1 ? 'attempt' : 'attempts'} · {nConcurrent} concurrent
+                    {candidateCount > 1 ? ` · ${totalArmCount} arms` : ''}
                     {selectedGroupSuites.length > 0
                       ? ` · group (${selectedGroupSuites.map((s) => s.role).join(',')})`
                       : ''}
@@ -905,6 +1190,8 @@ export function MeasureCandidateModal({
                     value={suite}
                     onChange={(e) => {
                       setSuite(e.target.value);
+                      setPilotOverride(null);
+                      setSkipPilotReason('');
                       setPrepared(null);
                       setConfirmRefused(false);
                     }}
@@ -938,6 +1225,8 @@ export function MeasureCandidateModal({
                         value={groupValueSuite}
                         onChange={(e) => {
                           setGroupValueSuite(e.target.value);
+                          setPilotOverride(null);
+                          setSkipPilotReason('');
                           setPrepared(null);
                           setConfirmRefused(false);
                         }}
@@ -958,6 +1247,8 @@ export function MeasureCandidateModal({
                         value={groupGuardSuite}
                         onChange={(e) => {
                           setGroupGuardSuite(e.target.value);
+                          setPilotOverride(null);
+                          setSkipPilotReason('');
                           setPrepared(null);
                           setConfirmRefused(false);
                         }}
@@ -978,6 +1269,8 @@ export function MeasureCandidateModal({
                         value={groupDiagnosticSuite}
                         onChange={(e) => {
                           setGroupDiagnosticSuite(e.target.value);
+                          setPilotOverride(null);
+                          setSkipPilotReason('');
                           setPrepared(null);
                           setConfirmRefused(false);
                         }}
@@ -1086,15 +1379,121 @@ export function MeasureCandidateModal({
                 </div>
 
                 {armSpec && (
-                  <div className="min-w-0 rounded-md border border-border/70 bg-muted/20 p-2.5 space-y-1.5">
+                  <div
+                    className="min-w-0 rounded-md border border-border/70 bg-muted/20 p-3 space-y-2.5"
+                    data-testid="measure-extra-candidates"
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-medium text-foreground">2-arm comparison spec (current vs candidate)</span>
+                      <span className="font-medium text-foreground">
+                        Candidate arms ({candidateCount} of {MAX_EVAL_CANDIDATE_ARMS} max · {totalArmCount} arms total)
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        data-testid="measure-add-candidate"
+                        disabled={!canAddCandidate}
+                        onClick={handleAddCandidate}
+                      >
+                        Add candidate
+                      </Button>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground" data-testid="multi-arm-tradeoff-note">
+                      Default is 1 candidate (2 arms: <code>current</code> vs candidate). {MULTI_ARM_TRADEOFF_NOTE}
+                    </p>
+                    {extraCandidates.map((extra, idx) => (
+                      <div
+                        key={extra.id}
+                        data-testid={`extra-candidate-row-${idx}`}
+                        className="rounded-md border border-border/60 bg-background/80 p-2.5 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-foreground">Extra candidate #{idx + 2}</span>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            data-testid={`remove-extra-candidate-${idx}`}
+                            aria-label={`Remove candidate ${idx + 2}`}
+                            onClick={() => handleRemoveCandidate(extra.id)}
+                          >
+                            Remove
+                          </Button>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <label className="space-y-1">
+                            <span className="text-[11px] font-medium text-foreground">Arm name</span>
+                            <input
+                              type="text"
+                              aria-label={`Extra candidate ${idx + 2} arm name`}
+                              className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                              value={extra.name}
+                              onChange={(e) => handleUpdateCandidate(extra.id, { name: e.target.value })}
+                            />
+                          </label>
+                          <label className="space-y-1">
+                            <span className="text-[11px] font-medium text-foreground">Model override</span>
+                            <select
+                              aria-label={`Extra candidate ${idx + 2} model`}
+                              className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                              value={extra.model}
+                              onChange={(e) => handleUpdateCandidate(extra.id, { model: e.target.value })}
+                            >
+                              <option value="">Same as current (inherit)</option>
+                              {selectableModels.map((m) => (
+                                <option key={m.fqn} value={m.fqn}>
+                                  {m.shortName} ({m.fqn})
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="space-y-1">
+                            <span className="text-[11px] font-medium text-foreground">
+                              Skills override (comma-separated, optional)
+                            </span>
+                            <input
+                              type="text"
+                              aria-label={`Extra candidate ${idx + 2} skills`}
+                              placeholder="e.g. sql-style, lakehouse-lint"
+                              className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                              value={extra.skillsRaw}
+                              onChange={(e) => handleUpdateCandidate(extra.id, { skillsRaw: e.target.value })}
+                            />
+                          </label>
+                          <label className="space-y-1">
+                            <span className="text-[11px] font-medium text-foreground">
+                              MCP servers override (comma-separated, optional)
+                            </span>
+                            <input
+                              type="text"
+                              aria-label={`Extra candidate ${idx + 2} MCP servers`}
+                              placeholder="e.g. uc-readonly"
+                              className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                              value={extra.mcpRaw}
+                              onChange={(e) => handleUpdateCandidate(extra.id, { mcpRaw: e.target.value })}
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    ))}
+                    {armValidationError && (
+                      <Alert variant="destructive" className="py-2" data-testid="measure-arm-validation-errors">
+                        <AlertTriangle className="size-4" />
+                        <AlertTitle className="text-xs font-semibold">Invalid candidate arm configuration</AlertTitle>
+                        <AlertDescription className="text-[11px]">{armValidationError}</AlertDescription>
+                      </Alert>
+                    )}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="font-medium text-foreground">
+                        {totalArmCount}-arm comparison spec (current vs{' '}
+                        {candidateCount === 1 ? 'candidate' : `${candidateCount} candidates`})
+                      </span>
                       <Badge variant="outline" className="font-mono text-[10px] max-w-full truncate">
-                        {String(armSpec.name)}
+                        {allCandidateArmSpecs.map((a) => a.name).join(', ')}
                       </Badge>
                     </div>
                     <pre className="w-full max-w-full overflow-x-auto whitespace-pre-wrap break-all font-mono text-[11px] text-muted-foreground">
-                      {JSON.stringify(armSpec)}
+                      {JSON.stringify(candidateCount === 1 ? armSpec : allCandidateArmSpecs)}
                     </pre>
                   </div>
                 )}
@@ -1173,6 +1572,8 @@ export function MeasureCandidateModal({
                     !allowEvalLaunch ||
                     proposeBusy ||
                     jobKey === 'cap_harbor_codex' ||
+                    Boolean(armValidationError) ||
+                    (skippingRecommendedPilot && !skipPilotReason.trim()) ||
                     Boolean(selectedGroupSuites.length > 0 && e6Banner?.disableClaim) ||
                     Boolean(
                       selectedGroupSuites.length > 0 && preRegisteredClaim === 'safe' && e6Banner?.disableSafeClaim
@@ -1185,7 +1586,7 @@ export function MeasureCandidateModal({
                     ? 'Checking guardrails…'
                     : selectedGroupSuites.length > 0
                       ? `Propose measurement group (${selectedGroupSuites.length} ${selectedGroupSuites.length === 1 ? 'suite' : 'suites'})`
-                      : 'Propose 2-arm evaluation'}
+                      : `Propose ${totalArmCount}-arm evaluation`}
                 </Button>
               )}
             </DialogFooter>

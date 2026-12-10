@@ -391,7 +391,13 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
         const view = params.get('view');
         expect(tab || view, `expected ?tab= or ?view= query on ${to}`).toBeTruthy();
         if (tab) {
-          expect(partsSource, `tab "${tab}" for "${label}" must exist in Parts.tsx`).toContain(`id: '${tab}'`);
+          if (pathname === '/evals' && view === 'benchmarks') {
+            expect(benchmarksSource, `tab "${tab}" for "${label}" must exist in Benchmarks.tsx`).toContain(
+              `value="${tab}"`
+            );
+          } else {
+            expect(partsSource, `tab "${tab}" for "${label}" must exist in Parts.tsx`).toContain(`id: '${tab}'`);
+          }
         }
       }
     }

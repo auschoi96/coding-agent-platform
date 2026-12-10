@@ -165,7 +165,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
       { path: 'docs/admin-playbook.md', heading: '6. Rolling out a change: staging, evals, production' },
     ],
     in_app_alternatives: [
-      'Only if `bundles.core.user_requests_per_minute` is already in your `kit.yaml`, you can draft the edit with `propose_draft_edit_inputs` and approve and apply it on `/change-sets` (`cap-deploy` runs `bundles/core` on apply); otherwise use the terminal recipe.',
+      'For the per-user limit, draft a change set directly with `propose_draft_edit_inputs` setting `bundles.core.user_requests_per_minute` to a quoted string (creates `bundles.core` and the key in `kit.yaml` even when not present yet), then plan, approve, and apply it on `/change-sets` (`cap-deploy` runs `bundles/core` on apply). Use the terminal recipe for per-group or per-principal limits in `bundles/core/resources/model_services.yml`.',
     ],
     keywords: [
       'rate limit',

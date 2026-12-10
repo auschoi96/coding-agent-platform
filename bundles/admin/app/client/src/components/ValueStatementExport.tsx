@@ -10,7 +10,7 @@ import {
 } from '@databricks/appkit-ui/react';
 import { Check, Copy, Download, FileText, Printer } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
-import { escapeInvisibleChars } from '@/lib/format';
+import { escapeInvisibleChars, isNonVerdictRung } from '@/lib/format';
 import {
   formatValueStatementMarkdown,
   type ValueStatementD6Check,
@@ -40,7 +40,9 @@ export function ValueStatementSheet({ statement }: { statement: ValueStatementDo
         <div className="space-y-1 min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-lg font-semibold tracking-tight text-foreground">{statement.title}</h2>
-            <StatusBadge tone={verdictTone}>{statement.verdict.label}</StatusBadge>
+            <StatusBadge tone={verdictTone} icon={isNonVerdictRung(statement.verdict.rung) ? 'clock' : 'default'}>
+              {statement.verdict.label}
+            </StatusBadge>
             <Badge variant="outline" className="text-xs">
               Rollout: {statement.rollout.statusLabel}
             </Badge>

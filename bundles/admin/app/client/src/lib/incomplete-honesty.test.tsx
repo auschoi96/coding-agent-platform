@@ -326,9 +326,10 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
       expect(text).toContain('Awaiting integrity review');
       expect(text).toContain('Review answers: 0 human, 0 rule, 0 expired, 1 pending');
 
-      // Must NOT leak pass@1 %, delta, vs current / vs baseline numbers, per-task mean, smallest detectable, or $/pass
-      expect(text).not.toContain('72%');
-      expect(text).not.toContain('65%');
+      // Austin R3 (08:59Z) + Kit §9.4: arm raw pass rate stays visible labelled "descriptive, not a verdict",
+      // while ALL comparison claims (delta, vs baseline/current, per-task mean, smallest detectable, and cost) stay withheld!
+      expect(text).toContain('descriptive, not a verdict');
+      expect(text).toContain('No estimate');
       expect(text).not.toContain('-0.03');
       expect(text).not.toContain('-4.0 pts');
       expect(text).not.toContain('-2.9 pts');
@@ -338,15 +339,16 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
       expect(text).not.toContain('±64.9 pts');
       expect(text).not.toContain('$1.04');
       expect(text).not.toContain('$0.19');
-      const latestCardStart = text.indexOf('Latest Gate Verdict');
-      const latestCardEnd = text.indexOf('Source: cap_evals.harbor_gate_results (latest gated run; advisory)');
+      const latestCardStart = text.indexOf('Latest study');
+      const latestCardEnd = text.indexOf('All measurements');
       const latestCardText = text.slice(latestCardStart, latestCardEnd);
-      expect(latestCardText).not.toContain('pass@1');
-      expect(latestCardText).not.toContain('vs baseline');
-      expect(latestCardText).not.toContain('vs current');
+      expect(latestCardText).toContain('No estimate yet.');
+      expect(latestCardText).not.toContain('-4.0 pts');
+      expect(latestCardText).not.toContain('-2.9 pts');
     }
 
-    // Also test grouped comparison table: Incomplete candidate arm stays clean while Safe/Inconclusive current arms stay byte-identical
+    // Grouped comparison list: Incomplete candidate arms show descriptive pass rates with "No estimate" (never delta/CI),
+    // while Safe/Inconclusive rows keep their pass rates and comparisons.
     queryState.set(
       'gate_results',
       okState([INCOMPLETE_AA_ROW, NORMAL_INCONCLUSIVE_ROW, INCOMPLETE_FAST_ROW, NORMAL_SAFE_ROW])
@@ -356,39 +358,36 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
         <EvalsPage />
       </MemoryRouter>
     );
-    const rows = Array.from(groupedHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)).map((m) =>
-      Array.from(m[1].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)).map((c) => stripTags(c[1]))
-    );
+    const rows = Array.from(groupedHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g))
+      .map((m) => Array.from(m[1].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)).map((c) => stripTags(c[1])))
+      .filter((c) => c.length === 5);
 
     const aaRow = rows.find((c) => c[0]?.includes('job-445894614792671-aa'));
     const fastRow = rows.find((c) => c[0]?.includes('job-216917625680734-fast'));
-    const safeRow = rows.find((c) => c[0]?.includes('job-216917625680734 ') && !c[0]?.includes('-fast'));
-    const incRow = rows.find((c) => c[0]?.includes('job-445894614792671 ') && !c[0]?.includes('-aa'));
+    const safeRow = rows.find((c) => c[0]?.includes('job-216917625680734') && !c[0]?.includes('-fast'));
+    const incRow = rows.find((c) => c[0]?.includes('job-445894614792671') && !c[0]?.includes('-aa'));
 
     expect(aaRow).toBeDefined();
     expect(fastRow).toBeDefined();
-    expect(aaRow![4]).toBe('—');
-    expect(aaRow![5]).toBe('—');
-    expect(aaRow![8]).toBe('—');
-    expect(fastRow![4]).toBe('—');
-    expect(fastRow![5]).toBe('—');
-    expect(fastRow![8]).toBe('—');
-    expect(groupedHtml).toContain('title="Not shown: the run is Incomplete."');
+    // Col 1 = Passed (descriptive, not a verdict), Col 3 = Difference in pass rate (withheld -> No estimate)
+    expect(aaRow![1]).toContain('65%');
+    expect(aaRow![1]).toContain('descriptive, not a verdict');
+    expect(aaRow![3]).toContain('No estimate');
+    expect(aaRow![3]).not.toContain('-4.0 pts');
+    expect(fastRow![1]).toContain('72%');
+    expect(fastRow![1]).toContain('descriptive, not a verdict');
+    expect(fastRow![3]).toContain('No estimate');
+    expect(fastRow![3]).not.toContain('-2.9 pts');
 
-    // Non-Incomplete rows (safe & inconclusive) stay byte-identical (including $/pass)
+    // Reference arms in 2-arm comparisons show descriptive pass rate and "The reference for this run" per Kit §9.4.
     expect(safeRow).toBeDefined();
-    expect(safeRow![4]).toBe('75%');
-    expect(safeRow![5]).toBe('+0.02');
-    expect(safeRow![8]).toBe('$0.14');
-    expect(safeRow![9]).toContain('Safe');
+    expect(safeRow![1]).toContain('75%');
+    expect(safeRow![3]).toContain('The reference for this run');
 
     expect(incRow).toBeDefined();
-    expect(incRow![4]).toContain('70%');
-    expect(incRow![4]).toContain('work-type weighted (older gate)');
-    expect(incRow![5]).toBe('-5.0 pts per-task mean, smallest detectable ±10.6 pts');
-    expect(incRow![8]).toBe('$0.16');
-    expect(incRow![9]).toContain('Inconclusive');
-    expect(incRow![9]).toContain('could miss drops under 11 pts');
+    expect(incRow![1]).toContain('70%');
+    expect(incRow![1]).toContain('work-type weighted (older gate)');
+    expect(incRow![3]).toContain('The reference for this run');
   });
 
   it('MeasurementDetailView hides interval sentence, interval SVG, pass@1, and delta on Incomplete rows (-fast and -aa), showing card.worse words and valid/planned trials', () => {
@@ -750,7 +749,7 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
       </MemoryRouter>
     );
     expect(readmeEvalsHtml).not.toContain('$0.44');
-    expect(readmeEvalsHtml).toContain('title="Not shown: the run is Incomplete."');
+    expect(readmeEvalsHtml).toContain('No estimate');
     const readmeDetailHtml = renderToStaticMarkup(
       <MemoryRouter>
         <MeasurementDetailView
@@ -784,24 +783,25 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
         <EvalsPage />
       </MemoryRouter>
     );
-    const rows = Array.from(evalsHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)).map((m) =>
-      Array.from(m[1].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)).map((c) => stripTags(c[1]))
-    );
+    const rows = Array.from(evalsHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g))
+      .map((m) => Array.from(m[1].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)).map((c) => stripTags(c[1])))
+      .filter((c) => c.length === 5);
     const fastRow = rows.find((c) => c[0]?.includes('job-216917625680734-fast'));
-    const safeRow = rows.find((c) => c[0]?.includes('job-216917625680734 ') && !c[0]?.includes('-fast'));
+    const safeRow = rows.find((c) => c[0]?.includes('job-216917625680734') && !c[0]?.includes('-fast'));
 
     expect(fastRow).toBeDefined();
-    expect(fastRow![4]).toBe('—');
-    expect(fastRow![4]).not.toContain('metric.lint_clean');
-    expect(fastRow![4]).not.toContain('61%');
-    expect(fastRow![5]).toBe('—');
-    expect(fastRow![5]).not.toContain('lint_clean');
-    expect(fastRow![5]).not.toContain('+0.06');
-    expect(fastRow![5]).not.toContain('vs current');
+    // Austin R3 + Kit §9.4: arm descriptive pass rate stays visible, while comparison diffs & vs-current metric diffs are withheld.
+    expect(fastRow![1]).toContain('72%');
+    expect(fastRow![1]).toContain('descriptive, not a verdict');
+    expect(fastRow![3]).toContain('No estimate');
+    expect(fastRow![3]).not.toContain('lint_clean');
+    expect(fastRow![3]).not.toContain('+0.06');
+    expect(fastRow![3]).not.toContain('vs current');
 
     expect(safeRow).toBeDefined();
-    expect(safeRow![4]).toContain('75%');
-    expect(safeRow![4]).toContain('metric.lint_clean : 55% (n=49)');
+    expect(safeRow![1]).toContain('75%');
+    expect(evalsHtml).toContain('1 check, report-only.');
+    expect(evalsHtml).toContain('Show the checks');
 
     // MeasurementDetailView: Incomplete hides Custom metrics (report-only), Safe keeps them
     const fastDetailText = stripTags(
