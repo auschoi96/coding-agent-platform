@@ -813,7 +813,26 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(blockMatch).not.toBeNull();
     const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
 
-    expect(sqlCols).toEqual(['p50_sec', 'p95_sec', 'run_id', 'trial_count']);
+    expect(sqlCols).toEqual([
+      'agent_p50_sec',
+      'agent_p95_sec',
+      'avg_agent_steps',
+      'avg_output_tokens',
+      'avg_tool_calls',
+      'avg_total_tokens',
+      'command_calls_sum',
+      'command_failures_sum',
+      'p50_sec',
+      'p95_sec',
+      'pass_count',
+      'run_id',
+      'setup_p50_sec',
+      'tool_calls_sum',
+      'tool_hallucinations_sum',
+      'total_tokens_sum',
+      'trial_count',
+      'verifier_p50_sec',
+    ]);
     expect(sqlCols).toEqual(dtsCols);
     expect(sql).toContain('0.50');
     expect(sql).toContain('0.95');
@@ -1444,6 +1463,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.segment',
       'card.signflip_p',
       'card.suite_role',
+      'card.task_movement',
       'card.tested',
       'card.tie_kind',
       'card.tie_margin_points',
@@ -1451,13 +1471,15 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.tie_n_min',
       'card.tie_score',
       'card.tie_task',
+      'card.tool_calls_per_trial',
+      'card.total_tokens_per_trial',
       'card.unfiled_change',
       'card.verdict',
       'card.worse',
     ] as const;
 
     const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(44);
+    expect(allowedKeys.size).toBe(47);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)
@@ -1829,5 +1851,34 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(blockMatch, 'Missing eval_passing_pending_integrity in analytics.d.ts').not.toBeNull();
     expect(blockMatch![1]).toMatch(/\brun_id:\s*string;/);
     expect(blockMatch![1]).toMatch(/\bpassing_pending_count:\s*number;/);
+  });
+
+  it('pins eval_arm_latency.obo.sql agent/setup/verifier timing + behavior columns and eval_run_task_rates.obo.sql', () => {
+    const latencySql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_arm_latency.obo.sql'), 'utf8'));
+    expect(latencySql).toMatch(/\bAS\s+agent_p50_sec\b/i);
+    expect(latencySql).toMatch(/\bAS\s+agent_p95_sec\b/i);
+    expect(latencySql).toMatch(/\bAS\s+setup_p50_sec\b/i);
+    expect(latencySql).toMatch(/\bAS\s+verifier_p50_sec\b/i);
+    expect(latencySql).toMatch(/\bAS\s+avg_output_tokens\b/i);
+    expect(latencySql).toMatch(/\bAS\s+avg_agent_steps\b/i);
+    expect(latencySql).toMatch(/\bAS\s+command_failures_sum\b/i);
+    expect(latencySql).toMatch(/\bAS\s+tool_hallucinations_sum\b/i);
+
+    const taskRatesSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_task_rates.obo.sql'), 'utf8')
+    );
+    expect(taskRatesSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_trials')");
+    expect(taskRatesSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')");
+    expect(taskRatesSql).toMatch(
+      /COALESCE\s*\(\s*try_element_at\s*\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0/i
+    );
+    expect(taskRatesSql).not.toMatch(/prompt|trajectory|tool_calls/i);
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const trMatch = analyticsDts.match(/eval_run_task_rates:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(trMatch, 'Missing eval_run_task_rates in analytics.d.ts').not.toBeNull();
+    expect(trMatch![1]).toMatch(/\btask_name:\s*string;/);
+    expect(trMatch![1]).toMatch(/\bpass_count:\s*number;/);
+    expect(trMatch![1]).toMatch(/\btrial_count:\s*number;/);
   });
 });

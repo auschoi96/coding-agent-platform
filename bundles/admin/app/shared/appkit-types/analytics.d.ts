@@ -183,6 +183,34 @@ declare module "@databricks/appkit-ui/react" {
           p50_sec: number;
           /** @sqlType DOUBLE */
           p95_sec: number;
+          /** @sqlType DOUBLE */
+          agent_p50_sec: number | null;
+          /** @sqlType DOUBLE */
+          agent_p95_sec: number | null;
+          /** @sqlType DOUBLE */
+          setup_p50_sec: number | null;
+          /** @sqlType DOUBLE */
+          verifier_p50_sec: number | null;
+          /** @sqlType DOUBLE */
+          avg_total_tokens: number | null;
+          /** @sqlType DOUBLE */
+          avg_output_tokens: number | null;
+          /** @sqlType DOUBLE */
+          avg_agent_steps: number | null;
+          /** @sqlType DOUBLE */
+          avg_tool_calls: number | null;
+          /** @sqlType BIGINT */
+          total_tokens_sum: number | null;
+          /** @sqlType BIGINT */
+          command_calls_sum: number | null;
+          /** @sqlType BIGINT */
+          command_failures_sum: number | null;
+          /** @sqlType BIGINT */
+          tool_calls_sum: number | null;
+          /** @sqlType BIGINT */
+          tool_hallucinations_sum: number | null;
+          /** @sqlType BIGINT */
+          pass_count: number | null;
           /** @sqlType BIGINT */
           trial_count: number;
         }>;
@@ -299,6 +327,23 @@ declare module "@databricks/appkit-ui/react" {
           metric_name: string;
           /** @sqlType DOUBLE */
           avg_score: number;
+          /** @sqlType BIGINT */
+          trial_count: number;
+        }>;
+      };
+    eval_run_task_rates: {
+        name: "eval_run_task_rates";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          run_id: string;
+          /** @sqlType STRING */
+          task_name: string;
+          /** @sqlType BIGINT */
+          pass_count: number;
           /** @sqlType BIGINT */
           trial_count: number;
         }>;
@@ -486,6 +531,12 @@ declare module "@databricks/appkit-ui/react" {
           card_tested: string | null;
           /** @sqlType STRING */
           card_informative_tasks: string | null;
+          /** @sqlType STRING */
+          card_total_tokens_per_trial: string | null;
+          /** @sqlType STRING */
+          card_tool_calls_per_trial: string | null;
+          /** @sqlType STRING */
+          card_task_movement: string | null;
           /** @sqlType STRING */
           pass_at_1_basis: string | null;
         }>;

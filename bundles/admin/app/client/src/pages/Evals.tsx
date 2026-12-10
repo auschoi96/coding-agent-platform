@@ -65,6 +65,7 @@ import { isShakedownVariant } from '../../../shared/pilot-shakedown';
 import type { PartsOverviewResponse } from '../../../shared/parts-types';
 import type { ReviewSummaryResponse } from '../../../shared/review-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
+import type { ArmTelemetryRow, RunTaskRateRow } from '@/lib/measurement-r1';
 import { buildEvalStudies, filterEvalStudies, type EvalsListFilter } from '@/lib/evals-study';
 import { NO_PARAMS, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
 import {
@@ -352,6 +353,19 @@ export function EvalsPage() {
   const gateMetricCis = useSwrAnalyticsQuery('eval_gate_metric_cis', params, { autoStart: hasGateMetricResults });
   const hasAnyShakedownRun = useMemo(() => (gate.data ?? []).some((r) => isShakedownVariant(r.variant)), [gate.data]);
   const pilotTaskRates = useSwrAnalyticsQuery('eval_pilot_task_rates', params, { autoStart: hasAnyShakedownRun });
+  const runTaskRatesQuery = useSwrAnalyticsQuery('eval_run_task_rates', params, {
+    autoStart: Boolean(searchParams.get('run')?.trim()),
+  });
+  const taskRatesByRun = useMemo(() => {
+    const map = new Map<string, RunTaskRateRow[]>();
+    if (runTaskRatesQuery.error || !runTaskRatesQuery.data) return map;
+    for (const r of runTaskRatesQuery.data) {
+      const list = map.get(r.run_id) ?? [];
+      list.push(r);
+      map.set(r.run_id, list);
+    }
+    return map;
+  }, [runTaskRatesQuery.data, runTaskRatesQuery.error]);
   const reviewQueueSummary = useSwrReviewQueue();
   // Presence-gated OBO aggregate count of PASSING trials awaiting integrity review (Austin R3 narrow owner rule #3).
   const passingPendingIntegrity = useSwrAnalyticsQuery('eval_passing_pending_integrity', params, {
@@ -399,7 +413,7 @@ export function EvalsPage() {
       : null;
 
   const latencyByRun = useMemo(() => {
-    const map = new Map<string, { p50_sec: number | null; p95_sec: number | null; trial_count: number }>();
+    const map = new Map<string, ArmTelemetryRow>();
     for (const row of latency.data ?? []) {
       map.set(row.run_id, row);
     }
@@ -771,33 +785,64 @@ export function EvalsPage() {
         </div>
       )}
 
-      {/* ---- Measurement detail view (`board-evals-measurement.png`) ---- */}
-      {selectedRunRow && (
-        <MeasurementDetailView
-          row={selectedRunRow}
-          measurementGroup={selectedRunGroup}
-          reviewStatus={reviewStatus}
-          reviewQueuesHref={reviewQueuesHref}
-          mlflowRunHref={(() => {
-            const p = evalMlflowRunPath(evalExperimentId, selectedRunRow.mlflow_run_id);
-            return p ? workspaceLink(kit, p) : undefined;
-          })()}
-          integrityFlags={selectedRunIntegrityFlags}
-          resolveIntegrityFlagHref={resolveIntegrityFlagHref}
-          latency={latencyByRun.get(selectedRunRow.run_id) ?? null}
-          metrics={metricsByRun.get(selectedRunRow.run_id) ?? []}
-          metricCis={metricCisByRun.get(selectedRunRow.run_id) ?? []}
-          pilotTaskRates={isShakedownVariant(selectedRunRow.variant) ? (pilotTaskRates.data ?? []) : []}
-          promotable={
-            isPromotableRun(selectedRunRow.run_id, gateVerdict(selectedRunRow).rung, selectedRunRow.variant) &&
-            (!selectedRunGroup || selectedRunGroup.canApprove)
-          }
-          canMeasureAgain
-          onBack={closeRunDetail}
-          onMeasureAgain={() => openMeasureTargetFromRun(selectedRunRow)}
-          onProposeChange={() => openPromoteDrawer(selectedRunRow, gateVerdict(selectedRunRow).label)}
-        />
-      )}
+      {/* ---- Measurement detail view (`results-view-r1.png` / `board-evals-measurement.png`) ---- */}
+      {selectedRunRow &&
+        (() => {
+          const parentStudy =
+            studies.find((s) =>
+              s.measurements.some((m) => m.arms.some((a) => a.row.run_id === selectedRunRow.run_id))
+            ) ?? null;
+          const parentMeasurement =
+            parentStudy?.measurements.find((m) => m.arms.some((a) => a.row.run_id === selectedRunRow.run_id)) ?? null;
+          const referenceArm =
+            parentMeasurement?.arms.find((a) => a.isReference && a.row.run_id !== selectedRunRow.run_id)?.row ?? null;
+          const studyRunOptions =
+            parentStudy && parentStudy.measurements.length >= 2
+              ? parentStudy.measurements.map((m) => {
+                  const targetRunId = m.openRunId;
+                  const targetRow = m.arms.find((a) => a.row.run_id === targetRunId)?.row ?? m.arms[0]?.row;
+                  return {
+                    runId: targetRunId,
+                    label: shortModel(targetRow?.model),
+                    active: m.arms.some((a) => a.row.run_id === selectedRunRow.run_id),
+                  };
+                })
+              : [];
+          return (
+            <MeasurementDetailView
+              row={selectedRunRow}
+              measurementGroup={selectedRunGroup}
+              reviewStatus={reviewStatus}
+              reviewQueuesHref={reviewQueuesHref}
+              mlflowRunHref={(() => {
+                const p = evalMlflowRunPath(evalExperimentId, selectedRunRow.mlflow_run_id);
+                return p ? workspaceLink(kit, p) : undefined;
+              })()}
+              integrityFlags={selectedRunIntegrityFlags}
+              resolveIntegrityFlagHref={resolveIntegrityFlagHref}
+              latency={latencyByRun.get(selectedRunRow.run_id) ?? null}
+              metrics={metricsByRun.get(selectedRunRow.run_id) ?? []}
+              metricCis={metricCisByRun.get(selectedRunRow.run_id) ?? []}
+              pilotTaskRates={isShakedownVariant(selectedRunRow.variant) ? (pilotTaskRates.data ?? []) : []}
+              studyRunOptions={studyRunOptions}
+              onSelectStudyRun={openRunDetail}
+              referenceRow={referenceArm}
+              referenceLatency={referenceArm ? (latencyByRun.get(referenceArm.run_id) ?? null) : null}
+              referenceMetrics={referenceArm ? (metricsByRun.get(referenceArm.run_id) ?? []) : []}
+              runTaskRates={taskRatesByRun.get(selectedRunRow.run_id) ?? []}
+              referenceTaskRates={referenceArm ? (taskRatesByRun.get(referenceArm.run_id) ?? []) : []}
+              passingPendingIntegrityCount={passingPendingByRun.get(selectedRunRow.run_id) ?? null}
+              promotable={
+                isPromotableRun(selectedRunRow.run_id, gateVerdict(selectedRunRow).rung, selectedRunRow.variant) &&
+                (!selectedRunGroup || selectedRunGroup.canApprove)
+              }
+              canMeasureAgain
+              onBack={closeRunDetail}
+              onMeasureAgain={() => openMeasureTargetFromRun(selectedRunRow)}
+              onProposeChange={() => openPromoteDrawer(selectedRunRow, gateVerdict(selectedRunRow).label)}
+            />
+          );
+        })()}
 
       {/* ---- Promote to Baseline drawer (works from both list and detail view) ---- */}
       {promoteTarget && (

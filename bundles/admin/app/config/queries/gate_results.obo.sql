@@ -36,6 +36,9 @@ SELECT run_id, mlflow_run_id, harness, model, variant, suite, trigger, verdict, 
   try_element_at(labels, 'card.fallback') AS card_fallback,
   try_element_at(labels, 'card.tested') AS card_tested,
   try_element_at(labels, 'card.informative_tasks') AS card_informative_tasks,
+  try_element_at(labels, 'card.total_tokens_per_trial') AS card_total_tokens_per_trial,
+  try_element_at(labels, 'card.tool_calls_per_trial') AS card_tool_calls_per_trial,
+  try_element_at(labels, 'card.task_movement') AS card_task_movement,
   CASE
     WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted'
     WHEN get_json_object(work_types, '$._weighted.pass_at_1_basis') = 'unweighted' THEN 'unweighted'

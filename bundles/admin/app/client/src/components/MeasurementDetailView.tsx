@@ -2,6 +2,13 @@ import { Link } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, Award, FlaskConical } from 'lucide-react';
 import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
+import {
+  PassHatKAndMovementStrip,
+  StudyRunSwitcher,
+  TasksDifferentResultCard,
+  WhatElseChangedCard,
+  type StudyRunSwitchOption,
+} from '@/components/MeasurementR1Sections';
 import { KitStat, KitStatStrip } from '@/components/kit';
 import { ExternalLink, StatusBadge } from '@/components/ui';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
@@ -36,6 +43,16 @@ import {
 } from '@/lib/format';
 import { resolveIncompleteReason } from '@/lib/verdict-reasons';
 import { formatMetricCiSummary, metricToneClass, type GateMetricCiRow } from '@/lib/metric-cis';
+import { formatPassingPendingIntegrityNote } from '@/lib/evals-study';
+import {
+  buildReliabilityIntegritySentence,
+  buildWhatElseChangedSections,
+  computePassHatK,
+  computeTaskComparison,
+  parseTaskMovementLabel,
+  type ArmTelemetryRow,
+  type RunTaskRateRow,
+} from '@/lib/measurement-r1';
 import { formatSignedPtsOneDecimal, isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
 import { formatFallbackCardNotice } from '../../../shared/fallback-card';
 import { formatCardTestedReadable, formatInvalidAttemptsNotice } from '../../../shared/invalid-attempts';
@@ -92,6 +109,9 @@ export interface MeasurementDetailRow {
   card_fallback?: string | null;
   card_tested?: string | null;
   card_informative_tasks?: string | null;
+  card_total_tokens_per_trial?: string | null;
+  card_tool_calls_per_trial?: string | null;
+  card_task_movement?: string | null;
   card_faithfulness?: string | null;
   card_comparison?: string | null;
   card_arm?: string | null;
@@ -108,10 +128,22 @@ export interface MeasurementDetailViewProps {
   mlflowRunHref?: string | null;
   integrityFlags?: IntegrityRunFlagsState | null;
   resolveIntegrityFlagHref?: (row: IntegrityRunFlagRow) => { href: string; isExactItem: boolean } | null;
-  latency?: { p50_sec: number | null; p95_sec: number | null; trial_count: number } | null;
+  latency?: ArmTelemetryRow | null;
   metrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
   metricCis?: readonly GateMetricCiRow[];
   pilotTaskRates?: ReadonlyArray<PilotTaskRateSqlRow>;
+  /** R1 study run switcher options (e.g. Sonnet / Opus runs within the same study). */
+  studyRunOptions?: readonly StudyRunSwitchOption[];
+  onSelectStudyRun?: (runId: string) => void;
+  /** Optional paired reference arm (for 2-arm comparisons in the R1 view). */
+  referenceRow?: MeasurementDetailRow | null;
+  referenceLatency?: ArmTelemetryRow | null;
+  referenceMetrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
+  /** Aggregate per-task pass rates for this run and its reference arm (pass^k, task movement, different-result table). */
+  runTaskRates?: readonly RunTaskRateRow[];
+  referenceTaskRates?: readonly RunTaskRateRow[];
+  /** Count of passing trials in this run awaiting integrity review (Austin R3 narrow owner rule #3). */
+  passingPendingIntegrityCount?: number | null;
   promotable: boolean;
   canMeasureAgain: boolean;
   onBack: () => void;
@@ -370,6 +402,14 @@ export function MeasurementDetailView({
   metrics = [],
   metricCis = [],
   pilotTaskRates = [],
+  studyRunOptions = [],
+  onSelectStudyRun,
+  referenceRow = null,
+  referenceLatency = null,
+  referenceMetrics = [],
+  runTaskRates = [],
+  referenceTaskRates = [],
+  passingPendingIntegrityCount = null,
   promotable,
   canMeasureAgain,
   onBack,
@@ -453,6 +493,53 @@ export function MeasurementDetailView({
       ? row.stable_tasks_broken
       : 0;
 
+  // Fable R1 derived summaries (reading gate labels when present, else falling back descriptively to harbor_trials aggregates).
+  const hasTwoArms = Boolean(referenceRow && referenceRow.run_id !== row.run_id);
+  const refArmLabel = referenceRow?.variant?.trim() || referenceRow?.card_arm?.trim() || 'raw model';
+  const candArmLabel = row.variant?.trim() || row.card_arm?.trim() || shortModel(row.model);
+  const candPassHatK = computePassHatK(runTaskRates);
+  const refPassHatK = computePassHatK(referenceTaskRates);
+  const taskComp = computeTaskComparison(referenceTaskRates, runTaskRates);
+  const gateTaskMovement = parseTaskMovementLabel(row.card_task_movement, suppressEffect);
+  const taskMovement = gateTaskMovement ?? (hasTwoArms ? taskComp.movement : null);
+  const passingPendingNote = formatPassingPendingIntegrityNote(passingPendingIntegrityCount);
+  const hasR1ExtendedTelemetry =
+    Boolean(hasTwoArms) ||
+    runTaskRates.length > 0 ||
+    referenceTaskRates.length > 0 ||
+    n(latency?.agent_p50_sec) !== null ||
+    n(latency?.avg_total_tokens) !== null ||
+    n(latency?.avg_agent_steps) !== null ||
+    (n(latency?.command_calls_sum) ?? 0) > 0 ||
+    (n(latency?.tool_calls_sum) ?? 0) > 0 ||
+    Boolean(row.card_total_tokens_per_trial) ||
+    Boolean(row.card_tool_calls_per_trial);
+  const whatElse = hasR1ExtendedTelemetry
+    ? buildWhatElseChangedSections({
+        refLabel: refArmLabel,
+        candLabel: candArmLabel,
+        comparisonWithheld: suppressEffect,
+        refMetrics: referenceMetrics,
+        candMetrics: metrics,
+        refTelemetry: referenceLatency,
+        candTelemetry: latency ?? null,
+        refPassHatK,
+        candPassHatK,
+        refCardTotalTokens: referenceRow?.card_total_tokens_per_trial,
+        candCardTotalTokens: row.card_total_tokens_per_trial,
+        refCardToolCalls: referenceRow?.card_tool_calls_per_trial,
+        candCardToolCalls: row.card_tool_calls_per_trial,
+        refCostPerPass: referenceRow?.est_list_cost_per_success,
+        candCostPerPass: row.est_list_cost_per_success,
+      })
+    : null;
+  const reliabilityInfo = buildReliabilityIntegritySentence({
+    excludedTrials: row.excluded_trials,
+    cardReviewProvenance: row.card_review_provenance,
+    hasFallback: Boolean(fallbackNotice),
+    passingPendingIntegrityCount,
+  });
+
   return (
     <div className="min-w-0 max-w-full space-y-5" data-testid="measurement-detail-view">
       <div>
@@ -487,6 +574,9 @@ export function MeasurementDetailView({
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {onSelectStudyRun && studyRunOptions.length >= 2 && (
+            <StudyRunSwitcher options={studyRunOptions} onSelectRun={onSelectStudyRun} />
+          )}
           {canMeasureAgain && (
             <Button
               type="button"
@@ -692,6 +782,11 @@ export function MeasurementDetailView({
             {!suppressReplayOnly && (
               <p className="text-xs leading-relaxed text-muted-foreground break-words">{explanation}</p>
             )}
+            {passingPendingNote && (
+              <p data-testid="detail-passing-pending-integrity" className="text-xs font-medium text-warning-foreground">
+                {passingPendingNote}
+              </p>
+            )}
           </div>
 
           <div className="lg:col-span-6 min-w-0">
@@ -707,6 +802,14 @@ export function MeasurementDetailView({
             )}
           </div>
         </div>
+
+        <PassHatKAndMovementStrip
+          candPassHatK={candPassHatK}
+          refPassHatK={refPassHatK}
+          refLabel={refArmLabel}
+          movement={taskMovement}
+          comparisonWithheld={suppressEffect}
+        />
 
         <AttemptsExplainerBlock
           testId="measurement-detail-attempts-explainer"
@@ -764,6 +867,33 @@ export function MeasurementDetailView({
           }
         />
       </KitStatStrip>
+
+      {/* Fable R1: What else changed (Checks -> Efficiency -> Behavior + single Reliability sentence) & Tasks with a different result */}
+      {whatElse && !suppressReplayOnly && (
+        <WhatElseChangedCard
+          refLabel={refArmLabel}
+          candLabel={candArmLabel}
+          hasTwoArms={hasTwoArms}
+          checks={whatElse.checks}
+          efficiency={whatElse.efficiency}
+          behavior={whatElse.behavior}
+          reliabilitySentence={reliabilityInfo.sentence}
+          reliabilityClean={reliabilityInfo.isClean}
+          reviewQueuesHref={reviewQueuesHref}
+          comparisonWithheld={suppressEffect}
+        />
+      )}
+
+      {!suppressReplayOnly && taskComp.allTasks.length > 0 && (
+        <TasksDifferentResultCard
+          refLabel={refArmLabel}
+          candLabel={candArmLabel}
+          allTasks={taskComp.allTasks}
+          differentTasks={taskComp.differentTasks}
+          comparisonWithheld={suppressEffect}
+          mlflowRunHref={mlflowRunHref}
+        />
+      )}
 
       {/* Post-pilot per-task readout (discarded shakedown runs only; advisory only, zero auto-drop) */}
       {isPilotRun && pilotReadout && (
