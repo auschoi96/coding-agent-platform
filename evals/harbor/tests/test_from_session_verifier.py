@@ -66,9 +66,14 @@ def test_from_session_reuses_hardened_from_pr_verifier_verbatim():
     sess_text = (FROM_SESSION / "tests" / "verify.sh").read_text(encoding="utf-8")
     assert runner_marker in pr_text and runner_marker in sess_text
     pr_prefix = pr_text.split(runner_marker, 1)[0] + runner_marker
+    assert 'rm -f "$results" "$logs/metric-values.json" "$logs/metric-provenance.json"\n' in sess_text
     sess_prefix = (
         sess_text.split(runner_marker, 1)[0] + runner_marker
-    ).replace(" metrics=${CAP_METRICS:-$here/metrics.json}\n", "\n", 1)
+    ).replace(" metrics=${CAP_METRICS:-$here/metrics.json}\n", "\n", 1).replace(
+        'rm -f "$results" "$logs/metric-values.json" "$logs/metric-provenance.json"\n',
+        'rm -f "$results"\n',
+        1,
+    )
     assert sess_prefix == pr_prefix, "from-session/tests/verify.sh integrity + test-runner prefix drifted from from-pr/tests/verify.sh"
 
 

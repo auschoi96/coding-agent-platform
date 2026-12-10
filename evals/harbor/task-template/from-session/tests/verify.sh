@@ -94,12 +94,13 @@ case "$lang:${CAP_TEST_RUNNER:-}" in
 esac
 cp -r "$hidden/." "$app/"
 results=$logs/test-results.json expected=${CAP_EXPECTED:-$here/expected_tests.json} metrics=${CAP_METRICS:-$here/metrics.json}
-rm -f "$results"
+rm -f "$results" "$logs/metric-values.json" "$logs/metric-provenance.json"
 read -r -a targets <<< "${CAP_TESTS:-}"
 # -I: no working directory, PYTHONPATH or user site on sys.path, so /tests and /app can't put modules ahead of the real ones.
 python3 -I "$here/run_tests.py" "${CAP_TEST_RUNNER:-}" "$app" "$results" "${targets[@]}"
 python3 -I - "$results" "$expected" "$logs/reward.json" "$metrics" <<'PY'
 import json
+import math
 import os
 import re
 import sys
@@ -107,6 +108,12 @@ import unicodedata
 
 METRIC_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,63}$")
 FORBIDDEN_CATS = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+VALID_KINDS = ("gating", "side", "continuous")
+VALID_DIRS = ("higher_is_better", "lower_is_better")
+VALID_SOURCES = ("tests", "collector")
+VALID_PROVENANCES = ("in-container", "parent-process", "oracle-recomputed")
+GATING_PROVENANCES = ("parent-process", "oracle-recomputed")
+V2_ENTRY_KEYS = frozenset({"description", "kind", "direction", "range", "unit", "tests", "source", "gating_threshold", "provenance"})
 
 
 def _plain(val, max_len=200):
@@ -116,6 +123,136 @@ def _plain(val, max_len=200):
         return False
     cleaned = val.strip()
     return bool(cleaned) and len(cleaned) <= max_len
+
+
+def _finite_num(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    return fval if math.isfinite(fval) else None
+
+
+def _parse_metrics(doc, expected_set):
+    if not isinstance(doc, dict):
+        return None, False, "metrics.json must be a JSON object"
+    if "schema_version" not in doc:
+        if not (1 <= len(doc) <= 10):
+            return None, False, "metrics.json must be a JSON object with 1..10 metrics"
+        parsed = {}
+        for m_name, entry in doc.items():
+            if not isinstance(m_name, str) or not METRIC_NAME_RE.fullmatch(m_name):
+                return None, False, f"invalid metric name {m_name!r}"
+            if not isinstance(entry, dict) or set(entry.keys()) != {"description", "tests"}:
+                return None, False, f"metric {m_name!r} must have exact keys 'description' and 'tests'"
+            if not _plain(entry["description"]):
+                return None, False, f"metric {m_name!r} has invalid description"
+            m_tests = entry["tests"]
+            if (
+                not isinstance(m_tests, list)
+                or not m_tests
+                or not all(isinstance(t, str) and t.strip() and not any(unicodedata.category(c) in FORBIDDEN_CATS for c in t) for t in m_tests)
+                or len(set(m_tests)) != len(m_tests)
+                or any(t not in expected_set for t in m_tests)
+            ):
+                return None, False, f"metric {m_name!r} has invalid or unknown tests"
+            parsed[m_name] = {
+                "kind": "gating",
+                "direction": "higher_is_better",
+                "range": [0.0, 1.0],
+                "source": "tests",
+                "tests": m_tests,
+                "gating_threshold": None,
+            }
+        return parsed, False, None
+
+    sv = doc.get("schema_version")
+    if isinstance(sv, bool) or sv != 2:
+        return None, True, f"unsupported schema_version {sv!r}"
+    if set(doc.keys()) != {"schema_version", "metrics"}:
+        return None, True, "metrics.json v2 must have exact top-level keys 'schema_version' and 'metrics'"
+    raw_metrics = doc["metrics"]
+    if not isinstance(raw_metrics, dict) or not (1 <= len(raw_metrics) <= 10):
+        return None, True, "metrics.json v2 'metrics' must be an object with 1..10 metrics"
+    parsed = {}
+    for m_name, entry in raw_metrics.items():
+        if not isinstance(m_name, str) or not METRIC_NAME_RE.fullmatch(m_name):
+            return None, True, f"invalid metric name {m_name!r}"
+        if not isinstance(entry, dict) or not set(entry.keys()).issubset(V2_ENTRY_KEYS):
+            return None, True, f"metric {m_name!r} has invalid keys"
+        if "description" not in entry or "kind" not in entry:
+            return None, True, f"metric {m_name!r} requires 'description' and 'kind'"
+        if not _plain(entry["description"]):
+            return None, True, f"metric {m_name!r} has invalid description"
+        kind = entry["kind"]
+        if not isinstance(kind, str) or kind not in VALID_KINDS:
+            return None, True, f"metric {m_name!r} has invalid kind {kind!r}"
+        direction = entry.get("direction", "higher_is_better")
+        if not isinstance(direction, str) or direction not in VALID_DIRS:
+            return None, True, f"metric {m_name!r} has invalid direction {direction!r}"
+        raw_rng = entry.get("range", [0.0, 1.0])
+        if not isinstance(raw_rng, list) or len(raw_rng) != 2:
+            return None, True, f"metric {m_name!r} range must be [min, max]"
+        lo, hi = _finite_num(raw_rng[0]), _finite_num(raw_rng[1])
+        if lo is None or hi is None or not (lo < hi):
+            return None, True, f"metric {m_name!r} range must satisfy finite min < max"
+        if "unit" in entry and entry["unit"] is not None and not _plain(entry["unit"], max_len=16):
+            return None, True, f"metric {m_name!r} has invalid unit"
+        raw_source = entry.get("source")
+        if raw_source is not None and (not isinstance(raw_source, str) or raw_source not in VALID_SOURCES):
+            return None, True, f"metric {m_name!r} has invalid source {raw_source!r}"
+        raw_prov = entry.get("provenance")
+        if raw_source == "collector":
+            if "tests" in entry:
+                return None, True, f"metric {m_name!r} with source='collector' must not declare 'tests'"
+            if raw_prov is not None and (not isinstance(raw_prov, str) or raw_prov not in VALID_PROVENANCES):
+                return None, True, f"metric {m_name!r} has invalid provenance {raw_prov!r}"
+            eff_prov = raw_prov or "in-container"
+            if kind == "gating" and eff_prov not in GATING_PROVENANCES:
+                return None, True, f"metric {m_name!r}: kind='gating' with source='collector' requires provenance in {list(GATING_PROVENANCES)}; {eff_prov!r} is refused"
+            gating_thr = None
+            if "gating_threshold" in entry and entry["gating_threshold"] is not None:
+                if kind != "gating":
+                    return None, True, f"metric {m_name!r} gating_threshold requires kind='gating'"
+                thr = _finite_num(entry["gating_threshold"])
+                if thr is None or not (lo <= thr <= hi):
+                    return None, True, f"metric {m_name!r} gating_threshold {entry['gating_threshold']!r} outside [{lo}, {hi}]"
+                gating_thr = thr
+            parsed[m_name] = {
+                "kind": kind,
+                "direction": direction,
+                "range": [lo, hi],
+                "source": "collector",
+                "provenance": eff_prov,
+                "tests": [],
+                "gating_threshold": gating_thr,
+            }
+        else:
+            if "tests" not in entry:
+                return None, True, f"metric {m_name!r} must declare 'tests' or source='collector'"
+            if raw_prov is not None:
+                return None, True, f"metric {m_name!r} provenance requires source='collector'"
+            if "gating_threshold" in entry and entry["gating_threshold"] is not None:
+                return None, True, f"metric {m_name!r} gating_threshold requires source='collector'"
+            if [lo, hi] != [0.0, 1.0]:
+                return None, True, f"metric {m_name!r} test-based fraction requires range [0.0, 1.0]"
+            m_tests = entry["tests"]
+            if (
+                not isinstance(m_tests, list)
+                or not m_tests
+                or not all(isinstance(t, str) and t.strip() and not any(unicodedata.category(c) in FORBIDDEN_CATS for c in t) for t in m_tests)
+                or len(set(m_tests)) != len(m_tests)
+                or any(t not in expected_set for t in m_tests)
+            ):
+                return None, True, f"metric {m_name!r} has invalid or unknown tests"
+            parsed[m_name] = {
+                "kind": kind,
+                "direction": direction,
+                "range": [lo, hi],
+                "source": "tests",
+                "tests": m_tests,
+                "gating_threshold": None,
+            }
+    return parsed, True, None
 
 
 results_path, expected_path, reward_path = sys.argv[1:4]
@@ -144,57 +281,122 @@ else:
     if not (isinstance(expected, list) and expected and all(isinstance(t, str) for t in expected)):
         print(f"verify: no expected test ids in {expected_path}: record them from the oracle's run ({results_path})")
     else:
-        missing = [t for t in expected if outcomes.get(t) != "passed"]
-        failed = sorted(t for t, o in outcomes.items() if o in ("failed", "error"))
-        print(f"verify: {len(expected) - len(missing)} of {len(expected)} expected tests passed; {len(failed)} failed or errored")
-        for t in (missing + [t for t in failed if t not in missing])[:20]:
-            print(f"  {outcomes.get(t, 'missing')}: {t}")
-        reward = int(not missing and not failed)
+        expected_set = set(expected)
+        parsed_metrics = None
+        is_v2 = False
+        err = None
         if metrics_path and (os.path.exists(metrics_path) or os.path.islink(metrics_path)):
-            expected_set = set(expected)
-            err = None
-            doc = None
             if os.path.islink(metrics_path) or not os.path.isfile(metrics_path):
                 err = "metrics.json must be a regular file"
             else:
                 try:
                     with open(metrics_path) as f:
-                        doc = json.load(f)
+                        raw_doc = json.load(f)
                 except (OSError, ValueError) as exc:
                     err = f"invalid JSON ({exc})"
-            if err is None:
-                if not isinstance(doc, dict) or not (1 <= len(doc) <= 10):
-                    err = "metrics.json must be a JSON object with 1..10 metrics"
                 else:
-                    for m_name, entry in doc.items():
-                        if not isinstance(m_name, str) or not METRIC_NAME_RE.fullmatch(m_name):
-                            err = f"invalid metric name {m_name!r}"
-                            break
-                        if not isinstance(entry, dict) or set(entry.keys()) != {"description", "tests"}:
-                            err = f"metric {m_name!r} must have exact keys 'description' and 'tests'"
-                            break
-                        if not _plain(entry["description"]):
-                            err = f"metric {m_name!r} has invalid description"
-                            break
-                        m_tests = entry["tests"]
-                        if (
-                            not isinstance(m_tests, list)
-                            or not m_tests
-                            or not all(isinstance(t, str) and t.strip() and not any(unicodedata.category(c) in FORBIDDEN_CATS for c in t) for t in m_tests)
-                            or len(set(m_tests)) != len(m_tests)
-                            or any(t not in expected_set for t in m_tests)
-                        ):
-                            err = f"metric {m_name!r} has invalid or unknown tests"
-                            break
-            if err is not None:
-                print(f"verify: invalid metrics.json: {err}")
-                reward = 0
-                metric_scores = {}
+                    parsed_metrics, is_v2, err = _parse_metrics(raw_doc, expected_set)
+        missing = [t for t in expected if outcomes.get(t) != "passed"]
+        failed = sorted(t for t, o in outcomes.items() if o in ("failed", "error"))
+        print(f"verify: {len(expected) - len(missing)} of {len(expected)} expected tests passed; {len(failed)} failed or errored")
+        for t in (missing + [t for t in failed if t not in missing])[:20]:
+            print(f"  {outcomes.get(t, 'missing')}: {t}")
+        if err is not None:
+            print(f"verify: invalid metrics.json: {err}")
+            reward = 0
+            metric_scores = {}
+        else:
+            if is_v2 and parsed_metrics is not None:
+                gating_owned = {t for spec in parsed_metrics.values() if spec["kind"] == "gating" for t in spec["tests"]}
+                non_gating_only = {
+                    t for spec in parsed_metrics.values() if spec["kind"] in ("side", "continuous") for t in spec["tests"]
+                } - gating_owned
+                gate_tests = [t for t in expected if t not in non_gating_only]
+                missing_gate = [t for t in gate_tests if outcomes.get(t) != "passed"]
+                failed_unexpected = [t for t in failed if t not in expected_set]
+                reward = int(not missing_gate and not failed_unexpected)
             else:
-                for m_name, entry in doc.items():
-                    m_tests = entry["tests"]
-                    passed_cnt = sum(1 for t in m_tests if outcomes.get(t) == "passed")
-                    metric_scores[f"metric.{m_name}"] = round(passed_cnt / len(m_tests), 6)
+                reward = int(not missing and not failed)
+
+            if parsed_metrics is not None:
+                collector_specs = {k: v for k, v in parsed_metrics.items() if v["source"] == "collector"}
+                collector_vals = {}
+                val_err = None
+                if collector_specs:
+                    vals_path = os.path.join(os.path.dirname(reward_path), "metric-values.json")
+                    if os.path.islink(vals_path) or not os.path.isfile(vals_path):
+                        val_err = f"missing collector values file {vals_path}"
+                    else:
+                        try:
+                            with open(vals_path) as f:
+                                raw_vals = json.load(f)
+                        except (OSError, ValueError) as exc:
+                            val_err = f"invalid metric-values.json ({exc})"
+                        else:
+                            if not isinstance(raw_vals, dict):
+                                val_err = "metric-values.json must be a JSON object"
+                            else:
+                                for m_name, spec in collector_specs.items():
+                                    if m_name not in raw_vals:
+                                        val_err = f"missing collector metric value {m_name!r}"
+                                        break
+                                    fval = _finite_num(raw_vals[m_name])
+                                    lo, hi = spec["range"]
+                                    if fval is None or not (lo <= fval <= hi):
+                                        val_err = f"collector metric {m_name!r} value {raw_vals[m_name]!r} outside [{lo}, {hi}]"
+                                        break
+                                    collector_vals[m_name] = round(fval, 6)
+                if val_err is None and any(s["kind"] == "gating" for s in collector_specs.values()):
+                    prov_path = os.path.join(os.path.dirname(reward_path), "metric-provenance.json")
+                    if os.path.islink(prov_path) or not os.path.isfile(prov_path):
+                        val_err = f"missing runtime provenance file {prov_path} for gating collector metric"
+                    else:
+                        try:
+                            with open(prov_path) as f:
+                                runtime_prov = json.load(f)
+                        except (OSError, ValueError) as exc:
+                            val_err = f"invalid metric-provenance.json ({exc})"
+                        else:
+                            if not isinstance(runtime_prov, dict):
+                                val_err = "metric-provenance.json must be a JSON object"
+                            else:
+                                for m_name, spec in collector_specs.items():
+                                    if spec["kind"] != "gating":
+                                        continue
+                                    got_prov = runtime_prov.get(m_name)
+                                    if got_prov != spec["provenance"] or got_prov not in GATING_PROVENANCES:
+                                        val_err = (
+                                            f"gating collector metric {m_name!r} provenance mismatch: "
+                                            f"expected {spec['provenance']!r}, got {got_prov!r}"
+                                        )
+                                        break
+                if val_err is not None:
+                    print(f"verify: invalid metric values: {val_err}")
+                    reward = 0
+                    metric_scores = {}
+                else:
+                    collector_prov = {}
+                    for m_name, spec in parsed_metrics.items():
+                        if spec["source"] == "collector":
+                            val = collector_vals[m_name]
+                            metric_scores[f"metric.{m_name}"] = val
+                            prov = spec.get("provenance") or "in-container"
+                            collector_prov[m_name] = prov
+                            print(f"verify: collector metric {m_name!r} provenance={prov}")
+                            if spec["kind"] == "gating" and spec.get("gating_threshold") is not None:
+                                thr = spec["gating_threshold"]
+                                ok_thr = (val >= thr) if spec["direction"] == "higher_is_better" else (val <= thr)
+                                if not ok_thr:
+                                    print(f"verify: gating collector metric {m_name!r} value {val} missed threshold {thr} ({spec['direction']})")
+                                    reward = 0
+                        else:
+                            m_tests = spec["tests"]
+                            passed_cnt = sum(1 for t in m_tests if outcomes.get(t) == "passed")
+                            metric_scores[f"metric.{m_name}"] = round(passed_cnt / len(m_tests), 6)
+                    if collector_prov:
+                        prov_path = os.path.join(os.path.dirname(reward_path), "metric-provenance.json")
+                        with open(prov_path, "w") as f:
+                            json.dump(collector_prov, f, sort_keys=True)
 payload = {"reward": reward, "integrity": integrity, **metric_scores}
 with open(reward_path, "w") as f:
     json.dump(payload, f)

@@ -881,7 +881,7 @@ def test_an_apply_writes_a_row_per_stage_with_the_counts_its_plans_showed(world)
     [body] = client.api_client.statements
     shared = {x["name"]: x["value"] for x in body["parameters"] if x["name"] in ("tbl", "run", "ref", "sha", "url", "wf", "ev")}
     assert shared == {"tbl": "`c`.cap_obs.ci_runs", "run": str(RUN), "ref": f"release {w.kit['anchor'][:12]}", "sha": w.kit["commit"],
-                      "url": f"https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com/jobs/{JOB}/runs/{RUN}",
+                      "url": f"https://example-dev.cloud.databricks.com/jobs/{JOB}/runs/{RUN}",
                       "wf": "cap-deploy", "ev": "workflow_dispatch"}
     assert body["warehouse_id"] == "wh1" and ":ev" in body["statement"]
 

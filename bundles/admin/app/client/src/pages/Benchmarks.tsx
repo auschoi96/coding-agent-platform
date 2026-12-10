@@ -71,6 +71,10 @@ import type {
   BenchmarkExample,
   BenchmarkExamplesResponse,
   BenchmarkLabel,
+  BenchmarkMetricDirection,
+  BenchmarkMetricKind,
+  BenchmarkMetricProof,
+  BenchmarkMetricSource,
   BenchmarkMetricSpec,
   BenchmarkRunStatusResponse,
   CostPreviewResponse,
@@ -80,14 +84,26 @@ import type {
   WorkspaceSessionOption,
   WorkspaceSessionsResponse,
 } from '../../../shared/benchmark-types';
+import {
+  createMetricDraftRow,
+  formatMetricDeclarationSummary,
+  isUnitIntervalRange,
+  MAX_METRIC_DESCRIPTION_CHARS,
+  MAX_METRIC_UNIT_CHARS,
+  MAX_REQUESTED_METRICS,
+  METRIC_DIRECTIONS,
+  METRIC_KINDS,
+  METRIC_SOURCES,
+  metricDraftRowError,
+  serializeMetricRowForWire,
+  validateRequestedMetricsSpec,
+  type MetricDraftRow,
+} from '../../../shared/metric-spec-contract';
 import type { DraftStartResponse } from '../../../shared/draft-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
-const METRIC_NAME_RE = /^[a-z0-9][a-z0-9_]{0,63}$/;
-const MAX_METRICS = 5;
-const MAX_METRIC_DESC = 200;
 
 function slugifyMetricName(raw: string): string {
   return raw
@@ -99,21 +115,30 @@ function slugifyMetricName(raw: string): string {
     .slice(0, 64);
 }
 
-function metricSpecError(row: BenchmarkMetricSpec, idx: number, all: BenchmarkMetricSpec[]): string | null {
-  const name = row.name.trim();
-  const desc = row.description.trim();
-  if (!name) return 'Metric name is required.';
-  if (!METRIC_NAME_RE.test(name)) return 'Name must match ^[a-z0-9][a-z0-9_]{0,63}$ (lowercase, digits, _).';
-  if (all.some((other, i) => i !== idx && other.name.trim() === name)) return `Duplicate metric name '${name}'.`;
-  if (!desc) return 'Description is required.';
-  if (desc.length > MAX_METRIC_DESC) return `Description must be <= ${MAX_METRIC_DESC} characters.`;
-  return null;
+function formatMetricProofValue(score: number | null, metric: BenchmarkMetricProof): string {
+  if (score === null || !Number.isFinite(score)) return '—';
+  if (isUnitIntervalRange(metric.range) && !metric.unit) {
+    return `${Math.round(score * 100)}%`;
+  }
+  const rounded = Math.abs(score) >= 100 ? score.toFixed(1) : score.toFixed(2);
+  return metric.unit ? `${rounded} ${metric.unit}` : rounded;
 }
 
-function formatMetricPct(score: number | null): string {
-  if (score === null || !Number.isFinite(score)) return '—';
-  return `${Math.round(score * 100)}%`;
-}
+const METRIC_KIND_LABELS: Record<BenchmarkMetricKind, string> = {
+  gating: 'Gating (pass/fail)',
+  side: 'Side (report-only)',
+  continuous: 'Continuous',
+};
+
+const METRIC_DIRECTION_LABELS: Record<BenchmarkMetricDirection, string> = {
+  higher_is_better: 'Higher is better',
+  lower_is_better: 'Lower is better',
+};
+
+const METRIC_SOURCE_LABELS: Record<BenchmarkMetricSource, string> = {
+  tests: 'Hidden tests',
+  collector: 'Collector script',
+};
 
 type SourceMode = 'upload' | 'workspace' | 'existing';
 type BenchmarksTab = 'suites' | 'create' | 'runs';
@@ -332,12 +357,8 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
   const [workType, setWorkType] = useState('');
   const [suiteGoal, setSuiteGoal] = useState('');
   const [notes, setNotes] = useState('');
-  const [metrics, setMetrics] = useState<Array<BenchmarkMetricSpec & { key: string }>>(() =>
-    (initialState?.metrics ?? []).map((m, idx) => ({
-      key: m.key ?? `init-${idx}`,
-      name: m.name,
-      description: m.description,
-    }))
+  const [metrics, setMetrics] = useState<MetricDraftRow[]>(() =>
+    (initialState?.metrics ?? []).map((m, idx) => createMetricDraftRow(m.key ?? `init-${idx}`, m))
   );
   const metricKeyRef = useRef(0);
 
@@ -646,12 +667,14 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
     [exampleId, workType, suiteGoal, reload]
   );
 
-  const metricErrors = useMemo(() => metrics.map((row, idx) => metricSpecError(row, idx, metrics)), [metrics]);
-  const hasMetricError = metricErrors.some(Boolean);
-  const cleanedMetrics = useMemo(
-    () => metrics.map((m) => ({ name: m.name.trim(), description: m.description.trim() })),
-    [metrics]
-  );
+  const metricErrors = useMemo(() => metrics.map((row, idx) => metricDraftRowError(row, idx, metrics)), [metrics]);
+  const cleanedMetrics = useMemo(() => metrics.map((m) => serializeMetricRowForWire(m)), [metrics]);
+  const metricsPayloadError = useMemo(() => {
+    if (metrics.length === 0 || metricErrors.some(Boolean)) return null;
+    const res = validateRequestedMetricsSpec(cleanedMetrics);
+    return res.ok ? null : res.error;
+  }, [metrics.length, metricErrors, cleanedMetrics]);
+  const hasMetricError = metricErrors.some(Boolean) || Boolean(metricsPayloadError);
 
   const askAssistantForMetrics = useCallback(() => {
     const sourceContext =
@@ -662,7 +685,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
       `Suggest 1-5 named benchmark metrics for example "${exampleId.trim() || 'new-example'}" (label: ${label}) from ${sourceContext}.`,
       workType.trim() ? `Work type: ${workType.trim()}.` : '',
       suiteGoal.trim() ? `Benchmark goal: ${suiteGoal.trim()}.` : '',
-      'Return each metric as a snake_case slug (^[a-z0-9][a-z0-9_]{0,63}$) and a plain description <= 200 chars.',
+      'Return each metric as a snake_case slug (^[a-z0-9][a-z0-9_]{0,63}$), a plain description <= 200 chars, and optional kind (gating|side|continuous), direction (higher_is_better|lower_is_better), range [min, max], unit (<= 16 chars), and source (tests|collector; collector is only supported for side or continuous metrics with provenance in-container).',
     ]
       .filter(Boolean)
       .join(' ');
@@ -1438,7 +1461,8 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                     <div>
                       <div className="text-sm font-medium">What should this benchmark measure?</div>
                       <div className="text-xs text-muted-foreground">
-                        Optional: name 1–5 metrics to track per-capability pass shares alongside overall pass/fail.
+                        Optional: name 1–5 metrics (gating, report-only side, or continuous) with custom ranges and
+                        units. Defaults stay gating, higher is better, [0, 1], hidden tests.
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -1450,16 +1474,13 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={metrics.length >= MAX_METRICS}
+                        disabled={metrics.length >= MAX_REQUESTED_METRICS}
                         onClick={() => {
                           metricKeyRef.current += 1;
-                          setMetrics((prev) => [
-                            ...prev,
-                            { key: `m-${metricKeyRef.current}`, name: '', description: '' },
-                          ]);
+                          setMetrics((prev) => [...prev, createMetricDraftRow(`m-${metricKeyRef.current}`)]);
                         }}
                       >
-                        Add metric ({metrics.length}/{MAX_METRICS})
+                        Add metric ({metrics.length}/{MAX_REQUESTED_METRICS})
                       </Button>
                     </div>
                   </div>
@@ -1468,10 +1489,12 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                     <div className="space-y-2.5">
                       {metrics.map((row, idx) => {
                         const rowErr = metricErrors[idx];
+                        const rowSummary = formatMetricDeclarationSummary(serializeMetricRowForWire(row));
                         return (
                           <div
                             key={row.key}
-                            className="rounded-md border border-border bg-background p-2.5 space-y-1.5"
+                            data-testid={`wizard-metric-row-${idx}`}
+                            className="rounded-md border border-border bg-background p-2.5 space-y-2"
                           >
                             <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
                               <label className="md:col-span-4 space-y-1 text-xs">
@@ -1501,7 +1524,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                                   aria-label={`Metric ${idx + 1} description`}
                                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"
                                   value={row.description}
-                                  maxLength={MAX_METRIC_DESC}
+                                  maxLength={MAX_METRIC_DESCRIPTION_CHARS}
                                   onChange={(e) => {
                                     const val = e.target.value;
                                     setMetrics((prev) =>
@@ -1516,7 +1539,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                                       )
                                     );
                                   }}
-                                  placeholder="Verifies Unity Catalog view columns stay aligned"
+                                  placeholder="Verifies output schema or quality property"
                                 />
                               </label>
                               <div className="md:col-span-1 pt-5 flex justify-end">
@@ -1531,10 +1554,166 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                                 </Button>
                               </div>
                             </div>
+
+                            <details
+                              data-testid={`metric-advanced-${idx}`}
+                              className="rounded border border-border/60 bg-muted/15 px-2.5 py-1.5"
+                            >
+                              <summary className="cursor-pointer text-[11px] font-medium text-muted-foreground select-none">
+                                Advanced{rowSummary ? ` (${rowSummary})` : ' — kind, direction, source, range & unit'}
+                              </summary>
+                              <div className="mt-2 space-y-2">
+                                <div className="grid grid-cols-2 md:grid-cols-12 gap-2 items-start">
+                                  <label className="md:col-span-3 space-y-1 text-xs">
+                                    <span className="font-medium">Kind</span>
+                                    <select
+                                      aria-label={`Metric ${idx + 1} kind`}
+                                      className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                                      value={row.kind}
+                                      onChange={(e) => {
+                                        const nextKind = e.target.value as BenchmarkMetricKind;
+                                        setMetrics((prev) =>
+                                          prev.map((m, i) =>
+                                            i === idx
+                                              ? {
+                                                  ...m,
+                                                  kind: nextKind,
+                                                  gatingThreshold: '',
+                                                }
+                                              : m
+                                          )
+                                        );
+                                      }}
+                                    >
+                                      {METRIC_KINDS.map((k) => (
+                                        <option key={k} value={k}>
+                                          {METRIC_KIND_LABELS[k]}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </label>
+
+                                  <label className="md:col-span-3 space-y-1 text-xs">
+                                    <span className="font-medium">Direction</span>
+                                    <select
+                                      aria-label={`Metric ${idx + 1} direction`}
+                                      className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                                      value={row.direction}
+                                      onChange={(e) => {
+                                        const nextDir = e.target.value as BenchmarkMetricDirection;
+                                        setMetrics((prev) =>
+                                          prev.map((m, i) => (i === idx ? { ...m, direction: nextDir } : m))
+                                        );
+                                      }}
+                                    >
+                                      {METRIC_DIRECTIONS.map((d) => (
+                                        <option key={d} value={d}>
+                                          {METRIC_DIRECTION_LABELS[d]}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </label>
+
+                                  <label className="md:col-span-2 space-y-1 text-xs">
+                                    <span className="font-medium">Source</span>
+                                    <select
+                                      aria-label={`Metric ${idx + 1} source`}
+                                      className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                                      value={row.source}
+                                      onChange={(e) => {
+                                        const nextSource = e.target.value as BenchmarkMetricSource;
+                                        setMetrics((prev) =>
+                                          prev.map((m, i) =>
+                                            i === idx
+                                              ? {
+                                                  ...m,
+                                                  source: nextSource,
+                                                  gatingThreshold: '',
+                                                }
+                                              : m
+                                          )
+                                        );
+                                      }}
+                                    >
+                                      {METRIC_SOURCES.map((s) => (
+                                        <option key={s} value={s}>
+                                          {METRIC_SOURCE_LABELS[s]}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </label>
+
+                                  <label className="md:col-span-1 space-y-1 text-xs">
+                                    <span className="font-medium">Min</span>
+                                    <input
+                                      type="text"
+                                      inputMode="decimal"
+                                      aria-label={`Metric ${idx + 1} range min`}
+                                      className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs font-mono"
+                                      value={row.rangeMin}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setMetrics((prev) =>
+                                          prev.map((m, i) => (i === idx ? { ...m, rangeMin: val } : m))
+                                        );
+                                      }}
+                                      placeholder="0"
+                                    />
+                                  </label>
+
+                                  <label className="md:col-span-1 space-y-1 text-xs">
+                                    <span className="font-medium">Max</span>
+                                    <input
+                                      type="text"
+                                      inputMode="decimal"
+                                      aria-label={`Metric ${idx + 1} range max`}
+                                      className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs font-mono"
+                                      value={row.rangeMax}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setMetrics((prev) =>
+                                          prev.map((m, i) => (i === idx ? { ...m, rangeMax: val } : m))
+                                        );
+                                      }}
+                                      placeholder="1"
+                                    />
+                                  </label>
+
+                                  <label className="md:col-span-2 space-y-1 text-xs">
+                                    <span className="font-medium">Unit (&lt;= {MAX_METRIC_UNIT_CHARS})</span>
+                                    <input
+                                      type="text"
+                                      aria-label={`Metric ${idx + 1} unit`}
+                                      maxLength={MAX_METRIC_UNIT_CHARS}
+                                      className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs font-mono"
+                                      value={row.unit}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, unit: val } : m)));
+                                      }}
+                                      placeholder="e.g. Å, ms"
+                                    />
+                                  </label>
+                                </div>
+
+                                {row.source === 'collector' && (
+                                  <div
+                                    data-testid={`metric-collector-provenance-${idx}`}
+                                    className="text-[11px] text-muted-foreground"
+                                  >
+                                    Measured inside the task container (<code>provenance: in-container</code>, not
+                                    tamper-proof); only <code>side</code> and <code>continuous</code> metrics may use{' '}
+                                    <code>collector</code>.
+                                  </div>
+                                )}
+                              </div>
+                            </details>
+
                             {rowErr && <div className="text-[11px] text-destructive">{rowErr}</div>}
                           </div>
                         );
                       })}
+                      {metricsPayloadError && <div className="text-[11px] text-destructive">{metricsPayloadError}</div>}
                     </div>
                   )}
                 </div>
@@ -1661,6 +1840,24 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                                 </Button>
                               );
                             })}
+                        </div>
+                      </div>
+                    )}
+                    {cleanedMetrics.length > 0 && (
+                      <div data-testid="step3-metrics-summary" className="space-y-1.5">
+                        <div className="text-xs font-medium text-muted-foreground">
+                          Requested metrics ({cleanedMetrics.length})
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {cleanedMetrics.map((m, i) => {
+                            const summary = formatMetricDeclarationSummary(m);
+                            return (
+                              <Badge key={m.name || i} variant="outline" className="font-mono text-[11px]">
+                                {m.name || '(unnamed)'}
+                                {summary ? ` · ${summary}` : ''}
+                              </Badge>
+                            );
+                          })}
                         </div>
                       </div>
                     )}
@@ -1849,15 +2046,18 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                                   <div className="text-xs text-muted-foreground">{m.description}</div>
                                 </TableCell>
                                 <TableCell className="font-mono text-[11px]">{m.tests.join(', ')}</TableCell>
-                                <TableCell className="font-mono text-xs">{formatMetricPct(m.good)}</TableCell>
-                                <TableCell className="font-mono text-xs">{formatMetricPct(m.weak)}</TableCell>
+                                <TableCell className="font-mono text-xs">{formatMetricProofValue(m.good, m)}</TableCell>
+                                <TableCell className="font-mono text-xs">{formatMetricProofValue(m.weak, m)}</TableCell>
                                 <TableCell className="font-mono text-xs">
-                                  <div>{formatMetricPct(m.nop)}</div>
-                                  {typeof m.nop === 'number' && m.nop >= 1 && (
-                                    <div className="font-sans text-[11px] text-warning-foreground">
-                                      this metric passes even with no change
-                                    </div>
-                                  )}
+                                  <div>{formatMetricProofValue(m.nop, m)}</div>
+                                  {typeof m.nop === 'number' &&
+                                    isUnitIntervalRange(m.range) &&
+                                    m.direction !== 'lower_is_better' &&
+                                    m.nop >= 1 && (
+                                      <div className="font-sans text-[11px] text-warning-foreground">
+                                        this metric passes even with no change
+                                      </div>
+                                    )}
                                 </TableCell>
                               </TableRow>
                             ))}

@@ -29,8 +29,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import tomllib
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
@@ -39,7 +41,7 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 TASK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}$")
 FROM_LINE_RE = re.compile(r"^\s*FROM\s+(\S+)", re.IGNORECASE)
 DISALLOWED_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-TEST_SH_EXPORT_RE = re.compile(r'^export\s+CAP_(LANGUAGE|TEST_RUNNER|IMPORT_ROOTS|TESTS)="([^"$`\\;&|\n]+)"$')
+TEST_SH_EXPORT_RE = re.compile(r'^export\s+CAP_(LANGUAGE|TEST_RUNNER|IMPORT_ROOTS|TESTS|ORACLE_TIER)="([^"$`\\;&|\n]+)"$')
 TEST_SH_EXEC_LINE = 'exec bash "$(dirname "$0")/verify.sh"'
 ALLOWED_TOML_SECTIONS = frozenset({"schema_version", "artifacts", "task", "metadata", "verifier", "agent", "environment", "solution"})
 SLUG_PLACEHOLDER = "replace-with-task-slug"
@@ -53,6 +55,18 @@ REQUIRED_UPLOADED_TASK_FILES = (
     "tests/test.sh", "solution/solve.sh",
 )
 TEMPLATE_PARITY_FILES = ("tests/verify.sh", "tests/run_tests.py")
+OPTIONAL_TEMPLATE_PARITY_FILES = ("tests/process_boundary.py",)
+# Frozen v1 + A1a template SHA-256 digests so existing tasks stay valid alongside A1b templates.
+LEGACY_TEMPLATE_PARITY_SHA256: dict[str, frozenset[str]] = {
+    "tests/verify.sh": frozenset({
+        "545c83b3397e8a72a0f94f972f17d2a2ec2786c2bb8f1e8ca91f7e356f2e8d9d",
+        "96ff065e99d35f950b5acdac7c6b7e53c06fb2599f5ecb8caf94108f228677f2",
+    }),
+    "tests/run_tests.py": frozenset({
+        "5b47bab74c42edf1d67f80bb3bf3c5e137fdb0627cf80d92cbf803f7e194822d",
+        "bf64c4193dfde331c0dbde8c93058f3d747c7d1eab946fe7cf69d5a0d46784a7",
+    }),
+}
 # H12 (E1.11 / C1.3): default and allowed per-task execution limits in `task.toml`.
 # Lightweight Python tasks keep the defaults; heavier toolchains/sessions may raise limits within these bounds.
 TASK_LIMIT_DEFAULTS: dict[str, dict[str, int | float]] = {
@@ -781,9 +795,14 @@ def scan_generated_task(
     for forbidden in ("tests/prove_three_point.py", "tests/Dockerfile"):
         if (root / forbidden).exists():
             issues.append(f"{forbidden} is not allowed in a generated task")
-    for rel in TEMPLATE_PARITY_FILES:
-        if (root / rel).is_file() and (Path(template_dir) / rel).is_file() and (root / rel).read_bytes() != (Path(template_dir) / rel).read_bytes():
-            issues.append(f"{rel} does not match template byte-for-byte")
+    for rel in (*TEMPLATE_PARITY_FILES, *OPTIONAL_TEMPLATE_PARITY_FILES):
+        if (root / rel).is_file() and (Path(template_dir) / rel).is_file():
+            actual_bytes = (root / rel).read_bytes()
+            tpl_bytes = (Path(template_dir) / rel).read_bytes()
+            if actual_bytes != tpl_bytes:
+                actual_sha = hashlib.sha256(actual_bytes).hexdigest()
+                if actual_sha not in LEGACY_TEMPLATE_PARITY_SHA256.get(rel, frozenset()):
+                    issues.append(f"{rel} does not match template byte-for-byte")
 
     expected_tests: list[str] | None = None
     if (exp_p := root / "tests" / "expected_tests.json").is_file():
@@ -869,7 +888,7 @@ def scan_generated_task(
                 issues.append(f"{rel}: references grader path")
             if literal_app_re.search(text):
                 issues.append(f'{rel}: references literal "/app/..."; use cd "${{CAP_APP:-/app}}" and relative paths')
-    _scan_task_secrets_and_pii(root, issues, skip_rel=TEMPLATE_PARITY_FILES)
+    _scan_task_secrets_and_pii(root, issues, skip_rel=(*TEMPLATE_PARITY_FILES, *OPTIONAL_TEMPLATE_PARITY_FILES))
     return sorted(set(issues))
 
 
@@ -1063,28 +1082,24 @@ def _is_harbor_job_cmd(cmd: list[str], cwd: Path) -> Path | None:
     return target if target == expected and target.is_file() else None
 
 
-def _run_harbor_job_in_process(cmd: list[str], script: Path, cwd: Path) -> subprocess.CompletedProcess[str]:
-    """Run `harbor_job.py` in-process (like `cap_kit_evals.run`) so `WorkspaceClient()` uses the Job's runtime auth.
+_REAL_HARBOR_JOB_PATH = (Path(__file__).resolve().parent.parent / "harbor_job.py").resolve()
+_IN_PROCESS_HARBOR_LOCK = threading.Lock()
 
-    Never places a bearer token in `os.environ` or any child environment. Saves and restores `sys.argv`, `sys.path`,
-    `os.getcwd()`, and `os.environ`, captures stdout/stderr, and converts `SystemExit` (including 0, which would fail a
-    Databricks `python_wheel_task`) and exceptions into a `CompletedProcess`.
+
+def _run_real_harbor_job_thread_safe(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run the kit's `harbor_job.main(argv)` directly without mutating process globals (`sys.argv`, `os.chdir`, `os.environ`).
+
+    Safe to call concurrently from worker threads (e.g., parallel 3-point proofs) while preserving Databricks Serverless
+    runtime auth for `WorkspaceClient()`.
     """
-    stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
-    saved_argv = list(sys.argv)
-    saved_path = list(sys.path)
-    saved_cwd = os.getcwd()
-    saved_env = os.environ.copy()
+    _ensure_code_dir(cwd)
+    import harbor_job
+
+    stderr_buf = io.StringIO()
     returncode = 0
     try:
-        sys.argv = [str(script), *cmd[2:]]
-        code_str = str(Path(cwd).resolve())
-        if code_str not in sys.path:
-            sys.path.insert(0, code_str)
-        os.chdir(cwd)
-        os.environ["HARBOR_TELEMETRY"] = "0"
-        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
-            runpy.run_path(str(script), run_name="__main__")
+        rc = harbor_job.main(list(cmd[2:]))
+        returncode = int(rc) if isinstance(rc, int) else 0
     except SystemExit as exc:
         if exc.code is None or exc.code == 0:
             returncode = 0
@@ -1096,17 +1111,134 @@ def _run_harbor_job_in_process(cmd: list[str], script: Path, cwd: Path) -> subpr
     except Exception:
         traceback.print_exc(file=stderr_buf)
         returncode = 1
+    return subprocess.CompletedProcess(cmd, returncode, "", stderr_buf.getvalue())
+
+
+def _run_harbor_job_in_process(cmd: list[str], script: Path, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run `harbor_job.py` in-process (like `cap_kit_evals.run`) so `WorkspaceClient()` uses the Job's runtime auth.
+
+    Never places a bearer token in `os.environ` or any child environment. For the kit's own `harbor_job.py`, calls
+    `harbor_job.main(argv)` directly so concurrent proof threads never race on `sys.argv`/`os.chdir`/`os.environ`.
+    For custom script paths (e.g. unit-test stubs), falls back to serialized `runpy.run_path`.
+    """
+    if script.resolve() == _REAL_HARBOR_JOB_PATH:
+        return _run_real_harbor_job_thread_safe(cmd, cwd)
+    with _IN_PROCESS_HARBOR_LOCK:
+        stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+        saved_argv = list(sys.argv)
+        saved_path = list(sys.path)
+        saved_cwd = os.getcwd()
+        saved_env = os.environ.copy()
+        returncode = 0
+        try:
+            sys.argv = [str(script), *cmd[2:]]
+            code_str = str(Path(cwd).resolve())
+            if code_str not in sys.path:
+                sys.path.insert(0, code_str)
+            os.chdir(cwd)
+            os.environ["HARBOR_TELEMETRY"] = "0"
+            with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                runpy.run_path(str(script), run_name="__main__")
+        except SystemExit as exc:
+            if exc.code is None or exc.code == 0:
+                returncode = 0
+            elif isinstance(exc.code, int):
+                returncode = int(exc.code)
+            else:
+                stderr_buf.write(f"{exc.code}\n")
+                returncode = 1
+        except Exception:
+            traceback.print_exc(file=stderr_buf)
+            returncode = 1
+        finally:
+            sys.argv = saved_argv
+            sys.path[:] = saved_path
+            os.chdir(saved_cwd)
+            for key in list(os.environ):
+                if key not in saved_env:
+                    del os.environ[key]
+            for key, val in saved_env.items():
+                if os.environ.get(key) != val:
+                    os.environ[key] = val
+        return subprocess.CompletedProcess(cmd, returncode, stdout_buf.getvalue(), stderr_buf.getvalue())
+
+
+def _prepare_isolated_proof_cases(
+    tmp_root: Path,
+    source_task_dir: Path,
+    task_slug: str,
+) -> tuple[bool, list[tuple[str, str, Path]]]:
+    """Stage completely disjoint per-case task directories (`good`, `nop`, optional `weak`) for parallel proofs."""
+    has_weak = (source_task_dir / "solution" / "weak.sh").is_file()
+    good_dir = tmp_root / f"good-{task_slug}"
+    nop_dir = tmp_root / f"nop-{task_slug}"
+    shutil.copytree(source_task_dir, good_dir, symlinks=False)
+    shutil.copytree(source_task_dir, nop_dir, symlinks=False)
+    cases: list[tuple[str, str, Path]] = [("good", "oracle", good_dir), ("nop", "nop", nop_dir)]
+    if has_weak:
+        weak_dir = tmp_root / f"weak-{task_slug}"
+        shutil.copytree(source_task_dir, weak_dir, symlinks=False)
+        shutil.copyfile(weak_dir / "solution" / "weak.sh", weak_dir / "solution" / "solve.sh")
+        os.chmod(weak_dir / "solution" / "solve.sh", 0o755)
+        (weak_dir / "solution" / "weak.sh").unlink()
+        cases.append(("weak", "oracle", weak_dir))
+    return has_weak, cases
+
+
+def _run_proof_cases_parallel(
+    *,
+    cases: list[tuple[str, str, Path]],
+    build_cmd: Callable[[str, Path, str], list[str]],
+    run_cmd: Callable[[list[str], Path], subprocess.CompletedProcess[str]],
+    code_dir: Path,
+    runs_dir: Path,
+    id_prefix: str,
+    trial_secret: str,
+) -> tuple[dict[str, dict[str, Any] | None], dict[str, str], list[str]]:
+    """Run all proof cases (`good`, `nop`, optional `weak`) concurrently with disjoint dirs and deterministic collection."""
+    _ensure_code_dir(code_dir)
+    planned: list[tuple[str, str, str, list[str]]] = [
+        (case, proof_agent, f"{id_prefix}-{case}", build_cmd(proof_agent, case_task_dir, f"{id_prefix}-{case}"))
+        for case, proof_agent, case_task_dir in cases
+    ]
+    had_tel = "HARBOR_TELEMETRY" in os.environ
+    prev_tel = os.environ.get("HARBOR_TELEMETRY")
+    os.environ["HARBOR_TELEMETRY"] = "0"
+    results_by_case: dict[str, subprocess.CompletedProcess[str]] = {}
+    try:
+        with _scoped_trial_secret_env(trial_secret):
+            with ThreadPoolExecutor(max_workers=max(1, len(planned))) as pool:
+                futures = {case: pool.submit(run_cmd, cmd, code_dir) for case, _agent, _rid, cmd in planned}
+                first_exc: BaseException | None = None
+                for case, fut in futures.items():
+                    try:
+                        results_by_case[case] = fut.result()
+                    except BaseException as exc:  # noqa: BLE001 - drain all sibling futures before re-raising
+                        if first_exc is None:
+                            first_exc = exc
+                if first_exc is not None:
+                    raise first_exc
     finally:
-        sys.argv = saved_argv
-        sys.path[:] = saved_path
-        os.chdir(saved_cwd)
-        for key in list(os.environ):
-            if key not in saved_env:
-                del os.environ[key]
-        for key, val in saved_env.items():
-            if os.environ.get(key) != val:
-                os.environ[key] = val
-    return subprocess.CompletedProcess(cmd, returncode, stdout_buf.getvalue(), stderr_buf.getvalue())
+        if had_tel and prev_tel is not None:
+            os.environ["HARBOR_TELEMETRY"] = prev_tel
+        else:
+            os.environ.pop("HARBOR_TELEMETRY", None)
+
+    rewards: dict[str, dict[str, Any] | None] = {"good": None, "nop": None, "weak": None}
+    script_errors: dict[str, str] = {}
+    error_tail: list[str] = []
+    # Collect in canonical case order (`good`, `nop`, `weak`), independent of thread completion order.
+    for case, proof_agent, case_run_id, _cmd in planned:
+        res = results_by_case[case]
+        case_dir = runs_dir / case_run_id
+        if res.returncode != 0:
+            script_errors[case] = f"harbor {proof_agent} exited {res.returncode}"
+            error_tail = _redact_tail(res.stdout, res.stderr, code_dir)
+        elif trial_err := _proof_trial_error(case_dir, case):
+            script_errors[case] = trial_err
+        else:
+            rewards[case] = _read_reward(case_dir)
+    return rewards, script_errors, error_tail
 
 
 def _default_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -1228,30 +1360,20 @@ def generate_and_prove(
                 return _finish()
             report["solvability_warnings"] = solvability.check_task(task_out_dir)
 
-            has_weak = (task_out_dir / "solution" / "weak.sh").is_file()
-            cases: list[tuple[str, str, Path]] = [("good", "oracle", task_out_dir), ("nop", "nop", task_out_dir)]
-            if has_weak:
-                weak_dir = Path(tmp) / f"weak-{task_slug}"
-                shutil.copytree(task_out_dir, weak_dir)
-                shutil.copyfile(weak_dir / "solution" / "weak.sh", weak_dir / "solution" / "solve.sh")
-                os.chmod(weak_dir / "solution" / "solve.sh", 0o755)
-                (weak_dir / "solution" / "weak.sh").unlink()
-                cases.append(("weak", "oracle", weak_dir))
-
-            rewards: dict[str, dict[str, Any] | None] = {"good": None, "nop": None, "weak": None}
-            script_errors: dict[str, str] = {}
-            for case, proof_agent, case_task_dir in cases:
-                case_run_id = f"{gen_id}-{case}"
-                with _scoped_trial_secret_env(trial_secret):
-                    res = run_cmd(build_harbor_cmd(**common, task_dir=case_task_dir, agent=proof_agent, run_id=case_run_id), code_dir)
-                case_dir = runs_dir / case_run_id
-                if res.returncode != 0:
-                    script_errors[case] = f"harbor {proof_agent} exited {res.returncode}"
-                    report["error_tail"] = _redact_tail(res.stdout, res.stderr, code_dir)
-                elif trial_err := _proof_trial_error(case_dir, case):
-                    script_errors[case] = trial_err
-                else:
-                    rewards[case] = _read_reward(case_dir)
+            has_weak, cases = _prepare_isolated_proof_cases(Path(tmp), task_out_dir, task_slug)
+            rewards, script_errors, proof_error_tail = _run_proof_cases_parallel(
+                cases=cases,
+                build_cmd=lambda proof_agent, case_task_dir, case_run_id: build_harbor_cmd(
+                    **common, task_dir=case_task_dir, agent=proof_agent, run_id=case_run_id,
+                ),
+                run_cmd=run_cmd,
+                code_dir=code_dir,
+                runs_dir=runs_dir,
+                id_prefix=gen_id,
+                trial_secret=trial_secret,
+            )
+            if proof_error_tail:
+                report["error_tail"] = proof_error_tail
 
             passed, errors = _load_evaluate_three_point(code_dir)(
                 rewards["good"], rewards["nop"], rewards["weak"], require_weak=has_weak, script_errors=script_errors,
@@ -1549,36 +1671,23 @@ def prove_uploaded_task(
             return _finish()
         report["solvability_warnings"] = solvability.check_task(staged_task)
 
-        has_weak = (staged_task / "solution" / "weak.sh").is_file()
-        cases: list[tuple[str, str, Path]] = [("good", "oracle", staged_task), ("nop", "nop", staged_task)]
-        if has_weak:
-            weak_dir = Path(tmp) / f"weak-{task_slug}"
-            shutil.copytree(staged_task, weak_dir)
-            shutil.copyfile(weak_dir / "solution" / "weak.sh", weak_dir / "solution" / "solve.sh")
-            os.chmod(weak_dir / "solution" / "solve.sh", 0o755)
-            (weak_dir / "solution" / "weak.sh").unlink()
-            cases.append(("weak", "oracle", weak_dir))
-
+        has_weak, cases = _prepare_isolated_proof_cases(Path(tmp), staged_task, task_slug)
         scoped = _assert_uploaded_proof_runs_scoped(runs_dir, volume_root, proof_id)
-        rewards: dict[str, dict[str, Any] | None] = {"good": None, "nop": None, "weak": None}
-        script_errors: dict[str, str] = {}
-        for case, proof_agent, case_task_dir in cases:
-            case_run_id = f"{proof_id}-{case}"
-            cmd = _build_scoped_harbor_cmd(
+        rewards, script_errors, proof_error_tail = _run_proof_cases_parallel(
+            cases=cases,
+            build_cmd=lambda proof_agent, case_task_dir, case_run_id: _build_scoped_harbor_cmd(
                 code_dir=code_dir, task_dir=case_task_dir, agent=proof_agent, model=model,
                 scoped_runs_dir=scoped, run_id=case_run_id,
                 trial_client_id=trial_client_id, image_schema=image_schema,
-            )
-            with _scoped_trial_secret_env(trial_secret):
-                res = run_cmd(cmd, code_dir)
-            case_dir = runs_dir / case_run_id
-            if res.returncode != 0:
-                script_errors[case] = f"harbor {proof_agent} exited {res.returncode}"
-                report["error_tail"] = _redact_tail(res.stdout, res.stderr, code_dir)
-            elif trial_err := _proof_trial_error(case_dir, case):
-                script_errors[case] = trial_err
-            else:
-                rewards[case] = _read_reward(case_dir)
+            ),
+            run_cmd=run_cmd,
+            code_dir=code_dir,
+            runs_dir=runs_dir,
+            id_prefix=proof_id,
+            trial_secret=trial_secret,
+        )
+        if proof_error_tail:
+            report["error_tail"] = proof_error_tail
 
         passed, errors = _evaluate_uploaded_proof(
             code_dir,

@@ -357,7 +357,7 @@ def _is_trial_telemetry_env_key(key: str) -> bool:
 
 
 def trial_settings(developer: dict, token_command: str) -> dict:
-    """A developer drop-in as trials get it (Austin, 2026-11-19, "Kit eval drop-in"): the same settings, the model allowlist
+    """A developer drop-in as trials get it ("Kit eval drop-in"): the same settings, the model allowlist
     included, but the key comes from the Sandbox's own token, Claude Code's nonessential traffic is off even without the
     policy tier (the no-policy-tier control), and #147 strips any client telemetry/OTEL keys so trials export no live traces."""
     settings = {k: v for k, v in developer.items() if k not in DEVELOPER_ONLY}
@@ -823,7 +823,8 @@ def suite_problem(code_dir: str, suite: str) -> str | None:
             return f"{suite!r}: {p} is a link"
     if not path.is_file():
         return f"{suite!r} isn't a file under {code_dir}"
-    sys.path.insert(0, code_dir)
+    if code_dir not in sys.path:
+        sys.path.insert(0, code_dir)
     from cap_harbor import plain_yaml
 
     if found := plain_yaml.problems(path.read_text()):
@@ -1479,7 +1480,7 @@ def build_group_labels(a) -> dict[str, str]:
     }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--suite", help="Harbor job config with datasets and tasks, relative to --code-dir (evals/harbor/suites)")
     p.add_argument("--task", default="hello-world/hello-world")
@@ -1528,21 +1529,21 @@ def main() -> int:
                    help='Candidate setups run beside this one, as a JSON list, e.g. [{"name": "v2", "skills": "release-notes/v2"}]: each has a '
                         "name and any of model, skills, mcp_servers (overriding this run's) and variant (default arm:<name>, after this run's "
                         "own as <variant>+arm:<name>). Each candidate is run <run-id>-<name>; this setup stays <run-id> (cap_harbor/arms.py)")
-    p.add_argument("--measurement-group", default="", help="E8 shared measurement_group ID linking 1..3 child suite runs")
-    p.add_argument("--measurement-group-roles", default="", help="E8 full roster of roles in this group, e.g. value,guard")
-    p.add_argument("--suite-role", default="", help="E8 suite role: value, guard, or diagnostic")
-    p.add_argument("--launch-mode", default="", help="E8 launch mode: measure_first (same-window) or on_change (cross-time)")
-    p.add_argument("--pre-registered-claim", default="", help="E8 pre-registered claim: better or safe")
-    p.add_argument("--planned-power", default="", help="E6 planner planned power in (0, 1) (omitted if unset)")
-    p.add_argument("--sample-seed", default="", help="E7 sample manifest seed (omitted for hand-written suites)")
-    p.add_argument("--sample-draws", default="", help="E7 sample manifest draw_count (omitted for hand-written suites)")
-    p.add_argument("--false-approve-rate", default="", help="E6 planner false-approve rate (omitted if not computed)")
-    p.add_argument("--false-block-rate", default="", help="E6 planner false-block rate (omitted if not computed)")
-    p.add_argument("--guard-false-alarm-rate", default="", help="E6 planner guard false-alarm rate (omitted if not computed)")
-    p.add_argument("--guard-catch-15pt", default="", help="E6 planner 15-pt guard detection rate (omitted if not computed)")
+    p.add_argument("--measurement-group", default="", help="Shared measurement_group ID linking 1..3 child suite runs")
+    p.add_argument("--measurement-group-roles", default="", help="Full roster of roles in this group, e.g. value,guard")
+    p.add_argument("--suite-role", default="", help="Suite role: value, guard, or diagnostic")
+    p.add_argument("--launch-mode", default="", help="Launch mode: measure_first (same-window) or on_change (cross-time)")
+    p.add_argument("--pre-registered-claim", default="", help="Pre-registered claim: better or safe")
+    p.add_argument("--planned-power", default="", help="Planner planned power in (0, 1) (omitted if unset)")
+    p.add_argument("--sample-seed", default="", help="Sample manifest seed (omitted for hand-written suites)")
+    p.add_argument("--sample-draws", default="", help="Sample manifest draw_count (omitted for hand-written suites)")
+    p.add_argument("--false-approve-rate", default="", help="Planner false-approve rate (omitted if not computed)")
+    p.add_argument("--false-block-rate", default="", help="Planner false-block rate (omitted if not computed)")
+    p.add_argument("--guard-false-alarm-rate", default="", help="Planner guard false-alarm rate (omitted if not computed)")
+    p.add_argument("--guard-catch-15pt", default="", help="Planner 15-pt guard detection rate (omitted if not computed)")
     p.add_argument("--allow-fallback-route", action="store_true", default=False,
                    help="Allow a candidate UC model service with an active fallback route on a value-role suite (opt-in override; off by default)")
-    a = p.parse_args()
+    a = p.parse_args(argv)
     if not a.trial_secret:
         a.trial_secret = os.environ.get(TRIAL_SECRET_ENV, "").strip()
     if not a.trial_secret:
@@ -1550,8 +1551,8 @@ def main() -> int:
     if a.agent == "terminus-2":
         # terminus-2 calls models from Harbor's process through litellm, which reads OPENAI_API_KEY (cap-eval's token) from os.environ.
         # Harbor resolves ${VAR} in task [environment|verifier] env from os.environ and exports it into the Sandbox, so keeping
-        # OPENAI_API_KEY in Harbor's env lets any task exfiltrate cap-eval's token. Paused until a non-env key path exists (docs/plan.md).
-        p.error("terminus-2 trials are paused: litellm requires OPENAI_API_KEY in Harbor's process env, which task env templates could exfiltrate into the Sandbox (docs/plan.md)")
+        # OPENAI_API_KEY in Harbor's env lets any task exfiltrate cap-eval's token. Paused until a non-env key path exists.
+        p.error("terminus-2 trials are paused: litellm requires OPENAI_API_KEY in Harbor's process env, which task env templates could exfiltrate into the Sandbox")
     if a.agent == "claude-code" and not a.developer_settings:
         p.error("--developer-settings is required for claude-code: trials get the developer drop-ins (and their model allowlist)")
     if a.agent == "codex" and not a.codex_model_catalog:
@@ -1574,14 +1575,16 @@ def main() -> int:
     loaded_profile: dict = {}
     if a.suite and (profile := Path(a.code_dir) / Path(a.suite).with_suffix(".profile.yaml")).is_file():
         # The gate reads the suite's profile after the run; check it now, before any trial costs anything.
-        sys.path.insert(0, a.code_dir)
+        if a.code_dir not in sys.path:
+            sys.path.insert(0, a.code_dir)
         from gate import load_profile
         try:
             loaded_profile = load_profile(profile)
         except ValueError as e:
             p.error(f"the suite's profile: {e}")
         print(f"profile {profile.name}: checked")
-    sys.path.insert(0, a.code_dir)
+    if a.code_dir not in sys.path:
+        sys.path.insert(0, a.code_dir)
     effective_suite_role: str | None = None
     if a.suite_role or loaded_profile.get("suite_role"):
         try:

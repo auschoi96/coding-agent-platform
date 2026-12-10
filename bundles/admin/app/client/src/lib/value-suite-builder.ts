@@ -1,8 +1,10 @@
 import type { BundleRow, ContextView } from '@/lib/types';
 
 export interface ValueSuiteBuilderLinks {
+  planSuiteJobId: string | null;
   sessionReviewJobId: string | null;
   draftChangeJobId: string | null;
+  planSuiteJobUrl: string;
   sessionReviewJobUrl: string;
   evalExperimentUrl: string;
   benchmarkGenerateJobUrl: string;
@@ -37,22 +39,24 @@ export interface AdoptedValueSuiteSummary {
   sampleSeed: string | null;
 }
 
-export const PLAN_SUITE_CLI_COMMAND =
-  'PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain 0.05 --margin 0.10 --power 0.80 --k 5';
+export function buildPlanSuiteRunNowCommand(planSuiteJobId: string | null): string {
+  const jobIdLiteral = planSuiteJobId && /^\d+$/.test(planSuiteJobId) ? planSuiteJobId : '"<job_id>"';
+  return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"pool": "WL93", "target_gain": "0.10", "margin": "0.10", "margin_rationale": "<why>", "power": "0.80", "k": "5", "sample_seed": "<seed>", "frame_start": "<start_utc>", "frame_end": "<end_utc>"}}'`;
+}
 
 export function buildDrawRunNowCommand(sessionReviewJobId: string | null): string {
   const jobIdLiteral = sessionReviewJobId && /^\d+$/.test(sessionReviewJobId) ? sessionReviewJobId : '"<job_id>"';
-  return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"mode": "value_sample", "value_sample_size": "<N>", "suite_name": "<name>", "value_seed": "<seed>", "pre_registration_digest": "<digest>", "hours": "168"}}'`;
+  return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"mode": "value_sample", "value_sample_size": "<N>", "suite_name": "<name>", "value_seed": "<seed>", "pre_registration_digest": "<digest>", "start": "<start_utc>", "end": "<end_utc>"}}'`;
 }
 
 export function buildExportRunNowCommand(sessionReviewJobId: string | null): string {
   const jobIdLiteral = sessionReviewJobId && /^\d+$/.test(sessionReviewJobId) ? sessionReviewJobId : '"<job_id>"';
-  return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"mode": "value_export", "suite_name": "<name>", "target_n": "<n>"}}'`;
+  return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"mode": "value_export", "suite_name": "<name>", "value_seed": "<seed>", "target_n": "<n>"}}'`;
 }
 
 export function buildAdoptCommandHint(draftChangeJobId: string | null): string {
   const jobIdLiteral = draftChangeJobId && /^\d+$/.test(draftChangeJobId) ? draftChangeJobId : '"<job_id>"';
-  return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"action": "adopt", "change_id": "<change_id>", "base_release": "<base_release>", "installed_digest": "<installed_digest>", "primary_example_id": "<example_id>", "gen_id": "<gen_id>", "task_repo": "<task_repo>", "task_slug": "<slug>", "suite_name": "<name>", "work_type": "<work_type>", "margin": "<m>", "note": "<note>"}}'`;
+  return `databricks jobs run-now --json '{"job_id": ${jobIdLiteral}, "job_parameters": {"action": "adopt", "change_id": "<change_id>", "base_release": "<base_release>", "installed_digest": "<installed_digest>", "primary_example_id": "<example_id>", "gen_id": "<gen_id>", "task_repo": "<task_repo>", "task_slug": "<slug>", "suite_name": "<name>", "work_type": "<work_type>", "margin": "<m>", "value_export_path": "<ranked_manifest_path>", "value_plan_path": "<value_plan_path>", "overwrite_task": "true", "note": "<note>"}}'`;
 }
 
 export function resolveValueSuiteBuilderLinks(
@@ -73,8 +77,10 @@ export function resolveValueSuiteBuilderLinks(
   };
   const expId = findId('experiments.cap_evals');
   return {
+    planSuiteJobId: findId('jobs.cap_plan_suite'),
     sessionReviewJobId: findId('jobs.cap_session_review'),
     draftChangeJobId: findId('jobs.cap_draft_change'),
+    planSuiteJobUrl: jobUrl('jobs.cap_plan_suite'),
     sessionReviewJobUrl: jobUrl('jobs.cap_session_review'),
     evalExperimentUrl: expId ? `${base}/ml/experiments/${expId}` : `${base}/ml/experiments`,
     benchmarkGenerateJobUrl: jobUrl('jobs.cap_benchmark_generate'),

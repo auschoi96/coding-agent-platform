@@ -5,9 +5,9 @@
 # Top level: what more than one layer needs. `terraform:` below: what only Terraform reads.
 
 # Catalog that holds the kit's cap_* schemas (created by bundles/core).
-catalog: "austin_choi_coding_agent_sandbox"
+catalog: "cap_dev_catalog"
 # Workspace URL, used by the restful provider for the coding-agent config.
-workspace_host: "https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com"
+workspace_host: "https://example-dev.cloud.databricks.com"
 # Workspace ID: the T0 views keep only this workspace's rows of the account-wide system tables.
 workspace_id: "7474652437380126"
 # Account ID of the workspace: names the service principal rule sets.
@@ -52,8 +52,7 @@ bundles:
     alert_email: "admin@example.com"
     integrity_reviewers: "admin@example.com"
     session_reviewers: "admin@example.com"
-    # Paused, as they ship (Austin, 2026-11-25: dev ran them only for the kit's own development; when a test needs one, it's simulated
-    # with a one-time run instead).
+    # Paused, as they ship (when a test needs one, it's simulated with a one-time run instead).
     canary_pause_status: "PAUSED"
     change_eval_pause_status: "PAUSED"
 
@@ -75,8 +74,8 @@ terraform:
   # Org services owned by a person rather than cap-ci (gap 46). Leave empty in a fresh install. Optional (default []).
   developer_owned_model_services: []
   # The workspace's unified trace table, <catalog>.<schema>.<prefix>_otel_spans (AI Gateway > Govern > Traces; quickstart step 1).
-  # cap-ci needs SELECT on it. Here: Austin's own table in the kit catalog (2026-11-15), as quickstart step 1 has its owner grant.
-  trace_table: "austin_choi_coding_agent_sandbox.default.unity_gateway_otel_spans"
+  # cap-ci needs SELECT on it. Here: an example trace table in the kit catalog, as quickstart step 1 has its owner grant.
+  trace_table: "cap_dev_catalog.default.unity_gateway_otel_spans"
   # Admins who mint the kit SPs' OAuth secrets and record each expiry in cap_obs.secret_expiry (quickstart section 9). Every entry must
   # also be in obs_readers. Optional (default []).
   secret_recorders: ["admin@example.com"]

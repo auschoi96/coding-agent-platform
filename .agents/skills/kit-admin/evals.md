@@ -82,7 +82,7 @@ the decisions file. "I don't know" takes the default; "later" stops the intervie
        more`) line; `$ per pass` appears in the comparison table (`gate/comparison.md`) when `envs/$KIT_ENV/prices.yaml` prices the
        model (otherwise `unknown`); latency is **not shown on the card**; tool, MCP, and token-budget process summaries appear on the
        report-only `card.process` line when `task.toml` `[metadata]` sets `expected_tools`, `expected_mcp_servers`, or
-       `token_budget_p90` (needs a release carrying S3c deployed on the workspace; never affects the verdict).
+       `token_budget_p90` (never affects the verdict).
    - Default work mix: the default suite's three work types, equal weights.
 2. **Where the work is.** "Which languages and repositories is that work in? For each repository, is it public or private, and may I
    clone it here to make tasks from its merged pull requests—or do you have exported good/weak example session files (MLflow exports or
@@ -121,8 +121,8 @@ output (`PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide -
 or `--job guard|safe|diagnose`) giving `n` and `k` for DECIDE (driven by workload effect-to-noise `theta_W / sigma_d`, with Stage 1
 labelled `upper estimate (Stage 1)` and Stage 2 simulated through the installed `gate.py`), GUARD (anchor count and false-alarm
 trade-off), SAFE, and DIAGNOSE (never sized for a value decision) — **without `calibration_counts` yet**, run with `--pool WL93` (default)
-as a **labelled parametric preview only** (`preview_only` / planning estimate for your first E7 draw; a binding DECIDE sample size
-requires `>= 16` calibrated random tasks plus an E7 `sample_manifest`, and the planner warns whenever `n * k < ceil(ln(0.025)/ln(1-margin))`,
+as a **labelled parametric preview only** (`preview_only` / planning estimate for your first random-sample draw; a binding DECIDE sample size
+requires `>= 16` calibrated random tasks plus a value-suite `sample_manifest`, and the planner warns whenever `n * k < ceil(ln(0.025)/ln(1-margin))`,
 e.g. `36` at margin `0.10` or `72` at `0.05`, where even an unchanged run cannot read Safe); the
 work types nothing fits, which go on the open list instead of into the suite with a weak task; and that a new suite starts a new
 baseline, so the gate compares from its second run on. Note that the admin can adjust any pass-rate `Risk margin` (with a non-empty
@@ -138,18 +138,18 @@ On the install's branch (or a new `evals-$KIT_ENV` branch after the install), af
   and the synthetic reference task `evals/kit-tests/tasks/examples/pii-detection/`.
   Accept **only** explicit MLflow export files or transcript files provided by the admin—never auto-pull from `cap_traces`, and never use
   LLM judges. Normalize and credential-redact examples via `evals/harbor/cap_harbor/session_intake.py` (storing in UC volume
-  `/Volumes/$KIT_CATALOG/cap_evals/benchmark_sessions` and table `$KIT_CATALOG.cap_evals.benchmark_examples`, which needs a release
-  carrying S2+ deployed on the workspace; see `evals-reference.md`, "Example sessions, generation, and retention"). Distill the sanitized
+  `/Volumes/$KIT_CATALOG/cap_evals/benchmark_sessions` and table `$KIT_CATALOG.cap_evals.benchmark_examples` (see
+  `evals-reference.md`, "Example sessions, generation, and retention"). Distill the sanitized
   goal into `instruction.md`—by hand with the skill, or on Databricks via the on-demand Job `cap-benchmark-generate` (after previewing 1
-  generation trial's cost with `--tasks 1 --attempts 1 --n-concurrent 1` and getting a yes; needs a release carrying S5 deployed on the
-  workspace; `evals-reference.md`, "Generate a task from stored example sessions"). Put deterministic assertions in `tests/hidden/`
+  generation trial's cost with `--tasks 1 --attempts 1 --n-concurrent 1` and getting a yes; see `evals-reference.md`,
+  "Generate a task from stored example sessions"). Put deterministic assertions in `tests/hidden/`
   (reusing `from-pr`'s `verify.sh` + `run_tests.py`), write `solution/solve.sh` (good) and optional `solution/weak.sh` (weak), run the
   advisory public-symbol check (`PYTHONPATH=evals/harbor python3 -m cap_harbor.solvability <task-dir>`), and run the local 3-point proof
   (`python3 evals/harbor/task-template/from-session/tests/prove_three_point.py <task-dir>`: `good = 1`, `weak < 1`, `nop = 0`, all with
   `integrity = 1`) **before** deploying in step 6—any task whose weak fixture passes is rejected until its hidden tests are tightened.
   Set `session_label` (`good`, `bad`, or `partly`) and optional report-only `expected_tools`, `expected_mcp_servers`, and
   `token_budget_p90` in `task.toml` `[metadata]` (never gated).
-- **Value suite from a uniform random sample of developer sessions (E7):** every step is a Job run or a Command Center action. Nothing runs on a laptop, and no step downloads or uploads a file: each Job reads and writes its own `/Volumes/$KIT_CATALOG/cap_evals/benchmark_sessions/...` paths, and a Job's output shows its numbers. Who can do each step: members of `cap-benchmark-runners-$KIT_ENV` run the Jobs, except `cap-plan-suite` (steps 1 and 9), which workspace admins run until its run permission is added to that group; a reviewer answers the queue; an approver (a direct member of `cap-approvers-<workspace_id>-$KIT_ENV`) approves and applies change sets. Approvers can't read the volumes, so a value suite's files stay with the Jobs.
+- **Value suite from a uniform random sample of developer sessions:** every step is a Job run or a Command Center action. Nothing runs on a laptop, and no step downloads or uploads a file: each Job reads and writes its own `/Volumes/$KIT_CATALOG/cap_evals/benchmark_sessions/...` paths, and a Job's output shows its numbers. Who can do each step: members of `cap-benchmark-runners-$KIT_ENV` run the Jobs, except `cap-plan-suite` (steps 1 and 9), which workspace admins run until its run permission is added to that group; a reviewer answers the queue; an approver (a direct member of `cap-approvers-<workspace_id>-$KIT_ENV`) approves and applies change sets. Approvers can't read the volumes, so a value suite's files stay with the Jobs.
   1. **Pre-register** (Job `cap-plan-suite`, `run_id` empty, `pool=WL93`, `target_gain=<g>`, `margin=<m>`, `margin_rationale=<why>`, `power=0.80`, `k=5`, `sample_seed=<seed>`, `frame_start=<start>`, `frame_end=<end>`): sizes from the stand-in pool. The run output gives `n`, `k` and `pre_registration_digest` and says `preview_only: true`; the sample size is a stand-in until step 9. Use the same seed and window at steps 1, 2 and 9: the digest covers them, and the value adopt (step 11) refuses a draw made under other values.
   2. **Draw** (Job `cap-session-review`): `mode=value_sample`, `suite_name=<name>`, `value_sample_size=<N>`, `pre_registration_digest=<digest from step 1>`, `value_seed=<seed>` (step 1's `sample_seed`), and explicit UTC `start`/`end` bounds (step 1's `frame_start`/`frame_end`; rolling `--hours` is refused in `value_sample` mode). The population is sessions whose first request is in `[start, end)`, and `end` must be at least 60 minutes in the past, so every such session has reached the view first. The draw is uniform over all eligible USER sessions, reuses existing `offline_testable` labels, spills across overflow queues past the 150-item cap, and is logged to `cap_evals.value_sample_draws`.
   3. **Review** (MLflow Review Queue `session-review`, reviewer): label every queued drawn session's `offline_testable` (`yes`, `no`, or `unsure`). Only a human `yes` counts.

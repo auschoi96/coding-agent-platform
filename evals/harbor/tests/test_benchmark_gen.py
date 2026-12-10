@@ -2102,3 +2102,194 @@ def test_prove_uploaded_main_threads_staging_volume_into_proof_step(tmp_path, mo
             f"--task-dir={wrong_vol_task}",
         ])
 
+
+def test_parallel_prove_uploaded_runs_three_points_concurrently_without_cross_contamination(tmp_path):
+    """Prove good/nop/weak run concurrently via ThreadPoolExecutor with disjoint task dirs,
+    disjoint run_ids, out-of-order completion safety, and zero reward/file/env cross-contamination."""
+    import os
+    import threading
+    import time
+
+    sessions_vol = tmp_path / "benchmark_sessions"
+    inbox_vol = tmp_path / "upload_inbox"
+    sessions_vol.mkdir()
+    staged_task = inbox_vol / "_tasks_staging" / "0123456789abcdef" / "stg-parallel1"
+    _build_valid_task_dir(staged_task, include_weak=True)
+
+    barrier = threading.Barrier(3, timeout=5.0)
+    lock = threading.Lock()
+    seen_task_dirs: dict[str, Path] = {}
+    seen_solve_texts: dict[str, str] = {}
+    seen_secret_env: dict[str, str | None] = {}
+    foreign_markers_seen: list[str] = []
+
+    def _concurrent_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if len(cmd) >= 4 and cmd[3] == "lint":
+            assert os.environ.get(bg.TRIAL_SECRET_ENV) is None
+            return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+        run_id = _arg_value(cmd, "--run-id")
+        case = run_id.rsplit("-", 1)[-1]
+        task_arg = Path(_arg_value(cmd, "--task-path"))
+        vol_arg = Path(_arg_value(cmd, "--volume"))
+
+        # All 3 proof points MUST enter concurrently — sequential execution deadlocks/breaks the barrier!
+        barrier.wait()
+
+        # Mutate a per-case marker inside this worker's task_dir to prove sibling dirs are strictly disjoint.
+        (task_arg / f".marker-{case}").write_text(case, encoding="utf-8")
+        # Stagger completion order: weak finishes first, then nop, then good last.
+        time.sleep({"weak": 0.0, "nop": 0.04, "good": 0.08}[case])
+
+        for other in ("good", "nop", "weak"):
+            if other != case and (task_arg / f".marker-{other}").exists():
+                with lock:
+                    foreign_markers_seen.append(f"{case}-saw-{other}")
+
+        with lock:
+            seen_task_dirs[case] = task_arg.resolve()
+            seen_solve_texts[case] = (task_arg / "solution" / "solve.sh").read_text(encoding="utf-8")
+            seen_secret_env[case] = os.environ.get(bg.TRIAL_SECRET_ENV)
+
+        trial_dir = vol_arg / run_id / "ts" / f"t__{run_id}"
+        (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+        payload = {
+            "good": {"reward": 1.0, "integrity": 1.0, "metric.case_tag": 11.0},
+            "nop": {"reward": 0.0, "integrity": 1.0, "metric.case_tag": 22.0},
+            "weak": {"reward": 0.0, "integrity": 1.0, "metric.case_tag": 33.0},
+        }[case]
+        (trial_dir / "verifier" / "reward.json").write_text(json.dumps(payload), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, f"{case}-ok\n", "")
+
+    rep = bg.prove_uploaded_task(
+        volume_root=sessions_vol,
+        code_dir=HARBOR_DIR,
+        task_dir=staged_task,
+        proof_id="proof-parallel-1",
+        task_slug="par-calc",
+        model="anthropic/cat.cap_gateway.coding_default",
+        trial_secret="cat.cap_secrets.trial",
+        trial_client_id="sp-trial",
+        staging_volume=inbox_vol,
+        runner=_concurrent_runner,
+    )
+
+    assert rep["status"] == "passed"
+    assert rep["proof"]["passed"] is True
+    # Every case got its own distinct task directory and saw ZERO foreign markers.
+    assert len(set(seen_task_dirs.values())) == 3
+    assert foreign_markers_seen == []
+    # weak got weak.sh as solve.sh; good and nop kept the real solve.sh untouched.
+    assert "a + b + 1" in seen_solve_texts["weak"]
+    assert "return a + b" in seen_solve_texts["good"]
+    assert "return a + b" in seen_solve_texts["nop"]
+    # Zero reward cross-contamination despite weak->nop->good completion order.
+    assert rep["proof"]["good"]["metric.case_tag"] == 11.0
+    assert rep["proof"]["nop"]["metric.case_tag"] == 22.0
+    assert rep["proof"]["weak"]["metric.case_tag"] == 33.0
+    # Secret env was exposed during all 3 workers and strictly cleaned up afterward.
+    assert seen_secret_env == {
+        "good": "cat.cap_secrets.trial",
+        "nop": "cat.cap_secrets.trial",
+        "weak": "cat.cap_secrets.trial",
+    }
+    assert bg.TRIAL_SECRET_ENV not in os.environ
+
+
+def test_parallel_prove_failure_isolation_and_deterministic_canonical_errors(tmp_path):
+    """Out-of-order failures preserve sibling rewards and produce canonical good->nop->weak error order."""
+    import os
+    import threading
+    import time
+
+    sessions_vol = tmp_path / "benchmark_sessions"
+    inbox_vol = tmp_path / "upload_inbox"
+    sessions_vol.mkdir()
+    staged_task = inbox_vol / "_tasks_staging" / "0123456789abcdef" / "stg-parallel2"
+    _build_valid_task_dir(staged_task, include_weak=True)
+
+    barrier = threading.Barrier(3, timeout=5.0)
+
+    def _failing_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if len(cmd) >= 4 and cmd[3] == "lint":
+            return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+        run_id = _arg_value(cmd, "--run-id")
+        case = run_id.rsplit("-", 1)[-1]
+        vol_arg = Path(_arg_value(cmd, "--volume"))
+        barrier.wait()
+        if case == "weak":
+            return subprocess.CompletedProcess(cmd, 1, "", "weak boom\n")
+        if case == "good":
+            time.sleep(0.06)
+            return subprocess.CompletedProcess(cmd, 2, "", "good boom\n")
+        time.sleep(0.03)
+        trial_dir = vol_arg / run_id / "ts" / f"t__{run_id}"
+        (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+        (trial_dir / "verifier" / "reward.json").write_text(json.dumps({"reward": 0.0, "integrity": 1.0}), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    rep = bg.prove_uploaded_task(
+        volume_root=sessions_vol,
+        code_dir=HARBOR_DIR,
+        task_dir=staged_task,
+        proof_id="proof-parallel-fail",
+        task_slug="par-fail",
+        model="anthropic/cat.cap_gateway.coding_default",
+        trial_secret="cat.cap_secrets.trial",
+        trial_client_id="sp-trial",
+        staging_volume=inbox_vol,
+        runner=_failing_runner,
+    )
+    assert rep["status"] == "failed_proof"
+    assert rep["proof"]["passed"] is False
+    # Sibling nop reward was NOT lost or polluted by weak/good failures.
+    assert rep["proof"]["nop"] == {"reward": 0.0, "integrity": 1.0}
+    assert rep["proof"]["good"] is None
+    assert rep["proof"]["weak"] is None
+    # Errors are ordered canonically (good before weak), regardless of weak finishing first.
+    errs = rep["proof"]["errors"]
+    good_idx = next(i for i, e in enumerate(errs) if e.startswith("good:"))
+    weak_idx = next(i for i, e in enumerate(errs) if e.startswith("weak:"))
+    assert good_idx < weak_idx
+    assert bg.TRIAL_SECRET_ENV not in os.environ
+
+
+def test_default_runner_runs_real_harbor_job_main_concurrently_without_global_argv_mutation(monkeypatch):
+    """_default_runner invokes real harbor_job.main(argv) directly without mutating sys.argv or os.getcwd()."""
+    import os
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import harbor_job
+
+    barrier = threading.Barrier(3, timeout=5.0)
+    orig_argv = list(sys.argv)
+    orig_cwd = os.getcwd()
+    seen_run_ids: list[str] = []
+    lock = threading.Lock()
+
+    def _fake_main(argv=None):
+        assert isinstance(argv, list)
+        # Global sys.argv and cwd must remain untouched across all concurrent calls!
+        assert list(sys.argv) == orig_argv
+        assert os.getcwd() == orig_cwd
+        barrier.wait()
+        rid = argv[argv.index("--run-id") + 1]
+        with lock:
+            seen_run_ids.append(rid)
+        return 0 if rid != "p-weak" else 1
+
+    monkeypatch.setattr(harbor_job, "main", _fake_main)
+    real_script = str((HARBOR_DIR / "harbor_job.py").resolve())
+    cmds = [
+        [sys.executable, real_script, "--run-id", "p-good"],
+        [sys.executable, real_script, "--run-id", "p-nop"],
+        [sys.executable, real_script, "--run-id", "p-weak"],
+    ]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        procs = list(pool.map(lambda c: bg._default_runner(c, HARBOR_DIR), cmds))
+
+    assert [p.returncode for p in procs] == [0, 0, 1]
+    assert set(seen_run_ids) == {"p-good", "p-nop", "p-weak"}
+    assert list(sys.argv) == orig_argv
+    assert os.getcwd() == orig_cwd
+

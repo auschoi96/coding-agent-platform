@@ -103,7 +103,7 @@ tree digest, and, on an upgrade, `admin_code_at` is a time. When `false`, in thi
    - With no `approvals_table_id`, the install predates the approvals table. Hand off the notebook's `approvals-table` mode first. Run
      without a word, it prints its own: "To create it, type `create approvals table for <env> on <release12>` in confirm and run
      approvals-table again."
-2. **The code: the release the change moves to, verified from trusted code** (AGENTS' rule: the verifier never runs from the
+2. **The code: the release the change moves to, verified from trusted code** (the verifier never runs from the
    release itself). For an inputs-only change that's the record's release and commit. For an upgrade alone, the admin runs the
    notebook's mode `upgrade` with the new release's published anchor: it stores the release, drafts `up-<from12>-<to12>`, plans it
    and links the command center's page, so no draft by an agent is needed. You may start that run for the admin as a one-time run
@@ -154,7 +154,7 @@ tree digest, and, on an upgrade, `admin_code_at` is a time. When `false`, in thi
      - "exists: a draft goes to a new folder": use a new `--out`.
 6. **Upload it** as the admin: `databricks fs cp -r "$D/draft" "dbfs:/Volumes/$KIT_CATALOG/cap_ops/changes/<id>" -p P`. A draft does
    nothing until a person approves it.
-7. **In the command center** (cap-admin, on a release with M7's change-set pages): hand off its page address,
+7. **In the command center** (cap-admin, on a release with change-set pages): hand off its page address,
    `https://<app URL>/change-sets/<id>`, never an `/api/` one (the proxy answers those with 401 before sign-in). The admin presses
    **Plan**, reads the plan, **Approve envelope `<sha12>`** (optionally with "Eval run this approval relied on": the gate `run_id` the
    admin relied on, checked to exist and kept with the approval), then **Apply**, and the page shows the result. Explain the plan's stages

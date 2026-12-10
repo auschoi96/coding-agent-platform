@@ -46,7 +46,7 @@ From the repository root:
 ```bash
 docker build -f clients/Dockerfile -t cap/client-e2e:dev .
 docker run --rm \
-  -e UG_WORKSPACE_HOST=https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com \
+  -e UG_WORKSPACE_HOST=https://example-dev.cloud.databricks.com \
   -e UG_CLIENT_ID=d9b79295-978f-42ea-b193-67709b4e42b8 \
   -e UG_CLIENT_SECRET \
   cap/client-e2e:dev

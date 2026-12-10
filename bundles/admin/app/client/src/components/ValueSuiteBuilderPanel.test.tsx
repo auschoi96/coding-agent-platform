@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
@@ -70,11 +73,50 @@ import {
   buildAdoptCommandHint,
   buildDrawRunNowCommand,
   buildExportRunNowCommand,
+  buildPlanSuiteRunNowCommand,
   extractAdoptedValueSuites,
-  PLAN_SUITE_CLI_COMMAND,
   resolveValueSuiteBuilderLinks,
 } from '@/lib/value-suite-builder';
 import { ValueSuiteBuilderPanel } from './ValueSuiteBuilderPanel';
+
+const JOBS_YML_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../../evals/resources/jobs.yml');
+
+function parseJobsYmlParameterNames(yml: string): Record<string, Set<string>> {
+  const byJob: Record<string, Set<string>> = {};
+  let currentJob: string | null = null;
+  let inParams = false;
+  for (const line of yml.split(/\r?\n/)) {
+    const jobMatch = /^ {4}([a-z][a-z0-9_]*):\s*$/.exec(line);
+    if (jobMatch) {
+      currentJob = jobMatch[1];
+      byJob[currentJob] = new Set();
+      inParams = false;
+      continue;
+    }
+    if (!currentJob) continue;
+    if (/^ {6}parameters:\s*$/.test(line)) {
+      inParams = true;
+      continue;
+    }
+    if (/^ {6}[a-z][a-z0-9_]*:/.test(line)) {
+      inParams = false;
+      continue;
+    }
+    if (inParams) {
+      const paramMatch = /^ {8}-\s+name:\s+([a-z0-9_]+)\s*$/.exec(line);
+      if (paramMatch) {
+        byJob[currentJob].add(paramMatch[1]);
+      }
+    }
+  }
+  return byJob;
+}
+
+function parseRunNowCommand(command: string): { job_id: number | string; job_parameters: Record<string, string> } {
+  const m = /^databricks jobs run-now --json '([\s\S]+)'$/.exec(command);
+  if (!m) throw new Error(`Expected databricks jobs run-now --json '...' command, got: ${command}`);
+  return JSON.parse(m[1]) as { job_id: number | string; job_parameters: Record<string, string> };
+}
 
 function ok<T>(data: T[]) {
   return { data, loading: false, warming: false, refreshing: false, asOf: null, error: null };
@@ -96,6 +138,7 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
         branch: 'main',
         originUrl: null,
         ids: {
+          'jobs.cap_plan_suite': '700',
           'jobs.cap_session_review': '701',
           'experiments.cap_evals': '808',
           'jobs.cap_benchmark_generate': '702',
@@ -169,24 +212,29 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_sample_draws_latest')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('value_sample_review_status')).toBe(true);
 
-    // Step 1: Plan N (E7 runbook §4 exact CLI string + A3 seeded random sample wording)
+    // Step 1: Plan N (cap-plan-suite Job link + run-now JSON with target_gain + A3 seeded random sample wording)
     expect(html).toContain('1. Plan N');
-    expect(PLAN_SUITE_CLI_COMMAND).toBe(
-      'PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain 0.05 --margin 0.10 --power 0.80 --k 5'
+    expect(html).toContain('href="https://example.databricks.com/jobs/700"');
+    expect(buildPlanSuiteRunNowCommand('700')).toBe(
+      `databricks jobs run-now --json '{"job_id": 700, "job_parameters": {"pool": "WL93", "target_gain": "0.10", "margin": "0.10", "margin_rationale": "<why>", "power": "0.80", "k": "5", "sample_seed": "<seed>", "frame_start": "<start_utc>", "frame_end": "<end_utc>"}}'`
     );
-    expect(html).toContain(
-      'PYTHONPATH=evals/harbor python3 -m cap_harbor.plan_suite --job decide --target-gain 0.05 --margin 0.10 --power 0.80 --k 5'
-    );
+    expect(html).toContain('&quot;job_id&quot;: 700');
+    expect(html).toContain('&quot;target_gain&quot;: &quot;0.10&quot;');
+    expect(html).toContain('&quot;frame_start&quot;: &quot;&lt;start_utc&gt;&quot;');
+    expect(html).toContain('&quot;frame_end&quot;: &quot;&lt;end_utc&gt;&quot;');
     expect(html).toContain('seeded random sample');
     expect(html).toContain('then filtered to offline-testable sessions with a proved task');
     expect(html.toLowerCase()).not.toContain('uniform random sample');
     expect(html).toContain('kit-admin');
 
-    // Step 2: Draw (Job link + run-now JSON + status + draw_count > 1 warning)
+    // Step 2: Draw (Job link + run-now JSON with explicit UTC start/end and no hours + status + draw_count > 1 warning)
     expect(html).toContain('2. Draw');
     expect(html).toContain('href="https://example.databricks.com/jobs/701"');
     expect(html).toContain('&quot;job_id&quot;: 701');
     expect(html).toContain('&quot;mode&quot;: &quot;value_sample&quot;');
+    expect(html).toContain('&quot;start&quot;: &quot;&lt;start_utc&gt;&quot;');
+    expect(html).toContain('&quot;end&quot;: &quot;&lt;end_utc&gt;&quot;');
+    expect(html).not.toContain('&quot;hours&quot;');
     expect(html).toContain('prod-value-q4');
     expect(html).toContain('seed-99');
     expect(html).toContain('30/30 sampled (120 eligible)');
@@ -203,23 +251,24 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     expect(html).toContain('12 unlabelled');
     expect(html).toContain('14 offline-testable (of 30 drawn)');
 
-    // Step 4: Export (4a real cap-session-review mode=value_export command + Job link) + Generate (4b Job link + /benchmarks)
+    // Step 4: Export (4a real cap-session-review mode=value_export command with value_seed + Job link) + Generate (4b Job link + /benchmarks)
     expect(html).toContain('4. Export + generate + prove + scan');
     expect(html).not.toContain('Coming in this release');
     expect(html).toContain('data-testid="e7-step-4a-export"');
     expect(buildExportRunNowCommand('701')).toBe(
-      `databricks jobs run-now --json '{"job_id": 701, "job_parameters": {"mode": "value_export", "suite_name": "<name>", "target_n": "<n>"}}'`
+      `databricks jobs run-now --json '{"job_id": 701, "job_parameters": {"mode": "value_export", "suite_name": "<name>", "value_seed": "<seed>", "target_n": "<n>"}}'`
     );
     expect(html).toContain('&quot;mode&quot;: &quot;value_export&quot;');
+    expect(html).toContain('&quot;value_seed&quot;: &quot;&lt;seed&gt;&quot;');
     expect(html).toContain('&quot;target_n&quot;: &quot;&lt;n&gt;&quot;');
     expect(html).toContain('href="https://example.databricks.com/jobs/702"');
     expect(html).toContain('href="/benchmarks"');
 
-    // Step 5: Adopt (verified §4 adopt command with full param set + /changes + /change-sets + adopted value suites)
+    // Step 5: Adopt (verified §4 adopt command with value_export_path/value_plan_path/overwrite_task + /changes + /change-sets + adopted value suites)
     expect(html).toContain('5. Adopt');
     expect(html).toContain('href="https://example.databricks.com/jobs/703"');
     expect(buildAdoptCommandHint('703')).toBe(
-      `databricks jobs run-now --json '{"job_id": 703, "job_parameters": {"action": "adopt", "change_id": "<change_id>", "base_release": "<base_release>", "installed_digest": "<installed_digest>", "primary_example_id": "<example_id>", "gen_id": "<gen_id>", "task_repo": "<task_repo>", "task_slug": "<slug>", "suite_name": "<name>", "work_type": "<work_type>", "margin": "<m>", "note": "<note>"}}'`
+      `databricks jobs run-now --json '{"job_id": 703, "job_parameters": {"action": "adopt", "change_id": "<change_id>", "base_release": "<base_release>", "installed_digest": "<installed_digest>", "primary_example_id": "<example_id>", "gen_id": "<gen_id>", "task_repo": "<task_repo>", "task_slug": "<slug>", "suite_name": "<name>", "work_type": "<work_type>", "margin": "<m>", "value_export_path": "<ranked_manifest_path>", "value_plan_path": "<value_plan_path>", "overwrite_task": "true", "note": "<note>"}}'`
     );
     expect(html).toContain('&quot;action&quot;: &quot;adopt&quot;');
     expect(html).toContain('&quot;change_id&quot;: &quot;&lt;change_id&gt;&quot;');
@@ -229,6 +278,9 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     expect(html).toContain('&quot;gen_id&quot;: &quot;&lt;gen_id&gt;&quot;');
     expect(html).toContain('&quot;task_repo&quot;: &quot;&lt;task_repo&gt;&quot;');
     expect(html).toContain('&quot;work_type&quot;: &quot;&lt;work_type&gt;&quot;');
+    expect(html).toContain('&quot;value_export_path&quot;: &quot;&lt;ranked_manifest_path&gt;&quot;');
+    expect(html).toContain('&quot;value_plan_path&quot;: &quot;&lt;value_plan_path&gt;&quot;');
+    expect(html).toContain('&quot;overwrite_task&quot;: &quot;true&quot;');
     expect(html).toContain('&quot;note&quot;: &quot;&lt;note&gt;&quot;');
     expect(html).not.toContain('adopt_benchmark');
     expect(html).toContain('href="/changes"');
@@ -279,6 +331,7 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     expect(html).toContain('not readable by you');
     // Fallback URLs and <job_id> placeholders when bundle IDs are absent
     expect(html).toContain('href="https://example.databricks.com/jobs"');
+    expect(buildPlanSuiteRunNowCommand(null)).toContain('"<job_id>"');
     expect(buildDrawRunNowCommand(null)).toContain('"<job_id>"');
     expect(buildExportRunNowCommand(null)).toContain('"<job_id>"');
     expect(buildAdoptCommandHint(null)).toContain('"<job_id>"');
@@ -307,6 +360,7 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
 
   it('pure helpers resolve links and deduplicate adopted value suites deterministically', () => {
     const links = resolveValueSuiteBuilderLinks({ workspaceUrl: 'https://ws.example.com/' }, []);
+    expect(links.planSuiteJobUrl).toBe('https://ws.example.com/jobs');
     expect(links.sessionReviewJobUrl).toBe('https://ws.example.com/jobs');
     expect(links.evalExperimentUrl).toBe('https://ws.example.com/ml/experiments');
 
@@ -345,5 +399,97 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
         sampleSeed: '22',
       },
     ]);
+  });
+
+  it('contract: every emitted run-now command matches the declared Job parameters in bundles/evals/resources/jobs.yml', () => {
+    const yml = readFileSync(JOBS_YML_PATH, 'utf8');
+    const declared = parseJobsYmlParameterNames(yml);
+
+    expect(declared.cap_plan_suite?.size).toBeGreaterThan(0);
+    expect(declared.cap_session_review?.size).toBeGreaterThan(0);
+    expect(declared.cap_draft_change?.size).toBeGreaterThan(0);
+
+    const cases: Array<{
+      label: string;
+      jobKey: 'cap_plan_suite' | 'cap_session_review' | 'cap_draft_change';
+      command: string;
+      requiredParams: string[];
+      forbiddenParams?: string[];
+    }> = [
+      {
+        label: 'Step 1 (cap-plan-suite)',
+        jobKey: 'cap_plan_suite',
+        command: buildPlanSuiteRunNowCommand('700'),
+        requiredParams: [
+          'pool',
+          'target_gain',
+          'margin',
+          'margin_rationale',
+          'power',
+          'k',
+          'sample_seed',
+          'frame_start',
+          'frame_end',
+        ],
+      },
+      {
+        label: 'Step 2 (cap-session-review value_sample)',
+        jobKey: 'cap_session_review',
+        command: buildDrawRunNowCommand('701'),
+        requiredParams: [
+          'mode',
+          'value_sample_size',
+          'suite_name',
+          'value_seed',
+          'pre_registration_digest',
+          'start',
+          'end',
+        ],
+        forbiddenParams: ['hours'],
+      },
+      {
+        label: 'Step 4a (cap-session-review value_export)',
+        jobKey: 'cap_session_review',
+        command: buildExportRunNowCommand('701'),
+        requiredParams: ['mode', 'suite_name', 'value_seed', 'target_n'],
+      },
+      {
+        label: 'Step 5 (cap-draft-change adopt)',
+        jobKey: 'cap_draft_change',
+        command: buildAdoptCommandHint('703'),
+        requiredParams: [
+          'action',
+          'change_id',
+          'base_release',
+          'installed_digest',
+          'primary_example_id',
+          'gen_id',
+          'task_repo',
+          'task_slug',
+          'suite_name',
+          'work_type',
+          'margin',
+          'value_export_path',
+          'value_plan_path',
+          'overwrite_task',
+          'note',
+        ],
+      },
+    ];
+
+    for (const c of cases) {
+      const parsed = parseRunNowCommand(c.command);
+      expect(typeof parsed.job_id, c.label).toBe('number');
+      const allowed = declared[c.jobKey];
+      const emittedKeys = Object.keys(parsed.job_parameters);
+      const unknown = emittedKeys.filter((k) => !allowed.has(k));
+      expect(unknown, `${c.label} emitted parameters not declared in jobs.yml (${c.jobKey})`).toEqual([]);
+      for (const req of c.requiredParams) {
+        expect(emittedKeys, `${c.label} missing required parameter ${req}`).toContain(req);
+      }
+      for (const forbid of c.forbiddenParams ?? []) {
+        expect(emittedKeys, `${c.label} must not emit forbidden parameter ${forbid}`).not.toContain(forbid);
+      }
+    }
   });
 });

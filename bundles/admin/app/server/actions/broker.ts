@@ -752,7 +752,8 @@ export function buildJobParameters(params: LaunchEvalRunInput): Record<string, s
     return base;
   }
 
-  // cap_harbor_codex has NO `arms` parameter in bundles/evals/resources/jobs.yml.
+  // bundles/evals/resources/jobs.yml declares `arms` on cap_harbor_codex via *gate_params,
+  // but broker.ts refuses multi-arm Codex launches above until Codex multi-arm support lands.
   if (params.reasoning_effort !== undefined) {
     base.reasoning_effort = params.reasoning_effort;
   }
