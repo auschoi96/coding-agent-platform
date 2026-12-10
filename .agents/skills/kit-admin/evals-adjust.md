@@ -125,7 +125,7 @@ missing from the candidate or the baseline has only the fields it could compute.
    - `broken` and `worse` (`regression`) stop a rollout.
    - `safe` lets it go on; `improvement` is Safe and Better.
    - `inconclusive` and `no_breakage` (both `no_detectable_change`) aren't a pass: quality wasn't shown. With no `margin` in the suite's profile, Safe can't be reached; say so.
-   - `no_baseline` means there was nothing to compare (a new suite or slot); `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again. The gate is advisory.
+   - `no_baseline` means there was nothing to compare (a new suite or slot); `incomplete` means it measured too little to judge (under 80% of the planned trials valid, nothing shared with its baseline, or a named baseline that is incomplete or has a confirmed or uncleared hack): read why and run or repair it again. The gate is advisory.
 2. **What it could see:** the MDE. "No detectable change" with an MDE of 17 points means a drop smaller than that could still be there.
 3. **What changed:** for a candidate arm (`labels['comparison']` set, `labels['arm']` not `current`), the baseline is its own run's
    first arm: the same suite, harness, effort and Harbor version, the same night. It differs in what the arm changes (model, skills, MCP
