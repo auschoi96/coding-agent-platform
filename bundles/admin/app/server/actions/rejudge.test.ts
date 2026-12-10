@@ -329,9 +329,10 @@ describe('rejudge pure helpers', () => {
     expect(second.rerun_tasks).toEqual(['gate']);
     expect(second.latest_repair_id).toBe(269745197553625);
     expect(second.job_parameters.attempts).toBe('8');
+    expect(() => buildRepairJobParameters([{ name: 'bad', value: { nested: true } }])).toThrow(/non-scalar value/i);
   });
 
-  it('verifyKitEvalJobForRun accepts all 3 kit eval jobs and refuses non-kit or wrong run_as jobs', () => {
+  it('verifyKitEvalJobForRun accepts all 3 kit eval jobs and refuses non-kit, wrong run_as, or missing tasks', () => {
     for (const name of ['cap-harbor-regression', 'cap-harbor-codex', 'cap-harbor-terminus']) {
       expect(
         verifyKitEvalJobForRun(
@@ -359,6 +360,13 @@ describe('rejudge pure helpers', () => {
         EVAL_APP_ID
       )
     ).toThrow(/kit eval service principal/i);
+    expect(() =>
+      verifyKitEvalJobForRun(
+        { job_id: 999, settings: { name: 'cap-harbor-regression', run_as: { service_principal_name: EVAL_APP_ID } } },
+        '999',
+        EVAL_APP_ID
+      )
+    ).toThrow(/no gate task/i);
   });
 });
 
@@ -587,6 +595,12 @@ describe('POST /api/cc/actions/rejudge & GET /api/cc/actions/rejudge/:runId/stat
     expect(s2.body.done).toBe(true);
     expect(s2.body.succeeded).toBe(true);
     expect(s2.body.result_state).toBe('SUCCESS');
+
+    const badRepairId = await pendingHarness.request(
+      'GET',
+      '/api/cc/actions/rejudge/338473953304692/status?repair_id=not-a-number'
+    );
+    expect(badRepairId.status).toBe(400);
 
     const denied = makeHarness({ isApprover: false });
     const s3 = await denied.request('GET', '/api/cc/actions/rejudge/338473953304692/status');

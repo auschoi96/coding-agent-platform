@@ -79,10 +79,14 @@ export function isActiveLifeCycleState(state: string | null | undefined): boolea
  * task always receives the exact parameters the run ran with (never silently resetting to current
  * Job defaults). Refuses if `job_parameters` is missing or empty.
  */
-function stringifyJobParam(v: unknown): string {
+function stringifyJobParam(v: unknown, name: string): string {
   if (typeof v === 'string') return v;
   if (typeof v === 'number' || typeof v === 'boolean') return String(v);
-  return JSON.stringify(v);
+  throw new ActionRefused(
+    `Run job_parameter ${JSON.stringify(name)} has non-scalar value; refusing to repair.`,
+    502,
+    'Inspect the Job run parameters in Databricks Workflows and retry.'
+  );
 }
 
 export function buildRepairJobParameters(jobParametersRaw: unknown): Record<string, string> {
@@ -99,9 +103,9 @@ export function buildRepairJobParameters(jobParametersRaw: unknown): Record<stri
     const name = typeof item.name === 'string' ? item.name.trim() : '';
     if (!name) continue;
     if (item.value !== undefined && item.value !== null) {
-      params[name] = stringifyJobParam(item.value);
+      params[name] = stringifyJobParam(item.value, name);
     } else if (item.default !== undefined && item.default !== null) {
-      params[name] = stringifyJobParam(item.default);
+      params[name] = stringifyJobParam(item.default, name);
     }
   }
   if (Object.keys(params).length === 0) {
@@ -201,7 +205,7 @@ export function verifyKitEvalJobForRun(jobObj: unknown, jobId: string, evalAppId
     );
   }
   const tasks = Array.isArray(jobObj.settings.tasks) ? jobObj.settings.tasks : null;
-  if (tasks && !tasks.some((t) => isObj(t) && t.task_key === 'gate')) {
+  if (!tasks || !tasks.some((t) => isObj(t) && t.task_key === 'gate')) {
     throw new ActionRefused(
       `Job ${jobId} (${actualName}) has no gate task; refusing to re-judge.`,
       409,
@@ -402,7 +406,17 @@ export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
 
     const { runObj, jobName } = await fetchVerifiedKitEvalRun(databricksRunId);
     const runPageUrl = strOrNull(runObj.run_page_url);
-    const requestedRepairId = repairIdRaw ? safePositiveIntOrNull(repairIdRaw) : null;
+    let requestedRepairId: number | null = null;
+    if (repairIdRaw !== undefined && repairIdRaw !== null && repairIdRaw.trim() !== '') {
+      requestedRepairId = safePositiveIntOrNull(repairIdRaw);
+      if (requestedRepairId === null) {
+        throw new ActionRefused(
+          `Invalid repair_id ${JSON.stringify(repairIdRaw)} for re-judge status.`,
+          400,
+          'Provide a positive integer repair_id or omit the parameter.'
+        );
+      }
+    }
 
     // When a specific repair_id is tracked, read that exact repair_history entry so polling
     // right after `runs/repair` never mistakes an earlier finished `gate` attempt for completion.
