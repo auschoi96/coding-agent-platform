@@ -1425,8 +1425,8 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });
 
-  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.10 §1c (44 card.* keys, zero bare reads)', () => {
-    // Canonical 44-key list: design-E8.md v3.10 §1c (v3.9's 43 keys + card.fallback). The only
+  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.10 §1c + cost & layer-2 provenance (52 card.* keys, zero bare reads)', () => {
+    // Canonical 52-key list: design-E8.md v3.10 §1c (44 keys) + 5 cost provenance + 3 layer-2 labels. The only
     // non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
     const DESIGN_E8_V32_CARD_LABEL_KEYS = [
       'card.arm',

@@ -331,7 +331,7 @@ def test_e8_v3_launch_labels_flow_through_gate_jobs_and_on_change():
 
 
 def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
-    """Design-E8 v3.10 §1c: gate.CARD_LABEL_KEYS equals the exact 44-key list AND every card.* key emitted in gate.py."""
+    """Design-E8 v3.10 §1c + cost provenance: gate.CARD_LABEL_KEYS equals the exact 48-key list AND every card.* key emitted in gate.py."""
     import re
     from pathlib import Path
 
@@ -344,6 +344,10 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.broken",
         "card.broken_kinds",
         "card.comparison",
+        "card.cost_basis",
+        "card.cost_left_out",
+        "card.cost_left_out_reason",
+        "card.cost_priced",
         "card.costs_more",
         "card.cross_time_caveat",
         "card.faithfulness",
@@ -365,6 +369,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.plan_check",
         "card.planned_power",
         "card.pre_registered_claim",
+        "card.price_list_version",
         "card.process",
         "card.review_provenance",
         "card.sample_draws",
@@ -372,6 +377,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.segment",
         "card.signflip_p",
         "card.suite_role",
+        "card.task_movement",
         "card.tested",
         "card.tie_kind",
         "card.tie_margin_points",
@@ -379,12 +385,14 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.tie_n_min",
         "card.tie_score",
         "card.tie_task",
+        "card.tool_calls_per_trial",
+        "card.total_tokens_per_trial",
         "card.unfiled_change",
         "card.verdict",
         "card.worse",
     })
     assert gate.CARD_LABEL_KEYS == expected_v32
-    assert len(gate.CARD_LABEL_KEYS) == 44
+    assert len(gate.CARD_LABEL_KEYS) == 52
 
     # Verify structured_card_labels emits card.incomplete_kinds on every incomplete cause.
     c_nobase = gate.ladder(gaps=[], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.1)
