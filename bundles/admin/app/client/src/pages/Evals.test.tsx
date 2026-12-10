@@ -1543,8 +1543,10 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(html).toContain('data-testid="latest-gate-attempts-explainer"');
     expect(html).toContain('Why this many attempts');
     expect(html).toContain('10 tasks × 4 attempts = 40 per arm');
-    expect(html).toContain('±17.5 pts (at 80% base pass rate)');
+    expect(html).toContain('Measured 95% interval:');
+    expect(html).toContain('-9.0 to +13.0 pts (±11.0 pts)');
     expect(html).toContain('16.2 pts (measured MDE)');
+    expect(html).not.toContain('data-testid="latest-gate-attempts-explainer-planning-note"');
     expect(html).toContain('Hygiene floor met (40 ≥ 36 per arm)');
     expect(html).toContain('MDE caveat: 4 of 10 tasks sat at 0/k or k/k on both arms (6 of 10 informative)');
     expect(html).toContain('Adding tasks narrows the range faster than adding attempts.');

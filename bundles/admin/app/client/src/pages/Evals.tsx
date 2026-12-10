@@ -1224,6 +1224,8 @@ export function EvalsPage() {
                     tasks: latest.tasks,
                     validTrials: latest.valid_trials,
                     basePassRate: latest.baseline_pass_at_1 ?? latest.pass_at_1,
+                    measuredCiLow: latest.ci_low,
+                    measuredCiHigh: latest.ci_high,
                     measuredMde: latest.mde,
                     margin:
                       latest.card_margin && latest.card_margin !== 'none' && Number.isFinite(Number(latest.card_margin))

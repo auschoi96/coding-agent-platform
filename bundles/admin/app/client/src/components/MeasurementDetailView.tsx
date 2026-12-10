@@ -658,6 +658,8 @@ export function MeasurementDetailView({
             tasks: row.tasks,
             validTrials: row.valid_trials,
             basePassRate: row.baseline_pass_at_1 ?? row.pass_at_1,
+            measuredCiLow: ciLow,
+            measuredCiHigh: ciHigh,
             measuredMde: row.mde,
             margin,
             cardInformativeTasks: row.card_informative_tasks,

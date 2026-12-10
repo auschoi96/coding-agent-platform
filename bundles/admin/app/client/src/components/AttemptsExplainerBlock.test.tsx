@@ -30,10 +30,11 @@ import { MeasurementDetailView, type MeasurementDetailRow } from './MeasurementD
 import { MeasurementGroupCard } from './MeasurementGroupCard';
 import { ValueHeadlineCard } from './ValueHeadlineCard';
 import { buildValueHeadlineModel } from '@/lib/value-headline';
+import { PLANNING_ESTIMATE_NOTE } from '../../../shared/attempts-explainer';
 import { combineGroupVerdicts } from '../../../shared/measurement-group';
 
 describe('AttemptsExplainerBlock', () => {
-  it('renders tasks × attempts, expected ±range, smallest confirmable lift, hygiene floor, and tasks-vs-attempts takeaway', () => {
+  it('MUST-1: labels pre-run planning ±range and smallest confirmable lift with the verbatim approximation note', () => {
     const html = renderToStaticMarkup(
       <AttemptsExplainerBlock
         input={{
@@ -45,15 +46,19 @@ describe('AttemptsExplainerBlock', () => {
     );
     expect(html).toContain('Why this many attempts');
     expect(html).toContain('10 tasks × 4 attempts = 40 per arm');
+    expect(html).toContain('Expected ±range (planning estimate):');
     expect(html).toContain('±17.5 pts (at 80% base pass rate)');
+    expect(html).toContain('Smallest lift it can confirm (planning estimate):');
     expect(html).toContain('25.1 pts (80% power)');
+    expect(html).toContain(`data-testid="attempts-explainer-block-planning-note"`);
+    expect(html).toContain(PLANNING_ESTIMATE_NOTE);
     expect(html).toContain('Hygiene floor met (40 ≥ 36 per arm)');
     expect(html).toContain('data-hygiene-met="true"');
     expect(html).toContain('Adding tasks narrows the range faster than adding attempts.');
     expect(html).not.toContain('MDE caveat:');
   });
 
-  it('flags suites below the 36-trial hygiene floor and renders the Q-4 MDE caveat when > 30% of tasks saturate', () => {
+  it('MUST-2(b): keeps planning ±range separated and labelled when measured MDE is present without CI, and flags below-hygiene + Q-4 MDE caveat', () => {
     const html = renderToStaticMarkup(
       <AttemptsExplainerBlock
         input={{
@@ -68,10 +73,13 @@ describe('AttemptsExplainerBlock', () => {
     expect(html).toContain('data-hygiene-met="false"');
     expect(html).toContain('Below hygiene floor (24 &lt; 36 per arm');
     expect(html).toContain('19.0 pts (measured MDE)');
+    expect(html).toContain('data-testid="attempts-explainer-block-planning-separate"');
+    expect(html).toContain('Planning ±range (separate from measured MDE):');
+    expect(html).toContain(PLANNING_ESTIMATE_NOTE);
     expect(html).toContain('MDE caveat: 3 of 6 tasks sat at 0/k or k/k on both arms (3 of 6 informative)');
   });
 
-  it('handles boundary pass rates without printing ±0.0 pts and hides measured MDE when suppressed', () => {
+  it('MUST-2(a): emits NEITHER range NOR confirmable lift when suppressMeasuredEffect is true (no approximate fallthrough), and handles boundary rates honestly', () => {
     const boundaryHtml = renderToStaticMarkup(
       <AttemptsExplainerBlock
         input={{
@@ -90,18 +98,26 @@ describe('AttemptsExplainerBlock', () => {
           tasks: 10,
           validTrials: 40,
           basePassRate: 0.8,
+          measuredCiLow: -0.05,
+          measuredCiHigh: 0.15,
           measuredMde: 0.111,
           suppressMeasuredEffect: true,
         }}
       />
     );
+    expect(suppressedHtml).toContain('data-suppressed="true"');
+    expect(suppressedHtml).toContain('data-testid="attempts-explainer-block-suppressed"');
+    expect(suppressedHtml).not.toContain('data-testid="attempts-explainer-block-range"');
+    expect(suppressedHtml).not.toContain('data-testid="attempts-explainer-block-mde"');
     expect(suppressedHtml).not.toContain('11.1 pts');
-    expect(suppressedHtml).toContain('25.1 pts (80% power)');
+    expect(suppressedHtml).not.toContain('17.5 pts');
+    expect(suppressedHtml).not.toContain('25.1 pts');
+    expect(suppressedHtml).not.toContain('±');
 
     expect(renderToStaticMarkup(<AttemptsExplainerBlock input={{ tasks: null, attempts: null }} />)).toBe('');
   });
 
-  it('renders on MeasurementDetailView, MeasurementGroupCard, and ValueHeadlineCard gate surfaces', () => {
+  it('MUST-2(b) & SHOULD: renders measured 95% interval (not planning ±range) on post-run gate cards and wires replay suppression + reasons into ValueHeadlineCard', () => {
     const detailRow: MeasurementDetailRow = {
       run_id: 'job-9001',
       harness: 'claude-code',
@@ -144,7 +160,10 @@ describe('AttemptsExplainerBlock', () => {
     );
     expect(detailHtml).toContain('data-testid="measurement-detail-attempts-explainer"');
     expect(detailHtml).toContain('12 tasks × 4 attempts = 48 per arm');
+    expect(detailHtml).toContain('Measured 95% interval:');
+    expect(detailHtml).toContain('-8.0 to +14.0 pts (±11.0 pts)');
     expect(detailHtml).toContain('14.5 pts (measured MDE)');
+    expect(detailHtml).not.toContain('data-testid="measurement-detail-attempts-explainer-planning-note"');
     expect(detailHtml).toContain('MDE caveat: 5 of 12 tasks sat at 0/k or k/k on both arms (7 of 12 informative)');
     expect(detailHtml).toContain('Adding tasks narrows the range faster than adding attempts.');
 
@@ -198,8 +217,10 @@ describe('AttemptsExplainerBlock', () => {
     );
     expect(groupHtml).toContain('data-testid="measurement-group-value-attempts-explainer"');
     expect(groupHtml).toContain('12 tasks × 4 attempts = 48 per arm');
+    expect(groupHtml).toContain('+3.0 to +21.0 pts (±9.0 pts)');
     expect(groupHtml).toContain('12.5 pts (measured MDE)');
 
+    // ValueHeadlineCard ready card: uses measured CI + measured MDE, and supports reasons fallback for MDE caveat.
     const headlineModel = buildValueHeadlineModel({
       gateRows: [
         {
@@ -207,6 +228,9 @@ describe('AttemptsExplainerBlock', () => {
           suite_slug: 'team-work',
           run_id: 'job-9001',
           verdict: 'improvement',
+          reasons: [
+            'MDE caveat: 5 of 10 tasks sat at 0/k or k/k on both arms (5 of 10 informative); MDE and interval coverage may be misleading',
+          ],
           pass_at_1: 0.85,
           baseline_pass_at_1: 0.72,
           delta: 0.13,
@@ -224,7 +248,7 @@ describe('AttemptsExplainerBlock', () => {
           card_better: 'true',
           card_costs_more: null,
           card_margin: '0.10',
-          card_informative_tasks: '8 of 10',
+          card_informative_tasks: null,
           p50_sec: 45,
           trial_count: 50,
         },
@@ -239,6 +263,54 @@ describe('AttemptsExplainerBlock', () => {
     );
     expect(headlineHtml).toContain('data-testid="value-headline-attempts-explainer-team-work"');
     expect(headlineHtml).toContain('10 tasks × 5 attempts = 50 per arm');
+    expect(headlineHtml).toContain('+4.0 to +22.0 pts (±9.0 pts)');
     expect(headlineHtml).toContain('11.8 pts (measured MDE)');
+    expect(headlineHtml).toContain('MDE caveat: 5 of 10 tasks sat at 0/k or k/k on both arms');
+
+    // SHOULD: ValueHeadlineCard wires card_mcp_replay & card_incomplete_kinds -> suppresses effect figures completely!
+    const replaySuppressedModel = buildValueHeadlineModel({
+      gateRows: [
+        {
+          suite: 'envs/prod/suites/team-work.yaml',
+          suite_slug: 'team-work',
+          run_id: 'job-9002',
+          verdict: 'improvement',
+          reasons: [],
+          pass_at_1: 0.85,
+          baseline_pass_at_1: 0.72,
+          delta: 0.13,
+          ci_low: 0.04,
+          ci_high: 0.22,
+          mde: 0.118,
+          est_list_cost_per_success: 1.5,
+          gated_at: '2026-12-09T12:00:00Z',
+          valid_trials: 50,
+          tasks: 10,
+          suite_role: 'value',
+          launch_mode: 'measure_first',
+          sample_seed: 'seed-9002',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: null,
+          card_margin: '0.10',
+          card_mcp_replay: 'status=cassette_expired;rule=v1;source=gateway_span',
+          card_incomplete_kinds: 'mcp_cassette_expired',
+          p50_sec: 45,
+          trial_count: 50,
+        },
+      ],
+      workTypeChipsBySlug: new Map([['team-work', ['feature work']]]),
+      linkedChangeByRunId: new Map(),
+    });
+    const replaySuppressedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValueHeadlineCard model={replaySuppressedModel} loading={false} />
+      </MemoryRouter>
+    );
+    expect(replaySuppressedHtml).toContain('data-testid="value-headline-attempts-explainer-team-work"');
+    expect(replaySuppressedHtml).toContain('data-suppressed="true"');
+    expect(replaySuppressedHtml).not.toContain('11.8 pts');
+    expect(replaySuppressedHtml).not.toContain('data-testid="value-headline-attempts-explainer-team-work-range"');
+    expect(replaySuppressedHtml).not.toContain('data-testid="value-headline-attempts-explainer-team-work-mde"');
   });
 });

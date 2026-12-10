@@ -201,7 +201,7 @@ export const QUERY_ARRAY_COLUMNS: Record<CoercibleQueryKey, readonly string[]> =
   value_suite_builder_presence: [],
   value_table_presence: [],
   value_work_type_chips: ['work_types'],
-  value_work_types: [],
+  value_work_types: ['reasons'],
 };
 
 /**

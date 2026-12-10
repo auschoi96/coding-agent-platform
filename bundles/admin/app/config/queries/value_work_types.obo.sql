@@ -15,6 +15,7 @@ WITH gate_runs AS (
     reasoning_effort,
     variant,
     verdict,
+    reasons,
     pass_at_1,
     baseline_pass_at_1,
     delta,
@@ -40,6 +41,8 @@ WITH gate_runs AS (
     try_element_at(labels, 'card.costs_more') AS card_costs_more,
     try_element_at(labels, 'card.faithfulness') AS card_faithfulness,
     try_element_at(labels, 'card.informative_tasks') AS card_informative_tasks,
+    try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay,
+    try_element_at(labels, 'card.incomplete_kinds') AS card_incomplete_kinds,
     CASE
       WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted'
       WHEN get_json_object(work_types, '$._weighted.pass_at_1_basis') = 'unweighted' THEN 'unweighted'
@@ -72,6 +75,7 @@ recent_per_suite AS (
     reasoning_effort,
     variant,
     verdict,
+    reasons,
     pass_at_1,
     baseline_pass_at_1,
     delta,
@@ -95,6 +99,8 @@ recent_per_suite AS (
     card_costs_more,
     card_faithfulness,
     card_informative_tasks,
+    card_mcp_replay,
+    card_incomplete_kinds,
     pass_at_1_basis
   FROM gate_runs
   WHERE suite_role = 'value'
@@ -131,6 +137,7 @@ SELECT
   g.reasoning_effort,
   g.variant,
   g.verdict,
+  g.reasons,
   g.pass_at_1,
   g.baseline_pass_at_1,
   g.delta,
@@ -154,6 +161,8 @@ SELECT
   g.card_costs_more,
   g.card_faithfulness,
   g.card_informative_tasks,
+  g.card_mcp_replay,
+  g.card_incomplete_kinds,
   g.pass_at_1_basis,
   l.p50_sec,
   l.p95_sec,

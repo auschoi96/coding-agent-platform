@@ -2118,6 +2118,9 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     expect(explainerBefore.textContent).toContain('Why this many attempts');
     expect(explainerBefore.textContent).toContain('10 tasks × 1 attempt = 10 per arm');
     expect(explainerBefore.textContent).toContain('Below hygiene floor (10 < 36 per arm');
+    expect(explainerBefore.textContent).toContain(
+      'planning estimate (normal approximation; assumes independent attempts at the base pass rate; ignores task differences)'
+    );
     expect(explainerBefore.textContent).toContain('Adding tasks narrows the range faster than adding attempts.');
 
     // Raising attempts from 1 to 4 brings 10 × 4 = 40 >= 36 -> hygiene floor met.

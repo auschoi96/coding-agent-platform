@@ -512,9 +512,13 @@ export function ValueHeadlineCard({
                         tasks: primary.tasks,
                         validTrials: primary.validTrials,
                         basePassRate: primary.basePassRate,
+                        measuredCiLow: primary.measuredCiLow,
+                        measuredCiHigh: primary.measuredCiHigh,
                         measuredMde: primary.measuredMde,
                         margin: primary.margin,
                         cardInformativeTasks: primary.cardInformativeTasks,
+                        reasons: primary.reasons,
+                        suppressMeasuredEffect: primary.suppressMeasuredEffect,
                       }}
                     />
                     <div>

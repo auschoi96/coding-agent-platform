@@ -10,6 +10,7 @@ import {
   GATE_Z_95,
   HYGIENE_FLOOR_TRIALS,
   MDE_CAVEAT_SATURATED_SHARE,
+  PLANNING_ESTIMATE_NOTE,
   TASKS_BEAT_ATTEMPTS_NOTE,
 } from './attempts-explainer';
 import { canonicalCostPreviewPayload, previewCost, type HistoryRow, type PriceEntry } from './cost-preview';
@@ -17,7 +18,7 @@ import { canonicalCostPreviewPayload, previewCost, type HistoryRow, type PriceEn
 const REPO_ROOT = path.resolve(import.meta.dirname, '../../../..');
 
 describe('attempts-explainer math & hygiene floor', () => {
-  it('computes tasks × attempts, expected ±range, smallest confirmable lift, and hygiene floor from observed base pass rate', () => {
+  it('computes tasks × attempts, planning ±range, smallest confirmable lift, hygiene floor, and explicit planning-estimate note', () => {
     // 10 tasks × 4 attempts = 40 per arm at p = 0.80:
     // SE = sqrt(2 * 0.8 * 0.2 / 40) = sqrt(0.008) = 0.0894427...
     // ±range = 1.959964 * SE * 100 = 17.53 -> 17.5 pts
@@ -30,12 +31,19 @@ describe('attempts-explainer math & hygiene floor', () => {
     expect(res).not.toBeNull();
     expect(res!.trialsPerArm).toBe(40);
     expect(res!.sizeLabel).toBe('10 tasks × 4 attempts = 40 per arm');
+    expect(res!.suppressed).toBe(false);
     expect(res!.basePassRateSource).toBe('observed');
     expect(res!.basePassRatePct).toBe(80);
+    expect(res!.rangeSource).toBe('normal_approx');
     expect(res!.expectedRangePts).toBe(17.5);
     expect(res!.approxMdePts).toBe(25.1);
     expect(res!.confirmableLiftPts).toBe(25.1);
     expect(res!.confirmableLiftSource).toBe('normal_approx');
+    expect(res!.usesPlanningEstimate).toBe(true);
+    expect(res!.planningEstimateNote).toBe(PLANNING_ESTIMATE_NOTE);
+    expect(res!.planningEstimateNote).toBe(
+      'planning estimate (normal approximation; assumes independent attempts at the base pass rate; ignores task differences)'
+    );
     expect(res!.hygieneFloor).toBe(36);
     expect(res!.meetsHygieneFloor).toBe(true);
     expect(res!.hygieneLabel).toContain('40 ≥ 36');
@@ -75,42 +83,79 @@ describe('attempts-explainer math & hygiene floor', () => {
     expect(wideMargin!.meetsHygieneFloor).toBe(false);
   });
 
-  it('reuses measured MDE on gate cards unless suppressed, and falls back honestly on boundary or missing base pass rate', () => {
-    const withMeasured = computeAttemptsExplainer({
+  it('MUST-2(a) & MUST-2(b): suppresses BOTH range and lift when suppressed, pairs measured CI with measured MDE post-run, and handles boundary/missing rates honestly', () => {
+    // Post-run card with measured CI + measured MDE: uses gate's own CI (never mixes normal ±range with measured MDE).
+    const postRunMeasured = computeAttemptsExplainer({
+      tasks: 12,
+      validTrials: 60,
+      basePassRate: 0.75,
+      measuredCiLow: -0.08,
+      measuredCiHigh: 0.14,
+      measuredMde: 0.142,
+    });
+    expect(postRunMeasured!.sizeLabel).toBe('12 tasks × 5 attempts = 60 per arm');
+    expect(postRunMeasured!.rangeSource).toBe('measured_ci');
+    expect(postRunMeasured!.measuredCiLowPts).toBe(-8.0);
+    expect(postRunMeasured!.measuredCiHighPts).toBe(14.0);
+    expect(postRunMeasured!.measuredHalfWidthPts).toBe(11.0);
+    expect(postRunMeasured!.confirmableLiftPts).toBe(14.2);
+    expect(postRunMeasured!.confirmableLiftSource).toBe('measured_mde');
+    expect(postRunMeasured!.usesPlanningEstimate).toBe(false);
+    expect(postRunMeasured!.planningEstimateNote).toBeNull();
+
+    // Post-run card with measured MDE but missing CI: flags usesPlanningEstimate so UI separates & labels planning range.
+    const measuredMdeNoCi = computeAttemptsExplainer({
       tasks: 12,
       validTrials: 60,
       basePassRate: 0.75,
       measuredMde: 0.142,
     });
-    expect(withMeasured!.sizeLabel).toBe('12 tasks × 5 attempts = 60 per arm');
-    expect(withMeasured!.confirmableLiftPts).toBe(14.2);
-    expect(withMeasured!.confirmableLiftSource).toBe('measured_mde');
+    expect(measuredMdeNoCi!.rangeSource).toBe('normal_approx');
+    expect(measuredMdeNoCi!.confirmableLiftSource).toBe('measured_mde');
+    expect(measuredMdeNoCi!.usesPlanningEstimate).toBe(true);
+    expect(measuredMdeNoCi!.planningEstimateNote).toBe(PLANNING_ESTIMATE_NOTE);
 
-    // Suppressed run (Incomplete / replay-only) must NOT print measured MDE.
+    // MUST-2(a): Suppressed run (Incomplete / replay-only) emits NEITHER range NOR confirmable lift (no fallthrough!).
     const suppressed = computeAttemptsExplainer({
       tasks: 12,
       validTrials: 60,
       basePassRate: 0.75,
+      measuredCiLow: -0.08,
+      measuredCiHigh: 0.14,
       measuredMde: 0.142,
       suppressMeasuredEffect: true,
     });
-    expect(suppressed!.confirmableLiftSource).toBe('normal_approx');
-    expect(suppressed!.confirmableLiftPts).toBe(suppressed!.approxMdePts);
+    expect(suppressed!.suppressed).toBe(true);
+    expect(suppressed!.rangeSource).toBe('suppressed');
+    expect(suppressed!.confirmableLiftSource).toBe('suppressed');
+    expect(suppressed!.expectedRangePts).toBeNull();
+    expect(suppressed!.measuredCiLowPts).toBeNull();
+    expect(suppressed!.measuredCiHighPts).toBeNull();
+    expect(suppressed!.measuredHalfWidthPts).toBeNull();
+    expect(suppressed!.approxMdePts).toBeNull();
+    expect(suppressed!.confirmableLiftPts).toBeNull();
+    expect(suppressed!.usesPlanningEstimate).toBe(false);
+    expect(suppressed!.planningEstimateNote).toBeNull();
 
     // Boundary pass rate (0 or 1) never prints ±0.0 pts.
     const boundary = computeAttemptsExplainer({ tasks: 10, attempts: 4, basePassRate: 1.0 });
     expect(boundary!.basePassRateSource).toBe('boundary');
+    expect(boundary!.rangeSource).toBe('unavailable');
     expect(boundary!.expectedRangePts).toBeNull();
     expect(boundary!.confirmableLiftPts).toBeNull();
     expect(boundary!.confirmableLiftSource).toBe('unavailable');
+    expect(boundary!.usesPlanningEstimate).toBe(false);
 
-    // Missing base pass rate clearly labels worst-case 50% assumption.
+    // Missing base pass rate clearly labels worst-case 50% assumption + planning note.
     // 20 × 5 = 100 at p = 0.5 -> SE = sqrt(0.5/100) = 0.07071 -> ±13.9 pts, MDE 19.8 pts
     const noBase = computeAttemptsExplainer({ tasks: 20, attempts: 5, basePassRate: null });
     expect(noBase!.basePassRateSource).toBe('worst_case_50');
+    expect(noBase!.rangeSource).toBe('worst_case_50');
     expect(noBase!.expectedRangePts).toBe(13.9);
     expect(noBase!.confirmableLiftPts).toBe(19.8);
     expect(noBase!.confirmableLiftSource).toBe('worst_case_50');
+    expect(noBase!.usesPlanningEstimate).toBe(true);
+    expect(noBase!.planningEstimateNote).toBe(PLANNING_ESTIMATE_NOTE);
 
     // Non-integer validTrials / tasks (when some trials were excluded) formats honestly.
     const partial = computeAttemptsExplainer({ tasks: 10, validTrials: 38, basePassRate: 0.6 });

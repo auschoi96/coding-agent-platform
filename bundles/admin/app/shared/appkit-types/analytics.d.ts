@@ -1169,6 +1169,8 @@ declare module "@databricks/appkit-ui/react" {
           variant: string | null;
           /** @sqlType STRING */
           verdict: string;
+          /** @sqlType ARRAY<STRING> */
+          reasons: unknown[] | null;
           /** @sqlType DOUBLE */
           pass_at_1: number;
           /** @sqlType DOUBLE */
@@ -1215,6 +1217,10 @@ declare module "@databricks/appkit-ui/react" {
           card_faithfulness: string | null;
           /** @sqlType STRING */
           card_informative_tasks: string | null;
+          /** @sqlType STRING */
+          card_mcp_replay: string | null;
+          /** @sqlType STRING */
+          card_incomplete_kinds: string | null;
           /** @sqlType STRING */
           pass_at_1_basis: string | null;
           /** @sqlType DOUBLE */

@@ -6,7 +6,22 @@ import {
   type AttemptsExplainerSummary,
 } from '../../../shared/attempts-explainer';
 
-function formatExpectedRangeText(summary: AttemptsExplainerSummary): string {
+function formatSignedPts(v: number): string {
+  const normalized = Math.abs(v) < 0.05 ? 0 : v;
+  const sign = normalized > 0 ? '+' : '';
+  return `${sign}${normalized.toFixed(1)}`;
+}
+
+function formatMeasuredIntervalText(summary: AttemptsExplainerSummary): string {
+  if (summary.measuredCiLowPts === null || summary.measuredCiHighPts === null) return 'unavailable';
+  const bounds = `${formatSignedPts(summary.measuredCiLowPts)} to ${formatSignedPts(summary.measuredCiHighPts)} pts`;
+  if (summary.measuredHalfWidthPts !== null) {
+    return `${bounds} (±${summary.measuredHalfWidthPts.toFixed(1)} pts)`;
+  }
+  return bounds;
+}
+
+function formatPlanningRangeText(summary: AttemptsExplainerSummary): string {
   if (summary.expectedRangePts === null) {
     return summary.basePassRateSource === 'boundary' && summary.basePassRatePct !== null
       ? `unavailable at ${summary.basePassRatePct}% boundary pass rate`
@@ -45,10 +60,19 @@ export function AttemptsExplainerBlock({
   const summary = computeAttemptsExplainer(input);
   if (!summary) return null;
 
+  const hasMeasuredRange = summary.rangeSource === 'measured_ci';
+  const hasMeasuredMde = summary.confirmableLiftSource === 'measured_mde';
+  const hasPlanningRange = summary.rangeSource === 'normal_approx' || summary.rangeSource === 'worst_case_50';
+  const hasPlanningMde =
+    summary.confirmableLiftSource === 'normal_approx' || summary.confirmableLiftSource === 'worst_case_50';
+  // Keep any planning estimate visibly apart from measured gate figures when a post-run row has measured MDE but no CI.
+  const splitMeasuredFromPlanning = !summary.suppressed && hasMeasuredMde && hasPlanningRange;
+
   return (
     <div
       data-testid={testId}
       data-hygiene-met={summary.meetsHygieneFloor ? 'true' : 'false'}
+      data-suppressed={summary.suppressed ? 'true' : 'false'}
       className={cn(
         'min-w-0 rounded-md border border-border/70 bg-muted/20 text-[11px] leading-snug text-muted-foreground',
         compact ? 'px-2.5 py-2 space-y-1' : 'px-3 py-2.5 space-y-1.5',
@@ -81,15 +105,52 @@ export function AttemptsExplainerBlock({
           <strong className="text-foreground">Per arm:</strong>{' '}
           <span className="font-mono text-foreground">{summary.sizeLabel}</span>
         </span>
-        <span data-testid={`${testId}-range`}>
-          <strong className="text-foreground">Expected ±range:</strong>{' '}
-          <span className="font-mono text-foreground">{formatExpectedRangeText(summary)}</span>
-        </span>
-        <span data-testid={`${testId}-mde`}>
-          <strong className="text-foreground">Smallest lift it can confirm:</strong>{' '}
-          <span className="font-mono text-foreground">{formatConfirmableLiftText(summary)}</span>
-        </span>
+
+        {summary.suppressed ? (
+          <span data-testid={`${testId}-suppressed`} className="text-muted-foreground">
+            Effect range and confirmable lift are withheld while this run is suppressed.
+          </span>
+        ) : (
+          <>
+            {hasMeasuredRange && (
+              <span data-testid={`${testId}-range`}>
+                <strong className="text-foreground">Measured 95% interval:</strong>{' '}
+                <span className="font-mono text-foreground">{formatMeasuredIntervalText(summary)}</span>
+              </span>
+            )}
+            {!splitMeasuredFromPlanning && !hasMeasuredRange && (
+              <span data-testid={`${testId}-range`}>
+                <strong className="text-foreground">Expected ±range (planning estimate):</strong>{' '}
+                <span className="font-mono text-foreground">{formatPlanningRangeText(summary)}</span>
+              </span>
+            )}
+            <span data-testid={`${testId}-mde`}>
+              <strong className="text-foreground">
+                {hasPlanningMde ? 'Smallest lift it can confirm (planning estimate):' : 'Smallest lift it can confirm:'}
+              </strong>{' '}
+              <span className="font-mono text-foreground">{formatConfirmableLiftText(summary)}</span>
+            </span>
+          </>
+        )}
       </div>
+
+      {splitMeasuredFromPlanning && (
+        <div
+          data-testid={`${testId}-planning-separate`}
+          className="flex flex-wrap items-center gap-x-2 gap-y-0.5 border-t border-border/50 pt-1 tabular-nums"
+        >
+          <span data-testid={`${testId}-range`}>
+            <strong className="text-foreground">Planning ±range (separate from measured MDE):</strong>{' '}
+            <span className="font-mono text-foreground">{formatPlanningRangeText(summary)}</span>
+          </span>
+        </div>
+      )}
+
+      {summary.planningEstimateNote && (
+        <div data-testid={`${testId}-planning-note`} className="text-[10.5px] text-muted-foreground">
+          Note: {summary.planningEstimateNote}.
+        </div>
+      )}
 
       {summary.mdeCaveat?.active && summary.mdeCaveat.message && (
         <div

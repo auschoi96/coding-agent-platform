@@ -38,6 +38,10 @@ export const HYGIENE_FLOOR_TRIALS = computeMinAttemptsForSafe(DEFAULT_HYGIENE_MA
 /** Plain-language explanation of why adding tasks beats adding attempts at fixed budget. */
 export const TASKS_BEAT_ATTEMPTS_NOTE = 'Adding tasks narrows the range faster than adding attempts.';
 
+/** Explicit caveat shown whenever normal-approximation planning estimates render. */
+export const PLANNING_ESTIMATE_NOTE =
+  'planning estimate (normal approximation; assumes independent attempts at the base pass rate; ignores task differences)';
+
 export interface MdeCaveatInfo {
   active: boolean;
   informative: number | null;
@@ -52,6 +56,10 @@ export interface AttemptsExplainerInput {
   validTrials?: number | null;
   /** Baseline pass rate in [0, 1] (from `cost_preview.base_pass_rate` pre-run, or `baseline_pass_at_1 ?? pass_at_1` post-run). */
   basePassRate?: number | null;
+  /** Gate's measured 95% CI lower bound in [-1, 1] (post-run); paired with `measuredCiHigh` so measured cards never mix pre-run normal ±range with measured MDE. */
+  measuredCiLow?: number | null;
+  /** Gate's measured 95% CI upper bound in [-1, 1] (post-run). */
+  measuredCiHigh?: number | null;
   /** Gate's measured MDE in [0, 1] (post-run); reused directly when present and not suppressed. */
   measuredMde?: number | null;
   /** Optional suite safety margin in (0, 1); raises the floor above 36 when margin < 0.10. */
@@ -60,28 +68,40 @@ export interface AttemptsExplainerInput {
   cardInformativeTasks?: string | null;
   /** Optional gate `reasons` array/string; fallback source for an existing `MDE caveat:` note on older rows. */
   reasons?: readonly unknown[] | string | null;
-  /** True when the run is Incomplete or replay-suppressed so measured effect / MDE must not be printed. */
+  /** True when the run is Incomplete or replay-suppressed so neither range nor confirmable lift may be emitted. */
   suppressMeasuredEffect?: boolean;
 }
 
 export type BasePassRateSource = 'observed' | 'worst_case_50' | 'boundary';
-export type ConfirmableLiftSource = 'measured_mde' | 'normal_approx' | 'worst_case_50' | 'unavailable';
+export type RangeSource = 'measured_ci' | 'normal_approx' | 'worst_case_50' | 'unavailable' | 'suppressed';
+export type ConfirmableLiftSource = 'measured_mde' | 'normal_approx' | 'worst_case_50' | 'unavailable' | 'suppressed';
 
 export interface AttemptsExplainerSummary {
   tasks: number | null;
   attempts: number | null;
   trialsPerArm: number;
   sizeLabel: string;
+  suppressed: boolean;
   basePassRate: number | null;
   basePassRatePct: number | null;
   basePassRateSource: BasePassRateSource;
-  /** Expected 95% half-width (±points) of the two-arm pass-rate lift under normal approximation. */
+  /** Source of the displayed range figure (`measured_ci` on post-run cards with gate CI; planning approx pre-run; `suppressed` when withheld). */
+  rangeSource: RangeSource;
+  /** Gate's measured 95% CI bounds (in points) when `rangeSource === 'measured_ci'`. */
+  measuredCiLowPts: number | null;
+  measuredCiHighPts: number | null;
+  /** Half-width of the gate's measured 95% CI (`(ci_high - ci_low) / 2` in points) when `rangeSource === 'measured_ci'`. */
+  measuredHalfWidthPts: number | null;
+  /** Expected 95% half-width (±points) of the two-arm pass-rate lift under normal approximation (null when suppressed or boundary). */
   expectedRangePts: number | null;
-  /** Smallest lift (points) confirmable at 80% power / two-sided 5% (measured MDE when available, else normal approx). */
+  /** Smallest lift (points) confirmable at 80% power / two-sided 5% (measured MDE when available, else normal approx; null when suppressed). */
   confirmableLiftPts: number | null;
   confirmableLiftSource: ConfirmableLiftSource;
-  /** Normal-approx MDE (points) at this suite size & base pass rate. */
+  /** Normal-approx MDE (points) at this suite size & base pass rate (null when suppressed or boundary). */
   approxMdePts: number | null;
+  /** True whenever any displayed figure uses the normal-approximation planning estimate (triggers `PLANNING_ESTIMATE_NOTE`). */
+  usesPlanningEstimate: boolean;
+  planningEstimateNote: string | null;
   /** Hygiene floor (at least 36 tasks × attempts per arm, or higher when a tighter suite margin applies). */
   hygieneFloor: number;
   meetsHygieneFloor: boolean;
@@ -98,6 +118,11 @@ function positiveFiniteInt(v: unknown): number | null {
 
 function validRate(v: unknown): number | null {
   if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1) return null;
+  return v;
+}
+
+function validCiBound(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < -1 || v > 1) return null;
   return v;
 }
 
@@ -211,36 +236,79 @@ export function computeAttemptsExplainer(input: AttemptsExplainerInput): Attempt
     ? `Hygiene floor met (${trialsPerArm} ≥ ${hygieneFloor} per arm)`
     : `Below hygiene floor (${trialsPerArm} < ${hygieneFloor} per arm — needs ≥ ${hygieneFloor} tasks × attempts)`;
 
+  const mdeCaveat = evaluateMdeCaveat({
+    cardInformativeTasks: input.cardInformativeTasks,
+    reasons: input.reasons,
+  });
+
   const p = validRate(input.basePassRate);
-  let basePassRate: number | null = null;
-  let basePassRatePct: number | null = null;
-  let basePassRateSource: BasePassRateSource = 'worst_case_50';
+  const basePassRate = p;
+  const basePassRatePct = p !== null ? Math.round(p * 100) : null;
+  const basePassRateSource: BasePassRateSource =
+    p === null ? 'worst_case_50' : p === 0 || p === 1 ? 'boundary' : 'observed';
+
+  // MUST-2(a): When effect figures are suppressed (Incomplete / replay-only), emit NEITHER range NOR confirmable lift.
+  if (input.suppressMeasuredEffect) {
+    return {
+      tasks,
+      attempts,
+      trialsPerArm,
+      sizeLabel,
+      suppressed: true,
+      basePassRate,
+      basePassRatePct,
+      basePassRateSource,
+      rangeSource: 'suppressed',
+      measuredCiLowPts: null,
+      measuredCiHighPts: null,
+      measuredHalfWidthPts: null,
+      expectedRangePts: null,
+      confirmableLiftPts: null,
+      confirmableLiftSource: 'suppressed',
+      approxMdePts: null,
+      usesPlanningEstimate: false,
+      planningEstimateNote: null,
+      hygieneFloor,
+      meetsHygieneFloor,
+      hygieneLabel,
+      mdeCaveat,
+      tasksBeatAttemptsNote: TASKS_BEAT_ATTEMPTS_NOTE,
+    };
+  }
+
   let expectedRangePts: number | null = null;
   let approxMdePts: number | null = null;
-
-  if (p !== null) {
-    basePassRate = p;
-    basePassRatePct = Math.round(p * 100);
-    if (p === 0 || p === 1) {
-      basePassRateSource = 'boundary';
-    } else {
-      basePassRateSource = 'observed';
-      const se = Math.sqrt((2 * p * (1 - p)) / trialsPerArm);
-      expectedRangePts = round1(GATE_Z_95 * se * 100);
-      approxMdePts = round1((GATE_Z_95 + GATE_Z_80) * se * 100);
-    }
-  } else {
-    basePassRateSource = 'worst_case_50';
+  if (basePassRateSource === 'observed' && p !== null) {
+    const se = Math.sqrt((2 * p * (1 - p)) / trialsPerArm);
+    expectedRangePts = round1(GATE_Z_95 * se * 100);
+    approxMdePts = round1((GATE_Z_95 + GATE_Z_80) * se * 100);
+  } else if (basePassRateSource === 'worst_case_50') {
     const se = Math.sqrt((2 * 0.5 * 0.5) / trialsPerArm);
     expectedRangePts = round1(GATE_Z_95 * se * 100);
     approxMdePts = round1((GATE_Z_95 + GATE_Z_80) * se * 100);
   }
 
+  // MUST-2(b): On post-run cards with gate CI, display the gate's own measured 95% interval instead of mixing
+  // a pre-run normal-approx ±range with measured MDE.
+  const ciLow = validCiBound(input.measuredCiLow);
+  const ciHigh = validCiBound(input.measuredCiHigh);
+  const hasMeasuredCi = ciLow !== null && ciHigh !== null && ciLow <= ciHigh;
+
+  let rangeSource: RangeSource = 'unavailable';
+  let measuredCiLowPts: number | null = null;
+  let measuredCiHighPts: number | null = null;
+  let measuredHalfWidthPts: number | null = null;
+  if (hasMeasuredCi) {
+    rangeSource = 'measured_ci';
+    measuredCiLowPts = round1(ciLow * 100);
+    measuredCiHighPts = round1(ciHigh * 100);
+    measuredHalfWidthPts = round1(((ciHigh - ciLow) / 2) * 100);
+  } else if (expectedRangePts !== null) {
+    rangeSource = basePassRateSource === 'observed' ? 'normal_approx' : 'worst_case_50';
+  }
+
   const measuredMde =
-    !input.suppressMeasuredEffect &&
-    typeof input.measuredMde === 'number' &&
-    Number.isFinite(input.measuredMde) &&
-    input.measuredMde > 0
+    typeof input.measuredMde === 'number' && Number.isFinite(input.measuredMde) && input.measuredMde > 0
       ? input.measuredMde
       : null;
 
@@ -254,23 +322,31 @@ export function computeAttemptsExplainer(input: AttemptsExplainerInput): Attempt
     confirmableLiftSource = basePassRateSource === 'observed' ? 'normal_approx' : 'worst_case_50';
   }
 
-  const mdeCaveat = evaluateMdeCaveat({
-    cardInformativeTasks: input.cardInformativeTasks,
-    reasons: input.reasons,
-  });
+  const usesPlanningEstimate =
+    rangeSource === 'normal_approx' ||
+    rangeSource === 'worst_case_50' ||
+    confirmableLiftSource === 'normal_approx' ||
+    confirmableLiftSource === 'worst_case_50';
 
   return {
     tasks,
     attempts,
     trialsPerArm,
     sizeLabel,
+    suppressed: false,
     basePassRate,
     basePassRatePct,
     basePassRateSource,
+    rangeSource,
+    measuredCiLowPts,
+    measuredCiHighPts,
+    measuredHalfWidthPts,
     expectedRangePts,
     confirmableLiftPts,
     confirmableLiftSource,
     approxMdePts,
+    usesPlanningEstimate,
+    planningEstimateNote: usesPlanningEstimate ? PLANNING_ESTIMATE_NOTE : null,
     hygieneFloor,
     meetsHygieneFloor,
     hygieneLabel,
