@@ -1536,3 +1536,181 @@ resource "databricks_grant" "mcp_cassettes_eval" {
   principal  = data.databricks_service_principal.eval.application_id
   privileges = ["READ_VOLUME", "WRITE_VOLUME"]
 }
+
+# ---- Per-metric paired 95% CIs (evals/harbor/gate.py, report-only) -------------------------------
+# Append-only sibling of harbor_gate_results: one row per (run_id, gated_at, metric_name) per arm.
+# Written ONLY after the sibling harbor_gate_results row succeeds, with the exact same gated_at
+# timestamp so readers INNER JOIN on (run_id, gated_at). Never alters harbor_gate_results.verdict.
+resource "databricks_sql_table" "harbor_gate_metric_results" {
+  catalog_name       = local.kit.catalog
+  schema_name        = "cap_evals"
+  name               = "harbor_gate_metric_results"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = local.kit.warehouse_id
+  comment            = "Per-metric paired 95% confidence intervals appended by evals/harbor/gate.py after harbor_gate_results. One row per (run_id, gated_at, metric_name) per arm; report-only."
+  properties = {
+    "delta.appendOnly" = "true"
+  }
+
+  column {
+    name     = "run_id"
+    type     = "string"
+    nullable = false
+    comment  = "job-<Job run ID>, matching harbor_gate_results.run_id."
+  }
+  column {
+    name     = "gated_at"
+    type     = "timestamp"
+    nullable = false
+    comment  = "Exact timestamp of the sibling harbor_gate_results row; join on (run_id, gated_at)."
+  }
+  column {
+    name     = "metric_name"
+    type     = "string"
+    nullable = false
+    comment  = "Bare metric name (without the metric. prefix in harbor_trials.rewards)."
+  }
+  column {
+    name    = "kind"
+    type    = "string"
+    comment = "Gate-time snapshot of the declared metric kind (e.g. gating, side, continuous). Null on mixed_declaration."
+  }
+  column {
+    name    = "direction"
+    type    = "string"
+    comment = "Gate-time snapshot of higher_is_better or lower_is_better. Null on mixed_declaration."
+  }
+  column {
+    name    = "range_min"
+    type    = "double"
+    comment = "Gate-time snapshot of the declared minimum bound. Null on mixed_declaration."
+  }
+  column {
+    name    = "range_max"
+    type    = "double"
+    comment = "Gate-time snapshot of the declared maximum bound. Null on mixed_declaration."
+  }
+  column {
+    name    = "unit"
+    type    = "string"
+    comment = "Gate-time snapshot of the declared display unit (nullable plain text <= 16 chars; null means unitless or fraction, the default for [0, 1]). Null on mixed_declaration."
+  }
+  column {
+    name    = "metric_spec_sha256"
+    type    = "string"
+    comment = "SHA-256 of the canonical metric declaration (name, kind, direction, range, unit) used by this row. Null on mixed_declaration."
+  }
+  column {
+    name    = "suite_digest"
+    type    = "string"
+    comment = "Suite digest, matching harbor_gate_results.suite_digest."
+  }
+  column {
+    name    = "arm_mean"
+    type    = "double"
+    comment = "Unweighted mean over shared paired tasks (or candidate tasks when no_baseline) of per-task mean metric values for this arm."
+  }
+  column {
+    name    = "baseline_mean"
+    type    = "double"
+    comment = "Unweighted mean over shared paired tasks of per-task mean metric values for the baseline."
+  }
+  column {
+    name    = "delta"
+    type    = "double"
+    comment = "cand - base in raw units, never flipped for lower_is_better (the UI reads direction)."
+  }
+  column {
+    name    = "ci_low"
+    type    = "double"
+    comment = "Lower bound of the paired 95% t-interval from gate.py interval(); null unless ci_status is ok."
+  }
+  column {
+    name    = "ci_high"
+    type    = "double"
+    comment = "Upper bound of the paired 95% t-interval from gate.py interval(); null unless ci_status is ok."
+  }
+  column {
+    name    = "se"
+    type    = "double"
+    comment = "Standard error of paired per-task metric differences."
+  }
+  column {
+    name    = "mde"
+    type    = "double"
+    comment = "Minimum detectable effect at 5% two-sided, 80% power; null unless ci_status is ok."
+  }
+  column {
+    name     = "n_tasks"
+    type     = "bigint"
+    nullable = false
+    comment  = "Number of shared paired tasks with at least one valid trial containing rewards['metric.<name>'] in both candidate and baseline."
+  }
+  column {
+    name    = "cand_tasks"
+    type    = "bigint"
+    comment = "Number of candidate tasks with at least one valid trial containing rewards['metric.<name>']."
+  }
+  column {
+    name    = "cand_trials"
+    type    = "bigint"
+    comment = "Count of counted candidate trials whose rewards map contains metric.<name> (missing keys excluded, never 0)."
+  }
+  column {
+    name    = "baseline_trials"
+    type    = "bigint"
+    comment = "Count of counted baseline trials whose rewards map contains metric.<name> (missing keys excluded, never 0)."
+  }
+  column {
+    name    = "k_min"
+    type    = "bigint"
+    comment = "Minimum per-task counted trial count containing rewards['metric.<name>'] across shared tasks (or candidate tasks when no_baseline)."
+  }
+  column {
+    name     = "ci_status"
+    type     = "string"
+    nullable = false
+    comment  = "One of: ok, zero_variance_tie, single_task, no_baseline, suppressed, mixed_declaration, unsupported_range, out_of_range."
+  }
+  column {
+    name    = "reason"
+    type    = "string"
+    comment = "Why a row is suppressed or not ok (e.g. canary, hack, incomplete, or declaration/range detail)."
+  }
+  column {
+    name    = "baseline_run_ids"
+    type    = "array<string>"
+    comment = "Baseline run IDs used for pairing, matching harbor_gate_results.baseline_run_ids."
+  }
+  column {
+    name    = "labels"
+    type    = "map<string,string>"
+    comment = "Per-row metadata including arm and comparison."
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
+resource "databricks_grant" "harbor_gate_metric_results_eval" {
+  table      = databricks_sql_table.harbor_gate_metric_results.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
+
+resource "databricks_grant" "harbor_gate_metric_results_readers" {
+  for_each   = toset(local.kit.eval_readers)
+  table      = databricks_sql_table.harbor_gate_metric_results.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "harbor_gate_metric_results_approvers" {
+  count      = contains(local.kit.eval_readers, local.approvers_group) ? 0 : 1
+  table      = databricks_sql_table.harbor_gate_metric_results.id
+  principal  = local.approvers_group
+  privileges = ["SELECT"]
+}

@@ -394,6 +394,8 @@ resources:
               - ${var.catalog}.cap_evals.harbor_trial_usage
               - --results-table
               - ${var.catalog}.cap_evals.harbor_gate_results
+              - --metric-results-table
+              - ${var.catalog}.cap_evals.harbor_gate_metric_results
               - --integrity-table
               - ${var.catalog}.cap_evals.harbor_integrity
               - --review-dataset

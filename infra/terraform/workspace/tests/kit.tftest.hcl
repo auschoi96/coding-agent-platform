@@ -621,6 +621,10 @@ run "approvers_read_the_gate_rows_an_approval_links" {
     condition     = length(databricks_grant.harbor_gate_results_approvers) == 1 && databricks_grant.harbor_gate_results_approvers[0].principal == local.approvers_group && databricks_grant.harbor_gate_results_approvers[0].privileges == toset(["SELECT"]) && !contains(keys(databricks_grant.harbor_gate_results_readers), local.approvers_group)
     error_message = "The approvers group gets SELECT on harbor_gate_results (the approve's verdict check) from its own grant when it isn't an eval reader."
   }
+  assert {
+    condition     = databricks_sql_table.harbor_gate_metric_results.properties["delta.appendOnly"] == "true" && length(databricks_sql_table.harbor_gate_metric_results.column) == 26 && databricks_grant.harbor_gate_metric_results_eval.privileges == toset(["SELECT", "MODIFY"]) && length(databricks_grant.harbor_gate_metric_results_approvers) == 1 && databricks_grant.harbor_gate_metric_results_approvers[0].principal == local.approvers_group && databricks_grant.harbor_gate_metric_results_approvers[0].privileges == toset(["SELECT"]) && !contains(keys(databricks_grant.harbor_gate_metric_results_readers), local.approvers_group)
+    error_message = "harbor_gate_metric_results is a 26-column append-only table whose grants mirror harbor_gate_results exactly."
+  }
 }
 
 run "approvers_who_are_eval_readers_get_one_gate_grant" {
@@ -631,6 +635,10 @@ run "approvers_who_are_eval_readers_get_one_gate_grant" {
   assert {
     condition     = length(databricks_grant.harbor_gate_results_approvers) == 0 && contains(keys(databricks_grant.harbor_gate_results_readers), local.approvers_group) && length(databricks_grant.approvers_evals) == 0
     error_message = "When the approvers group is in eval_readers, its eval_readers grant gives it SELECT, and the approvers' own grant is skipped: two authoritative grants for one principal on one table would fight (#203)."
+  }
+  assert {
+    condition     = length(databricks_grant.harbor_gate_metric_results_approvers) == 0 && contains(keys(databricks_grant.harbor_gate_metric_results_readers), local.approvers_group)
+    error_message = "When the approvers group is in eval_readers, harbor_gate_metric_results_approvers is skipped too so two authoritative grants never fight (#203)."
   }
 }
 
