@@ -127,6 +127,8 @@ cause; developers' sessions before and after show what happened, but other thing
 A developer starts a coding agent with one command and signs in once. `docs/developers.md` explains what that gives you and what changes
 on your machine. Read `docs/developer-machine.md` before installing on a machine that already has another coding-agent setup.
 
+To see how a test decides its verdict, read [How evals work](how-evals-work.md).
+
 ## Words you'll meet
 | Word | What it means | You'll meet it |
 |---|---|---|
