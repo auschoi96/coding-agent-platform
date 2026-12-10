@@ -4,6 +4,8 @@ import type {
   ConfirmActionResponse,
   PrepareActionRequest,
   PrepareActionResponse,
+  RejudgeResponse,
+  RejudgeStatusResponse,
 } from '../../../shared/action-types';
 
 export class AppActionError extends Error {
@@ -70,4 +72,35 @@ export async function confirmAppAction(req: ConfirmActionRequest): Promise<Confi
     throw new AppActionError(parsed.error, res.status, parsed.nextAction);
   }
   return body as ConfirmActionResponse;
+}
+
+export async function rejudgeEvalRun(runId: string): Promise<RejudgeResponse> {
+  const res = await fetch('/api/cc/actions/rejudge', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CAP-Request': '1',
+    },
+    body: JSON.stringify({ run_id: runId }),
+  });
+  const body: unknown = await res.json().catch(() => null);
+  if (!res.ok) {
+    const parsed = extractActionError(body, `Re-judge failed (${res.status})`);
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction);
+  }
+  return body as RejudgeResponse;
+}
+
+export async function getRejudgeStatus(
+  databricksRunId: number,
+  repairId?: number | null
+): Promise<RejudgeStatusResponse> {
+  const qs = repairId !== undefined && repairId !== null ? `?repair_id=${encodeURIComponent(String(repairId))}` : '';
+  const res = await fetch(`/api/cc/actions/rejudge/${encodeURIComponent(String(databricksRunId))}/status${qs}`);
+  const body: unknown = await res.json().catch(() => null);
+  if (!res.ok) {
+    const parsed = extractActionError(body, `Re-judge status failed (${res.status})`);
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction);
+  }
+  return body as RejudgeStatusResponse;
 }

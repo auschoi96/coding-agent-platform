@@ -1,6 +1,6 @@
 import { Link } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
-import { ArrowLeft, Award, FlaskConical } from 'lucide-react';
+import { ArrowLeft, Award, FlaskConical, RefreshCw } from 'lucide-react';
 import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { KitStat, KitStatStrip } from '@/components/kit';
 import { ExternalLink, StatusBadge } from '@/components/ui';
@@ -54,6 +54,18 @@ import {
   summarizePilotTaskReadout,
   type PilotTaskRateSqlRow,
 } from '../../../shared/pilot-shakedown';
+import { parseDatabricksEvalRunId } from '../../../shared/action-types';
+
+export interface RejudgeUiState {
+  phase: 'submitting' | 'running' | 'refreshing' | 'succeeded' | 'error';
+  databricksRunId?: number;
+  repairId?: number | null;
+  runPageUrl?: string | null;
+  statusLabel?: string;
+  newVerdictLabel?: string | null;
+  error?: string | null;
+  nextAction?: string | null;
+}
 
 export interface MeasurementDetailRow {
   run_id: string;
@@ -110,9 +122,11 @@ export interface MeasurementDetailViewProps {
   pilotTaskRates?: ReadonlyArray<PilotTaskRateSqlRow>;
   promotable: boolean;
   canMeasureAgain: boolean;
+  rejudgeState?: RejudgeUiState | null;
   onBack: () => void;
   onMeasureAgain: () => void;
   onProposeChange: () => void;
+  onRejudge?: () => void;
 }
 
 function formatPtsLabel(pts: number): string {
@@ -377,9 +391,11 @@ export function MeasurementDetailView({
   pilotTaskRates = [],
   promotable,
   canMeasureAgain,
+  rejudgeState = null,
   onBack,
   onMeasureAgain,
   onProposeChange,
+  onRejudge,
 }: MeasurementDetailViewProps) {
   const v = gateVerdict(row);
   const reasons = reasonLines(row.reasons);
@@ -433,6 +449,10 @@ export function MeasurementDetailView({
       ? row.stable_tasks_broken
       : 0;
 
+  const canRejudge = v.rung === 'incomplete' && Boolean(onRejudge) && parseDatabricksEvalRunId(row.run_id) !== null;
+  const rejudgeBusy =
+    rejudgeState?.phase === 'submitting' || rejudgeState?.phase === 'running' || rejudgeState?.phase === 'refreshing';
+
   return (
     <div className="min-w-0 max-w-full space-y-5" data-testid="measurement-detail-view">
       <div>
@@ -467,6 +487,19 @@ export function MeasurementDetailView({
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {canRejudge && onRejudge && (
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              disabled={rejudgeBusy}
+              data-testid="measurement-detail-rejudge"
+              onClick={onRejudge}
+            >
+              <RefreshCw className={`size-3.5 mr-1.5 ${rejudgeBusy ? 'animate-spin' : ''}`} aria-hidden="true" />
+              {rejudgeBusy ? 'Re-judging…' : 'Re-judge'}
+            </Button>
+          )}
           {canMeasureAgain && (
             <Button
               type="button"
@@ -493,6 +526,46 @@ export function MeasurementDetailView({
           )}
         </div>
       </div>
+
+      {/* Re-judge status banner */}
+      {rejudgeState && (
+        <div
+          data-testid="measurement-detail-rejudge-status"
+          className={
+            rejudgeState.phase === 'error'
+              ? 'rounded-lg border border-destructive/40 bg-destructive/5 px-4 py-3 text-xs text-foreground space-y-1'
+              : rejudgeState.phase === 'succeeded'
+                ? 'rounded-lg border border-success-line bg-success-subtle px-4 py-3 text-xs text-foreground space-y-1'
+                : 'rounded-lg border border-border bg-muted/35 px-4 py-3 text-xs text-foreground space-y-1'
+          }
+        >
+          {rejudgeState.phase === 'submitting' && (
+            <p className="font-medium">Starting gate-only repair for {row.run_id}…</p>
+          )}
+          {rejudgeState.phase === 'running' && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="font-medium">
+                Re-judging gate task{rejudgeState.statusLabel ? ` (${rejudgeState.statusLabel})` : ''}…
+              </span>
+              {rejudgeState.runPageUrl && <ExternalLink href={rejudgeState.runPageUrl}>View Job run</ExternalLink>}
+            </div>
+          )}
+          {rejudgeState.phase === 'refreshing' && (
+            <p className="font-medium">Gate task finished — loading updated verdict…</p>
+          )}
+          {rejudgeState.phase === 'succeeded' && (
+            <p className="font-medium" data-testid="measurement-detail-rejudge-verdict">
+              Re-judged: new verdict is {rejudgeState.newVerdictLabel ?? v.label}.
+            </p>
+          )}
+          {rejudgeState.phase === 'error' && (
+            <>
+              <p className="font-medium text-destructive">{rejudgeState.error ?? 'Re-judge failed.'}</p>
+              {rejudgeState.nextAction && <p className="text-muted-foreground">{rejudgeState.nextAction}</p>}
+            </>
+          )}
+        </div>
+      )}
 
       {/* Verdict & interval figure card */}
       <section className="rounded-xl border border-border bg-card p-5 space-y-4">

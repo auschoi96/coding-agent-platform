@@ -1732,4 +1732,73 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(noExpHtml).not.toContain('eval-row-mlflow-link-');
     jsonState.delete('/api/cc/bundles');
   });
+
+  it('wires the Re-judge button in Measurement Detail on Incomplete Databricks Job runs and hides it on complete runs', () => {
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-338473953304692',
+          mlflow_run_id: 'mlflow-aaa',
+          harness: 'claude-code',
+          model: 'anthropic/cat.cap_gateway.coding_sonnet_eval',
+          variant: null,
+          suite: 'envs/prod/suites/custom-eval.yaml',
+          trigger: 'manual',
+          verdict: 'incomplete',
+          reasons: ['awaiting integrity review'],
+          mde: null,
+          pass_at_1: null,
+          baseline_pass_at_1: null,
+          delta: null,
+          valid_trials: 40,
+          excluded_trials: 0,
+          est_list_cost_per_success: null,
+          gated_at: '2026-12-10T04:00:00Z',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_incomplete_kinds: 'awaiting_integrity_review',
+        },
+        {
+          run_id: 'job-338473953304699',
+          mlflow_run_id: 'mlflow-bbb',
+          harness: 'claude-code',
+          model: 'anthropic/cat.cap_gateway.coding_sonnet_eval',
+          variant: null,
+          suite: 'envs/prod/suites/custom-eval.yaml',
+          trigger: 'manual',
+          verdict: 'improvement',
+          reasons: [],
+          mde: 0.12,
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.5,
+          delta: 0.3,
+          valid_trials: 40,
+          excluded_trials: 0,
+          est_list_cost_per_success: 0.3,
+          gated_at: '2026-12-10T05:00:00Z',
+          card_verdict: 'safe',
+          card_better: 'true',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+        },
+      ])
+    );
+
+    const incompleteDetail = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-338473953304692']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(incompleteDetail).toContain('Re-judge</button>');
+
+    const completeDetail = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-338473953304699']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(completeDetail).not.toContain('Re-judge</button>');
+  });
 });

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { sql } from '@databricks/appkit-ui/js';
 import {
@@ -48,7 +48,8 @@ import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel'
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { FailureClustersSection } from '@/components/FailureClustersSection';
 import { MeasureCandidateModal, type MeasureCandidateTarget } from '@/components/MeasureCandidateModal';
-import { MeasurementDetailView } from '@/components/MeasurementDetailView';
+import { MeasurementDetailView, type RejudgeUiState } from '@/components/MeasurementDetailView';
+import { AppActionError, getRejudgeStatus, rejudgeEvalRun } from '@/lib/actions';
 import type { GateMetricCiRow } from '@/lib/metric-cis';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
@@ -494,6 +495,197 @@ export function EvalsPage() {
   const [promoteBusy, setPromoteBusy] = useState(false);
   const [promoteError, setPromoteError] = useState<{ message: string; nextAction: string | null } | null>(null);
   const [promoteRun, setPromoteRun] = useState<DraftStartResponse | null>(null);
+
+  const [rejudgeByRun, setRejudgeByRun] = useState<Record<string, RejudgeUiState>>({});
+  const rejudgeTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const rejudgePendingVerdictRef = useRef<Map<string, { initialGatedAt: string | null; checksLeft: number }>>(
+    new Map()
+  );
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const timers = rejudgeTimersRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  // Watch gate.data updates after a gate repair finishes so we display the new gate row's verdict as soon as it lands.
+  useEffect(() => {
+    const rows = gate.data;
+    if (!rows || rejudgePendingVerdictRef.current.size === 0) return;
+    for (const [runId, pending] of Array.from(rejudgePendingVerdictRef.current.entries())) {
+      const updated = rows.find((r) => r.run_id === runId);
+      if (!updated) continue;
+      const landed = updated.gated_at !== pending.initialGatedAt || pending.checksLeft <= 0;
+      if (landed) {
+        rejudgePendingVerdictRef.current.delete(runId);
+        const existingTimer = rejudgeTimersRef.current.get(runId);
+        if (existingTimer) {
+          clearTimeout(existingTimer);
+          rejudgeTimersRef.current.delete(runId);
+        }
+        const nextVerdict = gateVerdict(updated).label;
+        setRejudgeByRun((prev) => ({
+          ...prev,
+          [runId]: {
+            ...(prev[runId] ?? { phase: 'succeeded' as const }),
+            phase: 'succeeded',
+            newVerdictLabel: nextVerdict,
+            error: null,
+            nextAction: null,
+          },
+        }));
+      }
+    }
+  }, [gate.data]);
+
+  const startRejudge = useCallback(
+    async (row: NonNullable<typeof gate.data>[number]) => {
+      const runId = row.run_id;
+      const initialGatedAt = row.gated_at ?? null;
+      const existingTimer = rejudgeTimersRef.current.get(runId);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        rejudgeTimersRef.current.delete(runId);
+      }
+      rejudgePendingVerdictRef.current.delete(runId);
+      setRejudgeByRun((prev) => ({
+        ...prev,
+        [runId]: { phase: 'submitting' },
+      }));
+      try {
+        const res = await rejudgeEvalRun(runId);
+        if (!mountedRef.current) return;
+        setRejudgeByRun((prev) => ({
+          ...prev,
+          [runId]: {
+            phase: 'running',
+            databricksRunId: res.databricks_run_id,
+            repairId: res.repair_id,
+            runPageUrl: res.run_page_url,
+            statusLabel: 'PENDING',
+          },
+        }));
+
+        let consecutiveErrors = 0;
+        const scheduleRefreshRetry = () => {
+          const pending = rejudgePendingVerdictRef.current.get(runId);
+          if (!pending || !mountedRef.current) return;
+          if (pending.checksLeft <= 0) {
+            void gate.revalidate();
+            return;
+          }
+          const t = setTimeout(() => {
+            if (!mountedRef.current) return;
+            const cur = rejudgePendingVerdictRef.current.get(runId);
+            if (!cur) return;
+            cur.checksLeft -= 1;
+            void gate.revalidate().then(() => {
+              if (mountedRef.current && rejudgePendingVerdictRef.current.has(runId)) {
+                scheduleRefreshRetry();
+              }
+            });
+          }, 3000);
+          rejudgeTimersRef.current.set(runId, t);
+        };
+
+        const poll = async () => {
+          if (!mountedRef.current) return;
+          try {
+            const st = await getRejudgeStatus(res.databricks_run_id, res.repair_id);
+            if (!mountedRef.current) return;
+            consecutiveErrors = 0;
+            if (!st.done) {
+              setRejudgeByRun((prev) => ({
+                ...prev,
+                [runId]: {
+                  ...(prev[runId] ?? { phase: 'running' as const }),
+                  phase: 'running',
+                  runPageUrl: st.run_page_url ?? res.run_page_url,
+                  statusLabel: st.life_cycle_state,
+                },
+              }));
+              const t = setTimeout(() => void poll(), 5000);
+              rejudgeTimersRef.current.set(runId, t);
+              return;
+            }
+            if (!st.succeeded) {
+              setRejudgeByRun((prev) => ({
+                ...prev,
+                [runId]: {
+                  ...(prev[runId] ?? { phase: 'error' as const }),
+                  phase: 'error',
+                  runPageUrl: st.run_page_url ?? res.run_page_url,
+                  error: `Gate task ended with ${st.result_state ?? st.life_cycle_state}${st.state_message ? `: ${st.state_message}` : ''}.`,
+                  nextAction: 'Inspect the Job run in Databricks Workflows for the gate task logs.',
+                },
+              }));
+              return;
+            }
+            setRejudgeByRun((prev) => ({
+              ...prev,
+              [runId]: {
+                ...(prev[runId] ?? { phase: 'refreshing' as const }),
+                phase: 'refreshing',
+                runPageUrl: st.run_page_url ?? res.run_page_url,
+                statusLabel: 'SUCCESS',
+              },
+            }));
+            rejudgePendingVerdictRef.current.set(runId, { initialGatedAt, checksLeft: 4 });
+            await gate.revalidate();
+            if (mountedRef.current && rejudgePendingVerdictRef.current.has(runId)) {
+              scheduleRefreshRetry();
+            }
+          } catch (err) {
+            if (!mountedRef.current) return;
+            consecutiveErrors += 1;
+            if (consecutiveErrors < 3) {
+              const t = setTimeout(() => void poll(), 5000);
+              rejudgeTimersRef.current.set(runId, t);
+              return;
+            }
+            const msg = err instanceof Error ? err.message : String(err);
+            const nextAction =
+              err instanceof AppActionError
+                ? err.nextAction
+                : 'Refresh the page in a minute to check whether the new gate row has landed.';
+            setRejudgeByRun((prev) => ({
+              ...prev,
+              [runId]: {
+                ...(prev[runId] ?? { phase: 'error' as const }),
+                phase: 'error',
+                error: msg,
+                nextAction,
+              },
+            }));
+          }
+        };
+
+        const firstTimer = setTimeout(() => void poll(), 5000);
+        rejudgeTimersRef.current.set(runId, firstTimer);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        const nextAction =
+          err instanceof AppActionError ? err.nextAction : 'Retry in a few seconds or verify approver permissions.';
+        setRejudgeByRun((prev) => ({
+          ...prev,
+          [runId]: {
+            phase: 'error',
+            error: msg,
+            nextAction,
+          },
+        }));
+      }
+    },
+    [gate]
+  );
 
   const parts = partsRes.data;
   const catalog = parts?.catalog?.trim() || '';
@@ -1003,9 +1195,11 @@ export function EvalsPage() {
             (!selectedRunGroup || selectedRunGroup.canApprove)
           }
           canMeasureAgain
+          rejudgeState={rejudgeByRun[selectedRunRow.run_id] ?? null}
           onBack={closeRunDetail}
           onMeasureAgain={() => openMeasureTargetFromRun(selectedRunRow)}
           onProposeChange={() => openPromoteDrawer(selectedRunRow, gateVerdict(selectedRunRow).label)}
+          onRejudge={() => void startRejudge(selectedRunRow)}
         />
       )}
 
