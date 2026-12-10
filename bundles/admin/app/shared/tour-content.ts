@@ -558,10 +558,10 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       ],
     },
     startChangeSet: {
-      buttonLabel: 'Start a change set',
+      buttonLabel: 'Start a change',
       emptyStateTitle: 'No change sets drafted yet.',
       emptyStateBody:
-        'Every kit change starts as a draft so you can inspect the exact plan before anything moves. Click Start a change set to pick what you want to change.',
+        'Every kit change starts as a draft so you can inspect the exact plan before anything moves. Click Start a change to pick what you want to change.',
       dialogTitle: 'What do you want to change?',
       dialogSubtitle:
         'Pick what you want to change. This dialog changes nothing by itself—it takes you to the right screen so you can review live settings first.',

@@ -1,4 +1,4 @@
-import { Button } from '@databricks/appkit-ui/react';
+import { Button, Skeleton } from '@databricks/appkit-ui/react';
 import { AlertTriangle, ArrowDown, CheckCircle2 } from 'lucide-react';
 import { SidePanel, type FocusableElement } from '@/components/kit';
 import { StatusBadge } from '@/components/ui';
@@ -75,30 +75,20 @@ export function ModelDetailSheet({
     (row.healthStatus === 'unknown' ? "Couldn't read live routing" : 'No fallback configured');
   const matchesRepo = !row.hasDrift && Boolean(row.live) && row.repo.present;
 
-  const requestsVal = usageLoading ? 'Loading…' : usageError ? 'Unknown' : usage ? count(usage.requests) : '0';
-  const successVal = usageLoading
-    ? 'Loading…'
-    : usageError
-      ? 'Unknown'
-      : usage
-        ? ratio(usage.succeeded, usage.requests)
+  const requestsVal = usageError ? 'Unknown' : usage ? count(usage.requests) : '0';
+  const successVal = usageError ? 'Unknown' : usage ? ratio(usage.succeeded, usage.requests) : '—';
+  const p95Val = usageError
+    ? 'Unknown'
+    : usage && usage.worst_daily_p95_ms !== null && usage.worst_daily_p95_ms !== undefined
+      ? `${(usage.worst_daily_p95_ms / 1000).toFixed(1)} s`
+      : '—';
+  const costVal = usageError
+    ? 'Unknown'
+    : usage && usage.list_cost !== null && usage.list_cost !== undefined
+      ? money(usage.list_cost, usage.currency_code)
+      : usage && (usage.requests ?? 0) > 0
+        ? 'Unknown'
         : '—';
-  const p95Val = usageLoading
-    ? 'Loading…'
-    : usageError
-      ? 'Unknown'
-      : usage && usage.worst_daily_p95_ms !== null && usage.worst_daily_p95_ms !== undefined
-        ? `${(usage.worst_daily_p95_ms / 1000).toFixed(1)} s`
-        : '—';
-  const costVal = usageLoading
-    ? 'Loading…'
-    : usageError
-      ? 'Unknown'
-      : usage && usage.list_cost !== null && usage.list_cost !== undefined
-        ? money(usage.list_cost, usage.currency_code)
-        : usage && (usage.requests ?? 0) > 0
-          ? 'Unknown'
-          : '—';
 
   return (
     <SidePanel
@@ -219,19 +209,27 @@ export function ModelDetailSheet({
           <div className="grid grid-cols-2 rounded-lg border border-border bg-card overflow-hidden">
             <div className="border-b border-r border-rule p-3.5 space-y-1">
               <div className="text-xs text-muted-foreground">Requests</div>
-              <div className="text-base font-semibold tabular-nums text-foreground">{requestsVal}</div>
+              <div className="text-base font-semibold tabular-nums text-foreground">
+                {usageLoading ? <Skeleton className="h-6 w-16" aria-label="Loading Requests" /> : requestsVal}
+              </div>
             </div>
             <div className="border-b border-rule p-3.5 space-y-1">
               <div className="text-xs text-muted-foreground">Success</div>
-              <div className="text-base font-semibold tabular-nums text-foreground">{successVal}</div>
+              <div className="text-base font-semibold tabular-nums text-foreground">
+                {usageLoading ? <Skeleton className="h-6 w-14" aria-label="Loading Success" /> : successVal}
+              </div>
             </div>
             <div className="border-r border-rule p-3.5 space-y-1">
               <div className="text-xs text-muted-foreground">p95, worst day</div>
-              <div className="text-base font-semibold tabular-nums text-foreground">{p95Val}</div>
+              <div className="text-base font-semibold tabular-nums text-foreground">
+                {usageLoading ? <Skeleton className="h-6 w-16" aria-label="Loading p95, worst day" /> : p95Val}
+              </div>
             </div>
             <div className="p-3.5 space-y-1">
               <div className="text-xs text-muted-foreground">Cost, list price</div>
-              <div className="text-base font-semibold tabular-nums text-foreground">{costVal}</div>
+              <div className="text-base font-semibold tabular-nums text-foreground">
+                {usageLoading ? <Skeleton className="h-6 w-16" aria-label="Loading Cost, list price" /> : costVal}
+              </div>
             </div>
           </div>
         </section>

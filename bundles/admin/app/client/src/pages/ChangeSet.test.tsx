@@ -1480,6 +1480,23 @@ describe('ChangeSetPage full applied inputs digest', () => {
     expect(plannedHtml).not.toContain('Approve envelope');
     // Plain-word title (note) with identifier beneath
     expect(plannedHtml).toContain('>Enable triage skill for Claude Code</h1>');
+    // Kit §9.5 4-step stepper: Drafted (done) -> Planned (done) -> Approve (active) -> Apply (pending)
+    const stepperStart = plannedHtml.indexOf('data-testid="kit-stepper"');
+    const stepperEnd = plannedHtml.indexOf('</nav>', stepperStart);
+    expect(stepperStart).toBeGreaterThan(-1);
+    const stepperHtml = plannedHtml.slice(stepperStart, stepperEnd);
+    expect(stepperHtml).not.toContain('>Draft<');
+    const stepIdx = ['>Drafted<', '>Planned<', '>Approve<', '>Apply<'].map((marker) => stepperHtml.indexOf(marker));
+    expect(stepIdx.every((i) => i > -1)).toBe(true);
+    expect(stepIdx[0]).toBeLessThan(stepIdx[1]);
+    expect(stepIdx[1]).toBeLessThan(stepIdx[2]);
+    expect(stepIdx[2]).toBeLessThan(stepIdx[3]);
+    expect(stepperHtml.match(/data-step-state="(done|active|pending|warn|error)"/g)).toEqual([
+      'data-step-state="done"',
+      'data-step-state="done"',
+      'data-step-state="active"',
+      'data-step-state="pending"',
+    ]);
 
     // 2. Drafted state: strictly ONE navy button (Plan)
     const draftedHtml = renderState({

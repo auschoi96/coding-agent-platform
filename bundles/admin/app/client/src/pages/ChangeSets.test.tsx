@@ -233,6 +233,16 @@ function collectTitles(node: MiniDomNode): string[] {
   return out;
 }
 
+function collectClasses(node: MiniDomNode): string[] {
+  const out: string[] = [];
+  const cls = node.getAttribute?.('class');
+  if (cls) out.push(cls);
+  for (const c of node.childNodes ?? []) {
+    if (c && typeof c === 'object') out.push(...collectClasses(c as MiniDomNode));
+  }
+  return out;
+}
+
 function findByTestId(node: MiniDomNode, id: string): MiniDomNode | null {
   if (node.getAttribute?.('data-testid') === id) return node;
   for (const c of node.childNodes ?? []) {
@@ -593,7 +603,7 @@ describe('ChangeSetsPage SWR caching', () => {
     mounted.unmount();
   });
 
-  it('N-1: renders Start a change set in header (0 or N changes) and empty state, opens the navigation-only chooser with all 7 rows + footer, and makes zero writes', async () => {
+  it('N-1: renders Start a change in header (0 or N changes) and empty state, opens the navigation-only chooser with all 7 rows + footer, and makes zero writes', async () => {
     const nonEmpty = makeChangeList('chg-1', 'Existing change');
     const fetchMock = vi.fn((url: string, init?: RequestInit) => {
       if (init?.method && init.method.toUpperCase() !== 'GET') {
@@ -626,13 +636,15 @@ describe('ChangeSetsPage SWR caching', () => {
 
     const headerBtn = findByTestId(dom.container, 'start-change-set-header-btn');
     expect(headerBtn).not.toBeNull();
-    expect(headerBtn?.textContent).toContain('Start a change set');
+    expect(headerBtn?.textContent).toContain('Start a change');
+    expect(headerBtn?.textContent).not.toContain('Start a change set');
     expect(findByTestId(dom.container, 'start-change-set-dialog')).toBeNull();
 
     clickNode(headerBtn);
     const dialog = findByTestId(dom.container, 'start-change-set-dialog');
     expect(dialog).not.toBeNull();
     expect(dialog?.textContent).toContain('What do you want to change?');
+    expect(collectClasses(dialog!).join(' ')).not.toContain('uppercase');
 
     // All 6 guided rows resolve to their exact destinations
     expect(findByTestId(dialog!, 'start-change-set-row-models')?.getAttribute?.('href')).toBe('/catalog');
