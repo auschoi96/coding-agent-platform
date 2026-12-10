@@ -492,6 +492,7 @@ export function MeasureCandidateModal({
       jobKey,
       selectedJobId,
       suite: suite.trim() || defaultSuite,
+      ...(selectedGroupSuites.length > 0 ? { suites: selectedGroupSuites, preRegisteredClaim } : {}),
       attempts,
       nConcurrent,
       currentModel: currentModel || null,
@@ -504,6 +505,8 @@ export function MeasureCandidateModal({
     selectedJobId,
     suite,
     defaultSuite,
+    selectedGroupSuites,
+    preRegisteredClaim,
     attempts,
     nConcurrent,
     currentModel,
@@ -1587,11 +1590,71 @@ export function MeasureCandidateModal({
                       )}
                     </div>
                   </div>
+                  {selectedGroupSuites.length > 0 && (
+                    <p className="text-[11px] text-muted-foreground">
+                      Replace <code>&lt;measurement_group_id&gt;</code> with one shared ID across all{' '}
+                      {selectedGroupSuites.length} commands so the runs link as a single measurement group.
+                    </p>
+                  )}
                   <pre className="overflow-x-auto rounded bg-background p-2 font-mono text-[11px] text-foreground">
                     {cliCommand}
                   </pre>
                 </div>
               </div>
+            )}
+
+            {!(guardrailRefusal || confirmRefused) && (
+              <details
+                data-testid="measure-cli-copy-disclosure"
+                className="min-w-0 rounded-md border border-border/70 bg-muted/15"
+              >
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
+                  <span>Copy CLI command</span>
+                  <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                </summary>
+                <div className="border-t border-border/60 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-muted-foreground">
+                      Run this exact measurement from your terminal without launching from the app.
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        data-testid="measure-copy-cli-btn"
+                        onClick={() => void copyCli()}
+                      >
+                        <ClipboardCopy className="size-3.5 mr-1" />
+                        {copiedCli ? 'Copied' : 'Copy CLI command'}
+                      </Button>
+                      {workspaceJobUrl && (
+                        <a
+                          href={workspaceJobUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
+                        >
+                          <span>Open Job in Workspace</span>
+                          <ExternalLinkIcon className="size-3" />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                  {selectedGroupSuites.length > 0 && (
+                    <p className="text-[11px] text-muted-foreground">
+                      Replace <code>&lt;measurement_group_id&gt;</code> with one shared ID across all{' '}
+                      {selectedGroupSuites.length} commands so the runs link as a single measurement group.
+                    </p>
+                  )}
+                  <pre
+                    data-testid="measure-cli-command-preview"
+                    className="overflow-x-auto rounded bg-background p-2 font-mono text-[11px] text-foreground"
+                  >
+                    {cliCommand}
+                  </pre>
+                </div>
+              </details>
             )}
 
             <DialogFooter className="gap-2 sm:justify-between">
