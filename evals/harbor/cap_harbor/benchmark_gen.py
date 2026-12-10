@@ -53,6 +53,11 @@ REQUIRED_UPLOADED_TASK_FILES = (
     "tests/test.sh", "solution/solve.sh",
 )
 TEMPLATE_PARITY_FILES = ("tests/verify.sh", "tests/run_tests.py")
+# Frozen v1 template SHA-256 digests so existing v1 from-session tasks stay valid alongside v2 templates.
+LEGACY_TEMPLATE_PARITY_SHA256: dict[str, frozenset[str]] = {
+    "tests/verify.sh": frozenset({"545c83b3397e8a72a0f94f972f17d2a2ec2786c2bb8f1e8ca91f7e356f2e8d9d"}),
+    "tests/run_tests.py": frozenset({"5b47bab74c42edf1d67f80bb3bf3c5e137fdb0627cf80d92cbf803f7e194822d"}),
+}
 # H12 (E1.11 / C1.3): default and allowed per-task execution limits in `task.toml`.
 # Lightweight Python tasks keep the defaults; heavier toolchains/sessions may raise limits within these bounds.
 TASK_LIMIT_DEFAULTS: dict[str, dict[str, int | float]] = {
@@ -782,8 +787,13 @@ def scan_generated_task(
         if (root / forbidden).exists():
             issues.append(f"{forbidden} is not allowed in a generated task")
     for rel in TEMPLATE_PARITY_FILES:
-        if (root / rel).is_file() and (Path(template_dir) / rel).is_file() and (root / rel).read_bytes() != (Path(template_dir) / rel).read_bytes():
-            issues.append(f"{rel} does not match template byte-for-byte")
+        if (root / rel).is_file() and (Path(template_dir) / rel).is_file():
+            actual_bytes = (root / rel).read_bytes()
+            tpl_bytes = (Path(template_dir) / rel).read_bytes()
+            if actual_bytes != tpl_bytes:
+                actual_sha = hashlib.sha256(actual_bytes).hexdigest()
+                if actual_sha not in LEGACY_TEMPLATE_PARITY_SHA256.get(rel, frozenset()):
+                    issues.append(f"{rel} does not match template byte-for-byte")
 
     expected_tests: list[str] | None = None
     if (exp_p := root / "tests" / "expected_tests.json").is_file():
