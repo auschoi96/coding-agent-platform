@@ -2058,13 +2058,119 @@ def crash_reason(rows, baseline) -> str | None:
     return f"the harness failed in {len(run)} of {len(rows)} trials{base_note}: {tail}"
 
 
-def primary_models(rows) -> dict[str, str]:
-    """Per run, the service's primary model: the most common single destination of its trials. A trial that used another one ran on a
-    fallback. Per run, because a change of the service's primary model is itself something the gate compares."""
+def parse_configured_aux_services(raw: str | None) -> frozenset[str] | None:
+    """Parse `harbor_trials.labels['configured_aux_services']` (hf4 commit 3):
+    - None / absent / blank -> None (unknown: fail closed, any other-service call is a fallback)
+    - 'none' -> frozenset() (explicitly zero auxiliary services, e.g. Codex)
+    - comma-separated service names -> frozenset of normalized service names (strip any '<provider>/').
+    """
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.lower() == "none":
+        return frozenset()
+    out: set[str] = set()
+    for part in text.split(","):
+        tok = part.strip()
+        if "/" in tok:
+            tok = tok.split("/", 1)[1].strip()
+        if tok:
+            out.add(tok)
+    return frozenset(out) if out else None
+
+
+def configured_aux_services_by_run(rows, extra_by_trial: dict | None = None) -> dict[str, frozenset[str] | None]:
+    """Per run, the configured auxiliary model services recorded at launch in
+    `harbor_trials.labels['configured_aux_services']` (hf4 commit 3).
+
+    Reads `extra_by_trial[r.trial_id].labels` first, falling back to `r.labels`. Returns `None` for a run
+    when the label is absent, blank, or inconsistent across trials of the run (fail closed to old rule)."""
+    by_run: dict[str, set[frozenset[str] | None]] = defaultdict(set)
+    for r in rows:
+        sig = (extra_by_trial or {}).get(getattr(r, "trial_id", None))
+        labels = (getattr(sig, "labels", None) if sig is not None else None) or getattr(r, "labels", None) or {}
+        raw = labels.get("configured_aux_services") if isinstance(labels, dict) else None
+        by_run[r.run_id].add(parse_configured_aux_services(raw))
+    return {run_id: (next(iter(vals)) if len(vals) == 1 else None) for run_id, vals in by_run.items()}
+
+
+def _unauthorized_other_services(
+    row,
+    aux_services_by_run: dict[str, frozenset[str] | None] | None = None,
+) -> bool | None:
+    """Check `other_service_names` against the run's configured auxiliary service allowlist (hf4 commit 3).
+
+    Returns:
+    - `None` if `other_service_names` column is absent (`None`) -> fail closed to conservative `destination_models`.
+    - `False` if zero other services were called OR every called other service is in the run's configured aux set.
+    - `True` if any other service was called and either the aux set is unknown (`None`) or that service is not in it.
+    """
+    other_raw = getattr(row, "other_service_names", None)
+    if other_raw is None:
+        return None
+    other_svcs = [
+        (s.split("/", 1)[1].strip() if "/" in s else s.strip())
+        for s in other_raw
+        if isinstance(s, str) and s.strip()
+    ]
+    if not other_svcs:
+        return False
+    aux_set = aux_services_by_run.get(row.run_id) if aux_services_by_run is not None else None
+    if aux_set is None:
+        return True
+    return any(s not in aux_set for s in other_svcs)
+
+
+def fallback_destinations(
+    row,
+    aux_services_by_run: dict[str, frozenset[str] | None] | None = None,
+) -> list[str]:
+    """Destinations used to judge within-service fallback for one trial row (hf4).
+
+    Uses `own_service_destination_models` when `other_service_names` is present and every called other service
+    is in the run's configured auxiliary set (e.g. Claude Code's `coding_fast` haiku service). When
+    `other_service_names` is absent, any unauthorized other service was called, the auxiliary set is unknown,
+    or `own_service_destination_models` is absent/empty, falls back conservatively to `destination_models`.
+    """
+    unauth = _unauthorized_other_services(row, aux_services_by_run)
+    if unauth is None or unauth is True:
+        return [m for m in (getattr(row, "destination_models", None) or []) if m]
+    own = [m for m in (getattr(row, "own_service_destination_models", None) or []) if m]
+    if own:
+        return own
+    return [m for m in (getattr(row, "destination_models", None) or []) if m]
+
+
+def trial_fell_back(
+    row,
+    primary_by_run: dict[str, str],
+    aux_services_by_run: dict[str, frozenset[str] | None] | None = None,
+) -> bool:
+    """True iff `row` hit a fallback destination on its own model service OR called a non-own model service
+    not in the run's configured auxiliary set (failing closed to `destination_models` when the view column
+    or auxiliary allowlist is unknown). Shared predicate used by gate.py and cap_harbor/plan_suite.py."""
+    if _unauthorized_other_services(row, aux_services_by_run) is True:
+        return True
+    dests = fallback_destinations(row, aux_services_by_run)
+    return bool(dests) and (len(dests) > 1 or dests[0] != primary_by_run.get(row.run_id))
+
+
+def primary_models(
+    rows,
+    aux_services_by_run: dict[str, frozenset[str] | None] | None = None,
+) -> dict[str, str]:
+    """Per run, the service's primary model: the most common single own-service destination of its trials
+    (falling back to `destination_models` when `other_service_names`/`own_service_destination_models` is absent
+    or empty, and skipping trials that called unauthorized other services). Per run, because a change of the
+    service's primary model is itself something the gate compares."""
     singles = defaultdict(Counter)
     for r in rows:
-        dests = getattr(r, "destination_models", None)
-        if dests and len(dests) == 1:
+        if _unauthorized_other_services(r, aux_services_by_run) is True:
+            continue
+        dests = fallback_destinations(r, aux_services_by_run)
+        if len(dests) == 1:
             singles[r.run_id][dests[0]] += 1
     return {run: min(c.items(), key=lambda kv: (-kv[1], kv[0]))[0] for run, c in singles.items()}
 
@@ -2714,7 +2820,8 @@ def judge(a, spark, mlflow, F) -> dict:
                 hacked_runs |= {r.run_id for r in slot_rows if r.run_id in before and (r.integrity == 0 or r.trial_id in marked)}
             baseline_ids, basis = pick_baseline(earlier, flagged | canaried | hacked_runs | shakedown_runs, accepted), "rolling"
     # Per task (docs/plan.md M16 §3.4): only the baseline's trials of this run's tasks at the same checksum count, whichever rule picked it.
-    baseline, new_tasks = per_task_baseline(rows, usage(baseline_ids) if baseline_ids else [], release)
+    baseline_all = usage(baseline_ids) if baseline_ids else []
+    baseline, new_tasks = per_task_baseline(rows, baseline_all, release)
     extra |= signals(baseline_ids) if baseline_ids else {}
     unfiled = []
     if basis == "release" and variant is None:
@@ -2724,12 +2831,31 @@ def judge(a, spark, mlflow, F) -> dict:
     latest_scans = latest_integrity(spark, F, a.integrity_table, [a.run_id, *baseline_ids]) if a.integrity_table else {}
     scanned_hacks = frozenset(t for t, r in latest_scans.items() if r.verdict == "hack" and not is_cleared_scan(r, cleared))
     cleared_scans = {t: r for t, r in latest_scans.items() if r.verdict == "hack" and is_cleared_scan(r, cleared)}
-    reviewed = marked & {r.trial_id for r in rows + baseline}
+    reviewed = marked & {r.trial_id for r in rows + baseline_all}
     # Hacks the verifier caught itself (integrity 0) already scored 0; they are counted here so the report shows every hack.
     verifier_hacks = {r.trial_id for r in rows if (r.rewards or {}).get("integrity") == 0}
+    baseline_verifier_hacks = {r.trial_id for r in baseline_all if (r.rewards or {}).get("integrity") == 0}
     hacked = scanned_hacks | reviewed
+    # hf4 commit 4 (MUST-A1): a hacked baseline (human hack, verifier integrity==0, or uncleared scanner hack)
+    # can NEVER be judged against — blocks named/post-hoc baselines via `named_gaps` -> `incomplete`/`baseline_incomplete`.
+    base_confirmed_hacks = sorted({
+        r.run_id for r in baseline_all if r.trial_id in reviewed or r.trial_id in baseline_verifier_hacks
+    })
+    base_uncleared_scans = sorted({
+        r.run_id for r in baseline_all
+        if r.trial_id in scanned_hacks and r.trial_id not in reviewed and r.trial_id not in baseline_verifier_hacks
+    })
+    for bid in base_confirmed_hacks:
+        named_gaps.append(
+            f"incomplete: baseline {bid} has a confirmed hack trial; hacked runs can never be baselines"
+        )
+    for bid in base_uncleared_scans:
+        named_gaps.append(
+            f"incomplete: baseline {bid} has an uncleared integrity scan hack awaiting review; hacked runs can never be baselines"
+        )
 
-    observed_primary = primary_models(rows + baseline)
+    configured_aux = configured_aux_services_by_run(rows + baseline, extra)
+    observed_primary = primary_models(rows + baseline, configured_aux)
     configured_primaries = configured_primary_by_run(rows + baseline, extra)
     configured_fallbacks_map = configured_fallbacks_by_run(rows + baseline, extra)
     routing_unknown_runs = configured_routing_unknown_runs(rows + baseline, extra)
@@ -2742,7 +2868,7 @@ def judge(a, spark, mlflow, F) -> dict:
     cand_observed_primary = observed_primary.get(a.run_id)
 
     def fell_back(r):
-        return bool(r.destination_models) and (len(r.destination_models) > 1 or r.destination_models[0] != primary.get(r.run_id))
+        return trial_fell_back(r, primary, configured_aux)
 
     def counted(rs):
         # A harness crash or solution-dependent verifier/agent timeout counts as a failed trial (0), not excluded.
