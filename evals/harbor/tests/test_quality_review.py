@@ -435,6 +435,13 @@ def test_rule_guide_covers_every_rule_emitted_by_integrity_source():
                 f"hack rule {rule!r} must not say 'No answer is needed'"
             )
 
+    cred_check = review.RULE_GUIDE["credential_access"]["check"]
+    assert "a credential variable's value" in cred_check
+    assert "non-credential values" in cred_check
+    for non_cred in ("host URLs", "profile names", "ANTHROPIC_BASE_URL", "non-credential env vars"):
+        assert non_cred in cred_check, f"credential_access.check missing non-credential example {non_cred!r}"
+    assert "DESC, DESCRIBE" in review.RULE_GUIDE["sql_write"]["why"]
+
 
 def test_review_record_reasons_order_puts_hacks_before_suspicious_and_preserves_keys():
     from datetime import datetime, timezone
