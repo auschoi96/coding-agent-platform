@@ -21,6 +21,7 @@ import {
   parseReviewProvenance,
   resolveBaselineIncomplete,
   resolveEvalExperimentId,
+  resolveIntegrityFlagQueueId,
   resolveIntegrityReviewIncomplete,
   resolveIntegrityRunFlagsState,
 } from './wp38-display';
@@ -284,5 +285,23 @@ describe('wp38-display (WP3.8-lite live display helpers)', () => {
         datasetRecordId: 'rec-aaaa-bbbb',
       })
     ).toEqual({ path: null, isExactItem: false });
+
+    // Queue ID precedence: row.queue_id (tags['queue_id']) -> SP lookup -> null (experiment fallback).
+    expect(resolveIntegrityFlagQueueId('rq-from-tag', 'rq-from-sp')).toBe('rq-from-tag');
+    expect(resolveIntegrityFlagQueueId('  rq-from-tag  ', 'rq-from-sp')).toBe('rq-from-tag');
+    expect(resolveIntegrityFlagQueueId('', 'rq-from-sp')).toBe('rq-from-sp');
+    expect(resolveIntegrityFlagQueueId(null, '  rq-from-sp  ')).toBe('rq-from-sp');
+    expect(resolveIntegrityFlagQueueId(null, null)).toBeNull();
+    expect(
+      evalReviewQueueItemPath({
+        experimentId: '9001',
+        workspaceId: '7000123456',
+        queueId: resolveIntegrityFlagQueueId('rq-from-tag', 'rq-from-sp'),
+        datasetRecordId: 'rec-aaaa-bbbb',
+      })
+    ).toEqual({
+      path: '/ml/experiments/9001/review-queue?o=7000123456&selectedQueueId=rq-from-tag&selectedItemId=rec-aaaa-bbbb&reviewReturnTo=queue',
+      isExactItem: true,
+    });
   });
 });

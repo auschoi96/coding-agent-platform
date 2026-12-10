@@ -616,6 +616,8 @@ declare module "@databricks/appkit-ui/react" {
           answered: boolean;
           /** @sqlType STRING */
           answer: string | null;
+          /** @sqlType STRING */
+          queue_id: string | null;
         }>;
       };
     integrity_summary: {

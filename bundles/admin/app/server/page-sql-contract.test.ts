@@ -1795,6 +1795,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(sql).toMatch(/AS\s+suspicious_rules\b/i);
     expect(sql).toMatch(/f\.rule\s*<>\s*'network'[\s\S]*?AS\s+queued\b/i);
     expect(sql).toMatch(/\bWHERE\s+queued\b/i);
+    expect(sql).toMatch(/try_element_at\s*\(\s*tags\s*,\s*'queue_id'\s*\)\s+AS\s+queue_id\b/i);
     expect(validatePageSqlAgainstTerraform(rawSql, schemas)).toEqual([]);
 
     const expectedCols = [
@@ -1802,6 +1803,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'answered',
       'dataset_record_id',
       'hack_rules',
+      'queue_id',
       'queued_at',
       'rules_version',
       'run_id',

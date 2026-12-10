@@ -87,6 +87,22 @@ export function evalReviewQueuesPath(experimentId: string | null | undefined): s
   return trimmed ? `/ml/experiments/${encodeURIComponent(trimmed)}` : null;
 }
 
+/**
+ * Resolves the review queue ID for a flagged integrity-review item:
+ * 1. Prefer `tags['queue_id']` persisted on the dataset record itself (Option B, zero extra SP ACLs).
+ * 2. Fall back to the server-side SP queue-name lookup for historical items queued before `tags['queue_id']`.
+ * 3. Otherwise return null so `evalReviewQueueItemPath` falls back cleanly to the experiment page.
+ */
+export function resolveIntegrityFlagQueueId(
+  rowQueueId: string | null | undefined,
+  lookupQueueId: string | null | undefined
+): string | null {
+  const fromRow = typeof rowQueueId === 'string' ? rowQueueId.trim() : '';
+  if (fromRow) return fromRow;
+  const fromLookup = typeof lookupQueueId === 'string' ? lookupQueueId.trim() : '';
+  return fromLookup || null;
+}
+
 export interface EvalReviewQueueItemLink {
   path: string | null;
   isExactItem: boolean;
@@ -143,6 +159,7 @@ export const INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE = 'Only integrity reviewers c
 
 export interface IntegrityRunFlagRow {
   dataset_record_id?: string | null;
+  queue_id?: string | null;
   run_id: string | null;
   trial_id: string | null;
   task: string | null;

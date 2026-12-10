@@ -81,6 +81,7 @@ import {
   evalReviewQueuesPath,
   parseReviewProvenance,
   resolveEvalExperimentId,
+  resolveIntegrityFlagQueueId,
   resolveIntegrityReviewIncomplete,
   resolveIntegrityRunFlagsState,
   type IntegrityRunFlagRow,
@@ -400,7 +401,7 @@ export function EvalsPage() {
     const link = evalReviewQueueItemPath({
       experimentId: evalExperimentId,
       workspaceId: kit.workspaceId,
-      queueId: integrityReviewQueueId,
+      queueId: resolveIntegrityFlagQueueId(row.queue_id, integrityReviewQueueId),
       datasetRecordId: row.dataset_record_id,
     });
     return link.path ? { href: workspaceLink(kit, link.path), isExactItem: link.isExactItem } : null;
