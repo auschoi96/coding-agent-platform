@@ -39,6 +39,7 @@ import {
 import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { GeneratedTaskPreview } from '@/components/GeneratedTaskPreview';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
 import { SidePanel } from '@/components/kit/SidePanel';
@@ -75,6 +76,8 @@ import type {
   BenchmarkMetricSpec,
   BenchmarkRunStatusResponse,
   CostPreviewResponse,
+  GeneratedTaskPreviewResponse,
+  GeneratedTaskReportPreview,
   ParsedGenerateSummary,
   ParsedIntakeSummary,
   UploadSourceKind,
@@ -255,13 +258,21 @@ function splitCsvInput(raw: string): string[] {
     .filter(Boolean);
 }
 
+function formatProofSubtitle(report: GeneratedTaskReportPreview | null | undefined): string {
+  if (!report) return 'oracle=1, nop=0 (+ weak<1 when paired)';
+  return report.hasWeak ? '3-point proof: oracle=1, weak<1, nop=0' : '2-point proof: oracle=1, nop=0 (no weak.sh)';
+}
+
 export interface BenchmarksPageInitialState {
   step?: WizardStep;
+  primaryExampleId?: string;
   metrics?: Array<BenchmarkMetricSpec & { key?: string }>;
   previewData?: CostPreviewResponse | null;
   costConfirmed?: boolean;
   genSummary?: ParsedGenerateSummary | null;
   genStatus?: BenchmarkRunStatusResponse | null;
+  taskPreview?: GeneratedTaskPreviewResponse | null;
+  showGrader?: boolean;
 }
 
 export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPageInitialState } = {}) {
@@ -351,7 +362,9 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
   const [intakeResult, setIntakeResult] = useState<ParsedIntakeSummary | null>(null);
 
   // Step 3 state: cost preview + generate
-  const [primaryExampleId, setPrimaryExampleId] = useState(initialPlan.step >= 3 ? (initialPlan.exampleId ?? '') : '');
+  const [primaryExampleId, setPrimaryExampleId] = useState(
+    initialState?.primaryExampleId ?? (initialPlan.step >= 3 ? (initialPlan.exampleId ?? '') : '')
+  );
   const [pairedIds, setPairedIds] = useState<string[]>([]);
   const [taskSlug, setTaskSlug] = useState(
     initialPlan.step >= 3 && initialPlan.exampleId ? slugify(`bench-${initialPlan.exampleId}`) : ''
@@ -375,6 +388,13 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
   // Step 4 & 5 state: review + adopt
   const [genStatus, setGenStatus] = useState<BenchmarkRunStatusResponse | null>(initialState?.genStatus ?? null);
   const [genSummary, setGenSummary] = useState<ParsedGenerateSummary | null>(initialState?.genSummary ?? null);
+  const [showGrader, setShowGrader] = useState<boolean>(initialState?.showGrader ?? false);
+  const [taskPreviewState, setTaskPreviewState] = useState<{
+    loading: boolean;
+    data: GeneratedTaskPreviewResponse | null;
+    error: string | null;
+  }>({ loading: false, data: initialState?.taskPreview ?? null, error: null });
+  const taskPreviewAbortRef = useRef<AbortController | null>(null);
   const [genMeta, setGenMeta] = useState<{ genId: string; taskSlug: string; primaryExampleId: string } | null>(() =>
     initialPlan.genId || (initialPlan.step >= 4 && initialPlan.exampleId)
       ? {
@@ -761,6 +781,10 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
   );
 
   const inspectExistingGenerateRun = (runId: number, params: Record<string, string>) => {
+    setGenStatus(null);
+    setGenSummary(null);
+    setShowGrader(false);
+    setTaskPreviewState({ loading: false, data: null, error: null });
     setGenMeta({
       genId: params.gen_id ?? '',
       taskSlug: params.task_slug ?? '',
@@ -782,6 +806,85 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
   const canAdopt = genSummary?.status === 'passed' && genSummary?.proofPassed === true;
   const hasRealAdoptIds =
     !activeGenId.startsWith('<') && !activeTaskSlug.startsWith('<') && !activePrimaryId.startsWith('<');
+  const hasRealPreviewIds = !activeGenId.startsWith('<') && !activePrimaryId.startsWith('<');
+
+  const fetchTaskPreview = useCallback(
+    async (primaryId: string, genIdVal: string, includeGrader: boolean, signal?: AbortSignal) => {
+      let activeSignal = signal;
+      if (!activeSignal) {
+        taskPreviewAbortRef.current?.abort();
+        const ctrl = new AbortController();
+        taskPreviewAbortRef.current = ctrl;
+        activeSignal = ctrl.signal;
+      }
+      setTaskPreviewState((prev) => ({ loading: true, data: prev.data, error: null }));
+      try {
+        const qs = new URLSearchParams({
+          primary_example_id: primaryId,
+          gen_id: genIdVal,
+          ...(includeGrader ? { include_grader: 'true' } : {}),
+        });
+        const r = await fetch(`/api/cc/benchmarks/generated-preview?${qs.toString()}`, {
+          signal: activeSignal,
+        });
+        const body = (await r.json().catch(() => null)) as (GeneratedTaskPreviewResponse & { error?: string }) | null;
+        if (activeSignal.aborted) return;
+        if (!r.ok || !body || typeof body.genId !== 'string') {
+          throw new Error(body?.error ?? `HTTP ${r.status}`);
+        }
+        setTaskPreviewState({ loading: false, data: body, error: null });
+      } catch (e) {
+        if (activeSignal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
+        setTaskPreviewState((prev) => ({
+          loading: false,
+          data: prev.data,
+          error: e instanceof Error ? e.message : String(e),
+        }));
+      }
+    },
+    []
+  );
+
+  const prevPreviewKeyRef = useRef(`${activePrimaryId}:${activeGenId}`);
+  useEffect(() => {
+    const nextKey = `${activePrimaryId}:${activeGenId}`;
+    if (prevPreviewKeyRef.current === nextKey) return;
+    prevPreviewKeyRef.current = nextKey;
+    setShowGrader(false);
+    setTaskPreviewState({ loading: false, data: initialState?.taskPreview ?? null, error: null });
+  }, [activePrimaryId, activeGenId, initialState?.taskPreview]);
+
+  useEffect(() => {
+    if (step !== 4 || genRun !== null || !hasRealPreviewIds) {
+      taskPreviewAbortRef.current?.abort();
+      taskPreviewAbortRef.current = null;
+      return;
+    }
+    if (
+      initialState?.taskPreview &&
+      initialState.taskPreview.primaryExampleId === activePrimaryId &&
+      initialState.taskPreview.genId === activeGenId &&
+      initialState.taskPreview.graderIncluded === showGrader
+    ) {
+      return;
+    }
+    const ctrl = new AbortController();
+    taskPreviewAbortRef.current?.abort();
+    taskPreviewAbortRef.current = ctrl;
+    void fetchTaskPreview(activePrimaryId, activeGenId, showGrader, ctrl.signal);
+    return () => {
+      ctrl.abort();
+    };
+  }, [
+    step,
+    genRun,
+    hasRealPreviewIds,
+    activePrimaryId,
+    activeGenId,
+    showGrader,
+    fetchTaskPreview,
+    initialState?.taskPreview,
+  ]);
   const canLaunchDraftAdopt =
     canAdopt &&
     hasRealAdoptIds &&
@@ -1796,9 +1899,9 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
           {/* ---- Step 4: Review Proof ---- */}
           {step === 4 && (
             <Panel
-              title="4. Review generated task & 3-point proof"
-              description="Verify the 3-point proof (reference fix passes, weak fix scores lower, empty attempt fails, and integrity checks pass) and review advisories before adopting."
-              source="cap-benchmark-generate run output (no raw session text read through files.files)"
+              title="4. Review generated task & proof"
+              description="Inspect the generated instruction, Dockerfile, solutions, and proof scores (2-point or 3-point when paired) before adopting."
+              source="cap-benchmark-generate run output + OBO read of benchmark_sessions/<example>/generated/<gen_id>"
               icon={<ShieldCheck />}
               iconTone={genSummary?.proofPassed ? 'good' : genSummary || genStatus ? 'bad' : 'neutral'}
             >
@@ -1814,10 +1917,10 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                         tone={genSummary.status === 'passed' ? 'good' : 'bad'}
                       />
                       <Stat
-                        label="3-point proof"
+                        label={taskPreviewState.data?.report?.hasWeak === false ? '2-point proof' : '3-point proof'}
                         value={genSummary.proofPassed ? 'Passed' : 'Failed'}
                         tone={genSummary.proofPassed ? 'good' : 'bad'}
-                        sub="oracle=1, weak<1, nop=0"
+                        sub={formatProofSubtitle(taskPreviewState.data?.report)}
                       />
                       <Stat
                         label="Solvability advisories"
@@ -1838,6 +1941,21 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                         </div>
                       )}
                     </div>
+
+                    {(hasRealPreviewIds || taskPreviewState.data !== null) && (
+                      <GeneratedTaskPreview
+                        loading={taskPreviewState.loading}
+                        error={taskPreviewState.error}
+                        preview={taskPreviewState.data}
+                        showGrader={showGrader}
+                        onToggleGrader={() => setShowGrader((prev) => !prev)}
+                        onRefresh={() => {
+                          if (hasRealPreviewIds) {
+                            void fetchTaskPreview(activePrimaryId, activeGenId, showGrader);
+                          }
+                        }}
+                      />
+                    )}
 
                     {genSummary.metrics && genSummary.metrics.length > 0 && (
                       <div className="rounded-md border border-border p-3 space-y-2">

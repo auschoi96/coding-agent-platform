@@ -287,3 +287,44 @@ export interface StagedTaskEditResponse {
   previousChecksum: string;
   newChecksum: string;
 }
+
+export interface GeneratedTaskPreviewFile {
+  path: string;
+  content: string;
+  truncated: boolean;
+  bytes: number;
+}
+
+export interface GeneratedTaskProofPoint {
+  reward: number | null;
+  integrity: number | null;
+}
+
+export interface GeneratedTaskReportPreview {
+  status: string | null;
+  proofPassed: boolean | null;
+  hasWeak: boolean;
+  proof: {
+    good: GeneratedTaskProofPoint | null;
+    weak: GeneratedTaskProofPoint | null;
+    nop: GeneratedTaskProofPoint | null;
+    errors: string[];
+  };
+  advisories: string[];
+  staticIssues: string[];
+  lintErrors: string[];
+  errorTail: string[];
+}
+
+export interface GeneratedTaskPreviewResponse {
+  primaryExampleId: string;
+  genId: string;
+  taskDir: string;
+  report: GeneratedTaskReportPreview | null;
+  instruction: GeneratedTaskPreviewFile | null;
+  dockerfile: GeneratedTaskPreviewFile | null;
+  solveSh: GeneratedTaskPreviewFile | null;
+  weakSh: GeneratedTaskPreviewFile | null;
+  graderIncluded: boolean;
+  graderFiles: GeneratedTaskPreviewFile[];
+}

@@ -3,12 +3,16 @@
 
 import { createHash } from 'node:crypto';
 import { STAGING_ID_RE } from './input-edits';
+import { redactSecrets } from './redact';
 import { canonicalCostPreviewPayload, type PriceEntry } from '../shared/cost-preview';
 import type {
   BenchmarkLabel,
   BenchmarkMetricProof,
   BenchmarkMetricSpec,
   CostPreviewResult,
+  GeneratedTaskPreviewFile,
+  GeneratedTaskProofPoint,
+  GeneratedTaskReportPreview,
   ParsedGenerateSummary,
   ParsedIntakeSummary,
   UploadSourceKind,
@@ -17,6 +21,10 @@ import type {
 
 // Matches evals/harbor/cap_harbor/session_intake.py MAX_STAGING_BYTES (10 MiB).
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+export const MAX_PREVIEW_FILE_BYTES = 256 * 1024;
+export const MAX_PREVIEW_CHARS = 32_000;
+export const MAX_PREVIEW_HIDDEN_FILES = 16;
+export const SAFE_HIDDEN_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const EXAMPLE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const TASK_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const WORK_TYPE_RE = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,63}$/;
@@ -476,4 +484,127 @@ export function parseIntakeLogs(logs: string): ParsedIntakeSummary | null {
     }
   }
   return null;
+}
+
+export interface ValidatedTaskPreviewQuery {
+  primaryExampleId: string;
+  genId: string;
+  includeGrader: boolean;
+}
+
+export function validateTaskPreviewQuery(query: {
+  primaryExampleId: unknown;
+  genId: unknown;
+  includeGrader?: unknown;
+}): ValidationResult<ValidatedTaskPreviewQuery> {
+  const primaryExampleId = typeof query.primaryExampleId === 'string' ? query.primaryExampleId.trim() : '';
+  const genId = typeof query.genId === 'string' ? query.genId.trim() : '';
+  if (!EXAMPLE_ID_RE.test(primaryExampleId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'primary_example_id must match ^[a-z0-9][a-z0-9_-]{0,63}$',
+    };
+  }
+  if (!EXAMPLE_ID_RE.test(genId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'gen_id must match ^[a-z0-9][a-z0-9_-]{0,63}$',
+    };
+  }
+  const rawGrader = typeof query.includeGrader === 'string' ? query.includeGrader.trim().toLowerCase() : '';
+  const includeGrader = rawGrader === 'true' || rawGrader === '1';
+  return {
+    ok: true,
+    value: { primaryExampleId, genId, includeGrader },
+  };
+}
+
+export function generatedDirVolumePath(catalog: string, primaryExampleId: string, genId: string): string {
+  if (!PLAIN_CATALOG_RE.test(catalog)) throw new Error('invalid catalog');
+  if (!EXAMPLE_ID_RE.test(primaryExampleId)) throw new Error('invalid primaryExampleId');
+  if (!EXAMPLE_ID_RE.test(genId)) throw new Error('invalid genId');
+  return `/Volumes/${catalog}/cap_evals/benchmark_sessions/${primaryExampleId}/generated/${genId}`;
+}
+
+function stripUnsafeControlChars(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d || (code >= 0x20 && code !== 0x7f)) {
+      out += text[i];
+    }
+  }
+  return out;
+}
+
+export function scrubAndBoundPreviewFile(relPath: string, rawBuf: Buffer): GeneratedTaskPreviewFile {
+  const bytes = rawBuf.byteLength;
+  const decoded = stripUnsafeControlChars(rawBuf.toString('utf8'));
+  const redacted = redactSecrets(decoded);
+  const truncated = redacted.length > MAX_PREVIEW_CHARS;
+  const content = truncated ? `${redacted.slice(0, MAX_PREVIEW_CHARS)}\n… [truncated]` : redacted;
+  return {
+    path: relPath,
+    content,
+    truncated,
+    bytes,
+  };
+}
+
+function parseProofPoint(raw: unknown): GeneratedTaskProofPoint | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const reward = typeof rec.reward === 'number' && Number.isFinite(rec.reward) ? rec.reward : null;
+  const integrity = typeof rec.integrity === 'number' && Number.isFinite(rec.integrity) ? rec.integrity : null;
+  if (reward === null && integrity === null) return null;
+  return { reward, integrity };
+}
+
+function scrubStringArray(raw: unknown, maxItems = 50): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (out.length >= maxItems) break;
+    if (typeof item !== 'string') continue;
+    const cleaned = redactSecrets(stripUnsafeControlChars(item)).trim();
+    if (cleaned) out.push(cleaned.slice(0, 600));
+  }
+  return out;
+}
+
+export function parseGeneratedReportJson(rawText: string, hasWeakFile: boolean): GeneratedTaskReportPreview | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const rec = parsed as Record<string, unknown>;
+  const proofRaw =
+    rec.proof && typeof rec.proof === 'object' && !Array.isArray(rec.proof)
+      ? (rec.proof as Record<string, unknown>)
+      : {};
+  const good = parseProofPoint(proofRaw.good);
+  const weak = parseProofPoint(proofRaw.weak);
+  const nop = parseProofPoint(proofRaw.nop);
+  const status = typeof rec.status === 'string' && rec.status.trim() ? rec.status.trim() : null;
+  const proofPassed = typeof proofRaw.passed === 'boolean' ? proofRaw.passed : null;
+  return {
+    status,
+    proofPassed,
+    hasWeak: hasWeakFile || weak !== null,
+    proof: {
+      good,
+      weak,
+      nop,
+      errors: scrubStringArray(proofRaw.errors),
+    },
+    advisories: scrubStringArray(rec.solvability_warnings),
+    staticIssues: scrubStringArray(rec.static_issues),
+    lintErrors: scrubStringArray(rec.lint_errors),
+    errorTail: scrubStringArray(rec.error_tail, 25),
+  };
 }

@@ -2610,4 +2610,179 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(runNowPayloads).toHaveLength(1);
     expect(emptyStore.getForUser(sid, 'alice@example.com').ok).toBe(true);
   });
+
+  it('GET /api/cc/benchmarks/generated-preview reads OBO from benchmark_sessions, scrubs secrets, hides grader by default, and includes grader only when include_grader=true', async () => {
+    const genDir = `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/ex-alpha/generated/gen-123`;
+    const secretToken = 'dapi' + '9999888877776666';
+    const files: Record<string, Buffer> = {
+      [`${genDir}/report.json`]: Buffer.from(
+        JSON.stringify({
+          status: 'passed',
+          proof: {
+            passed: true,
+            good: { reward: 1, integrity: 1 },
+            weak: null,
+            nop: { reward: 0, integrity: 1 },
+            errors: [],
+          },
+          solvability_warnings: [`Function foo references token=${secretToken}`],
+          static_issues: [],
+          lint_errors: [],
+          error_tail: [],
+        }),
+        'utf8'
+      ),
+      [`${genDir}/task/instruction.md`]: Buffer.from(`# Fix parser\nNever use Bearer ${secretToken}\n`, 'utf8'),
+      [`${genDir}/task/environment/Dockerfile`]: Buffer.from('FROM ubuntu:24.04\nRUN echo ok\n', 'utf8'),
+      [`${genDir}/task/solution/solve.sh`]: Buffer.from('#!/usr/bin/env bash\necho fixed\n', 'utf8'),
+      [`${genDir}/task/tests/test.sh`]: Buffer.from('#!/usr/bin/env bash\nexec bash verify.sh\n', 'utf8'),
+      [`${genDir}/task/tests/expected_tests.json`]: Buffer.from('{"tests":["test_a"]}\n', 'utf8'),
+      [`${genDir}/task/tests/hidden/test_a.py`]: Buffer.from(
+        `def test_a():\n    assert "password=mysecretval" != ""\n`,
+        'utf8'
+      ),
+      [`${genDir}/task/tests/hidden/link.py`]: Buffer.from('# symlink content must never be returned\n', 'utf8'),
+    };
+    const requestedFiles: string[] = [];
+    const listedDirs: string[] = [];
+    const sessionsReader = {
+      listDir: (dir: string) => {
+        listedDirs.push(dir);
+        if (dir === `${genDir}/task/tests/hidden`) {
+          return Promise.resolve([
+            { path: `${genDir}/task/tests/hidden/test_a.py`, name: 'test_a.py', isDirectory: false, fileSize: 55 },
+            {
+              path: `${genDir}/task/tests/hidden/link.py`,
+              name: 'link.py',
+              isDirectory: false,
+              isSymlink: true,
+              fileSize: 10,
+            },
+            { path: `${genDir}/task/tests/hidden/sub`, name: 'sub', isDirectory: true },
+          ]);
+        }
+        return Promise.resolve(null);
+      },
+      getFile: (p: string) => {
+        requestedFiles.push(p);
+        return Promise.resolve(files[p] ?? null);
+      },
+    };
+
+    let sawAsUser = false;
+    const requestMock = vi.fn().mockImplementation((opts: { path: string }) => {
+      if (opts.path === '/api/2.0/sql/statements') {
+        return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [['1']] } });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${opts.path}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const router = createTestRouter();
+    registerBenchmarks(
+      router.app,
+      async (_req, fn) => {
+        sawAsUser = true;
+        return fn();
+      },
+      env,
+      { benchmarkSessionsVolumeReader: sessionsReader }
+    );
+
+    // 1. Default request: omits hidden grader tests, scrubs secrets, reports 2-point proof (hasWeak: false).
+    const defaultResp = await router.invoke('GET', '/api/cc/benchmarks/generated-preview', {
+      query: { primary_example_id: 'ex-alpha', gen_id: 'gen-123' },
+    });
+    expect(sawAsUser).toBe(true);
+    expect(defaultResp.status).toBe(200);
+    const defaultBody = defaultResp.json as Record<string, unknown>;
+    expect(defaultBody.graderIncluded).toBe(false);
+    expect(defaultBody.graderFiles).toEqual([]);
+    expect(listedDirs).toHaveLength(0);
+    expect(requestedFiles.some((p) => p.includes('/tests/'))).toBe(false);
+    expect(requestedFiles.some((p) => p.includes('trajectory.json'))).toBe(false);
+    expect(JSON.stringify(defaultBody)).not.toContain(secretToken);
+    expect((defaultBody.instruction as { content: string }).content).toContain('[REDACTED]');
+    const report = defaultBody.report as {
+      hasWeak: boolean;
+      proof: { good: { reward: number }; weak: null; nop: { reward: number } };
+      advisories: string[];
+    };
+    expect(report.hasWeak).toBe(false);
+    expect(report.proof.good.reward).toBe(1);
+    expect(report.proof.weak).toBeNull();
+    expect(report.proof.nop.reward).toBe(0);
+    expect(report.advisories[0]).toContain('[REDACTED]');
+
+    // 2. With include_grader=true: includes tests/test.sh, expected_tests.json, and regular hidden test files (no symlinks/dirs), scrubbed.
+    const graderResp = await router.invoke('GET', '/api/cc/benchmarks/generated-preview', {
+      query: { primary_example_id: 'ex-alpha', gen_id: 'gen-123', include_grader: 'true' },
+    });
+    expect(graderResp.status).toBe(200);
+    const graderBody = graderResp.json as {
+      graderIncluded: boolean;
+      graderFiles: Array<{ path: string; content: string }>;
+    };
+    expect(graderBody.graderIncluded).toBe(true);
+    expect(graderBody.graderFiles.map((f) => f.path)).toEqual([
+      'tests/test.sh',
+      'tests/expected_tests.json',
+      'tests/hidden/test_a.py',
+    ]);
+    expect(graderBody.graderFiles[2].content).toContain('password=[REDACTED]');
+    expect(graderBody.graderFiles[2].content).not.toContain('mysecretval');
+
+    // 3. Rejects traversal / invalid IDs with 400.
+    const badId = await router.invoke('GET', '/api/cc/benchmarks/generated-preview', {
+      query: { primary_example_id: '../etc', gen_id: 'gen-123' },
+    });
+    expect(badId.status).toBe(400);
+
+    // 4. Returns 404 when no generated artifacts exist.
+    const missing = await router.invoke('GET', '/api/cc/benchmarks/generated-preview', {
+      query: { primary_example_id: 'ex-missing', gen_id: 'gen-404' },
+    });
+    expect(missing.status).toBe(404);
+  });
+
+  it('GET /api/cc/benchmarks/generated-preview refuses SP-only context (401) and reports benchmark_sessions on 403 PERMISSION_DENIED', async () => {
+    const requestMock = vi.fn().mockImplementation((opts: { path: string }) => {
+      if (opts.path === '/api/2.0/sql/statements') {
+        return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [['1']] } });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${opts.path}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+    getCallerContextMock.mockReturnValue({ principal: { type: 'sp' }, client: { config: { authenticate: vi.fn() } } });
+
+    const router = createTestRouter();
+    registerBenchmarks(router.app, async (_req, fn) => fn(), env);
+    const spResp = await router.invoke('GET', '/api/cc/benchmarks/generated-preview', {
+      query: { primary_example_id: 'ex-alpha', gen_id: 'gen-123' },
+    });
+    expect(spResp.status).toBe(401);
+
+    // Verify getVolumeFileAsUser surfaces benchmark_sessions (not upload_inbox) when volumeLabel is set.
+    const fetch403: typeof fetch = () =>
+      Promise.resolve(
+        new Response(JSON.stringify({ error_code: 'PERMISSION_DENIED', message: 'User lacks READ_VOLUME' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    await expect(
+      getVolumeFileAsUser({
+        workspaceUrl: env.workspaceUrl,
+        volumePath: `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/ex-alpha/generated/gen-123/report.json`,
+        catalog: env.catalog,
+        volumeLabel: 'benchmark_sessions',
+        authenticate: vi.fn(),
+        fetchImpl: fetch403,
+      })
+    ).rejects.toThrow(/cap_evals\.benchmark_sessions/);
+  });
 });

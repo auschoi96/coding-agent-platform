@@ -15,20 +15,27 @@ import type { Readable } from 'node:stream';
 import { getCallerContext, getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
 import {
+  MAX_PREVIEW_FILE_BYTES,
+  MAX_PREVIEW_HIDDEN_FILES,
   MAX_UPLOAD_BYTES,
   MODEL_NAME_RE,
   PLAIN_CATALOG_RE,
   RUN_ID_RE,
+  SAFE_HIDDEN_FILENAME_RE,
   SHA256_RE,
   csrfProblem,
+  generatedDirVolumePath,
   parseGenerateLogs,
+  parseGeneratedReportJson,
   parseIntakeLogs,
   parsePricesYaml,
   previewDigestOf,
+  scrubAndBoundPreviewFile,
   stagingVolumePath,
   validateGenerateInput,
   validateIngestInput,
   validateProveUploadedInput,
+  validateTaskPreviewQuery,
   validateUploadInput,
   verifyPreviewDigest,
 } from './benchmark-logic';
@@ -53,6 +60,8 @@ import type {
   BenchmarkRunStatusResponse,
   BenchmarkRunView,
   CostPreviewResponse,
+  GeneratedTaskPreviewFile,
+  GeneratedTaskPreviewResponse,
   UploadedProofRunSummary,
   UploadedProofRunsResponse,
   WorkspaceSessionOption,
@@ -607,6 +616,7 @@ export async function listVolumeDirectoryAsUser(options: {
   directoryPath: string;
   catalog: string;
   authenticate: (headers: Headers) => Promise<void> | void;
+  volumeLabel?: string;
   orgId?: string;
   fetchImpl?: typeof fetch;
   maxPages?: number;
@@ -643,8 +653,9 @@ export async function listVolumeDirectoryAsUser(options: {
         );
       }
       if (resp.status === 403 && info.kind === 'permission_denied') {
+        const volName = options.volumeLabel?.trim() || 'upload_inbox';
         throw new Refused(
-          `permission denied (PERMISSION_DENIED) reading ${options.directoryPath}: your account needs READ_VOLUME on ${options.catalog}.cap_evals.upload_inbox`,
+          `permission denied (PERMISSION_DENIED) reading ${options.directoryPath}: your account needs READ_VOLUME on ${options.catalog}.cap_evals.${volName}`,
           403
         );
       }
@@ -689,6 +700,7 @@ export async function getVolumeFileAsUser(options: {
   volumePath: string;
   catalog: string;
   authenticate: (headers: Headers) => Promise<void> | void;
+  volumeLabel?: string;
   maxBytes?: number;
   orgId?: string;
   fetchImpl?: typeof fetch;
@@ -717,8 +729,9 @@ export async function getVolumeFileAsUser(options: {
       );
     }
     if (resp.status === 403 && info.kind === 'permission_denied') {
+      const volName = options.volumeLabel?.trim() || 'upload_inbox';
       throw new Refused(
-        `permission denied (PERMISSION_DENIED) reading ${options.volumePath}: your account needs READ_VOLUME on ${options.catalog}.cap_evals.upload_inbox`,
+        `permission denied (PERMISSION_DENIED) reading ${options.volumePath}: your account needs READ_VOLUME on ${options.catalog}.cap_evals.${volName}`,
         403
       );
     }
@@ -752,7 +765,8 @@ export function makeDefaultOboVolumeReader(
   workspaceUrl: string,
   catalog: string,
   authenticate: (headers: Headers) => Promise<void> | void = (headers) =>
-    getExecutionContext().client.config.authenticate(headers)
+    getExecutionContext().client.config.authenticate(headers),
+  opts?: { volumeLabel?: string; orgId?: string }
 ): TaskVolumeReader {
   return {
     listDir: (directoryPath) =>
@@ -761,14 +775,18 @@ export function makeDefaultOboVolumeReader(
         directoryPath,
         catalog,
         authenticate,
+        volumeLabel: opts?.volumeLabel,
+        orgId: opts?.orgId,
       }),
-    getFile: (volumePath, opts) =>
+    getFile: (volumePath, fileOpts) =>
       getVolumeFileAsUser({
         workspaceUrl,
         volumePath,
         catalog,
         authenticate,
-        maxBytes: opts?.maxBytes,
+        volumeLabel: opts?.volumeLabel,
+        orgId: opts?.orgId,
+        maxBytes: fileOpts?.maxBytes,
       }),
   };
 }
@@ -833,7 +851,11 @@ export function registerBenchmarks(
   app: Application,
   asUser: AsUser,
   env: KitEnv & { warehouse: string },
-  deps?: { stagedTaskStore?: StagedTaskStore; taskVolumeReader?: TaskVolumeReader }
+  deps?: {
+    stagedTaskStore?: StagedTaskStore;
+    taskVolumeReader?: TaskVolumeReader;
+    benchmarkSessionsVolumeReader?: TaskVolumeReader;
+  }
 ): void {
   const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.warehouse !== '';
   const examplesTable = `${env.catalog}.cap_evals.benchmark_examples`;
@@ -1562,6 +1584,111 @@ export function registerBenchmarks(
 
       runs.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
       return { runs };
+    })
+  );
+
+  // Read-only OBO preview of a generated Harbor task under benchmark_sessions/<example>/generated/<gen_id>/.
+  // Strictly reads as the signed-in user (never falls back to cap-admin SP), never reads raw session trajectories or runs/,
+  // scrubs every returned file and report string through redactSecrets(), and omits hidden grader tests unless include_grader=true.
+  app.get('/api/cc/benchmarks/generated-preview', (req, res) =>
+    send(res, async (): Promise<GeneratedTaskPreviewResponse> => {
+      const checked = validateTaskPreviewQuery({
+        primaryExampleId: req.query.primary_example_id,
+        genId: req.query.gen_id,
+        includeGrader: req.query.include_grader,
+      });
+      if (!checked.ok) throw new Refused(checked.error, checked.status);
+      const { primaryExampleId, genId, includeGrader } = checked.value;
+      const genDir = generatedDirVolumePath(env.catalog, primaryExampleId, genId);
+      const taskDir = `${genDir}/task`;
+
+      return asUser(req, async () => {
+        await assertCanAccessBenchmarks(runSql, examplesTable);
+        let reader = deps?.benchmarkSessionsVolumeReader;
+        if (!reader) {
+          const caller = getCallerContext();
+          if (!caller || caller.principal?.type !== 'user') {
+            throw new Refused('signed-in user context is required for generated task preview', 401);
+          }
+          const cfg = caller.client.config;
+          const orgId =
+            typeof cfg.hostType === 'function' &&
+            String(cfg.hostType()) === 'unifiedHost' &&
+            typeof cfg.workspaceId === 'string' &&
+            cfg.workspaceId.trim()
+              ? cfg.workspaceId.trim()
+              : undefined;
+          reader = makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog, (headers) => cfg.authenticate(headers), {
+            volumeLabel: 'benchmark_sessions',
+            orgId,
+          });
+        }
+
+        const readFile = (relPath: string) =>
+          reader.getFile(`${genDir}/${relPath}`, { maxBytes: MAX_PREVIEW_FILE_BYTES });
+
+        const [reportBuf, instrBuf, dockerBuf, solveBuf, weakBuf] = await Promise.all([
+          readFile('report.json'),
+          readFile('task/instruction.md'),
+          readFile('task/environment/Dockerfile'),
+          readFile('task/solution/solve.sh'),
+          readFile('task/solution/weak.sh'),
+        ]);
+
+        if (!reportBuf && !instrBuf && !dockerBuf && !solveBuf && !weakBuf) {
+          throw new Refused(
+            `generated task artifacts were not found at ${genDir}: confirm generation completed and was not purged`,
+            404
+          );
+        }
+
+        const instruction = instrBuf ? scrubAndBoundPreviewFile('instruction.md', instrBuf) : null;
+        const dockerfile = dockerBuf ? scrubAndBoundPreviewFile('environment/Dockerfile', dockerBuf) : null;
+        const solveSh = solveBuf ? scrubAndBoundPreviewFile('solution/solve.sh', solveBuf) : null;
+        const weakSh = weakBuf ? scrubAndBoundPreviewFile('solution/weak.sh', weakBuf) : null;
+        const report = reportBuf ? parseGeneratedReportJson(reportBuf.toString('utf8'), weakSh !== null) : null;
+
+        const graderFiles: GeneratedTaskPreviewFile[] = [];
+        if (includeGrader) {
+          const [testShBuf, expectedBuf, hiddenEntries] = await Promise.all([
+            readFile('task/tests/test.sh'),
+            readFile('task/tests/expected_tests.json'),
+            reader.listDir(`${taskDir}/tests/hidden`),
+          ]);
+          if (testShBuf) graderFiles.push(scrubAndBoundPreviewFile('tests/test.sh', testShBuf));
+          if (expectedBuf) graderFiles.push(scrubAndBoundPreviewFile('tests/expected_tests.json', expectedBuf));
+          if (Array.isArray(hiddenEntries)) {
+            const safeHidden = hiddenEntries
+              .filter(
+                (e) => !e.isDirectory && !e.isSymlink && SAFE_HIDDEN_FILENAME_RE.test(e.name) && !e.name.includes('..')
+              )
+              .sort((a, b) => a.name.localeCompare(b.name))
+              .slice(0, MAX_PREVIEW_HIDDEN_FILES);
+            const hiddenBufs = await Promise.all(
+              safeHidden.map(async (entry) => ({
+                relPath: `tests/hidden/${entry.name}`,
+                buf: await readFile(`task/tests/hidden/${entry.name}`),
+              }))
+            );
+            for (const item of hiddenBufs) {
+              if (item.buf) graderFiles.push(scrubAndBoundPreviewFile(item.relPath, item.buf));
+            }
+          }
+        }
+
+        return {
+          primaryExampleId,
+          genId,
+          taskDir,
+          report,
+          instruction,
+          dockerfile,
+          solveSh,
+          weakSh,
+          graderIncluded: includeGrader,
+          graderFiles,
+        };
+      });
     })
   );
 }
