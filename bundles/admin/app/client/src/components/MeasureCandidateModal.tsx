@@ -70,11 +70,26 @@ import {
 
 export type { CandidatePartKind, MeasureCandidateTarget };
 
-function formatUsdRange(preview: CostPreviewResponse['preview'] | null): string {
+const SHIPPED_SUITE_TASK_COUNTS: Readonly<Record<string, number>> = {
+  'suites/calibrated.yaml': 10,
+  'suites/smoke.yaml': 1,
+};
+
+function shippedTaskCount(suitePath: string): number | null {
+  return Object.prototype.hasOwnProperty.call(SHIPPED_SUITE_TASK_COUNTS, suitePath)
+    ? SHIPPED_SUITE_TASK_COUNTS[suitePath]
+    : null;
+}
+
+function formatUsdRange(preview: CostPreviewResponse['preview'] | null, suiteTaskCountKnown = true): string {
   if (!preview || !preview.known || preview.estimated_median_usd === null) {
     return preview?.display
       ? `${preview.display} (${preview.reason || 'unpriced — never $0'})`
       : 'unknown (unpriced — never $0)';
+  }
+  if (!suiteTaskCountKnown) {
+    const perTrial = preview.per_trial_median_usd ?? preview.estimated_median_usd;
+    return `unknown total ($${perTrial.toFixed(2)}/trial; suite task count unavailable)`;
   }
   const pt = `$${preview.estimated_median_usd.toFixed(2)}`;
   if (preview.estimated_p75_usd !== null) {
@@ -302,26 +317,34 @@ export function MeasureCandidateModal({
   const generalSuites = useMemo(() => (suitesData?.suites ?? []).filter((s) => s.group === 'general'), [suitesData]);
   const targetedSuites = useMemo(() => (suitesData?.suites ?? []).filter((s) => s.group === 'targeted'), [suitesData]);
   const shippedSuites = useMemo(() => (suitesData?.suites ?? []).filter((s) => s.group === 'shipped'), [suitesData]);
+  const activeSuitePath = suite.trim() || defaultSuite;
   const selectedSuiteInfo = useMemo(
-    () => (suitesData?.suites ?? []).find((s) => s.suitePath === suite.trim()) ?? null,
-    [suitesData, suite]
+    () => (suitesData?.suites ?? []).find((s) => s.suitePath === activeSuitePath) ?? null,
+    [suitesData, activeSuitePath]
   );
+  const selectedSuiteTaskCount = useMemo<number | null>(() => {
+    if (selectedSuiteInfo && selectedSuiteInfo.tasks.length > 0) return selectedSuiteInfo.tasks.length;
+    return shippedTaskCount(activeSuitePath);
+  }, [selectedSuiteInfo, activeSuitePath]);
 
-  // Fetch 2-arm (`current` + `candidate`) cost preview strictly using LIVE destination models
+  // Fetch 2-arm (`current` + `candidate`) cost preview strictly using LIVE destination models and real suite task count.
+  // When the selected suite's task count is unknown, query a single trial (tasks=1, attempts=1 — never fabricating 3)
+  // so per-trial cost, base_pass_rate, and unpriced-model warnings still load while totals display "unknown".
   useEffect(() => {
     if (!open || !target) return;
     let cancelled = false;
     const ctrl = new AbortController();
-    const taskCount = Math.max(1, target.declaredTaskCount || 3);
+    const queryTasks = selectedSuiteTaskCount ?? 1;
+    const queryAttempts = selectedSuiteTaskCount === null ? 1 : attempts;
 
     const loadOne = async (modelId: string | null): Promise<CostPreviewResponse | null> => {
-      if (!modelId) return null;
-      const normalized = modelId.includes('/') ? modelId : `databricks/${modelId}`;
+      const normalized = modelId?.trim() ?? '';
+      if (!normalized) return null;
       const qs = new URLSearchParams({
         model: normalized,
-        suite: suite.trim() || defaultSuite,
-        tasks: String(taskCount),
-        attempts: String(attempts),
+        suite: activeSuitePath,
+        tasks: String(queryTasks),
+        attempts: String(queryAttempts),
       });
       const r = await fetch(`/api/cc/benchmarks/cost-preview?${qs.toString()}`, { signal: ctrl.signal });
       if (!r.ok) return null;
@@ -359,9 +382,9 @@ export function MeasureCandidateModal({
   }, [
     open,
     target,
-    suite,
+    activeSuitePath,
+    selectedSuiteTaskCount,
     attempts,
-    defaultSuite,
     effectiveCurrentLivePricingModel,
     effectiveCandidateLivePricingModel,
     extraPricingKey,
@@ -489,6 +512,9 @@ export function MeasureCandidateModal({
   ]);
 
   const combinedCostDisplay = useMemo(() => {
+    if (selectedSuiteTaskCount === null) {
+      return 'unknown (suite task count unavailable — never $0)';
+    }
     const allArmPreviews = [
       currentCost?.preview ?? null,
       candidateCost?.preview ?? null,
@@ -502,13 +528,15 @@ export function MeasureCandidateModal({
       return `$${totalUsd.toFixed(2)} across 2 arms (current + candidate)`;
     }
     return `$${totalUsd.toFixed(2)} across ${totalArmCount} arms (current + ${candidateCount} candidates)`;
-  }, [currentCost, candidateCost, extraCandidates, extraCandidateCosts, candidateCount, totalArmCount]);
-
-  const shippedTaskCount = (suitePath: string): number | null => {
-    if (suitePath === 'suites/calibrated.yaml') return 10;
-    if (suitePath === 'suites/smoke.yaml') return 1;
-    return null;
-  };
+  }, [
+    selectedSuiteTaskCount,
+    currentCost,
+    candidateCost,
+    extraCandidates,
+    extraCandidateCosts,
+    candidateCount,
+    totalArmCount,
+  ]);
   const perTrialCombinedUsd = useMemo(() => {
     const curPerTrial =
       currentCost?.preview?.known && currentCost.preview.per_trial_median_usd !== null
@@ -1046,18 +1074,24 @@ export function MeasureCandidateModal({
                   <div>
                     <strong>Current arm</strong> (<code>{armLabels?.currentModelLabel ?? 'default'}</code> ·{' '}
                     {effectiveCurrentLivePricingModel ?? 'live destination unavailable'}):{' '}
-                    <span className="font-mono">{formatUsdRange(currentCost?.preview ?? null)}</span>
+                    <span className="font-mono">
+                      {formatUsdRange(currentCost?.preview ?? null, selectedSuiteTaskCount !== null)}
+                    </span>
                   </div>
                   <div>
                     <strong>Candidate arm</strong> (<code>{armLabels?.candidateModelLabel ?? 'candidate'}</code> ·{' '}
                     {effectiveCandidateLivePricingModel ?? 'live destination unavailable'}):{' '}
-                    <span className="font-mono">{formatUsdRange(candidateCost?.preview ?? null)}</span>
+                    <span className="font-mono">
+                      {formatUsdRange(candidateCost?.preview ?? null, selectedSuiteTaskCount !== null)}
+                    </span>
                   </div>
                   {extraCandidates.map((extra, idx) => (
                     <div key={extra.id} data-testid={`extra-candidate-cost-${idx}`}>
                       <strong>Extra candidate</strong> (<code>{extra.name.trim() || `candidate-${idx + 2}`}</code> ·{' '}
                       {extraCandidatePricingModels[idx] ?? 'live destination unavailable'}):{' '}
-                      <span className="font-mono">{formatUsdRange(extraCandidateCosts[idx]?.preview ?? null)}</span>
+                      <span className="font-mono">
+                        {formatUsdRange(extraCandidateCosts[idx]?.preview ?? null, selectedSuiteTaskCount !== null)}
+                      </span>
                     </div>
                   ))}
                   <div className="pt-0.5 text-muted-foreground">

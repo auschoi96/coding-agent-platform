@@ -3,7 +3,13 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { loadPricesAsUser } from '../server/benchmarks';
 import { applyEditPricesAndDiff, parseEditPricesJson } from '../server/input-edits';
-import { canonicalCostPreviewPayload, previewCost, type HistoryRow, type PriceEntry } from './cost-preview';
+import {
+  canonicalCostPreviewPayload,
+  expandModelLookupKeys,
+  previewCost,
+  type HistoryRow,
+  type PriceEntry,
+} from './cost-preview';
 
 interface FixtureCase {
   name: string;
@@ -213,5 +219,160 @@ describe('cost-preview Python/TypeScript parity fixture', () => {
     expect(emptyOut.reason).toContain('0 valid single-model trials');
     expect(emptyOut.reason).not.toContain('non-fallback');
     expect(emptyOut.reason).not.toContain('mixed models');
+  });
+
+  it('expandModelLookupKeys strips generic <prefix>/, system.ai., databricks-, and date suffixes without hard-coding providers', () => {
+    expect(expandModelLookupKeys('anthropic/cat.cap_gateway.coding_default')).toEqual([
+      'anthropic/cat.cap_gateway.coding_default',
+      'cat.cap_gateway.coding_default',
+    ]);
+    expect(expandModelLookupKeys('custom-provider/cat.cap_gateway.coding_codex')).toEqual([
+      'custom-provider/cat.cap_gateway.coding_codex',
+      'cat.cap_gateway.coding_codex',
+    ]);
+    expect(expandModelLookupKeys('models/system.ai.databricks-claude-opus-5-5@20260929')).toContain('claude-opus-5-5');
+    expect(expandModelLookupKeys('databricks/system.ai.databricks-claude-sonnet-5-5')).toContain('claude-sonnet-5-5');
+    expect(expandModelLookupKeys('claude-sonnet-5-5-mini')).toEqual(['claude-sonnet-5-5-mini']);
+    expect(expandModelLookupKeys('  ')).toEqual([]);
+    expect(expandModelLookupKeys('prefix/')).toEqual(['prefix/']);
+  });
+
+  it('matches live harbor_trial_usage service & destination forms for Benchmarks (<provider>/<svc>) and Measure (system.ai.databricks-<dest>)', () => {
+    const livePrices: Record<string, PriceEntry> = {
+      'claude-sonnet-5-5': { input: 4.3542, cache_read: 0.1111, output: 10.5265, kind: 'fitted', source: 'live' },
+      'claude-opus-5-5': { input: 8.469, cache_read: 0.2183, output: 23.6741, kind: 'fitted', source: 'live' },
+    };
+    const liveLikeHistory: HistoryRow[] = [
+      ...Array.from({ length: 4 }, () => ({
+        model: 'prod_cat.cap_gateway.coding_default',
+        suite: 'suites/calibrated.yaml',
+        destination_models: ['claude-sonnet-5-5'],
+        reward_valid: true,
+        reward: 1,
+        input_tokens: 100_000,
+        cache_tokens: 80_000,
+        output_tokens: 2_000,
+        duration_sec: 90,
+      })),
+      ...Array.from({ length: 3 }, () => ({
+        model: 'prod_cat.cap_gateway.coding_opus',
+        suite: 'envs/prod/suites/own-work.yaml',
+        destination_models: ['claude-opus-5-5'],
+        reward_valid: true,
+        reward: 0,
+        input_tokens: 200_000,
+        cache_tokens: 150_000,
+        output_tokens: 5_000,
+        duration_sec: 150,
+      })),
+      ...Array.from({ length: 2 }, () => ({
+        model: 'prod_cat.cap_gateway.coding_opus',
+        suite: 'envs/prod/suites/own-work.yaml',
+        destination_models: ['claude-haiku-5-5', 'claude-opus-5-5'],
+        reward_valid: true,
+        reward: 1,
+        input_tokens: 200_000,
+        cache_tokens: 150_000,
+        output_tokens: 5_000,
+        duration_sec: 150,
+      })),
+      ...Array.from({ length: 3 }, () => ({
+        model: 'prod_cat.cap_gateway.coding_codex',
+        suite: 'suites/smoke.yaml',
+        destination_models: ['gpt-6-1-sol'],
+        reward_valid: true,
+        reward: 1,
+        input_tokens: 80_000,
+        cache_tokens: 50_000,
+        output_tokens: 1_000,
+        duration_sec: 60,
+      })),
+    ];
+
+    // 1. Benchmarks Step 3: anthropic/<cat>.cap_gateway.coding_default matches bare service in harbor_trial_usage.
+    const benchOut = previewCost({
+      tasks: 1,
+      attempts: 1,
+      model: 'anthropic/prod_cat.cap_gateway.coding_default',
+      prices: livePrices,
+      history: liveLikeHistory,
+    });
+    expect(benchOut.known).toBe(true);
+    expect(benchOut.sample_trials).toBe(4);
+    expect(benchOut.destination_model).toBe('claude-sonnet-5-5');
+    expect(benchOut.estimated_median_usd).toBeGreaterThan(0);
+
+    // 2. Measure modal: live UC destination system.ai.databricks-claude-opus-5-5 matches bare destination_models ["claude-opus-5-5"].
+    const measureOpus = previewCost({
+      tasks: 10,
+      attempts: 4,
+      model: 'system.ai.databricks-claude-opus-5-5',
+      suite: 'envs/prod/suites/own-work.yaml',
+      prices: livePrices,
+      history: liveLikeHistory,
+    });
+    expect(measureOpus.known).toBe(true);
+    expect(measureOpus.sample_trials).toBe(3);
+    expect(measureOpus.history_scope).toBe('suite');
+    expect(measureOpus.destination_model).toBe('claude-opus-5-5');
+    expect(measureOpus.estimated_median_usd).toBeGreaterThan(0);
+
+    // 3. Legacy provider-prefixed destination (databricks/system.ai.databricks-claude-opus-5-5) matches identically.
+    const measurePrefixedOpus = previewCost({
+      tasks: 10,
+      attempts: 4,
+      model: 'databricks/system.ai.databricks-claude-opus-5-5',
+      suite: 'envs/prod/suites/own-work.yaml',
+      prices: livePrices,
+      history: liveLikeHistory,
+    });
+    expect(measurePrefixedOpus.known).toBe(true);
+    expect(measurePrefixedOpus.sample_trials).toBe(3);
+    expect(measurePrefixedOpus.estimated_median_usd).toBe(measureOpus.estimated_median_usd);
+
+    // 4. Unpriced model with provider prefix matches history and reports the unpriced destination (never "0 valid trials").
+    const codexOut = previewCost({
+      tasks: 1,
+      attempts: 1,
+      model: 'openai/prod_cat.cap_gateway.coding_codex',
+      suite: 'suites/smoke.yaml',
+      prices: livePrices,
+      history: liveLikeHistory,
+    });
+    expect(codexOut.known).toBe(false);
+    expect(codexOut.sample_trials).toBe(3);
+    expect(codexOut.destination_model).toBe('gpt-6-1-sol');
+    expect(codexOut.reason).toContain('gpt-6-1-sol has no price in prices.yaml');
+
+    // 5. Mixed-model skip count also recognizes normalized destination names (e.g. system.ai.databricks-claude-haiku-5-5).
+    const haikuOut = previewCost({
+      tasks: 5,
+      attempts: 1,
+      model: 'system.ai.databricks-claude-haiku-5-5',
+      prices: livePrices,
+      history: liveLikeHistory,
+    });
+    expect(haikuOut.known).toBe(false);
+    expect(haikuOut.sample_trials).toBe(0);
+    expect(haikuOut.reason).toContain('2 skipped for mixed models');
+
+    // 6. Prototype keys in destination_models are never resolved from Object.prototype.
+    const protoOut = previewCost({
+      tasks: 1,
+      attempts: 1,
+      model: 'toString',
+      prices: livePrices,
+      history: Array.from({ length: 3 }, () => ({
+        model: 'prod_cat.cap_gateway.proto',
+        destination_models: ['toString'],
+        reward_valid: true,
+        reward: 1,
+        input_tokens: 1000,
+        cache_tokens: 0,
+        output_tokens: 100,
+      })),
+    });
+    expect(protoOut.known).toBe(false);
+    expect(protoOut.reason).toContain('toString has no price in prices.yaml');
   });
 });
