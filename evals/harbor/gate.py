@@ -626,7 +626,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (design-E8 v3.10 §1c, 44 keys: v3.9's 43 keys + card.fallback).
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (49 keys: design-E8 v3.10 §1c 44 keys + 5 cost provenance labels).
 # Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",
@@ -635,6 +635,10 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.broken",
     "card.broken_kinds",
     "card.comparison",
+    "card.cost_basis",
+    "card.cost_left_out",
+    "card.cost_left_out_reason",
+    "card.cost_priced",
     "card.costs_more",
     "card.cross_time_caveat",
     "card.faithfulness",
@@ -656,6 +660,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.plan_check",
     "card.planned_power",
     "card.pre_registered_claim",
+    "card.price_list_version",
     "card.process",
     "card.review_provenance",
     "card.sample_draws",
@@ -2325,6 +2330,11 @@ def load_prices(path: Path) -> dict:
         return {}
     if not isinstance(prices, dict):
         raise ValueError(f"{path.name}: expected a mapping of destination_model -> {{input, cache_read, output, kind, source}}")
+    if "as_of" in prices:
+        as_of = prices["as_of"]
+        if not isinstance(as_of, str) or not as_of.strip() or "\n" in as_of or "\r" in as_of:
+            raise ValueError(f"{path.name}: as_of must be a non-empty single-line string")
+        prices = {k: v for k, v in prices.items() if k != "as_of"}
     for model, p in prices.items():
         if (not isinstance(p, dict)
                 or any(not isinstance(p.get(k), (int, float)) or isinstance(p.get(k), bool) or not isfinite(p[k]) or p[k] < 0
@@ -2333,6 +2343,30 @@ def load_prices(path: Path) -> dict:
                 or not p.get("source")):
             raise ValueError(f"{path.name}: {model} needs finite non-negative input, cache_read and output, kind fitted or list, and a source")
     return prices
+
+
+def price_list_version(path: Path | None) -> str | None:
+    """Version stamp for the prices.yaml the gate read: '<sha256[:12]> as_of=<value>' when the file
+    carries a top-level `as_of` string, else '<sha256[:12]> mtime=<YYYY-MM-DD>' (UTC)."""
+    if path is None or not path.is_file():
+        return None
+    import yaml
+
+    raw = path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    as_of: str | None = None
+    try:
+        loaded = yaml.safe_load(raw.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError):
+        loaded = None
+    if isinstance(loaded, dict):
+        val = loaded.get("as_of")
+        if isinstance(val, str) and val.strip() and "\n" not in val and "\r" not in val:
+            as_of = val.strip()
+    if as_of is not None:
+        return f"{digest} as_of={as_of}"
+    mtime_date = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d")
+    return f"{digest} mtime={mtime_date}"
 
 
 class NotJudged(RuntimeError):
@@ -2399,6 +2433,39 @@ def trial_summary(trials: list[dict], prices: dict) -> dict:
             "cost_priced": len(priced_costs),
             "cost_left_out": left_out if cost is not None else 0,
             "cost_left_out_reason": "; ".join(reason_parts) if cost is not None and left_out else ""}
+
+
+def resolve_cost_per_success(
+    *,
+    billing_costs: list[float | None],
+    passes: int,
+    summary: dict,
+    price_list_version: str | None = None,
+) -> tuple[float | None, dict[str, str]]:
+    """Resolve `gate/est_list_cost_per_success` and `card.cost_*` / `card.price_list_version` provenance labels.
+
+    1. When billing costs are complete (`passes > 0`, non-empty `billing_costs`, no `None`), keep
+       `sum(billing_costs) / passes` and emit `card.cost_basis = "billing"`.
+    2. Otherwise, when `trial_summary()` priced the run from `prices.yaml` (`cost_per_pass is not None`),
+       fall back to `summary["cost_per_pass"]` with `card.cost_basis = "price_list"` plus
+       `card.cost_priced`, `card.cost_left_out`, `card.cost_left_out_reason`, and (when available)
+       `card.price_list_version`.
+    3. Otherwise return `(None, {})` — never `$0`.
+    """
+    if passes > 0 and billing_costs and None not in billing_costs:
+        return sum(billing_costs) / passes, {"card.cost_basis": "billing"}
+    price_list_cpp = summary.get("cost_per_pass")
+    if price_list_cpp is not None:
+        labels = {
+            "card.cost_basis": "price_list",
+            "card.cost_priced": str(int(summary.get("cost_priced") or 0)),
+            "card.cost_left_out": str(int(summary.get("cost_left_out") or 0)),
+            "card.cost_left_out_reason": str(summary.get("cost_left_out_reason") or ""),
+        }
+        if price_list_version:
+            labels["card.price_list_version"] = price_list_version
+        return float(price_list_cpp), labels
+    return None, {}
 
 
 def candidate_runs(labelled: list[tuple[str, dict]], run_id: str) -> list[str]:
@@ -2662,6 +2729,7 @@ def main() -> None:
     # Before anything is written: a malformed price list stops the task, not the comparison after current's row.
     prices_path = resolve_prices_path(a.prices, a.code_dir)
     a.prices = load_prices(prices_path) if prices_path else {}
+    a.price_list_version = price_list_version(prices_path) if prices_path else None
     # The same for the accepted runs: a malformed file stops the task before anything is written.
     a.accepted_entries = load_accepted(resolve_path(a.accepted, a.code_dir))
     current = judge(a, spark, mlflow, F)
@@ -3300,6 +3368,18 @@ def judge(a, spark, mlflow, F) -> dict:
     passes = sum(c for c, _ in cand.values())
     # A decimal in the view; None until billing has landed.
     costs = [None if r.est_list_cost is None else float(r.est_list_cost) for r in rows if r.session_ids]
+    counted_ids = {r.trial_id for r in counted(rows)}
+    summary = trial_summary([{"task_name": r.task_name, "reward": r.reward, "reward_valid": r.reward_valid, "counted": r.trial_id in counted_ids,
+                              "minutes": (utc(r.finished_at) - utc(r.started_at)).total_seconds() / 60 if r.started_at and r.finished_at else None,
+                              "destination_models": list(r.destination_models or []), "input_tokens": r.input_tokens,
+                              "cache_tokens": r.cache_tokens, "output_tokens": r.output_tokens} for r in rows], getattr(a, "prices", {}) or {})
+    est_cost_per_success, cost_card_labels = resolve_cost_per_success(
+        billing_costs=costs,
+        passes=passes,
+        summary=summary,
+        price_list_version=getattr(a, "price_list_version", None),
+    )
+    card_labels.update(cost_card_labels)
 
     metrics = {
         "gate/tasks": len(cand),
@@ -3323,8 +3403,8 @@ def judge(a, spark, mlflow, F) -> dict:
     if passes:
         # Harbor's input count already includes the cached tokens (AgentContext.n_input_tokens).
         metrics["gate/tokens_per_success"] = sum((r.input_tokens or 0) + (r.output_tokens or 0) for r in rows) / passes
-        if costs and None not in costs:
-            metrics["gate/est_list_cost_per_success"] = sum(costs) / passes
+    if est_cost_per_success is not None:
+        metrics["gate/est_list_cost_per_success"] = est_cost_per_success
     metrics.update({f"gate/{name}": value for name, value in (stats or {}).items()})
     trials = counted(rows)
     if context:
@@ -3368,11 +3448,6 @@ def judge(a, spark, mlflow, F) -> dict:
             work_type_weighted["weighted_baseline_pass_at_1"] = weighted(
                 base_groups, lambda t: judged_base[t][0] / judged_base[t][1]
             )
-    counted_ids = {r.trial_id for r in counted(rows)}
-    summary = trial_summary([{"task_name": r.task_name, "reward": r.reward, "reward_valid": r.reward_valid, "counted": r.trial_id in counted_ids,
-                              "minutes": (utc(r.finished_at) - utc(r.started_at)).total_seconds() / 60 if r.started_at and r.finished_at else None,
-                              "destination_models": list(r.destination_models or []), "input_tokens": r.input_tokens,
-                              "cache_tokens": r.cache_tokens, "output_tokens": r.output_tokens} for r in rows], getattr(a, "prices", {}) or {})
     report = {
         "run_id": a.run_id,
         "mlflow_run_id": logged[0].info.run_id,

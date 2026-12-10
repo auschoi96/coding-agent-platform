@@ -1377,8 +1377,8 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });
 
-  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.10 §1c (44 card.* keys, zero bare reads)', () => {
-    // Canonical 44-key list: design-E8.md v3.10 §1c (v3.9's 43 keys + card.fallback). The only
+  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.10 §1c + cost provenance (49 card.* keys, zero bare reads)', () => {
+    // Canonical 49-key list: design-E8.md v3.10 §1c (44 keys) + 5 cost provenance labels (card.cost_* + card.price_list_version). The only
     // non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
     const DESIGN_E8_V32_CARD_LABEL_KEYS = [
       'card.arm',
@@ -1387,6 +1387,10 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.broken',
       'card.broken_kinds',
       'card.comparison',
+      'card.cost_basis',
+      'card.cost_left_out',
+      'card.cost_left_out_reason',
+      'card.cost_priced',
       'card.costs_more',
       'card.cross_time_caveat',
       'card.faithfulness',
@@ -1408,6 +1412,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.plan_check',
       'card.planned_power',
       'card.pre_registered_claim',
+      'card.price_list_version',
       'card.process',
       'card.review_provenance',
       'card.sample_draws',
@@ -1428,7 +1433,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     ] as const;
 
     const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(44);
+    expect(allowedKeys.size).toBe(49);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)
