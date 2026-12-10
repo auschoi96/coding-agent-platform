@@ -82,6 +82,7 @@ from . import build_wheel  # this package's own copy of evals/harbor/build_wheel
 from . import changes  # PR-10's change-set format
 from . import approvals  # PR-2b-1a's approval checks
 from . import envelope  # PR-2b-2's plan envelope
+from . import model_services_overlay  # Narrow Ext 1 overlay validation & upgrade migration
 from . import skills_publish  # Ext 5: apply-time Unity Catalog skill validation and publish
 
 HERE = Path(__file__).resolve().parent
@@ -534,11 +535,55 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
         refuse(f"--change {a.change}: " + "; ".join(problems))
     for path in staged:
         path.unlink()
-    put_inputs(kit, a.env, new, f"--change {a.change}")
+    overlay_p = model_services_overlay.overlay_rel_path(a.env)
+    overlay_doc = docs.get(overlay_p) if overlay_p in docs and docs.get(overlay_p) != UNPARSABLE else None
+    put_inputs(kit, a.env, new, f"--change {a.change}", overlay_doc=overlay_doc)
     return change, new
 
 
-def put_inputs(kit: Path, env: str, tree: dict, what: str, rest: bool = True) -> list[Path]:
+def _upgraded_overlay_bytes(
+    env: str,
+    path: str,
+    data: bytes,
+    *,
+    overlay_doc=None,
+    work: Path | None = None,
+    tf_env: dict[str, str] | None = None,
+    runner=None,
+) -> tuple[bytes, list[str]]:
+    """Ensure legacy 2-entry `model_services_<env>.yml` overlays carry the `cap-trial` SP rate-limit entry when staged."""
+    if path != model_services_overlay.overlay_rel_path(env):
+        return data, []
+    doc = overlay_doc
+    if doc is None and work is not None and tf_env is not None and runner is not None:
+        text = data.decode("utf-8", "replace")
+        if not changes.check_plain_yaml(text) and any(
+            x.strip(" \t") and not x.lstrip(" \t").startswith("#") for x in text.split("\n")
+        ):
+            parsed_docs = parse_yaml({path: data}, work, tf_env, runner)
+            candidate = parsed_docs.get(path)
+            if candidate != UNPARSABLE:
+                doc = candidate
+    if doc is None:
+        return data, []
+    rendered, upgraded = model_services_overlay.ensure_trial_rate_limit(doc, env)
+    if rendered is None:
+        return data, []
+    return rendered.encode("utf-8"), upgraded
+
+
+def put_inputs(
+    kit: Path,
+    env: str,
+    tree: dict,
+    what: str,
+    rest: bool = True,
+    *,
+    overlay_doc=None,
+    work: Path | None = None,
+    tf_env: dict[str, str] | None = None,
+    runner=None,
+) -> list[Path]:
     """An inputs tree put in the release folder in place of --config's: config/<env>/'s four inputs and, with `rest`, every other input
     it holds (envs/, tasks, skills) plus INPUTS, their manifest, which the evals stage's wheel ships (PR-10c; build_wheel.py
     input_files). Nothing it writes may shadow the release. Without `rest`, only what the first read of the values needs besides the
@@ -549,6 +594,7 @@ def put_inputs(kit: Path, env: str, tree: dict, what: str, rest: bool = True) ->
     for name in INPUTS:
         (kit / "config" / env / name).write_bytes(tree[f"config/{env}/{name}"][1])
     staged = []
+    staged_tree = dict(tree)
     for path, (mode, data) in sorted(tree.items()):
         target = kit / path
         root = changes.root_of(path, env)
@@ -556,12 +602,20 @@ def put_inputs(kit: Path, env: str, tree: dict, what: str, rest: bool = True) ->
             continue
         if target.exists() or target.is_symlink():  # apply_change refused shadowing the release; this is the write's own guard
             refuse(f"{what}: {path} is in the release already")
+        out_data = data
+        if rest:
+            out_data, upgraded = _upgraded_overlay_bytes(
+                env, path, data, overlay_doc=overlay_doc, work=work, tf_env=tf_env, runner=runner,
+            )
+            if upgraded:
+                say("overlay_trial_rate_limit", path=path, services=upgraded)
+                staged_tree[path] = (mode, out_data)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        target.write_bytes(out_data)
         target.chmod(0o755 if mode == "100755" else 0o644)
         staged.append(target)
     if rest:
-        (kit / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(tree))
+        (kit / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(staged_tree))
     return staged
 
 
@@ -2149,7 +2203,13 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                 refuse(f"config/{a.env}/kit.yaml names no catalog, whose cap_ops.inputs volume holds the applied inputs {digest[:12]}")
             installed = applied_inputs(record, a.env, catalog, kit / "config" / a.env)
             # with --change, planned_change puts the change's whole tree in place; the values are read from the applied kit.yaml first
-            staged = put_inputs(kit, a.env, installed, f"the applied inputs {digest[:12]}", rest=a.change is None and a.change_id is None)
+            plain_rest = a.change is None and a.change_id is None
+            staged = put_inputs(
+                kit, a.env, installed, f"the applied inputs {digest[:12]}", rest=plain_rest,
+                work=work if plain_rest else None,
+                tf_env=clean_env(bindir, home, host) if plain_rest else None,
+                runner=runner if plain_rest else None,
+            )
             located = module_values(kit, a.env, commit, clean_env(bindir, home, host), runner)
             moved = [k for k, v in (("catalog", catalog), ("kit_folder", kit_folder)) if located["vars"].get("core", {}).get(k) != v]
             if moved:
