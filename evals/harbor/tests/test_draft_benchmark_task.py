@@ -1992,3 +1992,125 @@ def test_batch_import_task_payload_validation_refusals():
         with pytest.raises(ValueError, match=match_str):
             draft_change._parse_draft_benchmark_task_payload(json.dumps(payload))
 
+
+def test_proof_receipt_emitted_on_proven_import_cleaned_on_unproven_overwrite_and_remove(tmp_path: Path) -> None:
+    """BUG-3: proven import writes envs/<env>/proofs/<repo>/<slug>.json bound to finalized Harbor Task.checksum;
+    unproven overwrite and remove_task delete the receipt so stale proof never lingers."""
+    from harbor.models.task.task import Task
+
+    releases_vol, inputs_vol, changes_vol, sessions_vol = (tmp_path / n for n in ("releases", "inputs", "changes", "sessions"))
+    for d in (inputs_vol, changes_vol, sessions_vol):
+        d.mkdir()
+    base_release = _make_release_zip(releases_vol)
+    installed_digest = _make_installed_inputs(inputs_vol)
+
+    # 1. Proven import emits a valid metadata-only receipt bound to the finalized installed task_checksum.
+    files = _standard_task_files("custom/receipt-task")
+    _, uh, sid, manifest = _stage_task(sessions_vol, tag="rcpt-1", files=files)
+    _write_passed_proof_report(sessions_vol, "proof-rcpt-01", manifest)
+    res = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="add-proven-receipt-1",
+        base_release=base_release,
+        installed_digest=installed_digest,
+        note="Proven import with receipt",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": uh,
+            "staging_id": sid,
+            "task_repo": "custom",
+            "task_slug": "receipt-task",
+            "files_manifest": manifest,
+            "proof_id": "proof-rcpt-01",
+            "suite_name": "proven-suite",
+            "work_type": "custom_work",
+            "margin": 0.1,
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+    assert res["ok"] is True
+    ch_files = changes_vol / "add-proven-receipt-1" / "files"
+    task_dir = ch_files / "evals" / "harbor" / "tasks" / "custom" / "receipt-task"
+    receipt_file = ch_files / "evals" / "harbor" / "envs" / ENV / "proofs" / "custom" / "receipt-task.json"
+    assert receipt_file.is_file()
+
+    receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+    harbor_checksum = Task(task_dir).checksum
+    assert draft_change.compute_harbor_task_checksum(task_dir) == harbor_checksum
+    assert receipt["schema_version"] == 1
+    assert receipt["task_repo"] == "custom"
+    assert receipt["task_slug"] == "receipt-task"
+    assert receipt["task_checksum"] == harbor_checksum
+    assert receipt["proof_id"] == "proof-rcpt-01"
+    assert receipt["oracle_passed"] is True
+    assert receipt["nop_failed"] is True
+
+    # 2. Overwriting that installed task WITHOUT proof_id deletes the old receipt.
+    installed_extra: dict[str, bytes] = {
+        f"evals/harbor/tasks/custom/receipt-task/{p.relative_to(task_dir).as_posix()}": p.read_bytes()
+        for p in sorted(task_dir.rglob("*"))
+        if p.is_file()
+    }
+    installed_extra[f"evals/harbor/envs/{ENV}/proofs/custom/receipt-task.json"] = receipt_file.read_bytes()
+    digest_with_rcpt = _make_installed_inputs(inputs_vol, extra_files=installed_extra)
+
+    updated = {**files, "instruction.md": b"Edited without re-proving.\n"}
+    _, uh2, sid2, manifest2 = _stage_task(sessions_vol, tag="rcpt-2", files=updated)
+    res_ow = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="overwrite-unproven-1",
+        base_release=base_release,
+        installed_digest=digest_with_rcpt,
+        note="Unproven overwrite",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "import_task",
+            "staging_user_hash": uh2,
+            "staging_id": sid2,
+            "task_repo": "custom",
+            "task_slug": "receipt-task",
+            "files_manifest": manifest2,
+            "overwrite_task": True,
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        sessions_volume=sessions_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+    assert res_ow["ok"] is True
+    ow_change = json.loads((changes_vol / "overwrite-unproven-1" / "change.json").read_text(encoding="utf-8"))
+    deleted_paths = {f["path"] for f in ow_change["files"] if f["op"] == "delete"}
+    assert f"evals/harbor/envs/{ENV}/proofs/custom/receipt-task.json" in deleted_paths
+
+    # 3. remove_task also deletes the receipt.
+    res_rm = draft_change.draft_change(
+        action="draft_benchmark_task",
+        env=ENV,
+        change_id="remove-with-receipt-1",
+        base_release=base_release,
+        installed_digest=digest_with_rcpt,
+        note="Remove task and receipt",
+        by=ACTOR,
+        edits_json=json.dumps({
+            "mode": "remove_task",
+            "task_repo": "custom",
+            "task_slug": "receipt-task",
+        }),
+        releases_volume=releases_vol,
+        inputs_volume=inputs_vol,
+        changes_volume=changes_vol,
+        code_dir=str(HARBOR_ROOT),
+    )
+    assert res_rm["ok"] is True
+    rm_change = json.loads((changes_vol / "remove-with-receipt-1" / "change.json").read_text(encoding="utf-8"))
+    rm_deleted = {f["path"] for f in rm_change["files"] if f["op"] == "delete"}
+    assert f"evals/harbor/envs/{ENV}/proofs/custom/receipt-task.json" in rm_deleted
+

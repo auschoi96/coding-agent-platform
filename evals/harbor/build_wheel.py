@@ -65,7 +65,11 @@ INPUT_REQUIRED = ("kit.yaml", "coding-agent-config.json", "kill-switch.json", "c
 INPUT_SEGMENT = re.compile(r"[A-Za-z0-9._@+-]+")
 INPUT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 INPUT_SKILL_VERSION = re.compile(r"v[0-9]+")
-INPUT_ENVS = re.compile(r"accepted[.]yaml|prices[.]yaml|suites/[a-z0-9][a-z0-9_-]*([.]profile)?[.]yaml")
+INPUT_ENVS = re.compile(
+    r"accepted[.]yaml|prices[.]yaml"
+    r"|suites/[a-z0-9][a-z0-9_-]*([.]profile)?[.]yaml"
+    r"|proofs/[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*[.]json"
+)
 MODES = {"100644": False, "100755": True}
 REFUSED_MODES = {"120000": "a symlink", "160000": "a submodule"}
 SHA256 = re.compile(r"[0-9a-f]{64}")

@@ -1214,6 +1214,72 @@ export interface ProofStatusRow {
   lastNopAt: string | null;
 }
 
+export interface ProofReceiptRecord {
+  taskRepo: string;
+  taskSlug: string;
+  taskChecksum: string;
+  proofId: string;
+  oraclePassed: true;
+  nopFailed: true;
+  provenAt: string;
+}
+
+const PROOF_RECEIPT_MAX_BYTES = 4096;
+const PROOF_RECEIPT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const PROOF_RECEIPT_ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+const PROOF_RECEIPT_REQUIRED_KEYS = [
+  'schema_version',
+  'task_repo',
+  'task_slug',
+  'task_checksum',
+  'proof_id',
+  'oracle_passed',
+  'nop_failed',
+  'proven_at',
+] as const;
+
+/**
+ * Strictly parse a governed proof receipt JSON (`evals/harbor/envs/<env>/proofs/<repo>/<slug>.json`).
+ * Returns null (fail-closed) on any malformed, oversize, wrong-path, or non-passing receipt.
+ */
+export function parseProofReceiptJson(
+  raw: string,
+  expected: { taskRepo: string; taskSlug: string }
+): ProofReceiptRecord | null {
+  if (typeof raw !== 'string' || Buffer.byteLength(raw, 'utf8') > PROOF_RECEIPT_MAX_BYTES) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+  const doc = parsed as Record<string, unknown>;
+  const keys = Object.keys(doc);
+  if (keys.length !== PROOF_RECEIPT_REQUIRED_KEYS.length) return null;
+  for (const k of PROOF_RECEIPT_REQUIRED_KEYS) {
+    if (!(k in doc)) return null;
+  }
+  if (doc.schema_version !== 1) return null;
+  if (doc.task_repo !== expected.taskRepo || doc.task_slug !== expected.taskSlug) return null;
+  const taskChecksum = typeof doc.task_checksum === 'string' ? doc.task_checksum.toLowerCase() : '';
+  if (!SHA256_RE.test(taskChecksum)) return null;
+  const proofId = typeof doc.proof_id === 'string' ? doc.proof_id : '';
+  if (!PROOF_RECEIPT_ID_RE.test(proofId)) return null;
+  if (doc.oracle_passed !== true || doc.nop_failed !== true) return null;
+  const provenAt = typeof doc.proven_at === 'string' ? doc.proven_at : '';
+  if (!PROOF_RECEIPT_ISO_UTC_RE.test(provenAt)) return null;
+  return {
+    taskRepo: expected.taskRepo,
+    taskSlug: expected.taskSlug,
+    taskChecksum,
+    proofId,
+    oraclePassed: true,
+    nopFailed: true,
+    provenAt,
+  };
+}
+
 export const TASK_PROOF_STATUS_SQL =
   'SELECT task_name, task_checksum, ' +
   "max(CASE WHEN harness = 'oracle' AND reward >= 1.0 THEN 1 ELSE 0 END) AS oracle_passed, " +
@@ -1314,7 +1380,9 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   // Group installed custom tasks by `<repo>/<slug>` and collect their file SHA-256 maps directly from INPUTS.
   const taskFilesByKey = new Map<string, { taskRepo: string; taskSlug: string; files: Map<string, string> }>();
   const customSuitePaths: string[] = [];
+  const proofReceiptKeys = new Set<string>();
   const suitePrefix = `evals/harbor/envs/${opts.target}/suites/`;
+  const proofPrefix = `evals/harbor/envs/${opts.target}/proofs/`;
 
   for (const entry of manifestEntries) {
     if (entry.path.startsWith('evals/harbor/tasks/')) {
@@ -1340,6 +1408,16 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       const relSuite = entry.path.slice('evals/harbor/'.length);
       if (!customSuitePaths.includes(relSuite)) {
         customSuitePaths.push(relSuite);
+      }
+    } else if (entry.path.startsWith(proofPrefix) && entry.path.endsWith('.json')) {
+      const rest = entry.path.slice(proofPrefix.length);
+      const parts = rest.split('/');
+      if (parts.length === 2) {
+        const taskRepo = parts[0];
+        const taskSlug = parts[1].slice(0, -'.json'.length);
+        if (TASK_SAFE_ID_RE.test(taskRepo) && TASK_SAFE_ID_RE.test(taskSlug)) {
+          proofReceiptKeys.add(`${taskRepo}/${taskSlug}`);
+        }
       }
     }
   }
@@ -1377,6 +1455,19 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     })
   );
 
+  const receiptReadPromise = Promise.all(
+    taskKeys
+      .filter((key) => proofReceiptKeys.has(key))
+      .map(async (key) => {
+        const bucket = taskFilesByKey.get(key)!;
+        const txt = await readVolText(`${inputsRoot}/${proofPrefix}${key}.json`);
+        return [
+          key,
+          txt ? parseProofReceiptJson(txt, { taskRepo: bucket.taskRepo, taskSlug: bucket.taskSlug }) : null,
+        ] as const;
+      })
+  );
+
   let proofQueryError: string | null = null;
   const proofMap = new Map<string, ProofStatusRow>();
   const proofPromise = (async () => {
@@ -1406,14 +1497,19 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     }
   })();
 
-  const [suiteContents, shippedProfileEntries, tomlContents] = await Promise.all([
+  const [suiteContents, shippedProfileEntries, tomlContents, receiptEntries] = await Promise.all([
     suiteReadPromise,
     shippedProfilePromise,
     tomlReadPromise,
+    receiptReadPromise,
     proofPromise,
   ]);
   const shippedProfileByPath = new Map(shippedProfileEntries);
   const taskNameByKey = new Map(tomlContents.map((x) => [x.key, x.taskName]));
+  const receiptByKey = new Map<string, ProofReceiptRecord>();
+  for (const [k, rec] of receiptEntries) {
+    if (rec) receiptByKey.set(k, rec);
+  }
 
   // Map taskRelPath -> suites containing it
   const suitesByTaskRel = new Map<string, string[]>();
@@ -1434,8 +1530,13 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     const taskChecksum = computeHarborTaskChecksum(bucket.files);
     const proof =
       (taskName ? proofMap.get(`${taskName}\0${taskChecksum}`) : undefined) ?? proofMap.get(`\0${taskChecksum}`);
-    const oraclePassed = proof?.oraclePassed ?? false;
-    const nopFailed = proof?.nopFailed ?? false;
+    const receipt = receiptByKey.get(key) ?? null;
+    // Honour governed proof receipt ONLY on exact Harbor task_checksum match (fail-closed if task bytes changed).
+    const receiptMatched = Boolean(
+      receipt && receipt.taskChecksum === taskChecksum && receipt.oraclePassed && receipt.nopFailed
+    );
+    const oraclePassed = (proof?.oraclePassed ?? false) || receiptMatched;
+    const nopFailed = (proof?.nopFailed ?? false) || receiptMatched;
     const entry: CustomTaskEntry = {
       taskRepo: bucket.taskRepo,
       taskSlug: bucket.taskSlug,
@@ -1445,8 +1546,8 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       proofStatus: oraclePassed && nopFailed ? 'proven' : 'not_proven',
       oraclePassed,
       nopFailed,
-      lastOracleAt: proof?.lastOracleAt ?? null,
-      lastNopAt: proof?.lastNopAt ?? null,
+      lastOracleAt: proof?.lastOracleAt ?? (receiptMatched ? receipt!.provenAt : null),
+      lastNopAt: proof?.lastNopAt ?? (receiptMatched ? receipt!.provenAt : null),
       suites: suitesByTaskRel.get(taskRelPath) ?? [],
     };
     customTasks.push(entry);

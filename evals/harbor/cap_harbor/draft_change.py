@@ -40,7 +40,7 @@ import tempfile
 import types
 import unicodedata
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -4332,6 +4332,37 @@ def _resolve_manifest_from_proof(
     return proven_manifest
 
 
+def compute_harbor_task_checksum(task_dir: Path) -> str:
+    """Exact Harbor v0.26.0 `Task.checksum` (`dirhash.dirhash_impl(dir, 'sha256')` with default
+    Protocol(entry_properties=('name', 'data'))), matching `tasks-staging.ts:computeHarborTaskChecksum`."""
+    def _hash_dir(cur: Path) -> str:
+        descriptors: list[str] = []
+        for entry in cur.iterdir():
+            if entry.is_symlink():
+                raise ValueError(f"symlink not allowed in task directory: {entry}")
+            if entry.is_file():
+                digest = hashlib.sha256(entry.read_bytes()).hexdigest()
+                descriptors.append(f"data:{digest}\0name:{entry.name}")
+            elif entry.is_dir():
+                sub = _hash_dir(entry)
+                if sub is not None:
+                    descriptors.append(f"dirhash:{sub}\0name:{entry.name}")
+        if not descriptors and cur != task_dir:
+            return None  # type: ignore[return-value]
+        descriptors.sort()
+        return hashlib.sha256("\0\0".join(descriptors).encode("utf-8")).hexdigest()
+
+    return _hash_dir(task_dir)
+
+
+def _format_receipt_proven_at(proof_report: dict[str, Any] | None) -> str:
+    for key in ("proven_at", "finished_at", "completed_at"):
+        raw = (proof_report or {}).get(key)
+        if isinstance(raw, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", raw.strip()):
+            return raw.strip()
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _import_one_benchmark_task(
     *,
     item: dict[str, Any],
@@ -4427,6 +4458,7 @@ def _import_one_benchmark_task(
 
     solvability_checked = False
     proof_status = "not_proven"
+    proof_report: dict[str, Any] | None = None
     if item.get("proof_id"):
         if sessions_volume is None or sessions_volume.is_symlink() or not sessions_volume.is_dir():
             raise ValueError(
@@ -4437,7 +4469,7 @@ def _import_one_benchmark_task(
             sessions_volume / "_uploaded_proofs" / item["proof_id"],
             "uploaded_proof_dir",
         )
-        adopt_benchmark.verify_uploaded_proof_report(
+        proof_report = adopt_benchmark.verify_uploaded_proof_report(
             proof_dir,
             expected_files_manifest=files_manifest,
         )
@@ -4464,6 +4496,28 @@ def _import_one_benchmark_task(
     for rel in adopt_benchmark.EXEC_TASK_FILES:
         if (p := task_dst / rel).is_file():
             os.chmod(p, 0o755)
+    receipt_path = _check_contained(
+        edited,
+        edited / "evals" / "harbor" / "envs" / env / "proofs" / task_repo / f"{task_slug}.json",
+        "proof_receipt",
+    )
+    if solvability_checked:
+        receipt_doc = {
+            "schema_version": 1,
+            "task_repo": task_repo,
+            "task_slug": task_slug,
+            "task_checksum": compute_harbor_task_checksum(task_dst),
+            "proof_id": item["proof_id"],
+            "oracle_passed": True,
+            "nop_failed": True,
+            "proven_at": _format_receipt_proven_at(proof_report),
+        }
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        receipt_path.write_text(json.dumps(receipt_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    elif receipt_path.exists() and not receipt_path.is_symlink():
+        receipt_path.unlink()
+        if receipt_path.parent.is_dir() and not any(receipt_path.parent.iterdir()):
+            receipt_path.parent.rmdir()
     if item["suite_name"]:
         if not solvability_checked:
             norm_active = active_eval_suite.lstrip("./")
@@ -4628,6 +4682,15 @@ def _run_draft_benchmark_task(
                 repo_dir = task_dst.parent
                 if repo_dir.is_dir() and not any(repo_dir.iterdir()):
                     repo_dir.rmdir()
+                receipt_path = _check_contained(
+                    edited,
+                    edited / "evals" / "harbor" / "envs" / env / "proofs" / task_repo / f"{task_slug}.json",
+                    "proof_receipt",
+                )
+                if receipt_path.is_file() and not receipt_path.is_symlink():
+                    receipt_path.unlink()
+                    if receipt_path.parent.is_dir() and not any(receipt_path.parent.iterdir()):
+                        receipt_path.parent.rmdir()
                 detached_suites, removed_suites = _detach_task_from_suites(
                     edited,
                     env=env,
