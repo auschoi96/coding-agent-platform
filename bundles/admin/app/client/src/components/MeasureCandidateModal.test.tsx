@@ -2181,4 +2181,138 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
 
     mountedUnknown.unmount();
   });
+
+  it('BUG-6: always exposes Copy CLI command disclosure when allowEvalLaunch is true and keeps CLI in parity with measurement groups & pre-registered claim', async () => {
+    await mountRealBrokerFetch({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      costPreviewUsd: 1.5,
+      suitesList: [
+        {
+          suitePath: 'envs/prod/suites/value-own.yaml',
+          suiteName: 'value-own',
+          group: 'general',
+          isActiveDefault: true,
+          isEditable: true,
+          tasks: ['tasks/custom/v1', 'tasks/custom/v2'],
+          unprovenTasks: [],
+          profile: {
+            suite_role: 'value',
+            raw_suite_role: 'value',
+            margin: 0.1,
+            margin_rationale: '10pt margin',
+            power: 0.8,
+            target_gain: 0.12,
+            pre_registration_digest: 'a'.repeat(64),
+            anchors: [],
+            sample_manifest: null,
+            guard_catch_15pt: null,
+            false_approve_rate: 0.02,
+            false_block_rate: 0.05,
+            guard_false_alarm_rate: null,
+          },
+        },
+        {
+          suitePath: 'suites/calibrated.yaml',
+          suiteName: 'calibrated',
+          group: 'general',
+          isActiveDefault: false,
+          isEditable: false,
+          tasks: [],
+          unprovenTasks: [],
+          profile: {
+            suite_role: 'guard',
+            raw_suite_role: 'guard',
+            margin: 0.1,
+            margin_rationale: '10pt guard',
+            power: 0.8,
+            target_gain: null,
+            pre_registration_digest: 'b'.repeat(64),
+            anchors: [],
+            sample_manifest: null,
+            guard_catch_15pt: 0.8,
+            false_approve_rate: null,
+            false_block_rate: null,
+            guard_false_alarm_rate: 0.05,
+          },
+        },
+      ],
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'skill',
+            name: 'format-check',
+            candidateValue: 'cap_cat.cap_skills.format-check-v2',
+            livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 2,
+            declaredTasks: ['custom/v1'],
+          }}
+          defaultSuite="suites/calibrated.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="555"
+          codexJobId={null}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // Even with allowEvalLaunch=true and zero refusal, the Copy CLI disclosure is present!
+    const disclosure = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-cli-copy-disclosure'
+    )[0];
+    expect(disclosure).toBeDefined();
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'measure-guardrail-fallback')
+    ).toHaveLength(0);
+    const cliPreBefore = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-cli-command-preview'
+    )[0];
+    expect(cliPreBefore?.textContent).toContain('databricks jobs run-now --json');
+    expect(cliPreBefore?.textContent).toContain('"job_id":555');
+    expect(cliPreBefore?.textContent).toContain('suites/calibrated.yaml');
+
+    // Select a 2-suite measurement group (value + guard) -> CLI preview MUST include both child commands + measurement_group_roles + pre_registered_claim!
+    const valueSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Measurement group value suite'
+    )[0];
+    const guardSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Measurement group guard suite'
+    )[0];
+    expect(valueSelect).toBeDefined();
+    expect(guardSelect).toBeDefined();
+
+    await act(async () => {
+      changeInputValue(valueSelect, 'envs/prod/suites/value-own.yaml');
+      changeInputValue(guardSelect, 'suites/calibrated.yaml');
+      await flushMicrotasks();
+    });
+
+    const cliPreGroup = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-cli-command-preview'
+    )[0];
+    const groupText = cliPreGroup?.textContent ?? '';
+    expect(groupText.split('\n')).toHaveLength(2);
+    expect(groupText).toContain('"measurement_group":"<measurement_group_id>"');
+    expect(groupText).toContain('"measurement_group_roles":"value,guard"');
+    expect(groupText).toContain('"suite_role":"value"');
+    expect(groupText).toContain('"suite_role":"guard"');
+    expect(groupText).toContain('"pre_registered_claim":"better"');
+
+    mounted.unmount();
+  });
 });
