@@ -40,6 +40,12 @@ SEGMENT = re.compile(r"[A-Za-z0-9._@+-]+")
 REQUIRED = ("kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json")  # deploy.INPUTS, kept equal by ops/tests
 SUITE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")  # no dot, so <name>.profile.yaml is always a profile (gate.py suite_profile)
 GATE_INPUTS = ("accepted.yaml", "prices.yaml")
+PROOF_RECEIPT_MAX = 4096
+PROOF_RECEIPT_KEYS = frozenset({
+    "schema_version", "task_repo", "task_slug", "task_checksum",
+    "proof_id", "oracle_passed", "nop_failed", "proven_at",
+})
+ISO_UTC_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
 MODES = {"100644", "100755"}
 FILE_MAX, CHANGE_MAX = 1 << 20, 20 << 20
 OPS = {"add", "modify", "delete"}
@@ -272,7 +278,9 @@ def root_of(path: str, env: str) -> str | None:
         return None
     if parts[:2] == ["config", env] and len(parts) == 3 and parts[2] in REQUIRED:
         return "config"
-    if parts[:4] == ["evals", "harbor", "envs", env] and (parts[4:] in [[g] for g in GATE_INPUTS] or _own_suite(parts[4:])):
+    if parts[:4] == ["evals", "harbor", "envs", env] and (
+        parts[4:] in [[g] for g in GATE_INPUTS] or _own_suite(parts[4:]) or _proof_receipt(parts[4:])
+    ):
         return "envs"
     if parts[:3] == ["evals", "harbor", "tasks"] and len(parts) >= 5 and NAME.fullmatch(parts[3]):
         return "tasks"
@@ -291,6 +299,77 @@ def _own_suite(rest: list[str]) -> str | None:
         if rest[1].endswith(suffix) and SUITE_NAME.fullmatch(rest[1][:-len(suffix)]):
             return kind
     return None
+
+
+def _proof_receipt(rest: list[str]) -> tuple[str, str] | None:
+    """(task_repo, task_slug) for envs/<env>/proofs/<repo>/<slug>.json, else None."""
+    if len(rest) != 3 or rest[0] != "proofs" or not rest[2].endswith(".json"):
+        return None
+    repo, slug = rest[1], rest[2][:-len(".json")]
+    if SUITE_NAME.fullmatch(repo) and SUITE_NAME.fullmatch(slug):
+        return repo, slug
+    return None
+
+
+def check_proof_receipt(data: bytes, *, expected_repo: str, expected_slug: str) -> list[str]:
+    """Validate a metadata-only proof receipt JSON under evals/harbor/envs/<env>/proofs/<repo>/<slug>.json."""
+    if len(data) > PROOF_RECEIPT_MAX:
+        return [f"proof receipt exceeds {PROOF_RECEIPT_MAX} bytes (must be metadata-only)"]
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return ["proof receipt isn't UTF-8"]
+    inv = check_config_invisible_unicode(text)
+    if inv:
+        return inv
+
+    def _no_dups(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _no_const(tok: str) -> object:
+        raise ValueError(f"non-standard JSON constant {tok!r}")
+
+    try:
+        doc = json.loads(text, object_pairs_hook=_no_dups, parse_constant=_no_const)
+    except (ValueError, json.JSONDecodeError) as e:
+        return [f"invalid proof receipt JSON ({e})"]
+    if not isinstance(doc, dict):
+        return ["proof receipt must be a JSON object"]
+    missing = sorted(PROOF_RECEIPT_KEYS - set(doc))
+    extra = sorted(set(doc) - PROOF_RECEIPT_KEYS)
+    problems: list[str] = []
+    if missing:
+        problems.append(f"missing keys: {', '.join(missing)}")
+    if extra:
+        problems.append(f"unexpected keys (receipt must be metadata-only): {', '.join(extra)}")
+    if problems:
+        return problems
+    sv = doc["schema_version"]
+    if type(sv) is not int or sv != 1:
+        problems.append(f"schema_version must be integer 1, got {sv!r}")
+    if doc["task_repo"] != expected_repo:
+        problems.append(f"task_repo {doc['task_repo']!r} doesn't match path repo {expected_repo!r}")
+    if doc["task_slug"] != expected_slug:
+        problems.append(f"task_slug {doc['task_slug']!r} doesn't match path slug {expected_slug!r}")
+    ck = doc["task_checksum"]
+    if not isinstance(ck, str) or not SHA256.fullmatch(ck):
+        problems.append("task_checksum must be a 64-hex lowercase SHA-256")
+    pid = doc["proof_id"]
+    if not isinstance(pid, str) or not CHANGE_ID.fullmatch(pid):
+        problems.append(f"proof_id {pid!r} isn't a valid identifier")
+    if doc["oracle_passed"] is not True:
+        problems.append("oracle_passed must be boolean true")
+    if doc["nop_failed"] is not True:
+        problems.append("nop_failed must be boolean true")
+    pat = doc["proven_at"]
+    if not isinstance(pat, str) or not ISO_UTC_RE.fullmatch(pat):
+        problems.append("proven_at must be an ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)")
+    return problems
 
 
 def manifest(tree: Tree) -> bytes:
@@ -859,6 +938,7 @@ def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_s
         elif root == "config" and path.endswith(".json"):
             problems += [f"{path}: {p}" for p in check_config_invisible_unicode(data.decode("utf-8"))]
         kind = _own_suite(parts[4:]) if root == "envs" else None
+        receipt_target = _proof_receipt(parts[4:]) if root == "envs" else None
         if kind:
             try:
                 doc = load_yaml(data.decode("utf-8"))
@@ -867,6 +947,11 @@ def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_s
                 continue
             found = check_suite(doc, overlay, release_paths) if kind == "suite" else check_profile(doc)
             problems += [f"{path}: {p}" for p in found]
+        elif receipt_target is not None:
+            problems += [
+                f"{path}: {p}"
+                for p in check_proof_receipt(data, expected_repo=receipt_target[0], expected_slug=receipt_target[1])
+            ]
         elif root == "bundles":
             try:
                 doc = load_yaml(data.decode("utf-8"))
@@ -2629,6 +2714,9 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
                 if diff_flag := _yaml_value_diff_flag("accepted entries", old, cur, load_yaml):
                     flags.append(diff_flag)
             had_specialized = True
+        elif path.startswith(f"evals/harbor/envs/{env}/proofs/") and path.endswith(".json"):
+            flags.append("task proof receipt removed" if op == "delete" else "task proof receipt changed")
+            had_specialized = True
         elif path.startswith(f"evals/harbor/envs/{env}/") and path.endswith(".profile.yaml"):
             flags.append("verdict profile changed: its margin, kind, anchors and canaries decide verdicts")
             flags.extend(profile_gate_weakening_flags(old[1] if old else None, cur[1] if cur else None, load_yaml))
@@ -3111,6 +3199,14 @@ def draft(installed: Path, edited: Path, out: Path, *, env: str, change_id: str,
                 for problem in check_config_invisible_unicode(data.decode("utf-8", "replace"))]
     if json_inv:
         raise ChangeError("config JSON holds invisible Unicode: " + "; ".join(json_inv[:5]))
+    bad_receipts = [
+        f"{path}: {problem}"
+        for path, (_, data) in sorted(new.items())
+        if root_of(path, env) == "envs" and (rt := _proof_receipt(path.split("/")[4:])) is not None
+        for problem in check_proof_receipt(data, expected_repo=rt[0], expected_slug=rt[1])
+    ]
+    if bad_receipts:
+        raise ChangeError("invalid proof receipt JSON: " + "; ".join(bad_receipts[:5]))
     body = {"format": FORMAT, "id": change_id, "env": env, "base": {"release": base_release, "inputs": digest(old)},
             "tree": {"release": tree_release, "inputs": digest(new)}, "files": files, **({"note": note} if note else {})}
     partial = out.with_name(out.name + ".partial")

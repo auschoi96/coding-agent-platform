@@ -29,6 +29,7 @@ import {
   makeDefaultTaskVolumePutter,
   normalizeUploadedTaskFiles,
   parseActiveEvalSuiteFromKitYaml,
+  parseProofReceiptJson,
   parseSuiteProfileYaml,
   registerTaskStagingRoutes,
   rehydrateStagedTaskFromVolume,
@@ -3409,5 +3410,129 @@ describe('suite metric lock & discard-draft-baseline (next5 Queue Item 7)', () =
       expect(resReadFail.status).toBe(expectedStatus);
       expect((resReadFail.body as { updatedAcceptedYaml?: string }).updatedAcceptedYaml).toBeUndefined();
     }
+  });
+});
+
+describe('BUG-3 governed proof receipts (checksum-bound in tasks-staging.ts)', () => {
+  it('parseProofReceiptJson strictly validates metadata-only schema and rejects mismatches or extra fields', () => {
+    const valid = JSON.stringify({
+      schema_version: 1,
+      task_repo: 'custom',
+      task_slug: 'my-task',
+      task_checksum: 'a'.repeat(64),
+      proof_id: 'proof-01',
+      oracle_passed: true,
+      nop_failed: true,
+      proven_at: '2026-12-10T10:15:00Z',
+    });
+    expect(parseProofReceiptJson(valid, { taskRepo: 'custom', taskSlug: 'my-task' })).toEqual({
+      taskRepo: 'custom',
+      taskSlug: 'my-task',
+      taskChecksum: 'a'.repeat(64),
+      proofId: 'proof-01',
+      oraclePassed: true,
+      nopFailed: true,
+      provenAt: '2026-12-10T10:15:00Z',
+    });
+    expect(parseProofReceiptJson(valid, { taskRepo: 'custom', taskSlug: 'other' })).toBeNull();
+    expect(
+      parseProofReceiptJson(JSON.stringify({ ...JSON.parse(valid), extra: 'nope' }), {
+        taskRepo: 'custom',
+        taskSlug: 'my-task',
+      })
+    ).toBeNull();
+    expect(
+      parseProofReceiptJson(JSON.stringify({ ...JSON.parse(valid), oracle_passed: false }), {
+        taskRepo: 'custom',
+        taskSlug: 'my-task',
+      })
+    ).toBeNull();
+    expect(parseProofReceiptJson('not json', { taskRepo: 'custom', taskSlug: 'my-task' })).toBeNull();
+  });
+
+  it('listBenchmarkSuitesAndTasks honours a receipt ONLY on exact task_checksum match (fail-closed on mismatch)', async () => {
+    const baseRelease = '1'.repeat(64);
+    const installedDigest = '2'.repeat(64);
+    const fakeInstallJson = Buffer.from(
+      JSON.stringify({ release: baseRelease, status: 'installed', inputs_digest: installedDigest }),
+      'utf8'
+    ).toString('base64');
+
+    const taskToml = '[metadata]\nname = "custom/proven-via-receipt"\n';
+    const taskSha1 = sha256Hex(Buffer.from(taskToml, 'utf8'));
+    const expectedChecksum = computeHarborTaskChecksum(new Map([['task.toml', taskSha1]]));
+
+    const taskToml2 = '[metadata]\nname = "custom/stale-receipt"\n';
+    const taskSha2 = sha256Hex(Buffer.from(taskToml2, 'utf8'));
+
+    const matchingReceipt = JSON.stringify({
+      schema_version: 1,
+      task_repo: 'custom',
+      task_slug: 'proven-via-receipt',
+      task_checksum: expectedChecksum,
+      proof_id: 'proof-ok-1',
+      oracle_passed: true,
+      nop_failed: true,
+      proven_at: '2026-12-10T10:15:00Z',
+    });
+    const staleReceipt = JSON.stringify({
+      schema_version: 1,
+      task_repo: 'custom',
+      task_slug: 'stale-receipt',
+      task_checksum: 'f'.repeat(64),
+      proof_id: 'proof-stale-1',
+      oracle_passed: true,
+      nop_failed: true,
+      proven_at: '2026-12-09T10:15:00Z',
+    });
+
+    const inputsManifest = [
+      `100644 ${'a'.repeat(64)} evals/harbor/envs/prod/proofs/custom/proven-via-receipt.json`,
+      `100644 ${'b'.repeat(64)} evals/harbor/envs/prod/proofs/custom/stale-receipt.json`,
+      `100644 ${taskSha1} evals/harbor/tasks/custom/proven-via-receipt/task.toml`,
+      `100644 ${taskSha2} evals/harbor/tasks/custom/stale-receipt/task.toml`,
+    ].join('\n');
+
+    const filesByPath: Record<string, string> = {
+      [`/Volumes/my_cat/cap_ops/inputs/prod/${installedDigest}/config/prod/kit.yaml`]:
+        'bundles:\n  evals:\n    eval_suite: "suites/calibrated.yaml"\n',
+      [`/Volumes/my_cat/cap_ops/inputs/prod/${installedDigest}/INPUTS`]: inputsManifest,
+      [`/Volumes/my_cat/cap_ops/inputs/prod/${installedDigest}/evals/harbor/tasks/custom/proven-via-receipt/task.toml`]:
+        taskToml,
+      [`/Volumes/my_cat/cap_ops/inputs/prod/${installedDigest}/evals/harbor/tasks/custom/stale-receipt/task.toml`]:
+        taskToml2,
+      [`/Volumes/my_cat/cap_ops/inputs/prod/${installedDigest}/evals/harbor/envs/prod/proofs/custom/proven-via-receipt.json`]:
+        matchingReceipt,
+      [`/Volumes/my_cat/cap_ops/inputs/prod/${installedDigest}/evals/harbor/envs/prod/proofs/custom/stale-receipt.json`]:
+        staleReceipt,
+    };
+
+    const apiCall = vi.fn(() => Promise.resolve({ content: fakeInstallJson }));
+    const runSql = vi.fn((stmt: string) => {
+      if (stmt.includes('harbor_trials')) return Promise.resolve([]);
+      const m = /read_files\('([^']+)'/.exec(stmt);
+      if (m && m[1] in filesByPath) return Promise.resolve([[filesByPath[m[1]]]]);
+      return Promise.resolve([]);
+    });
+
+    const res = await listBenchmarkSuitesAndTasks({
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      apiCall,
+      runSql,
+    });
+
+    const okTask = res.customTasks.find((t) => t.taskSlug === 'proven-via-receipt');
+    const staleTask = res.customTasks.find((t) => t.taskSlug === 'stale-receipt');
+    expect(okTask?.proofStatus).toBe('proven');
+    expect(okTask?.oraclePassed).toBe(true);
+    expect(okTask?.nopFailed).toBe(true);
+    expect(okTask?.lastOracleAt).toBe('2026-12-10T10:15:00Z');
+    expect(okTask?.lastNopAt).toBe('2026-12-10T10:15:00Z');
+
+    expect(staleTask?.proofStatus).toBe('not_proven');
+    expect(staleTask?.oraclePassed).toBe(false);
+    expect(staleTask?.nopFailed).toBe(false);
   });
 });
