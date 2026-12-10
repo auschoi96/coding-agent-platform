@@ -16,6 +16,7 @@ import {
 import {
   MLFLOW_RUN_LINK_LABEL,
   resolveIntegrityReviewIncomplete,
+  type IntegrityRunFlagRow,
   type IntegrityRunFlagsState,
 } from '@/lib/wp38-display';
 import {
@@ -106,6 +107,7 @@ export interface MeasurementDetailViewProps {
   reviewQueuesHref?: string | null;
   mlflowRunHref?: string | null;
   integrityFlags?: IntegrityRunFlagsState | null;
+  resolveIntegrityFlagHref?: (row: IntegrityRunFlagRow) => { href: string; isExactItem: boolean } | null;
   latency?: { p50_sec: number | null; p95_sec: number | null; trial_count: number } | null;
   metrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
   metricCis?: readonly GateMetricCiRow[];
@@ -363,6 +365,7 @@ export function MeasurementDetailView({
   reviewQueuesHref = null,
   mlflowRunHref = null,
   integrityFlags = null,
+  resolveIntegrityFlagHref,
   latency,
   metrics = [],
   metricCis = [],
@@ -633,6 +636,10 @@ export function MeasurementDetailView({
             <IntegrityRunFlagsPanel
               state={integrityFlags}
               showWhenEmpty={resolveIntegrityReviewIncomplete(row.card_incomplete_kinds, v.rung) !== null}
+              resolveItemHref={
+                resolveIntegrityFlagHref ??
+                (reviewQueuesHref ? () => ({ href: reviewQueuesHref, isExactItem: false }) : undefined)
+              }
             />
             <BaselineIncompleteCallout cardIncompleteKinds={row.card_incomplete_kinds} rung={v.rung} />
             {fallbackNotice && (

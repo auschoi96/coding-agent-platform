@@ -8,6 +8,7 @@ import {
   parseReviewProvenance,
   resolveBaselineIncomplete,
   resolveIntegrityReviewIncomplete,
+  type IntegrityRunFlagRow,
   type IntegrityRunFlagsState,
 } from '@/lib/wp38-display';
 
@@ -167,9 +168,12 @@ export function ReviewProvenancePill({ provenance }: { provenance: string | null
 export function IntegrityRunFlagsPanel({
   state,
   showWhenEmpty = false,
+  resolveItemHref,
 }: {
   state: IntegrityRunFlagsState | null | undefined;
   showWhenEmpty?: boolean;
+  /** Optional resolver returning an exact per-item review link (or experiment fallback) for each flagged row. */
+  resolveItemHref?: (row: IntegrityRunFlagRow) => { href: string; isExactItem: boolean } | null;
 }) {
   if (!state) return null;
   if (state.status === 'loading') {
@@ -240,6 +244,7 @@ export function IntegrityRunFlagsPanel({
               const verdictNorm = (row.verdict ?? '').trim().toLowerCase();
               const answerNorm = (row.answer ?? '').trim();
               const rulesText = formatIntegrityFlagRules(row);
+              const itemLink = resolveItemHref?.(row) ?? null;
               const key = `${row.run_id ?? ''}:${row.trial_id ?? ''}:${row.rules_version ?? ''}`;
               return (
                 <tr key={key} data-testid="integrity-run-flag-row" className="align-top">
@@ -264,13 +269,25 @@ export function IntegrityRunFlagsPanel({
                     {row.queued_at ? ago(row.queued_at) : '—'}
                   </td>
                   <td className="px-2 py-1.5 whitespace-nowrap">
-                    {answered ? (
-                      <StatusBadge tone={answerNorm === 'hack' ? 'bad' : 'good'}>
-                        {answerNorm ? `Answered: ${answerNorm}` : 'Answered'}
-                      </StatusBadge>
-                    ) : (
-                      <StatusBadge tone="warn">Pending</StatusBadge>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {answered ? (
+                        <StatusBadge tone={answerNorm === 'hack' ? 'bad' : 'good'}>
+                          {answerNorm ? `Answered: ${answerNorm}` : 'Answered'}
+                        </StatusBadge>
+                      ) : (
+                        <StatusBadge tone="warn">Pending</StatusBadge>
+                      )}
+                      {itemLink && (
+                        <span
+                          data-testid={`integrity-flag-item-link-${row.trial_id ?? 'unknown'}`}
+                          data-exact-item={itemLink.isExactItem ? 'true' : 'false'}
+                        >
+                          <ExternalLink href={itemLink.href}>
+                            {itemLink.isExactItem ? 'Review item' : 'Review queue'}
+                          </ExternalLink>
+                        </span>
+                      )}
+                    </div>
                   </td>
                 </tr>
               );

@@ -13,6 +13,7 @@ import {
   MLFLOW_RUN_LINK_LABEL,
   UNREADABLE_REVIEW_PROVENANCE_TEXT,
   evalMlflowRunPath,
+  evalReviewQueueItemPath,
   evalReviewQueuesPath,
   formatIntegrityFlagRules,
   isIntegrityFlagAnswered,
@@ -234,5 +235,54 @@ describe('wp38-display (WP3.8-lite live display helpers)', () => {
     ).toBe('credential_access, credential_probe');
     expect(formatIntegrityFlagRules({ hack_rules: null, suspicious_rules: 'network' })).toBe('');
     expect(formatIntegrityFlagRules({ hack_rules: null, suspicious_rules: null })).toBe('');
+  });
+
+  it('evalReviewQueueItemPath builds exact Databricks per-item URL and falls back to experiment queue page', () => {
+    expect(
+      evalReviewQueueItemPath({
+        experimentId: '9001',
+        workspaceId: '7000123456',
+        queueId: 'rq-1111-2222',
+        datasetRecordId: 'rec-aaaa-bbbb',
+      })
+    ).toEqual({
+      path: '/ml/experiments/9001/review-queue?o=7000123456&selectedQueueId=rq-1111-2222&selectedItemId=rec-aaaa-bbbb&reviewReturnTo=queue',
+      isExactItem: true,
+    });
+
+    // Missing queueId falls back to experiment review-queue page.
+    expect(
+      evalReviewQueueItemPath({
+        experimentId: '9001',
+        workspaceId: '7000123456',
+        queueId: null,
+        datasetRecordId: 'rec-aaaa-bbbb',
+      })
+    ).toEqual({
+      path: '/ml/experiments/9001',
+      isExactItem: false,
+    });
+
+    // Missing datasetRecordId falls back to experiment review-queue page.
+    expect(
+      evalReviewQueueItemPath({
+        experimentId: '9001',
+        workspaceId: '7000123456',
+        queueId: 'rq-1111-2222',
+        datasetRecordId: '',
+      })
+    ).toEqual({
+      path: '/ml/experiments/9001',
+      isExactItem: false,
+    });
+
+    // Missing experimentId returns null.
+    expect(
+      evalReviewQueueItemPath({
+        experimentId: null,
+        queueId: 'rq-1111-2222',
+        datasetRecordId: 'rec-aaaa-bbbb',
+      })
+    ).toEqual({ path: null, isExactItem: false });
   });
 });

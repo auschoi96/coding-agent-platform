@@ -531,6 +531,8 @@ declare module "@databricks/appkit-ui/react" {
         };
         result: Array<{
           /** @sqlType STRING */
+          dataset_record_id: string | null;
+          /** @sqlType STRING */
           run_id: string | null;
           /** @sqlType STRING */
           trial_id: string | null;

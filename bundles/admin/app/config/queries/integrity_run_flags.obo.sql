@@ -4,6 +4,7 @@
 -- Metadata only (no tool calls, commands, or outputs). Only integrity reviewers hold SELECT on this dataset.
 WITH base AS (
   SELECT
+    dataset_record_id,
     get_json_object(inputs, '$.run_id') AS run_id,
     get_json_object(inputs, '$.trial_id') AS trial_id,
     get_json_object(inputs, '$.task') AS task,
@@ -54,6 +55,7 @@ WITH base AS (
      OR startswith(get_json_object(inputs, '$.run_id'), concat(:run_id, '-'))
 )
 SELECT
+  dataset_record_id,
   run_id,
   trial_id,
   task,

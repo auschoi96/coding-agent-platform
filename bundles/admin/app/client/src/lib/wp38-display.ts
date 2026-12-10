@@ -84,7 +84,47 @@ export function resolveEvalExperimentId(bundles: readonly EvalBundleIdsEntry[] |
 
 export function evalReviewQueuesPath(experimentId: string | null | undefined): string | null {
   const trimmed = typeof experimentId === 'string' ? experimentId.trim() : '';
-  return trimmed ? `/ml/experiments/${trimmed}` : null;
+  return trimmed ? `/ml/experiments/${encodeURIComponent(trimmed)}` : null;
+}
+
+export interface EvalReviewQueueItemLink {
+  path: string | null;
+  isExactItem: boolean;
+}
+
+/**
+ * Builds the exact per-item Databricks Review Queue path when `experimentId`, `queueId`, and
+ * `datasetRecordId` are all present, and falls back to the experiment's review-queue page
+ * whenever `queueId` or `datasetRecordId` cannot be resolved.
+ *
+ * Pattern verified against live Databricks UI:
+ * `/ml/experiments/<expId>/review-queue?o=<workspaceId>&selectedQueueId=<queueId>&selectedItemId=<recordId>&reviewReturnTo=queue`
+ */
+export function evalReviewQueueItemPath(input: {
+  experimentId?: string | null;
+  workspaceId?: string | null;
+  queueId?: string | null;
+  datasetRecordId?: string | null;
+}): EvalReviewQueueItemLink {
+  const exp = typeof input.experimentId === 'string' ? input.experimentId.trim() : '';
+  if (!exp) return { path: null, isExactItem: false };
+
+  const queueId = typeof input.queueId === 'string' ? input.queueId.trim() : '';
+  const recordId = typeof input.datasetRecordId === 'string' ? input.datasetRecordId.trim() : '';
+  if (!queueId || !recordId) {
+    return { path: evalReviewQueuesPath(exp), isExactItem: false };
+  }
+
+  const params = new URLSearchParams();
+  const wsId = typeof input.workspaceId === 'string' ? input.workspaceId.trim() : '';
+  if (wsId) params.set('o', wsId);
+  params.set('selectedQueueId', queueId);
+  params.set('selectedItemId', recordId);
+  params.set('reviewReturnTo', 'queue');
+  return {
+    path: `/ml/experiments/${encodeURIComponent(exp)}/review-queue?${params.toString()}`,
+    isExactItem: true,
+  };
 }
 
 export const MLFLOW_RUN_LINK_LABEL = 'MLflow run (gate report under Artifacts → gate/)';
@@ -102,6 +142,7 @@ export function evalMlflowRunPath(
 export const INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE = 'Only integrity reviewers can see this list.';
 
 export interface IntegrityRunFlagRow {
+  dataset_record_id?: string | null;
   run_id: string | null;
   trial_id: string | null;
   task: string | null;

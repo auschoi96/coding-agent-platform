@@ -25,6 +25,7 @@ import { registerAssistantRoutes } from './assistant/routes';
 import { registerGettingStarted } from './getting-started';
 import { registerActionRoutes } from './actions/routes';
 import { registerPartsRoutes } from './parts';
+import { registerIntegrityReviewQueueRoute } from './integrity-review-queue';
 import { registerReviewRoutes } from './review';
 import { computeClientBuildId, registerBuildGuard } from './build-guard';
 import { StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
@@ -119,6 +120,7 @@ createApp({
       app.get('/api/cc/bundles', (req, res) =>
         send(res, () => asUser(req, () => Promise.all(KIT_BUNDLES.map(bundleState))))
       );
+      registerIntegrityReviewQueueRoute(app, { get });
       // As the app's service principal: an app's user token can't reach the Unity Catalog APIs (no such app scope). The SP's
       // read-only grants come from infra/terraform/workspace (admin_app_name); only admins can open the app (CAN_USE).
       app.get('/api/cc/model-services', (_req, res) => send(res, kitServices));

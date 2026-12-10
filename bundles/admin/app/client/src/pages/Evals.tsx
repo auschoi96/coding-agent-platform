@@ -91,12 +91,14 @@ import { cn } from '@/lib/utils';
 import { resolveIncompleteReason } from '@/lib/verdict-reasons';
 import {
   evalMlflowRunPath,
+  evalReviewQueueItemPath,
   evalReviewQueuesPath,
   MLFLOW_RUN_LINK_LABEL,
   parseReviewProvenance,
   resolveEvalExperimentId,
   resolveIntegrityReviewIncomplete,
   resolveIntegrityRunFlagsState,
+  type IntegrityRunFlagRow,
 } from '@/lib/wp38-display';
 import {
   formatSignedPtsOneDecimal,
@@ -400,6 +402,24 @@ export function EvalsPage() {
   const evalExperimentId = resolveEvalExperimentId(bundlesRes.data);
   const reviewQueuesPath = evalReviewQueuesPath(evalExperimentId);
   const reviewQueuesHref = reviewQueuesPath ? workspaceLink(kit, reviewQueuesPath) : undefined;
+  const integrityQueueRes = useJson<{ queueId: string | null; queueName: string }>(
+    evalExperimentId
+      ? `/api/cc/evals/integrity-review-queue?experimentId=${encodeURIComponent(evalExperimentId)}`
+      : null
+  );
+  const integrityReviewQueueId =
+    integrityQueueRes.data && typeof integrityQueueRes.data.queueId === 'string' && integrityQueueRes.data.queueId
+      ? integrityQueueRes.data.queueId
+      : null;
+  const resolveIntegrityFlagHref = (row: IntegrityRunFlagRow) => {
+    const link = evalReviewQueueItemPath({
+      experimentId: evalExperimentId,
+      workspaceId: kit.workspaceId,
+      queueId: integrityReviewQueueId,
+      datasetRecordId: row.dataset_record_id,
+    });
+    return link.path ? { href: workspaceLink(kit, link.path), isExactItem: link.isExactItem } : null;
+  };
   const partsRes = useJson<PartsOverviewResponse>('/api/cc/parts');
   const reviewSummaryRes = useJson<ReviewSummaryResponse>('/api/cc/review/summary');
   const reviewStatus =
@@ -1028,6 +1048,7 @@ export function EvalsPage() {
             return p ? workspaceLink(kit, p) : undefined;
           })()}
           integrityFlags={selectedRunIntegrityFlags}
+          resolveIntegrityFlagHref={resolveIntegrityFlagHref}
           latency={latencyByRun.get(selectedRunRow.run_id) ?? null}
           metrics={metricsByRun.get(selectedRunRow.run_id) ?? []}
           metricCis={metricCisByRun.get(selectedRunRow.run_id) ?? []}

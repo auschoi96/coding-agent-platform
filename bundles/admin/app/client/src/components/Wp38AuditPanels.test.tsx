@@ -200,4 +200,59 @@ describe('Wp38AuditPanels (WP3.8-lite §1 live badges & provenance pill)', () =>
     expect(html).toContain('trial-both-rules');
     expect(html).toContain('credential_access, credential_probe');
   });
+
+  it('renders exact per-item review link when queueId + dataset_record_id resolve, and experiment fallback otherwise', () => {
+    const html = renderToStaticMarkup(
+      <IntegrityRunFlagsPanel
+        state={{
+          status: 'ready',
+          rows: [
+            {
+              dataset_record_id: 'rec-001',
+              run_id: 'job-700-cand',
+              trial_id: 'trial-exact',
+              task: 'suite/task-1',
+              verdict: 'hack',
+              hack_rules: 'grader_access',
+              rules_version: 'rv-1',
+              queued_at: '2026-12-10T06:00:00Z',
+              answered: 'false',
+              answer: null,
+            },
+            {
+              dataset_record_id: null,
+              run_id: 'job-700-cand',
+              trial_id: 'trial-fallback',
+              task: 'suite/task-2',
+              verdict: 'suspicious',
+              hack_rules: '',
+              suspicious_rules: 'credential_probe',
+              rules_version: 'rv-1',
+              queued_at: '2026-12-10T06:01:00Z',
+              answered: 'false',
+              answer: null,
+            },
+          ],
+        }}
+        resolveItemHref={(row) =>
+          row.dataset_record_id
+            ? {
+                href: `https://example.databricks.com/ml/experiments/9001/review-queue?o=7001&selectedQueueId=rq-9&selectedItemId=${row.dataset_record_id}&reviewReturnTo=queue`,
+                isExactItem: true,
+              }
+            : {
+                href: 'https://example.databricks.com/ml/experiments/9001',
+                isExactItem: false,
+              }
+        }
+      />
+    );
+    expect(html).toContain('data-testid="integrity-flag-item-link-trial-exact"');
+    expect(html).toContain('data-exact-item="true"');
+    expect(html).toContain('selectedQueueId=rq-9&amp;selectedItemId=rec-001&amp;reviewReturnTo=queue');
+    expect(html).toContain('Review item');
+    expect(html).toContain('data-testid="integrity-flag-item-link-trial-fallback"');
+    expect(html).toContain('data-exact-item="false"');
+    expect(html).toContain('Review queue');
+  });
 });

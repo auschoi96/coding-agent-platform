@@ -1759,6 +1759,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
 
     const sql = stripSqlComments(rawSql);
     expect(sql).toContain("IDENTIFIER(:catalog || '.cap_evals.integrity_review')");
+    expect(sql).toMatch(/\bSELECT\s+dataset_record_id,\s*run_id,/i);
     expect(sql).toMatch(/get_json_object\s*\(\s*inputs\s*,\s*'\$\.run_id'\s*\)\s*=\s*:run_id/i);
     expect(sql).toMatch(
       /startswith\s*\(\s*get_json_object\s*\(\s*inputs\s*,\s*'\$\.run_id'\s*\)\s*,\s*concat\s*\(\s*:run_id\s*,\s*'-'\s*\)\s*\)/i
@@ -1777,6 +1778,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const expectedCols = [
       'answer',
       'answered',
+      'dataset_record_id',
       'hack_rules',
       'queued_at',
       'rules_version',
