@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { sql } from '@databricks/appkit-ui/js';
 import {
@@ -7,11 +7,6 @@ import {
   AlertTitle,
   Badge,
   Button,
-  Card,
-  CardContent,
-  CardFooter,
-  CardHeader,
-  CardTitle,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -43,24 +38,15 @@ import {
   X,
 } from 'lucide-react';
 import { PROMOTE_BASELINE_LOCK_NOTICE } from '../../../shared/metric-lock';
-import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { AllMeasurementsList, LatestStudyCard } from '@/components/EvalsStudyView';
 import { FailureClustersSection } from '@/components/FailureClustersSection';
 import { MeasureCandidateModal, type MeasureCandidateTarget } from '@/components/MeasureCandidateModal';
 import { MeasurementDetailView } from '@/components/MeasurementDetailView';
 import type { GateMetricCiRow } from '@/lib/metric-cis';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
-import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
-import { formatFallbackCardNotice } from '../../../shared/fallback-card';
-import { formatInvalidAttemptsNotice } from '../../../shared/invalid-attempts';
-import { getSuppressedReplayEffectFigureText, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
-import {
-  IntegrityReviewIncompleteBadge,
-  IntegrityReviewIncompleteCallout,
-  ReviewProvenancePill,
-} from '@/components/Wp38AuditPanels';
 import {
   DataState,
   ExternalLink,
@@ -71,7 +57,6 @@ import {
   RunningNote,
   Stat,
   StatusBadge,
-  SwrBadge,
 } from '@/components/ui';
 import type { BundleView } from '../../../shared/cc-types';
 import type { DraftStartResponse } from '../../../shared/draft-types';
@@ -80,6 +65,7 @@ import { isShakedownVariant } from '../../../shared/pilot-shakedown';
 import type { PartsOverviewResponse } from '../../../shared/parts-types';
 import type { ReviewSummaryResponse } from '../../../shared/review-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
+import { buildEvalStudies, filterEvalStudies, type EvalsListFilter } from '@/lib/evals-study';
 import { NO_PARAMS, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
 import {
   isClaudeCodeCandidateModelRow,
@@ -88,42 +74,18 @@ import {
 } from '@/lib/measure-candidate';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import { cn } from '@/lib/utils';
-import { resolveIncompleteReason } from '@/lib/verdict-reasons';
 import {
   evalMlflowRunPath,
   evalReviewQueueItemPath,
   evalReviewQueuesPath,
-  MLFLOW_RUN_LINK_LABEL,
   parseReviewProvenance,
   resolveEvalExperimentId,
   resolveIntegrityReviewIncomplete,
   resolveIntegrityRunFlagsState,
   type IntegrityRunFlagRow,
 } from '@/lib/wp38-display';
-import {
-  formatSignedPtsOneDecimal,
-  formatVerdictBasisDetail,
-  isLegacyWeightedBasis,
-  LEGACY_WEIGHTED_BASIS_LABEL,
-} from '@/lib/value-headline';
-import {
-  ago,
-  conclusionTone,
-  costPerPass,
-  count,
-  durationSec,
-  firstReason,
-  gateVerdict,
-  groupGateRows,
-  missableDrop,
-  pct,
-  reasonLines,
-  runTiming,
-  shortModel,
-  signed,
-  utc,
-  VERDICT_LEGEND,
-} from '@/lib/format';
+import { isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
+import { ago, conclusionTone, count, gateVerdict, pct, runTiming, shortModel, utc, VERDICT_LEGEND } from '@/lib/format';
 
 type EvalsSection = 'measurements' | 'suites' | 'runs';
 
@@ -330,13 +292,6 @@ function Integrity({ reviewQueuesHref }: { reviewQueuesHref?: string }) {
   );
 }
 
-const borderByTone = {
-  good: 'border-l-success',
-  warn: 'border-l-warning',
-  bad: 'border-l-destructive',
-  neutral: 'border-l-border',
-};
-
 const PROMOTABLE_RUN_RE = /^job-[A-Za-z0-9._-]{1,64}$/;
 const PROMOTABLE_RUNGS = new Set([
   'safe',
@@ -397,6 +352,22 @@ export function EvalsPage() {
   const gateMetricCis = useSwrAnalyticsQuery('eval_gate_metric_cis', params, { autoStart: hasGateMetricResults });
   const hasAnyShakedownRun = useMemo(() => (gate.data ?? []).some((r) => isShakedownVariant(r.variant)), [gate.data]);
   const pilotTaskRates = useSwrAnalyticsQuery('eval_pilot_task_rates', params, { autoStart: hasAnyShakedownRun });
+  const reviewQueueSummary = useSwrReviewQueue();
+  // Presence-gated OBO aggregate count of PASSING trials awaiting integrity review (Austin R3 narrow owner rule #3).
+  const passingPendingIntegrity = useSwrAnalyticsQuery('eval_passing_pending_integrity', params, {
+    autoStart: reviewQueueSummary.created,
+  });
+  const passingPendingByRun = useMemo(() => {
+    const map = new Map<string, number>();
+    if (passingPendingIntegrity.error || !passingPendingIntegrity.data) return map;
+    for (const row of passingPendingIntegrity.data) {
+      if (row.run_id && Number(row.passing_pending_count) > 0) {
+        map.set(row.run_id, Number(row.passing_pending_count));
+      }
+    }
+    return map;
+  }, [passingPendingIntegrity.data, passingPendingIntegrity.error]);
+  const [listFilter, setListFilter] = useState<EvalsListFilter>('all');
   const kit = useKit();
   const bundlesRes = useJson<BundleView[]>('/api/cc/bundles');
   const evalExperimentId = resolveEvalExperimentId(bundlesRes.data);
@@ -462,10 +433,12 @@ export function EvalsPage() {
     return map;
   }, [gateMetricCis.data, gateMetricCis.error]);
 
-  const latest = gate.data?.[0];
-  const latestVerdict = latest ? gateVerdict(latest) : null;
-  const latestReasons = latest ? reasonLines(latest.reasons) : [];
-  const latestMissable = latest && latestVerdict ? missableDrop(latestVerdict.rung, latest.mde) : null;
+  const studies = useMemo(
+    () => buildEvalStudies(gate.data ?? [], { metricsByRun, passingPendingByRun }),
+    [gate.data, metricsByRun, passingPendingByRun]
+  );
+  const latestStudy = studies[0] ?? null;
+  const filteredStudies = useMemo(() => filterEvalStudies(studies, listFilter), [studies, listFilter]);
 
   const partialLaunchByGroup = useMemo(() => {
     const map = new Map<string, string>();
@@ -730,249 +703,11 @@ export function EvalsPage() {
     setNewMeasurePickerOpen(true);
   };
 
-  const renderRow = (
-    r: NonNullable<typeof gate.data>[number],
-    armMeta?: { arm: string; isCurrent: boolean; comparisonId: string; currentRunId?: string }
-  ) => {
-    const v = gateVerdict(r);
-    const suppressedEffectText = getSuppressedReplayEffectFigureText(
-      r.card_mcp_replay,
-      r.card_incomplete_kinds,
-      v.rung
-    );
-    const suppressEffect = suppressedEffectText !== null;
-    const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
-    const missable = missableDrop(v.rung, r.mde);
-    const incompleteResolution = resolveIncompleteReason({
-      rung: v.rung,
-      verdict: r.verdict,
-      card_incomplete_kinds: r.card_incomplete_kinds,
-      card_review_provenance: r.card_review_provenance,
-      card_mcp_replay: r.card_mcp_replay,
-      card_tested: r.card_tested,
-      reasons: r.reasons,
-      valid_trials: r.valid_trials,
-      excluded_trials: r.excluded_trials,
-    });
-    const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
-    const isGrouped = Boolean(armMeta);
-    const suiteLabel = (typeof r.suite === 'string' ? r.suite : '').replace(/^suites\//, '') || '—';
-    const isPilot = isShakedownVariant(r.variant);
-    const promotable = isPromotableRun(r.run_id, v.rung, r.variant);
-    const runLatency = latencyByRun.get(r.run_id);
-    const latencyLabel = runLatency ? `${durationSec(runLatency.p50_sec)} / ${durationSec(runLatency.p95_sec)}` : '—';
-    const costLabel = suppressEffect ? '—' : costPerPass(r.est_list_cost_per_success);
-    const rowMetrics = metricsByRun.get(r.run_id) ?? [];
-    const currentMetricsByName = new Map(
-      (armMeta?.currentRunId ? (metricsByRun.get(armMeta.currentRunId) ?? []) : []).map((m) => [m.metric_name, m])
-    );
-    const mlflowRunPath = evalMlflowRunPath(evalExperimentId, r.mlflow_run_id);
-    const mlflowRunHref = mlflowRunPath ? workspaceLink(kit, mlflowRunPath) : undefined;
-    return (
-      <TableRow key={r.run_id} className={cn(isGrouped ? 'bg-muted/25' : undefined, 'hover:bg-muted/35')}>
-        <TableCell title={utc(r.gated_at)} className={cn(isGrouped ? 'border-l-2 border-l-primary pl-6' : 'pl-4')}>
-          <div className="flex items-center gap-1.5">
-            {armMeta && (
-              <Badge variant={armMeta.isCurrent ? 'secondary' : 'outline'} className="whitespace-nowrap">
-                {armMeta.arm}
-              </Badge>
-            )}
-            <button
-              type="button"
-              data-testid={`open-measurement-${r.run_id}`}
-              onClick={() => openRunDetail(r.run_id)}
-              className="font-mono text-xs font-medium text-link underline-offset-4 hover:underline cursor-pointer text-left"
-            >
-              {r.run_id}
-            </button>
-          </div>
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
-            <span>{ago(r.gated_at)}</span>
-            {mlflowRunHref && (
-              <span data-testid={`eval-row-mlflow-link-${r.run_id}`} title={MLFLOW_RUN_LINK_LABEL}>
-                <ExternalLink href={mlflowRunHref}>MLflow run</ExternalLink>
-              </span>
-            )}
-          </div>
-        </TableCell>
-        <TableCell className="text-xs">
-          <div>{r.harness}</div>
-          <div className="font-mono text-muted-foreground">{shortModel(r.model)}</div>
-        </TableCell>
-        <TableCell className="max-w-64 truncate" title={`${r.suite ?? ''} ${r.variant ?? ''}`.trim()}>
-          <span className="font-mono text-xs">{suiteLabel}</span>
-          {r.variant && <div className="text-xs text-muted-foreground truncate">{r.variant}</div>}
-        </TableCell>
-        <TableCell className="text-xs text-muted-foreground">
-          {r.trigger === 'periodic' ? 'canary' : r.trigger}
-        </TableCell>
-        <TableCell className="text-right font-medium tabular-nums">
-          {suppressEffect ? (
-            <span className="text-muted-foreground">—</span>
-          ) : isLegacyWeightedBasis(r.pass_at_1_basis) ? (
-            <>
-              <div>{pct(r.pass_at_1)}</div>
-              <div className="text-xs font-normal text-muted-foreground">{LEGACY_WEIGHTED_BASIS_LABEL}</div>
-            </>
-          ) : (
-            <div>{pct(r.pass_at_1)}</div>
-          )}
-          {!suppressEffect && rowMetrics.length > 0 && (
-            <div className="mt-1 space-y-0.5 text-xs font-normal text-muted-foreground">
-              {rowMetrics.map((m) => (
-                <div key={m.metric_name} className="whitespace-nowrap">
-                  <span className="font-mono">metric.{m.metric_name}</span>: {pct(m.avg_score)} (n={m.trial_count})
-                </div>
-              ))}
-            </div>
-          )}
-        </TableCell>
-        <TableCell className="text-right tabular-nums">
-          {suppressEffect ? (
-            <span className="text-muted-foreground">—</span>
-          ) : r.delta !== null && isLegacyWeightedBasis(r.pass_at_1_basis) ? (
-            <>
-              <div>{formatSignedPtsOneDecimal(r.delta)}</div>
-              <div className="text-xs text-muted-foreground">
-                {[
-                  armMeta && !armMeta.isCurrent ? 'vs current, per-task mean' : 'per-task mean',
-                  formatVerdictBasisDetail({ mde: r.mde }),
-                ]
-                  .filter(Boolean)
-                  .join(', ')}
-              </div>
-            </>
-          ) : (
-            <>
-              <div>{signed(r.delta)}</div>
-              {armMeta && !armMeta.isCurrent && <div className="text-xs text-muted-foreground">vs current</div>}
-            </>
-          )}
-          {!suppressEffect && armMeta && !armMeta.isCurrent && rowMetrics.length > 0 && (
-            <div className="mt-1 space-y-0.5 text-xs text-muted-foreground">
-              {rowMetrics.map((m) => {
-                const cur = currentMetricsByName.get(m.metric_name);
-                if (!cur) return null;
-                const diff = m.avg_score - cur.avg_score;
-                const label = `${signed(diff)} vs current on ${m.trial_count} trials (report-only)`;
-                return (
-                  <div key={m.metric_name} className="whitespace-nowrap">
-                    <span className="font-mono">{m.metric_name}</span>: {label}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </TableCell>
-        <TableCell className="text-right text-xs tabular-nums whitespace-nowrap">
-          {count(r.valid_trials)} valid, {count(r.excluded_trials)} excl.
-        </TableCell>
-        <TableCell
-          className="text-right tabular-nums text-xs whitespace-nowrap"
-          title={runLatency ? `${count(runLatency.trial_count)} trials` : 'No trial timing rows'}
-        >
-          {latencyLabel}
-        </TableCell>
-        <TableCell
-          className="text-right tabular-nums text-xs whitespace-nowrap"
-          title={suppressedEffectText ?? undefined}
-        >
-          {suppressEffect ? (
-            <span className="text-muted-foreground" title={suppressedEffectText ?? undefined}>
-              —
-            </span>
-          ) : (
-            costLabel
-          )}
-        </TableCell>
-        <TableCell className="max-w-72 whitespace-normal" title={reasonTip}>
-          <div className="flex flex-wrap items-center gap-1">
-            <StatusBadge tone={v.tone} icon={v.isVerdict ? 'default' : 'clock'}>
-              {v.label}
-            </StatusBadge>
-            {isPilot && (
-              <Badge variant="outline" className="text-xs">
-                Pilot (discarded)
-              </Badge>
-            )}
-            <IntegrityReviewIncompleteBadge cardIncompleteKinds={r.card_incomplete_kinds} rung={v.rung} />
-            {reviewQueuesHref && resolveIntegrityReviewIncomplete(r.card_incomplete_kinds, v.rung) && (
-              <span className="text-xs font-medium" data-testid="gate-row-review-queues-link">
-                <ExternalLink href={reviewQueuesHref}>Review queues</ExternalLink>
-              </span>
-            )}
-            <McpReplayIncompleteBadge
-              cardMcpReplay={r.card_mcp_replay}
-              cardIncompleteKinds={r.card_incomplete_kinds}
-              rung={v.rung}
-            />
-            {v.costsMore && (
-              <span title={v.costsMore}>
-                <StatusBadge tone="warn">Costs more</StatusBadge>
-              </span>
-            )}
-            {(() => {
-              const fb = formatFallbackCardNotice(r.card_fallback, r.card_incomplete_kinds);
-              return fb ? (
-                <span title={fb.summary}>
-                  <StatusBadge tone={fb.tone}>{fb.badge}</StatusBadge>
-                </span>
-              ) : null;
-            })()}
-            {(() => {
-              const inv = formatInvalidAttemptsNotice(r.card_tested);
-              return inv?.flagged ? (
-                <span title={inv.summary}>
-                  <StatusBadge tone="warn">{inv.badge}</StatusBadge>
-                </span>
-              ) : null;
-            })()}
-          </div>
-          {r.card_review_provenance && (
-            <div className="mt-1">
-              <ReviewProvenancePill provenance={r.card_review_provenance} />
-            </div>
-          )}
-          {missable && <div className="text-xs text-muted-foreground mt-0.5">{missable}</div>}
-          {v.costsMore && (
-            <div className="text-xs text-muted-foreground truncate mt-0.5" title={v.costsMore}>
-              {v.costsMore}
-            </div>
-          )}
-          {incompleteResolution && (
-            <div
-              data-testid={`eval-row-next-step-${r.run_id}`}
-              className="text-xs text-muted-foreground mt-0.5 leading-snug"
-            >
-              {incompleteResolution.nextStep}
-              {incompleteResolution.extraCount > 0 && (
-                <>
-                  {' '}
-                  <button
-                    type="button"
-                    onClick={() => openRunDetail(r.run_id)}
-                    className="font-medium text-link underline-offset-4 hover:underline cursor-pointer"
-                  >
-                    and {incompleteResolution.extraCount} more
-                  </button>
-                </>
-              )}
-            </div>
-          )}
-          {primaryReason && <div className="text-xs text-muted-foreground truncate mt-0.5">{primaryReason}</div>}
-        </TableCell>
-        <TableCell className="pr-4 text-right whitespace-nowrap">
-          {promotable ? (
-            <Button size="sm" variant="outline" onClick={() => openPromoteDrawer(r, v.label)}>
-              <Award className="size-3.5 mr-1" />
-              Promote to Baseline
-            </Button>
-          ) : (
-            <span className="text-xs text-muted-foreground">—</span>
-          )}
-        </TableCell>
-      </TableRow>
-    );
+  const openRunChecks = (runId: string) => {
+    openRunDetail(runId);
+    if (typeof window !== 'undefined') {
+      window.location.hash = '#checks';
+    }
   };
 
   return (
@@ -1188,236 +923,43 @@ export function EvalsPage() {
             </div>
           )}
 
-          {latest && latestVerdict && (
-            <Card className={cn('gap-0 py-0 overflow-hidden shadow-xs border-l-4', borderByTone[latestVerdict.tone])}>
-              <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <CardTitle className="text-sm font-semibold">Latest Gate Verdict</CardTitle>
-                    <StatusBadge tone={latestVerdict.tone} icon={latestVerdict.isVerdict ? 'default' : 'clock'}>
-                      {latestVerdict.label}
-                    </StatusBadge>
-                    {isShakedownVariant(latest.variant) && (
-                      <Badge variant="outline" className="text-xs">
-                        Pilot (discarded)
-                      </Badge>
-                    )}
-                    <IntegrityReviewIncompleteBadge
-                      cardIncompleteKinds={latest.card_incomplete_kinds}
-                      rung={latestVerdict.rung}
-                    />
-                    <McpReplayIncompleteBadge
-                      cardMcpReplay={latest.card_mcp_replay}
-                      cardIncompleteKinds={latest.card_incomplete_kinds}
-                      rung={latestVerdict.rung}
-                    />
-                    {latestVerdict.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
-                    <Badge variant="secondary" className="font-mono text-xs">
-                      {latest.run_id}
-                    </Badge>
-                    <Badge variant="outline" className="text-xs">
-                      {latest.harness}
-                    </Badge>
-                    <Badge variant="outline" className="font-mono text-xs">
-                      {shortModel(latest.model)}
-                    </Badge>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-                    <span>
-                      Suite <span className="font-mono">{(latest.suite ?? '').replace(/^suites\//, '') || '—'}</span>
-                    </span>
-                    {latest.variant && <span>Variant {latest.variant}</span>}
-                    <span>Trigger {latest.trigger === 'periodic' ? 'canary' : latest.trigger}</span>
-                    <ReviewProvenancePill provenance={latest.card_review_provenance} />
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    data-testid="latest-inspect-measurement"
-                    onClick={() => openRunDetail(latest.run_id)}
-                  >
-                    Inspect measurement
-                  </Button>
-                  {isPromotableRun(latest.run_id, latestVerdict.rung, latest.variant) && (
-                    <Button size="sm" variant="outline" onClick={() => openPromoteDrawer(latest, latestVerdict.label)}>
-                      <Award className="size-3.5 mr-1.5" />
-                      Promote to Baseline
-                    </Button>
-                  )}
-                  <div className="text-right text-xs text-muted-foreground" title={utc(latest.gated_at)}>
-                    Gated {ago(latest.gated_at)}
-                  </div>
-                </div>
-              </CardHeader>
-              <CardContent className="px-4 py-3.5 space-y-3">
-                <IntegrityReviewIncompleteCallout
-                  cardIncompleteKinds={latest.card_incomplete_kinds}
-                  rung={latestVerdict.rung}
-                  reviewQueuesHref={reviewQueuesHref}
-                />
-                {(() => {
-                  const latestNext = resolveIncompleteReason({
-                    rung: latestVerdict.rung,
-                    verdict: latest.verdict,
-                    card_incomplete_kinds: latest.card_incomplete_kinds,
-                    card_review_provenance: latest.card_review_provenance,
-                    card_mcp_replay: latest.card_mcp_replay,
-                    card_tested: latest.card_tested,
-                    reasons: latest.reasons,
-                    valid_trials: latest.valid_trials,
-                    excluded_trials: latest.excluded_trials,
-                  });
-                  return latestNext ? (
-                    <div
-                      data-testid="latest-incomplete-next-step"
-                      className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-foreground leading-relaxed"
-                    >
-                      <span className="font-semibold">Next step:</span> {latestNext.nextStep}
-                    </div>
-                  ) : null;
-                })()}
-                <McpReplayPanel
-                  cardMcpReplay={latest.card_mcp_replay}
-                  cardIncompleteKinds={latest.card_incomplete_kinds}
-                  rung={latestVerdict.rung}
-                  verdictLabel={latestVerdict.label}
-                />
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-                  {shouldSuppressReplayEffectFigure(
-                    latest.card_mcp_replay,
-                    latest.card_incomplete_kinds,
-                    latestVerdict.rung
-                  ) ? null : isLegacyWeightedBasis(latest.pass_at_1_basis) ? (
-                    <>
-                      <Stat
-                        label="Single-attempt pass rate (pass@1)"
-                        value={pct(latest.pass_at_1)}
-                        sub={LEGACY_WEIGHTED_BASIS_LABEL}
-                      />
-                      <Stat
-                        label="vs baseline (per-task mean)"
-                        value={latest.delta !== null ? formatSignedPtsOneDecimal(latest.delta) : '—'}
-                        sub={latestMissable ?? undefined}
-                      />
-                    </>
-                  ) : (
-                    <>
-                      <Stat label="Single-attempt pass rate (pass@1)" value={pct(latest.pass_at_1)} />
-                      <Stat label="vs baseline" value={signed(latest.delta)} sub={latestMissable ?? undefined} />
-                    </>
-                  )}
-                  <Stat label="Valid trials" value={count(latest.valid_trials)} />
-                  <Stat label="Excluded trials" value={count(latest.excluded_trials)} />
-                </div>
-                <AttemptsExplainerBlock
-                  testId="latest-gate-attempts-explainer"
-                  compact
-                  input={{
-                    tasks: latest.tasks,
-                    validTrials: latest.valid_trials,
-                    basePassRate: latest.baseline_pass_at_1 ?? latest.pass_at_1,
-                    measuredCiLow: latest.ci_low,
-                    measuredCiHigh: latest.ci_high,
-                    measuredMde: latest.mde,
-                    margin:
-                      latest.card_margin && latest.card_margin !== 'none' && Number.isFinite(Number(latest.card_margin))
-                        ? Number(latest.card_margin)
-                        : null,
-                    cardInformativeTasks: latest.card_informative_tasks,
-                    reasons: latest.reasons,
-                    suppressMeasuredEffect: shouldSuppressReplayEffectFigure(
-                      latest.card_mcp_replay,
-                      latest.card_incomplete_kinds,
-                      latestVerdict.rung
-                    ),
-                  }}
-                />
-                {(latestReasons.length > 0 || latestVerdict.costsMore) && (
-                  <div className="rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground space-y-0.5">
-                    {latestReasons.map((line) => (
-                      <div key={line} className="break-words">
-                        {line}
-                      </div>
-                    ))}
-                    {latestVerdict.costsMore && <div className="break-words">{latestVerdict.costsMore}</div>}
-                  </div>
-                )}
-              </CardContent>
-              <CardFooter className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-1.5 text-xs text-muted-foreground">
-                <span className="truncate">Source: cap_evals.harbor_gate_results (latest gated run; advisory)</span>
-                <SwrBadge asOf={gate.asOf} refreshing={gate.refreshing} />
-              </CardFooter>
-            </Card>
+          {latestStudy && (
+            <LatestStudyCard
+              study={latestStudy}
+              pendingReviewCount={reviewQueueSummary.created ? Number(reviewQueueSummary.row?.pending ?? 0) : 0}
+              reviewQueuesHref={reviewQueuesHref}
+              onOpenRun={openRunDetail}
+              onPromoteRun={openPromoteDrawer}
+              isPromotable={(r, rung) => isPromotableRun(r.run_id, rung, r.variant)}
+            />
           )}
 
-          <Panel
-            title="Gate verdicts, latest 25 runs"
-            description={`${PAGE_PLAIN_COPY.evals.baselineExplainer} ${VERDICT_LEGEND}`}
-            source="cap_evals.harbor_gate_results (latest row per run)"
-            asOf={gate.asOf}
-            refreshing={gate.refreshing}
-            flush
+          <DataState
+            data={gate.data}
+            loading={gate.loading}
+            warming={gate.warming}
+            error={gate.error}
+            empty={PAGE_PLAIN_COPY.evals.emptyState}
           >
-            <DataState
-              data={gate.data}
-              loading={gate.loading}
-              warming={gate.warming}
-              error={gate.error}
-              empty={PAGE_PLAIN_COPY.evals.emptyState}
-            >
-              {(rows) => (
-                <div className="w-full overflow-x-auto">
-                  <Table>
-                    <TableHeader>
-                      <TableRow className="bg-muted/35 hover:bg-muted/35">
-                        <TableHead className="pl-4 text-xs">Run</TableHead>
-                        <TableHead className="text-xs">Harness, model</TableHead>
-                        <TableHead className="text-xs">Suite, variant</TableHead>
-                        <TableHead className="text-xs">Trigger</TableHead>
-                        <TableHead className="text-right text-xs">Single-attempt pass rate (pass@1)</TableHead>
-                        <TableHead className="text-right text-xs">vs baseline</TableHead>
-                        <TableHead className="text-right text-xs">Trials</TableHead>
-                        <TableHead className="text-right text-xs">p50 / p95</TableHead>
-                        <TableHead className="text-right text-xs">$/pass</TableHead>
-                        <TableHead className="text-xs">Verdict</TableHead>
-                        <TableHead className="pr-4 text-right text-xs">Action</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {groupGateRows(rows).map((entry) =>
-                        entry.kind === 'single' ? (
-                          renderRow(entry.row)
-                        ) : (
-                          <Fragment key={`comp-${entry.comparisonId}`}>
-                            <TableRow className="bg-muted/55 hover:bg-muted/55">
-                              <TableCell
-                                colSpan={11}
-                                className="border-l-2 border-l-primary py-1.5 pl-4 text-xs font-medium text-muted-foreground"
-                              >
-                                Comparison {entry.comparisonId}, {entry.rows.length}{' '}
-                                {entry.rows.length === 1 ? 'arm' : 'arms'} (candidates judged vs current)
-                              </TableCell>
-                            </TableRow>
-                            {entry.rows.map(({ row, arm, isCurrent }) => {
-                              const currentRow = entry.rows.find((x) => x.isCurrent)?.row;
-                              return renderRow(row, {
-                                arm,
-                                isCurrent,
-                                comparisonId: entry.comparisonId,
-                                currentRunId: currentRow?.run_id,
-                              });
-                            })}
-                          </Fragment>
-                        )
-                      )}
-                    </TableBody>
-                  </Table>
-                </div>
-              )}
-            </DataState>
-          </Panel>
+            {(rows) => (
+              <AllMeasurementsList
+                studies={filteredStudies}
+                totalRunCount={rows.length}
+                filter={listFilter}
+                onFilterChange={setListFilter}
+                reviewQueuesHref={reviewQueuesHref}
+                resolveMlflowRunHref={(r) => {
+                  const p = evalMlflowRunPath(evalExperimentId, r.mlflow_run_id);
+                  return p ? workspaceLink(kit, p) : undefined;
+                }}
+                metricsByRun={metricsByRun}
+                onOpenRun={openRunDetail}
+                onOpenChecks={openRunChecks}
+                onPromoteRun={openPromoteDrawer}
+                isPromotable={(r, rung) => isPromotableRun(r.run_id, rung, r.variant)}
+              />
+            )}
+          </DataState>
 
           <Integrity reviewQueuesHref={reviewQueuesHref} />
 

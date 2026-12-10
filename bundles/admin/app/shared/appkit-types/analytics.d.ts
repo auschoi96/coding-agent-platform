@@ -252,6 +252,19 @@ declare module "@databricks/appkit-ui/react" {
           baseline_post_gate_hack: boolean | null;
         }>;
       };
+    eval_passing_pending_integrity: {
+        name: "eval_passing_pending_integrity";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          run_id: string;
+          /** @sqlType BIGINT */
+          passing_pending_count: number;
+        }>;
+      };
     eval_pilot_task_rates: {
         name: "eval_pilot_task_rates";
         parameters: {

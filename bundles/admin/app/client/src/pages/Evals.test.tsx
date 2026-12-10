@@ -188,17 +188,30 @@ describe('EvalsPage (III-4 & III-6)', () => {
       </MemoryRouter>
     );
 
-    expect(html).toContain('p50 / p95');
-    expect(html).toContain('$/pass');
-    expect(html).toContain('45s / 2m 10s');
-    expect(html).toContain('1m 15s / 3m 30s');
-    expect(html).toContain('unknown');
-    expect(html).toContain('$1.45');
+    // Kit §9.4: list omits duration/cost columns (moving them to detail view), keeps Costs more badge and never $0 or Pareto.
     expect(html).not.toContain('$0');
     expect((html.match(/Costs more/g) ?? []).length).toBeGreaterThanOrEqual(2);
     const tbodyHtml = html.slice(html.indexOf('<tbody'));
     expect(tbodyHtml).toContain('Costs more');
     expect(html.toLowerCase()).not.toContain('pareto');
+
+    // Durations (p50/p95) and $/pass (unknown when unpriced, never $0) render on MeasurementDetailView.
+    const detailUnpriced = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-101']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(detailUnpriced).toContain('45s / 2m 10s');
+    expect(detailUnpriced).toContain('unknown');
+    expect(detailUnpriced).not.toContain('$0');
+
+    const detailPriced = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-101-v2']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(detailPriced).toContain('1m 15s / 3m 30s');
+    expect(detailPriced).toContain('$1.45');
   });
 
   it('R2: renders relocated Where agents struggle panel directly on Evals (empty state and populated Turn into a benchmark links)', () => {
@@ -344,9 +357,10 @@ describe('EvalsPage (III-4 & III-6)', () => {
       </MemoryRouter>
     );
 
-    expect(html).toContain('metric.schema_ok');
-    expect(html).toContain('(n=4)');
-    expect(html).toContain('+0.25 vs current on 4 trials (report-only)');
+    // Kit §9.4: measurement list shows one checks summary line + "Show the checks" link (never "improved" or "measured on").
+    expect(html).toContain('1 check, report-only.');
+    expect(html).toContain('1 differs between the arms.');
+    expect(html).toContain('Show the checks');
     expect(html).not.toContain('measured on 4 trials');
     expect(html).not.toMatch(/improved/i);
   });
@@ -434,12 +448,15 @@ describe('EvalsPage (III-4 & III-6)', () => {
         </MemoryRouter>
       );
 
+      // Kit §9.4 + Austin R3: valid comparisons summarize differing report-only checks; Incomplete withholds between-arm differences.
+      expect(html).toContain('2 checks, report-only.');
+      expect(html).toContain('Show the checks');
       if (cardVerdict === 'incomplete') {
-        expect(html).not.toContain('+0.25 vs current on 6 trials (report-only)');
-        expect(html).not.toContain('-0.10 vs current on 6 trials (report-only)');
+        expect(html).not.toContain('differ between the arms');
+        expect(html).toContain('75%');
+        expect(html).toContain('descriptive, not a verdict');
       } else {
-        expect(html).toContain('+0.25 vs current on 6 trials (report-only)');
-        expect(html).toContain('-0.10 vs current on 6 trials (report-only)');
+        expect(html).toContain('2 differ between the arms.');
       }
       expect(html).not.toContain('measured on 6 trials');
       expect(html).not.toMatch(/improved/i);
@@ -876,7 +893,7 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(html).not.toContain('flex items-center gap-5 overflow-x-auto');
 
     // Measurements list appears ABOVE the 3 integrity cards and 6-step runbook
-    const measurementsIdx = html.indexOf('Gate verdicts, latest 25 runs');
+    const measurementsIdx = html.indexOf('All measurements');
     const integrityIdx = html.indexOf('Integrity, last 7 days');
     const runbookIdx = html.indexOf('Build a value suite (6-step CLI runbook)');
     expect(measurementsIdx).toBeGreaterThan(-1);
