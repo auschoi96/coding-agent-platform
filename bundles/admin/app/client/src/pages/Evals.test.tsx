@@ -1492,4 +1492,61 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(reviewerHtml).toContain('job-flags-8-cand');
     expect(reviewerHtml).toContain('Answered: not_hack');
   });
+
+  it('renders the Why this many attempts explainer with Q-4 MDE caveat on the Latest Gate Verdict card', () => {
+    queryState.set('integrity_summary', okState([{ trials_scanned: 40, hack: 0, suspicious: 0, no_trajectory: 0 }]));
+    queryState.set(
+      'quality_summary',
+      okState([{ trials: 5, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
+    );
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_run_metrics', okState([]));
+    queryState.set('eval_runs', okState([]));
+    queryState.set('session_failure_clusters', okState([]));
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-explainer-1',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: 'candidate',
+          suite: 'suites/calibrated.yaml',
+          trigger: 'one_time',
+          verdict: 'no_detectable_change',
+          reasons: [],
+          mde: 0.162,
+          pass_at_1: 0.82,
+          baseline_pass_at_1: 0.8,
+          delta: 0.02,
+          ci_low: -0.09,
+          ci_high: 0.13,
+          tasks: 10,
+          valid_trials: 40,
+          excluded_trials: 0,
+          est_list_cost_per_success: 1.1,
+          gated_at: '2026-12-09T12:00:00Z',
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_informative_tasks: '6 of 10',
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(html).toContain('data-testid="latest-gate-attempts-explainer"');
+    expect(html).toContain('Why this many attempts');
+    expect(html).toContain('10 tasks × 4 attempts = 40 per arm');
+    expect(html).toContain('±17.5 pts (at 80% base pass rate)');
+    expect(html).toContain('16.2 pts (measured MDE)');
+    expect(html).toContain('Hygiene floor met (40 ≥ 36 per arm)');
+    expect(html).toContain('MDE caveat: 4 of 10 tasks sat at 0/k or k/k on both arms (6 of 10 informative)');
+    expect(html).toContain('Adding tasks narrows the range faster than adding attempts.');
+  });
 });

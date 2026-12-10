@@ -231,6 +231,11 @@ export function previewCost({
   }
 
   const timing = timingPreview(matched, plannedTrials, minTrials, nConcurrent, timeoutSeconds, scopeReason);
+  const validRewards = matched.map((r) => Number(r.reward)).filter((v) => Number.isFinite(v) && v >= 0 && v <= 1);
+  const basePassRate =
+    !scopeReason && validRewards.length >= minTrials
+      ? roundTo(validRewards.reduce((acc, v) => acc + v, 0) / validRewards.length, 4)
+      : null;
   const base = {
     model: m,
     destination_model: destModel,
@@ -239,6 +244,7 @@ export function previewCost({
     attempts,
     planned_trials: plannedTrials,
     sample_trials: matched.length,
+    base_pass_rate: basePassRate,
     history_scope: scope,
     timing,
   };

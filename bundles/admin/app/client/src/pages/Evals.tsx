@@ -43,6 +43,7 @@ import {
   X,
 } from 'lucide-react';
 import { PROMOTE_BASELINE_LOCK_NOTICE } from '../../../shared/metric-lock';
+import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { FailureClustersSection } from '@/components/FailureClustersSection';
@@ -1216,6 +1217,27 @@ export function EvalsPage() {
                   <Stat label="Valid trials" value={count(latest.valid_trials)} />
                   <Stat label="Excluded trials" value={count(latest.excluded_trials)} />
                 </div>
+                <AttemptsExplainerBlock
+                  testId="latest-gate-attempts-explainer"
+                  compact
+                  input={{
+                    tasks: latest.tasks,
+                    validTrials: latest.valid_trials,
+                    basePassRate: latest.baseline_pass_at_1 ?? latest.pass_at_1,
+                    measuredMde: latest.mde,
+                    margin:
+                      latest.card_margin && latest.card_margin !== 'none' && Number.isFinite(Number(latest.card_margin))
+                        ? Number(latest.card_margin)
+                        : null,
+                    cardInformativeTasks: latest.card_informative_tasks,
+                    reasons: latest.reasons,
+                    suppressMeasuredEffect: shouldSuppressReplayEffectFigure(
+                      latest.card_mcp_replay,
+                      latest.card_incomplete_kinds,
+                      latestVerdict.rung
+                    ),
+                  }}
+                />
                 {(latestReasons.length > 0 || latestVerdict.costsMore) && (
                   <div className="rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground space-y-0.5">
                     {latestReasons.map((line) => (

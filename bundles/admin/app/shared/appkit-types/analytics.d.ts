@@ -470,6 +470,8 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_tested: string | null;
           /** @sqlType STRING */
+          card_informative_tasks: string | null;
+          /** @sqlType STRING */
           pass_at_1_basis: string | null;
         }>;
       };

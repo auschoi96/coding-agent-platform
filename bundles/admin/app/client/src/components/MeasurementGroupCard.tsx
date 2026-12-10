@@ -1,5 +1,6 @@
 import { Alert, AlertDescription, Badge, Card, CardContent, CardHeader, CardTitle } from '@databricks/appkit-ui/react';
 import { AlertTriangle, CheckCircle2, Clock, FlaskConical, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react';
+import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { RunningNote, StatusBadge } from '@/components/ui';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import { getSuppressedReplayEffectFigureText, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
@@ -408,6 +409,26 @@ export function MeasurementGroupCard({
                   )}
 
                   {renderChildCostAndTokenNotes(valueChild)}
+
+                  <AttemptsExplainerBlock
+                    testId="measurement-group-value-attempts-explainer"
+                    compact
+                    className="mt-1"
+                    input={{
+                      tasks: valueChild.tasks,
+                      validTrials: valueChild.validTrials,
+                      basePassRate: valueChild.baselinePassAt1 ?? valueChild.passAt1,
+                      measuredMde: valueChild.mde,
+                      margin: valueChild.marginPts !== null ? valueChild.marginPts / 100 : null,
+                      cardInformativeTasks: valueChild.cardInformativeTasks,
+                      reasons: valueChild.reasons,
+                      suppressMeasuredEffect: shouldSuppressReplayEffectFigure(
+                        valueChild.mcpReplayRaw,
+                        valueChild.incompleteKinds.join(','),
+                        valueChild.rung
+                      ),
+                    }}
+                  />
                 </div>
               ) : (
                 <div className="text-[11px] text-muted-foreground">
@@ -523,6 +544,27 @@ export function MeasurementGroupCard({
               )}
 
               {guardChild && renderChildCostAndTokenNotes(guardChild)}
+              {!valueChild && guardChild && (
+                <AttemptsExplainerBlock
+                  testId="measurement-group-guard-attempts-explainer"
+                  compact
+                  className="mt-1"
+                  input={{
+                    tasks: guardChild.tasks,
+                    validTrials: guardChild.validTrials,
+                    basePassRate: guardChild.baselinePassAt1 ?? guardChild.passAt1,
+                    measuredMde: guardChild.mde,
+                    margin: guardChild.marginPts !== null ? guardChild.marginPts / 100 : null,
+                    cardInformativeTasks: guardChild.cardInformativeTasks,
+                    reasons: guardChild.reasons,
+                    suppressMeasuredEffect: shouldSuppressReplayEffectFigure(
+                      guardChild.mcpReplayRaw,
+                      guardChild.incompleteKinds.join(','),
+                      guardChild.rung
+                    ),
+                  }}
+                />
+              )}
             </div>
 
             {/* Line 3 — Diagnostic (diagnostic) */}

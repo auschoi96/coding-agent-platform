@@ -36,6 +36,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
+import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
@@ -1732,6 +1733,15 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                               : ''}
                           </div>
                         )}
+                        <AttemptsExplainerBlock
+                          testId="benchmarks-attempts-explainer"
+                          compact
+                          input={{
+                            tasks: previewState.data.preview.tasks,
+                            attempts: previewState.data.preview.attempts,
+                            basePassRate: previewState.data.preview.base_pass_rate ?? null,
+                          }}
+                        />
                         <div className="font-mono text-[11px] text-muted-foreground">
                           Preview digest: {previewState.data.previewDigest.slice(0, 12)}
                         </div>

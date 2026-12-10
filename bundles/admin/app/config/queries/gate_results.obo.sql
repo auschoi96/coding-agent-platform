@@ -35,6 +35,7 @@ SELECT run_id, harness, model, variant, suite, trigger, verdict, reasons, mde, p
   try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay,
   try_element_at(labels, 'card.fallback') AS card_fallback,
   try_element_at(labels, 'card.tested') AS card_tested,
+  try_element_at(labels, 'card.informative_tasks') AS card_informative_tasks,
   CASE
     WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted'
     WHEN get_json_object(work_types, '$._weighted.pass_at_1_basis') = 'unweighted' THEN 'unweighted'

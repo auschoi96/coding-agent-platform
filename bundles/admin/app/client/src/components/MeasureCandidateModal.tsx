@@ -23,6 +23,7 @@ import {
   Play,
 } from 'lucide-react';
 import { ActionConfirmCard } from '@/components/ActionConfirmCard';
+import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { EvalLaunchOffPointer } from '@/components/EvalLaunchOffPointer';
 import { ExternalLink, Failed, Loading } from '@/components/ui';
 import { AppActionError, prepareAppAction } from '@/lib/actions';
@@ -1070,6 +1071,20 @@ export function MeasureCandidateModal({
                   )}
                 </div>
               )}
+              <AttemptsExplainerBlock
+                testId="measure-attempts-explainer"
+                compact
+                className="mt-1.5"
+                input={{
+                  tasks:
+                    bannerTaskCount ??
+                    currentCost?.preview?.tasks ??
+                    (target ? Math.max(1, target.declaredTaskCount || 3) : null),
+                  attempts,
+                  basePassRate: currentCost?.preview?.base_pass_rate ?? null,
+                  margin: bannerSuiteInfo?.profile?.margin ?? null,
+                }}
+              />
             </div>
 
             <div

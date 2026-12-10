@@ -3,8 +3,11 @@
 // to render pre-launch power, margin, pre-registration digest, and all five Spec §4 warnings.
 
 import type { EvalPreRegisteredClaim } from '../../../shared/action-types';
+import { computeMinAttemptsForSafe } from '../../../shared/attempts-explainer';
 import type { BenchmarkSuiteProfileSummary } from '../../../shared/benchmark-types';
 import { evaluateSuiteClaimEligibility } from '../../../shared/claim-eligibility';
+
+export { computeMinAttemptsForSafe };
 
 export interface E6BannerWarning {
   id:
@@ -97,15 +100,6 @@ export function adjustPlannedPowerForCandidates(basePower: number | null, candid
   const baseZ = basePower >= 1 ? 6 : normalInvCdf(basePower);
   const adjusted = normalCdf(baseZ - (zm - z1));
   return Math.max(0.01, Math.min(0.999, Math.round(adjusted * 1000) / 1000));
-}
-
-/**
- * Exact minimum total attempts `N_min = ceil(ln(0.025) / ln(1 - margin))` required for an
- * all-pass / unchanged run to clear the Safe margin (36 at margin=0.10, 72 at margin=0.05).
- */
-export function computeMinAttemptsForSafe(margin: number): number | null {
-  if (!Number.isFinite(margin) || margin <= 0 || margin >= 1) return null;
-  return Math.ceil(Math.log(0.025) / Math.log(1 - margin));
 }
 
 export function buildE6BannerState(opts: {

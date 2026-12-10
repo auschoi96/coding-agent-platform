@@ -2047,4 +2047,98 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
 
     mountedCont.unmount();
   });
+
+  it('renders Why this many attempts in the cost preview and updates live when attempts cross the 36-trial hygiene floor', async () => {
+    const broker = await mountRealBrokerFetch({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      costPreviewUsd: 1.2,
+      suitesList: [
+        {
+          suitePath: 'suites/calibrated.yaml',
+          suiteName: 'calibrated',
+          group: 'general',
+          isActiveDefault: true,
+          isEditable: false,
+          tasks: [],
+          unprovenTasks: [],
+          profile: {
+            suite_role: 'value',
+            raw_suite_role: 'value',
+            margin: 0.1,
+            margin_rationale: '10pt tolerance',
+            power: 0.8,
+            target_gain: 0.12,
+            pre_registration_digest: 'c'.repeat(64),
+            anchors: [],
+            sample_manifest: { seed: 'seed-explainer', draw_count: 1, selection_rule: 'rank' },
+            guard_catch_15pt: null,
+            false_approve_rate: 0.02,
+            false_block_rate: 0.05,
+            guard_false_alarm_rate: null,
+          },
+        },
+      ],
+    });
+    expect(broker).toBeDefined();
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'skill',
+            name: 'format-check',
+            candidateValue: 'cap_cat.cap_skills.format-check-v2',
+            livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 10,
+            declaredTasks: ['custom/fmt-1'],
+          }}
+          defaultSuite="suites/calibrated.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="101"
+          codexJobId={null}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const explainerBefore = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-attempts-explainer'
+    )[0];
+    expect(explainerBefore).toBeDefined();
+    expect(explainerBefore.getAttribute?.('data-hygiene-met')).toBe('false');
+    expect(explainerBefore.textContent).toContain('Why this many attempts');
+    expect(explainerBefore.textContent).toContain('10 tasks × 1 attempt = 10 per arm');
+    expect(explainerBefore.textContent).toContain('Below hygiene floor (10 < 36 per arm');
+    expect(explainerBefore.textContent).toContain('Adding tasks narrows the range faster than adding attempts.');
+
+    // Raising attempts from 1 to 4 brings 10 × 4 = 40 >= 36 -> hygiene floor met.
+    const attemptsInput = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Attempts per task'
+    )[0];
+    expect(attemptsInput).toBeDefined();
+    await act(async () => {
+      changeInputValue(attemptsInput, '4');
+      await flushMicrotasks();
+    });
+
+    const explainerAfter = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-attempts-explainer'
+    )[0];
+    expect(explainerAfter.getAttribute?.('data-hygiene-met')).toBe('true');
+    expect(explainerAfter.textContent).toContain('10 tasks × 4 attempts = 40 per arm');
+    expect(explainerAfter.textContent).toContain('Hygiene floor met (40 ≥ 36 per arm)');
+
+    mounted.unmount();
+  });
 });

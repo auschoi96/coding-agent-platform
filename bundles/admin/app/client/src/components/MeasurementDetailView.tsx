@@ -1,6 +1,7 @@
 import { Link } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, Award, FlaskConical } from 'lucide-react';
+import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { KitStat, KitStatStrip } from '@/components/kit';
 import { StatusBadge } from '@/components/ui';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
@@ -82,6 +83,7 @@ export interface MeasurementDetailRow {
   card_mcp_replay?: string | null;
   card_fallback?: string | null;
   card_tested?: string | null;
+  card_informative_tasks?: string | null;
   card_faithfulness?: string | null;
   card_comparison?: string | null;
   card_arm?: string | null;
@@ -649,6 +651,20 @@ export function MeasurementDetailView({
             )}
           </div>
         </div>
+
+        <AttemptsExplainerBlock
+          testId="measurement-detail-attempts-explainer"
+          input={{
+            tasks: row.tasks,
+            validTrials: row.valid_trials,
+            basePassRate: row.baseline_pass_at_1 ?? row.pass_at_1,
+            measuredMde: row.mde,
+            margin,
+            cardInformativeTasks: row.card_informative_tasks,
+            reasons: row.reasons,
+            suppressMeasuredEffect: suppressEffect,
+          }}
+        />
       </section>
 
       {/* Three-stat strip */}

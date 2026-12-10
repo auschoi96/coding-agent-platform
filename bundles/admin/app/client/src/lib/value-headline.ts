@@ -148,6 +148,8 @@ export interface ValueHeadlineGateRow {
   card_verdict: string | null;
   card_better?: string | null;
   card_costs_more: string | null;
+  card_margin?: string | null;
+  card_informative_tasks?: string | null;
   pass_at_1_basis?: string | null;
   p50_sec: number | null;
   trial_count: number | null;
@@ -196,6 +198,12 @@ export interface ValueHeadlineItem {
   crossTimeCaveat: string | null;
   sampleSeed: string | null;
   sampleBasisLabel: string | null;
+  tasks: number | null;
+  validTrials: number | null;
+  basePassRate: number | null;
+  measuredMde: number | null;
+  margin: number | null;
+  cardInformativeTasks: string | null;
 }
 
 export interface UnseededValueSuiteItem {
@@ -567,6 +575,24 @@ function classifyLatestRun(
     crossTimeCaveat,
     sampleSeed,
     sampleBasisLabel,
+    tasks: row.tasks !== null && row.tasks !== undefined && Number.isFinite(row.tasks) ? row.tasks : null,
+    validTrials:
+      measuredTrials !== null && measuredTrials !== undefined && Number.isFinite(measuredTrials)
+        ? measuredTrials
+        : null,
+    basePassRate: row.baseline_pass_at_1 ?? row.pass_at_1 ?? null,
+    measuredMde:
+      !shouldSuppressReplayEffectFigure(null, null, v.rung) &&
+      row.mde !== null &&
+      row.mde !== undefined &&
+      Number.isFinite(row.mde)
+        ? row.mde
+        : null,
+    margin:
+      row.card_margin && row.card_margin !== 'none' && Number.isFinite(Number(row.card_margin))
+        ? Number(row.card_margin)
+        : null,
+    cardInformativeTasks: row.card_informative_tasks ?? null,
   };
 }
 
