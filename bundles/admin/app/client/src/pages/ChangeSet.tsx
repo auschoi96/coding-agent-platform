@@ -341,6 +341,11 @@ export function ChangeSetPage() {
   } | null>(null);
   const [run, setRun] = useState<number | null>(null);
   const [runEndedWithIssue, setRunEndedWithIssue] = useState(false);
+  const [pendingSyncRun, setPendingSyncRun] = useState<{
+    run: number;
+    mode: string | null;
+    attempts: number;
+  } | null>(null);
   const [verdictId, setVerdictId] = useState('');
   const [verdictTouched, setVerdictTouched] = useState(false);
   const [linked, setLinked] = useState<LinkedVerdict | null>(null);
@@ -369,12 +374,37 @@ export function ChangeSetPage() {
       : null;
 
   useEffect(() => {
+    setRun(null);
+    setRunEndedWithIssue(false);
+    setPendingSyncRun(null);
     setVerdictId('');
     setVerdictTouched(false);
     setApproveRefusal(null);
     setApproveTransientError(null);
     setProblem(null);
   }, [id]);
+
+  // After a plan/apply Job finishes, jobs/runs/list can briefly lag jobs/runs/get.
+  // Retry reload() on a bounded schedule until the refreshed ChangeDetail reflects the finished run
+  // so Approve (or the updated status) appears automatically without a manual page reload.
+  useEffect(() => {
+    if (!pendingSyncRun || loading || !data) return;
+    const stillActive = data.active.some((r) => r.run === pendingSyncRun.run);
+    const planCaughtUp = pendingSyncRun.mode !== 'plan' || data.plan?.run === pendingSyncRun.run;
+    if (!stillActive && planCaughtUp) {
+      setPendingSyncRun(null);
+      return;
+    }
+    if (pendingSyncRun.attempts >= 6) {
+      setPendingSyncRun(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setPendingSyncRun((prev) => (prev ? { ...prev, attempts: prev.attempts + 1 } : null));
+      reload();
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [pendingSyncRun, data, loading, reload]);
 
   useEffect(() => {
     if (!verdictTouched && suggestedVerdictId && !verdictId) {
@@ -534,6 +564,11 @@ export function ChangeSetPage() {
     ? `plan run ${plan.run}${plan.endedAt ? `, ended ${ago(new Date(plan.endedAt).toISOString())}` : ''}: cap-deploy's card and envelope. Everything apply may do is summarized first by access and destructive risk, then by resource group. Apply stops before any stage writes outside this envelope.`
     : 'No plan run yet. Run Plan to generate the dry-run card and envelope.';
 
+  const activeForChange = data.active.find((r) => r.change === id) ?? null;
+  const watchedRun = run ?? (pendingSyncRun ? null : (activeForChange?.run ?? null));
+  const isWatchedFromServer = run === null && watchedRun !== null;
+  const planButtonLabel =
+    change.status === 'failed' && data.lastApply?.refusedBeforeAnyStage === true ? 'Re-plan' : 'Plan';
   const approveButtonLabel = 'Approve plan';
 
   return (
@@ -561,7 +596,7 @@ export function ChangeSetPage() {
               >
                 {plainTitle}
               </h1>
-              <StatusBadge tone={STATUS[change.status].tone} busy={change.status === 'running' && run !== null}>
+              <StatusBadge tone={STATUS[change.status].tone} busy={change.status === 'running' && watchedRun !== null}>
                 {STATUS[change.status].label}
               </StatusBadge>
               {change.upgrade && (
@@ -641,9 +676,14 @@ export function ChangeSetPage() {
       </header>
 
       {problem && <Failed error={problem.error} nextAction={problem.nextAction} />}
-      {run !== null && (
+      {pendingSyncRun !== null && watchedRun === null && (
+        <RunningNote heading="Refreshing change set..." data-testid="change-set-syncing-note">
+          Run {pendingSyncRun.run} finished. Loading updated plan and approval checks automatically...
+        </RunningNote>
+      )}
+      {watchedRun !== null && (
         <Panel
-          title="The run you started"
+          title={isWatchedFromServer ? 'Active run' : 'The run you started'}
           source="cap-deploy's run, read as the command center"
           action={
             runEndedWithIssue ? (
@@ -662,10 +702,14 @@ export function ChangeSetPage() {
         >
           <RunWatch
             id={id}
-            run={run}
+            run={watchedRun}
             onEnd={(result) => {
+              if (result.result === 'SUCCESS') {
+                setPendingSyncRun({ run: result.run, mode: result.mode, attempts: 0 });
+              }
               reload();
               if (shouldKeepRunVisible(result)) {
+                setRun(result.run);
                 setRunEndedWithIssue(true);
               } else {
                 setRun(null);
@@ -1093,11 +1137,24 @@ export function ChangeSetPage() {
                     <AlertCircle className="size-3.5" />
                   </span>
                   <div className="min-w-0 space-y-0.5">
-                    <div className="font-semibold text-destructive">Apply failed</div>
+                    <div className="font-semibold text-destructive">
+                      {data.lastApply.refusedBeforeAnyStage ? 'Apply refused before any stage ran' : 'Apply failed'}
+                    </div>
                     <div className="text-muted-foreground break-words">
-                      <ExternalLink href={data.lastApply.url}>Run {data.lastApply.run}</ExternalLink> ended{' '}
-                      {data.lastApply.result ?? data.lastApply.state}. Apply is disabled until this change set is
-                      redrafted with updated inputs.
+                      {data.lastApply.refusedBeforeAnyStage ? (
+                        <>
+                          <ExternalLink href={data.lastApply.url}>Run {data.lastApply.run}</ExternalLink> was refused
+                          before any stage ran
+                          {data.lastApply.refusalReason ? ` (${data.lastApply.refusalReason})` : ''} — nothing changed.
+                          Run Re-plan to generate a fresh plan and apply again without redrafting.
+                        </>
+                      ) : (
+                        <>
+                          <ExternalLink href={data.lastApply.url}>Run {data.lastApply.run}</ExternalLink> ended{' '}
+                          {data.lastApply.result ?? data.lastApply.state}. Apply is disabled until this change set is
+                          redrafted with updated inputs.
+                        </>
+                      )}
                     </div>
                   </div>
                 </li>
@@ -1270,7 +1327,7 @@ export function ChangeSetPage() {
                     title={can.plan ?? undefined}
                     onClick={() => void act('plan', {})}
                   >
-                    Plan
+                    {planButtonLabel}
                   </Button>
                   <div className="grid grid-cols-2 gap-2">
                     <Button

@@ -85,6 +85,8 @@ export interface RunView {
   state: string;
   result: string | null;
   url: string | null;
+  refusedBeforeAnyStage?: boolean;
+  refusalReason?: string | null;
 }
 
 export interface ChangeDetail {

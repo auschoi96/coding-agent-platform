@@ -2660,6 +2660,64 @@ describe('Volume-backed staged task rehydration, listing, caps, and batch cleanu
     expect(preview403.status).toBe(403);
     expect((preview403.body as { error: string }).error).toContain('/.auth/sign_out');
   });
+
+  it('parses suite profile work_types keys from .profile.yaml and returns null when absent (next5 work-type vocabulary)', () => {
+    const withWorkTypes = parseSuiteProfileYaml(
+      [
+        'suite_role: "value"',
+        'margin: 0.1',
+        'work_types:',
+        '  sql:',
+        '    weight: 2',
+        '    tasks:',
+        '      - tasks/custom/t1',
+        '  ops:',
+        '    weight: 1',
+        '    tasks:',
+        '      - tasks/custom/t2',
+        '  feature:',
+        '    weight: 1',
+        '    tasks: []',
+        '',
+      ].join('\n')
+    );
+    expect(withWorkTypes?.work_types).toEqual(['sql', 'ops', 'feature']);
+
+    const withoutWorkTypes = parseSuiteProfileYaml('suite_role: "guard"\nmargin: 0.1\n');
+    expect(withoutWorkTypes?.work_types).toBeUndefined();
+  });
+
+  it('guides authors to pick ONE task folder (the one with task.toml) when >128 files are uploaded (§3d)', async () => {
+    const many = Array.from({ length: 129 }, (_, i) => ({
+      path: `tasks-root/file-${i}.txt`,
+      bytes: Buffer.from('ok\n', 'utf8'),
+    }));
+    expect(() => normalizeUploadedTaskFiles(many)).toThrow(/Pick ONE task folder \(the one with task\.toml\)/);
+
+    const { app, invoke } = makeMockApp();
+    const env = {
+      catalog: 'my_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap/prod',
+      workspaceUrl: 'https://ws.example',
+      probeAppId: '',
+      warehouse: 'wh1',
+    };
+    registerTaskStagingRoutes(app, async (_req, fn) => fn(), env, {
+      getCurrentUser: () => Promise.resolve('alice@example.com'),
+      putVolumeFile: () => Promise.resolve(),
+    });
+    const res = await invoke(
+      'POST',
+      '/api/cc/benchmarks/stage-task',
+      {
+        files: many.map((m) => ({ path: m.path, contentBase64: m.bytes.toString('base64') })),
+      },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(res.status).toBe(400);
+    expect((res.body as { error: string }).error).toContain('Pick ONE task folder (the one with task.toml)');
+  });
 });
 
 describe('Advanced in-place staged task editing (GET /files + POST /edit)', () => {

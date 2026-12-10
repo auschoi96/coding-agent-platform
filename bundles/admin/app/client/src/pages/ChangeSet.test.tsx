@@ -2325,4 +2325,172 @@ describe('ChangeSetPage full applied inputs digest', () => {
     expect(htmlRecorded).not.toContain('no verifier verdict recorded.');
     expect(htmlRecorded).not.toContain('No verifier verdict recorded on this approval.');
   });
+
+  it('shows pre-stage refusal explanation and Re-plan CTA when failed apply was refused before any stage (§3d)', () => {
+    const preStageFailed: ChangeDetail = {
+      ...BASE_DETAIL,
+      change: {
+        ...BASE_DETAIL.change,
+        status: 'failed',
+        detail:
+          'apply run 243874396927129 was refused before any stage ran (envelope mismatch): re-plan and apply again without redrafting',
+      },
+      lastApply: {
+        run: 243874396927129,
+        url: 'https://example.invalid/jobs/1/runs/243874396927129',
+        mode: 'apply',
+        change: 'chg-skill-1',
+        state: 'TERMINATED',
+        result: 'FAILED',
+        refusedBeforeAnyStage: true,
+        refusalReason: 'envelope mismatch',
+      },
+      can: {
+        plan: null,
+        approve: 'approved already',
+        apply: 'apply run 243874396927129 was refused before any stage ran: run Plan again before applying',
+      },
+    };
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: preStageFailed,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-skill-1/files', {
+      data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderPage('chg-skill-1');
+    expect(html).toContain('Apply refused before any stage ran');
+    expect(html).toContain('envelope mismatch');
+    expect(html).toContain('nothing changed');
+    expect(html).toContain('Re-plan');
+  });
+
+  it('auto-attaches RunWatch to an active plan Job and retries reload until Approve appears after plan finishes (§3d)', async () => {
+    vi.useFakeTimers();
+    const origFetch = globalThis.fetch;
+    const dom = installTestDom();
+    try {
+      const runningDetail: ChangeDetail = {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'running', detail: 'plan run 901 is RUNNING' },
+        plan: null,
+        active: [
+          {
+            run: 901,
+            mode: 'plan',
+            change: 'chg-skill-1',
+            state: 'RUNNING',
+            result: null,
+            url: 'https://example.invalid/jobs/1/runs/901',
+          },
+        ],
+        can: { plan: 'run 901 is running', approve: 'wait for run 901', apply: 'wait for run 901' },
+      };
+      const laggingDetail: ChangeDetail = {
+        ...runningDetail,
+        // Simulate jobs/runs/list lagging jobs/runs/get on first reload (?n=1)
+        active: runningDetail.active,
+        plan: null,
+      };
+      const plannedDetail: ChangeDetail = {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'planned', detail: 'planned by run 901' },
+        plan: { ...BASE_DETAIL.plan!, run: 901 },
+        active: [],
+        can: { plan: null, approve: null, apply: 'approve the latest plan first' },
+      };
+
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+        data: runningDetail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=1', {
+        data: laggingDetail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=2', {
+        data: plannedDetail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/changes/chg-skill-1/files', {
+        data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/changes/chg-skill-1/files?n=1', {
+        data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/changes/chg-skill-1/files?n=2', {
+        data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+
+      let pollCount = 0;
+      globalThis.fetch = vi.fn((url: unknown) => {
+        if (String(url).includes('/api/cc/change-sets/chg-skill-1/runs/901')) {
+          pollCount += 1;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                run: 901,
+                mode: 'plan',
+                change: 'chg-skill-1',
+                state: 'TERMINATED',
+                result: 'SUCCESS',
+                url: 'https://example.invalid/jobs/1/runs/901',
+                steps: [],
+              }),
+          } as Response);
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${String(url)}`));
+      }) as typeof fetch;
+
+      const mounted = mountReact(
+        <MemoryRouter initialEntries={['/change-sets/chg-skill-1']}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+      // Flush RunWatch initial poll -> TERMINATED/SUCCESS -> reload(?n=1) -> lagging -> timer(1500ms) -> reload(?n=2)
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(pollCount).toBe(1);
+      expect(dom.container.textContent).toContain('Refreshing change set...');
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1600);
+      });
+      expect(dom.container.textContent).toContain('Approve plan');
+      expect(dom.container.textContent).not.toContain('Refreshing change set...');
+      mounted.unmount();
+    } finally {
+      vi.useRealTimers();
+      dom.cleanup();
+      globalThis.fetch = origFetch;
+    }
+  });
 });
