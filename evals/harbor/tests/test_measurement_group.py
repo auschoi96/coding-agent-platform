@@ -377,6 +377,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.segment",
         "card.signflip_p",
         "card.suite_role",
+        "card.task_movement",
         "card.tested",
         "card.tie_kind",
         "card.tie_margin_points",
@@ -384,12 +385,14 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.tie_n_min",
         "card.tie_score",
         "card.tie_task",
+        "card.tool_calls_per_trial",
+        "card.total_tokens_per_trial",
         "card.unfiled_change",
         "card.verdict",
         "card.worse",
     })
     assert gate.CARD_LABEL_KEYS == expected_v32
-    assert len(gate.CARD_LABEL_KEYS) == 49
+    assert len(gate.CARD_LABEL_KEYS) == 52
 
     # Verify structured_card_labels emits card.incomplete_kinds on every incomplete cause.
     c_nobase = gate.ladder(gaps=[], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.1)

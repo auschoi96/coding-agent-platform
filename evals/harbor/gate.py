@@ -626,7 +626,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (49 keys: design-E8 v3.10 §1c 44 keys + 5 cost provenance labels).
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (52 keys: design-E8 v3.10 §1c 44 keys + 5 cost provenance + 3 layer-2 labels).
 # Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",
@@ -668,6 +668,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.segment",
     "card.signflip_p",
     "card.suite_role",
+    "card.task_movement",
     "card.tested",
     "card.tie_kind",
     "card.tie_margin_points",
@@ -675,6 +676,8 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.tie_n_min",
     "card.tie_score",
     "card.tie_task",
+    "card.tool_calls_per_trial",
+    "card.total_tokens_per_trial",
     "card.unfiled_change",
     "card.verdict",
     "card.worse",
@@ -2468,6 +2471,50 @@ def resolve_cost_per_success(
     return None, {}
 
 
+def layer2_card_labels(
+    trials: list,
+    extra: dict,
+    *,
+    task_diffs: dict[str, float],
+    verdict: str,
+) -> dict[str, str]:
+    """Compute Fable R1/R3 layer-2 and per-task-movement card.* labels (labels only, no schema change).
+
+    - `card.total_tokens_per_trial`: mean (input + output) tokens over counted trials that carry token
+      counts (rounded integer string; omitted when no trial has token counts — never "0" for missing).
+      Visible on Incomplete runs as a per-trial resource diagnostic (Fable R3).
+    - `card.tool_calls_per_trial`: mean `harbor_trials.tool_calls` over counted trials with non-null
+      `tool_calls` (2-decimal string; omitted when none). Visible on Incomplete runs (Fable R3).
+    - `card.task_movement`: `+N/=M/-K` counts of shared non-canary tasks where candidate pass rate
+      improved (`> 1e-12`), stayed unchanged (`<= 1e-12`), or regressed (`< -1e-12`) vs baseline.
+      Suppressed (omitted) on `verdict == "incomplete"` or when `task_diffs` is empty (Fable R3).
+    """
+    out: dict[str, str] = {}
+    tok_totals = [
+        (r.input_tokens or 0) + (r.output_tokens or 0)
+        for r in trials
+        if r.input_tokens is not None or r.output_tokens is not None
+    ]
+    if tok_totals:
+        out["card.total_tokens_per_trial"] = str(round(statistics.fmean(tok_totals)))
+
+    calls = [
+        x.tool_calls
+        for r in trials
+        if (x := extra.get(r.trial_id)) is not None and x.tool_calls is not None
+    ]
+    if calls:
+        out["card.tool_calls_per_trial"] = f"{statistics.fmean(calls):.2f}"
+
+    if verdict != "incomplete" and task_diffs:
+        improved = sum(1 for v in task_diffs.values() if v > 1e-12)
+        unchanged = sum(1 for v in task_diffs.values() if abs(v) <= 1e-12)
+        regressed = sum(1 for v in task_diffs.values() if v < -1e-12)
+        out["card.task_movement"] = f"+{improved}/={unchanged}/-{regressed}"
+
+    return out
+
+
 def candidate_runs(labelled: list[tuple[str, dict]], run_id: str) -> list[str]:
     """The candidate arms of the comparison run_id names (cap_harbor/arms.py: labels.comparison is current's run ID)."""
     return sorted({r for r, labels in labelled if (labels or {}).get("comparison") == run_id and r != run_id})
@@ -3380,6 +3427,8 @@ def judge(a, spark, mlflow, F) -> dict:
         price_list_version=getattr(a, "price_list_version", None),
     )
     card_labels.update(cost_card_labels)
+    trials = counted(rows)
+    card_labels.update(layer2_card_labels(trials, extra, task_diffs=d, verdict=verdict))
 
     metrics = {
         "gate/tasks": len(cand),
@@ -3406,7 +3455,6 @@ def judge(a, spark, mlflow, F) -> dict:
     if est_cost_per_success is not None:
         metrics["gate/est_list_cost_per_success"] = est_cost_per_success
     metrics.update({f"gate/{name}": value for name, value in (stats or {}).items()})
-    trials = counted(rows)
     if context:
         metrics.update({"gate/context_ratio": context["ratio"], "gate/context_ratio_ci_low": context["ci_low"],
                         "gate/context_ratio_ci_high": context["ci_high"]})
