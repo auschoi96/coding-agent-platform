@@ -83,7 +83,7 @@ export interface CostPreviewResult {
   attempts: number;
   planned_trials: number;
   sample_trials: number;
-  /** Mean valid reward in [0, 1] across matched non-fallback history rows when >= minTrials, else null. */
+  /** Mean valid reward in [0, 1] across matched single-model history rows when >= minTrials, else null. */
   base_pass_rate?: number | null;
   history_scope: 'suite' | 'model_all_suites' | 'insufficient' | 'ambiguous';
   timing: CostTimingPreview | null;

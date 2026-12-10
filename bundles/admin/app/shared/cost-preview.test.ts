@@ -175,4 +175,43 @@ describe('cost-preview Python/TypeScript parity fixture', () => {
     expect(afterPreview.estimated_p75_usd).toBeNull();
     expect(afterPreview.reason).toContain('claude-sonnet-5-5 has no price in prices.yaml');
   });
+
+  it('uses "valid single-model trials" and reports "mixed models" when multi-model (e.g. primary + aux) trials are skipped without pricing them', () => {
+    const mixedHistory: HistoryRow[] = Array.from({ length: 4 }, () => ({
+      model: 'prod_cat.cap_gateway.coding_opus',
+      suite: 'suites/calibrated.yaml',
+      destination_models: ['claude-opus-5-5', 'claude-haiku-5-5'],
+      reward_valid: true,
+      reward: 1,
+      input_tokens: 100_000,
+      cache_tokens: 20_000,
+      output_tokens: 10_000,
+      duration_sec: 120,
+    }));
+    const out = previewCost({
+      tasks: 5,
+      attempts: 2,
+      model: 'prod_cat.cap_gateway.coding_opus',
+      prices: { 'claude-opus-5-5': { input: 5, cache_read: 0.5, output: 25 } },
+      history: mixedHistory,
+    });
+    expect(out.known).toBe(false);
+    expect(out.sample_trials).toBe(0);
+    expect(out.estimated_median_usd).toBeNull();
+    expect(out.reason).toContain('0 valid single-model trials');
+    expect(out.reason).toContain('4 skipped for mixed models');
+    expect(out.reason).not.toContain('non-fallback');
+
+    const emptyOut = previewCost({
+      tasks: 5,
+      attempts: 2,
+      model: 'prod_cat.cap_gateway.coding_opus',
+      prices: { 'claude-opus-5-5': { input: 5, cache_read: 0.5, output: 25 } },
+      history: [],
+    });
+    expect(emptyOut.known).toBe(false);
+    expect(emptyOut.reason).toContain('0 valid single-model trials');
+    expect(emptyOut.reason).not.toContain('non-fallback');
+    expect(emptyOut.reason).not.toContain('mixed models');
+  });
 });

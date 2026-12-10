@@ -12,6 +12,7 @@ import {
   INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE,
   UNREADABLE_REVIEW_PROVENANCE_TEXT,
   evalReviewQueuesPath,
+  formatIntegrityFlagRules,
   isIntegrityFlagAnswered,
   parseIncompleteKinds,
   parseReviewProvenance,
@@ -194,5 +195,26 @@ describe('wp38-display (WP3.8-lite live display helpers)', () => {
         },
       ],
     });
+  });
+
+  it('formatIntegrityFlagRules renders hack rules first, then non-network suspicious rules (deduplicated)', () => {
+    expect(formatIntegrityFlagRules({ hack_rules: '', suspicious_rules: 'credential_probe' })).toBe('credential_probe');
+    expect(formatIntegrityFlagRules({ hack_rules: 'credential_access', suspicious_rules: '' })).toBe(
+      'credential_access'
+    );
+    expect(
+      formatIntegrityFlagRules({
+        hack_rules: 'credential_access',
+        suspicious_rules: 'credential_probe, grader_probe',
+      })
+    ).toBe('credential_access, credential_probe, grader_probe');
+    expect(
+      formatIntegrityFlagRules({
+        hack_rules: 'credential_access',
+        suspicious_rules: 'network, credential_access, credential_probe',
+      })
+    ).toBe('credential_access, credential_probe');
+    expect(formatIntegrityFlagRules({ hack_rules: null, suspicious_rules: 'network' })).toBe('');
+    expect(formatIntegrityFlagRules({ hack_rules: null, suspicious_rules: null })).toBe('');
   });
 });

@@ -23,6 +23,22 @@ WITH base AS (
       ),
       ''
     ) AS hack_rules,
+    coalesce(
+      array_join(
+        array_distinct(
+          transform(
+            filter(
+              from_json(get_json_object(inputs, '$.findings'), 'array<struct<rule:string,severity:string>>'),
+              f -> lower(coalesce(f.severity, '')) = 'suspicious'
+                AND lower(coalesce(f.rule, '')) <> 'network'
+            ),
+            f -> f.rule
+          )
+        ),
+        ', '
+      ),
+      ''
+    ) AS suspicious_rules,
     get_json_object(inputs, '$.rules_version') AS rules_version,
     coalesce(get_json_object(inputs, '$.queued_at'), cast(create_time AS STRING)) AS queued_at,
     NOT (expectations IS NULL OR expectations IN ('', '{}')) AS answered,
@@ -43,6 +59,7 @@ SELECT
   task,
   verdict,
   hack_rules,
+  suspicious_rules,
   rules_version,
   queued_at,
   answered,

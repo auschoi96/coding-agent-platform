@@ -923,7 +923,8 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
               "try_element_at(labels, 'card.mcp_replay') AS card_mcp_replay, " +
               "CASE WHEN work_types IS NULL OR trim(work_types) = '' OR trim(work_types) = '{}' THEN 'unweighted' " +
               "WHEN get_json_object(work_types, '$._weighted.pass_at_1_basis') = 'unweighted' THEN 'unweighted' " +
-              "ELSE 'weighted_legacy' END AS pass_at_1_basis " +
+              "ELSE 'weighted_legacy' END AS pass_at_1_basis, " +
+              "try_element_at(labels, 'card.fallback') AS card_fallback " +
               'FROM IDENTIFIER(:tbl) WHERE run_id = :runId ORDER BY gated_at DESC LIMIT 1',
             { tbl: gateTbl, runId }
           ),
@@ -948,6 +949,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         const gateCardWorse = gateRow?.[19] ?? null;
         const gateCardMcpReplay = gateRow?.[20] ?? null;
         const gateLegacyWeighted = gateRow?.[21] === 'weighted_legacy';
+        const gateCardFallback = gateRow?.[22] ?? null;
         const gateSuppressed = gateRow
           ? shouldSuppressReplayEffectFigure(
               gateCardMcpReplay,
@@ -969,6 +971,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
                 cardBroken: gateRow[7] ?? null,
                 cardIncompleteKinds: gateCardIncompleteKinds,
                 cardWorse: gateSuppressed ? formatIncompleteCardWorseText(gateCardWorse) : gateCardWorse,
+                cardFallback: gateCardFallback,
                 reasons: gateRow[8] ?? null,
                 mde: gateSuppressed ? null : (gateRow[9] ?? null),
                 passAt1: gateSuppressed ? null : (gateRow[10] ?? null),

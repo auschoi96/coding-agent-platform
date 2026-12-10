@@ -2,6 +2,7 @@ import { AlertTriangle } from 'lucide-react';
 import { ExternalLink, StatusBadge } from '@/components/ui';
 import { ago, utc } from '@/lib/format';
 import {
+  formatIntegrityFlagRules,
   INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE,
   isIntegrityFlagAnswered,
   parseReviewProvenance,
@@ -227,7 +228,7 @@ export function IntegrityRunFlagsPanel({
               <th className="px-2 py-1.5 font-medium">Trial ID</th>
               <th className="px-2 py-1.5 font-medium">Run / Arm</th>
               <th className="px-2 py-1.5 font-medium">Task</th>
-              <th className="px-2 py-1.5 font-medium">Verdict &amp; hack rule(s)</th>
+              <th className="px-2 py-1.5 font-medium">Verdict &amp; rule(s)</th>
               <th className="px-2 py-1.5 font-medium">Rules version</th>
               <th className="px-2 py-1.5 font-medium">Queued</th>
               <th className="px-2 py-1.5 font-medium">Review</th>
@@ -238,7 +239,7 @@ export function IntegrityRunFlagsPanel({
               const answered = isIntegrityFlagAnswered(row.answered);
               const verdictNorm = (row.verdict ?? '').trim().toLowerCase();
               const answerNorm = (row.answer ?? '').trim();
-              const rulesText = (row.hack_rules ?? '').trim();
+              const rulesText = formatIntegrityFlagRules(row);
               const key = `${row.run_id ?? ''}:${row.trial_id ?? ''}:${row.rules_version ?? ''}`;
               return (
                 <tr key={key} data-testid="integrity-run-flag-row" className="align-top">

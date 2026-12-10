@@ -539,6 +539,8 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           hack_rules: string;
           /** @sqlType STRING */
+          suspicious_rules: string;
+          /** @sqlType STRING */
           rules_version: string | null;
           /** @sqlType STRING */
           queued_at: string | null;

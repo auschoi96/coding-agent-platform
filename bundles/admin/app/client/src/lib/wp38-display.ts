@@ -95,10 +95,35 @@ export interface IntegrityRunFlagRow {
   task: string | null;
   verdict: string | null;
   hack_rules: string | null;
+  suspicious_rules?: string | null;
   rules_version: string | null;
   queued_at: string | null;
   answered: boolean | string | number | null;
   answer: string | null;
+}
+
+/**
+ * Formats the per-run integrity flag rule list: hack rules first, then non-`network`
+ * suspicious rules (deduplicated, comma-separated).
+ */
+export function formatIntegrityFlagRules(row: Pick<IntegrityRunFlagRow, 'hack_rules' | 'suspicious_rules'>): string {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const appendTokens = (raw: string | null | undefined, excludeNetwork: boolean) => {
+    if (typeof raw !== 'string') return;
+    for (const part of raw.split(',')) {
+      const rule = part.trim();
+      if (!rule) continue;
+      const norm = rule.toLowerCase();
+      if (excludeNetwork && norm === 'network') continue;
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      out.push(rule);
+    }
+  };
+  appendTokens(row.hack_rules, false);
+  appendTokens(row.suspicious_rules, true);
+  return out.join(', ');
 }
 
 export type IntegrityRunFlagsState =

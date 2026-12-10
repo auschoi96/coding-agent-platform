@@ -1766,6 +1766,12 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(sql).not.toMatch(/tool_calls|observation/i);
     expect(sql).not.toMatch(/\bLIMIT\b/i);
     expect(sql).toMatch(/QUALIFY\s+row_number\s*\(\s*\)\s+OVER\s*\(\s*PARTITION\s+BY\s+trial_id\s*,\s*rules_version/i);
+    // Suspicious findings (excluding network) are projected alongside hack_rules, while network-only rows stay filtered out by queued.
+    expect(sql).toMatch(/lower\s*\(\s*coalesce\s*\(\s*f\.severity\s*,\s*''\s*\)\s*\)\s*=\s*'suspicious'/i);
+    expect(sql).toMatch(/lower\s*\(\s*coalesce\s*\(\s*f\.rule\s*,\s*''\s*\)\s*\)\s*<>\s*'network'/i);
+    expect(sql).toMatch(/AS\s+suspicious_rules\b/i);
+    expect(sql).toMatch(/f\.rule\s*<>\s*'network'[\s\S]*?AS\s+queued\b/i);
+    expect(sql).toMatch(/\bWHERE\s+queued\b/i);
     expect(validatePageSqlAgainstTerraform(rawSql, schemas)).toEqual([]);
 
     const expectedCols = [
@@ -1775,6 +1781,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'queued_at',
       'rules_version',
       'run_id',
+      'suspicious_rules',
       'task',
       'trial_id',
       'verdict',

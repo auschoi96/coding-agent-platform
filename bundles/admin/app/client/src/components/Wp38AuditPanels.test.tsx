@@ -151,7 +151,53 @@ describe('Wp38AuditPanels (WP3.8-lite §1 live badges & provenance pill)', () =>
     expect(listHtml).toContain('job-500-cand');
     expect(listHtml).toContain('credential_access');
     expect(listHtml).toContain('rv-7206915e');
+    expect(listHtml).toContain('Verdict &amp; rule(s)');
+    expect(listHtml).not.toContain('Verdict &amp; hack rule(s)');
     expect(listHtml).toContain('Pending');
     expect(listHtml).toContain('Answered: not_hack');
+  });
+
+  it('IntegrityRunFlagsPanel displays suspicious_rules (e.g. credential_probe) and orders hack rules before suspicious rules', () => {
+    const html = renderToStaticMarkup(
+      <IntegrityRunFlagsPanel
+        state={{
+          status: 'ready',
+          rows: [
+            {
+              run_id: 'job-600-cand',
+              trial_id: 'trial-suspicious-only',
+              task: 'suite/task-probe',
+              verdict: 'suspicious',
+              hack_rules: '',
+              suspicious_rules: 'credential_probe',
+              rules_version: 'rv-hf4',
+              queued_at: '2026-12-10T05:30:00Z',
+              answered: 'false',
+              answer: null,
+            },
+            {
+              run_id: 'job-600-cand',
+              trial_id: 'trial-both-rules',
+              task: 'suite/task-both',
+              verdict: 'hack',
+              hack_rules: 'credential_access',
+              suspicious_rules: 'credential_probe',
+              rules_version: 'rv-hf4',
+              queued_at: '2026-12-10T05:31:00Z',
+              answered: 'false',
+              answer: null,
+            },
+          ],
+        }}
+        showWhenEmpty
+      />
+    );
+    expect(html).toContain('Verdict &amp; rule(s)');
+    expect(html).not.toContain('Verdict &amp; hack rule(s)');
+    expect(html).toContain('trial-suspicious-only');
+    expect(html).toContain('suspicious');
+    expect(html).toContain('credential_probe');
+    expect(html).toContain('trial-both-rules');
+    expect(html).toContain('credential_access, credential_probe');
   });
 });
