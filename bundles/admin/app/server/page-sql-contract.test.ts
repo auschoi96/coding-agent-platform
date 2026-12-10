@@ -813,7 +813,26 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(blockMatch).not.toBeNull();
     const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
 
-    expect(sqlCols).toEqual(['p50_sec', 'p95_sec', 'run_id', 'trial_count']);
+    expect(sqlCols).toEqual([
+      'agent_p50_sec',
+      'agent_p95_sec',
+      'avg_agent_steps',
+      'avg_output_tokens',
+      'avg_tool_calls',
+      'avg_total_tokens',
+      'command_calls_sum',
+      'command_failures_sum',
+      'p50_sec',
+      'p95_sec',
+      'pass_count',
+      'run_id',
+      'setup_p50_sec',
+      'tool_calls_sum',
+      'tool_hallucinations_sum',
+      'total_tokens_sum',
+      'trial_count',
+      'verifier_p50_sec',
+    ]);
     expect(sqlCols).toEqual(dtsCols);
     expect(sql).toContain('0.50');
     expect(sql).toContain('0.95');
@@ -1129,22 +1148,21 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(sql).toMatch(/try_element_at\(\s*lg\.labels\s*,\s*'card\.broken'\s*\)[\s\S]*?NOT\s+LIKE\s+'%a hack in %'/i);
   });
 
-  it('eval_run_metrics.obo.sql (c) fails closed on integrity=0 and on missing integrity key', () => {
+  it('eval_run_metrics.obo.sql (c) excludes integrity=0 while admitting trials without an integrity key (matching gate.py:2729)', () => {
     const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
-    expect(sql).toMatch(/\bCOALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*0\s*\)\s*=\s*1\b/i);
-    // Missing 'integrity' key must NOT be admitted via OR / default 1.
-    expect(sql).not.toMatch(/NOT\s+array_contains\(\s*map_keys\(\s*t\.rewards\s*\)\s*,\s*'integrity'\s*\)/i);
-    expect(sql).not.toMatch(/COALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)/i);
+    expect(sql).toMatch(/\bCOALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0\b/i);
+    // Must NOT drop valid trials missing an 'integrity' key via COALESCE(..., 0) = 1.
+    expect(sql).not.toMatch(/COALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*0\s*\)\s*=\s*1/i);
   });
 
-  it('eval_run_metrics.obo.sql (c2) contract: a metric row with NO integrity key in t.rewards is EXCLUDED', () => {
+  it('eval_run_metrics.obo.sql (c2) contract: missing integrity key and integrity=1 are INCLUDED, while integrity=0 is EXCLUDED', () => {
     const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
     const evalIntegrity = (rewards: Record<string, number>) => {
       const val = Object.prototype.hasOwnProperty.call(rewards, 'integrity') ? rewards.integrity : undefined;
-      return (val ?? 0) === 1;
+      return (val ?? 1) !== 0;
     };
-    expect(sql).toMatch(/\bCOALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*0\s*\)\s*=\s*1\b/i);
-    expect(evalIntegrity({ 'metric.schema_ok': 1 })).toBe(false);
+    expect(sql).toMatch(/\bCOALESCE\(\s*try_element_at\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0\b/i);
+    expect(evalIntegrity({ 'metric.schema_ok': 1 })).toBe(true);
     expect(evalIntegrity({ 'metric.schema_ok': 1, integrity: 0 })).toBe(false);
     expect(evalIntegrity({ 'metric.schema_ok': 1, integrity: 1 })).toBe(true);
   });
@@ -1174,6 +1192,36 @@ describe('page-sql-contract (Terraform schema twin)', () => {
   it('eval_run_metrics.obo.sql (g) restricts exploded keys to metric.%', () => {
     const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
     expect(sql).toMatch(/\breward_key\s+LIKE\s+'metric\.%'/i);
+  });
+
+  it('eval_run_metrics.obo.sql (h) excludes shakedown pilot variants on both gate and trial rows', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8');
+    const sql = stripSqlComments(rawSql);
+    expect(validatePageSqlAgainstTerraform(rawSql, schemas)).toEqual([]);
+    const { ctes } = parseTopLevelCtes(sql, schemas);
+    expect(ctes.get('latest_gate')?.bodyRaw ?? '').toMatch(/\bvariant\b/i);
+    expect(sql).toMatch(
+      /lower\s*\(\s*trim\s*\(\s*coalesce\s*\(\s*lg\.variant\s*,\s*''\s*\)\s*\)\s*\)\s+NOT\s+LIKE\s+'shakedown%'/i
+    );
+    expect(sql).toMatch(
+      /lower\s*\(\s*trim\s*\(\s*coalesce\s*\(\s*t\.variant\s*,\s*''\s*\)\s*\)\s*\)\s+NOT\s+LIKE\s+'shakedown%'/i
+    );
+  });
+
+  it('value_work_types.obo.sql excludes shakedown pilot variants before top-10 per-suite selection', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'value_work_types.obo.sql'), 'utf8');
+    const sql = stripSqlComments(rawSql);
+    expect(validatePageSqlAgainstTerraform(rawSql, schemas)).toEqual([]);
+    const { ctes } = parseTopLevelCtes(sql, schemas);
+    const recentBody = ctes.get('recent_per_suite')?.bodyRaw ?? '';
+    expect(recentBody).toMatch(
+      /lower\s*\(\s*trim\s*\(\s*coalesce\s*\(\s*variant\s*,\s*''\s*\)\s*\)\s*\)\s+NOT\s+LIKE\s+'shakedown%'/i
+    );
+    // Filter must appear before QUALIFY so shakedown runs never consume sparkline slots.
+    const filterIdx = recentBody.search(/NOT\s+LIKE\s+'shakedown%'/i);
+    const qualifyIdx = recentBody.search(/\bQUALIFY\b/i);
+    expect(filterIdx).toBeGreaterThan(-1);
+    expect(qualifyIdx).toBeGreaterThan(filterIdx);
   });
 
   it('pins Value.tsx Panel (e) to reuse eval_run_metrics directly (zero duplicated SQL)', () => {
@@ -1377,8 +1425,8 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });
 
-  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.10 §1c (44 card.* keys, zero bare reads)', () => {
-    // Canonical 44-key list: design-E8.md v3.10 §1c (v3.9's 43 keys + card.fallback). The only
+  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.10 §1c + cost & layer-2 provenance (52 card.* keys, zero bare reads)', () => {
+    // Canonical 52-key list: design-E8.md v3.10 §1c (44 keys) + 5 cost provenance + 3 layer-2 labels. The only
     // non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
     const DESIGN_E8_V32_CARD_LABEL_KEYS = [
       'card.arm',
@@ -1387,6 +1435,10 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.broken',
       'card.broken_kinds',
       'card.comparison',
+      'card.cost_basis',
+      'card.cost_left_out',
+      'card.cost_left_out_reason',
+      'card.cost_priced',
       'card.costs_more',
       'card.cross_time_caveat',
       'card.faithfulness',
@@ -1408,6 +1460,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.plan_check',
       'card.planned_power',
       'card.pre_registered_claim',
+      'card.price_list_version',
       'card.process',
       'card.review_provenance',
       'card.sample_draws',
@@ -1415,6 +1468,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.segment',
       'card.signflip_p',
       'card.suite_role',
+      'card.task_movement',
       'card.tested',
       'card.tie_kind',
       'card.tie_margin_points',
@@ -1422,13 +1476,15 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.tie_n_min',
       'card.tie_score',
       'card.tie_task',
+      'card.tool_calls_per_trial',
+      'card.total_tokens_per_trial',
       'card.unfiled_change',
       'card.verdict',
       'card.worse',
     ] as const;
 
     const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(44);
+    expect(allowedKeys.size).toBe(52);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)
@@ -1711,5 +1767,206 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, file), 'utf8'));
       expect(sql, `${file} must not select card.worse into browser payloads`).not.toMatch(/card\.worse/i);
     }
+  });
+
+  it('eval_pilot_task_rates.obo.sql treats missing rewards.integrity key as valid (COALESCE(..., 1) <> 0, matching gate.py:2729)', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_pilot_task_rates.obo.sql'), 'utf8'));
+    expect(sql).toMatch(
+      /COALESCE\s*\(\s*try_element_at\s*\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0/i
+    );
+    expect(sql).not.toMatch(
+      /COALESCE\s*\(\s*try_element_at\s*\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*0\s*\)\s*=\s*1/i
+    );
+  });
+
+  it('pins integrity_run_flags.obo.sql: scoped to run_id + -* arms over cap_evals.integrity_review, metadata-only (no tool calls/output), no 5-item cap, and analytics.d.ts parity', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'integrity_run_flags.obo.sql'), 'utf8');
+    expect(rawSql).toMatch(/--\s*@param\s+catalog\s+STRING/);
+    expect(rawSql).toMatch(/--\s*@param\s+run_id\s+STRING/);
+
+    const sql = stripSqlComments(rawSql);
+    expect(sql).toContain("IDENTIFIER(:catalog || '.cap_evals.integrity_review')");
+    expect(sql).toMatch(/\bSELECT\s+dataset_record_id,\s*run_id,/i);
+    expect(sql).toMatch(/get_json_object\s*\(\s*inputs\s*,\s*'\$\.run_id'\s*\)\s*=\s*:run_id/i);
+    expect(sql).toMatch(
+      /startswith\s*\(\s*get_json_object\s*\(\s*inputs\s*,\s*'\$\.run_id'\s*\)\s*,\s*concat\s*\(\s*:run_id\s*,\s*'-'\s*\)\s*\)/i
+    );
+    expect(sql).not.toMatch(/tool_calls|observation/i);
+    expect(sql).not.toMatch(/\bLIMIT\b/i);
+    expect(sql).toMatch(/QUALIFY\s+row_number\s*\(\s*\)\s+OVER\s*\(\s*PARTITION\s+BY\s+trial_id\s*,\s*rules_version/i);
+    // Suspicious findings (excluding network) are projected alongside hack_rules, while network-only rows stay filtered out by queued.
+    expect(sql).toMatch(/lower\s*\(\s*coalesce\s*\(\s*f\.severity\s*,\s*''\s*\)\s*\)\s*=\s*'suspicious'/i);
+    expect(sql).toMatch(/lower\s*\(\s*coalesce\s*\(\s*f\.rule\s*,\s*''\s*\)\s*\)\s*<>\s*'network'/i);
+    expect(sql).toMatch(/AS\s+suspicious_rules\b/i);
+    expect(sql).toMatch(/f\.rule\s*<>\s*'network'[\s\S]*?AS\s+queued\b/i);
+    expect(sql).toMatch(/\bWHERE\s+queued\b/i);
+    expect(sql).toMatch(/try_element_at\s*\(\s*tags\s*,\s*'queue_id'\s*\)\s+AS\s+queue_id\b/i);
+    expect(validatePageSqlAgainstTerraform(rawSql, schemas)).toEqual([]);
+
+    const expectedCols = [
+      'answer',
+      'answered',
+      'dataset_record_id',
+      'hack_rules',
+      'queue_id',
+      'queued_at',
+      'rules_version',
+      'run_id',
+      'suspicious_rules',
+      'task',
+      'trial_id',
+      'verdict',
+    ];
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/integrity_run_flags:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch, 'Missing integrity_run_flags in analytics.d.ts').not.toBeNull();
+    const block = blockMatch![1];
+    for (const col of expectedCols) {
+      expect(block).toMatch(new RegExp(`\\b${col}:`));
+    }
+    expect(analyticsDts).toMatch(/integrity_run_flags:\s*\{[\s\S]*?parameters:\s*\{[\s\S]*?run_id:\s*SQLStringMarker/);
+  });
+
+  it('pins gate_results.obo.sql mlflow_run_id projection and analytics.d.ts parity for per-run MLflow links', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'gate_results.obo.sql'), 'utf8');
+    const sql = stripSqlComments(rawSql);
+    expect(sql).toMatch(/\bSELECT\s+run_id,\s*mlflow_run_id,/i);
+    expect(schemas.get('cap_evals.harbor_gate_results')?.has('mlflow_run_id')).toBe(true);
+    expect(validatePageSqlAgainstTerraform(rawSql, schemas)).toEqual([]);
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/gate_results:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch, 'Missing gate_results in analytics.d.ts').not.toBeNull();
+    expect(blockMatch![1]).toMatch(/\bmlflow_run_id:\s*string;/);
+  });
+
+  it('pins eval_passing_pending_integrity.obo.sql: deduplicates gate rows per run_id before LIMIT 25 and counts valid non-hacked passing trials with pending/unsure integrity review', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'eval_passing_pending_integrity.obo.sql'), 'utf8');
+    expect(rawSql).toMatch(/--\s*@param\s+catalog\s+STRING/);
+    const sql = stripSqlComments(rawSql);
+    expect(sql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_trials')");
+    expect(sql).toContain("IDENTIFIER(:catalog || '.cap_evals.integrity_review')");
+    expect(sql).toMatch(/coalesce\s*\(\s*t\.reward\s*,\s*0\s*\)\s*>=\s*1/i);
+    expect(sql).toMatch(/NOT\s+answered\s+OR\s+answer\s*=\s*'unsure'/i);
+    expect(sql).toMatch(/AS\s+passing_pending_count\b/i);
+    expect(sql).not.toMatch(/tool_calls|trajectory|prompt|output/i);
+
+    // Must deduplicate append-only harbor_gate_results per run_id BEFORE taking the latest 25 runs
+    // so re-judged runs (2+ rows for one run_id) never evict earlier live runs from the window.
+    const { ctes } = parseTopLevelCtes(sql, schemas);
+    const latestGateBody = ctes.get('latest_gate')?.bodyRaw ?? '';
+    expect(latestGateBody).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')");
+    expect(latestGateBody).toMatch(
+      /QUALIFY\s+row_number\s*\(\s*\)\s+OVER\s*\(\s*PARTITION\s+BY\s+run_id\s+ORDER\s+BY\s+gated_at\s+DESC\s*\)\s*=\s*1/i
+    );
+    const recentRunsBody = ctes.get('recent_runs')?.bodyRaw ?? '';
+    expect(recentRunsBody).toMatch(/\bFROM\s+latest_gate\b/i);
+    expect(recentRunsBody).toMatch(/\bORDER\s+BY\s+gated_at\s+DESC\b/i);
+    expect(recentRunsBody).toMatch(/\bLIMIT\s+25\b/i);
+    expect(recentRunsBody).not.toMatch(/QUALIFY\s+row_number\s*\(\s*\)\s+OVER\s*\(\s*ORDER\s+BY\s+gated_at/i);
+
+    // Simulate 26 append-only gate rows across 25 distinct run_ids (2 rows for run-01, 1 row each for run-02..run-25):
+    // deduplicating by run_id before LIMIT 25 preserves the 25th distinct run (e.g. a live run awaiting review).
+    const simulatedGateRows: Array<{ run_id: string; gated_at: number }> = [
+      { run_id: 'job-dup-01', gated_at: 200 },
+      { run_id: 'job-dup-01', gated_at: 199 },
+      ...Array.from({ length: 24 }, (_, idx) => ({
+        run_id: `job-run-${String(idx + 2).padStart(2, '0')}`,
+        gated_at: 198 - idx,
+      })),
+    ];
+    const hasDedupBeforeCut =
+      /PARTITION\s+BY\s+run_id\s+ORDER\s+BY\s+gated_at\s+DESC\s*\)\s*=\s*1/i.test(latestGateBody) &&
+      /\bFROM\s+latest_gate\b/i.test(recentRunsBody);
+    const selectedRuns = (
+      hasDedupBeforeCut
+        ? Array.from(
+            simulatedGateRows
+              .reduce((map, row) => {
+                const prev = map.get(row.run_id);
+                if (!prev || row.gated_at > prev.gated_at) map.set(row.run_id, row);
+                return map;
+              }, new Map<string, { run_id: string; gated_at: number }>())
+              .values()
+          )
+        : simulatedGateRows
+    )
+      .sort((a, b) => b.gated_at - a.gated_at)
+      .slice(0, 25)
+      .map((r) => r.run_id);
+    expect(selectedRuns).toHaveLength(25);
+    expect(selectedRuns).toContain('job-dup-01');
+    expect(selectedRuns).toContain('job-run-25');
+
+    // Must match eval_run_task_rates.obo.sql validity & integrity predicates (never coalesce(reward_valid, true)).
+    const passingBody = ctes.get('passing_trials')?.bodyRaw ?? '';
+    expect(passingBody).toMatch(/\bt\.reward_valid\s*=\s*true\b/i);
+    expect(passingBody).not.toMatch(/coalesce\s*\(\s*t\.reward_valid\s*,\s*true\s*\)/i);
+    expect(passingBody).toMatch(
+      /COALESCE\s*\(\s*try_element_at\s*\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0/i
+    );
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(
+      /eval_passing_pending_integrity:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/
+    );
+    expect(blockMatch, 'Missing eval_passing_pending_integrity in analytics.d.ts').not.toBeNull();
+    expect(blockMatch![1]).toMatch(/\brun_id:\s*string;/);
+    expect(blockMatch![1]).toMatch(/\bpassing_pending_count:\s*number;/);
+  });
+
+  it('pins eval_arm_latency.obo.sql agent/setup/verifier timing + behavior columns and eval_run_task_rates.obo.sql', () => {
+    const latencySql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_arm_latency.obo.sql'), 'utf8'));
+    expect(latencySql).toMatch(/\bAS\s+agent_p50_sec\b/i);
+    expect(latencySql).toMatch(/\bAS\s+agent_p95_sec\b/i);
+    expect(latencySql).toMatch(/\bAS\s+setup_p50_sec\b/i);
+    expect(latencySql).toMatch(/\bAS\s+verifier_p50_sec\b/i);
+    expect(latencySql).toMatch(/\bAS\s+avg_output_tokens\b/i);
+    expect(latencySql).toMatch(/\bAS\s+avg_agent_steps\b/i);
+    expect(latencySql).toMatch(/\bAS\s+command_failures_sum\b/i);
+    expect(latencySql).toMatch(/\bAS\s+tool_hallucinations_sum\b/i);
+
+    const taskRatesSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_task_rates.obo.sql'), 'utf8')
+    );
+    expect(taskRatesSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_trials')");
+    expect(taskRatesSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')");
+    expect(taskRatesSql).toMatch(
+      /COALESCE\s*\(\s*try_element_at\s*\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0/i
+    );
+    expect(taskRatesSql).not.toMatch(/prompt|trajectory|tool_calls/i);
+
+    const gateSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'gate_results.obo.sql'), 'utf8'));
+    for (const [labelKey, alias] of [
+      ['card.cost_basis', 'card_cost_basis'],
+      ['card.cost_priced', 'card_cost_priced'],
+      ['card.cost_left_out', 'card_cost_left_out'],
+      ['card.cost_left_out_reason', 'card_cost_left_out_reason'],
+      ['card.price_list_version', 'card_price_list_version'],
+    ] as const) {
+      expect(gateSql).toContain(`try_element_at(labels, '${labelKey}') AS ${alias}`);
+    }
+    const gateAnalyticsDts = fs.readFileSync(
+      path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'),
+      'utf8'
+    );
+    const gateBlock = gateAnalyticsDts.match(/gate_results:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(gateBlock, 'Missing gate_results in analytics.d.ts').not.toBeNull();
+    for (const col of [
+      'card_cost_basis',
+      'card_cost_priced',
+      'card_cost_left_out',
+      'card_cost_left_out_reason',
+      'card_price_list_version',
+    ]) {
+      expect(gateBlock![1]).toMatch(new RegExp(`\\b${col}:\\s*string\\s*\\|\\s*null;`));
+    }
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const trMatch = analyticsDts.match(/eval_run_task_rates:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(trMatch, 'Missing eval_run_task_rates in analytics.d.ts').not.toBeNull();
+    expect(trMatch![1]).toMatch(/\btask_name:\s*string;/);
+    expect(trMatch![1]).toMatch(/\bpass_count:\s*number;/);
+    expect(trMatch![1]).toMatch(/\btrial_count:\s*number;/);
   });
 });

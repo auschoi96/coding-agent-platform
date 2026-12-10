@@ -147,7 +147,7 @@ export const TOUR_STOPS: readonly TourStop[] = [
   },
   {
     id: 'benchmarks',
-    route: '/evals?view=benchmarks',
+    route: '/evals?view=benchmarks&tab=create',
     opensDrawer: false,
     targetSelector: '[data-tour="benchmarks"]',
     title: 'Evals — Benchmarks',
@@ -558,10 +558,10 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       ],
     },
     startChangeSet: {
-      buttonLabel: 'Start a change set',
+      buttonLabel: 'Start a change',
       emptyStateTitle: 'No change sets drafted yet.',
       emptyStateBody:
-        'Every kit change starts as a draft so you can inspect the exact plan before anything moves. Click Start a change set to pick what you want to change.',
+        'Every kit change starts as a draft so you can inspect the exact plan before anything moves. Click Start a change to pick what you want to change.',
       dialogTitle: 'What do you want to change?',
       dialogSubtitle:
         'Pick what you want to change. This dialog changes nothing by itself—it takes you to the right screen so you can review live settings first.',
@@ -602,7 +602,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
         {
           id: 'benchmarks',
           title: 'Benchmarks',
-          to: '/evals?view=benchmarks',
+          to: '/evals?view=benchmarks&tab=create',
           summary:
             'Adopt a proved benchmark task from your own work into the eval suite. Next: open Evals (Benchmarks), finish a verified task, and click Draft Change in Databricks.',
         },
@@ -960,7 +960,7 @@ export const GETTING_STARTED_ITEMS_META: readonly GettingStartedItemMeta[] = [
     whyItMatters:
       'Turns a real coding session from your own repositories into a repeatable test task so evaluations measure your actual work.',
     actionLabel: 'Open Evals (Benchmarks)',
-    actionPath: '/evals?view=benchmarks',
+    actionPath: '/evals?view=benchmarks&tab=create',
     actionKind: 'route',
   },
   {

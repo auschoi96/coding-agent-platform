@@ -874,7 +874,11 @@ def test_build_wheels_input_roots_are_changes_own(changes):
         f"config/{ENV}/{n}" for n in (*changes.REQUIRED, "identities.json", "notes.yaml", "KIT.yaml")} | {
         f"evals/harbor/envs/{ENV}/{n}" for n in ("accepted.yaml", "prices.yaml", "suites/own.yaml", "suites/own.profile.yaml",
                                                   "suites/own.v2.yaml", "suites/sub/own.yaml", "notes.md", "suites/.yaml",
-                                                  "suites/Own.yaml", "prices.yaml/x")} | {
+                                                  "suites/Own.yaml", "prices.yaml/x",
+                                                  "proofs/custom/my-task.json", "proofs/custom/my_task_1.json",
+                                                  "proofs/custom/my-task.yaml", "proofs/custom/my.task.json",
+                                                  "proofs/Custom/my-task.json", "proofs/my-task.json",
+                                                  "proofs/custom/sub/my-task.json", "proofs/custom/.json")} | {
         "evals/harbor/tasks/acme/fix/task.toml", "evals/harbor/tasks/Acme/fix/task.toml", "evals/harbor/tasks/acme", "evals/harbor/tasks/acme/-x/t",
         "evals/harbor/tasks/acme/fix/.git/config", "evals/harbor/tasks/acme/../x/y", "evals/harbor/cap_harbor/x.py", "evals/harbor/sitecustomize.py",
         "skills/notes/v1/notes/SKILL.md", "skills/notes/latest/SKILL.md", "skills/notes/v1/../x", "/config/prod/kit.yaml",
@@ -1181,3 +1185,69 @@ def test_check_profile_validates_mcp_read_only_tools_strict_ascii_rule(changes):
     assert any("duplicate" in p for p in changes.check_profile({
         "mcp_read_only_tools": ["system.ai.svc.list", "system-ai-svc.list"],
     }))
+
+
+def test_proof_receipt_validation_classification_and_draft_refusal(changes, tmp_path):
+    """BUG-3: envs/<env>/proofs/<repo>/<slug>.json validates strictly as metadata-only JSON,
+    never mislabels as an eval suite in report(), and refuses invalid receipts in check_inputs/draft."""
+    import yaml
+
+    receipt_path = f"evals/harbor/envs/{ENV}/proofs/custom/my-task.json"
+    valid_doc = {
+        "schema_version": 1,
+        "task_repo": "custom",
+        "task_slug": "my-task",
+        "task_checksum": "a" * 64,
+        "proof_id": "proof-01",
+        "oracle_passed": True,
+        "nop_failed": True,
+        "proven_at": "2026-12-10T10:15:00Z",
+    }
+    valid_bytes = (json.dumps(valid_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    # 1. Valid receipt passes root_of, check_proof_receipt, and check_inputs.
+    assert changes.root_of(receipt_path, ENV) == "envs"
+    assert changes.root_of(f"evals/harbor/envs/{ENV}/proofs/custom/my-task.yaml", ENV) is None
+    assert changes.check_proof_receipt(valid_bytes, expected_repo="custom", expected_slug="my-task") == []
+    tree_with_receipt = {**inputs(), receipt_path: ("100644", valid_bytes)}
+    assert changes.check_inputs(tree_with_receipt, ENV, set(), yaml.safe_load) == []
+
+    # 2. report() classifies add/modify as "task proof receipt changed" and delete as "task proof receipt removed",
+    # NEVER as "eval suite changed".
+    add_lines = changes.report(inputs(), tree_with_receipt, ENV, load_yaml=yaml.safe_load)
+    assert any("task proof receipt changed" in ln for ln in add_lines)
+    assert not any("eval suite changed" in ln for ln in add_lines)
+
+    del_lines = changes.report(tree_with_receipt, inputs(), ENV, load_yaml=yaml.safe_load)
+    assert any("task proof receipt removed" in ln for ln in del_lines)
+    assert not any("eval suite changed" in ln for ln in del_lines)
+
+    # 3. Malformed / non-metadata / mismatched receipts fail check_proof_receipt, check_inputs, and draft().
+    bad_cases = [
+        (b"not json", "invalid proof receipt JSON"),
+        (json.dumps({**valid_doc, "stdout": "raw logs"}).encode(), "unexpected keys"),
+        (json.dumps({**valid_doc, "task_slug": "other-slug"}).encode(), "doesn't match path slug"),
+        (json.dumps({**valid_doc, "task_checksum": "not-a-sha"}).encode(), "64-hex"),
+        (json.dumps({**valid_doc, "oracle_passed": False}).encode(), "oracle_passed must be boolean true"),
+        (json.dumps({**valid_doc, "nop_failed": False}).encode(), "nop_failed must be boolean true"),
+        (json.dumps({**valid_doc, "schema_version": 2}).encode(), "schema_version must be integer 1"),
+        (json.dumps({**valid_doc, "proven_at": "2026-12-10"}).encode(), "ISO-8601 UTC"),
+        (b"{" + b'"x":1,' * 800 + b'"y":1}', "exceeds 4096 bytes"),
+        (valid_bytes.replace(b"proof-01", "proof-\u202e01".encode("utf-8")), "invisible"),
+    ]
+    for bad_bytes, match in bad_cases:
+        errs = changes.check_proof_receipt(bad_bytes, expected_repo="custom", expected_slug="my-task")
+        assert errs and any(match in e for e in errs), (bad_bytes[:80], errs)
+        bad_tree = {**inputs(), receipt_path: ("100644", bad_bytes)}
+        assert changes.check_inputs(bad_tree, ENV, set(), yaml.safe_load)
+
+    with pytest.raises(changes.ChangeError, match="invalid proof receipt JSON"):
+        drafted(
+            changes,
+            tmp_path / "bad_draft",
+            inputs(),
+            lambda e: (
+                (e / receipt_path).parent.mkdir(parents=True, exist_ok=True),
+                (e / receipt_path).write_bytes(json.dumps({**valid_doc, "extra": 1}).encode()),
+            ),
+        )

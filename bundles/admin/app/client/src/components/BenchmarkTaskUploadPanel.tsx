@@ -31,13 +31,23 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { SuiteMetricLockBanner } from '@/components/SuiteMetricLockBanner';
+import { TaskAdvancedEditor } from '@/components/TaskAdvancedEditor';
 import { ExternalLink, Failed, Loading, Nothing, Panel, RunningNote, StatusBadge } from '@/components/ui';
+import { ProofLogSummary } from '@/components/ProofLogSummary';
 import { formatDiffValue, safeRelativeChangeUrl } from '@/lib/assistant';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
 import {
+  ACTIVE_PROOF_STATES,
   buildWorkTypeOptions,
   dedupeStagedEntriesForDisplay,
+  describeProofRunStatus,
+  findUnselectedProvenIds,
+  formatDraftTargetSuiteHeading,
+  isBatchPlacementReady,
+  MAX_PROOF_POLL_RETRIES,
   mergeStagedEntries,
+  parseStrictMargin,
   type StagedTaskEntry,
 } from '@/lib/staged-tasks';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
@@ -55,7 +65,6 @@ import {
   type UploadedProofRunsResponse,
 } from '../../../shared/benchmark-types';
 
-const ACTIVE_PROOF_STATES = new Set(['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING']);
 const MAX_BATCH_IMPORT_TASKS = 25;
 const MAX_MARGIN_RATIONALE_CHARS = 300;
 
@@ -144,6 +153,7 @@ export function BenchmarkTaskUploadPanel() {
   const [taskSlug, setTaskSlug] = useState('');
   const [overwriteTask, setOverwriteTask] = useState(false);
   const [destinationMode, setDestinationMode] = useState<SuiteDestinationMode>('general');
+  const [batchPlacementChosen, setBatchPlacementChosen] = useState(false);
   const [generalSuiteName, setGeneralSuiteName] = useState('own-work');
   const [targetedSuiteName, setTargetedSuiteName] = useState('');
   const [workType, setWorkType] = useState('general');
@@ -165,6 +175,11 @@ export function BenchmarkTaskUploadPanel() {
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [draftError, setDraftError] = useState<{ error: string; nextAction: string | null } | null>(null);
   const [proposal, setProposal] = useState<PendingDraftProposal | null>(null);
+  const [proposalTargetSuite, setProposalTargetSuite] = useState<{
+    destinationMode: SuiteDestinationMode;
+    suiteName: string | null;
+    taskCount: number;
+  } | null>(null);
   const [launched, setLaunched] = useState<QuickConfirmResponse | null>(null);
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
 
@@ -172,12 +187,18 @@ export function BenchmarkTaskUploadPanel() {
   const [proveBusyKey, setProveBusyKey] = useState<string | null>(null);
   const [proveError, setProveError] = useState<string | null>(null);
   const [proveRun, setProveRun] = useState<ActiveProofRun | null>(null);
+  const [proofPollTick, setProofPollTick] = useState(0);
+  const [proofPollFailures, setProofPollFailures] = useState(0);
   const [sessionProofsByStagingId, setSessionProofsByStagingId] = useState<Record<string, ActiveProofRun>>({});
   const [recentProofRuns, setRecentProofRuns] = useState<UploadedProofRunSummary[]>([]);
   const [proofRunsLoading, setProofRunsLoading] = useState(false);
+  const [invalidatedProofByStagingId, setInvalidatedProofByStagingId] = useState<
+    Record<string, { at: number; runIds: number[]; showBanner: boolean }>
+  >({});
 
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const zipInputRef = useRef<HTMLInputElement | null>(null);
+  const generalSuiteInitializedRef = useRef(false);
 
   const loadSuites = useCallback(async () => {
     setSuitesLoading(true);
@@ -191,7 +212,8 @@ export function BenchmarkTaskUploadPanel() {
       }
       setSuitesRes(raw);
       const activeEnvSuiteName = suiteNameFromEnvPath(raw.activeEvalSuite);
-      if (activeEnvSuiteName) {
+      if (activeEnvSuiteName && !generalSuiteInitializedRef.current) {
+        generalSuiteInitializedRef.current = true;
         setGeneralSuiteName(activeEnvSuiteName);
       }
     } catch (e) {
@@ -257,13 +279,20 @@ export function BenchmarkTaskUploadPanel() {
 
   useEffect(() => {
     if (!proveRun || !ACTIVE_PROOF_STATES.has(proveRun.state)) return;
+    if (proofPollFailures >= MAX_PROOF_POLL_RETRIES) return;
     let cancelled = false;
     const timer = setTimeout(() => {
       void (async () => {
         try {
           const r = await fetch(`/api/cc/benchmarks/runs/${proveRun.runId}`);
           const raw = (await r.json().catch(() => null)) as BenchmarkRunStatusResponse | null;
-          if (cancelled || !r.ok || !raw) return;
+          if (cancelled) return;
+          if (!r.ok || !raw) {
+            setProofPollFailures((prev) => prev + 1);
+            setProofPollTick((prev) => prev + 1);
+            return;
+          }
+          setProofPollFailures(0);
           const done = !ACTIVE_PROOF_STATES.has(raw.state);
           const updatedRun: ActiveProofRun = {
             ...proveRun,
@@ -281,9 +310,13 @@ export function BenchmarkTaskUploadPanel() {
           if (done) {
             void loadSuites();
             void loadProofRuns();
+          } else {
+            setProofPollTick((prev) => prev + 1);
           }
         } catch {
-          // Keep last known status; user can Refresh suites manually.
+          if (cancelled) return;
+          setProofPollFailures((prev) => prev + 1);
+          setProofPollTick((prev) => prev + 1);
         }
       })();
     }, 3000);
@@ -291,7 +324,7 @@ export function BenchmarkTaskUploadPanel() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [proveRun, loadSuites, loadProofRuns]);
+  }, [proveRun, proofPollTick, proofPollFailures, loadSuites, loadProofRuns]);
 
   const activeEnvSuiteName = useMemo(
     () => (suitesRes ? suiteNameFromEnvPath(suitesRes.activeEvalSuite) : null),
@@ -308,6 +341,15 @@ export function BenchmarkTaskUploadPanel() {
     if (!suitesRes || !effectiveSuiteName) return false;
     return activeEnvSuiteName !== null && effectiveSuiteName === activeEnvSuiteName;
   }, [suitesRes, activeEnvSuiteName, effectiveSuiteName]);
+
+  const targetSuiteWorkTypes = useMemo(() => {
+    if (!suitesRes) return undefined;
+    const match =
+      (effectiveSuiteName
+        ? suitesRes.suites.find((s) => s.suiteName === effectiveSuiteName)
+        : suitesRes.suites.find((s) => s.isActiveDefault)) ?? null;
+    return match?.profile?.work_types ?? undefined;
+  }, [suitesRes, effectiveSuiteName]);
 
   const trimmedManualProofId = manualProofId.trim();
   const proofIdError = useMemo(() => {
@@ -327,6 +369,8 @@ export function BenchmarkTaskUploadPanel() {
     return null;
   }, [trimmedMarginRationale]);
 
+  const parsedMargin = useMemo(() => parseStrictMargin(margin), [margin]);
+
   const resolvePassingProofForEntry = useCallback(
     (sid: string): { proofId: string; startedAt: number } | null => {
       const savedManual = (manualProofIdByStagingId[sid] ?? '').trim();
@@ -337,9 +381,11 @@ export function BenchmarkTaskUploadPanel() {
       if (sProof && sProof.summary?.proofPassed === true) {
         return { proofId: sProof.proofId, startedAt: Number.MAX_SAFE_INTEGER - 1 };
       }
+      const inv = invalidatedProofByStagingId[sid];
       let newest: UploadedProofRunSummary | null = null;
       for (const r of recentProofRuns) {
         if (r.stagingId !== sid || r.proofPassed !== true) continue;
+        if (inv && (inv.runIds.includes(r.run) || (r.startedAt ?? 0) <= inv.at)) continue;
         if (!newest || (r.startedAt ?? 0) > (newest.startedAt ?? 0)) {
           newest = r;
         }
@@ -349,7 +395,7 @@ export function BenchmarkTaskUploadPanel() {
       }
       return null;
     },
-    [manualProofIdByStagingId, proveRun, sessionProofsByStagingId, recentProofRuns]
+    [manualProofIdByStagingId, proveRun, sessionProofsByStagingId, recentProofRuns, invalidatedProofByStagingId]
   );
 
   const resolvePassingProofIdForEntry = useCallback(
@@ -366,15 +412,17 @@ export function BenchmarkTaskUploadPanel() {
 
   const matchedServerProof = useMemo(() => {
     if (!staged) return null;
+    const inv = invalidatedProofByStagingId[staged.stagingId];
     let newest: UploadedProofRunSummary | null = null;
     for (const r of recentProofRuns) {
       if (r.stagingId !== staged.stagingId || r.proofPassed !== true) continue;
+      if (inv && (inv.runIds.includes(r.run) || (r.startedAt ?? 0) <= inv.at)) continue;
       if (!newest || (r.startedAt ?? 0) > (newest.startedAt ?? 0)) {
         newest = r;
       }
     }
     return newest;
-  }, [staged, recentProofRuns]);
+  }, [staged, recentProofRuns, invalidatedProofByStagingId]);
 
   const effectiveProofId = useMemo(() => {
     if (trimmedManualProofId) {
@@ -386,6 +434,8 @@ export function BenchmarkTaskUploadPanel() {
   }, [trimmedManualProofId, proofIdError, activeSessionProof, matchedServerProof]);
 
   const hasValidProof = Boolean(effectiveProofId) && !proofIdError;
+  const singleMarginError = destinationMode !== 'standalone' && hasValidProof ? parsedMargin.error : null;
+  const singleMarginRationaleError = destinationMode !== 'standalone' && hasValidProof ? marginRationaleError : null;
 
   const allStagedEntries = useMemo(() => mergeStagedEntries(recentStaged, volumeStaged), [recentStaged, volumeStaged]);
 
@@ -408,6 +458,26 @@ export function BenchmarkTaskUploadPanel() {
     const selectedSet = new Set(selectedBatchIds);
     return provenStagedEntries.filter((d) => selectedSet.has(d.entry.staged.stagingId)).map((d) => d.entry);
   }, [provenStagedEntries, selectedBatchIds]);
+  const batchMarginError =
+    destinationMode !== 'standalone' && selectedBatchEntries.length >= 2 ? parsedMargin.error : null;
+  const canEditMarginRationale =
+    destinationMode !== 'standalone' && (hasValidProof || selectedBatchEntries.length >= 2);
+
+  const unselectedProvenIds = useMemo(
+    () => findUnselectedProvenIds(provenStagedEntries, selectedBatchIds),
+    [provenStagedEntries, selectedBatchIds]
+  );
+
+  const batchPlacementReady = useMemo(
+    () =>
+      isBatchPlacementReady({
+        placementChosen: batchPlacementChosen,
+        destinationMode,
+        generalSuiteName,
+        targetedSuiteName,
+      }),
+    [batchPlacementChosen, destinationMode, generalSuiteName, targetedSuiteName]
+  );
 
   const generalSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'general'), [suitesRes]);
   const targetedSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'targeted'), [suitesRes]);
@@ -419,6 +489,7 @@ export function BenchmarkTaskUploadPanel() {
     setStageError(null);
     setDraftError(null);
     setProposal(null);
+    setProposalTargetSuite(null);
     setLaunched(null);
     try {
       const r = await fetch('/api/cc/benchmarks/stage-task', {
@@ -474,10 +545,14 @@ export function BenchmarkTaskUploadPanel() {
     await stagePayload({ files });
   };
 
-  const requestQuickPreview = async (body: Record<string, unknown>) => {
+  const requestQuickPreview = async (
+    body: Record<string, unknown>,
+    targetSuiteMeta?: { destinationMode: SuiteDestinationMode; suiteName: string | null; taskCount: number } | null
+  ) => {
     setPreviewBusy(true);
     setDraftError(null);
     setProposal(null);
+    setProposalTargetSuite(null);
     setLaunched(null);
     try {
       const r = await fetch('/api/cc/draft/quick-preview', {
@@ -494,6 +569,7 @@ export function BenchmarkTaskUploadPanel() {
         return;
       }
       setProposal(raw);
+      setProposalTargetSuite(targetSuiteMeta ?? null);
     } catch (e) {
       setDraftError({ error: e instanceof Error ? e.message : String(e), nextAction: null });
     } finally {
@@ -503,36 +579,45 @@ export function BenchmarkTaskUploadPanel() {
 
   const handlePreviewUploadDraft = async () => {
     if (!staged) return;
+    if (effectiveSuiteName && hasValidProof && parsedMargin.value === null) return;
     const splitCsv = (raw: string) =>
       raw
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-    await requestQuickPreview({
-      kind: 'draft_benchmark_task',
-      changeId: changeId.trim() || defaultTaskChangeId('chg-task', taskSlug),
-      stagingId: staged.stagingId,
-      taskRepo: taskRepo.trim(),
-      taskSlug: taskSlug.trim(),
-      overwriteTask,
-      ...(effectiveProofId ? { proofId: effectiveProofId } : {}),
-      ...(effectiveSuiteName
-        ? {
-            suiteName: effectiveSuiteName,
-            workType: workType.trim() || 'general',
-            ...(hasValidProof ? { margin: Number(margin) || 0.1 } : {}),
-            ...(trimmedMarginRationale ? { marginRationale: trimmedMarginRationale } : {}),
-          }
-        : {}),
-      coversSkills: splitCsv(coversSkills),
-      coversMcpServers: splitCsv(coversMcps),
-      coversHarnesses: splitCsv(coversHarnesses),
-      note: note.trim(),
-    });
+    await requestQuickPreview(
+      {
+        kind: 'draft_benchmark_task',
+        changeId: changeId.trim() || defaultTaskChangeId('chg-task', taskSlug),
+        stagingId: staged.stagingId,
+        taskRepo: taskRepo.trim(),
+        taskSlug: taskSlug.trim(),
+        overwriteTask,
+        ...(effectiveProofId ? { proofId: effectiveProofId } : {}),
+        ...(effectiveSuiteName
+          ? {
+              suiteName: effectiveSuiteName,
+              workType: workType.trim() || 'general',
+              ...(hasValidProof && parsedMargin.value !== null ? { margin: parsedMargin.value } : {}),
+              ...(hasValidProof && trimmedMarginRationale ? { marginRationale: trimmedMarginRationale } : {}),
+            }
+          : {}),
+        coversSkills: splitCsv(coversSkills),
+        coversMcpServers: splitCsv(coversMcps),
+        coversHarnesses: splitCsv(coversHarnesses),
+        note: note.trim(),
+      },
+      {
+        destinationMode,
+        suiteName: effectiveSuiteName || null,
+        taskCount: 1,
+      }
+    );
   };
 
   const handlePreviewBatchDraft = async () => {
-    if (selectedBatchEntries.length < 2) return;
+    if (selectedBatchEntries.length < 2 || !batchPlacementReady) return;
+    if (effectiveSuiteName && parsedMargin.value === null) return;
     const splitCsv = (raw: string) =>
       raw
         .split(',')
@@ -556,8 +641,8 @@ export function BenchmarkTaskUploadPanel() {
           ? {
               suiteName: effectiveSuiteName,
               workType: rowWorkType,
-              ...(proofId ? { margin: Number(margin) || 0.1 } : {}),
-              ...(trimmedMarginRationale ? { marginRationale: trimmedMarginRationale } : {}),
+              ...(proofId && parsedMargin.value !== null ? { margin: parsedMargin.value } : {}),
+              ...(proofId && trimmedMarginRationale ? { marginRationale: trimmedMarginRationale } : {}),
             }
           : {}),
         coversSkills: sharedCoversSkills,
@@ -565,27 +650,32 @@ export function BenchmarkTaskUploadPanel() {
         coversHarnesses: sharedCoversHarnesses,
       };
     });
-    await requestQuickPreview({
-      kind: 'draft_benchmark_task',
-      changeId: defaultTaskChangeId('chg-batch', effectiveSuiteName || 'tasks'),
-      tasks: batchTasks,
-      note: note.trim() || `Batch adopt ${batchTasks.length} proven benchmark tasks`,
-    });
+    await requestQuickPreview(
+      {
+        kind: 'draft_benchmark_task',
+        changeId: defaultTaskChangeId('chg-batch', effectiveSuiteName || 'tasks'),
+        tasks: batchTasks,
+        note: note.trim() || `Batch adopt ${batchTasks.length} proven benchmark tasks`,
+      },
+      {
+        destinationMode,
+        suiteName: effectiveSuiteName || null,
+        taskCount: batchTasks.length,
+      }
+    );
   };
 
   const handleToggleTaskInSuite = async (task: CustomTaskEntry, suiteObj: BenchmarkSuiteSummary, enable: boolean) => {
-    const nextTasks = enable
-      ? [...suiteObj.tasks, task.taskRelPath]
-      : suiteObj.tasks.filter((tp) => tp !== task.taskRelPath);
     await requestQuickPreview({
       kind: 'edit_eval_suite',
       changeId: defaultTaskChangeId(
         enable ? 'chg-enable-task' : 'chg-disable-task',
         `${suiteObj.suiteName}-${task.taskSlug}`
       ),
-      payload: {
-        suite_name: suiteObj.suiteName,
-        suite: { tasks: nextTasks.map((p) => ({ path: p })) },
+      toggleTask: {
+        suiteName: suiteObj.suiteName,
+        taskRelPath: task.taskRelPath,
+        enable,
       },
       note: `${enable ? 'Enable' : 'Disable'} ${task.taskRelPath} in suite ${suiteObj.suiteName}`,
     });
@@ -638,10 +728,16 @@ export function BenchmarkTaskUploadPanel() {
         summary: null,
         error: null,
       };
+      setProofPollFailures(0);
+      setProofPollTick(0);
       setProveRun(startedRun);
       if ('stagingId' in payload && payload.stagingId) {
         const sid = payload.stagingId;
         setSessionProofsByStagingId((prev) => ({ ...prev, [sid]: startedRun }));
+        setInvalidatedProofByStagingId((prev) => {
+          const cur = prev[sid];
+          return cur ? { ...prev, [sid]: { ...cur, showBanner: false } } : prev;
+        });
       }
     } catch (e) {
       setProveError(e instanceof Error ? e.message : String(e));
@@ -670,6 +766,7 @@ export function BenchmarkTaskUploadPanel() {
       }
       setLaunched(raw);
       setProposal(null);
+      setProposalTargetSuite(null);
       setUploadDialogOpen(false);
     } catch (e) {
       setDraftError({ error: e instanceof Error ? e.message : String(e), nextAction: null });
@@ -768,6 +865,14 @@ export function BenchmarkTaskUploadPanel() {
           className="rounded-lg border border-primary/40 bg-primary/5 p-4 space-y-3"
           data-testid="task-draft-preview"
         >
+          {proposalTargetSuite && (
+            <div
+              data-testid="proposal-target-suite"
+              className="rounded-md border border-primary/40 bg-background px-3 py-2 text-base font-semibold text-foreground"
+            >
+              {formatDraftTargetSuiteHeading(proposalTargetSuite)}
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs font-semibold text-foreground">{proposal.summary}</div>
             <Badge variant="outline" className="font-mono text-[11px]">
@@ -792,7 +897,15 @@ export function BenchmarkTaskUploadPanel() {
             </ul>
           )}
           <div className="flex items-center justify-end gap-2">
-            <Button type="button" variant="outline" size="sm" onClick={() => setProposal(null)}>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setProposal(null);
+                setProposalTargetSuite(null);
+              }}
+            >
               <ArrowLeft className="size-3.5 mr-1" />
               Cancel
             </Button>
@@ -955,7 +1068,9 @@ export function BenchmarkTaskUploadPanel() {
                         disabled={
                           previewBusy ||
                           selectedBatchEntries.length < 2 ||
-                          Boolean(marginRationaleError) ||
+                          !batchPlacementReady ||
+                          Boolean(batchMarginError) ||
+                          (destinationMode !== 'standalone' && Boolean(marginRationaleError)) ||
                           (destinationMode === 'targeted' && !targetedSuiteName.trim())
                         }
                         onClick={() => void handlePreviewBatchDraft()}
@@ -965,6 +1080,181 @@ export function BenchmarkTaskUploadPanel() {
                     </div>
                   )}
                 </div>
+                {provenStagedEntries.length >= 2 && (
+                  <div
+                    data-testid="batch-shared-controls"
+                    className="rounded border border-border/70 bg-background p-2.5 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold text-foreground">
+                        Batch suite placement &amp; shared settings{' '}
+                        <span className="font-normal text-muted-foreground">(applies to every task in the batch)</span>
+                      </div>
+                      {!batchPlacementReady && (
+                        <span
+                          data-testid="batch-placement-required-hint"
+                          className="text-[11px] font-medium text-warning-foreground"
+                        >
+                          Choose a suite placement before previewing the batch.
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                      <div className="space-y-1">
+                        <label htmlFor="batch-placement-mode" className="text-[11px] font-medium text-foreground">
+                          Suite placement
+                        </label>
+                        <select
+                          id="batch-placement-mode"
+                          data-testid="batch-placement-mode"
+                          aria-label="Batch suite placement"
+                          value={batchPlacementChosen ? destinationMode : ''}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === 'general' || val === 'targeted' || val === 'standalone') {
+                              setDestinationMode(val);
+                              setBatchPlacementChosen(true);
+                            } else {
+                              setBatchPlacementChosen(false);
+                            }
+                          }}
+                          className="w-full rounded border border-border bg-background px-2 py-1 text-xs h-7"
+                        >
+                          <option value="">Choose suite placement…</option>
+                          <option value="general">
+                            Active default / general suite ({generalSuiteName.trim() || 'own-work'})
+                          </option>
+                          <option value="targeted">Separate opt-in targeted suite</option>
+                          <option value="standalone">Standalone task only (no suite)</option>
+                        </select>
+                      </div>
+                      {batchPlacementChosen && destinationMode === 'general' && (
+                        <div className="space-y-1">
+                          <label htmlFor="batch-general-suite-name" className="text-[11px] font-medium text-foreground">
+                            General suite name
+                          </label>
+                          <input
+                            id="batch-general-suite-name"
+                            data-testid="batch-general-suite-input"
+                            aria-label="Batch general suite name"
+                            type="text"
+                            value={generalSuiteName}
+                            onChange={(e) => setGeneralSuiteName(e.target.value)}
+                            placeholder="own-work"
+                            className="w-full rounded border border-border bg-background px-2 py-1 font-mono text-xs h-7"
+                          />
+                        </div>
+                      )}
+                      {batchPlacementChosen && destinationMode === 'targeted' && (
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="batch-targeted-suite-name"
+                            className="text-[11px] font-medium text-foreground"
+                          >
+                            Opt-in targeted suite name
+                          </label>
+                          <input
+                            id="batch-targeted-suite-name"
+                            data-testid="batch-targeted-suite-input"
+                            aria-label="Batch opt-in targeted suite name"
+                            type="text"
+                            value={targetedSuiteName}
+                            onChange={(e) => setTargetedSuiteName(e.target.value)}
+                            placeholder="e.g. sql-tool-checks"
+                            className="w-full rounded border border-border bg-background px-2 py-1 font-mono text-xs h-7"
+                          />
+                        </div>
+                      )}
+                      <div className="space-y-1">
+                        <label htmlFor="batch-shared-margin" className="text-[11px] font-medium text-foreground">
+                          Margin (0–1)
+                        </label>
+                        <input
+                          id="batch-shared-margin"
+                          data-testid="batch-shared-margin"
+                          aria-label="Batch margin"
+                          type="text"
+                          value={margin}
+                          onChange={(e) => setMargin(e.target.value)}
+                          disabled={batchPlacementChosen && destinationMode === 'standalone'}
+                          className="w-full rounded border border-border bg-background px-2 py-1 font-mono text-xs h-7 disabled:opacity-60"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                      <div className="space-y-1">
+                        <label htmlFor="batch-covers-skills" className="text-[11px] font-medium text-foreground">
+                          Covers skills (optional)
+                        </label>
+                        <input
+                          id="batch-covers-skills"
+                          data-testid="batch-shared-covers-skills"
+                          aria-label="Batch covers skills"
+                          type="text"
+                          value={coversSkills}
+                          onChange={(e) => setCoversSkills(e.target.value)}
+                          className="w-full rounded border border-border bg-background px-2 py-1 font-mono text-xs h-7"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor="batch-covers-mcps" className="text-[11px] font-medium text-foreground">
+                          Covers MCP servers (optional)
+                        </label>
+                        <input
+                          id="batch-covers-mcps"
+                          data-testid="batch-shared-covers-mcps"
+                          aria-label="Batch covers MCP servers"
+                          type="text"
+                          value={coversMcps}
+                          onChange={(e) => setCoversMcps(e.target.value)}
+                          className="w-full rounded border border-border bg-background px-2 py-1 font-mono text-xs h-7"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label htmlFor="batch-covers-harnesses" className="text-[11px] font-medium text-foreground">
+                          Covers harnesses (optional)
+                        </label>
+                        <input
+                          id="batch-covers-harnesses"
+                          data-testid="batch-shared-covers-harnesses"
+                          aria-label="Batch covers harnesses"
+                          type="text"
+                          value={coversHarnesses}
+                          onChange={(e) => setCoversHarnesses(e.target.value)}
+                          className="w-full rounded border border-border bg-background px-2 py-1 font-mono text-xs h-7"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+                {selectedBatchEntries.length > 0 && unselectedProvenIds.length > 0 && (
+                  <div
+                    data-testid="unselected-proven-notice"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded border border-warning/50 bg-warning/10 px-2.5 py-1.5 text-xs"
+                  >
+                    <span className="font-medium text-foreground">
+                      {unselectedProvenIds.length} proven not selected
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid="add-unselected-proven-btn"
+                      onClick={() =>
+                        setSelectedBatchIds((prev) => {
+                          const merged = [...prev];
+                          for (const id of unselectedProvenIds) {
+                            if (merged.length >= MAX_BATCH_IMPORT_TASKS) break;
+                            if (!merged.includes(id)) merged.push(id);
+                          }
+                          return merged;
+                        })
+                      }
+                    >
+                      Add
+                    </Button>
+                  </div>
+                )}
                 <div className="space-y-1.5">
                   {displayedStagedEntries.map((item) => {
                     const entry = item.entry;
@@ -973,11 +1263,18 @@ export function BenchmarkTaskUploadPanel() {
                     const sProof = proveRun?.stagingId === sid ? proveRun : (sessionProofsByStagingId[sid] ?? null);
                     const srvProof = recentProofRuns.find((r) => r.stagingId === sid) ?? null;
                     const passingProofId = item.passingProofId;
+                    const savedManualProof = (manualProofIdByStagingId[sid] ?? '').trim();
+                    const isManualProof = Boolean(
+                      savedManualProof &&
+                        BENCHMARK_SAFE_ID_RE.test(savedManualProof) &&
+                        passingProofId === savedManualProof
+                    );
                     const displayProofId = passingProofId ?? sProof?.proofId ?? srvProof?.proofId ?? null;
                     const checkedForBatch = selectedBatchIds.includes(sid) && item.canSelectForBatch;
                     const rowWorkTypeValue = batchWorkTypeByStagingId[sid] ?? (workType.trim() || 'general');
                     const workTypeOptions = buildWorkTypeOptions({
                       sharedWorkType: workType.trim() || 'general',
+                      suiteWorkTypes: targetSuiteWorkTypes,
                       currentRowWorkType: batchWorkTypeByStagingId[sid],
                     });
                     const isCustomRowWorkType = Boolean(customBatchWorkTypeIds[sid]);
@@ -1033,7 +1330,12 @@ export function BenchmarkTaskUploadPanel() {
                           <code className="font-mono font-medium text-foreground">{entry.taskSlug}</code>
                           <span className="font-mono text-[11px] text-muted-foreground">{sid}</span>
                           {displayProofId && (
-                            <span className="font-mono text-[11px] text-muted-foreground">proof: {displayProofId}</span>
+                            <span
+                              data-testid={`staged-row-proof-${sid}`}
+                              className="font-mono text-[11px] text-muted-foreground"
+                            >
+                              {isManualProof ? `proof: manual ${savedManualProof}` : `proof: ${displayProofId}`}
+                            </span>
                           )}
                           <StatusBadge tone={statusTone}>{statusLabel}</StatusBadge>
                           {item.hiddenDuplicateCount > 0 && (
@@ -1104,6 +1406,7 @@ export function BenchmarkTaskUploadPanel() {
                               setManualProofId(manualProofIdByStagingId[sid] ?? '');
                               setDraftError(null);
                               setProposal(null);
+                              setProposalTargetSuite(null);
                             }}
                           >
                             Select
@@ -1146,232 +1449,273 @@ export function BenchmarkTaskUploadPanel() {
                   </Badge>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  <div className="space-y-1">
-                    <label htmlFor="byob-task-repo" className="text-xs font-medium text-foreground">
-                      Task repo folder
-                    </label>
-                    <input
-                      id="byob-task-repo"
-                      type="text"
-                      value={taskRepo}
-                      onChange={(e) => setTaskRepo(e.target.value)}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                    />
+                <div
+                  data-testid="staged-per-task-fields"
+                  className="space-y-3 rounded-md border border-border/70 bg-background/70 p-3"
+                >
+                  <div className="text-xs font-semibold text-foreground">
+                    This task only{' '}
+                    <span className="font-normal text-muted-foreground">
+                      (applies only to {staged.suggestedSlug}; work type is set per row for batches)
+                    </span>
                   </div>
-                  <div className="space-y-1">
-                    <label htmlFor="byob-task-slug" className="text-xs font-medium text-foreground">
-                      Task slug
-                    </label>
-                    <input
-                      id="byob-task-slug"
-                      type="text"
-                      value={taskSlug}
-                      onChange={(e) => setTaskSlug(e.target.value)}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label htmlFor="byob-change-id" className="text-xs font-medium text-foreground">
-                      Change ID
-                    </label>
-                    <input
-                      id="byob-change-id"
-                      type="text"
-                      value={changeId}
-                      onChange={(e) => setChangeId(e.target.value)}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                    />
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div className="space-y-1">
+                      <label htmlFor="byob-task-repo" className="text-xs font-medium text-foreground">
+                        Task repo folder
+                      </label>
+                      <input
+                        id="byob-task-repo"
+                        type="text"
+                        value={taskRepo}
+                        onChange={(e) => setTaskRepo(e.target.value)}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="byob-task-slug" className="text-xs font-medium text-foreground">
+                        Task slug
+                      </label>
+                      <input
+                        id="byob-task-slug"
+                        type="text"
+                        value={taskSlug}
+                        onChange={(e) => setTaskSlug(e.target.value)}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="byob-change-id" className="text-xs font-medium text-foreground">
+                        Change ID
+                      </label>
+                      <input
+                        id="byob-change-id"
+                        type="text"
+                        value={changeId}
+                        onChange={(e) => setChangeId(e.target.value)}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                      />
+                    </div>
                   </div>
                 </div>
 
-                {/* Suite destination choice: holistic general default vs separate opt-in targeted */}
-                <fieldset className="space-y-2 rounded-md border border-border/80 bg-background p-3">
-                  <legend className="px-1 text-xs font-semibold text-foreground">Suite placement</legend>
-                  <div className="space-y-2 text-xs">
-                    <label className="flex items-start gap-2 cursor-pointer">
-                      <input
-                        type="radio"
-                        name="suite-destination"
-                        checked={destinationMode === 'general'}
-                        onChange={() => setDestinationMode('general')}
-                        className="mt-0.5"
-                      />
-                      <span>
-                        <strong>Active default / general suite</strong> — holistic benchmark applicable to the harness
-                        as a whole.
-                      </span>
-                    </label>
-                    {destinationMode === 'general' && (
-                      <div className="pl-6 max-w-sm">
-                        <input
-                          type="text"
-                          aria-label="General suite name"
-                          value={generalSuiteName}
-                          onChange={(e) => setGeneralSuiteName(e.target.value)}
-                          placeholder="own-work"
-                          className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                        />
-                      </div>
-                    )}
-
-                    <label className="flex items-start gap-2 cursor-pointer">
-                      <input
-                        type="radio"
-                        name="suite-destination"
-                        checked={destinationMode === 'targeted'}
-                        onChange={() => setDestinationMode('targeted')}
-                        className="mt-0.5"
-                      />
-                      <span>
-                        <strong>Separate opt-in targeted suite</strong> — use ONLY when this benchmark specifically
-                        tests a particular tool, skill, or MCP server (keeps it separate from holistic default evals and
-                        easy to turn off).
-                      </span>
-                    </label>
-                    {destinationMode === 'targeted' && (
-                      <div className="pl-6 max-w-sm">
-                        <input
-                          type="text"
-                          aria-label="Opt-in targeted suite name"
-                          value={targetedSuiteName}
-                          onChange={(e) => setTargetedSuiteName(e.target.value)}
-                          placeholder="e.g. sql-tool-checks"
-                          className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                        />
-                      </div>
-                    )}
-
-                    <label className="flex items-start gap-2 cursor-pointer">
-                      <input
-                        type="radio"
-                        name="suite-destination"
-                        checked={destinationMode === 'standalone'}
-                        onChange={() => setDestinationMode('standalone')}
-                        className="mt-0.5"
-                      />
-                      <span>
-                        <strong>Standalone task only</strong> — import task files without attaching to a suite yet.
-                      </span>
-                    </label>
+                {/* Shared across batch: suite placement, margin, covers, note */}
+                <div
+                  data-testid="staged-shared-fields"
+                  className="space-y-3 rounded-md border border-border/70 bg-background/70 p-3"
+                >
+                  <div className="text-xs font-semibold text-foreground">
+                    Shared settings{' '}
+                    <span className="font-normal text-muted-foreground">
+                      (applies to every task in the batch: suite, margin, covers, note)
+                    </span>
                   </div>
-                </fieldset>
-
-                {targetsActiveDefaultSuite && (
-                  <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="active-suite-baseline-warning">
-                    <AlertTriangle className="size-4 text-warning-foreground" />
-                    <AlertTitle className="text-xs font-semibold">
-                      Active default suite baseline notice ({suitesRes?.activeEvalSuite})
-                    </AlertTitle>
-                    <AlertDescription className="text-[11px] leading-relaxed">
-                      {overwriteTask ? (
-                        <>
-                          Replacing this task changes its checksum: prior rolling baselines stop matching it (listed as{' '}
-                          <code>checksum changed</code> and excluded from the delta; fewer than 2 shared tasks reads{' '}
-                          <code>Incomplete</code>), and older named <code>--baseline-run-ids</code> will no longer match{' '}
-                          <code>suite_digest</code>.
-                        </>
-                      ) : (
-                        <>
-                          This new task has no baseline on its first gated runs (listed as <code>added</code> and
-                          excluded from the delta; fewer than 2 shared tasks reads <code>Incomplete</code>), and older
-                          named <code>--baseline-run-ids</code> will no longer match the updated{' '}
-                          <code>suite_digest</code>. 2-arm Measure runs compare cleanly on the updated suite.
-                        </>
+                  <fieldset className="space-y-2 rounded-md border border-border/80 bg-background p-3">
+                    <legend className="px-1 text-xs font-semibold text-foreground">Suite placement</legend>
+                    <div className="space-y-2 text-xs">
+                      <label className="flex items-start gap-2 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="suite-destination"
+                          checked={destinationMode === 'general'}
+                          onChange={() => {
+                            setDestinationMode('general');
+                            setBatchPlacementChosen(true);
+                          }}
+                          className="mt-0.5"
+                        />
+                        <span>
+                          <strong>Active default / general suite</strong> — holistic benchmark applicable to the harness
+                          as a whole.
+                        </span>
+                      </label>
+                      {destinationMode === 'general' && (
+                        <div className="pl-6 max-w-sm">
+                          <input
+                            type="text"
+                            aria-label="General suite name"
+                            value={generalSuiteName}
+                            onChange={(e) => {
+                              setGeneralSuiteName(e.target.value);
+                              setBatchPlacementChosen(true);
+                            }}
+                            placeholder="own-work"
+                            className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                          />
+                        </div>
                       )}
-                    </AlertDescription>
-                  </Alert>
-                )}
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  <div className="space-y-1">
-                    <label htmlFor="byob-work-type" className="text-xs font-medium text-foreground">
-                      Work type
-                    </label>
-                    <input
-                      id="byob-work-type"
-                      type="text"
-                      value={workType}
-                      onChange={(e) => setWorkType(e.target.value)}
-                      disabled={destinationMode === 'standalone'}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label htmlFor="byob-margin" className="text-xs font-medium text-foreground">
-                      Margin (0–1)
-                    </label>
-                    <input
-                      id="byob-margin"
-                      type="text"
-                      value={margin}
-                      onChange={(e) => setMargin(e.target.value)}
-                      disabled={destinationMode === 'standalone' || !hasValidProof}
-                      aria-describedby={!hasValidProof ? 'byob-margin-unproven-hint' : undefined}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8 disabled:opacity-60 disabled:cursor-not-allowed"
-                    />
-                    {!hasValidProof && (
-                      <p
-                        id="byob-margin-unproven-hint"
-                        data-testid="byob-margin-unproven-hint"
-                        className="text-[11px] text-muted-foreground leading-snug"
-                      >
-                        Unproven tasks join a suite as non-gating diagnostics; prove the task to set a gating margin. Or
-                        paste a passing Proof ID under Advanced below.
-                      </p>
-                    )}
-                  </div>
-                  <div className="space-y-1">
-                    <label htmlFor="byob-note" className="text-xs font-medium text-foreground">
-                      Change note (optional)
-                    </label>
-                    <input
-                      id="byob-note"
-                      type="text"
-                      value={note}
-                      onChange={(e) => setNote(e.target.value)}
-                      placeholder="Why this benchmark is added"
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8"
-                    />
-                  </div>
-                </div>
+                      <label className="flex items-start gap-2 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="suite-destination"
+                          checked={destinationMode === 'targeted'}
+                          onChange={() => {
+                            setDestinationMode('targeted');
+                            setBatchPlacementChosen(true);
+                          }}
+                          className="mt-0.5"
+                        />
+                        <span>
+                          <strong>Separate opt-in targeted suite</strong> — use ONLY when this benchmark specifically
+                          tests a particular tool, skill, or MCP server (keeps it separate from holistic default evals
+                          and easy to turn off).
+                        </span>
+                      </label>
+                      {destinationMode === 'targeted' && (
+                        <div className="pl-6 max-w-sm">
+                          <input
+                            type="text"
+                            aria-label="Opt-in targeted suite name"
+                            value={targetedSuiteName}
+                            onChange={(e) => {
+                              setTargetedSuiteName(e.target.value);
+                              setBatchPlacementChosen(true);
+                            }}
+                            placeholder="e.g. sql-tool-checks"
+                            className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                          />
+                        </div>
+                      )}
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  <div className="space-y-1">
-                    <label htmlFor="byob-covers-skills" className="text-xs font-medium text-foreground">
-                      Covers skills (comma-separated, optional)
-                    </label>
-                    <input
-                      id="byob-covers-skills"
-                      type="text"
-                      value={coversSkills}
-                      onChange={(e) => setCoversSkills(e.target.value)}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                    />
+                      <label className="flex items-start gap-2 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="suite-destination"
+                          checked={destinationMode === 'standalone'}
+                          onChange={() => {
+                            setDestinationMode('standalone');
+                            setBatchPlacementChosen(true);
+                          }}
+                          className="mt-0.5"
+                        />
+                        <span>
+                          <strong>Standalone task only</strong> — import task files without attaching to a suite yet.
+                        </span>
+                      </label>
+                    </div>
+                  </fieldset>
+
+                  {targetsActiveDefaultSuite && (
+                    <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="active-suite-baseline-warning">
+                      <AlertTriangle className="size-4 text-warning-foreground" />
+                      <AlertTitle className="text-xs font-semibold">
+                        Active default suite baseline notice ({suitesRes?.activeEvalSuite})
+                      </AlertTitle>
+                      <AlertDescription className="text-[11px] leading-relaxed">
+                        {overwriteTask ? (
+                          <>
+                            Replacing this task changes its checksum: prior rolling baselines stop matching it (listed
+                            as <code>checksum changed</code> and excluded from the delta; fewer than 2 shared tasks
+                            reads <code>Incomplete</code>), and older named <code>--baseline-run-ids</code> will no
+                            longer match <code>suite_digest</code>.
+                          </>
+                        ) : (
+                          <>
+                            This new task has no baseline on its first gated runs (listed as <code>added</code> and
+                            excluded from the delta; fewer than 2 shared tasks reads <code>Incomplete</code>), and older
+                            named <code>--baseline-run-ids</code> will no longer match the updated{' '}
+                            <code>suite_digest</code>. 2-arm Measure runs compare cleanly on the updated suite.
+                          </>
+                        )}
+                      </AlertDescription>
+                    </Alert>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div className="space-y-1">
+                      <label htmlFor="byob-work-type" className="text-xs font-medium text-foreground">
+                        Work type (default; per row in batch)
+                      </label>
+                      <input
+                        id="byob-work-type"
+                        type="text"
+                        value={workType}
+                        onChange={(e) => setWorkType(e.target.value)}
+                        disabled={destinationMode === 'standalone'}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="byob-margin" className="text-xs font-medium text-foreground">
+                        Margin (0–1)
+                      </label>
+                      <input
+                        id="byob-margin"
+                        type="text"
+                        value={margin}
+                        onChange={(e) => setMargin(e.target.value)}
+                        disabled={destinationMode === 'standalone' || !hasValidProof}
+                        aria-describedby={!hasValidProof ? 'byob-margin-unproven-hint' : undefined}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8 disabled:opacity-60 disabled:cursor-not-allowed"
+                      />
+                      {!hasValidProof ? (
+                        <p
+                          id="byob-margin-unproven-hint"
+                          data-testid="byob-margin-unproven-hint"
+                          className="text-[11px] text-muted-foreground leading-snug"
+                        >
+                          Unproven tasks join a suite as non-gating diagnostics; prove the task to set a gating margin.
+                          Or paste a passing Proof ID under Advanced below.
+                        </p>
+                      ) : singleMarginError ? (
+                        <p data-testid="byob-margin-error" className="text-[11px] text-destructive leading-snug">
+                          {singleMarginError}
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="byob-note" className="text-xs font-medium text-foreground">
+                        Change note (optional)
+                      </label>
+                      <input
+                        id="byob-note"
+                        type="text"
+                        value={note}
+                        onChange={(e) => setNote(e.target.value)}
+                        placeholder="Why this benchmark is added"
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8"
+                      />
+                    </div>
                   </div>
-                  <div className="space-y-1">
-                    <label htmlFor="byob-covers-mcps" className="text-xs font-medium text-foreground">
-                      Covers MCP servers (optional)
-                    </label>
-                    <input
-                      id="byob-covers-mcps"
-                      type="text"
-                      value={coversMcps}
-                      onChange={(e) => setCoversMcps(e.target.value)}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label htmlFor="byob-covers-harnesses" className="text-xs font-medium text-foreground">
-                      Covers harnesses (optional)
-                    </label>
-                    <input
-                      id="byob-covers-harnesses"
-                      type="text"
-                      value={coversHarnesses}
-                      onChange={(e) => setCoversHarnesses(e.target.value)}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
-                    />
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div className="space-y-1">
+                      <label htmlFor="byob-covers-skills" className="text-xs font-medium text-foreground">
+                        Covers skills (comma-separated, optional)
+                      </label>
+                      <input
+                        id="byob-covers-skills"
+                        type="text"
+                        value={coversSkills}
+                        onChange={(e) => setCoversSkills(e.target.value)}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="byob-covers-mcps" className="text-xs font-medium text-foreground">
+                        Covers MCP servers (optional)
+                      </label>
+                      <input
+                        id="byob-covers-mcps"
+                        type="text"
+                        value={coversMcps}
+                        onChange={(e) => setCoversMcps(e.target.value)}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor="byob-covers-harnesses" className="text-xs font-medium text-foreground">
+                        Covers harnesses (optional)
+                      </label>
+                      <input
+                        id="byob-covers-harnesses"
+                        type="text"
+                        value={coversHarnesses}
+                        onChange={(e) => setCoversHarnesses(e.target.value)}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -1388,7 +1732,7 @@ export function BenchmarkTaskUploadPanel() {
                   <div className="mt-2.5 space-y-3">
                     <div className="space-y-1.5">
                       <label htmlFor="byob-proof-id" className="text-xs font-medium text-foreground block">
-                        Proof ID
+                        Proof ID (this task only)
                       </label>
                       <input
                         id="byob-proof-id"
@@ -1421,7 +1765,7 @@ export function BenchmarkTaskUploadPanel() {
 
                     <div className="space-y-1.5">
                       <label htmlFor="byob-margin-rationale" className="text-xs font-medium text-foreground block">
-                        Margin rationale (optional, &lt;= {MAX_MARGIN_RATIONALE_CHARS} chars)
+                        Margin rationale (shared across batch, optional, &lt;= {MAX_MARGIN_RATIONALE_CHARS} chars)
                       </label>
                       <input
                         id="byob-margin-rationale"
@@ -1430,11 +1774,11 @@ export function BenchmarkTaskUploadPanel() {
                         maxLength={MAX_MARGIN_RATIONALE_CHARS}
                         value={marginRationale}
                         onChange={(e) => setMarginRationale(e.target.value)}
-                        disabled={destinationMode === 'standalone'}
+                        disabled={!canEditMarginRationale}
                         placeholder="Why this regression tolerance fits this suite"
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8 disabled:opacity-60"
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8 disabled:opacity-60 disabled:cursor-not-allowed"
                       />
-                      {marginRationaleError && (
+                      {canEditMarginRationale && marginRationaleError && (
                         <p data-testid="byob-margin-rationale-error" className="text-[11px] text-destructive">
                           {marginRationaleError}
                         </p>
@@ -1442,6 +1786,69 @@ export function BenchmarkTaskUploadPanel() {
                     </div>
                   </div>
                 </details>
+
+                {invalidatedProofByStagingId[staged.stagingId]?.showBanner && (
+                  <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="proof-invalidated-banner">
+                    <AlertTriangle className="size-4 text-warning-foreground" />
+                    <AlertTitle className="text-xs font-semibold">Prior proof invalidated by edit</AlertTitle>
+                    <AlertDescription className="text-[11px] leading-relaxed">
+                      Task files were modified after staging — run <strong>Prove</strong> again before setting a gating
+                      margin.
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+                <TaskAdvancedEditor
+                  staged={staged}
+                  onTaskEdited={(updated, proofInvalidated) => {
+                    setStaged(updated);
+                    setRecentStaged((prev) =>
+                      prev.map((item) =>
+                        item.staged.stagingId === updated.stagingId ? { ...item, staged: updated } : item
+                      )
+                    );
+                    setVolumeStaged((prev) =>
+                      prev.map((item) =>
+                        item.stagingId === updated.stagingId
+                          ? {
+                              ...item,
+                              taskChecksum: updated.taskChecksum,
+                              fileCount: updated.files.length,
+                              totalBytes: updated.totalBytes,
+                              hasMetricsJson: updated.hasMetricsJson,
+                              usesFromSessionTemplate: updated.usesFromSessionTemplate,
+                            }
+                          : item
+                      )
+                    );
+                    if (proofInvalidated) {
+                      const sid = updated.stagingId;
+                      const priorServerRunIds = recentProofRuns.filter((r) => r.stagingId === sid).map((r) => r.run);
+                      setInvalidatedProofByStagingId((prev) => ({
+                        ...prev,
+                        [sid]: {
+                          at: Date.now(),
+                          runIds: Array.from(new Set([...(prev[sid]?.runIds ?? []), ...priorServerRunIds])),
+                          showBanner: true,
+                        },
+                      }));
+                      setProposal(null);
+                      setManualProofId('');
+                      setManualProofIdByStagingId((prev) => {
+                        const next = { ...prev };
+                        delete next[sid];
+                        return next;
+                      });
+                      setSelectedBatchIds((prev) => prev.filter((id) => id !== sid));
+                      setSessionProofsByStagingId((prev) => {
+                        const next = { ...prev };
+                        delete next[sid];
+                        return next;
+                      });
+                      setProveRun((prev) => (prev && prev.stagingId === sid ? null : prev));
+                    }
+                  }}
+                />
 
                 <label className="flex items-center gap-2 text-xs cursor-pointer">
                   <input type="checkbox" checked={overwriteTask} onChange={(e) => setOverwriteTask(e.target.checked)} />
@@ -1478,7 +1885,8 @@ export function BenchmarkTaskUploadPanel() {
                       !taskSlug.trim() ||
                       (destinationMode === 'targeted' && !targetedSuiteName.trim()) ||
                       Boolean(proofIdError) ||
-                      Boolean(marginRationaleError)
+                      Boolean(singleMarginError) ||
+                      Boolean(singleMarginRationaleError)
                     }
                     onClick={() => void handlePreviewUploadDraft()}
                   >
@@ -1490,18 +1898,52 @@ export function BenchmarkTaskUploadPanel() {
 
             {uploadDialogOpen && renderRecentProofRuns(true)}
             {uploadDialogOpen && proveError && <Failed title="Prove refused" error={proveError} />}
-            {uploadDialogOpen && proveRun && (
-              <div
-                data-testid="prove-uploaded-dialog-status"
-                className="rounded-lg border border-border bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
-              >
-                <div className="font-medium text-foreground">
-                  Started proof run <code className="font-mono">{proveRun.runId}</code> ({proveRun.proofId}) via{' '}
-                  <code>cap-benchmark-generate</code> (<code>mode=prove_uploaded</code>)
-                </div>
-                {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
-              </div>
-            )}
+            {uploadDialogOpen &&
+              proveRun &&
+              (() => {
+                const status = describeProofRunStatus(proveRun);
+                return (
+                  <div
+                    data-testid="prove-uploaded-dialog-status"
+                    className="rounded-lg border border-border bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-medium text-foreground">
+                        Started proof run <code className="font-mono">{proveRun.runId}</code> ({proveRun.proofId}) via{' '}
+                        <code>cap-benchmark-generate</code> (<code>mode=prove_uploaded</code>)
+                      </div>
+                      <StatusBadge tone={status.tone} busy={status.busy}>
+                        {status.label}
+                      </StatusBadge>
+                    </div>
+                    {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
+                    {status.busy && (
+                      <RunningNote heading="Proving uploaded task..." data-testid="proof-dialog-running-note">
+                        This proof job is running in the background. Status updates here automatically while open.
+                      </RunningNote>
+                    )}
+                    {status.detail && (
+                      <div
+                        data-testid="proof-dialog-summary-detail"
+                        className={status.tone === 'bad' ? 'text-destructive' : 'text-muted-foreground'}
+                      >
+                        {status.detail}
+                      </div>
+                    )}
+                    {proofPollFailures > 0 && (
+                      <div data-testid="proof-dialog-poll-warning" className="text-warning-foreground">
+                        {proofPollFailures >= MAX_PROOF_POLL_RETRIES
+                          ? 'Could not refresh proof status after repeated errors; click Refresh or open the Databricks Job run.'
+                          : 'Temporary status refresh error (retrying…)'}
+                      </div>
+                    )}
+                    {proveRun.summary && (
+                      <ProofLogSummary summary={proveRun.summary} jobRunUrl={proveRun.url} showJobLink={false} />
+                    )}
+                    {proveRun.error && <div className="text-destructive">{proveRun.error}</div>}
+                  </div>
+                );
+              })()}
             {uploadDialogOpen && renderProposalStatus()}
           </div>
         </DialogContent>
@@ -1581,54 +2023,90 @@ export function BenchmarkTaskUploadPanel() {
         }
       >
         <div className="space-y-4">
+          {!uploadDialogOpen && displayedStagedEntries.length > 0 && (
+            <div
+              data-testid="page-staged-uploads-summary"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/80 bg-muted/20 px-3 py-2 text-xs"
+            >
+              <div className="flex flex-wrap items-center gap-2 text-foreground">
+                <UploadCloud className="size-3.5 text-primary shrink-0" aria-hidden="true" />
+                <span className="font-medium">
+                  {displayedStagedEntries.length} staged {displayedStagedEntries.length === 1 ? 'upload' : 'uploads'} (
+                  {provenStagedEntries.length} proven)
+                </span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="open-staged-uploads-btn"
+                onClick={() => setUploadDialogOpen(true)}
+              >
+                → Open
+              </Button>
+            </div>
+          )}
+          {!uploadDialogOpen && stagedError && (
+            <div className="space-y-1" data-testid="page-staged-list-error">
+              <Failed error={stagedError.error} />
+              {stagedError.nextAction && <div className="text-xs text-muted-foreground">{stagedError.nextAction}</div>}
+            </div>
+          )}
           {!uploadDialogOpen && renderProposalStatus()}
           {!uploadDialogOpen && renderRecentProofRuns(false)}
           {proveError && <Failed title="Prove refused" error={proveError} />}
-          {proveRun && (
-            <div
-              data-testid="prove-uploaded-status"
-              className="rounded-lg border border-border bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-medium text-foreground">
-                  Uploaded task proof: <code className="font-mono">{proveRun.taskSlug}</code>{' '}
-                  <span className="font-mono text-muted-foreground">({proveRun.proofId})</span>
-                </div>
-                <StatusBadge
-                  tone={
-                    proveRun.summary?.proofPassed
-                      ? 'good'
-                      : proveRun.error || (proveRun.result && proveRun.result !== 'SUCCESS')
-                        ? 'bad'
-                        : ACTIVE_PROOF_STATES.has(proveRun.state)
-                          ? 'info'
-                          : 'neutral'
-                  }
-                  busy={!proveRun.error && ACTIVE_PROOF_STATES.has(proveRun.state)}
+          {proveRun &&
+            (() => {
+              const status = describeProofRunStatus(proveRun);
+              return (
+                <div
+                  data-testid="prove-uploaded-status"
+                  className="rounded-lg border border-border bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
                 >
-                  {proveRun.summary?.proofPassed
-                    ? 'Proof passed'
-                    : proveRun.result
-                      ? `${proveRun.state} (${proveRun.result})`
-                      : proveRun.state}
-                </StatusBadge>
-              </div>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
-                <span>
-                  Job <code>cap-benchmark-generate</code> (<code>mode=prove_uploaded</code>), run{' '}
-                  <code className="font-mono text-foreground">{proveRun.runId}</code>
-                </span>
-                {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
-              </div>
-              {!proveRun.error && ACTIVE_PROOF_STATES.has(proveRun.state) && (
-                <RunningNote heading="Proving uploaded task..." data-testid="proof-run-running-note">
-                  This proof job is running in the background. You can leave this page; the status updates here while
-                  open.
-                </RunningNote>
-              )}
-              {proveRun.error && <div className="text-destructive">{proveRun.error}</div>}
-            </div>
-          )}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-medium text-foreground">
+                      Uploaded task proof: <code className="font-mono">{proveRun.taskSlug}</code>{' '}
+                      <span className="font-mono text-muted-foreground">({proveRun.proofId})</span>
+                    </div>
+                    <StatusBadge tone={status.tone} busy={status.busy}>
+                      {status.label}
+                    </StatusBadge>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+                    <span>
+                      Job <code>cap-benchmark-generate</code> (<code>mode=prove_uploaded</code>), run{' '}
+                      <code className="font-mono text-foreground">{proveRun.runId}</code>
+                    </span>
+                    {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
+                  </div>
+                  {status.busy && (
+                    <RunningNote heading="Proving uploaded task..." data-testid="proof-run-running-note">
+                      This proof job is running in the background. You can leave this page; the status updates here
+                      while open.
+                    </RunningNote>
+                  )}
+                  {status.detail && (
+                    <div
+                      data-testid="proof-run-summary-detail"
+                      className={status.tone === 'bad' ? 'text-destructive' : 'text-muted-foreground'}
+                    >
+                      {status.detail}
+                    </div>
+                  )}
+                  {proofPollFailures > 0 && (
+                    <div data-testid="proof-run-poll-warning" className="text-warning-foreground">
+                      {proofPollFailures >= MAX_PROOF_POLL_RETRIES
+                        ? 'Could not refresh proof status after repeated errors; click Refresh or open the Databricks Job run.'
+                        : 'Temporary status refresh error (retrying…)'}
+                    </div>
+                  )}
+                  {proveRun.summary && (
+                    <ProofLogSummary summary={proveRun.summary} jobRunUrl={proveRun.url} showJobLink={false} />
+                  )}
+                  {proveRun.error && <div className="text-destructive">{proveRun.error}</div>}
+                </div>
+              );
+            })()}
           {suitesLoading ? (
             <Loading rows={3} />
           ) : suitesError ? (
@@ -1697,6 +2175,16 @@ export function BenchmarkTaskUploadPanel() {
                   ))}
                 </div>
               </div>
+
+              {suitesRes.suites.some((s) => s.metricLock?.locked) && (
+                <div className="space-y-2" data-testid="suite-metric-lock-list">
+                  {suitesRes.suites
+                    .filter((s) => s.metricLock?.locked)
+                    .map((s) => (
+                      <SuiteMetricLockBanner key={s.suitePath} suiteName={s.suiteName} metricLock={s.metricLock!} />
+                    ))}
+                </div>
+              )}
 
               {/* Installed custom tasks table */}
               {suitesRes.customTasks.length === 0 ? (

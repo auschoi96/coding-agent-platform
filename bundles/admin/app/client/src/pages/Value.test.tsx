@@ -3533,4 +3533,40 @@ describe('ValuePage', () => {
     expect(fallbackMetrics).toContain('The change is from the previous seeded run of this group.');
     expect(fallbackMetrics).not.toContain('baseline runs');
   });
+
+  it('Kit §9.1: Home uses KitStatStrip with 4 KitStat items and renders zero tables', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        {
+          kind: 'summary',
+          component: 'all',
+          active_devs_7d: '4',
+          requests_7d: '250',
+          cost_per_active_dev_day: '18.50',
+          unpriced_cost_rows_7d: '0',
+          priced_dev_days_7d: '4',
+          active_dev_days_7d: '4',
+        },
+      ])
+    );
+    queryState.set('service_usage_7d', ok([{ service_name: 'coding_default', requests: '250', list_cost: '74.00' }]));
+    queryState.set('gateway_24h', ok([{ requests: '250', succeeded: '249' }]));
+    queryState.set('sessions_7d', ok([{ session_date: '2026-12-03', requester_type: 'USER', sessions: '9' }]));
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('data-testid="home-adoption-strip"');
+    expect(html).toContain('data-testid="home-stat-active-devs"');
+    expect(html).toContain('data-testid="home-stat-sessions"');
+    expect(html).toContain('data-testid="home-stat-spend-per-dev-day"');
+    expect(html).toContain('data-testid="home-stat-gateway-success"');
+    // Zero <table> elements anywhere on Home (/)
+    expect(html).not.toMatch(/<table\b/i);
+  });
 });

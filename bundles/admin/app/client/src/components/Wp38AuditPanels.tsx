@@ -1,6 +1,16 @@
 import { AlertTriangle } from 'lucide-react';
-import { StatusBadge } from '@/components/ui';
-import { parseReviewProvenance, resolveBaselineIncomplete, resolveIntegrityReviewIncomplete } from '@/lib/wp38-display';
+import { ExternalLink, StatusBadge } from '@/components/ui';
+import { ago, utc } from '@/lib/format';
+import {
+  formatIntegrityFlagRules,
+  INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE,
+  isIntegrityFlagAnswered,
+  parseReviewProvenance,
+  resolveBaselineIncomplete,
+  resolveIntegrityReviewIncomplete,
+  type IntegrityRunFlagRow,
+  type IntegrityRunFlagsState,
+} from '@/lib/wp38-display';
 
 /**
  * §1.1: Renders the amber badge distinguishing `expired_integrity_review`
@@ -24,28 +34,40 @@ export function IntegrityReviewIncompleteBadge({
 }
 
 /**
- * §1.1: Renders the amber callout subtitle for `expired_integrity_review` Incomplete runs,
- * with distinct title "Why this is Incomplete" (never duplicating the chip text).
+ * §1.1: Renders the amber callout subtitle for `expired_integrity_review` and `awaiting_integrity_review`
+ * Incomplete runs, with distinct title "Why this is Incomplete" (never duplicating the chip text)
+ * and an optional link to the eval experiment's review queues.
  */
 export function IntegrityReviewIncompleteCallout({
   cardIncompleteKinds,
   rung,
+  reviewQueuesHref,
 }: {
   cardIncompleteKinds: string | null | undefined;
   rung?: string | null;
+  reviewQueuesHref?: string | null;
 }) {
   const resolved = resolveIntegrityReviewIncomplete(cardIncompleteKinds, rung);
   if (!resolved || !resolved.subtitle) return null;
+  const testId =
+    resolved.kind === 'expired_integrity_review'
+      ? 'integrity-review-expired-callout'
+      : 'integrity-review-awaiting-callout';
   return (
     <div
       role="status"
-      data-testid="integrity-review-expired-callout"
+      data-testid={testId}
       className="flex items-start gap-2 rounded-md border border-warning/45 bg-warning-subtle/60 px-3 py-2 text-xs text-warning-foreground"
     >
       <AlertTriangle className="size-3.5 shrink-0 mt-0.5" aria-hidden="true" />
       <div className="space-y-0.5 leading-relaxed">
         {resolved.calloutTitle && <div className="font-semibold text-foreground">{resolved.calloutTitle}</div>}
         <div>{resolved.subtitle}</div>
+        {reviewQueuesHref && (
+          <div className="pt-0.5">
+            <ExternalLink href={reviewQueuesHref}>Open eval experiment (review queues)</ExternalLink>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -134,6 +156,145 @@ export function ReviewProvenancePill({ provenance }: { provenance: string | null
         {parsed.expired} expired,
       </span>
       <span>{parsed.pending} pending</span>
+    </div>
+  );
+}
+
+/**
+ * Per-run list of integrity-review items (from `cap_evals.integrity_review` via OBO query
+ * `integrity_run_flags`). Renders every flagged trial ID without a 5-item cap, and degrades
+ * cleanly to a reviewer-only note when the viewer cannot read the dataset.
+ */
+export function IntegrityRunFlagsPanel({
+  state,
+  showWhenEmpty = false,
+  resolveItemHref,
+}: {
+  state: IntegrityRunFlagsState | null | undefined;
+  showWhenEmpty?: boolean;
+  /** Optional resolver returning an exact per-item review link (or experiment fallback) for each flagged row. */
+  resolveItemHref?: (row: IntegrityRunFlagRow) => { href: string; isExactItem: boolean } | null;
+}) {
+  if (!state) return null;
+  if (state.status === 'loading') {
+    if (!showWhenEmpty) return null;
+    return (
+      <div
+        role="status"
+        data-testid="integrity-run-flags-loading"
+        className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+      >
+        Loading integrity review items…
+      </div>
+    );
+  }
+  if (state.status === 'restricted') {
+    if (!showWhenEmpty) return null;
+    return (
+      <div
+        role="note"
+        data-testid="integrity-run-flags-restricted"
+        className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
+      >
+        {INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE}
+      </div>
+    );
+  }
+  if (state.rows.length === 0) {
+    if (!showWhenEmpty) return null;
+    return (
+      <div
+        role="status"
+        data-testid="integrity-run-flags-empty"
+        className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+      >
+        No queued integrity review items found for this run yet.
+      </div>
+    );
+  }
+
+  const pendingCount = state.rows.filter((r) => !isIntegrityFlagAnswered(r.answered)).length;
+  return (
+    <div
+      data-testid="integrity-run-flags-list"
+      className="rounded-md border border-border bg-card/70 px-3 py-2.5 text-xs space-y-2"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-semibold text-foreground">
+          Integrity review flags ({pendingCount} pending, {state.rows.length} total)
+        </span>
+        <span className="text-[11px] text-muted-foreground">Showing all {state.rows.length} items</span>
+      </div>
+      <div className="max-h-72 overflow-auto rounded border border-border/70">
+        <table className="w-full text-left border-collapse text-[11px]">
+          <thead className="bg-muted/45 text-muted-foreground">
+            <tr>
+              <th className="px-2 py-1.5 font-medium">Trial ID</th>
+              <th className="px-2 py-1.5 font-medium">Run / Arm</th>
+              <th className="px-2 py-1.5 font-medium">Task</th>
+              <th className="px-2 py-1.5 font-medium">Verdict &amp; rule(s)</th>
+              <th className="px-2 py-1.5 font-medium">Rules version</th>
+              <th className="px-2 py-1.5 font-medium">Queued</th>
+              <th className="px-2 py-1.5 font-medium">Review</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border/60">
+            {state.rows.map((row) => {
+              const answered = isIntegrityFlagAnswered(row.answered);
+              const verdictNorm = (row.verdict ?? '').trim().toLowerCase();
+              const answerNorm = (row.answer ?? '').trim();
+              const rulesText = formatIntegrityFlagRules(row);
+              const itemLink = resolveItemHref?.(row) ?? null;
+              const key = `${row.run_id ?? ''}:${row.trial_id ?? ''}:${row.rules_version ?? ''}`;
+              return (
+                <tr key={key} data-testid="integrity-run-flag-row" className="align-top">
+                  <td className="px-2 py-1.5 font-mono text-foreground whitespace-nowrap">{row.trial_id ?? '—'}</td>
+                  <td className="px-2 py-1.5 font-mono text-muted-foreground whitespace-nowrap">{row.run_id ?? '—'}</td>
+                  <td className="px-2 py-1.5 text-foreground break-words">{row.task ?? '—'}</td>
+                  <td className="px-2 py-1.5 whitespace-nowrap">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <StatusBadge tone={verdictNorm === 'hack' ? 'warn' : 'neutral'}>
+                        {row.verdict ?? 'unknown'}
+                      </StatusBadge>
+                      {rulesText && <span className="font-mono text-muted-foreground">{rulesText}</span>}
+                    </div>
+                  </td>
+                  <td className="px-2 py-1.5 font-mono text-muted-foreground whitespace-nowrap">
+                    {row.rules_version ?? '—'}
+                  </td>
+                  <td
+                    className="px-2 py-1.5 text-muted-foreground whitespace-nowrap"
+                    title={row.queued_at ? utc(row.queued_at) : undefined}
+                  >
+                    {row.queued_at ? ago(row.queued_at) : '—'}
+                  </td>
+                  <td className="px-2 py-1.5 whitespace-nowrap">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {answered ? (
+                        <StatusBadge tone={answerNorm === 'hack' ? 'bad' : 'good'}>
+                          {answerNorm ? `Answered: ${answerNorm}` : 'Answered'}
+                        </StatusBadge>
+                      ) : (
+                        <StatusBadge tone="warn">Pending</StatusBadge>
+                      )}
+                      {itemLink && (
+                        <span
+                          data-testid={`integrity-flag-item-link-${row.trial_id ?? 'unknown'}`}
+                          data-exact-item={itemLink.isExactItem ? 'true' : 'false'}
+                        >
+                          <ExternalLink href={itemLink.href}>
+                            {itemLink.isExactItem ? 'Review item' : 'Review queue'}
+                          </ExternalLink>
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

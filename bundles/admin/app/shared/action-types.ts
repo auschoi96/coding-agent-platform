@@ -29,6 +29,9 @@ export type AppActionErrorCode =
 
 export const MAX_EVAL_ATTEMPTS = 5;
 export const MAX_EVAL_CONCURRENT = 4;
+/** Mirrors `evals/harbor/cap_harbor/arms.py:MAX_CANDIDATES` (up to 3 candidate arms + 1 `current` arm = 4 total). */
+export const MAX_EVAL_CANDIDATE_ARMS = 3;
+export const MULTI_ARM_TRADEOFF_NOTE = 'More arms mean more trials and a stricter regression test.';
 export const MAX_EVAL_SPEND_CAP_USD = 1000;
 export const MAX_SUITE_PATH_CHARS = 200;
 export const MAX_REASON_CHARS = 160;
@@ -264,4 +267,47 @@ export function hasAsciiControlChars(input: string): boolean {
     if (code <= 0x1f || code === 0x7f) return true;
   }
   return false;
+}
+
+export const REJUDGE_ALLOWED_JOB_NAMES = ['cap-harbor-regression', 'cap-harbor-codex', 'cap-harbor-terminus'] as const;
+export type RejudgeAllowedJobName = (typeof REJUDGE_ALLOWED_JOB_NAMES)[number];
+
+const DATABRICKS_EVAL_RUN_ID_RE = /^job-([1-9][0-9]{0,17})(?:-[a-z][a-z0-9-]{0,39})?$/;
+
+/**
+ * Extract the parent Databricks Jobs numeric run_id from a `harbor_gate_results.run_id`
+ * (`job-<digits>` or `job-<digits>-<arm>`). Returns null for non-Job run IDs.
+ */
+export function parseDatabricksEvalRunId(runId: string): number | null {
+  if (typeof runId !== 'string') return null;
+  const trimmed = runId.trim();
+  const match = DATABRICKS_EVAL_RUN_ID_RE.exec(trimmed);
+  if (!match) return null;
+  const num = Number(match[1]);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
+}
+
+export interface RejudgeRequest {
+  run_id: string;
+}
+
+export interface RejudgeResponse {
+  run_id: string;
+  databricks_run_id: number;
+  repair_id: number | null;
+  job_name: RejudgeAllowedJobName;
+  run_page_url: string | null;
+  repaired_tasks: readonly ['gate'];
+  previous_repair_id: number | null;
+}
+
+export interface RejudgeStatusResponse {
+  databricks_run_id: number;
+  job_name: RejudgeAllowedJobName;
+  life_cycle_state: string;
+  result_state: string | null;
+  state_message: string | null;
+  run_page_url: string | null;
+  done: boolean;
+  succeeded: boolean;
 }

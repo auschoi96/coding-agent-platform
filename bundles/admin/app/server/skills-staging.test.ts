@@ -1227,4 +1227,14 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
   });
+
+  it('guides authors to choose the folder that directly contains SKILL.md when SKILL.md is missing (§3d)', () => {
+    expect(() => normalizeSkillUploadFiles([])).toThrow(/choose the folder that directly contains SKILL\.md/);
+    expect(() =>
+      normalizeSkillUploadFiles([
+        { path: 'skills/sub-a/SKILL.md', bytes: Buffer.from('---\nname: a\ndescription: a\n---\n', 'utf8') },
+        { path: 'skills/sub-b/SKILL.md', bytes: Buffer.from('---\nname: b\ndescription: b\n---\n', 'utf8') },
+      ])
+    ).toThrow(/choose the folder that directly contains SKILL\.md/);
+  });
 });

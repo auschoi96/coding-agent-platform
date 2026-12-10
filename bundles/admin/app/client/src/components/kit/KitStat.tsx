@@ -128,10 +128,12 @@ export function KitStat({
 export function KitStatStrip({
   columns = 4,
   className,
+  testId,
   children,
 }: {
   columns?: 2 | 3 | 4;
   className?: string;
+  testId?: string;
   children: ReactNode;
 }) {
   const gridCols =
@@ -140,5 +142,9 @@ export function KitStatStrip({
       : columns === 3
         ? 'grid-cols-1 md:grid-cols-3'
         : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4';
-  return <div className={cn('grid gap-x-6 gap-y-4', gridCols, className)}>{children}</div>;
+  return (
+    <div data-testid={testId} className={cn('grid gap-x-6 gap-y-4', gridCols, className)}>
+      {children}
+    </div>
+  );
 }

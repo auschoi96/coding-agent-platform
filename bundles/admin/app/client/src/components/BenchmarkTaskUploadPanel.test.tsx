@@ -102,6 +102,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
   };
 });
 
+import { describeProofRunStatus, parseStrictMargin } from '@/lib/staged-tasks';
 import { BenchmarkTaskUploadPanel } from './BenchmarkTaskUploadPanel';
 import { MeasureCandidateModal } from './MeasureCandidateModal';
 
@@ -276,6 +277,13 @@ describe('BenchmarkTaskUploadPanel', () => {
         (c) => c.url === '/api/cc/draft/quick-preview' && c.body?.kind === 'edit_eval_suite'
       );
       expect(editCall).toBeDefined();
+      expect(editCall?.body?.toggleTask).toEqual({
+        suiteName: 'targeted-tool',
+        taskRelPath: 'tasks/custom/tool-check',
+        enable: false,
+      });
+      // Must NOT send a client-rebuilt payload.suite that would wipe datasets/environment/hub tasks.
+      expect(editCall?.body?.payload).toBeUndefined();
 
       // Remove task calls quick-preview with kind='remove_benchmark_task'
       const removeButtons = capturedButtons.filter((b) => b.text.includes('Remove task'));
@@ -1019,17 +1027,37 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       expect(isInputDisabled(marginAfterFail)).toBe(true);
       expect(findElement((n) => n.getAttribute?.('id') === 'byob-margin-unproven-hint')).not.toBeNull();
 
-      // 3. A passing session proof for THIS staged task enables Margin (0-1) and hides the hint.
+      // 3. A passing session proof for THIS staged task enables Margin (0-1) and hides the hint,
+      //    and renders ProofLogSummary (good/weak/nop/integrity, per-metric values, oracle-off-disk line, and Open Databricks Job run link).
       proofStatusResponse = {
         runId: 901,
         state: 'TERMINATED',
         result: 'SUCCESS',
-        url: null,
+        url: 'https://workspace.example.invalid/jobs/77/runs/901',
         generateSummary: {
-          kind: 'prove',
+          genId: 'proof-struct-901',
+          taskSlug: 'my-task',
+          status: 'passed',
           proofPassed: true,
-          proofChecks: { oraclePassed: true, nopPassed: true, agentRan: true },
-          reasons: [],
+          advisories: 0,
+          proofPoints: {
+            good: { status: 'pass', reward: 1, integrity: 1 },
+            weak: { status: 'pass', reward: 0, integrity: 1 },
+            nop: { status: 'pass', reward: 0, integrity: 1 },
+            integrity: 'pass',
+          },
+          metrics: [
+            {
+              name: 'tm_score',
+              description: 'Template modeling score',
+              tests: ['test_tm_score'],
+              good: 0.91,
+              weak: 0.44,
+              nop: 0,
+              range: [0, 1],
+            },
+          ],
+          oracleOffDiskLine: 'verify: oracle off disk during run_suite',
         },
         error: null,
       };
@@ -1045,6 +1073,20 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
         await vi.advanceTimersByTimeAsync(3100);
         await Promise.resolve();
       });
+
+      const dialogProofBox = findElement((n) => n.getAttribute?.('data-testid') === 'prove-uploaded-dialog-status');
+      const panelProofBox = findElement((n) => n.getAttribute?.('data-testid') === 'prove-uploaded-status');
+      expect(dialogProofBox?.textContent).toContain('Proof summary');
+      expect(panelProofBox?.textContent).toContain('Proof summary');
+      expect(panelProofBox?.textContent).toContain('tm_score: good 91% · weak 44% · nop 0%');
+      const proofSummaryEl = findElement((n) => n.getAttribute?.('data-testid') === 'proof-log-summary');
+      expect(proofSummaryEl).not.toBeNull();
+      expect(proofSummaryEl?.textContent).toContain('Pass (1)');
+      expect(proofSummaryEl?.textContent).toContain('Pass (0)');
+      expect(proofSummaryEl?.textContent).toContain('integrity');
+      expect(proofSummaryEl?.textContent).toContain('tm_score: good 91% · weak 44% · nop 0%');
+      expect(proofSummaryEl?.textContent).toContain('verify: oracle off disk during run_suite');
+      expect(dom.container.textContent).toContain('Open Databricks Job run');
 
       const marginAfterPass = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
       expect(marginAfterPass).not.toBeNull();
@@ -1665,11 +1707,22 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
         getProps(rationaleInput)?.onChange?.({ target: { value: '10pt margin on fixed structural suite' } });
       });
 
-      // Select all proven (2) and click "Preview batch change set (2)"
+      // Select all proven (2): preview button MUST stay disabled until suite placement is explicitly chosen
       const selectAllBtn = [...capturedButtons].reverse().find((b) => b.testId === 'select-all-proven-btn');
       expect(selectAllBtn).toBeDefined();
       act(() => {
         selectAllBtn!.onClick!();
+      });
+
+      const batchPreviewDisabled = [...capturedButtons].reverse().find((b) => b.testId === 'preview-batch-adopt-btn');
+      expect(batchPreviewDisabled).toBeDefined();
+      expect(batchPreviewDisabled?.disabled).toBe(true);
+
+      // Explicitly choose suite placement in the batch bar
+      const batchPlacementSel = findElement((n) => n.getAttribute?.('data-testid') === 'batch-placement-mode');
+      expect(batchPlacementSel).not.toBeNull();
+      act(() => {
+        getProps(batchPlacementSel)?.onChange?.({ target: { value: 'general' } });
       });
 
       const batchPreviewBtn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-batch-adopt-btn');
@@ -1869,7 +1922,33 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         if (url === '/api/cc/benchmarks/suites') {
-          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+          const suitesWithWorkTypes = {
+            ...SAMPLE_SUITES_RESPONSE,
+            suites: SAMPLE_SUITES_RESPONSE.suites.map((s) =>
+              s.isActiveDefault
+                ? {
+                    ...s,
+                    profile: {
+                      suite_role: 'value' as const,
+                      raw_suite_role: 'value',
+                      margin: 0.1,
+                      margin_rationale: null,
+                      power: null,
+                      target_gain: null,
+                      pre_registration_digest: null,
+                      anchors: null,
+                      sample_manifest: null,
+                      guard_catch_15pt: null,
+                      false_approve_rate: null,
+                      false_block_rate: null,
+                      guard_false_alarm_rate: null,
+                      work_types: ['sql', 'ops', 'feature', 'refactor'],
+                    },
+                  }
+                : s
+            ),
+          };
+          return Promise.resolve(new Response(JSON.stringify(suitesWithWorkTypes), { status: 200 }));
         }
         if (url === '/api/cc/benchmarks/staged') {
           return Promise.resolve(new Response(JSON.stringify({ tasks: volumeTasks, problem: null }), { status: 200 }));
@@ -1960,13 +2039,25 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       expect(findElement((n) => n.getAttribute?.('data-testid') === 'recent-staged-row-stg-mv-unproven-1')).toBeNull();
       expect(findElement((n) => n.getAttribute?.('data-testid') === 'batch-select-stg-aa-proven-new')).not.toBeNull();
 
-      // 1) Click "Select all proven (9)" and preview -> 1 batch payload with 9 unique targets
+      // 1) Click "Select all proven (9)", explicitly choose general suite placement in batch bar, and preview
       const selectAllBtn = [...capturedButtons].reverse().find((b) => b.testId === 'select-all-proven-btn');
       expect(selectAllBtn).toBeDefined();
       act(() => {
         selectAllBtn!.onClick!();
       });
+      const batchPreviewBeforePlacement = [...capturedButtons]
+        .reverse()
+        .find((b) => b.testId === 'preview-batch-adopt-btn');
+      expect(batchPreviewBeforePlacement?.disabled).toBe(true);
+
+      const batchPlacementSel = findElement((n) => n.getAttribute?.('data-testid') === 'batch-placement-mode');
+      expect(batchPlacementSel).not.toBeNull();
+      act(() => {
+        getProps(batchPlacementSel)?.onChange?.({ target: { value: 'general' } });
+      });
+
       const batchPreviewBtn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-batch-adopt-btn');
+      expect(batchPreviewBtn?.disabled).toBe(false);
       await act(async () => {
         await batchPreviewBtn!.onClick!();
       });
@@ -2004,10 +2095,17 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       expect(sel3).not.toBeNull();
       expect(getProps(sel1)?.value).toBe('general');
 
+      // Dropdown options come strictly from target suite profile work_types + general + Custom... (no invented presets)
+      const optionValues = ((sel1?.childNodes ?? []) as DomNode[]).map((opt) => getProps(opt)?.value ?? '');
+      expect(optionValues).toEqual(['general', 'sql', 'ops', 'feature', 'refactor', '__custom__']);
+      expect(optionValues.includes('security-and-access')).toBe(false);
+      expect(optionValues.includes('migrations-and-ops')).toBe(false);
+      expect(optionValues.includes('data-and-science')).toBe(false);
+
       act(() => {
-        getProps(sel1)?.onChange?.({ target: { value: 'security-and-access' } });
-        getProps(sel2)?.onChange?.({ target: { value: 'migrations-and-ops' } });
-        getProps(sel3)?.onChange?.({ target: { value: 'data-and-science' } });
+        getProps(sel1)?.onChange?.({ target: { value: 'sql' } });
+        getProps(sel2)?.onChange?.({ target: { value: 'ops' } });
+        getProps(sel3)?.onChange?.({ target: { value: 'feature' } });
       });
 
       const preview3Btn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-batch-adopt-btn');
@@ -2021,9 +2119,9 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
         threeTasks.map((t) => [t.stagingId, t.workType])
       );
       expect(wtBySid).toEqual({
-        'stg-aa-proven-new': 'security-and-access',
-        'stg-mv-proven-1': 'migrations-and-ops',
-        'stg-uniq-1': 'data-and-science',
+        'stg-aa-proven-new': 'sql',
+        'stg-mv-proven-1': 'ops',
+        'stg-uniq-1': 'feature',
       });
     } finally {
       mounted.unmount();
@@ -2168,6 +2266,535 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       expect(errNode).not.toBeNull();
       expect(errNode?.textContent ?? '').toContain('/.auth/sign_out');
     } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('editing a proven volume-rehydrated staged task under Advanced invalidates its stale server proof, disables Margin and batch checkbox, and omits margin + proofId in quick-preview', async () => {
+    const previewBodies: Array<Record<string, unknown>> = [];
+    const stagedId = 'stg-rehydrated-edit-01';
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(new Response(JSON.stringify(SAMPLE_SUITES_RESPONSE), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/staged') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                tasks: [
+                  {
+                    stagingId: stagedId,
+                    suggestedRepo: 'custom',
+                    suggestedSlug: 'rehydrated-edit-task',
+                    taskName: 'custom/rehydrated-edit-task',
+                    stagedAt: '2026-12-09T09:00:00Z',
+                    taskChecksum: null,
+                    fileCount: null,
+                    totalBytes: null,
+                    hasMetricsJson: null,
+                    usesFromSessionTemplate: null,
+                  },
+                ],
+                problem: null,
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/proof-runs') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                runs: [
+                  {
+                    run: 7701,
+                    proofId: 'proof-rehydrated-stale',
+                    taskSlug: 'rehydrated-edit-task',
+                    stagingId: stagedId,
+                    state: 'TERMINATED',
+                    result: 'SUCCESS',
+                    proofPassed: true,
+                    url: 'https://ws.example/#job/902/run/7701',
+                    startedAt: 1700000200000,
+                  },
+                ],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === `/api/cc/benchmarks/staged-task/${stagedId}/files`) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                stagingId: stagedId,
+                taskChecksum: '1'.repeat(64),
+                files: [{ relPath: 'instruction.md', content: '# Old\n', bytes: 6, sha256: '2'.repeat(64) }],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === `/api/cc/benchmarks/staged-task/${stagedId}/edit`) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                staged: {
+                  stagingId: stagedId,
+                  taskName: 'custom/rehydrated-edit-task',
+                  suggestedRepo: 'custom',
+                  suggestedSlug: 'rehydrated-edit-task',
+                  taskChecksum: '9'.repeat(64),
+                  hasMetricsJson: false,
+                  usesFromSessionTemplate: false,
+                  files: [{ relPath: 'instruction.md', bytes: 14, sha256: '8'.repeat(64) }],
+                  totalBytes: 14,
+                  stagedAt: '2026-12-09T09:00:00Z',
+                  expiresAt: '2026-12-09T10:30:00Z',
+                },
+                changed: true,
+                proofInvalidated: true,
+                previousChecksum: '1'.repeat(64),
+                newChecksum: '9'.repeat(64),
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/draft/quick-preview') {
+          if (typeof init?.body === 'string') {
+            previewBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                proposalToken: 'tok-edit',
+                changeId: 'chg-edit-1',
+                action: 'draft_benchmark_task',
+                summary: 'Preview ok',
+                diffLines: [],
+                caveats: [],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    type DomNode = {
+      tagName?: string;
+      childNodes?: unknown[];
+      textContent?: string | null;
+      getAttribute?: (k: string) => string | null;
+    };
+    const findElement = (predicate: (n: DomNode) => boolean): DomNode | null => {
+      const stack: DomNode[] = [dom.container];
+      while (stack.length > 0) {
+        const cur = stack.shift()!;
+        if (predicate(cur)) return cur;
+        for (const c of cur.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as DomNode);
+        }
+      }
+      return null;
+    };
+    const getProps = (el: DomNode | null) => {
+      if (!el) return undefined;
+      const k = Object.keys(el as object).find((x) => x.startsWith('__reactProps$'));
+      return (k ? Object.getOwnPropertyDescriptor(el as object, k)?.value : undefined) as
+        | Record<string, unknown>
+        | undefined;
+    };
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const openBtn = [...capturedButtons].reverse().find((b) => b.testId === 'open-upload-task-dialog');
+      await act(async () => {
+        openBtn!.onClick!();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Select the volume-rehydrated proven task -> Margin AND batch checkbox are initially enabled!
+      const selectBtn = [...capturedButtons].reverse().find((b) => b.testId === `select-staged-${stagedId}`);
+      expect(selectBtn).toBeDefined();
+      act(() => {
+        selectBtn!.onClick!();
+      });
+      const marginBefore = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(getProps(marginBefore)?.disabled).toBe(false);
+      const batchCbBefore = findElement((n) => n.getAttribute?.('data-testid') === `batch-select-${stagedId}`);
+      expect(getProps(batchCbBefore)?.disabled).toBe(false);
+
+      // Open Advanced task editor, edit instruction.md, and save
+      const editorDetails = findElement((n) => n.getAttribute?.('data-testid') === 'task-advanced-editor');
+      expect(editorDetails).not.toBeNull();
+      await act(async () => {
+        const onToggle = getProps(editorDetails)?.onToggle as
+          | ((e: { currentTarget: { open: boolean } }) => void)
+          | undefined;
+        onToggle?.({ currentTarget: { open: true } });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const textarea = findElement((n) => n.getAttribute?.('data-testid') === 'task-edit-textarea');
+      act(() => {
+        const onChange = getProps(textarea)?.onChange as ((e: { target: { value: string } }) => void) | undefined;
+        onChange?.({ target: { value: '# Edited rehydrated task\n' } });
+      });
+      const saveEditBtn = [...capturedButtons].reverse().find((b) => b.testId === 'save-task-edits-btn');
+      await act(async () => {
+        await saveEditBtn!.onClick!();
+      });
+
+      // Stale server proof MUST be invalidated: banner shown, Margin & batch checkbox disabled, quick-preview omits margin + proofId!
+      expect(findElement((n) => n.getAttribute?.('data-testid') === 'proof-invalidated-banner')).not.toBeNull();
+      const marginAfter = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(getProps(marginAfter)?.disabled).toBe(true);
+      const batchCbAfter = findElement((n) => n.getAttribute?.('data-testid') === `batch-select-${stagedId}`);
+      expect(getProps(batchCbAfter)?.disabled).toBe(true);
+
+      const previewBtn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-upload-draft-btn');
+      await act(async () => {
+        await previewBtn!.onClick!();
+      });
+      expect(previewBodies).toHaveLength(1);
+      expect(previewBodies[0]?.margin).toBeUndefined();
+      expect(previewBodies[0]?.proofId).toBeUndefined();
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('BUG-5 & BUG-7: retries proof polling across transient errors, shows red "Proof failed" + detail in both dialog & panel on exit-0 proofPassed=false, rejects invalid margins strictly (no silent 0.1 coercion), and blocks/omits marginRationale when unproven', async () => {
+    // Pure helper checks
+    expect(parseStrictMargin('0.10')).toEqual({ value: 0.1, error: null });
+    expect(parseStrictMargin('0.25')).toEqual({ value: 0.25, error: null });
+    for (const bad of ['', '   ', '0', '-0.05', '1', '1.2', 'abc', 'NaN']) {
+      const parsed = parseStrictMargin(bad);
+      expect(parsed.value).toBeNull();
+      expect(parsed.error).toContain('strictly between 0 and 1');
+    }
+    expect(
+      describeProofRunStatus({
+        state: 'TERMINATED',
+        result: 'SUCCESS',
+        summary: { proofPassed: false, status: 'oracle=0, nop=0' },
+        error: null,
+      })
+    ).toEqual({
+      tone: 'bad',
+      label: 'Proof failed',
+      busy: false,
+      detail: 'oracle=0, nop=0',
+    });
+
+    vi.useFakeTimers();
+    let pollAttempts = 0;
+    const previewBodies: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === '/api/cc/benchmarks/suites') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                catalog: 'cap_cat',
+                target: 'dev',
+                activeEvalSuite: 'envs/dev/suites/own-work.yaml',
+                suites: [
+                  {
+                    suitePath: 'envs/dev/suites/own-work.yaml',
+                    suiteName: 'own-work',
+                    group: 'general',
+                    isActiveDefault: true,
+                    isEditable: true,
+                    tasks: [],
+                    unprovenTasks: [],
+                  },
+                ],
+                customTasks: [],
+                proofQueryError: null,
+                problem: null,
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/proof-runs') {
+          return Promise.resolve(new Response(JSON.stringify({ runs: [] }), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/staged') {
+          return Promise.resolve(new Response(JSON.stringify({ tasks: [] }), { status: 200 }));
+        }
+        if (url === '/api/cc/benchmarks/stage-task') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                staged: {
+                  stagingId: 'stg-bug57',
+                  taskName: 'custom/bug57-task',
+                  suggestedRepo: 'custom',
+                  suggestedSlug: 'bug57-task',
+                  instructionPreview: 'Solve bug57',
+                  taskChecksum: 'c'.repeat(64),
+                  hasMetricsJson: false,
+                  files: [{ relPath: 'task.toml', bytes: 20, sha256: 'd'.repeat(64) }],
+                  totalBytes: 20,
+                  stagedAt: '2026-12-10T08:00:00Z',
+                  expiresAt: '2026-12-10T08:30:00Z',
+                },
+              }),
+              { status: 201 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/prove-uploaded') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                run: 7701,
+                proofId: 'proof-bug57-01',
+                taskSlug: 'bug57-task',
+                stagingId: 'stg-bug57',
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/benchmarks/runs/7701') {
+          pollAttempts += 1;
+          // 1st poll: transient HTTP 502 error -> MUST NOT kill polling!
+          if (pollAttempts === 1) {
+            return Promise.resolve(new Response('Bad Gateway', { status: 502 }));
+          }
+          // 2nd poll: transient network error -> MUST still retry!
+          if (pollAttempts === 2) {
+            return Promise.reject(new Error('network blip'));
+          }
+          // 3rd poll: exit-0 TERMINATED/SUCCESS with proofPassed=false -> MUST show red "Proof failed" + detail in BOTH dialog and panel!
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                runId: 7701,
+                state: 'TERMINATED',
+                result: 'SUCCESS',
+                url: 'https://example.databricks.com/jobs/1/runs/7701',
+                generateSummary: {
+                  status: 'oracle=0, nop=0',
+                  proofPassed: false,
+                  proofId: 'proof-bug57-01',
+                },
+                error: null,
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        if (url === '/api/cc/draft/quick-preview') {
+          if (typeof init?.body === 'string') {
+            previewBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                proposalToken: 'tok-bug57',
+                changeId: 'chg-bug57',
+                action: 'draft_benchmark_task',
+                summary: 'Preview ok',
+                diffLines: [],
+                caveats: [],
+              }),
+              { status: 200 }
+            )
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      })
+    );
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    type DomNode = {
+      tagName?: string;
+      childNodes?: unknown[];
+      textContent?: string | null;
+      getAttribute?: (k: string) => string | null;
+    };
+    const findElement = (predicate: (n: DomNode) => boolean): DomNode | null => {
+      const stack: DomNode[] = [dom.container];
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (predicate(node)) return node;
+        for (const c of node.childNodes ?? []) {
+          if (c && typeof c === 'object') stack.push(c as DomNode);
+        }
+      }
+      return null;
+    };
+    const getProps = (el: DomNode | null) => {
+      if (!el) return undefined;
+      const propsKey = Object.keys(el as object).find((k) => k.startsWith('__reactProps$'));
+      return (propsKey ? Object.getOwnPropertyDescriptor(el as object, propsKey)?.value : undefined) as
+        | { disabled?: boolean; onChange?: (e: unknown) => unknown; value?: string }
+        | undefined;
+    };
+
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Open upload dialog and stage a task
+      const openBtn = [...capturedButtons].reverse().find((b) => b.testId === 'open-upload-task-dialog');
+      act(() => {
+        openBtn!.onClick!();
+      });
+      const zipInput = findElement(
+        (n) => n.tagName === 'INPUT' && Boolean(n.getAttribute?.('accept')?.includes('.zip'))
+      );
+      const fakeZip = {
+        name: 'bug57.zip',
+        arrayBuffer: () => Promise.resolve(new Uint8Array([80, 75, 3, 4]).buffer),
+      };
+      await act(async () => {
+        await getProps(zipInput)?.onChange?.({ target: { files: [fakeZip], value: 'bug57.zip' } });
+      });
+
+      // BUG-7(b): Unproven task disables #byob-margin-rationale and omits marginRationale from quick-preview.
+      const rationaleWhileUnproven = findElement(
+        (n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin-rationale'
+      );
+      expect(getProps(rationaleWhileUnproven)?.disabled).toBe(true);
+      // Even if a rationale value was somehow present in state, unproven preview MUST omit marginRationale.
+      act(() => {
+        getProps(rationaleWhileUnproven)?.onChange?.({ target: { value: 'stale rationale while unproven' } });
+      });
+      const previewUnprovenBtn = [...capturedButtons].reverse().find((b) => b.testId === 'preview-upload-draft-btn');
+      await act(async () => {
+        await previewUnprovenBtn!.onClick!();
+      });
+      expect(previewBodies).toHaveLength(1);
+      expect(previewBodies[0]?.margin).toBeUndefined();
+      expect(previewBodies[0]?.marginRationale).toBeUndefined();
+
+      // BUG-5(a)-(c): Start proof inside the open Upload dialog
+      const proveBtn = [...capturedButtons].reverse().find((b) => b.testId === 'prove-staged-task-btn');
+      act(() => {
+        proveBtn!.onClick!();
+      });
+      const confirmProveBtn = [...capturedButtons].reverse().find((b) => b.testId === 'prove-confirm-submit');
+      await act(async () => {
+        await confirmProveBtn!.onClick!();
+      });
+
+      // Dialog immediately shows live RUNNING state + running note
+      const dialogStatusRunning = findElement(
+        (n) => n.getAttribute?.('data-testid') === 'prove-uploaded-dialog-status'
+      );
+      expect(dialogStatusRunning?.textContent).toContain('RUNNING');
+      expect(findElement((n) => n.getAttribute?.('data-testid') === 'proof-dialog-running-note')).not.toBeNull();
+
+      // 1st poll (HTTP 502): shows temporary retry warning and schedules retry
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+        await Promise.resolve();
+      });
+      expect(pollAttempts).toBe(1);
+      expect(
+        findElement((n) => n.getAttribute?.('data-testid') === 'proof-dialog-poll-warning')?.textContent
+      ).toContain('retrying');
+
+      // 2nd poll (network error): STILL retries!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+        await Promise.resolve();
+      });
+      expect(pollAttempts).toBe(2);
+
+      // 3rd poll (TERMINATED / SUCCESS with proofPassed=false): clears retry warning, renders red "Proof failed" + detail in BOTH dialog and outer panel!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3100);
+        await Promise.resolve();
+      });
+      expect(pollAttempts).toBe(3);
+      expect(findElement((n) => n.getAttribute?.('data-testid') === 'proof-dialog-poll-warning')).toBeNull();
+      const dialogStatusFailed = findElement((n) => n.getAttribute?.('data-testid') === 'prove-uploaded-dialog-status');
+      expect(dialogStatusFailed?.textContent).toContain('Proof failed');
+      expect(dialogStatusFailed?.textContent).toContain('oracle=0, nop=0');
+      expect(dialogStatusFailed?.textContent).not.toContain('TERMINATED (SUCCESS)');
+      const outerStatusFailed = findElement((n) => n.getAttribute?.('data-testid') === 'prove-uploaded-status');
+      expect(outerStatusFailed?.textContent).toContain('Proof failed');
+      expect(outerStatusFailed?.textContent).toContain('oracle=0, nop=0');
+      expect(outerStatusFailed?.textContent).not.toContain('TERMINATED (SUCCESS)');
+
+      // BUG-7(a): Supply a valid manual proofId so Margin + Margin rationale unlock, then enter invalid margins ("0", "abc", "1")
+      const proofInput = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-proof-id');
+      act(() => {
+        getProps(proofInput)?.onChange?.({ target: { value: 'proof-manual-valid-01' } });
+      });
+      const rationaleProven = findElement(
+        (n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin-rationale'
+      );
+      expect(getProps(rationaleProven)?.disabled).toBe(false);
+
+      const marginInput = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(getProps(marginInput)?.disabled).toBe(false);
+      for (const badMargin of ['0', 'abc', '1']) {
+        act(() => {
+          getProps(marginInput)?.onChange?.({ target: { value: badMargin } });
+        });
+        expect(findElement((n) => n.getAttribute?.('data-testid') === 'byob-margin-error')?.textContent).toContain(
+          'strictly between 0 and 1'
+        );
+        const disabledPreview = [...capturedButtons].reverse().find((b) => b.testId === 'preview-upload-draft-btn');
+        expect(disabledPreview?.disabled).toBe(true);
+      }
+
+      // Fixing margin to "0.15" clears error, re-enables preview, and sends exact margin: 0.15 + marginRationale
+      act(() => {
+        getProps(marginInput)?.onChange?.({ target: { value: '0.15' } });
+      });
+      expect(findElement((n) => n.getAttribute?.('data-testid') === 'byob-margin-error')).toBeNull();
+      const enabledPreview = [...capturedButtons].reverse().find((b) => b.testId === 'preview-upload-draft-btn');
+      expect(enabledPreview?.disabled).toBe(false);
+      await act(async () => {
+        await enabledPreview!.onClick!();
+      });
+      expect(previewBodies).toHaveLength(2);
+      expect(previewBodies[1]?.margin).toBe(0.15);
+      expect(previewBodies[1]?.marginRationale).toBe('stale rationale while unproven');
+    } finally {
+      vi.useRealTimers();
       mounted.unmount();
       dom.cleanup();
     }

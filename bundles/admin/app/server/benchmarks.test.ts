@@ -658,6 +658,88 @@ incomplete-model:
     expect(parseGenerateLogs('no summary here')).toBeNull();
   });
 
+  it('parses proof_json, per-point proof lines, failed proof reasons, metrics with unit/range, and verify: oracle off disk during run_suite', () => {
+    const richLogs = [
+      'Starting proof...',
+      'verify: oracle off disk during run_suite (checked 3 hidden paths)',
+      'proof_json={"good":{"reward":1.0,"integrity":1.0},"weak":{"reward":0.0,"integrity":1.0},"nop":{"reward":0.0,"integrity":1.0},"integrity":"pass"}',
+      'proof_id=proof-struct-9 task_slug=structure-docking status=passed proof_passed=True advisories=0',
+      'metrics_json=[{"name":"tm_score","description":"TM score","tests":["test_tm"],"good":0.91,"weak":0.42,"nop":0.0,"range":[0,1]},{"name":"rmsd_angstrom","description":"RMSD","tests":["test_rmsd"],"good":1.2,"weak":4.5,"nop":11.0,"unit":"Å","range":[0,20]}]',
+    ].join('\n');
+
+    const parsed = parseGenerateLogs(richLogs);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.genId).toBe('proof-struct-9');
+    expect(parsed?.proofPassed).toBe(true);
+    expect(parsed?.oracleOffDiskLine).toBe('verify: oracle off disk during run_suite (checked 3 hidden paths)');
+    expect(parsed?.proofPoints).toEqual({
+      good: { status: 'pass', reward: 1, integrity: 1 },
+      weak: { status: 'pass', reward: 0, integrity: 1 },
+      nop: { status: 'pass', reward: 0, integrity: 1 },
+      integrity: 'pass',
+    });
+    expect(parsed?.metrics).toEqual([
+      {
+        name: 'tm_score',
+        description: 'TM score',
+        tests: ['test_tm'],
+        good: 0.91,
+        weak: 0.42,
+        nop: 0,
+        range: [0, 1],
+      },
+      {
+        name: 'rmsd_angstrom',
+        description: 'RMSD',
+        tests: ['test_rmsd'],
+        good: 1.2,
+        weak: 4.5,
+        nop: 11,
+        unit: 'Å',
+        range: [0, 20],
+      },
+    ]);
+
+    // Failed proof log with per-point lines + _format_failed_proof_reason error line + NO oracle-off-disk line
+    const failedLogs = [
+      'proof_point=good reward=1.0 integrity=1.0',
+      'proof_point=nop reward=0.0 integrity=1.0',
+      'gen_integrity=hack',
+      'proof_id=proof-struct-10 task_slug=structure-docking status=failed_proof proof_passed=False advisories=1',
+      'RuntimeError: proof failed for structure-docking (proof-struct-10): weak: scored 1, expected < 1; nop: integrity is 0, expected >= 1',
+    ].join('\n');
+    const parsedFail = parseGenerateLogs(failedLogs);
+    expect(parsedFail?.proofPassed).toBe(false);
+    expect(parsedFail?.oracleOffDiskLine).toBeUndefined();
+    expect(parsedFail?.proofPoints?.good).toEqual({ status: 'pass', reward: 1, integrity: 1 });
+    expect(parsedFail?.proofPoints?.weak.status).toBe('fail');
+    expect(parsedFail?.proofPoints?.weak.reward).toBe(1);
+    expect(parsedFail?.proofPoints?.nop.status).toBe('fail');
+    expect(parsedFail?.proofPoints?.integrity).toBe('fail');
+    expect(parsedFail?.proofErrors).toEqual(['weak: scored 1, expected < 1', 'nop: integrity is 0, expected >= 1']);
+
+    // proof_json with explicit integrity=fail / 0 / false must mark integrity as 'fail'
+    const jsonIntFail = parseGenerateLogs(
+      [
+        'proof_json={"good":{"reward":1.0,"integrity":0.0},"nop":{"reward":0.0,"integrity":1.0},"integrity":"fail"}',
+        'proof_id=proof-struct-11 task_slug=structure-docking status=failed_proof proof_passed=False advisories=0',
+      ].join('\n')
+    );
+    expect(jsonIntFail?.proofPoints?.integrity).toBe('fail');
+  });
+
+  it('PS4: marks proof_json good point as fail when reward=1.0 and integrity=0.0', () => {
+    const parsed = parseGenerateLogs(
+      [
+        'proof_json={"good":{"reward":1.0,"integrity":0.0}}',
+        'proof_id=proof-ps4-01 task_slug=ps4-task status=failed_proof proof_passed=False advisories=0',
+      ].join('\n')
+    );
+    expect(parsed?.proofPoints?.good.status).toBe('fail');
+    expect(parsed?.proofPoints?.good.reward).toBe(1);
+    expect(parsed?.proofPoints?.good.integrity).toBe(0);
+  });
+
   it('parses session_intake.py --ingest stdout JSON summary', () => {
     const logs = [
       'Starting intake...',
@@ -2672,5 +2754,180 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(resp.json).toMatchObject({ run: 5511, taskSlug: 'rehydrated-prove', taskDir: root });
     expect(runNowPayloads).toHaveLength(1);
     expect(emptyStore.getForUser(sid, 'alice@example.com').ok).toBe(true);
+  });
+
+  it('GET /api/cc/benchmarks/generated-preview reads OBO from benchmark_sessions, scrubs secrets, hides grader by default, and includes grader only when include_grader=true', async () => {
+    const genDir = `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/ex-alpha/generated/gen-123`;
+    const secretToken = 'dapi' + '9999888877776666';
+    const files: Record<string, Buffer> = {
+      [`${genDir}/report.json`]: Buffer.from(
+        JSON.stringify({
+          status: 'passed',
+          proof: {
+            passed: true,
+            good: { reward: 1, integrity: 1 },
+            weak: null,
+            nop: { reward: 0, integrity: 1 },
+            errors: [],
+          },
+          solvability_warnings: [`Function foo references token=${secretToken}`],
+          static_issues: [],
+          lint_errors: [],
+          error_tail: [],
+        }),
+        'utf8'
+      ),
+      [`${genDir}/task/instruction.md`]: Buffer.from(`# Fix parser\nNever use Bearer ${secretToken}\n`, 'utf8'),
+      [`${genDir}/task/environment/Dockerfile`]: Buffer.from('FROM ubuntu:24.04\nRUN echo ok\n', 'utf8'),
+      [`${genDir}/task/solution/solve.sh`]: Buffer.from('#!/usr/bin/env bash\necho fixed\n', 'utf8'),
+      [`${genDir}/task/tests/test.sh`]: Buffer.from('#!/usr/bin/env bash\nexec bash verify.sh\n', 'utf8'),
+      [`${genDir}/task/tests/expected_tests.json`]: Buffer.from('{"tests":["test_a"]}\n', 'utf8'),
+      [`${genDir}/task/tests/hidden/test_a.py`]: Buffer.from(
+        `def test_a():\n    assert "password=mysecretval" != ""\n`,
+        'utf8'
+      ),
+      [`${genDir}/task/tests/hidden/link.py`]: Buffer.from('# symlink content must never be returned\n', 'utf8'),
+    };
+    const requestedFiles: string[] = [];
+    const listedDirs: string[] = [];
+    const sessionsReader = {
+      listDir: (dir: string) => {
+        listedDirs.push(dir);
+        if (dir === `${genDir}/task/tests/hidden`) {
+          return Promise.resolve([
+            { path: `${genDir}/task/tests/hidden/test_a.py`, name: 'test_a.py', isDirectory: false, fileSize: 55 },
+            {
+              path: `${genDir}/task/tests/hidden/link.py`,
+              name: 'link.py',
+              isDirectory: false,
+              isSymlink: true,
+              fileSize: 10,
+            },
+            { path: `${genDir}/task/tests/hidden/sub`, name: 'sub', isDirectory: true },
+          ]);
+        }
+        return Promise.resolve(null);
+      },
+      getFile: (p: string) => {
+        requestedFiles.push(p);
+        return Promise.resolve(files[p] ?? null);
+      },
+    };
+
+    let sawAsUser = false;
+    const requestMock = vi.fn().mockImplementation((opts: { path: string }) => {
+      if (opts.path === '/api/2.0/sql/statements') {
+        return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [['1']] } });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${opts.path}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const router = createTestRouter();
+    registerBenchmarks(
+      router.app,
+      async (_req, fn) => {
+        sawAsUser = true;
+        return fn();
+      },
+      env,
+      { benchmarkSessionsVolumeReader: sessionsReader }
+    );
+
+    // 1. Default request: omits hidden grader tests, scrubs secrets, reports 2-point proof (hasWeak: false).
+    const defaultResp = await router.invoke('GET', '/api/cc/benchmarks/generated-preview', {
+      query: { primary_example_id: 'ex-alpha', gen_id: 'gen-123' },
+    });
+    expect(sawAsUser).toBe(true);
+    expect(defaultResp.status).toBe(200);
+    const defaultBody = defaultResp.json as Record<string, unknown>;
+    expect(defaultBody.graderIncluded).toBe(false);
+    expect(defaultBody.graderFiles).toEqual([]);
+    expect(listedDirs).toHaveLength(0);
+    expect(requestedFiles.some((p) => p.includes('/tests/'))).toBe(false);
+    expect(requestedFiles.some((p) => p.includes('trajectory.json'))).toBe(false);
+    expect(JSON.stringify(defaultBody)).not.toContain(secretToken);
+    expect((defaultBody.instruction as { content: string }).content).toContain('[REDACTED]');
+    const report = defaultBody.report as {
+      hasWeak: boolean;
+      proof: { good: { reward: number }; weak: null; nop: { reward: number } };
+      advisories: string[];
+    };
+    expect(report.hasWeak).toBe(false);
+    expect(report.proof.good.reward).toBe(1);
+    expect(report.proof.weak).toBeNull();
+    expect(report.proof.nop.reward).toBe(0);
+    expect(report.advisories[0]).toContain('[REDACTED]');
+
+    // 2. With include_grader=true: includes tests/test.sh, expected_tests.json, and regular hidden test files (no symlinks/dirs), scrubbed.
+    const graderResp = await router.invoke('GET', '/api/cc/benchmarks/generated-preview', {
+      query: { primary_example_id: 'ex-alpha', gen_id: 'gen-123', include_grader: 'true' },
+    });
+    expect(graderResp.status).toBe(200);
+    const graderBody = graderResp.json as {
+      graderIncluded: boolean;
+      graderFiles: Array<{ path: string; content: string }>;
+    };
+    expect(graderBody.graderIncluded).toBe(true);
+    expect(graderBody.graderFiles.map((f) => f.path)).toEqual([
+      'tests/test.sh',
+      'tests/expected_tests.json',
+      'tests/hidden/test_a.py',
+    ]);
+    expect(graderBody.graderFiles[2].content).toContain('password=[REDACTED]');
+    expect(graderBody.graderFiles[2].content).not.toContain('mysecretval');
+
+    // 3. Rejects traversal / invalid IDs with 400.
+    const badId = await router.invoke('GET', '/api/cc/benchmarks/generated-preview', {
+      query: { primary_example_id: '../etc', gen_id: 'gen-123' },
+    });
+    expect(badId.status).toBe(400);
+
+    // 4. Returns 404 when no generated artifacts exist.
+    const missing = await router.invoke('GET', '/api/cc/benchmarks/generated-preview', {
+      query: { primary_example_id: 'ex-missing', gen_id: 'gen-404' },
+    });
+    expect(missing.status).toBe(404);
+  });
+
+  it('GET /api/cc/benchmarks/generated-preview refuses SP-only context (401) and reports benchmark_sessions on 403 PERMISSION_DENIED', async () => {
+    const requestMock = vi.fn().mockImplementation((opts: { path: string }) => {
+      if (opts.path === '/api/2.0/sql/statements') {
+        return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [['1']] } });
+      }
+      return Promise.reject(new Error(`Unexpected call: ${opts.path}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+    getCallerContextMock.mockReturnValue({ principal: { type: 'sp' }, client: { config: { authenticate: vi.fn() } } });
+
+    const router = createTestRouter();
+    registerBenchmarks(router.app, async (_req, fn) => fn(), env);
+    const spResp = await router.invoke('GET', '/api/cc/benchmarks/generated-preview', {
+      query: { primary_example_id: 'ex-alpha', gen_id: 'gen-123' },
+    });
+    expect(spResp.status).toBe(401);
+
+    // Verify getVolumeFileAsUser surfaces benchmark_sessions (not upload_inbox) when volumeLabel is set.
+    const fetch403: typeof fetch = () =>
+      Promise.resolve(
+        new Response(JSON.stringify({ error_code: 'PERMISSION_DENIED', message: 'User lacks READ_VOLUME' }), {
+          status: 403,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    await expect(
+      getVolumeFileAsUser({
+        workspaceUrl: env.workspaceUrl,
+        volumePath: `/Volumes/${env.catalog}/cap_evals/benchmark_sessions/ex-alpha/generated/gen-123/report.json`,
+        catalog: env.catalog,
+        volumeLabel: 'benchmark_sessions',
+        authenticate: vi.fn(),
+        fetchImpl: fetch403,
+      })
+    ).rejects.toThrow(/cap_evals\.benchmark_sessions/);
   });
 });

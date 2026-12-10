@@ -320,24 +320,66 @@ def test_refuses_embedding_models(model_services_overlay, embed_model: str) -> N
     assert any("embedding" in p for p in model_services_overlay.check_overlay(doc, ENV))
 
 
-def test_rate_limits_pinned_against_base_model_services_yml(model_services_overlay) -> None:
+def test_rate_limits_pinned_against_base_model_services_yml(model_services_overlay, changes) -> None:
     core_bundle = yaml.safe_load((REPO / "bundles" / "core" / "databricks.yml").read_text())
     user_default = core_bundle["variables"]["user_requests_per_minute"]["default"]
     probe_default = core_bundle["variables"]["probe_requests_per_minute"]["default"]
+    trial_default = core_bundle["variables"]["trial_requests_per_minute"]["default"]
     assert 1 <= user_default <= model_services_overlay.MAX_USER_REQUESTS_PER_MINUTE
     assert 1 <= probe_default <= model_services_overlay.MAX_SP_REQUESTS_PER_MINUTE
+    assert trial_default == 300
+    assert 1 <= trial_default <= model_services_overlay.MAX_SP_REQUESTS_PER_MINUTE
+    assert "trial_requests_per_minute" not in changes.BUNDLE_IMMUTABLE
+
+    base_svcs = yaml.safe_load((REPO / "bundles" / "core" / "resources" / "model_services.yml").read_text())["resources"]["model_services"]
+    expected_trial_entry = {
+        "key": "RATE_LIMIT_KEY_SERVICE_PRINCIPAL",
+        "principal": "${var.trial_application_id}",
+        "renewal_period": "RATE_LIMIT_RENEWAL_PERIOD_MINUTE",
+        "requests": "${var.trial_requests_per_minute}",
+    }
+    for svc_name in ("coding_default", "coding_fast", "coding_codex"):
+        assert expected_trial_entry in base_svcs[svc_name]["config"]["rate_limits"]
+    for non_coding in ("cap_assistant", "cap_judge"):
+        assert all(
+            rl.get("principal") != "${var.trial_application_id}"
+            for rl in base_svcs[non_coding]["config"]["rate_limits"]
+        )
+    dev_svcs = yaml.safe_load((REPO / "bundles" / "core" / "resources" / "model_services_dev.yml").read_text())["targets"]["dev"]["resources"]["model_services"]
+    assert expected_trial_entry in dev_svcs["coding_opus"]["config"]["rate_limits"]
 
     rendered = model_services_overlay.render_model_services_overlay(
         ENV, {"coding_opus": {"primary_model": "system.ai.databricks-claude-opus-5-5"}}
     )
+    rendered_doc = yaml.safe_load(rendered)
+    rendered_rls = rendered_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"]
+    assert len(rendered_rls) == 3
+    assert rendered_rls[2] == expected_trial_entry
+    assert model_services_overlay.check_overlay(rendered_doc, ENV) == []
+
+    # Backward compatibility: legacy 2-entry overlay (user default + probe SP only) still passes check_overlay
+    legacy_doc = yaml.safe_load(rendered)
+    legacy_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"] = rendered_rls[:2]
+    assert model_services_overlay.check_overlay(legacy_doc, ENV) == []
+
+    # Duplicate trial SP entry and unknown SP request variable are refused
+    dup_doc = yaml.safe_load(rendered)
+    dup_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"].append(dict(expected_trial_entry))
+    assert any("duplicate" in p for p in model_services_overlay.check_overlay(dup_doc, ENV))
+
+    bad_var_doc = yaml.safe_load(rendered)
+    bad_var_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][2]["requests"] = "${var.evil_rpm}"
+    assert any("disallowed variable" in p or "requests" in p for p in model_services_overlay.check_overlay(bad_var_doc, ENV))
+
     for bad_req in (0, -5, model_services_overlay.MAX_USER_REQUESTS_PER_MINUTE + 1):
         doc = yaml.safe_load(rendered)
         doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][0]["requests"] = bad_req
         assert any("requests" in p for p in model_services_overlay.check_overlay(doc, ENV))
     for bad_sp in (0, -1, model_services_overlay.MAX_SP_REQUESTS_PER_MINUTE + 1):
-        doc = yaml.safe_load(rendered)
-        doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][1]["requests"] = bad_sp
-        assert any("requests" in p for p in model_services_overlay.check_overlay(doc, ENV))
+        for idx in (1, 2):
+            doc = yaml.safe_load(rendered)
+            doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][idx]["requests"] = bad_sp
+            assert any("requests" in p for p in model_services_overlay.check_overlay(doc, ENV))
 
 
 def test_plain_yaml_checks_yml_in_overlay_root(changes) -> None:
@@ -359,3 +401,60 @@ def test_fresh_install_without_overlay_passes_cleanly(changes) -> None:
     applied = _base_inputs()
     assert changes.check_inputs(applied, ENV, set(), yaml.safe_load) == []
     assert changes.report(applied, applied, ENV, load_yaml=yaml.safe_load) == []
+
+
+def test_ensure_trial_rate_limit_upgrades_legacy_overlay_idempotently(model_services_overlay) -> None:
+    """Verifier MUST on next5: legacy 2-entry overlays (coding_opus + D4 coding_sonnet_eval) get the
+    cap-trial SP rate-limit entry on upgrade, idempotently, preserving custom entries and skipping non-coding services."""
+    rendered_3 = model_services_overlay.render_model_services_overlay(
+        ENV,
+        {
+            "coding_opus": {"primary_model": "system.ai.databricks-claude-opus-5-5"},
+            "coding_sonnet_eval": {"primary_model": "system.ai.databricks-claude-sonnet-5-5"},
+        },
+    )
+    # Build realistic legacy 2-entry prod overlay (user_default + probe SP only)
+    legacy_doc = yaml.safe_load(rendered_3)
+    for svc_key in ("coding_opus", "coding_sonnet_eval"):
+        legacy_doc["targets"]["kit"]["resources"]["model_services"][svc_key]["config"]["rate_limits"] = (
+            legacy_doc["targets"]["kit"]["resources"]["model_services"][svc_key]["config"]["rate_limits"][:2]
+        )
+    assert model_services_overlay.check_overlay(legacy_doc, ENV) == []
+
+    # 1) First upgrade adds TRIAL_RATE_LIMIT_ENTRY to both coding services without mutating caller's dict
+    upgraded_yml, upgraded_svcs = model_services_overlay.ensure_trial_rate_limit(legacy_doc, ENV)
+    assert upgraded_svcs == ["coding_opus", "coding_sonnet_eval"]
+    assert upgraded_yml is not None
+    assert len(legacy_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"]) == 2
+
+    upgraded_doc = yaml.safe_load(upgraded_yml)
+    assert model_services_overlay.check_overlay(upgraded_doc, ENV) == []
+    for svc_key in ("coding_opus", "coding_sonnet_eval"):
+        rls = upgraded_doc["targets"]["kit"]["resources"]["model_services"][svc_key]["config"]["rate_limits"]
+        assert len(rls) == 3
+        assert rls[2] == model_services_overlay.TRIAL_RATE_LIMIT_ENTRY
+
+    # 2) Second call on upgraded overlay is a strict no-op (idempotent)
+    again_yml, again_svcs = model_services_overlay.ensure_trial_rate_limit(upgraded_doc, ENV)
+    assert again_yml is None and again_svcs == []
+
+    # 3) Mixed overlay: one legacy service + one service with custom integer cap-trial limit (150)
+    mixed_doc = yaml.safe_load(upgraded_yml)
+    mixed_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"] = (
+        mixed_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][:2]
+    )
+    mixed_doc["targets"]["kit"]["resources"]["model_services"]["coding_sonnet_eval"]["config"]["rate_limits"][2]["requests"] = 150
+    mixed_yml, mixed_svcs = model_services_overlay.ensure_trial_rate_limit(mixed_doc, ENV)
+    assert mixed_svcs == ["coding_opus"]
+    assert mixed_yml is not None
+    mixed_after = yaml.safe_load(mixed_yml)
+    assert mixed_after["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][2] == (
+        model_services_overlay.TRIAL_RATE_LIMIT_ENTRY
+    )
+    assert mixed_after["targets"]["kit"]["resources"]["model_services"]["coding_sonnet_eval"]["config"]["rate_limits"][2]["requests"] == 150
+
+    # 4) Invalid overlay returns (None, []) without mutating corrupt data; non-coding set pinned
+    bad_doc = yaml.safe_load(rendered_3)
+    bad_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["model_service_id"] = "wrong"
+    assert model_services_overlay.ensure_trial_rate_limit(bad_doc, ENV) == (None, [])
+    assert model_services_overlay.NON_CODING_SERVICES == frozenset({"cap_assistant", "cap_judge"})

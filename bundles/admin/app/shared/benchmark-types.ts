@@ -1,6 +1,8 @@
 // Shared types for the S6b Benchmark Wizard (bundles/admin/app).
 // Never carries secret values or raw session contents in list responses.
 
+import type { SuiteMetricLockSummary } from './metric-lock';
+
 /** Mirrors `evals/harbor/cap_harbor/draft_change.py:SAFE_ID_RE`. */
 export const BENCHMARK_SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -73,6 +75,25 @@ export interface CostTimingPreview {
   reason: string;
 }
 
+export interface CostRateLimitPreview {
+  known: boolean;
+  n_concurrent: number;
+  rpm_limit: number;
+  burst_factor: number;
+  per_trial_median_rpm: number | null;
+  per_trial_p75_rpm: number | null;
+  projected_median_rpm: number | null;
+  projected_p75_rpm: number | null;
+  projected_peak_rpm: number | null;
+  utilization_p75: number | null;
+  utilization_peak: number | null;
+  rate_limit_risk: boolean | null;
+  recommended_max_n_concurrent: number | null;
+  sample_trials: number;
+  display: string;
+  reason: string;
+}
+
 export interface CostPreviewResult {
   model: string;
   destination_model: string | null;
@@ -81,8 +102,11 @@ export interface CostPreviewResult {
   attempts: number;
   planned_trials: number;
   sample_trials: number;
+  /** Mean valid reward in [0, 1] across matched single-model history rows when >= minTrials, else null. */
+  base_pass_rate?: number | null;
   history_scope: 'suite' | 'model_all_suites' | 'insufficient' | 'ambiguous';
   timing: CostTimingPreview | null;
+  rate_limit?: CostRateLimitPreview | null;
   known: boolean;
   per_trial_median_usd: number | null;
   per_trial_p75_usd: number | null;
@@ -134,6 +158,23 @@ export interface BenchmarkMetricProof {
   provenance?: BenchmarkMetricProvenance;
 }
 
+export type ProofPointStatus = 'pass' | 'fail' | 'not_run' | 'unknown';
+
+export interface ProofPointResult {
+  status: ProofPointStatus;
+  reward: number | null;
+  integrity: number | null;
+  detail?: string | null;
+}
+
+export interface ProofPointsSummary {
+  good: ProofPointResult;
+  weak: ProofPointResult;
+  nop: ProofPointResult;
+  integrity: 'pass' | 'fail' | 'unknown';
+  integrityDetail?: string | null;
+}
+
 export interface ParsedGenerateSummary {
   genId: string;
   taskSlug: string;
@@ -141,6 +182,9 @@ export interface ParsedGenerateSummary {
   proofPassed: boolean;
   advisories: number;
   metrics?: BenchmarkMetricProof[];
+  proofPoints?: ProofPointsSummary;
+  oracleOffDiskLine?: string | null;
+  proofErrors?: string[];
 }
 
 export interface ParsedIntakeSummary {
@@ -217,6 +261,7 @@ export interface BenchmarkSuiteProfileSummary {
   false_approve_rate: number | null;
   false_block_rate: number | null;
   guard_false_alarm_rate: number | null;
+  work_types?: string[] | null;
 }
 
 export interface BenchmarkSuiteSummary {
@@ -227,7 +272,18 @@ export interface BenchmarkSuiteSummary {
   isEditable: boolean;
   tasks: string[];
   unprovenTasks: string[];
+  hasContinuousMetrics?: boolean;
   profile?: BenchmarkSuiteProfileSummary | null;
+  metricLock?: SuiteMetricLockSummary | null;
+}
+
+export interface DiscardDraftBaselineResponse {
+  suiteName: string;
+  removedRunIds: string[];
+  remainingCount: number;
+  updatedAcceptedYaml: string;
+  draftBaselineChangeIds: string[];
+  nextStep: string;
 }
 
 export interface BenchmarkSuitesResponse {
@@ -269,4 +325,66 @@ export interface StagedBenchmarkTaskListItem {
 export interface StagedBenchmarkTasksResponse {
   tasks: StagedBenchmarkTaskListItem[];
   problem: string | null;
+}
+
+export interface EditableStagedTaskFile {
+  relPath: string;
+  content: string;
+  bytes: number;
+  sha256: string;
+}
+
+export interface StagedTaskEditableFilesResponse {
+  stagingId: string;
+  taskChecksum: string;
+  files: EditableStagedTaskFile[];
+}
+
+export interface StagedTaskEditResponse {
+  staged: StagedBenchmarkTaskSummary;
+  changed: boolean;
+  proofInvalidated: boolean;
+  previousChecksum: string;
+  newChecksum: string;
+}
+
+export interface GeneratedTaskPreviewFile {
+  path: string;
+  content: string;
+  truncated: boolean;
+  bytes: number;
+}
+
+export interface GeneratedTaskProofPoint {
+  reward: number | null;
+  integrity: number | null;
+}
+
+export interface GeneratedTaskReportPreview {
+  status: string | null;
+  proofPassed: boolean | null;
+  hasWeak: boolean;
+  proof: {
+    good: GeneratedTaskProofPoint | null;
+    weak: GeneratedTaskProofPoint | null;
+    nop: GeneratedTaskProofPoint | null;
+    errors: string[];
+  };
+  advisories: string[];
+  staticIssues: string[];
+  lintErrors: string[];
+  errorTail: string[];
+}
+
+export interface GeneratedTaskPreviewResponse {
+  primaryExampleId: string;
+  genId: string;
+  taskDir: string;
+  report: GeneratedTaskReportPreview | null;
+  instruction: GeneratedTaskPreviewFile | null;
+  dockerfile: GeneratedTaskPreviewFile | null;
+  solveSh: GeneratedTaskPreviewFile | null;
+  weakSh: GeneratedTaskPreviewFile | null;
+  graderIncluded: boolean;
+  graderFiles: GeneratedTaskPreviewFile[];
 }

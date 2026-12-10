@@ -341,9 +341,10 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
     expect(cs.nextStep.applying).not.toMatch(/\bwill blink\b/i);
   });
 
-  it('N-1: pins Start a change set copy, routes, tabs, and every Next: control verbatim on its target page', () => {
+  it('N-1: pins Start a change copy, routes, tabs, and every Next: control verbatim on its target page', () => {
     const start = PAGE_PLAIN_COPY.changeSets.startChangeSet;
-    expect(start.buttonLabel).toBe('Start a change set');
+    expect(start.buttonLabel).toBe('Start a change');
+    expect(start.emptyStateBody).toContain('Click Start a change to pick what you want to change.');
     expect(start.dialogTitle).toBe('What do you want to change?');
     expect(start.rows).toHaveLength(6);
     expect(start.outsideRows).toHaveLength(2);
@@ -391,7 +392,13 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
         const view = params.get('view');
         expect(tab || view, `expected ?tab= or ?view= query on ${to}`).toBeTruthy();
         if (tab) {
-          expect(partsSource, `tab "${tab}" for "${label}" must exist in Parts.tsx`).toContain(`id: '${tab}'`);
+          if (pathname === '/evals' && view === 'benchmarks') {
+            expect(benchmarksSource, `tab "${tab}" for "${label}" must exist in Benchmarks.tsx`).toContain(
+              `value="${tab}"`
+            );
+          } else {
+            expect(partsSource, `tab "${tab}" for "${label}" must exist in Parts.tsx`).toContain(`id: '${tab}'`);
+          }
         }
       }
     }

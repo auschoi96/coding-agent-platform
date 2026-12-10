@@ -1,9 +1,10 @@
 import { useCallback, useMemo, useState } from 'react';
 import { Badge, Button } from '@databricks/appkit-ui/react';
-import { KpiCard, SourceInfoPopover, SwrBadge } from '@/components/ui';
+import { SourceInfoPopover, SwrBadge } from '@/components/ui';
 import { AttentionList } from '@/components/kit/AttentionList';
 import { SectionEvidenceHeader } from '@/components/kit/EvidenceChip';
 import { KitBanner } from '@/components/kit/KitBanner';
+import { KitStat, KitStatStrip } from '@/components/kit/KitStat';
 import { HomeSpendCard, isSpendCardLoading } from '@/components/HomeSpendCard';
 import { plainUsageError } from '@/components/UsageWorkbench';
 import { ValueHeadlineCard, type HomeWorkTypeBar } from '@/components/ValueHeadlineCard';
@@ -728,16 +729,18 @@ export function ValuePage() {
             No developer activity yet. Usage rows arrive about 25 minutes after the first request.
           </p>
         ) : (
-          <div className="grid gap-x-6 gap-y-4 sm:grid-cols-2 lg:grid-cols-4">
-            <KpiCard
+          <KitStatStrip columns={4} testId="home-adoption-strip">
+            <KitStat
+              testId="home-stat-active-devs"
               label="Active developers"
               value={adoptionStats.activeDevs7d !== null ? count(adoptionStats.activeDevs7d) : null}
               loading={adoption.loading && adoption.data === null}
               unknown={adoptionStats.activeDevs7d === null && !adoption.loading}
               unknownReason={adoption.error ? 'Adoption query unavailable' : 'No active developers in the last 7 days'}
-              sub="Human developers, last 7 days"
+              comparison="Human developers, last 7 days"
             />
-            <KpiCard
+            <KitStat
+              testId="home-stat-sessions"
               label="Sessions"
               value={adoptionStats.humanSessions7d !== null ? count(adoptionStats.humanSessions7d) : null}
               loading={adoptionStats.humanSessions7d === null && sessions7d.loading}
@@ -745,32 +748,35 @@ export function ValuePage() {
               unknown={adoptionStats.humanSessions7d === null && !sessions7d.loading}
               unknownReason={sessions7d.error ? 'Sessions query unavailable' : 'No sessions in the last 7 days'}
               partial={adoptionStats.silentHarnesses.length > 0 && adoptionStats.humanSessions7d !== null}
-              sub={
+              caveat={
                 adoptionStats.humanSessions7d !== null
                   ? sessions7d.error
                     ? 'Showing cached sessions (refresh failed)'
                     : adoptionStats.silentHarnesses.length > 0
                       ? `Partial: ${silentNamesText} ${adoptionStats.silentHarnesses.length === 1 ? "doesn't" : "don't"} report session IDs`
-                      : 'Human sessions, last 7 days'
+                      : undefined
                   : sessions7d.loading
                     ? sessions7d.warming
                       ? 'Warming the SQL warehouse…'
                       : 'Loading sessions…'
                     : 'Sessions query unavailable'
               }
+              comparison="Human sessions, last 7 days"
               asOf={sessions7d.asOf}
               refreshing={sessions7d.refreshing}
             />
-            <KpiCard
+            <KitStat
+              testId="home-stat-spend-per-dev-day"
               label="Spend per developer-day"
               value={adoptionStats.costPerActiveDevDay !== null ? money(adoptionStats.costPerActiveDevDay) : null}
               loading={adoption.loading && adoption.data === null}
               partial={adoptionStats.partlyPriced}
               unknown={adoptionStats.costPerActiveDevDay === null && !adoption.loading}
               unknownReason={spendUnknownReason}
-              sub={spendSubLine}
+              caveat={spendSubLine}
             />
-            <KpiCard
+            <KitStat
+              testId="home-stat-gateway-success"
               label="Gateway success"
               value={adoptionStats.gwSuccessRate !== null ? pct(adoptionStats.gwSuccessRate) : null}
               loading={gateway24h.loading && gateway24h.data === null}
@@ -782,13 +788,13 @@ export function ValuePage() {
                     ? `${count(adoptionStats.gwReqs)} requests in the last 24 hours`
                     : 'No requests in the last 24 hours'
               }
-              sub={
+              comparison={
                 adoptionStats.gwReqs !== null
                   ? `Last 24 hours, ${count(adoptionStats.gwReqs)} requests`
                   : 'Requests unavailable'
               }
             />
-          </div>
+          </KitStatStrip>
         )}
       </section>
 

@@ -35,7 +35,7 @@ import type {
   AssistantUsageTotals,
   PendingDraftProposal,
 } from '../../shared/assistant-types';
-import type { PriceEntry } from '../../shared/cost-preview';
+import { expandModelLookupKeys, type PriceEntry } from '../../shared/cost-preview';
 import { LoopbackBroker } from './broker';
 import { classifyToolKind, createPostToolUseHook, redactSecrets } from './hooks';
 import { formatReplayedHistory } from './sessions';
@@ -336,24 +336,9 @@ export function lookupPrice(
   prices: Record<string, PriceEntry>
 ): PriceEntry | null {
   const expanded: string[] = [];
-  const pushWithDateStrip = (value: string) => {
-    if (!value) return;
-    expanded.push(value);
-    const noDate = value.replace(/(?:-|@)\d{8}$/, '');
-    if (noDate !== value && noDate) expanded.push(noDate);
-  };
-
   for (const raw of candidates) {
     if (typeof raw !== 'string') continue;
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    pushWithDateStrip(trimmed);
-    const noModels = trimmed.replace(/^models\//, '');
-    if (noModels !== trimmed) pushWithDateStrip(noModels);
-    const noSystemAi = noModels.replace(/^system\.ai\./, '');
-    if (noSystemAi !== noModels) pushWithDateStrip(noSystemAi);
-    const noDatabricks = noSystemAi.replace(/^databricks-/, '');
-    if (noDatabricks !== noSystemAi) pushWithDateStrip(noDatabricks);
+    for (const key of expandModelLookupKeys(raw)) expanded.push(key);
   }
 
   for (const key of expanded) {

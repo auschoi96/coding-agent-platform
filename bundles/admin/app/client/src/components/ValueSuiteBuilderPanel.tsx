@@ -324,8 +324,8 @@ export function ValueSuiteBuilderPanel() {
                   </ExternalLink>
                 </Button>
                 <Button asChild size="sm" variant="outline" className="h-7 text-xs">
-                  <Link to="/benchmarks" data-testid="e7-step-4b-benchmarks-link">
-                    Open Benchmarks (/benchmarks)
+                  <Link to="/evals?view=benchmarks&tab=create" data-testid="e7-step-4b-benchmarks-link">
+                    Open Benchmarks (Create from sessions)
                   </Link>
                 </Button>
               </div>

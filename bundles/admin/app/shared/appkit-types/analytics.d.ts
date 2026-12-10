@@ -183,6 +183,34 @@ declare module "@databricks/appkit-ui/react" {
           p50_sec: number;
           /** @sqlType DOUBLE */
           p95_sec: number;
+          /** @sqlType DOUBLE */
+          agent_p50_sec: number | null;
+          /** @sqlType DOUBLE */
+          agent_p95_sec: number | null;
+          /** @sqlType DOUBLE */
+          setup_p50_sec: number | null;
+          /** @sqlType DOUBLE */
+          verifier_p50_sec: number | null;
+          /** @sqlType DOUBLE */
+          avg_total_tokens: number | null;
+          /** @sqlType DOUBLE */
+          avg_output_tokens: number | null;
+          /** @sqlType DOUBLE */
+          avg_agent_steps: number | null;
+          /** @sqlType DOUBLE */
+          avg_tool_calls: number | null;
+          /** @sqlType BIGINT */
+          total_tokens_sum: number | null;
+          /** @sqlType BIGINT */
+          command_calls_sum: number | null;
+          /** @sqlType BIGINT */
+          command_failures_sum: number | null;
+          /** @sqlType BIGINT */
+          tool_calls_sum: number | null;
+          /** @sqlType BIGINT */
+          tool_hallucinations_sum: number | null;
+          /** @sqlType BIGINT */
+          pass_count: number | null;
           /** @sqlType BIGINT */
           trial_count: number;
         }>;
@@ -252,6 +280,40 @@ declare module "@databricks/appkit-ui/react" {
           baseline_post_gate_hack: boolean | null;
         }>;
       };
+    eval_passing_pending_integrity: {
+        name: "eval_passing_pending_integrity";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          run_id: string;
+          /** @sqlType BIGINT */
+          passing_pending_count: number;
+        }>;
+      };
+    eval_pilot_task_rates: {
+        name: "eval_pilot_task_rates";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** job-<Job run ID>: the run's directory in the harbor_runs volume and the harbor.run trace attribute. */
+          run_id: string;
+          /** @sqlType STRING */
+          comparison: string;
+          /** @sqlType STRING */
+          arm: string;
+          /** @sqlType STRING */
+          task_name: string;
+          /** @sqlType BIGINT */
+          pass_count: number;
+          /** @sqlType BIGINT */
+          trial_count: number;
+        }>;
+      };
     eval_run_metrics: {
         name: "eval_run_metrics";
         parameters: {
@@ -265,6 +327,23 @@ declare module "@databricks/appkit-ui/react" {
           metric_name: string;
           /** @sqlType DOUBLE */
           avg_score: number;
+          /** @sqlType BIGINT */
+          trial_count: number;
+        }>;
+      };
+    eval_run_task_rates: {
+        name: "eval_run_task_rates";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          run_id: string;
+          /** @sqlType STRING */
+          task_name: string;
+          /** @sqlType BIGINT */
+          pass_count: number;
           /** @sqlType BIGINT */
           trial_count: number;
         }>;
@@ -344,6 +423,8 @@ declare module "@databricks/appkit-ui/react" {
         result: Array<{
           /** job-<Job run ID>, as in harbor_trials. */
           run_id: string;
+          /** @sqlType STRING */
+          mlflow_run_id: string;
           /** @sqlType STRING */
           harness: string;
           /** @sqlType STRING */
@@ -449,6 +530,24 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_tested: string | null;
           /** @sqlType STRING */
+          card_informative_tasks: string | null;
+          /** @sqlType STRING */
+          card_total_tokens_per_trial: string | null;
+          /** @sqlType STRING */
+          card_tool_calls_per_trial: string | null;
+          /** @sqlType STRING */
+          card_task_movement: string | null;
+          /** @sqlType STRING */
+          card_cost_basis: string | null;
+          /** @sqlType STRING */
+          card_cost_priced: string | null;
+          /** @sqlType STRING */
+          card_cost_left_out: string | null;
+          /** @sqlType STRING */
+          card_cost_left_out_reason: string | null;
+          /** @sqlType STRING */
+          card_price_list_version: string | null;
+          /** @sqlType STRING */
           pass_at_1_basis: string | null;
         }>;
       };
@@ -494,6 +593,41 @@ declare module "@databricks/appkit-ui/react" {
           requests: number;
           /** @sqlType TIMESTAMP */
           last_seen_at: string;
+        }>;
+      };
+    integrity_run_flags: {
+        name: "integrity_run_flags";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+          /** STRING - use sql.string() */
+          run_id: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          dataset_record_id: string | null;
+          /** @sqlType STRING */
+          run_id: string | null;
+          /** @sqlType STRING */
+          trial_id: string | null;
+          /** @sqlType STRING */
+          task: string | null;
+          /** @sqlType STRING */
+          verdict: string | null;
+          /** @sqlType STRING */
+          hack_rules: string;
+          /** @sqlType STRING */
+          suspicious_rules: string;
+          /** @sqlType STRING */
+          rules_version: string | null;
+          /** @sqlType STRING */
+          queued_at: string | null;
+          /** @sqlType BOOLEAN */
+          answered: boolean;
+          /** @sqlType STRING */
+          answer: string | null;
+          /** @sqlType STRING */
+          queue_id: string | null;
         }>;
       };
     integrity_summary: {
@@ -1117,6 +1251,8 @@ declare module "@databricks/appkit-ui/react" {
           variant: string | null;
           /** @sqlType STRING */
           verdict: string;
+          /** @sqlType ARRAY<STRING> */
+          reasons: unknown[] | null;
           /** @sqlType DOUBLE */
           pass_at_1: number;
           /** @sqlType DOUBLE */
@@ -1163,6 +1299,10 @@ declare module "@databricks/appkit-ui/react" {
           card_faithfulness: string | null;
           /** @sqlType STRING */
           card_informative_tasks: string | null;
+          /** @sqlType STRING */
+          card_mcp_replay: string | null;
+          /** @sqlType STRING */
+          card_incomplete_kinds: string | null;
           /** @sqlType STRING */
           pass_at_1_basis: string | null;
           /** @sqlType DOUBLE */

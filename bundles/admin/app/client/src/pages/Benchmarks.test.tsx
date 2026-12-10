@@ -169,6 +169,8 @@ vi.mock('@/lib/kit', () => ({
 
 import { parseClusterFilterParams } from '@/lib/format';
 import { BenchmarksPage } from './Benchmarks';
+import { COMMAND_PALETTE_DESTINATIONS } from '@/lib/navigation';
+import { GETTING_STARTED_ITEMS_META, PAGE_PLAIN_COPY, TOUR_STOPS } from '../../../shared/tour-content';
 
 describe('BenchmarksPage (III-6 cluster deep-link)', () => {
   it('sanitizes and validates ?rule= and ?harness= query parameters', () => {
@@ -551,12 +553,12 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     expect(html).toContain('Unknown');
     // Non-error terminal states (USER_CANCELED, SKIPPED, CANCELED) must NOT render with destructive (red) classes,
     // and non-terminal active states (RUNNING) render with the info tone (blue), not warn (amber).
-    expect(html).toMatch(/bg-secondary[^>]*>Canceled</);
+    expect(html).toMatch(/bg-muted[^>]*>Canceled</);
     expect(html).toMatch(/bg-info-subtle[^>]*>.*?Running</);
-    expect(html).not.toMatch(/bg-warning\/15[^>]*>.*?Running</);
-    expect(html).toMatch(/bg-warning\/15[^>]*>.*?Not run</);
-    expect(html).toMatch(/bg-warning\/15[^>]*>.*?Canceled by Databricks</);
-    expect(html).toMatch(/bg-destructive\/12[^>]*>.*?Failed</);
+    expect(html).not.toMatch(/bg-warning-subtle[^>]*>.*?Running</);
+    expect(html).toMatch(/bg-warning-subtle[^>]*>.*?Not run</);
+    expect(html).toMatch(/bg-warning-subtle[^>]*>.*?Canceled by Databricks</);
+    expect(html).toMatch(/bg-destructive-subtle[^>]*>.*?Failed</);
     // Raw Jobs 2.2 codes stay in title attributes, never as visible table status text.
     const runsTableMatch = html.match(/<table[^>]*>[\s\S]*?<\/table>/g)?.pop() ?? '';
     const visibleTableText = runsTableMatch.replace(/<[^>]+>/g, ' ');
@@ -827,5 +829,468 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     expect(htmlStep4).toContain('4.20 Å');
     expect(htmlStep4).toContain('12.50 Å');
     expect(htmlStep4).not.toContain('this metric passes even with no change');
+  });
+
+  it('P0-1: routes every session-builder entry point to /evals?view=benchmarks&tab=create and opens the create tab', () => {
+    const htmlCreate = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?view=benchmarks&tab=create']}>
+        <BenchmarksPage />
+      </MemoryRouter>
+    );
+    expect(htmlCreate).toContain('data-active-tab="create"');
+
+    const tourStop = TOUR_STOPS.find((s) => s.id === 'benchmarks');
+    expect(tourStop?.route).toBe('/evals?view=benchmarks&tab=create');
+
+    const gettingStartedItem = GETTING_STARTED_ITEMS_META.find((i) => i.id === 'first_benchmark_added');
+    expect(gettingStartedItem?.actionPath).toBe('/evals?view=benchmarks&tab=create');
+
+    const startChangeSetRow = PAGE_PLAIN_COPY.changeSets.startChangeSet.rows.find((r) => r.id === 'benchmarks');
+    expect(startChangeSetRow?.to).toBe('/evals?view=benchmarks&tab=create');
+
+    const paletteDest = COMMAND_PALETTE_DESTINATIONS.find((d) => d.id === 'evals-benchmarks');
+    expect(paletteDest?.to).toBe('/evals?view=benchmarks&tab=create');
+  });
+
+  it('P0-2: Step 4 surfaces early generation crashes (genSummary === null) instead of swallowing them behind empty-state copy', () => {
+    // Crash before summary line -> genSummary is null, genStatus has error & url.
+    const crashHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            genSummary: null,
+            genStatus: {
+              run: 987654,
+              job: 'generate',
+              state: 'TERMINATED',
+              result: 'FAILED',
+              url: 'https://example.databricks.com/jobs/20/runs/987654',
+              intakeSummary: null,
+              generateSummary: null,
+              error: 'Sandbox creation timed out after 600s',
+            },
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(crashHtml).toContain('data-testid="benchmark-generate-failed-alert"');
+    expect(crashHtml).toContain('Generation run failed before producing a task summary');
+    expect(crashHtml).toContain('Sandbox creation timed out after 600s');
+    expect(crashHtml).toContain('Open Run 987654 in Databricks');
+    expect(crashHtml).toContain('Back to Step 3');
+    expect(crashHtml).not.toContain('No task-generation run selected yet');
+
+    // Crash with null error falls back to formatted run-ended message (still never empty state).
+    const crashFallbackHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            genSummary: null,
+            genStatus: {
+              run: 987655,
+              job: 'generate',
+              state: 'TERMINATED',
+              result: 'TIMEDOUT',
+              url: null,
+              intakeSummary: null,
+              generateSummary: null,
+              error: null,
+            },
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(crashFallbackHtml).toContain('data-testid="benchmark-generate-failed-alert"');
+    expect(crashFallbackHtml).toContain('cap-benchmark-generate');
+    expect(crashFallbackHtml).not.toContain('No task-generation run selected yet');
+
+    // Proof failure with summary surfaces genStatus.error and cites cap-draft-change (not adopt_benchmark.py).
+    const proofFailHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            genSummary: {
+              genId: 'gen-fail-1',
+              taskSlug: 'fix-schema',
+              status: 'failed_proof',
+              proofPassed: false,
+              advisories: 0,
+            },
+            genStatus: {
+              run: 987656,
+              job: 'generate',
+              state: 'TERMINATED',
+              result: 'FAILED',
+              url: 'https://example.databricks.com/jobs/20/runs/987656',
+              intakeSummary: null,
+              generateSummary: null,
+              error: 'proof failed for fix-schema (gen-fail-1): weak solution scored 1.0',
+            },
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(proofFailHtml).toContain('data-testid="benchmark-proof-failed-alert"');
+    expect(proofFailHtml).toContain('proof failed for fix-schema (gen-fail-1): weak solution scored 1.0');
+    expect(proofFailHtml).toContain('cap-draft-change');
+    expect(proofFailHtml).not.toContain('adopt_benchmark.py');
+
+    // Clean Step 4 with neither summary nor status still shows the empty state.
+    const emptyHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage initialState={{ step: 4, genSummary: null, genStatus: null }} />
+      </MemoryRouter>
+    );
+    expect(emptyHtml).toContain('No task-generation run selected yet');
+    expect(emptyHtml).not.toContain('data-testid="benchmark-generate-failed-alert"');
+  });
+
+  it('P1-4: Step 4 previews instruction.md, Dockerfile, solve.sh, weak.sh, report.json proof scores & advisories, fixes 2-point proof copy, and hides grader tests until toggled', () => {
+    // 2-point proof (no weak.sh): must NOT hard-code "oracle=1, weak<1, nop=0" and hides grader by default.
+    const twoPointHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            genSummary: {
+              genId: 'gen-2pt',
+              taskSlug: 'fix-sql',
+              status: 'passed',
+              proofPassed: true,
+              advisories: 1,
+            },
+            taskPreview: {
+              primaryExampleId: 'ex-sql',
+              genId: 'gen-2pt',
+              taskDir: '/Volumes/cat/cap_evals/benchmark_sessions/ex-sql/generated/gen-2pt/task',
+              report: {
+                status: 'passed',
+                proofPassed: true,
+                hasWeak: false,
+                proof: {
+                  good: { reward: 1, integrity: 1 },
+                  weak: null,
+                  nop: { reward: 0, integrity: 1 },
+                  errors: [],
+                },
+                advisories: ['Helper function normalize_sql is imported by hidden test'],
+                staticIssues: [],
+                lintErrors: [],
+                errorTail: [],
+              },
+              instruction: {
+                path: 'instruction.md',
+                content: '# Fix SQL drift\nUpdate parser.',
+                truncated: false,
+                bytes: 32,
+              },
+              dockerfile: { path: 'environment/Dockerfile', content: 'FROM ubuntu:24.04', truncated: false, bytes: 17 },
+              solveSh: {
+                path: 'solution/solve.sh',
+                content: '#!/usr/bin/env bash\necho ok',
+                truncated: false,
+                bytes: 27,
+              },
+              weakSh: null,
+              graderIncluded: false,
+              graderFiles: [],
+            },
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(twoPointHtml).toContain('2-point proof: oracle=1, nop=0 (no weak.sh)');
+    expect(twoPointHtml).not.toContain('oracle=1, weak&lt;1, nop=0');
+    expect(twoPointHtml).toContain('reward=1.00, integrity=1.00');
+    expect(twoPointHtml).toContain('reward=0.00, integrity=1.00');
+    expect(twoPointHtml).toContain('Not included (2-point proof)');
+    expect(twoPointHtml).toContain('Helper function normalize_sql is imported by hidden test');
+    expect(twoPointHtml).toContain('# Fix SQL drift');
+    expect(twoPointHtml).toContain('FROM ubuntu:24.04');
+    expect(twoPointHtml).toContain('echo ok');
+    expect(twoPointHtml).toContain('Show grader');
+    expect(twoPointHtml).toContain('data-testid="generated-task-grader-hidden-note"');
+    expect(twoPointHtml).not.toContain('data-testid="generated-task-grader-preview"');
+
+    // 3-point proof (with weak.sh) + showGrader=true: shows weak.sh, 3-point label, and grader files.
+    const threePointGraderHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            showGrader: true,
+            genSummary: {
+              genId: 'gen-3pt',
+              taskSlug: 'fix-sql',
+              status: 'passed',
+              proofPassed: true,
+              advisories: 0,
+            },
+            taskPreview: {
+              primaryExampleId: 'ex-sql',
+              genId: 'gen-3pt',
+              taskDir: '/Volumes/cat/cap_evals/benchmark_sessions/ex-sql/generated/gen-3pt/task',
+              report: {
+                status: 'passed',
+                proofPassed: true,
+                hasWeak: true,
+                proof: {
+                  good: { reward: 1, integrity: 1 },
+                  weak: { reward: 0.25, integrity: 1 },
+                  nop: { reward: 0, integrity: 1 },
+                  errors: [],
+                },
+                advisories: [],
+                staticIssues: [],
+                lintErrors: [],
+                errorTail: [],
+              },
+              instruction: { path: 'instruction.md', content: '# Fix SQL drift', truncated: false, bytes: 15 },
+              dockerfile: { path: 'environment/Dockerfile', content: 'FROM ubuntu:24.04', truncated: false, bytes: 17 },
+              solveSh: { path: 'solution/solve.sh', content: 'echo solve', truncated: false, bytes: 10 },
+              weakSh: { path: 'solution/weak.sh', content: 'echo weak', truncated: false, bytes: 9 },
+              graderIncluded: true,
+              graderFiles: [
+                { path: 'tests/test.sh', content: 'exec bash verify.sh', truncated: false, bytes: 19 },
+                {
+                  path: 'tests/hidden/test_sql.py',
+                  content: 'def test_sql(): assert True',
+                  truncated: false,
+                  bytes: 27,
+                },
+              ],
+            },
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(threePointGraderHtml).toContain('3-point proof: oracle=1, weak&lt;1, nop=0');
+    expect(threePointGraderHtml).toContain('reward=0.25, integrity=1.00');
+    expect(threePointGraderHtml).toContain('solution/weak.sh');
+    expect(threePointGraderHtml).toContain('echo weak');
+    expect(threePointGraderHtml).toContain('Hide grader');
+    expect(threePointGraderHtml).toContain('data-testid="generated-task-grader-preview"');
+    expect(threePointGraderHtml).toContain('tests/hidden/test_sql.py');
+    expect(threePointGraderHtml).toContain('def test_sql(): assert True');
+  });
+
+  it('P1-4 interactive DOM: fetches /api/cc/benchmarks/generated-preview without include_grader by default and re-fetches with include_grader=true when Show grader is clicked', async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        const includeGrader = url.includes('include_grader=true');
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              primaryExampleId: 'ex-dom',
+              genId: 'gen-dom',
+              taskDir: '/Volumes/cat/cap_evals/benchmark_sessions/ex-dom/generated/gen-dom/task',
+              report: {
+                status: 'passed',
+                proofPassed: true,
+                hasWeak: false,
+                proof: {
+                  good: { reward: 1, integrity: 1 },
+                  weak: null,
+                  nop: { reward: 0, integrity: 1 },
+                  errors: [],
+                },
+                advisories: [],
+                staticIssues: [],
+                lintErrors: [],
+                errorTail: [],
+              },
+              instruction: { path: 'instruction.md', content: '# DOM preview prompt', truncated: false, bytes: 20 },
+              dockerfile: { path: 'environment/Dockerfile', content: 'FROM ubuntu:24.04', truncated: false, bytes: 17 },
+              solveSh: { path: 'solution/solve.sh', content: 'echo ok', truncated: false, bytes: 7 },
+              weakSh: null,
+              graderIncluded: includeGrader,
+              graderFiles: includeGrader
+                ? [{ path: 'tests/hidden/test_dom.py', content: 'assert 1 == 1', truncated: false, bytes: 13 }]
+                : [],
+            }),
+        });
+      })
+    );
+
+    type TreeNode = {
+      tagName?: string;
+      textContent?: string;
+      childNodes?: ReadonlyArray<unknown>;
+      getAttribute?: (name: string) => string | null;
+    };
+    const isTreeNode = (v: unknown): v is TreeNode => typeof v === 'object' && v !== null;
+    const findAll = (root: unknown, pred: (el: TreeNode) => boolean, out: TreeNode[] = []): TreeNode[] => {
+      if (!isTreeNode(root)) return out;
+      if (pred(root)) out.push(root);
+      for (const child of root.childNodes ?? []) findAll(child, pred, out);
+      return out;
+    };
+    const reactPropsOf = (el: TreeNode): { onClick?: (e: unknown) => void } => {
+      const entry = Object.entries(el).find(([k]) => k.startsWith('__reactProps$'));
+      return entry ? (entry[1] as { onClick?: (e: unknown) => void }) : {};
+    };
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/evals?view=benchmarks&tab=create']}>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            primaryExampleId: 'ex-dom',
+            genSummary: {
+              genId: 'gen-dom',
+              taskSlug: 'bench-ex-dom',
+              status: 'passed',
+              proofPassed: true,
+              advisories: 0,
+            },
+          }}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const previewUrlsBefore = requestedUrls.filter((u) => u.includes('/api/cc/benchmarks/generated-preview'));
+    expect(previewUrlsBefore).toHaveLength(1);
+    expect(previewUrlsBefore[0]).toContain('primary_example_id=ex-dom');
+    expect(previewUrlsBefore[0]).toContain('gen_id=gen-dom');
+    expect(previewUrlsBefore[0]).not.toContain('include_grader=true');
+    expect(dom.container.textContent).toContain('# DOM preview prompt');
+    expect(dom.container.textContent).not.toContain('assert 1 == 1');
+
+    const toggleBtn = findAll(dom.container, (el) => el.getAttribute?.('data-testid') === 'toggle-show-grader')[0];
+    expect(toggleBtn).toBeDefined();
+    await act(async () => {
+      reactPropsOf(toggleBtn).onClick?.({});
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const previewUrlsAfter = requestedUrls.filter((u) => u.includes('/api/cc/benchmarks/generated-preview'));
+    expect(previewUrlsAfter.some((u) => u.includes('include_grader=true'))).toBe(true);
+    expect(dom.container.textContent).toContain('tests/hidden/test_dom.py');
+    expect(dom.container.textContent).toContain('assert 1 == 1');
+
+    mounted.unmount();
+    dom.cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it('NIT: inspectExistingGenerateRun clears stale genStatus and genSummary immediately before polling a different run', async () => {
+    jsonState.set('examples', {
+      data: {
+        user: 'admin',
+        examples: [],
+        runs: [
+          {
+            run: 777001,
+            job: 'generate',
+            state: 'TERMINATED',
+            result: 'SUCCESS',
+            startedAt: Date.now() - 60_000,
+            url: 'https://example.databricks.com/jobs/20/runs/777001',
+            params: { gen_id: 'gen-new', task_slug: 'bench-new', primary_example_id: 'ex-new' },
+          },
+        ],
+        installBaseRelease: null,
+        installInputsDigest: null,
+        problem: null,
+      },
+      loading: false,
+      error: null,
+    });
+
+    // Keep /api/cc/benchmarks/runs/777001 pending so we observe the in-flight polling state before it resolves.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise(() => {
+            // intentionally pending
+          })
+      )
+    );
+
+    type TreeNode = {
+      tagName?: string;
+      textContent?: string;
+      childNodes?: ReadonlyArray<unknown>;
+      getAttribute?: (name: string) => string | null;
+    };
+    const isTreeNode = (v: unknown): v is TreeNode => typeof v === 'object' && v !== null;
+    const findAll = (root: unknown, pred: (el: TreeNode) => boolean, out: TreeNode[] = []): TreeNode[] => {
+      if (!isTreeNode(root)) return out;
+      if (pred(root)) out.push(root);
+      for (const child of root.childNodes ?? []) findAll(child, pred, out);
+      return out;
+    };
+    const reactPropsOf = (el: TreeNode): { onClick?: (e: unknown) => void } => {
+      const entry = Object.entries(el).find(([k]) => k.startsWith('__reactProps$'));
+      return entry ? (entry[1] as { onClick?: (e: unknown) => void }) : {};
+    };
+
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/evals?view=benchmarks&tab=runs']}>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            genSummary: null,
+            genStatus: {
+              run: 111000,
+              job: 'generate',
+              state: 'TERMINATED',
+              result: 'FAILED',
+              url: 'https://example.databricks.com/jobs/20/runs/111000',
+              intakeSummary: null,
+              generateSummary: null,
+              error: 'Stale earlier failure that must not flash',
+            },
+          }}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    // Before clicking Review on run 777001, the stale failure alert is present in the mounted create tab content.
+    expect(dom.container.textContent).toContain('Stale earlier failure that must not flash');
+
+    const reviewBtn = findAll(
+      dom.container,
+      (el) => el.tagName === 'BUTTON' && (el.textContent ?? '').trim() === 'Review'
+    )[0];
+    expect(reviewBtn).toBeDefined();
+
+    await act(async () => {
+      reactPropsOf(reviewBtn).onClick?.({ stopPropagation: () => undefined });
+      await Promise.resolve();
+    });
+
+    // While polling run 777001, stale failure alert & error text must be cleared immediately.
+    expect(
+      findAll(dom.container, (el) => el.getAttribute?.('data-testid') === 'benchmark-generate-failed-alert')
+    ).toHaveLength(0);
+    expect(dom.container.textContent).not.toContain('Stale earlier failure that must not flash');
+    expect(dom.container.textContent).toContain('Run 777001');
+
+    mounted.unmount();
+    dom.cleanup();
+    vi.unstubAllGlobals();
   });
 });

@@ -89,7 +89,7 @@ export function changeSetSteps(
   switch (key) {
     case 'applied':
       return [
-        { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+        { id: 'draft', label: 'Drafted', state: 'done' },
         { id: 'plan', label: 'Planned', sub: planSub ?? 'Done', state: 'done' },
         { id: 'approve', label: 'Approved', sub: approvalSub ?? 'Done', state: 'done' },
         {
@@ -105,7 +105,7 @@ export function changeSetSteps(
 
     case 'failed':
       return [
-        { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+        { id: 'draft', label: 'Drafted', state: 'done' },
         { id: 'plan', label: 'Planned', sub: planSub ?? 'Done', state: 'done' },
         { id: 'approve', label: 'Approved', sub: approvalSub ?? 'Done', state: 'done' },
         { id: 'apply', label: 'Apply', sub: 'Apply failed', state: 'error' },
@@ -113,7 +113,7 @@ export function changeSetSteps(
 
     case 'approved':
       return [
-        { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+        { id: 'draft', label: 'Drafted', state: 'done' },
         { id: 'plan', label: 'Planned', sub: planSub ?? 'Done', state: 'done' },
         { id: 'approve', label: 'Approved', sub: approvalSub ?? 'Done', state: 'done' },
         {
@@ -126,7 +126,7 @@ export function changeSetSteps(
 
     case 'applying':
       return [
-        { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+        { id: 'draft', label: 'Drafted', state: 'done' },
         { id: 'plan', label: 'Planned', sub: planSub ?? 'Done', state: 'done' },
         { id: 'approve', label: 'Approved', sub: approvalSub ?? 'Done', state: 'done' },
         { id: 'apply', label: 'Apply', sub: 'Run in progress', state: 'active' },
@@ -134,7 +134,7 @@ export function changeSetSteps(
 
     case 'planning':
       return [
-        { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+        { id: 'draft', label: 'Drafted', state: 'done' },
         { id: 'plan', label: 'Plan', sub: 'Run in progress', state: 'active' },
         { id: 'approve', label: 'Approve', sub: 'After plan', state: 'pending' },
         { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
@@ -142,7 +142,7 @@ export function changeSetSteps(
 
     case 'planned':
       return [
-        { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+        { id: 'draft', label: 'Drafted', state: 'done' },
         { id: 'plan', label: 'Planned', sub: planSub ?? 'Done', state: 'done' },
         { id: 'approve', label: 'Approve', sub: 'Approve plan', state: 'active' },
         { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
@@ -150,7 +150,7 @@ export function changeSetSteps(
 
     case 'plan_expired':
       return [
-        { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+        { id: 'draft', label: 'Drafted', state: 'done' },
         { id: 'plan', label: 'Plan', sub: STATUS.plan_expired.label, state: 'warn' },
         { id: 'approve', label: 'Approve', sub: 'Blocked until re-planned', state: 'pending' },
         { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
@@ -158,7 +158,7 @@ export function changeSetSteps(
 
     case 'not_approvable':
       return [
-        { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+        { id: 'draft', label: 'Drafted', state: 'done' },
         { id: 'plan', label: 'Plan', sub: STATUS.not_approvable.label, state: 'error' },
         { id: 'approve', label: 'Approve', sub: 'Blocked: see the reason above', state: 'pending' },
         { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
@@ -167,7 +167,7 @@ export function changeSetSteps(
     case 'approval_expired':
     case 'approved_older':
       return [
-        { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+        { id: 'draft', label: 'Drafted', state: 'done' },
         { id: 'plan', label: 'Planned', sub: planSub ?? 'Done', state: 'done' },
         { id: 'approve', label: 'Approve', sub: STATUS[key].label, state: 'warn' },
         { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
@@ -184,7 +184,7 @@ export function changeSetSteps(
 
     case 'upgrade':
       return [
-        { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+        { id: 'draft', label: 'Drafted', state: 'done' },
         { id: 'plan', label: 'Plan', sub: 'Plan in the notebook', state: 'warn' },
         { id: 'approve', label: 'Approve', sub: 'After plan', state: 'pending' },
         { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
@@ -192,7 +192,7 @@ export function changeSetSteps(
 
     case 'drafted':
       return [
-        { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+        { id: 'draft', label: 'Drafted', state: 'done' },
         { id: 'plan', label: 'Plan', sub: 'Not planned yet', state: 'active' },
         { id: 'approve', label: 'Approve', sub: 'After plan', state: 'pending' },
         { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },

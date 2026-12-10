@@ -249,9 +249,9 @@ describe('GettingStartedCard behavioural tests (createRoot + act)', () => {
     clickElement(findButtonContainingText(dom.container, 'Completed (3)'));
     expect(dom.container.textContent).not.toContain('Install is healthy');
 
-    // Clicking "Open Evals (Benchmarks)" navigates to /evals?view=benchmarks; clicking "Ask the Assistant" dispatches CAP_OPEN_ASSISTANT_EVENT
+    // Clicking "Open Evals (Benchmarks)" navigates to /evals?view=benchmarks&tab=create; clicking "Ask the Assistant" dispatches CAP_OPEN_ASSISTANT_EVENT
     clickElement(findButtonContainingText(dom.container, 'Open Evals (Benchmarks)'));
-    expect(currentPath).toBe('/evals?view=benchmarks');
+    expect(currentPath).toBe('/evals?view=benchmarks&tab=create');
 
     clickElement(findButtonContainingText(dom.container, 'Ask the Assistant'));
     expect(assistantEvents).toHaveLength(1);

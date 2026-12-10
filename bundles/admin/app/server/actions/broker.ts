@@ -26,6 +26,7 @@ import {
   APP_ACTIONS_AUDIT_NOTICE,
   MAX_ARM_NAME_CHARS,
   MAX_EVAL_ATTEMPTS,
+  MAX_EVAL_CANDIDATE_ARMS,
   MAX_EVAL_CONCURRENT,
   MAX_EVAL_SPEND_CAP_USD,
   MAX_MEASUREMENT_GROUP_SUITES,
@@ -641,11 +642,11 @@ export function validatePrepareRequest(
   const suite =
     p.suite !== undefined ? validateSuitePath(p.suite) : suites ? suites[0].suite : validateSuitePath(p.suite);
 
-  if (!Array.isArray(p.arms) || p.arms.length > 1) {
+  if (!Array.isArray(p.arms) || p.arms.length > MAX_EVAL_CANDIDATE_ARMS) {
     throw new ActionRefused(
-      'arms must be an array of length 0 (single-arm current) or 1 (one candidate arm)',
+      `arms must be an array of length 0 (single-arm current) to ${MAX_EVAL_CANDIDATE_ARMS} candidate arms`,
       400,
-      'Provide [] or a single candidate arm object.'
+      `Provide [] or 1 to ${MAX_EVAL_CANDIDATE_ARMS} candidate arm objects.`
     );
   }
   if (job_key === 'cap_harbor_codex' && p.arms.length > 0) {
@@ -656,6 +657,17 @@ export function validatePrepareRequest(
     );
   }
   const arms: EvalArmSpec[] = p.arms.map((a) => validateArmSpec(a, catalog));
+  const seenArmNames = new Set<string>();
+  for (const a of arms) {
+    if (seenArmNames.has(a.name)) {
+      throw new ActionRefused(
+        `Duplicate candidate arm name ${JSON.stringify(a.name)}`,
+        400,
+        'Give each candidate arm a distinct name.'
+      );
+    }
+    seenArmNames.add(a.name);
+  }
 
   if (
     typeof p.attempts !== 'number' ||
@@ -861,13 +873,21 @@ export function buildParamsSummary(
   if (params.variant) parts.push(`variant=${params.variant}`);
   if (params.skills) parts.push(`skills=${params.skills}`);
   if (params.mcp_servers) parts.push(`mcp=${params.mcp_servers}`);
-  if (params.arms[0]) {
+  if (params.arms.length === 1) {
     const a = params.arms[0];
     const effectiveArmModel = a.model ?? params.model;
     if (effectiveArmModel) parts.push(`arm_model=${effectiveArmModel}`);
     if (a.variant) parts.push(`arm_variant=${a.variant}`);
     if (a.skills) parts.push(`arm_skills=${a.skills}`);
     if (a.mcp_servers) parts.push(`arm_mcp=${a.mcp_servers}`);
+  } else if (params.arms.length > 1) {
+    for (const a of params.arms) {
+      const effectiveArmModel = a.model ?? params.model;
+      if (effectiveArmModel) parts.push(`arm[${a.name}]_model=${effectiveArmModel}`);
+      if (a.variant) parts.push(`arm[${a.name}]_variant=${a.variant}`);
+      if (a.skills) parts.push(`arm[${a.name}]_skills=${a.skills}`);
+      if (a.mcp_servers) parts.push(`arm[${a.name}]_mcp=${a.mcp_servers}`);
+    }
   }
 
   const hasInvisible = Boolean(
@@ -924,7 +944,7 @@ function classifyActionsSqlError(e: unknown, action: 'read' | 'write'): ActionRe
 const SP_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TARGET_ENV_RE = /^[a-z][a-z0-9-]{0,39}$/;
 
-async function resolveCurrentUserObo(oboRunSql: SqlRunner): Promise<string> {
+export async function resolveCurrentUserObo(oboRunSql: SqlRunner): Promise<string> {
   let rows: string[][];
   try {
     rows = await oboRunSql('SELECT current_user()');
@@ -1561,7 +1581,7 @@ async function estimateEvalCostServerSide(opts: {
   const inputsRootCache = opts.inputsRootCache ?? { loaded: false, value: null };
   const defaultSvc = DEFAULT_GATEWAY_SERVICE[params.job_key];
 
-  // Verify explicitly requested models are installed and resolve destinations for pricing.
+  // Verify explicitly requested models are installed and resolve destinations for pricing across every arm.
   const currentDest = await resolveModelDestinationSp(
     spApiCall,
     env.catalog,
@@ -1569,11 +1589,10 @@ async function estimateEvalCostServerSide(opts: {
     defaultSvc,
     Boolean(params.model)
   );
-  const candidateArm = params.arms[0];
-  let candidateDest: string | null = null;
-  if (candidateArm) {
+  const candidateDests: Array<{ name: string; dest: string | null }> = [];
+  for (const candidateArm of params.arms) {
     if (candidateArm.model) {
-      candidateDest = await resolveModelDestinationSp(
+      const dest = await resolveModelDestinationSp(
         spApiCall,
         env.catalog,
         candidateArm.model,
@@ -1581,8 +1600,9 @@ async function estimateEvalCostServerSide(opts: {
         true,
         'candidate'
       );
+      candidateDests.push({ name: candidateArm.name, dest });
     } else {
-      candidateDest = currentDest;
+      candidateDests.push({ name: candidateArm.name, dest: currentDest });
     }
   }
 
@@ -1653,16 +1673,16 @@ async function estimateEvalCostServerSide(opts: {
     (tok.inputAndCacheWrite * entry.input + tok.cacheRead * entry.cache_read + tok.output * entry.output) / 1_000_000;
 
   let totalUsd = costForEntry(currentPrice) * taskCount * params.attempts;
-  if (candidateArm) {
+  for (const { name: candName, dest: candidateDest } of candidateDests) {
     const candidatePrice = candidateDest ? lookupPrice([candidateDest], priceResult.prices) : null;
     if (!candidatePrice) {
       return {
         estimatedCostUsd: null,
-        costBasisNote: `Cost unknown (candidate ${candidateDest ?? 'model'} missing from prices.yaml; docs/evidence/m15-calibration.md)`,
+        costBasisNote: `Cost unknown (candidate ${candName} ${candidateDest ?? 'model'} missing from prices.yaml; docs/evidence/m15-calibration.md)`,
         unshippedSuite: false,
         unknownReason: {
           kind: 'unpriced_model',
-          detail: `unpriced candidate model ${candidateDest ?? 'model'} (missing from prices.yaml)`,
+          detail: `unpriced candidate model ${candidateDest ?? 'model'} (arm ${candName}, missing from prices.yaml)`,
           model: candidateDest ?? undefined,
         },
       };

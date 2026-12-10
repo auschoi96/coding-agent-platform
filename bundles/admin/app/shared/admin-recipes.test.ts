@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { applyEditInputsAndDiff } from '../server/input-edits';
 import {
   ADMIN_RECIPES,
   ADMIN_RECIPE_TOPICS,
@@ -147,13 +148,16 @@ describe('shared/admin-recipes catalog & doc-link contract', () => {
   });
 
   it('pins every required change.md accuracy caveat (A2-A9)', () => {
-    // A2: key-must-already-exist guard for bundles.core.user_requests_per_minute & client_version_pins
+    // Rate-limit recipe: propose_draft_edit_inputs creates bundles.core.user_requests_per_minute even when absent
+    // (input-edits.ts allowCreateLeaf / allowCreateParents); never claim the leaf must already exist.
     const rateLimits = getAdminRecipe('change_rate_limits');
-    expect(rateLimits.in_app_alternatives.join(' ')).toContain(
-      'Only if `bundles.core.user_requests_per_minute` is already in your `kit.yaml`'
-    );
-    expect(rateLimits.in_app_alternatives.join(' ')).toContain('otherwise use the terminal recipe');
-    expect(rateLimits.in_app_alternatives.join(' ')).not.toContain('if `cap-deploy` runs `bundles/core` on apply');
+    const rateLimitsAlt = rateLimits.in_app_alternatives.join(' ');
+    expect(rateLimitsAlt).toContain('propose_draft_edit_inputs');
+    expect(rateLimitsAlt).toContain('bundles.core.user_requests_per_minute');
+    expect(rateLimitsAlt).toContain('even when not present yet');
+    expect(rateLimitsAlt).not.toMatch(/only if\b.*already/i);
+    expect(rateLimitsAlt).not.toContain('already in your');
+    expect(rateLimitsAlt).not.toContain('if `cap-deploy` runs `bundles/core` on apply');
 
     const pins = getAdminRecipe('client_version_pins');
     expect(pins.in_app_alternatives.join(' ')).toContain(
@@ -203,5 +207,40 @@ describe('shared/admin-recipes catalog & doc-link contract', () => {
     expect(remove.terminal_steps.join(' ')).toContain("only after the admin's explicit yes");
     expect(remove.in_app_alternatives.join(' ')).toContain('after the change set is applied');
     expect(remove.in_app_alternatives.join(' ')).not.toContain('immediately');
+  });
+
+  it('agrees with server/input-edits.ts that setting bundles.core.user_requests_per_minute creates missing parent and leaf', () => {
+    const rateLimits = getAdminRecipe('change_rate_limits');
+    const alt = rateLimits.in_app_alternatives.join(' ');
+    expect(alt).not.toMatch(/must (?:already )?exist|already in your/i);
+    expect(alt).toContain('propose_draft_edit_inputs');
+    expect(alt).toContain('bundles.core.user_requests_per_minute');
+
+    const applied = applyEditInputsAndDiff(
+      {
+        kitDoc: { catalog: 'test_cat', bundles: { admin: { allow_eval_launch: 'true' } } },
+        kitYamlHasComments: false,
+        killSwitchDoc: null,
+      },
+      [
+        {
+          file: 'kit.yaml',
+          op: 'set',
+          path: ['bundles', 'core', 'user_requests_per_minute'],
+          value: '360',
+        },
+      ]
+    );
+    expect(applied.diffLines).toEqual([
+      {
+        file: 'kit.yaml',
+        path: 'bundles.core.user_requests_per_minute',
+        op: 'set',
+        oldValue: null,
+        newValue: '360',
+        accessImpact: false,
+      },
+    ]);
+    expect(applied.touchesAccess).toBe(false);
   });
 });

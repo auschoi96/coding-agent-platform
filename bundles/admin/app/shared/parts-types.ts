@@ -35,7 +35,7 @@ export function formatFallbackCompatibilityAckLabel(fallbackModel: string, prima
 }
 
 export const DEFAULT_MODEL_RATE_LIMITS_NOTE =
-  'Applies the kit default per-user RPM (${var.user_requests_per_minute}) and probe SP RPM (${var.probe_requests_per_minute}) rate limits.';
+  'Applies the kit default per-user RPM (${var.user_requests_per_minute}), probe SP RPM (${var.probe_requests_per_minute}), and trial SP RPM (${var.trial_requests_per_minute}) rate limits.';
 
 export const CODEX_MCP_SANDBOX_WARNING =
   'Default-image Sandboxes inject the platform Genie One MCP configuration on Codex, which overrides custom Codex MCP arm settings unless run with a custom Sandbox image.';

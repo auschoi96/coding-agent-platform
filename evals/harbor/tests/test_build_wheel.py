@@ -484,6 +484,10 @@ def test_a_release_with_inputs_builds_the_wheel_of_a_checkout_with_them_committe
     ({"evals/harbor/cap_harbor/x.py": "import os\n"}, "evals/harbor/cap_harbor/x.py isn't an input path for prod"),  # the owner's case
     ({"evals/harbor/sitecustomize.py": "import os\n"}, "evals/harbor/sitecustomize.py isn't an input path for prod"),
     ({"evals/harbor/envs/prod/notes.md": "x\n"}, "isn't an input path for prod"),
+    ({"evals/harbor/envs/prod/proofs/custom/my-task.yaml": "x: 1\n"}, "isn't an input path for prod"),
+    ({"evals/harbor/envs/prod/proofs/custom/sub/my-task.json": "{}\n"}, "isn't an input path for prod"),
+    ({"evals/harbor/envs/prod/proofs/my-task.json": "{}\n"}, "isn't an input path for prod"),
+    ({"evals/harbor/envs/prod/proofs/Custom/my-task.json": "{}\n"}, "isn't an input path for prod"),
     ({"evals/harbor/envs/dev/prices.yaml": "{}\n"}, "isn't an input path for prod"),
     ({"config/prod/identities.json": "{}\n"}, "isn't an input path for prod"),
     ({"evals/harbor/harbor_job.py": BASE["evals/harbor/harbor_job.py"]}, "isn't an input path for prod"),  # the release's own bytes
@@ -530,3 +534,19 @@ def test_a_checkout_ignores_inputs(tmp_path):
     repo = committed(tmp_path / "repo")
     (repo / build_wheel.INPUTS_FILE).write_text("garbage\n")
     assert build_wheel.build(repo, tmp_path / "a", False).name == build_wheel.build(committed(tmp_path / "r2"), tmp_path / "b", False).name
+
+
+def test_proof_receipt_is_packaged_into_eval_wheel(tmp_path):
+    """BUG-3: valid envs/<env>/proofs/<repo>/<slug>.json receipt passes input_root and ships in the eval wheel."""
+    import io
+
+    receipt_rel = "evals/harbor/envs/prod/proofs/custom/my-task.json"
+    assert build_wheel.input_root(receipt_rel, "prod") == "envs"
+    assert build_wheel.input_root("evals/harbor/envs/prod/proofs/custom/my-task.yaml", "prod") is None
+    rel = release(committed(tmp_path / "repo"), tmp_path / "release")
+    receipt_body = '{"schema_version": 1}\n'
+    with_inputs(rel, files={**OVERLAY, receipt_rel: receipt_body})
+    whl = build_wheel.build(rel, tmp_path / "out", False)
+    with zipfile.ZipFile(whl) as z, zipfile.ZipFile(io.BytesIO(z.read("cap_kit_evals/tree.zip"))) as tz:
+        assert receipt_rel in tz.namelist()
+        assert tz.read(receipt_rel).decode() == receipt_body

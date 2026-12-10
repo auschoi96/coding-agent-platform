@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { BenchmarkSuiteProfileSummary } from '../../../shared/benchmark-types';
-import { buildE6BannerState, computeMinAttemptsForSafe } from './e6-banner';
+import { adjustPlannedPowerForCandidates, buildE6BannerState, computeMinAttemptsForSafe } from './e6-banner';
 
 function makeProfile(overrides: Partial<BenchmarkSuiteProfileSummary> = {}): BenchmarkSuiteProfileSummary {
   return {
@@ -156,5 +156,66 @@ describe('E6 power & pre-registration banner helper (20:21Z §2 + 20:28Z)', () =
     );
     expect(multiWarn.warnings[3].message).toBe('Re-draw warning: sampled 2 times; report all draws.');
     expect(multiWarn.warnings[4].message).toBe('At a fixed budget, more tasks beat more attempts (recommended k=5).');
+  });
+
+  it('scales planned power down strictly with candidate arm count (1 -> 2 -> 3 candidates) via Holm step-1 multiplicity', () => {
+    // 1 candidate is exact identity
+    expect(adjustPlannedPowerForCandidates(0.84, 1)).toBe(0.84);
+    const p2 = adjustPlannedPowerForCandidates(0.84, 2);
+    const p3 = adjustPlannedPowerForCandidates(0.84, 3);
+    expect(p2).not.toBeNull();
+    expect(p3).not.toBeNull();
+    expect(p2 as number).toBeLessThan(0.84);
+    expect(p3 as number).toBeLessThan(p2 as number);
+    expect(p3 as number).toBeGreaterThan(0.5);
+
+    const s1 = buildE6BannerState({
+      profile: makeProfile({ power: 0.84 }),
+      taskCount: 20,
+      attempts: 5,
+      claim: 'better',
+      candidateCount: 1,
+    });
+    const s2 = buildE6BannerState({
+      profile: makeProfile({ power: 0.84 }),
+      taskCount: 20,
+      attempts: 5,
+      claim: 'better',
+      candidateCount: 2,
+    });
+    const s3 = buildE6BannerState({
+      profile: makeProfile({ power: 0.84 }),
+      taskCount: 20,
+      attempts: 5,
+      claim: 'better',
+      candidateCount: 3,
+    });
+    expect(s1.plannedPower).toBe(0.84);
+    expect(s1.totalArmCount).toBe(2);
+    expect(s2.plannedPower).toBe(p2);
+    expect(s2.basePlannedPower).toBe(0.84);
+    expect(s2.candidateCount).toBe(2);
+    expect(s2.totalArmCount).toBe(3);
+    expect(s3.plannedPower).toBe(p3);
+    expect(s3.candidateCount).toBe(3);
+    expect(s3.totalArmCount).toBe(4);
+
+    // Borderline 0.80 base power passes at 1 candidate, then drops below 0.80 and triggers under_powered at 2 candidates
+    const border1 = buildE6BannerState({
+      profile: makeProfile({ power: 0.8 }),
+      taskCount: 20,
+      attempts: 5,
+      claim: 'better',
+      candidateCount: 1,
+    });
+    const border2 = buildE6BannerState({
+      profile: makeProfile({ power: 0.8 }),
+      taskCount: 20,
+      attempts: 5,
+      claim: 'better',
+      candidateCount: 2,
+    });
+    expect(border1.warnings.map((w) => w.id)).not.toContain('under_powered');
+    expect(border2.warnings.map((w) => w.id)).toContain('under_powered');
   });
 });

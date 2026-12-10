@@ -2293,3 +2293,344 @@ def test_default_runner_runs_real_harbor_job_main_concurrently_without_global_ar
     assert list(sys.argv) == orig_argv
     assert os.getcwd() == orig_cwd
 
+
+_ALL_FAILING_STATUSES = (
+    "failed_generation",
+    "rejected_gen_integrity",
+    "rejected_integrity",
+    "failed_lint",
+    "failed_proof",
+)
+
+
+def _sample_report(status: object, *, id_key: str, run_id: str, task_slug: str) -> dict[str, object]:
+    return {
+        id_key: run_id,
+        "task_slug": task_slug,
+        "status": status,
+        "proof": {"passed": status == "passed", "errors": ["weak: scored 1"] if status == "failed_proof" else []},
+        "solvability_warnings": [],
+        "static_issues": ["disallowed file\nwith newline"] if status == "rejected_integrity" else [],
+        "gen_integrity": {
+            "verdict": "hack",
+            "findings": [{"rule": "grader_access", "snippet": "SECRET_SNIPPET_DO_NOT_ECHO"}],
+            "exempted": [],
+        } if status == "rejected_gen_integrity" else None,
+        "lint_errors": ["line1", "missing required field"] if status == "failed_lint" else [],
+        "error_tail": ["harbor exited 1\nwith traceback"] if status == "failed_generation" else [],
+        "metrics": {},
+    }
+
+
+@pytest.mark.parametrize(
+    "status,expected_detail",
+    [
+        ("failed_generation", "harbor exited 1 with traceback"),
+        ("rejected_gen_integrity", "generation integrity rejected (1 finding(s): grader_access)"),
+        ("rejected_integrity", "disallowed file with newline"),
+        ("failed_lint", "missing required field"),
+        ("failed_proof", "weak: scored 1"),
+        ("unknown_future_status", "unexpected non-passed status"),
+        (None, "unexpected non-passed status"),
+        ("", "unexpected non-passed status"),
+        ("passed ", "unexpected non-passed status"),
+    ],
+)
+def test_main_generate_raises_on_every_non_passed_status(tmp_path, monkeypatch, capsys, status, expected_detail):
+    """P0 #3: main(--mode generate) must raise RuntimeError on EVERY non-passed status after printing summary."""
+    rep = _sample_report(status, id_key="gen_id", run_id="gen-st-1", task_slug="slug-st")
+    monkeypatch.setattr(bg, "generate_and_prove", lambda **kwargs: rep)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        bg.main([
+            "--code-dir", str(HARBOR_DIR),
+            "--volume", str(tmp_path),
+            "--primary-example-id", "ex-1",
+            "--gen-id", "gen-st-1",
+            "--task-slug", "slug-st",
+            "--model", "anthropic/cat.cap_gateway.coding_default",
+            "--trial-secret", "s",
+            "--trial-client-id", "c",
+            "--developer-settings", "/dev/null",
+        ])
+
+    msg = str(exc_info.value)
+    assert "\n" not in msg
+    assert "slug-st" in msg and "gen-st-1" in msg
+    assert expected_detail in msg
+    assert "SECRET_SNIPPET_DO_NOT_ECHO" not in msg
+    if status == "failed_proof":
+        assert "proof failed for slug-st (gen-st-1):" in msg
+    else:
+        want_label = status.strip() if isinstance(status, str) and status.strip() else "<missing>"
+        assert f"status={want_label}" in msg
+
+    out = capsys.readouterr().out
+    assert f"gen_id=gen-st-1 task_slug=slug-st status={status} proof_passed=False" in out
+
+
+def test_main_generate_returns_none_cleanly_on_passed(tmp_path, monkeypatch, capsys):
+    """python_wheel_task run() fails on SystemExit(0): main() must return None cleanly on status=='passed'."""
+    rep = _sample_report("passed", id_key="gen_id", run_id="gen-ok-1", task_slug="slug-ok")
+    monkeypatch.setattr(bg, "generate_and_prove", lambda **kwargs: rep)
+
+    ret = bg.main([
+        "--code-dir", str(HARBOR_DIR),
+        "--volume", str(tmp_path),
+        "--primary-example-id", "ex-1",
+        "--gen-id", "gen-ok-1",
+        "--task-slug", "slug-ok",
+        "--model", "anthropic/cat.cap_gateway.coding_default",
+        "--trial-secret", "s",
+        "--trial-client-id", "c",
+        "--developer-settings", "/dev/null",
+    ])
+    assert ret is None
+    out = capsys.readouterr().out
+    assert "gen_id=gen-ok-1 task_slug=slug-ok status=passed proof_passed=True" in out
+
+
+@pytest.mark.parametrize(
+    "status,expected_detail",
+    [
+        ("rejected_integrity", "disallowed file with newline"),
+        ("failed_lint", "missing required field"),
+        ("failed_proof", "weak: scored 1"),
+        ("failed_generation", "harbor exited 1 with traceback"),
+        ("rejected_gen_integrity", "generation integrity rejected (1 finding(s): grader_access)"),
+        ("unknown_future_status", "unexpected non-passed status"),
+        (None, "unexpected non-passed status"),
+        ("", "unexpected non-passed status"),
+        ("passed ", "unexpected non-passed status"),
+    ],
+)
+def test_main_prove_uploaded_raises_on_every_non_passed_status(tmp_path, monkeypatch, capsys, status, expected_detail):
+    """P0 #3: main(--mode prove_uploaded) must raise RuntimeError on EVERY non-passed status after printing summary."""
+    vol = tmp_path / "benchmark_sessions"
+    staged = vol / "_tasks_staging" / "u1" / "stg-1"
+    staged.mkdir(parents=True)
+    rep = _sample_report(status, id_key="proof_id", run_id="proof-st-1", task_slug="slug-up")
+    monkeypatch.setattr(bg, "prove_uploaded_task", lambda **kwargs: rep)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        bg.main([
+            "--mode", "prove_uploaded",
+            "--code-dir", str(HARBOR_DIR),
+            "--volume", str(vol),
+            "--proof-id", "proof-st-1",
+            "--task-dir", str(staged),
+            "--task-slug", "slug-up",
+            "--model", "anthropic/cat.cap_gateway.coding_default",
+            "--trial-secret", "s",
+            "--trial-client-id", "c",
+        ])
+
+    msg = str(exc_info.value)
+    assert "\n" not in msg
+    assert "slug-up" in msg and "proof-st-1" in msg
+    assert expected_detail in msg
+    assert "SECRET_SNIPPET_DO_NOT_ECHO" not in msg
+    if status == "failed_proof":
+        assert "proof failed for slug-up (proof-st-1):" in msg
+    else:
+        want_label = status.strip() if isinstance(status, str) and status.strip() else "<missing>"
+        assert f"status={want_label}" in msg
+
+    out = capsys.readouterr().out
+    assert f"proof_id=proof-st-1 task_slug=slug-up status={status} proof_passed=False" in out
+
+
+def test_main_prove_uploaded_returns_none_cleanly_on_passed(tmp_path, monkeypatch, capsys):
+    """python_wheel_task run() fails on SystemExit(0): prove_uploaded main() returns None cleanly on status=='passed'."""
+    vol = tmp_path / "benchmark_sessions"
+    staged = vol / "_tasks_staging" / "u1" / "stg-ok"
+    staged.mkdir(parents=True)
+    rep = _sample_report("passed", id_key="proof_id", run_id="proof-ok-1", task_slug="slug-up-ok")
+    monkeypatch.setattr(bg, "prove_uploaded_task", lambda **kwargs: rep)
+
+    ret = bg.main([
+        "--mode", "prove_uploaded",
+        "--code-dir", str(HARBOR_DIR),
+        "--volume", str(vol),
+        "--proof-id", "proof-ok-1",
+        "--task-dir", str(staged),
+        "--task-slug", "slug-up-ok",
+        "--model", "anthropic/cat.cap_gateway.coding_default",
+        "--trial-secret", "s",
+        "--trial-client-id", "c",
+    ])
+    assert ret is None
+    out = capsys.readouterr().out
+    assert "proof_id=proof-ok-1 task_slug=slug-up-ok status=passed proof_passed=True" in out
+
+
+@pytest.mark.parametrize(
+    "scenario,want_status",
+    [
+        ("failed_generation", "failed_generation"),
+        ("rejected_gen_integrity", "rejected_gen_integrity"),
+        ("rejected_integrity", "rejected_integrity"),
+        ("failed_lint", "failed_lint"),
+        ("failed_proof", "failed_proof"),
+    ],
+)
+def test_main_generate_end_to_end_fails_loud_for_every_pipeline_stage(tmp_path, monkeypatch, capsys, scenario, want_status):
+    """End-to-end through real generate_and_prove(): every non-passed stage writes report.json, records outcome,
+    prints the stdout summary, and raises RuntimeError in main()."""
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    _make_example(vol, "ex-e2e", label="good")
+    sample_task = _build_valid_task_dir(tmp_path / f"sample_{scenario}", include_weak=True)
+
+    def _runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if "lint" in cmd:
+            if scenario == "failed_lint":
+                return subprocess.CompletedProcess(cmd, 1, "", "task.toml lint error")
+            return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+        vol_arg = Path(_arg_value(cmd, "--volume"))
+        run_id = _arg_value(cmd, "--run-id")
+        trial_dir = vol_arg / run_id / "ts" / f"t__{run_id}"
+        if _arg_value(cmd, "--agent") == "claude-code":
+            if scenario == "failed_generation":
+                return subprocess.CompletedProcess(cmd, 1, "", "transient harbor error")
+            if scenario == "rejected_gen_integrity":
+                _write_clean_gen_trajectory(trial_dir, hack=True)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            _write_clean_gen_trajectory(trial_dir, hack=False)
+            if scenario == "rejected_integrity":
+                # Missing artifacts.tar.gz -> extraction failure -> rejected_integrity.
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            _pack_task_into_artifacts_tar(sample_task, "slug-e2e", trial_dir / "artifacts.tar.gz")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        reward = 0.0 if run_id.endswith("-nop") else 1.0  # weak scores 1.0 -> failed_proof
+        (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+        (trial_dir / "verifier" / "reward.json").write_text(
+            json.dumps({"reward": reward, "integrity": 1.0}), encoding="utf-8"
+        )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(bg, "_default_runner", _runner)
+    gen_id = f"gen-e2e-{scenario.replace('_', '-')}"
+    with pytest.raises(RuntimeError) as exc_info:
+        bg.main([
+            "--code-dir", str(HARBOR_DIR),
+            "--volume", str(vol),
+            "--primary-example-id", "ex-e2e",
+            "--gen-id", gen_id,
+            "--task-slug", "slug-e2e",
+            "--model", "anthropic/cat.cap_gateway.coding_default",
+            "--trial-secret", "s",
+            "--trial-client-id", "c",
+            "--developer-settings", "/dev/null",
+        ])
+
+    msg = str(exc_info.value)
+    assert "\n" not in msg
+    assert "slug-e2e" in msg and gen_id in msg
+    out = capsys.readouterr().out
+    assert f"gen_id={gen_id} task_slug=slug-e2e status={want_status} proof_passed=False" in out
+
+    report = json.loads((vol / "ex-e2e" / "generated" / gen_id / "report.json").read_text(encoding="utf-8"))
+    assert report["status"] == want_status
+    outcome = json.loads((vol / "ex-e2e" / "generation_outcomes" / f"ex-e2e.{gen_id}.json").read_text(encoding="utf-8"))
+    assert outcome["status"] == want_status
+
+
+@pytest.mark.parametrize("scenario,want_status", [("rejected_integrity", "rejected_integrity"), ("failed_lint", "failed_lint")])
+def test_main_prove_uploaded_end_to_end_fails_loud_before_proof_stage(tmp_path, monkeypatch, capsys, scenario, want_status):
+    """End-to-end through real prove_uploaded_task(): rejected_integrity and failed_lint write report.json,
+    print the stdout summary, and raise RuntimeError in main()."""
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    task_dir = vol / "_tasks_staging" / "userhash" / f"byob-{scenario}"
+    (task_dir / "environment" / "app").mkdir(parents=True)
+    (task_dir / "solution").mkdir()
+    (task_dir / "tests").mkdir()
+    if scenario != "rejected_integrity":
+        (task_dir / "task.toml").write_text(
+            'schema_version = "1.4"\nartifacts = ["/app"]\n\n[task]\nname = "custom/byob-fail"\n'
+            'version = "1.0.0"\n\n[verifier]\ntimeout_sec = 120.0\nenvironment_mode = "separate"\n'
+            '\n[agent]\ntimeout_sec = 300.0\n\n[environment]\ncpus = 1\nmemory_mb = 2048\nstorage_mb = 10240\n',
+            encoding="utf-8",
+        )
+        (task_dir / "instruction.md").write_text("Fix add.\n", encoding="utf-8")
+        (task_dir / "environment" / "Dockerfile").write_text("FROM ubuntu:24.04\nWORKDIR /app\n", encoding="utf-8")
+        (task_dir / "solution" / "solve.sh").write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
+        (task_dir / "tests" / "test.sh").write_text("#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8")
+    else:
+        # Missing required task files triggers static scan rejected_integrity.
+        (task_dir / "instruction.md").write_text("Incomplete task.\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        bg,
+        "_default_runner",
+        lambda cmd, cwd: subprocess.CompletedProcess(cmd, 1, "", "lint failed for uploaded task"),
+    )
+    proof_id = f"proof-e2e-{scenario.replace('_', '-')}"
+    with pytest.raises(RuntimeError) as exc_info:
+        bg.main([
+            "--mode", "prove_uploaded",
+            "--code-dir", str(HARBOR_DIR),
+            "--volume", str(vol),
+            "--proof-id", proof_id,
+            "--task-dir", str(task_dir),
+            "--task-slug", "byob-fail",
+            "--model", "anthropic/cat.cap_gateway.coding_default",
+            "--trial-secret", "s",
+            "--trial-client-id", "c",
+        ])
+
+    msg = str(exc_info.value)
+    assert "\n" not in msg
+    assert f"status={want_status}" in msg
+    assert "byob-fail" in msg and proof_id in msg
+    out = capsys.readouterr().out
+    assert f"proof_id={proof_id} task_slug=byob-fail status={want_status} proof_passed=False" in out
+    report = json.loads((vol / "_uploaded_proofs" / proof_id / "report.json").read_text(encoding="utf-8"))
+    assert report["status"] == want_status
+
+
+def test_every_status_literal_assigned_in_benchmark_gen_is_tested():
+    """AST guard: every status literal written to report['status'] in benchmark_gen.py must be 'passed'
+    or covered by _ALL_FAILING_STATUSES so future statuses cannot silently bypass fail-loud coverage."""
+    import ast
+
+    src = (HARBOR_DIR / "cap_harbor" / "benchmark_gen.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    found: set[str] = set()
+
+    def _collect_strings(node: ast.AST) -> None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            found.add(node.value)
+        elif isinstance(node, ast.IfExp):
+            _collect_strings(node.body)
+            _collect_strings(node.orelse)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+            # Direct: report["status"] = ...
+            for tgt in targets:
+                if (
+                    isinstance(tgt, ast.Subscript)
+                    and isinstance(tgt.slice, ast.Constant)
+                    and tgt.slice.value == "status"
+                ):
+                    _collect_strings(node.value)
+                elif isinstance(tgt, ast.Tuple) and isinstance(node.value, ast.Tuple):
+                    for sub_t, sub_v in zip(tgt.elts, node.value.elts, strict=False):
+                        if (
+                            isinstance(sub_t, ast.Subscript)
+                            and isinstance(sub_t.slice, ast.Constant)
+                            and sub_t.slice.value == "status"
+                        ):
+                            _collect_strings(sub_v)
+        elif isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values, strict=False):
+                if isinstance(k, ast.Constant) and k.value == "status" and v is not None:
+                    _collect_strings(v)
+
+    assert "passed" in found
+    assert found - {"passed"} == set(_ALL_FAILING_STATUSES)
+
+

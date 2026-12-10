@@ -1,6 +1,7 @@
 import { Link } from 'react-router';
 import { Badge, Button, Skeleton } from '@databricks/appkit-ui/react';
 import { Check, ChevronDown } from 'lucide-react';
+import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { SourceInfoPopover, StatusBadge } from '@/components/ui';
 import { Chip, EvidenceChip } from '@/components/kit/EvidenceChip';
 import { ValueStatementExportControl } from '@/components/ValueStatementExport';
@@ -504,6 +505,22 @@ export function ValueHeadlineCard({
                       )}
                     </div>
                     <p data-testid="value-non-value-counts-line">{model.nonValueCountsLine}</p>
+                    <AttemptsExplainerBlock
+                      testId={`value-headline-attempts-explainer-${primary.suiteSlug}`}
+                      compact
+                      input={{
+                        tasks: primary.tasks,
+                        validTrials: primary.validTrials,
+                        basePassRate: primary.basePassRate,
+                        measuredCiLow: primary.measuredCiLow,
+                        measuredCiHigh: primary.measuredCiHigh,
+                        measuredMde: primary.measuredMde,
+                        margin: primary.margin,
+                        cardInformativeTasks: primary.cardInformativeTasks,
+                        reasons: primary.reasons,
+                        suppressMeasuredEffect: primary.suppressMeasuredEffect,
+                      }}
+                    />
                     <div>
                       <Link to="/evals" className="font-medium text-link underline underline-offset-4 hover:opacity-80">
                         Open Evaluations

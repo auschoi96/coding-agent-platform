@@ -132,6 +132,8 @@ resources:
             environment_version: "4"
             dependencies:
               - mlflow==3.17.2
+              # Pinned to match *harbor_env: serverless v4's default SDK lacks WorkspaceClient.secrets_uc (needed for card.faithfulness HMAC).
+              - databricks-sdk==0.168.0
               - ../dist/cap_kit_evals-*.whl
         # MLflow's evaluation datasets need databricks-agents on Databricks.
         - environment_key: review
@@ -140,6 +142,8 @@ resources:
             dependencies:
               - mlflow==3.17.2
               - databricks-agents==1.13.0
+              # Pinned to match *harbor_env: serverless v4's default SDK lacks WorkspaceClient.secrets_uc (needed for faithfulness HMAC).
+              - databricks-sdk==0.168.0
               - ../dist/cap_kit_evals-*.whl
         # The quality task's tools; detect-secrets runs with --no-verify (by default it sends found secrets to the vendors' APIs).
         - environment_key: quality
@@ -180,11 +184,12 @@ resources:
           disable_auto_optimization: true
           # The regression suite at 5 attempts per task took 34 to 37 minutes on 2026-11-03, including one re-run round after 360-second
           # agent-setup timeouts. The 21-task customer suite at 3 attempts took 37 to 47 minutes, plus about 14 minutes to copy the run
-          # to the volume (2026-11-04); at 5 attempts that is about 85 minutes. On a 10-task multi-arm suite with per-round barriers, the
-          # pilot took 2229 s (37.1 min, 12.4 min/round) at k=3, n=10 with 2 arms; k=8 with 3 arms at n=8 (2 waves/round) projects to
-          # 105 to 135 minutes, which exceeds 7200 s. Time in the queue counts against this timeout (2026-11-04: a run queued behind
-          # max_concurrent_runs timed out unstarted). Note: eval_alert_cron (default 11:00 UTC) assumes 120 + 15 + 60 min after 07:00 UTC
-          # canary_cron; a normal single-arm nightly canary finishes well before 11:00 UTC, while a full 240-min timeout would end at 12:15 UTC.
+          # to the volume (2026-11-04); at 5 attempts that is about 85 minutes. Multi-arm runs with per-round barriers scale roughly
+          # linearly with attempts per task and number of arms (plus extra waves whenever tasks exceed n_concurrent), so larger
+          # multi-arm suites can exceed 7200 s; 14400 s (4 hours) provides headroom. Time in the queue counts against this timeout
+          # (2026-11-04: a run queued behind max_concurrent_runs timed out unstarted). Note: eval_alert_cron (default 11:00 UTC) assumes
+          # 120 + 15 + 60 min after 07:00 UTC canary_cron; a normal single-arm nightly canary finishes well before 11:00 UTC, while a full
+          # 240-min timeout would end at 12:15 UTC.
           timeout_seconds: 14400
           python_wheel_task:
             package_name: cap_kit_evals
@@ -355,7 +360,7 @@ resources:
           environment_key: quality
           max_retries: 0
           disable_auto_optimization: true
-          # Scans trials sequentially (about 12.4 s/trial: 742 s for 60 trials in the 2-arm pilot); a 3-arm, 240-trial run projects to ~2970 s.
+          # Scans trials sequentially (scaling linearly with total trials across all arms); 5400 s (90 min) accommodates large multi-arm runs.
           timeout_seconds: 5400
           python_wheel_task:
             package_name: cap_kit_evals
@@ -378,8 +383,8 @@ resources:
           environment_key: mlflow
           max_retries: 0
           disable_auto_optimization: true
-          # Waits up to 45 minutes after the last trial for the gateway usage rows; the 2-arm, 60-trial pilot took 1105 s, and a 3-arm,
-          # 240-trial run projects to 1650 to 4400 s (scaling between per-arm and per-trial).
+          # Waits up to 45 minutes after the last trial for gateway usage rows, then aggregates metrics across arms (scaling between
+          # per-arm and per-trial); 7200 s (2 hours) provides headroom for large multi-arm runs.
           timeout_seconds: 7200
           python_wheel_task:
             package_name: cap_kit_evals

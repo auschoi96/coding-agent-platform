@@ -132,12 +132,14 @@ describe('Command Center theme & shell contracts (Release T Step 2)', () => {
     expect(changeSetSrc).not.toMatch(/plan-banner-[^>]*uppercase/);
   });
 
-  it('T3 & Nit 3: good StatusBadge uses Navy text on success-subtle with bg-success dot, and --chart-seq-1..8 ramps are monotonic', () => {
+  it('T3 & Nit 3: good StatusBadge uses Navy text on success-subtle with semantic Check icon, and --chart-seq-1..8 ramps are monotonic', () => {
     const uiSrc = fs.readFileSync(path.join(CLIENT_SRC, 'components/ui.tsx'), 'utf8');
+    const toneBlock = uiSrc.slice(uiSrc.indexOf('const toneClass'), uiSrc.indexOf('export function StatusBadge'));
     const badgeBlock = uiSrc.slice(uiSrc.indexOf('const toneClass'), uiSrc.indexOf('export function PageHeader'));
-    expect(badgeBlock).toContain("good: 'bg-success-subtle text-foreground border-success-line'");
-    expect(badgeBlock).toContain("good: 'bg-success'");
-    expect(badgeBlock).not.toContain('text-success');
+    expect(toneBlock).toContain("good: 'bg-success-subtle text-foreground border-success-line'");
+    expect(toneBlock).not.toContain('text-success');
+    expect(badgeBlock).toContain('status-badge-icon-good');
+    expect(badgeBlock).toContain('status-badge-clock');
 
     const themeCss = fs.readFileSync(path.join(CLIENT_SRC, 'styles/command-center-theme.css'), 'utf8');
     const lightBlock = themeCss.slice(themeCss.indexOf(':root {'), themeCss.indexOf(':root.dark {'));

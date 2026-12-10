@@ -1,5 +1,6 @@
 import { Alert, AlertDescription, Badge, Card, CardContent, CardHeader, CardTitle } from '@databricks/appkit-ui/react';
 import { AlertTriangle, CheckCircle2, Clock, FlaskConical, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react';
+import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { RunningNote, StatusBadge } from '@/components/ui';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import { getSuppressedReplayEffectFigureText, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
@@ -10,7 +11,7 @@ import {
   IntegrityReviewIncompleteCallout,
   ReviewProvenancePill,
 } from '@/components/Wp38AuditPanels';
-import { escapeInvisibleChars, type Tone } from '@/lib/format';
+import { escapeInvisibleChars, isNonVerdictRung, type Tone } from '@/lib/format';
 import {
   BETTER_INTERVAL_CAVEAT,
   DIAGNOSTIC_ISOLATION_CAVEAT,
@@ -31,34 +32,30 @@ import {
 } from '../../../shared/measurement-group';
 import { cn } from '@/lib/utils';
 
-function groupHeaderMeta(
-  status: MeasurementGroupSummary['status'],
-  hasIntegrityReviewIncomplete: boolean
-): {
+function groupHeaderMeta(status: MeasurementGroupSummary['status']): {
   label: string;
   tone: Tone;
   borderClass: string;
+  isNonVerdict: boolean;
 } {
   switch (status) {
     case 'approve':
-      return { label: 'Approve-eligible', tone: 'good', borderClass: 'border-l-success' };
+      return { label: 'Approve-eligible', tone: 'good', borderClass: 'border-l-success', isNonVerdict: false };
     case 'blocked':
-      return { label: 'Blocked', tone: 'bad', borderClass: 'border-l-destructive' };
+      return { label: 'Blocked', tone: 'bad', borderClass: 'border-l-destructive', isNonVerdict: false };
     case 'incomplete':
-      return hasIntegrityReviewIncomplete
-        ? { label: 'Incomplete', tone: 'warn', borderClass: 'border-l-warning' }
-        : { label: 'Incomplete', tone: 'bad', borderClass: 'border-l-destructive' };
+      return { label: 'Incomplete', tone: 'neutral', borderClass: 'border-l-border', isNonVerdict: true };
     case 'running':
-      return { label: 'Waiting', tone: 'neutral', borderClass: 'border-l-border' };
+      return { label: 'Waiting', tone: 'neutral', borderClass: 'border-l-border', isNonVerdict: true };
     case 'no_decision':
-      return { label: 'No decision', tone: 'warn', borderClass: 'border-l-warning' };
+      return { label: 'No decision', tone: 'warn', borderClass: 'border-l-warning', isNonVerdict: false };
   }
 }
 
 function childRungTone(child: MeasurementChildSummary): Tone {
   if (child.rung === 'better' || child.rung === 'safe') return 'good';
   if (child.rung === 'worse' || child.rung === 'broken') return 'bad';
-  if (child.rung === 'inconclusive' || child.rung === 'no_breakage' || child.rung === 'incomplete') return 'warn';
+  if (child.rung === 'inconclusive' || child.rung === 'no_breakage') return 'warn';
   return 'neutral';
 }
 
@@ -106,11 +103,13 @@ export function MeasurementGroupCard({
   summary,
   compact = false,
   isStale = false,
+  reviewQueuesHref = null,
 }: {
   summary: MeasurementGroupSummary;
   compact?: boolean;
   /** True when rendered from cached/stale SWR data ("as of ..."); suppresses live busy animation. */
   isStale?: boolean;
+  reviewQueuesHref?: string | null;
 }) {
   const hasIntegrityReviewIncomplete =
     !summary.partialLaunchNotice &&
@@ -122,7 +121,7 @@ export function MeasurementGroupCard({
           c.hasBaselineIncomplete ||
           c.hasMcpReplayIncomplete)
     );
-  const header = groupHeaderMeta(summary.status, hasIntegrityReviewIncomplete);
+  const header = groupHeaderMeta(summary.status);
   const isLiveRunning = summary.status === 'running' && !isStale && !summary.rosterDisagreed && !summary.rosterMissing;
   const validShareChips = summary.children.map((c) => formatValidTrialShare(c)).filter((s): s is string => s !== null);
 
@@ -153,7 +152,7 @@ export function MeasurementGroupCard({
               <Badge variant="secondary" className="font-mono text-[11px]">
                 {escapeInvisibleChars(summary.groupId)}
               </Badge>
-              <StatusBadge tone={header.tone} busy={isLiveRunning}>
+              <StatusBadge tone={header.tone} busy={isLiveRunning} icon={header.isNonVerdict ? 'clock' : 'default'}>
                 {header.label}
               </StatusBadge>
               <Badge variant="outline" className="text-[11px]">
@@ -271,7 +270,12 @@ export function MeasurementGroupCard({
                   <span className="font-semibold text-foreground">1. Decision (value):</span>
                   {valueChild ? (
                     <>
-                      <StatusBadge tone={childRungTone(valueChild)}>{valueChild.rungLabel}</StatusBadge>
+                      <StatusBadge
+                        tone={childRungTone(valueChild)}
+                        icon={isNonVerdictRung(valueChild.rung) ? 'clock' : 'default'}
+                      >
+                        {valueChild.rungLabel}
+                      </StatusBadge>
                       <IntegrityReviewIncompleteBadge
                         cardIncompleteKinds={valueChild.incompleteKinds.join(',')}
                         rung={valueChild.rung}
@@ -311,6 +315,7 @@ export function MeasurementGroupCard({
                 <IntegrityReviewIncompleteCallout
                   cardIncompleteKinds={valueChild.incompleteKinds.join(',')}
                   rung={valueChild.rung}
+                  reviewQueuesHref={reviewQueuesHref}
                 />
               )}
               {valueChild && (
@@ -405,6 +410,28 @@ export function MeasurementGroupCard({
                   )}
 
                   {renderChildCostAndTokenNotes(valueChild)}
+
+                  <AttemptsExplainerBlock
+                    testId="measurement-group-value-attempts-explainer"
+                    compact
+                    className="mt-1"
+                    input={{
+                      tasks: valueChild.tasks,
+                      validTrials: valueChild.validTrials,
+                      basePassRate: valueChild.baselinePassAt1 ?? valueChild.passAt1,
+                      measuredCiLow: valueChild.ciLow,
+                      measuredCiHigh: valueChild.ciHigh,
+                      measuredMde: valueChild.mde,
+                      margin: valueChild.marginPts !== null ? valueChild.marginPts / 100 : null,
+                      cardInformativeTasks: valueChild.cardInformativeTasks,
+                      reasons: valueChild.reasons,
+                      suppressMeasuredEffect: shouldSuppressReplayEffectFigure(
+                        valueChild.mcpReplayRaw,
+                        valueChild.incompleteKinds.join(','),
+                        valueChild.rung
+                      ),
+                    }}
+                  />
                 </div>
               ) : (
                 <div className="text-[11px] text-muted-foreground">
@@ -447,7 +474,12 @@ export function MeasurementGroupCard({
                     </>
                   ) : guardChild.rung === 'incomplete' ? (
                     <>
-                      <StatusBadge tone={childRungTone(guardChild)}>{guardChild.rungLabel}</StatusBadge>
+                      <StatusBadge
+                        tone={childRungTone(guardChild)}
+                        icon={isNonVerdictRung(guardChild.rung) ? 'clock' : 'default'}
+                      >
+                        {guardChild.rungLabel}
+                      </StatusBadge>
                       <IntegrityReviewIncompleteBadge
                         cardIncompleteKinds={guardChild.incompleteKinds.join(',')}
                         rung={guardChild.rung}
@@ -480,6 +512,7 @@ export function MeasurementGroupCard({
                 <IntegrityReviewIncompleteCallout
                   cardIncompleteKinds={guardChild.incompleteKinds.join(',')}
                   rung={guardChild.rung}
+                  reviewQueuesHref={reviewQueuesHref}
                 />
               )}
               {guardChild && (
@@ -519,6 +552,29 @@ export function MeasurementGroupCard({
               )}
 
               {guardChild && renderChildCostAndTokenNotes(guardChild)}
+              {!valueChild && guardChild && (
+                <AttemptsExplainerBlock
+                  testId="measurement-group-guard-attempts-explainer"
+                  compact
+                  className="mt-1"
+                  input={{
+                    tasks: guardChild.tasks,
+                    validTrials: guardChild.validTrials,
+                    basePassRate: guardChild.baselinePassAt1 ?? guardChild.passAt1,
+                    measuredCiLow: guardChild.ciLow,
+                    measuredCiHigh: guardChild.ciHigh,
+                    measuredMde: guardChild.mde,
+                    margin: guardChild.marginPts !== null ? guardChild.marginPts / 100 : null,
+                    cardInformativeTasks: guardChild.cardInformativeTasks,
+                    reasons: guardChild.reasons,
+                    suppressMeasuredEffect: shouldSuppressReplayEffectFigure(
+                      guardChild.mcpReplayRaw,
+                      guardChild.incompleteKinds.join(','),
+                      guardChild.rung
+                    ),
+                  }}
+                />
+              )}
             </div>
 
             {/* Line 3 — Diagnostic (diagnostic) */}
@@ -580,6 +636,7 @@ export function MeasurementGroupCard({
                 <IntegrityReviewIncompleteCallout
                   cardIncompleteKinds={diagChild.incompleteKinds.join(',')}
                   rung={diagChild.rung}
+                  reviewQueuesHref={reviewQueuesHref}
                 />
               )}
               {diagChild && (

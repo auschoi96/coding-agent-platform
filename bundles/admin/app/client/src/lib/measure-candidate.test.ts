@@ -5,7 +5,9 @@ import {
   describeArmModels,
   filterHarnessOfferedModels,
   formatHarborModelParam,
+  makeUniqueCandidateArmName,
   resolveInstalledHarnessDefaultModel,
+  validateCandidateArmSpecs,
   type MeasureCandidateTarget,
 } from './measure-candidate';
 
@@ -286,5 +288,122 @@ describe('measure-candidate: current arm follows installed harness default', () 
       fqn: '',
       pricingDestinationModel: null,
     });
+  });
+
+  it('validates multi-arm candidate specs (1-3 valid, rejects 4th, current, invalid chars, duplicates) and forwards extraArms to request & CLI', () => {
+    expect(makeUniqueCandidateArmName('candidate', new Set(['cand-candidate']))).toBe('cand-candidate-2');
+    expect(makeUniqueCandidateArmName('candidate', new Set(['cand-candidate', 'cand-candidate-2']))).toBe(
+      'cand-candidate-3'
+    );
+
+    expect(validateCandidateArmSpecs([{ name: 'cand-a' }, { name: 'cand-b' }, { name: 'cand-c' }])).toBeNull();
+    expect(validateCandidateArmSpecs([{ name: 'a' }, { name: 'b' }, { name: 'c' }, { name: 'd' }])).toContain(
+      'At most 3 candidate arms'
+    );
+    expect(validateCandidateArmSpecs([{ name: 'current' }])).toContain('Invalid candidate arm name');
+    expect(validateCandidateArmSpecs([{ name: 'BadName' }])).toContain('Invalid candidate arm name');
+    expect(validateCandidateArmSpecs([{ name: 'cand-a' }, { name: 'cand-a' }])).toContain(
+      'Duplicate candidate arm name'
+    );
+
+    const extraArms = [
+      { name: 'candidate-2', model: 'anthropic/my_cat.cap_gateway.coding_alt' },
+      { name: 'candidate-3', skills: 'skills/struct-v3' },
+    ];
+    const req = buildMeasureProposeRequest({
+      target: SKILL_TARGET,
+      jobKey: 'cap_harbor_regression',
+      suite: 'suites/calibrated.yaml',
+      attempts: 3,
+      nConcurrent: 2,
+      currentModel: 'my_cat.cap_gateway.coding_default',
+      extraArms,
+    });
+    expect(req.params.arms).toHaveLength(3);
+    expect(req.params.arms[1]).toEqual(extraArms[0]);
+    expect(req.params.arms[2]).toEqual(extraArms[1]);
+
+    const cli = buildMeasureCliCommand({
+      target: SKILL_TARGET,
+      jobKey: 'cap_harbor_regression',
+      selectedJobId: '777',
+      suite: 'suites/calibrated.yaml',
+      attempts: 3,
+      nConcurrent: 2,
+      currentModel: 'my_cat.cap_gateway.coding_default',
+      extraArms,
+    });
+    expect(cli).toContain('candidate-2');
+    expect(cli).toContain('candidate-3');
+  });
+
+  it('BUG-6: buildMeasureCliCommand supports measurement groups (canonical role order + claim), guards non-numeric selectedJobId, and escapes POSIX single quotes', () => {
+    // 1. Measurement group emits one command per suite in canonical role order (value -> guard -> diagnostic)
+    const groupCli = buildMeasureCliCommand({
+      target: SKILL_TARGET,
+      jobKey: 'cap_harbor_regression',
+      selectedJobId: '777',
+      suite: 'suites/calibrated.yaml',
+      suites: [
+        { suite: 'suites/guard.yaml', role: 'guard' },
+        { suite: 'envs/prod/suites/value.yaml', role: 'value' },
+      ],
+      preRegisteredClaim: 'safe',
+      attempts: 4,
+      nConcurrent: 6,
+      currentModel: 'my_cat.cap_gateway.coding_default',
+    });
+    const lines = groupCli.split('\n');
+    expect(lines).toHaveLength(2);
+    const parseLine = (line: string) => {
+      const m = /^databricks jobs run-now --json '([\s\S]+)' --no-wait$/.exec(line);
+      expect(m).not.toBeNull();
+      return JSON.parse(m![1]) as { job_id: number | string; job_parameters: Record<string, string> };
+    };
+    const first = parseLine(lines[0]);
+    const second = parseLine(lines[1]);
+    expect(first.job_id).toBe(777);
+    expect(first.job_parameters.suite).toBe('envs/prod/suites/value.yaml');
+    expect(first.job_parameters.suite_role).toBe('value');
+    expect(first.job_parameters.measurement_group).toBe('<measurement_group_id>');
+    expect(first.job_parameters.measurement_group_roles).toBe('value,guard');
+    expect(first.job_parameters.launch_mode).toBe('measure_first');
+    expect(first.job_parameters.pre_registered_claim).toBe('safe');
+    expect(second.job_parameters.suite).toBe('suites/guard.yaml');
+    expect(second.job_parameters.suite_role).toBe('guard');
+    expect(second.job_parameters.measurement_group_roles).toBe('value,guard');
+    expect(second.job_parameters.pre_registered_claim).toBe('safe');
+
+    // 2. Non-numeric or non-positive selectedJobId falls back to "<job_id>" (never JSON null!)
+    for (const badId of ['abc', '', '   ', '0', '-5', '12.3', null]) {
+      const cmd = buildMeasureCliCommand({
+        target: SKILL_TARGET,
+        jobKey: 'cap_harbor_regression',
+        selectedJobId: badId,
+        suite: 'suites/smoke.yaml',
+        attempts: 1,
+        nConcurrent: 2,
+      });
+      expect(cmd).toContain('"job_id":"<job_id>"');
+      expect(cmd).not.toContain('"job_id":null');
+    }
+
+    // 3. Single quotes in any parameter value are POSIX-escaped as '\'' so they never break out of --json '...'
+    const quotedCli = buildMeasureCliCommand({
+      target: SKILL_TARGET,
+      jobKey: 'cap_harbor_regression',
+      selectedJobId: '42',
+      suite: "suites/bob's-suite.yaml",
+      attempts: 1,
+      nConcurrent: 2,
+      variant: "v1'quote",
+    });
+    expect(quotedCli).toContain("bob'\\''s-suite.yaml");
+    expect(quotedCli).toContain("v1'\\''quote");
+    // Unescaping '\'' back to ' recovers valid JSON
+    const inner = quotedCli.slice("databricks jobs run-now --json '".length, -"' --no-wait".length);
+    const recovered = JSON.parse(inner.replace(/'\\''/g, "'")) as { job_parameters: Record<string, string> };
+    expect(recovered.job_parameters.suite).toBe("suites/bob's-suite.yaml");
+    expect(recovered.job_parameters.variant).toBe("v1'quote");
   });
 });

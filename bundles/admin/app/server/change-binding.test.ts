@@ -8,6 +8,7 @@ import {
   bindPlanRun,
   isAllowedHistoryCommit,
   isAppendWriteCommit,
+  isApplyRefusedBeforeAnyStage,
   isValidChangeId,
   requestProblem,
   statusOf,
@@ -604,5 +605,86 @@ describe('failed apply state: disables Apply until inputs change, without breaki
     });
     expect(out.status).toBe('approved');
     expect(out.can.apply).toBeNull();
+  });
+
+  it('isApplyRefusedBeforeAnyStage returns true only for structured refused step with zero mutating stage steps', () => {
+    const preStage = isApplyRefusedBeforeAnyStage([
+      { step: 'config' },
+      { step: 'change', id: 'chg-1' },
+      { step: 'core_plan', ok: true },
+      { step: 'refused', reason: 'approval envelope mismatch' },
+    ]);
+    expect(preStage).toEqual({ refusedBeforeAnyStage: true, reason: 'approval envelope mismatch' });
+
+    // Any mutating stage step stays fail-closed
+    expect(
+      isApplyRefusedBeforeAnyStage([
+        { step: 'core_deploy', ok: true },
+        { step: 'refused', reason: 'failed later' },
+      ]).refusedBeforeAnyStage
+    ).toBe(false);
+    expect(
+      isApplyRefusedBeforeAnyStage([
+        { step: 'terraform_apply', ok: false },
+        { step: 'refused', reason: 'tf failed' },
+      ]).refusedBeforeAnyStage
+    ).toBe(false);
+    expect(
+      isApplyRefusedBeforeAnyStage([
+        { step: 'install_record', written: true },
+        { step: 'refused', reason: 'after record write' },
+      ]).refusedBeforeAnyStage
+    ).toBe(false);
+    expect(
+      isApplyRefusedBeforeAnyStage([
+        { step: 'catalog_access', granted: ['sp-1'] },
+        { step: 'refused', reason: 'after grant' },
+      ]).refusedBeforeAnyStage
+    ).toBe(false);
+
+    // Empty logs or crash without structured refused step stays fail-closed
+    expect(isApplyRefusedBeforeAnyStage([]).refusedBeforeAnyStage).toBe(false);
+    expect(isApplyRefusedBeforeAnyStage([{ step: 'core_plan', ok: false }]).refusedBeforeAnyStage).toBe(false);
+  });
+
+  it('allows re-plan and apply without redrafting when failed apply was refused before any stage ran (§3d)', () => {
+    // Before re-plan (same planRun): status=failed, can.plan enabled, can.apply explains pre-stage refusal
+    const beforeReplan = statusOf({
+      ...base,
+      lastApply: {
+        run: 243874396927126,
+        state: 'TERMINATED',
+        result: 'FAILED',
+        planRun: fixture.run_id,
+        startedMs: fixture.now_ms - H,
+        endedMs: fixture.now_ms - H + 60_000,
+        refusedBeforeAnyStage: true,
+        refusalReason: 'envelope drift before deploy',
+      },
+    });
+    expect(beforeReplan.status).toBe('failed');
+    expect(beforeReplan.can.plan).toBeNull();
+    expect(beforeReplan.can.apply).toContain('refused before any stage ran');
+    expect(beforeReplan.detail).toContain('re-plan and apply again without redrafting');
+
+    // After fresh re-plan (new planRun, bound.endedMs > applyTimeMs): unlocked back to approved + apply enabled!
+    const freshBound = bound.ok ? { ...bound, endedMs: fixture.now_ms - 30_000 } : bound;
+    const afterReplan = statusOf({
+      ...base,
+      lastPlan: { run: fixture.run_id + 20, state: 'TERMINATED', result: 'SUCCESS' },
+      bound: freshBound,
+      lastApply: {
+        run: 243874396927126,
+        state: 'TERMINATED',
+        result: 'FAILED',
+        planRun: fixture.run_id,
+        startedMs: fixture.now_ms - H,
+        endedMs: fixture.now_ms - H + 60_000,
+        refusedBeforeAnyStage: true,
+        refusalReason: 'envelope drift before deploy',
+      },
+    });
+    expect(afterReplan.status).toBe('approved');
+    expect(afterReplan.can.apply).toBeNull();
   });
 });

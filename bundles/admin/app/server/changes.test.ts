@@ -2461,5 +2461,104 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       expect(body.changes[0].status).toBe('not_approvable');
       expect(body.changes[9].status).toBe('not_approvable');
     });
+
+    it('GET /api/cc/change-sets/:id sets lastApply.refusedBeforeAnyStage=true only on pre-stage refusal logs and unlocks Apply after re-plan (§3d)', async () => {
+      const nowMs = Date.now();
+      const oldPlanEndMs = nowMs - 3 * 3600_000;
+      const approvedMs = nowMs - 2 * 3600_000;
+      const applyEndMs = nowMs - 1800_000;
+      const newPlanEndMs = nowMs - 60_000;
+      const applyRunId = 8801;
+      const applyTaskId = 88011;
+      const planRunOld = fixture.run_id;
+      const planRunNew = fixture.run_id + 50;
+
+      mockApprovalRows = [['chg', GOOD_ENVELOPE_SHA, '1']];
+      mockHistoryRows = [['1', 'admin@example.invalid', String(approvedMs)]];
+
+      const applyRun = {
+        job_id: 77,
+        run_id: applyRunId,
+        state: { life_cycle_state: 'TERMINATED', result_state: 'FAILED' },
+        job_parameters: [
+          { name: 'mode', value: 'apply' },
+          { name: 'change', value: 'chg' },
+          { name: 'plan_run', value: String(planRunOld) },
+        ],
+        run_page_url: `https://example.invalid/jobs/77/runs/${applyRunId}`,
+        start_time: applyEndMs - 5000,
+        end_time: applyEndMs,
+        tasks: [{ run_id: applyTaskId }],
+      };
+      const oldPlanRun = {
+        ...GOOD_CASE.run,
+        job_id: 77,
+        run_id: planRunOld,
+        end_time: oldPlanEndMs,
+        tasks: [{ run_id: 9001 }],
+      };
+      const newPlanRun = {
+        ...GOOD_CASE.run,
+        job_id: 77,
+        run_id: planRunNew,
+        end_time: newPlanEndMs,
+        tasks: [{ run_id: 9001 }],
+      };
+
+      mockRuns = [oldPlanRun, applyRun];
+      mockOutputs = {
+        9001: GOOD_CASE.output,
+        [applyTaskId]: {
+          logs: [
+            JSON.stringify({ step: 'config' }),
+            JSON.stringify({ step: 'change', id: 'chg' }),
+            JSON.stringify({ step: 'refused', reason: 'envelope changed before deploy' }),
+          ].join('\n'),
+        },
+      };
+
+      // 1) Pre-stage refusal before re-plan -> failed + refusedBeforeAnyStage=true + can.plan=null
+      const resBefore = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg' });
+      expect(resBefore.status).toBe(200);
+      const bodyBefore = resBefore.body as {
+        change: { status: string; detail: string };
+        lastApply?: { refusedBeforeAnyStage?: boolean; refusalReason?: string | null };
+        can: { plan: string | null; apply: string | null };
+      };
+      expect(bodyBefore.change.status).toBe('failed');
+      expect(bodyBefore.lastApply?.refusedBeforeAnyStage).toBe(true);
+      expect(bodyBefore.lastApply?.refusalReason).toBe('envelope changed before deploy');
+      expect(bodyBefore.can.plan).toBeNull();
+      expect(bodyBefore.can.apply).toContain('refused before any stage ran');
+
+      // 2) After fresh re-plan ends after failed pre-stage apply -> approved + can.apply=null
+      mockRuns = [newPlanRun, applyRun];
+      const resAfter = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg' });
+      expect(resAfter.status).toBe(200);
+      const bodyAfter = resAfter.body as {
+        change: { status: string };
+        can: { apply: string | null };
+      };
+      expect(bodyAfter.change.status).toBe('approved');
+      expect(bodyAfter.can.apply).toBeNull();
+
+      // 3) If a mutating stage (core_deploy) ran before failure -> fail-closed (remains failed even after re-plan)
+      mockOutputs[applyTaskId] = {
+        logs: [
+          JSON.stringify({ step: 'core_deploy', ok: true }),
+          JSON.stringify({ step: 'refused', reason: 'later stage failure' }),
+        ].join('\n'),
+      };
+      const resMutated = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg' });
+      expect(resMutated.status).toBe(200);
+      const bodyMutated = resMutated.body as {
+        change: { status: string };
+        lastApply?: { refusedBeforeAnyStage?: boolean };
+        can: { apply: string | null };
+      };
+      expect(bodyMutated.change.status).toBe('failed');
+      expect(bodyMutated.lastApply?.refusedBeforeAnyStage).toBeUndefined();
+      expect(bodyMutated.can.apply).not.toBeNull();
+    });
   });
 });

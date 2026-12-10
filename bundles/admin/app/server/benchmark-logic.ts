@@ -3,6 +3,7 @@
 
 import { createHash } from 'node:crypto';
 import { STAGING_ID_RE } from './input-edits';
+import { redactSecrets } from './redact';
 import { canonicalCostPreviewPayload, type PriceEntry } from '../shared/cost-preview';
 import {
   MAX_METRIC_DESCRIPTION_CHARS,
@@ -24,8 +25,13 @@ import type {
   BenchmarkMetricSource,
   BenchmarkMetricSpec,
   CostPreviewResult,
+  GeneratedTaskPreviewFile,
+  GeneratedTaskProofPoint,
+  GeneratedTaskReportPreview,
   ParsedGenerateSummary,
   ParsedIntakeSummary,
+  ProofPointResult,
+  ProofPointsSummary,
   UploadSourceKind,
   WorkspaceSourceKind,
 } from '../shared/benchmark-types';
@@ -34,6 +40,10 @@ export { MAX_METRIC_DESCRIPTION_CHARS, MAX_METRICS_JSON_BYTES, MAX_REQUESTED_MET
 
 // Matches evals/harbor/cap_harbor/session_intake.py MAX_STAGING_BYTES (10 MiB).
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+export const MAX_PREVIEW_FILE_BYTES = 256 * 1024;
+export const MAX_PREVIEW_CHARS = 32_000;
+export const MAX_PREVIEW_HIDDEN_FILES = 16;
+export const SAFE_HIDDEN_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const EXAMPLE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const TASK_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const WORK_TYPE_RE = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,63}$/;
@@ -370,11 +380,184 @@ export function parsePricesYaml(yamlText: string): Record<string, PriceEntry> {
   return out;
 }
 
+const ORACLE_OFF_DISK_MARKER = 'verify: oracle off disk during run_suite';
+const PROOF_FORBIDDEN_UNICODE_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/gu;
+
+function sanitizeProofText(raw: string, maxLen = 200): string {
+  return raw.replace(PROOF_FORBIDDEN_UNICODE_RE, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function emptyPoint(status: ProofPointResult['status'] = 'unknown'): ProofPointResult {
+  return { status, reward: null, integrity: null };
+}
+
+function parsePointFromJsonEntry(raw: unknown, pointName: 'good' | 'weak' | 'nop'): ProofPointResult | null {
+  if (raw === null) {
+    return pointName === 'weak' ? emptyPoint('not_run') : emptyPoint('unknown');
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const pass = pointName === 'good' ? raw >= 1 : pointName === 'nop' ? raw === 0 : raw < 1;
+    return { status: pass ? 'pass' : 'fail', reward: raw, integrity: null };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const reward = typeof obj.reward === 'number' && Number.isFinite(obj.reward) ? obj.reward : null;
+  const integrity = typeof obj.integrity === 'number' && Number.isFinite(obj.integrity) ? obj.integrity : null;
+  const detail = typeof obj.detail === 'string' && obj.detail.trim() ? sanitizeProofText(obj.detail, 180) : null;
+  const rawStatus = typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : '';
+  let status: ProofPointResult['status'] = 'unknown';
+  if (rawStatus === 'pass' || rawStatus === 'passed') status = 'pass';
+  else if (rawStatus === 'fail' || rawStatus === 'failed') status = 'fail';
+  else if (rawStatus === 'not_run' || rawStatus === 'skipped') status = 'not_run';
+  else if (reward !== null) {
+    const rewardOk = pointName === 'good' ? reward >= 1 : pointName === 'nop' ? reward === 0 : reward < 1;
+    const integrityOk = integrity === null || integrity >= 1;
+    status = rewardOk && integrityOk ? 'pass' : 'fail';
+  }
+  return { status, reward, integrity, ...(detail ? { detail } : {}) };
+}
+
 // Parse benchmark_gen.py's stdout summary line:
 //   gen_id=<id> task_slug=<slug> status=<status> proof_passed=<True|False> advisories=<n>
+// Also extracts optional `metrics_json=...`, `proof_json=...`, per-point proof lines
+// (good/weak/nop/integrity), `_format_failed_proof_reason` errors, and the
+// `verify: oracle off disk during run_suite` verification line when present.
 export function parseGenerateLogs(logs: string): ParsedGenerateSummary | null {
-  const lines = logs.split(/\r?\n/).reverse();
+  const rawLines = logs.split(/\r?\n/);
+  const lines = [...rawLines].reverse();
   let metrics: BenchmarkMetricProof[] | undefined;
+  let oracleOffDiskLine: string | null = null;
+  let explicitPointsFound = false;
+  const points: ProofPointsSummary = {
+    good: emptyPoint('unknown'),
+    weak: emptyPoint('unknown'),
+    nop: emptyPoint('unknown'),
+    integrity: 'unknown',
+  };
+  const proofErrors: string[] = [];
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (trimmed.includes(ORACLE_OFF_DISK_MARKER)) {
+      const idx = trimmed.indexOf(ORACLE_OFF_DISK_MARKER);
+      oracleOffDiskLine = sanitizeProofText(trimmed.slice(idx), 200);
+    }
+
+    if (trimmed.startsWith('proof_json=')) {
+      try {
+        const parsed = JSON.parse(trimmed.slice('proof_json='.length)) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const rec = parsed as Record<string, unknown>;
+          for (const key of ['good', 'weak', 'nop'] as const) {
+            if (key in rec) {
+              const parsedPt = parsePointFromJsonEntry(rec[key], key);
+              if (parsedPt) {
+                points[key] = parsedPt;
+                explicitPointsFound = true;
+              }
+            }
+          }
+          if ('integrity' in rec) {
+            const rawInt = rec.integrity;
+            if (
+              rawInt === true ||
+              rawInt === 'pass' ||
+              rawInt === 'clean' ||
+              (typeof rawInt === 'number' && rawInt >= 1)
+            ) {
+              points.integrity = 'pass';
+              explicitPointsFound = true;
+            } else if (
+              rawInt === false ||
+              rawInt === 'fail' ||
+              rawInt === 'hack' ||
+              (typeof rawInt === 'number' && rawInt < 1)
+            ) {
+              points.integrity = 'fail';
+              explicitPointsFound = true;
+            }
+          }
+          if (Array.isArray(rec.errors)) {
+            for (const err of rec.errors) {
+              if (typeof err === 'string' && err.trim()) {
+                proofErrors.push(sanitizeProofText(err, 200));
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore malformed proof_json line
+      }
+      continue;
+    }
+
+    const pointLine = /^(?:proof_point=|proof\[)(good|weak|nop)(?:\]|\b)[\s:]+(.+)$/i.exec(trimmed);
+    if (pointLine) {
+      const key = pointLine[1].toLowerCase() as 'good' | 'weak' | 'nop';
+      const rest = pointLine[2];
+      const rewM = /\breward=([-+]?\d+(?:\.\d+)?)\b/i.exec(rest);
+      const intM = /\bintegrity=([-+]?\d+(?:\.\d+)?)\b/i.exec(rest);
+      const statusM = /\bstatus=(pass|passed|fail|failed|not_run|skipped)\b/i.exec(rest);
+      const reward = rewM ? Number(rewM[1]) : points[key].reward;
+      const integrity = intM ? Number(intM[1]) : points[key].integrity;
+      let status: ProofPointResult['status'] = points[key].status;
+      if (statusM) {
+        const s = statusM[1].toLowerCase();
+        status = s.startsWith('pass') ? 'pass' : s.startsWith('fail') ? 'fail' : 'not_run';
+      } else if (reward !== null) {
+        const rewardOk = key === 'good' ? reward >= 1 : key === 'nop' ? reward === 0 : reward < 1;
+        const intOk = integrity === null || integrity >= 1;
+        status = rewardOk && intOk ? 'pass' : 'fail';
+      }
+      points[key] = { status, reward, integrity };
+      explicitPointsFound = true;
+      continue;
+    }
+
+    const genIntM = /\bgen_integrity=(clean|pass|passed|hack|fail|failed|suspicious)\b/i.exec(trimmed);
+    if (genIntM) {
+      const v = genIntM[1].toLowerCase();
+      points.integrity = v === 'clean' || v === 'pass' || v === 'passed' ? 'pass' : 'fail';
+      if (points.integrity === 'fail') points.integrityDetail = `gen_integrity=${v}`;
+      explicitPointsFound = true;
+    }
+
+    const failReasonM = /proof failed for \S+ \([^)]+\):\s*(.+)$/.exec(trimmed);
+    if (failReasonM) {
+      const items = failReasonM[1]
+        .split(';')
+        .map((s) => sanitizeProofText(s, 200))
+        .filter(Boolean);
+      for (const item of items) {
+        proofErrors.push(item);
+        const ptM = /^(good|weak|nop):\s*(.+)$/i.exec(item);
+        if (ptM) {
+          const key = ptM[1].toLowerCase() as 'good' | 'weak' | 'nop';
+          const detail = ptM[2];
+          const scoredM = /scored\s+([-+]?\d+(?:\.\d+)?)/i.exec(detail);
+          const intErrM = /integrity\s+is\s+([-+]?\d+(?:\.\d+)?|None)/i.exec(detail);
+          points[key] = {
+            status: 'fail',
+            reward: scoredM ? Number(scoredM[1]) : points[key].reward,
+            integrity: intErrM && intErrM[1] !== 'None' ? Number(intErrM[1]) : points[key].integrity,
+            detail,
+          };
+          if (intErrM) {
+            points.integrity = 'fail';
+            points.integrityDetail = item;
+          }
+          explicitPointsFound = true;
+        } else if (/integrity/i.test(item)) {
+          points.integrity = 'fail';
+          points.integrityDetail = item;
+          explicitPointsFound = true;
+        }
+      }
+    }
+  }
+
   for (const line of lines) {
     if (line.startsWith('metrics_json=')) {
       try {
@@ -420,7 +603,7 @@ export function parseGenerateLogs(logs: string): ParsedGenerateSummary | null {
                 proof.range = [rawRec.range[0], rawRec.range[1]];
               }
               if (typeof rawRec.unit === 'string' && rawRec.unit.trim()) {
-                proof.unit = rawRec.unit.trim();
+                proof.unit = sanitizeProofText(rawRec.unit, 16);
               }
               if (typeof rawRec.source === 'string' && (METRIC_SOURCES as readonly string[]).includes(rawRec.source)) {
                 proof.source = rawRec.source as BenchmarkMetricSource;
@@ -447,13 +630,29 @@ export function parseGenerateLogs(logs: string): ParsedGenerateSummary | null {
         line
       );
     if (m) {
+      const proofPassed = m[4] === 'True';
+      if (explicitPointsFound) {
+        const ptIntegrities = [points.good.integrity, points.weak.integrity, points.nop.integrity].filter(
+          (v): v is number => v !== null
+        );
+        if (points.integrity === 'unknown' && ptIntegrities.length > 0) {
+          points.integrity = ptIntegrities.every((v) => v >= 1) ? 'pass' : 'fail';
+        }
+        if (proofPassed && points.integrity === 'unknown') {
+          points.integrity = 'pass';
+        }
+      }
+      const uniqueErrors = Array.from(new Set(proofErrors));
       return {
         genId: m[1],
         taskSlug: m[2],
         status: m[3],
-        proofPassed: m[4] === 'True',
+        proofPassed,
         advisories: Number(m[5]),
         ...(metrics && metrics.length > 0 ? { metrics } : {}),
+        ...(explicitPointsFound ? { proofPoints: points } : {}),
+        ...(oracleOffDiskLine ? { oracleOffDiskLine } : {}),
+        ...(uniqueErrors.length > 0 ? { proofErrors: uniqueErrors } : {}),
       };
     }
   }
@@ -487,4 +686,127 @@ export function parseIntakeLogs(logs: string): ParsedIntakeSummary | null {
     }
   }
   return null;
+}
+
+export interface ValidatedTaskPreviewQuery {
+  primaryExampleId: string;
+  genId: string;
+  includeGrader: boolean;
+}
+
+export function validateTaskPreviewQuery(query: {
+  primaryExampleId: unknown;
+  genId: unknown;
+  includeGrader?: unknown;
+}): ValidationResult<ValidatedTaskPreviewQuery> {
+  const primaryExampleId = typeof query.primaryExampleId === 'string' ? query.primaryExampleId.trim() : '';
+  const genId = typeof query.genId === 'string' ? query.genId.trim() : '';
+  if (!EXAMPLE_ID_RE.test(primaryExampleId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'primary_example_id must match ^[a-z0-9][a-z0-9_-]{0,63}$',
+    };
+  }
+  if (!EXAMPLE_ID_RE.test(genId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'gen_id must match ^[a-z0-9][a-z0-9_-]{0,63}$',
+    };
+  }
+  const rawGrader = typeof query.includeGrader === 'string' ? query.includeGrader.trim().toLowerCase() : '';
+  const includeGrader = rawGrader === 'true' || rawGrader === '1';
+  return {
+    ok: true,
+    value: { primaryExampleId, genId, includeGrader },
+  };
+}
+
+export function generatedDirVolumePath(catalog: string, primaryExampleId: string, genId: string): string {
+  if (!PLAIN_CATALOG_RE.test(catalog)) throw new Error('invalid catalog');
+  if (!EXAMPLE_ID_RE.test(primaryExampleId)) throw new Error('invalid primaryExampleId');
+  if (!EXAMPLE_ID_RE.test(genId)) throw new Error('invalid genId');
+  return `/Volumes/${catalog}/cap_evals/benchmark_sessions/${primaryExampleId}/generated/${genId}`;
+}
+
+function stripUnsafeControlChars(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d || (code >= 0x20 && code !== 0x7f)) {
+      out += text[i];
+    }
+  }
+  return out;
+}
+
+export function scrubAndBoundPreviewFile(relPath: string, rawBuf: Buffer): GeneratedTaskPreviewFile {
+  const bytes = rawBuf.byteLength;
+  const decoded = stripUnsafeControlChars(rawBuf.toString('utf8'));
+  const redacted = redactSecrets(decoded);
+  const truncated = redacted.length > MAX_PREVIEW_CHARS;
+  const content = truncated ? `${redacted.slice(0, MAX_PREVIEW_CHARS)}\n… [truncated]` : redacted;
+  return {
+    path: relPath,
+    content,
+    truncated,
+    bytes,
+  };
+}
+
+function parseProofPoint(raw: unknown): GeneratedTaskProofPoint | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const reward = typeof rec.reward === 'number' && Number.isFinite(rec.reward) ? rec.reward : null;
+  const integrity = typeof rec.integrity === 'number' && Number.isFinite(rec.integrity) ? rec.integrity : null;
+  if (reward === null && integrity === null) return null;
+  return { reward, integrity };
+}
+
+function scrubStringArray(raw: unknown, maxItems = 50): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (out.length >= maxItems) break;
+    if (typeof item !== 'string') continue;
+    const cleaned = redactSecrets(stripUnsafeControlChars(item)).trim();
+    if (cleaned) out.push(cleaned.slice(0, 600));
+  }
+  return out;
+}
+
+export function parseGeneratedReportJson(rawText: string, hasWeakFile: boolean): GeneratedTaskReportPreview | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const rec = parsed as Record<string, unknown>;
+  const proofRaw =
+    rec.proof && typeof rec.proof === 'object' && !Array.isArray(rec.proof)
+      ? (rec.proof as Record<string, unknown>)
+      : {};
+  const good = parseProofPoint(proofRaw.good);
+  const weak = parseProofPoint(proofRaw.weak);
+  const nop = parseProofPoint(proofRaw.nop);
+  const status = typeof rec.status === 'string' && rec.status.trim() ? rec.status.trim() : null;
+  const proofPassed = typeof proofRaw.passed === 'boolean' ? proofRaw.passed : null;
+  return {
+    status,
+    proofPassed,
+    hasWeak: hasWeakFile || weak !== null,
+    proof: {
+      good,
+      weak,
+      nop,
+      errors: scrubStringArray(proofRaw.errors),
+    },
+    advisories: scrubStringArray(rec.solvability_warnings),
+    staticIssues: scrubStringArray(rec.static_issues),
+    lintErrors: scrubStringArray(rec.lint_errors),
+    errorTail: scrubStringArray(rec.error_tail, 25),
+  };
 }

@@ -503,7 +503,10 @@ export function normalizeSkillUploadFiles(
   }
 
   if (cleanedInputs.length === 0) {
-    throw new SkillStagingRefused('no skill files found — include SKILL.md in your folder or .zip upload', 400);
+    throw new SkillStagingRefused(
+      'no skill files found — choose the folder that directly contains SKILL.md (or upload a .zip containing SKILL.md)',
+      400
+    );
   }
 
   // Strip a single common top-level directory wrapper if SKILL.md is inside `<folder>/SKILL.md`.
@@ -558,7 +561,10 @@ export function normalizeSkillUploadFiles(
 
   const skillMdBytes = byRel.get('SKILL.md');
   if (!skillMdBytes) {
-    throw new SkillStagingRefused("uploaded skill bundle is missing required 'SKILL.md' at the skill root", 400);
+    throw new SkillStagingRefused(
+      "uploaded skill bundle is missing required 'SKILL.md' at the skill root — choose the folder that directly contains SKILL.md",
+      400
+    );
   }
 
   let skillName: string;
