@@ -17,6 +17,8 @@ const BASE_ENV: KitEnv & { warehouse: string } = {
   catalog: 'final_harness_kit',
   kitFolder: '/Users/cap/kit',
   target: 'prod',
+  probeAppId: 'probe-1',
+  workspaceUrl: 'https://example.databricks.com',
   warehouse: '76b2a4c983387be2',
   workspaceId: WORKSPACE_ID,
   evalAppId: EVAL_APP_ID,
@@ -111,6 +113,10 @@ interface HarnessOpts {
   repairResponse?: Record<string, unknown>;
 }
 
+function asType<T>(v: unknown): T {
+  return v as T;
+}
+
 function makeHarness(opts: HarnessOpts = {}) {
   const sqlCalls: Array<{ statement: string; params: Record<string, unknown>; insideAsUser: boolean }> = [];
   const spCalls: Array<{
@@ -122,47 +128,47 @@ function makeHarness(opts: HarnessOpts = {}) {
   }> = [];
   let insideAsUser = false;
 
-  const oboRunSql: SqlRunner = async (statement, params = {}) => {
+  const oboRunSql: SqlRunner = (statement, params = {}) => {
     sqlCalls.push({ statement, params, insideAsUser });
     if (!insideAsUser) {
-      throw new Error('OBO SQL MUST run inside asUser');
+      return Promise.reject(new Error('OBO SQL MUST run inside asUser'));
     }
-    if (opts.sqlError) throw opts.sqlError;
+    if (opts.sqlError) return Promise.reject(opts.sqlError);
     if (/current_user\(\)/i.test(statement)) {
-      return [[opts.user ?? 'admin@example.com']];
+      return Promise.resolve([[opts.user ?? 'admin@example.com']]);
     }
     if (/is_account_group_member/i.test(statement)) {
-      return [[opts.isApprover === false ? 'false' : 'true']];
+      return Promise.resolve([[opts.isApprover === false ? 'false' : 'true']]);
     }
-    throw new Error(`Unexpected SQL statement in rejudge test: ${statement}`);
+    return Promise.reject(new Error(`Unexpected SQL statement in rejudge test: ${statement}`));
   };
 
-  const spApiCall: ApiCall = async (method, apiPath, query, payload) => {
+  const spApiCall: ApiCall = (method, apiPath, query, payload) => {
     spCalls.push({ method, path: apiPath, query, payload, insideAsUser });
     if (insideAsUser) {
-      throw new Error('SP API call MUST NOT run inside asUser');
+      return Promise.reject(new Error('SP API call MUST NOT run inside asUser'));
     }
     if (method === 'GET' && apiPath === '/api/2.2/jobs/runs/get') {
-      return opts.runResponse ?? makeRunResponse();
+      return Promise.resolve(opts.runResponse ?? makeRunResponse());
     }
     if (method === 'GET' && apiPath === '/api/2.2/jobs/get') {
-      return opts.jobResponse ?? makeJobResponse();
+      return Promise.resolve(opts.jobResponse ?? makeJobResponse());
     }
     if (method === 'POST' && apiPath === '/api/2.2/jobs/runs/repair') {
-      return opts.repairResponse ?? { repair_id: 900123456789 };
+      return Promise.resolve(opts.repairResponse ?? { repair_id: 900123456789 });
     }
-    throw new Error(`Unexpected SP call: ${method} ${apiPath}`);
+    return Promise.reject(new Error(`Unexpected SP call: ${method} ${apiPath}`));
   };
 
   const registered: Array<{ method: 'GET' | 'POST'; pattern: string; handler: RouteHandler }> = [];
-  const mockApp = {
+  const mockApp = asType<Application>({
     get(pattern: string, handler: RouteHandler) {
       registered.push({ method: 'GET', pattern, handler });
     },
     post(pattern: string, handler: RouteHandler) {
       registered.push({ method: 'POST', pattern, handler });
     },
-  } as unknown as Application;
+  });
 
   const asUser: AsUser = async (_req, fn) => {
     insideAsUser = true;
@@ -232,7 +238,7 @@ function makeHarness(opts: HarnessOpts = {}) {
 
     let statusCode = 200;
     let jsonBody: unknown = null;
-    const req = {
+    const req = asType<Request>({
       body,
       params,
       query,
@@ -243,8 +249,8 @@ function makeHarness(opts: HarnessOpts = {}) {
         const ct = lowerHeaders['content-type'] ?? '';
         return ct.toLowerCase().includes(type.toLowerCase()) ? type : false;
       },
-    } as unknown as Request;
-    const res = {
+    });
+    const res = asType<Response>({
       status(code: number) {
         statusCode = code;
         return res;
@@ -253,7 +259,7 @@ function makeHarness(opts: HarnessOpts = {}) {
         jsonBody = data;
         return res;
       },
-    } as unknown as Response;
+    });
 
     await matchedHandler(req, res);
     return { status: statusCode, body: jsonBody as Record<string, unknown> };

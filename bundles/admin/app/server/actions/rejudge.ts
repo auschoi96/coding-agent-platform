@@ -79,6 +79,12 @@ export function isActiveLifeCycleState(state: string | null | undefined): boolea
  * task always receives the exact parameters the run ran with (never silently resetting to current
  * Job defaults). Refuses if `job_parameters` is missing or empty.
  */
+function stringifyJobParam(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  return JSON.stringify(v);
+}
+
 export function buildRepairJobParameters(jobParametersRaw: unknown): Record<string, string> {
   if (!Array.isArray(jobParametersRaw) || jobParametersRaw.length === 0) {
     throw new ActionRefused(
@@ -93,9 +99,9 @@ export function buildRepairJobParameters(jobParametersRaw: unknown): Record<stri
     const name = typeof item.name === 'string' ? item.name.trim() : '';
     if (!name) continue;
     if (item.value !== undefined && item.value !== null) {
-      params[name] = String(item.value);
+      params[name] = stringifyJobParam(item.value);
     } else if (item.default !== undefined && item.default !== null) {
-      params[name] = String(item.default);
+      params[name] = stringifyJobParam(item.default);
     }
   }
   if (Object.keys(params).length === 0) {

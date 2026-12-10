@@ -578,7 +578,7 @@ export function EvalsPage() {
           const pending = rejudgePendingVerdictRef.current.get(runId);
           if (!pending || !mountedRef.current) return;
           if (pending.checksLeft <= 0) {
-            void gate.revalidate();
+            void gate.revalidate?.();
             return;
           }
           const t = setTimeout(() => {
@@ -586,7 +586,7 @@ export function EvalsPage() {
             const cur = rejudgePendingVerdictRef.current.get(runId);
             if (!cur) return;
             cur.checksLeft -= 1;
-            void gate.revalidate().then(() => {
+            void Promise.resolve(gate.revalidate?.()).then(() => {
               if (mountedRef.current && rejudgePendingVerdictRef.current.has(runId)) {
                 scheduleRefreshRetry();
               }
@@ -638,7 +638,7 @@ export function EvalsPage() {
               },
             }));
             rejudgePendingVerdictRef.current.set(runId, { initialGatedAt, checksLeft: 4 });
-            await gate.revalidate();
+            await gate.revalidate?.();
             if (mountedRef.current && rejudgePendingVerdictRef.current.has(runId)) {
               scheduleRefreshRetry();
             }
