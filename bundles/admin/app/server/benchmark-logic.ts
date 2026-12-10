@@ -4,9 +4,24 @@
 import { createHash } from 'node:crypto';
 import { STAGING_ID_RE } from './input-edits';
 import { canonicalCostPreviewPayload, type PriceEntry } from '../shared/cost-preview';
+import {
+  MAX_METRIC_DESCRIPTION_CHARS,
+  MAX_METRICS_JSON_BYTES,
+  MAX_REQUESTED_METRICS,
+  METRIC_COLLECTOR_PROVENANCES,
+  METRIC_DIRECTIONS,
+  METRIC_KINDS,
+  METRIC_NAME_RE,
+  METRIC_SOURCES,
+  validateRequestedMetricsSpec,
+} from '../shared/metric-spec-contract';
 import type {
   BenchmarkLabel,
+  BenchmarkMetricDirection,
+  BenchmarkMetricKind,
   BenchmarkMetricProof,
+  BenchmarkMetricProvenance,
+  BenchmarkMetricSource,
   BenchmarkMetricSpec,
   CostPreviewResult,
   ParsedGenerateSummary,
@@ -14,6 +29,8 @@ import type {
   UploadSourceKind,
   WorkspaceSourceKind,
 } from '../shared/benchmark-types';
+
+export { MAX_METRIC_DESCRIPTION_CHARS, MAX_METRICS_JSON_BYTES, MAX_REQUESTED_METRICS, METRIC_NAME_RE };
 
 // Matches evals/harbor/cap_harbor/session_intake.py MAX_STAGING_BYTES (10 MiB).
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -25,11 +42,6 @@ export const SESSION_ID_RE = /^[A-Za-z0-9._:/-]{1,160}$/;
 export const SHA256_RE = /^[0-9a-f]{64}$/;
 export const PLAIN_CATALOG_RE = /^[A-Za-z0-9_]+$/;
 export const RUN_ID_RE = /^[0-9]{1,30}$/;
-export const METRIC_NAME_RE = /^[a-z0-9][a-z0-9_]{0,63}$/;
-export const MAX_REQUESTED_METRICS = 5;
-export const MAX_METRIC_DESCRIPTION_CHARS = 200;
-export const MAX_METRICS_JSON_BYTES = 4096;
-const FORBIDDEN_UNICODE_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u;
 
 const UPLOAD_KINDS: readonly UploadSourceKind[] = ['claude_code', 'codex', 'mlflow'];
 const WORKSPACE_KINDS: readonly WorkspaceSourceKind[] = ['agent_turns', 'session_review'];
@@ -192,47 +204,7 @@ export interface ValidatedGenerate {
 export function validateMetricsSpec(
   raw: unknown
 ): { ok: true; value: BenchmarkMetricSpec[] } | { ok: false; error: string } {
-  if (raw === undefined || raw === null) return { ok: true, value: [] };
-  if (!Array.isArray(raw)) return { ok: false, error: 'metrics must be an array of {name, description} objects' };
-  if (raw.length === 0) return { ok: true, value: [] };
-  if (raw.length > MAX_REQUESTED_METRICS) {
-    return { ok: false, error: `at most ${MAX_REQUESTED_METRICS} metrics are allowed` };
-  }
-  const seen = new Set<string>();
-  const out: BenchmarkMetricSpec[] = [];
-  for (let i = 0; i < raw.length; i++) {
-    const item: unknown = raw[i];
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      return { ok: false, error: `metrics[${i}] must be an object` };
-    }
-    const rec = item as Record<string, unknown>;
-    const keys = Object.keys(rec);
-    if (keys.length !== 2 || !keys.includes('name') || !keys.includes('description')) {
-      return { ok: false, error: `metrics[${i}] must have exact keys 'name' and 'description'` };
-    }
-    if (typeof rec.name !== 'string' || !METRIC_NAME_RE.test(rec.name)) {
-      return { ok: false, error: `metrics[${i}].name must match ^[a-z0-9][a-z0-9_]{0,63}$` };
-    }
-    if (seen.has(rec.name)) {
-      return { ok: false, error: `duplicate metric name '${rec.name}'` };
-    }
-    seen.add(rec.name);
-    if (typeof rec.description !== 'string' || FORBIDDEN_UNICODE_RE.test(rec.description)) {
-      return { ok: false, error: `metrics[${i}].description must be plain text without control characters` };
-    }
-    const desc = rec.description.trim();
-    if (!desc || desc.length > MAX_METRIC_DESCRIPTION_CHARS) {
-      return {
-        ok: false,
-        error: `metrics[${i}].description must be 1..${MAX_METRIC_DESCRIPTION_CHARS} characters`,
-      };
-    }
-    out.push({ name: rec.name, description: desc });
-  }
-  if (Buffer.byteLength(JSON.stringify(out), 'utf8') > MAX_METRICS_JSON_BYTES) {
-    return { ok: false, error: `metrics payload exceeds ${MAX_METRICS_JSON_BYTES} bytes` };
-  }
-  return { ok: true, value: out };
+  return validateRequestedMetricsSpec(raw);
 }
 
 export interface ValidatedProveUploaded {
@@ -410,21 +382,60 @@ export function parseGenerateLogs(logs: string): ParsedGenerateSummary | null {
         if (Array.isArray(parsed)) {
           metrics = parsed
             .filter(
-              (m): m is BenchmarkMetricProof =>
+              (m): m is Record<string, unknown> =>
                 Boolean(m) &&
                 typeof m === 'object' &&
+                !Array.isArray(m) &&
                 typeof (m as Record<string, unknown>).name === 'string' &&
                 typeof (m as Record<string, unknown>).description === 'string' &&
                 Array.isArray((m as Record<string, unknown>).tests)
             )
-            .map((m) => ({
-              name: m.name,
-              description: m.description,
-              tests: m.tests.filter((t): t is string => typeof t === 'string'),
-              good: typeof m.good === 'number' && Number.isFinite(m.good) ? m.good : null,
-              weak: typeof m.weak === 'number' && Number.isFinite(m.weak) ? m.weak : null,
-              nop: typeof m.nop === 'number' && Number.isFinite(m.nop) ? m.nop : null,
-            }));
+            .map((rawRec) => {
+              const proof: BenchmarkMetricProof = {
+                name: String(rawRec.name),
+                description: String(rawRec.description),
+                tests: (rawRec.tests as unknown[]).filter((t): t is string => typeof t === 'string'),
+                good: typeof rawRec.good === 'number' && Number.isFinite(rawRec.good) ? rawRec.good : null,
+                weak: typeof rawRec.weak === 'number' && Number.isFinite(rawRec.weak) ? rawRec.weak : null,
+                nop: typeof rawRec.nop === 'number' && Number.isFinite(rawRec.nop) ? rawRec.nop : null,
+              };
+              if (typeof rawRec.kind === 'string' && (METRIC_KINDS as readonly string[]).includes(rawRec.kind)) {
+                proof.kind = rawRec.kind as BenchmarkMetricKind;
+              }
+              if (
+                typeof rawRec.direction === 'string' &&
+                (METRIC_DIRECTIONS as readonly string[]).includes(rawRec.direction)
+              ) {
+                proof.direction = rawRec.direction as BenchmarkMetricDirection;
+              }
+              if (
+                Array.isArray(rawRec.range) &&
+                rawRec.range.length === 2 &&
+                typeof rawRec.range[0] === 'number' &&
+                Number.isFinite(rawRec.range[0]) &&
+                typeof rawRec.range[1] === 'number' &&
+                Number.isFinite(rawRec.range[1]) &&
+                rawRec.range[0] < rawRec.range[1]
+              ) {
+                proof.range = [rawRec.range[0], rawRec.range[1]];
+              }
+              if (typeof rawRec.unit === 'string' && rawRec.unit.trim()) {
+                proof.unit = rawRec.unit.trim();
+              }
+              if (typeof rawRec.source === 'string' && (METRIC_SOURCES as readonly string[]).includes(rawRec.source)) {
+                proof.source = rawRec.source as BenchmarkMetricSource;
+              }
+              if (
+                typeof rawRec.provenance === 'string' &&
+                (METRIC_COLLECTOR_PROVENANCES as readonly string[]).includes(rawRec.provenance)
+              ) {
+                proof.provenance = rawRec.provenance as BenchmarkMetricProvenance;
+              }
+              if (typeof rawRec.gating_threshold === 'number' && Number.isFinite(rawRec.gating_threshold)) {
+                proof.gating_threshold = rawRec.gating_threshold;
+              }
+              return proof;
+            });
         }
       } catch {
         // ignore malformed metrics_json line
