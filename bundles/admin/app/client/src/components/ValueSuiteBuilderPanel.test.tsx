@@ -213,7 +213,7 @@ describe('ValueSuiteBuilderPanel (E7-app 6-step Build a value suite panel)', () 
     expect(html).toContain('&quot;mode&quot;: &quot;value_export&quot;');
     expect(html).toContain('&quot;target_n&quot;: &quot;&lt;n&gt;&quot;');
     expect(html).toContain('href="https://example.databricks.com/jobs/702"');
-    expect(html).toContain('href="/benchmarks"');
+    expect(html).toContain('href="/evals?view=benchmarks&amp;tab=create"');
 
     // Step 5: Adopt (verified §4 adopt command with full param set + /changes + /change-sets + adopted value suites)
     expect(html).toContain('5. Adopt');

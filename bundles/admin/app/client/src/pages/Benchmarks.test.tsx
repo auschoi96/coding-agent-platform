@@ -169,6 +169,8 @@ vi.mock('@/lib/kit', () => ({
 
 import { parseClusterFilterParams } from '@/lib/format';
 import { BenchmarksPage } from './Benchmarks';
+import { COMMAND_PALETTE_DESTINATIONS } from '@/lib/navigation';
+import { GETTING_STARTED_ITEMS_META, PAGE_PLAIN_COPY, TOUR_STOPS } from '../../../shared/tour-content';
 
 describe('BenchmarksPage (III-6 cluster deep-link)', () => {
   it('sanitizes and validates ?rule= and ?harness= query parameters', () => {
@@ -717,5 +719,122 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     mounted.unmount();
     dom.cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it('P0-1: routes every session-builder entry point to /evals?view=benchmarks&tab=create and opens the create tab', () => {
+    const htmlCreate = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?view=benchmarks&tab=create']}>
+        <BenchmarksPage />
+      </MemoryRouter>
+    );
+    expect(htmlCreate).toContain('data-active-tab="create"');
+
+    const tourStop = TOUR_STOPS.find((s) => s.id === 'benchmarks');
+    expect(tourStop?.route).toBe('/evals?view=benchmarks&tab=create');
+
+    const gettingStartedItem = GETTING_STARTED_ITEMS_META.find((i) => i.id === 'first_benchmark_added');
+    expect(gettingStartedItem?.actionPath).toBe('/evals?view=benchmarks&tab=create');
+
+    const startChangeSetRow = PAGE_PLAIN_COPY.changeSets.startChangeSet.rows.find((r) => r.id === 'benchmarks');
+    expect(startChangeSetRow?.to).toBe('/evals?view=benchmarks&tab=create');
+
+    const paletteDest = COMMAND_PALETTE_DESTINATIONS.find((d) => d.id === 'evals-benchmarks');
+    expect(paletteDest?.to).toBe('/evals?view=benchmarks&tab=create');
+  });
+
+  it('P0-2: Step 4 surfaces early generation crashes (genSummary === null) instead of swallowing them behind empty-state copy', () => {
+    // Crash before summary line -> genSummary is null, genStatus has error & url.
+    const crashHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            genSummary: null,
+            genStatus: {
+              run: 987654,
+              job: 'generate',
+              state: 'TERMINATED',
+              result: 'FAILED',
+              url: 'https://example.databricks.com/jobs/20/runs/987654',
+              intakeSummary: null,
+              generateSummary: null,
+              error: 'Sandbox creation timed out after 600s',
+            },
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(crashHtml).toContain('data-testid="benchmark-generate-failed-alert"');
+    expect(crashHtml).toContain('Generation run failed before producing a task summary');
+    expect(crashHtml).toContain('Sandbox creation timed out after 600s');
+    expect(crashHtml).toContain('Open Run 987654 in Databricks');
+    expect(crashHtml).toContain('Back to Step 3');
+    expect(crashHtml).not.toContain('No task-generation run selected yet');
+
+    // Crash with null error falls back to formatted run-ended message (still never empty state).
+    const crashFallbackHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            genSummary: null,
+            genStatus: {
+              run: 987655,
+              job: 'generate',
+              state: 'TERMINATED',
+              result: 'TIMEDOUT',
+              url: null,
+              intakeSummary: null,
+              generateSummary: null,
+              error: null,
+            },
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(crashFallbackHtml).toContain('data-testid="benchmark-generate-failed-alert"');
+    expect(crashFallbackHtml).toContain('cap-benchmark-generate');
+    expect(crashFallbackHtml).not.toContain('No task-generation run selected yet');
+
+    // Proof failure with summary surfaces genStatus.error and cites cap-draft-change (not adopt_benchmark.py).
+    const proofFailHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage
+          initialState={{
+            step: 4,
+            genSummary: {
+              genId: 'gen-fail-1',
+              taskSlug: 'fix-schema',
+              status: 'failed_proof',
+              proofPassed: false,
+              advisories: 0,
+            },
+            genStatus: {
+              run: 987656,
+              job: 'generate',
+              state: 'TERMINATED',
+              result: 'FAILED',
+              url: 'https://example.databricks.com/jobs/20/runs/987656',
+              intakeSummary: null,
+              generateSummary: null,
+              error: 'proof failed for fix-schema (gen-fail-1): weak solution scored 1.0',
+            },
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(proofFailHtml).toContain('data-testid="benchmark-proof-failed-alert"');
+    expect(proofFailHtml).toContain('proof failed for fix-schema (gen-fail-1): weak solution scored 1.0');
+    expect(proofFailHtml).toContain('cap-draft-change');
+    expect(proofFailHtml).not.toContain('adopt_benchmark.py');
+
+    // Clean Step 4 with neither summary nor status still shows the empty state.
+    const emptyHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage initialState={{ step: 4, genSummary: null, genStatus: null }} />
+      </MemoryRouter>
+    );
+    expect(emptyHtml).toContain('No task-generation run selected yet');
+    expect(emptyHtml).not.toContain('data-testid="benchmark-generate-failed-alert"');
   });
 });

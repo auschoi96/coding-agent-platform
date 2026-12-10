@@ -1552,4 +1552,14 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(html).toContain('MDE caveat: 4 of 10 tasks sat at 0/k or k/k on both arms (6 of 10 informative)');
     expect(html).toContain('Adding tasks narrows the range faster than adding attempts because');
   });
+
+  it('P0-1: routes the Evals Suites session-benchmark-builder banner directly to /evals?view=benchmarks&tab=create', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?section=suites']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(html).toContain('Open session benchmark builder');
+    expect(html).toContain('href="/evals?view=benchmarks&amp;tab=create"');
+  });
 });

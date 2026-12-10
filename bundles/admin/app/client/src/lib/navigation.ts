@@ -110,7 +110,7 @@ export const COMMAND_PALETTE_DESTINATIONS: readonly CommandPaletteDestination[] 
     id: 'evals-benchmarks',
     label: 'Evals — Benchmarks',
     section: 'Evals',
-    to: '/evals?view=benchmarks',
+    to: '/evals?view=benchmarks&tab=create',
     keywords: ['benchmarks', 'suites', 'tasks', 'create from sessions', 'wizard'],
   },
   {

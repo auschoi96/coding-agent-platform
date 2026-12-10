@@ -1363,7 +1363,7 @@ export function EvalsPage() {
               </div>
             </div>
             <Link
-              to="/evals?view=benchmarks"
+              to="/evals?view=benchmarks&tab=create"
               className="shrink-0 font-medium text-link underline-offset-4 hover:underline"
             >
               Open session benchmark builder

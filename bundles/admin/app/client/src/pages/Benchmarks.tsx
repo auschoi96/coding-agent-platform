@@ -261,6 +261,7 @@ export interface BenchmarksPageInitialState {
   previewData?: CostPreviewResponse | null;
   costConfirmed?: boolean;
   genSummary?: ParsedGenerateSummary | null;
+  genStatus?: BenchmarkRunStatusResponse | null;
 }
 
 export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPageInitialState } = {}) {
@@ -372,7 +373,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
   );
 
   // Step 4 & 5 state: review + adopt
-  const [genStatus, setGenStatus] = useState<BenchmarkRunStatusResponse | null>(null);
+  const [genStatus, setGenStatus] = useState<BenchmarkRunStatusResponse | null>(initialState?.genStatus ?? null);
   const [genSummary, setGenSummary] = useState<ParsedGenerateSummary | null>(initialState?.genSummary ?? null);
   const [genMeta, setGenMeta] = useState<{ genId: string; taskSlug: string; primaryExampleId: string } | null>(() =>
     initialPlan.genId || (initialPlan.step >= 4 && initialPlan.exampleId)
@@ -1799,7 +1800,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
               description="Verify the 3-point proof (reference fix passes, weak fix scores lower, empty attempt fails, and integrity checks pass) and review advisories before adopting."
               source="cap-benchmark-generate run output (no raw session text read through files.files)"
               icon={<ShieldCheck />}
-              iconTone={genSummary?.proofPassed ? 'good' : genSummary ? 'bad' : 'neutral'}
+              iconTone={genSummary?.proofPassed ? 'good' : genSummary || genStatus ? 'bad' : 'neutral'}
             >
               <div className="space-y-4">
                 {genRun !== null && <BenchmarkRunWatch run={genRun} onDone={onGenerateDone} />}
@@ -1877,11 +1878,12 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                     )}
 
                     {!canAdopt && (
-                      <Alert variant="destructive">
+                      <Alert variant="destructive" data-testid="benchmark-proof-failed-alert">
                         <AlertTitle>Proof did not pass</AlertTitle>
-                        <AlertDescription className="text-xs">
+                        <AlertDescription className="text-xs space-y-1.5">
+                          {genStatus?.error && <p className="font-mono break-words">{genStatus.error}</p>}
                           <p>
-                            <code>adopt_benchmark.py</code> fails closed unless <code>status=passed</code> and{' '}
+                            <code>cap-draft-change</code> fails closed unless <code>status=passed</code> and{' '}
                             <code>proof_passed=True</code>. Inspect the Job run logs, adjust the goal or example pair,
                             and regenerate.
                           </p>
@@ -1898,9 +1900,32 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                       </Button>
                     </div>
                   </div>
-                ) : (
+                ) : genStatus ? (
+                  <div className="space-y-4" data-testid="benchmark-generate-failed-state">
+                    <Alert variant="destructive" data-testid="benchmark-generate-failed-alert">
+                      <AlertTitle>Generation run failed before producing a task summary</AlertTitle>
+                      <AlertDescription className="text-xs space-y-1.5">
+                        <p className="font-mono break-words">
+                          {genStatus.error ??
+                            formatRunEndedMessage('cap-benchmark-generate', genStatus.state, genStatus.result)}
+                        </p>
+                        {genStatus.url && (
+                          <p>
+                            Job run:{' '}
+                            <ExternalLink href={genStatus.url}>Open Run {genStatus.run} in Databricks</ExternalLink>
+                          </p>
+                        )}
+                      </AlertDescription>
+                    </Alert>
+                    <div className="flex items-center justify-between">
+                      <Button variant="outline" onClick={() => setStep(3)}>
+                        Back to Step 3
+                      </Button>
+                    </div>
+                  </div>
+                ) : genRun === null ? (
                   <Nothing title={PAGE_PLAIN_COPY.benchmarks.generationEmptyState} />
-                )}
+                ) : null}
               </div>
             </Panel>
           )}
