@@ -1,9 +1,11 @@
 // Express routes for the closed App Actions Broker (Release L).
 //
 // Endpoints:
-// - GET  /api/cc/actions/status  (OBO-authenticated status + 24h spend + guardrails)
-// - POST /api/cc/actions/prepare (CSRF X-CAP-Request: 1, OBO-authenticated, returns HMAC confirm token + card)
-// - POST /api/cc/actions/confirm (CSRF X-CAP-Request: 1, OBO-authenticated, audit-before-launch, SP jobs/run-now)
+// - GET  /api/cc/actions/status              (OBO-authenticated status + 24h spend + guardrails)
+// - POST /api/cc/actions/prepare             (CSRF X-CAP-Request: 1, OBO-authenticated, returns HMAC confirm token + card)
+// - POST /api/cc/actions/confirm             (CSRF X-CAP-Request: 1, OBO-authenticated, audit-before-launch, SP jobs/run-now)
+// - POST /api/cc/actions/rejudge             (CSRF X-CAP-Request: 1, OBO-authenticated, SP jobs/runs/repair on gate task only)
+// - GET  /api/cc/actions/rejudge/:runId/status (OBO-authenticated status poll for a gate repair)
 
 import type { Application, Request, Response } from 'express';
 import {
@@ -18,6 +20,7 @@ import {
 import { appActionsEnv, errorMessage, type AppActionsEnv, type KitEnv } from '../kit';
 import { ActionRefused, createActionBroker } from './broker';
 import { ActionConfirmStore } from './confirm';
+import { createRejudgeHandler } from './rejudge';
 
 export const ACTIONS_CSRF_HEADER = 'x-cap-request';
 
@@ -66,6 +69,12 @@ export function registerActionRoutes(
     readSuiteBytes: deps.readSuiteBytes,
   });
 
+  const rejudge = createRejudgeHandler({
+    env,
+    actionsEnv: actionsEnvFn,
+    spApiCall,
+  });
+
   const oboSqlFor =
     (req: Request): SqlRunner =>
     (statement, params = {}) =>
@@ -107,6 +116,20 @@ export function registerActionRoutes(
     send(res, 200, async () => {
       checkCsrfAndJson(req);
       return broker.confirmLaunchEval(oboSqlFor(req), req.body);
+    })
+  );
+
+  app.post('/api/cc/actions/rejudge', (req, res) =>
+    send(res, 200, async () => {
+      checkCsrfAndJson(req);
+      return rejudge.rejudgeRun(oboSqlFor(req), req.body);
+    })
+  );
+
+  app.get('/api/cc/actions/rejudge/:runId/status', (req, res) =>
+    send(res, 200, () => {
+      const rawRepairId = typeof req.query.repair_id === 'string' ? req.query.repair_id : null;
+      return rejudge.getRejudgeStatus(oboSqlFor(req), String(req.params.runId ?? ''), rawRepairId);
     })
   );
 }

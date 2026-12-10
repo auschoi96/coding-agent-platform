@@ -944,7 +944,7 @@ function classifyActionsSqlError(e: unknown, action: 'read' | 'write'): ActionRe
 const SP_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TARGET_ENV_RE = /^[a-z][a-z0-9-]{0,39}$/;
 
-async function resolveCurrentUserObo(oboRunSql: SqlRunner): Promise<string> {
+export async function resolveCurrentUserObo(oboRunSql: SqlRunner): Promise<string> {
   let rows: string[][];
   try {
     rows = await oboRunSql('SELECT current_user()');

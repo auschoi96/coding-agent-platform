@@ -867,4 +867,122 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(withoutLink).not.toContain('data-testid="measurement-detail-mlflow-link"');
     expect(withoutLink).not.toContain('MLflow run (gate report under Artifacts → gate/)');
   });
+
+  it('shows Re-judge button only on Incomplete Databricks Job runs and renders running/succeeded/error states', () => {
+    const incompleteHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({
+            run_id: 'job-338473953304692-cand-a',
+            verdict: 'incomplete',
+            card_verdict: 'incomplete',
+            card_incomplete_kinds: 'awaiting_integrity_review',
+          })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+          onRejudge={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(incompleteHtml).toContain('data-testid="measurement-detail-rejudge"');
+    expect(incompleteHtml).toContain('Re-judge');
+
+    // Non-incomplete run hides Re-judge button.
+    const safeHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({ run_id: 'job-338473953304692', verdict: 'no_detectable_change', card_verdict: 'safe' })}
+          promotable
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+          onRejudge={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(safeHtml).not.toContain('data-testid="measurement-detail-rejudge"');
+
+    // Non-Job run ID hides Re-judge button even if Incomplete.
+    const localIncompleteHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({ run_id: 'local-20261210', verdict: 'incomplete', card_verdict: 'incomplete' })}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+          onRejudge={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(localIncompleteHtml).not.toContain('data-testid="measurement-detail-rejudge"');
+
+    // Running + succeeded + error banners render clearly.
+    const runningHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({ run_id: 'job-338473953304692', verdict: 'incomplete', card_verdict: 'incomplete' })}
+          promotable={false}
+          canMeasureAgain
+          rejudgeState={{
+            phase: 'running',
+            databricksRunId: 338473953304692,
+            repairId: 9001,
+            runPageUrl: 'https://example.databricks.com/jobs/1488/runs/338473953304692',
+            statusLabel: 'RUNNING',
+          }}
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+          onRejudge={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(runningHtml).toContain('data-testid="measurement-detail-rejudge-status"');
+    expect(runningHtml).toContain('Re-judging gate task (RUNNING)');
+    expect(runningHtml).toContain('View Job run');
+
+    const succeededHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({ run_id: 'job-338473953304692', verdict: 'improvement', card_verdict: 'better' })}
+          promotable
+          canMeasureAgain
+          rejudgeState={{ phase: 'succeeded', newVerdictLabel: 'Better' }}
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+          onRejudge={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(succeededHtml).toContain('data-testid="measurement-detail-rejudge-verdict"');
+    expect(succeededHtml).toContain('Re-judged: new verdict is Better.');
+
+    const errorHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({ run_id: 'job-338473953304692', verdict: 'incomplete', card_verdict: 'incomplete' })}
+          promotable={false}
+          canMeasureAgain
+          rejudgeState={{
+            phase: 'error',
+            error: 'You are not a member of the approvers group.',
+            nextAction: 'Ask a workspace admin to add your account.',
+          }}
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+          onRejudge={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(errorHtml).toContain('You are not a member of the approvers group.');
+    expect(errorHtml).toContain('Ask a workspace admin to add your account.');
+  });
 });
