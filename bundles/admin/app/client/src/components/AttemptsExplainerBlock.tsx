@@ -71,7 +71,7 @@ export function AttemptsExplainerBlock({
   return (
     <div
       data-testid={testId}
-      data-hygiene-met={summary.meetsHygieneFloor ? 'true' : 'false'}
+      data-safe-floor-met={summary.meetsSafeCheckFloor ? 'true' : 'false'}
       data-suppressed={summary.suppressed ? 'true' : 'false'}
       className={cn(
         'min-w-0 rounded-md border border-border/70 bg-muted/20 text-[11px] leading-snug text-muted-foreground',
@@ -85,18 +85,18 @@ export function AttemptsExplainerBlock({
           <span>Why this many attempts</span>
         </span>
         <span
-          data-testid={`${testId}-hygiene`}
+          data-testid={`${testId}-safe-floor`}
           className={cn(
             'inline-flex items-center gap-1 font-medium tabular-nums',
-            summary.meetsHygieneFloor ? 'text-success' : 'text-warning-foreground'
+            summary.meetsSafeCheckFloor ? 'text-success' : 'text-warning-foreground'
           )}
         >
-          {summary.meetsHygieneFloor ? (
+          {summary.meetsSafeCheckFloor ? (
             <CheckCircle2 className="size-3 shrink-0" aria-hidden="true" />
           ) : (
             <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
           )}
-          <span>{summary.hygieneLabel}</span>
+          <span>{summary.safeCheckLabel}</span>
         </span>
       </div>
 

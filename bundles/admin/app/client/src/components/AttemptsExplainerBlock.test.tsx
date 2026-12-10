@@ -47,18 +47,21 @@ describe('AttemptsExplainerBlock', () => {
     expect(html).toContain('Why this many attempts');
     expect(html).toContain('10 tasks × 4 attempts = 40 per arm');
     expect(html).toContain('Expected ±range (planning estimate):');
-    expect(html).toContain('±17.5 pts (at 80% base pass rate)');
+    expect(html).toContain('±20.2 pts (at 80% base pass rate)');
     expect(html).toContain('Smallest lift it can confirm (planning estimate):');
-    expect(html).toContain('25.1 pts (80% power)');
+    expect(html).toContain('27.8 pts (80% power)');
     expect(html).toContain(`data-testid="attempts-explainer-block-planning-note"`);
     expect(html).toContain(PLANNING_ESTIMATE_NOTE);
-    expect(html).toContain('Hygiene floor met (40 ≥ 36 per arm)');
-    expect(html).toContain('data-hygiene-met="true"');
-    expect(html).toContain('Adding tasks narrows the range faster than adding attempts.');
+    expect(html).toContain('Enough attempts for a boundary-tie Safe check (40 ≥ 36 per arm)');
+    expect(html).toContain('data-safe-floor-met="true"');
+    expect(html.toLowerCase()).not.toContain('hygiene');
+    expect(html).toContain(
+      'Adding tasks narrows the range faster than adding attempts because each task adds a degree of freedom'
+    );
     expect(html).not.toContain('MDE caveat:');
   });
 
-  it('MUST-2(b): keeps planning ±range separated and labelled when measured MDE is present without CI, and flags below-hygiene + Q-4 MDE caveat', () => {
+  it('MUST-2(b): keeps planning ±range separated and labelled when measured MDE is present without CI, and flags below-floor + Q-4 MDE caveat', () => {
     const html = renderToStaticMarkup(
       <AttemptsExplainerBlock
         input={{
@@ -70,8 +73,9 @@ describe('AttemptsExplainerBlock', () => {
         }}
       />
     );
-    expect(html).toContain('data-hygiene-met="false"');
-    expect(html).toContain('Below hygiene floor (24 &lt; 36 per arm');
+    expect(html).toContain('data-safe-floor-met="false"');
+    expect(html).toContain('Too few attempts for a boundary-tie Safe check (24 &lt; 36 per arm');
+    expect(html.toLowerCase()).not.toContain('hygiene');
     expect(html).toContain('19.0 pts (measured MDE)');
     expect(html).toContain('data-testid="attempts-explainer-block-planning-separate"');
     expect(html).toContain('Planning ±range (separate from measured MDE):');
@@ -110,8 +114,8 @@ describe('AttemptsExplainerBlock', () => {
     expect(suppressedHtml).not.toContain('data-testid="attempts-explainer-block-range"');
     expect(suppressedHtml).not.toContain('data-testid="attempts-explainer-block-mde"');
     expect(suppressedHtml).not.toContain('11.1 pts');
-    expect(suppressedHtml).not.toContain('17.5 pts');
-    expect(suppressedHtml).not.toContain('25.1 pts');
+    expect(suppressedHtml).not.toContain('20.2 pts');
+    expect(suppressedHtml).not.toContain('27.8 pts');
     expect(suppressedHtml).not.toContain('±');
 
     expect(renderToStaticMarkup(<AttemptsExplainerBlock input={{ tasks: null, attempts: null }} />)).toBe('');
@@ -165,7 +169,7 @@ describe('AttemptsExplainerBlock', () => {
     expect(detailHtml).toContain('14.5 pts (measured MDE)');
     expect(detailHtml).not.toContain('data-testid="measurement-detail-attempts-explainer-planning-note"');
     expect(detailHtml).toContain('MDE caveat: 5 of 12 tasks sat at 0/k or k/k on both arms (7 of 12 informative)');
-    expect(detailHtml).toContain('Adding tasks narrows the range faster than adding attempts.');
+    expect(detailHtml).toContain('Adding tasks narrows the range faster than adding attempts because');
 
     const group = combineGroupVerdicts({
       groupId: 'grp-9001',

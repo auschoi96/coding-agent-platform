@@ -1076,10 +1076,7 @@ export function MeasureCandidateModal({
                 compact
                 className="mt-1.5"
                 input={{
-                  tasks:
-                    bannerTaskCount ??
-                    currentCost?.preview?.tasks ??
-                    (target ? Math.max(1, target.declaredTaskCount || 3) : null),
+                  tasks: bannerTaskCount ?? (target && target.declaredTaskCount > 0 ? target.declaredTaskCount : null),
                   attempts,
                   basePassRate: currentCost?.preview?.base_pass_rate ?? null,
                   margin: bannerSuiteInfo?.profile?.margin ?? null,

@@ -2048,7 +2048,7 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     mountedCont.unmount();
   });
 
-  it('renders Why this many attempts in the cost preview and updates live when attempts cross the 36-trial hygiene floor', async () => {
+  it('renders Why this many attempts in the cost preview, updates across the Safe-check floor, and never fabricates 3 tasks when task count is unknown', async () => {
     const broker = await mountRealBrokerFetch({
       actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
       costPreviewUsd: 1.2,
@@ -2114,16 +2114,15 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
       (el) => el.getAttribute?.('data-testid') === 'measure-attempts-explainer'
     )[0];
     expect(explainerBefore).toBeDefined();
-    expect(explainerBefore.getAttribute?.('data-hygiene-met')).toBe('false');
+    expect(explainerBefore.getAttribute?.('data-safe-floor-met')).toBe('false');
     expect(explainerBefore.textContent).toContain('Why this many attempts');
     expect(explainerBefore.textContent).toContain('10 tasks × 1 attempt = 10 per arm');
-    expect(explainerBefore.textContent).toContain('Below hygiene floor (10 < 36 per arm');
-    expect(explainerBefore.textContent).toContain(
-      'planning estimate (normal approximation; assumes independent attempts at the base pass rate; ignores task differences)'
-    );
-    expect(explainerBefore.textContent).toContain('Adding tasks narrows the range faster than adding attempts.');
+    expect(explainerBefore.textContent).toContain('Too few attempts for a boundary-tie Safe check (10 < 36 per arm');
+    expect(explainerBefore.textContent?.toLowerCase()).not.toContain('hygiene');
+    expect(explainerBefore.textContent).toContain('planning estimate');
+    expect(explainerBefore.textContent).toContain('Adding tasks narrows the range faster than adding attempts');
 
-    // Raising attempts from 1 to 4 brings 10 × 4 = 40 >= 36 -> hygiene floor met.
+    // Raising attempts from 1 to 4 brings 10 × 4 = 40 >= 36 -> Safe-check floor met.
     const attemptsInput = findElements(
       dom.container,
       (el) => el.getAttribute?.('aria-label') === 'Attempts per task'
@@ -2138,10 +2137,48 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
       dom.container,
       (el) => el.getAttribute?.('data-testid') === 'measure-attempts-explainer'
     )[0];
-    expect(explainerAfter.getAttribute?.('data-hygiene-met')).toBe('true');
+    expect(explainerAfter.getAttribute?.('data-safe-floor-met')).toBe('true');
     expect(explainerAfter.textContent).toContain('10 tasks × 4 attempts = 40 per arm');
-    expect(explainerAfter.textContent).toContain('Hygiene floor met (40 ≥ 36 per arm)');
+    expect(explainerAfter.textContent).toContain('Enough attempts for a boundary-tie Safe check (40 ≥ 36 per arm)');
 
     mounted.unmount();
+
+    // When suite and target both report unknown/0 tasks, the modal passes null and never fabricates "3 tasks".
+    const mountedUnknown = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'skill',
+            name: 'format-check',
+            candidateValue: 'cap_cat.cap_skills.format-check-v2',
+            livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 0,
+            declaredTasks: [],
+          }}
+          defaultSuite="suites/custom-unknown.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="101"
+          codexJobId={null}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const explainerUnknown = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-attempts-explainer'
+    )[0];
+    expect(explainerUnknown).toBeUndefined();
+    expect(dom.container.textContent).not.toContain('3 tasks ×');
+
+    mountedUnknown.unmount();
   });
 });

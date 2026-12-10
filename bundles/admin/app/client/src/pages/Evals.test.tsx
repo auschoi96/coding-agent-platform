@@ -1547,8 +1547,9 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(html).toContain('-9.0 to +13.0 pts (±11.0 pts)');
     expect(html).toContain('16.2 pts (measured MDE)');
     expect(html).not.toContain('data-testid="latest-gate-attempts-explainer-planning-note"');
-    expect(html).toContain('Hygiene floor met (40 ≥ 36 per arm)');
+    expect(html).toContain('Enough attempts for a boundary-tie Safe check (40 ≥ 36 per arm)');
+    expect(html).not.toContain('Hygiene floor');
     expect(html).toContain('MDE caveat: 4 of 10 tasks sat at 0/k or k/k on both arms (6 of 10 informative)');
-    expect(html).toContain('Adding tasks narrows the range faster than adding attempts.');
+    expect(html).toContain('Adding tasks narrows the range faster than adding attempts because');
   });
 });
