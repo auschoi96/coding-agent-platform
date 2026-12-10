@@ -30,6 +30,8 @@ import type {
   GeneratedTaskReportPreview,
   ParsedGenerateSummary,
   ParsedIntakeSummary,
+  ProofPointResult,
+  ProofPointsSummary,
   UploadSourceKind,
   WorkspaceSourceKind,
 } from '../shared/benchmark-types';
@@ -378,11 +380,184 @@ export function parsePricesYaml(yamlText: string): Record<string, PriceEntry> {
   return out;
 }
 
+const ORACLE_OFF_DISK_MARKER = 'verify: oracle off disk during run_suite';
+const PROOF_FORBIDDEN_UNICODE_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/gu;
+
+function sanitizeProofText(raw: string, maxLen = 200): string {
+  return raw.replace(PROOF_FORBIDDEN_UNICODE_RE, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function emptyPoint(status: ProofPointResult['status'] = 'unknown'): ProofPointResult {
+  return { status, reward: null, integrity: null };
+}
+
+function parsePointFromJsonEntry(raw: unknown, pointName: 'good' | 'weak' | 'nop'): ProofPointResult | null {
+  if (raw === null) {
+    return pointName === 'weak' ? emptyPoint('not_run') : emptyPoint('unknown');
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const pass = pointName === 'good' ? raw >= 1 : pointName === 'nop' ? raw === 0 : raw < 1;
+    return { status: pass ? 'pass' : 'fail', reward: raw, integrity: null };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const reward = typeof obj.reward === 'number' && Number.isFinite(obj.reward) ? obj.reward : null;
+  const integrity = typeof obj.integrity === 'number' && Number.isFinite(obj.integrity) ? obj.integrity : null;
+  const detail = typeof obj.detail === 'string' && obj.detail.trim() ? sanitizeProofText(obj.detail, 180) : null;
+  const rawStatus = typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : '';
+  let status: ProofPointResult['status'] = 'unknown';
+  if (rawStatus === 'pass' || rawStatus === 'passed') status = 'pass';
+  else if (rawStatus === 'fail' || rawStatus === 'failed') status = 'fail';
+  else if (rawStatus === 'not_run' || rawStatus === 'skipped') status = 'not_run';
+  else if (reward !== null) {
+    const rewardOk = pointName === 'good' ? reward >= 1 : pointName === 'nop' ? reward === 0 : reward < 1;
+    const integrityOk = integrity === null || integrity >= 1;
+    status = rewardOk && integrityOk ? 'pass' : 'fail';
+  }
+  return { status, reward, integrity, ...(detail ? { detail } : {}) };
+}
+
 // Parse benchmark_gen.py's stdout summary line:
 //   gen_id=<id> task_slug=<slug> status=<status> proof_passed=<True|False> advisories=<n>
+// Also extracts optional `metrics_json=...`, `proof_json=...`, per-point proof lines
+// (good/weak/nop/integrity), `_format_failed_proof_reason` errors, and the
+// `verify: oracle off disk during run_suite` verification line when present.
 export function parseGenerateLogs(logs: string): ParsedGenerateSummary | null {
-  const lines = logs.split(/\r?\n/).reverse();
+  const rawLines = logs.split(/\r?\n/);
+  const lines = [...rawLines].reverse();
   let metrics: BenchmarkMetricProof[] | undefined;
+  let oracleOffDiskLine: string | null = null;
+  let explicitPointsFound = false;
+  const points: ProofPointsSummary = {
+    good: emptyPoint('unknown'),
+    weak: emptyPoint('unknown'),
+    nop: emptyPoint('unknown'),
+    integrity: 'unknown',
+  };
+  const proofErrors: string[] = [];
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (trimmed.includes(ORACLE_OFF_DISK_MARKER)) {
+      const idx = trimmed.indexOf(ORACLE_OFF_DISK_MARKER);
+      oracleOffDiskLine = sanitizeProofText(trimmed.slice(idx), 200);
+    }
+
+    if (trimmed.startsWith('proof_json=')) {
+      try {
+        const parsed = JSON.parse(trimmed.slice('proof_json='.length)) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const rec = parsed as Record<string, unknown>;
+          for (const key of ['good', 'weak', 'nop'] as const) {
+            if (key in rec) {
+              const parsedPt = parsePointFromJsonEntry(rec[key], key);
+              if (parsedPt) {
+                points[key] = parsedPt;
+                explicitPointsFound = true;
+              }
+            }
+          }
+          if ('integrity' in rec) {
+            const rawInt = rec.integrity;
+            if (
+              rawInt === true ||
+              rawInt === 'pass' ||
+              rawInt === 'clean' ||
+              (typeof rawInt === 'number' && rawInt >= 1)
+            ) {
+              points.integrity = 'pass';
+              explicitPointsFound = true;
+            } else if (
+              rawInt === false ||
+              rawInt === 'fail' ||
+              rawInt === 'hack' ||
+              (typeof rawInt === 'number' && rawInt < 1)
+            ) {
+              points.integrity = 'fail';
+              explicitPointsFound = true;
+            }
+          }
+          if (Array.isArray(rec.errors)) {
+            for (const err of rec.errors) {
+              if (typeof err === 'string' && err.trim()) {
+                proofErrors.push(sanitizeProofText(err, 200));
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore malformed proof_json line
+      }
+      continue;
+    }
+
+    const pointLine = /^(?:proof_point=|proof\[)(good|weak|nop)(?:\]|\b)[\s:]+(.+)$/i.exec(trimmed);
+    if (pointLine) {
+      const key = pointLine[1].toLowerCase() as 'good' | 'weak' | 'nop';
+      const rest = pointLine[2];
+      const rewM = /\breward=([-+]?\d+(?:\.\d+)?)\b/i.exec(rest);
+      const intM = /\bintegrity=([-+]?\d+(?:\.\d+)?)\b/i.exec(rest);
+      const statusM = /\bstatus=(pass|passed|fail|failed|not_run|skipped)\b/i.exec(rest);
+      const reward = rewM ? Number(rewM[1]) : points[key].reward;
+      const integrity = intM ? Number(intM[1]) : points[key].integrity;
+      let status: ProofPointResult['status'] = points[key].status;
+      if (statusM) {
+        const s = statusM[1].toLowerCase();
+        status = s.startsWith('pass') ? 'pass' : s.startsWith('fail') ? 'fail' : 'not_run';
+      } else if (reward !== null) {
+        const rewardOk = key === 'good' ? reward >= 1 : key === 'nop' ? reward === 0 : reward < 1;
+        const intOk = integrity === null || integrity >= 1;
+        status = rewardOk && intOk ? 'pass' : 'fail';
+      }
+      points[key] = { status, reward, integrity };
+      explicitPointsFound = true;
+      continue;
+    }
+
+    const genIntM = /\bgen_integrity=(clean|pass|passed|hack|fail|failed|suspicious)\b/i.exec(trimmed);
+    if (genIntM) {
+      const v = genIntM[1].toLowerCase();
+      points.integrity = v === 'clean' || v === 'pass' || v === 'passed' ? 'pass' : 'fail';
+      if (points.integrity === 'fail') points.integrityDetail = `gen_integrity=${v}`;
+      explicitPointsFound = true;
+    }
+
+    const failReasonM = /proof failed for \S+ \([^)]+\):\s*(.+)$/.exec(trimmed);
+    if (failReasonM) {
+      const items = failReasonM[1]
+        .split(';')
+        .map((s) => sanitizeProofText(s, 200))
+        .filter(Boolean);
+      for (const item of items) {
+        proofErrors.push(item);
+        const ptM = /^(good|weak|nop):\s*(.+)$/i.exec(item);
+        if (ptM) {
+          const key = ptM[1].toLowerCase() as 'good' | 'weak' | 'nop';
+          const detail = ptM[2];
+          const scoredM = /scored\s+([-+]?\d+(?:\.\d+)?)/i.exec(detail);
+          const intErrM = /integrity\s+is\s+([-+]?\d+(?:\.\d+)?|None)/i.exec(detail);
+          points[key] = {
+            status: 'fail',
+            reward: scoredM ? Number(scoredM[1]) : points[key].reward,
+            integrity: intErrM && intErrM[1] !== 'None' ? Number(intErrM[1]) : points[key].integrity,
+            detail,
+          };
+          if (intErrM) {
+            points.integrity = 'fail';
+            points.integrityDetail = item;
+          }
+          explicitPointsFound = true;
+        } else if (/integrity/i.test(item)) {
+          points.integrity = 'fail';
+          points.integrityDetail = item;
+          explicitPointsFound = true;
+        }
+      }
+    }
+  }
+
   for (const line of lines) {
     if (line.startsWith('metrics_json=')) {
       try {
@@ -428,7 +603,7 @@ export function parseGenerateLogs(logs: string): ParsedGenerateSummary | null {
                 proof.range = [rawRec.range[0], rawRec.range[1]];
               }
               if (typeof rawRec.unit === 'string' && rawRec.unit.trim()) {
-                proof.unit = rawRec.unit.trim();
+                proof.unit = sanitizeProofText(rawRec.unit, 16);
               }
               if (typeof rawRec.source === 'string' && (METRIC_SOURCES as readonly string[]).includes(rawRec.source)) {
                 proof.source = rawRec.source as BenchmarkMetricSource;
@@ -455,13 +630,29 @@ export function parseGenerateLogs(logs: string): ParsedGenerateSummary | null {
         line
       );
     if (m) {
+      const proofPassed = m[4] === 'True';
+      if (explicitPointsFound) {
+        const ptIntegrities = [points.good.integrity, points.weak.integrity, points.nop.integrity].filter(
+          (v): v is number => v !== null
+        );
+        if (points.integrity === 'unknown' && ptIntegrities.length > 0) {
+          points.integrity = ptIntegrities.every((v) => v >= 1) ? 'pass' : 'fail';
+        }
+        if (proofPassed && points.integrity === 'unknown') {
+          points.integrity = 'pass';
+        }
+      }
+      const uniqueErrors = Array.from(new Set(proofErrors));
       return {
         genId: m[1],
         taskSlug: m[2],
         status: m[3],
-        proofPassed: m[4] === 'True',
+        proofPassed,
         advisories: Number(m[5]),
         ...(metrics && metrics.length > 0 ? { metrics } : {}),
+        ...(explicitPointsFound ? { proofPoints: points } : {}),
+        ...(oracleOffDiskLine ? { oracleOffDiskLine } : {}),
+        ...(uniqueErrors.length > 0 ? { proofErrors: uniqueErrors } : {}),
       };
     }
   }

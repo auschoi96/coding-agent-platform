@@ -34,6 +34,7 @@ import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { SuiteMetricLockBanner } from '@/components/SuiteMetricLockBanner';
 import { TaskAdvancedEditor } from '@/components/TaskAdvancedEditor';
 import { ExternalLink, Failed, Loading, Nothing, Panel, RunningNote, StatusBadge } from '@/components/ui';
+import { ProofLogSummary } from '@/components/ProofLogSummary';
 import { formatDiffValue, safeRelativeChangeUrl } from '@/lib/assistant';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
 import {
@@ -1872,6 +1873,9 @@ export function BenchmarkTaskUploadPanel() {
                   <code>cap-benchmark-generate</code> (<code>mode=prove_uploaded</code>)
                 </div>
                 {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
+                {proveRun.summary && (
+                  <ProofLogSummary summary={proveRun.summary} jobRunUrl={proveRun.url} showJobLink={false} />
+                )}
               </div>
             )}
             {uploadDialogOpen && renderProposalStatus()}
@@ -2026,6 +2030,9 @@ export function BenchmarkTaskUploadPanel() {
                   This proof job is running in the background. You can leave this page; the status updates here while
                   open.
                 </RunningNote>
+              )}
+              {proveRun.summary && (
+                <ProofLogSummary summary={proveRun.summary} jobRunUrl={proveRun.url} showJobLink={false} />
               )}
               {proveRun.error && <div className="text-destructive">{proveRun.error}</div>}
             </div>

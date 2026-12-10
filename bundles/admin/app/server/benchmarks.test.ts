@@ -658,6 +658,88 @@ incomplete-model:
     expect(parseGenerateLogs('no summary here')).toBeNull();
   });
 
+  it('parses proof_json, per-point proof lines, failed proof reasons, metrics with unit/range, and verify: oracle off disk during run_suite', () => {
+    const richLogs = [
+      'Starting proof...',
+      'verify: oracle off disk during run_suite (checked 3 hidden paths)',
+      'proof_json={"good":{"reward":1.0,"integrity":1.0},"weak":{"reward":0.0,"integrity":1.0},"nop":{"reward":0.0,"integrity":1.0},"integrity":"pass"}',
+      'proof_id=proof-struct-9 task_slug=structure-docking status=passed proof_passed=True advisories=0',
+      'metrics_json=[{"name":"tm_score","description":"TM score","tests":["test_tm"],"good":0.91,"weak":0.42,"nop":0.0,"range":[0,1]},{"name":"rmsd_angstrom","description":"RMSD","tests":["test_rmsd"],"good":1.2,"weak":4.5,"nop":11.0,"unit":"Å","range":[0,20]}]',
+    ].join('\n');
+
+    const parsed = parseGenerateLogs(richLogs);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.genId).toBe('proof-struct-9');
+    expect(parsed?.proofPassed).toBe(true);
+    expect(parsed?.oracleOffDiskLine).toBe('verify: oracle off disk during run_suite (checked 3 hidden paths)');
+    expect(parsed?.proofPoints).toEqual({
+      good: { status: 'pass', reward: 1, integrity: 1 },
+      weak: { status: 'pass', reward: 0, integrity: 1 },
+      nop: { status: 'pass', reward: 0, integrity: 1 },
+      integrity: 'pass',
+    });
+    expect(parsed?.metrics).toEqual([
+      {
+        name: 'tm_score',
+        description: 'TM score',
+        tests: ['test_tm'],
+        good: 0.91,
+        weak: 0.42,
+        nop: 0,
+        range: [0, 1],
+      },
+      {
+        name: 'rmsd_angstrom',
+        description: 'RMSD',
+        tests: ['test_rmsd'],
+        good: 1.2,
+        weak: 4.5,
+        nop: 11,
+        unit: 'Å',
+        range: [0, 20],
+      },
+    ]);
+
+    // Failed proof log with per-point lines + _format_failed_proof_reason error line + NO oracle-off-disk line
+    const failedLogs = [
+      'proof_point=good reward=1.0 integrity=1.0',
+      'proof_point=nop reward=0.0 integrity=1.0',
+      'gen_integrity=hack',
+      'proof_id=proof-struct-10 task_slug=structure-docking status=failed_proof proof_passed=False advisories=1',
+      'RuntimeError: proof failed for structure-docking (proof-struct-10): weak: scored 1, expected < 1; nop: integrity is 0, expected >= 1',
+    ].join('\n');
+    const parsedFail = parseGenerateLogs(failedLogs);
+    expect(parsedFail?.proofPassed).toBe(false);
+    expect(parsedFail?.oracleOffDiskLine).toBeUndefined();
+    expect(parsedFail?.proofPoints?.good).toEqual({ status: 'pass', reward: 1, integrity: 1 });
+    expect(parsedFail?.proofPoints?.weak.status).toBe('fail');
+    expect(parsedFail?.proofPoints?.weak.reward).toBe(1);
+    expect(parsedFail?.proofPoints?.nop.status).toBe('fail');
+    expect(parsedFail?.proofPoints?.integrity).toBe('fail');
+    expect(parsedFail?.proofErrors).toEqual(['weak: scored 1, expected < 1', 'nop: integrity is 0, expected >= 1']);
+
+    // proof_json with explicit integrity=fail / 0 / false must mark integrity as 'fail'
+    const jsonIntFail = parseGenerateLogs(
+      [
+        'proof_json={"good":{"reward":1.0,"integrity":0.0},"nop":{"reward":0.0,"integrity":1.0},"integrity":"fail"}',
+        'proof_id=proof-struct-11 task_slug=structure-docking status=failed_proof proof_passed=False advisories=0',
+      ].join('\n')
+    );
+    expect(jsonIntFail?.proofPoints?.integrity).toBe('fail');
+  });
+
+  it('PS4: marks proof_json good point as fail when reward=1.0 and integrity=0.0', () => {
+    const parsed = parseGenerateLogs(
+      [
+        'proof_json={"good":{"reward":1.0,"integrity":0.0}}',
+        'proof_id=proof-ps4-01 task_slug=ps4-task status=failed_proof proof_passed=False advisories=0',
+      ].join('\n')
+    );
+    expect(parsed?.proofPoints?.good.status).toBe('fail');
+    expect(parsed?.proofPoints?.good.reward).toBe(1);
+    expect(parsed?.proofPoints?.good.integrity).toBe(0);
+  });
+
   it('parses session_intake.py --ingest stdout JSON summary', () => {
     const logs = [
       'Starting intake...',

@@ -1432,10 +1432,11 @@ export function registerBenchmarks(
       if (done) {
         const output = (await call('GET', '/api/2.2/jobs/runs/get-output', { run_id: String(taskRun) })) as Json;
         const logs = typeof output.logs === 'string' ? output.logs : '';
+        const rawErr = typeof output.error === 'string' ? output.error : '';
         if (job === 'intake') intakeSummary = parseIntakeLogs(logs);
-        else generateSummary = parseGenerateLogs(logs);
+        else generateSummary = parseGenerateLogs(rawErr ? `${logs}\n${rawErr}` : logs);
         if (result !== 'SUCCESS') {
-          const outErr = typeof output.error === 'string' ? output.error.split('\n')[0].slice(0, 260) : null;
+          const outErr = rawErr ? rawErr.split('\n')[0].slice(0, 260) : null;
           error = outErr || `run ended with ${result ?? state}`;
         }
       }

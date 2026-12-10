@@ -1026,17 +1026,37 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       expect(isInputDisabled(marginAfterFail)).toBe(true);
       expect(findElement((n) => n.getAttribute?.('id') === 'byob-margin-unproven-hint')).not.toBeNull();
 
-      // 3. A passing session proof for THIS staged task enables Margin (0-1) and hides the hint.
+      // 3. A passing session proof for THIS staged task enables Margin (0-1) and hides the hint,
+      //    and renders ProofLogSummary (good/weak/nop/integrity, per-metric values, oracle-off-disk line, and Open Databricks Job run link).
       proofStatusResponse = {
         runId: 901,
         state: 'TERMINATED',
         result: 'SUCCESS',
-        url: null,
+        url: 'https://workspace.example.invalid/jobs/77/runs/901',
         generateSummary: {
-          kind: 'prove',
+          genId: 'proof-struct-901',
+          taskSlug: 'my-task',
+          status: 'passed',
           proofPassed: true,
-          proofChecks: { oraclePassed: true, nopPassed: true, agentRan: true },
-          reasons: [],
+          advisories: 0,
+          proofPoints: {
+            good: { status: 'pass', reward: 1, integrity: 1 },
+            weak: { status: 'pass', reward: 0, integrity: 1 },
+            nop: { status: 'pass', reward: 0, integrity: 1 },
+            integrity: 'pass',
+          },
+          metrics: [
+            {
+              name: 'tm_score',
+              description: 'Template modeling score',
+              tests: ['test_tm_score'],
+              good: 0.91,
+              weak: 0.44,
+              nop: 0,
+              range: [0, 1],
+            },
+          ],
+          oracleOffDiskLine: 'verify: oracle off disk during run_suite',
         },
         error: null,
       };
@@ -1052,6 +1072,20 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
         await vi.advanceTimersByTimeAsync(3100);
         await Promise.resolve();
       });
+
+      const dialogProofBox = findElement((n) => n.getAttribute?.('data-testid') === 'prove-uploaded-dialog-status');
+      const panelProofBox = findElement((n) => n.getAttribute?.('data-testid') === 'prove-uploaded-status');
+      expect(dialogProofBox?.textContent).toContain('Proof summary');
+      expect(panelProofBox?.textContent).toContain('Proof summary');
+      expect(panelProofBox?.textContent).toContain('tm_score: good 91% · weak 44% · nop 0%');
+      const proofSummaryEl = findElement((n) => n.getAttribute?.('data-testid') === 'proof-log-summary');
+      expect(proofSummaryEl).not.toBeNull();
+      expect(proofSummaryEl?.textContent).toContain('Pass (1)');
+      expect(proofSummaryEl?.textContent).toContain('Pass (0)');
+      expect(proofSummaryEl?.textContent).toContain('integrity');
+      expect(proofSummaryEl?.textContent).toContain('tm_score: good 91% · weak 44% · nop 0%');
+      expect(proofSummaryEl?.textContent).toContain('verify: oracle off disk during run_suite');
+      expect(dom.container.textContent).toContain('Open Databricks Job run');
 
       const marginAfterPass = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
       expect(marginAfterPass).not.toBeNull();
