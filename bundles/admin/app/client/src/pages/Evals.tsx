@@ -830,6 +830,22 @@ export function EvalsPage() {
               referenceRow={referenceArm}
               referenceLatency={referenceArm ? (latencyByRun.get(referenceArm.run_id) ?? null) : null}
               referenceMetrics={referenceArm ? (metricsByRun.get(referenceArm.run_id) ?? []) : []}
+              measurementArms={
+                parentMeasurement
+                  ? parentMeasurement.arms
+                      .filter((a) => !a.descriptiveSuppressed)
+                      .map((a) => ({
+                        runId: a.row.run_id,
+                        label: a.armLabel,
+                        isReference: a.isReference,
+                        metrics: metricsByRun.get(a.row.run_id) ?? [],
+                        descriptiveSuppressed: a.descriptiveSuppressed,
+                        comparisonWithheld: a.isReference
+                          ? a.comparisonWithheld && a.verdict.rung !== 'no_baseline'
+                          : a.comparisonWithheld,
+                      }))
+                  : undefined
+              }
               runTaskRates={taskRatesByRun.get(selectedRunRow.run_id) ?? []}
               referenceTaskRates={referenceArm ? (taskRatesByRun.get(referenceArm.run_id) ?? []) : []}
               passingPendingIntegrityCount={passingPendingByRun.get(selectedRunRow.run_id) ?? null}

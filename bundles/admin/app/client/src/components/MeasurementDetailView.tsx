@@ -2,6 +2,7 @@ import { Link } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, Award, FlaskConical } from 'lucide-react';
 import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
+import { ChecksByArmMatrix } from '@/components/ChecksByArmMatrix';
 import {
   PassHatKAndMovementStrip,
   StudyRunSwitcher,
@@ -44,6 +45,7 @@ import {
 import { resolveIncompleteReason } from '@/lib/verdict-reasons';
 import { formatMetricCiSummary, metricToneClass, type GateMetricCiRow } from '@/lib/metric-cis';
 import { formatPassingPendingIntegrityNote } from '@/lib/evals-study';
+import type { ChecksMatrixArmInput } from '@/lib/checks-matrix';
 import {
   buildReliabilityIntegritySentence,
   buildWhatElseChangedSections,
@@ -139,6 +141,8 @@ export interface MeasurementDetailViewProps {
   referenceRow?: MeasurementDetailRow | null;
   referenceLatency?: ArmTelemetryRow | null;
   referenceMetrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
+  /** All arms in this measurement (2 or 3+ arms) for the Kit §9.4 Checks by arm matrix. */
+  measurementArms?: readonly ChecksMatrixArmInput[];
   /** Aggregate per-task pass rates for this run and its reference arm (pass^k, task movement, different-result table). */
   runTaskRates?: readonly RunTaskRateRow[];
   referenceTaskRates?: readonly RunTaskRateRow[];
@@ -409,6 +413,7 @@ export function MeasurementDetailView({
   referenceRow = null,
   referenceLatency = null,
   referenceMetrics = [],
+  measurementArms,
   runTaskRates = [],
   referenceTaskRates = [],
   passingPendingIntegrityCount = null,
@@ -889,6 +894,29 @@ export function MeasurementDetailView({
           comparisonWithheld={suppressEffect}
         />
       )}
+
+      {!suppressReplayOnly &&
+        (() => {
+          const matrixArms: readonly ChecksMatrixArmInput[] =
+            measurementArms && measurementArms.length > 0
+              ? measurementArms
+              : hasTwoArms && referenceRow
+                ? [
+                    { runId: referenceRow.run_id, label: refArmLabel, isReference: true, metrics: referenceMetrics },
+                    { runId: row.run_id, label: candArmLabel, isReference: false, metrics },
+                  ]
+                : [];
+          return matrixArms.length >= 2 ? (
+            <ChecksByArmMatrix
+              id="checks"
+              arms={matrixArms}
+              comparisonWithheld={suppressEffect}
+              metricCis={metricCis}
+              asOf={asOf}
+              refreshing={refreshing}
+            />
+          ) : null;
+        })()}
 
       {!suppressReplayOnly && taskComp.allTasks.length > 0 && (
         <TasksDifferentResultCard
