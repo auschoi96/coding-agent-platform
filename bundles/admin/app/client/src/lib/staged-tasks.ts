@@ -220,3 +220,77 @@ export function formatDraftTargetSuiteHeading(opts: {
   }
   return `Adopting ${countLabel} into suite ${opts.suiteName.trim()}`;
 }
+
+export const ACTIVE_PROOF_STATES = new Set(['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING']);
+export const MAX_PROOF_POLL_RETRIES = 5;
+
+export interface ParsedStrictMargin {
+  value: number | null;
+  error: string | null;
+}
+
+/**
+ * Strictly parses a gating safety margin strictly in (0, 1). Never coerces invalid or
+ * out-of-range strings (e.g. "0", "abc", "1") into a fallback value.
+ */
+export function parseStrictMargin(raw: string): ParsedStrictMargin {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { value: null, error: 'Margin must be a number strictly between 0 and 1 (e.g. 0.10).' };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed >= 1) {
+    return { value: null, error: 'Margin must be a number strictly between 0 and 1 (e.g. 0.10).' };
+  }
+  return { value: parsed, error: null };
+}
+
+export interface ProofRunStatusView {
+  tone: 'good' | 'bad' | 'info' | 'neutral';
+  label: string;
+  busy: boolean;
+  detail: string | null;
+}
+
+/**
+ * Computes consistent badge tone, label, spinner state, and detail for an uploaded-task
+ * proof run across both the upload dialog and the outer Suites & Custom Tasks panel.
+ * Specifically marks `proofPassed === false` (including exit-0 `TERMINATED (SUCCESS)`)
+ * as a red "Proof failed" badge with the failure summary detail.
+ */
+export function describeProofRunStatus(run: {
+  state: string;
+  result: string | null;
+  summary: { proofPassed: boolean | null; status: string | null } | null;
+  error: string | null;
+}): ProofRunStatusView {
+  const active = ACTIVE_PROOF_STATES.has(run.state);
+  if (run.summary?.proofPassed === true) {
+    return { tone: 'good', label: 'Proof passed', busy: false, detail: run.summary.status ?? null };
+  }
+  if (run.summary?.proofPassed === false) {
+    return {
+      tone: 'bad',
+      label: 'Proof failed',
+      busy: false,
+      detail: run.summary.status ?? 'Proof checks did not pass (inspect oracle/weak/nop scores in the job run).',
+    };
+  }
+  if (run.error || (run.result && run.result !== 'SUCCESS')) {
+    return {
+      tone: 'bad',
+      label: run.result ? `${run.state} (${run.result})` : run.state,
+      busy: false,
+      detail: run.summary?.status ?? null,
+    };
+  }
+  if (active) {
+    return { tone: 'info', label: run.state, busy: true, detail: null };
+  }
+  return {
+    tone: 'neutral',
+    label: run.result ? `${run.state} (${run.result})` : run.state,
+    busy: false,
+    detail: run.summary?.status ?? null,
+  };
+}

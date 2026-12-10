@@ -1818,4 +1818,126 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     );
     expect(completeDetail).not.toContain('Re-judge</button>');
   });
+
+  it('BUG-4: renders Baseline incomplete badge in both the Evals table row and Latest Gate Verdict card when card_incomplete_kinds includes baseline_incomplete', () => {
+    queryState.set('integrity_summary', okState([{ trials_scanned: 10, hack: 0, suspicious: 0, no_trajectory: 0 }]));
+    queryState.set(
+      'quality_summary',
+      okState([{ trials: 5, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
+    );
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_run_metrics', okState([]));
+    queryState.set('eval_runs', okState([]));
+    queryState.set('session_failure_clusters', okState([]));
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-base-inc-cand',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_sonnet',
+          variant: 'cand',
+          suite: 'suites/calibrated.yaml',
+          trigger: 'one_time',
+          verdict: 'incomplete',
+          reasons: ['Baseline run is still Incomplete'],
+          mde: null,
+          pass_at_1: 0.7,
+          baseline_pass_at_1: 0.7,
+          delta: 0,
+          ci_low: null,
+          ci_high: null,
+          tasks: 10,
+          valid_trials: 40,
+          excluded_trials: 0,
+          est_list_cost_per_success: 1.0,
+          gated_at: '2026-12-10T05:00:00Z',
+          card_verdict: 'incomplete',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_incomplete_kinds: 'baseline_incomplete',
+          card_comparison: 'job-base-inc',
+          card_arm: 'cand',
+        },
+        {
+          run_id: 'job-base-inc',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: null,
+          suite: 'suites/calibrated.yaml',
+          trigger: 'one_time',
+          verdict: 'no_detectable_change',
+          reasons: [],
+          mde: 0.1,
+          pass_at_1: 0.7,
+          baseline_pass_at_1: 0.7,
+          delta: 0,
+          ci_low: -0.05,
+          ci_high: 0.05,
+          tasks: 10,
+          valid_trials: 40,
+          excluded_trials: 0,
+          est_list_cost_per_success: 1.0,
+          gated_at: '2026-12-10T04:55:00Z',
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_incomplete_kinds: null,
+          card_comparison: 'job-base-inc',
+          card_arm: 'current',
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    // Appears twice: once in the Latest Gate Verdict card and once in the Evals table row.
+    const matches = html.match(/Baseline incomplete/g) ?? [];
+    expect(matches.length).toBe(2);
+    expect(html).toContain('data-testid="baseline-incomplete-badge"');
+
+    // Contrast: when card_incomplete_kinds is null on a Safe run, no Baseline incomplete badge renders.
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          run_id: 'job-safe-only',
+          harness: 'claude-code',
+          model: 'test_cat.cap_gateway.coding_default',
+          variant: null,
+          suite: 'suites/calibrated.yaml',
+          trigger: 'one_time',
+          verdict: 'no_detectable_change',
+          reasons: [],
+          mde: 0.1,
+          pass_at_1: 0.8,
+          baseline_pass_at_1: 0.8,
+          delta: 0,
+          ci_low: -0.05,
+          ci_high: 0.05,
+          tasks: 10,
+          valid_trials: 40,
+          excluded_trials: 0,
+          est_list_cost_per_success: 1.0,
+          gated_at: '2026-12-10T04:55:00Z',
+          card_verdict: 'safe',
+          card_better: 'false',
+          card_costs_more: 'false',
+          card_margin: '0.10',
+          card_incomplete_kinds: null,
+        },
+      ])
+    );
+    const safeHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(safeHtml).not.toContain('Baseline incomplete');
+  });
 });
