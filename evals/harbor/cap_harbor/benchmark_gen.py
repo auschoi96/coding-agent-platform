@@ -39,7 +39,7 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 TASK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}$")
 FROM_LINE_RE = re.compile(r"^\s*FROM\s+(\S+)", re.IGNORECASE)
 DISALLOWED_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-TEST_SH_EXPORT_RE = re.compile(r'^export\s+CAP_(LANGUAGE|TEST_RUNNER|IMPORT_ROOTS|TESTS)="([^"$`\\;&|\n]+)"$')
+TEST_SH_EXPORT_RE = re.compile(r'^export\s+CAP_(LANGUAGE|TEST_RUNNER|IMPORT_ROOTS|TESTS|ORACLE_TIER)="([^"$`\\;&|\n]+)"$')
 TEST_SH_EXEC_LINE = 'exec bash "$(dirname "$0")/verify.sh"'
 ALLOWED_TOML_SECTIONS = frozenset({"schema_version", "artifacts", "task", "metadata", "verifier", "agent", "environment", "solution"})
 SLUG_PLACEHOLDER = "replace-with-task-slug"
@@ -53,10 +53,17 @@ REQUIRED_UPLOADED_TASK_FILES = (
     "tests/test.sh", "solution/solve.sh",
 )
 TEMPLATE_PARITY_FILES = ("tests/verify.sh", "tests/run_tests.py")
-# Frozen v1 template SHA-256 digests so existing v1 from-session tasks stay valid alongside v2 templates.
+OPTIONAL_TEMPLATE_PARITY_FILES = ("tests/process_boundary.py",)
+# Frozen v1 + A1a template SHA-256 digests so existing tasks stay valid alongside A1b templates.
 LEGACY_TEMPLATE_PARITY_SHA256: dict[str, frozenset[str]] = {
-    "tests/verify.sh": frozenset({"545c83b3397e8a72a0f94f972f17d2a2ec2786c2bb8f1e8ca91f7e356f2e8d9d"}),
-    "tests/run_tests.py": frozenset({"5b47bab74c42edf1d67f80bb3bf3c5e137fdb0627cf80d92cbf803f7e194822d"}),
+    "tests/verify.sh": frozenset({
+        "545c83b3397e8a72a0f94f972f17d2a2ec2786c2bb8f1e8ca91f7e356f2e8d9d",
+        "96ff065e99d35f950b5acdac7c6b7e53c06fb2599f5ecb8caf94108f228677f2",
+    }),
+    "tests/run_tests.py": frozenset({
+        "5b47bab74c42edf1d67f80bb3bf3c5e137fdb0627cf80d92cbf803f7e194822d",
+        "bf64c4193dfde331c0dbde8c93058f3d747c7d1eab946fe7cf69d5a0d46784a7",
+    }),
 }
 # H12 (E1.11 / C1.3): default and allowed per-task execution limits in `task.toml`.
 # Lightweight Python tasks keep the defaults; heavier toolchains/sessions may raise limits within these bounds.
@@ -786,7 +793,7 @@ def scan_generated_task(
     for forbidden in ("tests/prove_three_point.py", "tests/Dockerfile"):
         if (root / forbidden).exists():
             issues.append(f"{forbidden} is not allowed in a generated task")
-    for rel in TEMPLATE_PARITY_FILES:
+    for rel in (*TEMPLATE_PARITY_FILES, *OPTIONAL_TEMPLATE_PARITY_FILES):
         if (root / rel).is_file() and (Path(template_dir) / rel).is_file():
             actual_bytes = (root / rel).read_bytes()
             tpl_bytes = (Path(template_dir) / rel).read_bytes()
@@ -879,7 +886,7 @@ def scan_generated_task(
                 issues.append(f"{rel}: references grader path")
             if literal_app_re.search(text):
                 issues.append(f'{rel}: references literal "/app/..."; use cd "${{CAP_APP:-/app}}" and relative paths')
-    _scan_task_secrets_and_pii(root, issues, skip_rel=TEMPLATE_PARITY_FILES)
+    _scan_task_secrets_and_pii(root, issues, skip_rel=(*TEMPLATE_PARITY_FILES, *OPTIONAL_TEMPLATE_PARITY_FILES))
     return sorted(set(issues))
 
 

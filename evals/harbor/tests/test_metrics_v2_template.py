@@ -145,13 +145,34 @@ def test_v2_schema_validation_and_fail_closed_rules():
             expected,
         )
 
-    # Explicit refusal of kind='gating' with source='collector' until A1b lands (with or without gating_threshold)
+    # Explicit refusal of kind='gating' with source='collector' when provenance is omitted or 'in-container'
     for bad_gating_collector in (
         {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "gating", "source": "collector"}}},
+        {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "gating", "source": "collector", "provenance": "in-container"}}},
         {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "gating", "source": "collector", "gating_threshold": 0.9}}},
     ):
-        with pytest.raises(ValueError, match="kind='gating' with source='collector' is refused"):
+        with pytest.raises(ValueError, match="kind='gating' with source='collector' requires provenance"):
             benchmark_metrics.validate_metrics_doc(bad_gating_collector, expected)
+
+    # A1b: kind='gating' with source='collector' is ACCEPTED ONLY for 'parent-process' or 'oracle-recomputed'
+    for ok_prov in ("parent-process", "oracle-recomputed"):
+        ok_doc = {
+            "schema_version": 2,
+            "metrics": {
+                "m": {
+                    "description": "d",
+                    "kind": "gating",
+                    "direction": "lower_is_better",
+                    "range": [0.0, 100.0],
+                    "source": "collector",
+                    "provenance": ok_prov,
+                    "gating_threshold": 25.0,
+                }
+            },
+        }
+        v_ok = benchmark_metrics.validate_metrics_doc(ok_doc, expected)
+        assert v_ok["metrics"]["m"]["provenance"] == ok_prov
+        assert v_ok["metrics"]["m"]["gating_threshold"] == 25.0
 
     # Fail-closed rejections: bad version, inverted range, bool range, unknown kind/dir, collector+tests, bad provenance, bad unit
     bad_docs = [
@@ -165,7 +186,7 @@ def test_v2_schema_validation_and_fail_closed_rules():
         {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "continuous", "range": [0.0, 20.0], "tests": [expected[0]]}}},
         {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "continuous", "source": "collector", "tests": [expected[0]]}}},
         {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "side", "source": "collector", "gating_threshold": 0.5}}},
-        {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "continuous", "source": "collector", "provenance": "parent-process"}}},
+        {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "continuous", "source": "collector", "provenance": "forged-source"}}},
         {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "gating", "tests": [expected[0]], "provenance": "in-container"}}},
         {"schema_version": 2, "metrics": {"m": {"description": "d", "kind": "continuous", "source": "collector", "unit": "u" * 17}}},
     ]
@@ -236,14 +257,14 @@ def test_structure_prediction_toy_task_gating_side_and_generality_variations(tmp
     )
     assert rew_oor == {"reward": 0, "integrity": 1}, out_oor
 
-    # 5. Pre-A1b safety rule: verify.sh refuses kind='gating' with source='collector' fail-closed;
+    # 5. A1b safety rule: verify.sh refuses kind='gating' with source='collector' unless provenance is parent-process/oracle-recomputed;
     #    side and continuous collector metrics carry provenance='in-container' in metric-provenance.json.
     doc_gating_collector = _toy_structure_prediction_metrics(rmsd_kind="gating", rmsd_direction="lower_is_better", rmsd_threshold=3.0)
     rew_gc, out_gc = _run_verify_scorer(
         tmp_path, outcomes=all_pass, expected=expected, metrics_doc=doc_gating_collector, collector_values={"rmsd_angstrom": 2.9, "tm_score": 0.8}
     )
     assert rew_gc == {"reward": 0, "integrity": 1}, out_gc
-    assert "kind='gating' with source='collector' is refused" in out_gc
+    assert "kind='gating' with source='collector' requires provenance" in out_gc
 
     doc_side_collector = _toy_structure_prediction_metrics(rmsd_kind="side", rmsd_direction="lower_is_better")
     rew_sc, out_sc = _run_verify_scorer(
@@ -669,6 +690,7 @@ def test_verify_sh_and_benchmark_metrics_v2_parser_parity_corpus():
     assert ns["VALID_DIRS"] == benchmark_metrics.VALID_METRIC_DIRECTIONS
     assert ns["VALID_SOURCES"] == benchmark_metrics.VALID_METRIC_SOURCES
     assert ns["VALID_PROVENANCES"] == benchmark_metrics.VALID_COLLECTOR_PROVENANCES
+    assert ns["GATING_PROVENANCES"] == benchmark_metrics.GATING_COLLECTOR_PROVENANCES
 
     corpus: list[tuple[str, object, bool]] = [
         # --- VALID ---
@@ -678,17 +700,21 @@ def test_verify_sh_and_benchmark_metrics_v2_parser_parity_corpus():
         ("v2_cont_tests", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "tests": ["toy.T.test_a", "toy.T.test_b"]}}}, True),
         ("v2_cont_collector_default_prov", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "range": [0.0, 50.0], "direction": "lower_is_better", "unit": "u" * 16}}}, True),
         ("v2_side_collector_explicit_prov", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "side", "source": "collector", "provenance": "in-container", "unit": "ms"}}}, True),
+        ("v2_gating_collector_parent_proc", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "source": "collector", "provenance": "parent-process", "range": [0.0, 100.0], "gating_threshold": 50.0}}}, True),
+        ("v2_gating_collector_oracle_recomp", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "source": "collector", "provenance": "oracle-recomputed", "range": [0.0, 1.0], "gating_threshold": 0.9}}}, True),
         ("v2_tests_explicit_source", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "source": "tests", "tests": ["toy.T.test_a"], "unit": "ratio"}}}, True),
-        # --- INVALID (including exact V6, V7, V8, V11, and pre-A1b collector-gating kills) ---
+        # --- INVALID (including exact V6, V7, V8, V11, and in-container collector-gating kills) ---
         ("v2_unknown_entry_key_V6_V7", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "unexpected": 1}}}, False),
         ("v2_unit_len_17_V8_V11", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "unit": "u" * 17}}}, False),
         ("v2_unit_len_25_V8_V11", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "unit": "u" * 25}}}, False),
         ("v2_unit_empty", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "unit": "   "}}}, False),
         ("v2_gating_collector_refused", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "source": "collector"}}}, False),
+        ("v2_gating_collector_in_container_refused", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "source": "collector", "provenance": "in-container"}}}, False),
         ("v2_gating_collector_with_thr_refused", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "source": "collector", "gating_threshold": 0.9}}}, False),
+        ("v2_gating_collector_thr_out_of_range", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "source": "collector", "provenance": "parent-process", "range": [0.0, 10.0], "gating_threshold": 15.0}}}, False),
         ("v2_side_collector_with_thr_refused", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "side", "source": "collector", "gating_threshold": 0.5}}}, False),
         ("v2_tests_with_thr_refused", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "tests": ["toy.T.test_a"], "gating_threshold": 0.5}}}, False),
-        ("v2_bad_provenance", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "provenance": "parent-process"}}}, False),
+        ("v2_bad_provenance", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "continuous", "source": "collector", "provenance": "forged-source"}}}, False),
         ("v2_provenance_on_tests", {"schema_version": 2, "metrics": {"m1": {"description": "ok", "kind": "gating", "tests": ["toy.T.test_a"], "provenance": "in-container"}}}, False),
         ("v2_bad_schema_version", {"schema_version": 3, "metrics": {"m1": {"description": "ok", "kind": "gating", "tests": ["toy.T.test_a"]}}}, False),
         ("v2_bool_schema_version", {"schema_version": True, "metrics": {"m1": {"description": "ok", "kind": "gating", "tests": ["toy.T.test_a"]}}}, False),
@@ -730,30 +756,36 @@ def test_verify_sh_and_benchmark_metrics_v2_parser_parity_corpus():
             assert isinstance(bm_out, dict)
             for m_name, m_spec in bm_out["metrics"].items():
                 if m_spec.get("source") == "collector":
-                    assert m_spec.get("provenance") == "in-container"
-                    assert parsed[m_name].get("provenance") == "in-container"
+                    exp_prov = doc["metrics"][m_name].get("provenance") or "in-container"
+                    assert m_spec.get("provenance") == exp_prov
+                    assert parsed[m_name].get("provenance") == exp_prov
 
 
 def test_collector_provenance_marker_and_gating_collector_refusal():
-    """Verify validate_requested_metrics and normalize_metric_declaration both refuse kind='gating'+source='collector'
-    and attach provenance='in-container' on allowed side/continuous collectors."""
+    """Verify validate_requested_metrics and normalize_metric_declaration refuse kind='gating'+source='collector'
+    when provenance is omitted or 'in-container', while accepting 'parent-process' and 'oracle-recomputed'."""
     req = benchmark_metrics.validate_requested_metrics([
         {"name": "latency_p95", "description": "p95 latency", "kind": "continuous", "source": "collector", "range": [0.0, 1000.0], "unit": "ms"},
         {"name": "style_score", "description": "style", "kind": "side", "source": "collector"},
+        {"name": "latency_gate", "description": "gating p95", "kind": "gating", "source": "collector", "provenance": "parent-process", "range": [0.0, 500.0], "gating_threshold": 200.0},
     ])
     assert req[0]["provenance"] == "in-container"
     assert req[1]["provenance"] == "in-container"
+    assert req[2]["provenance"] == "parent-process"
+    assert req[2]["gating_threshold"] == 200.0
 
-    with pytest.raises(ValueError, match="kind='gating' with source='collector' is refused"):
+    with pytest.raises(ValueError, match="kind='gating' with source='collector' requires provenance"):
         benchmark_metrics.validate_requested_metrics([
             {"name": "lat_gate", "description": "p95", "kind": "gating", "source": "collector"},
         ])
-    with pytest.raises(ValueError, match="kind='gating' with source='collector' is refused"):
+    with pytest.raises(ValueError, match="kind='gating' with source='collector' requires provenance"):
         benchmark_metrics.validate_requested_metrics([
             {"name": "lat_gate_default", "description": "p95", "source": "collector"},
         ])
-    with pytest.raises(ValueError, match="kind='gating' with source='collector' is refused"):
+    with pytest.raises(ValueError, match="kind='gating' with source='collector' requires provenance"):
         benchmark_metrics.normalize_metric_declaration({"kind": "gating", "source": "collector"})
+    with pytest.raises(ValueError, match="kind='gating' with source='collector' requires provenance"):
+        benchmark_metrics.normalize_metric_declaration({"kind": "gating", "source": "collector", "provenance": "in-container"})
     # Direct normalize_metric_declaration provenance checks (kills V15)
     with pytest.raises(ValueError, match="metric provenance must be one of"):
         benchmark_metrics.normalize_metric_declaration(

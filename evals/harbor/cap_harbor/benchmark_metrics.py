@@ -18,7 +18,8 @@ MAX_METRICS_JSON_BYTES = 4096
 VALID_METRIC_KINDS = ("gating", "side", "continuous")
 VALID_METRIC_DIRECTIONS = ("higher_is_better", "lower_is_better")
 VALID_METRIC_SOURCES = ("tests", "collector")
-VALID_COLLECTOR_PROVENANCES = ("in-container",)
+VALID_COLLECTOR_PROVENANCES = ("in-container", "parent-process", "oracle-recomputed")
+GATING_COLLECTOR_PROVENANCES = ("parent-process", "oracle-recomputed")
 _V2_ENTRY_KEYS = frozenset({"description", "kind", "direction", "range", "unit", "tests", "source", "gating_threshold", "provenance"})
 _REQUESTED_V2_KEYS = frozenset({"name", "description", "kind", "direction", "range", "unit", "source", "gating_threshold", "provenance"})
 _FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
@@ -132,11 +133,15 @@ def normalize_metric_declaration(raw: Mapping[str, Any] | None) -> dict[str, Any
     raw_source = entry.get("source")
     raw_prov = entry.get("provenance")
     if raw_source == "collector":
-        if kind == "gating":
-            raise ValueError("kind='gating' with source='collector' is refused until parent-side collector provenance (A1b) lands")
         if raw_prov is not None and (not isinstance(raw_prov, str) or raw_prov not in VALID_COLLECTOR_PROVENANCES):
             raise ValueError(f"metric provenance must be one of {list(VALID_COLLECTOR_PROVENANCES)}, got {raw_prov!r}")
-        out["provenance"] = raw_prov or "in-container"
+        eff_prov = raw_prov or "in-container"
+        if kind == "gating" and eff_prov not in GATING_COLLECTOR_PROVENANCES:
+            raise ValueError(
+                f"kind='gating' with source='collector' requires provenance in {list(GATING_COLLECTOR_PROVENANCES)}; "
+                f"{eff_prov!r} is refused"
+            )
+        out["provenance"] = eff_prov
     elif raw_prov is not None:
         raise ValueError("metric provenance is only supported for source='collector'")
     return out
@@ -228,21 +233,28 @@ def validate_requested_metrics(raw: str | Sequence[Mapping[str, Any]] | None) ->
                 raise ValueError(f"metrics[{idx}].source must be one of {list(VALID_METRIC_SOURCES)}")
             rec["source"] = src
         raw_prov = item.get("provenance")
+        eff_kind = rec.get("kind", "gating")
         if src == "collector":
-            eff_kind = rec.get("kind", "gating")
-            if eff_kind == "gating":
-                raise ValueError(
-                    f"metrics[{idx}]: kind='gating' with source='collector' is refused until parent-side collector provenance (A1b) lands"
-                )
             if raw_prov is not None and (not isinstance(raw_prov, str) or raw_prov not in VALID_COLLECTOR_PROVENANCES):
                 raise ValueError(f"metrics[{idx}].provenance must be one of {list(VALID_COLLECTOR_PROVENANCES)}")
-            rec["provenance"] = raw_prov or "in-container"
+            eff_prov = raw_prov or "in-container"
+            if eff_kind == "gating" and eff_prov not in GATING_COLLECTOR_PROVENANCES:
+                raise ValueError(
+                    f"metrics[{idx}]: kind='gating' with source='collector' requires provenance in "
+                    f"{list(GATING_COLLECTOR_PROVENANCES)}; {eff_prov!r} is refused"
+                )
+            rec["provenance"] = eff_prov
         elif raw_prov is not None:
             raise ValueError(f"metrics[{idx}].provenance is only supported for source='collector'")
         if "gating_threshold" in item and item["gating_threshold"] is not None:
-            raise ValueError(
-                f"metrics[{idx}].gating_threshold requires kind='gating' and source='collector', which is refused until A1b lands"
-            )
+            if src != "collector" or eff_kind != "gating":
+                raise ValueError(f"metrics[{idx}].gating_threshold requires kind='gating' and source='collector'")
+            thr = _check_finite_number(item["gating_threshold"], f"metrics[{idx}].gating_threshold")
+            if not (rng[0] <= thr <= rng[1]):
+                raise ValueError(
+                    f"metrics[{idx}].gating_threshold {thr} must lie within range [{rng[0]}, {rng[1]}]"
+                )
+            rec["gating_threshold"] = thr
         out.append(rec)
     return out
 
@@ -292,22 +304,34 @@ def _validate_v2_doc(
         if raw_source == "collector":
             if has_tests:
                 raise ValueError(f"metric {name!r} with source='collector' must not declare 'tests'")
-            if kind == "gating":
-                raise ValueError(
-                    f"metric {name!r}: kind='gating' with source='collector' is refused until parent-side collector provenance (A1b) lands"
-                )
             if raw_prov is not None and (not isinstance(raw_prov, str) or raw_prov not in VALID_COLLECTOR_PROVENANCES):
                 raise ValueError(f"metric {name!r} provenance must be one of {list(VALID_COLLECTOR_PROVENANCES)}, got {raw_prov!r}")
+            eff_prov = raw_prov or "in-container"
+            if kind == "gating" and eff_prov not in GATING_COLLECTOR_PROVENANCES:
+                raise ValueError(
+                    f"metric {name!r}: kind='gating' with source='collector' requires provenance in "
+                    f"{list(GATING_COLLECTOR_PROVENANCES)}; {eff_prov!r} is refused"
+                )
+            gating_threshold: float | None = None
             if "gating_threshold" in entry and entry["gating_threshold"] is not None:
-                raise ValueError(f"metric {name!r} gating_threshold is only allowed when kind='gating'")
+                if kind != "gating":
+                    raise ValueError(f"metric {name!r} gating_threshold is only allowed when kind='gating'")
+                thr = _check_finite_number(entry["gating_threshold"], f"metric {name!r} gating_threshold")
+                if not (rng[0] <= thr <= rng[1]):
+                    raise ValueError(
+                        f"metric {name!r} gating_threshold {thr} must lie within range [{rng[0]}, {rng[1]}]"
+                    )
+                gating_threshold = thr
             clean_entry: dict[str, Any] = {
                 "description": desc,
                 "kind": kind,
                 "direction": direction,
                 "range": rng,
                 "source": "collector",
-                "provenance": raw_prov or "in-container",
+                "provenance": eff_prov,
             }
+            if gating_threshold is not None:
+                clean_entry["gating_threshold"] = gating_threshold
             if unit is not None:
                 clean_entry["unit"] = unit
             validated_metrics[name] = clean_entry
