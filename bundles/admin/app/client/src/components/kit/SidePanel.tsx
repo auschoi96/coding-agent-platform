@@ -166,9 +166,9 @@ export function SidePanel({
                 <div className="mt-auto pt-6" data-testid="side-panel-destructive">
                   <div className="border-t border-rule pt-5">
                     {isDestructiveConfig(destructiveSection) ? (
-                      <div className="flex items-start justify-between gap-4">
+                      <section aria-label={destructiveSection.title} className="flex items-start justify-between gap-4">
                         <div className="min-w-0 space-y-1">
-                          <div className="text-sm font-semibold text-foreground">{destructiveSection.title}</div>
+                          <h3 className="text-sm font-semibold text-foreground">{destructiveSection.title}</h3>
                           {destructiveSection.description && (
                             <p className="text-xs leading-relaxed text-muted-foreground break-words">
                               {destructiveSection.description}
@@ -184,7 +184,7 @@ export function SidePanel({
                         >
                           {destructiveSection.actionLabel}
                         </Button>
-                      </div>
+                      </section>
                     ) : (
                       destructiveSection
                     )}

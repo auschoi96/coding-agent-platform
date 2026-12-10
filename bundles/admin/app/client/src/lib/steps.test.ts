@@ -82,11 +82,12 @@ describe('changeSetSteps', () => {
     expect(steps[3].sub).toBe('Run in progress');
   });
 
-  it('planned: Approve active', () => {
+  it('planned: 4-step Drafted -> Planned -> Approve -> Apply with Approve active', () => {
     const steps = changeSetSteps(
       { change: { id: 'cs-1', status: 'planned' }, plan: PLAN, approvals: [], active: [], record: null },
       NOW
     );
+    expect(steps.map((s) => s.label)).toEqual(['Drafted', 'Planned', 'Approve', 'Apply']);
     expect(steps.map((s) => s.state)).toEqual(['done', 'done', 'active', 'pending']);
     expect(steps[1].sub).toBe('Plan run 48102 · 2 h ago');
     expect(steps[2].sub).toBe('Approve plan');

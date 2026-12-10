@@ -110,8 +110,31 @@ describe('ModelDetailSheet (Kit §9.3 board-model-detail-panel)', () => {
     expect(html).not.toContain('$0');
     expect(html).toContain('Measure a change to this model');
     expect(html).toContain('Roll back to an earlier version');
-    expect(html).toContain('Kill switch');
+    expect(html).toContain('data-testid="side-panel-destructive"');
+    expect(html).toContain('aria-label="Kill switch"');
+    expect(html).toMatch(/<h3[^>]*>Kill switch<\/h3>/);
+    expect(html).toContain('Blocks every call to this service until you restore it.');
     expect(html).toContain('Turn off');
+  });
+
+  it('renders skeletons (never 0 or $0) in Last 7 days grid while usageLoading is true', () => {
+    const html = renderToStaticMarkup(
+      <ModelDetailSheet
+        row={makeRow()}
+        usage={null}
+        usageLoading={true}
+        usageError={null}
+        onClose={vi.fn()}
+        onMeasure={vi.fn()}
+        onRollback={vi.fn()}
+        onKillOrRestore={vi.fn()}
+      />
+    );
+
+    expect(html).toContain('Loading…');
+    expect(html).not.toContain('>0<');
+    expect(html).not.toContain('$0');
+    expect(html).toMatch(/<h3[^>]*>Kill switch<\/h3>/);
   });
 
   it('shows explicit drift diff when live routing differs from repo and Turn on when killed', () => {
