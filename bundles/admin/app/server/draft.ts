@@ -52,7 +52,9 @@ import {
   type SmartDefaultsTier,
   applyEditEvalSuiteAndDiff,
   applyEditPricesAndDiff,
+  buildToggledEvalSuitePayload,
   parseEditEvalSuiteJson,
+  SUITE_NAME_RE,
   parseEditPricesJson,
   type EditEvalSuitePayload,
   type PriceEditOp,
@@ -2130,6 +2132,119 @@ export async function prepareEditEvalSuiteDraft(opts: {
     .filter(Boolean)
     .join(' & ');
   const summary = `Update own-work eval ${parts} '${suiteName}' in change set '${changeId}'`;
+
+  return {
+    changeId,
+    payload: parsed.payload,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    touchesAccess: false,
+    kitYamlHasComments: false,
+    gateWeakeningWarnings: evaluated.gateWeakeningWarnings,
+    baseRelease,
+    installedDigest,
+    note: noteRes.value,
+    summary,
+  };
+}
+
+/**
+ * Toggles a single custom task's presence inside an installed own-work eval suite YAML,
+ * reading the current suite YAML via OBO and preserving all existing task entries
+ * (`{ path }` and `{ name }`) and suite-level keys (`datasets`, `environment`, etc.)
+ * while leaving the companion `.profile.yaml` (`work_types`, `canaries`, `anchors`,
+ * `margin`) untouched byte-for-byte.
+ */
+export async function prepareToggleEvalSuiteTaskDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  suiteName: unknown;
+  taskRelPath: unknown;
+  enable: unknown;
+  note?: unknown;
+}): Promise<PreparedEditEvalSuiteDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+  if (typeof opts.suiteName !== 'string' || !SUITE_NAME_RE.test(opts.suiteName)) {
+    throw new DraftRefused(
+      'suiteName must match ^[a-z0-9][a-z0-9_-]{0,63}$',
+      400,
+      'Select an installed own-work eval suite and retry.'
+    );
+  }
+
+  const recRes = await readInstallRecord(opts.apiCall, opts.kitFolder, opts.catalog);
+  if (!recRes.ok) {
+    throw new DraftRefused(recRes.error, recRes.status, recRes.nextAction);
+  }
+  if (!recRes.record || !SHA256_RE.test(recRes.record.release)) {
+    throw new DraftRefused(
+      `install record not found at ${installRecordPath(opts.kitFolder)}: install the kit before drafting change sets`,
+      409,
+      'Run the bootstrap notebook install step first so .cap-deploy/install.json exists, then retry.'
+    );
+  }
+  const baseRelease = recRes.record.release;
+  const rawDigest = recRes.record.inputsDigest;
+  const installedDigest = rawDigest && SHA256_RE.test(rawDigest) ? rawDigest : '';
+
+  const suiteName = opts.suiteName;
+  const oldSuiteYaml = await readOptionalInputFileObo({
+    catalog: opts.catalog,
+    target: opts.target,
+    installedDigest,
+    relPath: `evals/harbor/envs/${opts.target}/suites/${suiteName}.yaml`,
+    runSql: opts.runSql,
+  });
+
+  let parsed: { payload: EditEvalSuitePayload; editsJson: string };
+  try {
+    parsed = buildToggledEvalSuitePayload({
+      suiteName,
+      taskRelPath: opts.taskRelPath,
+      enable: opts.enable,
+      oldSuiteYaml,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  let evaluated;
+  try {
+    evaluated = applyEditEvalSuiteAndDiff({
+      target: opts.target,
+      oldSuiteYaml,
+      oldProfileYaml: null,
+      payload: parsed.payload,
+      editsJson: parsed.editsJson,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const changeId = opts.changeId as string;
+  const verb = opts.enable === true ? 'Enable' : 'Disable';
+  const summary = `${verb} ${String(opts.taskRelPath)} in own-work eval suite '${suiteName}' in change set '${changeId}'`;
 
   return {
     changeId,
@@ -6661,16 +6776,37 @@ export function registerDraftRoutes(
       }
 
       if (kind === 'edit_eval_suite') {
-        const prepared = await prepareEditEvalSuiteDraft({
-          catalog: env.catalog,
-          target: env.target,
-          kitFolder: env.kitFolder,
-          apiCall: oboApiCall,
-          runSql: oboRunSql,
-          changeId: body.changeId,
-          payload: body.payload,
-          note: body.note,
-        });
+        if (body.toggleTask !== undefined && !isObj(body.toggleTask)) {
+          throw new DraftRefused(
+            'toggleTask must be a JSON object',
+            400,
+            'Retry the suite toggle from the Benchmarks UI.'
+          );
+        }
+        const toggleTask = isObj(body.toggleTask) ? body.toggleTask : null;
+        const prepared = toggleTask
+          ? await prepareToggleEvalSuiteTaskDraft({
+              catalog: env.catalog,
+              target: env.target,
+              kitFolder: env.kitFolder,
+              apiCall: oboApiCall,
+              runSql: oboRunSql,
+              changeId: body.changeId,
+              suiteName: toggleTask.suiteName,
+              taskRelPath: toggleTask.taskRelPath,
+              enable: toggleTask.enable,
+              note: body.note,
+            })
+          : await prepareEditEvalSuiteDraft({
+              catalog: env.catalog,
+              target: env.target,
+              kitFolder: env.kitFolder,
+              apiCall: oboApiCall,
+              runSql: oboRunSql,
+              changeId: body.changeId,
+              payload: body.payload,
+              note: body.note,
+            });
         return draftConfirmStore.signDraftProposal({
           userId,
           sessionId: QUICK_UI_SESSION_ID,

@@ -23,9 +23,11 @@ import {
   applyEditPricesAndDiff,
   applySetHarnessModelsAndDiff,
   buildAddModelServiceOps,
+  buildToggledEvalSuitePayload,
   checkPlainYamlProblems,
   detectGateWeakeningWarnings,
   detectYamlComments,
+  dumpPlainYaml,
   findForbiddenUnicodeChar,
   installedInputFilePath,
   isAccessImpactingPath,
@@ -2768,5 +2770,118 @@ describe('WP0.6 plan record in the profile edit payload', () => {
     expect(() =>
       parseEditEvalSuiteJson(JSON.stringify({ suite_name: 'ok', profile: { plan_record: ['not-a-map'] } }))
     ).toThrow(/plan_record/);
+  });
+
+  it('buildToggledEvalSuitePayload preserves datasets, environment, hub tasks, and indentless Python YAML across enable/disable byte-for-byte, and fails closed on extra keys or no-op', () => {
+    // Realistic Python dump_plain_yaml suite with indentless block sequences under datasets[].task_names,
+    // both local {path} and hub {name} tasks, and environment.force_build.
+    const originalSuiteYaml = [
+      'tasks:',
+      '- path: "tasks/custom/existing-one"',
+      '- name: "org/hub-task"',
+      'datasets:',
+      '- name: "terminal-bench"',
+      '  version: "2.0"',
+      '  task_names:',
+      '  - "regex-log"',
+      '  - "prove-plus-comm"',
+      'environment:',
+      '  force_build: true',
+      '',
+    ].join('\n');
+
+    // Enable adds ONLY the toggled task and leaves profile null (preserving companion .profile.yaml work_types/canaries untouched).
+    const enabled = buildToggledEvalSuitePayload({
+      suiteName: 'hybrid-suite',
+      taskRelPath: 'tasks/custom/toggled-task',
+      enable: true,
+      oldSuiteYaml: originalSuiteYaml,
+    });
+    expect(enabled.payload.profile).toBeNull();
+    expect(enabled.payload.suite).toEqual({
+      datasets: [{ name: 'terminal-bench', version: '2.0', task_names: ['regex-log', 'prove-plus-comm'] }],
+      environment: { force_build: true },
+      tasks: [{ path: 'tasks/custom/existing-one' }, { name: 'org/hub-task' }, { path: 'tasks/custom/toggled-task' }],
+    });
+    const enabledYaml = dumpPlainYaml(enabled.payload.suite);
+
+    // Disable removes ONLY the toggled task and matches canonical original YAML byte-for-byte.
+    const disabled = buildToggledEvalSuitePayload({
+      suiteName: 'hybrid-suite',
+      taskRelPath: 'tasks/custom/toggled-task',
+      enable: false,
+      oldSuiteYaml: enabledYaml,
+    });
+    expect(disabled.payload.profile).toBeNull();
+    const originalCanonical = dumpPlainYaml(parsePlainKitYaml(originalSuiteYaml));
+    const afterDisableYaml = dumpPlainYaml(disabled.payload.suite);
+    expect(afterDisableYaml).toBe(originalCanonical);
+
+    // Datasets-only suite (no initial tasks key): enable adds tasks, disable omits tasks cleanly -> byte-for-byte match.
+    const datasetsOnlyYaml = dumpPlainYaml({
+      datasets: [{ name: 'terminal-bench', version: '2.0', task_names: ['regex-log'] }],
+      environment: { force_build: true },
+    });
+    const dsEnabled = buildToggledEvalSuitePayload({
+      suiteName: 'ds-only',
+      taskRelPath: 'tasks/custom/extra-one',
+      enable: true,
+      oldSuiteYaml: datasetsOnlyYaml,
+    });
+    expect(dsEnabled.payload.suite?.tasks).toEqual([{ path: 'tasks/custom/extra-one' }]);
+    expect(dsEnabled.payload.suite?.datasets).toEqual([
+      { name: 'terminal-bench', version: '2.0', task_names: ['regex-log'] },
+    ]);
+    const dsDisabled = buildToggledEvalSuitePayload({
+      suiteName: 'ds-only',
+      taskRelPath: 'tasks/custom/extra-one',
+      enable: false,
+      oldSuiteYaml: dumpPlainYaml(dsEnabled.payload.suite),
+    });
+    expect(dumpPlainYaml(dsDisabled.payload.suite)).toBe(datasetsOnlyYaml);
+
+    // Fail-closed: extra per-task work_type or suite-level canaries in <suite>.yaml are NOT silently dropped.
+    expect(() =>
+      buildToggledEvalSuitePayload({
+        suiteName: 'extra-keys',
+        taskRelPath: 'tasks/custom/new-one',
+        enable: true,
+        oldSuiteYaml: 'tasks:\n  - path: "tasks/custom/a"\n    work_type: "bugfix"\ncanaries:\n  - "c1"\n',
+      })
+    ).toThrow(/disallowed keys|exactly one of 'path' or 'name'/);
+
+    // Fail-closed: no-op (already enabled / not present), last task with no datasets, missing suite YAML.
+    expect(() =>
+      buildToggledEvalSuitePayload({
+        suiteName: 'hybrid-suite',
+        taskRelPath: 'tasks/custom/existing-one',
+        enable: true,
+        oldSuiteYaml: originalSuiteYaml,
+      })
+    ).toThrow(/already enabled/);
+    expect(() =>
+      buildToggledEvalSuitePayload({
+        suiteName: 'hybrid-suite',
+        taskRelPath: 'tasks/custom/absent-one',
+        enable: false,
+        oldSuiteYaml: originalSuiteYaml,
+      })
+    ).toThrow(/not present/);
+    expect(() =>
+      buildToggledEvalSuitePayload({
+        suiteName: 'single-task',
+        taskRelPath: 'tasks/custom/only-one',
+        enable: false,
+        oldSuiteYaml: 'tasks:\n  - path: "tasks/custom/only-one"\n',
+      })
+    ).toThrow(/cannot disable the last task/);
+    expect(() =>
+      buildToggledEvalSuitePayload({
+        suiteName: 'missing',
+        taskRelPath: 'tasks/custom/only-one',
+        enable: true,
+        oldSuiteYaml: null,
+      })
+    ).toThrow(/was not found/);
   });
 });

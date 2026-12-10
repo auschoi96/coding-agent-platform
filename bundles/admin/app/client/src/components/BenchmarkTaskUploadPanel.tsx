@@ -583,18 +583,16 @@ export function BenchmarkTaskUploadPanel() {
   };
 
   const handleToggleTaskInSuite = async (task: CustomTaskEntry, suiteObj: BenchmarkSuiteSummary, enable: boolean) => {
-    const nextTasks = enable
-      ? [...suiteObj.tasks, task.taskRelPath]
-      : suiteObj.tasks.filter((tp) => tp !== task.taskRelPath);
     await requestQuickPreview({
       kind: 'edit_eval_suite',
       changeId: defaultTaskChangeId(
         enable ? 'chg-enable-task' : 'chg-disable-task',
         `${suiteObj.suiteName}-${task.taskSlug}`
       ),
-      payload: {
-        suite_name: suiteObj.suiteName,
-        suite: { tasks: nextTasks.map((p) => ({ path: p })) },
+      toggleTask: {
+        suiteName: suiteObj.suiteName,
+        taskRelPath: task.taskRelPath,
+        enable,
       },
       note: `${enable ? 'Enable' : 'Disable'} ${task.taskRelPath} in suite ${suiteObj.suiteName}`,
     });

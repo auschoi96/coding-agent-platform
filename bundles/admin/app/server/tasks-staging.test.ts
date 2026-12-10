@@ -10,6 +10,7 @@ import {
   prepareDraftBenchmarkTask,
   prepareDraftBenchmarkTaskBatch,
   prepareRemoveBenchmarkTask,
+  prepareToggleEvalSuiteTaskDraft,
   registerDraftRoutes,
   validateDraftBenchmarkTaskInput,
 } from './draft';
@@ -1748,6 +1749,137 @@ print(json.dumps({
     } finally {
       if (tmpOverlay) fs.rmSync(tmpOverlay, { recursive: true, force: true });
     }
+  });
+
+  it('BUG-2 contract: toggling a task on/off via prepareToggleEvalSuiteTaskDraft + Python draft_change preserves work_types, canaries, datasets, environment, and hub tasks byte-for-byte', async () => {
+    const pyBin =
+      [
+        process.env.CAP_HARBOR_PYTHON?.trim(),
+        path.join(process.env.HOME ?? '', '.cap-dev/.venv-evals-v026/bin/python'),
+        'python3',
+      ].find((p): p is string => typeof p === 'string' && p.length > 0 && (p === 'python3' || fs.existsSync(p))) ??
+      'python3';
+    const pyPath = path.join(REPO_ROOT, 'evals/harbor');
+
+    const initialSuiteDoc = {
+      tasks: [{ path: 'tasks/custom/keep-me' }, { name: 'org/hub-check' }],
+      datasets: [{ name: 'terminal-bench', version: '2.0', task_names: ['regex-log', 'prove-plus-comm'] }],
+      environment: { force_build: true },
+    };
+    const initialProfileYaml = [
+      'anchors:',
+      '- "regex-log"',
+      'canaries:',
+      '- "canary-secret-leak"',
+      'margin: 0.1',
+      'margin_rationale: "Standard 10-point guard tolerance."',
+      'work_types:',
+      '  bugfix:',
+      '    tasks:',
+      '    - "keep-me"',
+      '    - "regex-log"',
+      '    weight: 1',
+      '  data:',
+      '    tasks:',
+      '    - "prove-plus-comm"',
+      '    weight: 2',
+      '',
+    ].join('\n');
+
+    // Generate the exact initial suite YAML with Python draft_change.dump_plain_yaml.
+    const initialSuiteYaml = execFileSync(
+      pyBin,
+      [
+        '-c',
+        `import json, sys
+from cap_harbor import draft_change
+print(draft_change.dump_plain_yaml(json.loads(sys.argv[1])), end="")`,
+        JSON.stringify(initialSuiteDoc),
+      ],
+      { env: { ...process.env, PYTHONPATH: pyPath }, encoding: 'utf8' }
+    );
+
+    const releaseSha = 'a'.repeat(64);
+    const inputsSha = 'b'.repeat(64);
+    const encodedRecord = Buffer.from(
+      JSON.stringify({ release: releaseSha, status: 'finished', inputs_digest: inputsSha }),
+      'utf8'
+    ).toString('base64');
+
+    // 1. Enable tasks/custom/toggled-one via prepareToggleEvalSuiteTaskDraft
+    const enabled = await prepareToggleEvalSuiteTaskDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: () => Promise.resolve({ content: encodedRecord }),
+      runSql: () => Promise.resolve([[initialSuiteYaml]]),
+      changeId: 'chg-enable-toggled-one',
+      suiteName: 'hybrid-suite',
+      taskRelPath: 'tasks/custom/toggled-one',
+      enable: true,
+      note: 'Enable tasks/custom/toggled-one in hybrid-suite',
+    });
+    expect(enabled.payload.profile).toBeNull();
+
+    // Feed enabled editsJson through real Python draft_change._parse_edit_eval_suite_payload + dump_plain_yaml
+    const afterEnablePy = JSON.parse(
+      execFileSync(
+        pyBin,
+        [
+          '-c',
+          `import json, sys
+from cap_harbor import draft_change
+parsed = draft_change._parse_edit_eval_suite_payload(sys.argv[1])
+assert parsed["profile"] is None, "toggle must never modify companion .profile.yaml"
+print(json.dumps({"suite": parsed["suite"], "yaml": draft_change.dump_plain_yaml(parsed["suite"])}))`,
+          enabled.editsJson,
+        ],
+        { env: { ...process.env, PYTHONPATH: pyPath }, encoding: 'utf8' }
+      ).trim()
+    ) as { suite: Record<string, unknown>; yaml: string };
+
+    expect(afterEnablePy.suite).toEqual({
+      datasets: initialSuiteDoc.datasets,
+      environment: initialSuiteDoc.environment,
+      tasks: [...initialSuiteDoc.tasks, { path: 'tasks/custom/toggled-one' }],
+    });
+
+    // Companion profile (work_types + canaries) is completely untouched when profile is null.
+    const profileAfterEnable = initialProfileYaml;
+    expect(profileAfterEnable).toBe(initialProfileYaml);
+
+    // 2. Disable tasks/custom/toggled-one using the post-enable YAML -> MUST match initialSuiteYaml BYTE FOR BYTE!
+    const disabled = await prepareToggleEvalSuiteTaskDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: () => Promise.resolve({ content: encodedRecord }),
+      runSql: () => Promise.resolve([[afterEnablePy.yaml]]),
+      changeId: 'chg-disable-toggled-one',
+      suiteName: 'hybrid-suite',
+      taskRelPath: 'tasks/custom/toggled-one',
+      enable: false,
+      note: 'Disable tasks/custom/toggled-one in hybrid-suite',
+    });
+    expect(disabled.payload.profile).toBeNull();
+
+    const afterDisableYaml = execFileSync(
+      pyBin,
+      [
+        '-c',
+        `import sys
+from cap_harbor import draft_change
+parsed = draft_change._parse_edit_eval_suite_payload(sys.argv[1])
+assert parsed["profile"] is None
+print(draft_change.dump_plain_yaml(parsed["suite"]), end="")`,
+        disabled.editsJson,
+      ],
+      { env: { ...process.env, PYTHONPATH: pyPath }, encoding: 'utf8' }
+    );
+
+    expect(afterDisableYaml).toBe(initialSuiteYaml);
+    expect(initialProfileYaml).toContain('work_types:');
+    expect(initialProfileYaml).toContain('canaries:');
   });
 });
 

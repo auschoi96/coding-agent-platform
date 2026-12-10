@@ -276,6 +276,13 @@ describe('BenchmarkTaskUploadPanel', () => {
         (c) => c.url === '/api/cc/draft/quick-preview' && c.body?.kind === 'edit_eval_suite'
       );
       expect(editCall).toBeDefined();
+      expect(editCall?.body?.toggleTask).toEqual({
+        suiteName: 'targeted-tool',
+        taskRelPath: 'tasks/custom/tool-check',
+        enable: false,
+      });
+      // Must NOT send a client-rebuilt payload.suite that would wipe datasets/environment/hub tasks.
+      expect(editCall?.body?.payload).toBeUndefined();
 
       // Remove task calls quick-preview with kind='remove_benchmark_task'
       const removeButtons = capturedButtons.filter((b) => b.text.includes('Remove task'));
