@@ -868,6 +868,38 @@ def test_judge_suppression_mapping_kills_canary_hack_and_incomplete_mutants(monk
     by_name = {r["metric_name"]: r for r in writes[1][1]}
     assert by_name["tm_score"]["ci_status"] == "suppressed"
     assert by_name["tm_score"]["reason"] == "hack"
+    assert by_name["tm_score"]["arm_mean"] is None
+    assert by_name["tm_score"]["mde"] is None and by_name["tm_score"]["delta"] is None
+
+    # G7b: uncleared harbor_integrity scanner hack in candidate trial -> suppressed with reason='hack'
+    code_scan_hack = _setup_judge_suite(tmp_path / "scan_hack")
+    base_u, base_t, cand_u, cand_t = _build_pair_rows(
+        cand_extra=[("t2", 1.0, {"integrity": 1.0, "metric.tm_score": 0.95})],
+    )
+    cand_scan_tid = cand_u[-1]["trial_id"]
+    cand_integ_rows = [
+        {
+            "trial_id": cand_scan_tid,
+            "run_id": "job-cand",
+            "verdict": "hack",
+            "rules_version": "r1",
+            "scanned_at": datetime(2026, 12, 9, 4, 0, 0, tzinfo=timezone.utc),
+        }
+    ]
+    _rep, writes, _tags = _run_judge_e2e(
+        monkeypatch,
+        code_scan_hack,
+        base_u=base_u,
+        base_t=base_t,
+        cand_u=cand_u,
+        cand_t=cand_t,
+        integrity_rows=cand_integ_rows,
+    )
+    assert [t for t, _ in writes] == ["r", "mr"]
+    by_name = {r["metric_name"]: r for r in writes[1][1]}
+    assert by_name["tm_score"]["ci_status"] == "suppressed"
+    assert by_name["tm_score"]["reason"] == "hack"
+    assert by_name["tm_score"]["arm_mean"] is None
     assert by_name["tm_score"]["mde"] is None and by_name["tm_score"]["delta"] is None
 
     # G8: incomplete verdict (<80% of planned attempts valid) -> suppressed with reason='incomplete'
@@ -907,7 +939,10 @@ def test_judge_filters_canary_trials_and_baseline_hack_or_integrity_zero(monkeyp
     assert tm["baseline_trials"] == 6
     assert tm["arm_mean"] == pytest.approx(0.75, abs=1e-12)
 
-    # G10: baseline contains BOTH an integrity=0 trial AND a harbor_integrity-flagged hack trial (each tm_score=0.0)
+    # G10: baseline contains BOTH an integrity=0 trial AND an uncleared harbor_integrity scanner hack trial
+    # (each tm_score=0.0). Under hf4's baseline-hack gate, a hacked named baseline forces verdict='incomplete',
+    # so per-metric CIs are suppressed with reason='incomplete' and baseline_mean=None, while clean_base_rows
+    # STILL excludes both hacked baseline trials from baseline_trials (6, not 8).
     code_b = _setup_judge_suite(tmp_path / "g10")
     base_u, base_t, cand_u, cand_t = _build_pair_rows(
         base_extra=[
@@ -934,12 +969,16 @@ def test_judge_filters_canary_trials_and_baseline_hack_or_integrity_zero(monkeyp
         cand_t=cand_t,
         integrity_rows=integ_rows,
     )
+    assert [t for t, _ in writes] == ["r", "mr"]
+    assert writes[0][1][0]["verdict"] == "incomplete"
     by_name = {r["metric_name"]: r for r in writes[1][1]}
     tm = by_name["tm_score"]
-    assert tm["ci_status"] == "ok"
-    # Only the 6 clean baseline trials count (NOT the integrity=0 trial and NOT the scanned-hack trial!)
+    assert tm["ci_status"] == "suppressed"
+    assert tm["reason"] == "incomplete"
+    assert tm["baseline_mean"] is None
+    assert tm["delta"] is None and tm["mde"] is None
+    # Only the 6 clean baseline trials count (NOT the integrity=0 trial and NOT the uncleared scanned-hack trial!)
     assert tm["baseline_trials"] == 6
-    assert tm["baseline_mean"] == pytest.approx(0.55, abs=1e-12)
 
 
 def test_metric_write_failure_after_verdict_warns_tags_mlflow_and_does_not_fail_task(monkeypatch, tmp_path, capsys):
