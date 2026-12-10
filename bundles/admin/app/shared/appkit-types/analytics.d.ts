@@ -187,6 +187,71 @@ declare module "@databricks/appkit-ui/react" {
           trial_count: number;
         }>;
       };
+    eval_gate_metric_cis: {
+        name: "eval_gate_metric_cis";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** job-<Job run ID>, matching harbor_gate_results.run_id. */
+          run_id: string;
+          /** @sqlType STRING */
+          gated_at: string;
+          /** @sqlType STRING */
+          metric_name: string;
+          /** @sqlType STRING */
+          kind: string | null;
+          /** @sqlType STRING */
+          direction: string | null;
+          /** @sqlType DOUBLE */
+          range_min: number | null;
+          /** @sqlType DOUBLE */
+          range_max: number | null;
+          /** @sqlType STRING */
+          unit: string | null;
+          /** @sqlType STRING */
+          metric_spec_sha256: string | null;
+          /** @sqlType STRING */
+          suite_digest: string | null;
+          /** @sqlType DOUBLE */
+          arm_mean: number | null;
+          /** @sqlType DOUBLE */
+          baseline_mean: number | null;
+          /** @sqlType DOUBLE */
+          delta: number | null;
+          /** @sqlType DOUBLE */
+          ci_low: number | null;
+          /** @sqlType DOUBLE */
+          ci_high: number | null;
+          /** @sqlType DOUBLE */
+          se: number | null;
+          /** @sqlType DOUBLE */
+          mde: number | null;
+          /** @sqlType BIGINT */
+          n_tasks: number;
+          /** @sqlType BIGINT */
+          cand_tasks: number | null;
+          /** @sqlType BIGINT */
+          cand_trials: number | null;
+          /** @sqlType BIGINT */
+          baseline_trials: number | null;
+          /** @sqlType BIGINT */
+          k_min: number | null;
+          /** @sqlType STRING */
+          ci_status: string;
+          /** @sqlType STRING */
+          reason: string | null;
+          /** @sqlType STRING */
+          arm: string | null;
+          /** @sqlType STRING */
+          comparison: string | null;
+          /** @sqlType BOOLEAN */
+          post_gate_hack: boolean | null;
+          /** @sqlType BOOLEAN */
+          baseline_post_gate_hack: boolean | null;
+        }>;
+      };
     eval_run_metrics: {
         name: "eval_run_metrics";
         parameters: {

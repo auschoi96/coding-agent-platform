@@ -15,6 +15,7 @@ import {
   type HomeAttentionCheck,
 } from '@/lib/home-attention';
 import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
+import { formatMetricCiSummary, metricToneClass, type GateMetricCiRow } from '@/lib/metric-cis';
 import { useSwrAnalyticsQuery, useSwrJson } from '@/lib/swr-query';
 import {
   buildValueHeadlineModel,
@@ -84,6 +85,7 @@ export function ValuePage() {
   );
   const hasSessionReview = presenceReady && presentTables.has('session_review');
   const hasGateResults = presenceReady && presentTables.has('harbor_gate_results');
+  const hasGateMetricResults = presenceReady && presentTables.has('harbor_gate_metric_results');
   const hasBenchmarkExamples = presenceReady && presentTables.has('benchmark_examples');
   const hasCiRunsChangeId = presenceReady && presentTables.has('ci_runs_change_id');
 
@@ -104,6 +106,7 @@ export function ValuePage() {
   const sessions7d = useSwrAnalyticsQuery('sessions_7d', params);
   const failureClusters = useSwrAnalyticsQuery('session_failure_clusters', params, { autoStart: hasSessionReview });
   const benchmarkMetrics = useSwrAnalyticsQuery('eval_run_metrics', params, { autoStart: hasGateResults });
+  const gateMetricCis = useSwrAnalyticsQuery('eval_gate_metric_cis', params, { autoStart: hasGateMetricResults });
   const driftLatest = useSwrAnalyticsQuery('drift_check_latest', params);
 
   // Needs-attention JSON checks (approvals waiting + daily eval spend cap).
@@ -374,6 +377,15 @@ export function ValuePage() {
         return cmp !== 0 ? cmp : a.metricName.localeCompare(b.metricName);
       });
   }, [benchmarkMetricsEffectiveData, chipsBySlug, hasGateResults, presenceReady, valueWorkTypeRows]);
+
+  const metricCiByRunAndName = useMemo(() => {
+    const map = new Map<string, GateMetricCiRow>();
+    if (!hasGateMetricResults || gateMetricCis.error) return map;
+    for (const row of gateMetricCis.data ?? []) {
+      map.set(`${row.run_id}::${row.metric_name}`, row);
+    }
+    return map;
+  }, [gateMetricCis.data, gateMetricCis.error, hasGateMetricResults]);
 
   const headlineModel = useMemo(() => {
     const linkedChangeByRunId = new Map<string, string>();
@@ -804,79 +816,129 @@ export function ValuePage() {
       </div>
 
       {/* 4. Your metrics (full-width non-table list, shown only when named metrics exist) */}
-      {showMetricsSection && (
-        <section
-          aria-label="Your metrics"
-          data-testid="home-your-metrics"
-          className="rounded-xl border border-border bg-card overflow-hidden"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-5 py-3.5">
-            <div className="flex items-center gap-2">
-              <h3 className="text-[15px] font-semibold leading-snug text-foreground">Your metrics</h3>
-              <SourceInfoPopover
-                source="cap_evals.harbor_trials (metric.*). Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous seeded run of this group."
-                compact
-              />
-            </div>
-            <SwrBadge asOf={benchmarkMetrics.asOf} refreshing={benchmarkMetrics.refreshing} />
-          </div>
+      {showMetricsSection &&
+        (() => {
+          const hasVisibleMetricCis = (benchmarkMetricRows ?? []).some((m) =>
+            metricCiByRunAndName.has(`${m.latest.run_id}::${m.metricName}`)
+          );
+          const metricsPopoverSource = hasVisibleMetricCis
+            ? "cap_evals.harbor_trials (metric.*) and cap_evals.harbor_gate_metric_results. Per-metric CIs are report-only; the gate judges the pass rate. Per-metric CIs compare this run against the gate's baseline runs (named, accepted, or rolling last 3)."
+            : 'cap_evals.harbor_trials (metric.*). Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous seeded run of this group.';
+          return (
+            <section
+              aria-label="Your metrics"
+              data-testid="home-your-metrics"
+              className="rounded-xl border border-border bg-card overflow-hidden"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rule px-5 py-3.5">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-[15px] font-semibold leading-snug text-foreground">Your metrics</h3>
+                  <SourceInfoPopover source={metricsPopoverSource} compact />
+                </div>
+                <SwrBadge asOf={benchmarkMetrics.asOf} refreshing={benchmarkMetrics.refreshing} />
+              </div>
 
-          <ul className="divide-y divide-rule">
-            {(benchmarkMetricRows ?? []).map((m) => {
-              const pp = m.delta !== null ? m.delta * 100 : null;
-              const ppText = pp !== null ? `${pp > 0 ? '+' : ''}${pp.toFixed(1)} pp` : null;
-              const changeLabel =
-                ppText === null ? 'First run' : `${ppText} on ${count(m.latest.trial_count)} trials (report-only)`;
-              const slotParts = [
-                m.harness ? { key: 'harness', value: escapeInvisibleChars(m.harness) } : null,
-                m.model ? { key: 'model', value: escapeInvisibleChars(shortModel(m.model)) } : null,
-                m.reasoningEffort ? { key: 'reasoning', value: escapeInvisibleChars(m.reasoningEffort) } : null,
-                m.variant ? { key: 'variant', value: escapeInvisibleChars(m.variant) } : null,
-              ].filter((p): p is { key: string; value: string } => p !== null);
+              <ul className="divide-y divide-rule">
+                {(benchmarkMetricRows ?? []).map((m) => {
+                  const ciRow = metricCiByRunAndName.get(`${m.latest.run_id}::${m.metricName}`) ?? null;
+                  const ciSummary = ciRow ? formatMetricCiSummary(ciRow) : null;
+                  const pp = m.delta !== null ? m.delta * 100 : null;
+                  const ppText = pp !== null ? `${pp > 0 ? '+' : ''}${pp.toFixed(1)} pp` : null;
+                  const changeLabel =
+                    ppText === null ? 'First run' : `${ppText} on ${count(m.latest.trial_count)} trials (report-only)`;
+                  const slotParts = [
+                    m.harness ? { key: 'harness', value: escapeInvisibleChars(m.harness) } : null,
+                    m.model ? { key: 'model', value: escapeInvisibleChars(shortModel(m.model)) } : null,
+                    m.reasoningEffort ? { key: 'reasoning', value: escapeInvisibleChars(m.reasoningEffort) } : null,
+                    m.variant ? { key: 'variant', value: escapeInvisibleChars(m.variant) } : null,
+                  ].filter((p): p is { key: string; value: string } => p !== null);
 
-              return (
-                <li key={m.key} className="flex flex-wrap items-start justify-between gap-4 px-5 py-3.5">
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="font-mono text-xs font-medium text-foreground">
-                      {escapeInvisibleChars(m.metricName)}
-                    </div>
-                    <div className="text-xs text-muted-foreground">{escapeInvisibleChars(m.suiteName)}</div>
-                    {slotParts.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-muted-foreground">
-                        {slotParts.map((part) => (
-                          <span key={part.key}>{part.value}</span>
-                        ))}
+                  return (
+                    <li
+                      key={m.key}
+                      data-testid={`home-metric-row-${m.metricName}`}
+                      className="flex flex-wrap items-start justify-between gap-4 px-5 py-3.5"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-xs font-medium text-foreground">
+                            {escapeInvisibleChars(m.metricName)}
+                          </span>
+                          {ciSummary?.kindBadge && (
+                            <span title={ciSummary.kindBadgeTooltip ?? undefined}>
+                              <Badge variant="outline" className="text-[10.5px]">
+                                {ciSummary.kindBadge}
+                              </Badge>
+                            </span>
+                          )}
+                          {ciSummary?.directionHint && (
+                            <span className="text-[11px] text-muted-foreground">{ciSummary.directionHint}</span>
+                          )}
+                          {ciSummary?.provenanceNote && (
+                            <span data-testid="home-metric-provenance" className="text-[11px] text-warning-foreground">
+                              {ciSummary.provenanceNote}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-muted-foreground">{escapeInvisibleChars(m.suiteName)}</div>
+                        {slotParts.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-muted-foreground">
+                            {slotParts.map((part) => (
+                              <span key={part.key}>{part.value}</span>
+                            ))}
+                          </div>
+                        )}
+                        {m.workTypeTags.length > 0 && (
+                          <div className="flex flex-wrap gap-1 pt-0.5">
+                            {m.workTypeTags.map((wt) => (
+                              <Badge key={wt} variant="secondary" className="text-xs font-mono">
+                                {escapeInvisibleChars(wt)}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                    )}
-                    {m.workTypeTags.length > 0 && (
-                      <div className="flex flex-wrap gap-1 pt-0.5">
-                        {m.workTypeTags.map((wt) => (
-                          <Badge key={wt} variant="secondary" className="text-xs font-mono">
-                            {escapeInvisibleChars(wt)}
-                          </Badge>
-                        ))}
-                      </div>
-                    )}
-                  </div>
 
-                  <div className="shrink-0 text-right space-y-1">
-                    <div className="flex items-center justify-end gap-2 tabular-nums">
-                      <Sparkline values={m.sparkline} />
-                      <span className="text-sm font-semibold text-foreground">
-                        {pct(m.latest.avg_score)} (n={count(m.latest.trial_count)})
-                      </span>
-                    </div>
-                    <div className="text-xs tabular-nums text-muted-foreground">{changeLabel}</div>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-          <p className="border-t border-rule px-5 py-2.5 text-xs text-muted-foreground">
-            Hack marks made in review after a run was gated apply from that run&apos;s next gate.
-          </p>
-        </section>
-      )}
+                      <div className="shrink-0 text-right space-y-1">
+                        {ciSummary ? (
+                          <>
+                            <div className="flex items-center justify-end gap-2 tabular-nums">
+                              <Sparkline values={m.sparkline} />
+                              <span className="text-sm font-semibold text-foreground">
+                                {ciSummary.beforeAfterText ?? ciSummary.effectText}
+                              </span>
+                            </div>
+                            {ciSummary.beforeAfterText && (
+                              <div className={cn('text-xs font-mono tabular-nums', metricToneClass(ciSummary.tone))}>
+                                {ciSummary.effectText}
+                              </div>
+                            )}
+                            <div className="text-[11px] tabular-nums text-muted-foreground">
+                              {ciSummary.sampleText} · {ciSummary.multiplicityNote}
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="flex items-center justify-end gap-2 tabular-nums">
+                              <Sparkline values={m.sparkline} />
+                              <span className="text-sm font-semibold text-foreground">
+                                {pct(m.latest.avg_score)} (n={count(m.latest.trial_count)})
+                              </span>
+                            </div>
+                            <div className="text-xs tabular-nums text-muted-foreground">{changeLabel}</div>
+                          </>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+              <p className="border-t border-rule px-5 py-2.5 text-xs text-muted-foreground">
+                Hack marks made in review after a run was gated apply from that run&apos;s next gate.
+              </p>
+            </section>
+          );
+        })()}
     </div>
   );
 }

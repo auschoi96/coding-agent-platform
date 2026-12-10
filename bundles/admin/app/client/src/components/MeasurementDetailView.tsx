@@ -25,6 +25,7 @@ import {
   utc,
   type Tone,
 } from '@/lib/format';
+import { formatMetricCiSummary, metricToneClass, type GateMetricCiRow } from '@/lib/metric-cis';
 import { formatSignedPtsOneDecimal, isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
 import { formatFallbackCardNotice } from '../../../shared/fallback-card';
 import { formatCardTestedReadable, formatInvalidAttemptsNotice } from '../../../shared/invalid-attempts';
@@ -87,6 +88,7 @@ export interface MeasurementDetailViewProps {
   reviewStatus?: ReviewSummaryResponse | null;
   latency?: { p50_sec: number | null; p95_sec: number | null; trial_count: number } | null;
   metrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
+  metricCis?: readonly GateMetricCiRow[];
   promotable: boolean;
   canMeasureAgain: boolean;
   onBack: () => void;
@@ -349,6 +351,7 @@ export function MeasurementDetailView({
   reviewStatus = null,
   latency,
   metrics = [],
+  metricCis = [],
   promotable,
   canMeasureAgain,
   onBack,
@@ -674,17 +677,73 @@ export function MeasurementDetailView({
           </div>
         </div>
 
-        {!suppressEffect && metrics.length > 0 && (
-          <div className="space-y-1.5">
-            <div className="text-xs font-medium text-foreground">Custom metrics (report-only)</div>
-            <div className="flex flex-wrap gap-2">
-              {metrics.map((m) => (
-                <Badge key={m.metric_name} variant="outline" className="font-mono text-xs">
-                  metric.{m.metric_name}: {pct(m.avg_score)} (n={m.trial_count})
-                </Badge>
-              ))}
-            </div>
+        {!suppressEffect && metricCis.length > 0 ? (
+          <div data-testid="measurement-detail-metric-cis" className="space-y-2">
+            <div className="text-xs font-medium text-foreground">Custom metrics — paired 95% CIs (report-only)</div>
+            <ul className="divide-y divide-rule rounded-lg border border-border/80 bg-muted/20">
+              {metricCis.map((mc) => {
+                const summary = formatMetricCiSummary(mc);
+                return (
+                  <li
+                    key={mc.metric_name}
+                    data-testid={`measurement-metric-ci-${mc.metric_name}`}
+                    className="flex flex-wrap items-start justify-between gap-3 px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-medium text-foreground">
+                          metric.{escapeInvisibleChars(mc.metric_name)}
+                        </span>
+                        {summary.kindBadge && (
+                          <span title={summary.kindBadgeTooltip ?? undefined}>
+                            <Badge variant="outline" className="text-[10.5px]">
+                              {summary.kindBadge}
+                            </Badge>
+                          </span>
+                        )}
+                        {summary.directionHint && (
+                          <span className="text-[11px] text-muted-foreground">{summary.directionHint}</span>
+                        )}
+                        {summary.provenanceNote && (
+                          <span
+                            data-testid="measurement-metric-provenance"
+                            className="text-[11px] text-warning-foreground"
+                          >
+                            {summary.provenanceNote}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {summary.sampleText} · {summary.multiplicityNote}
+                      </div>
+                    </div>
+                    <div className="shrink-0 text-right space-y-0.5 tabular-nums">
+                      {summary.beforeAfterText && (
+                        <div className="font-medium text-foreground">{summary.beforeAfterText}</div>
+                      )}
+                      <div className={`font-mono text-[11px] ${metricToneClass(summary.tone)}`}>
+                        {summary.effectText}
+                      </div>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
           </div>
+        ) : (
+          !suppressEffect &&
+          metrics.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-foreground">Custom metrics (report-only)</div>
+              <div className="flex flex-wrap gap-2">
+                {metrics.map((m) => (
+                  <Badge key={m.metric_name} variant="outline" className="font-mono text-xs">
+                    metric.{m.metric_name}: {pct(m.avg_score)} (n={m.trial_count})
+                  </Badge>
+                ))}
+              </div>
+            </div>
+          )
         )}
 
         {reasons.length > 0 || v.costsMore ? (
