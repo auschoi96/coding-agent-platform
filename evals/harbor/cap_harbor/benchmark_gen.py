@@ -1622,6 +1622,50 @@ def _format_failed_proof_reason(report: dict[str, Any], *, id_key: str = "gen_id
     return f"proof failed for {report.get('task_slug', '<unknown>')} ({run_ref}): {detail}"
 
 
+def _format_failure_reason(report: dict[str, Any], *, id_key: str = "gen_id") -> str:
+    """Single-line failure summary for any non-passed benchmark run (never contains newlines or raw secrets)."""
+    status = report.get("status")
+    if status == "failed_proof":
+        return _format_failed_proof_reason(report, id_key=id_key)
+
+    status_label = " ".join(str(status).split()) if status is not None and str(status).strip() else "<missing>"
+    task_slug = " ".join(str(report.get("task_slug") or "<unknown>").split()) or "<unknown>"
+    run_ref = " ".join(
+        str(report.get(id_key) or report.get("gen_id") or report.get("proof_id") or "<unknown>").split()
+    ) or "<unknown>"
+
+    if status == "rejected_integrity":
+        items = [" ".join(str(x).split()) for x in (report.get("static_issues") or []) if str(x).strip()]
+        detail = "; ".join(items) if items else "static integrity check failed"
+    elif status == "rejected_gen_integrity":
+        findings = (report.get("gen_integrity") or {}).get("findings") or []
+        if findings:
+            rules = sorted({
+                " ".join(str(f.get("rule") or "unknown").split())
+                for f in findings
+                if isinstance(f, dict)
+            })
+            if rules:
+                detail = f"generation integrity rejected ({len(findings)} finding(s): {', '.join(rules)})"
+            else:
+                detail = f"generation integrity rejected ({len(findings)} finding(s))"
+        else:
+            detail = "generation integrity rejected (missing or corrupt trajectory)"
+    elif status == "failed_lint":
+        items = [" ".join(str(x).split()) for x in (report.get("lint_errors") or []) if str(x).strip()]
+        detail = "; ".join(items[-3:]) if items else "harbor lint failed"
+    elif status == "failed_generation":
+        items = [" ".join(str(x).split()) for x in (report.get("error_tail") or []) if str(x).strip()]
+        detail = "; ".join(items[-3:]) if items else "generation failed"
+    else:
+        detail = "unexpected non-passed status"
+
+    detail = " ".join(detail.split())
+    if len(detail) > 300:
+        detail = detail[:297] + "..."
+    return f"benchmark run failed (status={status_label}) for {task_slug} ({run_ref}): {detail}"
+
+
 def _print_report_summary(report: dict[str, Any], *, id_key: str = "gen_id") -> None:
     print(f"{id_key}={report[id_key]} task_slug={report['task_slug']} status={report['status']} "
           f"proof_passed={report['proof']['passed']} advisories={len(report['solvability_warnings'])}")
@@ -1667,8 +1711,8 @@ def main(argv: list[str] | None = None) -> None:
             staging_volume=staging_vol,
         )
         _print_report_summary(report, id_key="proof_id")
-        if report.get("status") == "failed_proof":
-            raise RuntimeError(_format_failed_proof_reason(report, id_key="proof_id"))
+        if report.get("status") != "passed":
+            raise RuntimeError(_format_failure_reason(report, id_key="proof_id"))
         return
     if mode != "generate":
         p.error(f"invalid --mode {mode!r}: expected 'generate' or 'prove_uploaded'")
@@ -1689,8 +1733,9 @@ def main(argv: list[str] | None = None) -> None:
         work_type=a.work_type, suite_goal=a.suite_goal, metrics_json=a.metrics_json,
     )
     _print_report_summary(report, id_key="gen_id")
-    if report.get("status") == "failed_proof":
-        raise RuntimeError(_format_failed_proof_reason(report, id_key="gen_id"))
+    if report.get("status") != "passed":
+        raise RuntimeError(_format_failure_reason(report, id_key="gen_id"))
+    return
 
 
 if __name__ == "__main__":
