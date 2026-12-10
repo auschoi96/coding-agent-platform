@@ -75,6 +75,25 @@ export interface CostTimingPreview {
   reason: string;
 }
 
+export interface CostRateLimitPreview {
+  known: boolean;
+  n_concurrent: number;
+  rpm_limit: number;
+  burst_factor: number;
+  per_trial_median_rpm: number | null;
+  per_trial_p75_rpm: number | null;
+  projected_median_rpm: number | null;
+  projected_p75_rpm: number | null;
+  projected_peak_rpm: number | null;
+  utilization_p75: number | null;
+  utilization_peak: number | null;
+  rate_limit_risk: boolean | null;
+  recommended_max_n_concurrent: number | null;
+  sample_trials: number;
+  display: string;
+  reason: string;
+}
+
 export interface CostPreviewResult {
   model: string;
   destination_model: string | null;
@@ -87,6 +106,7 @@ export interface CostPreviewResult {
   base_pass_rate?: number | null;
   history_scope: 'suite' | 'model_all_suites' | 'insufficient' | 'ambiguous';
   timing: CostTimingPreview | null;
+  rate_limit?: CostRateLimitPreview | null;
   known: boolean;
   per_trial_median_usd: number | null;
   per_trial_p75_usd: number | null;

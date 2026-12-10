@@ -2,11 +2,13 @@
 // Pinned to evals/harbor/tests/fixtures/cost-preview-cases.json via cost-preview.test.ts.
 // Rules: "unknown" outranks any number, always with a reason. Never $0, never a hard-coded default cost.
 
-import type { CostPreviewResult, CostTimingPreview } from './benchmark-types';
+import type { CostPreviewResult, CostRateLimitPreview, CostTimingPreview } from './benchmark-types';
 
 export const DEFAULT_MIN_TRIALS = 3;
 export const DEFAULT_TIMEOUT_SECONDS = 7200;
 export const TIMEOUT_RISK_FRACTION = 0.8;
+export const RATE_LIMIT_RISK_FRACTION = 0.8;
+export const DEFAULT_BURST_FACTOR = 1.5;
 
 export interface PriceEntry {
   input: number;
@@ -28,6 +30,14 @@ export interface HistoryRow {
   duration_sec?: unknown;
   started_at?: unknown;
   finished_at?: unknown;
+  model_requests?: unknown;
+  requests?: unknown;
+  gateway_requests?: unknown;
+  total_requests?: unknown;
+  requests_2xx?: unknown;
+  requests_4xx?: unknown;
+  requests_429?: unknown;
+  requests_5xx?: unknown;
 }
 
 export interface PreviewOptions {
@@ -40,6 +50,8 @@ export interface PreviewOptions {
   minTrials?: number;
   nConcurrent?: number | null;
   timeoutSeconds?: number;
+  rpmLimit?: number | null;
+  burstFactor?: number;
 }
 
 const isFiniteNum = (v: unknown, nonNeg = false): v is number =>
@@ -49,6 +61,17 @@ const roundTo = (v: number, digits: number): number => {
   const factor = 10 ** digits;
   return Math.round((v + Number.EPSILON) * factor) / factor;
 };
+
+// Half-up integer percentage rounding matching Python cost_preview._pct_round_half_up.
+const pctRoundHalfUp = (ratio: number): number => Math.floor(ratio * 100 + 0.5 + 1e-12);
+
+// Parse finite numeric value matching Python float(): rejects booleans and empty/whitespace strings.
+function parseFiniteNum(raw: unknown): number | null {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : null;
+}
 
 const median = (sorted: number[]): number => {
   const mid = Math.floor(sorted.length / 2);
@@ -83,8 +106,8 @@ function inspectDestinations(row: HistoryRow): { single: string | null; isMixed:
 
 function durationSec(row: HistoryRow): number | null {
   if (row.duration_sec !== undefined && row.duration_sec !== null && typeof row.duration_sec !== 'boolean') {
-    const val = Number(row.duration_sec);
-    return Number.isFinite(val) && val >= 0 ? val : null;
+    const val = parseFiniteNum(row.duration_sec);
+    return val !== null && val >= 0 ? val : null;
   }
   if (typeof row.started_at === 'string' && typeof row.finished_at === 'string') {
     const start = Date.parse(row.started_at);
@@ -240,6 +263,111 @@ function timingPreview(
   };
 }
 
+function trialRequests(row: HistoryRow): number | null {
+  for (const raw of [row.model_requests, row.requests, row.gateway_requests, row.total_requests]) {
+    if (raw !== undefined && raw !== null && typeof raw !== 'boolean') {
+      const num = parseFiniteNum(raw);
+      return num !== null && num > 0 ? num : null;
+    }
+  }
+  const parts = [row.requests_2xx, row.requests_4xx, row.requests_429, row.requests_5xx];
+  if (parts.some((p) => p !== undefined && p !== null)) {
+    let total = 0;
+    for (const p of parts) {
+      if (p === undefined || p === null) continue;
+      const num = parseFiniteNum(p);
+      if (num === null || num < 0) return null;
+      total += num;
+    }
+    return total > 0 ? total : null;
+  }
+  return null;
+}
+
+function trialRpm(row: HistoryRow): number | null {
+  const req = trialRequests(row);
+  const dur = durationSec(row);
+  if (req === null || dur === null || dur <= 0) return null;
+  const rpm = req / (dur / 60);
+  return Number.isFinite(rpm) && rpm > 0 ? rpm : null;
+}
+
+function rateLimitPreview(
+  matched: HistoryRow[],
+  minTrials: number,
+  nConcurrent: number | null,
+  rpmLimit: number | null,
+  burstFactor: number,
+  blockReason: string
+): CostRateLimitPreview | null {
+  if (nConcurrent === null || rpmLimit === null) return null;
+  if (!isFiniteNum(rpmLimit) || rpmLimit <= 0) {
+    throw new Error(`rpmLimit must be a positive finite number, got ${String(rpmLimit)}`);
+  }
+  if (!isFiniteNum(burstFactor) || burstFactor < 1) {
+    throw new Error(`burstFactor must be a finite number >= 1.0, got ${String(burstFactor)}`);
+  }
+  const rpms = matched
+    .map(trialRpm)
+    .filter((v): v is number => v !== null)
+    .sort((a, b) => a - b);
+  if (blockReason || rpms.length < minTrials) {
+    return {
+      known: false,
+      n_concurrent: nConcurrent,
+      rpm_limit: rpmLimit,
+      burst_factor: burstFactor,
+      per_trial_median_rpm: null,
+      per_trial_p75_rpm: null,
+      projected_median_rpm: null,
+      projected_p75_rpm: null,
+      projected_peak_rpm: null,
+      utilization_p75: null,
+      utilization_peak: null,
+      rate_limit_risk: null,
+      recommended_max_n_concurrent: null,
+      sample_trials: rpms.length,
+      display: 'unknown',
+      reason:
+        blockReason ||
+        `insufficient request-rate history (${rpms.length} trial${rpms.length === 1 ? '' : 's'}; need at least ${minTrials})`,
+    };
+  }
+  const p50 = median(rpms);
+  const p75 = percentile(rpms, 75);
+  const projP50Raw = nConcurrent * p50;
+  const projP75Raw = nConcurrent * p75;
+  const projPeakRaw = projP75Raw * burstFactor;
+  const projP50 = roundTo(projP50Raw, 1);
+  const projP75 = roundTo(projP75Raw, 1);
+  const projPeak = roundTo(projPeakRaw, 1);
+  const utilP75 = roundTo(projP75Raw / rpmLimit, 3);
+  const utilPeak = roundTo(projPeakRaw / rpmLimit, 3);
+  const risk = projPeakRaw > RATE_LIMIT_RISK_FRACTION * rpmLimit;
+  const recMax = Math.max(1, Math.floor((RATE_LIMIT_RISK_FRACTION * rpmLimit) / (p75 * burstFactor)));
+  const utilPct = pctRoundHalfUp(utilPeak);
+  return {
+    known: true,
+    n_concurrent: nConcurrent,
+    rpm_limit: rpmLimit,
+    burst_factor: burstFactor,
+    per_trial_median_rpm: roundTo(p50, 2),
+    per_trial_p75_rpm: roundTo(p75, 2),
+    projected_median_rpm: projP50,
+    projected_p75_rpm: projP75,
+    projected_peak_rpm: projPeak,
+    utilization_p75: utilP75,
+    utilization_peak: utilPeak,
+    rate_limit_risk: risk,
+    recommended_max_n_concurrent: recMax,
+    sample_trials: rpms.length,
+    display: `${projP50.toFixed(1)} median / ${projP75.toFixed(1)} p75 / ${projPeak.toFixed(1)} peak RPM vs ${rpmLimit} RPM limit (${utilPct}% peak; ${nConcurrent} workers)`,
+    reason: risk
+      ? `projected peak RPM (${projPeak.toFixed(1)}) exceeds ${pctRoundHalfUp(RATE_LIMIT_RISK_FRACTION)}% of ${rpmLimit} RPM limit (recommend n_concurrent <= ${recMax})`
+      : '',
+  };
+}
+
 export function previewCost({
   tasks,
   attempts,
@@ -250,6 +378,8 @@ export function previewCost({
   minTrials = DEFAULT_MIN_TRIALS,
   nConcurrent = null,
   timeoutSeconds = DEFAULT_TIMEOUT_SECONDS,
+  rpmLimit = null,
+  burstFactor = DEFAULT_BURST_FACTOR,
 }: PreviewOptions): CostPreviewResult {
   const m = model.trim();
   const queryKeys = new Set(expandModelLookupKeys(m));
@@ -313,6 +443,7 @@ export function previewCost({
     !scopeReason && validRewards.length >= minTrials
       ? roundTo(validRewards.reduce((acc, v) => acc + v, 0) / validRewards.length, 4)
       : null;
+  const rateLimit = rateLimitPreview(matched, minTrials, nConcurrent, rpmLimit, burstFactor, scopeReason);
   const base = {
     model: m,
     destination_model: destModel,
@@ -324,6 +455,7 @@ export function previewCost({
     base_pass_rate: basePassRate,
     history_scope: scope,
     timing,
+    rate_limit: rateLimit,
   };
 
   if (scopeReason || matched.length < minTrials || !destModel) {
