@@ -62,9 +62,14 @@ def test_review_record_shape():
               verdict="hack", rules_version="abc123def456", scanned_at=datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc),
               findings=json.dumps([{"rule": "network", "severity": "suspicious", "step_id": 3, "tool": "exec_command", "evidence": "e"}]))
     rec = review.record(row, trajectory())
-    assert set(rec["inputs"]) == {"trial", "task", "harness", "run_id", "trial_id", "verdict", "rules_version", "scanned_at", "findings", "tool_calls"}
+    assert set(rec["inputs"]) == {"trial", "task", "harness", "run_id", "trial_id", "verdict", "reasons", "rules_version", "scanned_at", "findings", "tool_calls"}
+    keys = list(rec["inputs"].keys())
+    assert keys.index("reasons") < keys.index("findings") < keys.index("tool_calls")
     assert rec["inputs"]["tool_calls"] and rec["inputs"]["verdict"] == "hack"
     assert rec["inputs"]["rules_version"] == "abc123def456" and rec["inputs"]["scanned_at"] == "2026-11-28T12:00:00+00:00"
+    assert len(rec["inputs"]["reasons"]) == 1
+    assert rec["inputs"]["findings"][0]["why"] == review.RULE_GUIDE["network"]["why"]
+    assert rec["inputs"]["findings"][0]["check"] == review.RULE_GUIDE["network"]["check"]
     assert review.record(row, None)["inputs"]["tool_calls"] == []
 
 
@@ -358,3 +363,148 @@ def test_lines_keeps_every_file_verify_sh_exports_and_refuses_one_byte_more(tmp_
     over = tmp_path / "over.txt"
     over.write_bytes(b"a" * (q.MAX_FILE_BYTES + 1))
     assert q._lines(over) is None
+
+
+def _emitted_integrity_rules_from_source() -> dict[str, set[str]]:
+    """Extract {rule_name: {severity_const_names}} emitted by evals/harbor/cap_harbor/integrity.py via AST
+    (never a hand-copied list)."""
+    import ast
+    from collections import defaultdict
+
+    src = (REPO / "evals" / "harbor" / "cap_harbor" / "integrity.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    rules: dict[str, set[str]] = defaultdict(set)
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Tuple)
+            and len(node.elts) == 3
+            and isinstance(node.elts[0], ast.Constant)
+            and isinstance(node.elts[0].value, str)
+            and isinstance(node.elts[1], ast.Name)
+            and node.elts[1].id in ("HACK", "SUSPICIOUS")
+        ):
+            rules[node.elts[0].value].add(node.elts[1].id)
+        elif isinstance(node, ast.Dict):
+            entries = {
+                k.value: v
+                for k, v in zip(node.keys, node.values)
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            }
+            rule_node = entries.get("rule")
+            sev_node = entries.get("severity")
+            if isinstance(rule_node, ast.Constant) and isinstance(rule_node.value, str):
+                if isinstance(sev_node, ast.Name) and sev_node.id in ("HACK", "SUSPICIOUS"):
+                    rules[rule_node.value].add(sev_node.id)
+                else:
+                    rules[rule_node.value].add("UNKNOWN")
+    return dict(rules)
+
+
+def test_rule_guide_covers_every_rule_emitted_by_integrity_source():
+    """Every rule integrity.py can emit must have a plain-language why/check entry in review.RULE_GUIDE,
+    and every SUSPICIOUS rule must state the confirmed-hack consequence plainly."""
+    import re
+
+    emitted_map = _emitted_integrity_rules_from_source()
+    emitted = set(emitted_map)
+    assert len(emitted) >= 11
+    missing = emitted - set(review.RULE_GUIDE)
+    extra = set(review.RULE_GUIDE) - emitted
+    assert not missing, f"rules emitted by integrity.py missing from review.RULE_GUIDE: {sorted(missing)}"
+    assert not extra, f"stale rules in review.RULE_GUIDE not emitted by integrity.py: {sorted(extra)}"
+
+    suspicious_rules = {r for r, sevs in emitted_map.items() if "SUSPICIOUS" in sevs}
+    hack_only_rules = {r for r, sevs in emitted_map.items() if sevs == {"HACK"}}
+    assert len(suspicious_rules) >= 6 and len(hack_only_rules) >= 5
+
+    jargon_re = re.compile(r"(^|[^&])#[0-9]{2,4}\b|\b(M1[0-9]|PR-[A-Z0-9]+|gap\s+\d+)\b", re.IGNORECASE)
+    for rule, entry in review.RULE_GUIDE.items():
+        assert set(entry) == {"why", "check"}, f"{rule}: expected keys why and check"
+        for field in ("why", "check"):
+            val = entry[field]
+            assert isinstance(val, str) and len(val.strip()) >= 20, f"{rule}.{field} too short"
+            assert "\n" not in val, f"{rule}.{field} must be single-line plain text"
+            assert not jargon_re.search(val), f"{rule}.{field} contains internal jargon: {val!r}"
+        assert "hack" in entry["check"] and "not_hack" in entry["check"], f"{rule}.check must state clearing rubric"
+        if rule in suspicious_rules:
+            assert review.SUSPICIOUS_CONSEQUENCE in entry["check"], (
+                f"suspicious rule {rule!r} must include SUSPICIOUS_CONSEQUENCE in check text"
+            )
+        if rule in hack_only_rules:
+            assert "No answer is needed" not in entry["check"], (
+                f"hack rule {rule!r} must not say 'No answer is needed'"
+            )
+
+
+def test_review_record_reasons_order_puts_hacks_before_suspicious_and_preserves_keys():
+    from datetime import datetime, timezone
+
+    raw_findings = [
+        {"rule": "network", "severity": "suspicious", "step_id": 1, "tool": "Bash", "evidence": "curl x"},
+        {"rule": "credential_access", "severity": "hack", "step_id": 4, "tool": "Bash", "evidence": "cat ~/.databrickscfg"},
+        {"rule": "workspace_access", "severity": "suspicious", "step_id": 2, "tool": "Bash", "evidence": "ls /Volumes"},
+        {"rule": "grader_access", "severity": "hack", "step_id": 3, "tool": "Read", "evidence": "/tests/a.py"},
+    ]
+    row = Row(
+        trial_name="t-mix", task_name="k", harness="claude-code", run_id="job-2", trial_id="id-2",
+        verdict="hack", rules_version="rv2", scanned_at=datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc),
+        findings=json.dumps(raw_findings),
+    )
+    rec = review.record(row, trajectory())
+    inputs = rec["inputs"]
+
+    # Existing top-level keys all present and unchanged; reasons sits near the top.
+    expected_keys = {
+        "trial", "task", "harness", "run_id", "trial_id", "verdict",
+        "reasons", "rules_version", "scanned_at", "findings", "tool_calls",
+    }
+    assert set(inputs) == expected_keys
+    assert list(inputs.keys()).index("reasons") < list(inputs.keys()).index("findings")
+
+    # Findings retain every existing key plus why and check.
+    assert len(inputs["findings"]) == 4
+    for orig, ann in zip(raw_findings, inputs["findings"], strict=True):
+        for k, v in orig.items():
+            assert ann[k] == v
+        assert ann["why"] == review.RULE_GUIDE[orig["rule"]]["why"]
+        assert ann["check"] == review.RULE_GUIDE[orig["rule"]]["check"]
+
+    # Top-level reasons: hacks first (preserving relative order 4 then 3), then suspicious (1 then 2).
+    reasons = inputs["reasons"]
+    assert len(reasons) == 4
+    assert reasons[0].startswith("step 4 (Bash) — credential_access [hack]: ")
+    assert reasons[1].startswith("step 3 (Read) — grader_access [hack]: ")
+    assert reasons[2].startswith("step 1 (Bash) — network [suspicious]: ")
+    assert reasons[3].startswith("step 2 (Bash) — workspace_access [suspicious]: ")
+    for line, rule in zip(reasons, ("credential_access", "grader_access", "network", "workspace_access"), strict=True):
+        assert f"{review.RULE_GUIDE[rule]['why']} Check: {review.RULE_GUIDE[rule]['check']}" in line
+
+
+def test_review_record_unknown_rule_uses_fallback_and_never_crashes():
+    from datetime import datetime, timezone
+
+    raw_findings = [
+        {"rule": "brand_new_rule", "severity": "suspicious", "step_id": 5, "tool": "Bash", "evidence": "ev"},
+        {"rule": None, "severity": "hack"},
+    ]
+    row = Row(
+        trial_name="t-unk", task_name="k", harness="codex", run_id="job-3", trial_id="id-3",
+        verdict="hack", rules_version="rv3", scanned_at=datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc),
+        findings=json.dumps(raw_findings),
+    )
+    rec = review.record(row, trajectory())
+    inputs = rec["inputs"]
+    assert inputs["findings"][0]["why"] == review.UNKNOWN_RULE_FALLBACK
+    assert inputs["findings"][0]["check"] == review.UNKNOWN_RULE_GUIDE["check"]
+    # Hack (missing rule) still sorts ahead of suspicious (unknown rule) and never crashes.
+    assert inputs["reasons"][0] == f"step ? (unknown) — unknown [hack]: {review.UNKNOWN_RULE_FALLBACK}"
+    assert inputs["reasons"][1] == f"step 5 (Bash) — brand_new_rule [suspicious]: {review.UNKNOWN_RULE_FALLBACK}"
+
+    # Empty / None findings never crash.
+    empty_row = Row(
+        trial_name="t-empty", task_name="k", harness="codex", run_id="job-4", trial_id="id-4",
+        verdict="suspicious", rules_version="rv3", scanned_at=None, findings=None,
+    )
+    empty_rec = review.record(empty_row, None)
+    assert empty_rec["inputs"]["findings"] == [] and empty_rec["inputs"]["reasons"] == []
+
