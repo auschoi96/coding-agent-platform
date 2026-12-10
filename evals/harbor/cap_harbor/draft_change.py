@@ -4296,6 +4296,21 @@ def _detach_task_from_suites(
     return detached_suites, removed_suites
 
 
+class _StagedSecurityViolation(ValueError):
+    """Internal ValueError subclass flagging a per-folder staged security/tamper violation.
+
+    Caught by `_run_draft_benchmark_task` to delete ONLY the offending staged folder while
+    preserving non-tampered staged folders on failure (re-raised transparently as ValueError).
+    """
+
+
+_SECURITY_STATIC_ISSUE_MARKERS: tuple[str, ...] = (
+    ": must be valid UTF-8 text",
+    ": contains disallowed NUL or control character",
+    "symlink not allowed:",
+)
+
+
 def _resolve_manifest_from_proof(
     *,
     sessions_volume: Path | None,
@@ -4325,7 +4340,7 @@ def _resolve_manifest_from_proof(
     proven_manifest = _validate_files_manifest_mapping(report["files_manifest"], f"proof({proof_id}).files_manifest")
     actual_digest = _canonical_manifest_digest(proven_manifest)
     if actual_digest != expected_manifest_digest:
-        raise ValueError(
+        raise _StagedSecurityViolation(
             f"uploaded proof {proof_id!r} files_manifest digest mismatch: "
             f"expected {expected_manifest_digest[:12]}, got {actual_digest[:12]}"
         )
@@ -4365,7 +4380,10 @@ def _import_one_benchmark_task(
         staging_root / "_tasks_staging" / item["staging_user_hash"] / item["staging_id"],
         "staged_task_dir",
     )
-    _check_tree_no_symlinks_and_bounds(staged_dir, "staged_task_dir")
+    try:
+        _check_tree_no_symlinks_and_bounds(staged_dir, "staged_task_dir")
+    except ValueError as exc:
+        raise _StagedSecurityViolation(str(exc)) from None
 
     files_manifest: dict[str, str] | None = item["files_manifest"]
     if files_manifest is None:
@@ -4382,9 +4400,9 @@ def _import_one_benchmark_task(
         for fname in walk_files:
             present_rels.add((top_p / fname).relative_to(staged_dir).as_posix())
     if missing_staged := sorted(set(files_manifest) - present_rels):
-        raise ValueError(f"staged task folder missing expected file(s): {', '.join(missing_staged)}")
+        raise _StagedSecurityViolation(f"staged task folder missing expected file(s): {', '.join(missing_staged)}")
     if extra_staged := sorted(present_rels - set(files_manifest)):
-        raise ValueError(f"staged task folder contains unexpected file(s): {', '.join(extra_staged)}")
+        raise _StagedSecurityViolation(f"staged task folder contains unexpected file(s): {', '.join(extra_staged)}")
 
     staged_copy = tmp_root / f"task_src_{idx}"
     staged_copy.mkdir(parents=True, exist_ok=True)
@@ -4398,18 +4416,18 @@ def _import_one_benchmark_task(
         src_file = _check_contained(staged_dir, staged_dir / rel_key, f"staged:{rel_key}")
         raw_bytes = src_file.read_bytes()
         if len(raw_bytes) > MAX_TASK_FILE_BYTES:
-            raise ValueError(
+            raise _StagedSecurityViolation(
                 f"staged task file {rel_key!r} ({len(raw_bytes)} bytes) exceeds maximum file size "
                 f"of {MAX_TASK_FILE_BYTES} bytes"
             )
         actual_sha = hashlib.sha256(raw_bytes).hexdigest()
         if actual_sha != expected_sha:
-            raise ValueError(
+            raise _StagedSecurityViolation(
                 f"staged task file {rel_key!r} SHA-256 mismatch: expected {expected_sha[:12]}, got {actual_sha[:12]}"
             )
         total_bytes += len(raw_bytes)
         if total_bytes > MAX_TASK_TOTAL_BYTES:
-            raise ValueError(
+            raise _StagedSecurityViolation(
                 f"staged task total size ({total_bytes} bytes) exceeds maximum allowed size "
                 f"of {MAX_TASK_TOTAL_BYTES} bytes"
             )
@@ -4423,7 +4441,14 @@ def _import_one_benchmark_task(
         code_dir=resolved_code_dir,
     )
     if static_issues:
-        raise ValueError("uploaded task failed static scan: " + "; ".join(static_issues))
+        msg = "uploaded task failed static scan: " + "; ".join(static_issues)
+        if any(
+            marker in issue
+            for issue in static_issues
+            for marker in _SECURITY_STATIC_ISSUE_MARKERS
+        ):
+            raise _StagedSecurityViolation(msg)
+        raise ValueError(msg)
 
     solvability_checked = False
     proof_status = "not_proven"
@@ -4437,10 +4462,15 @@ def _import_one_benchmark_task(
             sessions_volume / "_uploaded_proofs" / item["proof_id"],
             "uploaded_proof_dir",
         )
-        adopt_benchmark.verify_uploaded_proof_report(
-            proof_dir,
-            expected_files_manifest=files_manifest,
-        )
+        try:
+            adopt_benchmark.verify_uploaded_proof_report(
+                proof_dir,
+                expected_files_manifest=files_manifest,
+            )
+        except ValueError as exc:
+            if "files_manifest does not match staged task files" in str(exc):
+                raise _StagedSecurityViolation(str(exc)) from None
+            raise
         solvability_checked = True
         proof_status = "proven"
 
@@ -4541,13 +4571,15 @@ def _run_draft_benchmark_task(
     import_items: list[dict[str, Any]] = payload["tasks"] if is_batch else ([payload] if mode == "import_task" else [])
 
     staging_root = staging_volume if staging_volume is not None else sessions_volume
+    succeeded = False
+    quarantined_items: list[dict[str, Any]] = []
 
-    def _cleanup_staged_dirs() -> None:
+    def _cleanup_staged_dirs(items_to_delete: list[dict[str, Any]]) -> None:
         if mode != "import_task" or staging_root is None:
             return
         if staging_root.is_symlink() or not staging_root.is_dir():
             return
-        for item in import_items:
+        for item in items_to_delete:
             raw_staged = staging_root / "_tasks_staging" / item["staging_user_hash"] / item["staging_id"]
             if not raw_staged.is_symlink() and raw_staged.exists():
                 safe_staged = _check_contained(staging_root, raw_staged, "staged_task_dir")
@@ -4599,21 +4631,25 @@ def _run_draft_benchmark_task(
                 if not template_dir.is_dir():
                     raise ValueError(f"task template directory not found: {template_dir}")
                 for idx, item in enumerate(import_items):
-                    imported_results.append(
-                        _import_one_benchmark_task(
-                            item=item,
-                            idx=idx,
-                            tmp_root=tmp_root,
-                            edited=edited,
-                            env=env,
-                            active_eval_suite=active_eval_suite,
-                            release_paths=release_paths,
-                            staging_root=staging_root,
-                            sessions_volume=sessions_volume,
-                            resolved_code_dir=resolved_code_dir,
-                            template_dir=template_dir,
+                    try:
+                        imported_results.append(
+                            _import_one_benchmark_task(
+                                item=item,
+                                idx=idx,
+                                tmp_root=tmp_root,
+                                edited=edited,
+                                env=env,
+                                active_eval_suite=active_eval_suite,
+                                release_paths=release_paths,
+                                staging_root=staging_root,
+                                sessions_volume=sessions_volume,
+                                resolved_code_dir=resolved_code_dir,
+                                template_dir=template_dir,
+                            )
                         )
-                    )
+                    except _StagedSecurityViolation:
+                        quarantined_items.append(item)
+                        raise
             else:
                 # mode == "remove_task"
                 task_dst = _check_contained(edited, edited / "evals" / "harbor" / "tasks" / task_repo / task_slug, "task_dst")
@@ -4659,6 +4695,7 @@ def _run_draft_benchmark_task(
                 installed_digest=installed_digest,
                 note=note,
             )
+            succeeded = True
             if is_batch:
                 n_proven = sum(1 for r in imported_results if r["solvability_checked"])
                 all_proven = n_proven == len(imported_results)
@@ -4696,7 +4733,10 @@ def _run_draft_benchmark_task(
                 "removed_suites": removed_suites,
             }
     finally:
-        _cleanup_staged_dirs()
+        if succeeded:
+            _cleanup_staged_dirs(import_items)
+        elif quarantined_items:
+            _cleanup_staged_dirs(quarantined_items)
 
 
 def _parse_adopt_metadata_payload(
