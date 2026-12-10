@@ -2,7 +2,7 @@
 # the repository's own bundles/<bundle>/databricks.yml, so a variable a bundle adds without a value fails dev's run below.
 # Dev's values must be exactly what the dev targets set inline before this module (bundles/*/databricks.yml at f9bbcd4): a different
 # value would change dev's deploy. `bundle validate -o json` as cap-ci showed the same resolved variables and resources (2026-11-21).
-# One change since, on purpose: dev's canary_pause_status and change_eval_pause_status are PAUSED (Austin, 2026-11-25, "Pause both").
+# One change since, on purpose: dev's canary_pause_status and change_eval_pause_status are PAUSED.
 
 variables {
   environment = "dev"
@@ -20,14 +20,14 @@ run "dev_gets_the_values_its_targets_had" {
     error_message = "A checkout gets no kit_commit from here, so the bundle's default (its own commit) applies."
   }
   assert {
-    condition     = output.target == "dev" && output.workspace_host == "https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com"
+    condition     = output.target == "dev" && output.workspace_host == "https://example-dev.cloud.databricks.com"
     error_message = "Dev deploys its own target, in its own workspace."
   }
   assert {
     condition = output.vars == {
       admin = {
         admin_user           = "admin@example.com"
-        catalog              = "austin_choi_coding_agent_sandbox"
+        catalog              = "cap_dev_catalog"
         environment          = "dev"
         eval_application_id  = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
         kit_folder           = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
@@ -36,7 +36,7 @@ run "dev_gets_the_values_its_targets_had" {
         workspace_id         = "7474652437380126"
       }
       core = {
-        catalog              = "austin_choi_coding_agent_sandbox"
+        catalog              = "cap_dev_catalog"
         ci_application_id    = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
         environment          = "dev"
         eval_application_id  = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
@@ -47,7 +47,7 @@ run "dev_gets_the_values_its_targets_had" {
       evals = {
         alert_email              = "admin@example.com"
         canary_pause_status      = "PAUSED"
-        catalog                  = "austin_choi_coding_agent_sandbox"
+        catalog                  = "cap_dev_catalog"
         change_eval_pause_status = "PAUSED"
         ci_application_id        = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
         environment              = "dev"
@@ -57,11 +57,11 @@ run "dev_gets_the_values_its_targets_had" {
         reviewers_group          = "cap-reviewers-7474652437380126-dev"
         session_reviewers        = "admin@example.com"
         trial_application_id     = "579e6b2f-0e06-4181-8433-6b0409faeeee"
-        trial_secret             = "austin_choi_coding_agent_sandbox.cap_secrets.cap_trial_oauth"
+        trial_secret             = "cap_dev_catalog.cap_secrets.cap_trial_oauth"
       }
       telemetry = {
         alert_email  = "admin@example.com"
-        catalog      = "austin_choi_coding_agent_sandbox"
+        catalog      = "cap_dev_catalog"
         environment  = "dev"
         kit_folder   = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
         warehouse_id = "c51258c6910dccd9"

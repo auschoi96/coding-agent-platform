@@ -1,14 +1,14 @@
 # bundles/admin: the command center
 
 A Databricks App (`cap-admin`) that puts the kit's state on one screen for the admin: evals, deployments, models and access, the fleet,
-and what changed. It's the kit's one custom-code UI (M11 in `docs/plan.md`). Its writes are strictly governed: planning, approving, and
-applying change sets (M7) drafted by the kit-admin agent or `changes.py` with human OBO Delta approvals, uploading, ingesting, and
-generating session benchmarks through the Benchmarks wizard (S6b), and an approver-only **in-app kit assistant** (`app/server/assistant/`,
+and what changed. It's the kit's one custom-code UI. Its writes are strictly governed: planning, approving, and
+applying change sets drafted by the kit-admin agent or `changes.py` with human OBO Delta approvals, uploading, ingesting, and
+generating session benchmarks through the Benchmarks wizard, and an approver-only **in-app kit assistant** (`app/server/assistant/`,
 `app/client/src/components/AssistantDrawer.tsx`).
 
 Built with AppKit 0.84.0 (TypeScript, React): `app/server/` holds the API routes, `app/config/queries/*.obo.sql` the warehouse
 queries, and `app/client/src/pages/` the nine pages: `Value` (the first), `Overview`, `Evals`, `Fleet`, `Parts` (Parts & access; `/models`
-opens its Models tab), `Change sets`, `Benchmarks`, `Deployments` and `Changes`. The Evals page renders the M16 7-rung verdict ladder (`Safe`, `Better`, `Inconclusive`, `No breakage`, `Worse`, `Broken`,
+opens its Models tab), `Change sets`, `Benchmarks`, `Deployments` and `Changes`. The Evals page renders the 7-rung verdict ladder (`Safe`, `Better`, `Inconclusive`, `No breakage`, `Worse`, `Broken`,
 `Incomplete`; runs without a baseline show a neutral `No baseline` badge). Each verdict displays its first reason and comparison details.
 
 ## Who it reads as
@@ -25,11 +25,11 @@ opens its Models tab), `Change sets`, `Benchmarks`, `Deployments` and `Changes`.
 
 The app's service principal runs no queries and has no warehouse permission (an app resource would add it to the warehouse's
 permissions, which `bundles/core` manages). Its route exists because an app's user token can't reach the Unity Catalog APIs: `unity-catalog` isn't a valid app
-scope (M11 spike, 2026-11-11). Anyone who can open the app sees what that route returns, so `CAN_USE` goes only to `admin_user`, to
+scope (confirmed 2026-11-11). Anyone who can open the app sees what that route returns, so `CAN_USE` goes only to `admin_user`, to
 `kit.yaml`'s `command_center_group` (a workspace group; default `admins`) and to workspace admins, who can open it anyway. The group can open
 the command center, read and draft; starting benchmark Jobs and launches needs an approver (direct membership of `cap-approvers-<workspace_id>-<env>`). To trigger benchmark intake and generation Jobs (`cap_benchmark_intake` and `cap_benchmark_generate`), the app's service principal belongs to the workspace group `cap-benchmark-runners-${var.environment}`, which holds `CAN_MANAGE_RUN` strictly on those two Jobs.
 
-## Change sets: plan, approve and apply (M7)
+## Change sets: plan, approve and apply
 
 The **Change sets** page lists what's drafted in `/Volumes/<catalog>/cap_ops/changes/`. One change set's page shows its plan in plain
 words and its envelope hash, then three buttons:

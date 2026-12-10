@@ -24,7 +24,7 @@ harness (gap 87).
 terminus-2 (Harbor's minimal harness) appears only in evals, as a neutral harness for comparing models apart from their harnesses
 (`cap-harbor-terminus`, `m6-comparison.md`); it isn't a developer tool. **Currently paused and refused by `harbor_job.py`:** litellm
 requires `OPENAI_API_KEY` (`cap-eval`'s token) in Harbor's process environment, where task `[environment|verifier] env` templates could
-exfiltrate it into the Sandbox; tracked as a known limit in `docs/plan.md` until a non-env credential path exists.
+exfiltrate it into the Sandbox; tracked as a known limit until a non-env credential path exists.
 
 The Command Center's in-app assistant (`cap-admin`) is an admin operations assistant routed through a separate admin-only service
 (`cap_gateway.cap_assistant`, approvers only) and is never added to developers' `coding-agent-config.json` or harness tiers.
@@ -45,7 +45,7 @@ Trial MCP calls see `cap-trial`'s data, not a developer's: a server such as Geni
 Claude Code silently uses its built-in default instead, through the opus alias (the service your opus alias points at, in its
 1M-context mode). That held in a trial and on a developer client, given as `--model` or as `ANTHROPIC_MODEL`, even with the developer
 drop-in's `model` set. So an unlisted model never runs as the session's model, but the fallback is the costliest service, and nothing
-reports it. Whether subagents are held to the list is untested (V-7 live half: unproven (needs a token-spending trial; Austin's call)).
+reports it. Whether subagents are held to the list is untested (unproven in live trials).
 
 **Subagents in a trial** run the trial's model: Harbor sets `CLAUDE_CODE_SUBAGENT_MODEL` to it. A developer's subagents follow Claude
 Code's own choice and the developer alias mapping.

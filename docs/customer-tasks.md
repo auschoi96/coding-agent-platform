@@ -84,7 +84,7 @@ When you ingest example sessions from workspace traces (`source_kind=agent_turns
 - Public pull requests may be in a model's training data, so the stand-in tasks can overstate what a model does on code it has never seen.
   Your own private history doesn't have this problem.
 - Sandboxes don't restrict network egress (gap 48), so an agent could look up a public project's fix online. The integrity checks
-  (M6 Phase 2) are meant to catch that.
+  are meant to catch that.
 - A pass is each expected test reported passed by the verifier's own runner, not the test command's exit code, and an added module
   can't stand in for the standard library, unittest, or pytest and what it loads when imported: the real one loads. What stays open:
   the tests run in the same process as the agent's code, and so would an added module named like another installed package that the
