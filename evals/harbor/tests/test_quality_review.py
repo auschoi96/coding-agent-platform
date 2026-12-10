@@ -515,3 +515,51 @@ def test_review_record_unknown_rule_uses_fallback_and_never_crashes():
     empty_rec = review.record(empty_row, None)
     assert empty_rec["inputs"]["findings"] == [] and empty_rec["inputs"]["reasons"] == []
 
+
+def test_review_record_and_enqueue_tag_queue_id_outside_inputs():
+    """Queued integrity-review records carry tags['queue_id'] while leaving inputs keys unchanged."""
+    from datetime import datetime, timezone
+
+    row = Row(
+        trial_name="t-tag", task_name="k", harness="claude-code", run_id="job-9", trial_id="id-9",
+        verdict="hack", rules_version="rv9", scanned_at=datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc),
+        findings=json.dumps([{"rule": "credential_access", "severity": "hack", "step_id": 1, "tool": "Bash", "evidence": "x"}]),
+    )
+    plain = review.record(row, trajectory())
+    tagged = review.record(row, trajectory(), queue_id="rq-abc-123")
+
+    assert set(tagged["inputs"]) == set(plain["inputs"])
+    assert "queue_id" not in tagged["inputs"]
+    assert "tags" not in plain
+    assert tagged["tags"] == {"queue_id": "rq-abc-123"}
+
+    # enqueue() also tags records passed into dataset.merge_records without mutating inputs.
+    merged: list[dict] = []
+
+    class FakeDataset:
+        dataset_id = "ds-1"
+
+        def merge_records(self, recs):
+            merged.extend(recs)
+            return self
+
+        def to_df(self):
+            class _DF:
+                def iterrows(self):
+                    for idx, r in enumerate(merged):
+                        yield idx, {"inputs": r["inputs"], "dataset_record_id": f"rec-{idx}"}
+
+            return _DF()
+
+    class FakeRQ:
+        def add_review_queue_items(self, exp_id, qid, dataset_id, dataset_record_ids):
+            assert exp_id == "exp-1" and qid == "rq-abc-123" and dataset_id == "ds-1"
+            return list(dataset_record_ids)
+
+    added, n = review.enqueue(FakeDataset(), [plain], ("trial_id", "rules_version"), [("id-9", "rv9")], "exp-1", "rq-abc-123", rq=FakeRQ())
+    assert (added, n) == (1, 1)
+    assert merged[0]["tags"] == {"queue_id": "rq-abc-123"}
+    assert "queue_id" not in merged[0]["inputs"]
+    assert set(merged[0]["inputs"]) == set(plain["inputs"])
+
+

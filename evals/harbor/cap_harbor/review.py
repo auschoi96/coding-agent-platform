@@ -251,7 +251,13 @@ def context(trajectory: dict, step_ids: set[int], before: int = 2, after: int = 
     return calls
 
 
-def record(row, trajectory: dict | None, *, queued_at: datetime | str | None = None) -> dict:
+def record(
+    row,
+    trajectory: dict | None,
+    *,
+    queued_at: datetime | str | None = None,
+    queue_id: str | None = None,
+) -> dict:
     raw_findings = json.loads(row.findings or "[]")
     findings, reasons = annotate_findings(raw_findings)
     inputs = {
@@ -265,7 +271,10 @@ def record(row, trajectory: dict | None, *, queued_at: datetime | str | None = N
     }
     if queued_at is not None:
         inputs["queued_at"] = _iso(queued_at)
-    return {"inputs": inputs}
+    out: dict = {"inputs": inputs}
+    if queue_id:
+        out["tags"] = {"queue_id": str(queue_id)}
+    return out
 
 
 def trajectory_of(volume: Path, run_id: str, trial_name: str) -> dict | None:
@@ -386,7 +395,13 @@ def enqueue(dataset, records: list[dict], key: str | tuple[str, ...], wanted, ex
         from mlflow.genai.databricks import review_queues as rq
 
     # Records merge on their inputs, so one already in the dataset keeps its record and ID.
-    dataset = dataset.merge_records(records)
+    # Tag every queued record with queue_id (never in inputs, which reviewers read) so per-item review links resolve without experiment API access.
+    tagged = (
+        [{**rec, "tags": {**(rec.get("tags") or {}), "queue_id": str(queue_id)}} for rec in records]
+        if queue_id
+        else records
+    )
+    dataset = dataset.merge_records(tagged)
     want = set(wanted)
     if isinstance(key, tuple):
         by_key = {}
@@ -471,7 +486,10 @@ def main() -> None:
     dataset = dataset_for(a.dataset, experiment_id, spark, reviewers)
     queue_id = queue_for(experiment_id, reviewers)
     queued_now = datetime.now(timezone.utc)
-    records = [record(r, trajectory_of(Path(a.volume), r.run_id, r.trial_name), queued_at=queued_now) for r in rows]
+    records = [
+        record(r, trajectory_of(Path(a.volume), r.run_id, r.trial_name), queued_at=queued_now, queue_id=queue_id)
+        for r in rows
+    ]
     added, n = enqueue(dataset, records, ("trial_id", "rules_version"), [(r.trial_id, r.rules_version) for r in rows], experiment_id, queue_id)
     print(f"queue {QUEUE} ({queue_id}): {added} items for {n} records")
 
