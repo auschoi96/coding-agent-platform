@@ -823,7 +823,8 @@ def suite_problem(code_dir: str, suite: str) -> str | None:
             return f"{suite!r}: {p} is a link"
     if not path.is_file():
         return f"{suite!r} isn't a file under {code_dir}"
-    sys.path.insert(0, code_dir)
+    if code_dir not in sys.path:
+        sys.path.insert(0, code_dir)
     from cap_harbor import plain_yaml
 
     if found := plain_yaml.problems(path.read_text()):
@@ -1479,7 +1480,7 @@ def build_group_labels(a) -> dict[str, str]:
     }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--suite", help="Harbor job config with datasets and tasks, relative to --code-dir (evals/harbor/suites)")
     p.add_argument("--task", default="hello-world/hello-world")
@@ -1542,7 +1543,7 @@ def main() -> int:
     p.add_argument("--guard-catch-15pt", default="", help="Planner 15-pt guard detection rate (omitted if not computed)")
     p.add_argument("--allow-fallback-route", action="store_true", default=False,
                    help="Allow a candidate UC model service with an active fallback route on a value-role suite (opt-in override; off by default)")
-    a = p.parse_args()
+    a = p.parse_args(argv)
     if not a.trial_secret:
         a.trial_secret = os.environ.get(TRIAL_SECRET_ENV, "").strip()
     if not a.trial_secret:
@@ -1574,14 +1575,16 @@ def main() -> int:
     loaded_profile: dict = {}
     if a.suite and (profile := Path(a.code_dir) / Path(a.suite).with_suffix(".profile.yaml")).is_file():
         # The gate reads the suite's profile after the run; check it now, before any trial costs anything.
-        sys.path.insert(0, a.code_dir)
+        if a.code_dir not in sys.path:
+            sys.path.insert(0, a.code_dir)
         from gate import load_profile
         try:
             loaded_profile = load_profile(profile)
         except ValueError as e:
             p.error(f"the suite's profile: {e}")
         print(f"profile {profile.name}: checked")
-    sys.path.insert(0, a.code_dir)
+    if a.code_dir not in sys.path:
+        sys.path.insert(0, a.code_dir)
     effective_suite_role: str | None = None
     if a.suite_role or loaded_profile.get("suite_role"):
         try:
