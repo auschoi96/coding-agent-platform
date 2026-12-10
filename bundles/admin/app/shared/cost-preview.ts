@@ -94,8 +94,70 @@ function durationSec(row: HistoryRow): number | null {
   return null;
 }
 
+/**
+ * Expand a model or UC gateway service identifier into ordered lookup keys from most specific
+ * to most normalized (deduplicated). Derives from:
+ * - `evals/harbor/harbor_job.py` (`resolve_configured_routing` / `_routing_destination_model`):
+ *   generic leading `<prefix>/` stripping (no hard-coded provider prefixes).
+ * - `server/assistant/runtime.ts` (`lookupPrice`, shared with `server/actions/broker.ts`):
+ *   `system.ai.`, `databricks-`, and trailing `-YYYYMMDD` / `@YYYYMMDD` date-suffix stripping.
+ */
+export function expandModelLookupKeys(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (value: string) => {
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    out.push(value);
+  };
+  const pushWithDateStrip = (value: string) => {
+    if (!value) return;
+    push(value);
+    const noDate = value.replace(/(?:-|@)\d{8}$/, '');
+    if (noDate !== value && noDate) push(noDate);
+  };
+  const pushCanonical = (value: string) => {
+    pushWithDateStrip(value);
+    const noSystemAi = value.replace(/^system\.ai\./, '');
+    if (noSystemAi !== value) pushWithDateStrip(noSystemAi);
+    const noDatabricks = noSystemAi.replace(/^databricks-/, '');
+    if (noDatabricks !== noSystemAi) pushWithDateStrip(noDatabricks);
+  };
+
+  pushCanonical(trimmed);
+  let rest = trimmed;
+  while (rest.includes('/')) {
+    rest = rest.slice(rest.indexOf('/') + 1).trim();
+    if (!rest) break;
+    pushCanonical(rest);
+  }
+  return out;
+}
+
+function modelKeysMatch(queryKeys: ReadonlySet<string>, candidate: unknown): boolean {
+  if (typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  if (queryKeys.has(trimmed)) return true;
+  for (const key of expandModelLookupKeys(trimmed)) {
+    if (queryKeys.has(key)) return true;
+  }
+  return false;
+}
+
+function resolvePriceEntryForDest(dest: string, prices: Record<string, PriceEntry>): PriceEntry | null {
+  for (const key of expandModelLookupKeys(dest)) {
+    if (!Object.prototype.hasOwnProperty.call(prices, key)) continue;
+    const entry = prices[key];
+    if (entry) return entry;
+  }
+  return null;
+}
+
 function trialCost(row: HistoryRow, dest: string, prices: Record<string, PriceEntry>): number | null {
-  const entry = prices[dest];
+  const entry = resolvePriceEntryForDest(dest, prices);
   if (!entry) return null;
   const inp = Number(row.input_tokens);
   const out = Number(row.output_tokens);
@@ -190,6 +252,7 @@ export function previewCost({
   timeoutSeconds = DEFAULT_TIMEOUT_SECONDS,
 }: PreviewOptions): CostPreviewResult {
   const m = model.trim();
+  const queryKeys = new Set(expandModelLookupKeys(m));
   const plannedTrials = tasks * attempts;
   const byService: Array<{ row: HistoryRow; dest: string }> = [];
   const byDest: Array<{ row: HistoryRow; dest: string }> = [];
@@ -200,13 +263,13 @@ export function previewCost({
     if (row.cache_tokens !== null && row.cache_tokens !== undefined && !isFiniteNum(row.cache_tokens, true)) continue;
     const { single: dest, isMixed, models } = inspectDestinations(row);
     if (!dest) {
-      if (isMixed && (row.model === m || models.includes(m))) {
+      if (isMixed && (modelKeysMatch(queryKeys, row.model) || models.some((dm) => modelKeysMatch(queryKeys, dm)))) {
         mixedModelsSkipped += 1;
       }
       continue;
     }
-    if (row.model === m) byService.push({ row, dest });
-    else if (dest === m) byDest.push({ row, dest });
+    if (modelKeysMatch(queryKeys, row.model)) byService.push({ row, dest });
+    else if (modelKeysMatch(queryKeys, dest)) byDest.push({ row, dest });
   }
   const cands = byService.length ? byService : byDest;
 
@@ -280,7 +343,7 @@ export function previewCost({
     };
   }
 
-  const priceEntry = prices[destModel];
+  const priceEntry = resolvePriceEntryForDest(destModel, prices);
   if (!priceEntry) {
     return {
       ...base,

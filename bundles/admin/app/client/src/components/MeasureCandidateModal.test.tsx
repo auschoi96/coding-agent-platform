@@ -2181,4 +2181,165 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
 
     mountedUnknown.unmount();
   });
+
+  it('BUG-1: passes raw live pricing model (no fake databricks/ prefix) and selected suite real task count to cost-preview, and never fabricates tasks=3 for unknown suites', async () => {
+    const broker = await mountRealBrokerFetch({
+      costPreviewUsd: 2.5,
+      suitesList: [
+        {
+          suiteName: 'calibrated',
+          suitePath: 'suites/calibrated.yaml',
+          group: 'general',
+          isActiveDefault: true,
+          isEditable: false,
+          tasks: [],
+          unprovenTasks: [],
+          profile: null,
+        },
+        {
+          suiteName: 'own-work',
+          suitePath: 'envs/prod/suites/own-work.yaml',
+          group: 'general',
+          isActiveDefault: false,
+          isEditable: true,
+          tasks: [
+            'tasks/custom/t1',
+            'tasks/custom/t2',
+            'tasks/custom/t3',
+            'tasks/custom/t4',
+            'tasks/custom/t5',
+            'tasks/custom/t6',
+            'tasks/custom/t7',
+          ],
+          unprovenTasks: [],
+          profile: null,
+        },
+        {
+          suiteName: 'smoke',
+          suitePath: 'suites/smoke.yaml',
+          group: 'shipped',
+          isActiveDefault: false,
+          isEditable: false,
+          tasks: [],
+          unprovenTasks: [],
+          profile: null,
+        },
+      ],
+    });
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'model',
+            name: 'coding_opus',
+            candidateValue: 'cap_cat.cap_gateway.coding_opus',
+            livePricingModel: 'system.ai.databricks-claude-opus-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 0,
+            declaredTasks: [],
+          }}
+          defaultSuite="suites/calibrated.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="101"
+          codexJobId={null}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    const initialCostUrls = broker.fetchedRequests
+      .filter((r) => r.url.startsWith('/api/cc/benchmarks/cost-preview'))
+      .map((r) => new URL(r.url, 'https://app.local'));
+    expect(initialCostUrls.length).toBeGreaterThanOrEqual(2);
+    // Must pass exact live UC destination model without prepending databricks/
+    const initialModels = initialCostUrls.map((u) => u.searchParams.get('model'));
+    expect(initialModels.includes('system.ai.databricks-claude-sonnet-5-5')).toBe(true);
+    expect(initialModels.includes('system.ai.databricks-claude-opus-5-5')).toBe(true);
+    expect(initialModels.every((m) => !(m ?? '').startsWith('databricks/'))).toBe(true);
+    // suites/calibrated.yaml has 10 tasks (never fabricated tasks=3)
+    expect(initialCostUrls.every((u) => u.searchParams.get('tasks') === '10')).toBe(true);
+
+    // Switch to 7-task custom suite -> cost-preview MUST re-fetch with tasks=7
+    const prevCount = broker.fetchedRequests.length;
+    const suiteSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Choose benchmark suite'
+    )[0];
+    expect(suiteSelect).toBeDefined();
+    await act(async () => {
+      changeInputValue(suiteSelect, 'envs/prod/suites/own-work.yaml');
+      await flushMicrotasks();
+    });
+    const ownWorkUrls = broker.fetchedRequests
+      .slice(prevCount)
+      .filter((r) => r.url.startsWith('/api/cc/benchmarks/cost-preview'))
+      .map((r) => new URL(r.url, 'https://app.local'));
+    expect(ownWorkUrls.length).toBeGreaterThanOrEqual(2);
+    expect(ownWorkUrls.every((u) => u.searchParams.get('tasks') === '7')).toBe(true);
+    expect(ownWorkUrls.every((u) => u.searchParams.get('suite') === 'envs/prod/suites/own-work.yaml')).toBe(true);
+
+    // Switch to suites/smoke.yaml -> cost-preview MUST re-fetch with tasks=1
+    const prevCount2 = broker.fetchedRequests.length;
+    await act(async () => {
+      changeInputValue(suiteSelect, 'suites/smoke.yaml');
+      await flushMicrotasks();
+    });
+    const smokeUrls = broker.fetchedRequests
+      .slice(prevCount2)
+      .filter((r) => r.url.startsWith('/api/cc/benchmarks/cost-preview'))
+      .map((r) => new URL(r.url, 'https://app.local'));
+    expect(smokeUrls.length).toBeGreaterThanOrEqual(2);
+    expect(smokeUrls.every((u) => u.searchParams.get('tasks') === '1')).toBe(true);
+
+    mounted.unmount();
+
+    // Unknown suite with no entry in /api/cc/benchmarks/suites -> MUST NOT fabricate tasks=3; shows unknown
+    const prevCount3 = broker.fetchedRequests.length;
+    const mountedUnknownSuite = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'model',
+            name: 'coding_opus',
+            candidateValue: 'cap_cat.cap_gateway.coding_opus',
+            livePricingModel: 'system.ai.databricks-claude-opus-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 0,
+            declaredTasks: [],
+          }}
+          defaultSuite="envs/prod/suites/unlisted-unknown.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="101"
+          codexJobId={null}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    const unknownCostCalls = broker.fetchedRequests
+      .slice(prevCount3)
+      .filter((r) => r.url.startsWith('/api/cc/benchmarks/cost-preview'))
+      .map((r) => new URL(r.url, 'https://app.local'));
+    expect(unknownCostCalls.length).toBeGreaterThanOrEqual(2);
+    // Queries 1-trial basis only (never fabricated tasks=3) and keeps total cost "unknown"
+    expect(unknownCostCalls.every((u) => u.searchParams.get('tasks') === '1')).toBe(true);
+    expect(unknownCostCalls.every((u) => u.searchParams.get('attempts') === '1')).toBe(true);
+    expect(dom.container.textContent).toContain('unknown (suite task count unavailable');
+    expect(dom.container.textContent).toContain('unknown total ($0.25/trial; suite task count unavailable)');
+
+    mountedUnknownSuite.unmount();
+  });
 });
