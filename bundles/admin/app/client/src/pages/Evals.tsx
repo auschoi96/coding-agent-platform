@@ -57,6 +57,7 @@ import { formatFallbackCardNotice } from '../../../shared/fallback-card';
 import { formatInvalidAttemptsNotice } from '../../../shared/invalid-attempts';
 import { getSuppressedReplayEffectFigureText, shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import {
+  BaselineIncompleteBadge,
   IntegrityReviewIncompleteBadge,
   IntegrityReviewIncompleteCallout,
   ReviewProvenancePill,
@@ -855,6 +856,7 @@ export function EvalsPage() {
                 <ExternalLink href={reviewQueuesHref}>Review queues</ExternalLink>
               </span>
             )}
+            <BaselineIncompleteBadge cardIncompleteKinds={r.card_incomplete_kinds} rung={v.rung} />
             <McpReplayIncompleteBadge
               cardMcpReplay={r.card_mcp_replay}
               cardIncompleteKinds={r.card_incomplete_kinds}
@@ -1130,6 +1132,10 @@ export function EvalsPage() {
                       </Badge>
                     )}
                     <IntegrityReviewIncompleteBadge
+                      cardIncompleteKinds={latest.card_incomplete_kinds}
+                      rung={latestVerdict.rung}
+                    />
+                    <BaselineIncompleteBadge
                       cardIncompleteKinds={latest.card_incomplete_kinds}
                       rung={latestVerdict.rung}
                     />

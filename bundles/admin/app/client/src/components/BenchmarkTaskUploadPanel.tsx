@@ -37,9 +37,13 @@ import { ExternalLink, Failed, Loading, Nothing, Panel, RunningNote, StatusBadge
 import { formatDiffValue, safeRelativeChangeUrl } from '@/lib/assistant';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
 import {
+  ACTIVE_PROOF_STATES,
   buildWorkTypeOptions,
   dedupeStagedEntriesForDisplay,
+  describeProofRunStatus,
+  MAX_PROOF_POLL_RETRIES,
   mergeStagedEntries,
+  parseStrictMargin,
   type StagedTaskEntry,
 } from '@/lib/staged-tasks';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
@@ -57,7 +61,6 @@ import {
   type UploadedProofRunsResponse,
 } from '../../../shared/benchmark-types';
 
-const ACTIVE_PROOF_STATES = new Set(['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING']);
 const MAX_BATCH_IMPORT_TASKS = 25;
 const MAX_MARGIN_RATIONALE_CHARS = 300;
 
@@ -174,6 +177,8 @@ export function BenchmarkTaskUploadPanel() {
   const [proveBusyKey, setProveBusyKey] = useState<string | null>(null);
   const [proveError, setProveError] = useState<string | null>(null);
   const [proveRun, setProveRun] = useState<ActiveProofRun | null>(null);
+  const [proofPollTick, setProofPollTick] = useState(0);
+  const [proofPollFailures, setProofPollFailures] = useState(0);
   const [sessionProofsByStagingId, setSessionProofsByStagingId] = useState<Record<string, ActiveProofRun>>({});
   const [recentProofRuns, setRecentProofRuns] = useState<UploadedProofRunSummary[]>([]);
   const [proofRunsLoading, setProofRunsLoading] = useState(false);
@@ -262,13 +267,20 @@ export function BenchmarkTaskUploadPanel() {
 
   useEffect(() => {
     if (!proveRun || !ACTIVE_PROOF_STATES.has(proveRun.state)) return;
+    if (proofPollFailures >= MAX_PROOF_POLL_RETRIES) return;
     let cancelled = false;
     const timer = setTimeout(() => {
       void (async () => {
         try {
           const r = await fetch(`/api/cc/benchmarks/runs/${proveRun.runId}`);
           const raw = (await r.json().catch(() => null)) as BenchmarkRunStatusResponse | null;
-          if (cancelled || !r.ok || !raw) return;
+          if (cancelled) return;
+          if (!r.ok || !raw) {
+            setProofPollFailures((prev) => prev + 1);
+            setProofPollTick((prev) => prev + 1);
+            return;
+          }
+          setProofPollFailures(0);
           const done = !ACTIVE_PROOF_STATES.has(raw.state);
           const updatedRun: ActiveProofRun = {
             ...proveRun,
@@ -286,9 +298,13 @@ export function BenchmarkTaskUploadPanel() {
           if (done) {
             void loadSuites();
             void loadProofRuns();
+          } else {
+            setProofPollTick((prev) => prev + 1);
           }
         } catch {
-          // Keep last known status; user can Refresh suites manually.
+          if (cancelled) return;
+          setProofPollFailures((prev) => prev + 1);
+          setProofPollTick((prev) => prev + 1);
         }
       })();
     }, 3000);
@@ -296,7 +312,7 @@ export function BenchmarkTaskUploadPanel() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [proveRun, loadSuites, loadProofRuns]);
+  }, [proveRun, proofPollTick, proofPollFailures, loadSuites, loadProofRuns]);
 
   const activeEnvSuiteName = useMemo(
     () => (suitesRes ? suiteNameFromEnvPath(suitesRes.activeEvalSuite) : null),
@@ -331,6 +347,8 @@ export function BenchmarkTaskUploadPanel() {
     }
     return null;
   }, [trimmedMarginRationale]);
+
+  const parsedMargin = useMemo(() => parseStrictMargin(margin), [margin]);
 
   const resolvePassingProofForEntry = useCallback(
     (sid: string): { proofId: string; startedAt: number } | null => {
@@ -395,6 +413,8 @@ export function BenchmarkTaskUploadPanel() {
   }, [trimmedManualProofId, proofIdError, activeSessionProof, matchedServerProof]);
 
   const hasValidProof = Boolean(effectiveProofId) && !proofIdError;
+  const singleMarginError = destinationMode !== 'standalone' && hasValidProof ? parsedMargin.error : null;
+  const singleMarginRationaleError = destinationMode !== 'standalone' && hasValidProof ? marginRationaleError : null;
 
   const allStagedEntries = useMemo(() => mergeStagedEntries(recentStaged, volumeStaged), [recentStaged, volumeStaged]);
 
@@ -417,6 +437,10 @@ export function BenchmarkTaskUploadPanel() {
     const selectedSet = new Set(selectedBatchIds);
     return provenStagedEntries.filter((d) => selectedSet.has(d.entry.staged.stagingId)).map((d) => d.entry);
   }, [provenStagedEntries, selectedBatchIds]);
+  const batchMarginError =
+    destinationMode !== 'standalone' && selectedBatchEntries.length >= 2 ? parsedMargin.error : null;
+  const canEditMarginRationale =
+    destinationMode !== 'standalone' && (hasValidProof || selectedBatchEntries.length >= 2);
 
   const generalSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'general'), [suitesRes]);
   const targetedSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'targeted'), [suitesRes]);
@@ -512,6 +536,7 @@ export function BenchmarkTaskUploadPanel() {
 
   const handlePreviewUploadDraft = async () => {
     if (!staged) return;
+    if (effectiveSuiteName && hasValidProof && parsedMargin.value === null) return;
     const splitCsv = (raw: string) =>
       raw
         .split(',')
@@ -529,8 +554,8 @@ export function BenchmarkTaskUploadPanel() {
         ? {
             suiteName: effectiveSuiteName,
             workType: workType.trim() || 'general',
-            ...(hasValidProof ? { margin: Number(margin) || 0.1 } : {}),
-            ...(trimmedMarginRationale ? { marginRationale: trimmedMarginRationale } : {}),
+            ...(hasValidProof && parsedMargin.value !== null ? { margin: parsedMargin.value } : {}),
+            ...(hasValidProof && trimmedMarginRationale ? { marginRationale: trimmedMarginRationale } : {}),
           }
         : {}),
       coversSkills: splitCsv(coversSkills),
@@ -542,6 +567,7 @@ export function BenchmarkTaskUploadPanel() {
 
   const handlePreviewBatchDraft = async () => {
     if (selectedBatchEntries.length < 2) return;
+    if (effectiveSuiteName && parsedMargin.value === null) return;
     const splitCsv = (raw: string) =>
       raw
         .split(',')
@@ -565,8 +591,8 @@ export function BenchmarkTaskUploadPanel() {
           ? {
               suiteName: effectiveSuiteName,
               workType: rowWorkType,
-              ...(proofId ? { margin: Number(margin) || 0.1 } : {}),
-              ...(trimmedMarginRationale ? { marginRationale: trimmedMarginRationale } : {}),
+              ...(proofId && parsedMargin.value !== null ? { margin: parsedMargin.value } : {}),
+              ...(proofId && trimmedMarginRationale ? { marginRationale: trimmedMarginRationale } : {}),
             }
           : {}),
         coversSkills: sharedCoversSkills,
@@ -647,6 +673,8 @@ export function BenchmarkTaskUploadPanel() {
         summary: null,
         error: null,
       };
+      setProofPollFailures(0);
+      setProofPollTick(0);
       setProveRun(startedRun);
       if ('stagingId' in payload && payload.stagingId) {
         const sid = payload.stagingId;
@@ -968,7 +996,8 @@ export function BenchmarkTaskUploadPanel() {
                         disabled={
                           previewBusy ||
                           selectedBatchEntries.length < 2 ||
-                          Boolean(marginRationaleError) ||
+                          Boolean(batchMarginError) ||
+                          (destinationMode !== 'standalone' && Boolean(marginRationaleError)) ||
                           (destinationMode === 'targeted' && !targetedSuiteName.trim())
                         }
                         onClick={() => void handlePreviewBatchDraft()}
@@ -1323,7 +1352,7 @@ export function BenchmarkTaskUploadPanel() {
                       aria-describedby={!hasValidProof ? 'byob-margin-unproven-hint' : undefined}
                       className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8 disabled:opacity-60 disabled:cursor-not-allowed"
                     />
-                    {!hasValidProof && (
+                    {!hasValidProof ? (
                       <p
                         id="byob-margin-unproven-hint"
                         data-testid="byob-margin-unproven-hint"
@@ -1332,7 +1361,11 @@ export function BenchmarkTaskUploadPanel() {
                         Unproven tasks join a suite as non-gating diagnostics; prove the task to set a gating margin. Or
                         paste a passing Proof ID under Advanced below.
                       </p>
-                    )}
+                    ) : singleMarginError ? (
+                      <p data-testid="byob-margin-error" className="text-[11px] text-destructive leading-snug">
+                        {singleMarginError}
+                      </p>
+                    ) : null}
                   </div>
                   <div className="space-y-1">
                     <label htmlFor="byob-note" className="text-xs font-medium text-foreground">
@@ -1443,11 +1476,11 @@ export function BenchmarkTaskUploadPanel() {
                         maxLength={MAX_MARGIN_RATIONALE_CHARS}
                         value={marginRationale}
                         onChange={(e) => setMarginRationale(e.target.value)}
-                        disabled={destinationMode === 'standalone'}
+                        disabled={!canEditMarginRationale}
                         placeholder="Why this regression tolerance fits this suite"
-                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8 disabled:opacity-60"
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1 text-xs h-8 disabled:opacity-60 disabled:cursor-not-allowed"
                       />
-                      {marginRationaleError && (
+                      {canEditMarginRationale && marginRationaleError && (
                         <p data-testid="byob-margin-rationale-error" className="text-[11px] text-destructive">
                           {marginRationaleError}
                         </p>
@@ -1554,7 +1587,8 @@ export function BenchmarkTaskUploadPanel() {
                       !taskSlug.trim() ||
                       (destinationMode === 'targeted' && !targetedSuiteName.trim()) ||
                       Boolean(proofIdError) ||
-                      Boolean(marginRationaleError)
+                      Boolean(singleMarginError) ||
+                      Boolean(singleMarginRationaleError)
                     }
                     onClick={() => void handlePreviewUploadDraft()}
                   >
@@ -1566,18 +1600,49 @@ export function BenchmarkTaskUploadPanel() {
 
             {uploadDialogOpen && renderRecentProofRuns(true)}
             {uploadDialogOpen && proveError && <Failed title="Prove refused" error={proveError} />}
-            {uploadDialogOpen && proveRun && (
-              <div
-                data-testid="prove-uploaded-dialog-status"
-                className="rounded-lg border border-border bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
-              >
-                <div className="font-medium text-foreground">
-                  Started proof run <code className="font-mono">{proveRun.runId}</code> ({proveRun.proofId}) via{' '}
-                  <code>cap-benchmark-generate</code> (<code>mode=prove_uploaded</code>)
-                </div>
-                {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
-              </div>
-            )}
+            {uploadDialogOpen &&
+              proveRun &&
+              (() => {
+                const status = describeProofRunStatus(proveRun);
+                return (
+                  <div
+                    data-testid="prove-uploaded-dialog-status"
+                    className="rounded-lg border border-border bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-medium text-foreground">
+                        Started proof run <code className="font-mono">{proveRun.runId}</code> ({proveRun.proofId}) via{' '}
+                        <code>cap-benchmark-generate</code> (<code>mode=prove_uploaded</code>)
+                      </div>
+                      <StatusBadge tone={status.tone} busy={status.busy}>
+                        {status.label}
+                      </StatusBadge>
+                    </div>
+                    {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
+                    {status.busy && (
+                      <RunningNote heading="Proving uploaded task..." data-testid="proof-dialog-running-note">
+                        This proof job is running in the background. Status updates here automatically while open.
+                      </RunningNote>
+                    )}
+                    {status.detail && (
+                      <div
+                        data-testid="proof-dialog-summary-detail"
+                        className={status.tone === 'bad' ? 'text-destructive' : 'text-muted-foreground'}
+                      >
+                        {status.detail}
+                      </div>
+                    )}
+                    {proofPollFailures > 0 && (
+                      <div data-testid="proof-dialog-poll-warning" className="text-warning-foreground">
+                        {proofPollFailures >= MAX_PROOF_POLL_RETRIES
+                          ? 'Could not refresh proof status after repeated errors; click Refresh or open the Databricks Job run.'
+                          : 'Temporary status refresh error (retrying…)'}
+                      </div>
+                    )}
+                    {proveRun.error && <div className="text-destructive">{proveRun.error}</div>}
+                  </div>
+                );
+              })()}
             {uploadDialogOpen && renderProposalStatus()}
           </div>
         </DialogContent>
@@ -1660,51 +1725,55 @@ export function BenchmarkTaskUploadPanel() {
           {!uploadDialogOpen && renderProposalStatus()}
           {!uploadDialogOpen && renderRecentProofRuns(false)}
           {proveError && <Failed title="Prove refused" error={proveError} />}
-          {proveRun && (
-            <div
-              data-testid="prove-uploaded-status"
-              className="rounded-lg border border-border bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-medium text-foreground">
-                  Uploaded task proof: <code className="font-mono">{proveRun.taskSlug}</code>{' '}
-                  <span className="font-mono text-muted-foreground">({proveRun.proofId})</span>
-                </div>
-                <StatusBadge
-                  tone={
-                    proveRun.summary?.proofPassed
-                      ? 'good'
-                      : proveRun.error || (proveRun.result && proveRun.result !== 'SUCCESS')
-                        ? 'bad'
-                        : ACTIVE_PROOF_STATES.has(proveRun.state)
-                          ? 'info'
-                          : 'neutral'
-                  }
-                  busy={!proveRun.error && ACTIVE_PROOF_STATES.has(proveRun.state)}
+          {proveRun &&
+            (() => {
+              const status = describeProofRunStatus(proveRun);
+              return (
+                <div
+                  data-testid="prove-uploaded-status"
+                  className="rounded-lg border border-border bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
                 >
-                  {proveRun.summary?.proofPassed
-                    ? 'Proof passed'
-                    : proveRun.result
-                      ? `${proveRun.state} (${proveRun.result})`
-                      : proveRun.state}
-                </StatusBadge>
-              </div>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
-                <span>
-                  Job <code>cap-benchmark-generate</code> (<code>mode=prove_uploaded</code>), run{' '}
-                  <code className="font-mono text-foreground">{proveRun.runId}</code>
-                </span>
-                {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
-              </div>
-              {!proveRun.error && ACTIVE_PROOF_STATES.has(proveRun.state) && (
-                <RunningNote heading="Proving uploaded task..." data-testid="proof-run-running-note">
-                  This proof job is running in the background. You can leave this page; the status updates here while
-                  open.
-                </RunningNote>
-              )}
-              {proveRun.error && <div className="text-destructive">{proveRun.error}</div>}
-            </div>
-          )}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-medium text-foreground">
+                      Uploaded task proof: <code className="font-mono">{proveRun.taskSlug}</code>{' '}
+                      <span className="font-mono text-muted-foreground">({proveRun.proofId})</span>
+                    </div>
+                    <StatusBadge tone={status.tone} busy={status.busy}>
+                      {status.label}
+                    </StatusBadge>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+                    <span>
+                      Job <code>cap-benchmark-generate</code> (<code>mode=prove_uploaded</code>), run{' '}
+                      <code className="font-mono text-foreground">{proveRun.runId}</code>
+                    </span>
+                    {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
+                  </div>
+                  {status.busy && (
+                    <RunningNote heading="Proving uploaded task..." data-testid="proof-run-running-note">
+                      This proof job is running in the background. You can leave this page; the status updates here
+                      while open.
+                    </RunningNote>
+                  )}
+                  {status.detail && (
+                    <div
+                      data-testid="proof-run-summary-detail"
+                      className={status.tone === 'bad' ? 'text-destructive' : 'text-muted-foreground'}
+                    >
+                      {status.detail}
+                    </div>
+                  )}
+                  {proofPollFailures > 0 && (
+                    <div data-testid="proof-run-poll-warning" className="text-warning-foreground">
+                      {proofPollFailures >= MAX_PROOF_POLL_RETRIES
+                        ? 'Could not refresh proof status after repeated errors; click Refresh or open the Databricks Job run.'
+                        : 'Temporary status refresh error (retrying…)'}
+                    </div>
+                  )}
+                  {proveRun.error && <div className="text-destructive">{proveRun.error}</div>}
+                </div>
+              );
+            })()}
           {suitesLoading ? (
             <Loading rows={3} />
           ) : suitesError ? (
