@@ -366,6 +366,8 @@ declare module "@databricks/appkit-ui/react" {
           /** job-<Job run ID>, as in harbor_trials. */
           run_id: string;
           /** @sqlType STRING */
+          mlflow_run_id: string;
+          /** @sqlType STRING */
           harness: string;
           /** @sqlType STRING */
           model: string;

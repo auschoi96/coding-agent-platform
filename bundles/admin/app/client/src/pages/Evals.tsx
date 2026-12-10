@@ -89,7 +89,9 @@ import {
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import { cn } from '@/lib/utils';
 import {
+  evalMlflowRunPath,
   evalReviewQueuesPath,
+  MLFLOW_RUN_LINK_LABEL,
   parseReviewProvenance,
   resolveEvalExperimentId,
   resolveIntegrityReviewIncomplete,
@@ -394,7 +396,8 @@ export function EvalsPage() {
   const pilotTaskRates = useSwrAnalyticsQuery('eval_pilot_task_rates', params, { autoStart: hasAnyShakedownRun });
   const kit = useKit();
   const bundlesRes = useJson<BundleView[]>('/api/cc/bundles');
-  const reviewQueuesPath = evalReviewQueuesPath(resolveEvalExperimentId(bundlesRes.data));
+  const evalExperimentId = resolveEvalExperimentId(bundlesRes.data);
+  const reviewQueuesPath = evalReviewQueuesPath(evalExperimentId);
   const reviewQueuesHref = reviewQueuesPath ? workspaceLink(kit, reviewQueuesPath) : undefined;
   const partsRes = useJson<PartsOverviewResponse>('/api/cc/parts');
   const reviewSummaryRes = useJson<ReviewSummaryResponse>('/api/cc/review/summary');
@@ -731,6 +734,8 @@ export function EvalsPage() {
     const currentMetricsByName = new Map(
       (armMeta?.currentRunId ? (metricsByRun.get(armMeta.currentRunId) ?? []) : []).map((m) => [m.metric_name, m])
     );
+    const mlflowRunPath = evalMlflowRunPath(evalExperimentId, r.mlflow_run_id);
+    const mlflowRunHref = mlflowRunPath ? workspaceLink(kit, mlflowRunPath) : undefined;
     return (
       <TableRow key={r.run_id} className={cn(isGrouped ? 'bg-muted/25' : undefined, 'hover:bg-muted/35')}>
         <TableCell title={utc(r.gated_at)} className={cn(isGrouped ? 'border-l-2 border-l-primary pl-6' : 'pl-4')}>
@@ -749,7 +754,14 @@ export function EvalsPage() {
               {r.run_id}
             </button>
           </div>
-          <div className="text-xs text-muted-foreground">{ago(r.gated_at)}</div>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+            <span>{ago(r.gated_at)}</span>
+            {mlflowRunHref && (
+              <span data-testid={`eval-row-mlflow-link-${r.run_id}`} title={MLFLOW_RUN_LINK_LABEL}>
+                <ExternalLink href={mlflowRunHref}>MLflow run</ExternalLink>
+              </span>
+            )}
+          </div>
         </TableCell>
         <TableCell className="text-xs">
           <div>{r.harness}</div>
@@ -977,6 +989,10 @@ export function EvalsPage() {
           measurementGroup={selectedRunGroup}
           reviewStatus={reviewStatus}
           reviewQueuesHref={reviewQueuesHref}
+          mlflowRunHref={(() => {
+            const p = evalMlflowRunPath(evalExperimentId, selectedRunRow.mlflow_run_id);
+            return p ? workspaceLink(kit, p) : undefined;
+          })()}
           integrityFlags={selectedRunIntegrityFlags}
           latency={latencyByRun.get(selectedRunRow.run_id) ?? null}
           metrics={metricsByRun.get(selectedRunRow.run_id) ?? []}

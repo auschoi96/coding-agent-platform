@@ -87,6 +87,18 @@ export function evalReviewQueuesPath(experimentId: string | null | undefined): s
   return trimmed ? `/ml/experiments/${trimmed}` : null;
 }
 
+export const MLFLOW_RUN_LINK_LABEL = 'MLflow run (gate report under Artifacts → gate/)';
+
+export function evalMlflowRunPath(
+  experimentId: string | null | undefined,
+  mlflowRunId: string | null | undefined
+): string | null {
+  const exp = typeof experimentId === 'string' ? experimentId.trim() : '';
+  const run = typeof mlflowRunId === 'string' ? mlflowRunId.trim() : '';
+  if (!exp || !run) return null;
+  return `/ml/experiments/${encodeURIComponent(exp)}/runs/${encodeURIComponent(run)}`;
+}
+
 export const INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE = 'Only integrity reviewers can see this list.';
 
 export interface IntegrityRunFlagRow {

@@ -10,7 +10,9 @@ import {
   EXPIRED_INTEGRITY_REVIEW_CALLOUT_TITLE,
   EXPIRED_INTEGRITY_REVIEW_SUBTITLE,
   INTEGRITY_FLAGS_REVIEWER_ONLY_MESSAGE,
+  MLFLOW_RUN_LINK_LABEL,
   UNREADABLE_REVIEW_PROVENANCE_TEXT,
+  evalMlflowRunPath,
   evalReviewQueuesPath,
   formatIntegrityFlagRules,
   isIntegrityFlagAnswered,
@@ -115,6 +117,22 @@ describe('wp38-display (WP3.8-lite live display helpers)', () => {
     expect(evalReviewQueuesPath(' 9001 ')).toBe('/ml/experiments/9001');
     expect(evalReviewQueuesPath('')).toBeNull();
     expect(evalReviewQueuesPath(undefined)).toBeNull();
+
+    expect(MLFLOW_RUN_LINK_LABEL).toBe('MLflow run (gate report under Artifacts → gate/)');
+    expect(evalMlflowRunPath('9001', 'mlflow-run-abc123def456')).toBe(
+      '/ml/experiments/9001/runs/mlflow-run-abc123def456'
+    );
+    expect(evalMlflowRunPath(' 9001 ', ' abc123 ')).toBe('/ml/experiments/9001/runs/abc123');
+    // Safely URL-encodes experiment and run IDs so special characters cannot break path segments.
+    expect(evalMlflowRunPath('exp/1?x=2#h', 'run 1/2?y=3#frag')).toBe(
+      '/ml/experiments/exp%2F1%3Fx%3D2%23h/runs/run%201%2F2%3Fy%3D3%23frag'
+    );
+    // Hides link cleanly when either ID is missing or blank.
+    expect(evalMlflowRunPath('9001', null)).toBeNull();
+    expect(evalMlflowRunPath('9001', undefined)).toBeNull();
+    expect(evalMlflowRunPath('9001', '   ')).toBeNull();
+    expect(evalMlflowRunPath(null, 'mlflow-run-abc123def456')).toBeNull();
+    expect(evalMlflowRunPath('', 'mlflow-run-abc123def456')).toBeNull();
   });
 
   it('parses SQL JSON_ARRAY boolean answered cells and degrades permission-denied / non-reviewer flag queries cleanly', () => {

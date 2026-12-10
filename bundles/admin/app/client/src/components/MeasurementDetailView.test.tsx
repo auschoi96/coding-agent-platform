@@ -826,4 +826,41 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(normalHtml).not.toContain('data-testid="pilot-task-readout"');
     expect(normalHtml).toContain('data-testid="measurement-detail-propose"');
   });
+
+  it('renders labeled MLflow run link when mlflowRunHref is provided and hides it when absent', () => {
+    const withLink = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({ mlflow_run_id: 'mlflow-run-abc123def456' })}
+          mlflowRunHref="https://example.databricks.com/ml/experiments/9001/runs/mlflow-run-abc123def456"
+          promotable
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(withLink).toContain('data-testid="measurement-detail-mlflow-link"');
+    expect(withLink).toContain('MLflow run (gate report under Artifacts → gate/)');
+    expect(withLink).toContain(
+      'href="https://example.databricks.com/ml/experiments/9001/runs/mlflow-run-abc123def456"'
+    );
+
+    const withoutLink = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={makeRow({ mlflow_run_id: null })}
+          mlflowRunHref={null}
+          promotable
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    expect(withoutLink).not.toContain('data-testid="measurement-detail-mlflow-link"');
+    expect(withoutLink).not.toContain('MLflow run (gate report under Artifacts → gate/)');
+  });
 });

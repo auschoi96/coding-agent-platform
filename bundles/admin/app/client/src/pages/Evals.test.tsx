@@ -1562,4 +1562,174 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(html).toContain('Open session benchmark builder');
     expect(html).toContain('href="/evals?view=benchmarks&amp;tab=create"');
   });
+
+  it('per-run MLflow links: renders distinct arm links for multi-arm comparisons, hides when mlflow_run_id or experiment id is missing, encodes special IDs, and links from Measurement Detail', () => {
+    queryState.set('integrity_summary', okState([{ trials_scanned: 10, hack: 0, suspicious: 0, no_trajectory: 0 }]));
+    queryState.set(
+      'quality_summary',
+      okState([{ trials: 5, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
+    );
+    queryState.set('eval_arm_latency', okState([]));
+    queryState.set('eval_run_metrics', okState([]));
+    queryState.set('eval_runs', okState([]));
+    queryState.set('session_failure_clusters', okState([]));
+
+    const multiArmRows = [
+      {
+        run_id: 'job-9001-cand-a',
+        mlflow_run_id: 'run-aaa111',
+        harness: 'claude-code',
+        model: 'test_cat.cap_gateway.coding_opus',
+        variant: 'cand-a',
+        suite: 'suites/calibrated.yaml',
+        trigger: 'one_time',
+        verdict: 'no_detectable_change',
+        reasons: [],
+        mde: 0.1,
+        pass_at_1: 0.85,
+        baseline_pass_at_1: 0.8,
+        delta: 0.05,
+        ci_low: -0.04,
+        ci_high: 0.14,
+        tasks: 10,
+        valid_trials: 40,
+        excluded_trials: 0,
+        est_list_cost_per_success: 1.2,
+        gated_at: '2026-12-10T05:00:00Z',
+        card_verdict: 'safe',
+        card_better: 'false',
+        card_costs_more: 'false',
+        card_margin: '0.10',
+        card_comparison: 'job-9001',
+        card_arm: 'cand-a',
+      },
+      {
+        run_id: 'job-9001-cand-b',
+        mlflow_run_id: 'run/bbb?x=1#2',
+        harness: 'claude-code',
+        model: 'test_cat.cap_gateway.coding_sonnet',
+        variant: 'cand-b',
+        suite: 'suites/calibrated.yaml',
+        trigger: 'one_time',
+        verdict: 'no_detectable_change',
+        reasons: [],
+        mde: 0.1,
+        pass_at_1: 0.82,
+        baseline_pass_at_1: 0.8,
+        delta: 0.02,
+        ci_low: -0.06,
+        ci_high: 0.1,
+        tasks: 10,
+        valid_trials: 40,
+        excluded_trials: 0,
+        est_list_cost_per_success: 0.8,
+        gated_at: '2026-12-10T04:55:00Z',
+        card_verdict: 'safe',
+        card_better: 'false',
+        card_costs_more: 'false',
+        card_margin: '0.10',
+        card_comparison: 'job-9001',
+        card_arm: 'cand-b',
+      },
+      {
+        run_id: 'job-9001',
+        mlflow_run_id: 'run-cur000',
+        harness: 'claude-code',
+        model: 'test_cat.cap_gateway.coding_default',
+        variant: null,
+        suite: 'suites/calibrated.yaml',
+        trigger: 'one_time',
+        verdict: 'no_baseline',
+        reasons: [],
+        mde: null,
+        pass_at_1: 0.8,
+        baseline_pass_at_1: null,
+        delta: null,
+        ci_low: null,
+        ci_high: null,
+        tasks: 10,
+        valid_trials: 40,
+        excluded_trials: 0,
+        est_list_cost_per_success: 0.7,
+        gated_at: '2026-12-10T04:50:00Z',
+        card_verdict: 'no_baseline',
+        card_better: 'false',
+        card_costs_more: 'false',
+        card_margin: 'none',
+        card_comparison: 'job-9001',
+        card_arm: 'current',
+      },
+      {
+        run_id: 'job-no-mlflow',
+        mlflow_run_id: null,
+        harness: 'claude-code',
+        model: 'test_cat.cap_gateway.coding_default',
+        variant: null,
+        suite: 'suites/calibrated.yaml',
+        trigger: 'periodic',
+        verdict: 'no_detectable_change',
+        reasons: [],
+        mde: 0.1,
+        pass_at_1: 0.8,
+        baseline_pass_at_1: 0.8,
+        delta: 0,
+        ci_low: -0.05,
+        ci_high: 0.05,
+        tasks: 10,
+        valid_trials: 40,
+        excluded_trials: 0,
+        est_list_cost_per_success: 0.7,
+        gated_at: '2026-12-10T04:00:00Z',
+        card_verdict: 'safe',
+        card_better: 'false',
+        card_costs_more: 'false',
+        card_margin: '0.10',
+      },
+    ];
+    queryState.set('gate_results', okState(multiArmRows));
+    jsonState.set('/api/cc/bundles', [{ ids: { 'experiments.cap_evals': '9001' } }]);
+
+    const tableHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    // Each arm of the multi-arm comparison renders its own distinct MLflow run link.
+    expect(tableHtml).toContain('data-testid="eval-row-mlflow-link-job-9001-cand-a"');
+    expect(tableHtml).toContain('href="https://example.databricks.com/ml/experiments/9001/runs/run-aaa111"');
+    expect(tableHtml).toContain('data-testid="eval-row-mlflow-link-job-9001-cand-b"');
+    expect(tableHtml).toContain('href="https://example.databricks.com/ml/experiments/9001/runs/run%2Fbbb%3Fx%3D1%232"');
+    expect(tableHtml).toContain('data-testid="eval-row-mlflow-link-job-9001"');
+    expect(tableHtml).toContain('href="https://example.databricks.com/ml/experiments/9001/runs/run-cur000"');
+    // Row with null mlflow_run_id hides the MLflow run link completely.
+    expect(tableHtml).not.toContain('data-testid="eval-row-mlflow-link-job-no-mlflow"');
+
+    // Measurement Detail for a specific arm shows the labeled MLflow run link (gate report under Artifacts -> gate/).
+    const detailHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-9001-cand-a']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(detailHtml).toContain('data-testid="measurement-detail-mlflow-link"');
+    expect(detailHtml).toContain('MLflow run (gate report under Artifacts → gate/)');
+    expect(detailHtml).toContain('href="https://example.databricks.com/ml/experiments/9001/runs/run-aaa111"');
+
+    // Measurement Detail for a row with null mlflow_run_id hides the link.
+    const detailNoIdHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-no-mlflow']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(detailNoIdHtml).not.toContain('data-testid="measurement-detail-mlflow-link"');
+
+    // When experiments.cap_evals is missing from /api/cc/bundles, all MLflow run links are hidden.
+    jsonState.set('/api/cc/bundles', [{ ids: {} }]);
+    const noExpHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(noExpHtml).not.toContain('eval-row-mlflow-link-');
+    jsonState.delete('/api/cc/bundles');
+  });
 });

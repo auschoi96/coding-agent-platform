@@ -1795,4 +1795,17 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     }
     expect(analyticsDts).toMatch(/integrity_run_flags:\s*\{[\s\S]*?parameters:\s*\{[\s\S]*?run_id:\s*SQLStringMarker/);
   });
+
+  it('pins gate_results.obo.sql mlflow_run_id projection and analytics.d.ts parity for per-run MLflow links', () => {
+    const rawSql = fs.readFileSync(path.join(QUERIES_DIR, 'gate_results.obo.sql'), 'utf8');
+    const sql = stripSqlComments(rawSql);
+    expect(sql).toMatch(/\bSELECT\s+run_id,\s*mlflow_run_id,/i);
+    expect(schemas.get('cap_evals.harbor_gate_results')?.has('mlflow_run_id')).toBe(true);
+    expect(validatePageSqlAgainstTerraform(rawSql, schemas)).toEqual([]);
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/gate_results:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch, 'Missing gate_results in analytics.d.ts').not.toBeNull();
+    expect(blockMatch![1]).toMatch(/\bmlflow_run_id:\s*string;/);
+  });
 });

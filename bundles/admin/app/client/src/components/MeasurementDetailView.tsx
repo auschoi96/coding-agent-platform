@@ -3,7 +3,7 @@ import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, Award, FlaskConical } from 'lucide-react';
 import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { KitStat, KitStatStrip } from '@/components/kit';
-import { StatusBadge } from '@/components/ui';
+import { ExternalLink, StatusBadge } from '@/components/ui';
 import { McpReplayIncompleteBadge, McpReplayPanel } from '@/components/McpReplayPanel';
 import {
   BaselineIncompleteBadge,
@@ -13,7 +13,11 @@ import {
   IntegrityRunFlagsPanel,
   ReviewProvenancePill,
 } from '@/components/Wp38AuditPanels';
-import { resolveIntegrityReviewIncomplete, type IntegrityRunFlagsState } from '@/lib/wp38-display';
+import {
+  MLFLOW_RUN_LINK_LABEL,
+  resolveIntegrityReviewIncomplete,
+  type IntegrityRunFlagsState,
+} from '@/lib/wp38-display';
 import {
   ago,
   costPerPass,
@@ -53,6 +57,7 @@ import {
 
 export interface MeasurementDetailRow {
   run_id: string;
+  mlflow_run_id?: string | null;
   harness: string | null;
   model: string | null;
   variant: string | null;
@@ -97,6 +102,7 @@ export interface MeasurementDetailViewProps {
   measurementGroup?: MeasurementGroupSummary | null;
   reviewStatus?: ReviewSummaryResponse | null;
   reviewQueuesHref?: string | null;
+  mlflowRunHref?: string | null;
   integrityFlags?: IntegrityRunFlagsState | null;
   latency?: { p50_sec: number | null; p95_sec: number | null; trial_count: number } | null;
   metrics?: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
@@ -363,6 +369,7 @@ export function MeasurementDetailView({
   measurementGroup = null,
   reviewStatus = null,
   reviewQueuesHref = null,
+  mlflowRunHref = null,
   integrityFlags = null,
   latency,
   metrics = [],
@@ -451,6 +458,11 @@ export function MeasurementDetailView({
             <span>
               Run <span className="font-mono text-foreground">{row.run_id}</span>
             </span>
+            {mlflowRunHref && (
+              <span data-testid="measurement-detail-mlflow-link">
+                <ExternalLink href={mlflowRunHref}>{MLFLOW_RUN_LINK_LABEL}</ExternalLink>
+              </span>
+            )}
             {row.gated_at && <span title={utc(row.gated_at)}>Gated {ago(row.gated_at)}</span>}
           </div>
         </div>
