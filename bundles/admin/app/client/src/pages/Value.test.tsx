@@ -523,6 +523,7 @@ describe('ValuePage', () => {
     expect(SWR_ALLOWED_QUERY_KEYS.has('harness_session_reporting_7d')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('eval_run_metrics')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('service_usage_daily_7d')).toBe(true);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('change_markers_daily')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has('cc_actions_status')).toBe(true);
     expect(SWR_ALLOWED_QUERY_KEYS.has(`${'custom'}_metrics`)).toBe(false);
 
@@ -3568,5 +3569,66 @@ describe('ValuePage', () => {
     expect(html).toContain('data-testid="home-stat-gateway-success"');
     // Zero <table> elements anywhere on Home (/)
     expect(html).not.toMatch(/<table\b/i);
+  });
+
+  it('wires Home spend chart change markers from change_markers_daily (not last-10 value_change_effects) with exact 2/5/5/9 counts', () => {
+    queryState.set('value_table_presence', ok([{ table_name: 'ci_runs_change_id' }]));
+    queryState.set(
+      'service_usage_daily_7d',
+      ok(
+        ['2026-12-03', '2026-12-04', '2026-12-05', '2026-12-06', '2026-12-07', '2026-12-08', '2026-12-09'].map(
+          (event_date) => ({
+            event_date,
+            service_name: 'cat.cap_gateway.svc_a',
+            requests: '100',
+            throttled: '0',
+            denied: '0',
+            server_errors: '0',
+            list_cost: '15.00',
+            unpriced_rows: '0',
+            currency_code: 'USD',
+          })
+        )
+      )
+    );
+    // Simulate value_change_effects LIMIT 10 truncation (5 on incomplete Dec 10 + only 5 of 9 on Dec 9, 0 on Dec 6..8).
+    queryState.set(
+      'value_change_effects',
+      ok([
+        ...Array.from({ length: 5 }, (_, i) => ({
+          recorded_at: `2026-12-10T0${i + 1}:00:00Z`,
+          workflow: 'cap-deploy',
+          run_id: `dec10-${i}`,
+        })),
+        ...Array.from({ length: 5 }, (_, i) => ({
+          recorded_at: `2026-12-09T1${i}:00:00Z`,
+          workflow: 'cap-deploy',
+          run_id: `dec09-${i}`,
+        })),
+      ])
+    );
+    // Dedicated daily marker counts (JSON_ARRAY strings coerced via query-coercion).
+    queryState.set(
+      'change_markers_daily',
+      ok([
+        { event_date: '2026-12-06', change_count: '2' },
+        { event_date: '2026-12-07', change_count: '5' },
+        { event_date: '2026-12-08', change_count: '5' },
+        { event_date: '2026-12-09', change_count: '9' },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('data-testid="home-change-marker-2026-12-06" title="2 changes applied on Dec 6"');
+    expect(html).toContain('data-testid="home-change-marker-2026-12-07" title="5 changes applied on Dec 7"');
+    expect(html).toContain('data-testid="home-change-marker-2026-12-08" title="5 changes applied on Dec 8"');
+    expect(html).toContain('data-testid="home-change-marker-2026-12-09" title="9 changes applied on Dec 9"');
+    expect(html).not.toContain('title="5 changes applied on Dec 9"');
+    expect(html).not.toContain('data-testid="home-change-marker-2026-12-10"');
   });
 });

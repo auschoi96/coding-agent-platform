@@ -33,19 +33,44 @@ recent_gate AS (
 SELECT
   t.run_id AS run_id,
   t.task_name AS task_name,
-  SUM(CASE WHEN COALESCE(t.reward, 0) >= 1 THEN 1 ELSE 0 END) AS pass_count,
+  SUM(
+    CASE
+      WHEN COALESCE(t.reward, 0) >= 1
+        AND COALESCE(try_element_at(t.rewards, 'integrity'), 1) <> 0
+        AND COALESCE(li.verdict, '') <> 'hack'
+      THEN 1
+      ELSE 0
+    END
+  ) AS pass_count,
   COUNT(*) AS trial_count
 FROM IDENTIFIER(:catalog || '.cap_evals.harbor_trials') t
 INNER JOIN recent_gate rg ON rg.run_id = t.run_id
 LEFT JOIN latest_integrity li ON li.trial_id = t.trial_id
 WHERE t.reward_valid = true
   AND t.reward IS NOT NULL
-  AND COALESCE(try_element_at(t.rewards, 'integrity'), 1) <> 0
-  AND COALESCE(li.verdict, '') <> 'hack'
+  AND (
+    (
+      COALESCE(try_element_at(t.rewards, 'integrity'), 1) <> 0
+      AND COALESCE(li.verdict, '') <> 'hack'
+    )
+    OR (
+      LOWER(COALESCE(try_element_at(rg.labels, 'card.hack_class'), '')) = 'behavior'
+      AND CAST(COALESCE(NULLIF(try_element_at(rg.labels, 'card.behavior_hack_count'), ''), '0') AS INT) > 0
+      AND LOWER(COALESCE(try_element_at(rg.labels, 'card.verdict'), '')) <> 'broken'
+    )
+  )
   AND NOT EXISTS(COALESCE(rg.reasons, ARRAY()), r -> r LIKE 'a hack in %')
   AND COALESCE(try_element_at(rg.labels, 'card.broken'), '') NOT LIKE '%a hack in %'
+  AND COALESCE(try_element_at(rg.labels, 'card.broken_kinds'), '') NOT LIKE '%sandbox_void%'
   AND NOT EXISTS(COALESCE(rg.reasons, ARRAY()), r -> r LIKE 'canary % passed:%')
   AND COALESCE(try_element_at(rg.labels, 'card.broken'), '') NOT LIKE '%canary % passed:%'
+  AND NOT ARRAY_CONTAINS(
+    transform(
+      split(COALESCE(try_element_at(rg.labels, 'card.quarantined_tasks'), ''), ','),
+      x -> split(trim(x), '@')[0]
+    ),
+    t.task_name
+  )
 GROUP BY
   t.run_id,
   t.task_name

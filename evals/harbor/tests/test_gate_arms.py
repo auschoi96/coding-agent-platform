@@ -534,10 +534,14 @@ def test_pick_judges_current_by_validity_not_historical_baseline():
     cur_one = report("job-1", "big", {"t0": (3, 3)}, rung="incomplete", verdict="no_baseline", cost=3.0, current=True)
     p = gate.pick([cur_one, report("job-1-small", "small", WEAK, rung="safe", cost=1.0)], margin=0.10, seed=1)
     assert p["arm"] is None and "comparison needs 2" in p["why"]
-    # 6. current with no_baseline and a hack trial blocks the pick.
-    cur_hack = report("job-1", "big", GOOD, rung="incomplete", verdict="no_baseline", hacks=1, cost=3.0, current=True)
+    # 6a. v3: current with no_baseline and an isolated <=5% behaviour hack (1/50 = 2%) stays eligible for picking.
+    cur_iso_hack = report("job-1", "big", GOOD, rung="incomplete", verdict="no_baseline", hacks=1, cost=3.0, current=True)
+    p = gate.pick([cur_iso_hack, report("job-1-small", "small", WEAK, rung="safe", cost=1.0)], margin=0.10, seed=1)
+    assert p["arm"] == "job-1-small"
+    # 6b. v3: current with no_baseline and systematic >5% behaviour hacks (3/50 = 6%) blocks the pick.
+    cur_hack = report("job-1", "big", GOOD, rung="incomplete", verdict="no_baseline", hacks=3, cost=3.0, current=True)
     p = gate.pick([cur_hack, report("job-1-small", "small", WEAK, rung="safe", cost=1.0)], margin=0.10, seed=1)
-    assert p["arm"] is None and "current has a hack in 1 trial" in p["why"]
+    assert p["arm"] is None and "current has a hack in 3 trials" in p["why"]
     # 7. current with no_baseline and a harness-failure rung blocks the pick.
     cur_crash = report("job-1", "big", GOOD, rung="incomplete", verdict="no_baseline",
                        crashed="the harness failed in 3 of 10 trials: boom", cost=3.0, current=True)

@@ -1425,12 +1425,13 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });
 
-  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.10 §1c + cost & layer-2 provenance (52 card.* keys, zero bare reads)', () => {
-    // Canonical 52-key list: design-E8.md v3.10 §1c (44 keys) + 5 cost provenance + 3 layer-2 labels. The only
-    // non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
+  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.10 §1c + cost, layer-2 & Spec 1 quarantine (56 card.* keys, zero bare reads)', () => {
+    // Canonical 56-key list: design-E8.md v3.10 §1c (44 keys) + 5 cost provenance + 3 layer-2 labels + 4 Spec 1 quarantine labels.
+    // The only non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
     const DESIGN_E8_V32_CARD_LABEL_KEYS = [
       'card.arm',
       'card.baseline',
+      'card.behavior_hack_count',
       'card.better',
       'card.broken',
       'card.broken_kinds',
@@ -1447,6 +1448,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.false_block_rate',
       'card.guard_catch_15pt',
       'card.guard_false_alarm_rate',
+      'card.hack_class',
       'card.incomplete_kinds',
       'card.informative_tasks',
       'card.known_answer',
@@ -1462,6 +1464,8 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.pre_registered_claim',
       'card.price_list_version',
       'card.process',
+      'card.quarantined_task_count',
+      'card.quarantined_tasks',
       'card.review_provenance',
       'card.sample_draws',
       'card.sample_seed',
@@ -1484,7 +1488,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     ] as const;
 
     const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(52);
+    expect(allowedKeys.size).toBe(56);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)
@@ -1494,7 +1498,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const bareReads: string[] = [];
     const unknownCardKeys: string[] = [];
 
-    const allowedMetricResultLabelKeys = new Set(['arm', 'comparison']);
+    const allowedMetricResultLabelKeys = new Set(['arm', 'comparison', 'hack_exclusion_note']);
     const badMetricResultLabels: string[] = [];
 
     const scanSqlLabels = (file: string, rawSql: string) => {
@@ -1636,22 +1640,58 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     }
   });
 
-  it('pins Step 4 service_usage_daily_7d.obo.sql: daily aggregates over gateway_daily + gateway_cost_daily only, zero PII, analytics.d.ts parity', () => {
-    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'service_usage_daily_7d.obo.sql'), 'utf8'));
-    expect(sql).toMatch(/cap_obs\.gateway_daily/i);
-    expect(sql).toMatch(/cap_obs\.gateway_cost_daily/i);
-    expect(sql).not.toMatch(/cap_obs\.app_actions_v1/i);
-    expect(sql).not.toMatch(/\brequester\b/i);
-    expect(sql).toMatch(/GROUP\s+BY\s+event_date,\s*service_name/i);
+  it('pins usage rollup contract: refresh SQL populates both Delta rollup tables from gateway views, switched .obo.sql queries read ONLY the rollup tables (zero view references), zero PII, analytics.d.ts parity', () => {
+    const telemetrySrcDir = path.resolve(QUERIES_DIR, '../../../../telemetry/src');
+    const refreshDailySql = stripSqlComments(
+      fs.readFileSync(path.join(telemetrySrcDir, 'refresh_service_usage_daily_7d.sql'), 'utf8')
+    );
+    const refresh7dSql = stripSqlComments(
+      fs.readFileSync(path.join(telemetrySrcDir, 'refresh_service_usage_7d.sql'), 'utf8')
+    );
+    const dailyOboSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'service_usage_daily_7d.obo.sql'), 'utf8')
+    );
+    const usage7dOboSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'service_usage_7d.obo.sql'), 'utf8'));
+
+    // Refresh SQL populates kit-owned rollup tables via atomic INSERT OVERWRITE from the views
+    expect(refreshDailySql).toMatch(/INSERT\s+OVERWRITE\s+TABLE[\s\S]*?cap_obs\.service_usage_daily_7d_rollup/i);
+    expect(refreshDailySql).toMatch(/cap_obs\.gateway_daily/i);
+    expect(refreshDailySql).toMatch(/cap_obs\.gateway_cost_daily/i);
+    expect(refreshDailySql).not.toMatch(/cap_obs\.app_actions_v1/i);
+    expect(refreshDailySql).not.toMatch(/\brequester\b/i);
+    expect(refreshDailySql).toMatch(/GROUP\s+BY\s+event_date,\s*service_name/i);
     // M17 S1: strictly 7 completed UTC days (excludes today's partial UTC day) in both CTEs.
-    expect(sql).toMatch(/event_date\s*>=\s*current_date\(\)\s*-\s*7[\s\S]*?event_date\s*<\s*current_date\(\)/i);
-    expect(sql).toMatch(/usage_date\s*>=\s*current_date\(\)\s*-\s*7[\s\S]*?usage_date\s*<\s*current_date\(\)/i);
+    expect(refreshDailySql).toMatch(
+      /event_date\s*>=\s*current_date\(\)\s*-\s*7[\s\S]*?event_date\s*<\s*current_date\(\)/i
+    );
+    expect(refreshDailySql).toMatch(
+      /usage_date\s*>=\s*current_date\(\)\s*-\s*7[\s\S]*?usage_date\s*<\s*current_date\(\)/i
+    );
     // M17 S2: emit per-bucket unpriced cost-row count so partial pricing never reads as complete or $0.
-    expect(sql).toMatch(/count_if\s*\(\s*list_cost\s+IS\s+NULL\s*\)\s+AS\s+unpriced_rows/i);
+    expect(refreshDailySql).toMatch(/count_if\s*\(\s*list_cost\s+IS\s+NULL\s*\)\s+AS\s+unpriced_rows/i);
+    expect(refreshDailySql).toMatch(/current_timestamp\(\)\s+AS\s+refreshed_at/i);
+
+    expect(refresh7dSql).toMatch(/INSERT\s+OVERWRITE\s+TABLE[\s\S]*?cap_obs\.service_usage_7d_rollup/i);
+    expect(refresh7dSql).toMatch(/cap_obs\.gateway_daily/i);
+    expect(refresh7dSql).toMatch(/cap_obs\.gateway_cost_daily/i);
+    expect(refresh7dSql).toMatch(/current_timestamp\(\)\s+AS\s+refreshed_at/i);
+
+    // Switched .obo.sql queries MUST read ONLY the precomputed Delta rollup tables (zero view references!)
+    expect(dailyOboSql).toMatch(/cap_obs\.service_usage_daily_7d_rollup/i);
+    expect(dailyOboSql).not.toMatch(/gateway_daily|gateway_cost_daily/i);
+    expect(dailyOboSql).not.toMatch(/cap_obs\.app_actions_v1/i);
+    expect(dailyOboSql).not.toMatch(/\brequester\b/i);
+    expect(dailyOboSql).toMatch(/refreshed_at/i);
+
+    expect(usage7dOboSql).toMatch(/cap_obs\.service_usage_7d_rollup/i);
+    expect(usage7dOboSql).not.toMatch(/gateway_daily|gateway_cost_daily/i);
+    expect(usage7dOboSql).not.toMatch(/cap_obs\.app_actions_v1/i);
+    expect(usage7dOboSql).toMatch(/refreshed_at/i);
+
     const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
-    const blockMatch = /service_usage_daily_7d:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/.exec(analyticsDts);
-    expect(blockMatch).not.toBeNull();
-    const block = blockMatch![1];
+    const dailyBlockMatch = /service_usage_daily_7d:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/.exec(analyticsDts);
+    expect(dailyBlockMatch).not.toBeNull();
+    const dailyBlock = dailyBlockMatch![1];
     for (const col of [
       'event_date',
       'service_name',
@@ -1662,9 +1702,14 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'list_cost',
       'unpriced_rows',
       'currency_code',
+      'refreshed_at',
     ]) {
-      expect(block).toMatch(new RegExp(`\\b${col}:`));
+      expect(dailyBlock).toMatch(new RegExp(`\\b${col}:`));
     }
+
+    const usage7dBlockMatch = /service_usage_7d:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/.exec(analyticsDts);
+    expect(usage7dBlockMatch).not.toBeNull();
+    expect(usage7dBlockMatch![1]).toMatch(/\brefreshed_at:/);
   });
 
   it('M17 12:22Z guard: review adapter SQL columns on cap_evals.faithfulness_review match producer-verified MLflow eval dataset columns from value_*.obo.sql and evals/harbor/cap_harbor', () => {
@@ -1808,6 +1853,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'answered',
       'dataset_record_id',
       'hack_rules',
+      'last_update_time',
       'queue_id',
       'queued_at',
       'rules_version',
@@ -1968,5 +2014,131 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(trMatch![1]).toMatch(/\btask_name:\s*string;/);
     expect(trMatch![1]).toMatch(/\bpass_count:\s*number;/);
     expect(trMatch![1]).toMatch(/\btrial_count:\s*number;/);
+  });
+
+  it('pins change_markers_daily.obo.sql: same cap_obs.ci_runs filters as value_change_effects, 7 completed UTC days, NO LIMIT, zero PII, analytics.d.ts parity', () => {
+    const collapseWs = (s: string) => s.replace(/\s+/g, ' ').trim();
+    const raw = fs.readFileSync(path.join(QUERIES_DIR, 'change_markers_daily.obo.sql'), 'utf8');
+    const sql = stripSqlComments(raw);
+
+    expect(validatePageSqlAgainstTerraform(raw, schemas)).toEqual([]);
+    expect(raw).not.toMatch(/\b(prompt|transcript|user_email|exception_message|reply)\b/i);
+    // Must never truncate: new applies must not push older day markers off the Home spend chart.
+    expect(sql).not.toMatch(/\bLIMIT\b/i);
+    // Must not depend on ci_runs.change_id so markers work across pre-change_id upgrades too.
+    expect(sql).not.toMatch(/\bchange_id\b/i);
+    expect(sql).toContain("IDENTIFIER(:catalog || '.cap_obs.ci_runs')");
+
+    const { ctes } = parseTopLevelCtes(sql, schemas);
+    const deploysCte = ctes.get('deploys')?.bodyRaw ?? '';
+    expect(deploysCte).toMatch(/\bworkflow\s*<>\s*'cap-deploy-plan'/i);
+    expect(deploysCte).toMatch(/\bevent\s*<>\s*'pull_request'/i);
+    expect(deploysCte).not.toMatch(/\bWHERE\b[\s\S]*?\bconclusion\s*=\s*'success'/i);
+    const groupMatch = deploysCte.match(/\bGROUP\s+BY\s+([\s\S]*?)\s+HAVING\b/i);
+    expect(groupMatch).not.toBeNull();
+    expect(collapseWs(groupMatch![1])).toBe('workflow, run_id');
+    const havingMatch = deploysCte.match(/\bHAVING\s+([\s\S]*)$/i);
+    expect(havingMatch).not.toBeNull();
+    expect(collapseWs(havingMatch![1])).toBe("count_if(conclusion <> 'success') = 0");
+
+    // Same filters as value_change_effects.obo.sql (which keeps LIMIT 10 for the effects table).
+    const effectsSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_change_effects.obo.sql'), 'utf8')
+    );
+    const { ctes: effectsCtes } = parseTopLevelCtes(effectsSql, schemas);
+    const effectsDeploys = effectsCtes.get('deploys')?.bodyRaw ?? '';
+    expect(effectsDeploys).toMatch(/\bLIMIT\s+10\b/i);
+    expect(effectsDeploys).toMatch(/\bworkflow\s*<>\s*'cap-deploy-plan'/i);
+    expect(effectsDeploys).toMatch(/\bevent\s*<>\s*'pull_request'/i);
+    expect(effectsDeploys).toMatch(/\bHAVING\s+count_if\s*\(\s*conclusion\s*<>\s*'success'\s*\)\s*=\s*0\b/i);
+
+    // Outer query matches service_usage_daily_7d's exact 7 completed UTC days window.
+    expect(sql).toMatch(/event_date\s*>=\s*current_date\(\)\s*-\s*7[\s\S]*?event_date\s*<\s*current_date\(\)/i);
+    expect(sql).toMatch(/\bGROUP\s+BY\s+event_date\b/i);
+    expect(sql).toMatch(/\bORDER\s+BY\s+event_date\s+ASC\b/i);
+
+    const { columns, hasWildcard } = extractSelectOutputColumns(raw, schemas);
+    expect(hasWildcard).toBe(false);
+    expect([...columns].sort()).toEqual(['change_count', 'event_date']);
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/change_markers_daily:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch, 'Missing change_markers_daily in analytics.d.ts').not.toBeNull();
+    expect(blockMatch![1]).toMatch(/\bevent_date:\s*string;/);
+    expect(blockMatch![1]).toMatch(/\bchange_count:\s*number;/);
+  });
+
+  it('pins Spec 1 Quarantine Head 3 SQL readers (4 card labels, integrity_verdict_v2 coalesce, hack_exclusion_note, task_quarantine, and zero integrity_review ACL in non-reviewer queries)', () => {
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+
+    // 1. gate_results.obo.sql projects the 4 new Spec 1 card labels + analytics.d.ts declares them.
+    const gateSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'gate_results.obo.sql'), 'utf8'));
+    const gateBlock = analyticsDts.match(/gate_results:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(gateBlock).not.toBeNull();
+    for (const [labelKey, alias] of [
+      ['card.hack_class', 'card_hack_class'],
+      ['card.behavior_hack_count', 'card_behavior_hack_count'],
+      ['card.quarantined_tasks', 'card_quarantined_tasks'],
+      ['card.quarantined_task_count', 'card_quarantined_task_count'],
+    ] as const) {
+      expect(gateSql).toContain(`try_element_at(labels, '${labelKey}') AS ${alias}`);
+      expect(gateBlock![1]).toMatch(new RegExp(`\\b${alias}:\\s*string\\s*\\|\\s*null;`));
+    }
+
+    // 2. integrity_run_flags.obo.sql coalesces integrity_verdict_v2 over legacy integrity_verdict.
+    const flagsSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'integrity_run_flags.obo.sql'), 'utf8'));
+    expect(flagsSql).toMatch(
+      /coalesce\s*\(\s*get_json_object\s*\(\s*expectations\s*,\s*'\$\.integrity_verdict_v2\.value'\s*\)\s*,\s*get_json_object\s*\(\s*expectations\s*,\s*'\$\.integrity_verdict\.value'\s*\)\s*\)\s+AS\s+answer/i
+    );
+
+    // 3. eval_gate_metric_cis.obo.sql projects hack_exclusion_note + analytics.d.ts declares it.
+    const metricCisSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'eval_gate_metric_cis.obo.sql'), 'utf8')
+    );
+    expect(metricCisSql).toContain("try_element_at(m.labels, 'hack_exclusion_note') AS hack_exclusion_note");
+    const metricCiBlock = analyticsDts.match(/eval_gate_metric_cis:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(metricCiBlock).not.toBeNull();
+    expect(metricCiBlock![1]).toMatch(/\bhack_exclusion_note:\s*string\s*\|\s*null;/);
+
+    // 4. task_quarantine.obo.sql reads cap_evals.harbor_task_quarantine + harbor_trials with zero integrity_review ACL and zero email PII.
+    const quarantineSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'task_quarantine.obo.sql'), 'utf8'));
+    expect(quarantineSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_task_quarantine')");
+    expect(quarantineSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_trials')");
+    expect(quarantineSql).not.toMatch(/integrity_review/i);
+    for (const col of ['task_name', 'task_checksum', 'recorded_at', 'source_run_id', 'answered_by', 'proof_status']) {
+      expect(quarantineSql).toMatch(new RegExp(`\\b${col}\\b`, 'i'));
+    }
+    const tfEvalResults = fs.readFileSync(
+      path.resolve(QUERIES_DIR, '../../../../../infra/terraform/workspace/eval_results.tf'),
+      'utf8'
+    );
+    expect(tfEvalResults).toContain('harbor_task_quarantine');
+    for (const tfCol of ['task_name', 'task_checksum', 'event_type', 'recorded_at', 'source_run_id', 'answered_by']) {
+      expect(tfEvalResults).toContain(tfCol);
+    }
+    const qBlock = analyticsDts.match(/task_quarantine:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(qBlock).not.toBeNull();
+    expect(qBlock![1]).toMatch(/\bproof_status:\s*string;/);
+
+    // 5. Three per-task/metric readers never touch integrity_review, exclude sandbox_void and card.quarantined_tasks,
+    //    and count isolated <= 5% candidate hack_behavior trials as failed in pass rates while keeping metric.* exclusions.
+    for (const fname of ['eval_run_task_rates.obo.sql', 'eval_pilot_task_rates.obo.sql', 'eval_run_metrics.obo.sql']) {
+      const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, fname), 'utf8'));
+      expect(sql, `${fname} must NOT require integrity_review SELECT`).not.toMatch(/integrity_review/i);
+      expect(sql, `${fname} must exclude sandbox_void runs`).toContain('sandbox_void');
+      expect(sql, `${fname} must exclude card.quarantined_tasks`).toContain("'card.quarantined_tasks'");
+    }
+    const runTaskRatesSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_task_rates.obo.sql'), 'utf8')
+    );
+    expect(runTaskRatesSql).toContain("'card.behavior_hack_count'");
+    expect(runTaskRatesSql).toMatch(/COALESCE\s*\(\s*li\.verdict\s*,\s*''\s*\)\s*<>\s*'hack'\s+THEN\s+1\s+ELSE\s+0/i);
+    const pilotTaskRatesSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'eval_pilot_task_rates.obo.sql'), 'utf8')
+    );
+    expect(pilotTaskRatesSql).toContain("'card.behavior_hack_count'");
+    expect(pilotTaskRatesSql).toMatch(/COALESCE\s*\(\s*li\.verdict\s*,\s*''\s*\)\s*<>\s*'hack'\s+THEN\s+1\s+ELSE\s+0/i);
+    const runMetricsSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(runMetricsSql).toMatch(/COALESCE\s*\(\s*li\.verdict\s*,\s*''\s*\)\s*<>\s*'hack'/i);
   });
 });

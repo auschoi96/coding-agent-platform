@@ -53,7 +53,6 @@ import { shouldToggleAssistantShortcut } from '@/lib/assistant';
 import { useKit } from '@/lib/kit';
 import {
   buildPreservedRedirectTarget,
-  CHANGES_HUB_TABS,
   EVALS_HUB_TABS,
   isNavItemActive,
   OLD_ROUTE_REDIRECTS,
@@ -65,10 +64,8 @@ import {
 } from '@/lib/navigation';
 import { useWarehouseWarmup } from '@/lib/warmup';
 import { BenchmarksPage } from './pages/Benchmarks';
-import { ChangesPage } from './pages/Changes';
 import { ChangeSetPage } from './pages/ChangeSet';
 import { ChangeSetsPage } from './pages/ChangeSets';
-import { DeploymentsPage } from './pages/Deployments';
 import { EvalsPage } from './pages/Evals';
 import { FleetPage } from './pages/Fleet';
 import { OverviewPage } from './pages/Overview';
@@ -107,18 +104,9 @@ function EvalsHub() {
 }
 
 function ChangesHub() {
-  const [searchParams] = useSearchParams();
-  const activeView = resolveHubView(searchParams, CHANGES_HUB_TABS, 'history');
   return (
     <div data-testid="hub-changes">
-      <HubTabs tabs={CHANGES_HUB_TABS} activeView={activeView} ariaLabel="Changes views" />
-      {activeView === 'change-sets' ? (
-        <ChangeSetsPage />
-      ) : activeView === 'deployments' ? (
-        <DeploymentsPage />
-      ) : (
-        <ChangesPage />
-      )}
+      <ChangeSetsPage />
     </div>
   );
 }
@@ -305,7 +293,7 @@ function Layout() {
             </div>
           </header>
 
-          <div className="flex-1 w-full max-w-[1160px] mx-auto px-4 py-6 md:px-8">
+          <div className="flex-1 min-w-0 w-full max-w-[1160px] mx-auto px-4 py-6 md:px-8">
             <Outlet />
           </div>
 

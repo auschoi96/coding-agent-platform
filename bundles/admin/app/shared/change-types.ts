@@ -38,7 +38,10 @@ export interface ChangeSummary extends ChangeRef {
   nextAction?: string | null;
   author?: string | null;
   updatedAt?: string | null;
+  draftedAt?: string | null;
   verdictId?: string | null;
+  files?: string[];
+  planFlags?: string[];
 }
 
 export interface ApprovalView {
@@ -107,6 +110,7 @@ export interface ChangeList {
   changes: ChangeSummary[];
   problem: string | null;
   problemNextAction?: string | null;
+  installedRelease?: string | null;
 }
 
 export interface RunResult extends RunView {

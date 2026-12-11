@@ -5,7 +5,6 @@ import {
   Alert,
   AlertDescription,
   AlertTitle,
-  Badge,
   Button,
   Dialog,
   DialogContent,
@@ -19,9 +18,6 @@ import {
   TableHead,
   TableHeader,
   TableRow,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
 } from '@databricks/appkit-ui/react';
 import {
   Award,
@@ -30,7 +26,6 @@ import {
   Compass,
   FileCheck2,
   FlaskConical,
-  HelpCircle,
   Lock,
   Plus,
   Rocket,
@@ -44,6 +39,7 @@ import { AllMeasurementsList, LatestStudyCard } from '@/components/EvalsStudyVie
 import { FailureClustersSection } from '@/components/FailureClustersSection';
 import { MeasureCandidateModal, type MeasureCandidateTarget } from '@/components/MeasureCandidateModal';
 import { MeasurementDetailView, type RejudgeUiState } from '@/components/MeasurementDetailView';
+import { resolveIntegrityFlagsQueryRunId } from '@/lib/measurement-p2';
 import { AppActionError, getRejudgeStatus, rejudgeEvalRun } from '@/lib/actions';
 import type { GateMetricCiRow } from '@/lib/metric-cis';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
@@ -66,13 +62,28 @@ import { isShakedownVariant } from '../../../shared/pilot-shakedown';
 import type { PartsOverviewResponse } from '../../../shared/parts-types';
 import type { ReviewSummaryResponse } from '../../../shared/review-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
-import type { ArmTelemetryRow, RunTaskRateRow } from '@/lib/measurement-r1';
-import { buildEvalStudies, filterEvalStudies, type EvalsListFilter } from '@/lib/evals-study';
+import {
+  formatModelDestinationDisplayName,
+  formatPlainArmName,
+  type ArmTelemetryRow,
+  type RunTaskRateRow,
+} from '@/lib/measurement-r1';
+import {
+  buildEvalStudies,
+  filterEvalStudies,
+  isSandboxVoidRow,
+  parseBehaviorHackCount,
+  parseQuarantinedTasksLabel,
+  type EvalsListFilter,
+} from '@/lib/evals-study';
 import { NO_PARAMS, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
 import {
   isClaudeCodeCandidateModelRow,
   resolveInstalledHarnessDefaultModel,
+  ucSkillFqnToFolder,
   type InstalledHarnessDefaults,
+  type PartMcpOption,
+  type PartSkillOption,
 } from '@/lib/measure-candidate';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import { cn } from '@/lib/utils';
@@ -88,7 +99,8 @@ import {
   type IntegrityRunFlagRow,
 } from '@/lib/wp38-display';
 import { isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
-import { ago, conclusionTone, count, gateVerdict, pct, runTiming, shortModel, utc, VERDICT_LEGEND } from '@/lib/format';
+import { ago, conclusionTone, count, gateVerdict, pct, runTiming, shortModel, utc } from '@/lib/format';
+import { parseDatabricksEvalRunId } from '../../../shared/action-types';
 
 type EvalsSection = 'measurements' | 'suites' | 'runs';
 
@@ -701,6 +713,43 @@ export function EvalsPage() {
   const targetEnv = parts?.target?.trim() || '';
   const workspaceUrl = parts?.workspaceUrl || '';
   const modelRows = useMemo(() => parts?.models?.rows ?? [], [parts]);
+  const modelDisplayByService = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of modelRows) {
+      const dest = m.pricingDestinationModel ?? m.repo.destinations[0] ?? null;
+      const pretty = formatModelDestinationDisplayName(dest);
+      if (pretty && m.shortName) map.set(m.shortName, pretty);
+    }
+    return map;
+  }, [modelRows]);
+  const knownSkills = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of parts?.skills?.rows ?? []) {
+      if (s.skillName) set.add(s.skillName.trim().toLowerCase());
+    }
+    return set;
+  }, [parts]);
+  const measureSkillOptions = useMemo<PartSkillOption[]>(
+    () =>
+      (parts?.skills?.rows ?? []).map((s) => ({
+        fqn: s.fqn,
+        skillName: s.skillName,
+        version: s.version,
+        folder: ucSkillFqnToFolder(s.fqn),
+        inConfig: s.inConfig,
+        inRepoOverlay: s.inRepoOverlay,
+      })),
+    [parts]
+  );
+  const measureMcpOptions = useMemo<PartMcpOption[]>(
+    () =>
+      (parts?.mcp?.rows ?? []).map((m) => ({
+        fqn: m.fqn,
+        shortName: m.shortName,
+        inConfig: m.status === 'live' || m.status === 'config_only',
+      })),
+    [parts]
+  );
   const publishedAgents = useMemo(
     () =>
       (parts?.harnesses?.enabledAgents ?? []).map((a) => ({
@@ -780,22 +829,53 @@ export function EvalsPage() {
     () => (selectedRunId ? ((gate.data ?? []).find((r) => r.run_id === selectedRunId) ?? null) : null),
     [gate.data, selectedRunId]
   );
+  const selectedParentStudy = useMemo(
+    () =>
+      selectedRunRow
+        ? (studies.find((s) =>
+            s.measurements.some((m) => m.arms.some((a) => a.row.run_id === selectedRunRow.run_id))
+          ) ?? null)
+        : null,
+    [studies, selectedRunRow]
+  );
+  const selectedParentMeasurement = useMemo(
+    () =>
+      selectedRunRow && selectedParentStudy
+        ? (selectedParentStudy.measurements.find((m) => m.arms.some((a) => a.row.run_id === selectedRunRow.run_id)) ??
+          null)
+        : null,
+    [selectedParentStudy, selectedRunRow]
+  );
+  const taskQuarantine = useSwrAnalyticsQuery('task_quarantine', params, {
+    autoStart: activeSection === 'suites',
+  });
   const selectedRunNeedsFlags = useMemo(() => {
     if (!selectedRunRow) return false;
-    const rung = gateVerdict(selectedRunRow).rung;
-    return (
-      resolveIntegrityReviewIncomplete(selectedRunRow.card_incomplete_kinds, rung) !== null ||
-      parseReviewProvenance(selectedRunRow.card_review_provenance) !== null
-    );
-  }, [selectedRunRow]);
+    const rowsToCheck =
+      selectedParentMeasurement && selectedParentMeasurement.arms.length > 0
+        ? selectedParentMeasurement.arms.map((a) => a.row)
+        : [selectedRunRow];
+    return rowsToCheck.some((r) => {
+      const rung = gateVerdict(r).rung;
+      return (
+        rung === 'broken' ||
+        resolveIntegrityReviewIncomplete(r.card_incomplete_kinds, rung) !== null ||
+        parseReviewProvenance(r.card_review_provenance) !== null ||
+        parseBehaviorHackCount(r.card_behavior_hack_count) > 0 ||
+        isSandboxVoidRow(r) ||
+        parseQuarantinedTasksLabel(r.card_quarantined_tasks).length > 0
+      );
+    });
+  }, [selectedParentMeasurement, selectedRunRow]);
   const detailReviewDataset = useSwrAnalyticsQuery('review_dataset', params, { autoStart: selectedRunNeedsFlags });
   const detailReviewDatasetCreated = (detailReviewDataset.data?.[0]?.present ?? 0) > 0;
+  const flagsQueryRunId = useMemo(() => resolveIntegrityFlagsQueryRunId(selectedRunRow), [selectedRunRow]);
   const detailFlagParams = useMemo(
-    () => ({ catalog: sql.string(kit.catalog), run_id: sql.string(selectedRunRow?.run_id ?? '') }),
-    [kit.catalog, selectedRunRow?.run_id]
+    () => ({ catalog: sql.string(kit.catalog), run_id: sql.string(flagsQueryRunId) }),
+    [kit.catalog, flagsQueryRunId]
   );
   const detailIntegrityFlagsQuery = useSwrAnalyticsQuery('integrity_run_flags', detailFlagParams, {
-    autoStart: selectedRunNeedsFlags && detailReviewDatasetCreated && Boolean(selectedRunRow?.run_id),
+    autoStart: selectedRunNeedsFlags && detailReviewDatasetCreated && Boolean(flagsQueryRunId),
   });
   const selectedRunIntegrityFlags = useMemo(
     () =>
@@ -920,22 +1000,7 @@ export function EvalsPage() {
   return (
     <div className="min-w-0 max-w-full space-y-5">
       <div data-tour="evals">
-        <PageHeader
-          title={PAGE_PLAIN_COPY.evals.title}
-          actions={
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Badge variant="outline" className="cursor-help gap-1.5 py-1 px-2.5 text-xs">
-                  <HelpCircle className="size-3.5" />
-                  Verdict legend
-                </Badge>
-              </TooltipTrigger>
-              <TooltipContent side="bottom" align="end" className="max-w-sm text-xs">
-                {VERDICT_LEGEND}
-              </TooltipContent>
-            </Tooltip>
-          }
-        />
+        <PageHeader title={PAGE_PLAIN_COPY.evals.title} />
       </div>
 
       {/* Kit §9.4 Underline tab bar (Lava active underline): Measurements | Suites | Runs + single navy "New measurement" button */}
@@ -981,12 +1046,8 @@ export function EvalsPage() {
       {/* ---- Measurement detail view (`results-view-r1.png` / `board-evals-measurement.png`) ---- */}
       {selectedRunRow &&
         (() => {
-          const parentStudy =
-            studies.find((s) =>
-              s.measurements.some((m) => m.arms.some((a) => a.row.run_id === selectedRunRow.run_id))
-            ) ?? null;
-          const parentMeasurement =
-            parentStudy?.measurements.find((m) => m.arms.some((a) => a.row.run_id === selectedRunRow.run_id)) ?? null;
+          const parentStudy = selectedParentStudy;
+          const parentMeasurement = selectedParentMeasurement;
           const referenceArm =
             parentMeasurement?.arms.find((a) => a.isReference && a.row.run_id !== selectedRunRow.run_id)?.row ?? null;
           const studyRunOptions =
@@ -994,9 +1055,12 @@ export function EvalsPage() {
               ? parentStudy.measurements.map((m) => {
                   const targetRunId = m.openRunId;
                   const targetRow = m.arms.find((a) => a.row.run_id === targetRunId)?.row ?? m.arms[0]?.row;
+                  const targetModelShort = shortModel(targetRow?.model);
                   return {
                     runId: targetRunId,
-                    label: shortModel(targetRow?.model),
+                    label:
+                      (targetModelShort !== '—' ? modelDisplayByService.get(targetModelShort) : undefined) ??
+                      targetModelShort,
                     active: m.arms.some((a) => a.row.run_id === selectedRunRow.run_id),
                   };
                 })
@@ -1011,6 +1075,11 @@ export function EvalsPage() {
                 const p = evalMlflowRunPath(evalExperimentId, selectedRunRow.mlflow_run_id);
                 return p ? workspaceLink(kit, p) : undefined;
               })()}
+              jobRunHref={(() => {
+                const jobId = parseDatabricksEvalRunId(selectedRunRow.run_id);
+                return jobId !== null ? workspaceLink(kit, `/jobs/runs/${jobId}`) : undefined;
+              })()}
+              onSelectArm={openRunDetail}
               integrityFlags={selectedRunIntegrityFlags}
               resolveIntegrityFlagHref={resolveIntegrityFlagHref}
               latency={latencyByRun.get(selectedRunRow.run_id) ?? null}
@@ -1022,15 +1091,27 @@ export function EvalsPage() {
               referenceRow={referenceArm}
               referenceLatency={referenceArm ? (latencyByRun.get(referenceArm.run_id) ?? null) : null}
               referenceMetrics={referenceArm ? (metricsByRun.get(referenceArm.run_id) ?? []) : []}
+              modelDisplayByService={modelDisplayByService}
+              knownSkills={knownSkills}
               measurementArms={
                 parentMeasurement
                   ? parentMeasurement.arms
                       .filter((a) => !a.descriptiveSuppressed)
                       .map((a) => ({
                         runId: a.row.run_id,
-                        label: a.armLabel,
+                        row: a.row,
+                        label: formatPlainArmName({
+                          model: a.row.model,
+                          variant: a.row.variant,
+                          cardArm: a.row.card_arm,
+                          modelDisplayByService,
+                          knownSkills,
+                          isReference: a.isReference,
+                        }),
                         isReference: a.isReference,
                         metrics: metricsByRun.get(a.row.run_id) ?? [],
+                        telemetry: latencyByRun.get(a.row.run_id) ?? null,
+                        taskRates: taskRatesByRun.get(a.row.run_id) ?? [],
                         descriptiveSuppressed: a.descriptiveSuppressed,
                         comparisonWithheld: a.isReference
                           ? a.comparisonWithheld && a.verdict.rung !== 'no_baseline'
@@ -1267,7 +1348,7 @@ export function EvalsPage() {
               Open session benchmark builder
             </Link>
           </div>
-          <BenchmarkTaskUploadPanel />
+          <BenchmarkTaskUploadPanel quarantinedTasks={taskQuarantine.data ?? []} />
         </div>
       )}
 
@@ -1429,6 +1510,8 @@ export function EvalsPage() {
         modelOptions={modelRows}
         enabledAgents={publishedAgents}
         installedHarnessDefaults={installedHarnessDefaults}
+        skillOptions={measureSkillOptions}
+        mcpOptions={measureMcpOptions}
       />
     </div>
   );

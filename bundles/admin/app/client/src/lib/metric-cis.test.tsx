@@ -28,6 +28,12 @@ vi.mock('@databricks/appkit-ui/react', () => {
     Button: passthrough('button'),
     Card: passthrough('div'),
     CardContent: passthrough('div'),
+    Table: passthrough('div'),
+    TableBody: passthrough('div'),
+    TableCell: passthrough('div'),
+    TableHead: passthrough('div'),
+    TableHeader: passthrough('div'),
+    TableRow: passthrough('div'),
     CardDescription: passthrough('div'),
     CardFooter: passthrough('div'),
     CardHeader: passthrough('div'),
@@ -400,20 +406,20 @@ describe('metric-cis (A3b per-metric paired 95% CIs SQL contract, formatting, an
       </MemoryRouter>
     );
 
-    expect(html).toContain('data-testid="measurement-detail-metric-cis"');
-    expect(html).toContain('metric.tm_score');
+    // Cut 1 & Cut 6: paired per-metric CIs render ONCE inside What else changed without `metric.` prefix (no duplicate chip block under Measurement details).
+    expect(html).toContain('data-testid="r1-what-else-changed"');
+    expect(html).toContain('data-testid="r1-measure-metric:tm_score"');
+    expect(html).toContain('>tm_score<');
+    expect(html).not.toContain('metric.tm_score');
     expect(html).toContain('Continuous');
-    expect(html).toContain('title="doesn&#x27;t gate the pass/fail reward"');
     expect(html).not.toContain('measured inside the task container, not tamper-proof');
-    expect(html).toContain('60.0% → 78.0%');
     expect(html).toContain('+18.0 pp [+6.0, +30.0 pp]');
-    expect(html).toContain('text-success');
     expect(html).toContain('n=8 tasks · k≥5 · 40 trials');
     expect(html).toContain('per metric, not adjusted for multiple metrics');
-    expect(html).toContain('metric.rmsd_angstrom');
+    expect(html).toContain('data-testid="r1-measure-metric:rmsd_angstrom"');
     expect(html).toContain('↓ lower is better');
     expect(html).toContain('Range [0, 20] Å — CI unsupported');
-    expect(html).toContain('metric.mystery_status');
+    expect(html).toContain('data-testid="r1-measure-metric:mystery_status"');
     expect(html).toContain('Unavailable (unrecognized CI status)');
 
     // Post-gate hack suppresses the metric CI even when the gate row itself wasn't re-gated yet
@@ -481,6 +487,7 @@ describe('metric-cis (A3b per-metric paired 95% CIs SQL contract, formatting, an
         />
       </MemoryRouter>
     );
-    expect(incompleteHtml).not.toContain('data-testid="measurement-detail-metric-cis"');
+    expect(incompleteHtml).not.toContain('+18.0 pp');
+    expect(incompleteHtml).not.toContain('r1-measure-metric:tm_score');
   });
 });

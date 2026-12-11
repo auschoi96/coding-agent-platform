@@ -2476,4 +2476,269 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
 
     mounted.unmount();
   });
+
+  it('Multi-part Measure: mixes model + skills (keeping current skills) + MCP servers, updates coverage union, applies "What changed what" preset with 3-part notice, sums costs, rejects identical arm, and launches through real broker', async () => {
+    const broker = await mountRealBrokerFetch({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      costPreviewUsd: 1.25,
+      modelDestinations: {
+        'cap_cat.cap_gateway.coding_default': ['models/claude-sonnet-5-5'],
+        'cap_cat.cap_gateway.coding_opus': ['models/claude-sonnet-5-5'],
+      },
+      suitesList: [
+        {
+          suitePath: 'suites/calibrated.yaml',
+          suiteName: 'calibrated',
+          group: 'shipped',
+          isActiveDefault: true,
+          isEditable: false,
+          tasks: Array.from({ length: 10 }, (_, i) => `tasks/shipped/t-${i + 1}`),
+          unprovenTasks: [],
+          hasContinuousMetrics: false,
+          profile: null,
+        },
+      ],
+    });
+
+    const toggleCheckbox = (el: DomLike, nextChecked: boolean): void => {
+      const onChange = reactPropsOf(el).onChange as ((e: unknown) => void) | undefined;
+      if (!onChange) throw new Error('Checkbox has no React onChange handler');
+      onChange({ target: { checked: nextChecked } });
+    };
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'model',
+            name: 'coding_opus',
+            candidateValue: 'cap_cat.cap_gateway.coding_opus',
+            livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 0,
+            declaredTasks: [],
+          }}
+          defaultSuite="suites/calibrated.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="200"
+          modelOptions={[
+            {
+              fqn: 'cap_cat.cap_gateway.coding_default',
+              shortName: 'coding_default',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_opus',
+              shortName: 'coding_opus',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+          ]}
+          installedHarnessDefaults={{
+            cap_harbor_regression: 'cap_cat.cap_gateway.coding_default',
+          }}
+          skillOptions={[
+            {
+              fqn: 'cap_cat.cap_skills_stable.baseline-lint-v1',
+              skillName: 'baseline-lint',
+              version: 'v1',
+              folder: 'skills/baseline-lint/v1',
+              inConfig: true,
+              inRepoOverlay: true,
+            },
+            {
+              fqn: 'cap_cat.cap_skills_beta.example-v2',
+              skillName: 'example',
+              version: 'v2',
+              folder: 'skills/example/v2',
+              inConfig: false,
+              inRepoOverlay: true,
+            },
+          ]}
+          mcpOptions={[
+            {
+              fqn: 'cap_cat.mcp_tools.uc_readonly',
+              shortName: 'uc_readonly',
+              inConfig: true,
+            },
+            {
+              fqn: 'cap_cat.mcp_tools.docs',
+              shortName: 'docs',
+              inConfig: false,
+            },
+          ]}
+          partCoverage={{
+            windowDays: 30,
+            totalTrials30d: 40,
+            skills: {
+              example: { declaredTasks: ['task-shared', 'task-example-1'], invokedTrials: 5, totalTrials: 10 },
+            },
+            mcpServers: {
+              'cap_cat.mcp_tools.docs': {
+                declaredTasks: ['task-shared', 'task-docs-1'],
+                invokedTrials: 3,
+                totalTrials: 10,
+              },
+            },
+            harnesses: {},
+            upgradeNote: null,
+          }}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // 1. Initially 1 changed part (model only) -> "What changed what" preset is HIDDEN
+    expect(
+      findElements(
+        dom.container,
+        (el) => el.tagName === 'BUTTON' && (el.textContent ?? '').includes('What changed what')
+      )
+    ).toHaveLength(0);
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'arm-setup-summary-0')[0]?.textContent
+    ).toBe('current setup + model coding_opus');
+
+    // 2. Check example skill + docs MCP -> auto-names opus-example-docs, updates coverage union to 3 tasks, shows preset!
+    const exampleCb = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Candidate 1 skill example'
+    )[0];
+    const docsCb = findElements(dom.container, (el) => el.getAttribute?.('aria-label') === 'Candidate 1 MCP docs')[0];
+    expect(exampleCb).toBeDefined();
+    expect(docsCb).toBeDefined();
+    await act(async () => {
+      toggleCheckbox(exampleCb, true);
+      await flushMicrotasks();
+    });
+    await act(async () => {
+      toggleCheckbox(docsCb, true);
+      await flushMicrotasks();
+    });
+
+    const nameInput0 = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'candidate-arm-name-0'
+    )[0];
+    expect(reactPropsOf(nameInput0).value).toBe('opus-example-docs');
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'arm-setup-summary-0')[0]?.textContent
+    ).toBe('current setup + model coding_opus + skill example + MCP docs');
+
+    const covBanner = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-coverage-banner'
+    )[0];
+    expect(covBanner?.textContent).toContain('Covered by 3 custom tasks');
+    expect(covBanner?.textContent).toContain('task-docs-1, task-example-1, task-shared');
+
+    // 3. Click "What changed what" preset on 3 parts -> builds 3 candidates (combined + 2 singles) + shows truncation notice + sums 4-arm cost!
+    const presetBtn = findButton(dom.container, 'What changed what');
+    expect(presetBtn).toBeDefined();
+    await act(async () => {
+      clickEl(presetBtn);
+      await flushMicrotasks();
+    });
+
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'measure-preset-truncated-notice')[0]
+        ?.textContent
+    ).toContain('3-candidate limit');
+    expect(dom.container.textContent).toContain('Estimated 4-arm token cost');
+    expect(dom.container.textContent).toContain('$5.00 across 4 arms (current + 3 candidates)');
+
+    // 4. Launch through real broker prepare -> confirm -> jobs/run-now: FULL skill & MCP lists preserved on every arm!
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Propose 4-arm evaluation'));
+      await flushMicrotasks();
+    });
+    expect(dom.container.textContent).toContain('Confirm Eval Launch (cap_harbor_regression)');
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Confirm & Launch'));
+      await flushMicrotasks();
+    });
+    expect(broker.runNowCalls).toHaveLength(1);
+    const launchedArms = JSON.parse(
+      String((broker.runNowCalls[0] as { job_parameters?: { arms?: string } }).job_parameters?.arms ?? '[]')
+    ) as Array<{ name: string; model?: string; skills?: string; mcp_servers?: string }>;
+    expect(launchedArms).toEqual([
+      {
+        name: 'opus-example-docs',
+        model: 'anthropic/cap_cat.cap_gateway.coding_opus',
+        skills: 'skills/baseline-lint/v1,skills/example/v2',
+        mcp_servers: 'cap_cat.mcp_tools.uc_readonly,cap_cat.mcp_tools.docs',
+      },
+      {
+        name: 'opus',
+        model: 'anthropic/cap_cat.cap_gateway.coding_opus',
+      },
+      {
+        name: 'example',
+        skills: 'skills/baseline-lint/v1,skills/example/v2',
+      },
+    ]);
+
+    mounted.unmount();
+
+    // 5. Reverting arm 1 back to current setup shows "this arm changes nothing" and disables Propose
+    const mountedNoop = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'model',
+            name: 'coding_opus',
+            candidateValue: 'cap_cat.cap_gateway.coding_opus',
+            livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 0,
+            declaredTasks: [],
+          }}
+          defaultSuite="suites/calibrated.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="799899133131954"
+          codexJobId="200"
+          modelOptions={[
+            {
+              fqn: 'cap_cat.cap_gateway.coding_default',
+              shortName: 'coding_default',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_opus',
+              shortName: 'coding_opus',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+          ]}
+          installedHarnessDefaults={{
+            cap_harbor_regression: 'cap_cat.cap_gateway.coding_default',
+          }}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+    await act(async () => {
+      await flushMicrotasks();
+    });
+    const modelSelect0 = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'candidate-arm-model-0'
+    )[0];
+    await act(async () => {
+      changeInputValue(modelSelect0, '');
+      await flushMicrotasks();
+    });
+    expect(dom.container.textContent).toContain('this arm changes nothing');
+    expect(isBtnDisabled(findButton(dom.container, 'Propose 2-arm evaluation'))).toBe(true);
+    mountedNoop.unmount();
+  });
 });

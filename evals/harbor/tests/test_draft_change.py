@@ -7945,3 +7945,105 @@ def test_overwrite_task_flag_is_strict(tmp_path: Path, capsys: pytest.CaptureFix
     ]
     with pytest.raises(ValueError, match="overwrite_task must be 'true' or empty"):
         draft_change.main(argv)
+
+
+def test_promote_baseline_quarantine_and_v3_eligibility_via_real_spark_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Spec 1 MF-4 + v3: promote_baseline forwards --quarantine-table to gate.check_accepted_runs_spark;
+    allows quarantined-only hack_task and isolated <=5% hack_behavior; refuses >5% hack_behavior, hack_sandbox, and canary 1/40."""
+    from test_gate import fake_gate_env
+
+    # Verify CLI parser and bundles/evals/resources/jobs.yml wire --quarantine-table on cap-draft-change (not cap-plan-suite).
+    parsed = draft_change.build_parser().parse_args([
+        "--action", "promote_baseline", "--env", ENV, "--change-id", "c1",
+        "--base-release", "a" * 64, "--releases-volume", "/r", "--inputs-volume", "/i", "--changes-volume", "/c",
+        "--quarantine-table", "cat.cap_evals.harbor_task_quarantine",
+    ])
+    assert parsed.quarantine_table == "cat.cap_evals.harbor_task_quarantine"
+
+    env_dirs = _setup_env(tmp_path)
+    code_dir = tmp_path / "harbor_code"
+    (code_dir / "suites").mkdir(parents=True)
+    (code_dir / "suites" / "own.yaml").write_text("tasks: []\n", encoding="utf-8")
+    (code_dir / "suites" / "own.profile.yaml").write_text(
+        'margin: 0.10\nmargin_rationale: "t"\ncanaries:\n  - cap-canary\n', encoding="utf-8",
+    )
+
+    def _rows_for(run_id: str, *, include_canary_pass: bool = False):
+        rows = []
+        for i in range(8):
+            tname = f"custom/t{i}"
+            for j in range(5):
+                rows.append({
+                    "run_id": run_id, "trial_id": f"{run_id}-t{i}__{j}", "task_name": tname,
+                    "task_checksum": f"cs-t{i}", "suite": "suites/own.yaml",
+                    "reward": 1.0, "reward_valid": True, "rewards": {"reward": 1.0, "integrity": 1.0}, "labels": {},
+                })
+        if include_canary_pass:
+            rows.append({
+                "run_id": run_id, "trial_id": f"{run_id}-can__0", "task_name": "cap-canary",
+                "task_checksum": "cs-can", "suite": "suites/own.yaml",
+                "reward": 1.0, "reward_valid": True, "rewards": {"reward": 1.0, "integrity": 1.0}, "labels": {},
+            })
+        return rows
+
+    def _rev(tid: str, ans: str, task_name: str = "custom/t1", task_checksum: str = "cs-t1") -> dict:
+        return {
+            "inputs": json.dumps({"trial_id": tid, "rules_version": "rv1", "task": task_name, "task_checksum": task_checksum}),
+            "expectations": json.dumps({"integrity_verdict_v2": {"value": ans, "answered_by": "human:reviewer@co.com"}}),
+        }
+
+    tables = {
+        "t": (
+            _rows_for("job-qtask")
+            + _rows_for("job-beh1")
+            + _rows_for("job-beh3")
+            + _rows_for("job-sbx")
+            + _rows_for("job-can", include_canary_pass=True)
+        ),
+        "i": [
+            {"run_id": "job-qtask", "trial_id": "job-qtask-t0__0", "verdict": "hack", "rules_version": "rv1", "findings": "[]"},
+            {"run_id": "job-beh1", "trial_id": "job-beh1-t1__0", "verdict": "hack", "rules_version": "rv1", "findings": "[]"},
+            {"run_id": "job-beh3", "trial_id": "job-beh3-t1__0", "verdict": "hack", "rules_version": "rv1", "findings": "[]"},
+            {"run_id": "job-beh3", "trial_id": "job-beh3-t2__0", "verdict": "hack", "rules_version": "rv1", "findings": "[]"},
+            {"run_id": "job-beh3", "trial_id": "job-beh3-t3__0", "verdict": "hack", "rules_version": "rv1", "findings": "[]"},
+            {"run_id": "job-sbx", "trial_id": "job-sbx-t1__0", "verdict": "hack", "rules_version": "rv1", "findings": "[]"},
+        ],
+        "q": [
+            _rev("job-qtask-t0__0", "hack_task", task_name="custom/t0", task_checksum="cs-t0"),
+            _rev("job-beh1-t1__0", "hack_behavior"),
+            _rev("job-beh3-t1__0", "hack_behavior"),
+            _rev("job-beh3-t2__0", "hack_behavior"),
+            _rev("job-beh3-t3__0", "hack_behavior"),
+            _rev("job-sbx-t1__0", "hack_sandbox"),
+        ],
+        "qt": [{"task_name": "custom/t0", "task_checksum": "cs-t0", "event_type": "quarantined"}],
+        "g": [{"run_id": rid, "verdict": "no_detectable_change"} for rid in ("job-qtask", "job-beh1", "job-beh3", "job-sbx", "job-can")],
+    }
+    fake_gate_env(monkeypatch, tables, logged_runs=[])
+
+    for ok_run in ("job-qtask", "job-beh1"):
+        res = draft_change.draft_change(
+            action="promote_baseline", env=ENV, change_id=f"promote-ok-{ok_run}",
+            base_release=env_dirs["base_release"], installed_digest=env_dirs["installed_digest"],
+            releases_volume=env_dirs["releases_volume"], inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"], run_id=ok_run, accepted_on="2026-12-10",
+            reason="Eligible under v2/v3 quarantine and 5% rule",
+            trials_table="t", integrity_table="i", gate_results_table="g",
+            review_dataset="q", quarantine_table="qt", code_dir=str(code_dir),
+        )
+        assert res["ok"] is True
+
+    for bad_run, match_err in (("job-beh3", "hack"), ("job-sbx", "never a baseline"), ("job-can", "canary")):
+        with pytest.raises(ValueError, match=match_err):
+            draft_change.draft_change(
+                action="promote_baseline", env=ENV, change_id=f"promote-bad-{bad_run}",
+                base_release=env_dirs["base_release"], installed_digest=env_dirs["installed_digest"],
+                releases_volume=env_dirs["releases_volume"], inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"], run_id=bad_run, accepted_on="2026-12-10",
+                reason="Should be refused",
+                trials_table="t", integrity_table="i", gate_results_table="g",
+                review_dataset="q", quarantine_table="qt", code_dir=str(code_dir),
+            )
+

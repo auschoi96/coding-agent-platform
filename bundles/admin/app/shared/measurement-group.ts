@@ -17,7 +17,7 @@ import { isMcpReplayIncomplete, shouldSuppressReplayEffectFigure } from './mcp-r
 export type MeasurementSuiteRole = 'value' | 'guard' | 'diagnostic';
 export type MeasurementLaunchMode = 'measure_first' | 'on_change' | 'unknown';
 export type PreRegisteredClaim = 'better' | 'safe';
-export type BrokenKind = 'canary' | 'hack' | 'crash' | 'stable_task';
+export type BrokenKind = 'canary' | 'hack' | 'sandbox_void' | 'crash' | 'stable_task';
 
 export type GateRung =
   | 'better'
@@ -56,6 +56,10 @@ export interface MeasurementGroupChildRow {
   card_broken?: string | null;
   card_broken_kinds?: string | null;
   card_incomplete_kinds?: string | null;
+  card_hack_class?: string | null;
+  card_behavior_hack_count?: string | null;
+  card_quarantined_tasks?: string | null;
+  card_quarantined_task_count?: string | null;
   card_review_provenance?: string | null;
   card_mcp_replay?: string | null;
   card_tie_kind?: string | null;
@@ -181,7 +185,7 @@ export const GUARD_NO_BASELINE_TEXT = "Guard has no baseline: can't check for br
 export const HAND_PICKED_VALUE_SUITE_TEXT = 'a hand-picked value suite (not a random sample)';
 export const UNFORMATTED_GATE_REASON_HEADING = 'Gate reason (unformatted)';
 
-const VALID_BROKEN_KINDS = new Set<string>(['canary', 'hack', 'crash', 'stable_task']);
+const VALID_BROKEN_KINDS = new Set<string>(['canary', 'hack', 'sandbox_void', 'crash', 'stable_task']);
 const COSTS_MORE_PREFIX_RE = /^costs more:\s*/i;
 
 function safeTrim(raw: unknown): string {

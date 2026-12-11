@@ -2,7 +2,9 @@ import { Button, Skeleton } from '@databricks/appkit-ui/react';
 import { AlertTriangle, ArrowDown, CheckCircle2 } from 'lucide-react';
 import { SidePanel, type FocusableElement } from '@/components/kit';
 import { StatusBadge } from '@/components/ui';
+import { UsageRollupStamp } from '@/components/UsageRollupStamp';
 import { count, formatHarnessDisplayName, money, ratio } from '@/lib/format';
+import type { UsageRollupFreshness } from '@/lib/usage-rollup-freshness';
 import { DRIFT_BADGE_LABEL, type PartModelServiceRow } from '../../../shared/parts-types';
 
 export interface ModelServiceUsageMetrics {
@@ -20,6 +22,7 @@ export interface ModelDetailSheetProps {
   usage: ModelServiceUsageMetrics | null;
   usageLoading: boolean;
   usageError: string | null;
+  usageFreshness?: UsageRollupFreshness | null;
   returnFocusTo?: FocusableElement | null;
   onClose: () => void;
   onMeasure: (row: PartModelServiceRow) => void;
@@ -51,6 +54,7 @@ export function ModelDetailSheet({
   usage,
   usageLoading,
   usageError,
+  usageFreshness = null,
   returnFocusTo,
   onClose,
   onMeasure,
@@ -75,7 +79,8 @@ export function ModelDetailSheet({
     (row.healthStatus === 'unknown' ? "Couldn't read live routing" : 'No fallback configured');
   const matchesRepo = !row.hasDrift && Boolean(row.live) && row.repo.present;
 
-  const requestsVal = usageError ? 'Unknown' : usage ? count(usage.requests) : '0';
+  const awaitingRollup = usageFreshness?.status === 'awaiting';
+  const requestsVal = usageError ? 'Unknown' : usage ? count(usage.requests) : awaitingRollup ? '—' : '0';
   const successVal = usageError ? 'Unknown' : usage ? ratio(usage.succeeded, usage.requests) : '—';
   const p95Val = usageError
     ? 'Unknown'
@@ -205,7 +210,10 @@ export function ModelDetailSheet({
 
         {/* Last 7 days: 2x2 stat grid */}
         <section aria-label="Last 7 days" className="space-y-2">
-          <h3 className="text-xs font-semibold text-foreground">Last 7 days</h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-foreground">Last 7 days</h3>
+            {usageFreshness && <UsageRollupStamp freshness={usageFreshness} testId="model-detail-rollup-stamp" />}
+          </div>
           <div className="grid grid-cols-2 rounded-lg border border-border bg-card overflow-hidden">
             <div className="border-b border-r border-rule p-3.5 space-y-1">
               <div className="text-xs text-muted-foreground">Requests</div>

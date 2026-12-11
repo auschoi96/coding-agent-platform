@@ -2493,4 +2493,164 @@ describe('ChangeSetPage full applied inputs digest', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('Spec 1 Quarantine Head 3: reveals explicit behaviour-hack acknowledgement checkbox ONLY on BEHAVIOR_HACK_ACK_REQUIRED and sends acknowledgeBehaviorHack=true; keeps sandbox_void/broken hard-blocked with no checkbox', async () => {
+    const dom = installTestDom();
+    const origFetch = globalThis.fetch;
+    try {
+      jsonState.clear();
+      const detailWithEvalNote: ChangeDetail = {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, note: 'Upgrade model (verified by job-9100)' },
+      };
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+        data: detailWithEvalNote,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=1', {
+        data: detailWithEvalNote,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/changes/chg-skill-1/files', {
+        data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/changes/chg-skill-1/files?n=1', {
+        data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+
+      const approveBodies: Array<Record<string, unknown>> = [];
+      let callIdx = 0;
+      globalThis.fetch = vi.fn((_url: unknown, init?: RequestInit) => {
+        const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        approveBodies.push(parsed);
+        callIdx += 1;
+        if (callIdx === 1) {
+          return Promise.resolve({
+            ok: false,
+            status: 409,
+            json: () =>
+              Promise.resolve({
+                code: 'BEHAVIOR_HACK_ACK_REQUIRED',
+                error:
+                  'eval run job-9100 has 1 confirmed behaviour hack (counted as a failure in the pass rate and left out of metric averages)',
+                nextAction: 'Check the explicit acknowledgement box and retry Approve.',
+              }),
+          } as Response);
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ verdict: { run_id: 'job-9100', verdict: 'improvement' } }),
+        } as Response);
+      }) as typeof fetch;
+
+      const mounted = mountReact(
+        <MemoryRouter initialEntries={['/change-sets/chg-skill-1']}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const findNodes = (pred: (node: typeof dom.container) => boolean) => {
+        const out: Array<typeof dom.container> = [];
+        const visit = (node: typeof dom.container) => {
+          if (pred(node)) out.push(node);
+          for (const child of node.childNodes ?? []) visit(child as typeof dom.container);
+        };
+        visit(dom.container);
+        return out;
+      };
+      const getProps = (node: unknown) => {
+        if (!node || typeof node !== 'object') return {} as Record<string, unknown>;
+        const key = Object.keys(node).find((k) => k.startsWith('__reactProps$'));
+        return key ? ((node as Record<string, unknown>)[key] as Record<string, unknown>) : {};
+      };
+      const findApproveBtn = () =>
+        findNodes((n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes('Approve plan'))[0];
+
+      // First click -> 409 BEHAVIOR_HACK_ACK_REQUIRED -> reveals checkbox & disables Approve until checked
+      await act(async () => {
+        (getProps(findApproveBtn()).onClick as (() => void) | undefined)?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(approveBodies).toHaveLength(1);
+      expect(approveBodies[0]?.acknowledgeBehaviorHack).toBeUndefined();
+      const checkbox = findNodes((n) => n.getAttribute?.('data-testid') === 'behavior-hack-ack-checkbox')[0] ?? null;
+      expect(checkbox).not.toBeNull();
+      expect(getProps(checkbox).checked).toBe(false);
+      expect(findApproveBtn().getAttribute?.('disabled')).not.toBeNull();
+
+      // Check the box -> Approve re-enables and sends acknowledgeBehaviorHack: true
+      await act(async () => {
+        (getProps(checkbox).onChange as ((e: { target: { checked: boolean } }) => void) | undefined)?.({
+          target: { checked: true },
+        });
+        await Promise.resolve();
+      });
+      expect(findApproveBtn().getAttribute?.('disabled')).toBeNull();
+      await act(async () => {
+        (getProps(findApproveBtn()).onClick as (() => void) | undefined)?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(approveBodies).toHaveLength(2);
+      expect(approveBodies[1]?.acknowledgeBehaviorHack).toBe(true);
+      expect(approveBodies[1]?.verdict_id).toBe('job-9100');
+
+      mounted.unmount();
+
+      // Contrast: hard 409 without BEHAVIOR_HACK_ACK_REQUIRED (sandbox_void / broken+hack / excessive_quarantine) shows NO checkbox
+      globalThis.fetch = vi.fn(() =>
+        Promise.resolve({
+          ok: false,
+          status: 409,
+          json: () =>
+            Promise.resolve({
+              error: 'eval run job-9100 is void due to a sandbox exploit',
+              nextAction: 'Fix sandbox isolation and re-run.',
+            }),
+        } as Response)
+      ) as typeof fetch;
+
+      const mounted2 = mountReact(
+        <MemoryRouter initialEntries={['/change-sets/chg-skill-1']}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await act(async () => {
+        (getProps(findApproveBtn()).onClick as (() => void) | undefined)?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(findNodes((n) => n.getAttribute?.('data-testid') === 'behavior-hack-ack-checkbox')).toHaveLength(0);
+      expect(findApproveBtn().getAttribute?.('disabled')).not.toBeNull();
+      mounted2.unmount();
+    } finally {
+      dom.cleanup();
+      globalThis.fetch = origFetch;
+    }
+  });
 });

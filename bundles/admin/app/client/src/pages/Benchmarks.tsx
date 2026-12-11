@@ -69,7 +69,8 @@ import {
 } from '@/lib/benchmark-resume';
 import { formatRunEndedMessage, formatRunStatus } from '@/lib/benchmark-run-status';
 import { ago, count, parseClusterFilterParams, type Tone, utc } from '@/lib/format';
-import { useJson, useKit } from '@/lib/kit';
+import { useCatalogParams, useJson, useKit } from '@/lib/kit';
+import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type {
   BenchmarkExample,
   BenchmarkExamplesResponse,
@@ -303,6 +304,7 @@ export interface BenchmarksPageInitialState {
 
 export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPageInitialState } = {}) {
   const kit = useKit();
+  const catalogParams = useCatalogParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const partDeepLink = useMemo(() => parsePartDeepLink(searchParams.get('part')), [searchParams]);
 
@@ -325,6 +327,9 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
       initialPlan.resumed ||
       /[?&](step|exampleId|rule|harness|part)=/.test(rawSearch);
     return hasWizardDeepLink ? 'create' : 'suites';
+  });
+  const taskQuarantine = useSwrAnalyticsQuery('task_quarantine', catalogParams, {
+    autoStart: activeTab === 'suites',
   });
   const [runbookOpen, setRunbookOpen] = useState(false);
   const [selectedRun, setSelectedRun] = useState<BenchmarkExamplesResponse['runs'][number] | null>(null);
@@ -1137,7 +1142,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
         </TabsList>
 
         <TabsContent value="suites" className="mt-0 space-y-4">
-          <BenchmarkTaskUploadPanel />
+          <BenchmarkTaskUploadPanel quarantinedTasks={taskQuarantine.data ?? []} />
         </TabsContent>
 
         <TabsContent value="create" className="mt-0 space-y-5">

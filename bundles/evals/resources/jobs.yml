@@ -405,6 +405,8 @@ resources:
               - ${var.catalog}.cap_evals.harbor_integrity
               - --review-dataset
               - ${var.catalog}.cap_evals.integrity_review
+              - --quarantine-table
+              - ${var.catalog}.cap_evals.harbor_task_quarantine
               # Report only (WP2.1 + Release Y): card.faithfulness merges human answers from faithfulness_review and faithfulness_answers
               # (plus optional judge_scores when cap-judge-score has run; table is empty while off by default); no verdict reads it.
               - --faithfulness-dataset
@@ -1449,6 +1451,7 @@ resources:
               - --integrity-table=${var.catalog}.cap_evals.harbor_integrity
               - --gate-results-table=${var.catalog}.cap_evals.harbor_gate_results
               - --review-dataset=${var.catalog}.cap_evals.integrity_review
+              - --quarantine-table=${var.catalog}.cap_evals.harbor_task_quarantine
               - --examples-table=${var.catalog}.cap_evals.benchmark_examples
               - --code-dir
               - "@kit/evals/harbor"

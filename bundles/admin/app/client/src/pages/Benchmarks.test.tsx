@@ -138,8 +138,20 @@ vi.mock('@/components/ValueSuiteBuilderPanel', () => ({
   ValueSuiteBuilderPanel: () => <div data-testid="mock-value-suite-builder">Value suite runbook body</div>,
 }));
 
+const quarantineQueryData: Array<Record<string, unknown>> = [];
+
+vi.mock('@/lib/swr-query', () => ({
+  useSwrAnalyticsQuery: (key: string) => {
+    if (key === 'task_quarantine') {
+      return { data: quarantineQueryData, loading: false, error: null, warming: false, asOf: null, refreshing: false };
+    }
+    return { data: [], loading: false, error: null, warming: false, asOf: null, refreshing: false };
+  },
+}));
+
 vi.mock('@/lib/kit', () => ({
   useKit: () => ({ workspaceUrl: 'https://example.databricks.com', catalog: 'test_cat', target: 'dev' }),
+  useCatalogParams: () => ({ catalog: 'test_cat' }),
   useJson: (url: string) => {
     if (url.startsWith('/api/cc/benchmarks/sessions')) {
       return (

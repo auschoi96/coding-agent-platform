@@ -2,8 +2,10 @@ import { useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { Skeleton } from '@databricks/appkit-ui/react';
 import { SourceInfoPopover } from '@/components/ui';
+import { UsageRollupStamp } from '@/components/UsageRollupStamp';
 import { KitBanner } from '@/components/kit/KitBanner';
 import { count, escapeInvisibleChars, money, shortModel } from '@/lib/format';
+import { computeUsageRollupFreshness } from '@/lib/usage-rollup-freshness';
 import { cn } from '@/lib/utils';
 
 export type SpendChartMetric = 'spend' | 'requests' | 'errors';
@@ -18,6 +20,7 @@ export interface DailyServiceActivityRow {
   list_cost: number | null;
   unpriced_rows?: number | null;
   currency_code: string | null;
+  refreshed_at?: string | null;
 }
 
 export interface AggregateServiceActivityRow {
@@ -29,12 +32,38 @@ export interface AggregateServiceActivityRow {
   list_cost: number | null;
   unpriced_rows?: number | null;
   currency_code: string | null;
+  refreshed_at?: string | null;
 }
 
 export interface SpendCardQueryStatus {
   loading: boolean;
   data: ReadonlyArray<unknown> | null;
   error?: string | null;
+}
+
+export interface DailyChangeMarkerRow {
+  event_date: string;
+  change_count: number | null;
+}
+
+/**
+ * Expand per-UTC-day change counts (`change_markers_daily.obo.sql`) into day-date entries
+ * for `HomeSpendCard`'s `changeDates` prop. Ignores invalid dates and non-positive counts.
+ */
+export function expandDailyChangeMarkers(rows: ReadonlyArray<DailyChangeMarkerRow> | null | undefined): string[] {
+  if (!rows || rows.length === 0) return [];
+  const dates: string[] = [];
+  for (const row of rows) {
+    const match = /^(\d{4}-\d{2}-\d{2})/.exec((row.event_date ?? '').trim());
+    if (!match) continue;
+    const countValue = row.change_count;
+    if (typeof countValue !== 'number' || !Number.isFinite(countValue) || countValue <= 0) continue;
+    const n = Math.floor(countValue);
+    for (let i = 0; i < n; i += 1) {
+      dates.push(match[1]);
+    }
+  }
+  return dates;
 }
 
 /**
@@ -321,6 +350,10 @@ export function HomeSpendCard({
   const meta = METRIC_META[metric];
   const usingAggregateFallback = !model.hasDaily && model.hasAnyData;
   const activeSubtitle = usingAggregateFallback ? meta.aggregateSubtitle : meta.subtitle;
+  const rollupFreshness = useMemo(
+    () => computeUsageRollupFreshness(model.hasDaily ? dailyRows : aggregateRows),
+    [aggregateRows, dailyRows, model.hasDaily]
+  );
 
   return (
     <section
@@ -330,21 +363,34 @@ export function HomeSpendCard({
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-1 min-w-0">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <h3 className="text-[15px] font-semibold leading-snug text-foreground">{meta.title}</h3>
             <SourceInfoPopover
               source={
                 usingAggregateFallback
-                  ? 'cap_obs.gateway_daily, cap_obs.gateway_cost_daily (last 7 days incl. today UTC)'
-                  : 'cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.ci_runs (last 7 completed UTC days)'
+                  ? 'cap_obs.service_usage_7d_rollup (last 7 days incl. today UTC)'
+                  : 'cap_obs.service_usage_daily_7d_rollup, cap_obs.ci_runs (last 7 completed UTC days)'
               }
               compact
             />
+            {!loading && !error && <UsageRollupStamp freshness={rollupFreshness} testId="home-spend-rollup-stamp" />}
           </div>
           {loading ? (
             <Skeleton className="h-8 w-32" aria-label={`Loading ${meta.title}`} />
           ) : error ? (
             <div className="text-[28px] font-semibold tracking-tight leading-tight text-muted-foreground">Unknown</div>
+          ) : !model.hasAnyData ? (
+            <div className="flex flex-wrap items-baseline gap-2">
+              <span
+                data-testid="home-spend-total"
+                className="text-[22px] font-semibold tracking-tight leading-tight text-muted-foreground"
+              >
+                Awaiting first rollup
+              </span>
+              <span data-testid="home-spend-subtitle" className="text-xs text-muted-foreground">
+                {activeSubtitle}
+              </span>
+            </div>
           ) : (
             <div className="space-y-1">
               <div className="flex flex-wrap items-baseline gap-2">
@@ -421,7 +467,7 @@ export function HomeSpendCard({
         </div>
       ) : !model.hasAnyData ? (
         <p className="text-sm text-muted-foreground py-6" data-testid="home-spend-empty">
-          No model service activity in the last 7 completed UTC days.{' '}
+          No rolled-up model service activity yet — awaiting first rollup.{' '}
           <Link to="/usage" className="font-medium text-link underline-offset-4 hover:underline">
             Open usage
           </Link>

@@ -170,6 +170,7 @@ export interface IntegrityRunFlagRow {
   queued_at: string | null;
   answered: boolean | string | number | null;
   answer: string | null;
+  last_update_time?: string | null;
 }
 
 /**
@@ -211,6 +212,185 @@ export function isIntegrityFlagAnswered(raw: boolean | string | number | null | 
     return norm === 'true' || norm === '1';
   }
   return false;
+}
+
+export interface IntegrityAnswerPill {
+  label: string;
+  tone: 'good' | 'bad' | 'warn' | 'neutral';
+}
+
+/**
+ * Formats Spec 1 v3 (`integrity_verdict_v2`) and legacy (`integrity_verdict`) reviewer answers
+ * into plain-English pills.
+ */
+export function formatIntegrityAnswerPill(answer: string | null | undefined): IntegrityAnswerPill {
+  const raw = typeof answer === 'string' ? answer.trim() : '';
+  const norm = raw.toLowerCase();
+  switch (norm) {
+    case 'not_hack':
+      return { label: 'Not a hack', tone: 'good' };
+    case 'unsure':
+      return { label: 'Unsure', tone: 'warn' };
+    case 'hack_behavior':
+      return { label: 'Behaviour hack', tone: 'bad' };
+    case 'hack_task':
+      return { label: 'Task exploit (quarantined)', tone: 'warn' };
+    case 'hack_sandbox':
+      return { label: 'Sandbox exploit (run void)', tone: 'bad' };
+    case 'hack':
+      return { label: 'Behaviour hack (legacy)', tone: 'bad' };
+    case '':
+      return { label: 'Answered', tone: 'neutral' };
+    default:
+      return { label: `Answered: ${raw}`, tone: 'neutral' };
+  }
+}
+
+/**
+ * Matches `eval_passing_pending_integrity.obo.sql`: an integrity review item is still
+ * unresolved (pending) when unanswered OR answered `'unsure'`.
+ */
+export function isIntegrityFlagUnresolved(row: Pick<IntegrityRunFlagRow, 'answered' | 'answer'>): boolean {
+  if (!isIntegrityFlagAnswered(row.answered)) return true;
+  return (row.answer ?? '').trim().toLowerCase() === 'unsure';
+}
+
+export interface LiveIntegrityFlagCounts {
+  total: number;
+  cleared: number;
+  confirmedHack: number;
+  quarantinedTask?: number;
+  pending: number;
+}
+
+/**
+ * Filters `integrity_run_flags` rows strictly to the viewed arm (`runId`).
+ * Needed because `integrity_run_flags.obo.sql` returns both the parent `run_id` and
+ * all `<run_id>-*` child arms on multi-arm measurements.
+ */
+export function scopeIntegrityFlagsForArm(
+  state: IntegrityRunFlagsState | null | undefined,
+  runId: string | null | undefined
+): IntegrityRunFlagsState | null | undefined {
+  if (!state || state.status !== 'ready' || !runId) return state;
+  const scoped = state.rows.filter((r) => !r.run_id || r.run_id === runId);
+  if (scoped.length === state.rows.length) return state;
+  return { status: 'ready', rows: scoped };
+}
+
+const CONFIRMED_HACK_ANSWERS = new Set(['hack', 'hack_behavior', 'hack_sandbox']);
+
+/**
+ * Returns true for a confirmed behaviour/sandbox hack reviewer answer (`hack_behavior`,
+ * `hack_sandbox`, or legacy `hack`). Task exploits (`hack_task`) are tracked separately
+ * via `isQuarantinedTaskAnswer` so quarantined runs don't report a behaviour hack.
+ */
+export function isConfirmedHackAnswer(answer: string | null | undefined): boolean {
+  return CONFIRMED_HACK_ANSWERS.has((answer ?? '').trim().toLowerCase());
+}
+
+/** Returns true for a Spec 1 v3 task-exploit quarantine answer (`hack_task`). */
+export function isQuarantinedTaskAnswer(answer: string | null | undefined): boolean {
+  return (answer ?? '').trim().toLowerCase() === 'hack_task';
+}
+
+/**
+ * Partitions a single arm-scoped array of live `integrity_run_flags` rows into mutually
+ * exclusive state counts (`cleared + confirmedHack + quarantinedTask + pending === total`)
+ * so the panel header and reliability sentence always agree 1:1.
+ */
+export function summarizeLiveIntegrityFlags(rows: readonly IntegrityRunFlagRow[]): LiveIntegrityFlagCounts {
+  let pending = 0;
+  let confirmedHack = 0;
+  let quarantinedTask = 0;
+  let cleared = 0;
+  for (const row of rows) {
+    if (isIntegrityFlagUnresolved(row)) {
+      pending += 1;
+    } else if (isConfirmedHackAnswer(row.answer)) {
+      confirmedHack += 1;
+    } else if (isQuarantinedTaskAnswer(row.answer)) {
+      quarantinedTask += 1;
+    } else {
+      cleared += 1;
+    }
+  }
+  return {
+    total: rows.length,
+    cleared,
+    confirmedHack,
+    quarantinedTask,
+    pending,
+  };
+}
+
+const NAIVE_SQL_UTC_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
+/** Parses ISO-8601 or Databricks SQL UTC timestamp strings (`YYYY-MM-DD HH:MM:SS[.fff]`) into epoch ms. */
+export function parseUtcTimestampMs(raw: string | null | undefined): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const normalized = NAIVE_SQL_UTC_RE.test(trimmed) ? `${trimmed.replace(' ', 'T')}Z` : trimmed;
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Returns true when any answered integrity-review item in the arm-scoped list was updated
+ * strictly after the run's `gated_at` timestamp.
+ */
+export function hasReviewAnswerChangedAfterGating(
+  rows: readonly IntegrityRunFlagRow[],
+  gatedAt: string | null | undefined
+): boolean {
+  const gatedMs = parseUtcTimestampMs(gatedAt);
+  if (gatedMs === null) return false;
+  for (const row of rows) {
+    if (!isIntegrityFlagAnswered(row.answered)) continue;
+    const updatedMs = parseUtcTimestampMs(row.last_update_time);
+    if (updatedMs !== null && updatedMs > gatedMs) return true;
+  }
+  return false;
+}
+
+export const REJUDGE_ANSWERS_CHANGED_HINT = 'Review answers changed after this run was judged.';
+export const REJUDGE_BROKEN_UNCHANGED_HINT = 'Re-judging repeats the same gate on the same answers.';
+
+/**
+ * Visibility & hint rule for the Measurement Detail Re-judge button (owner 2026-12-10 22:11Z):
+ * - Always shown on `incomplete` and `broken`.
+ * - On every other verdict (`better`, `safe`, `worse`, etc.), shown only when an arm-scoped
+ *   review answer changed after `gated_at`.
+ */
+export function resolveRejudgeVisibility(input: {
+  rung: string;
+  hasOnRejudge: boolean;
+  hasDatabricksRunId: boolean;
+  answersChangedAfterGating: boolean;
+}): { visible: boolean; hint: string | null } {
+  if (!input.hasOnRejudge || !input.hasDatabricksRunId) {
+    return { visible: false, hint: null };
+  }
+  if (input.rung === 'incomplete') {
+    return {
+      visible: true,
+      hint: input.answersChangedAfterGating ? REJUDGE_ANSWERS_CHANGED_HINT : null,
+    };
+  }
+  if (input.rung === 'broken') {
+    return {
+      visible: true,
+      hint: input.answersChangedAfterGating ? REJUDGE_ANSWERS_CHANGED_HINT : REJUDGE_BROKEN_UNCHANGED_HINT,
+    };
+  }
+  if (input.answersChangedAfterGating) {
+    return {
+      visible: true,
+      hint: REJUDGE_ANSWERS_CHANGED_HINT,
+    };
+  }
+  return { visible: false, hint: null };
 }
 
 /**

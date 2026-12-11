@@ -410,7 +410,9 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
       expect(html).not.toContain('data-testid="measurement-interval-chart"');
       expect(text).toContain('Not shown: the run is Incomplete.');
       expect(text).toContain('Awaiting integrity review');
-      expect(text).toContain('Review answers: 0 human, 0 rule, 0 expired, 1 pending');
+      // Bug 1 + Cut 5: gate-time `Review answers at gating:` moved out of the result card into collapsed Measurement details.
+      expect(text).not.toContain('Review answers: 0 human');
+      expect(text).toContain('1 review item is unanswered. Answer it, then re-run the gate.');
 
       expect(text).not.toContain('95% interval spans');
       expect(text).not.toContain('pass@1');
@@ -462,7 +464,8 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
     expect(stripTags(safeHtml)).toContain(
       'Pass rate did not drop beyond the 10-point safety margin. The 95% interval spans -9 to +13 points, which includes zero.'
     );
-    expect(stripTags(safeHtml)).toContain('pass@1 75%, +2 pts vs baseline');
+    expect(stripTags(safeHtml)).toContain('75%');
+    expect(stripTags(safeHtml)).toContain('+2 pts');
 
     const incHtml = renderToStaticMarkup(
       <MemoryRouter>
@@ -480,7 +483,7 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
     expect(stripTags(incHtml)).toContain(
       'The 95% interval spans -13 to +3 points, which still crosses the -10-point safety margin.'
     );
-    expect(stripTags(incHtml)).toContain('Delta -5.0 pts (per-task mean)');
+    expect(stripTags(incHtml)).toContain('-5.0 pts (per-task mean)');
   });
 
   it('MeasurementGroupCard suppresses Value Δ and "No detectable move (...)" on Incomplete value and diagnostic children', () => {
@@ -838,7 +841,10 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
         </MemoryRouter>
       )
     );
-    expect(safeDetailText).toContain('Custom metrics (report-only)');
-    expect(safeDetailText).toContain('metric.lint_clean: 55% (n=49)');
+    expect(safeDetailText).toContain('Suite metrics');
+    expect(safeDetailText).toContain('lint_clean');
+    expect(safeDetailText).toContain('55%');
+    expect(safeDetailText).toContain('49');
+    expect(safeDetailText).not.toContain('metric.lint_clean');
   });
 });

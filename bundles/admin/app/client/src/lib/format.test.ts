@@ -610,6 +610,11 @@ describe('format', () => {
     expect(formatHarnessDisplayName('CODING_AGENT_CODEX')).toBe('Codex');
     expect(formatHarnessDisplayName('CODING_AGENT_GEMINI_CLI')).toBe('Gemini CLI');
     expect(formatHarnessDisplayName('claude_code')).toBe('Claude Code');
+    expect(formatHarnessDisplayName('claude-code')).toBe('Claude Code');
+    expect(formatHarnessDisplayName('gemini-cli')).toBe('Gemini CLI');
+    expect(formatHarnessDisplayName('copilot-cli')).toBe('Copilot CLI');
+    expect(formatHarnessDisplayName('cursor-agent')).toBe('Cursor Agent');
+    expect(formatHarnessDisplayName('opencode')).toBe('OpenCode');
 
     expect(
       formatRoutingSummary(['system.ai.databricks-claude-sonnet-5-5'], ['system.ai.databricks-claude-sonnet-5'])

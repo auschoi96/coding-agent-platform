@@ -1,0 +1,42 @@
+# Precomputed 7-day usage rollup Job in cap_obs.
+# Atomically overwrites cap_obs.service_usage_7d_rollup and cap_obs.service_usage_daily_7d_rollup from
+# the source-of-truth T0 views (gateway_daily, gateway_cost_daily) using INSERT OVERWRITE TABLE (zero TF drift).
+resources:
+  jobs:
+    cap_usage_rollup:
+      name: "[cap] Usage rollup"
+      description: >-
+        Refreshes cap_obs.service_usage_7d_rollup and cap_obs.service_usage_daily_7d_rollup from the T0 views
+        via atomic INSERT OVERWRITE TABLE so hot command-center queries read managed Delta instead of recompiling
+        deltasharing system tables on every page load.
+      max_concurrent_runs: 1
+      run_as:
+        service_principal_name: ${var.ci_application_id}
+      schedule:
+        quartz_cron_expression: ${var.usage_rollup_cron}
+        timezone_id: UTC
+        pause_status: ${var.usage_rollup_pause_status}
+      permissions:
+        - level: CAN_MANAGE
+          service_principal_name: ${var.ci_application_id}
+      tasks:
+        - task_key: refresh_service_usage_7d
+          description: "Atomically overwrite cap_obs.service_usage_7d_rollup (last 7 days incl. today UTC)."
+          timeout_seconds: 600
+          sql_task:
+            warehouse_id: ${var.warehouse_id}
+            file:
+              path: ../src/refresh_service_usage_7d.sql
+            parameters:
+              catalog: ${var.catalog}
+        - task_key: refresh_service_usage_daily_7d
+          depends_on:
+            - task_key: refresh_service_usage_7d
+          description: "Atomically overwrite cap_obs.service_usage_daily_7d_rollup (last 7 completed UTC days)."
+          timeout_seconds: 600
+          sql_task:
+            warehouse_id: ${var.warehouse_id}
+            file:
+              path: ../src/refresh_service_usage_daily_7d.sql
+            parameters:
+              catalog: ${var.catalog}

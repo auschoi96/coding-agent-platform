@@ -5,7 +5,7 @@ import { AttentionList } from '@/components/kit/AttentionList';
 import { SectionEvidenceHeader } from '@/components/kit/EvidenceChip';
 import { KitBanner } from '@/components/kit/KitBanner';
 import { KitStat, KitStatStrip } from '@/components/kit/KitStat';
-import { HomeSpendCard, isSpendCardLoading } from '@/components/HomeSpendCard';
+import { expandDailyChangeMarkers, HomeSpendCard, isSpendCardLoading } from '@/components/HomeSpendCard';
 import { plainUsageError } from '@/components/UsageWorkbench';
 import { ValueHeadlineCard, type HomeWorkTypeBar } from '@/components/ValueHeadlineCard';
 import {
@@ -103,6 +103,7 @@ export function ValuePage() {
   const adoption = useSwrAnalyticsQuery('value_adoption_7d', params);
   const serviceUsage = useSwrAnalyticsQuery('service_usage_7d', params);
   const serviceUsageDaily = useSwrAnalyticsQuery('service_usage_daily_7d', params);
+  const changeMarkersDaily = useSwrAnalyticsQuery('change_markers_daily', params);
   const gateway24h = useSwrAnalyticsQuery('gateway_24h', params);
   const sessions7d = useSwrAnalyticsQuery('sessions_7d', params);
   const failureClusters = useSwrAnalyticsQuery('session_failure_clusters', params, { autoStart: hasSessionReview });
@@ -599,7 +600,10 @@ export function ValuePage() {
   const coreAdoptionError = adoption.error || serviceUsage.error || gateway24h.error;
   const spendCardLoading = isSpendCardLoading(serviceUsageDaily, serviceUsage);
   const spendCardError = serviceUsageDaily.error && serviceUsage.error ? serviceUsage.error : null;
-  const changeDates = useMemo(() => changeRows.map((r) => r.recorded_at).filter(Boolean), [changeRows]);
+  const changeDates = useMemo(
+    () => expandDailyChangeMarkers(changeMarkersDaily.error ? null : changeMarkersDaily.data),
+    [changeMarkersDaily.data, changeMarkersDaily.error]
+  );
 
   // 4c S2: consolidate failed Home SQL query groups into ONE error banner with one Retry and raw details behind a disclosure.
   const homeErrorGroup = useMemo(() => {

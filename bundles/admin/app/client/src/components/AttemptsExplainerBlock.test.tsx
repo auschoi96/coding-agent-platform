@@ -14,8 +14,15 @@ vi.mock('@databricks/appkit-ui/react', () => ({
     <div data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}>{children}</div>
   ),
   CardContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  CardFooter: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   CardHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   CardTitle: ({ children }: { children?: ReactNode }) => <h3>{children}</h3>,
+  Table: ({ children }: { children?: ReactNode }) => <table>{children}</table>,
+  TableBody: ({ children }: { children?: ReactNode }) => <tbody>{children}</tbody>,
+  TableCell: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => <td {...rest}>{children}</td>,
+  TableHead: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => <th {...rest}>{children}</th>,
+  TableHeader: ({ children }: { children?: ReactNode }) => <thead>{children}</thead>,
+  TableRow: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => <tr {...rest}>{children}</tr>,
   Popover: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   PopoverContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   PopoverTrigger: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -164,12 +171,9 @@ describe('AttemptsExplainerBlock', () => {
     );
     expect(detailHtml).toContain('data-testid="measurement-detail-attempts-explainer"');
     expect(detailHtml).toContain('12 tasks × 4 attempts = 48 per arm');
-    expect(detailHtml).toContain('Measured 95% interval:');
-    expect(detailHtml).toContain('-8.0 to +14.0 pts (±11.0 pts)');
     expect(detailHtml).toContain('14.5 pts (measured MDE)');
+    expect(detailHtml).toContain('data-testid="measurement-detail-attempts-explainer-info-toggle"');
     expect(detailHtml).not.toContain('data-testid="measurement-detail-attempts-explainer-planning-note"');
-    expect(detailHtml).toContain('MDE caveat: 5 of 12 tasks sat at 0/k or k/k on both arms (7 of 12 informative)');
-    expect(detailHtml).toContain('Adding tasks narrows the range faster than adding attempts because');
 
     const group = combineGroupVerdicts({
       groupId: 'grp-9001',

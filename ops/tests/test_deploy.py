@@ -1778,6 +1778,7 @@ def test_the_kept_addresses_are_terraforms_prevent_destroy_plus_the_notebooks_tw
             if "prevent_destroy = true" in m[3]:
                 protected.add(f"{m[1]}.{m[2]}")
     kept = set(deploy.KEPT_IN_PLACE)
+    assert "databricks_sql_table.harbor_task_quarantine" in kept
     assert protected and protected <= kept and kept - protected == {"databricks_group_member.ci_admin", "databricks_grant.catalog_ci",
                                                                     "databricks_access_control_rule_set.eval", "databricks_grant.catalog_users"}
     every = "".join(tf.read_text() for tf in (REPO / "infra/terraform/workspace").glob("*.tf"))

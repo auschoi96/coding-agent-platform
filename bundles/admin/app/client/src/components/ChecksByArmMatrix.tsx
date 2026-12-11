@@ -219,7 +219,17 @@ export function ChecksByArmMatrix({
             <TableBody>
               {activeRows.map((row) => (
                 <TableRow key={row.metricName} data-testid={`checks-row-${row.metricName}`}>
-                  <TableCell className="px-4 py-2.5 font-mono text-xs text-foreground">{row.metricName}</TableCell>
+                  <TableCell className="px-4 py-2.5 text-xs text-foreground">
+                    <div className="font-mono">{row.metricName}</div>
+                    {row.hackExclusionNote && (
+                      <div
+                        data-testid={`checks-hack-exclusion-${row.metricName}`}
+                        className="text-[11px] text-destructive"
+                      >
+                        {escapeInvisibleChars(row.hackExclusionNote)}
+                      </div>
+                    )}
+                  </TableCell>
                   <TableCell className="px-3 py-2.5 text-xs tabular-nums">
                     <div className="text-foreground">{row.trials}</div>
                     {row.fewTrials && (

@@ -8,6 +8,15 @@ after those views exist. The alerts run on `warehouse_id` and email `alert_email
 10-minute auto-stop used about 146 DBU a day, almost all of it from these alerts. To turn them on, set `alert_pause_status: "UNPAUSED"` under
 `bundles.telemetry` in `config/<env>/kit.yaml` and deploy again; a 2X-Small serverless warehouse with the shortest auto-stop keeps the cost down.
 
+## Precomputed 7-day usage rollup (`[cap] Usage rollup`)
+`resources/jobs.yml` deploys the scheduled SQL job `[cap] Usage rollup` (`cap_usage_rollup`), which refreshes the two kit-owned Delta rollup tables
+(`cap_obs.service_usage_7d_rollup` and `cap_obs.service_usage_daily_7d_rollup`) from `cap_obs.gateway_daily` and `cap_obs.gateway_cost_daily` via
+atomic `INSERT OVERWRITE TABLE` (`src/refresh_service_usage_7d.sql` and `src/refresh_service_usage_daily_7d.sql`). The Command Center's hot 7-day
+usage queries read only these rollup tables instead of compiling the system-table views on every page load.
+- **Cadence (`usage_rollup_cron`):** provisional default `0 5 */6 * * ?` (every 6 hours UTC, `usage_rollup_pause_status: "UNPAUSED"`). See the variable description in `databricks.yml` for the measured warehouse auto-stop and `system.billing.list_prices` DBU cost math.
+- **Cold start after first apply:** the tables are created empty by Terraform; trigger one `Run now` of `[cap] Usage rollup` immediately after apply so the Command Center shows rolled-up numbers instead of `awaiting first rollup`.
+- **Stale guard:** every row carries `refreshed_at`; if the newest `refreshed_at` is older than 12 hours (`2 × cadence`), the Command Center flags `usage stale since <time>`.
+
 ## Asking what happened in a session (Genie)
 The space "[cap] Gateway: debug a session" (`resources/genie.yml`) answers questions about `cap_obs.gateway_requests`: which sessions
 failed, what one session did, failure rate by agent version, time to first byte by service, the busiest callers. It has **no prompt text**;

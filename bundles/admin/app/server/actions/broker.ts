@@ -700,6 +700,67 @@ export function validatePrepareRequest(
   const mcp_servers = p.mcp_servers !== undefined ? validateMcpServersCsv(p.mcp_servers, 'mcp_servers') : undefined;
   const variant = p.variant !== undefined ? validateVariant(p.variant, 'variant') : undefined;
 
+  if (arms.length > 0) {
+    const stripProvider = (raw: string): string => {
+      const idx = raw.indexOf('/');
+      return idx >= 0 ? raw.slice(idx + 1).trim() : raw.trim();
+    };
+    const canonicalCsv = (raw: string): string =>
+      Array.from(
+        new Set(
+          raw
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      )
+        .sort()
+        .join(',');
+
+    const baseModel = model !== undefined ? stripProvider(model) : undefined;
+    const baseSkills = skills !== undefined ? canonicalCsv(skills) : undefined;
+    const baseMcps = mcp_servers !== undefined ? canonicalCsv(mcp_servers) : undefined;
+    const baseVariant = variant !== undefined ? variant.trim() : undefined;
+
+    const seenSetups = new Map<string, string>();
+    for (const a of arms) {
+      const armModel = a.model !== undefined ? stripProvider(a.model) : undefined;
+      const armSkills = a.skills !== undefined ? canonicalCsv(a.skills) : undefined;
+      const armMcps = a.mcp_servers !== undefined ? canonicalCsv(a.mcp_servers) : undefined;
+      const armVariant = a.variant !== undefined ? a.variant.trim() : undefined;
+
+      const modelChanged =
+        armModel !== undefined && (baseModel === undefined ? Boolean(armModel) : armModel !== baseModel);
+      const skillsChanged = armSkills !== undefined && (baseSkills === undefined ? true : armSkills !== baseSkills);
+      const mcpChanged = armMcps !== undefined && (baseMcps === undefined ? true : armMcps !== baseMcps);
+      const variantChanged =
+        armVariant !== undefined && (baseVariant === undefined ? Boolean(armVariant) : armVariant !== baseVariant);
+
+      if (!modelChanged && !skillsChanged && !mcpChanged && !variantChanged) {
+        throw new ActionRefused(
+          `Candidate arm ${JSON.stringify(a.name)} is identical to current — this arm changes nothing`,
+          400,
+          'Change at least one of model, skills, mcp_servers, or variant relative to current.'
+        );
+      }
+
+      const effModel = armModel !== undefined ? armModel : (baseModel ?? '__inherit_model__');
+      const effSkills = armSkills !== undefined ? armSkills : (baseSkills ?? '__inherit_skills__');
+      const effMcps = armMcps !== undefined ? armMcps : (baseMcps ?? '__inherit_mcp__');
+      const effVariant = armVariant !== undefined ? armVariant : (baseVariant ?? '__inherit_variant__');
+      const setupKey = JSON.stringify([effModel, effSkills, effMcps, effVariant]);
+      const priorName = seenSetups.get(setupKey);
+      if (priorName) {
+        throw new ActionRefused(
+          `Candidate arms ${JSON.stringify(priorName)} and ${JSON.stringify(a.name)} have the same setup`,
+          400,
+          'Make each candidate arm distinct before launching.'
+        );
+      }
+      seenSetups.set(setupKey, a.name);
+    }
+  }
+
   let reasoning_effort: ReasoningEffort | undefined;
   if (p.reasoning_effort !== undefined) {
     if (job_key !== 'cap_harbor_codex') {

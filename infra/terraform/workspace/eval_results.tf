@@ -1714,3 +1714,104 @@ resource "databricks_grant" "harbor_gate_metric_results_approvers" {
   principal  = local.approvers_group
   privileges = ["SELECT"]
 }
+
+# Append-only task-level quarantine ledger (next6 Spec 1): records human-adjudicated `hack_task` quarantines
+# and deterministic re-proof lifts (`oracle >= 1.0`, `nop <= 0.0` under a new `task_checksum`). Metadata only
+# (zero trajectories, secrets, or raw reviewer emails).
+resource "databricks_sql_table" "harbor_task_quarantine" {
+  catalog_name       = local.kit.catalog
+  schema_name        = "cap_evals"
+  name               = "harbor_task_quarantine"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = local.kit.warehouse_id
+  comment            = "Append-only ledger of task-level quarantines triggered by human hack_task reviews and deterministic re-proof lifts (oracle>=1, nop<=0 under a new task_checksum)."
+  properties = {
+    "delta.appendOnly" = "true"
+  }
+
+  column {
+    name     = "task_name"
+    type     = "string"
+    nullable = false
+    comment  = "Harbor task name matching harbor_trials.task_name."
+  }
+  column {
+    name     = "task_checksum"
+    type     = "string"
+    nullable = false
+    comment  = "Broken task_checksum when event_type='quarantined'; newly proven task_checksum when event_type='lifted'."
+  }
+  column {
+    name     = "event_type"
+    type     = "string"
+    nullable = false
+    comment  = "'quarantined' or 'lifted'."
+  }
+  column {
+    name     = "recorded_at"
+    type     = "timestamp"
+    nullable = false
+    comment  = "UTC timestamp when this ledger event was appended."
+  }
+  column {
+    name    = "source_run_id"
+    type    = "string"
+    comment = "Run ID where hack_task occurred (quarantined) or where oracle/nop proof ran (lifted)."
+  }
+  column {
+    name    = "source_trial_id"
+    type    = "string"
+    comment = "Trial ID of the human-adjudicated hack_task (quarantined) or oracle proof trial (lifted)."
+  }
+  column {
+    name    = "replaces_checksum"
+    type    = "string"
+    comment = "For event_type='lifted': the quarantined task_checksum this newly proven checksum supersedes (must differ from task_checksum)."
+  }
+  column {
+    name    = "answered_by"
+    type    = "string"
+    comment = "Normalized provenance only (e.g. 'human:ui', 'human:*', or 'proof:oracle_nop'); never stores raw reviewer emails."
+  }
+  column {
+    name    = "oracle_trial_id"
+    type    = "string"
+    comment = "For event_type='lifted': passing oracle trial_id (reward>=1.0, reward_valid=true)."
+  }
+  column {
+    name    = "nop_trial_id"
+    type    = "string"
+    comment = "For event_type='lifted': failing nop trial_id (reward<=0.0, reward_valid=true)."
+  }
+  column {
+    name    = "reason"
+    type    = "string"
+    comment = "Short structured summary (no trajectory or secret content)."
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
+resource "databricks_grant" "harbor_task_quarantine_eval" {
+  table      = databricks_sql_table.harbor_task_quarantine.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
+
+resource "databricks_grant" "harbor_task_quarantine_readers" {
+  for_each   = toset(local.kit.eval_readers)
+  table      = databricks_sql_table.harbor_task_quarantine.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "harbor_task_quarantine_approvers" {
+  count      = contains(local.kit.eval_readers, local.approvers_group) ? 0 : 1
+  table      = databricks_sql_table.harbor_task_quarantine.id
+  principal  = local.approvers_group
+  privileges = ["SELECT"]
+}

@@ -15,6 +15,7 @@ export type CoercibleQueryKey = keyof {
  */
 export const QUERY_NUMERIC_COLUMNS: Record<CoercibleQueryKey, readonly string[]> = {
   canary_latest: ['mde', 'pass_at_1', 'baseline_pass_at_1', 'delta', 'valid_trials', 'excluded_trials'],
+  change_markers_daily: ['change_count'],
   changes: [],
   ci_runs: ['plan_add', 'plan_change', 'plan_delete', 'run_attempt'],
   drift_check_history: ['plan_add', 'plan_change', 'plan_delete', 'run_attempt'],
@@ -100,6 +101,7 @@ export const QUERY_NUMERIC_COLUMNS: Record<CoercibleQueryKey, readonly string[]>
   session_failure_clusters: ['session_count'],
   sessions_7d: ['sessions', 'looped', 'touched_credentials', 'tool_errors', 'model_errors'],
   task_proof_status: ['oracle_passed', 'nop_failed'],
+  task_quarantine: [],
   value_adoption_7d: [
     'active_devs_7d',
     'active_dev_days_7d',
@@ -182,6 +184,7 @@ export const QUERY_NUMERIC_COLUMNS: Record<CoercibleQueryKey, readonly string[]>
  */
 export const QUERY_ARRAY_COLUMNS: Record<CoercibleQueryKey, readonly string[]> = {
   canary_latest: ['reasons'],
+  change_markers_daily: [],
   changes: [],
   ci_runs: [],
   drift_check_history: [],
@@ -213,6 +216,7 @@ export const QUERY_ARRAY_COLUMNS: Record<CoercibleQueryKey, readonly string[]> =
   session_failure_clusters: [],
   sessions_7d: [],
   task_proof_status: [],
+  task_quarantine: [],
   value_adoption_7d: [],
   value_change_effects: [],
   value_change_effects_unlinked: [],

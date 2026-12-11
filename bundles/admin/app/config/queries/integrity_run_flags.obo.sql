@@ -43,7 +43,10 @@ WITH base AS (
     get_json_object(inputs, '$.rules_version') AS rules_version,
     coalesce(get_json_object(inputs, '$.queued_at'), cast(create_time AS STRING)) AS queued_at,
     NOT (expectations IS NULL OR expectations IN ('', '{}')) AS answered,
-    get_json_object(expectations, '$.integrity_verdict.value') AS answer,
+    coalesce(
+      get_json_object(expectations, '$.integrity_verdict_v2.value'),
+      get_json_object(expectations, '$.integrity_verdict.value')
+    ) AS answer,
     try_element_at(tags, 'queue_id') AS queue_id,
     coalesce(
       exists(from_json(get_json_object(inputs, '$.findings'), 'array<struct<rule:string>>'), f -> f.rule <> 'network'),
@@ -67,7 +70,8 @@ SELECT
   queued_at,
   answered,
   answer,
-  queue_id
+  queue_id,
+  cast(last_update_time AS STRING) AS last_update_time
 FROM base
 WHERE queued
 QUALIFY row_number() OVER (

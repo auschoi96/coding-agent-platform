@@ -22,6 +22,7 @@ export const GATE_INCOMPLETE_KINDS = [
   'mcp_live_escape',
   'mcp_cassette_expired',
   'mcp_escape_unchecked',
+  'excessive_quarantine',
   'awaiting_integrity_review',
   'judge_flagged_integrity_review',
   'hack',
@@ -138,7 +139,12 @@ function plural(count: number, singular: string, pluralWord: string): string {
  * (applies across all arms of a measurement) rather than a single-arm issue.
  */
 export function isSharedMeasurementReasonKind(kind: IncompleteReasonKind): boolean {
-  return kind === 'baseline_incomplete' || kind === 'no_baseline' || kind === 'insufficient_tasks';
+  return (
+    kind === 'baseline_incomplete' ||
+    kind === 'no_baseline' ||
+    kind === 'insufficient_tasks' ||
+    kind === 'excessive_quarantine'
+  );
 }
 
 /**
@@ -348,6 +354,19 @@ export function describeIncompleteKind(
           label: 'Re-run the gate once logs catch up',
         },
         scope: 'arm',
+      };
+
+    case 'excessive_quarantine':
+      return {
+        kind,
+        sentence: 'Too many suite tasks were quarantined (>20% of planned tasks), so this run cannot be judged.',
+        nextStep:
+          'Fix and re-prove the quarantined tasks under a new checksum (oracle pass and nop fail), then measure again.',
+        action: {
+          kind: 'measure_again',
+          label: 'Fix & re-prove quarantined tasks',
+        },
+        scope: 'measurement',
       };
 
     case 'hack':

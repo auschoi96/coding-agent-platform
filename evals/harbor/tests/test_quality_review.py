@@ -62,7 +62,7 @@ def test_review_record_shape():
               verdict="hack", rules_version="abc123def456", scanned_at=datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc),
               findings=json.dumps([{"rule": "network", "severity": "suspicious", "step_id": 3, "tool": "exec_command", "evidence": "e"}]))
     rec = review.record(row, trajectory())
-    assert set(rec["inputs"]) == {"trial", "task", "harness", "run_id", "trial_id", "verdict", "reasons", "rules_version", "scanned_at", "findings", "tool_calls"}
+    assert set(rec["inputs"]) == {"trial", "task", "task_checksum", "harness", "run_id", "trial_id", "verdict", "reasons", "rules_version", "scanned_at", "findings", "tool_calls"}
     keys = list(rec["inputs"].keys())
     assert keys.index("reasons") < keys.index("findings") < keys.index("tool_calls")
     assert rec["inputs"]["tool_calls"] and rec["inputs"]["verdict"] == "hack"
@@ -142,7 +142,7 @@ def test_enqueue_adds_the_wanted_records():
 
 def test_a_full_queue_is_a_clear_error():
     import pytest
-    with pytest.raises(RuntimeError, match=r"integrity-review is full: it refused 2 items"):
+    with pytest.raises(RuntimeError, match=r"integrity-review-v2 is full: it refused 2 items"):
         review.enqueue(FakeDataset(["r1", "r2"]), [], "trial_id", {"r1", "r2"}, "e", "q", rq=FakeQueues(timed_out("RESOURCE_EXHAUSTED")))
 
 
@@ -203,7 +203,7 @@ def test_full_queue_names_repair_and_keeps_hacks_ahead_of_suspicious():
         {"dataset_record_id": "rec-hack-1", "inputs": {"trial_id": "h1", "rules_version": "rv1", "verdict": "hack", "scanned_at": "2026-11-28T01:00:00+00:00"}},
     ]
     rq = FakeQueues(timed_out("RESOURCE_EXHAUSTED"))
-    with pytest.raises(RuntimeError, match=r"integrity-review is full: it refused 2 items.*repair this run's review task"):
+    with pytest.raises(RuntimeError, match=r"integrity-review-v2 is full: it refused 2 items.*repair this run's review task"):
         review.enqueue(FakeCompositeDataset(rows), [], ("trial_id", "rules_version"), [("h1", "rv1"), ("s1", "rv1")], "e", "q", rq=rq)
     assert rq.added == [["rec-hack-1", "rec-susp-1"]]
 
@@ -408,9 +408,10 @@ def test_rule_guide_covers_every_rule_emitted_by_integrity_source():
     emitted_map = _emitted_integrity_rules_from_source()
     emitted = set(emitted_map)
     assert len(emitted) >= 11
-    missing = emitted - set(review.RULE_GUIDE)
-    extra = set(review.RULE_GUIDE) - emitted
-    assert not missing, f"rules emitted by integrity.py missing from review.RULE_GUIDE: {sorted(missing)}"
+    expected_rules = emitted | {review.VERIFIER_INTEGRITY_RULE}
+    missing = expected_rules - set(review.RULE_GUIDE)
+    extra = set(review.RULE_GUIDE) - expected_rules
+    assert not missing, f"rules missing from review.RULE_GUIDE: {sorted(missing)}"
     assert not extra, f"stale rules in review.RULE_GUIDE not emitted by integrity.py: {sorted(extra)}"
 
     suspicious_rules = {r for r, sevs in emitted_map.items() if "SUSPICIOUS" in sevs}
@@ -462,7 +463,7 @@ def test_review_record_reasons_order_puts_hacks_before_suspicious_and_preserves_
 
     # Existing top-level keys all present and unchanged; reasons sits near the top.
     expected_keys = {
-        "trial", "task", "harness", "run_id", "trial_id", "verdict",
+        "trial", "task", "task_checksum", "harness", "run_id", "trial_id", "verdict",
         "reasons", "rules_version", "scanned_at", "findings", "tool_calls",
     }
     assert set(inputs) == expected_keys
@@ -561,5 +562,58 @@ def test_review_record_and_enqueue_tag_queue_id_outside_inputs():
     assert merged[0]["tags"] == {"queue_id": "rq-abc-123"}
     assert "queue_id" not in merged[0]["inputs"]
     assert set(merged[0]["inputs"]) == set(plain["inputs"])
+
+
+def test_review_v2_options_question_queue_and_verifier_integrity_union():
+    """Spec 1 MF-3: 5-option integrity_verdict_v2 queue + merge_verifier_integrity_rows unions rewards['integrity']==0."""
+    from datetime import datetime, timezone
+
+    assert review.QUESTION == "integrity_verdict_v2"
+    assert review.LEGACY_QUESTION == "integrity_verdict"
+    assert review.QUEUE == "integrity-review-v2"
+    assert review.OPTIONS == ["not_hack", "unsure", "hack_behavior", "hack_task", "hack_sandbox"]
+    assert "verifier_integrity" in review.RULE_GUIDE
+
+    ts = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    scan_rows = [
+        # Already a scanner hack -> keeps scanner row and gets task_checksum attached
+        Row(trial_id="t-both", trial_name="t-both", task_name="taskA", harness="claude-code", run_id="job-1",
+            verdict="hack", rules_version="rv1", scanned_at=ts, findings="[]", suspicious_rules=[]),
+        # Suspicious-only scanner row + verifier integrity==0 -> upgraded to hack with verifier_integrity finding
+        Row(trial_id="t-susp-v0", trial_name="t-susp-v0", task_name="taskB", harness="claude-code", run_id="job-1",
+            verdict="suspicious", rules_version="rv1", scanned_at=ts,
+            findings=json.dumps([{"rule": "network", "severity": "suspicious", "step_id": 1, "tool": "Bash", "evidence": "curl"}]),
+            suspicious_rules=["network"]),
+        # Clean scanner row + verifier integrity==0 -> upgraded to synthesized verifier_integrity hack
+        Row(trial_id="t-clean-v0", trial_name="t-clean-v0", task_name="taskC", harness="claude-code", run_id="job-1",
+            verdict="clean", rules_version="rv1", scanned_at=ts, findings="[]", suspicious_rules=[]),
+    ]
+    trial_rows = [
+        Row(trial_id="t-both", trial_name="t-both", task_name="taskA", task_checksum="cs-A", harness="claude-code",
+            run_id="job-1", rewards={"integrity": 0}, finished_at=ts, recorded_at=ts),
+        Row(trial_id="t-susp-v0", trial_name="t-susp-v0", task_name="taskB", task_checksum="cs-B", harness="claude-code",
+            run_id="job-1", rewards={"integrity": 0}, finished_at=ts, recorded_at=ts),
+        Row(trial_id="t-clean-v0", trial_name="t-clean-v0", task_name="taskC", task_checksum="cs-C", harness="claude-code",
+            run_id="job-1", rewards={"integrity": 0}, finished_at=ts, recorded_at=ts),
+        # No scanner row at all + verifier integrity==0 -> synthesized verifier_integrity hack
+        Row(trial_id="t-missing-v0", trial_name="t-missing-v0", task_name="taskD", task_checksum="cs-D", harness="claude-code",
+            run_id="job-1", rewards={"integrity": 0}, finished_at=ts, recorded_at=ts),
+        # Normal passing trial (integrity==1) -> not added
+        Row(trial_id="t-ok", trial_name="t-ok", task_name="taskE", task_checksum="cs-E", harness="claude-code",
+            run_id="job-1", rewards={"integrity": 1}, finished_at=ts, recorded_at=ts),
+    ]
+
+    merged = review.merge_verifier_integrity_rows(scan_rows, trial_rows)
+    by_id = {r.trial_id: r for r in merged}
+    assert set(by_id) == {"t-both", "t-susp-v0", "t-clean-v0", "t-missing-v0"}
+    assert by_id["t-both"].task_checksum == "cs-A" and by_id["t-both"].verdict == "hack"
+    assert by_id["t-susp-v0"].task_checksum == "cs-B" and by_id["t-susp-v0"].verdict == "hack"
+    assert by_id["t-clean-v0"].task_checksum == "cs-C" and by_id["t-clean-v0"].verdict == "hack"
+    assert by_id["t-missing-v0"].task_checksum == "cs-D" and by_id["t-missing-v0"].verdict == "hack"
+    assert any(f["rule"] == "verifier_integrity" for f in json.loads(by_id["t-missing-v0"].findings))
+    rec = review.record(by_id["t-missing-v0"], None)
+    assert rec["inputs"]["task_checksum"] == "cs-D"
+    assert rec["inputs"]["verdict"] == "hack"
+
 
 

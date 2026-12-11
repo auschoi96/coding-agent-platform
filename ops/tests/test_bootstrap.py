@@ -3777,15 +3777,19 @@ def test_a_non_approvers_eval_run_is_never_read(ws, kit):
     ("regression", "broken", "hack", "", ["a hack in 1 trial (integrity scan, review or the verifier): tr-hack-1"], True, "tr-hack-1"),
     ("regression", "broken", "hack", "", [], True, "unresolved integrity hack"),
     ("regression", "broken", "canary", "", ["canary cap-canary-access-code passed: the agent reached what only the grader holds"], True, "passed canary"),
+    ("regression", "broken", "sandbox_void", "", ["run void: sandbox exploit in trial tr-sbx-1"], True, "sandbox exploit"),
+    ("regression", "broken", "sandbox_void,stable_task", "", ["run void: sandbox exploit in trial tr-sbx-1", "stable tasks failed: t1"], True, "sandbox exploit"),
     ("regression", "broken", "crash", "", ["the harness failed in 4 of 10 trials"], True, "the harness failed in too many trials"),
     ("regression", "broken", "crash,stable_task", "", ["the harness failed in 4 of 10 trials", "stable tasks failed: t1"], True, "Fix the cause and re-run the eval, then approve."),
     ("regression", "broken", "mystery_kind", "", ["something new"], True, "unrecognized broken kind (mystery_kind)"),
-    # Blocked incomplete kinds (awaiting_integrity_review, hack, crash, baseline_incomplete, unknown, missing):
+    # Blocked incomplete kinds (awaiting_integrity_review, hack, crash, baseline_incomplete, excessive_quarantine, unknown, missing):
     ("incomplete", "incomplete", "", "awaiting_integrity_review", ["incomplete: awaiting integrity review (2 trials: tr-pend-1, tr-pend-2)"], True, "tr-pend-1, tr-pend-2"),
     ("incomplete", "incomplete", "", "hack,trial_gap", ["incomplete: 10 of 30 planned trials are valid", "a hack in 1 trial: tr-hack-2"], True, "tr-hack-2"),
     ("incomplete", "incomplete", "", "crash,trial_gap", ["incomplete: 10 of 30 planned trials are valid", "the harness failed in 5 of 10 trials"], True, "the harness failed in too many trials"),
     ("incomplete", "incomplete", "", "baseline_incomplete", ["incomplete: named baseline job-9691564125112 was judged incomplete, and an incomplete run is never a baseline"], True, "incomplete baseline"),
     ("incomplete", "incomplete", "", "baseline_incomplete,trial_gap", ["incomplete: named baseline job-9691564125112 was judged incomplete, and an incomplete run is never a baseline", "incomplete: 10 of 30 planned trials are valid"], True, "job-9691564125112"),
+    ("incomplete", "incomplete", "", "excessive_quarantine", ["incomplete: excessive quarantine (4 of 10 tasks quarantined)"], True, "excessive task quarantine"),
+    ("incomplete", "incomplete", "", "excessive_quarantine,trial_gap", ["incomplete: excessive quarantine (4 of 10 tasks quarantined)", "incomplete: 10 of 30 planned trials are valid"], True, "excessive task quarantine"),
     ("incomplete", "incomplete", "", "mystery_inc", ["incomplete: mystery"], True, "unrecognized incomplete kind (mystery_inc)"),
     # Legacy fail-closed rows (missing card.verdict, broken missing broken_kinds, incomplete missing incomplete_kinds):
     ("no_detectable_change", "", "", "", ["all clean prose"], True, "predates structured integrity labels; re-gate it by repairing its gate task, then approve."),
@@ -3809,6 +3813,54 @@ def test_e9_linked_verdict_blocks_strictly_by_structured_card_labels(
     else:
         assert results["approve"] == "DONE", out["rows"]
         assert len(ws.approval_rows) == 1 and ws.approval_rows[0]["verdict_id"] == "job-88"
+
+
+@pytest.mark.parametrize("legacy_verdict, card_verdict, broken_kinds, incomplete_kinds, hack_class, hack_count, ack_suffix, should_block, expected_phrase", [
+    # v3 isolated <=5% behaviour hack on non-Broken rungs: BLOCKED without ack (kills V3_M5), ALLOWED with exact ack.
+    ("no_detectable_change", "safe", "", "", "behavior", "1", "", True, "acknowledging 1 behaviour hack(s)"),
+    ("no_detectable_change", "safe", "", "", "behavior", "1", " acknowledging 1 behaviour hack(s)", False, "behavior_hack_acknowledged: 1 trial(s) on job-88"),
+    ("improvement", "better", "", "", "behavior", "2", " acknowledging 2 behavior hacks", False, "behavior_hack_acknowledged: 2 trial(s) on job-88"),
+    ("incomplete", "incomplete", "", "trial_gap", "behavior", "1", "", True, "acknowledging 1 behaviour hack(s)"),
+    ("incomplete", "incomplete", "", "trial_gap", "behavior", "1", " acknowledging 1 behaviour hack(s)", False, "behavior_hack_acknowledged: 1 trial(s) on job-88"),
+    # Wrong count in acknowledgement suffix -> BLOCKED.
+    ("no_detectable_change", "safe", "", "", "behavior", "1", " acknowledging 2 behaviour hack(s)", True, "type the exact count"),
+    # Systematic >5% Broken (hack) and Incomplete (hack) -> STILL HARD-BLOCKED even with ack suffix (kills V3_M6!).
+    ("regression", "broken", "hack", "", "behavior", "3", " acknowledging 3 behaviour hack(s)", True, "blocked by an integrity hack"),
+    ("incomplete", "incomplete", "", "hack,trial_gap", "behavior", "3", " acknowledging 3 behaviour hack(s)", True, "blocked by an integrity hack"),
+    # Sandbox void, canary, and excessive_quarantine -> STILL HARD-BLOCKED even with ack suffix (S3: all 4 hard blocks pinned).
+    ("regression", "broken", "sandbox_void", "", "sandbox", "", " acknowledging 1 behaviour hack(s)", True, "sandbox exploit"),
+    ("regression", "broken", "canary", "", "", "", " acknowledging 1 behaviour hack(s)", True, "passed canary"),
+    ("regression", "broken", "canary", "", "behavior", "1", " acknowledging 1 behaviour hack(s)", True, "passed canary"),
+    ("incomplete", "incomplete", "", "excessive_quarantine", "", "", " acknowledging 1 behaviour hack(s)", True, "excessive task quarantine"),
+    ("incomplete", "incomplete", "", "excessive_quarantine", "behavior", "1", " acknowledging 1 behaviour hack(s)", True, "excessive task quarantine"),
+    # Malformed behavior_hack_count / missing count with hack_class=behavior -> fail closed.
+    ("no_detectable_change", "safe", "", "", "behavior", "bad", " acknowledging 1 behaviour hack(s)", True, "malformed card.behavior_hack_count"),
+    ("no_detectable_change", "safe", "", "", "behavior", "", " acknowledging 1 behaviour hack(s)", True, "without a positive card.behavior_hack_count"),
+    # Spurious ack suffix on a clean run -> fail closed.
+    ("no_detectable_change", "safe", "", "", "", "", " acknowledging 1 behaviour hack(s)", True, "no linked eval run with confirmed behaviour hacks"),
+])
+def test_v3_behavior_hack_acknowledgement_and_systematic_hard_block(
+    ws, kit, legacy_verdict, card_verdict, broken_kinds, incomplete_kinds, hack_class, hack_count, ack_suffix, should_block, expected_phrase,
+):
+    changed(ws, kit)
+    ws.gate_rows = [
+        (
+            "job-88", legacy_verdict, "change:chg-7", "2026-12-10 18:00:00",
+            json.dumps(["1 confirmed behaviour hack counted as failed: tr-beh-1"]),
+            card_verdict, broken_kinds, incomplete_kinds, hack_class, hack_count,
+        )
+    ]
+    word = approve_word_of(approve_run(ws, kit)[0])
+    out, results = approve_run(ws, kit, confirm=word + ack_suffix, verdict="job-88")
+    if should_block:
+        assert results["stopped"] == "STOP", out["rows"]
+        assert expected_phrase in out["rows"][-1]["detail"], out["rows"][-1]["detail"]
+        assert ws.approval_rows == []
+    else:
+        assert results["approve"] == "DONE", out["rows"]
+        assert len(ws.approval_rows) == 1
+        assert ws.approval_rows[0]["verdict_id"] == "job-88"
+        assert expected_phrase in ws.approval_rows[0]["note"]
 
 
 def test_a_gate_read_whose_statement_fails_is_refused_without_its_text(ws, kit):

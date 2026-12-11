@@ -30,8 +30,16 @@ WHERE t.reward_valid = true
   AND COALESCE(li.verdict, '') <> 'hack'
   AND NOT EXISTS(COALESCE(lg.reasons, ARRAY()), r -> r LIKE 'a hack in %')
   AND COALESCE(try_element_at(lg.labels, 'card.broken'), '') NOT LIKE '%a hack in %'
+  AND COALESCE(try_element_at(lg.labels, 'card.broken_kinds'), '') NOT LIKE '%sandbox_void%'
   AND NOT EXISTS(COALESCE(lg.reasons, ARRAY()), r -> r LIKE 'canary % passed:%')
   AND COALESCE(try_element_at(lg.labels, 'card.broken'), '') NOT LIKE '%canary % passed:%'
+  AND NOT ARRAY_CONTAINS(
+    transform(
+      split(COALESCE(try_element_at(lg.labels, 'card.quarantined_tasks'), ''), ','),
+      x -> split(trim(x), '@')[0]
+    ),
+    t.task_name
+  )
   AND lower(trim(coalesce(lg.variant, ''))) NOT LIKE 'shakedown%'
   AND lower(trim(coalesce(t.variant, ''))) NOT LIKE 'shakedown%'
   AND reward_key LIKE 'metric.%'

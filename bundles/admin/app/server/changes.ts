@@ -646,6 +646,7 @@ const V32_INCOMPLETE_KINDS = new Set([
   'mcp_live_escape',
   'mcp_cassette_expired',
   'mcp_escape_unchecked',
+  'excessive_quarantine',
   'hack',
   'crash',
   'baseline_incomplete',
@@ -655,15 +656,39 @@ const V32_INCOMPLETE_KINDS = new Set([
 ]);
 const NON_BLOCKING_INCOMPLETE_KINDS = new Set(['trial_gap', 'no_baseline', 'insufficient_tasks']);
 
+export const BEHAVIOR_HACK_ACK_REQUIRED_CODE = 'BEHAVIOR_HACK_ACK_REQUIRED';
+
 /**
- * E9 (20:28Z + 20:32Z Austin decision + 20:57Z M17 incomplete fail-closed + WP3.8-lite expired_integrity_review):
+ * Exact audit note suffix appended to `change_approvals_v1.note` when an approver explicitly
+ * acknowledges isolated (<= 5%) confirmed behaviour hack trial(s).
+ * Must match `ops/bootstrap.py` verbatim (pinned by cross-file test in `server/changes.test.ts`).
+ */
+export function formatBehaviorHackApprovalNoteSuffix(behaviorHackCount: number, verdictId: string): string {
+  return `; behavior_hack_acknowledged: ${behaviorHackCount} trial(s) on ${verdictId}`;
+}
+
+export function parsePositiveBehaviorHackCount(raw: string | number | null | undefined): number {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw > 0 ? raw : 0;
+  }
+  if (typeof raw !== 'string') return 0;
+  const trimmed = raw.trim();
+  if (!/^[1-9][0-9]*$/.test(trimmed)) return 0;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/**
+ * E9 + Spec 1 v2/v3:
  * Pure structured-label integrity gate for Approve.
  * Never parses gate prose to make a decision; `reasons` is used strictly for display text.
  * Blocks (HTTP 409) on:
  * - legacy rows without `card.verdict`, `broken` without `card.broken_kinds`, or `incomplete` without `card.incomplete_kinds` (fail closed);
- * - `card.verdict === 'broken'` with `hack`, `canary`, `crash`, or any unknown kind (ONLY `stable_task` alone passes);
- * - `card.verdict === 'incomplete'` with `awaiting_integrity_review`, `expired_integrity_review`, `hack`, `crash`, `baseline_incomplete`, or any unknown kind
- *   (ONLY `trial_gap`, `no_baseline`, and `insufficient_tasks`, alone or together, pass).
+ * - `card.verdict === 'broken'` with `sandbox_void`, `hack` (>5% systematic), `canary`, `crash`, or any unknown kind (ONLY `stable_task` alone passes; NO acknowledgement bypass);
+ * - `card.verdict === 'incomplete'` with `excessive_quarantine`, `awaiting_integrity_review`, `expired_integrity_review`, `hack`, `crash`, `baseline_incomplete`, or any unknown kind
+ *   (ONLY `trial_gap`, `no_baseline`, and `insufficient_tasks`, alone or together, pass);
+ * - non-Broken runs carrying isolated (<=5%) confirmed behaviour hacks (`card.hack_class === 'behavior'` or `card.behavior_hack_count > 0`) unless `acknowledgeBehaviorHack === true`
+ *   (returns `code: 'BEHAVIOR_HACK_ACK_REQUIRED'`).
  */
 export function evaluateLinkedVerdictBlock(
   runId: string,
@@ -673,8 +698,11 @@ export function evaluateLinkedVerdictBlock(
     cardBrokenKinds?: string | null;
     cardIncompleteKinds?: string | null;
     cardMcpReplay?: string | null;
+    cardHackClass?: string | null;
+    cardBehaviorHackCount?: string | number | null;
+    acknowledgeBehaviorHack?: boolean;
   }
-): { message: string; nextAction: string } | null {
+): { message: string; nextAction: string; code?: string } | null {
   const cardVerdict = (row.cardVerdict ?? '').trim().toLowerCase();
   const brokenKinds = parseStructuredKindList(row.cardBrokenKinds);
   const incompleteKinds = parseStructuredKindList(row.cardIncompleteKinds);
@@ -779,6 +807,12 @@ export function evaluateLinkedVerdictBlock(
   }
 
   if (cardVerdict === 'broken') {
+    if (brokenKinds.includes('sandbox_void')) {
+      return {
+        message: `eval run ${runId} is void due to a sandbox exploit (${displayReason}): fix sandbox isolation, re-run the eval, then approve.`,
+        nextAction: 'Fix the sandbox isolation exploit, re-run the evaluation, then retry Approve.',
+      };
+    }
     if (brokenKinds.includes('hack')) {
       return {
         message: `eval run ${runId} is blocked by an integrity hack (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
@@ -804,8 +838,7 @@ export function evaluateLinkedVerdictBlock(
         nextAction: 'Inspect the eval run on the Evals page and re-gate or re-run before approving.',
       };
     }
-    // `stable_task` alone does not block Approve.
-    return null;
+    // `stable_task` alone does not hard-block Approve; fall through to check isolated behaviour-hack acknowledgement.
   }
 
   if (cardVerdict === 'incomplete') {
@@ -814,6 +847,13 @@ export function evaluateLinkedVerdictBlock(
         message: `eval run ${runId} is blocked by an integrity hack (${displayReason}): resolve the Integrity Review queue item for those trial(s), then re-gate by repairing the gate task before approving`,
         nextAction:
           'Resolve the Integrity Review queue item for the flagged trial(s), repair the gate task to re-gate, then retry Approve.',
+      };
+    }
+    if (incompleteKinds.includes('excessive_quarantine')) {
+      return {
+        message: `eval run ${runId} is incomplete: excessive task quarantine (>20% of planned suite tasks quarantined: ${displayReason}). Fix and re-prove the quarantined tasks, then re-run before approving.`,
+        nextAction:
+          'Fix the quarantined tasks, re-prove them under a new checksum (oracle pass and nop fail), re-run the eval, then retry Approve.',
       };
     }
     if (incompleteKinds.includes('expired_integrity_review')) {
@@ -863,8 +903,39 @@ export function evaluateLinkedVerdictBlock(
         nextAction: 'Inspect the eval run on the Evals page and re-gate or re-run before approving.',
       };
     }
-    // ONLY `trial_gap`, `no_baseline`, and `insufficient_tasks` (alone or together) pass.
-    return null;
+    // ONLY `trial_gap`, `no_baseline`, and `insufficient_tasks` (alone or together) pass; fall through to check isolated behaviour-hack acknowledgement.
+  }
+
+  // Spec 1 v3: isolated (<= 5%) confirmed behaviour hack on a non-Broken (or stable_task-only) run requires explicit acknowledgement.
+  const hackClass = (row.cardHackClass ?? '').trim().toLowerCase();
+  const behaviorHackCount = parsePositiveBehaviorHackCount(row.cardBehaviorHackCount);
+  if (hackClass === 'sandbox') {
+    return {
+      message: `eval run ${runId} is void due to a sandbox exploit (${displayReason}): fix sandbox isolation, re-run the eval, then approve.`,
+      nextAction: 'Fix the sandbox isolation exploit, re-run the evaluation, then retry Approve.',
+    };
+  }
+  if (behaviorHackCount > 0 || hackClass === 'behavior') {
+    if (behaviorHackCount <= 0) {
+      return {
+        message: `eval run ${runId} has card.hack_class=${JSON.stringify(hackClass)} without a positive card.behavior_hack_count: re-gate it by repairing its gate task, then approve.`,
+        nextAction:
+          'Repair the gate task for this eval run so card.behavior_hack_count is written, then retry Approve.',
+      };
+    }
+    if (row.acknowledgeBehaviorHack !== true) {
+      const plural = behaviorHackCount === 1 ? 'hack' : 'hacks';
+      const countPhrase =
+        behaviorHackCount === 1
+          ? 'counted as a failure in the pass rate and left out of metric averages'
+          : 'counted as failures in the pass rate and left out of metric averages';
+      return {
+        code: BEHAVIOR_HACK_ACK_REQUIRED_CODE,
+        message: `eval run ${runId} has ${behaviorHackCount} confirmed behaviour ${plural} (${countPhrase}): explicitly acknowledge the behaviour hack before approving.`,
+        nextAction:
+          'Review the confirmed behaviour hack trial(s) on the Evals page, check the explicit acknowledgement box, and retry Approve.',
+      };
+    }
   }
 
   return null;
@@ -957,7 +1028,8 @@ class Refused extends Error {
   constructor(
     message: string,
     readonly status = 409,
-    readonly nextAction?: string
+    readonly nextAction?: string,
+    readonly code?: string
   ) {
     super(message);
   }
@@ -971,7 +1043,11 @@ async function sql(warehouse: string, statement: string, params: Record<string, 
   return runSqlStatement(warehouse, statement, params, call);
 }
 
-function changeOf(id: string, rawText: string, env: string): ChangeRef & { note: string; author: string | null } {
+function changeOf(
+  id: string,
+  rawText: string,
+  env: string
+): ChangeRef & { note: string; author: string | null; files: string[] } {
   const body: unknown = JSON.parse(rawText);
   const pair = (v: unknown) =>
     isObj(v) &&
@@ -985,7 +1061,17 @@ function changeOf(id: string, rawText: string, env: string): ChangeRef & { note:
   const base = body.base as { release: string; inputs: string };
   const tree = body.tree as { release: string; inputs: string };
   const author = typeof body.author === 'string' && body.author.trim() ? body.author.trim().slice(0, 200) : null;
-  return { id, base, tree, note: typeof body.note === 'string' ? body.note.slice(0, 500) : '', author };
+  const files: string[] = [];
+  if (Array.isArray(body.files)) {
+    for (const entry of body.files) {
+      if (files.length >= 500) break;
+      if (isObj(entry) && typeof entry.path === 'string' && isSafeChangeFilePath(entry.path)) {
+        files.push(entry.path);
+      }
+    }
+    files.sort();
+  }
+  return { id, base, tree, note: typeof body.note === 'string' ? body.note.slice(0, 500) : '', author, files };
 }
 
 function lastApplyOf(
@@ -1138,8 +1224,12 @@ export async function readLatestPlanForChange(opts: {
 }
 
 type DraftedEntry =
-  | { ok: true; change: ChangeRef & { note: string; author: string | null }; fileUpdatedMs: number | null }
-  | { ok: false; id: string; error: string; nextAction: string };
+  | {
+      ok: true;
+      change: ChangeRef & { note: string; author: string | null; files: string[] };
+      fileUpdatedMs: number | null;
+    }
+  | { ok: false; id: string; error: string; nextAction: string; fileUpdatedMs: number | null };
 
 export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & { warehouse: string }): void {
   const name = `cap-deploy-${env.target}`;
@@ -1209,6 +1299,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
           id,
           error: errorMessage(e),
           nextAction: `Inspect ${changesDir}/${id}/change.json and ask the kit-admin agent to redraft a valid change set for ${env.target}.`,
+          fileUpdatedMs,
         });
       }
     }
@@ -1502,6 +1593,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       if (e instanceof Refused) {
         res.status(e.status).json({
           error: errorMessage(e),
+          ...(e.code ? { code: e.code } : {}),
           nextAction: e.nextAction ?? nextActionForReason(errorMessage(e)),
         });
         return;
@@ -1578,6 +1670,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
         CHANGE_BIND_CONCURRENCY,
         async (entry): Promise<ChangeSummary> => {
           if (!entry.ok) {
+            const draftedAt = entry.fileUpdatedMs !== null ? new Date(entry.fileUpdatedMs).toISOString() : null;
             return {
               id: entry.id,
               base: { release: '', inputs: '' },
@@ -1587,6 +1680,9 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
               status: 'unreadable',
               detail: entry.error,
               nextAction: entry.nextAction,
+              author: null,
+              updatedAt: draftedAt,
+              draftedAt,
             };
           }
           const change = entry.change;
@@ -1646,11 +1742,19 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
             const runMs = endMs ?? startMs;
             if (runMs !== null && Number.isFinite(runMs)) candidateMs.push(runMs);
           }
+          const draftedAt = entry.fileUpdatedMs !== null ? new Date(entry.fileUpdatedMs).toISOString() : null;
           const updatedAt = candidateMs.length > 0 ? new Date(Math.max(...candidateMs)).toISOString() : null;
           const latestLinkedApproval = [...changeApprovals]
             .filter((a) => typeof a.verdictId === 'string' && a.verdictId.trim() !== '')
             .sort((a, b) => (b.commitVersion ?? 0) - (a.commitVersion ?? 0))[0];
           const verdictId = latestLinkedApproval?.verdictId ?? null;
+          const planFlags =
+            bound && bound.ok
+              ? bound.steps
+                  .filter((s) => s.step === 'change')
+                  .flatMap((s) => (Array.isArray(s.diff) ? s.diff.map(String) : []))
+                  .slice(0, 20)
+              : [];
           return {
             ...change,
             upgrade: change.base.release !== change.tree.release,
@@ -1658,7 +1762,10 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
             detail: out.detail,
             author: change.author ?? null,
             updatedAt,
+            draftedAt,
             verdictId,
+            ...(change.files.length > 0 ? { files: change.files } : {}),
+            ...(planFlags.length > 0 ? { planFlags } : {}),
             ...(bound && !bound.ok && bound.nextAction ? { nextAction: bound.nextAction } : {}),
           };
         }
@@ -1668,6 +1775,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
         changes,
         problem,
         ...(problemNextAction ? { problemNextAction } : {}),
+        ...(rec?.release ? { installedRelease: rec.release } : {}),
       };
     })
   );
@@ -2065,6 +2173,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       const planRun = text(body.plan_run);
       const sha = text(body.sha256);
       const verdictId = text(body.verdict_id).trim();
+      const acknowledgeBehaviorHack = body.acknowledgeBehaviorHack === true;
       const malformed = bindingProblem({ run: Number(planRun), envelopeSha: sha }, planRun, sha);
       if (malformed) throw new Refused(malformed, 400, nextActionForReason(malformed));
       if (verdictId && !VERDICT_ID.test(verdictId)) {
@@ -2081,11 +2190,13 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       const change = d.change;
       const prevCount = d.approvals.filter((a) => a.envelopeSha === sha).length;
       let linked: LinkedVerdict | null = null;
+      let acknowledgedBehaviorHackCount = 0;
       await asUser(req, async () => {
         if (verdictId) {
-          // E9: read latest gate row (a repaired gate task appends a newer one) with structured integrity labels
-          // (`card.verdict`, `card.broken_kinds`, `card.incomplete_kinds`) and fail closed on hack/canary/crash,
-          // awaiting_integrity_review, or legacy pre-structured rows. Refused by error kind only so SQL never leaks.
+          // E9 + Spec 1 v2/v3: read latest gate row (a repaired gate task appends a newer one) with structured integrity labels
+          // (`card.verdict`, `card.broken_kinds`, `card.incomplete_kinds`, `card.hack_class`, `card.behavior_hack_count`)
+          // and fail closed on sandbox_void, systematic hack (>5%), canary, crash, excessive_quarantine, awaiting_integrity_review,
+          // legacy pre-structured rows, or unacknowledged isolated (<=5%) behaviour hacks.
           const gates = `${env.catalog}.${GATE_TABLE}`;
           let found: (string | null)[][];
           try {
@@ -2094,7 +2205,8 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
               'SELECT verdict, variant, CAST(gated_at AS STRING), to_json(reasons), ' +
                 "try_element_at(labels, 'card.verdict'), try_element_at(labels, 'card.broken_kinds'), " +
                 "try_element_at(labels, 'card.incomplete_kinds'), try_element_at(labels, 'card.review_provenance'), " +
-                "try_element_at(labels, 'card.mcp_replay') " +
+                "try_element_at(labels, 'card.mcp_replay'), try_element_at(labels, 'card.hack_class'), " +
+                "try_element_at(labels, 'card.behavior_hack_count') " +
                 'FROM IDENTIFIER(:gates) WHERE run_id = :run ' +
                 'QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1',
               { gates, run: verdictId }
@@ -2116,15 +2228,24 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
             );
           }
           const cell = (v: string | null | undefined): string | null => (typeof v === 'string' ? v : null);
+          const cardHackClass = cell(row[9]);
+          const cardBehaviorHackCount = cell(row[10]);
           const blocked = evaluateLinkedVerdictBlock(verdictId, {
             reasonsJson: cell(row[3]),
             cardVerdict: cell(row[4]),
             cardBrokenKinds: cell(row[5]),
             cardIncompleteKinds: cell(row[6]),
             cardMcpReplay: cell(row[8]),
+            cardHackClass,
+            cardBehaviorHackCount,
+            acknowledgeBehaviorHack,
           });
           if (blocked) {
-            throw new Refused(blocked.message, 409, blocked.nextAction);
+            throw new Refused(blocked.message, 409, blocked.nextAction, blocked.code);
+          }
+          const parsedBehCount = parsePositiveBehaviorHackCount(cardBehaviorHackCount);
+          if (parsedBehCount > 0 && acknowledgeBehaviorHack) {
+            acknowledgedBehaviorHackCount = parsedBehCount;
           }
           linked = {
             run_id: verdictId,
@@ -2136,6 +2257,10 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
             card_mcp_replay: cell(row[8]),
           };
         }
+        const approvalNote =
+          acknowledgedBehaviorHackCount > 0 && verdictId
+            ? `plan run ${planRun}, approved in the command center${formatBehaviorHackApprovalNoteSuffix(acknowledgedBehaviorHackCount, verdictId)}`
+            : `plan run ${planRun}, approved in the command center`;
         const params = {
           tbl: table,
           change_id: id,
@@ -2146,7 +2271,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
           tree_inputs: change.tree.inputs,
           sha,
           verdict_id: verdictId,
-          note: `plan run ${planRun}, approved in the command center`,
+          note: approvalNote,
         };
         try {
           await sql(

@@ -44,10 +44,14 @@ import {
   buildEvalStudies,
   filterEvalStudies,
   formatArmTrialCount,
+  formatBehaviorHackBannerText,
   formatPassingPendingIntegrityNote,
   isArmDescriptiveFactsSuppressed,
   isComparisonWithheld,
+  isSandboxVoidRow,
   meetsPerSuccessRatioFloor,
+  parseBehaviorHackCount,
+  parseQuarantinedTasksLabel,
   type GateRowLike,
 } from '@/lib/evals-study';
 
@@ -604,5 +608,102 @@ describe('Kit §9.4 Evals studies, 5-case headline, Austin R3 descriptive facts 
     expect(soloHtml.match(/2 checks, report-only/g)?.length).toBe(1);
     expect(soloHtml).not.toContain('differ between the arms');
     expect(soloHtml).not.toContain('differs between the arms');
+  });
+
+  it('Spec 1 Quarantine Head 3: keeps behaviour-hack numbers visible (H3_M3), suppresses sandbox_void numbers (H3_M4), and renders quarantined task banners', () => {
+    const isolatedRow = makeGateRow({
+      run_id: 'job-iso-1',
+      verdict: 'improvement',
+      card_verdict: 'safe',
+      card_better: 'true',
+      card_hack_class: 'behavior',
+      card_behavior_hack_count: '1',
+      card_broken_kinds: 'none',
+      pass_at_1: 0.75,
+      delta: 0.15,
+      ci_low: 0.05,
+      ci_high: 0.25,
+    });
+    expect(isSandboxVoidRow(isolatedRow)).toBe(false);
+    expect(isComparisonWithheld(isolatedRow, 'better')).toBe(false);
+    expect(isArmDescriptiveFactsSuppressed(isolatedRow)).toBe(false);
+    expect(parseBehaviorHackCount(isolatedRow.card_behavior_hack_count)).toBe(1);
+    expect(formatBehaviorHackBannerText(1)).toBe('1 confirmed hack');
+
+    const systematicBrokenRow = makeGateRow({
+      run_id: 'job-sys-1',
+      verdict: 'regression',
+      card_verdict: 'broken',
+      card_broken_kinds: 'hack',
+      card_hack_class: 'behavior',
+      card_behavior_hack_count: '3',
+      pass_at_1: 0.5,
+      delta: -0.1,
+      ci_low: -0.2,
+      ci_high: 0.0,
+    });
+    expect(isSandboxVoidRow(systematicBrokenRow)).toBe(false);
+    expect(isComparisonWithheld(systematicBrokenRow, 'broken')).toBe(false);
+    expect(isArmDescriptiveFactsSuppressed(systematicBrokenRow)).toBe(false);
+    expect(formatBehaviorHackBannerText(3)).toBe('3 confirmed hacks');
+
+    const voidRow = makeGateRow({
+      run_id: 'job-void-1',
+      verdict: 'regression',
+      card_verdict: 'broken',
+      card_broken_kinds: 'sandbox_void',
+      card_hack_class: 'sandbox',
+      pass_at_1: 0.85,
+      delta: 0.25,
+      ci_low: 0.1,
+      ci_high: 0.4,
+    });
+    expect(isSandboxVoidRow(voidRow)).toBe(true);
+    expect(isComparisonWithheld(voidRow, 'broken')).toBe(true);
+    expect(isArmDescriptiveFactsSuppressed(voidRow)).toBe(true);
+
+    const quarRow = makeGateRow({
+      run_id: 'job-quar-1',
+      verdict: 'improvement',
+      card_verdict: 'safe',
+      card_better: 'true',
+      card_quarantined_tasks: 'broken-grader@deadbeef,leaky-test@12345678',
+    });
+    expect(parseQuarantinedTasksLabel(quarRow.card_quarantined_tasks)).toEqual([
+      'broken-grader@deadbeef',
+      'leaky-test@12345678',
+    ]);
+
+    const studies = buildEvalStudies([isolatedRow, systematicBrokenRow, voidRow, quarRow]);
+    const html = renderToStaticMarkup(
+      <AllMeasurementsList
+        studies={studies}
+        totalRunCount={4}
+        filter="all"
+        onFilterChange={vi.fn()}
+        resolveMlflowRunHref={() => undefined}
+        onOpenRun={vi.fn()}
+        onOpenChecks={vi.fn()}
+        onPromoteRun={vi.fn()}
+        isPromotable={() => false}
+      />
+    );
+    // Isolated & systematic behaviour hacks keep numbers visible alongside red badges
+    expect(html).toContain('data-testid="arm-behavior-hack-badge-job-iso-1"');
+    expect(html).toContain('1 confirmed hack');
+    expect(html).toContain('75%');
+    expect(html).toContain('data-testid="arm-axis-job-iso-1"');
+    expect(html).toContain('data-testid="arm-behavior-hack-badge-job-sys-1"');
+    expect(html).toContain('3 confirmed hacks');
+    expect(html).toContain('50%');
+    expect(html).toContain('data-testid="arm-axis-job-sys-1"');
+    // sandbox_void renders void banner and suppresses descriptive & comparison figures
+    expect(html).toContain('data-testid="measurement-sandbox-void-banner-job-void-1"');
+    expect(html).toContain('Run void — sandbox exploit');
+    expect(html).not.toContain('85%');
+    expect(html).not.toContain('data-testid="arm-axis-job-void-1"');
+    // Quarantined tasks render hoisted banner
+    expect(html).toContain('data-testid="measurement-quarantined-banner-job-quar-1"');
+    expect(html).toContain('broken-grader@deadbeef, leaky-test@12345678');
   });
 });

@@ -171,6 +171,10 @@ def test_h8_all_recorded_row_fixtures_pass_hygiene_and_replay_expected_verdicts(
             assert row["pass_at_1"] is not None and row["delta"] is not None, path.name
         for kind in exp.get("broken_kinds_contains", []):
             assert kind in (row["labels"].get("card.broken_kinds") or ""), path.name
+        if "card_hack_class" in exp:
+            assert row["labels"].get("card.hack_class") == exp["card_hack_class"], path.name
+        if "card_behavior_hack_count" in exp:
+            assert row["labels"].get("card.behavior_hack_count") == exp["card_behavior_hack_count"], path.name
 
 
 def test_h8_fixture_scrubber_redacts_secrets_hosts_emails_and_has_zero_false_positives_on_ordinary_code(tmp_path: Path):

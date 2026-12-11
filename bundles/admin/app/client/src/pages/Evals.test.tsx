@@ -1,24 +1,32 @@
-import type { ReactNode } from 'react';
+import { act, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
+import { installTestDom, mountReact } from '@/lib/test-dom';
 
 const queryState = new Map<string, Record<string, unknown>>();
 const queryAutoStartCalls = new Map<string, Array<boolean | undefined>>();
+const queryParamCalls = new Map<string, unknown[]>();
 const jsonState = new Map<string, unknown>();
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
-    function MockUi({ children }: { children?: ReactNode; [k: string]: unknown }) {
-      if (tag === 'button') return <button type="button">{children}</button>;
-      if (tag === 'span') return <span>{children}</span>;
-      if (tag === 'table') return <table>{children}</table>;
-      if (tag === 'thead') return <thead>{children}</thead>;
-      if (tag === 'tbody') return <tbody>{children}</tbody>;
-      if (tag === 'tr') return <tr>{children}</tr>;
-      if (tag === 'th') return <th>{children}</th>;
-      if (tag === 'td') return <td>{children}</td>;
-      return <div>{children}</div>;
+    function MockUi({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) {
+      const testId = typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined;
+      if (tag === 'button')
+        return (
+          <button type="button" data-testid={testId} onClick={rest.onClick as (() => void) | undefined}>
+            {children}
+          </button>
+        );
+      if (tag === 'span') return <span data-testid={testId}>{children}</span>;
+      if (tag === 'table') return <table data-testid={testId}>{children}</table>;
+      if (tag === 'thead') return <thead data-testid={testId}>{children}</thead>;
+      if (tag === 'tbody') return <tbody data-testid={testId}>{children}</tbody>;
+      if (tag === 'tr') return <tr data-testid={testId}>{children}</tr>;
+      if (tag === 'th') return <th data-testid={testId}>{children}</th>;
+      if (tag === 'td') return <td data-testid={testId}>{children}</td>;
+      return <div data-testid={testId}>{children}</div>;
     }
     return MockUi;
   };
@@ -81,8 +89,9 @@ vi.mock('@/lib/kit', () => ({
 }));
 
 vi.mock('@/lib/swr-query', () => ({
-  useSwrAnalyticsQuery: (queryKey: string, _params?: unknown, options?: { autoStart?: boolean }) => {
+  useSwrAnalyticsQuery: (queryKey: string, params?: unknown, options?: { autoStart?: boolean }) => {
     queryAutoStartCalls.set(queryKey, [...(queryAutoStartCalls.get(queryKey) ?? []), options?.autoStart]);
+    queryParamCalls.set(queryKey, [...(queryParamCalls.get(queryKey) ?? []), params]);
     return (
       queryState.get(queryKey) ?? {
         data: [],
@@ -1082,7 +1091,8 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(detailHtml).toContain('All measurements');
     expect(detailHtml).toContain('job-wp38-exp');
     expect(detailHtml).toContain('Integrity review expired (&gt;7d)');
-    expect(detailHtml).toContain('Review answers:');
+    // Bug 1 + Cut 5: gate-time ReviewProvenancePill moved into collapsed Measurement details so it cannot contradict live pending counts.
+    expect(detailHtml).toContain('data-testid="measurement-details-toggle"');
     expect(detailHtml).not.toContain('Propose this change');
   });
 
@@ -1479,12 +1489,12 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(permDeniedHtml).toContain('Only integrity reviewers can see this list.');
     expect(permDeniedHtml).not.toContain('PERMISSION_DENIED');
 
-    // Reviewer with 8 flagged trials across baseline + candidate arm -> all 8 trial IDs rendered (beyond 5-id cap)
+    // Reviewer with 8 flagged trials on this arm + 2 sibling-arm rows -> all 8 viewed-arm trial IDs rendered (beyond 5-id cap), sibling arm excluded
     queryState.set(
       'integrity_run_flags',
-      okState(
-        Array.from({ length: 8 }, (_, idx) => ({
-          run_id: idx < 2 ? 'job-flags-8' : 'job-flags-8-cand',
+      okState([
+        ...Array.from({ length: 8 }, (_, idx) => ({
+          run_id: 'job-flags-8',
           trial_id: `full-trial-id-${idx + 1}`,
           task: `suite/task-${idx + 1}`,
           verdict: 'hack',
@@ -1493,8 +1503,19 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
           queued_at: '2026-12-09T19:50:11Z',
           answered: idx === 7 ? 'true' : 'false',
           answer: idx === 7 ? 'not_hack' : null,
-        }))
-      )
+        })),
+        {
+          run_id: 'job-flags-8-cand',
+          trial_id: 'sibling-arm-trial-1',
+          task: 'suite/task-9',
+          verdict: 'hack',
+          hack_rules: 'credential_access',
+          rules_version: 'rv-abc123',
+          queued_at: '2026-12-09T19:50:11Z',
+          answered: 'false',
+          answer: null,
+        },
+      ])
     );
     const reviewerHtml = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/evals?run=job-flags-8']}>
@@ -1506,8 +1527,8 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     for (let i = 1; i <= 8; i++) {
       expect(reviewerHtml).toContain(`full-trial-id-${i}`);
     }
-    expect(reviewerHtml).toContain('job-flags-8-cand');
-    expect(reviewerHtml).toContain('Answered: not_hack');
+    expect(reviewerHtml).not.toContain('sibling-arm-trial-1');
+    expect(reviewerHtml).toContain('Not a hack');
   });
 
   it('renders the Why this many attempts explainer with Q-4 MDE caveat on the Latest Gate Verdict card', () => {
@@ -1939,5 +1960,220 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
       </MemoryRouter>
     );
     expect(safeHtml).not.toContain('Baseline incomplete');
+  });
+
+  it('Run B 3-arm live truth: opening child arm queries comparison-root integrity_run_flags, reconciles banner (6) / table (12) / rail (38 cleared, 12 pending), and populates sibling Side Panel', () => {
+    queryState.clear();
+    queryAutoStartCalls.clear();
+    queryParamCalls.clear();
+    jsonState.clear();
+
+    const rootId = 'job-1066614955376520';
+    const opusId = `${rootId}-opus-example`;
+    const sonnetId = `${rootId}-sonnet-example`;
+
+    const baseRow = {
+      harness: 'claude-code',
+      suite: 'envs/prod/suites/example-evaluation.yaml',
+      trigger: 'one_time',
+      reasons: [],
+      mde: 0.15,
+      tasks: 10,
+      valid_trials: 40,
+      excluded_trials: 0,
+      est_list_cost_per_success: 1.25,
+      gated_at: '2026-12-10T22:12:29Z',
+      card_margin: '0.10',
+      card_costs_more: 'false',
+      card_incomplete_kinds: null,
+      card_broken: null,
+      card_broken_kinds: null,
+      card_comparison: rootId,
+    };
+
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          ...baseRow,
+          run_id: rootId,
+          model: 'test_cat.cap_gateway.coding_opus',
+          variant: null,
+          card_arm: 'current',
+          verdict: 'no_baseline',
+          card_verdict: 'no_baseline',
+          card_better: null,
+          pass_at_1: 0.1,
+          baseline_pass_at_1: null,
+          delta: null,
+          ci_low: null,
+          ci_high: null,
+          card_review_provenance: 'human=9,rule=0,expired=0,pending=0',
+        },
+        {
+          ...baseRow,
+          run_id: opusId,
+          model: 'test_cat.cap_gateway.coding_opus',
+          variant: 'skill-example',
+          card_arm: 'opus-example',
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.1,
+          delta: 0.8,
+          ci_low: 0.5,
+          ci_high: 1.0,
+          card_review_provenance: 'human=20,rule=0,expired=0,pending=6',
+        },
+        {
+          ...baseRow,
+          run_id: sonnetId,
+          model: 'test_cat.cap_gateway.coding_sonnet',
+          variant: 'skill-example',
+          card_arm: 'sonnet-example',
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+          pass_at_1: 0.725,
+          baseline_pass_at_1: 0.1,
+          delta: 0.625,
+          ci_low: 0.32,
+          ci_high: 0.93,
+          // Stale gate-time provenance (0 pending) must be superseded by live flags once parent-scoped query runs.
+          card_review_provenance: 'human=11,rule=0,expired=0,pending=0',
+        },
+      ])
+    );
+    queryState.set('review_dataset', okState([{ present: 1 }]));
+
+    const makeLiveFlag = (runId: string, idx: number, answered: boolean) => ({
+      run_id: runId,
+      trial_id: `${runId}-trial-${idx}`,
+      task_name: 'example-task',
+      rules: '["credential_access"]',
+      answered,
+      answer: answered ? 'not_hack' : null,
+      dataset_record_id: `rec-${runId}-${idx}`,
+      queue_id: 'q-live-1',
+      last_update_time: '2026-12-10 22:07:25.883',
+    });
+
+    queryState.set(
+      'integrity_run_flags',
+      okState([
+        ...Array.from({ length: 9 }, (_, i) => makeLiveFlag(rootId, i, true)),
+        ...Array.from({ length: 20 }, (_, i) => makeLiveFlag(opusId, i, true)),
+        ...Array.from({ length: 6 }, (_, i) => makeLiveFlag(opusId, 20 + i, false)),
+        ...Array.from({ length: 9 }, (_, i) => makeLiveFlag(sonnetId, i, true)),
+        ...Array.from({ length: 6 }, (_, i) => makeLiveFlag(sonnetId, 9 + i, false)),
+      ])
+    );
+
+    const dom = installTestDom();
+    const { unmount } = mountReact(
+      <MemoryRouter initialEntries={[`/evals?run=${opusId}`]}>
+        <EvalsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+
+    const findByTestId = (root: unknown, id: string): unknown => {
+      if (!root || typeof root !== 'object') return null;
+      const rec = root as { getAttribute?: (n: string) => string | null; childNodes?: unknown[] };
+      if (rec.getAttribute?.('data-testid') === id) return rec;
+      for (const c of rec.childNodes ?? []) {
+        const hit = findByTestId(c, id);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const reactPropsOf = (el: unknown): { onClick?: () => void } => {
+      if (!el || typeof el !== 'object') return {};
+      const entry = Object.entries(el).find(([k]) => k.startsWith('__reactProps$'));
+      return entry ? (entry[1] as { onClick?: () => void }) : {};
+    };
+
+    try {
+      // 1. Evals.tsx MUST query integrity_run_flags with the comparison root (`job-1066614955376520`), NOT the child arm.
+      const flagParamsList = queryParamCalls.get('integrity_run_flags') ?? [];
+      expect(flagParamsList.length).toBeGreaterThan(0);
+      const lastFlagParams = flagParamsList[flagParamsList.length - 1] as { run_id?: { value?: string } };
+      expect(lastFlagParams?.run_id?.value).toBe(rootId);
+      expect(queryAutoStartCalls.get('integrity_run_flags')?.at(-1)).toBe(true);
+
+      const text = dom.container.textContent ?? '';
+      // 2. Banner: 6 pending on opus-example; Integrity table header: 12 awaiting review across arms; Rail: 38 cleared, 12 pending.
+      expect(text).toContain('6 trials are awaiting an integrity review.');
+      expect(text).toContain('12 awaiting review');
+      expect(text).toContain('38 cleared, 12 pending');
+
+      // 3. Clicking sibling `sonnet-example`'s Review button opens Side Panel populated with sonnet-example's live rows (NOT empty).
+      const sonnetReviewBtn = findByTestId(dom.container, `integrity-arm-review-${sonnetId}`);
+      expect(sonnetReviewBtn).not.toBeNull();
+      act(() => {
+        reactPropsOf(sonnetReviewBtn).onClick?.();
+      });
+
+      const sidePanel = findByTestId(dom.container, 'measurement-side-panel') as { textContent?: string } | null;
+      expect(sidePanel).not.toBeNull();
+      expect(sidePanel?.textContent).toContain('Awaiting review, 6');
+      expect(sidePanel?.textContent).toContain('Cleared, 9');
+      expect(sidePanel?.textContent).toContain(`${sonnetId}-trial-9`);
+      expect(sidePanel?.textContent).not.toContain('No flagged trials recorded for this arm.');
+    } finally {
+      unmount();
+      dom.cleanup();
+    }
+
+    // 4. Sibling-driven selectedRunNeedsFlags: opening an arm with null provenance still loads flags when a sibling arm has flags.
+    queryAutoStartCalls.clear();
+    queryParamCalls.clear();
+    queryState.set(
+      'gate_results',
+      okState([
+        {
+          ...baseRow,
+          run_id: rootId,
+          model: 'test_cat.cap_gateway.coding_opus',
+          variant: null,
+          card_arm: 'current',
+          verdict: 'no_baseline',
+          card_verdict: 'no_baseline',
+          card_better: null,
+          pass_at_1: 0.1,
+          baseline_pass_at_1: null,
+          delta: null,
+          ci_low: null,
+          ci_high: null,
+          card_review_provenance: null,
+        },
+        {
+          ...baseRow,
+          run_id: opusId,
+          model: 'test_cat.cap_gateway.coding_opus',
+          variant: 'skill-example',
+          card_arm: 'opus-example',
+          verdict: 'improvement',
+          card_verdict: 'safe',
+          card_better: 'true',
+          pass_at_1: 0.9,
+          baseline_pass_at_1: 0.1,
+          delta: 0.8,
+          ci_low: 0.5,
+          ci_high: 1.0,
+          card_review_provenance: 'human=20,rule=0,expired=0,pending=6',
+        },
+      ])
+    );
+    renderToStaticMarkup(
+      <MemoryRouter initialEntries={[`/evals?run=${rootId}`]}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(queryAutoStartCalls.get('review_dataset')?.at(-1)).toBe(true);
+    expect(queryAutoStartCalls.get('integrity_run_flags')?.at(-1)).toBe(true);
+    const rootParams = (queryParamCalls.get('integrity_run_flags')?.at(-1) ?? {}) as { run_id?: { value?: string } };
+    expect(rootParams.run_id?.value).toBe(rootId);
   });
 });

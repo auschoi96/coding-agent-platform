@@ -36,13 +36,17 @@ vi.mock('@databricks/appkit-ui/react', () => {
         );
       if (tag === 'tr')
         return (
-          <tr data-testid={testId} className={cls}>
+          <tr data-testid={testId} className={cls} onClick={rest.onClick as ((e: unknown) => void) | undefined}>
             {children}
           </tr>
         );
       if (tag === 'th')
         return (
-          <th data-testid={testId} className={cls}>
+          <th
+            data-testid={testId}
+            className={cls}
+            aria-sort={rest['aria-sort'] as 'none' | 'ascending' | 'descending' | undefined}
+          >
             {children}
           </th>
         );
@@ -190,6 +194,22 @@ import {
   seedAssistantAvailabilityCache,
 } from '@/lib/assistant-availability';
 import { SWR_KEY_PREFIX, writeSwrCache } from '../lib/swr-cache';
+vi.mock('./Changes', () => ({
+  ChangesPage: ({ embedded }: { embedded?: boolean }) => (
+    <div data-testid="embedded-history-view" data-embedded={String(Boolean(embedded))}>
+      History view
+    </div>
+  ),
+}));
+
+vi.mock('./Deployments', () => ({
+  DeploymentsPage: ({ embedded }: { embedded?: boolean }) => (
+    <div data-testid="embedded-deployments-view" data-embedded={String(Boolean(embedded))}>
+      Deployments view
+    </div>
+  ),
+}));
+
 import { ChangeSetsPage } from './ChangeSets';
 
 function makeChangeList(id: string, note: string): ChangeList {
@@ -401,10 +421,7 @@ describe('ChangeSetsPage SWR caching', () => {
     const mounted = mountReact(<ChangeSetsPage />, dom.container);
     await flushMicrotasks();
 
-    const toggle = findByTestId(dom.container, 'how-change-sets-work-toggle');
-    expect(toggle).not.toBeNull();
-    expect(toggle?.getAttribute?.('aria-expanded')).toBe('true');
-
+    // When the list is empty, "How a change set works" opens directly (no extra info toggle button needed).
     const stepsList = findByTestId(dom.container, 'how-change-sets-work-steps');
     expect(stepsList).not.toBeNull();
     const stepsText = stepsList?.textContent ?? '';
@@ -417,14 +434,10 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(stepsText).not.toContain('click Plan again');
     expect(stepsText).not.toContain('`cap-ci`'); // inline backticks rendered as <code>, never raw backticks
 
-    clickNode(toggle);
-    expect(toggle?.getAttribute?.('aria-expanded')).toBe('false');
-    expect(findByTestId(dom.container, 'how-change-sets-work-steps')).toBeNull();
-
     mounted.unmount();
   });
 
-  it('collapses "How a change set works" by default when change sets exist, and expands on click', async () => {
+  it('hides "How a change set works" behind the info button when change sets exist, and opens on click', async () => {
     const nonEmpty = makeChangeList('chg-1', 'Some change');
     vi.stubGlobal(
       'fetch',
@@ -449,6 +462,10 @@ describe('ChangeSetsPage SWR caching', () => {
     clickNode(toggle);
     expect(toggle?.getAttribute?.('aria-expanded')).toBe('true');
     expect(findByTestId(dom.container, 'how-change-sets-work-steps')?.textContent).toContain('Check');
+
+    clickNode(toggle);
+    expect(toggle?.getAttribute?.('aria-expanded')).toBe('false');
+    expect(findByTestId(dom.container, 'how-change-sets-work-steps')).toBeNull();
 
     mounted.unmount();
   });
@@ -547,7 +564,8 @@ describe('ChangeSetsPage SWR caching', () => {
       dom.container
     );
 
-    // First synchronous paint (no await / no microtask flush): button is already present, no placeholder, no sessions fetch.
+    // Open the info toggle synchronously on first paint (no await / no microtask flush): button is already present, no placeholder, no sessions fetch.
+    clickNode(findByTestId(dom.container, 'how-change-sets-work-toggle'));
     const askBtn = findByTestId(dom.container, 'ask-assistant-explain-change-sets');
     expect(askBtn).not.toBeNull();
     expect(askBtn?.textContent).toContain('Ask the assistant to explain this');
@@ -792,6 +810,10 @@ describe('ChangeSetsPage SWR caching', () => {
     );
     await flushMicrotasks();
 
+    // Change, then effect lives under Shipped -> Shipped changes (owner 00:20Z)
+    expect(findByTestId(dom.container, 'change-effect-section')).toBeNull();
+    clickNode(findByTestId(dom.container, 'change-sets-tab-shipped'));
+
     const section = findByTestId(dom.container, 'change-effect-section');
     expect(section).not.toBeNull();
     const collapse = findByTestId(dom.container, 'change-effect-collapse');
@@ -809,7 +831,7 @@ describe('ChangeSetsPage SWR caching', () => {
     mounted.unmount();
   });
 
-  it('Step 5 (Kit §9.5): filters change sets across Needs review, In progress, and Shipped tabs with overflow menu per row', async () => {
+  it('Fable ChangesList: filters across All active / Needs you / In flight / Shipped / Out of date with overflow menu per row', async () => {
     const multiList: ChangeList = {
       user: 'alice@example.com',
       problem: null,
@@ -841,6 +863,15 @@ describe('ChangeSetsPage SWR caching', () => {
           status: 'applied',
           detail: 'Applied yesterday',
         },
+        {
+          id: 'chg-stale-1',
+          base: { release: 'v0.9.0', inputs: '000000000000' },
+          tree: { release: 'v0.9.0', inputs: '999999999999' },
+          note: 'Old stale draft',
+          upgrade: false,
+          status: 'stale',
+          detail: 'Install moved on',
+        },
       ],
     };
     vi.stubGlobal(
@@ -865,31 +896,50 @@ describe('ChangeSetsPage SWR caching', () => {
 
     const listCard = findByTestId(dom.container, 'change-sets-list-card');
     expect(listCard).not.toBeNull();
+    // All active includes planned, drafted, applied — strictly EXCLUDING stale!
     expect(listCard!.textContent).toContain('Enable SQL skill');
     expect(listCard!.textContent).toContain('Raise spend cap');
     expect(listCard!.textContent).toContain('Upgrade kit release');
+    expect(listCard!.textContent).not.toContain('Old stale draft');
+    expect(findByTestId(dom.container, 'all-active-out-of-date-banner')?.textContent).toContain(
+      '1 draft is out of date because the install has moved on since it was drafted.'
+    );
     expect(findByTestId(dom.container, 'row-overflow-chg-review-1')).not.toBeNull();
 
-    // Click Needs review -> shows only planned change
-    clickNode(findByTestId(dom.container, 'change-sets-tab-needs_review'));
+    // Click Needs you -> shows only planned change
+    clickNode(findByTestId(dom.container, 'change-sets-tab-needs_you'));
     expect(listCard!.textContent).toContain('Enable SQL skill');
     expect(listCard!.textContent).not.toContain('Raise spend cap');
     expect(listCard!.textContent).not.toContain('Upgrade kit release');
 
-    // Click In progress -> shows only drafted change
-    clickNode(findByTestId(dom.container, 'change-sets-tab-in_progress'));
+    // Click In flight -> shows only drafted change (never stale!)
+    clickNode(findByTestId(dom.container, 'change-sets-tab-in_flight'));
     expect(listCard!.textContent).toContain('Raise spend cap');
     expect(listCard!.textContent).not.toContain('Enable SQL skill');
+    expect(listCard!.textContent).not.toContain('Old stale draft');
 
-    // Click Shipped -> shows only applied change
+    // Click Shipped -> shows only applied change + Deployments/History subviews
     clickNode(findByTestId(dom.container, 'change-sets-tab-shipped'));
     expect(listCard!.textContent).toContain('Upgrade kit release');
     expect(listCard!.textContent).not.toContain('Enable SQL skill');
+    clickNode(findByTestId(dom.container, 'shipped-subview-deployments'));
+    expect(findByTestId(dom.container, 'embedded-deployments-view')).not.toBeNull();
+    clickNode(findByTestId(dom.container, 'shipped-subview-history'));
+    expect(findByTestId(dom.container, 'embedded-history-view')).not.toBeNull();
+
+    // Click Out of date -> display-only view with NO Discard / NO Redraft / NO checkboxes
+    clickNode(findByTestId(dom.container, 'change-sets-tab-out_of_date'));
+    const outCard = findByTestId(dom.container, 'change-sets-out-of-date-card');
+    expect(outCard).not.toBeNull();
+    expect(outCard!.textContent).toContain('1 draft is out of date.');
+    expect(outCard!.textContent).toContain('Old stale draft');
+    expect(outCard!.textContent).not.toContain('Discard');
+    expect(outCard!.textContent).not.toContain('Redraft');
 
     mounted.unmount();
   });
 
-  it('S1: renders plain-word status labels without repeating the status string in the Detail column', async () => {
+  it('S1: renders Fable plain-word status chips (Awaiting your approval, Ready to apply, Applied) with one line per cell', async () => {
     const list: ChangeList = {
       user: 'alice@example.com',
       problem: null,
@@ -945,14 +995,13 @@ describe('ChangeSetsPage SWR caching', () => {
 
     const listCard = findByTestId(dom.container, 'change-sets-list-card');
     expect(listCard).not.toBeNull();
-    expect(listCard!.textContent).toContain('Approved');
-    expect(listCard!.textContent).toContain('Ready to apply');
-    expect(listCard!.textContent).toContain('Ready for approval');
-    expect(listCard!.textContent).toContain('Applied');
+    expect(findByTestId(dom.container, 'change-status-chg-dup-1')?.textContent).toBe('Ready to apply');
+    expect(findByTestId(dom.container, 'change-status-chg-applied-dup-1')?.textContent).toBe('Applied');
+    expect(findByTestId(dom.container, 'change-status-chg-distinct-1')?.textContent).toBe('Awaiting your approval');
     expect(listCard!.textContent).not.toContain('approved: apply it');
     expect(listCard!.textContent).not.toContain('applied: the install record names it');
-    expect(listCard!.textContent).not.toContain('—');
-    expect(listCard!.textContent).toContain('planned by run 42; approve by 2026-12-06T00:00:00Z');
+    // Author absent -> "—"
+    expect(findByTestId(dom.container, 'change-author-chg-dup-1')?.textContent).toBe('—');
 
     mounted.unmount();
   });
@@ -1102,10 +1151,10 @@ describe('ChangeSetsPage SWR caching', () => {
       );
       await flushMicrotasks();
 
-      // Starts on ?tab=needs_review from URL (excludes Already shipped)
-      const needsReviewTab = findByTestId(dom.container, 'change-sets-tab-needs_review');
-      expect(needsReviewTab?.getAttribute?.('aria-selected')).toBe('true');
-      expect(needsReviewTab?.getAttribute?.('class') ?? '').toContain('border-brand');
+      // Starts on legacy ?tab=needs_review -> maps to Needs you (excludes Already shipped)
+      const needsYouTab = findByTestId(dom.container, 'change-sets-tab-needs_you');
+      expect(needsYouTab?.getAttribute?.('aria-selected')).toBe('true');
+      expect(needsYouTab?.getAttribute?.('class') ?? '').toContain('border-brand');
 
       const table = findByTestId(dom.container, 'change-sets-table');
       expect(table).not.toBeNull();
@@ -1117,20 +1166,16 @@ describe('ChangeSetsPage SWR caching', () => {
       expect(text).toContain('carol@example.com');
       expect(text).not.toContain('Already shipped');
 
-      // Measured row renders verdict chip; unmeasured row renders "Not measured" + Measure link
+      // Measured row renders verdict chip; unmeasured Policy/Model row renders "Not measured" + Measure link
       expect(findByTestId(dom.container, 'change-eval-chg-eval-1')?.textContent).toContain('Better');
       const unmeasuredEval = findByTestId(dom.container, 'change-eval-chg-unmeasured-1');
       expect(unmeasuredEval?.textContent).toContain('Not measured');
       expect(unmeasuredEval?.textContent).toContain('Measure');
 
-      // Rows are capped at 64px (max-h-16)
-      const evalRow = findByTestId(dom.container, 'change-row-chg-eval-1');
-      expect(evalRow?.getAttribute?.('class') ?? '').toContain('max-h-16');
-
-      // Clicking Shipped updates URL search to ?view=change-sets&tab=shipped via navigate
+      // Clicking Shipped updates URL search to ?tab=shipped via navigate
       clickNode(findByTestId(dom.container, 'change-sets-tab-shipped'));
       expect(mockNavigate).toHaveBeenCalledWith(
-        { pathname: '/changes', search: '?view=change-sets&tab=shipped', hash: '' },
+        { pathname: '/changes', search: '?tab=shipped', hash: '' },
         { replace: true }
       );
       expect(findByTestId(dom.container, 'change-sets-table')?.textContent).toContain('Already shipped');
@@ -1276,30 +1321,207 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(missingCell?.textContent).toContain('Verdict not found');
     expect(missingCell?.textContent).not.toContain('job-missing-404');
 
-    // Title and detail use line-clamp-2; table carries responsive min-w backstop, Type from md, Author/Updated from xl, Evaluation from sm (+ mobile inline)
-    const groupedRow = findByTestId(dom.container, 'change-row-chg-grouped-1');
-    const collectClasses = (node: unknown): string[] => {
-      if (!node || typeof node !== 'object') return [];
-      const el = node as { getAttribute?: (k: string) => string | null; childNodes?: unknown[] };
-      const out: string[] = [];
-      const cls = el.getAttribute?.('class');
-      if (cls) out.push(cls);
-      for (const ch of el.childNodes ?? []) out.push(...collectClasses(ch));
-      return out;
-    };
-    const tableClass = table!.getAttribute?.('class') ?? '';
-    expect(tableClass).toContain('md:min-w-[460px]');
-    expect(tableClass).toContain('lg:min-w-[640px]');
-    expect(tableClass).toContain('xl:min-w-[860px]');
-    const rowClasses = collectClasses(groupedRow);
-    expect(rowClasses.some((c) => c.includes('line-clamp-2'))).toBe(true);
-    expect(rowClasses.filter((c) => c.includes('hidden md:table-cell')).length).toBe(1);
-    expect(rowClasses.filter((c) => c.includes('hidden lg:table-cell')).length).toBe(1);
-    expect(rowClasses.filter((c) => c.includes('hidden xl:table-cell')).length).toBe(2);
-    expect(findByTestId(dom.container, 'change-eval-mobile-chg-grouped-1')?.textContent).toContain('Blocked');
+    // Single-line navy titles + mono IDs, sortable headers, single tab row with horizontal scroll
     const filterTabsEl = findByTestId(dom.container, 'change-sets-filter-tabs');
     expect(filterTabsEl?.getAttribute?.('class') ?? '').toContain('flex-nowrap');
     expect(filterTabsEl?.getAttribute?.('class') ?? '').toContain('overflow-x-auto');
+    expect(findByTestId(dom.container, 'change-sort-updated')).not.toBeNull();
+    expect(findByTestId(dom.container, 'change-sort-status')).not.toBeNull();
+
+    mounted.unmount();
+  });
+
+  it('Fable ChangesStale (live 33-change shape, DISPLAY ONLY): hides 32 out-of-date drafts from All active, folds 13 superseded upgrades, renders zero Discard/Redraft/checkboxes, gates Evaluation, and paginates at 25', async () => {
+    const installedRel = '65cd2d2520ba0000000000000000000000000000000000000000000000000000';
+    const olderRel = '20e459bc67ea0000000000000000000000000000000000000000000000000000';
+    const changes: ChangeList['changes'] = [
+      // 1 active shipped policy change + 1 active access change (empty eval) + 1 active prices change (empty eval)
+      {
+        id: 'enable-eval-launch-20261210',
+        base: { release: installedRel, inputs: 'a'.repeat(64) },
+        tree: { release: installedRel, inputs: 'b'.repeat(64) },
+        note: 'Enable in-app Re-judge and Measure',
+        upgrade: false,
+        status: 'applied',
+        detail: 'Applied',
+        author: 'alice@example.com',
+        updatedAt: '2026-12-10T19:52:33Z',
+        files: ['config/prod/kit.yaml'],
+      },
+      {
+        id: 'add-testers-viewers-20261210',
+        base: { release: installedRel, inputs: 'b'.repeat(64) },
+        tree: { release: installedRel, inputs: 'c'.repeat(64) },
+        note: 'Let 4 testers read Command Center data',
+        upgrade: false,
+        status: 'planned',
+        detail: 'Planned',
+        author: 'alice@example.com',
+        updatedAt: '2026-12-10T20:00:00Z',
+        files: ['config/prod/kit.yaml'],
+      },
+      {
+        id: 'chg-prices-20261210',
+        base: { release: installedRel, inputs: 'b'.repeat(64) },
+        tree: { release: installedRel, inputs: 'd'.repeat(64) },
+        note: 'Add fitted prices',
+        upgrade: false,
+        status: 'planned',
+        detail: 'Planned',
+        author: null,
+        updatedAt: '2026-12-10T19:00:00Z',
+        files: ['evals/harbor/envs/prod/prices.yaml'],
+      },
+      // 19 regular stale config drafts
+      ...Array.from({ length: 19 }, (_, i) => ({
+        id: `chg-stale-cfg-${String(i + 1).padStart(2, '0')}`,
+        base: { release: olderRel, inputs: '1'.repeat(64) },
+        tree: { release: olderRel, inputs: '2'.repeat(64) },
+        note: `Stale config draft ${i + 1}`,
+        upgrade: false,
+        status: 'stale' as const,
+        detail: 'Install moved on',
+        author: null,
+        updatedAt: `2026-12-08T${String(i).padStart(2, '0')}:00:00Z`,
+        draftedAt: `2026-12-08T${String(i).padStart(2, '0')}:00:00Z`,
+        files: ['config/prod/kit.yaml'],
+      })),
+      // 13 superseded upgrade drafts
+      ...Array.from({ length: 13 }, (_, i) => ({
+        id: `up-old${String(i + 1).padStart(2, '0')}-next${String(i + 1).padStart(2, '0')}`,
+        base: { release: olderRel, inputs: '1'.repeat(64) },
+        tree: { release: installedRel, inputs: '1'.repeat(64) },
+        note: `upgrade 20e459bc67ea to 65cd2d2520ba, drafted by the bootstrap notebook`,
+        upgrade: true,
+        status: 'stale' as const,
+        detail: 'Install moved on',
+        author: null,
+        updatedAt: `2026-12-07T${String(i).padStart(2, '0')}:00:00Z`,
+        draftedAt: `2026-12-07T${String(i).padStart(2, '0')}:00:00Z`,
+        files: [],
+      })),
+    ];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              user: 'alice@example.com',
+              problem: null,
+              installedRelease: installedRel,
+              changes,
+            } satisfies ChangeList),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        )
+      )
+    );
+
+    const mounted = mountReact(
+      <AssistantAvailabilityProvider initialStatus="unavailable">
+        <ChangeSetsPage />
+      </AssistantAvailabilityProvider>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    // 1. All active has 3 active changes; Out of date has 32 (19 regular + 13 superseded upgrades).
+    expect(findByTestId(dom.container, 'change-sets-tab-all_active')?.textContent).toContain('3');
+    expect(findByTestId(dom.container, 'change-sets-tab-out_of_date')?.textContent).toContain('32');
+    expect(findByTestId(dom.container, 'change-sets-tab-in_flight')?.textContent).toContain('0');
+
+    // Access & Prices have EMPTY Evaluation cells (never "Not measured / Measure")!
+    expect(findByTestId(dom.container, 'change-type-add-testers-viewers-20261210')?.textContent).toBe('Access');
+    expect(findByTestId(dom.container, 'change-eval-add-testers-viewers-20261210')?.textContent).toBe('');
+    expect(findByTestId(dom.container, 'change-type-chg-prices-20261210')?.textContent).toBe('Prices');
+    expect(findByTestId(dom.container, 'change-eval-chg-prices-20261210')?.textContent).toBe('');
+
+    // Banner under All active names 32 drafts and clicking "Review them" opens Out of date tab
+    const banner = findByTestId(dom.container, 'all-active-out-of-date-banner');
+    expect(banner?.textContent).toContain(
+      '32 drafts are out of date because the install has moved on since they were drafted.'
+    );
+    clickNode(findByTestId(dom.container, 'review-out-of-date-link'));
+
+    const outCard = findByTestId(dom.container, 'change-sets-out-of-date-card');
+    expect(outCard).not.toBeNull();
+    expect(findByTestId(dom.container, 'out-of-date-heading')?.textContent).toBe('32 drafts are out of date.');
+    // Austin 00:22Z DISPLAY ONLY: NO Discard, NO Redraft, NO checkboxes anywhere!
+    expect(outCard!.textContent).not.toContain('Discard');
+    expect(outCard!.textContent).not.toContain('Redraft');
+    expect(outCard!.textContent).toContain('Stale config draft 19');
+    expect(findByTestId(dom.container, 'out-of-date-superseded-row')?.textContent).toContain(
+      '13 upgrade drafts were superseded by a newer upgrade.'
+    );
+    expect(findByTestId(dom.container, 'superseded-upgrades-table')).toBeNull();
+
+    // Expand superseded upgrades -> shows all 13 formatted as "Upgrade to 65cd2d2" / "from 20e459b"
+    clickNode(findByTestId(dom.container, 'toggle-superseded-upgrades'));
+    const supTable = findByTestId(dom.container, 'superseded-upgrades-table');
+    expect(supTable).not.toBeNull();
+    expect(supTable!.textContent).toContain('Upgrade to 65cd2d2');
+    expect(supTable!.textContent).toContain('from 20e459b');
+
+    mounted.unmount();
+  });
+
+  it('shows "Couldn\'t load result" (with error tooltip) instead of "Unknown" when gate_results query fails on a linked eval', async () => {
+    mockLocation.search = '?view=change-sets';
+    analyticsQueryState.set('gate_results', {
+      data: null,
+      loading: false,
+      error: 'warehouse timeout reading harbor_gate_results',
+    });
+
+    const list: ChangeList = {
+      user: 'alice@example.com',
+      problem: null,
+      changes: [
+        {
+          id: 'chg-eval-err-1',
+          base: { release: 'a'.repeat(64), inputs: 'b'.repeat(64) },
+          tree: { release: 'a'.repeat(64), inputs: 'c'.repeat(64) },
+          note: 'Try new Opus routing',
+          upgrade: false,
+          status: 'planned',
+          detail: 'Planned by run 101; waiting for approval',
+          author: 'sam.k@example.com',
+          updatedAt: '2026-12-10T10:00:00Z',
+          verdictId: 'job-99100',
+          files: ['bundles/core/resources/model_services_prod.yml'],
+        },
+      ],
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === '/api/cc/change-sets') {
+        return Promise.resolve(
+          new Response(JSON.stringify(list), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({}), { status: 404, headers: { 'Content-Type': 'application/json' } })
+      );
+    });
+
+    const mounted = mountReact(
+      <AssistantAvailabilityProvider initialStatus="unavailable">
+        <ChangeSetsPage />
+      </AssistantAvailabilityProvider>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    const evalCell = findByTestId(dom.container, 'change-eval-chg-eval-err-1');
+    expect(evalCell?.textContent).toBe("Couldn't load result");
+    expect(evalCell?.textContent).not.toContain('Unknown');
+    const spanChild = (evalCell?.childNodes ?? []).find((c): c is MiniDomNode =>
+      Boolean(c && typeof c === 'object' && (c as MiniDomNode).textContent === "Couldn't load result")
+    );
+    expect(spanChild?.getAttribute?.('title')).toBe('warehouse timeout reading harbor_gate_results');
 
     mounted.unmount();
   });

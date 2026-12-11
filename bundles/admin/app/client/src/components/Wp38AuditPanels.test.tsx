@@ -154,7 +154,33 @@ describe('Wp38AuditPanels (WP3.8-lite §1 live badges & provenance pill)', () =>
     expect(listHtml).toContain('Verdict &amp; rule(s)');
     expect(listHtml).not.toContain('Verdict &amp; hack rule(s)');
     expect(listHtml).toContain('Pending');
-    expect(listHtml).toContain('Answered: not_hack');
+    expect(listHtml).toContain('Not a hack');
+  });
+
+  it('IntegrityRunFlagsPanel renders plain-English pills for all 5 v3 answers plus legacy hack', () => {
+    const answers = [
+      { answer: 'not_hack', expected: 'Not a hack' },
+      { answer: 'unsure', expected: 'Unsure' },
+      { answer: 'hack_behavior', expected: 'Behaviour hack' },
+      { answer: 'hack_task', expected: 'Task exploit (quarantined)' },
+      { answer: 'hack_sandbox', expected: 'Sandbox exploit (run void)' },
+      { answer: 'hack', expected: 'Behaviour hack (legacy)' },
+    ];
+    const rows = answers.map((a, idx) => ({
+      run_id: 'job-v3-pills',
+      trial_id: `trial-v3-${idx}`,
+      task: `suite/task-${idx}`,
+      verdict: 'hack',
+      hack_rules: 'credential_access',
+      rules_version: 'rv-v3',
+      queued_at: '2026-12-10T10:00:00Z',
+      answered: 'true',
+      answer: a.answer,
+    }));
+    const html = renderToStaticMarkup(<IntegrityRunFlagsPanel state={{ status: 'ready', rows }} showWhenEmpty />);
+    for (const a of answers) {
+      expect(html).toContain(a.expected);
+    }
   });
 
   it('IntegrityRunFlagsPanel displays suspicious_rules (e.g. credential_probe) and orders hack rules before suspicious rules', () => {

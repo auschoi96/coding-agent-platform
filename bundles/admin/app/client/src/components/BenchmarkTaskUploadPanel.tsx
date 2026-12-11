@@ -136,7 +136,20 @@ function suiteNameFromEnvPath(suitePath: string): string | null {
   return m ? m[1] : null;
 }
 
-export function BenchmarkTaskUploadPanel() {
+export interface QuarantinedTaskRow {
+  task_name: string;
+  task_checksum: string;
+  recorded_at?: string | null;
+  source_run_id?: string | null;
+  answered_by?: string | null;
+  proof_status?: string | null;
+}
+
+export function BenchmarkTaskUploadPanel({
+  quarantinedTasks = [],
+}: {
+  quarantinedTasks?: readonly QuarantinedTaskRow[];
+} = {}) {
   const [suitesRes, setSuitesRes] = useState<BenchmarkSuitesResponse | null>(null);
   const [suitesLoading, setSuitesLoading] = useState(true);
   const [suitesError, setSuitesError] = useState<string | null>(null);
@@ -2186,6 +2199,37 @@ export function BenchmarkTaskUploadPanel() {
                 </div>
               )}
 
+              {quarantinedTasks.length > 0 && (
+                <Alert
+                  data-testid="benchmarks-quarantined-tasks-banner"
+                  className="border-warning/50 bg-warning/10 py-2.5"
+                >
+                  <AlertTriangle className="size-4 text-warning-foreground" />
+                  <AlertTitle className="text-xs font-semibold">
+                    {quarantinedTasks.length} quarantined {quarantinedTasks.length === 1 ? 'task' : 'tasks'} (excluded
+                    from evals)
+                  </AlertTitle>
+                  <AlertDescription className="text-xs space-y-1">
+                    <div>
+                      Fix the task and re-prove it under a new checksum (oracle &gt;= 1.0, nop &lt;= 0.0) to lift
+                      quarantine.
+                    </div>
+                    <ul className="list-disc pl-5 font-mono text-[11px] space-y-0.5">
+                      {quarantinedTasks.map((q) => (
+                        <li
+                          key={`${q.task_name}:${q.task_checksum}`}
+                          data-testid={`quarantined-task-item-${q.task_name}`}
+                        >
+                          {q.task_name}@{q.task_checksum.slice(0, 8)}
+                          {q.source_run_id ? ` (from ${q.source_run_id})` : ''}
+                          {q.proof_status === 'new_checksum_proven' ? ' — new checksum proven' : ' — needs re-proof'}
+                        </li>
+                      ))}
+                    </ul>
+                  </AlertDescription>
+                </Alert>
+              )}
+
               {/* Installed custom tasks table */}
               {suitesRes.customTasks.length === 0 ? (
                 <Nothing title="No custom benchmark tasks are installed yet." />
@@ -2202,98 +2246,120 @@ export function BenchmarkTaskUploadPanel() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {suitesRes.customTasks.map((task) => (
-                        <TableRow key={task.taskRelPath}>
-                          <TableCell className="text-xs whitespace-normal break-words [overflow-wrap:anywhere] min-w-0 max-w-[220px]">
-                            <div className="font-mono font-medium text-foreground">
-                              {task.taskName ?? task.taskRelPath}
-                            </div>
-                            <div className="font-mono text-[11px] text-muted-foreground">{task.taskRelPath}</div>
-                          </TableCell>
-                          <TableCell className="font-mono text-[11px] text-muted-foreground whitespace-nowrap">
-                            {task.taskChecksum.slice(0, 12)}
-                          </TableCell>
-                          <TableCell className="whitespace-normal">
-                            {task.proofStatus === 'proven' ? (
-                              <StatusBadge tone="good">Verified</StatusBadge>
-                            ) : (
-                              <div className="space-y-0.5">
-                                <StatusBadge tone="warn">Not proven</StatusBadge>
-                                <div className="text-xs text-muted-foreground">
-                                  oracle {task.oraclePassed ? 'pass' : 'missing'}, nop{' '}
-                                  {task.nopFailed ? 'fail' : 'missing'}
-                                </div>
+                      {suitesRes.customTasks.map((task) => {
+                        const quarantinedEntry = quarantinedTasks.find(
+                          (q) =>
+                            (q.task_name === task.taskName ||
+                              q.task_name === task.taskSlug ||
+                              q.task_name === task.taskRelPath) &&
+                            (!q.task_checksum ||
+                              !task.taskChecksum ||
+                              q.task_checksum === task.taskChecksum ||
+                              task.taskChecksum.startsWith(q.task_checksum.slice(0, 8)))
+                        );
+                        return (
+                          <TableRow key={task.taskRelPath}>
+                            <TableCell className="text-xs whitespace-normal break-words [overflow-wrap:anywhere] min-w-0 max-w-[220px]">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono font-medium text-foreground">
+                                  {task.taskName ?? task.taskRelPath}
+                                </span>
+                                {quarantinedEntry && (
+                                  <span
+                                    data-testid={`task-quarantined-badge-${task.taskSlug}`}
+                                    title="Quarantined due to confirmed task exploit. Fix and re-prove under a new checksum (oracle >= 1.0, nop <= 0.0) to lift quarantine."
+                                  >
+                                    <StatusBadge tone="warn">Quarantined</StatusBadge>
+                                  </span>
+                                )}
                               </div>
-                            )}
-                          </TableCell>
-                          <TableCell className="text-xs whitespace-normal min-w-0 max-w-[220px] align-middle">
-                            <div className="flex flex-wrap gap-1.5 min-w-0 max-w-[220px]">
-                              {editableSuites.length === 0 ? (
-                                <span className="text-muted-foreground">No editable env suites</span>
+                              <div className="font-mono text-[11px] text-muted-foreground">{task.taskRelPath}</div>
+                            </TableCell>
+                            <TableCell className="font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                              {task.taskChecksum.slice(0, 12)}
+                            </TableCell>
+                            <TableCell className="whitespace-normal">
+                              {task.proofStatus === 'proven' ? (
+                                <StatusBadge tone="good">Verified</StatusBadge>
                               ) : (
-                                editableSuites.map((s) => {
-                                  const included = s.tasks.includes(task.taskRelPath);
-                                  const isLastInActive = included && s.isActiveDefault && s.tasks.length <= 1;
-                                  return (
-                                    <Button
-                                      key={`${task.taskRelPath}-${s.suitePath}`}
-                                      type="button"
-                                      size="sm"
-                                      variant={included ? 'secondary' : 'outline'}
-                                      className="h-auto min-h-6 py-1 px-2 text-xs font-mono whitespace-normal break-words [overflow-wrap:anywhere] shrink min-w-0 max-w-full text-left"
-                                      disabled={previewBusy || isLastInActive}
-                                      title={
-                                        isLastInActive
-                                          ? 'Cannot disable the last remaining task in the active default suite'
-                                          : included
-                                            ? `Disable ${task.taskSlug} in ${s.suiteName}`
-                                            : `Enable ${task.taskSlug} in ${s.suiteName}`
-                                      }
-                                      onClick={() => void handleToggleTaskInSuite(task, s, !included)}
-                                    >
-                                      {included ? `Disable in ${s.suiteName}` : `Enable in ${s.suiteName}`}
-                                    </Button>
-                                  );
-                                })
+                                <div className="space-y-0.5">
+                                  <StatusBadge tone="warn">Not proven</StatusBadge>
+                                  <div className="text-xs text-muted-foreground">
+                                    oracle {task.oraclePassed ? 'pass' : 'missing'}, nop{' '}
+                                    {task.nopFailed ? 'fail' : 'missing'}
+                                  </div>
+                                </div>
                               )}
-                            </div>
-                          </TableCell>
-                          <TableCell className="pl-3 text-right whitespace-nowrap align-middle">
-                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                              {task.proofStatus !== 'proven' && (
+                            </TableCell>
+                            <TableCell className="text-xs whitespace-normal min-w-0 max-w-[220px] align-middle">
+                              <div className="flex flex-wrap gap-1.5 min-w-0 max-w-[220px]">
+                                {editableSuites.length === 0 ? (
+                                  <span className="text-muted-foreground">No editable env suites</span>
+                                ) : (
+                                  editableSuites.map((s) => {
+                                    const included = s.tasks.includes(task.taskRelPath);
+                                    const isLastInActive = included && s.isActiveDefault && s.tasks.length <= 1;
+                                    return (
+                                      <Button
+                                        key={`${task.taskRelPath}-${s.suitePath}`}
+                                        type="button"
+                                        size="sm"
+                                        variant={included ? 'secondary' : 'outline'}
+                                        className="h-auto min-h-6 py-1 px-2 text-xs font-mono whitespace-normal break-words [overflow-wrap:anywhere] shrink min-w-0 max-w-full text-left"
+                                        disabled={previewBusy || isLastInActive}
+                                        title={
+                                          isLastInActive
+                                            ? 'Cannot disable the last remaining task in the active default suite'
+                                            : included
+                                              ? `Disable ${task.taskSlug} in ${s.suiteName}`
+                                              : `Enable ${task.taskSlug} in ${s.suiteName}`
+                                        }
+                                        onClick={() => void handleToggleTaskInSuite(task, s, !included)}
+                                      >
+                                        {included ? `Disable in ${s.suiteName}` : `Enable in ${s.suiteName}`}
+                                      </Button>
+                                    );
+                                  })
+                                )}
+                              </div>
+                            </TableCell>
+                            <TableCell className="pl-3 text-right whitespace-nowrap align-middle">
+                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                                {task.proofStatus !== 'proven' && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    data-testid={`prove-task-${task.taskSlug}`}
+                                    disabled={proveBusyKey === `task:${task.taskRelPath}` || previewBusy}
+                                    title={PROVE_PLAIN_DESCRIPTION}
+                                    onClick={() =>
+                                      setProvePending({
+                                        payload: { taskRepo: task.taskRepo, taskSlug: task.taskSlug },
+                                        busyKey: `task:${task.taskRelPath}`,
+                                        taskLabel: task.taskName ?? task.taskSlug,
+                                      })
+                                    }
+                                  >
+                                    <FlaskConical className="size-3.5 mr-1" aria-hidden="true" />
+                                    {proveBusyKey === `task:${task.taskRelPath}` ? 'Proving…' : 'Prove'}
+                                  </Button>
+                                )}
                                 <Button
                                   type="button"
                                   size="sm"
                                   variant="outline"
-                                  data-testid={`prove-task-${task.taskSlug}`}
-                                  disabled={proveBusyKey === `task:${task.taskRelPath}` || previewBusy}
-                                  title={PROVE_PLAIN_DESCRIPTION}
-                                  onClick={() =>
-                                    setProvePending({
-                                      payload: { taskRepo: task.taskRepo, taskSlug: task.taskSlug },
-                                      busyKey: `task:${task.taskRelPath}`,
-                                      taskLabel: task.taskName ?? task.taskSlug,
-                                    })
-                                  }
+                                  disabled={previewBusy}
+                                  onClick={() => void handleRemoveTask(task)}
                                 >
-                                  <FlaskConical className="size-3.5 mr-1" aria-hidden="true" />
-                                  {proveBusyKey === `task:${task.taskRelPath}` ? 'Proving…' : 'Prove'}
+                                  <Trash2 className="size-3.5 mr-1" />
+                                  Remove task
                                 </Button>
-                              )}
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                disabled={previewBusy}
-                                onClick={() => void handleRemoveTask(task)}
-                              >
-                                <Trash2 className="size-3.5 mr-1" />
-                                Remove task
-                              </Button>
-                            </div>
-                          </TableCell>
-                        </TableRow>
-                      ))}
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
                     </TableBody>
                   </Table>
                 </div>

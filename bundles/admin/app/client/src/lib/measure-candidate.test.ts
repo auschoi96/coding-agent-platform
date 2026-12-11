@@ -1,12 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildInitialMultiPartArmDraft,
   buildMeasureCliCommand,
   buildMeasureProposeRequest,
+  buildMultiPartArmSpec,
+  buildWhatChangedWhatPreset,
+  computeArmDeclaredCoverage,
+  computeCandidatesDeclaredCoverage,
   describeArmModels,
   filterHarnessOfferedModels,
+  formatArmSetupSummary,
   formatHarborModelParam,
   makeUniqueCandidateArmName,
   resolveInstalledHarnessDefaultModel,
+  suggestMultiPartArmName,
   validateCandidateArmSpecs,
   type MeasureCandidateTarget,
 } from './measure-candidate';
@@ -296,15 +303,33 @@ describe('measure-candidate: current arm follows installed harness default', () 
       'cand-candidate-3'
     );
 
-    expect(validateCandidateArmSpecs([{ name: 'cand-a' }, { name: 'cand-b' }, { name: 'cand-c' }])).toBeNull();
-    expect(validateCandidateArmSpecs([{ name: 'a' }, { name: 'b' }, { name: 'c' }, { name: 'd' }])).toContain(
-      'At most 3 candidate arms'
+    expect(
+      validateCandidateArmSpecs([
+        { name: 'cand-a', skills: 'skills/a/v1' },
+        { name: 'cand-b', skills: 'skills/b/v1' },
+        { name: 'cand-c', model: 'anthropic/my_cat.cap_gateway.coding_alt' },
+      ])
+    ).toBeNull();
+    expect(
+      validateCandidateArmSpecs([
+        { name: 'a', skills: 'skills/a/v1' },
+        { name: 'b', skills: 'skills/b/v1' },
+        { name: 'c', skills: 'skills/c/v1' },
+        { name: 'd', skills: 'skills/d/v1' },
+      ])
+    ).toContain('At most 3 candidate arms');
+    expect(validateCandidateArmSpecs([{ name: 'current', skills: 'skills/a/v1' }])).toContain(
+      'Invalid candidate arm name'
     );
-    expect(validateCandidateArmSpecs([{ name: 'current' }])).toContain('Invalid candidate arm name');
-    expect(validateCandidateArmSpecs([{ name: 'BadName' }])).toContain('Invalid candidate arm name');
-    expect(validateCandidateArmSpecs([{ name: 'cand-a' }, { name: 'cand-a' }])).toContain(
-      'Duplicate candidate arm name'
+    expect(validateCandidateArmSpecs([{ name: 'BadName', skills: 'skills/a/v1' }])).toContain(
+      'Invalid candidate arm name'
     );
+    expect(
+      validateCandidateArmSpecs([
+        { name: 'cand-a', skills: 'skills/a/v1' },
+        { name: 'cand-a', skills: 'skills/b/v1' },
+      ])
+    ).toContain('Duplicate candidate arm name');
 
     const extraArms = [
       { name: 'candidate-2', model: 'anthropic/my_cat.cap_gateway.coding_alt' },
@@ -405,5 +430,225 @@ describe('measure-candidate: current arm follows installed harness default', () 
     const recovered = JSON.parse(inner.replace(/'\\''/g, "'")) as { job_parameters: Record<string, string> };
     expect(recovered.job_parameters.suite).toBe("suites/bob's-suite.yaml");
     expect(recovered.job_parameters.variant).toBe("v1'quote");
+  });
+
+  it('multi-part arms: full-list replace semantics keep current skills & MCP servers, omit unchanged keys, and format "current setup + changes"', () => {
+    const current = {
+      model: 'my_cat.cap_gateway.coding_default',
+      skills: ['skills/baseline-lint/v1', 'skills/sql-audit/v1'],
+      mcpServers: ['my_cat.mcp_tools.uc_readonly'],
+    };
+
+    const initialSkillDraft = buildInitialMultiPartArmDraft(
+      {
+        kind: 'skill',
+        name: 'example',
+        candidateValue: 'my_cat.cap_skills_beta.example-v2',
+        livePricingModel: 'system.ai.claude-sonnet-5-5',
+        currentLivePricingModel: 'system.ai.claude-sonnet-5-5',
+        declaredTaskCount: 2,
+        declaredTasks: ['task-m1', 'task-m2'],
+      },
+      current
+    );
+    expect(initialSkillDraft.skills).toEqual(['skills/baseline-lint/v1', 'skills/sql-audit/v1', 'skills/example/v2']);
+    const skillOnlySpec = buildMultiPartArmSpec(initialSkillDraft, current);
+    expect(skillOnlySpec).toEqual({
+      name: 'cand-example',
+      skills: 'skills/baseline-lint/v1,skills/sql-audit/v1,skills/example/v2',
+    });
+    expect(skillOnlySpec.model).toBeUndefined();
+    expect(skillOnlySpec.mcp_servers).toBeUndefined();
+    expect(formatArmSetupSummary(initialSkillDraft, current)).toBe('current setup + skill example');
+
+    const multiDraft = {
+      ...initialSkillDraft,
+      model: 'my_cat.cap_gateway.coding_opus',
+      mcpServers: ['my_cat.mcp_tools.uc_readonly', 'my_cat.mcp_tools.docs'],
+    };
+    const suggestedName = suggestMultiPartArmName(multiDraft, current);
+    expect(suggestedName).toBe('opus-example-docs');
+    expect(formatArmSetupSummary(multiDraft, current)).toBe(
+      'current setup + model coding_opus + skill example + MCP docs'
+    );
+    const multiSpec = buildMultiPartArmSpec({ ...multiDraft, name: suggestedName }, current);
+    expect(multiSpec).toEqual({
+      name: 'opus-example-docs',
+      model: 'anthropic/my_cat.cap_gateway.coding_opus',
+      skills: 'skills/baseline-lint/v1,skills/sql-audit/v1,skills/example/v2',
+      mcp_servers: 'my_cat.mcp_tools.uc_readonly,my_cat.mcp_tools.docs',
+    });
+
+    const noopDraft = {
+      id: 'noop',
+      name: 'noop-arm',
+      model: 'my_cat.cap_gateway.coding_default',
+      skills: ['skills/baseline-lint/v1', 'skills/sql-audit/v1'],
+      mcpServers: ['my_cat.mcp_tools.uc_readonly'],
+    };
+    expect(formatArmSetupSummary(noopDraft, current)).toBe('current setup (no changes)');
+    expect(buildMultiPartArmSpec(noopDraft, current)).toEqual({ name: 'noop-arm' });
+  });
+
+  it('multi-part arms: "What changed what" preset builds combined + singles for 2 parts and combined + first 2 singles with notice for 3 parts', () => {
+    const current = {
+      model: 'my_cat.cap_gateway.coding_default',
+      skills: ['skills/baseline-lint/v1'],
+      mcpServers: ['my_cat.mcp_tools.uc_readonly'],
+    };
+
+    const onePart = {
+      id: 'p1',
+      name: 'opus',
+      model: 'my_cat.cap_gateway.coding_opus',
+      skills: ['skills/baseline-lint/v1'],
+      mcpServers: ['my_cat.mcp_tools.uc_readonly'],
+    };
+    expect(buildWhatChangedWhatPreset(onePart, current)).toBeNull();
+
+    const twoParts = {
+      ...onePart,
+      skills: ['skills/baseline-lint/v1', 'skills/example/v2'],
+    };
+    const preset2 = buildWhatChangedWhatPreset(twoParts, current);
+    expect(preset2).not.toBeNull();
+    expect(preset2!.truncatedNotice).toBeNull();
+    expect(preset2!.arms).toHaveLength(3);
+    expect(preset2!.arms.map((a) => a.name)).toEqual(['opus-example', 'opus', 'example']);
+    const specs2 = preset2!.arms.map((a) => buildMultiPartArmSpec(a, current));
+    expect(specs2).toEqual([
+      {
+        name: 'opus-example',
+        model: 'anthropic/my_cat.cap_gateway.coding_opus',
+        skills: 'skills/baseline-lint/v1,skills/example/v2',
+      },
+      {
+        name: 'opus',
+        model: 'anthropic/my_cat.cap_gateway.coding_opus',
+      },
+      {
+        name: 'example',
+        skills: 'skills/baseline-lint/v1,skills/example/v2',
+      },
+    ]);
+    expect(validateCandidateArmSpecs(specs2, current)).toBeNull();
+
+    const threeParts = {
+      ...twoParts,
+      mcpServers: ['my_cat.mcp_tools.uc_readonly', 'my_cat.mcp_tools.docs'],
+    };
+    const preset3 = buildWhatChangedWhatPreset(threeParts, current);
+    expect(preset3).not.toBeNull();
+    expect(preset3!.arms).toHaveLength(3);
+    expect(preset3!.arms.map((a) => a.name)).toEqual(['opus-example-docs', 'opus', 'example']);
+    expect(preset3!.truncatedNotice).toContain('3-candidate limit');
+    expect(preset3!.truncatedNotice).toContain('docs');
+    const specs3 = preset3!.arms.map((a) => buildMultiPartArmSpec(a, current));
+    expect(specs3[0]).toEqual({
+      name: 'opus-example-docs',
+      model: 'anthropic/my_cat.cap_gateway.coding_opus',
+      skills: 'skills/baseline-lint/v1,skills/example/v2',
+      mcp_servers: 'my_cat.mcp_tools.uc_readonly,my_cat.mcp_tools.docs',
+    });
+    expect(validateCandidateArmSpecs(specs3, current)).toBeNull();
+
+    const fourParts = {
+      ...threeParts,
+      skills: ['skills/baseline-lint/v1', 'skills/example/v2', 'skills/extra/v1'],
+    };
+    expect(buildWhatChangedWhatPreset(fourParts, current)).toBeNull();
+  });
+
+  it('multi-part arms: rejects identical-to-current ("this arm changes nothing") and duplicate candidate setups (including reordered lists)', () => {
+    const current = {
+      model: 'my_cat.cap_gateway.coding_default',
+      skills: ['skills/baseline-lint/v1'],
+      mcpServers: ['my_cat.mcp_tools.uc_readonly'],
+    };
+
+    expect(validateCandidateArmSpecs([{ name: 'empty-arm' }], current)).toContain('this arm changes nothing');
+    expect(validateCandidateArmSpecs([{ name: 'empty-arm' }])).toContain('this arm changes nothing');
+
+    expect(
+      validateCandidateArmSpecs(
+        [
+          {
+            name: 'same-as-current',
+            model: 'anthropic/my_cat.cap_gateway.coding_default',
+            skills: 'skills/baseline-lint/v1',
+            mcp_servers: 'my_cat.mcp_tools.uc_readonly',
+          },
+        ],
+        current
+      )
+    ).toContain('this arm changes nothing');
+
+    expect(
+      validateCandidateArmSpecs(
+        [
+          {
+            name: 'arm-one',
+            skills: 'skills/baseline-lint/v1,skills/example/v2',
+          },
+          {
+            name: 'arm-two',
+            model: 'anthropic/my_cat.cap_gateway.coding_default',
+            skills: 'skills/example/v2,skills/baseline-lint/v1',
+          },
+        ],
+        current
+      )
+    ).toContain('have the same setup');
+  });
+
+  it('multi-part arms: computes deduplicated coverage union across changed parts and enforces 40-char arm naming', () => {
+    const current = {
+      model: 'my_cat.cap_gateway.coding_default',
+      skills: ['skills/baseline-lint/v1'],
+      mcpServers: [],
+    };
+    const draft = {
+      id: 'cov',
+      name: 'opus-example-docs',
+      model: 'my_cat.cap_gateway.coding_opus',
+      skills: ['skills/baseline-lint/v1', 'skills/example/v2'],
+      mcpServers: ['my_cat.mcp_tools.docs'],
+    };
+    const lookup = {
+      skills: {
+        'skills/baseline-lint/v1': ['task-baseline-only'],
+        'skills/example/v2': ['task-shared', 'task-example-1'],
+      },
+      mcpServers: {
+        'my_cat.mcp_tools.docs': ['task-shared', 'task-docs-1'],
+      },
+    };
+    expect(computeArmDeclaredCoverage(draft, current, lookup)).toEqual([
+      'task-docs-1',
+      'task-example-1',
+      'task-shared',
+    ]);
+    expect(computeCandidatesDeclaredCoverage([draft], current, lookup)).toEqual({
+      declaredTasks: ['task-docs-1', 'task-example-1', 'task-shared'],
+      declaredTaskCount: 3,
+    });
+
+    const longName = suggestMultiPartArmName(
+      {
+        model: 'my_cat.cap_gateway.coding_super_long_experimental_model_name',
+        skills: ['skills/very-long-skill-name-for-testing/v1'],
+        mcpServers: ['my_cat.mcp_tools.extremely_long_mcp_server_name'],
+      },
+      { model: 'my_cat.cap_gateway.coding_default', skills: [], mcpServers: [] }
+    );
+    expect(longName.length).toBeLessThanOrEqual(40);
+    expect(longName).toMatch(/^[a-z][a-z0-9-]{0,39}$/);
+    expect(longName).not.toBe('current');
+
+    const currentSkillName = suggestMultiPartArmName(
+      { model: '', skills: ['skills/current/v1'], mcpServers: [] },
+      { model: '', skills: [], mcpServers: [] }
+    );
+    expect(currentSkillName).toBe('cand-current');
   });
 });

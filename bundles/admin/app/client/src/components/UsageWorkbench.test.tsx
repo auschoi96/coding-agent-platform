@@ -501,16 +501,25 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
     expect(buildCsvDocument(['a', 'b', 'c'], [['=1+1', -5, 'ok']])).toBe("a,b,c\n'=1+1,-5,ok\n");
   });
 
-  it('SQL + UI window contract: service_usage_7d includes today UTC while service_usage_daily_7d is 7 completed UTC days, and each is labelled honestly', () => {
+  it('SQL + UI window contract: refresh SQL defines 7d incl. today vs 7 completed UTC days, .obo.sql reads ONLY rollup tables, and UI labels both honestly', () => {
     const queriesDir = path.resolve(import.meta.dirname, '../../../config/queries');
+    const telemetrySrcDir = path.resolve(import.meta.dirname, '../../../../../telemetry/src');
+    const refresh7dSql = fs.readFileSync(path.join(telemetrySrcDir, 'refresh_service_usage_7d.sql'), 'utf8');
+    const refreshDailySql = fs.readFileSync(path.join(telemetrySrcDir, 'refresh_service_usage_daily_7d.sql'), 'utf8');
     const usage7dSql = fs.readFileSync(path.join(queriesDir, 'service_usage_7d.obo.sql'), 'utf8');
     const daily7dSql = fs.readFileSync(path.join(queriesDir, 'service_usage_daily_7d.obo.sql'), 'utf8');
 
-    // Pin the actual SQL window difference: service_usage_7d includes today, daily_7d excludes today
-    expect(usage7dSql).toMatch(/usage_date\s*>=\s*current_date\(\)\s*-\s*7/i);
-    expect(usage7dSql).not.toMatch(/usage_date\s*<\s*current_date\(\)/i);
-    expect(daily7dSql).toMatch(/usage_date\s*>=\s*current_date\(\)\s*-\s*7/i);
-    expect(daily7dSql).toMatch(/usage_date\s*<\s*current_date\(\)/i);
+    // Pin the actual SQL window difference in the rollup refresh SQL: 7d includes today, daily_7d excludes today
+    expect(refresh7dSql).toMatch(/usage_date\s*>=\s*current_date\(\)\s*-\s*7/i);
+    expect(refresh7dSql).not.toMatch(/usage_date\s*<\s*current_date\(\)/i);
+    expect(refreshDailySql).toMatch(/usage_date\s*>=\s*current_date\(\)\s*-\s*7/i);
+    expect(refreshDailySql).toMatch(/usage_date\s*<\s*current_date\(\)/i);
+
+    // Pin that the switched .obo.sql queries read ONLY the rollup tables (zero view references)
+    expect(usage7dSql).toMatch(/cap_obs\.service_usage_7d_rollup/i);
+    expect(usage7dSql).not.toMatch(/gateway_daily|gateway_cost_daily/i);
+    expect(daily7dSql).toMatch(/cap_obs\.service_usage_daily_7d_rollup/i);
+    expect(daily7dSql).not.toMatch(/gateway_daily|gateway_cost_daily/i);
 
     // Pin that UsageWorkbench labels each window honestly (Spend stat includes today; chart says completed UTC days)
     seedPopulatedQueries();
@@ -849,5 +858,91 @@ describe('UsageWorkbench (Kit §9.2 Usage)', () => {
     expect(noCompletedDaysCard).toContain('data-testid="home-spend-aggregate-fallback"');
     expect(noCompletedDaysCard).toContain('last 7 days incl. today UTC, list price');
     expect(noCompletedDaysCard).not.toContain('last 7 completed UTC days');
+  });
+
+  it('C2/C3: UsageWorkbench renders usage-as-of stamp, flags stale (>12h), and shows awaiting first rollup (never $0) when rollup is empty', () => {
+    seedPopulatedQueries();
+    const freshTs = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    queryState.set('service_usage_7d', {
+      data: [
+        {
+          service_name: 'cap_cat.cap_gateway.coding_default',
+          requests: 1200,
+          succeeded: 1188,
+          throttled: 4,
+          denied: 2,
+          server_errors: 6,
+          worst_daily_p95_ms: 1450,
+          output_tokens: 900_000,
+          requesters: 18,
+          list_cost: 62.5,
+          currency_code: 'USD',
+          refreshed_at: freshTs,
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+      lastSucceededAt: null,
+    });
+    const freshHtml = renderToStaticMarkup(<UsageWorkbench />);
+    expect(freshHtml).toContain('data-testid="usage-workbench-rollup-stamp"');
+    expect(freshHtml).toContain('data-testid="usage-models-tab-rollup-stamp"');
+    expect(freshHtml).toContain('usage as of ');
+
+    const staleTs = new Date(Date.now() - 14 * 3_600_000).toISOString();
+    queryState.set('service_usage_7d', {
+      data: [
+        {
+          service_name: 'cap_cat.cap_gateway.coding_default',
+          requests: 1200,
+          succeeded: 1188,
+          throttled: 4,
+          denied: 2,
+          server_errors: 6,
+          worst_daily_p95_ms: 1450,
+          output_tokens: 900_000,
+          requesters: 18,
+          list_cost: 62.5,
+          currency_code: 'USD',
+          refreshed_at: staleTs,
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+      lastSucceededAt: null,
+    });
+    const staleHtml = renderToStaticMarkup(<UsageWorkbench />);
+    expect(staleHtml).toContain('data-freshness-status="stale"');
+    expect(staleHtml).toContain('usage stale since ');
+
+    queryState.set('service_usage_7d', {
+      data: [],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+      lastSucceededAt: null,
+    });
+    queryState.set('service_usage_daily_7d', {
+      data: [],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+      lastSucceededAt: null,
+    });
+    const awaitingHtml = renderToStaticMarkup(<UsageWorkbench />);
+    expect(awaitingHtml).toContain('data-freshness-status="awaiting"');
+    expect(awaitingHtml).toContain('awaiting first rollup');
+    expect(awaitingHtml).toContain('Awaiting first rollup');
+    expect(awaitingHtml).not.toContain('$0');
   });
 });
