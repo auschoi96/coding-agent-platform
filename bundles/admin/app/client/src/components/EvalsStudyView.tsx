@@ -35,6 +35,7 @@ import {
 import { ExternalLink, StatusBadge, SwrBadge } from '@/components/ui';
 import {
   formatArmTrialCount,
+  formatBehaviorHackBannerText,
   formatPassingPendingIntegrityNote,
   type ArmMetricLike,
   type EvalStudy,
@@ -189,6 +190,8 @@ export function LatestStudyCard<T extends GateRowLike>({
   const leadReasons = leadRow ? reasonLines(leadRow.reasons) : [];
   const leadCiLow = leadRow ? n(leadRow.ci_low) : null;
   const leadCiHigh = leadRow ? n(leadRow.ci_high) : null;
+  const hasAnySandboxVoid = study.measurements.some((m) => m.isSandboxVoid);
+  const studyQuarantinedTasks = Array.from(new Set(study.measurements.flatMap((m) => m.quarantinedTasks)));
   const hasAnyPendingBanner =
     pendingReviewCount > 0 ||
     study.comparisons.some(
@@ -233,6 +236,43 @@ export function LatestStudyCard<T extends GateRowLike>({
         </CardHeader>
 
         <CardContent className="px-5 py-4 space-y-3">
+          {hasAnySandboxVoid && (
+            <div
+              role="alert"
+              data-testid="latest-study-sandbox-void-banner"
+              className="flex items-start gap-2 rounded-md border border-destructive/45 bg-destructive/10 px-3 py-2 text-xs text-foreground"
+            >
+              <AlertTriangle className="size-4 shrink-0 text-destructive mt-0.5" aria-hidden="true" />
+              <div className="space-y-0.5 leading-relaxed">
+                <div className="font-semibold text-destructive">Run void — sandbox exploit</div>
+                <div className="text-muted-foreground">
+                  A confirmed sandbox exploit invalidated every arm in this run. All numbers and comparisons are
+                  suppressed; Approve and baseline promotion are blocked.
+                </div>
+              </div>
+            </div>
+          )}
+          {studyQuarantinedTasks.length > 0 && (
+            <div
+              role="status"
+              data-testid="latest-study-quarantined-banner"
+              className="flex items-start gap-2 rounded-md border border-warning/45 bg-warning-subtle/60 px-3 py-2 text-xs text-foreground"
+            >
+              <AlertTriangle className="size-4 shrink-0 text-warning-foreground mt-0.5" aria-hidden="true" />
+              <div className="space-y-0.5 leading-relaxed">
+                <div className="font-semibold">
+                  Quarantined {studyQuarantinedTasks.length === 1 ? 'task' : 'tasks'} excluded from all arms
+                </div>
+                <div className="font-mono text-[11px] break-words">
+                  {studyQuarantinedTasks.map(escapeInvisibleChars).join(', ')}
+                </div>
+                <div className="text-muted-foreground">
+                  Fix the task and re-prove it under a new checksum (oracle &gt;= 1.0, nop &lt;= 0.0) to lift
+                  quarantine.
+                </div>
+              </div>
+            </div>
+          )}
           {leadRow && leadArm && (
             <>
               <IntegrityReviewIncompleteCallout
@@ -289,7 +329,11 @@ export function LatestStudyCard<T extends GateRowLike>({
                         <div className="text-xs font-mono text-muted-foreground">{r.run_id}</div>
                       </TableCell>
                       <TableCell className="py-2.5">
-                        {arm.comparisonWithheld ? (
+                        {arm.isSandboxVoid ? (
+                          <div className="text-xs text-destructive font-medium leading-snug">
+                            Run void — sandbox exploit (numbers suppressed)
+                          </div>
+                        ) : arm.comparisonWithheld ? (
                           <div className="text-xs text-muted-foreground leading-snug space-y-0.5">
                             <span className="font-medium text-foreground">No estimate yet.</span>{' '}
                             <span>{arm.incompleteReason?.nextStep ?? 'Too few valid trials to judge.'}</span>
@@ -335,6 +379,13 @@ export function LatestStudyCard<T extends GateRowLike>({
                           <StatusBadge tone={v.tone} icon={v.isVerdict ? 'default' : 'clock'}>
                             {v.label}
                           </StatusBadge>
+                          {arm.behaviorHackCount > 0 && (
+                            <span data-testid={`behavior-hack-badge-${r.run_id}`}>
+                              <StatusBadge tone="bad">
+                                {formatBehaviorHackBannerText(arm.behaviorHackCount)}
+                              </StatusBadge>
+                            </span>
+                          )}
                           <IntegrityReviewIncompleteBadge cardIncompleteKinds={r.card_incomplete_kinds} rung={v.rung} />
                           <BaselineIncompleteBadge cardIncompleteKinds={r.card_incomplete_kinds} rung={v.rung} />
                           <McpReplayIncompleteBadge
@@ -537,7 +588,9 @@ export function AllMeasurementsList<T extends GateRowLike>({
 
         {/* Difference in pass rate */}
         <TableCell data-testid={`arm-diff-cell-${r.run_id}`} className="py-2.5 align-top">
-          {isRefInMultiArm && !arm.comparisonWithheld ? (
+          {arm.isSandboxVoid ? (
+            <div className="text-xs font-medium text-destructive leading-snug">Run void — sandbox exploit</div>
+          ) : isRefInMultiArm && !arm.comparisonWithheld ? (
             <span className="text-xs text-muted-foreground">The reference for this run</span>
           ) : arm.comparisonWithheld ? (
             <div className="text-xs text-muted-foreground space-y-0.5 leading-snug">
@@ -597,6 +650,11 @@ export function AllMeasurementsList<T extends GateRowLike>({
                 {v.label}
               </StatusBadge>
             ) : null}
+            {arm.behaviorHackCount > 0 && (
+              <span data-testid={`arm-behavior-hack-badge-${r.run_id}`}>
+                <StatusBadge tone="bad">{formatBehaviorHackBannerText(arm.behaviorHackCount)}</StatusBadge>
+              </span>
+            )}
             <IntegrityReviewIncompleteBadge cardIncompleteKinds={r.card_incomplete_kinds} rung={v.rung} />
             <BaselineIncompleteBadge cardIncompleteKinds={r.card_incomplete_kinds} rung={v.rung} />
             {reviewQueuesHref && resolveIntegrityReviewIncomplete(r.card_incomplete_kinds, v.rung) && (
@@ -641,7 +699,12 @@ export function AllMeasurementsList<T extends GateRowLike>({
               {v.costsMore}
             </div>
           )}
-          {primaryBadReason && (
+          {arm.isSystematicBehaviorHack && (
+            <div className="text-xs text-destructive text-right mt-0.5">
+              Systematic behaviour hack (&gt;5% of valid trials) — blocked from approval.
+            </div>
+          )}
+          {primaryBadReason && !arm.isSystematicBehaviorHack && (
             <div className="text-xs text-muted-foreground text-right truncate mt-0.5">{primaryBadReason}</div>
           )}
         </TableCell>
@@ -752,6 +815,38 @@ export function AllMeasurementsList<T extends GateRowLike>({
                                 Open
                               </button>
                             </div>
+                            {m.isSandboxVoid && (
+                              <div
+                                role="alert"
+                                data-testid={`measurement-sandbox-void-banner-${m.id}`}
+                                className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-destructive/45 bg-destructive/10 px-3 py-1.5 text-xs text-foreground"
+                              >
+                                <AlertTriangle className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
+                                <span>
+                                  <span className="font-semibold text-destructive">Run void — sandbox exploit.</span>{' '}
+                                  All arms and comparisons are suppressed; fix sandbox isolation and re-run.
+                                </span>
+                              </div>
+                            )}
+                            {m.quarantinedTasks.length > 0 && (
+                              <div
+                                role="status"
+                                data-testid={`measurement-quarantined-banner-${m.id}`}
+                                className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-warning/45 bg-warning-subtle/60 px-3 py-1.5 text-xs text-foreground"
+                              >
+                                <AlertTriangle
+                                  className="size-3.5 shrink-0 text-warning-foreground"
+                                  aria-hidden="true"
+                                />
+                                <span className="break-words">
+                                  <span className="font-semibold">Quarantined (excluded from all arms):</span>{' '}
+                                  <span className="font-mono">
+                                    {m.quarantinedTasks.map(escapeInvisibleChars).join(', ')}
+                                  </span>
+                                  . Re-prove under a new checksum (oracle &gt;= 1.0, nop &lt;= 0.0) to lift quarantine.
+                                </span>
+                              </div>
+                            )}
                             {m.sharedIncompleteReason && (
                               <div
                                 data-testid={`measurement-shared-reason-${m.id}`}

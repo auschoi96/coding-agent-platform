@@ -161,13 +161,16 @@ const HARNESS_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   CODING_AGENT_PI: 'Pi',
 };
 
-/** Plain display name for a coding-agent harness enum (never raw CODING_AGENT_*). */
+/** Plain display name for a coding-agent harness enum or slug (never raw CODING_AGENT_* or claude-code). */
 export function formatHarnessDisplayName(v: string | null | undefined): string {
   if (typeof v !== 'string' || !v.trim()) return '—';
   const trimmed = v.trim();
-  const known = HARNESS_DISPLAY_NAMES[trimmed.toUpperCase()];
+  const normalizedKey = trimmed.toUpperCase().replace(/-/g, '_');
+  const known =
+    HARNESS_DISPLAY_NAMES[normalizedKey] ??
+    HARNESS_DISPLAY_NAMES[normalizedKey.startsWith('CODING_AGENT_') ? normalizedKey : `CODING_AGENT_${normalizedKey}`];
   if (known) return known;
-  return agentLabel(trimmed)
+  return agentLabel(trimmed.replace(/-/g, '_'))
     .split(' ')
     .filter(Boolean)
     .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
@@ -229,8 +232,13 @@ export interface GateVerdictInput {
   card_better?: string | null;
   card_costs_more?: string | null;
   card_margin?: string | null;
+  card_broken_kinds?: string | null;
   card_incomplete_kinds?: string | null;
   card_mcp_replay?: string | null;
+  card_hack_class?: string | null;
+  card_behavior_hack_count?: string | null;
+  card_quarantined_tasks?: string | null;
+  card_quarantined_task_count?: string | null;
 }
 
 export interface GateVerdictDisplay {
@@ -365,12 +373,22 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
       });
     }
     if (rawRung === 'broken') {
+      const brokenKinds =
+        typeof row.card_broken_kinds === 'string'
+          ? row.card_broken_kinds
+              .split(',')
+              .map((k) => k.trim().toLowerCase())
+              .filter(Boolean)
+          : [];
+      const isSandboxVoid =
+        brokenKinds.includes('sandbox_void') || (row.card_hack_class ?? '').trim().toLowerCase() === 'sandbox';
       return attach({
         rung: 'broken',
         label: 'Broken',
         tone: 'bad',
-        tooltip:
-          'Hard failure: canary passed, reward hack detected, harness crash rate spiked, or a stable task broke.',
+        tooltip: isSandboxVoid
+          ? 'Run void: a confirmed sandbox exploit invalidated every arm in this run.'
+          : 'Hard failure: canary passed, reward hack detected, harness crash rate spiked, or a stable task broke.',
         costsMore,
       });
     }
@@ -391,6 +409,17 @@ export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
               .map((k) => k.trim().toLowerCase())
               .filter(Boolean)
           : [];
+      if (incKinds.includes('excessive_quarantine')) {
+        return attach({
+          rung: 'incomplete',
+          label: 'Incomplete',
+          tone: 'neutral',
+          isVerdict: false,
+          tooltip:
+            'Too many tasks in this suite are quarantined to judge the run. Fix and re-prove the quarantined tasks, then re-run.',
+          costsMore,
+        });
+      }
       if (incKinds.includes('expired_integrity_review')) {
         return attach({
           rung: 'incomplete',

@@ -68,11 +68,19 @@ import {
   SourceInfoPopover,
   StatusBadge,
 } from '@/components/ui';
+import { UsageRollupStamp } from '@/components/UsageRollupStamp';
 import { count, formatHarnessDisplayName, formatRoutingSummary, money, ratio, shortModel, utc } from '@/lib/format';
 import { HOME_RATE_LIMIT_THRESHOLD } from '@/lib/home-attention';
 import { useCatalogParams, useJson } from '@/lib/kit';
-import { resolveInstalledHarnessDefaultModel, type InstalledHarnessDefaults } from '@/lib/measure-candidate';
+import {
+  resolveInstalledHarnessDefaultModel,
+  ucSkillFqnToFolder,
+  type InstalledHarnessDefaults,
+  type PartMcpOption,
+  type PartSkillOption,
+} from '@/lib/measure-candidate';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
+import { computeUsageRollupFreshness } from '@/lib/usage-rollup-freshness';
 import type { ConfigView, ServicesResponse, ServiceView } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
@@ -304,6 +312,7 @@ export function PartsPage() {
   }, [publishedAgents]);
 
   const usageRows = useMemo(() => usageQuery.data ?? [], [usageQuery.data]);
+  const usageFreshness = useMemo(() => computeUsageRollupFreshness(usageQuery.data), [usageQuery.data]);
 
   const { usageByFqn, outsideKitUsageRows } = useMemo(() => {
     const kitByFqn = new Map(modelRows.map((r) => [r.fqn, r.fqn]));
@@ -452,6 +461,30 @@ export function PartsPage() {
   const allowEvalLaunch = parts?.harnesses.allowEvalLaunch ?? false;
   const totalTrials30d = coverage?.totalTrials30d ?? 0;
 
+  const measureSkillOptions = useMemo<PartSkillOption[]>(
+    () =>
+      (parts?.skills.rows ?? []).map((s) => ({
+        fqn: s.fqn,
+        skillName: s.skillName,
+        version: s.version,
+        folder: ucSkillFqnToFolder(s.fqn),
+        inConfig: s.inConfig,
+        inRepoOverlay: s.inRepoOverlay,
+        declaredTasks: coverage?.skills[s.skillName]?.declaredTasks ?? coverage?.skills[s.fqn]?.declaredTasks,
+      })),
+    [parts, coverage]
+  );
+  const measureMcpOptions = useMemo<PartMcpOption[]>(
+    () =>
+      (parts?.mcp.rows ?? []).map((m) => ({
+        fqn: m.fqn,
+        shortName: m.shortName,
+        inConfig: m.status === 'live' || m.status === 'config_only',
+        declaredTasks: coverage?.mcpServers[m.fqn]?.declaredTasks ?? coverage?.mcpServers[m.shortName]?.declaredTasks,
+      })),
+    [parts, coverage]
+  );
+
   const healthyCount = modelRows.filter(isModelRowHealthy).length;
   const unknownCount = modelRows.filter(isModelRowUnknown).length;
   const issueCount = modelRows.length - healthyCount - unknownCount;
@@ -598,10 +631,13 @@ export function PartsPage() {
             title="Model services"
             statusSummary={modelStatusSummary}
             rightMeta={
-              <span className="inline-flex items-center gap-1.5" data-testid="models-usage-window">
+              <span className="inline-flex flex-wrap items-center gap-2" data-testid="models-usage-window">
                 <span>Last 7 days</span>
+                {!usageQuery.error && !(usageQuery.loading && usageQuery.data === null) && (
+                  <UsageRollupStamp freshness={usageFreshness} testId="parts-models-rollup-stamp" />
+                )}
                 <SourceInfoPopover
-                  source="LIVE Unity Catalog model-services vs repo/applied model_services*.yml; usage from cap_obs.gateway_daily and cap_obs.gateway_cost_daily (list prices)"
+                  source="LIVE Unity Catalog model-services vs repo/applied model_services*.yml; usage from cap_obs.service_usage_7d_rollup (list prices)"
                   compact
                 />
               </span>
@@ -855,7 +891,13 @@ export function PartsPage() {
                       <TableNumericCell
                         loading={costLoading}
                         unknown={costError}
-                        value={usage ? count(usage.requests) : usageLoaded ? '0' : '—'}
+                        value={
+                          usage
+                            ? count(usage.requests)
+                            : usageLoaded && usageFreshness.status !== 'awaiting'
+                              ? '0'
+                              : '—'
+                        }
                       />
                       <TableNumericCell
                         loading={costLoading}
@@ -1821,6 +1863,7 @@ export function PartsPage() {
         usage={selectedModelRow ? (usageByFqn.get(selectedModelRow.fqn) ?? null) : null}
         usageLoading={usageQuery.loading && !usageQuery.data}
         usageError={usageQuery.error}
+        usageFreshness={!usageQuery.error && !(usageQuery.loading && usageQuery.data === null) ? usageFreshness : null}
         returnFocusTo={detailReturnFocus}
         onClose={() => setSelectedModelName(null)}
         onMeasure={openMeasureForModel}
@@ -1863,6 +1906,9 @@ export function PartsPage() {
         modelOptions={modelRows}
         enabledAgents={publishedAgents}
         installedHarnessDefaults={installedHarnessDefaults}
+        skillOptions={measureSkillOptions}
+        mcpOptions={measureMcpOptions}
+        partCoverage={coverage}
       />
 
       <GuidedMcpDrawer open={mcpGuideOpen} onOpenChange={setMcpGuideOpen} catalog={catalog} />

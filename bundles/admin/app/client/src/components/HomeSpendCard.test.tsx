@@ -38,7 +38,13 @@ vi.mock('@databricks/appkit-ui/react', () => {
   };
 });
 
-import { HomeSpendCard, isSpendCardLoading, type DailyServiceActivityRow } from './HomeSpendCard';
+import {
+  expandDailyChangeMarkers,
+  HomeSpendCard,
+  isSpendCardLoading,
+  type DailyChangeMarkerRow,
+  type DailyServiceActivityRow,
+} from './HomeSpendCard';
 
 const DAILY_FIXTURE: DailyServiceActivityRow[] = [
   {
@@ -374,5 +380,226 @@ describe('HomeSpendCard', () => {
     expect(html).toContain('$95.50');
     expect(html).toContain('last 7 days incl. today UTC, list price');
     expect(html).not.toContain('last 7 completed UTC days');
+  });
+
+  it('26-group fixture: plots exact per-day markers (2/5/5/9 for Dec 6/7/8/9) without LIMIT 10 truncation and excludes today UTC + non-apply/failed runs', () => {
+    interface CiRunRow {
+      workflow: string;
+      run_id: string;
+      event: string;
+      conclusion: string;
+      recorded_at: string;
+    }
+
+    // Mirrors live cap_obs.ci_runs: 26 successful apply groups across Dec 6..10
+    // (2 on Dec 6, 5 on Dec 7, 5 on Dec 8, 9 on Dec 9, 5 on incomplete today Dec 10),
+    // including multi-row (workflow, run_id) groups plus negative controls that must be excluded.
+    const groupsSpec: Array<{ day: string; count: number }> = [
+      { day: '2026-12-06', count: 2 },
+      { day: '2026-12-07', count: 5 },
+      { day: '2026-12-08', count: 5 },
+      { day: '2026-12-09', count: 9 },
+      { day: '2026-12-10', count: 5 },
+    ];
+    const ciRuns: CiRunRow[] = [];
+    let seq = 1;
+    for (const { day, count } of groupsSpec) {
+      for (let i = 0; i < count; i += 1) {
+        const runId = `run-${seq++}`;
+        const hh = String(8 + i).padStart(2, '0');
+        // Multi-row apply group (terraform + bundles) must count once per (workflow, run_id).
+        ciRuns.push(
+          {
+            workflow: 'cap-deploy',
+            run_id: runId,
+            event: 'workflow_dispatch',
+            conclusion: 'success',
+            recorded_at: `${day}T${hh}:00:00Z`,
+          },
+          {
+            workflow: 'cap-deploy',
+            run_id: runId,
+            event: 'workflow_dispatch',
+            conclusion: 'success',
+            recorded_at: `${day}T${hh}:05:00Z`,
+          }
+        );
+      }
+    }
+    expect(seq - 1).toBe(26);
+
+    // Negative controls that change_markers_daily.obo.sql must exclude:
+    ciRuns.push(
+      {
+        workflow: 'cap-deploy-plan',
+        run_id: 'plan-1',
+        event: 'schedule',
+        conclusion: 'success',
+        recorded_at: '2026-12-08T12:00:00Z',
+      },
+      {
+        workflow: 'cap-deploy',
+        run_id: 'pr-1',
+        event: 'pull_request',
+        conclusion: 'success',
+        recorded_at: '2026-12-08T13:00:00Z',
+      },
+      // Partially failed group: one success row + one failure row -> excluded by HAVING count_if(conclusion <> 'success') = 0
+      {
+        workflow: 'cap-deploy',
+        run_id: 'partial-fail-1',
+        event: 'workflow_dispatch',
+        conclusion: 'success',
+        recorded_at: '2026-12-09T20:00:00Z',
+      },
+      {
+        workflow: 'cap-deploy',
+        run_id: 'partial-fail-1',
+        event: 'workflow_dispatch',
+        conclusion: 'failure',
+        recorded_at: '2026-12-09T20:02:00Z',
+      }
+    );
+
+    // Reference implementation of change_markers_daily.obo.sql for today UTC = 2026-12-10
+    const todayUtc = '2026-12-10';
+    const windowStartUtc = '2026-12-03';
+    const grouped = new Map<string, { maxRecordedAt: string; nonSuccess: number }>();
+    for (const row of ciRuns) {
+      if (row.workflow === 'cap-deploy-plan' || row.event === 'pull_request') continue;
+      const key = `${row.workflow}::${row.run_id}`;
+      const cur = grouped.get(key) ?? { maxRecordedAt: row.recorded_at, nonSuccess: 0 };
+      if (row.recorded_at > cur.maxRecordedAt) cur.maxRecordedAt = row.recorded_at;
+      if (row.conclusion !== 'success') cur.nonSuccess += 1;
+      grouped.set(key, cur);
+    }
+    const perDay = new Map<string, number>();
+    for (const g of grouped.values()) {
+      if (g.nonSuccess > 0) continue;
+      const day = g.maxRecordedAt.slice(0, 10);
+      if (day < windowStartUtc || day >= todayUtc) continue;
+      perDay.set(day, (perDay.get(day) ?? 0) + 1);
+    }
+    const dailyMarkers: DailyChangeMarkerRow[] = Array.from(perDay.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([event_date, change_count]) => ({ event_date, change_count }));
+
+    expect(dailyMarkers).toEqual([
+      { event_date: '2026-12-06', change_count: 2 },
+      { event_date: '2026-12-07', change_count: 5 },
+      { event_date: '2026-12-08', change_count: 5 },
+      { event_date: '2026-12-09', change_count: 9 },
+    ]);
+
+    const sevenCompletedDays: DailyServiceActivityRow[] = [
+      '2026-12-03',
+      '2026-12-04',
+      '2026-12-05',
+      '2026-12-06',
+      '2026-12-07',
+      '2026-12-08',
+      '2026-12-09',
+    ].map((event_date) => ({
+      event_date,
+      service_name: 'cat.cap_gateway.svc_a',
+      requests: 100,
+      throttled: 0,
+      denied: 0,
+      server_errors: 0,
+      list_cost: 25,
+      unpriced_rows: 0,
+      currency_code: 'USD',
+    }));
+
+    const changeDates = expandDailyChangeMarkers(dailyMarkers);
+    expect(changeDates).toHaveLength(21);
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <HomeSpendCard
+          dailyRows={sevenCompletedDays}
+          aggregateRows={null}
+          changeDates={changeDates}
+          loading={false}
+          error={null}
+        />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('data-testid="home-change-marker-2026-12-06" title="2 changes applied on Dec 6"');
+    expect(html).toContain('data-testid="home-change-marker-2026-12-07" title="5 changes applied on Dec 7"');
+    expect(html).toContain('data-testid="home-change-marker-2026-12-08" title="5 changes applied on Dec 8"');
+    expect(html).toContain('data-testid="home-change-marker-2026-12-09" title="9 changes applied on Dec 9"');
+    expect(html).not.toContain('data-testid="home-change-marker-2026-12-10"');
+    expect(html).not.toContain('data-testid="home-change-marker-2026-12-05"');
+  });
+
+  it('C2/C3: renders usage-as-of stamp, flags stale (>12h), and shows awaiting first rollup (never $0) when empty', () => {
+    const freshTs = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    const freshHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <HomeSpendCard
+          dailyRows={[
+            {
+              event_date: '2026-12-10',
+              service_name: 'cat.cap_gateway.svc_a',
+              requests: 120,
+              throttled: 0,
+              denied: 0,
+              server_errors: 0,
+              list_cost: 42.5,
+              unpriced_rows: 0,
+              currency_code: 'USD',
+              refreshed_at: freshTs,
+            },
+          ]}
+          aggregateRows={null}
+          changeDates={[]}
+          loading={false}
+          error={null}
+        />
+      </MemoryRouter>
+    );
+    expect(freshHtml).toContain('data-testid="home-spend-rollup-stamp"');
+    expect(freshHtml).toContain('data-freshness-status="fresh"');
+    expect(freshHtml).toContain('usage as of ');
+
+    const staleTs = new Date(Date.now() - 13 * 3_600_000).toISOString();
+    const staleHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <HomeSpendCard
+          dailyRows={[
+            {
+              event_date: '2026-12-10',
+              service_name: 'cat.cap_gateway.svc_a',
+              requests: 120,
+              throttled: 0,
+              denied: 0,
+              server_errors: 0,
+              list_cost: 42.5,
+              unpriced_rows: 0,
+              currency_code: 'USD',
+              refreshed_at: staleTs,
+            },
+          ]}
+          aggregateRows={null}
+          changeDates={[]}
+          loading={false}
+          error={null}
+        />
+      </MemoryRouter>
+    );
+    expect(staleHtml).toContain('data-freshness-status="stale"');
+    expect(staleHtml).toContain('usage stale since ');
+
+    const awaitingHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <HomeSpendCard dailyRows={[]} aggregateRows={[]} changeDates={[]} loading={false} error={null} />
+      </MemoryRouter>
+    );
+    expect(awaitingHtml).toContain('data-freshness-status="awaiting"');
+    expect(awaitingHtml).toContain('awaiting first rollup');
+    expect(awaitingHtml).toContain('Awaiting first rollup');
+    expect(awaitingHtml).not.toContain('$0');
   });
 });

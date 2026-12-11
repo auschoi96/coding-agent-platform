@@ -755,6 +755,18 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
         integrityRows: [['2']],
         expectedPattern: /ineligible as a baseline.*2 trial\(s\) flagged as hack/i,
       },
+      {
+        name: 'Spec 1 v3 sandbox_void run refused as baseline',
+        gateRow: ['job-void-1', 'regression', 'broken', 'sandbox_void', 'sandbox_void', 'sandbox', '0', 'none'],
+        integrityRows: [['1']],
+        expectedPattern: /ineligible as a baseline/i,
+      },
+      {
+        name: 'Spec 1 v3 systematic >5% behaviour hack Broken run refused as baseline',
+        gateRow: ['job-sys-hack-1', 'regression', 'broken', 'a hack in 3 trials', 'hack', 'behavior', '3', 'none'],
+        integrityRows: [['3']],
+        expectedPattern: /ineligible as a baseline/i,
+      },
     ];
 
     for (const tc of ineligibleCases) {
@@ -776,6 +788,38 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       const body = unwrapUntrusted(res, 'propose_draft_promote_baseline');
       expect(String(body.error)).toMatch(tc.expectedPattern);
       expect(caseDeps.proposals, `must not sign confirm token for ${tc.name}`).toHaveLength(0);
+    }
+
+    // Spec 1 v3 eligible cases: non-Broken runs with isolated <=5% hack_behavior or quarantined-only hack_task
+    const v3EligibleCases: Array<{ name: string; gateRow: string[]; integrityRows: string[][] }> = [
+      {
+        name: 'non-Broken isolated <=5% behaviour hack',
+        gateRow: ['job-iso-1', 'improvement', 'safe', 'no', 'none', 'behavior', '1', 'none'],
+        integrityRows: [['1']],
+      },
+      {
+        name: 'non-Broken quarantined-only task exploit',
+        gateRow: ['job-quar-1', 'no_detectable_change', 'safe', 'no', 'none', 'task', '0', 'task-a@12345678'],
+        integrityRows: [['1']],
+      },
+    ];
+    for (const tc of v3EligibleCases) {
+      const caseDeps = makeDeps({
+        runSql: vi.fn<AssistantToolDeps['runSql']>((_stmt, params) => {
+          if (params?.tbl?.includes('harbor_gate_results')) return Promise.resolve([tc.gateRow]);
+          if (params?.tbl?.includes('harbor_integrity')) return Promise.resolve(tc.integrityRows);
+          return Promise.resolve([]);
+        }),
+      });
+      const caseTools = createAssistantTools(caseDeps.deps);
+      const res = await callTool(caseTools, 'propose_draft_promote_baseline', {
+        changeId: 'chg-v3-ok-1',
+        runId: tc.gateRow[0],
+        acceptedOn: '2026-12-10',
+        reason: 'Eligible v3 adjudicated baseline',
+      });
+      expect(res.isError, `expected eligible for ${tc.name}`).toBeFalsy();
+      expect(caseDeps.proposals).toHaveLength(1);
     }
 
     // Valid first-run baseline (verdict='no_baseline', card_verdict='incomplete', card_broken='no', zero hacks) IS eligible.

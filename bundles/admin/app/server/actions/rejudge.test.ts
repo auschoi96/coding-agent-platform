@@ -442,7 +442,7 @@ describe('POST /api/cc/actions/rejudge & GET /api/cc/actions/rejudge/:runId/stat
     });
 
     const res = await h.request('POST', '/api/cc/actions/rejudge', {
-      run_id: 'job-338473953304692-sonnet-mason',
+      run_id: 'job-338473953304692-sonnet-example',
     });
 
     expect(res.status).toBe(200);

@@ -3,11 +3,13 @@ import { Link } from 'react-router';
 import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { Download, ExternalLink as ExternalLinkIcon, Radio, RefreshCw } from 'lucide-react';
 import { HomeSpendCard, isSpendCardLoading } from '@/components/HomeSpendCard';
+import { UsageRollupStamp } from '@/components/UsageRollupStamp';
 import { EvidenceChip, KitBanner, KitStat, KitStatStrip, SidePanel, type FocusableElement } from '@/components/kit';
 import { DataState, ExternalLink, SourceInfoPopover, StatusBadge } from '@/components/ui';
 import { ago, count, escapeInvisibleChars, money, pct, shortModel, utc, type Tone } from '@/lib/format';
 import { useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
+import { computeUsageRollupFreshness } from '@/lib/usage-rollup-freshness';
 import type { BundleRow } from '@/lib/types';
 import { cn } from '@/lib/utils';
 
@@ -545,6 +547,8 @@ export function UsageWorkbench() {
   const hasActiveFilter =
     timeRange !== '7d' || harnessFilter !== 'all' || serviceFilter !== 'all' || developerFilter !== 'all';
 
+  const rollupFreshness = useMemo(() => computeUsageRollupFreshness(serviceUsage7d.data), [serviceUsage7d.data]);
+
   // Top 4 stats computation (strictly honest: skeleton on loading, Unknown on error/unpriced/unavailable, never $0 or 0)
   const kpiStats = useMemo(() => {
     if (timeRange === '24h') {
@@ -561,6 +565,7 @@ export function UsageWorkbench() {
       return {
         loading,
         failed,
+        awaitingRollup: false,
         error: gateway24h.error,
         periodLabel: '24h',
         requests,
@@ -579,6 +584,7 @@ export function UsageWorkbench() {
 
     const loading = serviceUsage7d.loading && serviceUsage7d.data === null;
     const failed = Boolean(serviceUsage7d.error);
+    const awaitingRollup = !loading && !failed && serviceUsage7d.data !== null && serviceUsage7d.data.length === 0;
     let totalRequests = 0;
     let totalSucceeded = 0;
     let totalThrottled = 0;
@@ -611,10 +617,14 @@ export function UsageWorkbench() {
     const success = formatSuccessRate(totalSucceeded, totalJudged);
     const p95 = formatLatencyMs(worstP95Ms);
 
-    let spendState: 'ready' | 'partial' | 'unknown' | 'empty';
+    let spendState: 'ready' | 'partial' | 'unknown' | 'empty' | 'awaiting';
     let spendValue: string | null = null;
     let spendCaveat: string;
-    if (totalRequests === 0) {
+    if (awaitingRollup) {
+      spendState = 'awaiting';
+      spendValue = 'Awaiting first rollup';
+      spendCaveat = 'awaiting first rollup';
+    } else if (totalRequests === 0) {
       spendState = 'empty';
       spendValue = 'No traffic';
       spendCaveat = 'No model service requests in the last 7 days including today UTC';
@@ -634,22 +644,30 @@ export function UsageWorkbench() {
     return {
       loading,
       failed,
+      awaitingRollup,
       error: serviceUsage7d.error,
       periodLabel: '7d',
-      requests: totalRequests,
-      requestsCaveat:
-        serviceFilter === 'all'
+      requests: awaitingRollup ? null : totalRequests,
+      requestsCaveat: awaitingRollup
+        ? 'awaiting first rollup'
+        : serviceFilter === 'all'
           ? `Last 7 days incl. today UTC across ${count(filteredModels.length)} model ${filteredModels.length === 1 ? 'service' : 'services'}`
           : `Filtered to ${escapeInvisibleChars(shortModel(serviceFilter))} (last 7 days incl. today UTC)`,
       spendState,
       spendValue,
       spendPartial: spendState === 'partial',
       spendCaveat,
-      successLabel: success.label,
-      successTone: success.tone,
-      successCaveat: `${count(totalThrottled)} throttled, ${count(totalServerErrors)} server errors`,
+      successLabel: awaitingRollup ? 'Awaiting first rollup' : success.label,
+      successTone: awaitingRollup ? ('neutral' as const) : success.tone,
+      successCaveat: awaitingRollup
+        ? 'awaiting first rollup'
+        : `${count(totalThrottled)} throttled, ${count(totalServerErrors)} server errors`,
       p95,
-      p95Caveat: p95 ? 'Worst daily p95 across matching services' : 'No latency samples in the last 7 days',
+      p95Caveat: awaitingRollup
+        ? 'awaiting first rollup'
+        : p95
+          ? 'Worst daily p95 across matching services'
+          : 'No latency samples in the last 7 days',
     };
   }, [
     filteredModels,
@@ -783,10 +801,13 @@ export function UsageWorkbench() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 text-xs text-muted-foreground">
           <EvidenceChip level="Observed" />
-          <SourceInfoPopover source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions" />
+          <SourceInfoPopover source="cap_obs.service_usage_7d_rollup, cap_obs.service_usage_daily_7d_rollup, cap_obs.gateway_requests, cap_obs.agent_sessions" />
           <span data-testid="usage-freshness-label" title={lastSucceededUtc}>
             {freshnessLabel}
           </span>
+          {timeRange === '7d' && !kpiStats.loading && !kpiStats.failed && (
+            <UsageRollupStamp freshness={rollupFreshness} testId="usage-workbench-rollup-stamp" />
+          )}
           {refreshStatus !== 'ok' && (
             <span data-testid="usage-refresh-failed-note" className="text-danger">
               {refreshStatus === 'partial' ? 'Latest refresh partly failed' : 'Latest refresh failed'}
@@ -954,7 +975,7 @@ export function UsageWorkbench() {
             unit="requests"
             loading={kpiStats.loading}
             unknown={kpiStats.failed || kpiStats.requests === null}
-            unknownReason="Couldn't read gateway request totals"
+            unknownReason={kpiStats.awaitingRollup ? 'awaiting first rollup' : "Couldn't read gateway request totals"}
             caveat={kpiStats.requestsCaveat}
             testId="usage-stat-requests"
           />
@@ -1038,7 +1059,14 @@ export function UsageWorkbench() {
               );
             })}
           </div>
-          <span className="pb-2 text-xs text-muted-foreground">Select a row for details</span>
+          <div className="flex items-center gap-3 pb-2 text-xs text-muted-foreground">
+            {activeTab === 'models' &&
+              !serviceUsage7d.error &&
+              !(serviceUsage7d.loading && serviceUsage7d.data === null) && (
+                <UsageRollupStamp freshness={rollupFreshness} testId="usage-models-tab-rollup-stamp" />
+              )}
+            <span>Select a row for details</span>
+          </div>
         </div>
 
         <div className="p-0">
@@ -1050,7 +1078,7 @@ export function UsageWorkbench() {
               error={plainUsageError('model service usage', serviceUsage7d.error)}
               empty={
                 serviceFilter === 'all'
-                  ? 'No model service usage recorded in the last 7 days.'
+                  ? 'No model service usage yet — awaiting first rollup.'
                   : 'No usage matches the selected model service.'
               }
             >

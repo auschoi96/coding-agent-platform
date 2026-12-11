@@ -340,6 +340,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
     expected_v32 = frozenset({
         "card.arm",
         "card.baseline",
+        "card.behavior_hack_count",
         "card.better",
         "card.broken",
         "card.broken_kinds",
@@ -356,6 +357,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.false_block_rate",
         "card.guard_catch_15pt",
         "card.guard_false_alarm_rate",
+        "card.hack_class",
         "card.incomplete_kinds",
         "card.informative_tasks",
         "card.known_answer",
@@ -371,6 +373,8 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.pre_registered_claim",
         "card.price_list_version",
         "card.process",
+        "card.quarantined_task_count",
+        "card.quarantined_tasks",
         "card.review_provenance",
         "card.sample_draws",
         "card.sample_seed",
@@ -392,7 +396,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.worse",
     })
     assert gate.CARD_LABEL_KEYS == expected_v32
-    assert len(gate.CARD_LABEL_KEYS) == 52
+    assert len(gate.CARD_LABEL_KEYS) == 56
 
     # Verify structured_card_labels emits card.incomplete_kinds on every incomplete cause.
     c_nobase = gate.ladder(gaps=[], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.1)
@@ -406,7 +410,11 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         seed=1,
         margin=0.1,
     )
-    assert gate.structured_card_labels(c_gap_hack) == {"card.incomplete_kinds": "hack,trial_gap"}
+    assert gate.structured_card_labels(c_gap_hack) == {
+        "card.incomplete_kinds": "hack,trial_gap",
+        "card.hack_class": "behavior",
+        "card.behavior_hack_count": "1",
+    }
     c_short = gate.ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d={"t1": 0.0}, seed=1, margin=0.1)
     assert gate.structured_card_labels(c_short) == {"card.incomplete_kinds": "insufficient_tasks"}
     c_base_inc = gate.ladder(

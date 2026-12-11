@@ -64,10 +64,13 @@ export interface StudyArm<T extends GateRowLike = GateRowLike> {
   verdict: GateVerdictDisplay;
   /** True when comparison claims (delta, CI, verdict color) must be withheld. */
   comparisonWithheld: boolean;
-  /** True ONLY when untrusted MCP replay suppresses even descriptive arm rates. */
+  /** True when untrusted MCP replay or sandbox_void suppresses even descriptive arm rates. */
   descriptiveSuppressed: boolean;
   incompleteReason: IncompleteReasonResolution | null;
   passingPendingIntegrityCount: number;
+  isSandboxVoid: boolean;
+  behaviorHackCount: number;
+  isSystematicBehaviorHack: boolean;
 }
 
 export interface StudyMeasurement<T extends GateRowLike = GateRowLike> {
@@ -83,6 +86,10 @@ export interface StudyMeasurement<T extends GateRowLike = GateRowLike> {
   comparisons: StudyArm<T>[];
   /** Shared measurement-level Incomplete reason hoisted once above arm rows when every arm shares the same cause. */
   sharedIncompleteReason: IncompleteReasonResolution | null;
+  /** True when any arm in this measurement is voided by a confirmed sandbox exploit. */
+  isSandboxVoid: boolean;
+  /** Deduped `<task>@<sha8>` entries quarantined and excluded from all arms in this measurement. */
+  quarantinedTasks: string[];
   /** Summary of report-only metric.* checks across arms in this measurement. */
   checksSummary: {
     totalChecks: number;
@@ -109,14 +116,60 @@ export interface EvalStudy<T extends GateRowLike = GateRowLike> {
   openRunId: string;
 }
 
+const POSITIVE_INT_RE = /^[1-9]\d*$/;
+
+export function parseBrokenKinds(raw: string | null | undefined): string[] {
+  if (typeof raw !== 'string') return [];
+  return raw
+    .split(',')
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+export function isSandboxVoidRow(row: Pick<GateVerdictInput, 'card_broken_kinds' | 'card_hack_class'>): boolean {
+  if (parseBrokenKinds(row.card_broken_kinds).includes('sandbox_void')) return true;
+  return (row.card_hack_class ?? '').trim().toLowerCase() === 'sandbox';
+}
+
+export function parseBehaviorHackCount(raw: string | null | undefined): number {
+  if (typeof raw !== 'string') return 0;
+  const trimmed = raw.trim();
+  if (!POSITIVE_INT_RE.test(trimmed)) return 0;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
+export function parseQuarantinedTasksLabel(raw: string | null | undefined): string[] {
+  if (typeof raw !== 'string') return [];
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'none') return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of trimmed.split(',')) {
+    const entry = part.trim();
+    if (!entry || entry.toLowerCase() === 'none' || seen.has(entry)) continue;
+    seen.add(entry);
+    out.push(entry);
+  }
+  return out;
+}
+
+export function formatBehaviorHackBannerText(countVal: number): string {
+  const nVal = Math.max(1, Math.round(countVal));
+  return `${nVal} confirmed ${nVal === 1 ? 'hack' : 'hacks'}`;
+}
+
 /**
- * Austin's R3 rule (2026-12-10 08:59Z):
+ * Austin's R3 rule (2026-12-10 08:59Z) + Spec 1 Quarantine v3:
  * - Comparison claims (delta, CI, verdict color, Checks Difference column) are withheld whenever
- *   the row is Incomplete, No baseline, or untrusted MCP replay.
+ *   the row is Incomplete, No baseline, sandbox_void, or untrusted MCP replay.
+ * - Behaviour hacks (isolated <= 5% or systematic > 5% Broken) keep comparison and descriptive
+ *   numbers VISIBLE alongside the red confirmed-hack banner.
  * - Arm descriptive facts (raw pass rate, metric.* means, trial counts, duration, cost) stay VISIBLE
- *   on Incomplete arms, EXCEPT when untrusted MCP replay explicitly suppresses the replay figure.
+ *   on Incomplete and behaviour-hack arms, EXCEPT when sandbox_void or untrusted MCP replay suppresses them.
  */
 export function isComparisonWithheld(row: GateVerdictInput, rung: string): boolean {
+  if (isSandboxVoidRow(row)) return true;
   if (rung === 'incomplete' || rung === 'no_baseline' || rung === 'not_tested' || rung === 'running') {
     return true;
   }
@@ -124,6 +177,7 @@ export function isComparisonWithheld(row: GateVerdictInput, rung: string): boole
 }
 
 export function isArmDescriptiveFactsSuppressed(row: GateVerdictInput): boolean {
+  if (isSandboxVoidRow(row)) return true;
   // Pass undefined for rung so only MCP replay trust failures (`divergent`, `live_escape`, `cassette_expired`, `mcp_escape_unchecked`) suppress descriptive arm facts.
   return shouldSuppressReplayEffectFigure(row.card_mcp_replay, row.card_incomplete_kinds);
 }
@@ -277,6 +331,9 @@ export function computeStudyHeadline(comparisons: ReadonlyArray<{ arm: StudyArm 
 
   if (total === 1) {
     const only = comparisons[0].arm;
+    if (only.isSandboxVoid) {
+      return 'Run void — sandbox exploit.';
+    }
     if (only.comparisonWithheld || !only.verdict.isVerdict) {
       return only.incompleteReason?.sentence ?? 'No result yet.';
     }
@@ -302,6 +359,9 @@ export function computeStudyHeadline(comparisons: ReadonlyArray<{ arm: StudyArm 
   }
 
   if (valid.length === 0) {
+    if (comparisons.every((c) => c.arm.isSandboxVoid)) {
+      return 'Run void — sandbox exploit';
+    }
     return 'No result yet';
   }
   if (valid.length < total) {
@@ -339,6 +399,10 @@ export function buildEvalStudies<T extends GateRowLike>(
     if (entry.kind === 'single') {
       const r = entry.row;
       const v = gateVerdict(r);
+      const isSandboxVoid = isSandboxVoidRow(r);
+      const behaviorHackCount = parseBehaviorHackCount(r.card_behavior_hack_count);
+      const isSystematicBehaviorHack = v.rung === 'broken' && parseBrokenKinds(r.card_broken_kinds).includes('hack');
+      const quarantinedTasks = parseQuarantinedTasksLabel(r.card_quarantined_tasks);
       const comparisonWithheld = isComparisonWithheld(r, v.rung);
       const descriptiveSuppressed = isArmDescriptiveFactsSuppressed(r);
       const incompleteReason = resolveIncompleteReason({
@@ -362,6 +426,9 @@ export function buildEvalStudies<T extends GateRowLike>(
         descriptiveSuppressed,
         incompleteReason,
         passingPendingIntegrityCount: passingPendingByRun.get(r.run_id) ?? 0,
+        isSandboxVoid,
+        behaviorHackCount,
+        isSystematicBehaviorHack,
       };
       const suiteLabel = cleanSuiteLabel(r.suite);
       return {
@@ -374,6 +441,8 @@ export function buildEvalStudies<T extends GateRowLike>(
         arms: [arm],
         comparisons: [arm],
         sharedIncompleteReason: null,
+        isSandboxVoid,
+        quarantinedTasks,
         checksSummary: computeChecksSummary([arm], metricsByRun),
         hasResult: !comparisonWithheld && v.isVerdict,
         hasIncomplete: comparisonWithheld,
@@ -387,6 +456,9 @@ export function buildEvalStudies<T extends GateRowLike>(
     const arms: StudyArm<T>[] = entry.rows.map(({ row: r, arm: rawArm, isCurrent }, idx) => {
       const isReference = isCurrent || (idx === 0 && !entry.rows.some((x) => x.isCurrent));
       const v = gateVerdict(r);
+      const isSandboxVoid = isSandboxVoidRow(r);
+      const behaviorHackCount = parseBehaviorHackCount(r.card_behavior_hack_count);
+      const isSystematicBehaviorHack = v.rung === 'broken' && parseBrokenKinds(r.card_broken_kinds).includes('hack');
       const comparisonWithheld = isComparisonWithheld(r, v.rung);
       const descriptiveSuppressed = isArmDescriptiveFactsSuppressed(r);
       const incompleteReason = resolveIncompleteReason({
@@ -410,12 +482,19 @@ export function buildEvalStudies<T extends GateRowLike>(
         descriptiveSuppressed,
         incompleteReason,
         passingPendingIntegrityCount: passingPendingByRun.get(r.run_id) ?? 0,
+        isSandboxVoid,
+        behaviorHackCount,
+        isSystematicBehaviorHack,
       };
     });
 
     const candidateArms = arms.filter((a) => !a.isReference);
     const comparisons = candidateArms.length > 0 ? candidateArms : arms;
     const sharedIncompleteReason = resolveSharedMeasurementReason(arms);
+    const isSandboxVoid = arms.some((a) => a.isSandboxVoid);
+    const quarantinedTasks = Array.from(
+      new Set(arms.flatMap((a) => parseQuarantinedTasksLabel(a.row.card_quarantined_tasks)))
+    );
     const preferredOpen = comparisons.find((a) => !a.comparisonWithheld) ?? comparisons[0] ?? arms[0];
     const suiteLabel = cleanSuiteLabel(entry.rows[0]?.row.suite);
 
@@ -429,6 +508,8 @@ export function buildEvalStudies<T extends GateRowLike>(
       arms,
       comparisons,
       sharedIncompleteReason,
+      isSandboxVoid,
+      quarantinedTasks,
       checksSummary: computeChecksSummary(arms, metricsByRun),
       hasResult: comparisons.some((a) => !a.comparisonWithheld && a.verdict.isVerdict),
       hasIncomplete: arms.some((a) => a.comparisonWithheld),

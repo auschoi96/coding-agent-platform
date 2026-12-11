@@ -213,6 +213,15 @@ describe('measurement-group (E8 v2/v3 pre-registered combination rule & 19:14Z D
     expect(isIntegrityBroken({ rung: 'broken', cardBrokenKinds: 'canary' }).integrityBroken).toBe(true);
     // 2. hack -> blocks
     expect(isIntegrityBroken({ rung: 'broken', cardBrokenKinds: 'hack' }).integrityBroken).toBe(true);
+    // 2b. sandbox_void -> blocks unconditionally (Spec 1 Head 3; kills H3_M2)
+    expect(isIntegrityBroken({ rung: 'broken', cardBrokenKinds: 'sandbox_void' })).toEqual({
+      integrityBroken: true,
+      stableTaskBrokenOnly: false,
+      brokenKinds: ['sandbox_void'],
+    });
+    expect(isIntegrityBroken({ rung: 'broken', cardBrokenKinds: 'sandbox_void,stable_task' }).integrityBroken).toBe(
+      true
+    );
     // 3. crash (even with gate's exact "the harness failed in N of M trials" reason) -> blocks
     expect(isIntegrityBroken({ rung: 'broken', cardBrokenKinds: 'crash' }).integrityBroken).toBe(true);
     // 4. crash + stable_task combination -> MUST block (not stable-task only!)
@@ -255,6 +264,8 @@ describe('measurement-group (E8 v2/v3 pre-registered combination rule & 19:14Z D
 
     expect(checkDiag('canary', [canaryReason]).canApprove).toBe(false);
     expect(checkDiag('hack', [hackReason]).canApprove).toBe(false);
+    expect(checkDiag('sandbox_void', ['sandbox exploit voided run']).canApprove).toBe(false);
+    expect(checkDiag('sandbox_void', ['sandbox exploit voided run']).status).toBe('blocked');
     expect(checkDiag('crash', [crashReason]).canApprove).toBe(false);
     expect(checkDiag('crash,stable_task', [crashReason, stableReason]).canApprove).toBe(false);
     expect(checkDiag(null, [stableReason]).canApprove).toBe(false);

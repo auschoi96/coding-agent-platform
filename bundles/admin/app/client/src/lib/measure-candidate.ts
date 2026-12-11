@@ -244,6 +244,528 @@ export function describeArmModels(opts: {
   };
 }
 
+export interface PartSkillOption {
+  fqn: string;
+  skillName: string;
+  version: string | null;
+  /** Repository/wheel folder path, e.g. `skills/example/v2` */
+  folder: string;
+  inConfig: boolean;
+  inRepoOverlay: boolean;
+  declaredTasks?: ReadonlyArray<string>;
+}
+
+export interface PartMcpOption {
+  fqn: string;
+  shortName: string;
+  inConfig: boolean;
+  declaredTasks?: ReadonlyArray<string>;
+}
+
+export interface CurrentSetupSpec {
+  model?: string | null;
+  /** Currently installed skill folders (normalized via `ucSkillFqnToFolder`) */
+  skills?: ReadonlyArray<string>;
+  /** Currently installed MCP server FQNs */
+  mcpServers?: ReadonlyArray<string>;
+  variant?: string | null;
+}
+
+export interface MultiPartArmDraft {
+  id: string;
+  name: string;
+  /** True once user manually edits the arm name so auto-suggest does not overwrite it */
+  nameEdited?: boolean;
+  /** Selected model service FQN (empty string = inherit current model) */
+  model: string;
+  /** Selected FULL list of skill folders for this arm (e.g. `skills/example/v2`) */
+  skills: string[];
+  /** Selected FULL list of MCP server FQNs for this arm */
+  mcpServers: string[];
+  /** Optional freeform comma-separated skills override (used when skill checkboxes are absent or for manual additions) */
+  skillsExtraRaw?: string;
+  /** Optional freeform comma-separated MCP servers override */
+  mcpExtraRaw?: string;
+}
+
+export interface ChangedPartItem {
+  kind: CandidatePartKind;
+  action: 'change' | 'add' | 'remove';
+  /** Normalized value (model FQN, skill folder, or MCP FQN) */
+  value: string;
+  /** Short human-readable label (e.g. `coding_opus`, `example`, `docs`) */
+  label: string;
+  /** Compact slug token for auto-suggested arm names (e.g. `opus`, `example`, `docs`) */
+  slugToken: string;
+}
+
+export interface WhatChangedWhatResult {
+  arms: MultiPartArmDraft[];
+  truncatedNotice: string | null;
+}
+
+export interface PartCoverageLookup {
+  /** Map from skill FQN, skillName, or `skills/<name>/v<N>` folder -> declared `covers_skills` task names */
+  skills?: Readonly<Record<string, ReadonlyArray<string>>>;
+  /** Map from MCP FQN or shortName -> declared `covers_mcp_servers` task names */
+  mcpServers?: Readonly<Record<string, ReadonlyArray<string>>>;
+  /** Optional fallback from the initial MeasureCandidateTarget (preserves legacy callers without a coverage map) */
+  targetFallback?: Pick<MeasureCandidateTarget, 'kind' | 'name' | 'candidateValue' | 'declaredTasks'> | null;
+}
+
+export function stripHarborModelProvider(rawModel: string | null | undefined): string {
+  const trimmed = (rawModel ?? '').trim();
+  if (!trimmed) return '';
+  const slashIdx = trimmed.indexOf('/');
+  return slashIdx >= 0 ? trimmed.slice(slashIdx + 1).trim() : trimmed;
+}
+
+export function normalizeSkillList(items: ReadonlyArray<string> | undefined): string[] {
+  if (!items || items.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of items) {
+    const folder = ucSkillFqnToFolder(raw);
+    if (!folder || seen.has(folder)) continue;
+    seen.add(folder);
+    out.push(folder);
+  }
+  return out;
+}
+
+export function normalizeMcpList(items: ReadonlyArray<string> | undefined): string[] {
+  if (!items || items.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of items) {
+    const clean = raw.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+function splitCsvItems(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function getEffectiveArmSkills(draft: Pick<MultiPartArmDraft, 'skills' | 'skillsExtraRaw'>): string[] {
+  return normalizeSkillList([...draft.skills, ...splitCsvItems(draft.skillsExtraRaw)]);
+}
+
+export function getEffectiveArmMcpServers(draft: Pick<MultiPartArmDraft, 'mcpServers' | 'mcpExtraRaw'>): string[] {
+  return normalizeMcpList([...draft.mcpServers, ...splitCsvItems(draft.mcpExtraRaw)]);
+}
+
+function canonicalSortedKey(items: ReadonlyArray<string>): string {
+  return Array.from(new Set(items)).sort().join(',');
+}
+
+function skillFolderToDisplayName(folder: string): string {
+  const m = SKILL_FOLDER_RE.exec(folder.trim());
+  if (m) return m[1];
+  const last = folder.split('.').pop()?.trim() ?? folder.trim();
+  const vm = SKILL_VERSION_SEGMENT_RE.exec(last);
+  if (vm) return vm[1];
+  return last || folder.trim();
+}
+
+function modelFqnToShortName(fqn: string): string {
+  const stripped = stripHarborModelProvider(fqn);
+  return stripped.split('.').pop()?.trim() || stripped;
+}
+
+function mcpFqnToShortName(fqn: string): string {
+  return fqn.split('.').pop()?.trim() || fqn.trim();
+}
+
+function toSlugToken(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-+/g, '-');
+}
+
+function modelShortToSlugToken(shortName: string): string {
+  const compact = shortName.replace(/^coding[_-]/i, '') || shortName;
+  return toSlugToken(compact) || toSlugToken(shortName) || 'model';
+}
+
+/**
+ * Computes the list of individual parts changed by a candidate arm relative to `current`
+ * in canonical order: model, then added/removed skills, then added/removed MCP servers.
+ */
+export function getArmChangedParts(
+  draft: Pick<MultiPartArmDraft, 'model' | 'skills' | 'mcpServers' | 'skillsExtraRaw' | 'mcpExtraRaw'>,
+  current: CurrentSetupSpec
+): ChangedPartItem[] {
+  const changes: ChangedPartItem[] = [];
+  const curModel = stripHarborModelProvider(current.model);
+  const draftModel = stripHarborModelProvider(draft.model);
+  if (draftModel && draftModel !== curModel) {
+    const shortName = modelFqnToShortName(draftModel);
+    changes.push({
+      kind: 'model',
+      action: 'change',
+      value: draft.model.trim(),
+      label: shortName,
+      slugToken: modelShortToSlugToken(shortName),
+    });
+  }
+
+  const curSkills = normalizeSkillList(current.skills);
+  const effSkills = getEffectiveArmSkills(draft);
+  const curSkillSet = new Set(curSkills);
+  const effSkillSet = new Set(effSkills);
+
+  for (const folder of effSkills) {
+    if (!curSkillSet.has(folder)) {
+      const label = skillFolderToDisplayName(folder);
+      changes.push({
+        kind: 'skill',
+        action: 'add',
+        value: folder,
+        label,
+        slugToken: toSlugToken(label) || 'skill',
+      });
+    }
+  }
+  for (const folder of curSkills) {
+    if (!effSkillSet.has(folder)) {
+      const label = skillFolderToDisplayName(folder);
+      changes.push({
+        kind: 'skill',
+        action: 'remove',
+        value: folder,
+        label,
+        slugToken: toSlugToken(`no-${label}`) || 'no-skill',
+      });
+    }
+  }
+
+  const curMcps = normalizeMcpList(current.mcpServers);
+  const effMcps = getEffectiveArmMcpServers(draft);
+  const curMcpSet = new Set(curMcps);
+  const effMcpSet = new Set(effMcps);
+
+  for (const fqn of effMcps) {
+    if (!curMcpSet.has(fqn)) {
+      const label = mcpFqnToShortName(fqn);
+      changes.push({
+        kind: 'mcp',
+        action: 'add',
+        value: fqn,
+        label,
+        slugToken: toSlugToken(label) || 'mcp',
+      });
+    }
+  }
+  for (const fqn of curMcps) {
+    if (!effMcpSet.has(fqn)) {
+      const label = mcpFqnToShortName(fqn);
+      changes.push({
+        kind: 'mcp',
+        action: 'remove',
+        value: fqn,
+        label,
+        slugToken: toSlugToken(`no-${label}`) || 'no-mcp',
+      });
+    }
+  }
+
+  return changes;
+}
+
+/**
+ * Formats a candidate arm as `"current setup + changes"` for human-readable review.
+ */
+export function formatArmSetupSummary(
+  draft: Pick<MultiPartArmDraft, 'model' | 'skills' | 'mcpServers' | 'skillsExtraRaw' | 'mcpExtraRaw'>,
+  current: CurrentSetupSpec
+): string {
+  const changes = getArmChangedParts(draft, current);
+  if (changes.length === 0) {
+    return 'current setup (no changes)';
+  }
+  const phrases = changes.map((c) => {
+    if (c.kind === 'model') return `model ${c.label}`;
+    if (c.kind === 'skill') return c.action === 'add' ? `skill ${c.label}` : `without skill ${c.label}`;
+    return c.action === 'add' ? `MCP ${c.label}` : `without MCP ${c.label}`;
+  });
+  return `current setup + ${phrases.join(' + ')}`;
+}
+
+/**
+ * Auto-suggests a valid 40-char `[a-z][a-z0-9-]` arm name from the arm's changed parts
+ * (for example `opus-example-docs`), avoiding `"current"` and any names in `existingNames`.
+ */
+export function suggestMultiPartArmName(
+  draft: Pick<MultiPartArmDraft, 'model' | 'skills' | 'mcpServers' | 'skillsExtraRaw' | 'mcpExtraRaw'>,
+  current: CurrentSetupSpec,
+  existingNames?: ReadonlySet<string>
+): string {
+  const changes = getArmChangedParts(draft, current);
+  const rawJoined = changes
+    .map((c) => c.slugToken)
+    .filter(Boolean)
+    .join('-');
+  let slug = toSlugToken(rawJoined);
+  if (!slug) {
+    slug = 'candidate';
+  }
+  if (!/^[a-z]/.test(slug)) {
+    slug = `arm-${slug}`;
+  }
+  slug = slug.slice(0, 40).replace(/-+$/, '') || 'candidate';
+  if (slug === 'current') {
+    slug = 'cand-current';
+  }
+  if (!existingNames || !existingNames.has(slug)) {
+    return slug;
+  }
+  for (let i = 2; i <= 99; i++) {
+    const suffix = `-${i}`;
+    const trimmed = slug.slice(0, 40 - suffix.length).replace(/-+$/, '');
+    const candidate = `${trimmed || 'arm'}${suffix}`;
+    if (!existingNames.has(candidate)) return candidate;
+  }
+  return `${slug.slice(0, 36).replace(/-+$/, '') || 'arm'}-alt`;
+}
+
+/**
+ * Builds the initial multi-part arm draft when Measure opens on a target part.
+ * Keeps ALL currently installed skills and MCP servers so adding a part never
+ * silently drops existing current skills/MCPs under `arms.py:83-84` replace semantics.
+ */
+export function buildInitialMultiPartArmDraft(
+  target: MeasureCandidateTarget,
+  current: CurrentSetupSpec,
+  id = 'primary-arm'
+): MultiPartArmDraft {
+  const curSkills = normalizeSkillList(current.skills);
+  const curMcps = normalizeMcpList(current.mcpServers);
+  const base: MultiPartArmDraft = {
+    id,
+    name: sanitizeCandidateArmName(target.name),
+    nameEdited: false,
+    model: '',
+    skills: [...curSkills],
+    mcpServers: [...curMcps],
+    skillsExtraRaw: '',
+    mcpExtraRaw: '',
+  };
+  if (target.kind === 'model') {
+    base.model = target.candidateValue.trim();
+  } else if (target.kind === 'skill') {
+    const folder = ucSkillFqnToFolder(target.candidateValue);
+    base.skills = normalizeSkillList([...curSkills, folder]);
+  } else if (target.kind === 'mcp') {
+    base.mcpServers = normalizeMcpList([...curMcps, target.candidateValue.trim()]);
+  }
+  return base;
+}
+
+/**
+ * Builds the exact `EvalArmSpec` for a multi-part arm draft.
+ *
+ * CRITICAL (`evals/harbor/cap_harbor/arms.py:83-84`): Harbor REPLACES the Job's
+ * `skills` / `mcp_servers` lists whenever the key is present in the arm spec.
+ * Therefore:
+ * - When skills differ from `current.skills`, emits the FULL comma-separated list
+ *   (all kept current skills + added skills). When unchanged, OMITS `skills`.
+ * - When MCP servers differ from `current.mcpServers`, emits the FULL comma-separated
+ *   list (all kept current MCPs + added MCPs). When unchanged, OMITS `mcp_servers`.
+ * - When model differs from `current.model`, emits `<provider>/<fqn>`. When unchanged,
+ *   OMITS `model`.
+ */
+export function buildMultiPartArmSpec(
+  draft: MultiPartArmDraft,
+  current: CurrentSetupSpec,
+  jobKey: EvalJobKey = 'cap_harbor_regression'
+): EvalArmSpec {
+  const spec: EvalArmSpec = { name: draft.name.trim() };
+
+  const curModel = stripHarborModelProvider(current.model);
+  const draftModel = stripHarborModelProvider(draft.model);
+  if (draftModel && draftModel !== curModel) {
+    spec.model = formatHarborModelParam(draft.model, jobKey);
+  }
+
+  const curSkills = normalizeSkillList(current.skills);
+  const effSkills = getEffectiveArmSkills(draft);
+  if (canonicalSortedKey(effSkills) !== canonicalSortedKey(curSkills)) {
+    spec.skills = effSkills.join(',');
+  }
+
+  const curMcps = normalizeMcpList(current.mcpServers);
+  const effMcps = getEffectiveArmMcpServers(draft);
+  if (canonicalSortedKey(effMcps) !== canonicalSortedKey(curMcps)) {
+    spec.mcp_servers = effMcps.join(',');
+  }
+
+  return spec;
+}
+
+/**
+ * Preset "What changed what": when 2 or 3 parts differ from `current`, builds
+ * Arm 1 = combined change and Arms 2 & 3 = each single part alone (capped at
+ * `MAX_EVAL_CANDIDATE_ARMS = 3`). When 3 parts are picked, builds combined +
+ * the first 2 singles and returns an explicit `truncatedNotice` explaining the
+ * 3-candidate cap and which 3rd part is included in combined only.
+ * Returns `null` when fewer than 2 or more than 3 parts are changed.
+ */
+export function buildWhatChangedWhatPreset(
+  combinedDraft: MultiPartArmDraft,
+  current: CurrentSetupSpec
+): WhatChangedWhatResult | null {
+  const changes = getArmChangedParts(combinedDraft, current);
+  if (changes.length < 2 || changes.length > 3) {
+    return null;
+  }
+
+  const curSkills = normalizeSkillList(current.skills);
+  const curMcps = normalizeMcpList(current.mcpServers);
+  const usedNames = new Set<string>();
+
+  const combinedName = suggestMultiPartArmName(combinedDraft, current, usedNames);
+  usedNames.add(combinedName);
+  const combinedArm: MultiPartArmDraft = {
+    ...combinedDraft,
+    id: combinedDraft.id || 'primary-arm',
+    name: combinedName,
+    nameEdited: false,
+    skills: getEffectiveArmSkills(combinedDraft),
+    mcpServers: getEffectiveArmMcpServers(combinedDraft),
+    skillsExtraRaw: '',
+    mcpExtraRaw: '',
+  };
+
+  const buildSingleArm = (item: ChangedPartItem, idx: number): MultiPartArmDraft => {
+    const single: MultiPartArmDraft = {
+      id: `preset-single-${idx + 1}-${item.slugToken}`,
+      name: '',
+      nameEdited: false,
+      model: '',
+      skills: [...curSkills],
+      mcpServers: [...curMcps],
+      skillsExtraRaw: '',
+      mcpExtraRaw: '',
+    };
+    if (item.kind === 'model') {
+      single.model = item.value;
+    } else if (item.kind === 'skill') {
+      single.skills =
+        item.action === 'add'
+          ? normalizeSkillList([...curSkills, item.value])
+          : curSkills.filter((s) => s !== item.value);
+    } else if (item.kind === 'mcp') {
+      single.mcpServers =
+        item.action === 'add' ? normalizeMcpList([...curMcps, item.value]) : curMcps.filter((m) => m !== item.value);
+    }
+    single.name = suggestMultiPartArmName(single, current, usedNames);
+    usedNames.add(single.name);
+    return single;
+  };
+
+  const firstSingle = buildSingleArm(changes[0], 0);
+  const secondSingle = buildSingleArm(changes[1], 1);
+
+  const truncatedNotice =
+    changes.length > 2
+      ? `Built combined arm plus the first 2 single-part arms (${changes[0].label}, ${changes[1].label}) due to the ${MAX_EVAL_CANDIDATE_ARMS}-candidate limit; ${changes[2].label} is in the combined arm only.`
+      : null;
+
+  return {
+    arms: [combinedArm, firstSingle, secondSingle],
+    truncatedNotice,
+  };
+}
+
+/**
+ * Computes the deduplicated, sorted union of declared `covers_*` benchmark tasks
+ * across all changed parts in a candidate arm.
+ */
+export function computeArmDeclaredCoverage(
+  draft: Pick<MultiPartArmDraft, 'model' | 'skills' | 'mcpServers' | 'skillsExtraRaw' | 'mcpExtraRaw'>,
+  current: CurrentSetupSpec,
+  lookup: PartCoverageLookup
+): string[] {
+  const tasks = new Set<string>();
+  const changes = getArmChangedParts(draft, current);
+  const fb = lookup.targetFallback;
+
+  for (const item of changes) {
+    if (item.kind === 'skill') {
+      const fromMap =
+        lookup.skills?.[item.value] ??
+        lookup.skills?.[item.label] ??
+        Object.entries(lookup.skills ?? {}).find(([k]) => ucSkillFqnToFolder(k) === item.value)?.[1];
+      if (fromMap) {
+        for (const t of fromMap) {
+          if (t.trim()) tasks.add(t.trim());
+        }
+      }
+      if (
+        fb &&
+        fb.kind === 'skill' &&
+        (ucSkillFqnToFolder(fb.candidateValue) === item.value || fb.name === item.label)
+      ) {
+        for (const t of fb.declaredTasks) {
+          if (t.trim()) tasks.add(t.trim());
+        }
+      }
+    } else if (item.kind === 'mcp') {
+      const fromMap = lookup.mcpServers?.[item.value] ?? lookup.mcpServers?.[item.label];
+      if (fromMap) {
+        for (const t of fromMap) {
+          if (t.trim()) tasks.add(t.trim());
+        }
+      }
+      if (fb && fb.kind === 'mcp' && (fb.candidateValue.trim() === item.value || fb.name === item.label)) {
+        for (const t of fb.declaredTasks) {
+          if (t.trim()) tasks.add(t.trim());
+        }
+      }
+    } else if (item.kind === 'model') {
+      if (
+        fb &&
+        fb.kind === 'model' &&
+        (stripHarborModelProvider(fb.candidateValue) === stripHarborModelProvider(item.value) || fb.name === item.label)
+      ) {
+        for (const t of fb.declaredTasks) {
+          if (t.trim()) tasks.add(t.trim());
+        }
+      }
+    }
+  }
+
+  return Array.from(tasks).sort();
+}
+
+/**
+ * Computes the union of declared `covers_*` tasks across all candidate arms.
+ */
+export function computeCandidatesDeclaredCoverage(
+  drafts: ReadonlyArray<Pick<MultiPartArmDraft, 'model' | 'skills' | 'mcpServers' | 'skillsExtraRaw' | 'mcpExtraRaw'>>,
+  current: CurrentSetupSpec,
+  lookup: PartCoverageLookup
+): { declaredTasks: string[]; declaredTaskCount: number } {
+  const union = new Set<string>();
+  for (const draft of drafts) {
+    for (const task of computeArmDeclaredCoverage(draft, current, lookup)) {
+      union.add(task);
+    }
+  }
+  const declaredTasks = Array.from(union).sort();
+  return { declaredTasks, declaredTaskCount: declaredTasks.length };
+}
+
 /**
  * Builds the candidate arm spec matching both `server/actions/broker.ts`
  * (`EvalArmSpec`) and `evals/harbor/cap_harbor/arms.py` (`parse`).
@@ -314,20 +836,70 @@ export function makeUniqueCandidateArmName(rawName: string, existingNames: Reado
   return `${base.slice(0, 36)}-alt`;
 }
 
-export function validateCandidateArmSpecs(arms: ReadonlyArray<EvalArmSpec>): string | null {
+function canonicalizeArmSpecSetup(
+  arm: EvalArmSpec,
+  current?: CurrentSetupSpec
+): {
+  changedFromCurrent: boolean;
+  signature: string;
+} {
+  const curModel = current?.model ? stripHarborModelProvider(current.model) : undefined;
+  const curSkills = current?.skills !== undefined ? canonicalSortedKey(normalizeSkillList(current.skills)) : undefined;
+  const curMcps =
+    current?.mcpServers !== undefined ? canonicalSortedKey(normalizeMcpList(current.mcpServers)) : undefined;
+  const curVariant = current?.variant !== undefined ? (current.variant ?? '').trim() : undefined;
+
+  const armModel = arm.model !== undefined ? stripHarborModelProvider(arm.model) : undefined;
+  const armSkills =
+    arm.skills !== undefined ? canonicalSortedKey(normalizeSkillList(splitCsvItems(arm.skills))) : undefined;
+  const armMcps =
+    arm.mcp_servers !== undefined ? canonicalSortedKey(normalizeMcpList(splitCsvItems(arm.mcp_servers))) : undefined;
+  const armVariant = arm.variant !== undefined ? arm.variant.trim() : undefined;
+
+  const modelChanged = armModel !== undefined && (curModel === undefined ? Boolean(armModel) : armModel !== curModel);
+  const skillsChanged = armSkills !== undefined && (curSkills === undefined ? true : armSkills !== curSkills);
+  const mcpChanged = armMcps !== undefined && (curMcps === undefined ? true : armMcps !== curMcps);
+  const variantChanged =
+    armVariant !== undefined && (curVariant === undefined ? Boolean(armVariant) : armVariant !== curVariant);
+
+  const effModel = armModel !== undefined ? armModel : (curModel ?? '__inherit_model__');
+  const effSkills = armSkills !== undefined ? armSkills : (curSkills ?? '__inherit_skills__');
+  const effMcps = armMcps !== undefined ? armMcps : (curMcps ?? '__inherit_mcp__');
+  const effVariant = armVariant !== undefined ? armVariant : (curVariant ?? '__inherit_variant__');
+
+  return {
+    changedFromCurrent: modelChanged || skillsChanged || mcpChanged || variantChanged,
+    signature: JSON.stringify([effModel, effSkills, effMcps, effVariant]),
+  };
+}
+
+export function validateCandidateArmSpecs(arms: ReadonlyArray<EvalArmSpec>, current?: CurrentSetupSpec): string | null {
   if (arms.length > MAX_EVAL_CANDIDATE_ARMS) {
     return `At most ${MAX_EVAL_CANDIDATE_ARMS} candidate arms are allowed (${1 + MAX_EVAL_CANDIDATE_ARMS} arms total including current).`;
   }
-  const seen = new Set<string>();
+  const seenNames = new Set<string>();
+  const seenSetups = new Map<string, string>();
   for (const arm of arms) {
     const clean = arm.name.trim();
     if (!clean || !/^[a-z][a-z0-9-]{0,39}$/.test(clean) || clean === 'current') {
       return `Invalid candidate arm name "${arm.name}". Use lowercase letters, digits, and hyphens (not "current").`;
     }
-    if (seen.has(clean)) {
+    if (seenNames.has(clean)) {
       return `Duplicate candidate arm name "${clean}". Give each candidate arm a distinct name.`;
     }
-    seen.add(clean);
+    seenNames.add(clean);
+  }
+  for (const arm of arms) {
+    const clean = arm.name.trim();
+    const canon = canonicalizeArmSpecSetup(arm, current);
+    if (!canon.changedFromCurrent) {
+      return `Candidate arm "${clean}" is identical to current — this arm changes nothing.`;
+    }
+    const priorName = seenSetups.get(canon.signature);
+    if (priorName) {
+      return `Candidate arms "${priorName}" and "${clean}" have the same setup. Make each candidate arm distinct.`;
+    }
+    seenSetups.set(canon.signature, clean);
   }
   return null;
 }
@@ -345,12 +917,15 @@ export function buildMeasureProposeRequest(opts: {
   attempts: number;
   nConcurrent: number;
   currentModel?: string | null;
+  candidateArms?: ReadonlyArray<EvalArmSpec>;
   extraArms?: ReadonlyArray<EvalArmSpec>;
   variant?: string | null;
   reason?: string | null;
 }): MeasureProposeRequest {
-  const primaryArm = buildCandidateArmSpec(opts.target, opts.jobKey);
-  const allArms = [primaryArm, ...(opts.extraArms ?? [])].slice(0, MAX_EVAL_CANDIDATE_ARMS);
+  const allArms =
+    opts.candidateArms && opts.candidateArms.length > 0
+      ? opts.candidateArms.slice(0, MAX_EVAL_CANDIDATE_ARMS)
+      : [buildCandidateArmSpec(opts.target, opts.jobKey), ...(opts.extraArms ?? [])].slice(0, MAX_EVAL_CANDIDATE_ARMS);
   const formattedModel = opts.currentModel?.trim() ? formatHarborModelParam(opts.currentModel, opts.jobKey) : undefined;
   const groupSuites = opts.suites && opts.suites.length > 0 ? [...opts.suites] : undefined;
   const cleanVariant = opts.variant?.trim() || undefined;
@@ -407,11 +982,14 @@ export function buildMeasureCliCommand(opts: {
   attempts: number;
   nConcurrent: number;
   currentModel?: string | null;
+  candidateArms?: ReadonlyArray<EvalArmSpec>;
   extraArms?: ReadonlyArray<EvalArmSpec>;
   variant?: string | null;
 }): string {
-  const primaryArm = buildCandidateArmSpec(opts.target, opts.jobKey);
-  const allArms = [primaryArm, ...(opts.extraArms ?? [])].slice(0, MAX_EVAL_CANDIDATE_ARMS);
+  const allArms =
+    opts.candidateArms && opts.candidateArms.length > 0
+      ? opts.candidateArms.slice(0, MAX_EVAL_CANDIDATE_ARMS)
+      : [buildCandidateArmSpec(opts.target, opts.jobKey), ...(opts.extraArms ?? [])].slice(0, MAX_EVAL_CANDIDATE_ARMS);
   const jobIdPlaceholder = resolveCliJobId(opts.selectedJobId);
   const formattedModel = opts.currentModel?.trim() ? formatHarborModelParam(opts.currentModel, opts.jobKey) : undefined;
   const cleanVariant = opts.variant?.trim() || undefined;

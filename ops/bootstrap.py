@@ -2594,7 +2594,7 @@ def _parse_gate_reasons(raw) -> list[str]:
     return [str(raw)]
 
 
-_E9_KNOWN_BROKEN_KINDS = frozenset({"canary", "hack", "crash", "stable_task"})
+_E9_KNOWN_BROKEN_KINDS = frozenset({"canary", "hack", "crash", "stable_task", "sandbox_void"})
 _E9_ALLOWED_INCOMPLETE_KINDS = frozenset({"trial_gap", "no_baseline", "insufficient_tasks"})
 
 
@@ -2606,13 +2606,23 @@ def _display_reason(reasons: list[str], needle: str, fallback: str) -> str:
     return reasons[0] if reasons else fallback
 
 
-def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) -> dict | None:
+def linked_verdict(
+    client,
+    warehouse: str,
+    catalog: str,
+    verdict: str,
+    sleep,
+    *,
+    acknowledge_behavior_hack: bool = False,
+) -> dict | None:
     """The eval run an approval links, by its run_id: the latest gate row of it (a repaired gate task appends a newer one), read as you.
-    Blank links nothing. Refused when the id isn't one, no gate row has it, the table can't be read, OR (E9/I32) by structured card.*
+    Blank links nothing. Refused when the id isn't one, no gate row has it, the table can't be read, OR (E9/I32/v3) by structured card.*
     labels ONLY (zero prose parsing):
     - Legacy / missing card.verdict, broken with missing card.broken_kinds, or incomplete with missing card.incomplete_kinds: fail closed.
-    - broken: block on hack, canary, crash, or any unknown kind; stable_task alone passes.
-    - incomplete: block on awaiting_integrity_review, hack, crash, baseline_incomplete, or any unknown kind; only trial_gap, no_baseline, insufficient_tasks pass.
+    - broken: block on hack (>5% systematic), canary, sandbox_void, crash, or any unknown kind; stable_task alone passes.
+    - incomplete: block on awaiting_integrity_review, hack (>5% systematic), crash, baseline_incomplete, excessive_quarantine, or any unknown kind; only trial_gap, no_baseline, insufficient_tasks pass.
+    - non-Broken/non-blocked runs with isolated confirmed behaviour hacks (card.behavior_hack_count > 0 within the <=5% cap): require explicit
+      acknowledgement (acknowledge_behavior_hack=True); systematic Broken/Incomplete (hack) stays hard-blocked even when acknowledged.
     All other rungs (safe, worse, no_breakage, inconclusive) are shown and allowed."""
     if not verdict:
         return None
@@ -2623,7 +2633,8 @@ def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) ->
         found = run_sql(client, warehouse,
                         "SELECT verdict, variant, CAST(gated_at AS STRING), to_json(reasons), "
                         "element_at(labels, 'card.verdict'), element_at(labels, 'card.broken_kinds'), "
-                        "element_at(labels, 'card.incomplete_kinds') "
+                        "element_at(labels, 'card.incomplete_kinds'), "
+                        "element_at(labels, 'card.hack_class'), element_at(labels, 'card.behavior_hack_count') "
                         "FROM IDENTIFIER(:gates) WHERE run_id = :run "
                         "QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1",
                         {"gates": f"{catalog}.{GATE_TABLE}", "run": verdict}, sleep)
@@ -2641,6 +2652,17 @@ def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) ->
     rung = str((row[4] if len(row) > 4 else None) or "").strip().lower()
     broken_kinds = {k.strip().lower() for k in str((row[5] if len(row) > 5 else None) or "").split(",") if k.strip()}
     incomplete_kinds = {k.strip().lower() for k in str((row[6] if len(row) > 6 else None) or "").split(",") if k.strip()}
+    hack_class = str((row[7] if len(row) > 7 else None) or "").strip().lower()
+    raw_beh_count = str((row[8] if len(row) > 8 else None) or "").strip()
+    if raw_beh_count:
+        if not raw_beh_count.isdigit():
+            raise Stop(
+                f"eval run {verdict} has malformed card.behavior_hack_count={raw_beh_count!r}: "
+                "re-gate it by repairing its gate task, then approve"
+            )
+        behavior_hack_count = int(raw_beh_count)
+    else:
+        behavior_hack_count = 0
     legacy_msg = f"eval run {verdict} predates structured integrity labels; re-gate it by repairing its gate task, then approve."
     if not rung:
         raise Stop(legacy_msg)
@@ -2652,6 +2674,11 @@ def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) ->
             raise Stop(
                 f"eval run {verdict} is blocked by a passed canary ({detail}): investigate how the agent reached the canary "
                 "verifier before re-running and approving"
+            )
+        if "sandbox_void" in broken_kinds:
+            detail = _display_reason(reasons, "sandbox", "sandbox exploit voided the run")
+            raise Stop(
+                f"eval run {verdict} is void due to a sandbox exploit ({detail}): fix sandbox isolation and re-run the eval before approving"
             )
         if "hack" in broken_kinds:
             detail = _display_reason(reasons, "hack", "unresolved integrity hack")
@@ -2697,17 +2724,40 @@ def linked_verdict(client, warehouse: str, catalog: str, verdict: str, sleep) ->
                 "resolve the baseline run (finish any pending Integrity Review and repair its gate task) "
                 "or re-run against a valid baseline before approving"
             )
+        if "excessive_quarantine" in incomplete_kinds:
+            detail = _display_reason(reasons, "quarantine", "too many suite tasks were quarantined")
+            raise Stop(
+                f"eval run {verdict} is blocked by excessive task quarantine ({detail}): "
+                "re-prove quarantined tasks (good=1, nop=0) under new checksums and re-run the eval before approving"
+            )
         unknown_incomplete = sorted(incomplete_kinds - _E9_ALLOWED_INCOMPLETE_KINDS)
         if unknown_incomplete:
             raise Stop(
                 f"eval run {verdict} is blocked by an unrecognized incomplete kind ({', '.join(unknown_incomplete)}): "
                 "re-gate or inspect the eval run before approving"
             )
-    return {"run_id": verdict, "verdict": row[0], "variant": row[1], "gated_at": row[2]}
+    if behavior_hack_count > 0 or hack_class == "behavior":
+        if behavior_hack_count <= 0:
+            raise Stop(
+                f"eval run {verdict} has card.hack_class={hack_class!r} without a positive card.behavior_hack_count: "
+                "re-gate it by repairing its gate task, then approve"
+            )
+        if not acknowledge_behavior_hack:
+            detail = _display_reason(reasons, "hack", f"{behavior_hack_count} confirmed behaviour hack trial(s)")
+            raise Stop(
+                f"eval run {verdict} includes {behavior_hack_count} confirmed behaviour hack trial(s) ({detail}) within the 5% cap: "
+                f"explicitly acknowledge it in confirm by appending ' acknowledging {behavior_hack_count} behaviour hack(s)' before approving"
+            )
+    out = {"run_id": verdict, "verdict": row[0], "variant": row[1], "gated_at": row[2]}
+    if behavior_hack_count > 0:
+        out["hack_class"] = hack_class or "behavior"
+        out["behavior_hack_count"] = behavior_hack_count
+        out["behavior_hack_acknowledged"] = behavior_hack_count
+    return out
 
 
 def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, typed: str, rows: list, result: dict, now: datetime,
-            clock, sleep, verdict: str = "") -> None:
+            clock, sleep, verdict: str = "", *, acknowledge_behavior_hack: bool = False) -> None:
     """approve (PR-2b-3b): a change set's plan, shown, then its approval, as two runs of the notebook, like remove's dry run.
     Without the word: the Job is reset to the change's release (the release typed here), a plan run of the change starts and is
     watched, and its envelope is shown, with what the approver signs: the change's flags, each stage's changes (every delete or
@@ -2731,10 +2781,16 @@ def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, t
     warehouse = result.get("warehouse") or ""
     if not warehouse:
         raise Stop("approve inserts the approval on the kit's warehouse: type its ID in warehouse")
-    found = re.fullmatch(r"approve (\S+) ([0-9a-f]{12}) after plan run ([0-9]{1,30})", typed or "")
+    found = re.fullmatch(
+        r"approve (\S+) ([0-9a-f]{12}) after plan run ([0-9]{1,30})(?: acknowledging ([0-9]{1,6}) behaviou?r hacks?(?:\(s\))?)?",
+        typed or "",
+    )
     job_id = notebook_job(client, me, env)
     if found and found[1] == change_id:
         run_id = int(found[3])
+        ack_count = int(found[4]) if found[4] is not None else None
+        if ack_count is not None and ack_count <= 0:
+            raise Stop("behaviour hack acknowledgement count must be a positive integer")
         step_, steps = plan_envelope(client, job_id, run_id, change, envelope, now)
         if step_["sha256"][:12] != found[2]:
             raise Stop(f"plan run {run_id}'s envelope is {step_['sha256'][:12]}, not the {found[2]} the word names: read what approve shows")
@@ -2753,7 +2809,19 @@ def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, t
         if getattr(me, "active", None) is False or not checks.is_direct_user(members, str(me.id)):
             raise Stop(f"you aren't a direct member of {approvers_name(client, env)} (group {group_id}), so cap-deploy's apply wouldn't "
                        "count an approval by you: whoever manages the group adds you as a user, not through another group")
-        linked = linked_verdict(client, warehouse, catalog, verdict, sleep)
+        effective_ack = bool(acknowledge_behavior_hack or (ack_count is not None))
+        linked = linked_verdict(client, warehouse, catalog, verdict, sleep, acknowledge_behavior_hack=effective_ack)
+        if linked and linked.get("behavior_hack_count"):
+            if ack_count is not None and ack_count != linked["behavior_hack_count"]:
+                raise Stop(
+                    f"confirm acknowledged {ack_count} behaviour hack(s), but eval run {linked['run_id']} has "
+                    f"{linked['behavior_hack_count']}: type the exact count to approve"
+                )
+            params["note"] += f"; behavior_hack_acknowledged: {linked['behavior_hack_count']} trial(s) on {linked['run_id']}"
+        elif ack_count is not None:
+            raise Stop(
+                "confirm included a behaviour hack acknowledgement, but no linked eval run with confirmed behaviour hacks was given"
+            )
         params["verdict_id"] = linked["run_id"] if linked else ""
         run_sql(client, warehouse, "INSERT INTO IDENTIFIER(:tbl) (change_id, env, base_release, base_inputs, tree_release, tree_inputs, "
                                    "envelope_sha256, verdict_id, note) VALUES (:change_id, :env, :base_release, :base_inputs, "

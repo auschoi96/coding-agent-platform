@@ -308,15 +308,14 @@ describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () =>
     // B11: /evals defaults to EvalsPage so /evals#build-value-suite lands cleanly
     expect(renderRoute('/evals')).toContain('data-page="evals"');
     expect(renderRoute('/evals', '?view=benchmarks')).toContain('data-page="benchmarks"');
-    // B11: /changes defaults to ChangesPage so old /changes bookmarks stay on history,
-    // and its default hub tab is labelled "History" (Nit 1) with aria-current="page" (Nit 4).
+    // Fable Changes list redesign: /changes renders the single-tab-row ChangeSetsPage directly
+    // (no outer HubTabs; Deployments and History live under Shipped, and ?view=deployments/?view=history
+    // route cleanly inside ChangeSetsPage).
     const changesDefaultHtml = renderRoute('/changes');
-    expect(changesDefaultHtml).toContain('data-page="changes"');
-    expect(changesDefaultHtml).toContain('aria-current="page"');
-    expect(changesDefaultHtml).toContain('>History<');
-    expect(changesDefaultHtml).not.toContain('role="tab"');
+    expect(changesDefaultHtml).toContain('data-page="change-sets"');
+    expect(changesDefaultHtml).not.toContain('aria-label="Changes views"');
     expect(renderRoute('/changes', '?view=change-sets')).toContain('data-page="change-sets"');
-    expect(renderRoute('/changes', '?view=deployments')).toContain('data-page="deployments"');
+    expect(renderRoute('/changes', '?view=deployments')).toContain('data-page="change-sets"');
     expect(renderRoute('/changes/:id')).toContain('data-page="change-set-detail"');
   });
 

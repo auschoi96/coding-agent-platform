@@ -231,4 +231,78 @@ describe('OverviewPage Scheduled probes visibility', () => {
     expect(html).toContain('skill: sql-helper');
     expect(html).toContain('18 sessions (45%)');
   });
+
+  it('C2/C3: Overview renders usage rollup stamps across UsageWorkbench and UsageAdoptionBreakdown (fresh, stale >12h, and awaiting first rollup with never $0)', () => {
+    const freshTs = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    queryState.set('service_usage_7d', {
+      data: [
+        { service_name: 'test_cat.cap_gateway.coding_default', requests: 800, list_cost: 48.25, refreshed_at: freshTs },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    queryState.set('service_usage_daily_7d', {
+      data: [
+        {
+          event_date: '2026-12-10',
+          service_name: 'test_cat.cap_gateway.coding_default',
+          requests: 800,
+          throttled: 0,
+          denied: 0,
+          server_errors: 0,
+          list_cost: 48.25,
+          unpriced_rows: 0,
+          currency_code: 'USD',
+          refreshed_at: freshTs,
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    const freshHtml = renderToStaticMarkup(<OverviewPage />);
+    expect(freshHtml).toContain('data-testid="usage-workbench-rollup-stamp"');
+    expect(freshHtml).toContain('data-testid="usage-adoption-rollup-stamp"');
+    expect(freshHtml).toContain('data-testid="home-spend-rollup-stamp"');
+    expect(freshHtml).toContain('usage as of ');
+
+    const staleTs = new Date(Date.now() - 15 * 3_600_000).toISOString();
+    queryState.set('service_usage_7d', {
+      data: [
+        { service_name: 'test_cat.cap_gateway.coding_default', requests: 800, list_cost: 48.25, refreshed_at: staleTs },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    const staleHtml = renderToStaticMarkup(<OverviewPage />);
+    expect(staleHtml).toContain('usage stale since ');
+
+    queryState.set('service_usage_7d', {
+      data: [],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    queryState.set('service_usage_daily_7d', {
+      data: [],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    const awaitingHtml = renderToStaticMarkup(<OverviewPage />);
+    expect(awaitingHtml).toContain('awaiting first rollup');
+    expect(awaitingHtml).not.toContain('$0');
+  });
 });

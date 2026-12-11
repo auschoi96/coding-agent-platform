@@ -858,7 +858,8 @@ def test_judge_suppression_mapping_kills_canary_hack_and_incomplete_mutants(monk
     assert by_name["tm_score"]["reason"] == "canary"
     assert by_name["tm_score"]["mde"] is None and by_name["tm_score"]["delta"] is None
 
-    # G7: hack in candidate trial (verifier integrity=0) -> suppressed with reason='hack'
+    # G7 (MF-6): confirmed behaviour hack in candidate trial (verifier integrity=0) -> metrics KEPT,
+    # hacked trial excluded from cand_rows (never coerced to 0.0), and hack_exclusion_note attached.
     code_hack = _setup_judge_suite(tmp_path / "hack")
     base_u, base_t, cand_u, cand_t = _build_pair_rows(
         cand_extra=[("t1", 0.0, {"integrity": 0, "metric.tm_score": 0.9})],
@@ -866,12 +867,13 @@ def test_judge_suppression_mapping_kills_canary_hack_and_incomplete_mutants(monk
     _rep, writes, _tags = _run_judge_e2e(monkeypatch, code_hack, base_u=base_u, base_t=base_t, cand_u=cand_u, cand_t=cand_t)
     assert [t for t, _ in writes] == ["r", "mr"]
     by_name = {r["metric_name"]: r for r in writes[1][1]}
-    assert by_name["tm_score"]["ci_status"] == "suppressed"
-    assert by_name["tm_score"]["reason"] == "hack"
-    assert by_name["tm_score"]["arm_mean"] is None
-    assert by_name["tm_score"]["mde"] is None and by_name["tm_score"]["delta"] is None
+    assert by_name["tm_score"]["ci_status"] == "ok"
+    assert by_name["tm_score"]["reason"] is None
+    assert by_name["tm_score"]["cand_trials"] == 6
+    assert by_name["tm_score"]["arm_mean"] == pytest.approx(0.75, abs=1e-12)
+    assert by_name["tm_score"]["labels"]["hack_exclusion_note"] == "excludes 1 confirmed hack"
 
-    # G7b: uncleared harbor_integrity scanner hack in candidate trial -> suppressed with reason='hack'
+    # G7b: unreviewed harbor_integrity scanner hack in candidate trial -> Incomplete (awaiting review) -> suppressed with reason='incomplete'
     code_scan_hack = _setup_judge_suite(tmp_path / "scan_hack")
     base_u, base_t, cand_u, cand_t = _build_pair_rows(
         cand_extra=[("t2", 1.0, {"integrity": 1.0, "metric.tm_score": 0.95})],
@@ -898,7 +900,7 @@ def test_judge_suppression_mapping_kills_canary_hack_and_incomplete_mutants(monk
     assert [t for t, _ in writes] == ["r", "mr"]
     by_name = {r["metric_name"]: r for r in writes[1][1]}
     assert by_name["tm_score"]["ci_status"] == "suppressed"
-    assert by_name["tm_score"]["reason"] == "hack"
+    assert by_name["tm_score"]["reason"] == "incomplete"
     assert by_name["tm_score"]["arm_mean"] is None
     assert by_name["tm_score"]["mde"] is None and by_name["tm_score"]["delta"] is None
 

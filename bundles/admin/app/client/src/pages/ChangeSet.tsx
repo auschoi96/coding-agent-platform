@@ -63,21 +63,32 @@ function actionCounts(actions: Record<string, number>): string {
 class ActionError extends Error {
   readonly nextAction: string | null;
   readonly status: number | null;
-  constructor(message: string, nextAction: string | null = null, status: number | null = null) {
+  readonly code: string | null;
+  constructor(
+    message: string,
+    nextAction: string | null = null,
+    status: number | null = null,
+    code: string | null = null
+  ) {
     super(message);
     this.nextAction = nextAction;
     this.status = status;
+    this.code = code;
   }
 }
 
-function extractErrorFields(body: unknown, fallback: string): { error: string; nextAction: string | null } {
+function extractErrorFields(
+  body: unknown,
+  fallback: string
+): { error: string; nextAction: string | null; code: string | null } {
   if (body && typeof body === 'object') {
     const rec = body as Record<string, unknown>;
     const err = typeof rec.error === 'string' && rec.error ? rec.error : fallback;
     const next = typeof rec.nextAction === 'string' && rec.nextAction ? rec.nextAction : null;
-    return { error: err, nextAction: next };
+    const code = typeof rec.code === 'string' && rec.code ? rec.code : null;
+    return { error: err, nextAction: next, code };
   }
-  return { error: fallback, nextAction: null };
+  return { error: fallback, nextAction: null, code: null };
 }
 
 // The eval run an approval linked, as the server read it (the latest gate row of that run_id).
@@ -102,7 +113,7 @@ async function post(id: string, action: 'plan' | 'approve' | 'apply', body: obje
   const out: unknown = await r.json().catch(() => null);
   if (!r.ok) {
     const parsed = extractErrorFields(out, `HTTP ${r.status}`);
-    throw new ActionError(parsed.error, parsed.nextAction, r.status);
+    throw new ActionError(parsed.error, parsed.nextAction, r.status, parsed.code);
   }
   return (out ?? {}) as ActionOut;
 }
@@ -329,11 +340,13 @@ export function ChangeSetPage() {
   const [approveRefusal, setApproveRefusal] = useState<{
     error: string;
     nextAction: string | null;
+    code: string | null;
     verdictId: string;
     planRun: number | null;
     envelopeSha: string | null;
     nonce: number;
   } | null>(null);
+  const [acknowledgeBehaviorHack, setAcknowledgeBehaviorHack] = useState(false);
   const [approveTransientError, setApproveTransientError] = useState<{
     error: string;
     nextAction: string | null;
@@ -380,6 +393,7 @@ export function ChangeSetPage() {
     setVerdictId('');
     setVerdictTouched(false);
     setApproveRefusal(null);
+    setAcknowledgeBehaviorHack(false);
     setApproveTransientError(null);
     setProblem(null);
   }, [id]);
@@ -468,9 +482,14 @@ export function ChangeSetPage() {
       if (action === 'approve') {
         const isServerRefusal = e instanceof ActionError && e.status !== null && e.status >= 400 && e.status < 500;
         if (isServerRefusal) {
+          const code = e instanceof ActionError ? e.code : null;
+          if (code !== 'BEHAVIOR_HACK_ACK_REQUIRED') {
+            setAcknowledgeBehaviorHack(false);
+          }
           setApproveRefusal((prev) => ({
             error: errorMsg,
             nextAction: actionHint,
+            code,
             verdictId: verdictId.trim(),
             planRun: plan?.run ?? null,
             envelopeSha: plan?.envelopeSha ?? null,
@@ -499,6 +518,7 @@ export function ChangeSetPage() {
       plan_run: String(plan.run),
       sha256: plan.envelopeSha,
       ...(verdictId.trim() ? { verdict_id: verdictId.trim() } : {}),
+      ...(acknowledgeBehaviorHack ? { acknowledgeBehaviorHack: true } : {}),
     });
   };
   const latest = approvals.filter((a) => plan && a.envelopeSha === plan.envelopeSha);
@@ -526,14 +546,22 @@ export function ChangeSetPage() {
 
   // Kit §9.5 & §11: strictly AT MOST ONE Navy button (`variant="default"`) on the entire change detail page.
   // When Approve is refused (409), keep Approve in the primary slot as disabled outline (not navy) until the
-  // eval-run field or the plan changes.
-  const approveBlockReason = can.approve ?? activeApproveRefusal?.error ?? null;
+  // eval-run field or the plan changes — EXCEPT when code === 'BEHAVIOR_HACK_ACK_REQUIRED' and the human
+  // explicitly checks the behaviour-hack acknowledgement checkbox.
+  const isBehaviorHackAckRequired = activeApproveRefusal?.code === 'BEHAVIOR_HACK_ACK_REQUIRED';
+  const approveBlockReason =
+    can.approve ??
+    (isBehaviorHackAckRequired
+      ? acknowledgeBehaviorHack
+        ? null
+        : 'Check the behaviour hack acknowledgement box before approving.'
+      : (activeApproveRefusal?.error ?? null));
   const showApproveInPrimarySlot =
     can.approve === null && Boolean(plan?.envelopeSha) && !(can.apply === null && Boolean(plan));
   const primaryAction: 'apply' | 'approve' | 'plan' | null =
     can.apply === null && Boolean(plan)
       ? 'apply'
-      : showApproveInPrimarySlot && !activeApproveRefusal
+      : showApproveInPrimarySlot && (!activeApproveRefusal || (isBehaviorHackAckRequired && acknowledgeBehaviorHack))
         ? 'approve'
         : !showApproveInPrimarySlot && can.plan === null
           ? 'plan'
@@ -1171,6 +1199,7 @@ export function ChangeSetPage() {
                   setVerdictTouched(true);
                   setVerdictId(e.target.value);
                   setApproveRefusal(null);
+                  setAcknowledgeBehaviorHack(false);
                   setApproveTransientError(null);
                 }}
                 placeholder="job-123456"
@@ -1217,6 +1246,34 @@ export function ChangeSetPage() {
               </div>
             )}
 
+            {isBehaviorHackAckRequired && (
+              <div
+                data-testid="behavior-hack-ack-banner"
+                className="rounded-lg border border-destructive/45 bg-destructive/10 p-3 space-y-2 text-xs"
+              >
+                <div className="font-semibold text-destructive">Confirmed behaviour hack acknowledgement required</div>
+                <p className="text-foreground leading-relaxed">
+                  Eval run <span className="font-mono">{verdictId.trim()}</span> had confirmed behaviour hack(s)
+                  (counted as failures in the pass rate and left out of metric averages). Review the flagged trial(s) on
+                  the Evals page, then check below to record your acknowledgement in the approval audit note.
+                </p>
+                <label className="flex items-start gap-2 cursor-pointer text-foreground font-medium">
+                  <input
+                    type="checkbox"
+                    data-testid="behavior-hack-ack-checkbox"
+                    className="mt-0.5"
+                    checked={acknowledgeBehaviorHack}
+                    disabled={busy}
+                    onChange={(e) => setAcknowledgeBehaviorHack(e.target.checked)}
+                  />
+                  <span>
+                    I acknowledge the confirmed behaviour hack(s) in eval run{' '}
+                    <span className="font-mono">{verdictId.trim()}</span>
+                  </span>
+                </label>
+              </div>
+            )}
+
             {/* Single Primary CTA + Secondary outline controls (strictly <= 1 Navy button on the page) */}
             <div
               className="space-y-2 pt-1"
@@ -1227,18 +1284,15 @@ export function ChangeSetPage() {
                 <>
                   <Button
                     className="w-full"
-                    variant={activeApproveRefusal ? 'outline' : 'default'}
+                    variant={
+                      activeApproveRefusal && !(isBehaviorHackAckRequired && acknowledgeBehaviorHack)
+                        ? 'outline'
+                        : 'default'
+                    }
                     disabled={busy || approveBlockReason !== null || !plan?.envelopeSha}
                     title={approveBlockReason ?? undefined}
                     aria-describedby={activeApproveRefusal ? 'approve-refusal-alert' : undefined}
-                    onClick={() =>
-                      plan &&
-                      void act('approve', {
-                        plan_run: String(plan.run),
-                        sha256: plan.envelopeSha,
-                        ...(verdictId.trim() ? { verdict_id: verdictId.trim() } : {}),
-                      })
-                    }
+                    onClick={submitApprove}
                   >
                     {approveButtonLabel}
                   </Button>
@@ -1305,14 +1359,7 @@ export function ChangeSetPage() {
                       size="sm"
                       disabled={busy || approveBlockReason !== null || !plan?.envelopeSha}
                       title={approveBlockReason ?? undefined}
-                      onClick={() =>
-                        plan &&
-                        void act('approve', {
-                          plan_run: String(plan.run),
-                          sha256: plan.envelopeSha,
-                          ...(verdictId.trim() ? { verdict_id: verdictId.trim() } : {}),
-                        })
-                      }
+                      onClick={submitApprove}
                     >
                       {approveButtonLabel}
                     </Button>
@@ -1335,14 +1382,7 @@ export function ChangeSetPage() {
                       size="sm"
                       disabled={busy || approveBlockReason !== null || !plan?.envelopeSha}
                       title={approveBlockReason ?? undefined}
-                      onClick={() =>
-                        plan &&
-                        void act('approve', {
-                          plan_run: String(plan.run),
-                          sha256: plan.envelopeSha,
-                          ...(verdictId.trim() ? { verdict_id: verdictId.trim() } : {}),
-                        })
-                      }
+                      onClick={submitApprove}
                     >
                       {approveButtonLabel}
                     </Button>

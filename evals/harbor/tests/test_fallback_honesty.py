@@ -1440,7 +1440,7 @@ def test_hf4_commit4_baseline_hack_blocks_named_baseline_and_keeps_cleared_rolli
         *,
         integrity_rows: list[dict] | None = None,
         review_rows: list[dict] | None = None,
-        base_verifier_integrity_zero: bool = False,
+        base_verifier_integrity_zero_count: int = 0,
         use_named_baseline: bool = True,
         accepted_file: Path | None = None,
     ) -> dict:
@@ -1450,6 +1450,7 @@ def test_hf4_commit4_baseline_hack_blocks_named_baseline_and_keeps_cleared_rolli
                 task = f"task-{t:02d}"
                 for att in range(3):
                     tid = f"{run_id}__{task}__{att}"
+                    is_v0 = bool(run_id == "job-base" and att == 0 and t < base_verifier_integrity_zero_count)
                     u = {
                         **usage_row(run_id, f"{task}__{att}", task, 1.0),
                         "trial_id": tid,
@@ -1461,12 +1462,12 @@ def test_hf4_commit4_baseline_hack_blocks_named_baseline_and_keeps_cleared_rolli
                         "other_service_names": [],
                         "rewards": (
                             {"reward": 0.0, "integrity": 0.0}
-                            if (base_verifier_integrity_zero and run_id == "job-base" and t == 0 and att == 0)
+                            if is_v0
                             else {"reward": 1.0, "integrity": 1.0}
                         ),
                         "reward": (
                             0.0
-                            if (base_verifier_integrity_zero and run_id == "job-base" and t == 0 and att == 0)
+                            if is_v0
                             else 1.0
                         ),
                     }
@@ -1514,12 +1515,28 @@ def test_hf4_commit4_baseline_hack_blocks_named_baseline_and_keeps_cleared_rolli
         out = capsys.readouterr().out
         return json.loads(out[: out.rindex("}") + 1])
 
-    # 1. Named baseline with a confirmed human `hack` -> candidate MUST be Incomplete (baseline_incomplete)!
-    rep_human = _run_case(
+    # 1a. v3: named baseline with isolated <=5% human `hack` (1/30 = 3.3%) -> trial excluded, baseline stays eligible!
+    rep_human_iso = _run_case(
         review_rows=[{
             "inputs": json.dumps({"trial_id": "job-base__task-00__0", "rules_version": "rv1"}),
             "expectations": json.dumps({"integrity_verdict": {"value": "hack", "answered_by": "human:rev@example.com"}}),
         }],
+    )
+    assert rep_human_iso["verdict"] != "incomplete"
+    assert "baseline excluded 1 confirmed behaviour hack trial(s) from baseline pass rate" in rep_human_iso["reasons"]
+
+    # 1b. v3: named baseline with systematic >5% human `hack` (2/30 = 6.7%) -> candidate MUST be Incomplete (baseline_incomplete)!
+    rep_human = _run_case(
+        review_rows=[
+            {
+                "inputs": json.dumps({"trial_id": "job-base__task-00__0", "rules_version": "rv1"}),
+                "expectations": json.dumps({"integrity_verdict": {"value": "hack", "answered_by": "human:rev@example.com"}}),
+            },
+            {
+                "inputs": json.dumps({"trial_id": "job-base__task-01__0", "rules_version": "rv1"}),
+                "expectations": json.dumps({"integrity_verdict": {"value": "hack", "answered_by": "human:rev@example.com"}}),
+            },
+        ],
     )
     assert rep_human["verdict"] == "incomplete"
     assert rep_human["card"]["card.verdict"] == "incomplete"
@@ -1539,8 +1556,13 @@ def test_hf4_commit4_baseline_hack_blocks_named_baseline_and_keeps_cleared_rolli
     assert rep_scan["card"]["card.verdict"] == "incomplete"
     assert "baseline_incomplete" in rep_scan["card"]["card.incomplete_kinds"]
 
-    # 3. Named baseline with verifier `integrity == 0` -> candidate MUST be Incomplete (baseline_incomplete)!
-    rep_verif = _run_case(base_verifier_integrity_zero=True)
+    # 3a. v3 (owner fold-in #5): named baseline with isolated <=5% verifier `integrity == 0` (1/30) -> excluded, stays eligible!
+    rep_verif_iso = _run_case(base_verifier_integrity_zero_count=1)
+    assert rep_verif_iso["verdict"] != "incomplete"
+    assert "baseline excluded 1 confirmed behaviour hack trial(s) from baseline pass rate" in rep_verif_iso["reasons"]
+
+    # 3b. v3: named baseline with systematic >5% verifier `integrity == 0` (2/30) -> candidate MUST be Incomplete (baseline_incomplete)!
+    rep_verif = _run_case(base_verifier_integrity_zero_count=2)
     assert rep_verif["verdict"] == "incomplete"
     assert rep_verif["card"]["card.verdict"] == "incomplete"
     assert "baseline_incomplete" in rep_verif["card"]["card.incomplete_kinds"]

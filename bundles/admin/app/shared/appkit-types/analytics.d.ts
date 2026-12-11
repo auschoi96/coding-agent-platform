@@ -54,6 +54,19 @@ declare module "@databricks/appkit-ui/react" {
           pass_at_1_basis: string | null;
         }>;
       };
+    change_markers_daily: {
+        name: "change_markers_daily";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType DATE */
+          event_date: string;
+          /** @sqlType BIGINT */
+          change_count: number;
+        }>;
+      };
     changes: {
         name: "changes";
         parameters: {
@@ -274,6 +287,8 @@ declare module "@databricks/appkit-ui/react" {
           arm: string | null;
           /** @sqlType STRING */
           comparison: string | null;
+          /** @sqlType STRING */
+          hack_exclusion_note: string | null;
           /** @sqlType BOOLEAN */
           post_gate_hack: boolean | null;
           /** @sqlType BOOLEAN */
@@ -478,6 +493,14 @@ declare module "@databricks/appkit-ui/react" {
           /** @sqlType STRING */
           card_incomplete_kinds: string | null;
           /** @sqlType STRING */
+          card_hack_class: string | null;
+          /** @sqlType STRING */
+          card_behavior_hack_count: string | null;
+          /** @sqlType STRING */
+          card_quarantined_tasks: string | null;
+          /** @sqlType STRING */
+          card_quarantined_task_count: string | null;
+          /** @sqlType STRING */
           card_review_provenance: string | null;
           /** @sqlType STRING */
           card_comparison: string;
@@ -628,6 +651,8 @@ declare module "@databricks/appkit-ui/react" {
           answer: string | null;
           /** @sqlType STRING */
           queue_id: string | null;
+          /** @sqlType STRING */
+          last_update_time: string | null;
         }>;
       };
     integrity_summary: {
@@ -792,6 +817,8 @@ declare module "@databricks/appkit-ui/react" {
           list_cost: number;
           /** @sqlType STRING */
           currency_code: string;
+          /** @sqlType STRING */
+          refreshed_at: string | null;
         }>;
       };
     service_usage_daily_7d: {
@@ -819,6 +846,8 @@ declare module "@databricks/appkit-ui/react" {
           unpriced_rows: number;
           /** @sqlType STRING */
           currency_code: string | null;
+          /** @sqlType STRING */
+          refreshed_at: string | null;
         }>;
       };
     partial_group_launches: {
@@ -1209,6 +1238,27 @@ declare module "@databricks/appkit-ui/react" {
           last_oracle_at: string | null;
           /** @sqlType TIMESTAMP */
           last_nop_at: string | null;
+        }>;
+      };
+    task_quarantine: {
+        name: "task_quarantine";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          task_name: string;
+          /** @sqlType STRING */
+          task_checksum: string;
+          /** @sqlType STRING */
+          recorded_at: string;
+          /** @sqlType STRING */
+          source_run_id: string | null;
+          /** @sqlType STRING */
+          answered_by: string | null;
+          /** @sqlType STRING */
+          proof_status: string;
         }>;
       };
     value_work_type_chips: {

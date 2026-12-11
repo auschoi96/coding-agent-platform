@@ -1288,7 +1288,14 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
         q.params?.tbl === `${TEST_CATALOG}.cap_evals.harbor_gate_results`
     );
     expect(promoteGateQuery).toBeDefined();
-    expect(extractGateLabelKeys(promoteGateQuery!.statement).sort()).toEqual(['card.broken', 'card.verdict']);
+    expect(extractGateLabelKeys(promoteGateQuery!.statement).sort()).toEqual([
+      'card.behavior_hack_count',
+      'card.broken',
+      'card.broken_kinds',
+      'card.hack_class',
+      'card.quarantined_tasks',
+      'card.verdict',
+    ]);
 
     // 8. Verify propose_draft_promote_baseline's integrity check uses the latest-scan aggregate (no unordered LIMIT 200)
     //    and that extractReferencedColumns validates every real column inside the subquery.

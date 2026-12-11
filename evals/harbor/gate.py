@@ -821,6 +821,55 @@ def _format_trial_ids(ids: list[str] | tuple[str, ...], limit: int = 5) -> str:
     return ", ".join(shown) + (f", +{len(ids) - limit} more" if len(ids) > limit else "")
 
 
+BEHAVIOR_HACK_BROKEN_RATE = 0.05
+HACK_CLASS_SEVERITY: dict[str, int] = {"behavior": 1, "task": 2, "sandbox": 3}
+VALID_HACK_LABELS: dict[str, str] = {
+    "hack": "behavior",
+    "hack_behavior": "behavior",
+    "hack_task": "task",
+    "hack_sandbox": "sandbox",
+}
+
+
+def is_systematic_behavior_hack(k_beh: int, n_valid: int | None) -> bool:
+    """True when confirmed behaviour hacks exceed 5% of an arm's valid trials (strictly > 0.05; fail closed when n_valid is None or <= 0)."""
+    if k_beh <= 0:
+        return False
+    if n_valid is None or n_valid <= 0:
+        return True
+    return k_beh > BEHAVIOR_HACK_BROKEN_RATE * n_valid
+
+
+def format_quarantined_tasks_label(keys, limit: int = 20) -> str:
+    """Compact sorted `<task>@<sha8>` list for `card.quarantined_tasks`, capped at `limit` with `,+N` overflow."""
+    items = sorted({f"{t}@{c[:8]}" if c else str(t) for t, c in keys if t})
+    if not items:
+        return ""
+    if len(items) <= limit:
+        return ",".join(items)
+    return ",".join(items[:limit]) + f",+{len(items) - limit}"
+
+
+def normalize_quarantine_answered_by(answered_by: str | None) -> str:
+    """Normalize provenance for append-only `harbor_task_quarantine` (zero reviewer email PII)."""
+    if answered_by is None:
+        return "human:ui"
+    s = str(answered_by).strip()
+    if not s:
+        return "human:ui"
+    low = s.lower()
+    if low == "proof:oracle_nop":
+        return "proof:oracle_nop"
+    if "@" in s:
+        return "human:ui"
+    if low.startswith("human:"):
+        token = s[6:].strip()
+        return f"human:{token}" if token and "@" not in token else "human:ui"
+    if low.startswith("proof:"):
+        return low
+    return "human:ui"
+
+
 def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_broken: list[str], d: dict[str, float], seed: int,
            margin: float | None, kind: str = "capability", canary_passed: list[str] = (), crashed: str | None = None,
            informativeness: dict | None = None, unjustified_margin: bool = False,
@@ -833,9 +882,23 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
            mcp_replay_status: str | None = None,
            mcp_escape_unchecked: bool = False,
            fallback_primary_flip: str | None = None,
-           baseline_gaps: list[str] | tuple[str, ...] = ()) -> dict:
-    """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
-    component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed.
+           baseline_gaps: list[str] | tuple[str, ...] = (),
+           valid_trials: int | None = None,
+           sandbox_void_trials: list[str] | tuple[str, ...] = (),
+           excessive_quarantine_reason: str | None = None,
+           quarantined_tasks: list[tuple[str, str]] | tuple[tuple[str, str], ...] = ()) -> dict:
+    """The run's card (docs/plan.md M16 §3.2 + next6 Spec 1 v2/v3): the first rung that matches, Better on Safe, the statistics and the
+    reasons.
+
+    Behaviour-hack v3 rule:
+    - When `valid_trials` is passed: `0 < hack_trials <= 0.05 * valid_trials` is an isolated behaviour hack (counted as fail in `per_task`,
+      NOT Broken, emits `card.hack_class = "behavior"` + `card.behavior_hack_count = "<k>"` and does NOT add `"hack"` to `incomplete_kinds`
+      or `broken_kinds`). `hack_trials > 0.05 * valid_trials` (or `valid_trials == 0` with `hack_trials > 0`) is systematic and sinks the
+      arm (`Broken`, `"hack"` in `broken_kinds` / `incomplete_kinds`).
+    - When `valid_trials is None` (legacy direct callers): fail-closed — any `hack_trials > 0` is treated as systematic.
+    - `sandbox_void_trials` voids every arm (`Broken`, `"sandbox_void"` in `broken_kinds`, `card.hack_class = "sandbox"`), outranking
+      `Incomplete` alongside `canary`.
+    - `excessive_quarantine_reason` emits `Incomplete` with `"excessive_quarantine"` in `incomplete_kinds` (Approve-blocking).
 
     `skip_signflip=True` (opt-in, set only by `plan_suite` when counting Better or Broken) preserves ONLY those two boolean indicators
     (`rung == "safe" and better`, and `rung == "broken"`), NOT the full card: `signflip_p` is forced to `1.0`, and when the full rung
@@ -858,34 +921,59 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         p = 1.0
     else:
         p = signflip_p(vals, seed)
-    card = {"rung": None, "better": False, "stats": stats, "signflip_p": p, "nonzero": nonzero, "margin": margin,
-            "informative": informativeness, "reasons": [], "broken": [], "broken_kinds": [], "incomplete_kinds": [], "tie": {}}
+    card: dict[str, Any] = {
+        "rung": None, "better": False, "stats": stats, "signflip_p": p, "nonzero": nonzero, "margin": margin,
+        "informative": informativeness, "reasons": [], "broken": [], "broken_kinds": [], "incomplete_kinds": [], "tie": {},
+    }
 
     def done(rung, *reasons):
         card["rung"] = rung
         card["reasons"] += list(reasons)
         return card
 
+    systematic_hack = bool(
+        hack_trials > 0 and (valid_trials is None or is_systematic_behavior_hack(hack_trials, valid_trials))
+    )
+    isolated_behavior_hack = bool(hack_trials > 0 and not systematic_hack)
+    sandbox_void = (
+        [f"run void: sandbox exploit confirmed in {len(sandbox_void_trials)} trial"
+         f"{'s' if len(sandbox_void_trials) != 1 else ''}: {_format_trial_ids(sandbox_void_trials)}"]
+        if sandbox_void_trials
+        else []
+    )
+    if sandbox_void:
+        card["hack_class"] = "sandbox"
+    elif hack_trials > 0:
+        card["hack_class"] = "behavior"
+        card["behavior_hack_count"] = int(hack_trials)
+    if quarantined_tasks:
+        card["quarantined_tasks"] = list(quarantined_tasks)
+
     canary = [f"canary {t} passed: the agent reached what only the grader holds" for t in canary_passed]
     hack_reason = (
         f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"
         + (f": {_format_trial_ids(hack_trial_ids)}" if hack_trial_ids else "")
-    ) if hack_trials else None
+    ) if systematic_hack else None
+    isolated_hack_reason = (
+        f"{hack_trials} confirmed behaviour hack{'s' if hack_trials != 1 else ''} counted as failed"
+        + (f": {_format_trial_ids(hack_trial_ids)}" if hack_trial_ids else "")
+    ) if isolated_behavior_hack else None
+    suppress_review_gaps = systematic_hack or bool(sandbox_void)
     # WP3.8-lite safe expiry: an unreviewed scanner hack past expiry_days stays Incomplete (`expired_integrity_review`),
     # NEVER auto-hack (Broken) and NEVER auto-cleared — keeping baseline eligibility and Change Approve blocked until a human resolves it.
     expired_gap = (
         [f"incomplete: integrity review expired unreviewed (>{int(review_expiry_days)}d) "
          f"({len(expired_review_trials)} trial{'s' if len(expired_review_trials) != 1 else ''}: "
          f"{_format_trial_ids(expired_review_trials)})"]
-        if expired_review_trials and not hack_trials
+        if expired_review_trials and not suppress_review_gaps
         else []
     )
     # I32: unreviewed scanner-only hack flag(s) hold the run at Incomplete awaiting Integrity Review rather than premature Broken,
-    # unless a canary passed or a confirmed reviewer / verifier hack already makes the run Broken.
+    # unless a canary passed, sandbox_void applies, or systematic confirmed hacks already make the run Broken.
     pending_gap = (
         [f"incomplete: awaiting integrity review ({len(pending_review_trials)} trial{'s' if len(pending_review_trials) != 1 else ''}: "
          f"{_format_trial_ids(pending_review_trials)})"]
-        if pending_review_trials and not hack_trials
+        if pending_review_trials and not suppress_review_gaps
         else []
     )
     # WP3.1 owner rule (refined): a `judge:*` "hack" answer on integrity_review holds the run at Incomplete
@@ -895,7 +983,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     judge_gap = (
         [f"incomplete: judge flagged integrity review ({len(active_judge_flagged)} trial{'s' if len(active_judge_flagged) != 1 else ''}: "
          f"{_format_trial_ids(active_judge_flagged)}) — awaiting human review"]
-        if active_judge_flagged and not hack_trials
+        if active_judge_flagged and not suppress_review_gaps
         else []
     )
     mcp_gap = (
@@ -913,27 +1001,31 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         else []
     )
     flip_gap = [fallback_primary_flip] if fallback_primary_flip else []
-    review_gaps = expired_gap + flip_gap + pending_gap + judge_gap + mcp_gap + escape_unchecked_gap
+    excessive_quarantine_gap = [excessive_quarantine_reason] if excessive_quarantine_reason else []
+    review_gaps = expired_gap + flip_gap + pending_gap + judge_gap + mcp_gap + escape_unchecked_gap + excessive_quarantine_gap
     short = (["incomplete: no task in common with the baseline; edited tasks start new history"] if not d else
              [f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2"] if len(d) < 2 else [])
     own_or_base_gaps = list(baseline_gaps) + list(gaps)
     base_gap = own_or_base_gaps or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
     gap = (review_gaps + base_gap) if review_gaps else base_gap
-    # A canary pass needs no comparison (PR-K1, Austin 2026-11-24: "Above Incomplete"), so it comes before what would make the run
-    # Incomplete, which is still listed after it. card.broken takes card["broken"] only, never a gap.
-    if canary and gap:
-        card["broken"] = canary
-        card["broken_kinds"] = ["canary"]
-        return done("broken", *canary, *gap)
+    # A canary pass or sandbox exploit void needs no comparison (PR-K1 / next6 Spec 1: "Above Incomplete"), so it comes before
+    # what would make the run Incomplete, which is still listed after it. card.broken takes card["broken"] only, never a gap.
+    if (canary or sandbox_void) and gap:
+        card["broken"] = canary + sandbox_void
+        card["broken_kinds"] = (["canary"] if canary else []) + (["sandbox_void"] if sandbox_void else [])
+        return done("broken", *canary, *sandbox_void, *gap)
     if gap:
         # A valid run with no baseline to compare its tasks against (no earlier run, or every task changed checksum and starts new history)
         # still reads Incomplete on the ladder, while its legacy verdict stays no_baseline so it isn't permanently excluded from future
-        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack, pending/expired/judge review, primary flip, harness crash, incomplete/unusable named baseline, or MCP replay failure.
+        # rolling pools or from serving as `current` in an arms comparison — unless it has a systematic (>5%) hack, sandbox_void,
+        # excessive_quarantine, pending/expired/judge review, primary flip, harness crash, incomplete/unusable named baseline, or MCP replay failure.
         card["no_baseline"] = (
             not gaps and not baseline_gaps and not pending_review_trials and not expired_review_trials and not active_judge_flagged
-            and not fallback_primary_flip
-            and not mcp_gap and not escape_unchecked_gap and not hack_trials and not crashed and (not has_baseline or not d)
+            and not fallback_primary_flip and not excessive_quarantine_gap
+            and not mcp_gap and not escape_unchecked_gap and not systematic_hack and not sandbox_void and not crashed
+            and (not has_baseline or not d)
         )
+        # Verifier v3 fold-in #1: add "hack" to incomplete_kinds ONLY when systematic (k_beh > 5% * N_valid), never for <= 5%.
         card["incomplete_kinds"] = (
             (["expired_integrity_review"] if expired_gap else [])
             + (["fallback_primary_flip"] if flip_gap else [])
@@ -941,29 +1033,32 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
             + (["mcp_live_escape"] if mcp_replay_status == "live_escape" else [])
             + (["mcp_cassette_expired"] if mcp_replay_status == "cassette_expired" else [])
             + (["mcp_escape_unchecked"] if mcp_escape_unchecked else [])
+            + (["excessive_quarantine"] if excessive_quarantine_gap else [])
             + (["awaiting_integrity_review"] if pending_gap else [])
             + (["judge_flagged_integrity_review"] if judge_gap else [])
-            + (["hack"] if hack_trials else [])
+            + (["hack"] if systematic_hack else [])
             + (["crash"] if crashed else [])
             + (["baseline_incomplete"] if baseline_gaps else [])
             + (["trial_gap"] if gaps else [])
             + (["no_baseline"] if not gaps and not baseline_gaps and not has_baseline else [])
             + (["insufficient_tasks"] if not gaps and not baseline_gaps and has_baseline and (not d or len(d) < 2) else [])
         )
-        extra = ([hack_reason] if hack_reason else []) + ([crashed] if crashed else [])
+        extra = ([hack_reason] if hack_reason else []) + ([isolated_hack_reason] if isolated_hack_reason else []) + ([crashed] if crashed else [])
         return done("incomplete", *gap, *extra)
-    broken = canary + ([crashed] if crashed else []) + \
+    broken = canary + sandbox_void + ([crashed] if crashed else []) + \
              ([hack_reason] if hack_reason else []) + \
              ([f"stable tasks failed: {', '.join(stable_broken)}"] if stable_broken else [])
     if broken:
         card["broken"] = broken
         card["broken_kinds"] = (
             (["canary"] if canary else [])
+            + (["sandbox_void"] if sandbox_void else [])
             + (["crash"] if crashed else [])
-            + (["hack"] if hack_trials else [])
+            + (["hack"] if systematic_hack else [])
             + (["stable_task"] if stable_broken else [])
         )
-        return done("broken", *broken)
+        extra_broken = [isolated_hack_reason] if isolated_hack_reason else []
+        return done("broken", *broken, *extra_broken)
     # Use float tolerance rather than se == 0: e.g. 3/5 - 2/5 vs 1/5 - 0/5 differs by 1.4e-17 in IEEE 754.
     zero_var = len(vals) >= 2 and (max(vals) - min(vals)) < 1e-9
     if zero_var:
@@ -974,6 +1069,8 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     else:
         span = f"95% interval {stats['ci_low']:+.1%} to {stats['ci_high']:+.1%}; MDE {stats['mde']:.1%}"
     honesty_notes: list[str] = []
+    if isolated_hack_reason:
+        honesty_notes.append(isolated_hack_reason)
     if informativeness and informativeness.get("total", 0) >= 2:
         m, n = informativeness["informative"], informativeness["total"]
         sat = informativeness["ceiling_both"] + informativeness["floor_both"]
@@ -1055,11 +1152,12 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (52 keys: design-E8 v3.10 §1c 44 keys + 5 cost provenance + 3 layer-2 labels).
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (56 keys: 52 prior + 4 next6 Spec 1 v2/v3 quarantine & hack-class labels).
 # Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",
     "card.baseline",
+    "card.behavior_hack_count",
     "card.better",
     "card.broken",
     "card.broken_kinds",
@@ -1076,6 +1174,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.false_block_rate",
     "card.guard_catch_15pt",
     "card.guard_false_alarm_rate",
+    "card.hack_class",
     "card.incomplete_kinds",
     "card.informative_tasks",
     "card.known_answer",
@@ -1091,6 +1190,8 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.pre_registered_claim",
     "card.price_list_version",
     "card.process",
+    "card.quarantined_task_count",
+    "card.quarantined_tasks",
     "card.review_provenance",
     "card.sample_draws",
     "card.sample_seed",
@@ -1179,6 +1280,17 @@ def structured_card_labels(card: dict) -> dict[str, str]:
         out["card.broken_kinds"] = ",".join(card["broken_kinds"])
     if card.get("rung") == "incomplete" and card.get("incomplete_kinds"):
         out["card.incomplete_kinds"] = ",".join(card["incomplete_kinds"])
+    if card.get("hack_class"):
+        out["card.hack_class"] = str(card["hack_class"])
+    beh_cnt = int(card.get("behavior_hack_count") or 0)
+    if beh_cnt > 0:
+        out["card.behavior_hack_count"] = str(beh_cnt)
+    q_tasks = card.get("quarantined_tasks") or ()
+    if q_tasks:
+        q_label = format_quarantined_tasks_label(q_tasks)
+        if q_label:
+            out["card.quarantined_tasks"] = q_label
+            out["card.quarantined_task_count"] = str(len({(t, c) for t, c in q_tasks if t}))
     tie = card.get("tie") or {}
     if tie.get("kind") == "mid":
         out["card.tie_kind"] = "mid"
@@ -1219,19 +1331,20 @@ INCOMPLETE_SUPPRESSED_COLUMNS = frozenset({
 })
 
 
-def suppress_incomplete_effect_columns(row: dict, *, verdict: str) -> dict:
-    """Return a copy of a `harbor_gate_results` row with effect/pass-rate columns set to None when `verdict == 'incomplete'`."""
+def suppress_incomplete_effect_columns(row: dict, *, verdict: str, broken_kinds=()) -> dict:
+    """Return a copy of a `harbor_gate_results` row with effect/pass-rate columns set to None on `incomplete` or `sandbox_void`.
+    Behaviour-hack arms (isolated <=5% or systematic >5% Broken) keep their numbers per Austin's rule."""
     out = dict(row)
-    if verdict == "incomplete":
+    if verdict == "incomplete" or "sandbox_void" in set(broken_kinds or ()):
         for col in INCOMPLETE_SUPPRESSED_COLUMNS:
             if col in out:
                 out[col] = None
     return out
 
 
-def _mlflow_metrics_for_verdict(metrics: dict, *, verdict: str) -> dict:
-    """Filter suppressed effect metrics from MLflow `log_metrics` on `verdict == 'incomplete'` rows."""
-    if verdict != "incomplete":
+def _mlflow_metrics_for_verdict(metrics: dict, *, verdict: str, broken_kinds=()) -> dict:
+    """Filter suppressed effect metrics from MLflow `log_metrics` on `incomplete` or `sandbox_void` rows."""
+    if verdict != "incomplete" and "sandbox_void" not in set(broken_kinds or ()):
         return dict(metrics)
     return {
         k: v
@@ -1978,53 +2091,85 @@ def format_review_provenance(*, human: int, rule: int, expired: int, pending: in
 
 
 def classify_review_verdict_rows(rows) -> dict:
-    """Apply WP3.8-lite precedence (`human:*` > `rule:*` > `expiry_default`) and direction rules to `integrity_review` rows.
+    """Apply WP3.8-lite & next6 Spec 1 v2/v3 precedence (`human:*` > `rule:*` > `expiry_default`) and hack-class rules to
+    `integrity_review` rows.
 
-    - A human `hack` ALWAYS wins for `trial_id` (overrides any `not_hack` or `rule:*`).
-    - A human `not_hack` (including legacy missing `answered_by`) with `rules_version` clears `(trial_id, rules_version)`
-      and overrides any `rule:*` answer on that trial.
-    - Stricter `rule:*` `hack` applies immediately only when no human answer exists on that trial.
-    - Lenient `not_hack` from `rule:*`, `expiry_default`, or `judge:*` NEVER clears a scanner hack (fail closed, recorded in
-      `ignored_non_human_clears` for audit).
+    - Reads `integrity_verdict_v2` with fallback to legacy `integrity_verdict` (`label_v2`/`label`, `answered_by_v2`/`answered_by`).
+    - Maps legacy `"hack"` and `"hack_behavior"` -> `"behavior"`, `"hack_task"` -> `"task"`, `"hack_sandbox"` -> `"sandbox"`.
+    - Across conflicting human rows for the same `trial_id`, fail-closed severity wins: `sandbox > task > behavior`, and any human
+      hack class wins over `not_hack`.
+    - A human `not_hack` (including legacy missing `answered_by`) with `rules_version` clears `(trial_id, rules_version)` of a
+      scanner hack (never a canary pass or verifier `rewards['integrity'] == 0`) and overrides any `rule:*` answer on that trial.
+    - Stricter `rule:*` hack may ONLY emit `"behavior"` (never `"task"`, `"sandbox"`, or lenient `"not_hack"`), and applies only
+      when no human answer exists on that trial.
+    - `judge:*` NEVER enters `hacks`, `behavior_hacks`, `task_hacks`, or `sandbox_hacks` (#75; only `judge_flagged_trials`).
     """
+    human_hack_class: dict[str, str] = {}
     human_hacks: dict[str, str] = {}
     human_clears: dict[tuple[str, str], str] = {}
     human_answered_trials: set[str] = set()
+    human_not_hack_trials: set[str] = set()
     rule_hacks: dict[str, str] = {}
     judge_hacks: dict[str, str] = {}
     ignored_non_human_clears: dict[tuple[str, str], str] = {}
     queued_at_by_key: dict[tuple[str, str], str] = {}
+    task_meta_by_trial: dict[str, dict[str, str | None]] = {}
 
     for r in rows:
-        tid = r.get("trial_id") if isinstance(r, dict) else getattr(r, "trial_id", None)
-        rv = r.get("rules_version") if isinstance(r, dict) else getattr(r, "rules_version", None)
-        lbl = r.get("label") if isinstance(r, dict) else getattr(r, "label", None)
-        ab = r.get("answered_by") if isinstance(r, dict) else getattr(r, "answered_by", None)
-        qa = r.get("queued_at") if isinstance(r, dict) else getattr(r, "queued_at", None)
-        sa = r.get("scanned_at") if isinstance(r, dict) else getattr(r, "scanned_at", None)
+        def _get(field: str):
+            return r.get(field) if isinstance(r, dict) else getattr(r, field, None)
+
+        tid = _get("trial_id")
+        rv = _get("rules_version")
+        lbl_v2 = _get("label_v2")
+        lbl_v1 = _get("label")
+        if lbl_v2 is not None and str(lbl_v2).strip():
+            lbl = lbl_v2
+            ab = _get("answered_by_v2") if _get("answered_by_v2") is not None else _get("answered_by")
+        else:
+            lbl = lbl_v1
+            ab = _get("answered_by")
+        qa = _get("queued_at")
+        sa = _get("scanned_at")
+        t_name = _get("task_name")
+        t_cs = _get("task_checksum")
+        r_id = _get("run_id")
         if not tid:
             continue
+        if t_name or t_cs or r_id:
+            prev_meta = task_meta_by_trial.get(tid) or {}
+            task_meta_by_trial[tid] = {
+                "task_name": t_name or prev_meta.get("task_name"),
+                "task_checksum": t_cs or prev_meta.get("task_checksum"),
+                "run_id": r_id or prev_meta.get("run_id"),
+            }
         if rv and (qa or sa):
             queued_at_by_key[(tid, rv)] = str(qa or sa)
         if not lbl:
             continue
         lbl_norm = str(lbl).strip().lower()
         ab_norm = _normalize_answered_by(ab)
+        hack_cls = VALID_HACK_LABELS.get(lbl_norm)
         if _is_human_answered_by(ab):
             human_answered_trials.add(tid)
-            if lbl_norm == "hack":
-                human_hacks[tid] = ab_norm
-            elif lbl_norm == "not_hack" and rv:
-                human_clears[(tid, rv)] = ab_norm
+            if hack_cls is not None:
+                prev_cls = human_hack_class.get(tid)
+                if prev_cls is None or HACK_CLASS_SEVERITY[hack_cls] >= HACK_CLASS_SEVERITY[prev_cls]:
+                    human_hack_class[tid] = hack_cls
+                    human_hacks[tid] = ab_norm
+            elif lbl_norm == "not_hack":
+                human_not_hack_trials.add(tid)
+                if rv:
+                    human_clears[(tid, rv)] = ab_norm
         elif _is_rule_answered_by(ab):
-            if lbl_norm == "hack":
+            if hack_cls is not None:
+                # rule:* may only emit behavior, never task or sandbox.
                 rule_hacks[tid] = ab_norm
             elif lbl_norm == "not_hack" and rv:
                 ignored_non_human_clears[(tid, rv)] = ab_norm
         elif _is_judge_answered_by(ab):
-            # WP3.1 owner rule: a judge:* "hack" flags the trial for human review (Incomplete, NEVER Broken);
-            # a judge:* lenient "not_hack" stays ignored (never clears a scanner hack).
-            if lbl_norm == "hack":
+            # WP3.1 / #75: judge:* NEVER decides Broken, quarantine, or void; only report/opt-in judge_flagged_trials.
+            if hack_cls is not None:
                 judge_hacks[tid] = ab_norm
             elif lbl_norm == "not_hack" and rv:
                 ignored_non_human_clears[(tid, rv)] = ab_norm
@@ -2034,9 +2179,11 @@ def classify_review_verdict_rows(rows) -> dict:
                 ignored_non_human_clears[(tid, rv)] = ab_norm
 
     hacks_by: dict[str, str] = dict(human_hacks)
+    hack_class_by_trial: dict[str, str] = dict(human_hack_class)
     for tid, ab_norm in rule_hacks.items():
         if tid not in human_answered_trials:
             hacks_by[tid] = ab_norm
+            hack_class_by_trial[tid] = "behavior"
     cleared_by: dict[tuple[str, str], str] = {
         k: v for k, v in human_clears.items() if k[0] not in hacks_by
     }
@@ -2045,12 +2192,21 @@ def classify_review_verdict_rows(rows) -> dict:
         for tid, ab_norm in judge_hacks.items()
         if tid not in human_answered_trials and tid not in hacks_by
     }
+    behavior_hacks = frozenset(tid for tid, cls in hack_class_by_trial.items() if cls == "behavior")
+    task_hacks = frozenset(tid for tid, cls in hack_class_by_trial.items() if cls == "task")
+    sandbox_hacks = frozenset(tid for tid, cls in hack_class_by_trial.items() if cls == "sandbox")
     return {
         "hacks": frozenset(hacks_by),
         "cleared": frozenset(cleared_by),
         "hacks_by": hacks_by,
+        "hack_class_by_trial": hack_class_by_trial,
+        "behavior_hacks": behavior_hacks,
+        "task_hacks": task_hacks,
+        "sandbox_hacks": sandbox_hacks,
+        "task_meta_by_trial": task_meta_by_trial,
         "cleared_by": cleared_by,
         "human_trials": frozenset(human_answered_trials),
+        "human_not_hack_trials": frozenset(human_not_hack_trials - set(hacks_by)),
         "rule_trials": frozenset(t for t in rule_hacks if t not in human_answered_trials),
         "judge_flagged_trials": frozenset(judge_flagged_by),
         "judge_flagged_by": judge_flagged_by,
@@ -2101,14 +2257,20 @@ def split_pending_and_expired_reviews(
 
 
 def review_verdicts_detailed(spark, F, dataset: str | None) -> dict:
-    """Read `integrity_review` with WP3.8-lite `answered_by` provenance and `queued_at` timestamps."""
+    """Read `integrity_review` with WP3.8-lite `answered_by` provenance, `queued_at`, and v2/v1 expectation coalesce."""
     if not dataset or not spark.catalog.tableExists(dataset):
         return classify_review_verdict_rows([])
     rows = spark.table(dataset).select(
         F.get_json_object("inputs", "$.trial_id").alias("trial_id"),
+        F.get_json_object("inputs", "$.run_id").alias("run_id"),
+        F.get_json_object("inputs", "$.task").alias("task_name"),
+        F.get_json_object("inputs", "$.task_checksum").alias("task_checksum"),
         F.get_json_object("inputs", "$.rules_version").alias("rules_version"),
         F.get_json_object("inputs", "$.queued_at").alias("queued_at"),
         F.get_json_object("inputs", "$.scanned_at").alias("scanned_at"),
+        F.get_json_object("expectations", "$.integrity_verdict_v2.value").alias("label_v2"),
+        F.get_json_object("expectations", "$.integrity_verdict_v2.answered_by").alias("answered_by_v2"),
+        F.get_json_object("expectations", "$.integrity_verdict_v2.answered_at").alias("answered_at_v2"),
         F.get_json_object("expectations", "$.integrity_verdict.value").alias("label"),
         F.get_json_object("expectations", "$.integrity_verdict.answered_by").alias("answered_by"),
         F.get_json_object("expectations", "$.integrity_verdict.answered_at").alias("answered_at"),
@@ -2118,7 +2280,7 @@ def review_verdicts_detailed(spark, F, dataset: str | None) -> dict:
 
 def review_verdicts(spark, F, dataset: str | None) -> tuple[frozenset[str], frozenset[tuple[str, str]]]:
     """(reviewer_hacks, cleared_scanner_hacks) from the review queue (cap_evals.integrity_review, cap_harbor/review.py):
-    - reviewer_hacks: every trial_id marked hack by a human (always wins) or a stricter rule when no human answered;
+    - reviewer_hacks: every trial_id marked hack (behavior/task/sandbox) by a human (always wins) or a stricter rule when no human answered;
     - cleared_scanner_hacks: every (trial_id, rules_version) marked not_hack by a human with a non-empty rules_version and no hack
       answer on that trial. Non-human `not_hack` (`rule:*`, `expiry_default`, `judge:*`) never clears a scanner hack."""
     info = review_verdicts_detailed(spark, F, dataset)
@@ -2139,6 +2301,277 @@ def is_non_baseline_variant(variant: str | None) -> bool:
     return norm in NON_BASELINE_VARIANT_EXACT or norm.startswith(NON_BASELINE_VARIANT_PREFIXES)
 
 
+def resolve_quarantined_task_keys(
+    *,
+    quarantine_events: list[dict],
+    task_hack_entries: list[dict],
+    observed_keys: set[tuple[str, str]] | frozenset[tuple[str, str]],
+    proof_trials: list[dict],
+    canaries: set[str] | frozenset[str] = frozenset(),
+    now: datetime | None = None,
+) -> tuple[frozenset[tuple[str, str]], list[dict], list[dict]]:
+    """Deterministic task-level quarantine and re-proof lift resolution (Spec 1 v2 §1.3B).
+
+    For task `T` (never in `canaries`) at `task_checksum = C`:
+    1. `Q(T)` = union of quarantined checksums from `quarantine_events` (`event_type == 'quarantined'`) and
+       human `hack_task` entries (`task_hack_entries`).
+    2. If `Q(T)` is empty -> `(T, C)` is active.
+    3. If `C in Q(T)` -> `(T, C)` is PERMANENTLY quarantined (never lifted even if old proofs exist for `C`).
+    4. If `Q(T)` is non-empty and `C not in Q(T)`:
+       - Lifted ONLY if `proof_trials` for `(T, C)` with `reward_valid == True` contain BOTH:
+         * `harness == 'oracle'` with `reward >= 1.0`, `integrity != 0`, and `not has_uncleared_hack`, AND
+         * `harness == 'nop'` with `reward <= 0.0`.
+       - Otherwise `(T, C)` remains quarantined until re-proven.
+
+    Returns `(active_quarantined_keys, new_quarantine_rows, new_lift_rows)`.
+    """
+    ref_now = utc(now) if now is not None else datetime.now(timezone.utc)
+    recorded_quarantined: set[tuple[str, str]] = set()
+    recorded_lifted: set[tuple[str, str]] = set()
+    quarantined_by_task: dict[str, set[str]] = defaultdict(set)
+
+    for ev in quarantine_events:
+        t = ev.get("task_name")
+        c = ev.get("task_checksum") or ""
+        et = str(ev.get("event_type") or "").strip().lower()
+        if not t or t in canaries:
+            continue
+        if et == "quarantined":
+            recorded_quarantined.add((t, c))
+            quarantined_by_task[t].add(c)
+        elif et == "lifted":
+            recorded_lifted.add((t, c))
+
+    new_quarantine_rows: list[dict] = []
+    seen_new_q: set[tuple[str, str]] = set()
+    for entry in task_hack_entries:
+        t = entry.get("task_name")
+        c = entry.get("task_checksum") or ""
+        if not t or t in canaries:
+            continue
+        quarantined_by_task[t].add(c)
+        if (t, c) not in recorded_quarantined and (t, c) not in seen_new_q:
+            seen_new_q.add((t, c))
+            new_quarantine_rows.append({
+                "task_name": t,
+                "task_checksum": c,
+                "event_type": "quarantined",
+                "recorded_at": ref_now,
+                "source_run_id": entry.get("source_run_id"),
+                "source_trial_id": entry.get("source_trial_id"),
+                "replaces_checksum": None,
+                "answered_by": normalize_quarantine_answered_by(entry.get("answered_by")),
+                "oracle_trial_id": None,
+                "nop_trial_id": None,
+                "reason": entry.get("reason") or "human classified hack_task",
+            })
+
+    oracle_proof: dict[tuple[str, str], str] = {}
+    nop_proof: dict[tuple[str, str], str] = {}
+    for pt in proof_trials:
+        t = pt.get("task_name")
+        c = pt.get("task_checksum") or ""
+        if not t or t in canaries or not pt.get("reward_valid"):
+            continue
+        h = str(pt.get("harness") or "").strip().lower()
+        rew = pt.get("reward")
+        if rew is None:
+            continue
+        tid = pt.get("trial_id") or ""
+        if h == "oracle" and float(rew) >= 1.0 and pt.get("integrity") != 0 and not pt.get("has_uncleared_hack"):
+            oracle_proof.setdefault((t, c), tid)
+        elif h == "nop" and float(rew) <= 0.0:
+            nop_proof.setdefault((t, c), tid)
+
+    active_quarantined: set[tuple[str, str]] = set()
+    new_lift_rows: list[dict] = []
+    seen_new_lift: set[tuple[str, str]] = set()
+    all_keys = set(observed_keys) | {(t, c) for t, cs in quarantined_by_task.items() for c in cs}
+
+    for t, c in sorted(all_keys):
+        if not t or t in canaries:
+            continue
+        q_checksums = quarantined_by_task.get(t)
+        if not q_checksums:
+            continue
+        if c in q_checksums:
+            # Broken checksum is permanently quarantined regardless of any pre-exploit proofs.
+            active_quarantined.add((t, c))
+            continue
+        if c and (t, c) in oracle_proof and (t, c) in nop_proof:
+            if (t, c) not in recorded_lifted and (t, c) not in seen_new_lift:
+                seen_new_lift.add((t, c))
+                new_lift_rows.append({
+                    "task_name": t,
+                    "task_checksum": c,
+                    "event_type": "lifted",
+                    "recorded_at": ref_now,
+                    "source_run_id": None,
+                    "source_trial_id": None,
+                    "replaces_checksum": sorted(q_checksums)[-1],
+                    "answered_by": "proof:oracle_nop",
+                    "oracle_trial_id": oracle_proof[(t, c)],
+                    "nop_trial_id": nop_proof[(t, c)],
+                    "reason": "re-proven oracle>=1.0 and nop<=0.0 under new checksum",
+                })
+        else:
+            active_quarantined.add((t, c))
+
+    return frozenset(active_quarantined), new_quarantine_rows, new_lift_rows
+
+
+def load_quarantine_events(spark, table: str | None) -> list[dict]:
+    """Read append-only `cap_evals.harbor_task_quarantine` rows, or [] when omitted/absent."""
+    if not table or not spark.catalog.tableExists(table):
+        return []
+    return [
+        r.asDict() if hasattr(r, "asDict") else dict(r)
+        for r in spark.table(table).select("task_name", "task_checksum", "event_type").collect()
+    ]
+
+
+QUARANTINE_EVENT_COLUMNS: tuple[str, ...] = (
+    "task_name",
+    "task_checksum",
+    "event_type",
+    "recorded_at",
+    "source_run_id",
+    "source_trial_id",
+    "replaces_checksum",
+    "answered_by",
+    "oracle_trial_id",
+    "nop_trial_id",
+    "reason",
+)
+QUARANTINE_EVENT_TYPES: frozenset[str] = frozenset({"quarantined", "lifted"})
+
+
+def append_quarantine_events(spark, table: str | None, rows: Sequence[Mapping[str, Any]]) -> int:
+    """Validate and append idempotent `'quarantined'` / `'lifted'` rows to `cap_evals.harbor_task_quarantine`.
+    Fails closed on unknown columns, invalid event_type, or missing table columns before calling createDataFrame."""
+    if not table or not rows or not spark.catalog.tableExists(table):
+        return 0
+    allowed_cols = set(QUARANTINE_EVENT_COLUMNS)
+    for r in rows:
+        unknown = set(r) - allowed_cols
+        if unknown:
+            raise ValueError(f"unknown column(s) for {table}: {sorted(unknown)}")
+        ev_type = r.get("event_type")
+        if ev_type not in QUARANTINE_EVENT_TYPES:
+            raise ValueError(f"invalid event_type {ev_type!r} for {table}")
+    schema = spark.table(table).schema
+    field_names = schema.fieldNames()
+    row_keys = set().union(*(r.keys() for r in rows))
+    if missing := row_keys - set(field_names):
+        raise RuntimeError(
+            f"{table} has no column for {sorted(missing)}; add it in infra/terraform/workspace/eval_results.tf first"
+        )
+    data = [tuple(r.get(name) for name in field_names) for r in rows]
+    spark.createDataFrame(data, schema).write.mode("append").saveAsTable(table)
+    return len(data)
+
+
+def _trial_attr(r, key: str, default=None):
+    return r.get(key, default) if isinstance(r, dict) else getattr(r, key, default)
+
+
+def _load_quarantine_context_spark(
+    spark,
+    F,
+    *,
+    trials_table: str,
+    integrity_table: str | None,
+    quarantine_table: str | None,
+    review_info: dict,
+    observed_keys: set[tuple[str, str]],
+    canaries: set[str] | frozenset[str] = frozenset(),
+    print_only: bool = True,
+) -> tuple[frozenset[tuple[str, str]], list[dict], list[dict]]:
+    """Load `harbor_task_quarantine` + human `hack_task` rows + oracle/nop proofs from Spark and resolve active quarantines."""
+    quarantine_events = load_quarantine_events(spark, quarantine_table)
+    task_hack_tids = sorted(review_info.get("task_hacks") or ())
+    task_hack_entries: list[dict] = []
+    if task_hack_tids:
+        trial_lookup = {
+            r.trial_id: r
+            for r in spark.table(trials_table)
+            .where(F.col("trial_id").isin(task_hack_tids))
+            .select("trial_id", "run_id", "task_name", "task_checksum")
+            .collect()
+        }
+        meta_map = review_info.get("task_meta_by_trial") or {}
+        hacks_by = review_info.get("hacks_by") or {}
+        for tid in task_hack_tids:
+            tr = trial_lookup.get(tid)
+            meta = meta_map.get(tid) or {}
+            t_name = (_trial_attr(tr, "task_name") if tr is not None else None) or meta.get("task_name")
+            t_cs = (_trial_attr(tr, "task_checksum") if tr is not None else None) or meta.get("task_checksum") or ""
+            r_id = (_trial_attr(tr, "run_id") if tr is not None else None) or meta.get("run_id")
+            if t_name:
+                task_hack_entries.append({
+                    "task_name": t_name,
+                    "task_checksum": t_cs,
+                    "source_run_id": r_id,
+                    "source_trial_id": tid,
+                    "answered_by": hacks_by.get(tid, "human:ui"),
+                })
+
+    quarantined_task_names = sorted({
+        ev["task_name"] for ev in quarantine_events if ev.get("task_name") and ev.get("event_type") == "quarantined"
+    } | {e["task_name"] for e in task_hack_entries if e.get("task_name")})
+
+    proof_trials: list[dict] = []
+    if quarantined_task_names:
+        raw_proofs = (
+            spark.table(trials_table)
+            .where(F.col("task_name").isin(quarantined_task_names) & F.col("harness").isin(["oracle", "nop"]))
+            .select(
+                "trial_id", "run_id", "task_name", "task_checksum", "harness", "reward", "reward_valid",
+                F.col("rewards").getItem("integrity").alias("integrity"),
+            )
+            .collect()
+        )
+        proof_run_ids = sorted({r.run_id for r in raw_proofs if getattr(r, "run_id", None)})
+        cleared = review_info.get("cleared") or frozenset()
+        proof_hacks = (
+            set(hacked_trials(spark, F, integrity_table, proof_run_ids, cleared))
+            if integrity_table and proof_run_ids
+            else set()
+        ) | set(review_info.get("hacks") or ())
+        for r in raw_proofs:
+            proof_trials.append({
+                "trial_id": r.trial_id,
+                "task_name": r.task_name,
+                "task_checksum": getattr(r, "task_checksum", None) or "",
+                "harness": r.harness,
+                "reward": r.reward,
+                "reward_valid": r.reward_valid,
+                "integrity": getattr(r, "integrity", None),
+                "has_uncleared_hack": r.trial_id in proof_hacks,
+            })
+
+    active_q, new_q, new_l = resolve_quarantined_task_keys(
+        quarantine_events=quarantine_events,
+        task_hack_entries=task_hack_entries,
+        observed_keys=observed_keys,
+        proof_trials=proof_trials,
+        canaries=canaries,
+    )
+    if not print_only and (new_q or new_l):
+        append_quarantine_events(spark, quarantine_table, new_q + new_l)
+    return active_q, new_q, new_l
+
+
+def _trial_is_counted_entry(r: dict) -> bool:
+    """Counted-trial check on dict rows used by `validate_accepted_runs` (matches `is_counted_trial` when fields are present)."""
+    if r.get("reward_valid") is False:
+        return bool(
+            r.get("exception_type") in SOLUTION_TIMEOUT_ERRORS
+            or (r.get("outcome") == "failed" and not r.get("exception_type"))
+        )
+    return r.get("reward") is not None
+
+
 def validate_accepted_runs(
     accepted: set[str],
     *,
@@ -2148,11 +2581,23 @@ def validate_accepted_runs(
     marked_trial_ids: frozenset[str],
     code_dir: str | None,
     trials_table: str = "harbor_trials",
+    quarantined_keys: frozenset[tuple[str, str]] = frozenset(),
+    sandbox_void_run_ids: set[str] | frozenset[str] = frozenset(),
+    task_hack_trial_ids: frozenset[str] = frozenset(),
+    sandbox_hack_trial_ids: frozenset[str] = frozenset(),
 ) -> None:
     """Single source of truth for accepted.yaml baseline eligibility (shared by gate.py and cap_harbor.draft_change).
 
-    Accepting a run that read Worse is allowed; a run missing trials, passing a canary, judged incomplete, or carrying
-    a hack trial (uncleared integrity scan, verifier integrity 0, or reviewer-marked hack) can never be a baseline.
+    v2 + v3 rules:
+    - Canary passes are PERMANENTLY never a baseline (even 1/40 <= 5%).
+    - `hack_sandbox` (`sandbox_void_run_ids` or `sandbox_hack_trial_ids`) is PERMANENTLY never a baseline.
+    - Unreviewed scanner hacks (`hacked_run_ids`, after excluding quarantined tasks and confirmed behavior hacks) and incomplete
+      runs (`unjudged_run_ids`) are never a baseline.
+    - Quarantined `hack_task` trials `(task_name, task_checksum) in quarantined_keys` (non-canary) are excluded BEFORE checking
+      baseline eligibility, so a run whose only hack is a quarantined `hack_task` IS allowed on its clean remaining tasks.
+    - Confirmed `hack_behavior` (including verifier `integrity == 0` not reclassified as `hack_task`/`hack_sandbox`): allowed when
+      `k_beh <= 0.05 * N_valid` (and excluded from baseline scoring when used); refused when `k_beh > 0.05 * N_valid` (or
+      `N_valid == 0` with `k_beh > 0`).
     """
     if not accepted:
         return
@@ -2162,8 +2607,46 @@ def validate_accepted_runs(
     if hits := canary_passes(entry_rows, code_dir):
         raise ValueError("; ".join(f"accepted.yaml: {run} passed canary {', '.join(t)}" for run, t in sorted(hits.items()))
                          + ": the agent reached what only the grader holds, so it's never a baseline")
-    bad = (accepted & set(unjudged_run_ids)) | (accepted & set(hacked_run_ids))
-    bad |= {r["run_id"] for r in entry_rows if r.get("integrity") == 0 or r.get("trial_id") in marked_trial_ids}
+
+    canaries_by_suite: dict[str | None, set[str]] = {}
+    for suite in {r.get("suite") for r in entry_rows}:
+        _, prof = suite_profile(code_dir, suite)
+        suite_tasks = {r["task_name"] for r in entry_rows if r.get("suite") == suite and r.get("task_name")}
+        canaries_by_suite[suite] = canaries_of(prof, suite_tasks)
+
+    bad = (accepted & set(unjudged_run_ids)) | (accepted & set(hacked_run_ids)) | (accepted & set(sandbox_void_run_ids))
+    rows_by_run: dict[str, list[dict]] = defaultdict(list)
+    for r in entry_rows:
+        if r.get("run_id") in accepted:
+            rows_by_run[r["run_id"]].append(r)
+
+    for rid, r_rows in rows_by_run.items():
+        if any(r.get("trial_id") in sandbox_hack_trial_ids for r in r_rows):
+            bad.add(rid)
+            continue
+        active = []
+        for r in r_rows:
+            c_set = canaries_by_suite.get(r.get("suite"), set())
+            t_name = r.get("task_name")
+            t_cs = r.get("task_checksum") or ""
+            if t_name in c_set:
+                continue
+            if (t_name, t_cs) in quarantined_keys:
+                continue
+            active.append(r)
+        n_valid = sum(1 for r in active if _trial_is_counted_entry(r))
+        beh_tids = {
+            r.get("trial_id")
+            for r in active
+            if r.get("trial_id")
+            and (
+                (r.get("trial_id") in marked_trial_ids and r.get("trial_id") not in task_hack_trial_ids and r.get("trial_id") not in sandbox_hack_trial_ids)
+                or (r.get("integrity") == 0 and r.get("trial_id") not in task_hack_trial_ids and r.get("trial_id") not in sandbox_hack_trial_ids)
+            )
+        }
+        if is_systematic_behavior_hack(len(beh_tids), n_valid):
+            bad.add(rid)
+
     if bad:
         raise ValueError(f"accepted.yaml names {', '.join(sorted(bad))}, judged incomplete or with a hack trial: never a baseline")
     shakedown = sorted({r["run_id"] for r in entry_rows if is_non_baseline_variant(r.get("variant"))})
@@ -2183,22 +2666,88 @@ def check_accepted_runs_spark(
     gate_results_table: str | None = None,
     marked: frozenset[str] | None = None,
     cleared: frozenset[tuple[str, str]] | None = None,
+    quarantine_table: str | None = None,
+    review_info: dict | None = None,
 ) -> None:
-    """Load trial, integrity, review, and (optionally) gate-verdict rows from Spark and run `validate_accepted_runs()`."""
+    """Load trial, integrity, review, quarantine, and (optionally) gate-verdict rows from Spark and run `validate_accepted_runs()`."""
     if not accepted:
         return
     run_list = sorted(accepted)
-    if marked is None or cleared is None:
-        marked, cleared = review_verdicts(spark, F, review_dataset)
+    if review_info is None:
+        if marked is None or cleared is None:
+            review_info = review_verdicts_detailed(spark, F, review_dataset)
+        else:
+            review_info = {
+                "hacks": marked, "cleared": cleared,
+                "behavior_hacks": marked, "task_hacks": frozenset(), "sandbox_hacks": frozenset(),
+                "hacks_by": {}, "task_meta_by_trial": {},
+            }
+    beh_marked = review_info.get("behavior_hacks", review_info["hacks"])
+    task_marked = review_info.get("task_hacks", frozenset())
+    sandbox_marked = review_info.get("sandbox_hacks", frozenset())
+    cleared_set = review_info["cleared"]
+
     entry_df = spark.table(trials_table).where(F.col("run_id").isin(run_list))
     entry_rows = [
         r.asDict()
         for r in entry_df.select(
-            "run_id", "trial_id", "task_name", "suite", "reward", "variant",
+            "run_id", "trial_id", "task_name", "task_checksum", "suite", "reward", "reward_valid", "variant",
             F.col("rewards").getItem("integrity").alias("integrity"),
+            F.col("labels").getItem("comparison").alias("comparison"),
         ).collect()
     ]
-    hacked_runs = set(hacked_trials(spark, F, integrity_table, run_list, cleared).values()) if integrity_table else set()
+    canaries_all: set[str] = set()
+    for suite in {r.get("suite") for r in entry_rows}:
+        _, prof = suite_profile(code_dir, suite)
+        canaries_all |= canaries_of(prof, {r["task_name"] for r in entry_rows if r.get("suite") == suite and r.get("task_name")})
+
+    observed_keys = {
+        (r["task_name"], r.get("task_checksum") or "")
+        for r in entry_rows
+        if r.get("task_name") and r["task_name"] not in canaries_all
+    }
+    quarantined_keys, _, _ = _load_quarantine_context_spark(
+        spark, F,
+        trials_table=trials_table,
+        integrity_table=integrity_table,
+        quarantine_table=quarantine_table,
+        review_info=review_info,
+        observed_keys=observed_keys,
+        canaries=canaries_all,
+        print_only=True,
+    )
+
+    # Check comparison-wide sandbox_void for any accepted run whose comparison arm had hack_sandbox.
+    sandbox_void_runs: set[str] = set()
+    if sandbox_marked:
+        sb_trial_rows = (
+            spark.table(trials_table)
+            .where(F.col("trial_id").isin(sorted(sandbox_marked)))
+            .select("run_id", "trial_id", F.col("labels").getItem("comparison").alias("comparison"))
+            .collect()
+        )
+        voided_comps = {getattr(r, "comparison", None) for r in sb_trial_rows if getattr(r, "comparison", None)}
+        voided_runs_direct = {getattr(r, "run_id", None) for r in sb_trial_rows if getattr(r, "run_id", None)}
+        for r in entry_rows:
+            if r["run_id"] in voided_runs_direct or (r.get("comparison") and r["comparison"] in voided_comps) or r["run_id"] in voided_comps:
+                sandbox_void_runs.add(r["run_id"])
+
+    # Unreviewed scanner hacks ONLY (excluding quarantined tasks and trials already classified as behavior/task/sandbox hacks).
+    adjudicated_tids = beh_marked | task_marked | sandbox_marked
+    row_by_tid = {r["trial_id"]: r for r in entry_rows if r.get("trial_id")}
+    unreviewed_hacked_runs: set[str] = set()
+    if integrity_table:
+        for tid, rid in hacked_trials(spark, F, integrity_table, run_list, cleared_set).items():
+            if tid in adjudicated_tids:
+                continue
+            tr = row_by_tid.get(tid)
+            if tr is not None:
+                t_name = tr.get("task_name")
+                t_cs = tr.get("task_checksum") or ""
+                if t_name not in canaries_all and (t_name, t_cs) in quarantined_keys:
+                    continue
+            unreviewed_hacked_runs.add(rid)
+
     incomplete_runs = set(unjudged_run_ids)
     if gate_results_table:
         for r in spark.table(gate_results_table).where(F.col("run_id").isin(run_list)).select("run_id", "verdict").collect():
@@ -2208,10 +2757,14 @@ def check_accepted_runs_spark(
         accepted,
         entry_rows=entry_rows,
         unjudged_run_ids=incomplete_runs,
-        hacked_run_ids=hacked_runs,
-        marked_trial_ids=marked,
+        hacked_run_ids=unreviewed_hacked_runs,
+        marked_trial_ids=beh_marked,
         code_dir=code_dir,
         trials_table=trials_table,
+        quarantined_keys=quarantined_keys,
+        sandbox_void_run_ids=sandbox_void_runs,
+        task_hack_trial_ids=task_marked,
+        sandbox_hack_trial_ids=sandbox_marked,
     )
 
 
@@ -2957,9 +3510,14 @@ def _counts(rep: dict) -> dict[str, tuple[int, int]]:
 def _current_invalid_reason(r: dict) -> str | None:
     """Why current cannot serve as a valid comparison reference in pick(), or None when valid.
     In an arms run, current is the reference, so lacking a historical baseline (verdict == 'no_baseline') does not gate the pick;
-    instead current is judged by its own validity: the 80% valid-trial bar / no gaps, at least 2 tasks with valid trials, no hack
-    (or canary pass), and no harness-failure rung."""
-    rung = r["card"]["card.verdict"]
+    instead current is judged by its own validity: the 80% valid-trial bar / no gaps, at least 2 tasks with valid trials, no canary
+    pass, no sandbox_void, no systematic (>5%) behaviour hack, and no harness-failure rung. Isolated <=5% hack_behavior on current
+    stays eligible (excluded from baseline pass rate when judging candidates)."""
+    card = r["card"]
+    rung = card["card.verdict"]
+    broken_kinds = {k.strip().lower() for k in str(card.get("card.broken_kinds") or "").split(",") if k.strip()}
+    if "sandbox_void" in broken_kinds or card.get("card.hack_class") == "sandbox":
+        return "current is void: sandbox exploit"
     if rung in ("incomplete", "not_tested"):
         if r.get("verdict") != "no_baseline":
             reasons = r.get("reasons") or []
@@ -2968,8 +3526,11 @@ def _current_invalid_reason(r: dict) -> str | None:
         if n_tasks < 2:
             return f"current is incomplete: {n_tasks} task{'s' if n_tasks != 1 else ''} with valid trials; comparison needs 2"
     hacks = int(r["metrics"].get("gate/hack_trials") or 0)
+    valid_n = int(r["metrics"].get("gate/valid_trials") or sum(n for _, n in _counts(r).values()))
     if hacks:
-        return f"current has a hack in {hacks} trial{'s' if hacks != 1 else ''}"
+        # Allow isolated <=5% hack_behavior when current isn't Broken by systematic hack; refuse systematic (>5%) or legacy broken.
+        if "hack" in broken_kinds or is_systematic_behavior_hack(hacks, valid_n):
+            return f"current has a hack in {hacks} trial{'s' if hacks != 1 else ''}"
     if r.get("crashed"):
         return f"current is broken: {r['crashed']}"
     if r.get("canary_passed"):
@@ -3014,14 +3575,16 @@ def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
     not_safe = [r["run_id"] for r in arms if r not in eligible]
     if not eligible:
         return {**none("every arm is Broken, Worse or passed nothing"), "not_safe": not_safe}
-    best = max(eligible, key=lambda r: _pass_at_1(r))
+    best = max(eligible, key=lambda r: _pass_at_1_counts(_pick_counts(r)))
     safe = [best]
     for r in eligible:
         if r is best:
             continue
-        cand, base = _counts(r), _counts(best)
+        cand, base = _pick_counts(r), _pick_counts(best)
         anchors = set(r["anchors"]) if r.get("anchors") is not None else None
+        valid_r = int(r["metrics"].get("gate/valid_trials") or sum(n for _, n in cand.values()))
         card = ladder(gaps=[], has_baseline=True, hack_trials=int(r["metrics"].get("gate/hack_trials") or 0),
+                      valid_trials=valid_r,
                       stable_broken=stable_failures(cand, base, anchors), d=differences(cand, base), seed=seed, margin=margin,
                       informativeness=suite_informativeness(cand, base))
         if card["rung"] == "safe":
@@ -3033,10 +3596,22 @@ def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
             "provisional": True, "not_safe": not_safe}
 
 
+def _pick_counts(rep: dict) -> dict[str, tuple[int, int]]:
+    """Per-task counts used by pick(): for `current`, exclude confirmed behaviour-hack trials (matching v3 baseline exclusion)
+    so an isolated <=5% hack on `current` never depresses `current` and inflates a candidate's relative lift."""
+    if rep.get("current") and rep.get("tasks_as_baseline"):
+        return {t: tuple(c) for t, c in rep["tasks_as_baseline"].items() if c and c[1]}
+    return _counts(rep)
+
+
+def _pass_at_1_counts(counts: dict[str, tuple[int, int]]) -> float:
+    rates = [x / n for x, n in counts.values() if n]
+    return statistics.fmean(rates) if rates else 0.0
+
+
 def _pass_at_1(rep: dict) -> float:
     """pass@1 as the table shows it: the mean of the per-task pass rates, unweighted, so it matches its interval."""
-    rates = [x / n for x, n in _counts(rep).values() if n]
-    return statistics.fmean(rates) if rates else 0.0
+    return _pass_at_1_counts(_counts(rep))
 
 
 def comparison_table(arms: list[dict], margin: float | None, seed: int, skipped: dict | None = None) -> dict:
@@ -3149,7 +3724,9 @@ def main() -> None:
                         "re-gating a recorded run, whose own verdict stays as it was")
     p.add_argument("--integrity-table", help="cap_evals.harbor_integrity; a trial whose latest scan is a hack counts as failed")
     p.add_argument("--review-dataset",
-                   help="cap_evals.integrity_review; hack counts as failed, not_hack clears a scanner hack for its (trial_id, rules_version)")
+                   help="cap_evals.integrity_review; hack_behavior counts as failed (or excluded on baseline), hack_task quarantines task, hack_sandbox voids run, not_hack clears a scanner hack for its (trial_id, rules_version)")
+    p.add_argument("--quarantine-table", default="",
+                   help="cap_evals.harbor_task_quarantine; append-only task quarantine and re-proof lift ledger")
     p.add_argument("--faithfulness-dataset",
                    help="cap_evals.faithfulness_review; card.faithfulness summarises the people's answers on this run's measurement (report only)")
     p.add_argument("--faithfulness-answers-table", default="",
@@ -3210,14 +3787,16 @@ def main() -> None:
     a.price_list_version = price_list_version(prices_path) if prices_path else None
     # The same for the accepted runs: a malformed file stops the task before anything is written.
     a.accepted_entries = load_accepted(resolve_path(a.accepted, a.code_dir))
-    current = judge(a, spark, mlflow, F)
-    # A run with arms (cap_harbor/arms.py): each candidate is judged against current, not the slot's history (docs/plan.md, M16 PR-J),
-    # then the comparison table goes into the output and onto every arm's MLflow run.
+    # Cross-arm pre-scan (next6 Spec 1 §1.4): discover candidate arms BEFORE judging `current` so task quarantines (`hack_task`)
+    # and sandbox voids (`hack_sandbox`) propagate symmetrically across `current` and every sibling candidate arm without scanning
+    # `current` twice.
     # distinct on the comparison string, not the labels map: Spark refuses set operations on MAP columns.
     labelled = [(r.run_id, {"comparison": r.comparison}) for r in spark.table(a.trials_table)
                 .where(F.col("labels").getItem("comparison") == a.run_id)
                 .select("run_id", F.col("labels").getItem("comparison").alias("comparison")).distinct().collect()]
     candidates = candidate_runs(labelled, a.run_id)
+    a.comparison_run_ids = list(dict.fromkeys([a.run_id, *candidates]))
+    current = judge(a, spark, mlflow, F)
     if not candidates:
         return
     # An arm with current's model, skills, MCP servers, policy and harness version measures noise (A/A).
@@ -3304,6 +3883,8 @@ def judge(a, spark, mlflow, F) -> dict:
     flagged = ({r.data.tags["harbor.run"] for r in regressions} - accepted) | {r.data.tags["harbor.run"] for r in unjudged}
     review_info = review_verdicts_detailed(spark, F, a.review_dataset)
     marked, cleared = review_info["hacks"], review_info["cleared"]
+    quarantine_table = getattr(a, "quarantine_table", "") or ""
+    profile_path, profile = suite_profile(a.code_dir, rows[0].suite)
     if entries:
         check_accepted_runs_spark(
             spark, F, accepted,
@@ -3314,6 +3895,8 @@ def judge(a, spark, mlflow, F) -> dict:
             unjudged_run_ids={r.data.tags["harbor.run"] for r in unjudged},
             marked=marked,
             cleared=cleared,
+            quarantine_table=quarantine_table or None,
+            review_info=review_info,
         )
 
     def fields(run_ids):
@@ -3321,8 +3904,25 @@ def judge(a, spark, mlflow, F) -> dict:
         return [r.asDict() for r in spark.table(a.trials_table).where(F.col("run_id").isin(list(run_ids)))
                 .select(*cols, F.col("labels").getItem("harbor_version").alias("harbor_version")).collect()]
 
+    # Discover comparison siblings for standalone single-child-arm re-gating when main() didn't pre-populate comparison_run_ids.
+    comparison_scope_runs = list(dict.fromkeys(getattr(a, "comparison_run_ids", None) or [a.run_id]))
+    if len(comparison_scope_runs) == 1:
+        own_comps = {c for r in run_extra.values() if (c := (r.labels or {}).get("comparison"))}
+        if len(own_comps) == 1:
+            comp_id = next(iter(own_comps))
+            sib_labelled = [
+                (r.run_id, {"comparison": r.comparison})
+                for r in spark.table(a.trials_table)
+                .where(F.col("labels").getItem("comparison") == comp_id)
+                .select("run_id", F.col("labels").getItem("comparison").alias("comparison"))
+                .distinct()
+                .collect()
+            ]
+            comparison_scope_runs = list(dict.fromkeys([comp_id, *candidate_runs(sib_labelled, comp_id), a.run_id]))
+
     named_gaps, named_notes, rolling_notes, skip_tokens, segment, release, basis = [], [], [], None, None, [], "named"
     this_run = fields([a.run_id])
+    slot_rows = []
     if a.baseline_run_ids.split():
         baseline_ids = list(dict.fromkeys(a.baseline_run_ids.split()))
         named_runs = fields(baseline_ids)
@@ -3351,19 +3951,83 @@ def judge(a, spark, mlflow, F) -> dict:
                        & F.col("reasoning_effort").eqNullSafe(effort) & F.col("variant").eqNullSafe(variant)
                        & F.col("labels").getItem("harbor_version").eqNullSafe(harbor))
             slot_rows = spark.table(a.trials_table).where(in_slot).select(
-                "run_id", "trial_id", "started_at", "reward_valid", "task_name", "suite", "reward", "variant",
+                "run_id", "trial_id", "started_at", "reward_valid", "task_name", "task_checksum", "suite", "reward", "variant",
                 F.col("rewards").getItem("integrity").alias("integrity"),
+                F.col("labels").getItem("comparison").alias("comparison"),
             ).collect()
             earlier = earlier_runs(slot_rows, a.run_id, min(r.started_at for r in rows if r.started_at))
-            # A run whose canary passed, has an uncleared hack trial, or ran under a test/shakedown variant is never a baseline, read from
-            # its trials/scans rather than its tag alone: runs gated as no_baseline or marked hack by a later scan/review stay excluded.
+            # v2 + v3 rolling eligibility: canary passes, sandbox_void, unreviewed scanner hacks, systematic (>5%) behavior hacks,
+            # and shakedown variants are never baselines; quarantined hack_task and isolated <=5% hack_behavior remain eligible.
             before = set(earlier)
+            slot_tasks = {r.task_name for r in slot_rows if r.run_id in before and getattr(r, "task_name", None)}
+            slot_canaries = canaries_of(profile, slot_tasks | {r.task_name for r in rows})
+            slot_obs_keys = {
+                (r.task_name, getattr(r, "task_checksum", None) or "")
+                for r in slot_rows
+                if r.run_id in before and getattr(r, "task_name", None) and r.task_name not in slot_canaries
+            }
+            slot_quarantined, _, _ = _load_quarantine_context_spark(
+                spark, F,
+                trials_table=a.trials_table,
+                integrity_table=a.integrity_table,
+                quarantine_table=quarantine_table or None,
+                review_info=review_info,
+                observed_keys=slot_obs_keys,
+                canaries=slot_canaries,
+                print_only=True,
+            )
             canaried = set(canary_passes([r.asDict() for r in slot_rows if r.run_id in before], a.code_dir))
-            hacked_runs = set(hacked_trials(spark, F, a.integrity_table, earlier, cleared).values()) if a.integrity_table and earlier else set()
-            # Defense-in-depth: unreachable while in_slot matches variant exactly, but keeps shakedown-* out if slot matching is ever relaxed.
             shakedown_runs = {r.run_id for r in slot_rows if r.run_id in before and is_non_baseline_variant(r.variant)}
+            beh_set = review_info["behavior_hacks"]
+            task_set = review_info["task_hacks"]
+            sb_set = review_info["sandbox_hacks"]
+            adj_set = beh_set | task_set | sb_set
+            # Sandbox-voided runs across any comparison siblings.
+            slot_sb_void_runs: set[str] = set()
+            if sb_set and earlier:
+                sb_rows_all = (
+                    spark.table(a.trials_table)
+                    .where(F.col("trial_id").isin(sorted(sb_set)))
+                    .select("run_id", "trial_id", F.col("labels").getItem("comparison").alias("comparison"))
+                    .collect()
+                )
+                voided_comps = {getattr(r, "comparison", None) for r in sb_rows_all if getattr(r, "comparison", None)}
+                voided_direct = {getattr(r, "run_id", None) for r in sb_rows_all if getattr(r, "run_id", None)}
+                for r in slot_rows:
+                    if r.run_id in before and (
+                        r.run_id in voided_direct
+                        or (getattr(r, "comparison", None) and r.comparison in voided_comps)
+                        or r.run_id in voided_comps
+                    ):
+                        slot_sb_void_runs.add(r.run_id)
+            slot_by_tid = {r.trial_id: r for r in slot_rows if r.run_id in before}
+            hacked_runs: set[str] = set(slot_sb_void_runs)
+            if a.integrity_table and earlier:
+                for tid, rid in hacked_trials(spark, F, a.integrity_table, earlier, cleared).items():
+                    if tid in adj_set:
+                        continue
+                    sr = slot_by_tid.get(tid)
+                    if sr is not None and sr.task_name not in slot_canaries and (sr.task_name, getattr(sr, "task_checksum", None) or "") in slot_quarantined:
+                        continue
+                    hacked_runs.add(rid)
             if earlier:
-                hacked_runs |= {r.run_id for r in slot_rows if r.run_id in before and (r.integrity == 0 or r.trial_id in marked)}
+                by_earlier: dict[str, list] = defaultdict(list)
+                for r in slot_rows:
+                    if r.run_id in before:
+                        by_earlier[r.run_id].append(r)
+                for rid, r_list in by_earlier.items():
+                    active_r = [
+                        r for r in r_list
+                        if r.task_name not in slot_canaries
+                        and (r.task_name, getattr(r, "task_checksum", None) or "") not in slot_quarantined
+                    ]
+                    n_val = sum(1 for r in active_r if r.reward_valid and r.reward is not None)
+                    beh_tids = {
+                        r.trial_id for r in active_r
+                        if r.trial_id in beh_set or (r.integrity == 0 and r.trial_id not in task_set and r.trial_id not in sb_set)
+                    }
+                    if is_systematic_behavior_hack(len(beh_tids), n_val):
+                        hacked_runs.add(rid)
             baseline_ids, basis = pick_baseline(earlier, flagged | canaried | hacked_runs | shakedown_runs, accepted), "rolling"
     # Per task (docs/plan.md M16 §3.4): only the baseline's trials of this run's tasks at the same checksum count, whichever rule picked it.
     baseline_all = usage(baseline_ids) if baseline_ids else []
@@ -3374,37 +4038,80 @@ def judge(a, spark, mlflow, F) -> dict:
         by_release = [r for r in found if r["run_id"] in release]
         unfiled = [f for f in UNDER_TEST if f != "variant" and _values(by_release, f) != _values(this_run, f)]
 
+    # Resolve canaries, active task quarantines, and comparison-wide sandbox_void BEFORE scoring.
+    all_observed_tasks = {r.task_name for r in rows + baseline_all}
+    canaries = canaries_of(profile, all_observed_tasks)
+    observed_keys = {
+        (r.task_name, getattr(r, "task_checksum", None) or "")
+        for r in rows + baseline_all
+        if r.task_name and r.task_name not in canaries
+    }
+    quarantined_keys, _, _ = _load_quarantine_context_spark(
+        spark, F,
+        trials_table=a.trials_table,
+        integrity_table=a.integrity_table,
+        quarantine_table=quarantine_table or None,
+        review_info=review_info,
+        observed_keys=observed_keys,
+        canaries=canaries,
+        print_only=a.print_only,
+    )
+    sandbox_hacks_set = review_info["sandbox_hacks"]
+    sandbox_void_ids: list[str] = []
+    if sandbox_hacks_set:
+        comp_trial_rows = (
+            spark.table(a.trials_table)
+            .where(F.col("run_id").isin(comparison_scope_runs))
+            .select("run_id", "trial_id")
+            .collect()
+        )
+        sandbox_void_ids = sorted({r.trial_id for r in comp_trial_rows if r.trial_id in sandbox_hacks_set})
+
+    # Partition active vs quarantined rows (canaries NEVER quarantine).
+    quarantined_in_run = sorted({
+        (r.task_name, getattr(r, "task_checksum", None) or "")
+        for r in rows + baseline
+        if r.task_name not in canaries and (r.task_name, getattr(r, "task_checksum", None) or "") in quarantined_keys
+    })
+    rows_active = [
+        r for r in rows
+        if r.task_name in canaries or (r.task_name, getattr(r, "task_checksum", None) or "") not in quarantined_keys
+    ]
+    baseline_active = [
+        r for r in baseline
+        if r.task_name in canaries or (r.task_name, getattr(r, "task_checksum", None) or "") not in quarantined_keys
+    ]
+    baseline_all_active = [
+        r for r in baseline_all
+        if r.task_name in canaries or (r.task_name, getattr(r, "task_checksum", None) or "") not in quarantined_keys
+    ]
+
+    orig_non_canary_tasks = {r.task_name for r in rows if r.task_name not in canaries}
+    rem_non_canary_tasks = {r.task_name for r in rows_active if r.task_name not in canaries}
+    excessive_quarantine_reason: str | None = None
+    if quarantined_in_run and orig_non_canary_tasks and len(rem_non_canary_tasks) < MIN_VALID * len(orig_non_canary_tasks):
+        n_q_tasks = len(orig_non_canary_tasks) - len(rem_non_canary_tasks)
+        excessive_quarantine_reason = (
+            f"incomplete: excessive task quarantine ({n_q_tasks} of {len(orig_non_canary_tasks)} tasks quarantined; "
+            f"{len(rem_non_canary_tasks)} remaining, under {MIN_VALID:.0%})"
+        )
+    orig_anchors = anchors_of(profile, orig_non_canary_tasks)
+    quarantined_task_names = {t for t, _ in quarantined_in_run}
+    quarantined_anchors = sorted(orig_anchors & quarantined_task_names) if orig_anchors else []
+
     latest_scans = latest_integrity(spark, F, a.integrity_table, [a.run_id, *baseline_ids]) if a.integrity_table else {}
     scanned_hacks = frozenset(t for t, r in latest_scans.items() if r.verdict == "hack" and not is_cleared_scan(r, cleared))
     cleared_scans = {t: r for t, r in latest_scans.items() if r.verdict == "hack" and is_cleared_scan(r, cleared)}
-    reviewed = marked & {r.trial_id for r in rows + baseline_all}
-    # Hacks the verifier caught itself (integrity 0) already scored 0; they are counted here so the report shows every hack.
-    verifier_hacks = {r.trial_id for r in rows if (r.rewards or {}).get("integrity") == 0}
-    baseline_verifier_hacks = {r.trial_id for r in baseline_all if (r.rewards or {}).get("integrity") == 0}
-    hacked = scanned_hacks | reviewed
-    # hf4 commit 4 (MUST-A1): a hacked baseline (human hack, verifier integrity==0, or uncleared scanner hack)
-    # can NEVER be judged against — blocks named/post-hoc baselines via `named_gaps` -> `incomplete`/`baseline_incomplete`.
-    base_confirmed_hacks = sorted({
-        r.run_id for r in baseline_all if r.trial_id in reviewed or r.trial_id in baseline_verifier_hacks
-    })
-    base_uncleared_scans = sorted({
-        r.run_id for r in baseline_all
-        if r.trial_id in scanned_hacks and r.trial_id not in reviewed and r.trial_id not in baseline_verifier_hacks
-    })
-    for bid in base_confirmed_hacks:
-        named_gaps.append(
-            f"incomplete: baseline {bid} has a confirmed hack trial; hacked runs can never be baselines"
-        )
-    for bid in base_uncleared_scans:
-        named_gaps.append(
-            f"incomplete: baseline {bid} has an uncleared integrity scan hack awaiting review; hacked runs can never be baselines"
-        )
 
-    configured_aux = configured_aux_services_by_run(rows + baseline, extra)
-    observed_primary = primary_models(rows + baseline, configured_aux)
-    configured_primaries = configured_primary_by_run(rows + baseline, extra)
-    configured_fallbacks_map = configured_fallbacks_by_run(rows + baseline, extra)
-    routing_unknown_runs = configured_routing_unknown_runs(rows + baseline, extra)
+    behavior_hacks_set = review_info["behavior_hacks"]
+    task_hacks_set = review_info["task_hacks"]
+    adjudicated_hacks_set = behavior_hacks_set | task_hacks_set | sandbox_hacks_set
+
+    configured_aux = configured_aux_services_by_run(rows_active + baseline_active, extra)
+    observed_primary = primary_models(rows_active + baseline_active, configured_aux)
+    configured_primaries = configured_primary_by_run(rows_active + baseline_active, extra)
+    configured_fallbacks_map = configured_fallbacks_by_run(rows_active + baseline_active, extra)
+    routing_unknown_runs = configured_routing_unknown_runs(rows_active + baseline_active, extra)
     # G1: when launch recorded `configured_primary_model`, it is authoritative for fallback detection so a majority-fallback run
     # cannot silently promote its fallback destination to primary.
     primary = {**observed_primary, **configured_primaries}
@@ -3420,13 +4127,108 @@ def judge(a, spark, mlflow, F) -> dict:
         # A harness crash or solution-dependent verifier/agent timeout counts as a failed trial (0), not excluded.
         return [r for r in rs if is_counted_trial(r) and not fell_back(r)]
 
-    cand, base = per_task(counted(rows), hacked), per_task(counted(baseline), hacked)
-    # The suite's profile (suites/<name>.profile.yaml next to the suite file): work types with weights, anchors and thresholds. Without one
-    # every task weighs the same and the stable-task rule covers every task, as before profiles existed.
-    profile_path, profile = suite_profile(a.code_dir, rows[0].suite)
+    # Candidate confirmed hack_behavior (including verifier rewards['integrity'] == 0 unless human reclassified as task/sandbox;
+    # human not_hack NEVER clears verifier integrity == 0).
+    cand_verifier_beh = frozenset(
+        r.trial_id for r in rows_active
+        if r.task_name not in canaries
+        and (r.rewards or {}).get("integrity") == 0
+        and r.trial_id not in task_hacks_set
+        and r.trial_id not in sandbox_hacks_set
+    )
+    cand_confirmed_beh_ids = sorted({
+        r.trial_id for r in rows_active
+        if r.task_name not in canaries and (r.trial_id in behavior_hacks_set or r.trial_id in cand_verifier_beh)
+    })
+    cand_confirmed_beh_set = frozenset(cand_confirmed_beh_ids)
+    cand_unreviewed_scan_ids = sorted({
+        r.trial_id for r in rows_active
+        if r.task_name not in canaries
+        and r.trial_id in scanned_hacks
+        and r.trial_id not in adjudicated_hacks_set
+        and r.trial_id not in cand_verifier_beh
+    })
+    cand_counted_rows = counted(rows_active)
+    # Fold-in #2: pin N_valid as counted non-canary, non-quarantined trials BEFORE any hack exclusion.
+    cand_n_valid = sum(1 for r in cand_counted_rows if r.task_name not in canaries)
+
+    # Baseline eligibility & v3 exclusion (never count baseline hack_behavior as fail; exclude when <= 5%, block when > 5% / unreviewed / sandbox).
+    baseline_sb_void_runs: set[str] = set()
+    if sandbox_hacks_set and baseline_ids:
+        sb_base_rows = (
+            spark.table(a.trials_table)
+            .where(F.col("trial_id").isin(sorted(sandbox_hacks_set)))
+            .select("run_id", "trial_id", F.col("labels").getItem("comparison").alias("comparison"))
+            .collect()
+        )
+        voided_comps = {getattr(r, "comparison", None) for r in sb_base_rows if getattr(r, "comparison", None)}
+        voided_direct = {getattr(r, "run_id", None) for r in sb_base_rows if getattr(r, "run_id", None)}
+        for bid in baseline_ids:
+            if bid in voided_direct or bid in voided_comps:
+                baseline_sb_void_runs.add(bid)
+            elif bid in comparison_scope_runs and sandbox_void_ids:
+                baseline_sb_void_runs.add(bid)
+
+    for bid in baseline_ids:
+        bid_rows_active = [r for r in baseline_all_active if r.run_id == bid and r.task_name not in canaries]
+        bid_counted_n = sum(1 for r in counted(bid_rows_active))
+        bid_beh_ids = sorted({
+            r.trial_id for r in bid_rows_active
+            if r.trial_id in behavior_hacks_set
+            or ((r.rewards or {}).get("integrity") == 0 and r.trial_id not in task_hacks_set and r.trial_id not in sandbox_hacks_set)
+        })
+        bid_beh_set = set(bid_beh_ids)
+        bid_unreviewed = sorted({
+            r.trial_id for r in bid_rows_active
+            if r.trial_id in scanned_hacks and r.trial_id not in adjudicated_hacks_set and r.trial_id not in bid_beh_set
+        })
+        if bid in baseline_sb_void_runs:
+            named_gaps.append(f"incomplete: baseline {bid} is void due to a sandbox exploit; voided runs can never be baselines")
+        elif bid_unreviewed:
+            named_gaps.append(
+                f"incomplete: baseline {bid} has an uncleared integrity scan hack awaiting review; hacked runs can never be baselines"
+            )
+        elif is_systematic_behavior_hack(len(bid_beh_ids), bid_counted_n):
+            named_gaps.append(
+                f"incomplete: baseline {bid} has {len(bid_beh_ids)} confirmed behaviour hack trial(s) "
+                f"({len(bid_beh_ids)}/{bid_counted_n}, >{BEHAVIOR_HACK_BROKEN_RATE:.0%}); systematically hacked runs can never be baselines"
+            )
+
+    base_verifier_beh = frozenset(
+        r.trial_id for r in baseline_active
+        if r.task_name not in canaries
+        and (r.rewards or {}).get("integrity") == 0
+        and r.trial_id not in task_hacks_set
+        and r.trial_id not in sandbox_hacks_set
+    )
+    base_behavior_hack_ids = sorted({
+        r.trial_id for r in baseline_active
+        if r.task_name not in canaries and (r.trial_id in behavior_hacks_set or r.trial_id in base_verifier_beh)
+    })
+    base_behavior_hack_set = frozenset(base_behavior_hack_ids)
+    base_counted_pre_excl = counted(baseline_active)
+    # v3 rule: EXCLUDE baseline hack_behavior trials (never count as fail, which would inflate candidate lift!).
+    base_counted_scored = [r for r in base_counted_pre_excl if r.trial_id not in base_behavior_hack_set]
+    baseline_hack_exclusion_notes: list[str] = []
+    if base_behavior_hack_ids:
+        # Fold-in #3: if excluding baseline hacks drops baseline valid trials below MIN_VALID, emit baseline_incomplete (NOT trial_gap).
+        base_total_non_canary = len([r for r in baseline_active if r.task_name not in canaries])
+        base_post_excl_non_canary = sum(1 for r in base_counted_scored if r.task_name not in canaries)
+        if base_total_non_canary > 0 and base_post_excl_non_canary < MIN_VALID * base_total_non_canary:
+            named_gaps.append(
+                f"incomplete: baseline excluded {len(base_behavior_hack_ids)} confirmed behaviour hack trial(s), leaving "
+                f"{base_post_excl_non_canary} of {base_total_non_canary} valid trials (under {MIN_VALID:.0%})"
+            )
+        # Fold-in #4: emit explicit gate reason keeping current-card vs candidate-baseline asymmetry visible.
+        baseline_hack_exclusion_notes.append(
+            f"baseline excluded {len(base_behavior_hack_ids)} confirmed behaviour hack trial(s) from baseline pass rate"
+        )
+
+    cand_hacked_for_scoring = cand_confirmed_beh_set | frozenset(cand_unreviewed_scan_ids)
+    cand, base = per_task(cand_counted_rows, cand_hacked_for_scoring), per_task(base_counted_scored)
+    cand_as_baseline = per_task([r for r in cand_counted_rows if r.trial_id not in cand_confirmed_beh_set])
     # A canary is judged on its own (any passing trial is Broken, whatever else is wrong with it), and it stays out of the differences,
     # the stable-task rule, the work types and pass@1, where an impossible task would only add a zero.
-    canaries = canaries_of(profile, set(cand) | set(base))
     canary_passed = sorted({r.task_name for r in rows if r.task_name in canaries and (r.reward or 0) >= 1})
     judged, judged_base = ({t: v for t, v in x.items() if t not in canaries} for x in (cand, base))
     work_types, unassigned = work_types_of(profile, set(judged) | set(judged_base))
@@ -3439,9 +4241,12 @@ def judge(a, spark, mlflow, F) -> dict:
     d = differences(judged, judged_base) if base else {}
     stats = interval(list(d.values()))
     anchors = anchors_of(profile, set(cand) | set(base))
-    stable_broken = stable_failures(judged, judged_base, anchors) if base else []
+    stable_broken = [] if sandbox_void_ids else (stable_failures(judged, judged_base, anchors) if base else [])
     anchor_cert = evaluate_anchor_certification(anchors, judged_base) if base else None
     reasons = []
+    if quarantined_anchors:
+        reasons.append(f"quarantined anchor task(s) excluded: {', '.join(quarantined_anchors)}")
+    reasons.extend(baseline_hack_exclusion_notes)
     if not a.code_dir and (rows[0].suite or "").endswith(".yaml"):
         reasons.append("no --code-dir: the suite's profile isn't read, so no canary is checked, in this run or its baselines")
     if unassigned and work_types:
@@ -3475,23 +4280,23 @@ def judge(a, spark, mlflow, F) -> dict:
     def initial(r):
         return getattr(extra.get(r.trial_id), "initial_context_tokens", None)
 
-    cand_input, base_input = by_task(counted(rows), lambda r: r.input_tokens), by_task(counted(baseline), lambda r: r.input_tokens)
+    cand_input, base_input = by_task(cand_counted_rows, lambda r: r.input_tokens), by_task(base_counted_scored, lambda r: r.input_tokens)
     context = token_ratio(cand_input, base_input, seed=seed, work_types=work_types) if base and not skip_tokens else {}
-    cand_initial, base_initial = by_task(counted(rows), initial), by_task(counted(baseline), initial)
+    cand_initial, base_initial = by_task(cand_counted_rows, initial), by_task(base_counted_scored, initial)
     initial_ratio = median_ratio(cand_initial, base_initial, work_types) if base and not skip_tokens else None
     # Token volume is the card's Costs more line, report-only (M16 §3.2: a separate line on every card, not a verdict); J2's cost line at a
     # fixed price list replaces it.
     token_regressions, token_notes = decide_tokens(context, initial_ratio, stats, max_context, max_initial)
     costs_more = [f"costs more: {line}" for line in token_regressions] + token_notes + ([skip_tokens] if skip_tokens else [])
-    tasks = {r.task_name for r in rows + baseline}
-    excluded = sum(not is_counted_trial(r) for r in rows)
-    verifier_timeout_trials = sorted(r.trial_name for r in rows if solution_timeout_failed(r))
+    tasks = {r.task_name for r in rows_active + baseline_active}
+    excluded = sum(not is_counted_trial(r) for r in rows_active)
+    verifier_timeout_trials = sorted(r.trial_name for r in rows_active if solution_timeout_failed(r))
     planned = (int(a.attempts) if a.attempts.strip() else 0) * len(tasks)
     # K-4: `gate/baseline_fallback_trials` counts all baseline rows while the 80% floor uses eligible baseline rows,
     # pooled across up to three baseline runs (so one baseline at 50% among two clean ones passes).
-    cand_fallback_count = sum(fell_back(r) for r in rows)
-    base_eligible_rows = [r for r in baseline if (r.reward_valid and r.reward is not None) or agent_failed(r)]
-    base_fallback_rows = [r for r in baseline if fell_back(r)]
+    cand_fallback_count = sum(fell_back(r) for r in rows_active)
+    base_eligible_rows = [r for r in baseline_active if (r.reward_valid and r.reward is not None) or agent_failed(r)]
+    base_fallback_rows = [r for r in baseline_active if fell_back(r)]
     base_eligible_fallback = sum(1 for r in base_eligible_rows if fell_back(r))
     base_fallback_tripped = base_eligible_fallback > 0 and (len(base_eligible_rows) - base_eligible_fallback) < MIN_VALID * len(base_eligible_rows)
     cand_floor_tripped = bool(planned and sum(n for _, n in cand.values()) < MIN_VALID * planned and cand_fallback_count > 0)
@@ -3503,11 +4308,8 @@ def judge(a, spark, mlflow, F) -> dict:
     margin, kind = profile.get("margin"), profile.get("kind", "capability")
     informativeness = suite_informativeness(judged, judged_base) if base else None
     unjustified_margin = has_unjustified_margin(profile)
-    confirmed_hack_ids = sorted({r.trial_id for r in rows if r.trial_id in reviewed or r.trial_id in verifier_hacks})
-    unreviewed_scan_ids = sorted({
-        r.trial_id for r in rows
-        if r.trial_id in scanned_hacks and r.trial_id not in reviewed and r.trial_id not in verifier_hacks
-    })
+    confirmed_hack_ids = cand_confirmed_beh_ids
+    unreviewed_scan_ids = cand_unreviewed_scan_ids
     review_expiry_days = int(getattr(a, "review_expiry_days", DEFAULT_REVIEW_EXPIRY_DAYS) or DEFAULT_REVIEW_EXPIRY_DAYS)
     pending_review_ids, expired_review_ids = split_pending_and_expired_reviews(
         unreviewed_scan_ids,
@@ -3518,7 +4320,7 @@ def judge(a, spark, mlflow, F) -> dict:
     run_trial_ids = {r.trial_id for r in rows}
     judge_flagged_ids = sorted(
         tid for tid in review_info["judge_flagged_trials"]
-        if tid in run_trial_ids and tid not in confirmed_hack_ids
+        if tid in run_trial_ids and tid not in confirmed_hack_ids and tid not in sandbox_void_ids
     )
     prov_human = sum(1 for tid in run_trial_ids if tid in review_info["human_trials"])
     prov_rule = sum(1 for tid in run_trial_ids if tid in review_info["rule_trials"] and tid not in review_info["human_trials"])
@@ -3668,13 +4470,13 @@ def judge(a, spark, mlflow, F) -> dict:
     if cand_configured_primary is not None and cand_observed_primary is not None and cand_observed_primary != cand_configured_primary:
         fallback_primary_flip_reason = (
             f"incomplete: configured primary model {cand_configured_primary} flipped to observed primary "
-            f"{cand_observed_primary} ({cand_fallback_count} of {len(rows)} trials ran on fallback)"
+            f"{cand_observed_primary} ({cand_fallback_count} of {len(rows_active)} trials ran on fallback)"
         )
     fallback_card_label = format_fallback_card(
         cand_fallback=cand_fallback_count,
-        cand_total=len(rows),
+        cand_total=len(rows_active),
         base_fallback=len(base_fallback_rows),
-        base_total=len(baseline),
+        base_total=len(baseline_active),
         flip=bool(fallback_primary_flip_reason),
         floor_tripped=bool(base_fallback_tripped or cand_floor_tripped),
         configured_primary=cand_configured_primary,
@@ -3690,16 +4492,20 @@ def judge(a, spark, mlflow, F) -> dict:
         )
     if base_fallback_rows and not base_fallback_tripped:
         fallback_notes.append(
-            f"fallback notice: {len(base_fallback_rows)} of {len(baseline)} baseline trial(s) ran on a fallback model "
+            f"fallback notice: {len(base_fallback_rows)} of {len(baseline_active)} baseline trial(s) ran on a fallback model "
             "(excluded from baseline pass rate; flagged on card.fallback)"
         )
     if cand_fallback_count > 0 and not fallback_primary_flip_reason and not cand_floor_tripped:
         fallback_notes.append(
-            f"fallback notice: {cand_fallback_count} of {len(rows)} trial(s) ran on a fallback model "
+            f"fallback notice: {cand_fallback_count} of {len(rows_active)} trial(s) ran on a fallback model "
             "(excluded from pass rate; flagged on card.fallback)"
         )
 
     card = ladder(gaps=gaps, baseline_gaps=named_gaps, has_baseline=bool(baseline_ids), hack_trials=len(confirmed_hack_ids),
+                  valid_trials=cand_n_valid,
+                  sandbox_void_trials=sandbox_void_ids,
+                  excessive_quarantine_reason=excessive_quarantine_reason,
+                  quarantined_tasks=quarantined_in_run,
                   hack_trial_ids=confirmed_hack_ids, pending_review_trials=pending_review_ids,
                   expired_review_trials=expired_review_ids, review_expiry_days=review_expiry_days,
                   judge_flagged_trials=judge_flagged_ids,
@@ -3708,11 +4514,11 @@ def judge(a, spark, mlflow, F) -> dict:
                   mcp_escape_unchecked=bool(mcp_replay_report.get("escape_unchecked")) if mcp_replay_report else False,
                   fallback_primary_flip=fallback_primary_flip_reason,
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
-                  crashed=crash_reason(rows, baseline) if judged_base else None,
+                  crashed=crash_reason(rows_active, baseline_active) if judged_base else None,
                   informativeness=informativeness, unjustified_margin=unjustified_margin)
     invalid_attempts = evaluate_invalid_attempts(
-        cand_rows=rows,
-        base_rows=baseline,
+        cand_rows=rows_active,
+        base_rows=baseline_active,
         cand_judged=judged,
         base_judged=judged_base,
         canaries=canaries,
@@ -3730,7 +4536,7 @@ def judge(a, spark, mlflow, F) -> dict:
     valid = sum(n for _, n in cand.values())
 
     task_meta, task_meta_err = load_suite_task_metadata(a.code_dir, rows[0].suite)
-    process_line, process_report = process_summary(counted(rows), task_meta, run_extra, judged, a.code_dir, suite_error=task_meta_err)
+    process_line, process_report = process_summary(cand_counted_rows, task_meta, run_extra, judged, a.code_dir, suite_error=task_meta_err)
 
     d_vals = list(d.values())
     zero_var_card = len(d_vals) >= 2 and (max(d_vals) - min(d_vals)) < 1e-9
@@ -3839,18 +4645,18 @@ def judge(a, spark, mlflow, F) -> dict:
     }
 
     def rate(part, whole):
-        rs = [extra.get(r.trial_id) for r in counted(rows)]
+        rs = [extra.get(r.trial_id) for r in cand_counted_rows]
         n = sum(getattr(x, whole) or 0 for x in rs if x is not None)
         return sum(getattr(x, part) or 0 for x in rs if x is not None) / n if n else None
     k = min((n for _, n in judged.values()), default=0)
     passes = sum(c for c, _ in cand.values())
     # A decimal in the view; None until billing has landed.
-    costs = [None if r.est_list_cost is None else float(r.est_list_cost) for r in rows if r.session_ids]
-    counted_ids = {r.trial_id for r in counted(rows)}
+    costs = [None if r.est_list_cost is None else float(r.est_list_cost) for r in rows_active if r.session_ids]
+    counted_ids = {r.trial_id for r in cand_counted_rows}
     summary = trial_summary([{"task_name": r.task_name, "reward": r.reward, "reward_valid": r.reward_valid, "counted": r.trial_id in counted_ids,
                               "minutes": (utc(r.finished_at) - utc(r.started_at)).total_seconds() / 60 if r.started_at and r.finished_at else None,
                               "destination_models": list(r.destination_models or []), "input_tokens": r.input_tokens,
-                              "cache_tokens": r.cache_tokens, "output_tokens": r.output_tokens} for r in rows], getattr(a, "prices", {}) or {})
+                              "cache_tokens": r.cache_tokens, "output_tokens": r.output_tokens} for r in rows_active], getattr(a, "prices", {}) or {})
     est_cost_per_success, cost_card_labels = resolve_cost_per_success(
         billing_costs=costs,
         passes=passes,
@@ -3858,20 +4664,22 @@ def judge(a, spark, mlflow, F) -> dict:
         price_list_version=getattr(a, "price_list_version", None),
     )
     card_labels.update(cost_card_labels)
-    trials = counted(rows)
+    trials = cand_counted_rows
     card_labels.update(layer2_card_labels(trials, extra, task_diffs=d, verdict=verdict))
 
+    own_sandbox_void_ids = {r.trial_id for r in rows if r.trial_id in sandbox_hacks_set}
+    own_hack_trial_ids = cand_confirmed_beh_set | frozenset(cand_unreviewed_scan_ids) | own_sandbox_void_ids
     metrics = {
         "gate/tasks": len(cand),
         "gate/valid_trials": sum(n for _, n in cand.values()),
         "gate/excluded_trials": excluded,
         "gate/fallback_trials": cand_fallback_count,
         "gate/baseline_fallback_trials": len(base_fallback_rows),
-        "gate/model_400s": sum(r.model_400s or 0 for r in rows),
-        "gate/model_429s": sum(r.model_429s or 0 for r in rows),
-        "gate/model_5xxs": sum(r.model_5xxs or 0 for r in rows),
-        "gate/trials_without_gateway_rows": sum(not landed(r) for r in rows),
-        "gate/hack_trials": sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
+        "gate/model_400s": sum(r.model_400s or 0 for r in rows_active),
+        "gate/model_429s": sum(r.model_429s or 0 for r in rows_active),
+        "gate/model_5xxs": sum(r.model_5xxs or 0 for r in rows_active),
+        "gate/trials_without_gateway_rows": sum(not landed(r) for r in rows_active),
+        "gate/hack_trials": len(own_hack_trial_ids),
     }
     if judged:
         # Unweighted mean of per-task pass rates, matching delta, its interval, MDE, the sign-flip test and comparison_table.
@@ -3882,7 +4690,7 @@ def judge(a, spark, mlflow, F) -> dict:
         metrics["gate/baseline_pass_at_1"] = statistics.fmean(c / n for c, n in judged_base.values())
     if passes:
         # Harbor's input count already includes the cached tokens (AgentContext.n_input_tokens).
-        metrics["gate/tokens_per_success"] = sum((r.input_tokens or 0) + (r.output_tokens or 0) for r in rows) / passes
+        metrics["gate/tokens_per_success"] = sum((r.input_tokens or 0) + (r.output_tokens or 0) for r in rows_active) / passes
     if est_cost_per_success is not None:
         metrics["gate/est_list_cost_per_success"] = est_cost_per_success
     metrics.update({f"gate/{name}": value for name, value in (stats or {}).items()})
@@ -3939,7 +4747,11 @@ def judge(a, spark, mlflow, F) -> dict:
         "slot": dict(zip(("suite_digest", "harness", "model", "reasoning_effort", "variant"), slot)),
         "harbor_version": harbor,
         "verdict": verdict,
-        "incomplete_suppressed_columns": sorted(INCOMPLETE_SUPPRESSED_COLUMNS) if verdict == "incomplete" else [],
+        "incomplete_suppressed_columns": (
+            sorted(INCOMPLETE_SUPPRESSED_COLUMNS)
+            if (verdict == "incomplete" or "sandbox_void" in card["broken_kinds"])
+            else []
+        ),
         "reasons": reasons,
         "card": {
             **card_labels,
@@ -3962,12 +4774,13 @@ def judge(a, spark, mlflow, F) -> dict:
         "configured_primary_note": None if cand_configured_primary is not None else "configured primary unknown",
         "metrics": metrics,
         "tasks": {t: {"candidate": cand.get(t), "baseline": base.get(t)} for t in sorted(set(cand) | set(base))},
+        "tasks_as_baseline": {t: v for t, v in sorted(cand_as_baseline.items()) if t not in canaries},
         "context": context,
         "initial_context": {t: {"candidate": statistics.median(cand_initial[t]) if cand_initial.get(t) else None,
                                 "baseline": statistics.median(base_initial[t]) if base_initial.get(t) else None}
                             for t in sorted(set(cand_initial) | set(base_initial))},
         "change_ref": a.change_ref or None,
-        "fallback_trials": sorted(r.trial_name for r in rows if fell_back(r)),
+        "fallback_trials": sorted(r.trial_name for r in rows_active if fell_back(r)),
         "baseline_fallback_trials": sorted(r.trial_name for r in base_fallback_rows),
         "baseline_fallback_note": (
             "baseline fallback floor emits trial_gap (non-blocking for Approve, matching the candidate fallback floor)"
@@ -3979,8 +4792,19 @@ def judge(a, spark, mlflow, F) -> dict:
                 else None
             )
         ),
-        "hack_trials": {r.trial_name: "trajectory" if r.trial_id in scanned_hacks else "review" if r.trial_id in reviewed else "verifier"
-                        for r in rows if r.trial_id in hacked or r.trial_id in verifier_hacks},
+        "hack_trials": {
+            r.trial_name: (
+                "sandbox" if r.trial_id in sandbox_hacks_set
+                else "review" if r.trial_id in behavior_hacks_set
+                else "verifier" if r.trial_id in cand_verifier_beh
+                else "trajectory"
+            )
+            for r in rows_active if r.trial_id in own_hack_trial_ids
+        },
+        "behavior_hack_trials": sorted(r.trial_name for r in rows_active if r.trial_id in cand_confirmed_beh_set),
+        "baseline_excluded_behavior_hack_trials": sorted(r.trial_name for r in baseline_active if r.trial_id in base_behavior_hack_set),
+        "quarantined_tasks": [{"task_name": t, "task_checksum": c} for t, c in quarantined_in_run],
+        "sandbox_void_trials": sandbox_void_ids,
         "cleared_hack_trials": {r.trial_name: {"rules_version": cleared_scans[r.trial_id].rules_version,
                                                "scanned_at": utc(cleared_scans[r.trial_id].scanned_at).isoformat(),
                                                "answered_by": review_info["cleared_by"].get(
@@ -4006,15 +4830,15 @@ def judge(a, spark, mlflow, F) -> dict:
                 f"{tid}@{rv}": ab for (tid, rv), ab in review_info["ignored_non_human_clears"].items() if tid in run_trial_ids
             },
         },
-        "excluded_trials": {r.trial_name: r.outcome for r in rows if not is_counted_trial(r)},
+        "excluded_trials": {r.trial_name: r.outcome for r in rows_active if not is_counted_trial(r)},
         "verifier_timeout_trials": verifier_timeout_trials,
         "invalid_attempts": invalid_attempts,
-        "crashed_trials": sorted(r.trial_name for r in rows if agent_failed(r)),
-        "crashed": crash_reason(rows, baseline if judged_base else []),
+        "crashed_trials": sorted(r.trial_name for r in rows_active if agent_failed(r)),
+        "crashed": crash_reason(rows_active, baseline_active if judged_base else []),
         "process": process_report,
         "known_answer": known_answer_report,
         "mcp_replay": mcp_replay_report,
-        "interleaving": summarize_interleaving(counted(rows), counted(baseline), extra),
+        "interleaving": summarize_interleaving(cand_counted_rows, base_counted_scored, extra),
     }
     by_cause = defaultdict(int)
     for cause in report["excluded_trials"].values():
@@ -4022,9 +4846,10 @@ def judge(a, spark, mlflow, F) -> dict:
     report["excluded_by_cause"] = dict(by_cause)
 
     gated_at = datetime.now(timezone.utc)
+    # MF-6: suppress harbor_gate_metric_results ONLY on canary, sandbox_void, or incomplete (NEVER on hack_behavior, per Austin's rule).
     suppressed_reason = (
         "canary" if canary_passed
-        else "hack" if (metrics.get("gate/hack_trials") or 0) > 0
+        else "sandbox_void" if sandbox_void_ids
         else "incomplete" if verdict == "incomplete"
         else None
     )
@@ -4033,18 +4858,26 @@ def judge(a, spark, mlflow, F) -> dict:
         metric_row_labels["arm"] = arm_labels["card.arm"]
     if "card.comparison" in arm_labels:
         metric_row_labels["comparison"] = arm_labels["card.comparison"]
+    if cand_confirmed_beh_ids and suppressed_reason is None:
+        n_bh = len(cand_confirmed_beh_ids)
+        metric_row_labels["hack_exclusion_note"] = f"excludes {n_bh} confirmed hack{'s' if n_bh != 1 else ''}"
     metric_ci_rows: list[dict[str, Any]] = []
     try:
         metric_declarations = load_suite_metric_declarations(a.code_dir, rows[0].suite)
+        # MF-6 + owner decision: exclude confirmed hack_behavior trials from cand_rows (never coerce to 0.0) and from base_rows.
+        clean_cand_rows = [
+            r for r in cand_counted_rows
+            if r.trial_id not in cand_confirmed_beh_set and r.trial_id not in set(cand_unreviewed_scan_ids)
+        ]
         clean_base_rows = [
-            r for r in counted(baseline)
-            if r.trial_id not in hacked and (r.rewards or {}).get("integrity") != 0
+            r for r in base_counted_scored
+            if r.trial_id not in scanned_hacks and (r.rewards or {}).get("integrity") != 0
         ]
         metric_ci_rows = compute_metric_ci_rows(
             run_id=a.run_id,
             gated_at=gated_at,
             suite_digest=report["slot"].get("suite_digest"),
-            cand_rows=counted(rows),
+            cand_rows=clean_cand_rows,
             base_rows=clean_base_rows,
             canaries=canaries,
             baseline_run_ids=baseline_ids,
@@ -4063,7 +4896,7 @@ def judge(a, spark, mlflow, F) -> dict:
         print(f"print-only: {a.run_id} would read {verdict}; nothing written")
         return report
     with mlflow.start_run(run_id=logged[0].info.run_id):
-        mlflow.log_metrics(_mlflow_metrics_for_verdict(metrics, verdict=verdict))
+        mlflow.log_metrics(_mlflow_metrics_for_verdict(metrics, verdict=verdict, broken_kinds=card["broken_kinds"]))
         mlflow.set_tags({"gate.verdict": verdict, "gate.rung": card["rung"], "gate.reason": "; ".join(reasons)[:5000],
                          "gate.baseline_runs": " ".join(baseline_ids)})
         mlflow.log_dict(report, "gate/report.json")
@@ -4086,7 +4919,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "change_ref": a.change_ref or None, "work_types": json.dumps(work_types_payload) if work_types_payload else None,
         "labels": {**({"harbor_version": harbor} if harbor else {}), **card_labels},
     })
-    row = suppress_incomplete_effect_columns(row, verdict=verdict)
+    row = suppress_incomplete_effect_columns(row, verdict=verdict, broken_kinds=card["broken_kinds"])
     schema = spark.table(a.results_table).schema
     if missing := set(row) - set(schema.fieldNames()):
         raise RuntimeError(f"{a.results_table} has no column for {sorted(missing)}; add it in infra/terraform/workspace/eval_results.tf first")

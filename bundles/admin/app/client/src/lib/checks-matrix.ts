@@ -37,6 +37,8 @@ export interface ChecksMatrixRow {
   /** Optional paired 95% CI from `eval_gate_metric_cis` (only when `ci_status === 'ok'`). */
   ciLow: number | null;
   ciHigh: number | null;
+  /** Optional Spec 1 v3 note when isolated confirmed behaviour-hack trial(s) were excluded from metric.* averages. */
+  hackExclusionNote: string | null;
   hasDifference: boolean;
 }
 
@@ -96,9 +98,20 @@ export function buildChecksMatrixModel(input: {
   });
 
   const ciByMetric = new Map<string, GateMetricCiRow>();
-  if (!hideDifferenceColumn && selectedCandidate && input.metricCis) {
+  const hackNoteByMetric = new Map<string, string>();
+  if (input.metricCis) {
+    const targetRunIds = new Set<string>(
+      selectedCandidate ? [selectedCandidate.runId] : orderedArms.map((a) => a.runId)
+    );
     for (const row of input.metricCis) {
+      if (!targetRunIds.has(row.run_id)) continue;
+      const note = typeof row.hack_exclusion_note === 'string' ? row.hack_exclusion_note.trim() : '';
+      if (note && !hackNoteByMetric.has(row.metric_name)) {
+        hackNoteByMetric.set(row.metric_name, note);
+      }
       if (
+        !hideDifferenceColumn &&
+        selectedCandidate &&
         row.run_id === selectedCandidate.runId &&
         row.ci_status === 'ok' &&
         typeof row.ci_low === 'number' &&
@@ -152,6 +165,7 @@ export function buildChecksMatrixModel(input: {
       diff,
       ciLow,
       ciHigh,
+      hackExclusionNote: hackNoteByMetric.get(metricName) ?? null,
       hasDifference,
     };
   });

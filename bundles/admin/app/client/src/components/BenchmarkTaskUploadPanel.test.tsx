@@ -2799,4 +2799,72 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       dom.cleanup();
     }
   });
+
+  it('Spec 1 Quarantine Head 3: renders quarantined tasks banner and Quarantined badge on matching custom task rows', async () => {
+    const dom = installTestDom();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn((url: unknown) => {
+      const s = String(url);
+      if (s.includes('/api/cc/benchmarks/suites')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve(SAMPLE_SUITES_RESPONSE),
+        } as Response);
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ tasks: [], runs: [] }),
+      } as Response);
+    }) as typeof fetch;
+
+    const firstTask = SAMPLE_SUITES_RESPONSE.customTasks[0];
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel
+          quarantinedTasks={[
+            {
+              task_name: firstTask.taskName ?? firstTask.taskSlug,
+              task_checksum: firstTask.taskChecksum,
+              recorded_at: '2026-12-10T10:00:00Z',
+              source_run_id: 'job-quar-77',
+              answered_by: 'reviewer',
+              proof_status: 'needs_reproof',
+            },
+          ]}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const findByTestId = (id: string) => {
+        const stack: Array<typeof dom.container> = [dom.container];
+        while (stack.length > 0) {
+          const cur = stack.pop()!;
+          if (cur.getAttribute?.('data-testid') === id) return cur;
+          for (const child of cur.childNodes ?? []) {
+            stack.push(child as typeof dom.container);
+          }
+        }
+        return null;
+      };
+      const banner = findByTestId('benchmarks-quarantined-tasks-banner');
+      expect(banner).not.toBeNull();
+      expect(banner?.textContent).toContain('1 quarantined task (excluded from evals)');
+      expect(banner?.textContent).toContain('job-quar-77');
+      expect(banner?.textContent).toContain('needs re-proof');
+      const badge = findByTestId(`task-quarantined-badge-${firstTask.taskSlug}`);
+      expect(badge).not.toBeNull();
+      expect(badge?.textContent).toContain('Quarantined');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+      globalThis.fetch = origFetch;
+    }
+  });
 });

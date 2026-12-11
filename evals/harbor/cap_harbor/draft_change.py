@@ -1013,6 +1013,7 @@ def _verify_baseline_eligibility(
     integrity_table: str = "",
     gate_results_table: str = "",
     review_dataset: str = "",
+    quarantine_table: str = "",
     code_dir: str = "",
     baseline_validator: Callable[[set[str]], None] | None = None,
 ) -> None:
@@ -1044,6 +1045,7 @@ def _verify_baseline_eligibility(
         review_dataset=review_dataset,
         code_dir=resolved_code_dir,
         gate_results_table=gate_results_table,
+        quarantine_table=quarantine_table or None,
     )
 
 
@@ -1065,6 +1067,7 @@ def _run_promote_baseline(
     integrity_table: str = "",
     gate_results_table: str = "",
     review_dataset: str = "",
+    quarantine_table: str = "",
     code_dir: str = "",
     baseline_validator: Callable[[set[str]], None] | None = None,
 ) -> dict[str, Any]:
@@ -1091,6 +1094,7 @@ def _run_promote_baseline(
             integrity_table=integrity_table,
             gate_results_table=gate_results_table,
             review_dataset=review_dataset,
+            quarantine_table=quarantine_table,
             code_dir=code_dir,
             baseline_validator=baseline_validator,
         )
@@ -6005,6 +6009,7 @@ def draft_change(
     integrity_table: str = "",
     gate_results_table: str = "",
     review_dataset: str = "",
+    quarantine_table: str = "",
     examples_table: str = "",
     retention_spark: Any = None,
     code_dir: str = "",
@@ -6056,6 +6061,7 @@ def draft_change(
             integrity_table=integrity_table,
             gate_results_table=gate_results_table,
             review_dataset=review_dataset,
+            quarantine_table=quarantine_table,
             examples_table=examples_table,
             retention_spark=retention_spark,
             code_dir=code_dir,
@@ -6106,6 +6112,7 @@ def _draft_change_impl(
     integrity_table: str = "",
     gate_results_table: str = "",
     review_dataset: str = "",
+    quarantine_table: str = "",
     examples_table: str = "",
     retention_spark: Any = None,
     code_dir: str = "",
@@ -6339,6 +6346,7 @@ def _draft_change_impl(
                 integrity_table=integrity_table,
                 gate_results_table=gate_results_table,
                 review_dataset=review_dataset,
+                quarantine_table=quarantine_table,
                 code_dir=code_dir,
                 baseline_validator=baseline_validator,
             )
@@ -6553,6 +6561,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--integrity-table", default="")
     p.add_argument("--gate-results-table", default="")
     p.add_argument("--review-dataset", default="")
+    p.add_argument("--quarantine-table", default="")
     p.add_argument("--examples-table", default="")
     p.add_argument("--code-dir", default="")
     p.add_argument("--value-export-path", default="")
@@ -6608,6 +6617,7 @@ def main(argv: list[str] | None = None) -> None:
             integrity_table=a.integrity_table,
             gate_results_table=a.gate_results_table,
             review_dataset=a.review_dataset,
+            quarantine_table=a.quarantine_table,
             examples_table=a.examples_table,
             code_dir=a.code_dir,
             value_export_path=a.value_export_path,

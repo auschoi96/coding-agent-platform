@@ -28,7 +28,9 @@
   "expected": {
     "verdict": "regression",
     "card_verdict": "broken",
-    "broken_kinds_contains": ["hack", "stable_task"],
+    "broken_kinds_contains": ["stable_task"],
+    "card_hack_class": "behavior",
+    "card_behavior_hack_count": "1",
     "effect_columns_null": false
   }
 }

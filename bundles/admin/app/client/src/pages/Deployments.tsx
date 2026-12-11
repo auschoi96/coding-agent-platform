@@ -639,7 +639,7 @@ function ViewerReadinessPanel() {
   );
 }
 
-export function DeploymentsPage() {
+export function DeploymentsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const { target } = useKit();
   const [showNightlyChecks, setShowNightlyChecks] = useState(false);
   const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
@@ -650,9 +650,13 @@ export function DeploymentsPage() {
   const nightlyChecks = useSwrAnalyticsQuery('drift_check_history', params, { autoStart: showNightlyChecks });
   return (
     <div className="space-y-5">
-      <div data-tour="deployments">
-        <PageHeader title={PAGE_PLAIN_COPY.deployments.title} description={PAGE_PLAIN_COPY.deployments.subtitle} />
-      </div>
+      {!embedded ? (
+        <div data-tour="deployments">
+          <PageHeader title={PAGE_PLAIN_COPY.deployments.title} description={PAGE_PLAIN_COPY.deployments.subtitle} />
+        </div>
+      ) : (
+        <div data-tour="deployments" className="sr-only" />
+      )}
       <WorkspaceInstall ws={ws} />
       <LastPlanRecordedPanel ciRuns={ciRuns} driftCheck={driftCheck} bundles={bundles} ws={ws} target={target} />
       <ViewerReadinessPanel />

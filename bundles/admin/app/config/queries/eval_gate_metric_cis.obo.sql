@@ -82,6 +82,7 @@ SELECT
   END AS reason,
   try_element_at(m.labels, 'arm') AS arm,
   try_element_at(m.labels, 'comparison') AS comparison,
+  try_element_at(m.labels, 'hack_exclusion_note') AS hack_exclusion_note,
   (pgh.run_id IS NOT NULL) AS post_gate_hack,
   (bpgh.run_id IS NOT NULL) AS baseline_post_gate_hack
 FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_metric_results') m

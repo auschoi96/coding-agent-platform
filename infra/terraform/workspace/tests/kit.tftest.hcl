@@ -639,6 +639,10 @@ run "approvers_read_the_gate_rows_an_approval_links" {
     condition     = databricks_sql_table.harbor_gate_metric_results.properties["delta.appendOnly"] == "true" && length(databricks_sql_table.harbor_gate_metric_results.column) == 26 && databricks_grant.harbor_gate_metric_results_eval.privileges == toset(["SELECT", "MODIFY"]) && length(databricks_grant.harbor_gate_metric_results_approvers) == 1 && databricks_grant.harbor_gate_metric_results_approvers[0].principal == local.approvers_group && databricks_grant.harbor_gate_metric_results_approvers[0].privileges == toset(["SELECT"]) && !contains(keys(databricks_grant.harbor_gate_metric_results_readers), local.approvers_group)
     error_message = "harbor_gate_metric_results is a 26-column append-only table whose grants mirror harbor_gate_results exactly."
   }
+  assert {
+    condition     = databricks_sql_table.harbor_task_quarantine.properties["delta.appendOnly"] == "true" && length(databricks_sql_table.harbor_task_quarantine.column) == 11 && databricks_grant.harbor_task_quarantine_eval.privileges == toset(["SELECT", "MODIFY"]) && length(databricks_grant.harbor_task_quarantine_approvers) == 1 && databricks_grant.harbor_task_quarantine_approvers[0].principal == local.approvers_group && databricks_grant.harbor_task_quarantine_approvers[0].privileges == toset(["SELECT"]) && !contains(keys(databricks_grant.harbor_task_quarantine_readers), local.approvers_group)
+    error_message = "harbor_task_quarantine is an 11-column append-only table whose grants mirror harbor_gate_results exactly."
+  }
 }
 
 run "approvers_who_are_eval_readers_get_one_gate_grant" {
@@ -653,6 +657,10 @@ run "approvers_who_are_eval_readers_get_one_gate_grant" {
   assert {
     condition     = length(databricks_grant.harbor_gate_metric_results_approvers) == 0 && contains(keys(databricks_grant.harbor_gate_metric_results_readers), local.approvers_group)
     error_message = "When the approvers group is in eval_readers, harbor_gate_metric_results_approvers is skipped too so two authoritative grants never fight (#203)."
+  }
+  assert {
+    condition     = length(databricks_grant.harbor_task_quarantine_approvers) == 0 && contains(keys(databricks_grant.harbor_task_quarantine_readers), local.approvers_group)
+    error_message = "When the approvers group is in eval_readers, harbor_task_quarantine_approvers is skipped too so two authoritative grants never fight (#203)."
   }
 }
 
@@ -1143,5 +1151,36 @@ run "mcp_replay_views_and_cassettes_volume_grants_are_strictly_scoped" {
       ])) == toset(["mcp_cassettes_eval"])
     )
     error_message = "agent_mcp_calls (cap_traces) and agent_mcp_call_stats (cap_obs, text-free) must be planned with matching trust boundaries, and cap_evals.mcp_cassettes must be granted ONLY to cap-eval (READ_VOLUME, WRITE_VOLUME) — zero grants to cap-trial, eval_readers, approvers, reviewers, or transcript_readers."
+  }
+}
+
+run "usage_rollup_tables_plan_in_cap_obs_without_extra_grants" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      databricks_sql_table.service_usage_7d_rollup.schema_name == "cap_obs" &&
+      databricks_sql_table.service_usage_7d_rollup.name == "service_usage_7d_rollup" &&
+      databricks_sql_table.service_usage_7d_rollup.table_type == "MANAGED" &&
+      databricks_sql_table.service_usage_7d_rollup.data_source_format == "DELTA" &&
+      length(databricks_sql_table.service_usage_7d_rollup.column) == 12 &&
+      anytrue([for c in databricks_sql_table.service_usage_7d_rollup.column : c.name == "refreshed_at" && c.type == "timestamp" && c.nullable == false]) &&
+      databricks_sql_table.service_usage_daily_7d_rollup.schema_name == "cap_obs" &&
+      databricks_sql_table.service_usage_daily_7d_rollup.name == "service_usage_daily_7d_rollup" &&
+      databricks_sql_table.service_usage_daily_7d_rollup.table_type == "MANAGED" &&
+      databricks_sql_table.service_usage_daily_7d_rollup.data_source_format == "DELTA" &&
+      length(databricks_sql_table.service_usage_daily_7d_rollup.column) == 10 &&
+      anytrue([for c in databricks_sql_table.service_usage_daily_7d_rollup.column : c.name == "refreshed_at" && c.type == "timestamp" && c.nullable == false]) &&
+      length(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "service_usage_7d_rollup") || strcontains(m[1], "service_usage_daily_7d_rollup")
+        ]
+      ])) == 0
+    )
+    error_message = "Both usage rollup tables must be MANAGED DELTA tables in cap_obs (12 and 10 columns, non-null timestamp refreshed_at) with zero extra databricks_grant resources (obs_readers already holds schema-wide SELECT on cap_obs)."
   }
 }

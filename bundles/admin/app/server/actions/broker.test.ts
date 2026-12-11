@@ -1923,5 +1923,61 @@ describe('App Actions Broker (launch_eval_run)', () => {
     );
     expect(dupRes.status).toBe(400);
     expect(String(dupRes.body.error)).toContain('Duplicate candidate arm name');
+
+    // 6. Multi-part candidate arm (model + skills + mcp_servers together) is accepted (200) and forwarded cleanly
+    const multiArm = {
+      name: 'opus-example-docs',
+      model: 'anthropic/test_cat.cap_gateway.coding_alt',
+      skills: 'skills/baseline-lint/v1,skills/example/v2',
+      mcp_servers: 'test_cat.mcp_tools.uc_readonly,test_cat.mcp_tools.docs',
+    };
+    const multiRes = await hFour.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        attempts: 1,
+        model: 'anthropic/test_cat.cap_gateway.coding_default',
+        skills: 'skills/baseline-lint/v1',
+        mcp_servers: 'test_cat.mcp_tools.uc_readonly',
+        arms: [multiArm],
+      })
+    );
+    expect(multiRes.status).toBe(200);
+    expect((multiRes.body.card as Record<string, unknown>).arms).toEqual([multiArm]);
+
+    // 7. Identical-to-current arm ("this arm changes nothing") and two identical candidate arms are refused (400)
+    const noopRes = await hFour.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        attempts: 1,
+        model: 'anthropic/test_cat.cap_gateway.coding_default',
+        skills: 'skills/baseline-lint/v1',
+        arms: [
+          {
+            name: 'noop-arm',
+            model: 'anthropic/test_cat.cap_gateway.coding_default',
+            skills: 'skills/baseline-lint/v1',
+          },
+        ],
+      })
+    );
+    expect(noopRes.status).toBe(400);
+    expect(String(noopRes.body.error)).toContain('this arm changes nothing');
+
+    const identicalTwoRes = await hFour.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        attempts: 1,
+        model: 'anthropic/test_cat.cap_gateway.coding_default',
+        arms: [
+          { name: 'arm-first', skills: 'skills/baseline-lint/v1,skills/example/v2' },
+          { name: 'arm-second', skills: 'skills/example/v2,skills/baseline-lint/v1' },
+        ],
+      })
+    );
+    expect(identicalTwoRes.status).toBe(400);
+    expect(String(identicalTwoRes.body.error)).toContain('have the same setup');
   });
 });

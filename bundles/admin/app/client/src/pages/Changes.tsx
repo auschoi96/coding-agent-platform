@@ -210,10 +210,10 @@ function Secrets() {
   );
 }
 
-export function ChangesPage() {
+export function ChangesPage({ embedded = false }: { embedded?: boolean } = {}) {
   return (
     <div className="space-y-5">
-      <PageHeader title={PAGE_PLAIN_COPY.changes.title} description={PAGE_PLAIN_COPY.changes.subtitle} />
+      {!embedded && <PageHeader title={PAGE_PLAIN_COPY.changes.title} description={PAGE_PLAIN_COPY.changes.subtitle} />}
       <Timeline />
       <Secrets />
     </div>

@@ -60,11 +60,12 @@ run "dev_gets_the_values_its_targets_had" {
         trial_secret             = "cap_dev_catalog.cap_secrets.cap_trial_oauth"
       }
       telemetry = {
-        alert_email  = "admin@example.com"
-        catalog      = "cap_dev_catalog"
-        environment  = "dev"
-        kit_folder   = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
-        warehouse_id = "c51258c6910dccd9"
+        alert_email       = "admin@example.com"
+        catalog           = "cap_dev_catalog"
+        ci_application_id = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+        environment       = "dev"
+        kit_folder        = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+        warehouse_id      = "c51258c6910dccd9"
       }
     }
     error_message = "Dev's values are the ones its targets set inline before (this file's header)."
@@ -137,6 +138,7 @@ run "a_missing_shared_key_names_the_kit_key" {
     condition = toset(output.problems) == toset([
       "bundles/core needs ci_application_id: set ci_client_id in tests/fixtures/kit-no-ci.yaml",
       "bundles/evals needs ci_application_id: set ci_client_id in tests/fixtures/kit-no-ci.yaml",
+      "bundles/telemetry needs ci_application_id: set ci_client_id in tests/fixtures/kit-no-ci.yaml",
     ])
     error_message = "A shared value is set at kit.yaml's top level, under its own name: ${join("; ", output.problems)}"
   }

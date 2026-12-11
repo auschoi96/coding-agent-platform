@@ -5,6 +5,7 @@ import {
   buildCandidateArmSpec,
   buildMeasureCliCommand,
   buildMeasureProposeRequest,
+  buildMultiPartArmSpec,
   ucSkillFqnToFolder,
   type MeasureCandidateTarget,
 } from '../../client/src/lib/measure-candidate';
@@ -36,8 +37,13 @@ interface ParsedPythonArm {
   variant: string;
 }
 
-function parseArmsViaPython(armsJson: string): ParsedPythonArm[] {
+function parseArmsViaPython(
+  armsJson: string,
+  base: { skills?: string[]; mcp_servers?: string[] } = {}
+): ParsedPythonArm[] {
   const py = findPython();
+  const baseSkills = JSON.stringify(base.skills ?? []);
+  const baseMcps = JSON.stringify(base.mcp_servers ?? []);
   const script = `
 import json, re, sys
 from cap_harbor import arms
@@ -46,8 +52,8 @@ parsed = arms.parse(
     sys.argv[1],
     run_id="job-12345",
     model="anthropic/${CATALOG}.cap_gateway.coding_default",
-    skills=[],
-    mcp_servers=[],
+    skills=json.loads(sys.argv[2]),
+    mcp_servers=json.loads(sys.argv[3]),
     variant="",
     n_concurrent=2,
     variant_pattern=VARIANT,
@@ -64,7 +70,7 @@ print(json.dumps([
     for a in parsed
 ]))
 `;
-  const out = execFileSync(py, ['-c', script, armsJson], {
+  const out = execFileSync(py, ['-c', script, armsJson, baseSkills, baseMcps], {
     env: { ...process.env, PYTHONPATH: HARBOR_DIR },
     encoding: 'utf8',
   });
@@ -201,5 +207,51 @@ describe('O-2 cross-seam contract: MeasureCandidateModal -> validatePrepareReque
     expect(validated.params.arms).toEqual([]);
     const jobParams = buildJobParameters(validated.params);
     expect(jobParams.arms).toBeUndefined();
+  });
+
+  it('multi-part full-list replace seam: keeps Job current skills & MCP servers through broker and real Python cap_harbor.arms.parse', () => {
+    const current = {
+      model: `${CATALOG}.cap_gateway.coding_default`,
+      skills: ['skills/baseline-lint/v1'],
+      mcpServers: [`${CATALOG}.mcp_tools.uc_readonly`],
+    };
+    const combinedSpec = buildMultiPartArmSpec(
+      {
+        id: 'combined',
+        name: 'opus-example-docs',
+        model: `${CATALOG}.cap_gateway.coding_opus`,
+        skills: ['skills/baseline-lint/v1', 'skills/example/v2'],
+        mcpServers: [`${CATALOG}.mcp_tools.uc_readonly`, `${CATALOG}.mcp_tools.docs`],
+      },
+      current
+    );
+    const reqBody = buildMeasureProposeRequest({
+      target: cases[0].target,
+      jobKey: 'cap_harbor_regression',
+      suite: 'suites/calibrated.yaml',
+      attempts: 2,
+      nConcurrent: 2,
+      currentModel: current.model,
+      candidateArms: [combinedSpec],
+    });
+    const validated = validatePrepareRequest(reqBody, CATALOG);
+    const jobParams = buildJobParameters(validated.params);
+    const parsed = parseArmsViaPython(jobParams.arms, {
+      skills: current.skills,
+      mcp_servers: current.mcpServers,
+    });
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toMatchObject({
+      name: 'current',
+      model: `anthropic/${CATALOG}.cap_gateway.coding_default`,
+      skills: ['skills/baseline-lint/v1'],
+      mcp_servers: [`${CATALOG}.mcp_tools.uc_readonly`],
+    });
+    expect(parsed[1]).toMatchObject({
+      name: 'opus-example-docs',
+      model: `anthropic/${CATALOG}.cap_gateway.coding_opus`,
+      skills: ['skills/baseline-lint/v1', 'skills/example/v2'],
+      mcp_servers: [`${CATALOG}.mcp_tools.uc_readonly`, `${CATALOG}.mcp_tools.docs`],
+    });
   });
 });

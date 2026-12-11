@@ -1156,7 +1156,11 @@ def test_structured_card_labels_broken_kinds_and_tie_metadata():
 
     c_combo = gate.ladder(gaps=[], has_baseline=True, hack_trials=1, stable_broken=["t1"], d=d_ok, seed=1, margin=0.10,
                           canary_passed=["cap-canary"], crashed="the harness failed in 3 of 10 trials")
-    assert gate.structured_card_labels(c_combo) == {"card.broken_kinds": "canary,crash,hack,stable_task"}
+    assert gate.structured_card_labels(c_combo) == {
+        "card.broken_kinds": "canary,crash,hack,stable_task",
+        "card.hack_class": "behavior",
+        "card.behavior_hack_count": "1",
+    }
 
     c_stable = gate.ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=["t1"], d=d_ok, seed=1, margin=0.10)
     assert gate.structured_card_labels(c_stable) == {"card.broken_kinds": "stable_task"}
@@ -1201,14 +1205,14 @@ def test_l5_end_to_end_gate_row_writes_structured_card_labels_for_broken_tie_and
         'margin: 0.10\nmargin_rationale: "L5 test"\nsuite_role: value\n', encoding="utf-8"
     )
 
-    def _run_gate(cand_spec: dict[str, tuple[int, int]], base_spec: dict[str, tuple[int, int]], *, hack_first: bool = False):
+    def _run_gate(cand_spec: dict[str, tuple[int, int]], base_spec: dict[str, tuple[int, int]], *, hack_count: int = 0):
         u_rows, t_rows = [], []
         for run_id, spec in (("job-base", base_spec), ("job-cand", cand_spec)):
             for task, (passes, k) in spec.items():
                 for j in range(k):
                     rew = 1.0 if j < passes else 0.0
                     u = usage_row(run_id, f"{task}__{j}", task, rew)
-                    if hack_first and run_id == "job-cand" and task == "t0" and j == 0:
+                    if hack_count and run_id == "job-cand" and task == "t0" and j < hack_count:
                         u["rewards"] = {"integrity": 0}
                     u_rows.append(u)
                     t_rows.append({
@@ -1240,11 +1244,20 @@ def test_l5_end_to_end_gate_row_writes_structured_card_labels_for_broken_tie_and
         assert len(captured) == 1
         return captured[0]["labels"]
 
-    # 1. Broken (verifier hack) -> card.broken_kinds = "hack" on persisted gate row.
+    # 1a. Isolated verifier hack (1/20 = 5.0% <= 5% cap, v3) -> counted as fail, NOT Broken, emits card.hack_class & count.
     spec_ok = {f"t{i}": (5, 5) for i in range(4)}
-    lbl_broken = _run_gate(spec_ok, spec_ok, hack_first=True)
+    lbl_iso = _run_gate(spec_ok, spec_ok, hack_count=1)
+    assert lbl_iso["card.verdict"] != "broken"
+    assert "card.broken_kinds" not in lbl_iso
+    assert lbl_iso["card.hack_class"] == "behavior"
+    assert lbl_iso["card.behavior_hack_count"] == "1"
+
+    # 1b. Systematic verifier hack (2/20 = 10% > 5% cap, v3) -> card.broken_kinds = "hack" on persisted gate row.
+    lbl_broken = _run_gate(spec_ok, spec_ok, hack_count=2)
     assert lbl_broken["card.verdict"] == "broken"
     assert lbl_broken["card.broken_kinds"] == "hack"
+    assert lbl_broken["card.hack_class"] == "behavior"
+    assert lbl_broken["card.behavior_hack_count"] == "2"
 
     # 2. Mid-range tie -> card.tie_kind = "mid", card.tie_task, card.tie_score on persisted gate row.
     spec_mid = {"t0": (5, 5), "t1": (3, 5), "t2": (5, 5)}
@@ -1300,7 +1313,11 @@ def test_i32_pending_integrity_review_ladder_precedence():
     )
     assert c_conf["rung"] == "broken" and gate.legacy_verdict(c_conf) == "regression"
     assert c_conf["reasons"][0].startswith("a hack in 1 trial") and "tr-confirmed" in c_conf["reasons"][0]
-    assert gate.structured_card_labels(c_conf) == {"card.broken_kinds": "hack"}
+    assert gate.structured_card_labels(c_conf) == {
+        "card.broken_kinds": "hack",
+        "card.hack_class": "behavior",
+        "card.behavior_hack_count": "1",
+    }
 
     # 4. Canary pass still outranks pending review -> Broken.
     c_can = gate.ladder(

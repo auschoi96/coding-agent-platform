@@ -108,6 +108,7 @@ KEPT_IN_PLACE = {
     "databricks_sql_table.harbor_trials": "prevent_destroy (append-only): core's schema delete takes it",
     "databricks_sql_table.harbor_gate_results": "prevent_destroy (append-only): core's schema delete takes it",
     "databricks_sql_table.harbor_gate_metric_results": "prevent_destroy (append-only): core's schema delete takes it",
+    "databricks_sql_table.harbor_task_quarantine": "prevent_destroy (append-only): core's schema delete takes it",
     "databricks_sql_table.harbor_integrity": "prevent_destroy (append-only): core's schema delete takes it",
     "databricks_sql_table.harbor_quality": "prevent_destroy (append-only): core's schema delete takes it",
     "databricks_sql_table.judge_scores": "prevent_destroy (append-only): core's schema delete takes it",

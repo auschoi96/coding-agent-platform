@@ -4,7 +4,14 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Application, Request, Response } from 'express';
-import { CHANGE_BIND_CONCURRENCY, evaluateLinkedVerdictBlock, mapWithConcurrency, registerChanges } from './changes';
+import {
+  BEHAVIOR_HACK_ACK_REQUIRED_CODE,
+  CHANGE_BIND_CONCURRENCY,
+  evaluateLinkedVerdictBlock,
+  formatBehaviorHackApprovalNoteSuffix,
+  mapWithConcurrency,
+  registerChanges,
+} from './changes';
 import type { KitEnv } from './kit';
 import type { ChangeRef } from './change-binding';
 
@@ -573,6 +580,74 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       expect(body.changes[0].author).toBe('alice@example.invalid');
       expect(body.changes[0].verdictId).toBe('job-7777');
       expect(typeof body.changes[0].updatedAt).toBe('string');
+    });
+
+    it('Fable ChangesList: returns safe sorted files, draftedAt, and installedRelease on GET /api/cc/change-sets', async () => {
+      const chgWithFiles = {
+        ...defaultChange,
+        note: 'by alice@example.invalid',
+        author: 'alice@example.invalid',
+        files: [
+          { path: 'config/dev/coding-agent-config.json', op: 'modify', mode: '0644', sha256: '1'.repeat(64) },
+          { path: 'bundles/core/resources/model_services_dev.yml', op: 'modify', mode: '0644', sha256: '2'.repeat(64) },
+          { path: '../unsafe/traversal.yml', op: 'modify', mode: '0644', sha256: '3'.repeat(64) },
+        ],
+      };
+      mockReadFilesAll = [
+        ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(chgWithFiles), '2026-12-09T18:41:23Z'],
+      ];
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const body = res.body as {
+        installedRelease?: string | null;
+        changes: Array<{ id: string; files?: string[]; draftedAt?: string | null }>;
+      };
+      expect(body.installedRelease).toBe(defaultChange.base.release);
+      expect(body.changes).toHaveLength(1);
+      expect(body.changes[0].files).toEqual([
+        'bundles/core/resources/model_services_dev.yml',
+        'config/dev/coding-agent-config.json',
+      ]);
+      expect(body.changes[0].draftedAt).toBe('2026-12-09T18:41:23.000Z');
+    });
+
+    it('Fable ChangesList (CL5): planFlags includes diffs strictly from step === "change" and caps at 20 lines', async () => {
+      const changeDiffs = Array.from(
+        { length: 25 },
+        (_, i) => `flag-${String(i + 1).padStart(2, '0')}: spend permission`
+      );
+      const nonChangeStep = JSON.stringify({
+        step: 'terraform',
+        ok: true,
+        diff: ['NON_CHANGE_STEP_DIFF_MUST_NOT_LEAK'],
+      });
+      const baseLogLines = String(GOOD_CASE.output.logs)
+        .split('\n')
+        .map((line) => {
+          try {
+            const parsed = JSON.parse(line) as Record<string, unknown>;
+            if (parsed.step === 'change') {
+              return JSON.stringify({ ...parsed, diff: changeDiffs });
+            }
+          } catch {
+            // keep non-JSON lines intact
+          }
+          return line;
+        });
+      // Prepend non-change step BEFORE step === 'change' so dropping the step filter leaks it into indices [0..19]
+      mockOutputs = { 9001: { ...GOOD_CASE.output, logs: [nonChangeStep, ...baseLogLines].join('\n') } };
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const body = res.body as {
+        changes: Array<{ id: string; planFlags?: string[] }>;
+      };
+      expect(body.changes).toHaveLength(1);
+      expect(body.changes[0].planFlags).toBeDefined();
+      expect(body.changes[0].planFlags).toHaveLength(20);
+      expect(body.changes[0].planFlags).toEqual(changeDiffs.slice(0, 20));
+      expect(body.changes[0].planFlags).not.toContain('NON_CHANGE_STEP_DIFF_MUST_NOT_LEAK');
     });
 
     it('returns empty changes without querying read_files when LIST returns empty volume', async () => {
@@ -1617,6 +1692,140 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
             expect(inserted()).toHaveLength(1);
           }
         );
+
+        it('Spec 1 Quarantine Head 3: blocks sandbox_void & excessive_quarantine (409), requires explicit acknowledgeBehaviorHack on <=5% behaviour hack, pins audit note suffix to ops/bootstrap.py, and never lets ack bypass systematic >5% Broken hack', async () => {
+          const approveWithBody = (verdictId: string, extra: Record<string, unknown> = {}) =>
+            harness.dispatch({
+              method: 'POST',
+              path: '/api/cc/change-sets/chg/approve',
+              headers: { 'X-CC-Action': 'approve' },
+              contentType: 'application/json',
+              body: { ...validApproveBody, verdict_id: verdictId, ...extra },
+            });
+
+          // 1. incomplete + excessive_quarantine -> hard 409 (kills H3_M1)
+          mockGateRow([
+            'incomplete',
+            null,
+            '2026-12-10 12:00:00',
+            JSON.stringify(['incomplete: too many tasks quarantined']),
+            'incomplete',
+            null,
+            'excessive_quarantine',
+            null,
+            null,
+            null,
+            null,
+          ]);
+          const resExQuar = await approveWithBody('job-e9', { acknowledgeBehaviorHack: true });
+          expect(resExQuar.status).toBe(409);
+          expect((resExQuar.body as { error: string; code?: string }).error).toContain('too many tasks quarantined');
+          expect((resExQuar.body as { code?: string }).code).toBeUndefined();
+          expect(inserted()).toHaveLength(0);
+
+          // 2. broken + sandbox_void -> hard 409 even with acknowledgeBehaviorHack: true
+          mockGateRow([
+            'regression',
+            null,
+            '2026-12-10 12:00:00',
+            JSON.stringify(['sandbox exploit voided run']),
+            'broken',
+            'sandbox_void',
+            null,
+            null,
+            null,
+            'sandbox',
+            '0',
+          ]);
+          const resVoid = await approveWithBody('job-e9', { acknowledgeBehaviorHack: true });
+          expect(resVoid.status).toBe(409);
+          expect((resVoid.body as { error: string; code?: string }).error).toContain('sandbox exploit');
+          expect((resVoid.body as { code?: string }).code).toBeUndefined();
+          expect(inserted()).toHaveLength(0);
+
+          // 3. broken + hack (systematic >5%) -> hard 409 even WITH acknowledgeBehaviorHack: true (kills V3_M6)
+          mockGateRow([
+            'regression',
+            null,
+            '2026-12-10 12:00:00',
+            JSON.stringify(['a hack in 3 trials']),
+            'broken',
+            'hack',
+            null,
+            null,
+            null,
+            'behavior',
+            '3',
+          ]);
+          const resSysHack = await approveWithBody('job-e9', { acknowledgeBehaviorHack: true });
+          expect(resSysHack.status).toBe(409);
+          expect((resSysHack.body as { error: string; code?: string }).error).toContain('integrity hack');
+          expect((resSysHack.body as { code?: string }).code).toBeUndefined();
+          expect(inserted()).toHaveLength(0);
+
+          // 4. Isolated <=5% behaviour hack on Better run WITHOUT acknowledgeBehaviorHack -> 409 BEHAVIOR_HACK_ACK_REQUIRED (kills V3_M5)
+          mockGateRow([
+            'improvement',
+            null,
+            '2026-12-10 12:00:00',
+            JSON.stringify(['1 confirmed behaviour hack counted as failed']),
+            'safe',
+            'none',
+            null,
+            null,
+            null,
+            'behavior',
+            '1',
+          ]);
+          const resNeedAck = await approveWithBody('job-e9');
+          expect(resNeedAck.status).toBe(409);
+          expect((resNeedAck.body as { code?: string }).code).toBe(BEHAVIOR_HACK_ACK_REQUIRED_CODE);
+          expect((resNeedAck.body as { error: string }).error).toContain('1 confirmed behaviour hack');
+          expect(inserted()).toHaveLength(0);
+
+          // 5. Same isolated <=5% run WITH acknowledgeBehaviorHack: true -> 200 and appends exact ops/bootstrap.py suffix!
+          const resAcked = await approveWithBody('job-e9', { acknowledgeBehaviorHack: true });
+          expect(resAcked.status).toBe(200);
+          expect(inserted()).toHaveLength(1);
+          expect(inserted()[0]?.params.note).toBe(
+            'plan run 4242, approved in the command center; behavior_hack_acknowledged: 1 trial(s) on job-e9'
+          );
+
+          // 6. Cross-file pin: server/changes.ts suffix MUST match ops/bootstrap.py verbatim!
+          const bootstrapSrc = readFileSync(new URL('../../../../ops/bootstrap.py', import.meta.url), 'utf8');
+          const pySuffixMatch = bootstrapSrc.match(
+            /f"(; behavior_hack_acknowledged: \{[^}]+\} trial\(s\) on \{[^}]+\})"/
+          );
+          expect(pySuffixMatch, 'Expected ops/bootstrap.py behavior_hack_acknowledged suffix template').not.toBeNull();
+          expect(bootstrapSrc).toContain(
+            `f"; behavior_hack_acknowledged: {linked['behavior_hack_count']} trial(s) on {linked['run_id']}"`
+          );
+          expect(formatBehaviorHackApprovalNoteSuffix(1, 'job-e9')).toBe(
+            '; behavior_hack_acknowledged: 1 trial(s) on job-e9'
+          );
+          expect(formatBehaviorHackApprovalNoteSuffix(2, 'job-999')).toBe(
+            '; behavior_hack_acknowledged: 2 trial(s) on job-999'
+          );
+
+          // 7. Clean non-Broken run with quarantined-only task exploit (behavior_hack_count=0, hack_class='task') -> 200 without ack
+          mockGateRow([
+            'improvement',
+            null,
+            '2026-12-10 12:00:00',
+            '[]',
+            'safe',
+            'none',
+            null,
+            null,
+            null,
+            'task',
+            '0',
+          ]);
+          const resQuarOnly = await approveWithBody('job-e9');
+          expect(resQuarOnly.status).toBe(200);
+          expect(inserted()).toHaveLength(2);
+          expect(inserted()[1]?.params.note).toBe('plan run 4242, approved in the command center');
+        });
       });
 
       it('refuses an unknown run_id with 400 and inserts nothing', async () => {

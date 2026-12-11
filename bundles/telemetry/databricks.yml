@@ -15,8 +15,10 @@ variables:
       kit objects.
   catalog:
     description: Catalog that holds the kit's cap_* schemas.
+  ci_application_id:
+    description: Application ID of SP cap-ci, which deploys this bundle and runs the usage rollup Job (output service_principals.ci of infra/terraform/workspace).
   warehouse_id:
-    description: SQL warehouse that runs the dashboard and the alerts.
+    description: SQL warehouse that runs the dashboard, the alerts, and the usage rollup Job.
   alert_email:
     description: Who the alerts notify.
   success_slo:
@@ -51,6 +53,21 @@ variables:
       216 times a day, every 5 to 10 minutes, so the warehouse rarely stops: in the kit's own workspace a Small serverless warehouse with a
       10-minute auto-stop used about 146 DBU a day, almost all of it from these alerts. Shipped paused for that reason (2026-11-05).
     default: PAUSED
+  usage_rollup_cron:
+    description: >-
+      Quartz cron (UTC) for [cap] Usage rollup, which refreshes cap_obs.service_usage_7d_rollup and
+      cap_obs.service_usage_daily_7d_rollup via INSERT OVERWRITE TABLE. Provisional default is every 6 hours (4 runs/day).
+      Idle-workspace warehouse wake cost from live API warehouse config + system.billing.usage / system.billing.list_prices
+      ($0.70/DBU for ENTERPRISE_SERVERLESS_SQL_COMPUTE): on a Small serverless warehouse (12.00 DBU/h, 10-minute auto-stop,
+      ~0.5 min run -> ~2.1 DBU/wake), every 6 h uses ~8.4 DBU/day (~$5.88/day list) vs hourly ~50.4 DBU/day (~$35.28/day);
+      on a 2X-Small serverless warehouse (4.00 DBU/h, 5-minute auto-stop, ~0.5 min run -> ~0.37 DBU/wake), every 6 h uses
+      ~1.5 DBU/day (~$1.03/day list) vs hourly ~8.8 DBU/day (~$6.16/day). Note that service_usage_daily_7d_rollup covers
+      completed UTC days only, so it changes once per UTC day.
+    default: "0 5 */6 * * ?"
+  usage_rollup_pause_status:
+    description: >-
+      UNPAUSED runs [cap] Usage rollup on usage_rollup_cron; PAUSED keeps the Job deployed without scheduled runs.
+    default: UNPAUSED
 
 targets:
   dev:

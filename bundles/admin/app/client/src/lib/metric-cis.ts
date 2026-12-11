@@ -62,6 +62,8 @@ export interface GateMetricCiRow {
   baseline_post_gate_hack?: boolean | null;
   /** Optional provenance (e.g. 'in-container' once A1a/A3a adds the column; not yet on the 26-col table). */
   provenance?: string | null;
+  /** Spec 1 v3: optional note when isolated confirmed behaviour-hack trial(s) were excluded from metric.* averages. */
+  hack_exclusion_note?: string | null;
 }
 
 export interface FormattedMetricCi {
@@ -69,6 +71,7 @@ export interface FormattedMetricCi {
   kindBadge: string | null;
   kindBadgeTooltip: string | null;
   provenanceNote: string | null;
+  hackExclusionNote: string | null;
   directionHint: string | null;
   beforeAfterText: string | null;
   effectText: string;
@@ -199,6 +202,8 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
   const kindBadge = metricKindBadge(row.kind);
   const kindBadgeTooltip = metricKindBadgeTooltip(row.kind);
   const provenanceNote = metricProvenanceNote(row.provenance);
+  const rawHackNote = typeof row.hack_exclusion_note === 'string' ? row.hack_exclusion_note.trim() : '';
+  const hackExclusionNote = rawHackNote ? escapeInvisibleChars(rawHackNote) : null;
   const isLowerBetter = (row.direction ?? '').trim() === 'lower_is_better';
   const directionHint = isLowerBetter ? '↓ lower is better' : null;
   const nTasks = n(row.n_tasks) ?? 0;
@@ -219,6 +224,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       kindBadge,
       kindBadgeTooltip,
       provenanceNote,
+      hackExclusionNote,
       directionHint,
       beforeAfterText: null,
       effectText: 'Suppressed (integrity verdict changed after gating)',
@@ -233,6 +239,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       kindBadge,
       kindBadgeTooltip,
       provenanceNote,
+      hackExclusionNote,
       directionHint,
       beforeAfterText: null,
       effectText: 'Suppressed (integrity verdict of a baseline run changed after gating)',
@@ -249,6 +256,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       kindBadge: 'Unknown kind',
       kindBadgeTooltip: null,
       provenanceNote,
+      hackExclusionNote,
       directionHint: null,
       beforeAfterText: null,
       effectText: 'Unavailable (unrecognized metric kind)',
@@ -272,6 +280,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
         kindBadge,
         kindBadgeTooltip,
         provenanceNote,
+        hackExclusionNote,
         directionHint,
         beforeAfterText: null,
         effectText: 'Unavailable (incomplete CI fields)',
@@ -299,6 +308,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       kindBadge,
       kindBadgeTooltip,
       provenanceNote,
+      hackExclusionNote,
       directionHint,
       beforeAfterText,
       effectText: `${deltaStr} ${ciStr}`,
@@ -315,6 +325,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       kindBadge,
       kindBadgeTooltip,
       provenanceNote,
+      hackExclusionNote,
       directionHint,
       beforeAfterText,
       effectText: deltaStr ? `${deltaStr} — no cross-task variance (no CI)` : 'No cross-task variance (no CI)',
@@ -331,6 +342,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       kindBadge,
       kindBadgeTooltip,
       provenanceNote,
+      hackExclusionNote,
       directionHint,
       beforeAfterText,
       effectText: deltaStr
@@ -348,6 +360,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       kindBadge,
       kindBadgeTooltip,
       provenanceNote,
+      hackExclusionNote,
       directionHint,
       beforeAfterText: armStr,
       effectText: 'No baseline yet (report-only)',
@@ -364,6 +377,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       kindBadge,
       kindBadgeTooltip,
       provenanceNote,
+      hackExclusionNote,
       directionHint,
       beforeAfterText: null,
       effectText: `Suppressed (${why})`,
@@ -379,6 +393,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       kindBadge,
       kindBadgeTooltip,
       provenanceNote,
+      hackExclusionNote,
       directionHint: null,
       beforeAfterText: null,
       effectText: 'Mixed metric declarations across tasks (no CI)',
@@ -399,6 +414,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       kindBadge,
       kindBadgeTooltip,
       provenanceNote,
+      hackExclusionNote,
       directionHint,
       beforeAfterText: null,
       effectText: `Range ${rangeLabel} — CI unsupported`,
@@ -414,6 +430,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
       kindBadge,
       kindBadgeTooltip,
       provenanceNote,
+      hackExclusionNote,
       directionHint,
       beforeAfterText: null,
       effectText: 'Out-of-range value observed (no CI)',
@@ -429,6 +446,7 @@ export function formatMetricCiSummary(row: GateMetricCiRow): FormattedMetricCi {
     kindBadge,
     kindBadgeTooltip,
     provenanceNote,
+    hackExclusionNote,
     directionHint,
     beforeAfterText: null,
     effectText: 'Unavailable (unrecognized CI status)',

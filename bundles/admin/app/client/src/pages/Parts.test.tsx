@@ -1812,4 +1812,101 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
 
     mounted.unmount();
   });
+
+  it('C2/C3: Parts Models tab and ModelDetailSheet render usage-as-of, stale (>12h), and awaiting-first-rollup stamps (never $0)', () => {
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: makeFreshInstallOverview() });
+    jsonFixtures.set('/api/cc/parts/coverage', { loading: false, error: null, data: EMPTY_COVERAGE });
+
+    const freshTs = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    swrFixtures.set('service_usage_7d', {
+      data: [
+        {
+          service_name: 'cap_cat.cap_gateway.coding_default',
+          requests: 150,
+          succeeded: 149,
+          throttled: 0,
+          denied: 0,
+          server_errors: 1,
+          worst_daily_p95_ms: 1800,
+          output_tokens: 12_000,
+          requesters: 4,
+          list_cost: 19.5,
+          currency_code: 'USD',
+          refreshed_at: freshTs,
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+
+    const mountedFresh = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    const freshStamp = byTestId(dom.container, 'parts-models-rollup-stamp');
+    expect(freshStamp?.textContent).toContain('usage as of ');
+    expect(freshStamp?.getAttribute?.('data-freshness-status')).toBe('fresh');
+    mountedFresh.unmount();
+
+    const staleTs = new Date(Date.now() - 16 * 3_600_000).toISOString();
+    swrFixtures.set('service_usage_7d', {
+      data: [
+        {
+          service_name: 'cap_cat.cap_gateway.coding_default',
+          requests: 150,
+          succeeded: 149,
+          throttled: 0,
+          denied: 0,
+          server_errors: 1,
+          worst_daily_p95_ms: 1800,
+          output_tokens: 12_000,
+          requesters: 4,
+          list_cost: 19.5,
+          currency_code: 'USD',
+          refreshed_at: staleTs,
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    const mountedStale = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    const staleStamp = byTestId(dom.container, 'parts-models-rollup-stamp');
+    expect(staleStamp?.textContent).toContain('usage stale since ');
+    expect(staleStamp?.getAttribute?.('data-freshness-status')).toBe('stale');
+    mountedStale.unmount();
+
+    swrFixtures.set('service_usage_7d', {
+      data: [],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    const mountedAwaiting = mountReact(
+      <MemoryRouter initialEntries={['/parts']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    const awaitingStamp = byTestId(dom.container, 'parts-models-rollup-stamp');
+    expect(awaitingStamp?.textContent).toBe('awaiting first rollup');
+    expect(awaitingStamp?.getAttribute?.('data-freshness-status')).toBe('awaiting');
+    const tableText = byTestId(dom.container, 'models-services-table')?.textContent ?? '';
+    expect(tableText).not.toContain('$0');
+    mountedAwaiting.unmount();
+  });
 });

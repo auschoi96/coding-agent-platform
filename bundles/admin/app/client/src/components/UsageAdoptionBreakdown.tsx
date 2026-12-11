@@ -1,9 +1,11 @@
 import { useMemo } from 'react';
 import { TrendingUp } from 'lucide-react';
 import { Failed, Loading, Panel } from '@/components/ui';
+import { UsageRollupStamp } from '@/components/UsageRollupStamp';
 import { EvidenceChip } from '@/components/kit/EvidenceChip';
 import { useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
+import { computeUsageRollupFreshness } from '@/lib/usage-rollup-freshness';
 import { count, money, pct, shortModel } from '@/lib/format';
 
 /**
@@ -14,6 +16,7 @@ export function UsageAdoptionBreakdown() {
   const params = useCatalogParams();
   const serviceUsage = useSwrAnalyticsQuery('service_usage_7d', params);
   const adoption = useSwrAnalyticsQuery('value_adoption_7d', params);
+  const rollupFreshness = useMemo(() => computeUsageRollupFreshness(serviceUsage.data), [serviceUsage.data]);
 
   const stats = useMemo(() => {
     const services = (serviceUsage.data ?? []).slice(0, 6);
@@ -40,7 +43,7 @@ export function UsageAdoptionBreakdown() {
         title="Model mix & skill adoption"
         evidenceChip={<EvidenceChip level="Observed" />}
         description="Observed 7-day gateway model mix and 30-day shipped skill & MCP use in human sessions."
-        source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.agent_sessions"
+        source="cap_obs.service_usage_7d_rollup, cap_obs.agent_sessions"
         icon={<TrendingUp />}
         iconTone="primary"
         asOf={adoption.asOf ?? serviceUsage.asOf}
@@ -48,13 +51,18 @@ export function UsageAdoptionBreakdown() {
       >
         <div className="grid gap-4 md:grid-cols-2">
           <div className="rounded-md border border-border/80 p-3 space-y-2.5">
-            <div className="text-xs font-semibold text-foreground">Model mix (7d)</div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-foreground">Model mix (7d)</div>
+              {!serviceUsage.error && !(serviceUsage.loading && serviceUsage.data === null) && (
+                <UsageRollupStamp freshness={rollupFreshness} testId="usage-adoption-rollup-stamp" />
+              )}
+            </div>
             {serviceUsage.error ? (
               <Failed error={serviceUsage.error} />
             ) : serviceUsage.loading && serviceUsage.data === null ? (
               <Loading warming={serviceUsage.warming} />
             ) : stats.services.length === 0 ? (
-              <div className="text-xs text-muted-foreground">No model service usage in the last 7 days.</div>
+              <div className="text-xs text-muted-foreground">No model service usage yet — awaiting first rollup.</div>
             ) : (
               <div className="space-y-2">
                 {stats.services.map((s) => {

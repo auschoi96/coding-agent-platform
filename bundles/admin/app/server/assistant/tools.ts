@@ -1340,7 +1340,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
 
   const proposeDraftPromoteBaseline = tool(
     'propose_draft_promote_baseline',
-    'Propose drafting a baseline promotion change set for an eligible, clean eval run (requires human click-to-confirm; never runs cap-draft-change directly). Baseline eligibility rule: check card.verdict / card.broken (plus legacy verdict = incomplete) and never offer or attempt to promote a run with card.verdict broken, not_tested, or incomplete (except clean no_baseline first runs), a non-"no" card.broken reason, legacy verdict incomplete, or any hacked trial or canary pass. Pre-label legacy runs have null card.* labels and are still checked authoritatively by cap-draft-change.',
+    'Propose drafting a baseline promotion change set for an eligible, clean eval run (requires human click-to-confirm; never runs cap-draft-change directly). Baseline eligibility rule (Spec 1 v3): check card.verdict / card.broken / card.broken_kinds / card.hack_class / card.behavior_hack_count / card.quarantined_tasks (plus legacy verdict = incomplete for pre-label legacy runs) and never offer or attempt to promote a run with card.verdict broken (including systematic >5% hacked runs, sandbox_void, canary), not_tested, or incomplete (except clean no_baseline first runs), a non-"no" card.broken reason, legacy verdict incomplete, unreviewed hacked trials, or any canary pass. Non-Broken runs with isolated <=5% confirmed behaviour hacks (excluded when used as baseline) or quarantined-only hack_task trials are eligible and still checked authoritatively by cap-draft-change.',
     {
       changeId: z.string().min(1).max(64),
       runId: z.string().min(1).max(68),
@@ -1366,7 +1366,11 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           deps.runSql(
             'SELECT run_id, verdict, ' +
               "try_element_at(labels, 'card.verdict') AS card_verdict, " +
-              "try_element_at(labels, 'card.broken') AS card_broken " +
+              "try_element_at(labels, 'card.broken') AS card_broken, " +
+              "try_element_at(labels, 'card.broken_kinds') AS card_broken_kinds, " +
+              "try_element_at(labels, 'card.hack_class') AS card_hack_class, " +
+              "try_element_at(labels, 'card.behavior_hack_count') AS card_behavior_hack_count, " +
+              "try_element_at(labels, 'card.quarantined_tasks') AS card_quarantined_tasks " +
               'FROM IDENTIFIER(:tbl) WHERE run_id = :runId ORDER BY gated_at DESC LIMIT 1',
             { tbl: gateTbl, runId: validated.value.runId }
           ),
@@ -1399,18 +1403,32 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         const rawCardVerdict = String(rows[0][2] ?? '').trim();
         const cardVerdict = rawCardVerdict.toLowerCase();
         const cardBroken = String(rows[0][3] ?? '').trim();
-        const isBrokenCard = cardBroken !== '' && cardBroken.toLowerCase() !== 'no';
+        const cardBrokenKinds = String(rows[0][4] ?? '')
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean);
+        const cardHackClass = String(rows[0][5] ?? '')
+          .trim()
+          .toLowerCase();
+        const rawBehaviorHackCount = String(rows[0][6] ?? '').trim();
+        const behaviorHackCount = /^[1-9][0-9]*$/.test(rawBehaviorHackCount) ? Number(rawBehaviorHackCount) : 0;
+        const cardQuarantinedTasks = String(rows[0][7] ?? '').trim();
+        const isBrokenCard =
+          (cardBroken !== '' && cardBroken.toLowerCase() !== 'no') ||
+          cardBrokenKinds.includes('sandbox_void') ||
+          cardBrokenKinds.includes('canary') ||
+          cardBrokenKinds.includes('hack') ||
+          cardHackClass === 'sandbox';
 
         // harbor_gate_results.verdict stores legacy gate values only (incomplete, no_baseline, regression,
-        // no_detectable_change, improvement); real broken/canary/hack signals live in labels['card.verdict']
-        // and labels['card.broken'].
+        // no_detectable_change, improvement); real broken/canary/hack signals live in labels['card.*'].
         if (verdict === 'incomplete') {
           return toolErr(
             wrap,
             'propose_draft_promote_baseline',
             new Error(
               `Eval run '${validated.value.runId}' is ineligible as a baseline (verdict '${rawVerdict}'): ` +
-                'runs judged incomplete or broken, or with any hacked trial or canary pass, cannot be promoted as baseline.'
+                'runs judged incomplete or broken, or with systematic (>5%) hacks, sandbox exploits, or canary passes, cannot be promoted as baseline.'
             )
           );
         }
@@ -1420,13 +1438,15 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           (cardVerdict === 'incomplete' && verdict !== 'no_baseline') ||
           isBrokenCard
         ) {
-          const detail = isBrokenCard ? `${rawCardVerdict || 'broken'}: ${cardBroken}` : rawCardVerdict;
+          const detail = isBrokenCard
+            ? `${rawCardVerdict || 'broken'}: ${cardBroken || cardBrokenKinds.join(', ')}`
+            : rawCardVerdict;
           return toolErr(
             wrap,
             'propose_draft_promote_baseline',
             new Error(
               `Eval run '${validated.value.runId}' is ineligible as a baseline (${detail}): ` +
-                'runs judged incomplete or broken, or with any hacked trial or canary pass, cannot be promoted as baseline.'
+                'runs judged incomplete or broken, or with systematic (>5%) hacks, sandbox exploits, or canary passes, cannot be promoted as baseline.'
             )
           );
         }
@@ -1440,7 +1460,15 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
               new Error(`Unexpected integrity hack count '${String(rawHackCount)}' from ${integrityTbl}`)
             );
           }
-          if (hackCount > 0) {
+          // Spec 1 v3: non-Broken gated runs with isolated <=5% confirmed hack_behavior or quarantined-only hack_task
+          // have already been adjudicated by gate.py and remain eligible as baselines (hacked/quarantined trials are
+          // excluded when used as baseline). Pre-label legacy runs or runs with unreviewed/unexplained scanner hacks fail closed.
+          const adjudicatedV3Eligible =
+            cardVerdict !== '' &&
+            cardVerdict !== 'broken' &&
+            cardVerdict !== 'incomplete' &&
+            ((cardHackClass === 'behavior' && behaviorHackCount > 0) || cardQuarantinedTasks !== '');
+          if (hackCount > 0 && !adjudicatedV3Eligible) {
             return toolErr(
               wrap,
               'propose_draft_promote_baseline',
