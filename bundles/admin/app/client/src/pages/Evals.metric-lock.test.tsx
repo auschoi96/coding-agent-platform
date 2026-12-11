@@ -157,13 +157,15 @@ describe('EvalsPage metric lock notice (next5 Queue Item 7)', () => {
 
     const dom = installTestDom();
     const mounted = mountReact(
-      <MemoryRouter initialEntries={['/evals']}>
+      <MemoryRouter initialEntries={['/evals?run=job-promote-lock-1']}>
         <EvalsPage />
       </MemoryRouter>,
       dom.container
     );
     try {
-      const promoteBtn = capturedButtons.find((b) => typeof b.onClick === 'function' && b.text.includes('Promote'));
+      const promoteBtn = capturedButtons.find(
+        (b) => typeof b.onClick === 'function' && (b.text.includes('Propose') || b.text.includes('Promote'))
+      );
       expect(promoteBtn).toBeDefined();
       act(() => {
         promoteBtn!.onClick!();

@@ -2,6 +2,7 @@ import type {
   AppActionsStatusResponse,
   ConfirmActionRequest,
   ConfirmActionResponse,
+  FreshGateResultsResponse,
   PrepareActionRequest,
   PrepareActionResponse,
   RejudgeResponse,
@@ -11,12 +12,14 @@ import type {
 export class AppActionError extends Error {
   readonly status: number;
   readonly nextAction: string | null;
+  readonly retryAfterSec: number | null;
 
-  constructor(message: string, status: number, nextAction: string | null = null) {
+  constructor(message: string, status: number, nextAction: string | null = null, retryAfterSec: number | null = null) {
     super(message);
     this.name = 'AppActionError';
     this.status = status;
     this.nextAction = nextAction;
+    this.retryAfterSec = retryAfterSec;
   }
 }
 
@@ -96,11 +99,39 @@ export async function getRejudgeStatus(
   repairId?: number | null
 ): Promise<RejudgeStatusResponse> {
   const qs = repairId !== undefined && repairId !== null ? `?repair_id=${encodeURIComponent(String(repairId))}` : '';
-  const res = await fetch(`/api/cc/actions/rejudge/${encodeURIComponent(String(databricksRunId))}/status${qs}`);
+  const res = await fetch(`/api/cc/actions/rejudge/${encodeURIComponent(String(databricksRunId))}/status${qs}`, {
+    cache: 'no-store',
+  });
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const parsed = extractActionError(body, `Re-judge status failed (${res.status})`);
     throw new AppActionError(parsed.error, res.status, parsed.nextAction);
   }
   return body as RejudgeStatusResponse;
+}
+
+/**
+ * Fetches fresh `gate_results` rows through the uncached server path (`analytics.exports().query` with `asUser`).
+ * Used strictly on Re-judge completion and the Measurement Detail manual Refresh control.
+ */
+export async function fetchFreshGateResults(runId: string): Promise<FreshGateResultsResponse> {
+  const trimmed = runId.trim();
+  if (!trimmed) {
+    throw new AppActionError(
+      'run_id is required for fresh gate_results lookup.',
+      400,
+      'Select a measurement run before refreshing.'
+    );
+  }
+  const qs = `?run_id=${encodeURIComponent(trimmed)}`;
+  const res = await fetch(`/api/cc/actions/gate-results/fresh${qs}`, { cache: 'no-store' });
+  const body: unknown = await res.json().catch(() => null);
+  if (!res.ok) {
+    const parsed = extractActionError(body, `Fresh gate_results fetch failed (${res.status})`);
+    const headerRetry = res.headers.get('retry-after');
+    const parsedRetry = headerRetry ? Number.parseInt(headerRetry, 10) : Number.NaN;
+    const retryAfterSec = Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry : null;
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction, retryAfterSec);
+  }
+  return body as FreshGateResultsResponse;
 }

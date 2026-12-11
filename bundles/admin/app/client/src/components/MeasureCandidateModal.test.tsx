@@ -1173,14 +1173,17 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     });
     expect(codexOptionValues).toEqual(['cap_cat.cap_gateway.coding_codex']);
 
-    // Step 7: Codex option is disabled in harness selector, shows unsupported banner, and disables Propose
+    // Codex candidate arms enabled: harness option is enabled, no unsupported banner, candidate arm card & Propose enabled
     const codexHarnessOption = findElements(
       jobSelect,
       (el) => el.tagName === 'OPTION' && reactPropsOf(el)?.value === 'cap_harbor_codex'
     )[0];
-    expect(Boolean(reactPropsOf(codexHarnessOption)?.disabled)).toBe(true);
-    expect(dom.container.textContent).toContain('Codex does not support 2-arm candidate comparisons yet');
-    expect(isBtnDisabled(findButton(dom.container, 'Propose 2-arm evaluation'))).toBe(true);
+    expect(Boolean(reactPropsOf(codexHarnessOption)?.disabled)).toBe(false);
+    expect(dom.container.textContent).not.toContain('Codex does not support 2-arm candidate comparisons yet');
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'measure-primary-arm-card').length
+    ).toBe(1);
+    expect(isBtnDisabled(findButton(dom.container, 'Propose 2-arm evaluation'))).toBe(false);
 
     mounted.unmount();
   });
@@ -2653,6 +2656,11 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     ).toContain('3-candidate limit');
     expect(dom.container.textContent).toContain('Estimated 4-arm token cost');
     expect(dom.container.textContent).toContain('$5.00 across 4 arms (current + 3 candidates)');
+    // Deferred picker-label SHOULD (02:16Z / 09:45Z): plain-English labels on primary AND extra candidate cards, never "(full list sent)"
+    const modalText = dom.container.textContent ?? '';
+    expect(modalText).not.toContain('full list sent');
+    expect(modalText.match(/Skills: your current skills stay on unless you uncheck them/g)?.length).toBe(3);
+    expect(modalText.match(/MCP servers: your current servers stay on unless you uncheck them/g)?.length).toBe(3);
 
     // 4. Launch through real broker prepare -> confirm -> jobs/run-now: FULL skill & MCP lists preserved on every arm!
     await act(async () => {

@@ -48,12 +48,16 @@ export interface P2ArmRowSource {
   valid_trials: number | null;
   excluded_trials: number | null;
   gated_at?: string | null;
+  configVersionName?: string | null;
+  configFingerprint?: string | null;
 }
 
 export interface P2ArmResultRow {
   runId: string;
   label: string;
   isReference: boolean;
+  configVersionName?: string | null;
+  configFingerprint?: string | null;
   rung: string;
   verdictLabel: string;
   verdictTone: Tone;
@@ -463,9 +467,11 @@ export function buildArmResultRows(input: {
       runId: arm.runId,
       label: arm.label,
       isReference: arm.isReference,
-      rung: v.rung,
-      verdictLabel: v.label,
-      verdictTone: v.tone,
+      configVersionName: arm.configVersionName ?? null,
+      configFingerprint: arm.configFingerprint ?? null,
+      rung: arm.isReference && v.rung === 'incomplete' ? 'no_baseline' : v.rung,
+      verdictLabel: arm.isReference ? 'Reference' : v.label,
+      verdictTone: arm.isReference ? 'neutral' : v.tone,
       withheld,
       voided,
       passRate,

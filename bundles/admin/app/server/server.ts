@@ -143,7 +143,17 @@ createApp({
       registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
       registerGettingStarted(app, asUser, { ...env, warehouse }); // M2: First-Time Experience checklist
       registerWarmup(app, asUser, { warehouse }); // II-3: lightweight SELECT 1 warehouse warm-up on app open
-      registerActionRoutes(app, asUser, { ...env, warehouse }); // Release L: Closed App Actions Broker
+      registerActionRoutes(
+        app,
+        asUser,
+        { ...env, warehouse },
+        {
+          // Uncached OBO `analytics.exports().query` used strictly by `gate-results-fresh.ts` for Re-judge freshness
+          // (keeps global 300 s cache TTL in ANALYTICS_PLUGIN_CONFIG for all other 44 queries).
+          uncachedGateResultsQuery: (req, statement, params) =>
+            appkit.asUser(req).analytics.query(statement, params, { format: 'JSON_ARRAY', disposition: 'INLINE' }),
+        }
+      ); // Release L + next7: Closed App Actions Broker & Re-judge freshness
       registerPartsRoutes(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Item 9: Parts & access
       const spRunSql = (statement: string, params: Record<string, string> = {}) =>
         runSqlStatement(warehouse, statement, params, databricksRequest);

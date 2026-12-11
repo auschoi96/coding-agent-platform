@@ -317,6 +317,8 @@ describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () =>
     expect(renderRoute('/changes', '?view=change-sets')).toContain('data-page="change-sets"');
     expect(renderRoute('/changes', '?view=deployments')).toContain('data-page="change-sets"');
     expect(renderRoute('/changes/:id')).toContain('data-page="change-set-detail"');
+    // B_M3 guard (Owner fix b): /evals?section=suites resolves to BenchmarksPage so old Suites links stay working.
+    expect(renderRoute('/evals', '?section=suites')).toContain('data-page="benchmarks"');
   });
 
   it('B11: redirects every old route while preserving search params and hash', () => {

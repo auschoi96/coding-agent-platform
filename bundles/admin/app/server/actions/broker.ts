@@ -649,13 +649,6 @@ export function validatePrepareRequest(
       `Provide [] or 1 to ${MAX_EVAL_CANDIDATE_ARMS} candidate arm objects.`
     );
   }
-  if (job_key === 'cap_harbor_codex' && p.arms.length > 0) {
-    throw new ActionRefused(
-      'cap_harbor_codex does not accept candidate arms (use top-level model/skills/mcp_servers/variant instead)',
-      400,
-      'Set arms: [] for cap_harbor_codex.'
-    );
-  }
   const arms: EvalArmSpec[] = p.arms.map((a) => validateArmSpec(a, catalog));
   const seenArmNames = new Set<string>();
   for (const a of arms) {
@@ -667,6 +660,13 @@ export function validatePrepareRequest(
       );
     }
     seenArmNames.add(a.name);
+    if (job_key === 'cap_harbor_codex' && a.model !== undefined && !a.model.startsWith('openai/')) {
+      throw new ActionRefused(
+        `cap_harbor_codex candidate arm ${JSON.stringify(a.name)} model must use the openai/ provider prefix`,
+        400,
+        'Use openai/<catalog>.cap_gateway.<service> for Codex models.'
+      );
+    }
   }
 
   if (
@@ -696,6 +696,13 @@ export function validatePrepareRequest(
   }
 
   const model = p.model !== undefined ? validateModelFqn(p.model, catalog, 'model') : undefined;
+  if (job_key === 'cap_harbor_codex' && model !== undefined && !model.startsWith('openai/')) {
+    throw new ActionRefused(
+      'cap_harbor_codex model must use the openai/ provider prefix',
+      400,
+      'Use openai/<catalog>.cap_gateway.<service> for Codex models.'
+    );
+  }
   const skills = p.skills !== undefined ? validateSkillsCsv(p.skills, 'skills') : undefined;
   const mcp_servers = p.mcp_servers !== undefined ? validateMcpServersCsv(p.mcp_servers, 'mcp_servers') : undefined;
   const variant = p.variant !== undefined ? validateVariant(p.variant, 'variant') : undefined;
@@ -818,16 +825,10 @@ export function buildJobParameters(params: LaunchEvalRunInput): Record<string, s
   if (params.mcp_servers !== undefined) base.mcp_servers = params.mcp_servers;
   if (params.variant !== undefined) base.variant = params.variant;
 
-  if (params.job_key === 'cap_harbor_regression') {
-    if (params.arms.length > 0) {
-      base.arms = JSON.stringify(params.arms);
-    }
-    return base;
+  if (params.arms.length > 0) {
+    base.arms = JSON.stringify(params.arms);
   }
-
-  // bundles/evals/resources/jobs.yml declares `arms` on cap_harbor_codex via *gate_params,
-  // but broker.ts refuses multi-arm Codex launches above until Codex multi-arm support lands.
-  if (params.reasoning_effort !== undefined) {
+  if (params.job_key === 'cap_harbor_codex' && params.reasoning_effort !== undefined) {
     base.reasoning_effort = params.reasoning_effort;
   }
   return base;

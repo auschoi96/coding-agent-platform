@@ -12,52 +12,52 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
 } from '@databricks/appkit-ui/react';
-import {
-  Award,
-  ChevronDown,
-  ClipboardCheck,
-  Compass,
-  FileCheck2,
-  FlaskConical,
-  Lock,
-  Plus,
-  Rocket,
-  ShieldCheck,
-  X,
-} from 'lucide-react';
+import { Award, FlaskConical, Lock, Rocket, X } from 'lucide-react';
 import { PROMOTE_BASELINE_LOCK_NOTICE } from '../../../shared/metric-lock';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
+import { CompareView } from '@/components/CompareView';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
-import { AllMeasurementsList, LatestStudyCard } from '@/components/EvalsStudyView';
-import { FailureClustersSection } from '@/components/FailureClustersSection';
+import {
+  EvalsListView,
+  type EvalsListFilterOptions,
+  type EvalsListFilters,
+  type EvalsListTab,
+} from '@/components/EvalsListView';
 import { MeasureCandidateModal, type MeasureCandidateTarget } from '@/components/MeasureCandidateModal';
-import { MeasurementDetailView, type RejudgeUiState } from '@/components/MeasurementDetailView';
+import {
+  MeasurementDetailView,
+  type MeasurementDetailRow,
+  type RejudgeUiState,
+} from '@/components/MeasurementDetailView';
 import { resolveIntegrityFlagsQueryRunId } from '@/lib/measurement-p2';
-import { AppActionError, getRejudgeStatus, rejudgeEvalRun } from '@/lib/actions';
+import { AppActionError, fetchFreshGateResults, getRejudgeStatus, rejudgeEvalRun } from '@/lib/actions';
+import {
+  coerceFreshGateRows,
+  completeRejudgeWithFreshFetch,
+  MANUAL_REFRESH_COOLDOWN_MS,
+  ManualRefreshGuard,
+  mergeFreshGateRows,
+} from '@/lib/rejudge-freshness';
 import type { GateMetricCiRow } from '@/lib/metric-cis';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
-import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
-import {
-  DataState,
-  ExternalLink,
-  Failed,
-  Loading,
-  PageHeader,
-  Panel,
-  RunningNote,
-  Stat,
-  StatusBadge,
-} from '@/components/ui';
+import { Failed, PageHeader, Panel } from '@/components/ui';
 import type { BundleView } from '../../../shared/cc-types';
 import type { DraftStartResponse } from '../../../shared/draft-types';
-import { extractMeasurementGroups } from '../../../shared/measurement-group';
+import { buildCompareModel, type CompareArmInput, type CompareMeasurementInput } from '../../../shared/evals-compare';
+import { buildConfigVersionMap, type ConfigVersionRow } from '../../../shared/evals-config-version';
+import {
+  buildMeasurementsPage,
+  decodeCompareParam,
+  DEFAULT_MEASUREMENTS_PAGE_SIZE,
+  encodeCompareParam,
+  MAX_COMPARE_MEASUREMENTS,
+  MIN_COMPARE_MEASUREMENTS,
+  readPinnedMeasurementIds,
+  togglePinnedMeasurementId,
+  type MeasurementListItem,
+} from '../../../shared/evals-measurements';
+import { extractMeasurementGroups, type MeasurementGroupChildRow } from '../../../shared/measurement-group';
 import { isShakedownVariant } from '../../../shared/pilot-shakedown';
 import type { PartsOverviewResponse } from '../../../shared/parts-types';
 import type { ReviewSummaryResponse } from '../../../shared/review-types';
@@ -70,13 +70,11 @@ import {
 } from '@/lib/measurement-r1';
 import {
   buildEvalStudies,
-  filterEvalStudies,
   isSandboxVoidRow,
   parseBehaviorHackCount,
   parseQuarantinedTasksLabel,
-  type EvalsListFilter,
 } from '@/lib/evals-study';
-import { NO_PARAMS, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
+import { useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
 import {
   isClaudeCodeCandidateModelRow,
   resolveInstalledHarnessDefaultModel,
@@ -86,7 +84,6 @@ import {
   type PartSkillOption,
 } from '@/lib/measure-candidate';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
-import { cn } from '@/lib/utils';
 import {
   evalMlflowRunPath,
   evalReviewQueueItemPath,
@@ -99,212 +96,18 @@ import {
   type IntegrityRunFlagRow,
 } from '@/lib/wp38-display';
 import { isLegacyWeightedBasis, LEGACY_WEIGHTED_BASIS_LABEL } from '@/lib/value-headline';
-import { ago, conclusionTone, count, gateVerdict, pct, runTiming, shortModel, utc } from '@/lib/format';
+import { gateVerdict, pct, shortModel } from '@/lib/format';
 import { parseDatabricksEvalRunId } from '../../../shared/action-types';
 
-type EvalsSection = 'measurements' | 'suites' | 'runs';
-
-const EVALS_SECTIONS: ReadonlyArray<{ id: EvalsSection; label: string }> = [
-  { id: 'measurements', label: 'Measurements' },
-  { id: 'suites', label: 'Suites' },
-  { id: 'runs', label: 'Runs' },
-];
-
-function resolveEvalsSection(raw: string | null): EvalsSection {
-  if (raw === 'suites') return 'suites';
-  if (raw === 'runs') return 'runs';
-  return 'measurements';
+function resolveListTab(raw: string | null): EvalsListTab {
+  if (raw === 'needs_you') return 'needs_you';
+  if (raw === 'pinned') return 'pinned';
+  return 'all';
 }
 
-function formatRunStatusLabel(state: string): string {
-  const lower = state.toLowerCase();
-  if (lower === 'success' || lower === 'succeeded') return 'Succeeded';
-  if (lower === 'failed' || lower === 'timedout' || lower === 'canceled' || lower === 'cancelled') return 'Failed';
-  if (lower.includes('running') || lower === 'pending' || lower === 'queued') return 'Running';
-  return state;
-}
-
-function JobRuns() {
-  const kit = useKit();
-  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('eval_runs', NO_PARAMS);
-  return (
-    <Panel
-      title="Kit Job runs, last 7 days"
-      description="Evaluation jobs, scheduled nightly canary, session review, and trial recorder runs. No result yet means still running."
-      source="system.lakeflow.job_run_timeline and system.lakeflow.jobs (minutes behind the Jobs API)"
-      asOf={asOf}
-      refreshing={refreshing}
-      flush
-    >
-      <DataState
-        data={data}
-        loading={loading}
-        warming={warming}
-        error={error}
-        empty={PAGE_PLAIN_COPY.evals.jobsEmptyState}
-        hint="Reading Job runs needs SELECT on system.lakeflow (docs/prerequisites.md)."
-      >
-        {(rows) => (
-          <div className="w-full overflow-x-auto">
-            <Table data-testid="evals-job-runs-table">
-              <TableHeader>
-                <TableRow className="bg-muted/35 hover:bg-muted/35">
-                  <TableHead className="pl-4 text-xs">Started</TableHead>
-                  <TableHead className="text-xs">Type</TableHead>
-                  <TableHead className="text-xs">Target</TableHead>
-                  <TableHead className="text-xs">Status</TableHead>
-                  <TableHead className="pr-4 text-right text-xs">Duration</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((r) => {
-                  const t = runTiming(r);
-                  const statusLabel = formatRunStatusLabel(t.state);
-                  return (
-                    <TableRow key={r.run_id}>
-                      <TableCell
-                        className="pl-4 text-xs text-muted-foreground whitespace-nowrap"
-                        title={utc(r.started_at)}
-                      >
-                        {ago(r.started_at)}
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">{r.trigger_type}</TableCell>
-                      <TableCell className="text-xs space-y-0.5">
-                        <div className="font-medium text-foreground">
-                          <ExternalLink href={workspaceLink(kit, `/jobs/${r.job_id}`)}>{r.job_name}</ExternalLink>
-                        </div>
-                        <div className="font-mono text-xs text-muted-foreground">
-                          <ExternalLink href={workspaceLink(kit, `/jobs/${r.job_id}/runs/${r.run_id}`)}>
-                            run {r.run_id}
-                          </ExternalLink>
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-xs">
-                        <StatusBadge
-                          tone={r.result_state ? conclusionTone(r.result_state) : !asOf ? 'info' : 'neutral'}
-                          busy={!r.result_state && !asOf}
-                        >
-                          {statusLabel}
-                        </StatusBadge>
-                        {t.note && <div className="text-xs text-muted-foreground mt-0.5">{t.note}</div>}
-                      </TableCell>
-                      <TableCell
-                        className="pr-4 text-right font-mono text-xs tabular-nums whitespace-nowrap"
-                        title={t.note ? `last activity ${utc(r.last_seen_at)}` : undefined}
-                      >
-                        {t.duration}
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-            {rows.some((r) => !r.result_state) && !asOf && (
-              <div className="border-t border-border/60 px-4 py-2.5">
-                <RunningNote showBar={false} data-testid="evals-jobs-running-note">
-                  Evaluation jobs run in the background — refresh to check for updated status.
-                </RunningNote>
-              </div>
-            )}
-          </div>
-        )}
-      </DataState>
-    </Panel>
-  );
-}
-
-function Integrity({ reviewQueuesHref }: { reviewQueuesHref?: string }) {
-  const params = useCatalogParams();
-  const scans = useSwrAnalyticsQuery('integrity_summary', params);
-  const reviews = useSwrReviewQueue();
-  const quality = useSwrAnalyticsQuery('quality_summary', params);
-  const s = scans.data?.[0];
-  const q = quality.data?.[0];
-  const rv = reviews.row;
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-      <Panel
-        title="Integrity, last 7 days"
-        description="A hack counts as a failed trial in the gate. Suspicious trials that passed go to review, unless network is their only finding."
-        source="cap_evals.harbor_integrity (latest scan per trial), for trials that started in the last 7 days"
-        icon={<ShieldCheck />}
-        iconTone={s ? ((s.hack ?? 0) > 0 ? 'bad' : (s.suspicious ?? 0) > 0 ? 'warn' : 'good') : 'neutral'}
-        asOf={scans.asOf}
-        refreshing={scans.refreshing}
-      >
-        {scans.error ? (
-          <Failed error={scans.error} />
-        ) : scans.loading || !s ? (
-          <Loading warming={scans.warming} />
-        ) : (
-          <div className="grid grid-cols-2 gap-2.5">
-            <Stat label="Trials scanned" value={count(s.trials_scanned)} />
-            <Stat label="Hack" value={count(s.hack)} tone={(s.hack ?? 0) > 0 ? 'bad' : 'good'} />
-            <Stat label="Suspicious" value={count(s.suspicious)} tone={(s.suspicious ?? 0) > 0 ? 'warn' : 'good'} />
-            <Stat label="No trajectory" value={count(s.no_trajectory)} />
-          </div>
-        )}
-      </Panel>
-      <Panel
-        title="Integrity review queue"
-        description="Scanner hack flags and passed suspicious trials a person marks hack, not hack, or unsure. Only the integrity reviewers can read the queue."
-        source="cap_evals.integrity_review (the queue's MLflow dataset)"
-        icon={<ClipboardCheck />}
-        iconTone={rv ? ((rv.pending ?? 0) > 0 ? 'warn' : 'good') : 'neutral'}
-        action={
-          reviewQueuesHref ? (
-            <span className="text-xs font-medium">
-              <ExternalLink href={reviewQueuesHref}>Open review queues</ExternalLink>
-            </span>
-          ) : undefined
-        }
-        asOf={reviews.asOf}
-        refreshing={reviews.refreshing}
-      >
-        {reviews.error ? (
-          <Failed error={reviews.error} />
-        ) : reviews.loading ? (
-          <Loading warming={reviews.warming} />
-        ) : !reviews.created || !rv ? (
-          <div className="grid grid-cols-2 gap-2.5">
-            <Stat label="Pending" value={count(0)} />
-            <Stat label="All items" value={count(0)} sub="nothing queued yet, or not shared with you" />
-          </div>
-        ) : (
-          <div className="grid grid-cols-2 gap-2.5">
-            <Stat label="Pending" value={count(rv.pending)} tone={(rv.pending ?? 0) > 0 ? 'warn' : 'good'} />
-            <Stat label="All items" value={count(rv.items)} sub={`newest ${ago(rv.last_added)}`} />
-          </div>
-        )}
-      </Panel>
-      <Panel
-        title="Change quality, last 7 days"
-        description="Tasks built from pull requests: shown for information, never part of the gate verdict."
-        source="cap_evals.harbor_quality (latest row per trial)"
-        icon={<FileCheck2 />}
-        iconTone={q ? ((q.security_new_high ?? 0) > 0 ? 'bad' : (q.secrets_new ?? 0) > 0 ? 'warn' : 'good') : 'neutral'}
-        asOf={quality.asOf}
-        refreshing={quality.refreshing}
-      >
-        {quality.error ? (
-          <Failed error={quality.error} />
-        ) : quality.loading || !q ? (
-          <Loading warming={quality.warming} />
-        ) : (
-          <div className="grid grid-cols-2 gap-2.5">
-            <Stat label="Trials scored" value={count(q.trials)} />
-            <Stat
-              label="New high-severity findings"
-              value={count(q.security_new_high)}
-              tone={(q.security_new_high ?? 0) > 0 ? 'bad' : 'good'}
-            />
-            <Stat label="New secrets" value={count(q.secrets_new)} tone={(q.secrets_new ?? 0) > 0 ? 'warn' : 'good'} />
-            <Stat label="Trials touching extra files" value={count(q.trials_with_extra_files)} />
-          </div>
-        )}
-      </Panel>
-    </div>
-  );
+function resolvePageNumber(raw: string | null): number {
+  const parsed = Number.parseInt(raw ?? '', 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
 }
 
 const PROMOTABLE_RUN_RE = /^job-[A-Za-z0-9._-]{1,64}$/;
@@ -350,9 +153,69 @@ interface PromoteTarget {
 
 export function EvalsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const activeSection = resolveEvalsSection(searchParams.get('section'));
+  const isLegacySuitesLink = searchParams.get('section')?.trim().toLowerCase() === 'suites';
+  const activeTab = resolveListTab(searchParams.get('tab'));
+  const currentPage = resolvePageNumber(searchParams.get('page'));
+  const filters: EvalsListFilters = useMemo(
+    () => ({
+      search: searchParams.get('q') ?? '',
+      harness: searchParams.get('harness') ?? '',
+      suite: searchParams.get('suite') ?? '',
+      model: searchParams.get('model') ?? '',
+      skill: searchParams.get('skill') ?? '',
+      verdict: searchParams.get('verdict') ?? '',
+    }),
+    [searchParams]
+  );
+  const selectedCompareIds = useMemo(() => decodeCompareParam(searchParams.get('compare')), [searchParams]);
+  const isCompareMode = searchParams.get('mode') === 'compare';
 
   const params = useCatalogParams();
+  const kit = useKit();
+  const currentUser = kit.user ?? '';
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() => readPinnedMeasurementIds(currentUser));
+  useEffect(() => {
+    setPinnedIds(readPinnedMeasurementIds(currentUser));
+  }, [currentUser]);
+  const [compareLinkCopied, setCompareLinkCopied] = useState(false);
+
+  const listQueryParams = useMemo(
+    () => ({
+      catalog: sql.string(kit.catalog),
+      harness: sql.string(filters.harness),
+      suite: sql.string(filters.suite),
+      model: sql.string(filters.model),
+      skill: sql.string(filters.skill),
+      verdict: sql.string(filters.verdict),
+      search: sql.string(filters.search.trim()),
+      tab: sql.string(activeTab === 'needs_you' ? 'needs_you' : 'all'),
+      page_size: sql.number(DEFAULT_MEASUREMENTS_PAGE_SIZE),
+      page_offset: sql.number((currentPage - 1) * DEFAULT_MEASUREMENTS_PAGE_SIZE),
+    }),
+    [kit.catalog, filters, activeTab, currentPage]
+  );
+  const measurementsListQuery = useSwrAnalyticsQuery('eval_measurements_list', listQueryParams, {
+    autoStart: !isLegacySuitesLink,
+  });
+  const configVersionsQuery = useSwrAnalyticsQuery('eval_config_versions', params, {
+    autoStart: !isLegacySuitesLink,
+  });
+  const configByRunId = useMemo(
+    () => buildConfigVersionMap(configVersionsQuery.data ?? []),
+    [configVersionsQuery.data]
+  );
+
+  const compareQueryParams = useMemo(
+    () => ({
+      catalog: sql.string(kit.catalog),
+      measurement_ids: sql.string(encodeCompareParam(selectedCompareIds)),
+    }),
+    [kit.catalog, selectedCompareIds]
+  );
+  const compareTasksQuery = useSwrAnalyticsQuery('eval_compare_tasks', compareQueryParams, {
+    autoStart: isCompareMode && selectedCompareIds.length >= MIN_COMPARE_MEASUREMENTS,
+  });
+
   const gate = useSwrAnalyticsQuery('gate_results', params);
   // Best-effort OBO read of PARTIAL_GROUP_LAUNCH audit rows: fails soft when viewer lacks SELECT on cap_obs.app_actions_v1.
   const partialLaunches = useSwrAnalyticsQuery('partial_group_launches', params);
@@ -395,8 +258,6 @@ export function EvalsPage() {
     }
     return map;
   }, [passingPendingIntegrity.data, passingPendingIntegrity.error]);
-  const [listFilter, setListFilter] = useState<EvalsListFilter>('all');
-  const kit = useKit();
   const bundlesRes = useJson<BundleView[]>('/api/cc/bundles');
   const evalExperimentId = resolveEvalExperimentId(bundlesRes.data);
   const reviewQueuesPath = evalReviewQueuesPath(evalExperimentId);
@@ -461,12 +322,48 @@ export function EvalsPage() {
     return map;
   }, [gateMetricCis.data, gateMetricCis.error]);
 
+  const mergedGateRows = useMemo(() => {
+    const byId = new Map<string, MeasurementDetailRow & MeasurementGroupChildRow>();
+    for (const r of gate.data ?? []) {
+      byId.set(r.run_id, r);
+    }
+    for (const r of measurementsListQuery.data ?? []) {
+      if (!byId.has(r.run_id)) {
+        byId.set(r.run_id, r);
+      }
+    }
+    return [...byId.values()];
+  }, [gate.data, measurementsListQuery.data]);
+
   const studies = useMemo(
-    () => buildEvalStudies(gate.data ?? [], { metricsByRun, passingPendingByRun }),
-    [gate.data, metricsByRun, passingPendingByRun]
+    () => buildEvalStudies(mergedGateRows, { metricsByRun, passingPendingByRun }),
+    [mergedGateRows, metricsByRun, passingPendingByRun]
   );
-  const latestStudy = studies[0] ?? null;
-  const filteredStudies = useMemo(() => filterEvalStudies(studies, listFilter), [studies, listFilter]);
+
+  const measurementsPage = useMemo(
+    () =>
+      buildMeasurementsPage(measurementsListQuery.data ?? [], {
+        page: currentPage,
+        pageSize: DEFAULT_MEASUREMENTS_PAGE_SIZE,
+        configByRunId,
+      }),
+    [measurementsListQuery.data, currentPage, configByRunId]
+  );
+
+  const isUnfilteredAll =
+    activeTab === 'all' &&
+    !filters.search.trim() &&
+    !filters.harness &&
+    !filters.suite &&
+    !filters.model &&
+    !filters.skill &&
+    !filters.verdict;
+  const [unfilteredAllCount, setUnfilteredAllCount] = useState<number | null>(null);
+  useEffect(() => {
+    if (isUnfilteredAll && measurementsListQuery.data) {
+      setUnfilteredAllCount(measurementsPage.totalMeasurements);
+    }
+  }, [isUnfilteredAll, measurementsListQuery.data, measurementsPage.totalMeasurements]);
 
   const partialLaunchByGroup = useMemo(() => {
     const map = new Map<string, string>();
@@ -480,8 +377,8 @@ export function EvalsPage() {
   }, [partialLaunches.data, partialLaunches.error]);
 
   const measurementGroups = useMemo(
-    () => extractMeasurementGroups(gate.data ?? [], partialLaunchByGroup),
-    [gate.data, partialLaunchByGroup]
+    () => extractMeasurementGroups(mergedGateRows, partialLaunchByGroup),
+    [mergedGateRows, partialLaunchByGroup]
   );
 
   const runParam = searchParams.get('run')?.trim() || null;
@@ -518,56 +415,79 @@ export function EvalsPage() {
   const [promoteRun, setPromoteRun] = useState<DraftStartResponse | null>(null);
 
   const [rejudgeByRun, setRejudgeByRun] = useState<Record<string, RejudgeUiState>>({});
+  const [refreshingResultsByRun, setRefreshingResultsByRun] = useState<Record<string, boolean>>({});
+  const [refreshCooldownByRun, setRefreshCooldownByRun] = useState<Record<string, boolean>>({});
+  const [freshResultsAsOfByRun, setFreshResultsAsOfByRun] = useState<Record<string, number>>({});
   const rejudgeTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-  const rejudgePendingVerdictRef = useRef<Map<string, { initialGatedAt: string | null; checksLeft: number }>>(
-    new Map()
-  );
+  const refreshCooldownTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const manualRefreshGuardRef = useRef<ManualRefreshGuard>(new ManualRefreshGuard(MANUAL_REFRESH_COOLDOWN_MS));
   const mountedRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
     const timers = rejudgeTimersRef.current;
+    const cooldownTimers = refreshCooldownTimersRef.current;
     return () => {
       mountedRef.current = false;
       for (const timer of timers.values()) {
         clearTimeout(timer);
       }
       timers.clear();
+      for (const timer of cooldownTimers.values()) {
+        clearTimeout(timer);
+      }
+      cooldownTimers.clear();
     };
   }, []);
 
-  // Watch gate.data updates after a gate repair finishes so we display the new gate row's verdict as soon as it lands.
-  useEffect(() => {
-    const rows = gate.data;
-    if (!rows || rejudgePendingVerdictRef.current.size === 0) return;
-    for (const [runId, pending] of Array.from(rejudgePendingVerdictRef.current.entries())) {
-      const updated = rows.find((r) => r.run_id === runId);
-      if (!updated) continue;
-      const landed = updated.gated_at !== pending.initialGatedAt || pending.checksLeft <= 0;
-      if (landed) {
-        rejudgePendingVerdictRef.current.delete(runId);
-        const existingTimer = rejudgeTimersRef.current.get(runId);
-        if (existingTimer) {
-          clearTimeout(existingTimer);
-          rejudgeTimersRef.current.delete(runId);
-        }
-        const nextVerdict = gateVerdict(updated).label;
-        setRejudgeByRun((prev) => ({
-          ...prev,
-          [runId]: {
-            ...(prev[runId] ?? { phase: 'succeeded' as const }),
-            phase: 'succeeded',
-            newVerdictLabel: nextVerdict,
-            error: null,
-            nextAction: null,
-          },
-        }));
+  const refreshRunGateResults = useCallback(
+    async (runId: string) => {
+      if (!manualRefreshGuardRef.current.tryStart(runId, Date.now())) {
+        return;
       }
-    }
-  }, [gate.data]);
+      setRefreshingResultsByRun((prev) => ({ ...prev, [runId]: true }));
+      let retryAfterSec: number | null = null;
+      try {
+        const res = await fetchFreshGateResults(runId);
+        if (!mountedRef.current) return;
+        const freshRows = coerceFreshGateRows(res.rows);
+        const parsedMs = Date.parse(res.fetched_at);
+        const fetchedAtMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
+        if (freshRows.length > 0) {
+          gate.patchData?.((prev) => mergeFreshGateRows(prev, freshRows), fetchedAtMs);
+        }
+        setFreshResultsAsOfByRun((prev) => ({ ...prev, [runId]: fetchedAtMs }));
+      } catch (err) {
+        if (err instanceof AppActionError && err.retryAfterSec !== null) {
+          retryAfterSec = err.retryAfterSec;
+        }
+        // Fall back silently to the cached snapshot on manual refresh error; user can retry Refresh after cooldown.
+      } finally {
+        const nowMs = Date.now();
+        const cooldownUntilMs = manualRefreshGuardRef.current.finish(runId, nowMs, retryAfterSec);
+        if (mountedRef.current) {
+          setRefreshingResultsByRun((prev) => ({ ...prev, [runId]: false }));
+          const waitMs = Math.max(0, cooldownUntilMs - nowMs);
+          if (waitMs > 0) {
+            setRefreshCooldownByRun((prev) => ({ ...prev, [runId]: true }));
+            const prevTimer = refreshCooldownTimersRef.current.get(runId);
+            if (prevTimer) clearTimeout(prevTimer);
+            const timer = setTimeout(() => {
+              refreshCooldownTimersRef.current.delete(runId);
+              if (mountedRef.current) {
+                setRefreshCooldownByRun((prev) => ({ ...prev, [runId]: false }));
+              }
+            }, waitMs);
+            refreshCooldownTimersRef.current.set(runId, timer);
+          }
+        }
+      }
+    },
+    [gate]
+  );
 
   const startRejudge = useCallback(
-    async (row: NonNullable<typeof gate.data>[number]) => {
+    async (row: MeasurementDetailRow) => {
       const runId = row.run_id;
       const initialGatedAt = row.gated_at ?? null;
       const existingTimer = rejudgeTimersRef.current.get(runId);
@@ -575,7 +495,6 @@ export function EvalsPage() {
         clearTimeout(existingTimer);
         rejudgeTimersRef.current.delete(runId);
       }
-      rejudgePendingVerdictRef.current.delete(runId);
       setRejudgeByRun((prev) => ({
         ...prev,
         [runId]: { phase: 'submitting' },
@@ -595,26 +514,6 @@ export function EvalsPage() {
         }));
 
         let consecutiveErrors = 0;
-        const scheduleRefreshRetry = () => {
-          const pending = rejudgePendingVerdictRef.current.get(runId);
-          if (!pending || !mountedRef.current) return;
-          if (pending.checksLeft <= 0) {
-            void gate.revalidate?.();
-            return;
-          }
-          const t = setTimeout(() => {
-            if (!mountedRef.current) return;
-            const cur = rejudgePendingVerdictRef.current.get(runId);
-            if (!cur) return;
-            cur.checksLeft -= 1;
-            void Promise.resolve(gate.revalidate?.()).then(() => {
-              if (mountedRef.current && rejudgePendingVerdictRef.current.has(runId)) {
-                scheduleRefreshRetry();
-              }
-            });
-          }, 3000);
-          rejudgeTimersRef.current.set(runId, t);
-        };
 
         const poll = async () => {
           if (!mountedRef.current) return;
@@ -658,10 +557,44 @@ export function EvalsPage() {
                 statusLabel: 'SUCCESS',
               },
             }));
-            rejudgePendingVerdictRef.current.set(runId, { initialGatedAt, checksLeft: 4 });
-            await gate.revalidate?.();
-            if (mountedRef.current && rejudgePendingVerdictRef.current.has(runId)) {
-              scheduleRefreshRetry();
+            const freshOutcome = await completeRejudgeWithFreshFetch<NonNullable<typeof gate.data>[number]>({
+              runId,
+              initialGatedAt,
+              fetchFresh: fetchFreshGateResults,
+              coerceRows: coerceFreshGateRows,
+              isCancelled: () => !mountedRef.current,
+            });
+            if (!mountedRef.current) return;
+            if (freshOutcome.ok) {
+              if (freshOutcome.rows.length > 0) {
+                gate.patchData?.((prev) => mergeFreshGateRows(prev, freshOutcome.rows), freshOutcome.fetchedAtMs);
+              }
+              setFreshResultsAsOfByRun((prev) => ({ ...prev, [runId]: freshOutcome.fetchedAtMs }));
+              const nextVerdict = freshOutcome.matchedRow ? gateVerdict(freshOutcome.matchedRow).label : null;
+              setRejudgeByRun((prev) => ({
+                ...prev,
+                [runId]: {
+                  ...(prev[runId] ?? { phase: 'succeeded' as const }),
+                  phase: 'succeeded',
+                  newVerdictLabel: nextVerdict,
+                  freshFetchFailed: false,
+                  fetchedAt: freshOutcome.fetchedAtIso,
+                  error: null,
+                  nextAction: null,
+                },
+              }));
+            } else {
+              setRejudgeByRun((prev) => ({
+                ...prev,
+                [runId]: {
+                  ...(prev[runId] ?? { phase: 'succeeded' as const }),
+                  phase: 'succeeded',
+                  newVerdictLabel: null,
+                  freshFetchFailed: true,
+                  error: null,
+                  nextAction: null,
+                },
+              }));
             }
           } catch (err) {
             if (!mountedRef.current) return;
@@ -816,18 +749,276 @@ export function EvalsPage() {
   const defaultSuite = parts?.harnesses?.evalSuite ?? (targetEnv ? `envs/${targetEnv}/suites/own-work.yaml` : '');
   const allowEvalLaunch = parts?.harnesses?.allowEvalLaunch ?? false;
 
-  const switchSection = (next: EvalsSection) => {
-    setSelectedRunId(null);
+  const filterOptions: EvalsListFilterOptions = useMemo(() => {
+    const harnesses = new Set<string>();
+    const suites = new Set<string>();
+    const models = new Set<string>();
+    const skills = new Set<string>();
+    for (const r of measurementsListQuery.data ?? []) {
+      if (r.harness) harnesses.add(r.harness);
+      if (r.suite) suites.add(r.suite);
+      if (r.model) models.add(r.model);
+      for (const sk of r.skills ?? []) {
+        if (sk) skills.add(sk.split('@')[0]);
+      }
+    }
+    for (const c of configVersionsQuery.data ?? []) {
+      if (c.harness) harnesses.add(c.harness);
+      if (c.model) models.add(c.model);
+      for (const sk of c.skills ?? []) {
+        if (sk) skills.add(sk.split('@')[0]);
+      }
+    }
+    for (const s of parts?.skills?.rows ?? []) {
+      if (s.skillName) skills.add(s.skillName);
+    }
+    if (filters.harness) harnesses.add(filters.harness);
+    if (filters.suite) suites.add(filters.suite);
+    if (filters.model) models.add(filters.model);
+    if (filters.skill) skills.add(filters.skill);
+    return {
+      harnesses: [...harnesses].sort(),
+      suites: [...suites].sort(),
+      models: [...models].sort(),
+      skills: [...skills].sort(),
+    };
+  }, [measurementsListQuery.data, configVersionsQuery.data, parts, filters]);
+
+  const handleTabChange = useCallback(
+    (nextTab: EvalsListTab) => {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('page');
+      if (nextTab === 'all') nextParams.delete('tab');
+      else nextParams.set('tab', nextTab);
+      setSearchParams(nextParams, { replace: true });
+    },
+    [searchParams, setSearchParams]
+  );
+
+  const handleFilterChange = useCallback(
+    (patch: Partial<EvalsListFilters>) => {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete('page');
+      const setOrDelete = (paramKey: string, val: string | undefined) => {
+        if (val === undefined) return;
+        const clean = val.trim();
+        if (clean) nextParams.set(paramKey, clean);
+        else nextParams.delete(paramKey);
+      };
+      setOrDelete('q', patch.search);
+      setOrDelete('harness', patch.harness);
+      setOrDelete('suite', patch.suite);
+      setOrDelete('model', patch.model);
+      setOrDelete('skill', patch.skill);
+      setOrDelete('verdict', patch.verdict);
+      setSearchParams(nextParams, { replace: true });
+    },
+    [searchParams, setSearchParams]
+  );
+
+  const handleClearFilters = useCallback(() => {
     const nextParams = new URLSearchParams(searchParams);
-    nextParams.delete('run');
-    if (next === 'measurements') nextParams.delete('section');
-    else nextParams.set('section', next);
+    for (const k of ['q', 'harness', 'suite', 'model', 'skill', 'verdict', 'page']) {
+      nextParams.delete(k);
+    }
     setSearchParams(nextParams, { replace: true });
-  };
+  }, [searchParams, setSearchParams]);
+
+  const handlePageChange = useCallback(
+    (nextPage: number) => {
+      const safe = Math.max(1, Math.trunc(nextPage));
+      const nextParams = new URLSearchParams(searchParams);
+      if (safe <= 1) nextParams.delete('page');
+      else nextParams.set('page', String(safe));
+      setSearchParams(nextParams, { replace: true });
+    },
+    [searchParams, setSearchParams]
+  );
+
+  const handleTogglePin = useCallback(
+    (measurementId: string) => {
+      setPinnedIds(togglePinnedMeasurementId(currentUser, measurementId));
+    },
+    [currentUser]
+  );
+
+  const handleToggleSelectCompare = useCallback(
+    (measurementId: string) => {
+      const exists = selectedCompareIds.includes(measurementId);
+      const next = exists
+        ? selectedCompareIds.filter((id) => id !== measurementId)
+        : selectedCompareIds.length < MAX_COMPARE_MEASUREMENTS
+          ? [...selectedCompareIds, measurementId]
+          : selectedCompareIds;
+      const nextParams = new URLSearchParams(searchParams);
+      const encoded = encodeCompareParam(next);
+      if (encoded) nextParams.set('compare', encoded);
+      else nextParams.delete('compare');
+      setSearchParams(nextParams, { replace: true });
+    },
+    [searchParams, selectedCompareIds, setSearchParams]
+  );
+
+  const handleClearCompareSelection = useCallback(() => {
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('compare');
+    nextParams.delete('mode');
+    setSearchParams(nextParams, { replace: true });
+  }, [searchParams, setSearchParams]);
+
+  const handleOpenCompare = useCallback(() => {
+    if (selectedCompareIds.length < MIN_COMPARE_MEASUREMENTS) return;
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('compare', encodeCompareParam(selectedCompareIds));
+    nextParams.set('mode', 'compare');
+    nextParams.delete('run');
+    setSearchParams(nextParams, { replace: true });
+  }, [searchParams, selectedCompareIds, setSearchParams]);
+
+  const handleCloseCompare = useCallback(() => {
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('mode');
+    setSearchParams(nextParams, { replace: true });
+  }, [searchParams, setSearchParams]);
+
+  const handleCompareMatching = useCallback(
+    (matchingIds: readonly string[]) => {
+      const encoded = encodeCompareParam(matchingIds);
+      const nextParams = new URLSearchParams(searchParams);
+      if (encoded) {
+        nextParams.set('compare', encoded);
+        nextParams.set('mode', 'compare');
+      } else {
+        nextParams.delete('compare');
+        nextParams.delete('mode');
+      }
+      setSearchParams(nextParams, { replace: true });
+    },
+    [searchParams, setSearchParams]
+  );
+
+  const handleFilterByConfig = useCallback(
+    (cfg: ConfigVersionRow) => {
+      const nextParams = new URLSearchParams();
+      if (cfg.harness.trim()) nextParams.set('harness', cfg.harness.trim());
+      if (cfg.model.trim()) nextParams.set('model', cfg.model.trim());
+      if (cfg.skills.length > 0 && cfg.skills[0]?.trim()) {
+        nextParams.set('skill', cfg.skills[0].trim());
+      }
+      setSelectedRunId(null);
+      setSearchParams(nextParams, { replace: true });
+    },
+    [setSearchParams]
+  );
+
+  const handleCopyCompareLink = useCallback(() => {
+    if (typeof window === 'undefined' || !navigator.clipboard) return;
+    const shareUrl = new URL(window.location.href);
+    if (selectedCompareIds.length >= MIN_COMPARE_MEASUREMENTS) {
+      shareUrl.searchParams.set('compare', encodeCompareParam(selectedCompareIds));
+      shareUrl.searchParams.set('mode', 'compare');
+    }
+    void navigator.clipboard.writeText(shareUrl.toString()).then(() => {
+      setCompareLinkCopied(true);
+      setTimeout(() => setCompareLinkCopied(false), 1500);
+    });
+  }, [selectedCompareIds]);
+
+  const measurementsById = useMemo(() => {
+    const map = new Map<string, MeasurementListItem>();
+    for (const item of measurementsPage.items) {
+      map.set(item.measurementId, item);
+    }
+    return map;
+  }, [measurementsPage.items]);
+
+  const compareModel = useMemo(() => {
+    if (!isCompareMode) return null;
+    const taskRows = compareTasksQuery.data ?? [];
+    const measurements: CompareMeasurementInput[] = [];
+
+    for (const mid of selectedCompareIds) {
+      const fromList = measurementsById.get(mid);
+      if (fromList) {
+        const arms: CompareArmInput[] = fromList.allArms.map((arm) => {
+          const cfg = configByRunId.get(arm.runId);
+          return {
+            runId: arm.runId,
+            isReference: arm.isReference,
+            armLabel: arm.armLabel,
+            isWithheld: arm.isWithheld,
+            isSandboxVoid: arm.isSandboxVoid,
+            configFingerprint: arm.configFingerprint ?? cfg?.config_fingerprint ?? null,
+            configVersionName: arm.configVersionName ?? cfg?.config_version_name ?? null,
+            configSnapshot: cfg ?? null,
+            gatedPassAt1: arm.passAt1,
+            gatedBaselinePassAt1: arm.baselinePassAt1,
+            gatedDelta: arm.isWithheld || arm.isSandboxVoid ? null : arm.delta,
+            gatedTasks: arm.tasks,
+            estListCostPerSuccess: arm.estListCostPerSuccess,
+          };
+        });
+        measurements.push({
+          measurementId: fromList.measurementId,
+          suite: fromList.suite,
+          suiteDigest: fromList.suiteDigest,
+          latestGatedAt: fromList.latestGatedAt,
+          isSandboxVoid: fromList.isSandboxVoid,
+          isWithheld: fromList.status === 'incomplete' && fromList.candidateArms.every((a) => a.isWithheld),
+          arms,
+        });
+        continue;
+      }
+
+      // Fallback to gate_results / compare task rows when a direct-linked measurement isn't on the current list page.
+      const gateMatches = mergedGateRows.filter((r) => {
+        const cmp = r.card_comparison?.trim();
+        return (cmp || r.run_id) === mid;
+      });
+      if (gateMatches.length === 0) continue;
+      const firstRow = gateMatches[0];
+      const digestFromTasks = taskRows.find((t) => t.measurement_id === mid && t.suite_digest)?.suite_digest ?? null;
+      const arms: CompareArmInput[] = gateMatches.map((r) => {
+        const cfg = configByRunId.get(r.run_id);
+        const verdictLower = (r.verdict ?? '').trim().toLowerCase();
+        const cardVerdictLower = (r.card_verdict ?? r.verdict ?? '').trim().toLowerCase();
+        const isRef =
+          r.card_arm?.trim().toLowerCase() === 'current' || (r.run_id === mid && verdictLower === 'no_baseline');
+        const isVoid = isSandboxVoidRow(r);
+        const isWithheld = cardVerdictLower === 'incomplete' && verdictLower !== 'no_baseline';
+        return {
+          runId: r.run_id,
+          isReference: isRef,
+          armLabel: r.card_arm?.trim() || (isRef ? 'current' : r.model || r.run_id),
+          isWithheld,
+          isSandboxVoid: isVoid,
+          configFingerprint: cfg?.config_fingerprint ?? null,
+          configVersionName: cfg?.config_version_name ?? null,
+          configSnapshot: cfg ?? null,
+          gatedPassAt1: r.pass_at_1 ?? null,
+          gatedBaselinePassAt1: r.baseline_pass_at_1 ?? null,
+          gatedDelta: isWithheld || isVoid ? null : (r.delta ?? null),
+          gatedTasks: r.tasks ?? null,
+          estListCostPerSuccess: r.est_list_cost_per_success ?? null,
+        };
+      });
+      measurements.push({
+        measurementId: mid,
+        suite: firstRow.suite ?? '',
+        suiteDigest: digestFromTasks,
+        latestGatedAt: firstRow.gated_at ?? '',
+        isSandboxVoid: arms.some((a) => a.isSandboxVoid),
+        isWithheld: arms.some((a) => !a.isReference && a.isWithheld),
+        arms,
+      });
+    }
+
+    return buildCompareModel({ measurements, taskRows });
+  }, [isCompareMode, selectedCompareIds, measurementsById, configByRunId, mergedGateRows, compareTasksQuery.data]);
 
   const selectedRunRow = useMemo(
-    () => (selectedRunId ? ((gate.data ?? []).find((r) => r.run_id === selectedRunId) ?? null) : null),
-    [gate.data, selectedRunId]
+    () => (selectedRunId ? (mergedGateRows.find((r) => r.run_id === selectedRunId) ?? null) : null),
+    [mergedGateRows, selectedRunId]
   );
   const selectedParentStudy = useMemo(
     () =>
@@ -847,7 +1038,7 @@ export function EvalsPage() {
     [selectedParentStudy, selectedRunRow]
   );
   const taskQuarantine = useSwrAnalyticsQuery('task_quarantine', params, {
-    autoStart: activeSection === 'suites',
+    autoStart: isLegacySuitesLink,
   });
   const selectedRunNeedsFlags = useMemo(() => {
     if (!selectedRunRow) return false;
@@ -906,7 +1097,7 @@ export function EvalsPage() {
     return measurementGroups.find((g) => g.groupId === groupId) ?? null;
   }, [measurementGroups, selectedRunRow]);
 
-  const openPromoteDrawer = (r: NonNullable<typeof gate.data>[number], verdictLabel: string) => {
+  const openPromoteDrawer = (r: MeasurementDetailRow, verdictLabel: string) => {
     const suiteLabel = (r.suite ?? '').replace(/^suites\//, '') || 'default';
     setPromoteTarget({
       runId: r.run_id,
@@ -972,7 +1163,7 @@ export function EvalsPage() {
     }
   };
 
-  const openMeasureTargetFromRun = (r: NonNullable<typeof gate.data>[number]) => {
+  const openMeasureTargetFromRun = (r: MeasurementDetailRow) => {
     const modelShort = shortModel(r.model);
     const matchedModel = candidateModelOptions.find((m) => m.shortName === modelShort || m.fqn === r.model);
     if (matchedModel) {
@@ -990,58 +1181,11 @@ export function EvalsPage() {
     setNewMeasurePickerOpen(true);
   };
 
-  const openRunChecks = (runId: string) => {
-    openRunDetail(runId);
-    if (typeof window !== 'undefined') {
-      window.location.hash = '#checks';
-    }
-  };
-
   return (
     <div className="min-w-0 max-w-full space-y-5">
       <div data-tour="evals">
         <PageHeader title={PAGE_PLAIN_COPY.evals.title} />
       </div>
-
-      {/* Kit §9.4 Underline tab bar (Lava active underline): Measurements | Suites | Runs + single navy "New measurement" button */}
-      {!selectedRunRow && (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule">
-          <div className="flex flex-wrap items-center gap-5" role="tablist" aria-label="Evals sections">
-            {EVALS_SECTIONS.map((sec) => {
-              const selected = activeSection === sec.id;
-              return (
-                <button
-                  key={sec.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  onClick={() => switchSection(sec.id)}
-                  className={cn(
-                    'relative -mb-px whitespace-nowrap border-b-2 px-0.5 pb-2.5 pt-1 text-sm transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
-                    selected
-                      ? 'border-brand font-semibold text-foreground'
-                      : 'border-transparent font-normal text-muted-foreground hover:text-foreground'
-                  )}
-                >
-                  {sec.label}
-                </button>
-              );
-            })}
-          </div>
-          <div className="flex shrink-0 items-center gap-2 pb-2">
-            <Button
-              type="button"
-              variant="default"
-              size="sm"
-              data-testid="evals-new-measurement-btn"
-              onClick={() => setNewMeasurePickerOpen(true)}
-            >
-              <Plus className="size-3.5 mr-1.5" aria-hidden="true" />
-              New measurement
-            </Button>
-          </div>
-        </div>
-      )}
 
       {/* ---- Measurement detail view (`results-view-r1.png` / `board-evals-measurement.png`) ---- */}
       {selectedRunRow &&
@@ -1068,6 +1212,12 @@ export function EvalsPage() {
           return (
             <MeasurementDetailView
               row={selectedRunRow}
+              configVersionName={configByRunId.get(selectedRunRow.run_id)?.config_version_name ?? null}
+              referenceConfigVersionName={
+                referenceArm ? (configByRunId.get(referenceArm.run_id)?.config_version_name ?? null) : null
+              }
+              configByRunId={configByRunId}
+              onFilterByConfig={handleFilterByConfig}
               measurementGroup={selectedRunGroup}
               reviewStatus={reviewStatus}
               reviewQueuesHref={reviewQueuesHref}
@@ -1097,26 +1247,31 @@ export function EvalsPage() {
                 parentMeasurement
                   ? parentMeasurement.arms
                       .filter((a) => !a.descriptiveSuppressed)
-                      .map((a) => ({
-                        runId: a.row.run_id,
-                        row: a.row,
-                        label: formatPlainArmName({
-                          model: a.row.model,
-                          variant: a.row.variant,
-                          cardArm: a.row.card_arm,
-                          modelDisplayByService,
-                          knownSkills,
+                      .map((a) => {
+                        const armCfg = configByRunId.get(a.row.run_id);
+                        return {
+                          runId: a.row.run_id,
+                          row: a.row,
+                          label: formatPlainArmName({
+                            model: a.row.model,
+                            variant: a.row.variant,
+                            cardArm: a.row.card_arm,
+                            modelDisplayByService,
+                            knownSkills,
+                            isReference: a.isReference,
+                          }),
+                          configVersionName: armCfg?.config_version_name ?? null,
+                          configFingerprint: armCfg?.config_fingerprint ?? null,
                           isReference: a.isReference,
-                        }),
-                        isReference: a.isReference,
-                        metrics: metricsByRun.get(a.row.run_id) ?? [],
-                        telemetry: latencyByRun.get(a.row.run_id) ?? null,
-                        taskRates: taskRatesByRun.get(a.row.run_id) ?? [],
-                        descriptiveSuppressed: a.descriptiveSuppressed,
-                        comparisonWithheld: a.isReference
-                          ? a.comparisonWithheld && a.verdict.rung !== 'no_baseline'
-                          : a.comparisonWithheld,
-                      }))
+                          metrics: metricsByRun.get(a.row.run_id) ?? [],
+                          telemetry: latencyByRun.get(a.row.run_id) ?? null,
+                          taskRates: taskRatesByRun.get(a.row.run_id) ?? [],
+                          descriptiveSuppressed: a.descriptiveSuppressed,
+                          comparisonWithheld: a.isReference
+                            ? a.comparisonWithheld && a.verdict.rung !== 'no_baseline'
+                            : a.comparisonWithheld,
+                        };
+                      })
                   : undefined
               }
               runTaskRates={taskRatesByRun.get(selectedRunRow.run_id) ?? []}
@@ -1124,6 +1279,10 @@ export function EvalsPage() {
               passingPendingIntegrityCount={passingPendingByRun.get(selectedRunRow.run_id) ?? null}
               asOf={gate.asOf}
               refreshing={gate.refreshing}
+              resultsAsOfMs={freshResultsAsOfByRun[selectedRunRow.run_id] ?? gate.lastSucceededAt ?? gate.cachedAt}
+              refreshingResults={Boolean(refreshingResultsByRun[selectedRunRow.run_id])}
+              refreshCooldownActive={Boolean(refreshCooldownByRun[selectedRunRow.run_id])}
+              onRefreshResults={() => void refreshRunGateResults(selectedRunRow.run_id)}
               promotable={
                 isPromotableRun(selectedRunRow.run_id, gateVerdict(selectedRunRow).rung, selectedRunRow.variant) &&
                 (!selectedRunGroup || selectedRunGroup.canApprove)
@@ -1246,8 +1405,32 @@ export function EvalsPage() {
         </Panel>
       )}
 
-      {/* ---- TAB 1: MEASUREMENTS ---- */}
-      {!selectedRunRow && activeSection === 'measurements' && (
+      {/* ---- COMPARE VIEW (Fable CompareView / CompareRefused, Head C) ---- */}
+      {!selectedRunRow && !isLegacySuitesLink && isCompareMode && compareModel && (
+        <CompareView
+          model={compareModel}
+          measurementsById={measurementsById}
+          configByRunId={configByRunId}
+          onBackToList={handleCloseCompare}
+          onCompareMatching={handleCompareMatching}
+          onOpenMeasurement={(runId) => {
+            const nextParams = new URLSearchParams(searchParams);
+            nextParams.delete('mode');
+            nextParams.set('run', runId);
+            setSelectedRunId(runId);
+            setSearchParams(nextParams, { replace: true });
+          }}
+          onCopyLink={handleCopyCompareLink}
+          linkCopied={compareLinkCopied}
+          onFilterByConfig={handleFilterByConfig}
+          reviewQueuesHref={reviewQueuesHref}
+          loading={compareTasksQuery.loading || measurementsListQuery.loading}
+          error={compareTasksQuery.error}
+        />
+      )}
+
+      {/* ---- EVALS LIST (Fable EvalsList board: All / Needs you / Pinned, 25/page, 5 filters, per-user pins) ---- */}
+      {!selectedRunRow && !isLegacySuitesLink && !isCompareMode && (
         <div className="min-w-0 space-y-5" data-testid="evals-section-measurements">
           {measurementGroups.length > 0 && (
             <div className="space-y-3" data-testid="evals-measurement-groups">
@@ -1262,81 +1445,47 @@ export function EvalsPage() {
             </div>
           )}
 
-          {latestStudy && (
-            <LatestStudyCard
-              study={latestStudy}
-              pendingReviewCount={reviewQueueSummary.created ? Number(reviewQueueSummary.row?.pending ?? 0) : 0}
-              reviewQueuesHref={reviewQueuesHref}
-              asOf={gate.asOf}
-              refreshing={gate.refreshing}
-              onOpenRun={openRunDetail}
-              onPromoteRun={openPromoteDrawer}
-              isPromotable={(r, rung) => isPromotableRun(r.run_id, rung, r.variant)}
-            />
-          )}
-
-          <DataState
-            data={gate.data}
-            loading={gate.loading}
-            warming={gate.warming}
-            error={gate.error}
-            empty={PAGE_PLAIN_COPY.evals.emptyState}
-          >
-            {(rows) => (
-              <AllMeasurementsList
-                studies={filteredStudies}
-                totalRunCount={rows.length}
-                filter={listFilter}
-                onFilterChange={setListFilter}
-                reviewQueuesHref={reviewQueuesHref}
-                resolveMlflowRunHref={(r) => {
-                  const p = evalMlflowRunPath(evalExperimentId, r.mlflow_run_id);
-                  return p ? workspaceLink(kit, p) : undefined;
-                }}
-                metricsByRun={metricsByRun}
-                asOf={gate.asOf}
-                refreshing={gate.refreshing}
-                onOpenRun={openRunDetail}
-                onOpenChecks={openRunChecks}
-                onPromoteRun={openPromoteDrawer}
-                isPromotable={(r, rung) => isPromotableRun(r.run_id, rung, r.variant)}
-              />
-            )}
-          </DataState>
-
-          <Integrity reviewQueuesHref={reviewQueuesHref} />
-
-          <details
-            id="build-value-suite"
-            data-testid="evals-value-suite-drawer"
-            open={typeof window !== 'undefined' && window.location?.hash === '#build-value-suite' ? true : undefined}
-            className="rounded-xl border border-border bg-card shadow-xs"
-          >
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-xs font-medium text-foreground hover:bg-muted/30 [&::-webkit-details-marker]:hidden">
-              <span className="inline-flex items-center gap-2 min-w-0">
-                <Compass className="size-4 shrink-0 text-primary" aria-hidden="true" />
-                <span>Build a value suite (6-step CLI runbook)</span>
-                <span className="hidden sm:inline font-normal text-muted-foreground">
-                  — plan N, draw a seeded random sample of sessions, review, export, and adopt
-                </span>
-              </span>
-              <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
-            </summary>
-            <div className="border-t border-border/60 p-3">
-              <ValueSuiteBuilderPanel />
-            </div>
-          </details>
-
-          <FailureClustersSection />
+          <EvalsListView
+            page={measurementsPage}
+            activeTab={activeTab}
+            onTabChange={handleTabChange}
+            pinnedIds={pinnedIds}
+            onTogglePin={handleTogglePin}
+            selectedCompareIds={selectedCompareIds}
+            onToggleSelectCompare={handleToggleSelectCompare}
+            onClearCompareSelection={handleClearCompareSelection}
+            onOpenCompare={handleOpenCompare}
+            onCopyCompareLink={handleCopyCompareLink}
+            compareLinkCopied={compareLinkCopied}
+            filters={filters}
+            filterOptions={filterOptions}
+            onFilterChange={handleFilterChange}
+            onClearFilters={handleClearFilters}
+            onPageChange={handlePageChange}
+            onOpenMeasurement={openRunDetail}
+            onNewMeasurement={() => setNewMeasurePickerOpen(true)}
+            onRejudge={(runId) => {
+              const target = mergedGateRows.find((r) => r.run_id === runId);
+              if (target) void startRejudge(target);
+            }}
+            reviewQueuesHref={reviewQueuesHref}
+            loading={measurementsListQuery.loading}
+            error={measurementsListQuery.error}
+            asOf={measurementsListQuery.asOf}
+            refreshing={measurementsListQuery.refreshing}
+            allTotalCount={unfilteredAllCount}
+            configByRunId={configByRunId}
+            onFilterByConfig={handleFilterByConfig}
+          />
         </div>
       )}
 
-      {/* ---- TAB 2: SUITES ---- */}
-      {!selectedRunRow && activeSection === 'suites' && (
+      {/* ---- Legacy `/evals?section=suites` standalone bridge (when mounted outside EvalsHub) ---- */}
+      {!selectedRunRow && isLegacySuitesLink && (
         <div className="min-w-0 space-y-5" data-testid="evals-section-suites">
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-xs">
             <div className="space-y-0.5 min-w-0">
-              <div className="font-semibold text-foreground">Create benchmarks from developer sessions</div>
+              <div className="font-semibold text-foreground">Suites now live under Benchmarks</div>
               <div className="text-muted-foreground">
                 Pick workspace sessions or upload examples, generate tasks with 3-point proof, and adopt into a suite.
               </div>
@@ -1349,13 +1498,6 @@ export function EvalsPage() {
             </Link>
           </div>
           <BenchmarkTaskUploadPanel quarantinedTasks={taskQuarantine.data ?? []} />
-        </div>
-      )}
-
-      {/* ---- TAB 3: RUNS ---- */}
-      {!selectedRunRow && activeSection === 'runs' && (
-        <div className="min-w-0 space-y-5" data-testid="evals-section-runs">
-          <JobRuns />
         </div>
       )}
 

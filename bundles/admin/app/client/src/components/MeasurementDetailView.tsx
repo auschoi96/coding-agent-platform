@@ -52,6 +52,7 @@ import {
   type Tone,
 } from '@/lib/format';
 import { resolveIncompleteReason } from '@/lib/verdict-reasons';
+import { ConfigPopover } from '@/components/ConfigPopover';
 import { parseCostBasis } from '@/lib/cost-basis';
 import type { GateMetricCiRow } from '@/lib/metric-cis';
 import {
@@ -108,6 +109,8 @@ import {
   type PilotTaskRateSqlRow,
 } from '../../../shared/pilot-shakedown';
 import { parseDatabricksEvalRunId } from '../../../shared/action-types';
+import type { ConfigVersionRow } from '../../../shared/evals-config-version';
+import { formatResultsAsOfHHMM } from '@/lib/rejudge-freshness';
 
 export interface RejudgeUiState {
   phase: 'submitting' | 'running' | 'refreshing' | 'succeeded' | 'error';
@@ -116,6 +119,8 @@ export interface RejudgeUiState {
   runPageUrl?: string | null;
   statusLabel?: string;
   newVerdictLabel?: string | null;
+  freshFetchFailed?: boolean;
+  fetchedAt?: string | null;
   error?: string | null;
   nextAction?: string | null;
 }
@@ -185,10 +190,16 @@ export interface MeasurementDetailArmEntry {
   taskRates?: readonly RunTaskRateRow[];
   descriptiveSuppressed?: boolean;
   comparisonWithheld?: boolean;
+  configVersionName?: string | null;
+  configFingerprint?: string | null;
 }
 
 export interface MeasurementDetailViewProps {
   row: MeasurementDetailRow;
+  configVersionName?: string | null;
+  referenceConfigVersionName?: string | null;
+  configByRunId?: ReadonlyMap<string, ConfigVersionRow>;
+  onFilterByConfig?: (config: ConfigVersionRow) => void;
   measurementGroup?: MeasurementGroupSummary | null;
   reviewStatus?: ReviewSummaryResponse | null;
   reviewQueuesHref?: string | null;
@@ -221,6 +232,10 @@ export interface MeasurementDetailViewProps {
   passingPendingIntegrityCount?: number | null;
   asOf?: string | null;
   refreshing?: boolean;
+  resultsAsOfMs?: number | null;
+  refreshingResults?: boolean;
+  refreshCooldownActive?: boolean;
+  onRefreshResults?: () => void;
   promotable: boolean;
   canMeasureAgain: boolean;
   rejudgeState?: RejudgeUiState | null;
@@ -485,6 +500,10 @@ function MeasurementIntervalFigure({
  */
 export function MeasurementDetailView({
   row,
+  configVersionName = null,
+  referenceConfigVersionName = null,
+  configByRunId,
+  onFilterByConfig,
   measurementGroup = null,
   reviewStatus = null,
   reviewQueuesHref = null,
@@ -509,6 +528,10 @@ export function MeasurementDetailView({
   referenceTaskRates = [],
   passingPendingIntegrityCount = null,
   asOf = null,
+  resultsAsOfMs = null,
+  refreshingResults = false,
+  refreshCooldownActive = false,
+  onRefreshResults,
   promotable,
   canMeasureAgain,
   rejudgeState = null,
@@ -812,6 +835,8 @@ export function MeasurementDetailView({
           runId: a.runId,
           label: armLabel,
           isReference: a.isReference,
+          configVersionName: a.configVersionName ?? null,
+          configFingerprint: a.configFingerprint ?? null,
           verdict: armRow?.verdict ?? null,
           card_verdict: armRow?.card_verdict ?? null,
           card_better: armRow?.card_better ?? null,
@@ -844,6 +869,7 @@ export function MeasurementDetailView({
         runId: referenceRow.run_id,
         label: refArmLabel,
         isReference: true,
+        configVersionName: referenceConfigVersionName,
         verdict: referenceRow.verdict,
         card_verdict: referenceRow.card_verdict,
         card_better: referenceRow.card_better,
@@ -873,6 +899,7 @@ export function MeasurementDetailView({
       runId: row.run_id,
       label: candArmLabel,
       isReference: !hasTwoArms && v.rung === 'no_baseline',
+      configVersionName,
       verdict: row.verdict,
       card_verdict: row.card_verdict,
       card_better: row.card_better,
@@ -1077,7 +1104,77 @@ export function MeasurementDetailView({
               Run <span className="font-mono text-foreground">{row.run_id}</span>
             </span>
             {row.gated_at && <span title={utc(row.gated_at)}>Gated {ago(row.gated_at)}</span>}
+            {(() => {
+              const resultsAsOfLabel = formatResultsAsOfHHMM(resultsAsOfMs);
+              if (!resultsAsOfLabel && !onRefreshResults) return null;
+              return (
+                <span className="inline-flex items-center gap-1.5">
+                  {resultsAsOfLabel && resultsAsOfMs && (
+                    <span data-testid="measurement-results-as-of" title={utc(new Date(resultsAsOfMs).toISOString())}>
+                      {resultsAsOfLabel}
+                    </span>
+                  )}
+                  {onRefreshResults && (
+                    <button
+                      type="button"
+                      data-testid="measurement-results-refresh"
+                      disabled={refreshingResults || refreshCooldownActive}
+                      title={
+                        refreshCooldownActive
+                          ? 'Refreshed just now — wait a few seconds before refreshing again'
+                          : 'Fetch latest gate results without waiting for cache'
+                      }
+                      onClick={onRefreshResults}
+                      className="inline-flex items-center gap-1 rounded border border-border bg-card px-1.5 py-0.5 text-[11px] font-medium text-foreground hover:bg-muted/60 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`size-3 ${refreshingResults ? 'animate-spin' : ''}`} aria-hidden="true" />
+                      {refreshingResults ? 'Refreshing…' : 'Refresh'}
+                    </button>
+                  )}
+                </span>
+              );
+            })()}
           </div>
+          {(configVersionName || referenceConfigVersionName) && (
+            <div
+              data-testid="measurement-detail-config-version"
+              className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"
+            >
+              {configVersionName && (
+                <span>
+                  Setup:{' '}
+                  <span className="font-medium text-foreground">
+                    {configByRunId?.get(row.run_id) ? (
+                      <ConfigPopover
+                        config={configByRunId.get(row.run_id)!}
+                        baselineConfig={referenceRow ? (configByRunId.get(referenceRow.run_id) ?? null) : null}
+                        label={configVersionName}
+                        onFilterByConfig={onFilterByConfig}
+                      />
+                    ) : (
+                      escapeInvisibleChars(configVersionName)
+                    )}
+                  </span>
+                </span>
+              )}
+              {referenceConfigVersionName && referenceConfigVersionName !== configVersionName && (
+                <span>
+                  against{' '}
+                  <span className="font-medium text-foreground">
+                    {referenceRow && configByRunId?.get(referenceRow.run_id) ? (
+                      <ConfigPopover
+                        config={configByRunId.get(referenceRow.run_id)!}
+                        label={referenceConfigVersionName}
+                        onFilterByConfig={onFilterByConfig}
+                      />
+                    ) : (
+                      escapeInvisibleChars(referenceConfigVersionName)
+                    )}
+                  </span>
+                </span>
+              )}
+            </div>
+          )}
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           {onSelectStudyRun && studyRunOptions.length >= 2 && (
@@ -1158,7 +1255,9 @@ export function MeasurementDetailView({
           )}
           {rejudgeState.phase === 'succeeded' && (
             <p className="font-medium" data-testid="measurement-detail-rejudge-verdict">
-              Re-judged: new verdict is {rejudgeState.newVerdictLabel ?? v.label}.
+              {rejudgeState.freshFetchFailed
+                ? 'Re-judge finished — updates in about 5 min.'
+                : `Re-judged: new verdict is ${rejudgeState.newVerdictLabel ?? v.label}.`}
             </p>
           )}
           {rejudgeState.phase === 'error' && (
@@ -1303,6 +1402,8 @@ export function MeasurementDetailView({
                 referenceLabel={refArmLabel}
                 onSelectArm={onSelectArm}
                 onOpenIntegrityPanel={openIntegrityPanel}
+                configByRunId={configByRunId}
+                onFilterByConfig={onFilterByConfig}
               />
             ) : suppressedEffectText !== null ? (
               <div

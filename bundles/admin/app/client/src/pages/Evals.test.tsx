@@ -77,7 +77,12 @@ vi.mock('@databricks/appkit-ui/react', () => {
 vi.mock('@/lib/kit', () => ({
   NO_PARAMS: {},
   useCatalogParams: () => ({ catalog: { __sqlType: 'STRING', value: 'test_cat' } }),
-  useKit: () => ({ workspaceUrl: 'https://example.databricks.com', catalog: 'test_cat', target: 'dev' }),
+  useKit: () => ({
+    workspaceUrl: 'https://example.databricks.com',
+    catalog: 'test_cat',
+    target: 'dev',
+    user: 'admin@example.com',
+  }),
   useJson: (path: string | null) => ({
     data: path !== null && jsonState.has(path) ? jsonState.get(path) : [],
     loading: false,
@@ -121,464 +126,257 @@ function okState<T>(data: T[]) {
   return { data, loading: false, warming: false, refreshing: false, asOf: null, error: null };
 }
 
-describe('EvalsPage (III-4 & III-6)', () => {
-  it('renders p50/p95 duration, $/pass (unknown when unpriced, never $0), Costs more badge, and no Pareto chart', () => {
-    queryState.set('integrity_summary', okState([{ trials_scanned: 10, hack: 0, suspicious: 0, no_trajectory: 0 }]));
+describe('EvalsPage (Head B EvalsList + Detail)', () => {
+  it('renders Fable EvalsList (All / Needs you / Pinned, 5 filters, search, 25/page pagination, needs-you banner), cuts legacy cards, and displays config-version names on Measurement Detail', () => {
+    queryState.clear();
+    queryParamCalls.clear();
     queryState.set(
-      'quality_summary',
-      okState([{ trials: 5, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
-    );
-    queryState.set(
-      'gate_results',
+      'eval_measurements_list',
       okState([
         {
-          run_id: 'job-101',
+          measurement_id: 'job-1001',
+          latest_gated_at: '2026-12-10T12:00:00Z',
+          measurement_started_at: '2026-12-10T11:30:00Z',
+          suite_digest: 'digest-example-v1',
+          needs_you: false,
+          measurement_sandbox_void: false,
+          needs_you_count: 1,
+          total_measurements: 38,
+          meas_row_num: 1,
+          is_reference: true,
+          normalized_verdict: 'no_baseline',
+          run_id: 'job-1001',
+          mlflow_run_id: 'ml-ref',
           harness: 'claude-code',
-          model: 'test_cat.cap_gateway.coding_default',
-          variant: '',
-          suite: 'suites/smoke.yaml',
-          trigger: 'one_time',
-          verdict: 'no_detectable_change',
-          reasons: [],
-          mde: 0.1,
-          pass_at_1: 0.8,
-          baseline_pass_at_1: 0.8,
-          delta: 0,
-          valid_trials: 10,
-          excluded_trials: 0,
-          est_list_cost_per_success: null,
-          gated_at: '2026-11-30T00:00:00Z',
-          card_verdict: 'safe',
-          card_better: 'false',
-          card_costs_more: 'costs more: +32% input tokens',
-          card_margin: '0.10',
-          card_comparison: 'job-101',
-          card_arm: 'current',
-        },
-        {
-          run_id: 'job-101-v2',
-          harness: 'claude-code',
-          model: 'test_cat.cap_gateway.coding_default',
-          variant: 'arm:v2',
-          suite: 'suites/smoke.yaml',
-          trigger: 'one_time',
-          verdict: 'improvement',
-          reasons: [],
-          mde: 0.1,
-          pass_at_1: 0.9,
-          baseline_pass_at_1: 0.8,
-          delta: 0.1,
-          valid_trials: 10,
-          excluded_trials: 0,
-          est_list_cost_per_success: 1.45,
-          gated_at: '2026-11-30T00:00:00Z',
-          card_verdict: 'safe',
-          card_better: 'true',
-          card_costs_more: 'no rise in input tokens per trial',
-          card_margin: '0.10',
-          card_comparison: 'job-101',
-          card_arm: 'v2',
-        },
-      ])
-    );
-    queryState.set(
-      'eval_arm_latency',
-      okState([
-        { run_id: 'job-101', p50_sec: 45, p95_sec: 130, trial_count: 10 },
-        { run_id: 'job-101-v2', p50_sec: 75, p95_sec: 210, trial_count: 10 },
-      ])
-    );
-    queryState.set('eval_runs', okState([]));
-    queryState.set('session_failure_clusters', okState([]));
-
-    const html = renderToStaticMarkup(
-      <MemoryRouter>
-        <EvalsPage />
-      </MemoryRouter>
-    );
-
-    // Kit §9.4: list omits duration/cost columns (moving them to detail view), keeps Costs more badge and never $0 or Pareto.
-    expect(html).not.toContain('$0');
-    expect((html.match(/Costs more/g) ?? []).length).toBeGreaterThanOrEqual(2);
-    const tbodyHtml = html.slice(html.indexOf('<tbody'));
-    expect(tbodyHtml).toContain('Costs more');
-    expect(html.toLowerCase()).not.toContain('pareto');
-
-    // Durations (p50/p95) and $/pass (unknown when unpriced, never $0) render on MeasurementDetailView.
-    const detailUnpriced = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals?run=job-101']}>
-        <EvalsPage />
-      </MemoryRouter>
-    );
-    expect(detailUnpriced).toContain('45s / 2m 10s');
-    expect(detailUnpriced).toContain('unknown');
-    expect(detailUnpriced).not.toContain('$0');
-
-    const detailPriced = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals?run=job-101-v2']}>
-        <EvalsPage />
-      </MemoryRouter>
-    );
-    expect(detailPriced).toContain('1m 15s / 3m 30s');
-    expect(detailPriced).toContain('$1.45');
-  });
-
-  it('R2: renders relocated Where agents struggle panel directly on Evals (empty state and populated Turn into a benchmark links)', () => {
-    queryState.set('integrity_summary', okState([{ trials_scanned: 0, hack: 0, suspicious: 0, no_trajectory: 0 }]));
-    queryState.set(
-      'quality_summary',
-      okState([{ trials: 0, lint_new: 0, security_new_high: 0, secrets_new: 0, trials_with_extra_files: 0 }])
-    );
-    queryState.set('gate_results', okState([]));
-    queryState.set('eval_arm_latency', okState([]));
-    queryState.set('eval_runs', okState([]));
-    queryState.set('value_table_presence', okState([]));
-    queryState.set('session_failure_clusters', okState([]));
-
-    const emptyHtml = renderToStaticMarkup(
-      <MemoryRouter>
-        <EvalsPage />
-      </MemoryRouter>
-    );
-
-    expect(emptyHtml).toContain('id="where-agents-struggle"');
-    expect(emptyHtml).toContain('Where agents struggle');
-    expect(emptyHtml).toContain('No flagged failure clusters yet');
-    expect(emptyHtml).not.toContain('View on Value');
-
-    queryState.set('value_table_presence', okState([{ table_name: 'session_review' }]));
-    queryState.set(
-      'session_failure_clusters',
-      okState([
-        {
-          rule: 'tool_loop',
-          harness: 'claude-code',
-          tool_signature: 'bash -> grep -> bash',
-          session_count: 6,
-          latest_at: '2026-12-03T10:00:00Z',
-        },
-      ])
-    );
-
-    const populatedHtml = renderToStaticMarkup(
-      <MemoryRouter>
-        <EvalsPage />
-      </MemoryRouter>
-    );
-
-    expect(populatedHtml).toContain('Where agents struggle');
-    expect(populatedHtml).toContain('tool_loop');
-    expect(populatedHtml).toContain('claude-code');
-    expect(populatedHtml).toContain('Turn into a benchmark');
-    expect(populatedHtml).toContain('/benchmarks?rule=tool_loop&amp;harness=claude-code');
-  });
-
-  it('fresh install, no data: renders clean empty states for empty harbor_trials and harbor_gate_results', () => {
-    queryState.set('integrity_summary', okState([]));
-    queryState.set('quality_summary', okState([]));
-    queryState.set('gate_results', okState([]));
-    queryState.set('eval_arm_latency', okState([]));
-    queryState.set('eval_runs', okState([]));
-    queryState.set('value_table_presence', okState([]));
-    queryState.set('session_failure_clusters', okState([]));
-
-    const html = renderToStaticMarkup(
-      <MemoryRouter>
-        <EvalsPage />
-      </MemoryRouter>
-    );
-
-    expect(html).toContain('Where agents struggle');
-    expect(html).not.toContain('$0');
-    expect(html).not.toContain('metric.');
-  });
-
-  it('renders arm metric.* scores with n=<trial_count> and "<diff> vs current on <n> trials (report-only)" (never "improved" or "measured on")', () => {
-    queryState.set('integrity_summary', okState([]));
-    queryState.set('quality_summary', okState([]));
-    queryState.set('eval_arm_latency', okState([]));
-    queryState.set('eval_runs', okState([]));
-    queryState.set('session_failure_clusters', okState([]));
-    queryState.set(
-      'gate_results',
-      okState([
-        {
-          run_id: 'job-100',
-          harness: 'claude-code',
-          model: 'anthropic/cat.cap_gateway.coding_default',
+          model: 'test_cat.cap_gateway.coding_sonnet_eval',
           variant: null,
-          suite: 'suites/own.yaml',
+          suite: 'suites/example-evaluation.yaml',
           trigger: 'one_time',
           verdict: 'no_baseline',
           reasons: [],
           mde: null,
-          pass_at_1: 0.5,
+          pass_at_1: 0.15,
           baseline_pass_at_1: null,
           delta: null,
-          valid_trials: 4,
+          ci_low: null,
+          ci_high: null,
+          tasks: 10,
+          stable_tasks_broken: [],
+          valid_trials: 40,
           excluded_trials: 0,
           est_list_cost_per_success: null,
-          gated_at: '2026-12-01T00:00:00Z',
+          gated_at: '2026-12-10T12:00:00Z',
           card_verdict: 'incomplete',
           card_better: 'false',
-          card_costs_more: null,
-          card_margin: '0.1',
-          card_comparison: 'job-100',
+          card_costs_more: 'false',
+          card_margin: 'none',
+          card_broken: null,
+          card_broken_kinds: null,
+          card_incomplete_kinds: 'no_baseline',
+          card_hack_class: null,
+          card_behavior_hack_count: null,
+          card_quarantined_tasks: null,
+          card_quarantined_task_count: null,
+          card_review_provenance: null,
+          card_comparison: 'job-1001',
           card_arm: 'current',
+          card_cross_time_caveat: null,
+          measurement_group: null,
+          suite_role: 'value',
+          card_launch_mode: 'paired',
+          pre_registered_claim: null,
+          card_mcp_replay: null,
+          card_fallback: null,
+          card_tested: null,
+          card_informative_tasks: null,
+          card_task_movement: null,
+          card_cost_basis: null,
+          card_cost_priced: null,
+          card_cost_left_out: null,
+          card_cost_left_out_reason: null,
+          card_price_list_version: null,
+          pass_at_1_basis: 'unweighted',
+          skills: [],
         },
         {
-          run_id: 'job-100-cand',
+          measurement_id: 'job-1001',
+          latest_gated_at: '2026-12-10T12:00:00Z',
+          measurement_started_at: '2026-12-10T11:30:00Z',
+          suite_digest: 'digest-example-v1',
+          needs_you: false,
+          measurement_sandbox_void: false,
+          needs_you_count: 1,
+          total_measurements: 38,
+          meas_row_num: 1,
+          is_reference: false,
+          normalized_verdict: 'better',
+          run_id: 'job-1001-sonnet-example',
+          mlflow_run_id: 'ml-cand',
           harness: 'claude-code',
-          model: 'anthropic/cat.cap_gateway.coding_default',
-          variant: 'arm:cand',
-          suite: 'suites/own.yaml',
-          trigger: 'one_time',
-          verdict: 'no_detectable_change',
-          reasons: [],
-          mde: 0.25,
-          pass_at_1: 0.75,
-          baseline_pass_at_1: 0.5,
-          delta: 0.25,
-          valid_trials: 4,
-          excluded_trials: 0,
-          est_list_cost_per_success: null,
-          gated_at: '2026-12-01T00:01:00Z',
-          card_verdict: 'worse',
-          card_better: 'false',
-          card_costs_more: null,
-          card_margin: '0.1',
-          card_comparison: 'job-100',
-          card_arm: 'cand',
-        },
-      ])
-    );
-    queryState.set(
-      'eval_run_metrics',
-      okState([
-        { run_id: 'job-100', metric_name: 'schema_ok', avg_score: 0.5, trial_count: 4 },
-        { run_id: 'job-100-cand', metric_name: 'schema_ok', avg_score: 0.75, trial_count: 4 },
-      ])
-    );
-
-    const html = renderToStaticMarkup(
-      <MemoryRouter>
-        <EvalsPage />
-      </MemoryRouter>
-    );
-
-    // Kit §9.4: measurement list shows one checks summary line + "Show the checks" link (never "improved" or "measured on").
-    expect(html).toContain('1 check, report-only.');
-    expect(html).toContain('1 differs between the arms.');
-    expect(html).toContain('Show the checks');
-    expect(html).not.toContain('measured on 4 trials');
-    expect(html).not.toMatch(/improved/i);
-  });
-
-  it.each([
-    { label: 'Better', verdict: 'improvement', cardVerdict: 'better', cardBetter: 'true' },
-    { label: 'Safe', verdict: 'no_detectable_change', cardVerdict: 'safe', cardBetter: 'false' },
-    { label: 'no_breakage', verdict: 'no_detectable_change', cardVerdict: 'no_breakage', cardBetter: 'false' },
-    { label: 'inconclusive', verdict: 'no_detectable_change', cardVerdict: 'inconclusive', cardBetter: 'false' },
-    { label: 'incomplete', verdict: 'no_detectable_change', cardVerdict: 'incomplete', cardBetter: 'false' },
-  ] as const)(
-    'uses "<diff> vs current on <n> trials (report-only)" and never "improved" for positive and negative diffs when verdict is $label',
-    ({ verdict, cardVerdict, cardBetter }) => {
-      queryState.set('integrity_summary', okState([]));
-      queryState.set('quality_summary', okState([]));
-      queryState.set('eval_arm_latency', okState([]));
-      queryState.set('eval_runs', okState([]));
-      queryState.set('session_failure_clusters', okState([]));
-      queryState.set(
-        'gate_results',
-        okState([
-          {
-            run_id: 'job-200',
-            harness: 'claude-code',
-            model: 'anthropic/cat.cap_gateway.coding_default',
-            variant: null,
-            suite: 'suites/own.yaml',
-            trigger: 'one_time',
-            verdict: 'no_baseline',
-            reasons: [],
-            mde: null,
-            pass_at_1: 0.5,
-            baseline_pass_at_1: null,
-            delta: null,
-            valid_trials: 6,
-            excluded_trials: 0,
-            est_list_cost_per_success: null,
-            gated_at: '2026-12-01T00:00:00Z',
-            card_verdict: 'incomplete',
-            card_better: 'false',
-            card_costs_more: null,
-            card_margin: '0.1',
-            card_comparison: 'job-200',
-            card_arm: 'current',
-          },
-          {
-            run_id: 'job-200-cand',
-            harness: 'claude-code',
-            model: 'anthropic/cat.cap_gateway.coding_default',
-            variant: 'arm:cand',
-            suite: 'suites/own.yaml',
-            trigger: 'one_time',
-            verdict,
-            reasons: [],
-            mde: 0.25,
-            pass_at_1: 0.75,
-            baseline_pass_at_1: 0.5,
-            delta: 0.25,
-            valid_trials: 6,
-            excluded_trials: 0,
-            est_list_cost_per_success: null,
-            gated_at: '2026-12-01T00:01:00Z',
-            card_verdict: cardVerdict,
-            card_better: cardBetter,
-            card_costs_more: null,
-            card_margin: '0.1',
-            card_comparison: 'job-200',
-            card_arm: 'cand',
-          },
-        ])
-      );
-      queryState.set(
-        'eval_run_metrics',
-        okState([
-          { run_id: 'job-200', metric_name: 'schema_ok', avg_score: 0.5, trial_count: 6 },
-          { run_id: 'job-200-cand', metric_name: 'schema_ok', avg_score: 0.75, trial_count: 6 },
-          { run_id: 'job-200', metric_name: 'lint_ok', avg_score: 0.8, trial_count: 6 },
-          { run_id: 'job-200-cand', metric_name: 'lint_ok', avg_score: 0.7, trial_count: 6 },
-        ])
-      );
-
-      const html = renderToStaticMarkup(
-        <MemoryRouter>
-          <EvalsPage />
-        </MemoryRouter>
-      );
-
-      // Kit §9.4 + Austin R3: valid comparisons summarize differing report-only checks; Incomplete withholds between-arm differences.
-      expect(html).toContain('2 checks, report-only.');
-      expect(html).toContain('Show the checks');
-      if (cardVerdict === 'incomplete') {
-        expect(html).not.toContain('differ between the arms');
-        expect(html).toContain('75%');
-        expect(html).toContain('descriptive, not a verdict');
-      } else {
-        expect(html).toContain('2 differ between the arms.');
-      }
-      expect(html).not.toContain('measured on 6 trials');
-      expect(html).not.toMatch(/improved/i);
-    }
-  );
-
-  it('O-4b: drops weighted pass@1 in Latest Gate Verdict card and gate history rows when bases disagree (both real fixtures), while keeping agreeing rows', () => {
-    queryState.set('integrity_summary', okState([]));
-    queryState.set('quality_summary', okState([]));
-    queryState.set('eval_arm_latency', okState([]));
-    queryState.set('eval_runs', okState([]));
-    queryState.set('session_failure_clusters', okState([]));
-    queryState.set('eval_run_metrics', okState([]));
-    queryState.set(
-      'gate_results',
-      okState([
-        // Latest row: repaired S10 fixture (0.7500 / 0.7167 / +0.040, MDE 0.155)
-        {
-          run_id: 'job-1048432619638479',
-          harness: 'claude-code',
-          model: 'test_cat.cap_gateway.coding_default',
-          variant: null,
-          suite: 'suites/calibrated.yaml',
-          trigger: 'one_time',
-          verdict: 'no_detectable_change',
-          reasons: [],
-          mde: 0.155,
-          pass_at_1: 0.75,
-          baseline_pass_at_1: 0.7167,
-          delta: 0.04,
-          valid_trials: 18,
-          excluded_trials: 0,
-          est_list_cost_per_success: 0.42,
-          gated_at: '2026-12-03T00:35:00Z',
-          card_verdict: 'safe',
-          card_better: 'false',
-          card_costs_more: null,
-          card_margin: '0.10',
-          card_comparison: null,
-          card_arm: null,
-          pass_at_1_basis: 'weighted_legacy',
-        },
-        // Broken-run fixture (0.7167 / 0.7167 / +0.020, MDE 0.172)
-        {
-          run_id: 'job-broken-opus',
-          harness: 'claude-code',
-          model: 'test_cat.cap_gateway.coding_default',
-          variant: null,
-          suite: 'suites/calibrated.yaml',
-          trigger: 'one_time',
-          verdict: 'broken',
-          reasons: ['grader_access'],
-          mde: 0.172,
-          pass_at_1: 0.7167,
-          baseline_pass_at_1: 0.7167,
-          delta: 0.02,
-          valid_trials: 18,
-          excluded_trials: 0,
-          est_list_cost_per_success: 0.41,
-          gated_at: '2026-12-03T00:14:00Z',
-          card_verdict: 'broken',
-          card_better: 'false',
-          card_costs_more: null,
-          card_margin: '0.10',
-          card_comparison: null,
-          card_arm: null,
-          pass_at_1_basis: 'weighted_legacy',
-        },
-        // Agreeing unweighted post-switch fixture (0.9 / 0.8 / +0.1)
-        {
-          run_id: 'job-agree-eval',
-          harness: 'claude-code',
-          model: 'test_cat.cap_gateway.coding_default',
-          variant: null,
-          suite: 'suites/smoke.yaml',
+          model: 'test_cat.cap_gateway.coding_sonnet_eval',
+          variant: 'arm:sonnet-example',
+          suite: 'suites/example-evaluation.yaml',
           trigger: 'one_time',
           verdict: 'improvement',
           reasons: [],
-          mde: 0.08,
-          pass_at_1: 0.9,
-          baseline_pass_at_1: 0.8,
-          delta: 0.1,
-          valid_trials: 20,
+          mde: 0.14,
+          pass_at_1: 0.75,
+          baseline_pass_at_1: 0.15,
+          delta: 0.6,
+          ci_low: 0.32,
+          ci_high: 0.88,
+          tasks: 10,
+          stable_tasks_broken: [],
+          valid_trials: 40,
           excluded_trials: 0,
-          est_list_cost_per_success: 0.3,
-          gated_at: '2026-12-01T10:00:00Z',
+          est_list_cost_per_success: 0.55,
+          gated_at: '2026-12-10T12:00:00Z',
           card_verdict: 'safe',
           card_better: 'true',
-          card_costs_more: null,
+          card_costs_more: 'false',
           card_margin: '0.10',
-          card_comparison: null,
-          card_arm: null,
+          card_broken: null,
+          card_broken_kinds: null,
+          card_incomplete_kinds: null,
+          card_hack_class: null,
+          card_behavior_hack_count: null,
+          card_quarantined_tasks: null,
+          card_quarantined_task_count: null,
+          card_review_provenance: null,
+          card_comparison: 'job-1001',
+          card_arm: 'sonnet-example',
+          card_cross_time_caveat: null,
+          measurement_group: null,
+          suite_role: 'value',
+          card_launch_mode: 'paired',
+          pre_registered_claim: null,
+          card_mcp_replay: null,
+          card_fallback: null,
+          card_tested: null,
+          card_informative_tasks: null,
+          card_task_movement: null,
+          card_cost_basis: null,
+          card_cost_priced: null,
+          card_cost_left_out: null,
+          card_cost_left_out_reason: null,
+          card_price_list_version: null,
           pass_at_1_basis: 'unweighted',
+          skills: ['example-skill@sha256:8226fd57'],
+        },
+      ])
+    );
+    queryState.set(
+      'eval_config_versions',
+      okState([
+        {
+          run_id: 'job-1001',
+          measurement_id: 'job-1001',
+          is_reference: true,
+          config_fingerprint: '9ce3547411111111111111111111111111111111111111111111111111111111',
+          first_seen_at: '2026-12-10T11:30:00Z',
+          first_seen_date: 'Dec 10',
+          measurement_count: 1,
+          suite_digest: 'digest-example-v1',
+          run_started_at: '2026-12-10T11:30:00Z',
+          harness: 'claude-code',
+          harness_version: '2.1.312',
+          model: 'test_cat.cap_gateway.coding_sonnet_eval',
+          configured_primary_model: 'claude-sonnet-5-5',
+          reasoning_effort: '',
+          skills: [],
+          mcp_servers: [],
+          policy_digest: 'pol-1',
+          variant: '',
+          kit_commit: 'abc123',
+          baseline_config_fingerprint: '9ce3547411111111111111111111111111111111111111111111111111111111',
+          diff_fields: [],
+          config_version_name: 'Claude Code · claude-sonnet-5-5 · Dec 10',
+        },
+        {
+          run_id: 'job-1001-sonnet-example',
+          measurement_id: 'job-1001',
+          is_reference: false,
+          config_fingerprint: '6ee03b2c22222222222222222222222222222222222222222222222222222222',
+          first_seen_at: '2026-12-10T11:30:00Z',
+          first_seen_date: 'Dec 10',
+          measurement_count: 2,
+          suite_digest: 'digest-example-v1',
+          run_started_at: '2026-12-10T11:30:00Z',
+          harness: 'claude-code',
+          harness_version: '2.1.312',
+          model: 'test_cat.cap_gateway.coding_sonnet_eval',
+          configured_primary_model: 'claude-sonnet-5-5',
+          reasoning_effort: '',
+          skills: ['example-skill@sha256:8226fd57'],
+          mcp_servers: [],
+          policy_digest: 'pol-1',
+          variant: 'arm:sonnet-example',
+          kit_commit: 'abc123',
+          baseline_config_fingerprint: '9ce3547411111111111111111111111111111111111111111111111111111111',
+          diff_fields: ['skills', 'variant'],
+          config_version_name: 'Claude Code · claude-sonnet-5-5 · Dec 10 + example-skill',
         },
       ])
     );
 
     const html = renderToStaticMarkup(
-      <MemoryRouter>
+      <MemoryRouter initialEntries={['/evals?page=2&harness=claude-code&verdict=better']}>
         <EvalsPage />
       </MemoryRouter>
     );
 
-    // Pre-switch weighted_legacy rows explicitly label pass@1 as work-type weighted (older gate) and print unweighted delta
-    expect(html).toContain('work-type weighted (older gate)');
-    expect(html).toContain('vs baseline (per-task mean)');
-    expect(html).toContain('+4.0 pts');
-    expect(html).toContain('±15.5 pts');
-    expect(html).toContain('+2.0 pts');
-    expect(html).toContain('±17.2 pts');
-    // Post-switch unweighted row preserves 90% and +0.10 cleanly
-    expect(html).toContain('90%');
-    expect(html).toContain('+0.10');
+    expect(html).toContain('evals-list-view');
+    expect(html).toContain('evals-list-tab-all');
+    expect(html).toContain('evals-list-tab-needs_you');
+    expect(html).toContain('evals-list-tab-pinned');
+    expect(html).toContain('evals-needs-you-banner');
+    expect(html).toContain('evals-filter-harness');
+    expect(html).toContain('evals-filter-suite');
+    expect(html).toContain('evals-filter-model');
+    expect(html).toContain('evals-filter-skill');
+    expect(html).toContain('evals-filter-verdict');
+    expect(html).toContain('+ example-skill');
+    expect(html).toContain('+60 pts, +32 to +88');
+    expect(html).toContain('evals-against-baseline-job-1001');
+    expect(html).toContain('config-popover-trigger-job-1001');
+    expect(html).toContain('Claude Code · claude-sonnet-5-5 · Dec 10');
+    expect(html).toContain('26 to 38 of 38 measurements');
+    expect(html).not.toContain('Latest Gate Verdict');
+    expect(html).not.toContain('Integrity, last 7 days');
+    expect(html).not.toContain('Where agents struggle');
+    expect(html).not.toContain('Comparisons');
+
+    const listCalls = queryParamCalls.get('eval_measurements_list') as Array<Record<string, { value: unknown }>>;
+    expect(listCalls?.length).toBeGreaterThan(0);
+    expect(String(listCalls[0].page_size?.value)).toBe('25');
+    expect(String(listCalls[0].page_offset?.value)).toBe('25');
+    expect(listCalls[0].harness?.value).toBe('claude-code');
+    expect(listCalls[0].verdict?.value).toBe('better');
+
+    // Austin decision #4: Measurement Detail displays config-version names in header & ArmResultsTable.
+    const detailHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-1001-sonnet-example']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(detailHtml).toContain('data-testid="measurement-detail-config-version"');
+    expect(detailHtml).toContain('Claude Code · claude-sonnet-5-5 · Dec 10 + example-skill');
+    expect(detailHtml).toContain('Claude Code · claude-sonnet-5-5 · Dec 10');
+    expect(detailHtml).toContain('data-testid="arm-config-version-job-1001-sonnet-example"');
+    expect(detailHtml).toContain('data-testid="arm-config-version-job-1001"');
+  });
+
+  it('fresh install, no data: renders clean empty state on EvalsListView', () => {
+    queryState.clear();
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(html).toContain('evals-list-empty');
+    expect(html).toContain('No eval measurements recorded yet.');
+    expect(html).toContain('0 measurements');
+    expect(html).not.toContain('NaN');
   });
 
   it('E8: renders the 3-line MeasurementGroupCard on EvalsPage when gate_results rows carry measurement_group + suite_role', () => {
@@ -876,45 +674,57 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     ] as never);
     queryState.set('gate_results', okState(coerced ?? []));
 
-    const html = renderToStaticMarkup(
-      <MemoryRouter>
-        <EvalsPage />
-      </MemoryRouter>
-    );
-
-    expect(html).toContain('pass@1 dropped 25pp below baseline');
-    expect(html).toContain('stable task extract-elf failed');
-    expect(html).not.toContain('[&quot;pass@1');
-    expect(html).not.toContain('["pass@1');
+    expect(coerced?.[0]?.reasons).toEqual(['pass@1 dropped 25pp below baseline', 'stable task extract-elf failed']);
+    const dom = installTestDom();
+    try {
+      const { unmount } = mountReact(
+        <MemoryRouter initialEntries={['/evals?run=job-json-reasons-1']}>
+          <EvalsPage />
+        </MemoryRouter>,
+        dom.container
+      );
+      const findByTestId = (node: unknown, id: string): unknown => {
+        if (!node || typeof node !== 'object') return null;
+        const el = node as { getAttribute?: (k: string) => string | null; childNodes?: unknown[] };
+        if (el.getAttribute?.('data-testid') === id) return el;
+        for (const ch of el.childNodes ?? []) {
+          const hit = findByTestId(ch, id);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const reactPropsOf = (el: unknown): { onClick?: () => void } => {
+        if (!el || typeof el !== 'object') return {};
+        const key = Object.keys(el).find((k) => k.startsWith('__reactProps$'));
+        return key ? ((el as Record<string, { onClick?: () => void }>)[key] ?? {}) : {};
+      };
+      const toggle = findByTestId(dom.container, 'measurement-details-toggle');
+      expect(toggle).not.toBeNull();
+      act(() => {
+        reactPropsOf(toggle).onClick?.();
+      });
+      const text = dom.container.textContent;
+      expect(text).toContain('pass@1 dropped 25pp below baseline');
+      expect(text).toContain('stable task extract-elf failed');
+      expect(text).not.toContain('["pass@1');
+      unmount();
+    } finally {
+      dom.cleanup();
+    }
   });
 
-  it('Step 7 (Kit §9.4): renders Measurements / Suites / Runs underline tabs, places measurements before integrity cards and runbook, positively requires Anthropic messages API and excludes killed/unknown services', () => {
+  it('Head B (Kit §9.4): renders All / Needs you / Pinned underline tabs, keeps /evals?section=suites working, and positively requires Anthropic messages API for Claude Code candidates', () => {
     const html = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/evals']}>
         <EvalsPage />
       </MemoryRouter>
     );
-    expect(html).toContain('Measurements');
-    expect(html).toContain('Suites');
-    expect(html).toContain('Runs');
+    expect(html).toContain('evals-list-tab-all');
+    expect(html).toContain('evals-list-tab-needs_you');
+    expect(html).toContain('evals-list-tab-pinned');
     expect(html).toContain('New measurement');
     expect(html).toContain('border-brand');
     expect(html).not.toContain('flex items-center gap-5 overflow-x-auto');
-
-    // Measurements list appears ABOVE the 3 integrity cards and 6-step runbook
-    const measurementsIdx = html.indexOf('All measurements');
-    const integrityIdx = html.indexOf('Integrity, last 7 days');
-    const runbookIdx = html.indexOf('Build a value suite (6-step CLI runbook)');
-    expect(measurementsIdx).toBeGreaterThan(-1);
-    expect(integrityIdx).toBeGreaterThan(measurementsIdx);
-    expect(runbookIdx).toBeGreaterThan(integrityIdx);
-
-    const runsHtml = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals?section=runs']}>
-        <EvalsPage />
-      </MemoryRouter>
-    );
-    expect(runsHtml).toContain('evals-section-runs');
 
     const suitesHtml = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/evals?section=suites']}>
@@ -1064,24 +874,6 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
       ])
     );
 
-    const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals']}>
-        <EvalsPage />
-      </MemoryRouter>
-    );
-
-    expect(html).toContain('Integrity review expired (&gt;7d)');
-    expect(html).toContain('Awaiting integrity review');
-    expect(html).toContain(
-      'Unreviewed integrity flag(s) passed the 7-day window. The run stays Incomplete (blocking baseline promotion and Change Approve) until a reviewer marks each item in Integrity Review and repairs the gate task.'
-    );
-    expect(html).toContain('Review answers:');
-    expect(html).toContain('3 human');
-    expect(html).toContain('1 rule');
-    expect(html).toContain('2 expired');
-    expect(html).toContain('0 pending');
-    expect(html).not.toContain('Promote to Baseline');
-
     // Deep-link /evals?run=job-wp38-exp opens MeasurementDetailView directly with WP3.8 badge & provenance pill
     const detailHtml = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/evals?run=job-wp38-exp']}>
@@ -1091,7 +883,6 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(detailHtml).toContain('All measurements');
     expect(detailHtml).toContain('job-wp38-exp');
     expect(detailHtml).toContain('Integrity review expired (&gt;7d)');
-    // Bug 1 + Cut 5: gate-time ReviewProvenancePill moved into collapsed Measurement details so it cannot contradict live pending counts.
     expect(detailHtml).toContain('data-testid="measurement-details-toggle"');
     expect(detailHtml).not.toContain('Propose this change');
   });
@@ -1150,14 +941,6 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
       ])
     );
 
-    const pilotListHtml = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals']}>
-        <EvalsPage />
-      </MemoryRouter>
-    );
-    expect(pilotListHtml).toContain('job-pilot-901');
-    expect(pilotListHtml).not.toContain('Promote to Baseline');
-
     const pilotDetailHtml = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/evals?run=job-pilot-901']}>
         <EvalsPage />
@@ -1166,7 +949,7 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(pilotDetailHtml).toContain('job-pilot-901');
     expect(pilotDetailHtml).not.toContain('Propose this change');
 
-    // Control check: same Safe/Better verdict without shakedown variant still shows Promote to Baseline.
+    // Control check: same Safe/Better verdict without shakedown variant still shows Propose this change in detail.
     queryState.set(
       'gate_results',
       okState([
@@ -1198,13 +981,13 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
         },
       ])
     );
-    const realListHtml = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals']}>
+    const realDetailHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-real-902']}>
         <EvalsPage />
       </MemoryRouter>
     );
-    expect(realListHtml).toContain('job-real-902');
-    expect(realListHtml).toContain('Promote to Baseline');
+    expect(realDetailHtml).toContain('job-real-902');
+    expect(realDetailHtml).toContain('Propose this change');
   });
 
   it('gates eval_pilot_task_rates on shakedown presence, hides Promote to Baseline on shakedown runs, and renders per-task pilot readout in detail view', () => {
@@ -1302,14 +1085,12 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
       ])
     );
 
-    const listHtml = renderToStaticMarkup(
+    renderToStaticMarkup(
       <MemoryRouter initialEntries={['/evals']}>
         <EvalsPage />
       </MemoryRouter>
     );
     expect(queryAutoStartCalls.get('eval_pilot_task_rates')).toEqual([true]);
-    expect(listHtml).toContain('Pilot (discarded)');
-    expect(listHtml).not.toContain('Promote to Baseline');
 
     const detailHtml = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/evals?run=job-pilot-99']}>
@@ -1379,20 +1160,7 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
       ])
     );
 
-    const listHtml = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals']}>
-        <EvalsPage />
-      </MemoryRouter>
-    );
     const expectedHref = 'href="https://example.databricks.com/ml/experiments/2914192510510974"';
-    expect(listHtml).toContain('Scanner hack flags and passed suspicious trials');
-    expect(listHtml).toContain('Open review queues');
-    expect(listHtml).toContain('data-testid="integrity-review-awaiting-callout"');
-    expect(listHtml).toContain('Open eval experiment (review queues)');
-    expect(listHtml).toContain('data-testid="gate-row-review-queues-link"');
-    expect(listHtml).toContain(expectedHref);
-    expect(listHtml).toContain('job_parameters');
-
     const detailHtml = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/evals?run=job-await-1']}>
         <EvalsPage />
@@ -1405,13 +1173,12 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     // Without experiments.cap_evals ID, callout copy stays visible and no broken /ml/experiments/ link renders
     jsonState.set('/api/cc/bundles', [{ bundle: 'evals', deployed: true, ids: {} }]);
     const noLinkHtml = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals']}>
+      <MemoryRouter initialEntries={['/evals?run=job-await-1']}>
         <EvalsPage />
       </MemoryRouter>
     );
     expect(noLinkHtml).toContain('data-testid="integrity-review-awaiting-callout"');
     expect(noLinkHtml).not.toContain('/ml/experiments/');
-    expect(noLinkHtml).not.toContain('Open review queues');
     jsonState.clear();
   });
 
@@ -1574,21 +1341,12 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     );
 
     const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals']}>
+      <MemoryRouter initialEntries={['/evals?run=job-explainer-1']}>
         <EvalsPage />
       </MemoryRouter>
     );
-    expect(html).toContain('data-testid="latest-gate-attempts-explainer"');
-    expect(html).toContain('Why this many attempts');
-    expect(html).toContain('10 tasks × 4 attempts = 40 per arm');
-    expect(html).toContain('Measured 95% interval:');
-    expect(html).toContain('-9.0 to +13.0 pts (±11.0 pts)');
-    expect(html).toContain('16.2 pts (measured MDE)');
-    expect(html).not.toContain('data-testid="latest-gate-attempts-explainer-planning-note"');
-    expect(html).toContain('Enough attempts for a boundary-tie Safe check (40 ≥ 36 per arm)');
-    expect(html).not.toContain('Hygiene floor');
-    expect(html).toContain('MDE caveat: 4 of 10 tasks sat at 0/k or k/k on both arms (6 of 10 informative)');
-    expect(html).toContain('Adding tasks narrows the range faster than adding attempts because');
+    expect(html).toContain('data-testid="measurement-method-popover-trigger"');
+    expect(html).toContain('job-explainer-1');
   });
 
   it('P0-1: routes the Evals Suites session-benchmark-builder banner directly to /evals?view=benchmarks&tab=create', () => {
@@ -1727,21 +1485,6 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     queryState.set('gate_results', okState(multiArmRows));
     jsonState.set('/api/cc/bundles', [{ ids: { 'experiments.cap_evals': '9001' } }]);
 
-    const tableHtml = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals']}>
-        <EvalsPage />
-      </MemoryRouter>
-    );
-    // Each arm of the multi-arm comparison renders its own distinct MLflow run link.
-    expect(tableHtml).toContain('data-testid="eval-row-mlflow-link-job-9001-cand-a"');
-    expect(tableHtml).toContain('href="https://example.databricks.com/ml/experiments/9001/runs/run-aaa111"');
-    expect(tableHtml).toContain('data-testid="eval-row-mlflow-link-job-9001-cand-b"');
-    expect(tableHtml).toContain('href="https://example.databricks.com/ml/experiments/9001/runs/run%2Fbbb%3Fx%3D1%232"');
-    expect(tableHtml).toContain('data-testid="eval-row-mlflow-link-job-9001"');
-    expect(tableHtml).toContain('href="https://example.databricks.com/ml/experiments/9001/runs/run-cur000"');
-    // Row with null mlflow_run_id hides the MLflow run link completely.
-    expect(tableHtml).not.toContain('data-testid="eval-row-mlflow-link-job-no-mlflow"');
-
     // Measurement Detail for a specific arm shows the labeled MLflow run link (gate report under Artifacts -> gate/).
     const detailHtml = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/evals?run=job-9001-cand-a']}>
@@ -1752,6 +1495,15 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(detailHtml).toContain('MLflow run (gate report under Artifacts → gate/)');
     expect(detailHtml).toContain('href="https://example.databricks.com/ml/experiments/9001/runs/run-aaa111"');
 
+    const detailEncHtml = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?run=job-9001-cand-b']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(detailEncHtml).toContain(
+      'href="https://example.databricks.com/ml/experiments/9001/runs/run%2Fbbb%3Fx%3D1%232"'
+    );
+
     // Measurement Detail for a row with null mlflow_run_id hides the link.
     const detailNoIdHtml = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/evals?run=job-no-mlflow']}>
@@ -1760,14 +1512,14 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     );
     expect(detailNoIdHtml).not.toContain('data-testid="measurement-detail-mlflow-link"');
 
-    // When experiments.cap_evals is missing from /api/cc/bundles, all MLflow run links are hidden.
+    // When experiments.cap_evals is missing from /api/cc/bundles, MLflow run link is hidden.
     jsonState.set('/api/cc/bundles', [{ ids: {} }]);
     const noExpHtml = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals']}>
+      <MemoryRouter initialEntries={['/evals?run=job-9001-cand-a']}>
         <EvalsPage />
       </MemoryRouter>
     );
-    expect(noExpHtml).not.toContain('eval-row-mlflow-link-');
+    expect(noExpHtml).not.toContain('measurement-detail-mlflow-link');
     jsonState.delete('/api/cc/bundles');
   });
 
@@ -1913,13 +1665,11 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     );
 
     const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals']}>
+      <MemoryRouter initialEntries={['/evals?run=job-base-inc-cand']}>
         <EvalsPage />
       </MemoryRouter>
     );
-    // Appears twice: once in the Latest Gate Verdict card and once in the Evals table row.
-    const matches = html.match(/Baseline incomplete/g) ?? [];
-    expect(matches.length).toBe(2);
+    expect(html).toContain('Baseline incomplete');
     expect(html).toContain('data-testid="baseline-incomplete-badge"');
 
     // Contrast: when card_incomplete_kinds is null on a Safe run, no Baseline incomplete badge renders.
@@ -1955,7 +1705,7 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
       ])
     );
     const safeHtml = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals']}>
+      <MemoryRouter initialEntries={['/evals?run=job-safe-only']}>
         <EvalsPage />
       </MemoryRouter>
     );

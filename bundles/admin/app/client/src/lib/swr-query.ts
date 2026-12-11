@@ -58,6 +58,8 @@ export interface SwrAnalyticsQueryResult<T> extends UseAnalyticsQueryResult<T> {
   lastSucceededAt?: number | null;
   /** Re-executes the query against `/api/analytics/query/:queryKey` without unmounting; resolves true iff the response succeeded. */
   revalidate?: () => Promise<boolean>;
+  /** Patches displayed live rows and sessionStorage SWR cache directly (used by uncached Re-judge gate_results refresh). */
+  patchData?(updater: (prev: T | null) => T | null, fetchedAtMs?: number): void;
 }
 
 type ParsedAnalyticsResponse = { ok: true; data: unknown[] } | { ok: false; error: string; errorCode: string | null };
@@ -393,6 +395,36 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
 
   const revalData = activeReval?.data ?? null;
   const effectiveLiveData = revalData !== null ? revalData : liveData;
+
+  const patchData = useCallback(
+    (updater: (prev: TResult | null) => TResult | null, fetchedAtMs?: number) => {
+      if (authFailed) return;
+      const now = fetchedAtMs ?? Date.now();
+      setRevalState((prev) => {
+        const base = prev.scopeKey === scopeKey && prev.data !== null ? prev.data : liveData;
+        const nextRaw = updater(base);
+        if (nextRaw === null) return prev;
+        const next = coerceAnalyticsRows(queryKey, nextRaw) as TResult;
+        writeSwrCacheByHash({
+          catalog,
+          user,
+          queryKey,
+          paramsHash,
+          data: next,
+          now,
+        });
+        return {
+          scopeKey,
+          data: next,
+          error: null,
+          errorCode: null,
+          succeededAt: now,
+          inFlight: false,
+        };
+      });
+    },
+    [authFailed, catalog, liveData, paramsHash, queryKey, scopeKey, user]
+  );
   const effectiveError = revalData !== null ? (activeReval?.error ?? null) : (activeReval?.error ?? live.error);
   const effectiveErrorCode =
     revalData !== null ? (activeReval?.errorCode ?? null) : (activeReval?.errorCode ?? live.errorCode);
@@ -438,6 +470,7 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
     warming,
     lastSucceededAt,
     revalidate,
+    patchData,
   };
 }
 

@@ -114,9 +114,13 @@ export type InstalledHarnessDefaults = Partial<Record<EvalJobKey, string | null>
  */
 export function formatHarborModelParam(rawModel: string, jobKey: EvalJobKey = 'cap_harbor_regression'): string {
   const trimmed = rawModel.trim();
-  if (!trimmed || trimmed.includes('/')) return trimmed;
-  const provider = jobKey === 'cap_harbor_codex' ? 'openai' : 'anthropic';
-  return `${provider}/${trimmed}`;
+  if (!trimmed) return trimmed;
+  if (jobKey === 'cap_harbor_codex') {
+    const bare = trimmed.includes('/') ? trimmed.slice(trimmed.indexOf('/') + 1) : trimmed;
+    return `openai/${bare}`;
+  }
+  if (trimmed.includes('/')) return trimmed;
+  return `anthropic/${trimmed}`;
 }
 
 /**
@@ -937,7 +941,7 @@ export function buildMeasureProposeRequest(opts: {
       suite: groupSuites ? groupSuites[0].suite : opts.suite,
       ...(groupSuites ? { suites: groupSuites } : {}),
       ...(groupSuites && opts.preRegisteredClaim ? { pre_registered_claim: opts.preRegisteredClaim } : {}),
-      arms: opts.jobKey === 'cap_harbor_codex' ? [] : allArms,
+      arms: allArms,
       attempts: opts.attempts,
       n_concurrent: opts.nConcurrent,
       ...(formattedModel ? { model: formattedModel } : {}),
@@ -998,7 +1002,7 @@ export function buildMeasureCliCommand(opts: {
     ...(cleanVariant ? { variant: cleanVariant } : {}),
     attempts: String(opts.attempts),
     n_concurrent: String(opts.nConcurrent),
-    ...(opts.jobKey !== 'cap_harbor_codex' ? { arms: JSON.stringify(allArms) } : {}),
+    ...(allArms.length > 0 ? { arms: JSON.stringify(allArms) } : {}),
   };
 
   const renderOne = (jobParams: Record<string, string>): string => {

@@ -39,9 +39,10 @@ interface ParsedPythonArm {
 
 function parseArmsViaPython(
   armsJson: string,
-  base: { skills?: string[]; mcp_servers?: string[] } = {}
+  base: { model?: string; skills?: string[]; mcp_servers?: string[] } = {}
 ): ParsedPythonArm[] {
   const py = findPython();
+  const baseModel = base.model ?? `anthropic/${CATALOG}.cap_gateway.coding_default`;
   const baseSkills = JSON.stringify(base.skills ?? []);
   const baseMcps = JSON.stringify(base.mcp_servers ?? []);
   const script = `
@@ -51,9 +52,9 @@ VARIANT = re.compile(r"[a-z0-9][a-z0-9._:@/+-]{0,79}")
 parsed = arms.parse(
     sys.argv[1],
     run_id="job-12345",
-    model="anthropic/${CATALOG}.cap_gateway.coding_default",
-    skills=json.loads(sys.argv[2]),
-    mcp_servers=json.loads(sys.argv[3]),
+    model=sys.argv[2],
+    skills=json.loads(sys.argv[3]),
+    mcp_servers=json.loads(sys.argv[4]),
     variant="",
     n_concurrent=2,
     variant_pattern=VARIANT,
@@ -70,7 +71,7 @@ print(json.dumps([
     for a in parsed
 ]))
 `;
-  const out = execFileSync(py, ['-c', script, armsJson, baseSkills, baseMcps], {
+  const out = execFileSync(py, ['-c', script, armsJson, baseModel, baseSkills, baseMcps], {
     env: { ...process.env, PYTHONPATH: HARBOR_DIR },
     encoding: 'utf8',
   });
@@ -195,18 +196,93 @@ describe('O-2 cross-seam contract: MeasureCandidateModal -> validatePrepareReque
     });
   }
 
-  it('sends arms: [] for cap_harbor_codex so broker accepts Codex launches without arms error', () => {
+  it('Codex candidate arms seam: keeps openai/ prefix (MP7) through broker and real Python cap_harbor.arms.parse for skill and multi-part arms', () => {
+    const codexCurrentModel = `${CATALOG}.cap_gateway.coding_codex`;
+    const codexNextModel = `${CATALOG}.cap_gateway.coding_codex_next`;
+    const skillTarget: MeasureCandidateTarget = {
+      kind: 'skill',
+      name: 'example-skill',
+      candidateValue: `${CATALOG}.cap_skills_beta.example-skill-v2`,
+      livePricingModel: null,
+      currentLivePricingModel: null,
+      declaredTaskCount: 8,
+      declaredTasks: ['example-cli-init'],
+    };
+
     const reqBody = buildMeasureProposeRequest({
-      target: cases[0].target,
+      target: skillTarget,
       jobKey: 'cap_harbor_codex',
       suite: 'suites/calibrated.yaml',
-      attempts: 1,
+      attempts: 2,
       nConcurrent: 2,
+      currentModel: codexCurrentModel,
     });
+    expect(reqBody.params.model).toBe(`openai/${codexCurrentModel}`);
+    expect(reqBody.params.arms).toEqual([{ name: 'cand-example-skill', skills: 'skills/example-skill/v2' }]);
+
     const validated = validatePrepareRequest(reqBody, CATALOG);
-    expect(validated.params.arms).toEqual([]);
+    expect(validated.params.arms).toHaveLength(1);
     const jobParams = buildJobParameters(validated.params);
-    expect(jobParams.arms).toBeUndefined();
+    expect(typeof jobParams.arms).toBe('string');
+    const parsedBroker = parseArmsViaPython(jobParams.arms, {
+      model: jobParams.model,
+    });
+    expect(parsedBroker).toHaveLength(2);
+    expect(parsedBroker[0]).toMatchObject({
+      name: 'current',
+      model: `openai/${codexCurrentModel}`,
+      skills: [],
+    });
+    expect(parsedBroker[1]).toMatchObject({
+      name: 'cand-example-skill',
+      model: `openai/${codexCurrentModel}`,
+      skills: ['skills/example-skill/v2'],
+    });
+
+    // Multi-part Codex arm (candidate model + skill) keeps openai/ on both current and candidate.
+    const multiPartCodex = buildMultiPartArmSpec(
+      {
+        id: 'codex-combined',
+        name: 'codex-next-example',
+        model: codexNextModel,
+        skills: ['skills/example-skill/v2'],
+        mcpServers: [],
+      },
+      { model: codexCurrentModel, skills: [], mcpServers: [] },
+      'cap_harbor_codex'
+    );
+    expect(multiPartCodex.model).toBe(`openai/${codexNextModel}`);
+    const multiReq = buildMeasureProposeRequest({
+      target: skillTarget,
+      jobKey: 'cap_harbor_codex',
+      suite: 'suites/calibrated.yaml',
+      attempts: 2,
+      nConcurrent: 2,
+      currentModel: codexCurrentModel,
+      candidateArms: [multiPartCodex],
+    });
+    const multiValidated = validatePrepareRequest(multiReq, CATALOG);
+    const multiJobParams = buildJobParameters(multiValidated.params);
+    const parsedMulti = parseArmsViaPython(multiJobParams.arms, { model: multiJobParams.model });
+    expect(parsedMulti[0].model).toBe(`openai/${codexCurrentModel}`);
+    expect(parsedMulti[1]).toMatchObject({
+      name: 'codex-next-example',
+      model: `openai/${codexNextModel}`,
+      skills: ['skills/example-skill/v2'],
+    });
+
+    // 1-click CLI fallback emits identical arms JSON for Codex and parses identically through arms.parse.
+    const cli = buildMeasureCliCommand({
+      target: skillTarget,
+      jobKey: 'cap_harbor_codex',
+      selectedJobId: '54321',
+      suite: 'suites/calibrated.yaml',
+      attempts: 2,
+      nConcurrent: 2,
+      currentModel: codexCurrentModel,
+    });
+    const cliArmsJson = extractCliArmsJson(cli);
+    expect(parseArmsViaPython(cliArmsJson, { model: `openai/${codexCurrentModel}` })).toEqual(parsedBroker);
   });
 
   it('multi-part full-list replace seam: keeps Job current skills & MCP servers through broker and real Python cap_harbor.arms.parse', () => {

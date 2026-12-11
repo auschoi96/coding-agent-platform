@@ -1,0 +1,275 @@
+import type { ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('@databricks/appkit-ui/react', () => {
+  const passthrough = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
+    function MockUi({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) {
+      const testId = typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined;
+      if (tag === 'button')
+        return (
+          <button type="button" data-testid={testId} disabled={Boolean(rest.disabled)}>
+            {children}
+          </button>
+        );
+      if (tag === 'span') return <span data-testid={testId}>{children}</span>;
+      if (tag === 'table') return <table data-testid={testId}>{children}</table>;
+      if (tag === 'thead') return <thead data-testid={testId}>{children}</thead>;
+      if (tag === 'tbody') return <tbody data-testid={testId}>{children}</tbody>;
+      if (tag === 'tr') return <tr data-testid={testId}>{children}</tr>;
+      if (tag === 'th') return <th data-testid={testId}>{children}</th>;
+      if (tag === 'td') return <td data-testid={testId}>{children}</td>;
+      return <div data-testid={testId}>{children}</div>;
+    }
+    return MockUi;
+  };
+  return {
+    Badge: passthrough('span'),
+    Button: passthrough('button'),
+    Table: passthrough('table'),
+    TableBody: passthrough('tbody'),
+    TableCell: passthrough('td'),
+    TableHead: passthrough('th'),
+    TableHeader: passthrough('thead'),
+    TableRow: passthrough('tr'),
+  };
+});
+
+import { resolveEvalsHubView } from '@/lib/navigation';
+import {
+  buildMeasurementsPage,
+  readPinnedMeasurementIds,
+  togglePinnedMeasurementId,
+  type EvalMeasurementListRow,
+} from '../../../shared/evals-measurements';
+import { EvalsListView } from './EvalsListView';
+
+function makeRow(overrides: Partial<EvalMeasurementListRow> = {}): EvalMeasurementListRow {
+  return {
+    measurement_id: 'm-20261209-sonnet-skill',
+    latest_gated_at: '2026-12-09T12:00:00Z',
+    measurement_started_at: '2026-12-09T11:30:00Z',
+    suite_digest: 'digest-platform-v1',
+    needs_you: false,
+    measurement_sandbox_void: false,
+    needs_you_count: 2,
+    total_measurements: 38,
+    meas_row_num: 1,
+    is_reference: false,
+    normalized_verdict: 'better',
+    run_id: 'job-2001',
+    mlflow_run_id: 'ml-2001',
+    harness: 'claude-code',
+    model: 'test_cat.cap_models.sonnet',
+    variant: 'skill',
+    suite: 'evals/suites/platform-tasks',
+    trigger: 'manual',
+    verdict: 'improvement',
+    reasons: [],
+    mde: 0.12,
+    pass_at_1: 0.9,
+    baseline_pass_at_1: 0.3,
+    delta: 0.6,
+    ci_low: 0.32,
+    ci_high: 0.88,
+    tasks: 10,
+    stable_tasks_broken: [],
+    valid_trials: 40,
+    excluded_trials: 0,
+    est_list_cost_per_success: 0.52,
+    gated_at: '2026-12-09T12:00:00Z',
+    card_verdict: 'safe',
+    card_better: 'true',
+    card_costs_more: 'false',
+    card_margin: '0.05',
+    card_broken: null,
+    card_broken_kinds: null,
+    card_incomplete_kinds: null,
+    card_hack_class: null,
+    card_behavior_hack_count: null,
+    card_quarantined_tasks: null,
+    card_quarantined_task_count: null,
+    card_review_provenance: null,
+    card_comparison: 'm-20261209-sonnet-skill',
+    card_arm: 'skill',
+    card_cross_time_caveat: null,
+    measurement_group: null,
+    suite_role: 'value',
+    card_launch_mode: 'paired',
+    pre_registered_claim: null,
+    card_mcp_replay: null,
+    card_fallback: null,
+    card_tested: null,
+    card_informative_tasks: null,
+    card_task_movement: null,
+    card_cost_basis: null,
+    card_cost_priced: null,
+    card_cost_left_out: null,
+    card_cost_left_out_reason: null,
+    card_price_list_version: null,
+    pass_at_1_basis: 'unweighted',
+    skills: ['platform-skill@1.0'],
+    ...overrides,
+  };
+}
+
+function makeMemoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(k: string) {
+      return map.has(k) ? map.get(k)! : null;
+    },
+    key(i: number) {
+      return [...map.keys()][i] ?? null;
+    },
+    removeItem(k: string) {
+      map.delete(k);
+    },
+    setItem(k: string, v: string) {
+      map.set(k, String(v));
+    },
+  };
+}
+
+describe('EvalsListView (Head B)', () => {
+  it('renders Fable EvalsList structure: All / Needs you / Pinned tabs (no Comparisons tab), needs-you banner, 5 filters, Pinned/Latest dividers, and 25/page pagination', () => {
+    const rows: EvalMeasurementListRow[] = [
+      makeRow({
+        measurement_id: 'm-20261209-sonnet-skill',
+        meas_row_num: 1,
+        run_id: 'job-2001-ref',
+        is_reference: true,
+        card_arm: 'current',
+        card_verdict: 'no_baseline',
+        normalized_verdict: 'no_baseline',
+      }),
+      makeRow({
+        measurement_id: 'm-20261209-sonnet-skill',
+        meas_row_num: 1,
+        run_id: 'job-2001-cand',
+        is_reference: false,
+      }),
+      makeRow({
+        measurement_id: 'm-20261210-sol-skill',
+        meas_row_num: 2,
+        run_id: 'job-2002-cand',
+        harness: 'codex',
+        needs_you: true,
+        card_verdict: 'incomplete',
+        normalized_verdict: 'incomplete',
+        card_incomplete_kinds: 'awaiting_integrity_review',
+        card_quarantined_tasks: 'task-q@12345678',
+      }),
+    ];
+
+    const page = buildMeasurementsPage(rows, { page: 1, pageSize: 25 });
+    const html = renderToStaticMarkup(
+      <EvalsListView
+        page={page}
+        activeTab="all"
+        onTabChange={vi.fn()}
+        pinnedIds={['m-20261209-sonnet-skill']}
+        onTogglePin={vi.fn()}
+        selectedCompareIds={['m-20261209-sonnet-skill', 'm-20261210-sol-skill']}
+        onToggleSelectCompare={vi.fn()}
+        onClearCompareSelection={vi.fn()}
+        onCopyCompareLink={vi.fn()}
+        filters={{ search: '', harness: '', suite: '', model: '', skill: '', verdict: '' }}
+        filterOptions={{
+          harnesses: ['claude-code', 'codex'],
+          suites: ['evals/suites/platform-tasks'],
+          models: ['test_cat.cap_models.sonnet'],
+          skills: ['platform-skill'],
+        }}
+        onFilterChange={vi.fn()}
+        onClearFilters={vi.fn()}
+        onPageChange={vi.fn()}
+        onOpenMeasurement={vi.fn()}
+        onNewMeasurement={vi.fn()}
+        reviewQueuesHref="https://example.databricks.com/ml/experiments/1/review"
+      />
+    );
+
+    // Tabs: All, Needs you, Pinned — NO Comparisons tab (Austin decision #2).
+    expect(html).toContain('evals-list-tab-all');
+    expect(html).toContain('evals-list-tab-needs_you');
+    expect(html).toContain('evals-list-tab-pinned');
+    expect(html).not.toContain('Comparisons');
+
+    // Needs-you banner, 5 filters, search, selection bar, Pinned/Latest dividers, 1 to 25 of 38 pagination.
+    expect(html).toContain('evals-needs-you-banner');
+    expect(html).toContain('2 measurements need you.');
+    expect(html).toContain('evals-search-input');
+    expect(html).toContain('evals-filter-harness');
+    expect(html).toContain('evals-filter-suite');
+    expect(html).toContain('evals-filter-model');
+    expect(html).toContain('evals-filter-skill');
+    expect(html).toContain('evals-filter-verdict');
+    expect(html).toContain('evals-section-divider-pinned');
+    expect(html).toContain('evals-section-divider-latest');
+    expect(html).toContain('+60 pts, +32 to +88');
+    expect(html).toContain('1 task quarantined');
+    expect(html).toContain('1 to 25 of 38 measurements');
+    expect(html).toContain('All 2 ran on the same task set, so they can be compared.');
+  });
+
+  it('B_M2 guard (Owner fix c): reference arm reads "current" or "Reference" and NEVER reads "Incomplete"', () => {
+    const rows: EvalMeasurementListRow[] = [
+      makeRow({
+        measurement_id: 'm-ref-only',
+        meas_row_num: 1,
+        run_id: 'job-ref-only',
+        is_reference: true,
+        card_arm: 'current',
+        card_verdict: 'incomplete',
+        normalized_verdict: 'incomplete',
+        needs_you_count: 0,
+        total_measurements: 1,
+      }),
+    ];
+    const page = buildMeasurementsPage(rows, { page: 1, pageSize: 25 });
+    const html = renderToStaticMarkup(
+      <EvalsListView
+        page={page}
+        activeTab="all"
+        onTabChange={vi.fn()}
+        pinnedIds={[]}
+        onTogglePin={vi.fn()}
+        selectedCompareIds={[]}
+        onToggleSelectCompare={vi.fn()}
+        onClearCompareSelection={vi.fn()}
+        filters={{ search: '', harness: '', suite: '', model: '', skill: '', verdict: '' }}
+        filterOptions={{ harnesses: [], suites: [], models: [], skills: [] }}
+        onFilterChange={vi.fn()}
+        onClearFilters={vi.fn()}
+        onPageChange={vi.fn()}
+        onOpenMeasurement={vi.fn()}
+        onNewMeasurement={vi.fn()}
+      />
+    );
+
+    const refBlock = html.slice(html.indexOf('evals-reference-arm-m-ref-only'));
+    expect(refBlock).toContain('current');
+    expect(refBlock).not.toContain('Incomplete');
+  });
+
+  it('B_M1 guard: per-user pins never leak across users', () => {
+    const store = makeMemoryStorage();
+    togglePinnedMeasurementId('alice@databricks.com', 'm-secret-pin', store);
+    expect(readPinnedMeasurementIds('alice@databricks.com', store)).toEqual(['m-secret-pin']);
+    expect(readPinnedMeasurementIds('bob@databricks.com', store)).toEqual([]);
+  });
+
+  it('B_M3 guard (Owner fix b): /evals?section=suites resolves to Benchmarks hub view so old Suites links keep working', () => {
+    expect(resolveEvalsHubView(new URLSearchParams('section=suites'))).toBe('benchmarks');
+    expect(resolveEvalsHubView(new URLSearchParams('view=benchmarks&tab=suites'))).toBe('benchmarks');
+    expect(resolveEvalsHubView(new URLSearchParams(''))).toBe('evals');
+    expect(resolveEvalsHubView(new URLSearchParams('tab=needs_you'))).toBe('evals');
+  });
+});

@@ -536,7 +536,14 @@ describe('App Actions Broker (launch_eval_run)', () => {
       validLaunchBody({ arms: [{ name: 'BadName' }] }),
       validLaunchBody({ arms: [{ name: 'v2', variant: 'no-policy-tier' }] }),
       validLaunchBody({ arms: [{ name: 'v2', unknown_key: 'x' }] }),
-      validLaunchBody({ job_key: 'cap_harbor_codex', arms: [{ name: 'v2' }] }), // codex has no arms param
+      validLaunchBody({
+        job_key: 'cap_harbor_codex',
+        model: 'anthropic/test_cat.cap_gateway.coding_codex',
+      }), // MP7: Codex top-level model must use openai/
+      validLaunchBody({
+        job_key: 'cap_harbor_codex',
+        arms: [{ name: 'v2', model: 'anthropic/test_cat.cap_gateway.coding_codex' }],
+      }), // MP7: Codex candidate arm model must use openai/
       validLaunchBody({ reasoning_effort: 'medium' }), // regression has no reasoning_effort
       validLaunchBody({ attempts: 0 }),
       validLaunchBody({ attempts: 6 }),
@@ -601,7 +608,13 @@ describe('App Actions Broker (launch_eval_run)', () => {
     const codexParams = buildJobParameters({
       job_key: 'cap_harbor_codex',
       suite: 'suites/calibrated.yaml',
-      arms: [],
+      arms: [
+        {
+          name: 'codex-example',
+          model: 'openai/test_cat.cap_gateway.coding_codex_next',
+          skills: 'skills/example-skill/v2',
+        },
+      ],
       attempts: 3,
       n_concurrent: 2,
       model: 'openai/test_cat.cap_gateway.coding_codex',
@@ -610,10 +623,72 @@ describe('App Actions Broker (launch_eval_run)', () => {
       mcp_servers: 'test_cat.tools.sql',
       variant: 'model:codex',
     });
-    expect('arms' in codexParams).toBe(false);
+    expect(codexParams.arms).toBe(
+      '[{"name":"codex-example","model":"openai/test_cat.cap_gateway.coding_codex_next","skills":"skills/example-skill/v2"}]'
+    );
+    expect(codexParams.model).toBe('openai/test_cat.cap_gateway.coding_codex');
     for (const k of Object.keys(codexParams)) {
       expect(codexAllowed.has(k)).toBe(true);
     }
+
+    // Prepare + confirm endpoints accept multi-arm Codex launches with openai/ model prefix and candidate skills
+    const hCodex = startHarness({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '200', dailyUsdCapRaw: '500' }),
+      codingAgentConfigJson: JSON.stringify({
+        default_agent: 'CODING_AGENT_CODEX',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CODEX',
+            config: {
+              models: {
+                model_services: ['test_cat.cap_gateway.coding_codex', 'test_cat.cap_gateway.coding_codex_next'],
+              },
+              default_models: {
+                default_model: 'test_cat.cap_gateway.coding_codex',
+              },
+            },
+          },
+        ],
+      }),
+    });
+    const codexPrepare = await hCodex.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        job_key: 'cap_harbor_codex',
+        attempts: 1,
+        model: 'openai/test_cat.cap_gateway.coding_codex',
+        arms: [
+          {
+            name: 'codex-example',
+            skills: 'skills/example-skill/v2',
+          },
+          {
+            name: 'codex-next',
+            model: 'openai/test_cat.cap_gateway.coding_codex_next',
+            skills: 'skills/example-skill/v2',
+          },
+        ],
+      })
+    );
+    expect(codexPrepare.status).toBe(200);
+    const codexConfirm = await hCodex.request('POST', '/api/cc/actions/confirm', {
+      confirm_token: codexPrepare.body.confirm_token,
+    });
+    expect(codexConfirm.status).toBe(200);
+    const runNowCall = hCodex.calls.spApi.find((c) => c.path === '/api/2.2/jobs/run-now');
+    expect(runNowCall).toBeDefined();
+    const runNowPayload = runNowCall?.payload as { job_id: number; job_parameters: Record<string, string> };
+    expect(runNowPayload.job_id).toBe(22222);
+    expect(runNowPayload.job_parameters.model).toBe('openai/test_cat.cap_gateway.coding_codex');
+    expect(JSON.parse(runNowPayload.job_parameters.arms)).toEqual([
+      { name: 'codex-example', skills: 'skills/example-skill/v2' },
+      {
+        name: 'codex-next',
+        model: 'openai/test_cat.cap_gateway.coding_codex_next',
+        skills: 'skills/example-skill/v2',
+      },
+    ]);
   });
 
   it('SHOULD-FIX #4 (TOCTOU): global in-process confirm lock (409 across all jobs) and refuses post-started daily-cap or active-run races without calling run-now', async () => {
