@@ -311,3 +311,9 @@ export interface RejudgeStatusResponse {
   done: boolean;
   succeeded: boolean;
 }
+
+export interface FreshGateResultsResponse {
+  rows: Record<string, unknown>[];
+  fetched_at: string;
+  run_id: string;
+}

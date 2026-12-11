@@ -79,6 +79,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
 vi.mock('@databricks/appkit-ui/js', () => ({
   sql: {
     string: (v: string) => ({ __sqlType: 'STRING', value: v }),
+    number: (v: number) => ({ __sqlType: 'INT', value: String(v) }),
   },
 }));
 
@@ -305,89 +306,97 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
     jsonState.clear();
   });
 
-  it('EvalsPage suppresses pass@1, delta, per-task mean, and smallest detectable on Incomplete rows (-fast and -aa) in both Latest card and Recent runs table', () => {
+  it('EvalsPage suppresses pass@1, delta, per-task mean, and smallest detectable on Incomplete rows (-fast and -aa) in EvalsListView and MeasurementDetailView', () => {
+    const toListRow = (
+      r: Record<string, unknown> & {
+        run_id: string;
+        card_comparison?: string | null;
+        gated_at: string;
+        card_verdict: string | null;
+      },
+      rowNum: number,
+      isRef: boolean
+    ) => ({
+      ...r,
+      measurement_id: r.card_comparison ?? r.run_id,
+      latest_gated_at: r.gated_at,
+      measurement_started_at: r.gated_at,
+      suite_digest: 'digest-cal',
+      needs_you: !isRef && r.card_verdict === 'incomplete',
+      measurement_sandbox_void: false,
+      needs_you_count: 1,
+      total_measurements: 2,
+      meas_row_num: rowNum,
+      is_reference: isRef,
+      normalized_verdict: r.card_verdict === 'incomplete' ? 'incomplete' : 'safe',
+      skills: [],
+    });
+
     for (const latestRow of [INCOMPLETE_AA_ROW, INCOMPLETE_FAST_ROW]) {
       queryState.set('gate_results', okState([latestRow]));
+      queryState.set('eval_measurements_list', okState([toListRow(latestRow, 1, false)]));
       queryState.set('integrity_summary', okState([]));
       queryState.set('quality_summary', okState([]));
       queryState.set('eval_arm_latency', okState([]));
       queryState.set('eval_run_metrics', okState([]));
       queryState.set('partial_group_launches', okState([]));
 
-      const html = renderToStaticMarkup(
+      const listHtml = renderToStaticMarkup(
         <MemoryRouter initialEntries={['/evals']}>
           <EvalsPage />
         </MemoryRouter>
       );
-      const text = stripTags(html);
+      const listText = stripTags(listHtml);
 
-      // Must still show verdict, incomplete badge, review provenance, and reasons
-      expect(text).toContain('Incomplete');
-      expect(text).toContain('Awaiting integrity review');
-      expect(text).toContain('Review answers: 0 human, 0 rule, 0 expired, 1 pending');
+      expect(listText).toContain('Incomplete');
+      expect(listText).toContain('awaiting integrity review');
+      expect(listText).not.toContain('-0.03');
+      expect(listText).not.toContain('-4 pts');
+      expect(listText).not.toContain('-3 pts');
+      expect(listText).not.toContain('-4.0 pts');
+      expect(listText).not.toContain('-2.9 pts');
+      expect(listText).not.toContain('per-task mean');
+      expect(listText).not.toMatch(/smallest detectable/i);
+      expect(listText).not.toContain('±8.3 pts');
+      expect(listText).not.toContain('±64.9 pts');
+      expect(listText).not.toContain('$1.04');
+      expect(listText).not.toContain('$0.19');
 
-      // Austin R3 (08:59Z) + Kit §9.4: arm raw pass rate stays visible labelled "descriptive, not a verdict",
-      // while ALL comparison claims (delta, vs baseline/current, per-task mean, smallest detectable, and cost) stay withheld!
-      expect(text).toContain('descriptive, not a verdict');
-      expect(text).toContain('No estimate');
-      expect(text).not.toContain('-0.03');
-      expect(text).not.toContain('-4.0 pts');
-      expect(text).not.toContain('-2.9 pts');
-      expect(text).not.toContain('per-task mean');
-      expect(text).not.toMatch(/smallest detectable/i);
-      expect(text).not.toContain('±8.3 pts');
-      expect(text).not.toContain('±64.9 pts');
-      expect(text).not.toContain('$1.04');
-      expect(text).not.toContain('$0.19');
-      const latestCardStart = text.indexOf('Latest study');
-      const latestCardEnd = text.indexOf('All measurements');
-      const latestCardText = text.slice(latestCardStart, latestCardEnd);
-      expect(latestCardText).toContain('No estimate yet.');
-      expect(latestCardText).not.toContain('-4.0 pts');
-      expect(latestCardText).not.toContain('-2.9 pts');
+      const detailText = stripTags(
+        renderToStaticMarkup(
+          <MemoryRouter initialEntries={[`/evals?run=${latestRow.run_id}`]}>
+            <EvalsPage />
+          </MemoryRouter>
+        )
+      );
+      expect(detailText).toContain('Incomplete');
+      expect(detailText).toContain('Awaiting integrity review');
+      expect(detailText).not.toContain('-4.0 pts');
+      expect(detailText).not.toContain('-2.9 pts');
+      expect(detailText).not.toContain('$1.04');
+      expect(detailText).not.toContain('$0.19');
     }
 
-    // Grouped comparison list: Incomplete candidate arms show descriptive pass rates with "No estimate" (never delta/CI),
-    // while Safe/Inconclusive rows keep their pass rates and comparisons.
     queryState.set(
-      'gate_results',
-      okState([INCOMPLETE_AA_ROW, NORMAL_INCONCLUSIVE_ROW, INCOMPLETE_FAST_ROW, NORMAL_SAFE_ROW])
+      'eval_measurements_list',
+      okState([
+        toListRow(INCOMPLETE_AA_ROW, 1, false),
+        toListRow(NORMAL_INCONCLUSIVE_ROW, 1, true),
+        toListRow(INCOMPLETE_FAST_ROW, 2, false),
+        toListRow(NORMAL_SAFE_ROW, 2, true),
+      ])
     );
     const groupedHtml = renderToStaticMarkup(
       <MemoryRouter initialEntries={['/evals']}>
         <EvalsPage />
       </MemoryRouter>
     );
-    const rows = Array.from(groupedHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g))
-      .map((m) => Array.from(m[1].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)).map((c) => stripTags(c[1])))
-      .filter((c) => c.length === 5);
-
-    const aaRow = rows.find((c) => c[0]?.includes('job-445894614792671-aa'));
-    const fastRow = rows.find((c) => c[0]?.includes('job-216917625680734-fast'));
-    const safeRow = rows.find((c) => c[0]?.includes('job-216917625680734') && !c[0]?.includes('-fast'));
-    const incRow = rows.find((c) => c[0]?.includes('job-445894614792671') && !c[0]?.includes('-aa'));
-
-    expect(aaRow).toBeDefined();
-    expect(fastRow).toBeDefined();
-    // Col 1 = Passed (descriptive, not a verdict), Col 3 = Difference in pass rate (withheld -> No estimate)
-    expect(aaRow![1]).toContain('65%');
-    expect(aaRow![1]).toContain('descriptive, not a verdict');
-    expect(aaRow![3]).toContain('No estimate');
-    expect(aaRow![3]).not.toContain('-4.0 pts');
-    expect(fastRow![1]).toContain('72%');
-    expect(fastRow![1]).toContain('descriptive, not a verdict');
-    expect(fastRow![3]).toContain('No estimate');
-    expect(fastRow![3]).not.toContain('-2.9 pts');
-
-    // Reference arms in 2-arm comparisons show descriptive pass rate and "The reference for this run" per Kit §9.4.
-    expect(safeRow).toBeDefined();
-    expect(safeRow![1]).toContain('75%');
-    expect(safeRow![3]).toContain('The reference for this run');
-
-    expect(incRow).toBeDefined();
-    expect(incRow![1]).toContain('70%');
-    expect(incRow![1]).toContain('work-type weighted (older gate)');
-    expect(incRow![3]).toContain('The reference for this run');
+    expect(groupedHtml).toContain('evals-measurement-row-job-445894614792671');
+    expect(groupedHtml).toContain('evals-measurement-row-job-216917625680734');
+    expect(groupedHtml).not.toContain('-4.0 pts');
+    expect(groupedHtml).not.toContain('-2.9 pts');
+    expect(groupedHtml).not.toContain('$1.04');
+    expect(groupedHtml).not.toContain('$0.19');
   });
 
   it('MeasurementDetailView hides interval sentence, interval SVG, pass@1, and delta on Incomplete rows (-fast and -aa), showing card.worse words and valid/planned trials', () => {
@@ -747,12 +756,12 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
     queryState.set('gate_results', okState([readmeIncompleteRow]));
     queryState.set('eval_run_metrics', okState([]));
     const readmeEvalsHtml = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/evals']}>
+      <MemoryRouter initialEntries={['/evals?run=job-204-cand']}>
         <EvalsPage />
       </MemoryRouter>
     );
     expect(readmeEvalsHtml).not.toContain('$0.44');
-    expect(readmeEvalsHtml).toContain('No estimate');
+    expect(readmeEvalsHtml).toContain('Not shown: the run is Incomplete.');
     const readmeDetailHtml = renderToStaticMarkup(
       <MemoryRouter>
         <MeasurementDetailView
@@ -786,25 +795,9 @@ describe('Release Z item 1: Incomplete gate rows never show effect figures', () 
         <EvalsPage />
       </MemoryRouter>
     );
-    const rows = Array.from(evalsHtml.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g))
-      .map((m) => Array.from(m[1].matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)).map((c) => stripTags(c[1])))
-      .filter((c) => c.length === 5);
-    const fastRow = rows.find((c) => c[0]?.includes('job-216917625680734-fast'));
-    const safeRow = rows.find((c) => c[0]?.includes('job-216917625680734') && !c[0]?.includes('-fast'));
-
-    expect(fastRow).toBeDefined();
-    // Austin R3 + Kit §9.4: arm descriptive pass rate stays visible, while comparison diffs & vs-current metric diffs are withheld.
-    expect(fastRow![1]).toContain('72%');
-    expect(fastRow![1]).toContain('descriptive, not a verdict');
-    expect(fastRow![3]).toContain('No estimate');
-    expect(fastRow![3]).not.toContain('lint_clean');
-    expect(fastRow![3]).not.toContain('+0.06');
-    expect(fastRow![3]).not.toContain('vs current');
-
-    expect(safeRow).toBeDefined();
-    expect(safeRow![1]).toContain('75%');
-    expect(evalsHtml).toContain('1 check, report-only.');
-    expect(evalsHtml).toContain('Show the checks');
+    expect(evalsHtml).not.toContain('lint_clean');
+    expect(evalsHtml).not.toContain('+0.06');
+    expect(evalsHtml).not.toContain('vs current');
 
     // MeasurementDetailView: Incomplete hides Custom metrics (report-only), Safe keeps them
     const fastDetailText = stripTags(

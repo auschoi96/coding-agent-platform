@@ -199,6 +199,18 @@ export function resolveHubView(
   return fallbackView;
 }
 
+/**
+ * Resolves the active Evals hub view (`evals` vs `benchmarks`).
+ * Owner fix (b): Suites moved under Benchmarks while keeping `/evals?section=suites` working.
+ */
+export function resolveEvalsHubView(searchParams: URLSearchParams): 'evals' | 'benchmarks' {
+  const rawView = searchParams.get('view');
+  if (rawView === 'benchmarks') return 'benchmarks';
+  if (rawView === 'evals') return 'evals';
+  if (searchParams.get('section')?.trim().toLowerCase() === 'suites') return 'benchmarks';
+  return 'evals';
+}
+
 export function topBarInfoFor(pathname: string): { title: string; detail?: string } {
   if (pathname === '/review' || pathname.startsWith('/review/')) {
     return { title: 'Review' };

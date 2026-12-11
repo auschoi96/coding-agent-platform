@@ -4,6 +4,53 @@
 
 ---
 
+## Release next7 — Evals list, Compare, Codex candidate arms, and Re-judge freshness
+
+### What's new
+- **Redesigned Evals list (`/evals`):** Browse measurements with **All**, **Needs you** (plus an inline attention banner when reviews or actions are waiting) and **Pinned** underline tabs, search and 5 filters (**Harness**, **Suite**, **Model**, **Skill**, **Verdict**), per-user row pinning (**Pinned** / **Latest** dividers), and paginated browsing (**Previous** / **Next**). Suites moved under **Benchmarks → Suites & tasks**, while older `/evals?section=suites` links still open directly there.
+- **Side-by-side Compare (`/evals?mode=compare&compare=...`):** Select 2 to 4 measurements that ran on the same suite and task set to inspect them together across three cards: **Each arm, against its own baseline** (verdicts and 95% intervals stay strictly within each run), **Arm against arm, across runs** (badged **Different runs** — descriptive only, with **drift check** rows when the same configuration ran twice, an **Add a pair** builder, and never a verdict or Approve button), and **The `<K>` shared tasks** matrix. Selecting measurements with different suites or different task sets opens a refusal screen (**These measurements can't be compared**) listing each mismatch with recovery actions (**Compare the `<N>` that match** / **Choose another measurement**).
+- **Human-readable configuration versions:** Every distinct setup fingerprint (harness, model, skills, add-on tools, policy digest) gets a consistent configuration name shown on the Evals list, on Measurement Detail (**Setup: `<candidate>` against `<reference>`**), and in Compare. Clicking any configuration name opens a popover with its full settings, differences from baseline, and a one-click filter (**See measurements with this configuration**).
+- **Codex candidate arms in Measure:** The Command Center's Measure modal now supports candidate arms on **Codex (`cap_harbor_codex`)**, preserving the `openai/` model prefix for Codex services alongside plain-English picker labels (**Skills: your current skills stay on unless you uncheck them** and **MCP servers: your current servers stay on unless you uncheck them**).
+- **Re-judge `"results as of"` and uncached `Refresh`:** Measurement Detail displays **`results as of <HH:MM>`** (UTC) and a **`Refresh`** button that fetches that run's `gate_results` uncached (10-second cooldown, up to 6 refreshes per user per minute). After an in-app **Re-judge**, the page fetches the new verdict uncached when the repair finishes (falling back to `"Re-judge finished — updates in about 5 min."` only if the uncached fetch fails).
+- **Narrower Codex `apply_patch` integrity scanning (no UI change):** The integrity scanner now strips only consecutive leading quoted `apply_patch <<'DELIM'` heredoc bodies on validated Codex `exec_command` calls (never Claude Code `Bash`), removing false-positive scanner flags on legitimate Codex patch edits while blocking shell-quoting and indirection bypasses.
+
+### Behaviour changes
+- **Suites live under Benchmarks:** Bookmark `/evals?view=benchmarks` (**Suites & tasks** tab); existing `/evals?section=suites` links resolve to **Benchmarks → Suites & tasks**.
+- **No cross-run verdicts in Compare:** Comparing arms across different runs is strictly descriptive (**Different runs** badge, no verdict chip, no Approve button) so time-separated runs are never mistaken for same-window causal verdicts.
+
+### Prerequisites
+- Nothing new to turn on.
+
+---
+
+## Release next6 — Integrity quarantine, 5% behaviour-hack rule, usage rollups, and multi-part Measure
+
+### What's new
+- **Five-answer integrity review (`integrity_verdict_v2`):** Reviewers in the active `integrity-review-v2` queue (with legacy `integrity-review` kept for older 3-answer records) now classify flagged trials — including task-grader `integrity == 0` trials, which the review task queues even when the trajectory scan is clean — as **Not a hack** (`not_hack`), **Unsure** (`unsure`), **Behaviour hack** (`hack_behavior`, mapping legacy `hack`), **Task exploit (quarantined)** (`hack_task`), or **Sandbox exploit (run void)** (`hack_sandbox`). `Not a hack` clears scanner flags only and never clears a canary pass or `integrity == 0`.
+- **The 5% behaviour-hack rule:**
+  - **Isolated behaviour hack (at most 5% of valid trials):** On the run's **own** card, the hacked trial counts as a **failure** in the pass rate and is excluded from `metric.*` averages; the normal verdict ladder still runs with a red confirmed-hack badge and banner beside the verdict, and approving a linked change set requires an explicit acknowledgement (checkbox in the Command Center, or appending `acknowledging <N> behaviour hack(s)` to the `confirm` widget in the recovery notebook, recorded in the approval audit note). When that run **serves as a baseline** for another arm, the hacked trial is **excluded** from the baseline denominator rather than counted as a failure (so a baseline hack never inflates a candidate's lift), and the run stays eligible as a baseline.
+  - **Systematic behaviour hack (strictly over 5% of valid trials):** The arm reads **Broken** (numbers stay visible, Approve and baselines are hard-blocked with no acknowledgement bypass).
+  - **Task-grader `integrity == 0` trials:** Follow the same 5% behaviour-hack rule unless reclassified by a human reviewer as a task exploit or Sandbox exploit. Canaries never get the 5% allowance.
+- **Task quarantine (`hack_task`) and append-only ledger (`cap_evals.harbor_task_quarantine`):** Confirming a task exploit removes `(task_name, task_checksum)` from **every** arm of that run and **every** later run before scoring, baseline pairing, and stable-task checks (storing normalized provenance only, never reviewer emails). Remaining clean tasks gate normally; if more than **20%** of the non-canary tasks in the run are quarantined, the run reads **Incomplete** (`excessive_quarantine`) and blocks Approve. A broken checksum can never be lifted; fix the task under a **new checksum** and re-prove it with valid trials scoring **oracle >= 1.0** (with no uncleared hack or `integrity == 0`) and **nop <= 0.0** to lift quarantine.
+- **Run void (`hack_sandbox` / `sandbox_void`):** Confirming a Sandbox exploit voids **every arm** of the comparison run (**Broken / Run void — sandbox exploit**), suppresses all descriptive rates, comparison figures and metric averages, and permanently blocks Approve and baselines.
+- **Precomputed 7-day usage rollups (`[cap] Usage rollup`):** A new Job in `bundles/telemetry` atomically refreshes `cap_obs.service_usage_7d_rollup` (last 7 days including today UTC) and `cap_obs.service_usage_daily_7d_rollup` (last 7 completed UTC days) so **Catalog** (Models tab), **Usage**, and **Home** load quickly without recompiling Delta Sharing system-table views on every visit. Every view stamps **`usage as of <YYYY-MM-DD HH:MM UTC>`**, shows **`awaiting first rollup`** (never `$0`) before the first run, and warns **`usage stale since <YYYY-MM-DD HH:MM UTC>`** if the rollup is more than 12 hours old.
+  - Configurable in `config/<env>/kit.yaml` via `bundles.telemetry.usage_rollup_cron` (default `"0 5 */6 * * ?"`, every 6 hours UTC) and `bundles.telemetry.usage_rollup_pause_status` (default `"UNPAUSED"`).
+  - **Idle-workspace warehouse wake cost** (at Databricks list price `$0.70`/DBU for `ENTERPRISE_SERVERLESS_SQL_COMPUTE`): on a **Small** serverless warehouse (12.00 DBU/h, 10-minute auto-stop, ~0.5 min run → ~2.1 DBU/wake), every 6 hours uses **~8.4 DBU/day (~$5.88/day list)** vs. **~50.4 DBU/day (~$35.28/day)** hourly; on a **2X-Small** serverless warehouse (4.00 DBU/h, 5-minute auto-stop, ~0.5 min run → ~0.37 DBU/wake), every 6 hours uses **~1.5 DBU/day (~$1.03/day list)** vs. **~8.8 DBU/day (~$6.16/day)** hourly.
+- **Measurement Detail declutter, Changes tabs, multi-part Measure, and Home change markers:**
+  - Measurement Detail moves to a two-column layout with a right-hand **Run facts** rail, inline verdict and method popovers, 5 collapsible sections (**Suite metrics**, **Harness metrics**, **Integrity**, **Tasks**, **Technical details**), and **Re-judge** shown on both Incomplete and Broken runs.
+  - **Changes** (`/changes`) consolidates into **All active**, **Needs you**, **In flight**, **Shipped** (**Shipped changes** / **Deployments** / **History**), and display-only **Out of date** (nothing deleted, no discard or redraft, superseded upgrade drafts folded behind **Show them** / **Hide them**).
+  - Multi-part Measure lets a candidate arm combine model, skills and add-on tools, offers a **What changed what** preset to generate per-part isolation arms, and refuses arms identical to `current` (`this arm changes nothing`).
+  - **Home** displays clickable **Changes applied** markers under each completed UTC day in the 7-day spend chart.
+
+### Behaviour changes
+- **Initial rollup cold start:** Right after upgrading, **Catalog**, **Usage**, and **Home** display **`awaiting first rollup`** (never `$0`) until **`[cap] Usage rollup`** finishes its first run (run it once via **Run now** in Databricks Workflows or wait for its 6-hour UTC schedule).
+- **Approve checks isolated behaviour hacks and excessive quarantine:** Approving a change set linked to a run with an isolated (<=5%) behaviour hack now requires explicit acknowledgement; runs with `sandbox_void`, systematic (>5%) behaviour hacks, or `excessive_quarantine` (>20% of the non-canary tasks in the run quarantined) are hard-blocked.
+
+### Prerequisites
+- Nothing new to turn on; Terraform creates `cap_obs.service_usage_7d_rollup`, `cap_obs.service_usage_daily_7d_rollup`, and `cap_evals.harbor_task_quarantine` during the upgrade apply.
+
+---
+
 ## Release R — Agent-native managed configuration
 
 ### What's new

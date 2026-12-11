@@ -40,6 +40,7 @@ import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { ProofLogSummary } from '@/components/ProofLogSummary';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { FailureClustersSection } from '@/components/FailureClustersSection';
 import { GeneratedTaskPreview } from '@/components/GeneratedTaskPreview';
 import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { ValueSuiteBuilderPanel } from '@/components/ValueSuiteBuilderPanel';
@@ -319,6 +320,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
   const [activeTab, setActiveTab] = useState<BenchmarksTab>(() => {
     const paramTab = searchParams.get('tab');
     if (isBenchmarksTab(paramTab)) return paramTab;
+    if (searchParams.get('section')?.trim().toLowerCase() === 'suites') return 'suites';
     const rawSearch = typeof window !== 'undefined' && window.location ? window.location.search : '';
     const hasWizardDeepLink =
       initialState !== undefined ||
@@ -1141,8 +1143,25 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
           </TabsTrigger>
         </TabsList>
 
-        <TabsContent value="suites" className="mt-0 space-y-4">
-          <BenchmarkTaskUploadPanel quarantinedTasks={taskQuarantine.data ?? []} />
+        <TabsContent value="suites" className="mt-0 space-y-5">
+          <div className="min-w-0 space-y-5" data-testid="evals-section-suites">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-xs">
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-semibold text-foreground">Create benchmarks from developer sessions</div>
+                <div className="text-muted-foreground">
+                  Pick workspace sessions or upload examples, generate tasks with 3-point proof, and adopt into a suite.
+                </div>
+              </div>
+              <Link
+                to="/evals?view=benchmarks&tab=create"
+                className="shrink-0 font-medium text-link underline-offset-4 hover:underline"
+              >
+                Open session benchmark builder
+              </Link>
+            </div>
+            <BenchmarkTaskUploadPanel quarantinedTasks={taskQuarantine.data ?? []} />
+            <FailureClustersSection />
+          </div>
         </TabsContent>
 
         <TabsContent value="create" className="mt-0 space-y-5">

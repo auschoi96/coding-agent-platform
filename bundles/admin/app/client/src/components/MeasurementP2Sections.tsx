@@ -10,6 +10,7 @@ import {
   TableHeader,
   TableRow,
 } from '@databricks/appkit-ui/react';
+import { ConfigPopover } from '@/components/ConfigPopover';
 import { ExternalLink, StatusBadge } from '@/components/ui';
 import { IntegrityRunFlagsPanel } from '@/components/Wp38AuditPanels';
 import {
@@ -24,6 +25,7 @@ import {
 } from '@/lib/measurement-p2';
 import type { TaskDiffRow } from '@/lib/measurement-r1';
 import { count, escapeInvisibleChars, isNonVerdictRung, pct, VERDICT_LEGEND, type Tone } from '@/lib/format';
+import type { ConfigVersionRow } from '../../../shared/evals-config-version';
 import {
   formatIntegrityAnswerPill,
   formatIntegrityFlagRules,
@@ -285,14 +287,20 @@ export function ArmResultsTable({
   referenceLabel,
   onSelectArm,
   onOpenIntegrityPanel,
+  configByRunId,
+  onFilterByConfig,
 }: {
   rows: readonly P2ArmResultRow[];
   referenceLabel: string;
   onSelectArm?: (runId: string) => void;
   onOpenIntegrityPanel: (runId: string, armLabel: string) => void;
+  configByRunId?: ReadonlyMap<string, ConfigVersionRow>;
+  onFilterByConfig?: (config: ConfigVersionRow) => void;
 }) {
   if (rows.length === 0) return null;
   const hasAnyNonWithheldCandidate = rows.some((r) => !r.isReference && !r.withheld);
+  const referenceRow = rows.find((r) => r.isReference) ?? null;
+  const referenceConfig = referenceRow ? (configByRunId?.get(referenceRow.runId) ?? null) : null;
 
   return (
     <div data-testid="measurement-arm-results-table" className="w-full overflow-x-auto">
@@ -348,7 +356,25 @@ export function ArmResultsTable({
                   ) : (
                     <div className="font-medium text-foreground">{escapeInvisibleChars(arm.label)}</div>
                   )}
-                  <div className="text-xs text-muted-foreground">{arm.isReference ? 'reference' : 'candidate'}</div>
+                  {arm.configVersionName && (
+                    <div
+                      data-testid={`arm-config-version-${arm.runId}`}
+                      title={arm.configFingerprint ? `Fingerprint ${arm.configFingerprint.slice(0, 12)}` : undefined}
+                      className="text-xs text-muted-foreground"
+                    >
+                      {configByRunId?.get(arm.runId) ? (
+                        <ConfigPopover
+                          config={configByRunId.get(arm.runId)!}
+                          baselineConfig={arm.isReference ? null : referenceConfig}
+                          label={arm.configVersionName}
+                          onFilterByConfig={onFilterByConfig}
+                        />
+                      ) : (
+                        escapeInvisibleChars(arm.configVersionName)
+                      )}
+                    </div>
+                  )}
+                  <div className="text-xs text-muted-foreground">{arm.isReference ? 'Reference' : 'Candidate'}</div>
                 </TableCell>
                 <TableCell className="px-2 py-3 align-top whitespace-nowrap tabular-nums">
                   <div

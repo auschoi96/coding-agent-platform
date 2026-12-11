@@ -228,6 +228,98 @@ declare module "@databricks/appkit-ui/react" {
           trial_count: number;
         }>;
       };
+    eval_compare_tasks: {
+        name: "eval_compare_tasks";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+          /** STRING - use sql.string() */
+          measurement_ids: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          measurement_id: string;
+          /** @sqlType STRING */
+          run_id: string;
+          /** @sqlType STRING */
+          suite: string;
+          /** @sqlType STRING */
+          suite_digest: string | null;
+          /** @sqlType STRING */
+          task_name: string;
+          /** @sqlType STRING */
+          task_checksum: string | null;
+          /** @sqlType BOOLEAN */
+          is_reference: boolean;
+          /** @sqlType BOOLEAN */
+          is_sandbox_void: boolean;
+          /** @sqlType BOOLEAN */
+          is_withheld: boolean;
+          /** @sqlType BOOLEAN */
+          is_quarantined: boolean;
+          /** @sqlType STRING */
+          card_quarantined_tasks: string | null;
+          /** @sqlType BIGINT */
+          pass_count: number;
+          /** @sqlType BIGINT */
+          trial_count: number;
+          /** @sqlType DOUBLE */
+          agent_p50_sec: number | null;
+        }>;
+      };
+    eval_config_versions: {
+        name: "eval_config_versions";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          run_id: string;
+          /** @sqlType STRING */
+          measurement_id: string;
+          /** @sqlType BOOLEAN */
+          is_reference: boolean;
+          /** @sqlType STRING */
+          config_fingerprint: string;
+          /** @sqlType TIMESTAMP */
+          first_seen_at: string | null;
+          /** @sqlType STRING */
+          first_seen_date: string | null;
+          /** @sqlType BIGINT */
+          measurement_count: number;
+          /** @sqlType STRING */
+          suite_digest: string | null;
+          /** @sqlType TIMESTAMP */
+          run_started_at: string | null;
+          /** @sqlType STRING */
+          harness: string;
+          /** @sqlType STRING */
+          harness_version: string;
+          /** @sqlType STRING */
+          model: string;
+          /** @sqlType STRING */
+          configured_primary_model: string;
+          /** @sqlType STRING */
+          reasoning_effort: string;
+          /** @sqlType ARRAY<STRING> */
+          skills: string[];
+          /** @sqlType ARRAY<STRING> */
+          mcp_servers: string[];
+          /** @sqlType STRING */
+          policy_digest: string;
+          /** @sqlType STRING */
+          variant: string;
+          /** @sqlType STRING */
+          kit_commit: string;
+          /** @sqlType STRING */
+          baseline_config_fingerprint: string | null;
+          /** @sqlType ARRAY<STRING> */
+          diff_fields: string[];
+          /** @sqlType STRING */
+          config_version_name: string;
+        }>;
+      };
     eval_gate_metric_cis: {
         name: "eval_gate_metric_cis";
         parameters: {
@@ -293,6 +385,159 @@ declare module "@databricks/appkit-ui/react" {
           post_gate_hack: boolean | null;
           /** @sqlType BOOLEAN */
           baseline_post_gate_hack: boolean | null;
+        }>;
+      };
+    eval_measurements_list: {
+        name: "eval_measurements_list";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+          /** STRING - use sql.string() */
+          harness: SQLStringMarker;
+          /** STRING - use sql.string() */
+          suite: SQLStringMarker;
+          /** STRING - use sql.string() */
+          model: SQLStringMarker;
+          /** STRING - use sql.string() */
+          skill: SQLStringMarker;
+          /** STRING - use sql.string() */
+          verdict: SQLStringMarker;
+          /** STRING - use sql.string() */
+          search: SQLStringMarker;
+          /** STRING - use sql.string() */
+          tab: SQLStringMarker;
+          /** INT - use sql.number() */
+          page_size: SQLNumberMarker;
+          /** INT - use sql.number() */
+          page_offset: SQLNumberMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          measurement_id: string;
+          /** @sqlType TIMESTAMP */
+          latest_gated_at: string;
+          /** @sqlType TIMESTAMP */
+          measurement_started_at: string | null;
+          /** @sqlType STRING */
+          suite_digest: string | null;
+          /** @sqlType BOOLEAN */
+          needs_you: boolean;
+          /** @sqlType BOOLEAN */
+          measurement_sandbox_void: boolean;
+          /** @sqlType BIGINT */
+          needs_you_count: number;
+          /** @sqlType BIGINT */
+          total_measurements: number;
+          /** @sqlType BIGINT */
+          meas_row_num: number;
+          /** @sqlType BOOLEAN */
+          is_reference: boolean;
+          /** @sqlType STRING */
+          normalized_verdict: string;
+          /** @sqlType STRING */
+          run_id: string;
+          /** @sqlType STRING */
+          mlflow_run_id: string | null;
+          /** @sqlType STRING */
+          harness: string;
+          /** @sqlType STRING */
+          model: string;
+          /** @sqlType STRING */
+          variant: string | null;
+          /** @sqlType STRING */
+          suite: string;
+          /** @sqlType STRING */
+          trigger: string;
+          /** @sqlType STRING */
+          verdict: string;
+          /** @sqlType ARRAY<STRING> */
+          reasons: string[];
+          /** @sqlType DOUBLE */
+          mde: number | null;
+          /** @sqlType DOUBLE */
+          pass_at_1: number | null;
+          /** @sqlType DOUBLE */
+          baseline_pass_at_1: number | null;
+          /** @sqlType DOUBLE */
+          delta: number | null;
+          /** @sqlType DOUBLE */
+          ci_low: number | null;
+          /** @sqlType DOUBLE */
+          ci_high: number | null;
+          /** @sqlType INT */
+          tasks: number | null;
+          /** @sqlType ARRAY<STRING> */
+          stable_tasks_broken: string[];
+          /** @sqlType BIGINT */
+          valid_trials: number | null;
+          /** @sqlType BIGINT */
+          excluded_trials: number | null;
+          /** @sqlType DOUBLE */
+          est_list_cost_per_success: number | null;
+          /** @sqlType TIMESTAMP */
+          gated_at: string;
+          /** @sqlType STRING */
+          card_verdict: string | null;
+          /** @sqlType STRING */
+          card_better: string | null;
+          /** @sqlType STRING */
+          card_costs_more: string | null;
+          /** @sqlType STRING */
+          card_margin: string | null;
+          /** @sqlType STRING */
+          card_broken: string | null;
+          /** @sqlType STRING */
+          card_broken_kinds: string | null;
+          /** @sqlType STRING */
+          card_incomplete_kinds: string | null;
+          /** @sqlType STRING */
+          card_hack_class: string | null;
+          /** @sqlType STRING */
+          card_behavior_hack_count: string | null;
+          /** @sqlType STRING */
+          card_quarantined_tasks: string | null;
+          /** @sqlType STRING */
+          card_quarantined_task_count: string | null;
+          /** @sqlType STRING */
+          card_review_provenance: string | null;
+          /** @sqlType STRING */
+          card_comparison: string | null;
+          /** @sqlType STRING */
+          card_arm: string | null;
+          /** @sqlType STRING */
+          card_cross_time_caveat: string | null;
+          /** @sqlType STRING */
+          measurement_group: string | null;
+          /** @sqlType STRING */
+          suite_role: string | null;
+          /** @sqlType STRING */
+          card_launch_mode: string | null;
+          /** @sqlType STRING */
+          pre_registered_claim: string | null;
+          /** @sqlType STRING */
+          card_mcp_replay: string | null;
+          /** @sqlType STRING */
+          card_fallback: string | null;
+          /** @sqlType STRING */
+          card_tested: string | null;
+          /** @sqlType STRING */
+          card_informative_tasks: string | null;
+          /** @sqlType STRING */
+          card_task_movement: string | null;
+          /** @sqlType STRING */
+          card_cost_basis: string | null;
+          /** @sqlType STRING */
+          card_cost_priced: string | null;
+          /** @sqlType STRING */
+          card_cost_left_out: string | null;
+          /** @sqlType STRING */
+          card_cost_left_out_reason: string | null;
+          /** @sqlType STRING */
+          card_price_list_version: string | null;
+          /** @sqlType STRING */
+          pass_at_1_basis: string | null;
+          /** @sqlType ARRAY<STRING> */
+          skills: string[];
         }>;
       };
     eval_passing_pending_integrity: {

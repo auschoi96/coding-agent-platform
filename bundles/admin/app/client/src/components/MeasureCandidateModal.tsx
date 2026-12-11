@@ -601,14 +601,11 @@ export function MeasureCandidateModal({
     () => (allCandidateArmSpecs.length > 0 ? validateCandidateArmSpecs(allCandidateArmSpecs, currentSetup) : null),
     [allCandidateArmSpecs, currentSetup]
   );
-  const canAddCandidate = candidateCount < MAX_EVAL_CANDIDATE_ARMS && jobKey !== 'cap_harbor_codex';
+  const canAddCandidate = candidateCount < MAX_EVAL_CANDIDATE_ARMS;
 
   const whatChangedWhatPreset = useMemo(
-    () =>
-      effectivePrimaryArm && jobKey !== 'cap_harbor_codex'
-        ? buildWhatChangedWhatPreset(effectivePrimaryArm, currentSetup)
-        : null,
-    [effectivePrimaryArm, currentSetup, jobKey]
+    () => (effectivePrimaryArm ? buildWhatChangedWhatPreset(effectivePrimaryArm, currentSetup) : null),
+    [effectivePrimaryArm, currentSetup]
   );
 
   const updatePrimaryArm = (
@@ -823,7 +820,6 @@ export function MeasureCandidateModal({
         ? currentCost.preview.per_trial_median_usd
         : null;
     if (curPerTrial === null) return null;
-    if (jobKey === 'cap_harbor_codex') return curPerTrial;
     const candPerTrial =
       candidateCost?.preview?.known && candidateCost.preview.per_trial_median_usd !== null
         ? candidateCost.preview.per_trial_median_usd
@@ -836,7 +832,7 @@ export function MeasureCandidateModal({
       total += p.per_trial_median_usd;
     }
     return total;
-  }, [currentCost, candidateCost, extraCandidates, extraCandidateCosts, jobKey]);
+  }, [currentCost, candidateCost, extraCandidates, extraCandidateCosts]);
 
   const capMaxLaunch = actionsStatus?.maxLaunchUsd ?? null;
   const groupCapRows = selectedGroupSuites.map((spec) => {
@@ -1119,9 +1115,7 @@ export function MeasureCandidateModal({
                   }}
                 >
                   <option value="cap_harbor_regression">Claude Code (cap_harbor_regression)</option>
-                  <option value="cap_harbor_codex" disabled>
-                    Codex (single-arm only — 2-arm candidate comparisons unsupported)
-                  </option>
+                  <option value="cap_harbor_codex">Codex (cap_harbor_codex)</option>
                 </select>
               </label>
 
@@ -1260,20 +1254,6 @@ export function MeasureCandidateModal({
               </div>
             )}
 
-            {jobKey === 'cap_harbor_codex' && (
-              <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="codex-candidate-unsupported">
-                <AlertTriangle className="size-4 text-warning-foreground" />
-                <AlertTitle className="text-xs font-semibold">
-                  Codex does not support 2-arm candidate comparisons yet
-                </AlertTitle>
-                <AlertDescription className="text-xs">
-                  <code>cap_harbor_codex</code> rejects candidate arms (<code>arms</code> must be empty). Switch to{' '}
-                  <strong>Claude Code</strong> to compare a candidate against current, or run a single-arm Codex
-                  baseline from the CLI.
-                </AlertDescription>
-              </Alert>
-            )}
-
             {showCodexMcpWarning && (
               <Alert className="border-warning/50 bg-warning/10 py-2">
                 <AlertTriangle className="size-4 text-warning-foreground" />
@@ -1327,7 +1307,7 @@ export function MeasureCandidateModal({
               </div>
             )}
 
-            {effectivePrimaryArm && jobKey !== 'cap_harbor_codex' && (
+            {effectivePrimaryArm && (
               <div
                 data-testid="measure-primary-arm-card"
                 className="min-w-0 rounded-md border border-border/70 bg-muted/15 p-3 space-y-2.5"
@@ -1394,7 +1374,7 @@ export function MeasureCandidateModal({
                 {availableSkillOptions.length > 0 && (
                   <div className="space-y-1" data-testid="candidate-arm-skills-0">
                     <div className="text-[11px] font-medium text-foreground">
-                      Skills (full list sent — current skills stay on unless unchecked)
+                      Skills: your current skills stay on unless you uncheck them
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {availableSkillOptions.map((skill) => {
@@ -1430,7 +1410,7 @@ export function MeasureCandidateModal({
                 {availableMcpOptions.length > 0 && (
                   <div className="space-y-1" data-testid="candidate-arm-mcp-0">
                     <div className="text-[11px] font-medium text-foreground">
-                      MCP servers (full list sent — current servers stay on unless unchecked)
+                      MCP servers: your current servers stay on unless you uncheck them
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {availableMcpOptions.map((mcp) => {
@@ -1943,7 +1923,9 @@ export function MeasureCandidateModal({
                           </label>
                           {availableSkillOptions.length > 0 ? (
                             <div className="space-y-1 sm:col-span-2">
-                              <span className="text-[11px] font-medium text-foreground">Skills (full list sent)</span>
+                              <span className="text-[11px] font-medium text-foreground">
+                                Skills: your current skills stay on unless you uncheck them
+                              </span>
                               <div className="flex flex-wrap gap-1.5">
                                 {availableSkillOptions.map((skill) => {
                                   const checked = extra.skills.includes(skill.folder);
@@ -1995,7 +1977,7 @@ export function MeasureCandidateModal({
                           {availableMcpOptions.length > 0 ? (
                             <div className="space-y-1 sm:col-span-2">
                               <span className="text-[11px] font-medium text-foreground">
-                                MCP servers (full list sent)
+                                MCP servers: your current servers stay on unless you uncheck them
                               </span>
                               <div className="flex flex-wrap gap-1.5">
                                 {availableMcpOptions.map((mcp) => {
@@ -2196,7 +2178,6 @@ export function MeasureCandidateModal({
                   disabled={
                     !allowEvalLaunch ||
                     proposeBusy ||
-                    jobKey === 'cap_harbor_codex' ||
                     Boolean(armValidationError) ||
                     (skippingRecommendedPilot && !skipPilotReason.trim()) ||
                     Boolean(selectedGroupSuites.length > 0 && e6Banner?.disableClaim) ||

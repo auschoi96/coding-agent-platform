@@ -1499,13 +1499,18 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const unknownCardKeys: string[] = [];
 
     const allowedMetricResultLabelKeys = new Set(['arm', 'comparison', 'hack_exclusion_note']);
+    const allowedTrialLabelKeys = new Set(['configured_primary_model']);
     const badMetricResultLabels: string[] = [];
+    const badTrialLabels: string[] = [];
 
     const scanSqlLabels = (file: string, rawSql: string) => {
       const sql = stripSqlComments(rawSql);
       const readsGateResults = /cap_evals\.harbor_gate_results\b/i.test(sql);
       const readsMetricResults = /cap_evals\.harbor_gate_metric_results\b/i.test(sql);
-      if (!readsGateResults && !readsMetricResults) return { badMetric: [] as string[] };
+      const readsTrials = /cap_evals\.harbor_trials\b/i.test(sql);
+      if (!readsGateResults && !readsMetricResults && !readsTrials) {
+        return { badMetric: [] as string[], badTrial: [] as string[] };
+      }
 
       const metricAliases = new Set<string>();
       for (const am of sql.matchAll(
@@ -1513,8 +1518,13 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       )) {
         metricAliases.add(am[1].toLowerCase());
       }
+      const trialAliases = new Set<string>();
+      for (const tm of sql.matchAll(/cap_evals\.harbor_trials['"]?\s*\)?\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\b/gi)) {
+        trialAliases.add(tm[1].toLowerCase());
+      }
 
       const badMetric: string[] = [];
+      const badTrial: string[] = [];
       for (const pattern of [
         /try_element_at\s*\(\s*(?:([a-zA-Z_][a-zA-Z0-9_]*)\.)?labels\s*,\s*'([^']+)'\s*\)/gi,
         /\b(?:([a-zA-Z_][a-zA-Z0-9_]*)\.)?labels\s*\[\s*'([^']+)'\s*\]/gi,
@@ -1523,10 +1533,18 @@ describe('page-sql-contract (Terraform schema twin)', () => {
           const alias = (m[1] ?? '').toLowerCase();
           const key = m[2];
           const isMetricLabel =
-            (alias && metricAliases.has(alias)) || (!alias && readsMetricResults && !readsGateResults);
+            (alias && metricAliases.has(alias)) || (!alias && readsMetricResults && !readsGateResults && !readsTrials);
           if (isMetricLabel) {
             if (!allowedMetricResultLabelKeys.has(key)) {
               badMetric.push(`${file}:${alias || 'unaliased'}.${key}`);
+            }
+            continue;
+          }
+          const isTrialLabel =
+            (alias && trialAliases.has(alias)) || (!alias && readsTrials && !readsGateResults && !readsMetricResults);
+          if (isTrialLabel) {
+            if (!allowedTrialLabelKeys.has(key)) {
+              badTrial.push(`${file}:${alias || 'unaliased'}.${key}`);
             }
             continue;
           }
@@ -1538,14 +1556,24 @@ describe('page-sql-contract (Terraform schema twin)', () => {
           }
         }
       }
-      return { badMetric };
+      return { badMetric, badTrial };
     };
 
     for (const file of sqlFiles) {
-      const { badMetric } = scanSqlLabels(file, fs.readFileSync(path.join(QUERIES_DIR, file), 'utf8'));
+      const { badMetric, badTrial } = scanSqlLabels(file, fs.readFileSync(path.join(QUERIES_DIR, file), 'utf8'));
       badMetricResultLabels.push(...badMetric);
+      badTrialLabels.push(...badTrial);
     }
     expect(badMetricResultLabels).toEqual([]);
+    expect(badTrialLabels).toEqual([]);
+
+    // Prove harbor_trials label pin rejects unapproved trial label keys.
+    expect(
+      scanSqlLabels(
+        'synthetic_trial.obo.sql',
+        "SELECT try_element_at(t.labels, 'bogus_trial_key') FROM IDENTIFIER(:catalog || '.cap_evals.harbor_trials') t"
+      ).badTrial
+    ).toEqual(['synthetic_trial.obo.sql:t.bogus_trial_key']);
 
     // Prove a standalone query reading ONLY harbor_gate_metric_results cannot bypass the label pin.
     expect(
@@ -2140,5 +2168,124 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(pilotTaskRatesSql).toMatch(/COALESCE\s*\(\s*li\.verdict\s*,\s*''\s*\)\s*<>\s*'hack'\s+THEN\s+1\s+ELSE\s+0/i);
     const runMetricsSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
     expect(runMetricsSql).toMatch(/COALESCE\s*\(\s*li\.verdict\s*,\s*''\s*\)\s*<>\s*'hack'/i);
+  });
+
+  it('pins next7 Head A SQL queries (10-field config fingerprint, server-paginated measurements list, shared-task compare, zero integrity_review ACL)', () => {
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+
+    // 1. eval_config_versions.obo.sql computes SHA-256 fingerprint over ALL 10 fields directly from harbor_trials (no new table).
+    const cfgSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_config_versions.obo.sql'), 'utf8'));
+    expect(cfgSql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_trials')");
+    expect(cfgSql).not.toMatch(/integrity_review/i);
+    const structMatch = cfgSql.match(/sha2\s*\(\s*to_json\s*\(\s*named_struct\s*\(([\s\S]*?)\)\s*\)\s*,\s*256\s*\)/i);
+    expect(
+      structMatch,
+      'eval_config_versions.obo.sql must compute sha2(to_json(named_struct(...)), 256)'
+    ).not.toBeNull();
+    const structBody = structMatch![1];
+    for (const field of [
+      'harness',
+      'harness_version',
+      'model',
+      'configured_primary_model',
+      'reasoning_effort',
+      'skills',
+      'mcp_servers',
+      'policy_digest',
+      'variant',
+      'kit_commit',
+    ]) {
+      expect(structBody, `A_M1 guard: named_struct in eval_config_versions.obo.sql must include '${field}'`).toMatch(
+        new RegExp(`'${field}'\\s*,\\s*tr\\.${field}\\b`)
+      );
+    }
+    expect(cfgSql).toMatch(/MIN\s*\(\s*run_started_at\s*\)\s+AS\s+first_seen_at/i);
+    expect(cfgSql).toMatch(/\bAS\s+diff_fields\b/i);
+    expect(cfgSql).toMatch(/\bAS\s+config_version_name\b/i);
+    // MF-3 guard: distinct config_fingerprints must be disambiguated when base_version_name collides.
+    expect(cfgSql).toMatch(/COUNT\s*\(\s*\*\s*\)\s+OVER\s*\(\s*PARTITION\s+BY\s+base_version_name\s*\)\s*>\s*1/i);
+    // MF-2 guard: is_reference checks lg.verdict = 'no_baseline' directly (never COALESCE(card_verdict, verdict)).
+    expect(cfgSql).toMatch(/LOWER\s*\(\s*COALESCE\s*\(\s*lg\.verdict\s*,\s*''\s*\)\s*\)\s*=\s*'no_baseline'/i);
+    const cfgBlock = analyticsDts.match(/eval_config_versions:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(cfgBlock, 'Missing eval_config_versions in analytics.d.ts').not.toBeNull();
+    expect(cfgBlock![1]).toMatch(/\bconfig_fingerprint:\s*string;/);
+    expect(cfgBlock![1]).toMatch(/\bconfig_version_name:\s*string;/);
+    // SQL is the single source of truth for config_fingerprint: shared TS must never re-implement SHA-256.
+    const cfgSharedSrc = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/evals-config-version.ts'), 'utf8');
+    expect(cfgSharedSrc).not.toMatch(/SHA256_K|sha256Hex|computeConfigFingerprint/);
+
+    // 2. eval_measurements_list.obo.sql groups by card.comparison / run_id, paginates server-side without skips/dups,
+    //    supports all filters + needs_you_count + total_measurements, and obeys owner fixes (a) and (c).
+    const listRaw = fs.readFileSync(path.join(QUERIES_DIR, 'eval_measurements_list.obo.sql'), 'utf8');
+    const listSql = stripSqlComments(listRaw);
+    expect(listSql).not.toMatch(/cap_evals\.integrity_review/i);
+    expect(listRaw).toMatch(/-- @param page_size INT = 25/);
+    expect(listRaw).toMatch(/-- @param page_offset INT = 0/);
+    for (const param of ['harness', 'suite', 'model', 'skill', 'verdict', 'search', 'tab']) {
+      expect(listRaw).toMatch(new RegExp(`-- @param ${param} STRING`));
+    }
+    expect(listSql).toMatch(
+      /COALESCE\s*\(\s*NULLIF\s*\(\s*TRIM\s*\(\s*try_element_at\s*\(\s*labels\s*,\s*'card\.comparison'\s*\)\s*\)\s*,\s*''\s*\)\s*,\s*run_id\s*\)\s+AS\s+measurement_id/i
+    );
+    // A_M3 guard: exact contiguous page window over 1-indexed ROW_NUMBER (no gaps, no overlap, no raw LIMIT 25).
+    expect(listSql).toMatch(
+      /WHERE\s+meas_row_num\s*>\s*GREATEST\s*\(\s*0\s*,\s*COALESCE\s*\(\s*:page_offset\s*,\s*0\s*\)\s*\)\s+AND\s+meas_row_num\s*<=\s*GREATEST\s*\(\s*0\s*,\s*COALESCE\s*\(\s*:page_offset\s*,\s*0\s*\)\s*\)\s*\+\s*LEAST\s*\(\s*100\s*,\s*GREATEST\s*\(\s*1\s*,\s*COALESCE\s*\(\s*:page_size\s*,\s*25\s*\)\s*\)\s*\)/i
+    );
+    expect(listSql).not.toMatch(/\bLIMIT\s+25\b/i);
+    expect(listSql).toMatch(/\bAS\s+needs_you_count\b/i);
+    expect(listSql).toMatch(/\bAS\s+total_measurements\b/i);
+    expect(listSql).toMatch(/sandbox_void/i);
+    expect(listSql).toMatch(/\bAS\s+is_reference\b/i);
+    // MF-2 guard: verdict='no_baseline' checked BEFORE card_verdict='incomplete' (gate.py emits card.verdict='incomplete' on clean no_baseline).
+    const noBaselineIdx = listSql.indexOf("WHEN LOWER(COALESCE(g.verdict, '')) = 'no_baseline' THEN 'no_baseline'");
+    const incompleteIdx = listSql.indexOf("WHEN LOWER(COALESCE(g.card_verdict, '')) = 'incomplete' THEN 'incomplete'");
+    expect(noBaselineIdx).toBeGreaterThan(-1);
+    expect(incompleteIdx).toBeGreaterThan(noBaselineIdx);
+    // S3 guard: needs_you covers judge_flagged_integrity_review as well as awaiting/expired/pending review kinds.
+    expect(listSql).toContain('judge_flagged_integrity_review');
+    const listBlock = analyticsDts.match(/eval_measurements_list:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(listBlock, 'Missing eval_measurements_list in analytics.d.ts').not.toBeNull();
+    expect(listBlock![1]).toMatch(/\bneeds_you_count:\s*number;/);
+    expect(listBlock![1]).toMatch(/\btotal_measurements:\s*number;/);
+    expect(listBlock![1]).toMatch(/\bmeas_row_num:\s*number;/);
+
+    // 3. eval_compare_tasks.obo.sql returns per-task pass counts, suite_digest, quarantine flags, and agent_p50_sec
+    //    for 2-4 selected measurements with zero integrity_review ACL.
+    const cmpRaw = fs.readFileSync(path.join(QUERIES_DIR, 'eval_compare_tasks.obo.sql'), 'utf8');
+    const cmpSql = stripSqlComments(cmpRaw);
+    expect(cmpRaw).toMatch(/-- @param measurement_ids STRING/);
+    expect(cmpSql).not.toMatch(/integrity_review/i);
+    // S1 guard: DISTINCT selected measurement IDs, capped at 4.
+    expect(cmpSql).toMatch(/SELECT\s+DISTINCT\s+explode\s*\(\s*slice\s*\([\s\S]*?,\s*1\s*,\s*4\s*\)/i);
+    // MF-1 guard: clean no_baseline (verdict='no_baseline') is never withheld even when card.verdict='incomplete'.
+    expect(cmpSql).toMatch(/LOWER\s*\(\s*COALESCE\s*\(\s*g\.verdict\s*,\s*''\s*\)\s*\)\s*<>\s*'no_baseline'/i);
+    // S2 guard: reference arm isolated hack is excluded (not counted as failed in trial_count),
+    // and human-cleared scanner flags on runs with zero confirmed hacks keep their real reward (has_confirmed_hack = false).
+    // Defence-in-depth SHOULD (08:36Z): verifier rewards.integrity <> 0 on pass_count stays OUTSIDE the has_confirmed_hack=false shortcut.
+    expect(cmpSql).toMatch(/tr\.is_reference\s*=\s*false[\s\S]*?'card\.hack_class'/i);
+    expect(cmpSql).toMatch(/\bAS\s+has_confirmed_hack\b/i);
+    expect(cmpSql).toMatch(/tr\.has_confirmed_hack\s*=\s*false/i);
+    const passCountBlock = cmpSql.slice(0, cmpSql.indexOf('AS pass_count'));
+    expect(passCountBlock).toMatch(
+      /AND\s+COALESCE\s*\(\s*try_element_at\s*\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0\s+AND\s*\(\s*tr\.has_confirmed_hack\s*=\s*false/i
+    );
+    for (const col of [
+      'suite_digest',
+      'task_name',
+      'task_checksum',
+      'is_reference',
+      'is_sandbox_void',
+      'is_withheld',
+      'is_quarantined',
+      'pass_count',
+      'trial_count',
+      'agent_p50_sec',
+    ]) {
+      expect(cmpSql).toMatch(new RegExp(`\\b${col}\\b`, 'i'));
+    }
+    const cmpBlock = analyticsDts.match(/eval_compare_tasks:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(cmpBlock, 'Missing eval_compare_tasks in analytics.d.ts').not.toBeNull();
+    expect(cmpBlock![1]).toMatch(/\bsuite_digest:\s*string\s*\|\s*null;/);
+    expect(cmpBlock![1]).toMatch(/\bis_quarantined:\s*boolean;/);
   });
 });

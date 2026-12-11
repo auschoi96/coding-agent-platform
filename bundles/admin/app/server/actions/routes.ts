@@ -6,6 +6,7 @@
 // - POST /api/cc/actions/confirm             (CSRF X-CAP-Request: 1, OBO-authenticated, audit-before-launch, SP jobs/run-now)
 // - POST /api/cc/actions/rejudge             (CSRF X-CAP-Request: 1, OBO-authenticated, SP jobs/runs/repair on gate task only)
 // - GET  /api/cc/actions/rejudge/:runId/status (OBO-authenticated status poll for a gate repair)
+// - GET  /api/cc/actions/gate-results/fresh  (OBO-authenticated uncached gate_results read via analytics.exports().query)
 
 import type { Application, Request, Response } from 'express';
 import {
@@ -20,6 +21,7 @@ import {
 import { appActionsEnv, errorMessage, type AppActionsEnv, type KitEnv } from '../kit';
 import { ActionRefused, createActionBroker } from './broker';
 import { ActionConfirmStore } from './confirm';
+import { createGateResultsFreshHandler, RateLimitRefused, type UncachedGateResultsQuery } from './gate-results-fresh';
 import { createRejudgeHandler } from './rejudge';
 
 export const ACTIONS_CSRF_HEADER = 'x-cap-request';
@@ -32,6 +34,10 @@ export interface ActionRoutesDeps {
   now?: () => number;
   repoRoot?: string | null;
   readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+  uncachedGateResultsQuery?: UncachedGateResultsQuery;
+  readGateResultsSql?: () => string;
+  freshRateLimitMax?: number;
+  freshRateLimitWindowMs?: number;
 }
 
 export function checkCsrfAndJson(req: Request): void {
@@ -75,6 +81,24 @@ export function registerActionRoutes(
     spApiCall,
   });
 
+  const gateResultsFresh = createGateResultsFreshHandler({
+    env,
+    uncachedGateResultsQuery:
+      deps.uncachedGateResultsQuery ??
+      (() =>
+        Promise.reject(
+          new ActionRefused(
+            'Uncached gate_results query runner is not configured.',
+            503,
+            'Restart cap-admin or check server analytics plugin wiring.'
+          )
+        )),
+    readGateResultsSql: deps.readGateResultsSql,
+    now: deps.now,
+    rateLimitMax: deps.freshRateLimitMax,
+    rateLimitWindowMs: deps.freshRateLimitWindowMs,
+  });
+
   const oboSqlFor =
     (req: Request): SqlRunner =>
     (statement, params = {}) =>
@@ -85,6 +109,15 @@ export function registerActionRoutes(
       const body = await fn();
       res.status(statusOnOk).json(body);
     } catch (e) {
+      if (e instanceof RateLimitRefused) {
+        res.setHeader('Retry-After', String(e.retryAfterSec));
+        res.status(e.status).json({
+          error: errorMessage(e),
+          nextAction: e.nextAction,
+          retry_after_sec: e.retryAfterSec,
+        });
+        return;
+      }
       if (e instanceof ActionRefused) {
         res.status(e.status).json({ error: errorMessage(e), nextAction: e.nextAction });
         return;
@@ -132,4 +165,9 @@ export function registerActionRoutes(
       return rejudge.getRejudgeStatus(oboSqlFor(req), String(req.params.runId ?? ''), rawRepairId);
     })
   );
+
+  app.get('/api/cc/actions/gate-results/fresh', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    return send(res, 200, () => gateResultsFresh.fetchFreshGateResults(req, oboSqlFor(req), req.query.run_id));
+  });
 }

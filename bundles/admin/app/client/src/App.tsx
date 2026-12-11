@@ -57,6 +57,7 @@ import {
   isNavItemActive,
   OLD_ROUTE_REDIRECTS,
   PRIMARY_NAV_ITEMS,
+  resolveEvalsHubView,
   resolveHubView,
   topBarInfoFor,
   USAGE_HUB_TABS,
@@ -94,7 +95,7 @@ function UsageHub() {
 
 function EvalsHub() {
   const [searchParams] = useSearchParams();
-  const activeView = resolveHubView(searchParams, EVALS_HUB_TABS, 'evals');
+  const activeView = resolveEvalsHubView(searchParams);
   return (
     <div data-testid="hub-evals">
       <HubTabs tabs={EVALS_HUB_TABS} activeView={activeView} ariaLabel="Evals views" />
