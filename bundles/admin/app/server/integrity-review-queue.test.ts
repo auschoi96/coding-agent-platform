@@ -2,11 +2,11 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   createReviewQueueResolver,
   DEFAULT_INTEGRITY_REVIEW_QUEUE_NAME,
+  extractBundleExperimentIds,
   extractPreferredReviewQueue,
   extractReviewQueueIdByName,
   LEGACY_INTEGRITY_REVIEW_QUEUE_NAME,
   registerIntegrityReviewQueueRoute,
-  type IntegrityReviewQueueResponse,
   type ReviewQueueRouteApp,
 } from './integrity-review-queue';
 
@@ -120,7 +120,7 @@ describe('integrity-review-queue server lookup', () => {
     expect(fetchQueues).toHaveBeenCalledTimes(3);
   });
 
-  it('serves GET /api/cc/evals/integrity-review-queue preferring v2, falling back to legacy, and failing soft', async () => {
+  it('serves GET /api/cc/evals/integrity-review-queue preferring v2, falling back to legacy, and failing soft for kit experiments', async () => {
     type Handler = Parameters<ReviewQueueRouteApp['get']>[1];
     const handlers = new Map<string, Handler>();
     const fakeApp: ReviewQueueRouteApp = {
@@ -146,39 +146,210 @@ describe('integrity-review-queue server lookup', () => {
       return Promise.reject(new Error('403 forbidden'));
     });
 
-    registerIntegrityReviewQueueRoute(fakeApp, { get });
+    const asUserSpy = vi.fn();
+    const asUser = <T>(req: unknown, fn: () => Promise<T>): Promise<T> => {
+      asUserSpy(req);
+      return fn();
+    };
+    registerIntegrityReviewQueueRoute(fakeApp, {
+      asUser,
+      get,
+      resolveAllowedExperimentIds: () => Promise.resolve(['9001', '9002', '9003']),
+    });
     const route = handlers.get('/api/cc/evals/integrity-review-queue');
     expect(route).toBeDefined();
 
     const invoke = async (query: Record<string, string>) => {
-      let body: IntegrityReviewQueueResponse | null = null;
+      let statusCode = 200;
+      let body: unknown = null;
       await route!(
         { query },
         {
-          json: (v) => {
+          status(code: number) {
+            statusCode = code;
+            return this;
+          },
+          json(v: unknown) {
             body = v;
             return v;
           },
         }
       );
-      return body;
+      return { statusCode, body };
     };
 
     expect(await invoke({ experimentId: '9001' })).toEqual({
-      queueId: 'rq-v2-42',
-      queueName: 'integrity-review-v2',
+      statusCode: 200,
+      body: { queueId: 'rq-v2-42', queueName: 'integrity-review-v2' },
     });
     expect(await invoke({ experimentId: '9003' })).toEqual({
-      queueId: 'rq-legacy-only',
-      queueName: 'integrity-review',
+      statusCode: 200,
+      body: { queueId: 'rq-legacy-only', queueName: 'integrity-review' },
     });
     expect(await invoke({ experimentId: '9002' })).toEqual({
-      queueId: null,
-      queueName: 'integrity-review-v2',
+      statusCode: 200,
+      body: { queueId: null, queueName: 'integrity-review-v2' },
     });
     expect(await invoke({})).toEqual({
-      queueId: null,
-      queueName: 'integrity-review-v2',
+      statusCode: 200,
+      body: { queueId: null, queueName: 'integrity-review-v2' },
     });
+    expect(asUserSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it('S1-3: refuses foreign experimentId with 403 and never invokes SP get', async () => {
+    type Handler = Parameters<ReviewQueueRouteApp['get']>[1];
+    const handlers = new Map<string, Handler>();
+    const fakeApp: ReviewQueueRouteApp = {
+      get: (path, handler) => {
+        handlers.set(path, handler);
+      },
+    };
+
+    const get = vi.fn().mockResolvedValue({
+      review_queues: [
+        { name: 'experiments/999999/reviewQueues/rq-foreign-secret', display_name: 'integrity-review-v2' },
+      ],
+    });
+    const asUserSpy = vi.fn();
+    const asUser = <T>(req: unknown, fn: () => Promise<T>): Promise<T> => {
+      asUserSpy(req);
+      return fn();
+    };
+    const resolveAllowedExperimentIds = vi.fn(() => Promise.resolve(['9001']));
+
+    registerIntegrityReviewQueueRoute(fakeApp, { asUser, get, resolveAllowedExperimentIds });
+
+    const route = handlers.get('/api/cc/evals/integrity-review-queue');
+    expect(route).toBeDefined();
+
+    let statusCode = 200;
+    let body: unknown = null;
+    await route!(
+      { query: { experimentId: '999999' } },
+      {
+        status(code: number) {
+          statusCode = code;
+          return this;
+        },
+        json(v: unknown) {
+          body = v;
+          return v;
+        },
+      }
+    );
+
+    expect(asUserSpy).toHaveBeenCalledTimes(1);
+    expect(resolveAllowedExperimentIds).toHaveBeenCalledTimes(1);
+    expect(statusCode).toBe(403);
+    expect(get).not.toHaveBeenCalled();
+    expect((body as { error?: string }).error).toMatch(/not part of this kit/i);
+  });
+
+  it('S1-3: fails closed when asUser OBO gate rejects and never invokes SP get', async () => {
+    type Handler = Parameters<ReviewQueueRouteApp['get']>[1];
+    const handlers = new Map<string, Handler>();
+    const fakeApp: ReviewQueueRouteApp = {
+      get: (path, handler) => {
+        handlers.set(path, handler);
+      },
+    };
+
+    const get = vi.fn();
+    const asUser = vi.fn(() => Promise.reject(Object.assign(new Error('401 unauthenticated'), { status: 401 })));
+    const resolveAllowedExperimentIds = vi.fn(() => Promise.resolve(['9001']));
+
+    registerIntegrityReviewQueueRoute(fakeApp, { asUser, get, resolveAllowedExperimentIds });
+    const route = handlers.get('/api/cc/evals/integrity-review-queue');
+
+    let statusCode = 200;
+    let body: unknown = null;
+    await route!(
+      { query: { experimentId: '9001' } },
+      {
+        status(code: number) {
+          statusCode = code;
+          return this;
+        },
+        json(v: unknown) {
+          body = v;
+          return v;
+        },
+      }
+    );
+
+    expect(statusCode).toBe(401);
+    expect(resolveAllowedExperimentIds).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    expect((body as { error?: string }).error).toContain('401');
+  });
+
+  it('S1-3: bounds resolver cache size with LRU eviction', async () => {
+    let clock = 1_000_000;
+    const fetchQueues = vi.fn((expId: string) =>
+      Promise.resolve({
+        review_queues: [{ name: `experiments/${expId}/reviewQueues/rq-${expId}`, display_name: 'integrity-review-v2' }],
+      })
+    );
+
+    const resolver = createReviewQueueResolver({
+      fetchQueues,
+      now: () => clock,
+      positiveTtlMs: 300_000,
+      maxEntries: 2,
+    });
+
+    expect(await resolver.resolve('1001')).toBe('rq-1001');
+    expect(await resolver.resolve('1002')).toBe('rq-1002');
+    expect(fetchQueues).toHaveBeenCalledTimes(2);
+
+    // Touch 1001 so 1002 becomes least-recently used.
+    expect(await resolver.resolve('1001')).toBe('rq-1001');
+    expect(fetchQueues).toHaveBeenCalledTimes(2);
+
+    // Insert 1003 -> evicts 1002, retains 1001 and 1003.
+    expect(await resolver.resolve('1003')).toBe('rq-1003');
+    expect(fetchQueues).toHaveBeenCalledTimes(3);
+
+    expect(await resolver.resolve('1001')).toBe('rq-1001');
+    expect(fetchQueues).toHaveBeenCalledTimes(3);
+
+    // 1002 was evicted so it must re-fetch.
+    expect(await resolver.resolve('1002')).toBe('rq-1002');
+    expect(fetchQueues).toHaveBeenCalledTimes(4);
+    clock += 1;
+  });
+
+  it('extractBundleExperimentIds extracts only validated experiments.* IDs from deployed, non-errored bundles', () => {
+    expect(
+      extractBundleExperimentIds({
+        deployed: true,
+        error: null,
+        ids: {
+          'experiments.cap_evals': ' 9001 ',
+          'experiments.extra': '9002',
+          'experiments.bad': 'not-numeric',
+          'jobs.cap_evals': '5555',
+        },
+      })
+    ).toEqual(['9001', '9002']);
+
+    expect(
+      extractBundleExperimentIds({
+        deployed: false,
+        error: null,
+        ids: { 'experiments.cap_evals': '9001' },
+      })
+    ).toEqual([]);
+
+    expect(
+      extractBundleExperimentIds({
+        deployed: true,
+        error: 'PERMISSION_DENIED',
+        ids: { 'experiments.cap_evals': '9001' },
+      })
+    ).toEqual([]);
+
+    expect(extractBundleExperimentIds(null)).toEqual([]);
   });
 });

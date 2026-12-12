@@ -325,14 +325,19 @@ export function ChangeSetPage() {
   const id = useParams().id ?? '';
   const [n, setN] = useState(0);
   const [copiedDigest, setCopiedDigest] = useState(false);
-  const { data, loading, error, nextAction } = useJson<ChangeDetail>(
-    `/api/cc/change-sets/${encodeURIComponent(id)}?n=${n}`
-  );
-  const filesState = useJson<ChangeSetFilesResponse>(
-    n === 0
-      ? `/api/cc/changes/${encodeURIComponent(id)}/files`
-      : `/api/cc/changes/${encodeURIComponent(id)}/files?n=${n}`
-  );
+  const {
+    data: liveData,
+    loading,
+    error,
+    nextAction,
+  } = useJson<ChangeDetail>(`/api/cc/change-sets/${encodeURIComponent(id)}?n=${n}`);
+  const matchingLiveData = liveData?.change.id === id ? liveData : null;
+  const [cachedDetail, setCachedDetail] = useState<{ id: string; detail: ChangeDetail } | null>(null);
+  if (matchingLiveData && (cachedDetail?.id !== id || cachedDetail.detail !== matchingLiveData)) {
+    setCachedDetail({ id, detail: matchingLiveData });
+  }
+  const data = matchingLiveData ?? (cachedDetail?.id === id ? cachedDetail.detail : null);
+  const filesState = useJson<ChangeSetFilesResponse>(`/api/cc/changes/${encodeURIComponent(id)}/files`);
   const assistant = useAssistantAvailability();
   const assistantAvailable = assistant.available;
   const [busy, setBusy] = useState(false);
@@ -402,10 +407,16 @@ export function ChangeSetPage() {
   // Retry reload() on a bounded schedule until the refreshed ChangeDetail reflects the finished run
   // so Approve (or the updated status) appears automatically without a manual page reload.
   useEffect(() => {
-    if (!pendingSyncRun || loading || !data) return;
-    const stillActive = data.active.some((r) => r.run === pendingSyncRun.run);
-    const planCaughtUp = pendingSyncRun.mode !== 'plan' || data.plan?.run === pendingSyncRun.run;
-    if (!stillActive && planCaughtUp) {
+    if (!pendingSyncRun || loading || !matchingLiveData) return;
+    const stillActive = matchingLiveData.active.some((r) => r.run === pendingSyncRun.run);
+    const planCaughtUp = pendingSyncRun.mode !== 'plan' || matchingLiveData.plan?.run === pendingSyncRun.run;
+    const applyCaughtUp =
+      pendingSyncRun.mode !== 'apply' ||
+      matchingLiveData.change.status === 'applied' ||
+      matchingLiveData.change.status === 'failed' ||
+      matchingLiveData.lastApply?.run === pendingSyncRun.run ||
+      matchingLiveData.record?.appliedChange === id;
+    if (!stillActive && planCaughtUp && applyCaughtUp) {
       setPendingSyncRun(null);
       return;
     }
@@ -418,7 +429,7 @@ export function ChangeSetPage() {
       reload();
     }, 1500);
     return () => clearTimeout(timer);
-  }, [pendingSyncRun, data, loading, reload]);
+  }, [pendingSyncRun, matchingLiveData, loading, reload, id]);
 
   useEffect(() => {
     if (!verdictTouched && suggestedVerdictId && !verdictId) {
@@ -457,10 +468,10 @@ export function ChangeSetPage() {
     [data?.plan?.stages, data?.plan?.envelopeStages, data?.plan?.flags, data?.plan?.remoteDrift]
   );
 
-  if (error) {
+  if (error && !data) {
     return <Failed error={error} nextAction={nextAction} hint={<Link to="/change-sets">All change sets</Link>} />;
   }
-  if (loading || !data) return <Loading rows={6} />;
+  if (!data) return <Loading rows={6} />;
   const { change, plan, can, record, approvals } = data;
   const act = async (action: 'plan' | 'approve' | 'apply', body: object) => {
     setBusy(true);
@@ -601,6 +612,21 @@ export function ChangeSetPage() {
 
   return (
     <div className="space-y-6">
+      {error && (
+        <div
+          role="alert"
+          data-testid="change-set-refresh-error"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-2.5 text-xs text-destructive"
+        >
+          <span className="min-w-0 break-words">
+            Refresh failed: {error}
+            {nextAction ? ` ${nextAction}` : ''}
+          </span>
+          <Button type="button" variant="outline" size="sm" onClick={reload}>
+            Retry
+          </Button>
+        </div>
+      )}
       {/* Header: back link, plain-word title, status badge, metadata, and horizontal stepper (board-changes-review.png) */}
       <header className="space-y-3" data-testid="change-set-header">
         <div>

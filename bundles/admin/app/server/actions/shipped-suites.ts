@@ -87,3 +87,216 @@ export function lookupShippedSuiteTaskCount(
   const sha256 = createHash('sha256').update(buf).digest('hex');
   return sha256 === entry.sha256 ? entry.taskCount : null;
 }
+
+// Pinned against `MAX_DATASET_ARMS` in `evals/harbor/harbor_job.py` (current + 1 candidate on
+// registry-dataset suites to guard the 7200s timeout).
+export const MAX_DATASET_ARMS = 2;
+
+// Repo-relative paths of shipped suites declaring a non-empty top-level `datasets:` block in YAML
+// (matches `harbor_job.dataset_source`). Pinned against all 12 shipped suite files in tests.
+export const SHIPPED_REGISTRY_DATASET_SUITES: ReadonlySet<string> = new Set([
+  'evals/harbor/suites/calibrated.yaml',
+  'evals/kit-tests/suites/ablation.yaml',
+  'evals/kit-tests/suites/regression.yaml',
+]);
+
+export function isShippedRegistryDatasetSuite(suite: string): boolean {
+  const resolved = resolveShippedSuiteRepoPath(suite);
+  return resolved !== null && SHIPPED_REGISTRY_DATASET_SUITES.has(resolved);
+}
+
+const EXPLICIT_EMPTY_YAML_VALUES = new Set([
+  '[]',
+  '{}',
+  'null',
+  'Null',
+  'NULL',
+  '~',
+  'false',
+  'False',
+  'FALSE',
+  '0',
+  '""',
+  "''",
+]);
+
+export type SuiteYamlDatasetClassification = 'no_datasets' | 'has_datasets' | 'unsupported_yaml';
+
+const CANONICAL_PLAIN_KEY_RE = /^([A-Za-z_][A-Za-z0-9_-]*)[ ]*:(?:[ ]+(.*)|[ ]*)$/;
+const CANONICAL_SINGLE_QUOTED_KEY_RE = /^'([A-Za-z_][A-Za-z0-9_-]*)'[ ]*:(?:[ ]+(.*)|[ ]*)$/;
+const CANONICAL_DOUBLE_QUOTED_KEY_RE = /^"([A-Za-z_][A-Za-z0-9_-]*)"[ ]*:(?:[ ]+(.*)|[ ]*)$/;
+const BLOCK_SCALAR_HEADER_RE = /^[|>][+-]?[1-9]?$/;
+
+function stripUnquotedYamlComment(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('"')) {
+    const m = /^("[^"\\]*")(?:[ ]+#.*)?$/.exec(trimmed);
+    return m ? m[1] : trimmed;
+  }
+  if (trimmed.startsWith("'")) {
+    const m = /^('[^']*')(?:[ ]+#.*)?$/.exec(trimmed);
+    return m ? m[1] : trimmed;
+  }
+  const hashIdx = trimmed.indexOf('#');
+  if (hashIdx === 0) return '';
+  if (hashIdx > 0 && /\s/.test(trimmed[hashIdx - 1])) {
+    return trimmed.slice(0, hashIdx).trim();
+  }
+  return trimmed;
+}
+
+function isSimpleCanonicalInlineScalar(value: string): boolean {
+  if (!value || value === '[]' || value === '{}' || BLOCK_SCALAR_HEADER_RE.test(value)) {
+    return true;
+  }
+  // Refuse anchors, aliases, tags, explicit keys, and flow collections.
+  if (/^[&*!?{[\]]/.test(value)) return false;
+  if (value.startsWith('"')) {
+    return /^"[^"\\]*"$/.test(value);
+  }
+  if (value.startsWith("'")) {
+    return /^'[^']*'$/.test(value);
+  }
+  if (/[{}[\]"'`\\]/.test(value)) return false;
+  return true;
+}
+
+/**
+ * Strict allowlist classifier mirroring `bool((yaml.safe_load(text) or {}).get("datasets"))`
+ * in `harbor_job.dataset_source` without adding a JS YAML parser dependency.
+ *
+ * Only recognizes canonical block-style YAML with its root mapping at column 0 (plain or simple
+ * quoted keys at column 0, column-0 or indented `- ` items, comments, and bare `---`/`...`).
+ * Anything outside that allowlist — leading tabs, indented root documents, flow roots, `?` keys,
+ * `<<:` merges, quoted escapes, anchors/aliases/tags at top level, directives, multi-doc streams,
+ * or any unclassifiable shape — returns `'unsupported_yaml'` (fail-closed to 2 arms max).
+ */
+export function classifySuiteYamlForDatasets(yamlText: string): SuiteYamlDatasetClassification {
+  const text = yamlText.replace(/^\uFEFF/, '');
+  const lines = text.split(/\r?\n/);
+
+  let seenRootKey = false;
+  let seenDocEnd = false;
+  let inDatasetsBlock = false;
+  let currentKeyAllowsIndentedBody = false;
+  let currentKeyAllowsCol0Seq = false;
+  let sawDatasets = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+
+    // Leading tabs anywhere are outside canonical block style -> fail closed.
+    if (/^[ ]*\t/.test(rawLine)) {
+      return 'unsupported_yaml';
+    }
+
+    // Blank lines and comment-only lines are allowed anywhere.
+    if (/^[ ]*$/.test(rawLine) || /^[ ]*#/.test(rawLine)) {
+      continue;
+    }
+
+    // Content after an explicit `...` document end is multi-doc -> fail closed.
+    if (seenDocEnd) {
+      return 'unsupported_yaml';
+    }
+
+    // Bare document markers at column 0 (`---` / `...`, optional trailing comment).
+    if (/^---(?:[ ]*(?:#.*)?)?$/.test(rawLine)) {
+      if (seenRootKey) {
+        return 'unsupported_yaml';
+      }
+      continue;
+    }
+    if (/^\.\.\.(?:[ ]*(?:#.*)?)?$/.test(rawLine)) {
+      inDatasetsBlock = false;
+      currentKeyAllowsIndentedBody = false;
+      currentKeyAllowsCol0Seq = false;
+      seenDocEnd = true;
+      continue;
+    }
+
+    // Indented non-empty, non-comment line.
+    if (/^ +/.test(rawLine)) {
+      if (!seenRootKey) {
+        return 'unsupported_yaml';
+      }
+      if (inDatasetsBlock) {
+        sawDatasets = true;
+        continue;
+      }
+      if (!currentKeyAllowsIndentedBody) {
+        return 'unsupported_yaml';
+      }
+      continue;
+    }
+
+    // Column-0 block sequence item (`- ...` or bare `-`) belonging to the current block key.
+    if (/^-(?:[ ]|$)/.test(rawLine)) {
+      if (!seenRootKey) {
+        return 'unsupported_yaml';
+      }
+      if (inDatasetsBlock) {
+        sawDatasets = true;
+        continue;
+      }
+      if (!currentKeyAllowsCol0Seq) {
+        return 'unsupported_yaml';
+      }
+      continue;
+    }
+
+    // Column-0 mapping key: allow ONLY simple plain or simple unescaped quoted identifier keys.
+    const match =
+      CANONICAL_PLAIN_KEY_RE.exec(rawLine) ??
+      CANONICAL_SINGLE_QUOTED_KEY_RE.exec(rawLine) ??
+      CANONICAL_DOUBLE_QUOTED_KEY_RE.exec(rawLine);
+    if (!match) {
+      return 'unsupported_yaml';
+    }
+
+    const key = match[1];
+    const rest = match[2] ?? '';
+    seenRootKey = true;
+    inDatasetsBlock = false;
+    currentKeyAllowsIndentedBody = false;
+    currentKeyAllowsCol0Seq = false;
+
+    const inline = stripUnquotedYamlComment(rest);
+
+    if (key === 'datasets') {
+      if (!inline) {
+        inDatasetsBlock = true;
+        currentKeyAllowsIndentedBody = true;
+        currentKeyAllowsCol0Seq = true;
+        continue;
+      }
+      if (/^[&*!?]/.test(inline)) {
+        return 'unsupported_yaml';
+      }
+      if (EXPLICIT_EMPTY_YAML_VALUES.has(inline)) {
+        continue;
+      }
+      sawDatasets = true;
+      continue;
+    }
+
+    if (!inline) {
+      currentKeyAllowsIndentedBody = true;
+      currentKeyAllowsCol0Seq = true;
+      continue;
+    }
+    if (!isSimpleCanonicalInlineScalar(inline)) {
+      return 'unsupported_yaml';
+    }
+    if (BLOCK_SCALAR_HEADER_RE.test(inline)) {
+      currentKeyAllowsIndentedBody = true;
+    }
+  }
+
+  return sawDatasets ? 'has_datasets' : 'no_datasets';
+}
+
+export function yamlDeclaresNonEmptyDatasets(yamlText: string): boolean {
+  return classifySuiteYamlForDatasets(yamlText) !== 'no_datasets';
+}

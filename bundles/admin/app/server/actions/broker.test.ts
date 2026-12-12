@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,9 @@ import type { ApiCall, AsUser, SqlRunner } from '../install-record';
 import type { AppActionsEnv, KitEnv } from '../kit';
 import { ALLOWED_APP_ACTIONS, MAX_EVAL_CANDIDATE_ARMS } from '../../shared/action-types';
 import {
+  MAX_DATASET_ARMS,
+  REQUIRED_MODEL_PROVIDER_PREFIX,
+  SHIPPED_REGISTRY_DATASET_SUITES,
   SHIPPED_SUITE_COUNTS,
   buildJobParameters,
   buildParamsSummary,
@@ -15,7 +19,9 @@ import {
   lookupShippedSuiteTaskCount,
   queryDailySpendUsdObo,
   resolveSuiteTaskCount,
+  validatePrepareRequest,
   validateSuitePath,
+  yamlDeclaresNonEmptyDatasets,
 } from './broker';
 import { ActionConfirmStore } from './confirm';
 import { registerActionRoutes } from './routes';
@@ -254,18 +260,27 @@ function startHarness(opts: HarnessOptions = {}) {
     return Promise.resolve([]);
   };
 
+  const oboApiCall: ApiCall = (_method, apiPath) => {
+    if (!insideAsUser) {
+      return Promise.reject(new Error('OBO API call MUST run inside asUser'));
+    }
+    if (apiPath === '/api/2.0/workspace/export') {
+      if (opts.installRecordError) return Promise.reject(opts.installRecordError);
+      return Promise.resolve(
+        encodeJsonB64({
+          release: 'a'.repeat(64),
+          status: 'applied',
+          inputs_digest: opts.inputsDigest === undefined ? 'b'.repeat(64) : opts.inputsDigest,
+        })
+      );
+    }
+    return Promise.reject(new Error(`Unexpected OBO path: ${apiPath}`));
+  };
+
   const spApiCall: ApiCall = async (method, apiPath, query, payload) => {
     calls.spApi.push({ method, path: apiPath, query, payload, insideAsUser });
     if (insideAsUser) {
       throw new Error('SP API call MUST NOT run inside asUser');
-    }
-    if (apiPath === '/api/2.0/workspace/export') {
-      if (opts.installRecordError) throw opts.installRecordError;
-      return encodeJsonB64({
-        release: 'a'.repeat(64),
-        status: 'applied',
-        inputs_digest: opts.inputsDigest === undefined ? 'b'.repeat(64) : opts.inputsDigest,
-      });
     }
     if (apiPath.startsWith('/api/2.1/unity-catalog/model-services/')) {
       if (opts.modelDestination === null) {
@@ -326,6 +341,7 @@ function startHarness(opts: HarnessOptions = {}) {
   registerActionRoutes(app, asUser, opts.env ?? TEST_ENV, {
     actionsEnv: opts.actionsEnv ?? ENABLED_ACTIONS_ENV,
     oboRunSql,
+    oboApiCall,
     spApiCall,
     confirmStore: opts.confirmStore ?? new ActionConfirmStore({ now: opts.now }),
     now: opts.now,
@@ -656,6 +672,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
       '/api/cc/actions/prepare',
       validLaunchBody({
         job_key: 'cap_harbor_codex',
+        suite: '../kit-tests/suites/cap-kit.yaml',
         attempts: 1,
         model: 'openai/test_cat.cap_gateway.coding_codex',
         arms: [
@@ -877,6 +894,14 @@ describe('App Actions Broker (launch_eval_run)', () => {
         if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
         return Promise.resolve([]);
       },
+      oboApiCall: (_m, apiPath) => {
+        if (apiPath.includes('workspace/export')) {
+          return Promise.resolve(
+            encodeJsonB64({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) })
+          );
+        }
+        return Promise.resolve({});
+      },
       spApiCall: (_m, apiPath) => {
         if (apiPath.includes('jobs/list')) {
           return Promise.resolve({ jobs: [{ job_id: 11111, settings: { name: 'cap-harbor-regression' } }] });
@@ -889,11 +914,6 @@ describe('App Actions Broker (launch_eval_run)', () => {
               run_as: { service_principal_name: EVAL_APP_ID },
             },
           });
-        }
-        if (apiPath.includes('workspace/export')) {
-          return Promise.resolve(
-            encodeJsonB64({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) })
-          );
         }
         if (apiPath.includes('runs/list')) return Promise.resolve({ runs: [] });
         if (apiPath.includes('run-now')) return Promise.resolve({ run_id: 42 });
@@ -1193,6 +1213,14 @@ describe('App Actions Broker (launch_eval_run)', () => {
         if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
         return Promise.resolve([]);
       },
+      oboApiCall: (_m, apiPath) => {
+        if (apiPath.includes('workspace/export')) {
+          return Promise.resolve(
+            encodeJsonB64({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) })
+          );
+        }
+        return Promise.resolve({});
+      },
       spApiCall: (_m, apiPath) => {
         if (apiPath.includes('jobs/list')) {
           return Promise.resolve({ jobs: [{ job_id: 11111, settings: { name: 'cap-harbor-regression' } }] });
@@ -1202,11 +1230,6 @@ describe('App Actions Broker (launch_eval_run)', () => {
             job_id: 11111,
             settings: { name: 'cap-harbor-regression', run_as: { service_principal_name: EVAL_APP_ID } },
           });
-        }
-        if (apiPath.includes('workspace/export')) {
-          return Promise.resolve(
-            encodeJsonB64({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) })
-          );
         }
         if (apiPath.includes('runs/list')) return Promise.resolve({ runs: [] });
         if (apiPath.includes('run-now')) throw new Error('run-now must NOT be called when G1b revokes approver');
@@ -1238,6 +1261,14 @@ describe('App Actions Broker (launch_eval_run)', () => {
         if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
         return Promise.resolve([]);
       },
+      oboApiCall: (_m, apiPath) => {
+        if (apiPath.includes('workspace/export')) {
+          return Promise.resolve(
+            encodeJsonB64({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) })
+          );
+        }
+        return Promise.resolve({});
+      },
       spApiCall: (_m, apiPath) => {
         if (apiPath.includes('jobs/list')) {
           return Promise.resolve({ jobs: [{ job_id: 11111, settings: { name: 'cap-harbor-regression' } }] });
@@ -1247,11 +1278,6 @@ describe('App Actions Broker (launch_eval_run)', () => {
             job_id: 11111,
             settings: { name: 'cap-harbor-regression', run_as: { service_principal_name: EVAL_APP_ID } },
           });
-        }
-        if (apiPath.includes('workspace/export')) {
-          return Promise.resolve(
-            encodeJsonB64({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) })
-          );
         }
         if (apiPath.includes('runs/list')) return Promise.resolve({ runs: [] });
         if (apiPath.includes('run-now')) {
@@ -1310,12 +1336,15 @@ describe('App Actions Broker (launch_eval_run)', () => {
         if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
         return Promise.resolve([]);
       },
-      spApiCall: (_m, apiPath) => {
+      oboApiCall: (_m, apiPath) => {
         if (apiPath.includes('workspace/export')) {
           return Promise.resolve(
             encodeJsonB64({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) })
           );
         }
+        return Promise.resolve({});
+      },
+      spApiCall: (_m, apiPath) => {
         if (apiPath.startsWith('/api/2.1/unity-catalog/model-services/')) {
           const dest = apiPath.includes('coding_codex')
             ? 'system.ai.databricks-gpt-6-1-sol'
@@ -1341,7 +1370,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
       '/api/cc/actions/prepare',
       validLaunchBody({
         attempts: 5,
-        arms: [{ name: 'codex', model: 'openai/test_cat.cap_gateway.coding_codex' }],
+        arms: [{ name: 'codex', model: 'anthropic/test_cat.cap_gateway.coding_codex' }],
       })
     );
     expect(prepN2.status).toBe(200);
@@ -1725,13 +1754,16 @@ describe('App Actions Broker (launch_eval_run)', () => {
         if (/FROM/i.test(sql)) return Promise.resolve([['0']]);
         return Promise.resolve([]);
       },
-      spApiCall: (_m, apiPath) => {
-        if (apiPath.includes('run-now')) draftedRunNowCalls += 1;
+      oboApiCall: (_m, apiPath) => {
         if (apiPath.includes('workspace/export')) {
           return Promise.resolve(
             encodeJsonB64({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) })
           );
         }
+        return Promise.resolve({});
+      },
+      spApiCall: (_m, apiPath) => {
+        if (apiPath.includes('run-now')) draftedRunNowCalls += 1;
         if (apiPath.includes('/api/2.1/unity-catalog/model-services/test_cat.cap_gateway.coding_drafted')) {
           return Promise.reject(Object.assign(new Error('RESOURCE_DOES_NOT_EXIST'), { statusCode: 404 }));
         }
@@ -1868,11 +1900,16 @@ describe('App Actions Broker (launch_eval_run)', () => {
     expect(Number(match?.[1])).toBe(MAX_EVAL_CANDIDATE_ARMS);
     expect(MAX_EVAL_CANDIDATE_ARMS).toBe(3);
 
-    // 2. 1-arm baseline cost vs 2-arm, 3-arm, 4-arm cost scaling
+    // 2. 1-arm baseline cost vs 2-arm, 3-arm, 4-arm cost scaling on a local-task suite (registry-dataset suites cap at MAX_DATASET_ARMS=2)
+    const localMultiSuite = '../kit-tests/suites/cap-kit.yaml';
     const hSingle = startHarness({
       actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
     });
-    const prep1 = await hSingle.request('POST', '/api/cc/actions/prepare', validLaunchBody({ attempts: 1, arms: [] }));
+    const prep1 = await hSingle.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({ suite: localMultiSuite, attempts: 1, arms: [] })
+    );
     expect(prep1.status).toBe(200);
     const cost1 = (prep1.body.card as Record<string, unknown>).estimated_cost_usd as number;
     expect(cost1).toBeGreaterThan(0);
@@ -1911,7 +1948,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
     const prep4 = await hFour.request(
       'POST',
       '/api/cc/actions/prepare',
-      validLaunchBody({ attempts: 1, arms: threeArms })
+      validLaunchBody({ suite: localMultiSuite, attempts: 1, arms: threeArms })
     );
     expect(prep4.status).toBe(200);
     const card4 = prep4.body.card as Record<string, unknown>;
@@ -1932,7 +1969,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
     const summary4 = buildParamsSummary(
       {
         job_key: 'cap_harbor_regression',
-        suite: 'suites/calibrated.yaml',
+        suite: localMultiSuite,
         arms: threeArms,
         attempts: 1,
         n_concurrent: 2,
@@ -1964,6 +2001,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
       'POST',
       '/api/cc/actions/prepare',
       validLaunchBody({
+        suite: localMultiSuite,
         attempts: 1,
         arms: [
           { name: 'cand-1', skills: 'skills/struct-lint/v1' },
@@ -1981,6 +2019,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
       'POST',
       '/api/cc/actions/prepare',
       validLaunchBody({
+        suite: localMultiSuite,
         attempts: 1,
         arms: [{ name: 'a' }, { name: 'b' }, { name: 'c' }, { name: 'd' }],
       })
@@ -1992,6 +2031,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
       'POST',
       '/api/cc/actions/prepare',
       validLaunchBody({
+        suite: localMultiSuite,
         attempts: 1,
         arms: [{ name: 'cand-dup' }, { name: 'cand-dup' }],
       })
@@ -2014,6 +2054,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
         model: 'anthropic/test_cat.cap_gateway.coding_default',
         skills: 'skills/baseline-lint/v1',
         mcp_servers: 'test_cat.mcp_tools.uc_readonly',
+        variant: 'base-stack',
         arms: [multiArm],
       })
     );
@@ -2028,6 +2069,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
         attempts: 1,
         model: 'anthropic/test_cat.cap_gateway.coding_default',
         skills: 'skills/baseline-lint/v1',
+        variant: 'base-stack',
         arms: [
           {
             name: 'noop-arm',
@@ -2044,6 +2086,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
       'POST',
       '/api/cc/actions/prepare',
       validLaunchBody({
+        suite: localMultiSuite,
         attempts: 1,
         model: 'anthropic/test_cat.cap_gateway.coding_default',
         arms: [
@@ -2054,5 +2097,876 @@ describe('App Actions Broker (launch_eval_run)', () => {
     );
     expect(identicalTwoRes.status).toBe(400);
     expect(String(identicalTwoRes.body.error)).toContain('have the same setup');
+  });
+
+  it('S1-2: reads install.json strictly via caller OBO apiCall inside asUser (succeeds when SP gets 403 on workspace/export)', async () => {
+    const { app, routes } = createFakeApp();
+    let insideAsUser = false;
+    const asUser: AsUser = async (_req, fn) => {
+      insideAsUser = true;
+      try {
+        return await fn();
+      } finally {
+        insideAsUser = false;
+      }
+    };
+
+    const spWorkspaceExportCalls: string[] = [];
+    const oboWorkspaceExportCalls: Array<{ path: string; insideAsUser: boolean }> = [];
+
+    const oboRunSql: SqlRunner = (statement) => {
+      if (!insideAsUser) return Promise.reject(new Error('OBO SQL MUST run inside asUser'));
+      if (statement.includes('SELECT current_user()')) return Promise.resolve([['approver@example.com']]);
+      if (statement.includes('is_account_group_member')) return Promise.resolve([['true']]);
+      if (statement.includes('kill-switch.json')) {
+        return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+      }
+      if (statement.includes('coding-agent-config.json')) {
+        return Promise.resolve([
+          [
+            JSON.stringify({
+              enabled_agents: [
+                {
+                  agent: 'CODING_AGENT_CLAUDE_CODE',
+                  config: { models: { model_services: ['test_cat.cap_gateway.coding_default'] } },
+                },
+              ],
+            }),
+          ],
+        ]);
+      }
+      if (statement.includes('prices.yaml')) {
+        return Promise.resolve([[DEFAULT_PRICES_YAML]]);
+      }
+      if (statement.includes('own-work.yaml')) {
+        return Promise.resolve([['tasks:\n  - path: tasks/custom/task-1\n  - path: tasks/custom/task-2\n']]);
+      }
+      if (statement.includes('own-work.profile.yaml')) {
+        return Promise.resolve([['suite_role: value\nmargin: 0.10\nmargin_rationale: Acceptable drop\n']]);
+      }
+      if (statement.includes('SUM(')) return Promise.resolve([['0']]);
+      if (statement.includes('INSERT INTO')) return Promise.resolve([]);
+      return Promise.resolve([]);
+    };
+
+    const oboApiCall: ApiCall = (_method, apiPath, query) => {
+      if (apiPath === '/api/2.0/workspace/export') {
+        oboWorkspaceExportCalls.push({ path: String(query?.path ?? ''), insideAsUser });
+        if (!insideAsUser) return Promise.reject(new Error('OBO workspace/export MUST run inside asUser'));
+        return Promise.resolve(
+          encodeJsonB64({
+            release: 'a'.repeat(64),
+            status: 'applied',
+            inputs_digest: 'b'.repeat(64),
+          })
+        );
+      }
+      return Promise.reject(new Error(`Unexpected OBO API path: ${apiPath}`));
+    };
+
+    const spApiCall: ApiCall = (_method, apiPath, query) => {
+      if (insideAsUser) return Promise.reject(new Error('SP API call MUST NOT run inside asUser'));
+      if (apiPath === '/api/2.0/workspace/export') {
+        spWorkspaceExportCalls.push(String(query?.path ?? ''));
+        return Promise.reject(
+          Object.assign(new Error('PERMISSION_DENIED: User does not have CAN_READ on kit_folder'), {
+            statusCode: 403,
+            errorCode: 'PERMISSION_DENIED',
+          })
+        );
+      }
+      if (apiPath.startsWith('/api/2.1/unity-catalog/model-services/')) {
+        return Promise.resolve({ config: { routing: { destinations: [{ name: 'models/claude-sonnet-5-5' }] } } });
+      }
+      if (apiPath === '/api/2.2/jobs/list') {
+        return Promise.resolve({
+          jobs: [{ job_id: 11111, settings: { name: query?.name ?? 'cap-harbor-regression' } }],
+        });
+      }
+      if (apiPath === '/api/2.2/jobs/get') {
+        return Promise.resolve({
+          job_id: 11111,
+          settings: {
+            name: 'cap-harbor-regression',
+            run_as: { service_principal_name: EVAL_APP_ID },
+          },
+        });
+      }
+      if (apiPath === '/api/2.2/jobs/runs/list') return Promise.resolve({ runs: [] });
+      if (apiPath === '/api/2.2/jobs/run-now') return Promise.resolve({ run_id: 998877 });
+      return Promise.reject(new Error(`Unexpected SP API path: ${apiPath}`));
+    };
+
+    registerActionRoutes(app, asUser, TEST_ENV, {
+      actionsEnv: ENABLED_ACTIONS_ENV,
+      oboRunSql,
+      oboApiCall,
+      spApiCall,
+      confirmStore: new ActionConfirmStore(),
+    });
+
+    const headers = { 'Content-Type': 'application/json', 'X-CAP-Request': '1' };
+    const prepRes = await invokeRoute(
+      routes,
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        suite: 'envs/dev/suites/own-work.yaml',
+        pre_registered_claim: 'safe',
+        attempts: 1,
+      }),
+      headers
+    );
+    expect(prepRes.status).toBe(200);
+    expect(spWorkspaceExportCalls).toHaveLength(0);
+    expect(oboWorkspaceExportCalls.length).toBeGreaterThanOrEqual(1);
+    expect(oboWorkspaceExportCalls.every((c) => c.insideAsUser)).toBe(true);
+    const card = prepRes.body.card as Record<string, unknown>;
+    expect(typeof card.estimated_cost_usd).toBe('number');
+
+    const confRes = await invokeRoute(
+      routes,
+      'POST',
+      '/api/cc/actions/confirm',
+      { confirm_token: prepRes.body.confirm_token },
+      headers
+    );
+    expect(confRes.status).toBe(200);
+    expect(spWorkspaceExportCalls).toHaveLength(0);
+  });
+
+  it('S2-2: refuses > MAX_DATASET_ARMS (2 total = current + 1 candidate) on registry-dataset suites before confirm/spend', () => {
+    const twoCandidates = [
+      { name: 'cand-a', model: 'anthropic/test_cat.cap_gateway.coding_opus' },
+      { name: 'cand-b', model: 'anthropic/test_cat.cap_gateway.coding_fast' },
+    ];
+
+    // Single-suite registry-dataset suite with 2 candidates (3 total arms) must be refused 400.
+    expect(() =>
+      validatePrepareRequest(
+        validLaunchBody({
+          suite: 'suites/calibrated.yaml',
+          arms: twoCandidates,
+        }),
+        'test_cat'
+      )
+    ).toThrow(/registry-dataset|at most 2 arms/i);
+
+    // Measurement group containing a registry-dataset suite (even as guard) with 2 candidates must also be refused 400.
+    expect(() =>
+      validatePrepareRequest(
+        validLaunchBody({
+          suite: '../kit-tests/suites/cap-kit.yaml',
+          suites: [
+            { suite: '../kit-tests/suites/cap-kit.yaml', role: 'value' },
+            { suite: 'suites/calibrated.yaml', role: 'guard' },
+          ],
+          arms: twoCandidates,
+        }),
+        'test_cat'
+      )
+    ).toThrow(/registry-dataset|at most 2 arms/i);
+
+    // 1 candidate (2 total arms) on suites/calibrated.yaml remains allowed.
+    expect(() =>
+      validatePrepareRequest(
+        validLaunchBody({
+          suite: 'suites/calibrated.yaml',
+          arms: [twoCandidates[0]],
+        }),
+        'test_cat'
+      )
+    ).not.toThrow();
+
+    // 2 candidates (3 total arms) on a local-task suite remains allowed.
+    expect(() =>
+      validatePrepareRequest(
+        validLaunchBody({
+          suite: '../kit-tests/suites/cap-kit.yaml',
+          arms: twoCandidates,
+        }),
+        'test_cat'
+      )
+    ).not.toThrow();
+  });
+
+  it('S2-2 pinned-sync: TS MAX_DATASET_ARMS and SHIPPED_REGISTRY_DATASET_SUITES match harbor_job.py and real shipped suite YAMLs', () => {
+    const harborJobPy = fs.readFileSync(path.join(REPO_ROOT, 'evals/harbor/harbor_job.py'), 'utf8');
+    const match = /^MAX_DATASET_ARMS\s*=\s*(\d+)\s*$/m.exec(harborJobPy);
+    expect(match).not.toBeNull();
+    const pythonMaxDatasetArms = Number(match![1]);
+    expect(MAX_DATASET_ARMS).toBe(pythonMaxDatasetArms);
+
+    // Every shipped suite in SHIPPED_SUITE_COUNTS is checked on disk: those declaring a top-level
+    // non-empty `datasets:` key must match SHIPPED_REGISTRY_DATASET_SUITES verbatim.
+    const discoveredDatasetSuites = Object.keys(SHIPPED_SUITE_COUNTS)
+      .filter((relPath) => {
+        const raw = fs.readFileSync(path.join(REPO_ROOT, relPath), 'utf8');
+        return yamlDeclaresNonEmptyDatasets(raw);
+      })
+      .sort();
+    expect([...SHIPPED_REGISTRY_DATASET_SUITES].sort()).toEqual(discoveredDatasetSuites);
+  });
+
+  it('S2-2: refuses > MAX_DATASET_ARMS on an own-work suite whose OBO YAML declares datasets:', async () => {
+    const { app, routes } = createFakeApp();
+    const asUser: AsUser = (_req, fn) => fn();
+    const oboRunSql: SqlRunner = (statement) => {
+      if (statement.includes('SELECT current_user()')) return Promise.resolve([['approver@example.com']]);
+      if (statement.includes('is_account_group_member')) return Promise.resolve([['true']]);
+      if (statement.includes('kill-switch.json')) {
+        return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+      }
+      if (statement.includes('coding-agent-config.json')) {
+        return Promise.resolve([
+          [
+            JSON.stringify({
+              enabled_agents: [
+                {
+                  agent: 'CODING_AGENT_CLAUDE_CODE',
+                  config: {
+                    models: {
+                      model_services: [
+                        'test_cat.cap_gateway.coding_default',
+                        'test_cat.cap_gateway.coding_opus',
+                        'test_cat.cap_gateway.coding_fast',
+                      ],
+                    },
+                  },
+                },
+              ],
+            }),
+          ],
+        ]);
+      }
+      if (statement.includes('own-dataset.yaml')) {
+        return Promise.resolve([
+          ['datasets:\n  - name: terminal-bench\n    version: "2.0"\n    task_names:\n      - task-a\n'],
+        ]);
+      }
+      return Promise.resolve([]);
+    };
+    const oboApiCall: ApiCall = (_method, apiPath) => {
+      if (apiPath === '/api/2.0/workspace/export') {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({
+              environment: 'dev',
+              release: 'a'.repeat(64),
+              status: 'finished',
+              inputs_digest: 'b'.repeat(64),
+            }),
+            'utf8'
+          ).toString('base64'),
+        });
+      }
+      return Promise.reject(new Error(`Unexpected OBO call ${apiPath}`));
+    };
+    const spApiCall: ApiCall = () => Promise.reject(new Error('SP must not be called before dataset arms guard'));
+
+    registerActionRoutes(app, asUser, TEST_ENV, {
+      actionsEnv: ENABLED_ACTIONS_ENV,
+      oboRunSql,
+      oboApiCall,
+      spApiCall,
+      confirmStore: new ActionConfirmStore(),
+    });
+
+    const headers = { 'Content-Type': 'application/json', 'X-CAP-Request': '1' };
+    const prepRes = await invokeRoute(
+      routes,
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        suite: 'envs/dev/suites/own-dataset.yaml',
+        arms: [
+          { name: 'cand-a', model: 'anthropic/test_cat.cap_gateway.coding_opus' },
+          { name: 'cand-b', model: 'anthropic/test_cat.cap_gateway.coding_fast' },
+        ],
+      }),
+      headers
+    );
+    expect(prepRes.status).toBe(400);
+    expect(String(prepRes.body.error)).toMatch(/Registry-dataset suite.*at most 2 arms/i);
+  });
+
+  it('S2-1: forwards pre_registered_claim to jobs/run-now job_parameters on single-suite launches (without suites)', async () => {
+    // 1. Direct unit check on buildJobParameters: forwards pre_registered_claim when set, omits when unset.
+    const withClaim = buildJobParameters({
+      job_key: 'cap_harbor_regression',
+      suite: 'envs/dev/suites/own-work.yaml',
+      pre_registered_claim: 'safe',
+      arms: [],
+      attempts: 1,
+      n_concurrent: 2,
+    });
+    expect(withClaim.pre_registered_claim).toBe('safe');
+
+    const withoutClaim = buildJobParameters({
+      job_key: 'cap_harbor_regression',
+      suite: 'envs/dev/suites/own-work.yaml',
+      arms: [],
+      attempts: 1,
+      n_concurrent: 2,
+    });
+    expect('pre_registered_claim' in withoutClaim).toBe(false);
+
+    // 2. End-to-end prepare -> confirm single-suite launch (suites omitted) forwards pre_registered_claim to jobs/run-now.
+    const h = startHarness({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
+      readSuiteBytes: (relPath) => {
+        if (relPath === 'evals/harbor/envs/dev/suites/own-work.yaml') {
+          return 'tasks:\n  - path: tasks/custom/t-1\n';
+        }
+        if (relPath === 'evals/harbor/envs/dev/suites/own-work.profile.yaml') {
+          return 'suite_role: value\nmargin: 0.10\nmargin_rationale: Acceptable 10pt tolerance\n';
+        }
+        return null;
+      },
+    });
+
+    const prepRes = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        suite: 'envs/dev/suites/own-work.yaml',
+        pre_registered_claim: 'safe',
+        attempts: 1,
+      })
+    );
+    expect(prepRes.status).toBe(200);
+    const confRes = await h.request('POST', '/api/cc/actions/confirm', {
+      confirm_token: prepRes.body.confirm_token,
+    });
+    expect(confRes.status).toBe(200);
+
+    const runNowCalls = h.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now');
+    expect(runNowCalls).toHaveLength(1);
+    const jobParams = (runNowCalls[0].payload as { job_parameters: Record<string, string> }).job_parameters;
+    expect(jobParams.pre_registered_claim).toBe('safe');
+  });
+
+  it('S2-2 YAML fail-closed & Python parity: matches plain_yaml.problems + yaml.safe_load on all (a)-(e) shapes and never fails open', () => {
+    const cases: Array<{ id: string; yaml: string; expectedTs: boolean; expectPlainYamlOk?: boolean }> = [
+      // (a) Column-0 block sequence items under datasets:, including trailing comments & blank lines
+      {
+        id: 'col0-block-seq',
+        yaml: 'datasets:\n- name: terminal-bench\n  version: "2.0"\n',
+        expectedTs: true,
+      },
+      {
+        id: 'col0-block-seq-trailing-comment',
+        yaml: 'datasets: # registry dataset\n# another comment\n\n- name: terminal-bench\n',
+        expectedTs: true,
+      },
+      // (b) Quoted keys ("datasets": and 'datasets':)
+      {
+        id: 'double-quoted-key-indented',
+        yaml: '"datasets":\n  - name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'double-quoted-key-col0',
+        yaml: '"datasets" :\n- name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'single-quoted-key-inline',
+        yaml: "'datasets': [{name: terminal-bench}]\n",
+        expectedTs: true,
+      },
+      {
+        id: 'single-quoted-key-col0',
+        yaml: "'datasets': # comment\n- name: terminal-bench\n",
+        expectedTs: true,
+      },
+      // (c) Top-level flow mapping {datasets: [...]}
+      {
+        id: 'flow-mapping-unquoted',
+        yaml: '{datasets: [{name: terminal-bench}]}\n',
+        expectedTs: true,
+      },
+      {
+        id: 'flow-mapping-quoted',
+        yaml: '{"datasets": [{"name": "terminal-bench"}]}\n',
+        expectedTs: true,
+      },
+      {
+        id: 'flow-mapping-doc-marker',
+        yaml: '--- {datasets: [{name: terminal-bench}]}\n',
+        expectedTs: true,
+      },
+      {
+        id: 'flow-mapping-multiline',
+        yaml: '{\n  tasks: [],\n  datasets: [{name: terminal-bench}]\n}\n',
+        expectedTs: true,
+      },
+      // (d) BOM stripping and multiple top-level occurrences (empty first, non-empty second)
+      {
+        id: 'bom-prefixed-col0',
+        yaml: '\uFEFFdatasets:\n- name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'bom-prefixed-flow',
+        yaml: '\uFEFF{datasets: [{name: terminal-bench}]}\n',
+        expectedTs: true,
+      },
+      {
+        id: 'duplicate-key-empty-then-nonempty',
+        yaml: 'datasets: []\ntasks:\n  - path: tasks/a\ndatasets:\n  - name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'duplicate-key-null-then-col0',
+        yaml: 'datasets:\ntasks:\n  - path: tasks/a\n"datasets":\n- name: terminal-bench\n',
+        expectedTs: true,
+      },
+      // (e) Exotic / ambiguous fail-closed shapes
+      {
+        id: 'quoted-hash-string-value',
+        yaml: 'datasets: "#not-a-comment"\n',
+        expectedTs: true,
+      },
+      {
+        id: 'explicit-mapping-key',
+        yaml: '? datasets\n: [terminal-bench]\n',
+        expectedTs: true,
+      },
+      {
+        id: 'escaped-double-quoted-key',
+        yaml: '"\\x64atasets": [terminal-bench]\n',
+        expectedTs: true,
+        expectPlainYamlOk: false,
+      },
+      // Clean negative cases (local-task suites — must return false)
+      {
+        id: 'local-tasks-only',
+        yaml: 'tasks:\n  - path: tasks/custom/t1\n  - path: tasks/custom/t2\n',
+        expectedTs: false,
+      },
+      {
+        id: 'empty-datasets-list',
+        yaml: 'datasets: [] # none\ntasks:\n  - path: tasks/custom/t1\n',
+        expectedTs: false,
+      },
+      {
+        id: 'null-datasets-then-tasks',
+        yaml: 'datasets:\ntasks:\n  - path: tasks/custom/t1\n',
+        expectedTs: false,
+      },
+      {
+        id: 'comment-mentioning-datasets',
+        yaml: '# datasets: not active\ntasks:\n  - path: tasks/custom/t1\n',
+        expectedTs: false,
+      },
+      {
+        id: 'nested-datasets-key-not-top-level',
+        yaml: 'metadata:\n  datasets: something\ntasks:\n  - path: tasks/custom/t1\n',
+        expectedTs: false,
+      },
+      {
+        id: 'flow-mapping-tasks-only',
+        yaml: '{tasks: [{path: tasks/custom/t1}]}\n',
+        expectedTs: true,
+      },
+      {
+        id: 'empty-file',
+        yaml: '# just a comment\n\n',
+        expectedTs: false,
+      },
+      // Verifier's 3 indented-root shapes (fail closed)
+      {
+        id: 'indented-root-datasets',
+        yaml: '  datasets:\n    - name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'indented-root-flow',
+        yaml: '  {datasets: [{name: terminal-bench}]}\n',
+        expectedTs: true,
+      },
+      {
+        id: 'indented-root-quoted-key',
+        yaml: "  'datasets':\n    - name: terminal-bench\n",
+        expectedTs: true,
+      },
+      // Fuzz list of 24 mixed YAML shapes (canonical block vs non-canonical fail-closed)
+      {
+        id: 'fuzz-leading-tab-datasets',
+        yaml: '\tdatasets:\n\t  - name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-leading-tab-tasks',
+        yaml: 'tasks:\n\t- path: tasks/custom/t1\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-indented-root-tasks',
+        yaml: '  tasks:\n    - path: tasks/custom/t1\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-indented-root-double-quoted',
+        yaml: '  "datasets": [{name: terminal-bench}]\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-flow-root-empty',
+        yaml: '{}\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-flow-root-seq',
+        yaml: '- tasks\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-merge-key-col0',
+        yaml: 'base: &b\n  datasets:\n    - name: terminal-bench\n<<: *b\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-top-level-anchor-value',
+        yaml: 'tasks: &t\n  - path: tasks/a\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-top-level-alias-value',
+        yaml: 'tasks: *t\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-top-level-tag',
+        yaml: 'tasks: !!seq []\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-top-level-anchor-key',
+        yaml: '&k datasets:\n  - name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-yaml-directive',
+        yaml: '%YAML 1.2\n---\ndatasets:\n  - name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-inline-doc-start-datasets',
+        yaml: '--- datasets: [{name: terminal-bench}]\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-unicode-escape-key',
+        yaml: '"data\\u0073ets":\n  - name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-explicit-complex-key-block',
+        yaml: '?\n  datasets\n:\n  - name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-multi-doc-second-has-datasets',
+        yaml: 'tasks:\n  - path: tasks/a\n---\ndatasets:\n  - name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-unclosed-quote-value',
+        yaml: 'note: "unterminated\ndatasets:\n  - name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-flow-list-on-tasks-key',
+        yaml: 'tasks: [{path: tasks/custom/t1}]\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-indented-after-scalar',
+        yaml: 'tasks: []\n  datasets:\n    - name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-col0-seq-after-doc-marker-no-key',
+        yaml: '---\n- name: terminal-bench\n',
+        expectedTs: true,
+      },
+      {
+        id: 'fuzz-canonical-col0-seq-under-tasks',
+        yaml: '---\ntasks:\n- path: tasks/custom/t1\n- path: tasks/custom/t2\n...\n',
+        expectedTs: false,
+      },
+      {
+        id: 'fuzz-canonical-quoted-tasks-key',
+        yaml: '"tasks":\n  - path: tasks/custom/t1\n\'environment\':\n  force_build: true\n',
+        expectedTs: false,
+      },
+      {
+        id: 'fuzz-canonical-bom-doc-marker-local',
+        yaml: '\uFEFF---\n# clean local suite\ntasks:\n  - path: tasks/custom/t1\nenvironment:\n  force_build: true\n',
+        expectedTs: false,
+      },
+      {
+        id: 'fuzz-canonical-empty-datasets-and-block-scalar',
+        yaml: 'description: |\n  datasets: not top-level\ndatasets: [] # none\ntasks:\n  - path: tasks/custom/t1\n',
+        expectedTs: false,
+      },
+    ];
+
+    // 1. Direct TS assertions on every shape.
+    for (const c of cases) {
+      expect(yamlDeclaresNonEmptyDatasets(c.yaml), `TS case ${c.id}`).toBe(c.expectedTs);
+    }
+
+    // 2. Live Python parity check via seam lookup (CAP_HARBOR_PYTHON -> ~/.cap-dev/.venv-evals-v026/bin/python -> python3):
+    //    fails loudly naming CAP_HARBOR_PYTHON if yaml or cap_harbor.plain_yaml cannot be imported.
+    const resolveHarborPython = (): string => {
+      const override = process.env.CAP_HARBOR_PYTHON?.trim();
+      const venvPy = path.join(os.homedir(), '.cap-dev', '.venv-evals-v026', 'bin', 'python');
+      const candidates = override ? [override] : [...(fs.existsSync(venvPy) ? [venvPy] : []), 'python3'];
+      const errors: string[] = [];
+      for (const bin of candidates) {
+        try {
+          execFileSync(
+            bin,
+            [
+              '-I',
+              '-c',
+              `import sys, yaml; sys.path.insert(0, ${JSON.stringify(path.join(REPO_ROOT, 'evals/harbor'))}); from cap_harbor import plain_yaml`,
+            ],
+            { stdio: 'pipe' }
+          );
+          return bin;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`${JSON.stringify(bin)}: ${msg}`);
+        }
+      }
+      throw new Error(
+        `PyYAML (yaml) and cap_harbor.plain_yaml are required to run the S2-2 parity test (tried ${candidates.map((c) => JSON.stringify(c)).join(', ')}; set CAP_HARBOR_PYTHON to a Python with PyYAML installed): ${errors.join(' | ')}`
+      );
+    };
+
+    const pyBin = resolveHarborPython();
+    const pyScript = [
+      'import json, sys, yaml',
+      `sys.path.insert(0, ${JSON.stringify(path.join(REPO_ROOT, 'evals/harbor'))})`,
+      'from cap_harbor import plain_yaml',
+      'payload = json.loads(sys.stdin.read())',
+      'out = []',
+      'for item in payload:',
+      '    raw = item["yaml"]',
+      '    probs = plain_yaml.problems(raw)',
+      '    try:',
+      '        doc = yaml.safe_load(raw)',
+      '        py_has_datasets = bool((doc or {}).get("datasets")) if isinstance(doc, dict) else False',
+      '        py_err = None',
+      '    except Exception as exc:',
+      '        py_has_datasets = False',
+      '        py_err = f"{type(exc).__name__}: {exc}"',
+      '    out.append({"id": item["id"], "problems": probs, "py_has_datasets": py_has_datasets, "py_err": py_err})',
+      'print(json.dumps(out))',
+    ].join('\n');
+
+    const pyStdout = execFileSync(pyBin, ['-I', '-c', pyScript], {
+      input: JSON.stringify(cases.map(({ id, yaml }) => ({ id, yaml }))),
+      encoding: 'utf8',
+    });
+    const pyResults = JSON.parse(pyStdout) as Array<{
+      id: string;
+      problems: string[];
+      py_has_datasets: boolean;
+      py_err: string | null;
+    }>;
+    expect(pyResults).toHaveLength(cases.length);
+
+    for (let i = 0; i < cases.length; i += 1) {
+      const c = cases[i];
+      const py = pyResults[i];
+      const tsResult = yamlDeclaresNonEmptyDatasets(c.yaml);
+      // Core invariant: TS must NEVER say false where Python's dataset_source says true.
+      if (py.py_has_datasets) {
+        expect(tsResult, `Fail-open violation on ${c.id}: Python=true (problems=${JSON.stringify(py.problems)})`).toBe(
+          true
+        );
+      }
+      // For clean canonical local-task suites (expectedTs=false), Python must parse cleanly and agree false.
+      if (!c.expectedTs) {
+        expect(py.py_err, `Python parse error on negative case ${c.id}`).toBeNull();
+        expect(py.py_has_datasets, `Python disagreed on negative case ${c.id}`).toBe(false);
+      }
+    }
+  });
+
+  it('S2-2 allowlist refusal message: non-canonical custom suite YAML returns actionable 400 on > 2 arms', async () => {
+    const { app, routes } = createFakeApp();
+    const asUser: AsUser = (_req, fn) => fn();
+    const oboRunSql: SqlRunner = (statement) => {
+      if (statement.includes('SELECT current_user()')) return Promise.resolve([['approver@example.com']]);
+      if (statement.includes('is_account_group_member')) return Promise.resolve([['true']]);
+      if (statement.includes('kill-switch.json')) {
+        return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+      }
+      if (statement.includes('coding-agent-config.json')) {
+        return Promise.resolve([
+          [
+            JSON.stringify({
+              enabled_agents: [
+                {
+                  agent: 'CODING_AGENT_CLAUDE_CODE',
+                  config: {
+                    models: {
+                      model_services: [
+                        'test_cat.cap_gateway.coding_default',
+                        'test_cat.cap_gateway.coding_opus',
+                        'test_cat.cap_gateway.coding_fast',
+                      ],
+                    },
+                  },
+                },
+              ],
+            }),
+          ],
+        ]);
+      }
+      if (statement.includes('indented-custom.yaml')) {
+        return Promise.resolve([['  datasets:\n    - name: terminal-bench\n']]);
+      }
+      return Promise.resolve([]);
+    };
+    const oboApiCall: ApiCall = (_method, apiPath) => {
+      if (apiPath === '/api/2.0/workspace/export') {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({
+              environment: 'dev',
+              release: 'a'.repeat(64),
+              status: 'finished',
+              inputs_digest: 'b'.repeat(64),
+            }),
+            'utf8'
+          ).toString('base64'),
+        });
+      }
+      return Promise.reject(new Error(`Unexpected OBO call ${apiPath}`));
+    };
+    const spApiCall: ApiCall = () => Promise.reject(new Error('SP must not be called before dataset arms guard'));
+
+    registerActionRoutes(app, asUser, TEST_ENV, {
+      actionsEnv: ENABLED_ACTIONS_ENV,
+      oboRunSql,
+      oboApiCall,
+      spApiCall,
+      confirmStore: new ActionConfirmStore(),
+    });
+
+    const headers = { 'Content-Type': 'application/json', 'X-CAP-Request': '1' };
+    const prepRes = await invokeRoute(
+      routes,
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        suite: 'envs/dev/suites/indented-custom.yaml',
+        arms: [
+          { name: 'cand-a', model: 'anthropic/test_cat.cap_gateway.coding_opus' },
+          { name: 'cand-b', model: 'anthropic/test_cat.cap_gateway.coding_fast' },
+        ],
+      }),
+      headers
+    );
+    expect(prepRes.status).toBe(400);
+    expect(String(prepRes.body.error)).toContain(
+      "this suite's YAML isn't in the simple block form the app can check, so launches are limited to 2 arms. Rewrite it in block style at column 0, or use 2 arms or fewer."
+    );
+  });
+
+  it('S2-3: refuses top-level skills/mcp_servers without variant and refuses openai/ models on cap_harbor_regression', () => {
+    // 1. Top-level skills without variant must be refused 400 (mirrors harbor_job.py:1566).
+    expect(() =>
+      validatePrepareRequest(
+        validLaunchBody({
+          skills: 'skills/example/v1',
+        }),
+        'test_cat'
+      )
+    ).toThrow(/variant/i);
+
+    // 2. Top-level mcp_servers without variant must be refused 400 (mirrors harbor_job.py:1566).
+    expect(() =>
+      validatePrepareRequest(
+        validLaunchBody({
+          mcp_servers: 'test_cat.mcp_tools.docs',
+        }),
+        'test_cat'
+      )
+    ).toThrow(/variant/i);
+
+    // 3. Top-level skills/mcp_servers WITH variant remains allowed.
+    expect(() =>
+      validatePrepareRequest(
+        validLaunchBody({
+          skills: 'skills/example/v1',
+          mcp_servers: 'test_cat.mcp_tools.docs',
+          variant: 'skill:example@v1',
+        }),
+        'test_cat'
+      )
+    ).not.toThrow();
+
+    // 4. Candidate-arm skills without top-level variant remains allowed (arms.py synthesizes arm variant).
+    expect(() =>
+      validatePrepareRequest(
+        validLaunchBody({
+          arms: [{ name: 'cand-skill', skills: 'skills/example/v2' }],
+        }),
+        'test_cat'
+      )
+    ).not.toThrow();
+
+    // 5. cap_harbor_regression refuses openai/ top-level model.
+    expect(() =>
+      validatePrepareRequest(
+        validLaunchBody({
+          job_key: 'cap_harbor_regression',
+          model: 'openai/test_cat.cap_gateway.coding_codex',
+        }),
+        'test_cat'
+      )
+    ).toThrow(/anthropic\//i);
+
+    // 6. cap_harbor_regression refuses openai/ candidate arm model.
+    expect(() =>
+      validatePrepareRequest(
+        validLaunchBody({
+          job_key: 'cap_harbor_regression',
+          arms: [{ name: 'bad-provider', model: 'openai/test_cat.cap_gateway.coding_codex' }],
+        }),
+        'test_cat'
+      )
+    ).toThrow(/anthropic\//i);
+  });
+
+  it('S2-3 pinned-sync: top-level skills/mcp variant guard and model provider prefixes match harbor_job.py and jobs.yml', () => {
+    // 1. Pin the top-level (skills or mcp) -> variant requirement against evals/harbor/harbor_job.py.
+    const harborJobPy = fs.readFileSync(path.join(REPO_ROOT, 'evals/harbor/harbor_job.py'), 'utf8');
+    expect(harborJobPy).toMatch(/^\s*if\s+\(skills\s+or\s+mcp\)\s+and\s+not\s+a\.variant\s*:/m);
+
+    // 2. Pin REQUIRED_MODEL_PROVIDER_PREFIX against bundles/evals/resources/jobs.yml model defaults.
+    const jobsYml = fs.readFileSync(JOBS_YML, 'utf8');
+    const extractJobDefaultModel = (jobKey: string): string | null => {
+      const idx = jobsYml.indexOf(`    ${jobKey}:`);
+      if (idx < 0) return null;
+      const slice = jobsYml.slice(idx, idx + 4000);
+      const m = /- name:\s*model\s*\n\s*default:\s*([^\s#]+)/.exec(slice);
+      return m ? m[1].trim() : null;
+    };
+
+    const regDefault = extractJobDefaultModel('cap_harbor_regression');
+    const codexDefault = extractJobDefaultModel('cap_harbor_codex');
+    expect(regDefault).not.toBeNull();
+    expect(codexDefault).not.toBeNull();
+    expect(regDefault!.startsWith(REQUIRED_MODEL_PROVIDER_PREFIX.cap_harbor_regression)).toBe(true);
+    expect(codexDefault!.startsWith(REQUIRED_MODEL_PROVIDER_PREFIX.cap_harbor_codex)).toBe(true);
   });
 });

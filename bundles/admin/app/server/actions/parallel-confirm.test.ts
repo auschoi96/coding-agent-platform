@@ -64,7 +64,7 @@ function world(opts: { priced: boolean }) {
     }
     return [];
   };
-  const spApiCall: ApiCall = async (_m, p, q, payload) => {
+  const oboApiCall: ApiCall = async (_m, p) => {
     await tick();
     if (p === '/api/2.0/workspace/export') {
       return {
@@ -73,6 +73,10 @@ function world(opts: { priced: boolean }) {
         ).toString('base64'),
       };
     }
+    throw new Error(`unexpected obo ${p}`);
+  };
+  const spApiCall: ApiCall = async (_m, p, q, payload) => {
+    await tick();
     if (p.startsWith('/api/2.1/unity-catalog/model-services/')) {
       return {
         config: {
@@ -107,7 +111,7 @@ function world(opts: { priced: boolean }) {
     }
     throw new Error(`unexpected ${p}`);
   };
-  return { rows, runNow, oboRunSql, spApiCall };
+  return { rows, runNow, oboRunSql, oboApiCall, spApiCall };
 }
 
 function instance(w: ReturnType<typeof world>, caps: AppActionsEnv) {
@@ -120,6 +124,7 @@ function instance(w: ReturnType<typeof world>, caps: AppActionsEnv) {
   registerActionRoutes(rawApp as Application, asUser, ENV, {
     actionsEnv: () => caps,
     oboRunSql: w.oboRunSql,
+    oboApiCall: w.oboApiCall,
     spApiCall: w.spApiCall,
     confirmStore: new ActionConfirmStore(),
   });

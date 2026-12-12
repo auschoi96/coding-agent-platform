@@ -1926,4 +1926,194 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     const rootParams = (queryParamCalls.get('integrity_run_flags')?.at(-1) ?? {}) as { run_id?: { value?: string } };
     expect(rootParams.run_id?.value).toBe(rootId);
   });
+
+  it('CMP-3: renders direct Compare links when older measurements fall outside both Page 1 and the 25-row gate_results cap', () => {
+    const oldMeasA = 'job-100000000000001';
+    const oldMeasB = 'job-100000000000002';
+    const sharedDigest = 'a'.repeat(64);
+
+    // Neither oldMeasA nor oldMeasB is on Page 1 (`eval_measurements_list`) or in `gate_results` (LIMIT 25).
+    queryState.set('eval_measurements_list', okState([]));
+    queryState.set('gate_results', okState([]));
+    queryState.set(
+      'eval_config_versions',
+      okState([
+        {
+          run_id: oldMeasA,
+          measurement_id: oldMeasA,
+          is_reference: true,
+          harness: 'claude_code',
+          harness_version: '2.1.0',
+          model: 'test_cat.cap_gateway.coding_sonnet',
+          configured_primary_model: 'claude-sonnet-4-6',
+          reasoning_effort: '',
+          skills: [],
+          mcp_servers: [],
+          policy_digest: 'p1',
+          variant: '',
+          kit_commit: 'abc123',
+          run_started_at: '2026-12-01T10:00:00Z',
+          config_fingerprint: 'fp-old-a',
+          baseline_config_fingerprint: null,
+          diff_fields: [],
+          config_version_name: 'Claude Code · Sonnet 4.6 · Dec 1',
+        },
+        {
+          run_id: `${oldMeasA}-cand`,
+          measurement_id: oldMeasA,
+          is_reference: false,
+          harness: 'claude_code',
+          harness_version: '2.1.0',
+          model: 'test_cat.cap_gateway.coding_sonnet',
+          configured_primary_model: 'claude-sonnet-4-6',
+          reasoning_effort: '',
+          skills: ['example-skill'],
+          mcp_servers: [],
+          policy_digest: 'p1',
+          variant: 'arm:with-skill',
+          kit_commit: 'abc123',
+          run_started_at: '2026-12-01T10:00:00Z',
+          config_fingerprint: 'fp-old-a-cand',
+          baseline_config_fingerprint: 'fp-old-a',
+          diff_fields: ['skills'],
+          config_version_name: 'Claude Code · Sonnet 4.6 + example-skill · Dec 1',
+        },
+        {
+          run_id: oldMeasB,
+          measurement_id: oldMeasB,
+          is_reference: true,
+          harness: 'claude_code',
+          harness_version: '2.1.0',
+          model: 'test_cat.cap_gateway.coding_opus',
+          configured_primary_model: 'claude-opus-4-6',
+          reasoning_effort: '',
+          skills: [],
+          mcp_servers: [],
+          policy_digest: 'p1',
+          variant: '',
+          kit_commit: 'abc123',
+          run_started_at: '2026-12-02T10:00:00Z',
+          config_fingerprint: 'fp-old-b',
+          baseline_config_fingerprint: null,
+          diff_fields: [],
+          config_version_name: 'Claude Code · Opus 4.6 · Dec 2',
+        },
+      ])
+    );
+    queryState.set(
+      'eval_compare_tasks',
+      okState([
+        {
+          measurement_id: oldMeasA,
+          run_id: oldMeasA,
+          suite: 'suites/calibrated.yaml',
+          suite_digest: sharedDigest,
+          task_name: 'task-alpha',
+          task_checksum: '1111111111111111',
+          is_reference: true,
+          is_sandbox_void: false,
+          is_withheld: false,
+          is_quarantined: false,
+          card_quarantined_tasks: '',
+          pass_count: 1,
+          trial_count: 4,
+          agent_p50_sec: 42,
+        },
+        {
+          measurement_id: oldMeasA,
+          run_id: oldMeasA,
+          suite: 'suites/calibrated.yaml',
+          suite_digest: sharedDigest,
+          task_name: 'task-beta',
+          task_checksum: '2222222222222222',
+          is_reference: true,
+          is_sandbox_void: false,
+          is_withheld: false,
+          is_quarantined: false,
+          card_quarantined_tasks: '',
+          pass_count: 2,
+          trial_count: 4,
+          agent_p50_sec: 45,
+        },
+        {
+          measurement_id: oldMeasA,
+          run_id: `${oldMeasA}-cand`,
+          suite: 'suites/calibrated.yaml',
+          suite_digest: sharedDigest,
+          task_name: 'task-alpha',
+          task_checksum: '1111111111111111',
+          is_reference: false,
+          is_sandbox_void: false,
+          is_withheld: false,
+          is_quarantined: false,
+          card_quarantined_tasks: '',
+          pass_count: 3,
+          trial_count: 4,
+          agent_p50_sec: 40,
+        },
+        {
+          measurement_id: oldMeasA,
+          run_id: `${oldMeasA}-cand`,
+          suite: 'suites/calibrated.yaml',
+          suite_digest: sharedDigest,
+          task_name: 'task-beta',
+          task_checksum: '2222222222222222',
+          is_reference: false,
+          is_sandbox_void: false,
+          is_withheld: false,
+          is_quarantined: false,
+          card_quarantined_tasks: '',
+          pass_count: 4,
+          trial_count: 4,
+          agent_p50_sec: 41,
+        },
+        {
+          measurement_id: oldMeasB,
+          run_id: oldMeasB,
+          suite: 'suites/calibrated.yaml',
+          suite_digest: sharedDigest,
+          task_name: 'task-alpha',
+          task_checksum: '1111111111111111',
+          is_reference: true,
+          is_sandbox_void: false,
+          is_withheld: false,
+          is_quarantined: false,
+          card_quarantined_tasks: '',
+          pass_count: 3,
+          trial_count: 4,
+          agent_p50_sec: 55,
+        },
+        {
+          measurement_id: oldMeasB,
+          run_id: oldMeasB,
+          suite: 'suites/calibrated.yaml',
+          suite_digest: sharedDigest,
+          task_name: 'task-beta',
+          task_checksum: '2222222222222222',
+          is_reference: true,
+          is_sandbox_void: false,
+          is_withheld: false,
+          is_quarantined: false,
+          card_quarantined_tasks: '',
+          pass_count: 3,
+          trial_count: 4,
+          agent_p50_sec: 58,
+        },
+      ])
+    );
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={[`/evals?mode=compare&compare=${oldMeasA},${oldMeasB}`]}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('data-testid="compare-ready-view"');
+    expect(html).toContain(`data-testid="compare-meas-header-${oldMeasA}"`);
+    expect(html).toContain(`data-testid="compare-meas-header-${oldMeasB}"`);
+    expect(html).toContain(`data-testid="compare-arm-row-${oldMeasA}-cand"`);
+    expect(html).toContain('Claude Code · Sonnet 4.6 + example-skill · Dec 1');
+    expect(html).toContain('Claude Code · Opus 4.6 · Dec 2');
+    expect(html).not.toContain('Select 2 to 4 measurements');
+  });
 });

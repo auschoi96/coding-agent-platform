@@ -98,14 +98,6 @@ describe('app_actions_v1 SQL schema contract', () => {
             config: { routing: { destinations: [{ name: 'models/claude-sonnet-5-5' }] } },
           });
         }
-        if (p.includes('workspace/export')) {
-          return Promise.resolve({
-            content: Buffer.from(
-              JSON.stringify({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) }),
-              'utf8'
-            ).toString('base64'),
-          });
-        }
         if (p === '/api/2.0/preview/scim/v2/Users') {
           return Promise.resolve({ Resources: [{ id: '1001', userName: 'approver@example.com' }] });
         }
@@ -122,6 +114,17 @@ describe('app_actions_v1 SQL schema contract', () => {
         if (p.includes('runs/list')) return Promise.resolve({ runs: [] });
         if (p.includes('run-now')) return Promise.resolve({ run_id: 999 });
         return Promise.resolve({ Resources: [] });
+      },
+      oboApiCall: (_m, p) => {
+        if (p.includes('workspace/export')) {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) }),
+              'utf8'
+            ).toString('base64'),
+          });
+        }
+        return Promise.resolve({});
       },
     });
 

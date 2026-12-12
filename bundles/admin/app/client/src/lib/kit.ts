@@ -87,7 +87,11 @@ export function useJson<T>(path: string | null): Fetched<T> & { reload: () => vo
         const body: unknown = await r.json().catch(() => null);
         if (!r.ok) {
           if ((r.status === 401 || r.status === 403) && typeof window !== 'undefined') {
-            window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+            const evt =
+              typeof CustomEvent === 'function'
+                ? new CustomEvent(AUTH_FAILURE_EVENT, { detail: { path } })
+                : new Event(AUTH_FAILURE_EVENT);
+            window.dispatchEvent(evt);
           }
           const obj = body && typeof body === 'object' ? (body as Record<string, unknown>) : null;
           const msg = obj && 'error' in obj ? String(obj.error) : `HTTP ${r.status}`;

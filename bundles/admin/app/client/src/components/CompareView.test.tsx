@@ -360,8 +360,220 @@ describe('CompareView (Head C)', () => {
     expect(acrossSection).not.toContain('Approve');
     expect(acrossSection).not.toContain('Propose this change');
 
-    // Excluded quarantined task listed with exact reason
+    // Excluded quarantined task listed with exact reason and header pill
     expect(html).toContain('data-testid="compare-excluded-tasks"');
     expect(html).toContain('task-03@deadbeef');
+    expect(html).toContain('data-testid="compare-meas-quarantined-m2"');
+    expect(html).toContain('1 quarantined');
+    expect(html).not.toContain('data-testid="compare-meas-missing-trials-m2"');
+  });
+
+  it('labels missing-trials exclusions separately and never shows "quarantined" when only missing_trials exist', () => {
+    const m1 = makeMeasurement({
+      measurementId: 'm-full',
+      arms: [
+        {
+          runId: 'full-ref',
+          isReference: true,
+          armLabel: 'current',
+          isWithheld: false,
+          isSandboxVoid: false,
+          configFingerprint: 'fp-ref',
+          configVersionName: 'Claude Code · Sonnet 4.6 · Dec 10',
+          gatedPassAt1: 0.25,
+          gatedBaselinePassAt1: null,
+          gatedDelta: null,
+          gatedTasks: 3,
+          estListCostPerSuccess: 0.5,
+        },
+      ],
+    });
+    const m2 = makeMeasurement({
+      measurementId: 'm-partial',
+      arms: [
+        {
+          runId: 'partial-ref',
+          isReference: true,
+          armLabel: 'current',
+          isWithheld: false,
+          isSandboxVoid: false,
+          configFingerprint: 'fp-ref',
+          configVersionName: 'Claude Code · Sonnet 4.6 · Dec 11',
+          gatedPassAt1: 0.5,
+          gatedBaselinePassAt1: null,
+          gatedDelta: null,
+          gatedTasks: 2,
+          estListCostPerSuccess: 0.4,
+        },
+      ],
+    });
+    const taskRows: EvalCompareTaskRow[] = [
+      makeTaskRow({
+        measurement_id: 'm-full',
+        run_id: 'full-ref',
+        task_name: 'task-01',
+        pass_count: 1,
+        trial_count: 4,
+      }),
+      makeTaskRow({
+        measurement_id: 'm-full',
+        run_id: 'full-ref',
+        task_name: 'task-02',
+        pass_count: 1,
+        trial_count: 4,
+      }),
+      makeTaskRow({
+        measurement_id: 'm-full',
+        run_id: 'full-ref',
+        task_name: 'task-03',
+        pass_count: 1,
+        trial_count: 4,
+      }),
+      makeTaskRow({
+        measurement_id: 'm-partial',
+        run_id: 'partial-ref',
+        task_name: 'task-01',
+        pass_count: 2,
+        trial_count: 4,
+      }),
+      makeTaskRow({
+        measurement_id: 'm-partial',
+        run_id: 'partial-ref',
+        task_name: 'task-02',
+        pass_count: 2,
+        trial_count: 4,
+      }),
+      // task-03 has zero valid trials in m-partial (missing_trials, NOT quarantined)
+      makeTaskRow({
+        measurement_id: 'm-partial',
+        run_id: 'partial-ref',
+        task_name: 'task-03',
+        pass_count: 0,
+        trial_count: 0,
+      }),
+    ];
+
+    const model = buildCompareModel({ measurements: [m1, m2], taskRows });
+    const html = renderToStaticMarkup(
+      <CompareView
+        model={model}
+        measurementsById={new Map<string, MeasurementListItem>()}
+        configByRunId={new Map<string, ConfigVersionRow>()}
+        onBackToList={() => {}}
+        onCompareMatching={() => {}}
+        onOpenMeasurement={() => {}}
+        onCopyLink={() => {}}
+      />
+    );
+
+    expect(html).toContain('data-testid="compare-meas-missing-trials-m-partial"');
+    expect(html).toContain('1 missing trials');
+    expect(html).not.toContain('data-testid="compare-meas-quarantined-m-partial"');
+    expect(html.toLowerCase()).not.toContain('quarantined');
+  });
+
+  it('renders separate pills when a measurement has both quarantined and missing_trials exclusions', () => {
+    const m1 = makeMeasurement({
+      measurementId: 'm-base',
+      arms: [
+        {
+          runId: 'base-ref',
+          isReference: true,
+          armLabel: 'current',
+          isWithheld: false,
+          isSandboxVoid: false,
+          configFingerprint: 'fp-ref',
+          configVersionName: 'Claude Code · Sonnet 4.6 · Dec 10',
+          gatedPassAt1: 0.5,
+          gatedBaselinePassAt1: null,
+          gatedDelta: null,
+          gatedTasks: 3,
+          estListCostPerSuccess: 0.4,
+        },
+      ],
+    });
+    const m2 = makeMeasurement({
+      measurementId: 'm-both',
+      arms: [
+        {
+          runId: 'both-ref',
+          isReference: true,
+          armLabel: 'current',
+          isWithheld: false,
+          isSandboxVoid: false,
+          configFingerprint: 'fp-ref',
+          configVersionName: 'Claude Code · Sonnet 4.6 · Dec 11',
+          gatedPassAt1: 0.5,
+          gatedBaselinePassAt1: null,
+          gatedDelta: null,
+          gatedTasks: 1,
+          estListCostPerSuccess: 0.4,
+        },
+      ],
+    });
+    const taskRows: EvalCompareTaskRow[] = [
+      makeTaskRow({
+        measurement_id: 'm-base',
+        run_id: 'base-ref',
+        task_name: 'task-01',
+        pass_count: 2,
+        trial_count: 4,
+      }),
+      makeTaskRow({
+        measurement_id: 'm-base',
+        run_id: 'base-ref',
+        task_name: 'task-02',
+        pass_count: 2,
+        trial_count: 4,
+      }),
+      makeTaskRow({
+        measurement_id: 'm-base',
+        run_id: 'base-ref',
+        task_name: 'task-03',
+        pass_count: 2,
+        trial_count: 4,
+      }),
+      makeTaskRow({
+        measurement_id: 'm-both',
+        run_id: 'both-ref',
+        task_name: 'task-01',
+        pass_count: 2,
+        trial_count: 4,
+      }),
+      makeTaskRow({
+        measurement_id: 'm-both',
+        run_id: 'both-ref',
+        task_name: 'task-02',
+        is_quarantined: true,
+        card_quarantined_tasks: 'task-02@cafebabe',
+        pass_count: 0,
+        trial_count: 0,
+      }),
+      makeTaskRow({
+        measurement_id: 'm-both',
+        run_id: 'both-ref',
+        task_name: 'task-03',
+        pass_count: 0,
+        trial_count: 0,
+      }),
+    ];
+
+    const model = buildCompareModel({ measurements: [m1, m2], taskRows });
+    const html = renderToStaticMarkup(
+      <CompareView
+        model={model}
+        measurementsById={new Map<string, MeasurementListItem>()}
+        configByRunId={new Map<string, ConfigVersionRow>()}
+        onBackToList={() => {}}
+        onCompareMatching={() => {}}
+        onOpenMeasurement={() => {}}
+        onCopyLink={() => {}}
+      />
+    );
+
+    expect(html).toContain('data-testid="compare-meas-quarantined-m-both"');
+    expect(html).toContain('1 quarantined');
+    expect(html).toContain('data-testid="compare-meas-missing-trials-m-both"');
+    expect(html).toContain('1 missing trials');
   });
 });

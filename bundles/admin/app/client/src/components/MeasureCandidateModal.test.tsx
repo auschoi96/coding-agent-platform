@@ -87,6 +87,7 @@ interface RealActionServerModules {
     deps: {
       confirmStore: unknown;
       spApiCall: ApiCallLike;
+      oboApiCall?: ApiCallLike;
       oboRunSql: SqlRunnerLike;
       actionsEnv: () => AppActionsEnvLike;
       repoRoot: string;
@@ -262,7 +263,7 @@ async function mountRealBrokerFetch(opts: RealBrokerHarnessOpts = {}) {
     return opts.activeRuns as Array<Record<string, unknown>>;
   };
 
-  const spApiCall: ApiCallLike = vi.fn<ApiCallLike>((method, apiPath, query, body) => {
+  const oboApiCall: ApiCallLike = vi.fn<ApiCallLike>((method, apiPath) => {
     if (method === 'GET' && apiPath === '/api/2.0/workspace/export') {
       return Promise.resolve({
         content: Buffer.from(
@@ -275,6 +276,13 @@ async function mountRealBrokerFetch(opts: RealBrokerHarnessOpts = {}) {
           'utf8'
         ).toString('base64'),
       });
+    }
+    return Promise.reject(Object.assign(new Error(`Unexpected OBO API call: ${method} ${apiPath}`), { status: 404 }));
+  });
+
+  const spApiCall: ApiCallLike = vi.fn<ApiCallLike>((method, apiPath, query, body) => {
+    if (method === 'GET' && apiPath === '/api/2.0/workspace/export') {
+      return Promise.reject(Object.assign(new Error('PERMISSION_DENIED'), { status: 403 }));
     }
     if (method === 'GET' && apiPath.startsWith('/api/2.1/unity-catalog/model-services/')) {
       const fqn = decodeURIComponent(apiPath.slice('/api/2.1/unity-catalog/model-services/'.length));
@@ -358,6 +366,7 @@ async function mountRealBrokerFetch(opts: RealBrokerHarnessOpts = {}) {
   registerActionRoutes(appStub, asUser, TEST_ENV, {
     confirmStore: new ActionConfirmStore(),
     spApiCall,
+    oboApiCall,
     oboRunSql,
     actionsEnv:
       opts.actionsEnv ??
@@ -1558,12 +1567,12 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
       },
       suitesList: [
         {
-          suitePath: 'suites/calibrated.yaml',
-          suiteName: 'calibrated',
+          suitePath: '../kit-tests/suites/cap-kit.yaml',
+          suiteName: 'cap-kit',
           group: 'general',
           isActiveDefault: true,
           isEditable: false,
-          tasks: [],
+          tasks: Array.from({ length: 10 }, (_, i) => `tasks/custom/t-${i + 1}`),
           unprovenTasks: [],
           profile: {
             suite_role: 'value',
@@ -1598,7 +1607,7 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
             declaredTaskCount: 10,
             declaredTasks: ['custom/struct-1'],
           }}
-          defaultSuite="suites/calibrated.yaml"
+          defaultSuite="../kit-tests/suites/cap-kit.yaml"
           allowEvalLaunch
           workspaceUrl="https://workspace.example.invalid"
           regressionJobId="799899133131954"
@@ -2490,8 +2499,8 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
       },
       suitesList: [
         {
-          suitePath: 'suites/calibrated.yaml',
-          suiteName: 'calibrated',
+          suitePath: '../kit-tests/suites/cap-kit.yaml',
+          suiteName: 'cap-kit',
           group: 'shipped',
           isActiveDefault: true,
           isEditable: false,
@@ -2523,7 +2532,7 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
             declaredTaskCount: 0,
             declaredTasks: [],
           }}
-          defaultSuite="suites/calibrated.yaml"
+          defaultSuite="../kit-tests/suites/cap-kit.yaml"
           allowEvalLaunch
           workspaceUrl="https://workspace.example.invalid"
           regressionJobId="799899133131954"

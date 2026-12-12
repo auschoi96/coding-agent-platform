@@ -1456,6 +1456,10 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
   // ---- one change set, everything its page shows ----
   const detail = async (req: Request, id: string): Promise<ChangeDetail> => {
     const [me, rec, change, rows] = await asUser(req, () => Promise.all([user(), record(), one(id), approvals(id)]));
+    if (!me) {
+      const why = "your user identity couldn't be read: sign in again";
+      throw new Refused(why, 403, nextActionForReason(why));
+    }
     const j = await job();
     const recent = await runs(j.id);
     const active = recent.filter((r) => ACTIVE.includes(runState(r)[0])).map(runView);
@@ -1636,33 +1640,27 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
 
   app.get('/api/cc/change-sets', (req, res) =>
     send(res, async (): Promise<ChangeList> => {
-      const userReadPromise = asUser(req, () => Promise.all([user(), record(), drafted(), approvals(null)]));
-      const jobStatePromise = (async (): Promise<{
-        j: { id: number; release: string | null } | null;
-        recent: Json[];
-        problem: string | null;
-        problemNextAction: string | null;
-      }> => {
-        try {
-          const j = await job();
-          const recent = await runs(j.id);
-          return { j, recent, problem: null, problemNextAction: null };
-        } catch (e) {
-          return {
-            j: null,
-            recent: [],
-            problem: errorMessage(e),
-            problemNextAction:
-              e instanceof Refused && e.nextAction
-                ? e.nextAction
-                : 'Check cap-deploy Job permissions and retry in a few seconds.',
-          };
-        }
-      })();
-      const [[me, rec, found, rows], { j, recent, problem, problemNextAction }] = await Promise.all([
-        userReadPromise,
-        jobStatePromise,
-      ]);
+      const [me, rec, found, rows] = await asUser(req, () =>
+        Promise.all([user(), record(), drafted(), approvals(null)])
+      );
+      if (!me) {
+        const why = "your user identity couldn't be read: sign in again";
+        throw new Refused(why, 403, nextActionForReason(why));
+      }
+      let j: { id: number; release: string | null } | null = null;
+      let recent: Json[] = [];
+      let problem: string | null = null;
+      let problemNextAction: string | null = null;
+      try {
+        j = await job();
+        recent = await runs(j.id);
+      } catch (e) {
+        problem = errorMessage(e);
+        problemNextAction =
+          e instanceof Refused && e.nextAction
+            ? e.nextAction
+            : 'Check cap-deploy Job permissions and retry in a few seconds.';
+      }
       const active = recent.filter((r) => ACTIVE.includes(runState(r)[0])).map(runView);
       const recentViews = recent.map(runView);
       const changes = await mapWithConcurrency(

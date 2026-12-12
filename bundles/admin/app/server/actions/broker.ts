@@ -69,13 +69,29 @@ import { errorMessage, isEvalLaunchAllowed, summarizeService, type AppActionsEnv
 import { parseSimpleSuiteTaskPaths, parseSuiteProfileYamlStrict } from '../tasks-staging';
 import { ActionConfirmStore, type SignedChildProfileMeta } from './confirm';
 import {
+  MAX_DATASET_ARMS,
+  SHIPPED_REGISTRY_DATASET_SUITES,
   SHIPPED_SUITE_COUNTS,
+  classifySuiteYamlForDatasets,
+  isShippedRegistryDatasetSuite,
   lookupShippedSuiteTaskCount,
   resolveShippedSuiteRepoPath,
+  yamlDeclaresNonEmptyDatasets,
   type ShippedSuiteEntry,
+  type SuiteYamlDatasetClassification,
 } from './shipped-suites';
 
-export { SHIPPED_SUITE_COUNTS, lookupShippedSuiteTaskCount, type ShippedSuiteEntry };
+export {
+  MAX_DATASET_ARMS,
+  SHIPPED_REGISTRY_DATASET_SUITES,
+  SHIPPED_SUITE_COUNTS,
+  classifySuiteYamlForDatasets,
+  isShippedRegistryDatasetSuite,
+  lookupShippedSuiteTaskCount,
+  yamlDeclaresNonEmptyDatasets,
+  type ShippedSuiteEntry,
+  type SuiteYamlDatasetClassification,
+};
 
 export const APP_ACTIONS_TABLE = 'cap_obs.app_actions_v1';
 
@@ -93,6 +109,12 @@ const HARBOR_CONTROL_VARIANT = 'no-policy-tier';
 export const EXPECTED_JOB_NAMES: Record<EvalJobKey, string> = {
   cap_harbor_regression: 'cap-harbor-regression',
   cap_harbor_codex: 'cap-harbor-codex',
+};
+
+// Pinned against `bundles/evals/resources/jobs.yml` model defaults for each eval Job.
+export const REQUIRED_MODEL_PROVIDER_PREFIX: Readonly<Record<EvalJobKey, 'anthropic/' | 'openai/'>> = {
+  cap_harbor_regression: 'anthropic/',
+  cap_harbor_codex: 'openai/',
 };
 
 const DEFAULT_GATEWAY_SERVICE: Record<EvalJobKey, string> = {
@@ -650,6 +672,19 @@ export function validatePrepareRequest(
     );
   }
   const arms: EvalArmSpec[] = p.arms.map((a) => validateArmSpec(a, catalog));
+  const totalArms = 1 + arms.length;
+  if (totalArms > MAX_DATASET_ARMS) {
+    const candidateSuites = suites && suites.length > 0 ? suites.map((s) => s.suite) : [suite];
+    const datasetSuite = candidateSuites.find((s) => isShippedRegistryDatasetSuite(s));
+    if (datasetSuite) {
+      throw new ActionRefused(
+        `Registry-dataset suite ${JSON.stringify(datasetSuite)} runs at most ${MAX_DATASET_ARMS} arms (current plus ${MAX_DATASET_ARMS - 1} candidate); got ${totalArms}`,
+        400,
+        'Compare one candidate at a time on registry-dataset suites, or choose a local-task suite.'
+      );
+    }
+  }
+  const requiredProviderPrefix = REQUIRED_MODEL_PROVIDER_PREFIX[job_key];
   const seenArmNames = new Set<string>();
   for (const a of arms) {
     if (seenArmNames.has(a.name)) {
@@ -660,11 +695,11 @@ export function validatePrepareRequest(
       );
     }
     seenArmNames.add(a.name);
-    if (job_key === 'cap_harbor_codex' && a.model !== undefined && !a.model.startsWith('openai/')) {
+    if (a.model !== undefined && !a.model.startsWith(requiredProviderPrefix)) {
       throw new ActionRefused(
-        `cap_harbor_codex candidate arm ${JSON.stringify(a.name)} model must use the openai/ provider prefix`,
+        `${job_key} candidate arm ${JSON.stringify(a.name)} model must use the ${requiredProviderPrefix} provider prefix`,
         400,
-        'Use openai/<catalog>.cap_gateway.<service> for Codex models.'
+        `Use ${requiredProviderPrefix}<catalog>.cap_gateway.<service> for ${job_key} models.`
       );
     }
   }
@@ -696,16 +731,27 @@ export function validatePrepareRequest(
   }
 
   const model = p.model !== undefined ? validateModelFqn(p.model, catalog, 'model') : undefined;
-  if (job_key === 'cap_harbor_codex' && model !== undefined && !model.startsWith('openai/')) {
+  if (model !== undefined && !model.startsWith(requiredProviderPrefix)) {
     throw new ActionRefused(
-      'cap_harbor_codex model must use the openai/ provider prefix',
+      `${job_key} model must use the ${requiredProviderPrefix} provider prefix`,
       400,
-      'Use openai/<catalog>.cap_gateway.<service> for Codex models.'
+      `Use ${requiredProviderPrefix}<catalog>.cap_gateway.<service> for ${job_key} models.`
     );
   }
   const skills = p.skills !== undefined ? validateSkillsCsv(p.skills, 'skills') : undefined;
   const mcp_servers = p.mcp_servers !== undefined ? validateMcpServersCsv(p.mcp_servers, 'mcp_servers') : undefined;
   const variant = p.variant !== undefined ? validateVariant(p.variant, 'variant') : undefined;
+
+  // Mirrors `evals/harbor/harbor_job.py`: `if (skills or mcp) and not a.variant: p.error(...)`.
+  const hasTopLevelSkills = Boolean(skills && skills.split(',').some((s) => s.trim().length > 0));
+  const hasTopLevelMcp = Boolean(mcp_servers && mcp_servers.split(',').some((s) => s.trim().length > 0));
+  if ((hasTopLevelSkills || hasTopLevelMcp) && !variant) {
+    throw new ActionRefused(
+      'Top-level skills and mcp_servers require a variant name so the run does not join the as-shipped gate slot',
+      400,
+      'Provide a variant label, or configure skills/mcp_servers on a candidate arm instead of top-level params.'
+    );
+  }
 
   if (arms.length > 0) {
     const stripProvider = (raw: string): string => {
@@ -830,6 +876,9 @@ export function buildJobParameters(params: LaunchEvalRunInput): Record<string, s
   }
   if (params.job_key === 'cap_harbor_codex' && params.reasoning_effort !== undefined) {
     base.reasoning_effort = params.reasoning_effort;
+  }
+  if (params.pre_registered_claim !== undefined) {
+    base.pre_registered_claim = params.pre_registered_claim;
   }
   return base;
 }
@@ -968,6 +1017,7 @@ export interface ActionBrokerDeps {
   actionsEnv: () => AppActionsEnv;
   confirmStore: ActionConfirmStore;
   spApiCall: ApiCall;
+  oboApiCall?: ApiCall;
   now?: () => number;
   repoRoot?: string | null;
   readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
@@ -1270,13 +1320,13 @@ export function buildTrialOnlyModelNotes(
 async function verifyHarnessModelsOfferedObo(opts: {
   env: KitEnv;
   oboRunSql: SqlRunner;
-  spApiCall: ApiCall;
+  oboApiCall: ApiCall;
   jobKey: EvalJobKey;
   currentModel?: string;
   candidateModels: readonly string[];
   hasSkillsOnlyCandidateArm?: boolean;
 }): Promise<{ trialOnlyModelNotes: string[] }> {
-  const { env, oboRunSql, spApiCall, jobKey, currentModel, candidateModels } = opts;
+  const { env, oboRunSql, oboApiCall, jobKey, currentModel, candidateModels } = opts;
   const parseRef = (raw: string) => {
     const parsed = MODEL_FQN_RE.exec(raw);
     if (!parsed) {
@@ -1307,7 +1357,7 @@ async function verifyHarnessModelsOfferedObo(opts: {
     );
   }
 
-  const recRes = await readInstallRecord(spApiCall, env.kitFolder, env.catalog);
+  const recRes = await readInstallRecord(oboApiCall, env.kitFolder, env.catalog);
   const digest = recRes.ok ? recRes.record?.inputsDigest : null;
   if (!recRes.ok || !digest || !SAFE_DIGEST_RE.test(digest)) {
     throw new ActionRefused(
@@ -1555,7 +1605,7 @@ interface GroupChildCostBreakdown {
 }
 
 async function resolveAppliedInputsRoot(
-  spApiCall: ApiCall,
+  oboApiCall: ApiCall,
   env: KitEnv,
   cache: { loaded: boolean; value: string | null }
 ): Promise<string | null> {
@@ -1563,7 +1613,7 @@ async function resolveAppliedInputsRoot(
   if (!cache.loaded) {
     cache.loaded = true;
     try {
-      const rec = await readInstallRecord(spApiCall, env.kitFolder, env.catalog);
+      const rec = await readInstallRecord(oboApiCall, env.kitFolder, env.catalog);
       const digest = rec.ok ? rec.record?.inputsDigest : null;
       if (digest && /^[0-9a-f]{64}$/.test(digest)) {
         cache.value = `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${digest}`;
@@ -1575,19 +1625,14 @@ async function resolveAppliedInputsRoot(
   return cache.value;
 }
 
-/**
- * P2 (#1): Reads an own-work suite (`envs/<env>/suites/<name>.yaml`) from the applied inputs volume
- * (same digest path as coding-agent-config.json / prices.yaml) so own-work suites are priced from
- * their real task count instead of failing closed as unknown-size.
- */
-export async function resolveOwnWorkSuiteTaskCountObo(opts: {
+async function readOwnWorkSuiteTextObo(opts: {
   suite: string;
   env: KitEnv;
   oboRunSql: SqlRunner;
-  spApiCall: ApiCall;
+  oboApiCall: ApiCall;
   readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
   inputsRootCache: { loaded: boolean; value: string | null };
-}): Promise<number | null> {
+}): Promise<string | null> {
   const repoRelPath = path.posix.normalize(path.posix.join('evals/harbor', opts.suite));
   if (!OWN_SUITE_RE.test(repoRelPath)) return null;
 
@@ -1604,7 +1649,7 @@ export async function resolveOwnWorkSuiteTaskCountObo(opts: {
   }
 
   if (rawText === null) {
-    const inputsRoot = await resolveAppliedInputsRoot(opts.spApiCall, opts.env, opts.inputsRootCache);
+    const inputsRoot = await resolveAppliedInputsRoot(opts.oboApiCall, opts.env, opts.inputsRootCache);
     if (inputsRoot) {
       const volPath = `${inputsRoot}/${repoRelPath}`;
       try {
@@ -1620,14 +1665,84 @@ export async function resolveOwnWorkSuiteTaskCountObo(opts: {
     }
   }
 
+  return rawText;
+}
+
+/**
+ * P2 (#1): Reads an own-work suite (`envs/<env>/suites/<name>.yaml`) from the applied inputs volume
+ * (same digest path as coding-agent-config.json / prices.yaml) so own-work suites are priced from
+ * their real task count instead of failing closed as unknown-size.
+ */
+export async function resolveOwnWorkSuiteTaskCountObo(opts: {
+  suite: string;
+  env: KitEnv;
+  oboRunSql: SqlRunner;
+  oboApiCall: ApiCall;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+  inputsRootCache: { loaded: boolean; value: string | null };
+}): Promise<number | null> {
+  const rawText = await readOwnWorkSuiteTextObo(opts);
   if (!rawText) return null;
   const tasks = parseSimpleSuiteTaskPaths(rawText);
   return tasks.length > 0 ? tasks.length : null;
 }
 
+/**
+ * S2-2: Enforces `harbor_job.MAX_DATASET_ARMS` (current + 1 candidate) before spend for both
+ * shipped registry-dataset suites and any own-work suite whose YAML declares `datasets:`.
+ */
+async function verifyDatasetArmsLimitObo(opts: {
+  params: LaunchEvalRunInput;
+  env: KitEnv;
+  oboRunSql: SqlRunner;
+  oboApiCall: ApiCall;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+}): Promise<void> {
+  const totalArms = 1 + opts.params.arms.length;
+  if (totalArms <= MAX_DATASET_ARMS) return;
+  const candidateSuites =
+    opts.params.suites && opts.params.suites.length > 0 ? opts.params.suites.map((s) => s.suite) : [opts.params.suite];
+  const inputsRootCache = { loaded: false, value: null as string | null };
+  for (const s of candidateSuites) {
+    if (isShippedRegistryDatasetSuite(s)) {
+      throw new ActionRefused(
+        `Registry-dataset suite ${JSON.stringify(s)} runs at most ${MAX_DATASET_ARMS} arms (current plus ${MAX_DATASET_ARMS - 1} candidate); got ${totalArms}`,
+        400,
+        'Compare one candidate at a time on registry-dataset suites, or choose a local-task suite.'
+      );
+    }
+    const rawText = await readOwnWorkSuiteTextObo({
+      suite: s,
+      env: opts.env,
+      oboRunSql: opts.oboRunSql,
+      oboApiCall: opts.oboApiCall,
+      readSuiteBytes: opts.readSuiteBytes,
+      inputsRootCache,
+    });
+    if (rawText) {
+      const yamlClass = classifySuiteYamlForDatasets(rawText);
+      if (yamlClass === 'has_datasets') {
+        throw new ActionRefused(
+          `Registry-dataset suite ${JSON.stringify(s)} runs at most ${MAX_DATASET_ARMS} arms (current plus ${MAX_DATASET_ARMS - 1} candidate); got ${totalArms}`,
+          400,
+          'Compare one candidate at a time on registry-dataset suites, or choose a local-task suite.'
+        );
+      }
+      if (yamlClass === 'unsupported_yaml') {
+        throw new ActionRefused(
+          `Suite ${JSON.stringify(s)}: this suite's YAML isn't in the simple block form the app can check, so launches are limited to ${MAX_DATASET_ARMS} arms. Rewrite it in block style at column 0, or use ${MAX_DATASET_ARMS} arms or fewer.`,
+          400,
+          `Rewrite ${s} in block style at column 0, or use ${MAX_DATASET_ARMS} arms or fewer.`
+        );
+      }
+    }
+  }
+}
+
 async function estimateEvalCostServerSide(opts: {
   env: KitEnv;
   oboRunSql: SqlRunner;
+  oboApiCall: ApiCall;
   spApiCall: ApiCall;
   params: LaunchEvalRunInput;
   repoRoot: string | null;
@@ -1639,7 +1754,7 @@ async function estimateEvalCostServerSide(opts: {
   unshippedSuite: boolean;
   unknownReason: CostUnknownReason | null;
 }> {
-  const { env, oboRunSql, spApiCall, params, repoRoot, readSuiteBytes } = opts;
+  const { env, oboRunSql, oboApiCall, spApiCall, params, repoRoot, readSuiteBytes } = opts;
   const inputsRootCache = opts.inputsRootCache ?? { loaded: false, value: null };
   const defaultSvc = DEFAULT_GATEWAY_SERVICE[params.job_key];
 
@@ -1673,7 +1788,7 @@ async function estimateEvalCostServerSide(opts: {
     target: env.target,
     kitFolder: env.kitFolder,
     runSql: oboRunSql,
-    exportWorkspace: (p) => spApiCall('GET', '/api/2.0/workspace/export', { path: p, format: 'SOURCE' }),
+    exportWorkspace: (p) => oboApiCall('GET', '/api/2.0/workspace/export', { path: p, format: 'SOURCE' }),
   });
 
   let taskCount = await resolveSuiteTaskCount(params.suite, { repoRoot, readSuiteBytes });
@@ -1683,7 +1798,7 @@ async function estimateEvalCostServerSide(opts: {
       suite: params.suite,
       env,
       oboRunSql,
-      spApiCall,
+      oboApiCall,
       readSuiteBytes,
       inputsRootCache,
     });
@@ -1765,7 +1880,7 @@ async function readSuiteProfileForBrokerObo(opts: {
   suite: string;
   env: KitEnv;
   oboRunSql: SqlRunner;
-  spApiCall: ApiCall;
+  oboApiCall: ApiCall;
   repoRoot: string | null;
   readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
   inputsRootCache: { loaded: boolean; value: string | null };
@@ -1786,7 +1901,7 @@ async function readSuiteProfileForBrokerObo(opts: {
   }
 
   if (rawText === null) {
-    const inputsRoot = await resolveAppliedInputsRoot(opts.spApiCall, opts.env, opts.inputsRootCache);
+    const inputsRoot = await resolveAppliedInputsRoot(opts.oboApiCall, opts.env, opts.inputsRootCache);
     if (inputsRoot) {
       const volPath = `${inputsRoot}/${repoRelPath}`;
       try {
@@ -1863,7 +1978,7 @@ async function verifySingleSuiteClaimProfileObo(opts: {
   claim: EvalPreRegisteredClaim;
   env: KitEnv;
   oboRunSql: SqlRunner;
-  spApiCall: ApiCall;
+  oboApiCall: ApiCall;
   repoRoot: string | null;
   readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
 }): Promise<void> {
@@ -1871,7 +1986,7 @@ async function verifySingleSuiteClaimProfileObo(opts: {
     suite: opts.suite,
     env: opts.env,
     oboRunSql: opts.oboRunSql,
-    spApiCall: opts.spApiCall,
+    oboApiCall: opts.oboApiCall,
     repoRoot: opts.repoRoot,
     readSuiteBytes: opts.readSuiteBytes,
     inputsRootCache: { loaded: false, value: null },
@@ -1884,7 +1999,7 @@ async function verifyGroupSuiteProfilesObo(opts: {
   claim?: EvalPreRegisteredClaim;
   env: KitEnv;
   oboRunSql: SqlRunner;
-  spApiCall: ApiCall;
+  oboApiCall: ApiCall;
   repoRoot: string | null;
   readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
 }): Promise<SignedChildProfileMeta[]> {
@@ -1898,7 +2013,7 @@ async function verifyGroupSuiteProfilesObo(opts: {
       suite: spec.suite,
       env: opts.env,
       oboRunSql: opts.oboRunSql,
-      spApiCall: opts.spApiCall,
+      oboApiCall: opts.oboApiCall,
       repoRoot: opts.repoRoot,
       readSuiteBytes: opts.readSuiteBytes,
       inputsRootCache,
@@ -1959,6 +2074,7 @@ async function verifyGroupSuiteProfilesObo(opts: {
 async function estimateGroupEvalCostServerSide(opts: {
   env: KitEnv;
   oboRunSql: SqlRunner;
+  oboApiCall: ApiCall;
   spApiCall: ApiCall;
   params: LaunchEvalRunInput;
   suites: ReadonlyArray<SuiteLaunchSpec>;
@@ -1984,6 +2100,7 @@ async function estimateGroupEvalCostServerSide(opts: {
     const res = await estimateEvalCostServerSide({
       env: opts.env,
       oboRunSql: opts.oboRunSql,
+      oboApiCall: opts.oboApiCall,
       spApiCall: opts.spApiCall,
       params: { ...opts.params, suite: child.suite },
       repoRoot: opts.repoRoot,
@@ -2270,7 +2387,24 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     };
   }
 
-  async function prepareLaunchEval(oboRunSql: SqlRunner, body: unknown): Promise<PrepareActionResponse> {
+  function requireOboApiCall(oboApiCall?: ApiCall): ApiCall {
+    const resolved = oboApiCall ?? deps.oboApiCall;
+    if (!resolved) {
+      throw new ActionRefused(
+        'OBO API client is required to read workspace install metadata.',
+        500,
+        'Ensure registerActionRoutes passes oboApiCall wrapped in asUser.'
+      );
+    }
+    return resolved;
+  }
+
+  async function prepareLaunchEval(
+    oboRunSql: SqlRunner,
+    body: unknown,
+    oboApiCall?: ApiCall
+  ): Promise<PrepareActionResponse> {
+    const effectiveOboApiCall = requireOboApiCall(oboApiCall);
     const { action_name, params } = validatePrepareRequest(body, env.catalog);
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
@@ -2283,12 +2417,20 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const offerCheck = await verifyHarnessModelsOfferedObo({
       env,
       oboRunSql,
-      spApiCall,
+      oboApiCall: effectiveOboApiCall,
       jobKey: params.job_key,
       currentModel: params.model,
       candidateModels,
     });
     const trialOnlyModelNotes = offerCheck.trialOnlyModelNotes;
+
+    await verifyDatasetArmsLimitObo({
+      params,
+      env,
+      oboRunSql,
+      oboApiCall: effectiveOboApiCall,
+      readSuiteBytes: deps.readSuiteBytes,
+    });
 
     const groupSuites = params.suites && params.suites.length > 0 ? params.suites : null;
     let childMetadata: SignedChildProfileMeta[] | undefined;
@@ -2304,13 +2446,14 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         claim: params.pre_registered_claim,
         env,
         oboRunSql,
-        spApiCall,
+        oboApiCall: effectiveOboApiCall,
         repoRoot: effectiveRepoRoot,
         readSuiteBytes: deps.readSuiteBytes,
       });
       const groupCost = await estimateGroupEvalCostServerSide({
         env,
         oboRunSql,
+        oboApiCall: effectiveOboApiCall,
         spApiCall,
         params,
         suites: groupSuites,
@@ -2330,7 +2473,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           claim: params.pre_registered_claim,
           env,
           oboRunSql,
-          spApiCall,
+          oboApiCall: effectiveOboApiCall,
           repoRoot: effectiveRepoRoot,
           readSuiteBytes: deps.readSuiteBytes,
         });
@@ -2338,6 +2481,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       const singleCost = await estimateEvalCostServerSide({
         env,
         oboRunSql,
+        oboApiCall: effectiveOboApiCall,
         spApiCall,
         params,
         repoRoot: effectiveRepoRoot,
@@ -2422,12 +2566,17 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     };
   }
 
-  async function confirmLaunchEval(oboRunSql: SqlRunner, body: unknown): Promise<ConfirmActionResponse> {
+  async function confirmLaunchEval(
+    oboRunSql: SqlRunner,
+    body: unknown,
+    oboApiCall?: ApiCall
+  ): Promise<ConfirmActionResponse> {
     if (!isObj(body)) {
       throw new ActionRefused('Request body must be a JSON object', 400, 'Submit a valid confirmation payload.');
     }
     rejectForbiddenKeys(body, 'confirm');
 
+    const effectiveOboApiCall = requireOboApiCall(oboApiCall);
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
     await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
@@ -2469,7 +2618,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           claim: payload.validated_params.pre_registered_claim ?? 'better',
           env,
           oboRunSql,
-          spApiCall,
+          oboApiCall: effectiveOboApiCall,
           repoRoot: effectiveRepoRoot,
           readSuiteBytes: deps.readSuiteBytes,
         });
@@ -2479,11 +2628,18 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           claim: payload.validated_params.pre_registered_claim,
           env,
           oboRunSql,
-          spApiCall,
+          oboApiCall: effectiveOboApiCall,
           repoRoot: effectiveRepoRoot,
           readSuiteBytes: deps.readSuiteBytes,
         });
       }
+      await verifyDatasetArmsLimitObo({
+        params: payload.validated_params,
+        env,
+        oboRunSql,
+        oboApiCall: effectiveOboApiCall,
+        readSuiteBytes: deps.readSuiteBytes,
+      });
       const table = tableName(env.catalog);
       const dailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd);
       checkSpendCeilings(

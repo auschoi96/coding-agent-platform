@@ -1107,8 +1107,8 @@ describe('ChangeSetPage full applied inputs digest', () => {
 
       const approveCall = await waitFor(() => {
         const call = fetchCalls.find((c) => c.url.includes('/approve')) ?? null;
-        // Wait until the Approve POST resolves and triggers reload() + finally { setBusy(false) } before unmounting.
-        return call && findNodes().approveBtn === null ? call : null;
+        // Wait until the Approve POST resolves and triggers reload(?n=1) before unmounting.
+        return call && fetchedPaths.includes('/api/cc/change-sets/chg-eval-link-1?n=1') ? call : null;
       }, 'Approve POST call settled');
       expect(approveCall).toBeDefined();
       expect(approveCall?.body.verdict_id).toBe('job-1048432619638479');
@@ -2486,6 +2486,318 @@ describe('ChangeSetPage full applied inputs digest', () => {
       });
       expect(dom.container.textContent).toContain('Approve plan');
       expect(dom.container.textContent).not.toContain('Refreshing change set...');
+      mounted.unmount();
+    } finally {
+      vi.useRealTimers();
+      dom.cleanup();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('retries reload after apply finishes when runs/list drops the active run before install.json / lastApply catches up (CS-2)', async () => {
+    vi.useFakeTimers();
+    const origFetch = globalThis.fetch;
+    const dom = installTestDom();
+    try {
+      const runningApplyDetail: ChangeDetail = {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'running', detail: 'apply run 902 is RUNNING' },
+        active: [
+          {
+            run: 902,
+            mode: 'apply',
+            change: 'chg-skill-1',
+            state: 'RUNNING',
+            result: null,
+            url: 'https://example.invalid/jobs/1/runs/902',
+          },
+        ],
+        can: { plan: 'run 902 is running', approve: 'wait for run 902', apply: 'wait for run 902' },
+      };
+      // Stale reload (?n=1): runs/list already dropped run 902 from active[],
+      // but install.json / lastApply have not yet reflected run 902's apply.
+      const staleAfterApplyDetail: ChangeDetail = {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'approved', detail: 'approved for plan 101' },
+        active: [],
+        lastApply: null,
+        can: { plan: null, approve: 'already approved', apply: null },
+      };
+      // Caught-up reload (?n=2): install.json + lastApply now reflect run 902.
+      const appliedDetail: ChangeDetail = {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'applied', detail: 'applied' },
+        active: [],
+        record: {
+          ...BASE_DETAIL.record!,
+          inputsDigest: TREE_IN,
+          appliedChange: 'chg-skill-1',
+          appliedAt: '2026-12-12T03:00:00Z',
+        },
+        lastApply: {
+          run: 902,
+          mode: 'apply',
+          change: 'chg-skill-1',
+          state: 'TERMINATED',
+          result: 'SUCCESS',
+          url: 'https://example.invalid/jobs/1/runs/902',
+          refusedBeforeAnyStage: false,
+        },
+        can: { plan: 'already applied', approve: 'already applied', apply: 'already applied' },
+      };
+
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+        data: runningApplyDetail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=1', {
+        data: staleAfterApplyDetail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=2', {
+        data: appliedDetail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      for (const path of [
+        '/api/cc/changes/chg-skill-1/files',
+        '/api/cc/changes/chg-skill-1/files?n=1',
+        '/api/cc/changes/chg-skill-1/files?n=2',
+      ]) {
+        jsonState.set(path, {
+          data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
+          loading: false,
+          error: null,
+          nextAction: null,
+        });
+      }
+
+      globalThis.fetch = vi.fn((url: unknown) => {
+        if (String(url).includes('/api/cc/change-sets/chg-skill-1/runs/902')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                run: 902,
+                mode: 'apply',
+                change: 'chg-skill-1',
+                state: 'TERMINATED',
+                result: 'SUCCESS',
+                url: 'https://example.invalid/jobs/1/runs/902',
+                steps: [],
+              }),
+          } as Response);
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${String(url)}`));
+      }) as typeof fetch;
+
+      const mounted = mountReact(
+        <MemoryRouter initialEntries={['/change-sets/chg-skill-1']}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(dom.container.textContent).toContain('Refreshing change set...');
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1600);
+      });
+      expect(dom.container.textContent).toContain('Applied');
+      expect(dom.container.textContent).not.toContain('Refreshing change set...');
+      expect(dom.container.textContent).not.toContain('Next: click Apply');
+      mounted.unmount();
+    } finally {
+      vi.useRealTimers();
+      dom.cleanup();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('keeps existing change-set data and keeps RunWatch mounted without full-page skeleton flash during reload (CS-1)', async () => {
+    vi.useFakeTimers();
+    const origFetch = globalThis.fetch;
+    const dom = installTestDom();
+    try {
+      const runningDetail: ChangeDetail = {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'running', detail: 'plan run 903 is RUNNING' },
+        plan: null,
+        active: [
+          {
+            run: 903,
+            mode: 'plan',
+            change: 'chg-skill-1',
+            state: 'RUNNING',
+            result: null,
+            url: 'https://example.invalid/jobs/1/runs/903',
+          },
+        ],
+        can: { plan: 'run 903 is running', approve: 'wait for run 903', apply: 'wait for run 903' },
+      };
+
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+        data: runningDetail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      // Simulate reload(?n=1) in flight: loading=true, data=null
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=1', {
+        data: null,
+        loading: true,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/changes/chg-skill-1/files', {
+        data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+
+      let runWatchPollCount = 0;
+      globalThis.fetch = vi.fn((url: unknown) => {
+        if (String(url).includes('/api/cc/change-sets/chg-skill-1/runs/903')) {
+          runWatchPollCount += 1;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                run: 903,
+                mode: 'plan',
+                change: 'chg-skill-1',
+                state: 'TERMINATED',
+                result: 'FAILED',
+                url: 'https://example.invalid/jobs/1/runs/903',
+                steps: [{ step: 'plan', kind: 'failed', reason: 'test failure', nextAction: 'retry' }],
+              }),
+          } as Response);
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${String(url)}`));
+      }) as typeof fetch;
+
+      const mounted = mountReact(
+        <MemoryRouter initialEntries={['/change-sets/chg-skill-1']}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+
+      // Flush RunWatch initial poll -> FAILED -> triggers reload(?n=1) while keeping RunWatch mounted (shouldKeepRunVisible=true)
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // While ?n=1 is loading, the page must NOT blank to <Loading /> and must keep change-set header + RunWatch mounted
+      expect(dom.container.textContent).toContain('Add incident triage skill');
+      expect(dom.container.textContent).toContain('Run 903 (plan): TERMINATED, FAILED');
+      // RunWatch must NOT have been unmounted and remounted (still 1 poll, not 2)
+      expect(runWatchPollCount).toBe(1);
+      // Immutable change-set files must NOT be re-fetched with ?n=1
+      expect(fetchedPaths.some((p) => typeof p === 'string' && p.includes('/files?n='))).toBe(false);
+
+      mounted.unmount();
+    } finally {
+      vi.useRealTimers();
+      dom.cleanup();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('shows an inline refresh error banner instead of blanking existing data when a background reload fails (CS-1)', async () => {
+    vi.useFakeTimers();
+    const origFetch = globalThis.fetch;
+    const dom = installTestDom();
+    try {
+      const runningDetail: ChangeDetail = {
+        ...BASE_DETAIL,
+        change: { ...BASE_DETAIL.change, status: 'running', detail: 'apply run 904 is RUNNING' },
+        active: [
+          {
+            run: 904,
+            mode: 'apply',
+            change: 'chg-skill-1',
+            state: 'RUNNING',
+            result: null,
+            url: 'https://example.invalid/jobs/1/runs/904',
+          },
+        ],
+        can: { plan: 'run 904 is running', approve: 'wait for run 904', apply: 'wait for run 904' },
+      };
+
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+        data: runningDetail,
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+      jsonState.set('/api/cc/change-sets/chg-skill-1?n=1', {
+        data: null,
+        loading: false,
+        error: 'HTTP 502',
+        nextAction: 'Retry in a few seconds.',
+      });
+      jsonState.set('/api/cc/changes/chg-skill-1/files', {
+        data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
+        loading: false,
+        error: null,
+        nextAction: null,
+      });
+
+      globalThis.fetch = vi.fn((url: unknown) => {
+        if (String(url).includes('/api/cc/change-sets/chg-skill-1/runs/904')) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: () =>
+              Promise.resolve({
+                run: 904,
+                mode: 'apply',
+                change: 'chg-skill-1',
+                state: 'TERMINATED',
+                result: 'SUCCESS',
+                url: 'https://example.invalid/jobs/1/runs/904',
+                steps: [],
+              }),
+          } as Response);
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${String(url)}`));
+      }) as typeof fetch;
+
+      const mounted = mountReact(
+        <MemoryRouter initialEntries={['/change-sets/chg-skill-1']}>
+          <Routes>
+            <Route path="/change-sets/:id" element={<ChangeSetPage />} />
+          </Routes>
+        </MemoryRouter>,
+        dom.container
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(dom.container.textContent).toContain('Add incident triage skill');
+      expect(dom.container.textContent).toContain('Refresh failed: HTTP 502');
+      expect(dom.container.textContent).toContain('Retry');
+
       mounted.unmount();
     } finally {
       vi.useRealTimers();

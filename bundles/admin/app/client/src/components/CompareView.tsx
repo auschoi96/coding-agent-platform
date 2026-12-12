@@ -671,6 +671,8 @@ export function CompareView({
                 const dateStr = formatShortDate(item?.startedAt ?? item?.latestGatedAt);
                 const measHasWithheld = arms.some((a) => a.isWithheld);
                 const excludedInThisMeas = model.excludedTasks.filter((e) => e.measurementIds.includes(mid));
+                const quarantinedCount = excludedInThisMeas.filter((e) => e.kind === 'quarantined').length;
+                const missingTrialsCount = excludedInThisMeas.filter((e) => e.kind === 'missing_trials').length;
 
                 return [
                   <TableRow
@@ -685,11 +687,22 @@ export function CompareView({
                             {escapeInvisibleChars(item ? formatMeasurementListTitle(item) : mid)}
                           </span>
                           {dateStr && <span className="text-muted-foreground">{dateStr}</span>}
-                          {excludedInThisMeas.length > 0 && (
-                            <span className="inline-flex items-center gap-1 text-warning-foreground">
+                          {quarantinedCount > 0 && (
+                            <span
+                              className="inline-flex items-center gap-1 text-warning-foreground"
+                              data-testid={`compare-meas-quarantined-${mid}`}
+                            >
                               <span className="inline-block size-2 rounded-full bg-warning" aria-hidden="true" />
-                              {excludedInThisMeas.length}{' '}
-                              {excludedInThisMeas.length === 1 ? 'task quarantined' : 'tasks quarantined'}
+                              {quarantinedCount} quarantined
+                            </span>
+                          )}
+                          {missingTrialsCount > 0 && (
+                            <span
+                              className="inline-flex items-center gap-1 text-warning-foreground"
+                              data-testid={`compare-meas-missing-trials-${mid}`}
+                            >
+                              <span className="inline-block size-2 rounded-full bg-warning" aria-hidden="true" />
+                              {missingTrialsCount} missing trials
                             </span>
                           )}
                           {measHasWithheld && (

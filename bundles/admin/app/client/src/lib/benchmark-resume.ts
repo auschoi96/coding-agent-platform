@@ -28,6 +28,104 @@ export interface ResumePlan {
 }
 
 export const BENCHMARK_RESUME_STORAGE_KEY = 'cap.benchmarks.wizard.v1';
+export const BENCHMARK_RESUME_STORAGE_KEY_PREFIX = 'cap.benchmarks.wizard.v1:';
+export const BENCHMARK_RESUME_ACTIVE_USER_KEY = `${BENCHMARK_RESUME_STORAGE_KEY_PREFIX}active-user`;
+
+export interface BenchmarkWizardScope {
+  workspaceUrl: string;
+  catalog: string;
+  user: string;
+}
+
+type WizardStorageReadable = Pick<Storage, 'getItem'> &
+  Partial<Pick<Storage, 'length' | 'key' | 'setItem' | 'removeItem'>>;
+type WizardStorageWritable = Pick<Storage, 'setItem' | 'removeItem'> &
+  Partial<Pick<Storage, 'length' | 'key' | 'getItem'>>;
+type WizardStorageClearable = Pick<Storage, 'removeItem'> & Partial<Pick<Storage, 'length' | 'key'>>;
+
+function normalizeScopePart(raw: string | null | undefined): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
+function normalizeWorkspaceScope(raw: string | null | undefined): string {
+  return normalizeScopePart(raw).replace(/\/+$/, '');
+}
+
+function resolveSessionStorage(storage?: WizardStorageClearable | null): WizardStorageClearable | null {
+  if (storage !== undefined) return storage;
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function buildWizardStorageKey(scope?: Partial<BenchmarkWizardScope> | null): string | null {
+  const ws = normalizeWorkspaceScope(scope?.workspaceUrl);
+  const cat = normalizeScopePart(scope?.catalog);
+  const user = normalizeScopePart(scope?.user);
+  if (!ws || !cat || !user) return null;
+  return `${BENCHMARK_RESUME_STORAGE_KEY_PREFIX}${encodeURIComponent(ws)}::${encodeURIComponent(cat)}::${encodeURIComponent(user)}`;
+}
+
+/**
+ * Clears all benchmark wizard entries from `sessionStorage` (both the legacy unscoped key
+ * and all per-(workspace, catalog, user) scoped keys).
+ */
+export function clearAllBenchmarkWizardStorage(storage?: WizardStorageClearable | null): void {
+  const store = resolveSessionStorage(storage);
+  if (!store) return;
+  try {
+    store.removeItem(BENCHMARK_RESUME_STORAGE_KEY);
+    if (typeof store.length === 'number' && typeof store.key === 'function') {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < store.length; i += 1) {
+        const k = store.key(i);
+        if (k && k.startsWith(BENCHMARK_RESUME_STORAGE_KEY_PREFIX)) {
+          keysToRemove.push(k);
+        }
+      }
+      for (const k of keysToRemove) {
+        store.removeItem(k);
+      }
+    }
+  } catch {
+    // Ignore storage errors safely.
+  }
+}
+
+/**
+ * Enforces per-user isolation in `sessionStorage` for the benchmark wizard.
+ * Clears all wizard keys whenever the signed-in user disappears or changes.
+ */
+export function syncBenchmarkWizardUser(
+  user: string | null | undefined,
+  storage?: (WizardStorageClearable & Partial<Pick<Storage, 'getItem' | 'setItem'>>) | null
+): boolean {
+  const store = resolveSessionStorage(storage) as
+    | (WizardStorageClearable & Partial<Pick<Storage, 'getItem' | 'setItem'>>)
+    | null;
+  if (!store) return false;
+  const normalized = normalizeScopePart(user);
+  if (!normalized) {
+    clearAllBenchmarkWizardStorage(store);
+    return true;
+  }
+  try {
+    const previous = typeof store.getItem === 'function' ? store.getItem(BENCHMARK_RESUME_ACTIVE_USER_KEY) : null;
+    if (previous !== normalized) {
+      clearAllBenchmarkWizardStorage(store);
+      if (typeof store.setItem === 'function') {
+        store.setItem(BENCHMARK_RESUME_ACTIVE_USER_KEY, normalized);
+      }
+      return previous !== null;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 const WIZARD_PARAM_KEYS = ['step', 'exampleId', 'intakeRunId', 'genId', 'genRunId'] as const;
 const VALID_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -89,7 +187,11 @@ function hasAnyIdentity(state: PersistedWizardState): boolean {
   return Boolean(state.exampleId || state.intakeRunId || state.genId || state.genRunId);
 }
 
-export function readWizardState(search: string, storage: Pick<Storage, 'getItem'> | null): PersistedWizardState {
+export function readWizardState(
+  search: string,
+  storage: WizardStorageReadable | null,
+  scope?: Partial<BenchmarkWizardScope> | null
+): PersistedWizardState {
   const params = new URLSearchParams(search);
   const urlStep = sanitizeStep(params.get('step'));
   const urlExampleId = sanitizeId(params.get('exampleId'));
@@ -109,8 +211,17 @@ export function readWizardState(search: string, storage: Pick<Storage, 'getItem'
 
   if (!storage) return { step: 1 };
 
+  const storageKey = scope !== undefined ? buildWizardStorageKey(scope) : BENCHMARK_RESUME_STORAGE_KEY;
+  if (!storageKey) return { step: 1 };
+  if (scope !== undefined && typeof storage.removeItem === 'function') {
+    syncBenchmarkWizardUser(
+      scope?.user,
+      storage as WizardStorageClearable & Partial<Pick<Storage, 'getItem' | 'setItem'>>
+    );
+  }
+
   try {
-    const raw = storage.getItem(BENCHMARK_RESUME_STORAGE_KEY);
+    const raw = storage.getItem(storageKey);
     if (!raw) return { step: 1 };
     const parsed: unknown = JSON.parse(raw);
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
@@ -132,8 +243,9 @@ export function readWizardState(search: string, storage: Pick<Storage, 'getItem'
 export function writeWizardState(
   state: PersistedWizardState,
   historyLike: Pick<History, 'replaceState'> | null,
-  storage: Pick<Storage, 'setItem' | 'removeItem'> | null,
-  currentUrl?: string
+  storage: WizardStorageWritable | null,
+  currentUrl?: string,
+  scope?: Partial<BenchmarkWizardScope> | null
 ): void {
   const normalized = normalizeState(state);
   const empty = normalized.step === 1 && !hasAnyIdentity(normalized);
@@ -158,11 +270,16 @@ export function writeWizardState(
   }
 
   if (storage) {
+    const storageKey = scope !== undefined ? buildWizardStorageKey(scope) : BENCHMARK_RESUME_STORAGE_KEY;
+    if (!storageKey) return;
+    if (scope !== undefined) {
+      syncBenchmarkWizardUser(scope?.user, storage);
+    }
     try {
       if (empty) {
-        storage.removeItem(BENCHMARK_RESUME_STORAGE_KEY);
+        storage.removeItem(storageKey);
       } else {
-        storage.setItem(BENCHMARK_RESUME_STORAGE_KEY, JSON.stringify(normalized));
+        storage.setItem(storageKey, JSON.stringify(normalized));
       }
     } catch {
       // Ignore storage errors (e.g. private mode quota) so UI never breaks.
@@ -172,8 +289,9 @@ export function writeWizardState(
 
 export function clearWizardState(
   historyLike: Pick<History, 'replaceState'> | null,
-  storage: Pick<Storage, 'removeItem'> | null,
-  currentUrl?: string
+  storage: WizardStorageClearable | null,
+  currentUrl?: string,
+  scope?: Partial<BenchmarkWizardScope> | null
 ): void {
   if (historyLike) {
     const base = currentUrl ?? (typeof window !== 'undefined' ? window.location.href : 'http://localhost/benchmarks');
@@ -185,6 +303,10 @@ export function clearWizardState(
   if (storage) {
     try {
       storage.removeItem(BENCHMARK_RESUME_STORAGE_KEY);
+      if (scope !== undefined) {
+        const scopedKey = buildWizardStorageKey(scope);
+        if (scopedKey) storage.removeItem(scopedKey);
+      }
     } catch {
       // Ignore storage errors safely.
     }

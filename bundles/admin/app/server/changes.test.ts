@@ -2550,13 +2550,9 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       expect(out).toEqual([0, 10, 20, 30, 40, 50, 60, 70, 80, 90]);
     });
 
-    it('overlaps job()/runs() with asUser(), overlaps bind() calls capped at 4, preserves order and per-item errors', async () => {
+    it('waits on asUser() before SP job()/runs() (S1-4), overlaps bind() calls capped at 4, preserves order and per-item errors', async () => {
       const harness = createTestHarness();
       const events: string[] = [];
-      let releaseUserSql!: () => void;
-      const userSqlGate = new Promise<void>((r) => {
-        releaseUserSql = r;
-      });
       let jobStartedBeforeUserResolved = false;
       let userResolved = false;
       let bindInFlight = 0;
@@ -2576,7 +2572,7 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         if (options.path === '/api/2.0/sql/statements') {
           const stmt = (options.payload as { statement?: string })?.statement ?? '';
           if (stmt.includes('SELECT current_user()')) {
-            await userSqlGate;
+            await new Promise((r) => setTimeout(r, 10));
             userResolved = true;
             return { status: { state: 'SUCCEEDED' }, result: { data_array: [['admin@example.invalid']] } };
           }
@@ -2602,7 +2598,6 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         if (options.path === '/api/2.2/jobs/list') {
           if (!userResolved) jobStartedBeforeUserResolved = true;
           events.push('jobs/list');
-          releaseUserSql();
           return { jobs: [defaultJob] };
         }
         if (options.path === '/api/2.2/jobs/get') {
@@ -2662,7 +2657,8 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
 
       const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
       expect(res.status).toBe(200);
-      expect(jobStartedBeforeUserResolved).toBe(true);
+      expect(jobStartedBeforeUserResolved).toBe(false);
+      expect(events).toEqual(['jobs/list']);
       expect(bindPeak).toBe(4);
       const body = res.body as { changes: Array<{ id: string; status: string; detail: string }> };
       expect(body.changes.map((c) => c.id)).toEqual(changeIds);
@@ -2768,6 +2764,131 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       expect(bodyMutated.change.status).toBe('failed');
       expect(bodyMutated.lastApply?.refusedBeforeAnyStage).toBeUndefined();
       expect(bodyMutated.can.apply).not.toBeNull();
+    });
+
+    it('S1-4: makes 0 SP Jobs calls on GET /api/cc/change-sets and GET /api/cc/change-sets/:id when asUser rejects or user identity is null', async () => {
+      // 1) asUser rejects (403 PERMISSION_DENIED) on GET /api/cc/change-sets -> 0 SP calls
+      const spCallsWhenRejected: string[] = [];
+      mockRequest.mockImplementation((options: ApiRequestOptions) => {
+        spCallsWhenRejected.push(`${options.method} ${options.path}`);
+        return Promise.resolve({ jobs: [], runs: [] });
+      });
+
+      const routes: RouteRegistration[] = [];
+      const appPartial: Partial<Application> = {};
+      const app = appPartial as Application;
+      Object.defineProperty(appPartial, 'get', {
+        value: (routePath: string, handler: RouteHandler) => {
+          const paramKeys: string[] = [];
+          const regexStr = routePath.replace(/:([a-zA-Z0-9_]+)/g, (_, key: string) => {
+            paramKeys.push(key);
+            return '([^/]+)';
+          });
+          routes.push({ method: 'GET', pattern: new RegExp(`^${regexStr}$`), paramKeys, handler });
+          return app;
+        },
+      });
+      Object.defineProperty(appPartial, 'post', { value: () => app });
+
+      const rejectingAsUser = () =>
+        Promise.reject(Object.assign(new Error('PERMISSION_DENIED: missing OBO token'), { status: 403 }));
+      registerChanges(app, rejectingAsUser, {
+        workspaceUrl: 'https://example.cloud.databricks.com',
+        target: 'prod',
+        catalog: 'cap_cat',
+        kitFolder: '/Workspace/cap',
+        probeAppId: 'app_probe_test_id',
+        warehouse: 'wh_test_123',
+      });
+
+      const invokeGet = async (reqPath: string) => {
+        const route = routes.find((r) => r.method === 'GET' && r.pattern.test(reqPath));
+        expect(route).toBeDefined();
+        const match = route!.pattern.exec(reqPath);
+        const params: Record<string, string> = {};
+        if (match) route!.paramKeys.forEach((k, i) => (params[k] = match[i + 1]));
+        let statusCode = 200;
+        let body: unknown = null;
+        await route!.handler(
+          { params, header: () => undefined, is: () => false } as Partial<Request> as Request,
+          {
+            status(code: number) {
+              statusCode = code;
+              return this;
+            },
+            json(v: unknown) {
+              body = v;
+              return this;
+            },
+          } as Partial<Response> as Response
+        );
+        return { statusCode, body };
+      };
+
+      const listRejected = await invokeGet('/api/cc/change-sets');
+      expect(listRejected.statusCode).toBe(403);
+      expect(spCallsWhenRejected).toEqual([]);
+
+      const detailRejected = await invokeGet('/api/cc/change-sets/chg-1');
+      expect(detailRejected.statusCode).toBe(403);
+      expect(spCallsWhenRejected).toEqual([]);
+
+      // 2) asUser succeeds, but SELECT current_user() returns empty/null -> 403 and 0 SP calls on list & detail
+      const harness = createTestHarness();
+      const spCallsNullUser: string[] = [];
+      mockRequest.mockImplementation((options: ApiRequestOptions) => {
+        if (!harness.getInUserContext()) {
+          spCallsNullUser.push(`${options.method} ${options.path}`);
+        }
+        if (options.path === '/api/2.0/sql/statements') {
+          const stmt = String((options.payload as { statement?: string })?.statement ?? '');
+          if (stmt.includes('SELECT current_user()')) {
+            return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [] } });
+          }
+          if (stmt.startsWith('LIST ')) {
+            return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [] } });
+          }
+          if (stmt.includes('change.json')) {
+            return Promise.resolve({
+              status: { state: 'SUCCEEDED' },
+              result: {
+                data_array: [
+                  [
+                    JSON.stringify({
+                      ...fixture.change,
+                      id: 'chg-1',
+                      note: 'test',
+                    }),
+                  ],
+                ],
+              },
+            });
+          }
+          return Promise.resolve({ status: { state: 'SUCCEEDED' }, result: { data_array: [] } });
+        }
+        if (options.path === '/api/2.0/workspace/export') {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({
+                environment: 'prod',
+                release: 'a'.repeat(64),
+                status: 'finished',
+                inputs_digest: 'b'.repeat(64),
+              }),
+              'utf8'
+            ).toString('base64'),
+          });
+        }
+        return Promise.resolve({ jobs: [{ job_id: 99, settings: { name: 'cap-deploy-prod' } }], runs: [] });
+      });
+
+      const listNullUser = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(listNullUser.status).toBe(403);
+      expect(spCallsNullUser).toEqual([]);
+
+      const detailNullUser = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg-1' });
+      expect(detailNullUser.status).toBe(403);
+      expect(spCallsNullUser).toEqual([]);
     });
   });
 });
