@@ -64,6 +64,7 @@ import {
   readWizardState,
   resolveResumePlan,
   writeWizardState,
+  type BenchmarkWizardScope,
   type PersistedWizardState,
   type ResumePlan,
   type WizardStep,
@@ -163,11 +164,11 @@ function getSafeSessionStorage(): Storage | null {
   }
 }
 
-function getInitialResumePlan(): ResumePlan {
+function getInitialResumePlan(scope: BenchmarkWizardScope): ResumePlan {
   if (typeof window === 'undefined' || !window.location) {
     return { step: 1, resumed: false, action: { kind: 'none' }, banner: null };
   }
-  const persisted = readWizardState(window.location.search ?? '', getSafeSessionStorage());
+  const persisted = readWizardState(window.location.search ?? '', getSafeSessionStorage(), scope);
   return resolveResumePlan(persisted, []);
 }
 
@@ -309,7 +310,16 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
   const [searchParams, setSearchParams] = useSearchParams();
   const partDeepLink = useMemo(() => parsePartDeepLink(searchParams.get('part')), [searchParams]);
 
-  const [initialPlan] = useState<ResumePlan>(() => getInitialResumePlan());
+  const wizardScope = useMemo<BenchmarkWizardScope>(
+    () => ({
+      workspaceUrl: kit.workspaceUrl,
+      catalog: kit.catalog,
+      user: kit.user ?? '',
+    }),
+    [kit.workspaceUrl, kit.catalog, kit.user]
+  );
+
+  const [initialPlan] = useState<ResumePlan>(() => getInitialResumePlan(wizardScope));
   const [clusterFilter, setClusterFilter] = useState<{ rule: string | null; harness: string | null }>(() =>
     typeof window === 'undefined' || !window.location
       ? { rule: null, harness: null }
@@ -506,12 +516,12 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
       ...(activeGenId ? { genId: activeGenId } : {}),
       ...(genRun !== null ? { genRunId: String(genRun) } : {}),
     };
-    writeWizardState(nextState, window.history ?? null, getSafeSessionStorage(), window.location.href);
-  }, [step, exampleId, primaryExampleId, intakeRun, genRun, genSummary, genMeta]);
+    writeWizardState(nextState, window.history ?? null, getSafeSessionStorage(), window.location.href, wizardScope);
+  }, [step, exampleId, primaryExampleId, intakeRun, genRun, genSummary, genMeta, wizardScope]);
 
   const resetWizard = useCallback(() => {
     if (typeof window !== 'undefined' && window.location) {
-      clearWizardState(window.history ?? null, getSafeSessionStorage(), window.location.href);
+      clearWizardState(window.history ?? null, getSafeSessionStorage(), window.location.href, wizardScope);
     }
     setStep(1);
     setSourceMode('upload');
@@ -541,7 +551,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
     setDraftError(null);
     setDraftRun(null);
     setResumeBanner(null);
-  }, []);
+  }, [wizardScope]);
 
   // Fetch cost preview with AbortController so rapid typing or manual refresh cancels stale in-flight requests.
   const fetchPreview = useCallback(async (targetModel: string, signal?: AbortSignal) => {

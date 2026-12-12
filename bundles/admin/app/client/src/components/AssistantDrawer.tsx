@@ -51,7 +51,7 @@ import {
   CAP_SETUP_STATE_CHANGED_EVENT,
   isSetupCompletedOrDismissed,
 } from '@/components/GettingStartedCard';
-import { KitContext } from '@/lib/kit';
+import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
 import {
   ASSISTANT_EMPTY_STATE_LEAD,
   FIRST_TIMER_STARTER_PROMPTS,
@@ -636,10 +636,13 @@ export function AssistantDrawer({
     message: string;
     nextAction?: string | null;
   } | null>(null);
+  const [interruptedToolNotice, setInterruptedToolNotice] = useState<string | null>(null);
   const [draftStates, setDraftStates] = useState<Record<string, DraftCardState>>({});
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollAnchorRef = useRef<HTMLDivElement | null>(null);
+  const resetEpochRef = useRef<number>(0);
+  const hasActiveToolRef = useRef<boolean>(false);
   const pendingDeletesRef = useRef<Set<string>>(new Set());
   const sessionsRef = useRef<AssistantSessionSummary[]>(sessions);
   const sessionIdRef = useRef<string | null>(sessionId);
@@ -654,15 +657,19 @@ export function AssistantDrawer({
   streamingRef.current = streaming;
 
   const refreshSessions = useCallback(async () => {
+    const epoch = resetEpochRef.current;
     setSessionsLoading(true);
     try {
       const data = await listAssistantSessions();
+      if (resetEpochRef.current !== epoch) return;
       setSessions(reconcileSessions(data.sessions ?? [], pendingDeletesRef.current));
       setSessionsSetupNote(data.tableMissing ? (data.setupNote ?? null) : null);
     } catch {
       // Non-fatal: drawer still works even if session history query fails.
     } finally {
-      setSessionsLoading(false);
+      if (resetEpochRef.current === epoch) {
+        setSessionsLoading(false);
+      }
     }
   }, []);
 
@@ -675,6 +682,58 @@ export function AssistantDrawer({
   useEffect(() => {
     scrollAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [messages.length, streamingText, streamingTools.length, streamingDrafts.length]);
+
+  const resetForUserSwitch = useCallback(() => {
+    const hadActiveTool = streamingRef.current && hasActiveToolRef.current;
+    resetEpochRef.current += 1;
+    hasActiveToolRef.current = false;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    pendingDeletesRef.current.clear();
+    setStreaming(false);
+    setSessions([]);
+    setSessionsSetupNote(null);
+    setSessionId(null);
+    setSessionTitle('New chat');
+    setMessages([]);
+    setSessionUsage(EMPTY_USAGE_TOTALS);
+    setRateLimitRemaining(null);
+    setInput('');
+    setStreamingText('');
+    setStreamingTools([]);
+    setStreamingSubagents([]);
+    setStreamingDrafts([]);
+    setStreamError(null);
+    setSessionActionError(null);
+    setDraftStates({});
+    setInterruptedToolNotice(
+      hadActiveTool
+        ? 'A previous assistant request with an active tool call was interrupted when your session changed. Check workspace state before retrying.'
+        : null
+    );
+  }, []);
+
+  const currentUser = kit?.user ?? null;
+  const prevUserRef = useRef<string | null>(currentUser);
+
+  useEffect(() => {
+    if (prevUserRef.current !== currentUser) {
+      prevUserRef.current = currentUser;
+      resetForUserSwitch();
+      if (open && currentUser) {
+        void refreshSessions();
+      }
+    }
+  }, [currentUser, open, refreshSessions, resetForUserSwitch]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onAuthFailure = () => {
+      resetForUserSwitch();
+    };
+    window.addEventListener(AUTH_FAILURE_EVENT, onAuthFailure);
+    return () => window.removeEventListener(AUTH_FAILURE_EVENT, onAuthFailure);
+  }, [resetForUserSwitch]);
 
   useEffect(() => {
     return () => {
@@ -698,11 +757,15 @@ export function AssistantDrawer({
   }, []);
 
   const loadSession = useCallback(async (id: string) => {
+    const epoch = resetEpochRef.current;
     abortRef.current?.abort();
+    hasActiveToolRef.current = false;
     setStreaming(false);
     setStreamError(null);
+    setInterruptedToolNotice(null);
     try {
       const detail = await getAssistantSession(id);
+      if (resetEpochRef.current !== epoch) return;
       setSessionId(detail.sessionId);
       setSessionTitle(detail.title);
       setMessages(detail.messages);
@@ -713,6 +776,7 @@ export function AssistantDrawer({
       setStreamingDrafts([]);
       setDraftStates({});
     } catch (e) {
+      if (resetEpochRef.current !== epoch) return;
       setStreamError({
         message: e instanceof Error ? e.message : String(e),
         nextAction: e instanceof AssistantApiError ? e.nextAction : null,
@@ -791,9 +855,12 @@ export function AssistantDrawer({
         createdAt: new Date().toISOString(),
       };
 
+      const turnEpoch = resetEpochRef.current;
+      hasActiveToolRef.current = false;
       setInput('');
       setStreamError(null);
       setSessionActionError(null);
+      setInterruptedToolNotice(null);
       setMessages((prev) => [...prev, userMsg]);
       setStreaming(true);
       setStreamingText('');
@@ -813,7 +880,7 @@ export function AssistantDrawer({
       const accDrafts: PendingDraftProposal[] = [];
 
       const rollbackTurnSession = () => {
-        if (receivedDone) return;
+        if (receivedDone || resetEpochRef.current !== turnEpoch) return;
         const snap = upsertSnapshot;
         upsertSnapshot = null;
         if (snap) {
@@ -831,8 +898,12 @@ export function AssistantDrawer({
           message: trimmed,
           pageContext,
           signal: ctrl.signal,
-          onRateLimitRemaining: (rem) => setRateLimitRemaining(rem),
+          onRateLimitRemaining: (rem) => {
+            if (resetEpochRef.current !== turnEpoch) return;
+            setRateLimitRemaining(rem);
+          },
           onEvent: (evt) => {
+            if (resetEpochRef.current !== turnEpoch) return;
             if (evt.type === 'session') {
               setSessionId(evt.sessionId);
               setSessionTitle(evt.title);
@@ -854,9 +925,11 @@ export function AssistantDrawer({
               accText += evt.text;
               setStreamingText(accText);
             } else if (evt.type === 'tool') {
+              hasActiveToolRef.current = true;
               accTools.push(evt.event);
               setStreamingTools([...accTools]);
             } else if (evt.type === 'subagent') {
+              if (evt.status === 'started') hasActiveToolRef.current = true;
               setStreamingSubagents((prev) => [
                 ...prev,
                 {
@@ -873,6 +946,7 @@ export function AssistantDrawer({
               setSessionUsage((prev) => addUsageTotals(prev, evt.usage));
             } else if (evt.type === 'done') {
               receivedDone = true;
+              hasActiveToolRef.current = false;
               setSessionId(evt.sessionId);
               setMessages((prev) => [...prev, evt.message]);
               setStreamingText('');
@@ -896,13 +970,21 @@ export function AssistantDrawer({
               setSessions((prev) => beginOptimisticUpsert(prev, entry).sessions);
               void refreshSessions();
             } else if (evt.type === 'error') {
+              hasActiveToolRef.current = false;
               rollbackTurnSession();
               setStreamError({ message: evt.error, nextAction: evt.nextAction ?? null });
             }
           },
         });
       } catch (e) {
-        if (!(e instanceof DOMException && e.name === 'AbortError')) {
+        if (resetEpochRef.current !== turnEpoch) return;
+        if (e instanceof DOMException && e.name === 'AbortError') {
+          if (hasActiveToolRef.current) {
+            setInterruptedToolNotice(
+              'Response stopped while a tool call was running. Any server-side tool call already started may still finish — check workspace state before retrying.'
+            );
+          }
+        } else {
           rollbackTurnSession();
           setStreamError({
             message: e instanceof Error ? e.message : String(e),
@@ -910,25 +992,28 @@ export function AssistantDrawer({
           });
         }
       } finally {
-        if (!receivedDone && (accText || accTools.length > 0 || accDrafts.length > 0)) {
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `assistant-partial-${Date.now()}`,
-              role: 'assistant',
-              text: accText || '(Response stopped before completion)',
-              createdAt: new Date().toISOString(),
-              toolEvents: accTools.length > 0 ? accTools : undefined,
-              pendingDrafts: accDrafts.length > 0 ? accDrafts : undefined,
-            },
-          ]);
-          setStreamingText('');
-          setStreamingTools([]);
-          setStreamingSubagents([]);
-          setStreamingDrafts([]);
+        if (resetEpochRef.current === turnEpoch) {
+          hasActiveToolRef.current = false;
+          if (!receivedDone && (accText || accTools.length > 0 || accDrafts.length > 0)) {
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `assistant-partial-${Date.now()}`,
+                role: 'assistant',
+                text: accText || '(Response stopped before completion)',
+                createdAt: new Date().toISOString(),
+                toolEvents: accTools.length > 0 ? accTools : undefined,
+                pendingDrafts: accDrafts.length > 0 ? accDrafts : undefined,
+              },
+            ]);
+            setStreamingText('');
+            setStreamingTools([]);
+            setStreamingSubagents([]);
+            setStreamingDrafts([]);
+          }
+          setStreaming(false);
+          abortRef.current = null;
         }
-        setStreaming(false);
-        abortRef.current = null;
       }
     },
     [pageContext, refreshSessions, sessionId, streaming]
@@ -1056,6 +1141,24 @@ export function AssistantDrawer({
           {sessionsSetupNote && (
             <div className="rounded border border-border/70 bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
               {sessionsSetupNote}
+            </div>
+          )}
+
+          {interruptedToolNotice && (
+            <div data-testid="assistant-tool-interrupted-banner">
+              <Alert role="status" className="py-2">
+                <AlertTitle className="text-xs font-semibold flex items-center justify-between gap-2">
+                  <span>Tool call interrupted</span>
+                  <button
+                    type="button"
+                    className="text-[10px] font-normal underline opacity-80 hover:opacity-100"
+                    onClick={() => setInterruptedToolNotice(null)}
+                  >
+                    Dismiss
+                  </button>
+                </AlertTitle>
+                <AlertDescription className="text-[11px]">{interruptedToolNotice}</AlertDescription>
+              </Alert>
             </div>
           )}
 

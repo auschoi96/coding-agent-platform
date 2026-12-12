@@ -1,11 +1,16 @@
 // Server-side cached lookup of the MLflow review queue ID by display name
-// (`integrity-review-v2`, falling back to legacy `integrity-review`) for the eval
+// (`integrity-review-v2`, falling back to legacy `integrity-review`) for the kit's own eval
 // experiment, powering fallback per-item deep links when older rows lack a `queue_id` tag.
 //
-// Important: `mlflow` is not a valid Databricks App OBO user scope (gap 70), so this route
-// queries `/api/2.0/managed-evals/experiments/<experimentId>/reviewQueues` using the app's
-// service principal client and fails soft (`{ queueId: null }`) whenever the queue is missing
-// or the SP lacks permission, letting the UI fall back to the experiment's review-queue page.
+// Security (S1-3): Every request is first gated by `asUser(req, ...)` to authenticate the caller
+// and read the kit's `cap-evals` bundle state on behalf of the user (OBO). Requests for any
+// `experimentId` not declared by the kit's `cap-evals` bundle are refused with 403 before the
+// app's service principal ever touches MLflow.
+//
+// Why SP for the final reviewQueues lookup: `mlflow` is not a valid Databricks App OBO user
+// scope (gap 70), so `/api/2.0/managed-evals/experiments/<experimentId>/reviewQueues` is queried
+// using the app's service principal client strictly for allowlisted kit experiments, failing soft
+// (`{ queueId: null }`) whenever the queue is missing or the SP lacks permission.
 
 export const DEFAULT_INTEGRITY_REVIEW_QUEUE_NAME = 'integrity-review-v2';
 export const LEGACY_INTEGRITY_REVIEW_QUEUE_NAME = 'integrity-review';
@@ -18,6 +23,7 @@ const SAFE_EXPERIMENT_ID_RE = /^\d{1,32}$/;
 const SAFE_QUEUE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const DEFAULT_POSITIVE_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_NEGATIVE_TTL_MS = 60 * 1000;
+export const DEFAULT_MAX_REVIEW_QUEUE_CACHE_ENTRIES = 64;
 
 interface CacheEntry {
   queueId: string | null;
@@ -28,6 +34,30 @@ interface CacheEntry {
 export interface IntegrityReviewQueueResponse {
   queueId: string | null;
   queueName: string;
+}
+
+export interface BundleExperimentStateLike {
+  deployed?: boolean;
+  error?: string | null;
+  ids?: Record<string, string>;
+}
+
+/**
+ * Extracts validated numeric MLflow experiment IDs declared by a kit bundle state
+ * (e.g. `cap-evals`'s `ids['experiments.cap_evals']`). Returns an empty list if the
+ * bundle is undeployed or errored.
+ */
+export function extractBundleExperimentIds(bundle: BundleExperimentStateLike | null | undefined): string[] {
+  if (!bundle || !bundle.deployed || bundle.error || !bundle.ids) return [];
+  const out = new Set<string>();
+  for (const [key, raw] of Object.entries(bundle.ids)) {
+    if (!key.startsWith('experiments.')) continue;
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (trimmed && SAFE_EXPERIMENT_ID_RE.test(trimmed)) {
+      out.add(trimmed);
+    }
+  }
+  return [...out];
 }
 
 /**
@@ -106,11 +136,29 @@ export function createReviewQueueResolver(deps: {
   now?: () => number;
   positiveTtlMs?: number;
   negativeTtlMs?: number;
+  maxEntries?: number;
 }): ReviewQueueResolver {
   const cache = new Map<string, CacheEntry>();
   const now = deps.now ?? (() => Date.now());
   const positiveTtlMs = deps.positiveTtlMs ?? DEFAULT_POSITIVE_TTL_MS;
   const negativeTtlMs = deps.negativeTtlMs ?? DEFAULT_NEGATIVE_TTL_MS;
+  const maxEntries = Math.max(1, Math.floor(deps.maxEntries ?? DEFAULT_MAX_REVIEW_QUEUE_CACHE_ENTRIES));
+
+  const setBounded = (key: string, entry: CacheEntry) => {
+    const currentTime = now();
+    cache.delete(key);
+    if (cache.size >= maxEntries) {
+      for (const [k, v] of cache.entries()) {
+        if (v.expiresAt <= currentTime) cache.delete(k);
+      }
+    }
+    while (cache.size >= maxEntries) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    cache.set(key, entry);
+  };
 
   const resolveWithName = async (experimentId: string, displayName?: string): Promise<IntegrityReviewQueueResponse> => {
     const exp = experimentId.trim();
@@ -124,7 +172,13 @@ export function createReviewQueueResolver(deps: {
     const key = `${exp}:${preferredNames.join(',')}`;
     const hit = cache.get(key);
     if (hit && hit.expiresAt > now()) {
+      // Refresh LRU position on hit.
+      cache.delete(key);
+      cache.set(key, hit);
       return { queueId: hit.queueId, queueName: hit.queueName };
+    }
+    if (hit) {
+      cache.delete(key);
     }
 
     try {
@@ -135,10 +189,10 @@ export function createReviewQueueResolver(deps: {
         queueName: matched?.queueName ?? defaultName,
         expiresAt: now() + (matched ? positiveTtlMs : negativeTtlMs),
       };
-      cache.set(key, entry);
+      setBounded(key, entry);
       return { queueId: entry.queueId, queueName: entry.queueName };
     } catch {
-      cache.set(key, {
+      setBounded(key, {
         queueId: null,
         queueName: defaultName,
         expiresAt: now() + negativeTtlMs,
@@ -159,20 +213,36 @@ export function createReviewQueueResolver(deps: {
   };
 }
 
-export interface ReviewQueueRouteApp {
-  get(
-    path: string,
-    handler: (
-      req: { query: Record<string, unknown> },
-      res: { json: (body: IntegrityReviewQueueResponse) => unknown }
-    ) => Promise<void> | void
-  ): unknown;
+export interface ReviewQueueRouteRequest {
+  query: Record<string, unknown>;
 }
 
-export function registerIntegrityReviewQueueRoute(
-  app: ReviewQueueRouteApp,
+export interface ReviewQueueRouteResponse {
+  status(code: number): { json: (body: unknown) => unknown };
+  json(body: unknown): unknown;
+}
+
+export interface ReviewQueueRouteApp<Req extends ReviewQueueRouteRequest = ReviewQueueRouteRequest> {
+  get(path: string, handler: (req: Req, res: ReviewQueueRouteResponse) => Promise<void> | void): unknown;
+}
+
+function authFailureStatus(err: unknown): number {
+  if (err && typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    const raw = rec.status ?? rec.statusCode;
+    if (raw === 401 || raw === 403) return raw;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/401|unauthenticated|unauthorized|no user token|missing.*token/i.test(msg)) return 401;
+  return 403;
+}
+
+export function registerIntegrityReviewQueueRoute<Req extends ReviewQueueRouteRequest = ReviewQueueRouteRequest>(
+  app: ReviewQueueRouteApp<Req>,
   deps: {
+    asUser: <T>(req: Req, fn: () => Promise<T>) => Promise<T>;
     get: (path: string, query?: Record<string, string>) => Promise<unknown>;
+    resolveAllowedExperimentIds: () => Promise<readonly string[]>;
     resolver?: ReviewQueueResolver;
   }
 ): ReviewQueueResolver {
@@ -184,10 +254,37 @@ export function registerIntegrityReviewQueueRoute(
     });
 
   app.get('/api/cc/evals/integrity-review-queue', async (req, res) => {
+    let allowedIds: readonly string[];
+    try {
+      allowedIds = await deps.asUser(req, () => deps.resolveAllowedExperimentIds());
+    } catch (err) {
+      const status = authFailureStatus(err);
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Unable to verify caller access to kit eval experiments.',
+      });
+      return;
+    }
+
     const rawExp = typeof req.query.experimentId === 'string' ? req.query.experimentId.trim() : '';
-    const body: IntegrityReviewQueueResponse = rawExp
-      ? await resolver.resolveWithName(rawExp)
-      : { queueId: null, queueName: DEFAULT_INTEGRITY_REVIEW_QUEUE_NAME };
+    if (!rawExp) {
+      res.json({
+        queueId: null,
+        queueName: DEFAULT_INTEGRITY_REVIEW_QUEUE_NAME,
+      } satisfies IntegrityReviewQueueResponse);
+      return;
+    }
+
+    const allowedSet = new Set(
+      allowedIds.map((id) => (typeof id === 'string' ? id.trim() : '')).filter((id) => SAFE_EXPERIMENT_ID_RE.test(id))
+    );
+    if (!SAFE_EXPERIMENT_ID_RE.test(rawExp) || !allowedSet.has(rawExp)) {
+      res.status(403).json({
+        error: 'Experiment ID is not part of this kit installation.',
+      });
+      return;
+    }
+
+    const body: IntegrityReviewQueueResponse = await resolver.resolveWithName(rawExp);
     res.json(body);
   });
 

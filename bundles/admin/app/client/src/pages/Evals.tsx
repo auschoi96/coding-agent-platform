@@ -1141,43 +1141,86 @@ export function EvalsPage() {
         continue;
       }
 
-      // Fallback to gate_results / compare task rows when a direct-linked measurement isn't on the current list page.
+      // Fallback 1: gate_results rows when a direct-linked measurement isn't on the current list page.
       const gateMatches = mergedGateRows.filter((r) => {
         const cmp = r.card_comparison?.trim();
         return (cmp || r.run_id) === mid;
       });
-      if (gateMatches.length === 0) continue;
-      const firstRow = gateMatches[0];
-      const digestFromTasks = taskRows.find((t) => t.measurement_id === mid && t.suite_digest)?.suite_digest ?? null;
-      const arms: CompareArmInput[] = gateMatches.map((r) => {
-        const cfg = configByRunId.get(r.run_id);
-        const verdictLower = (r.verdict ?? '').trim().toLowerCase();
-        const cardVerdictLower = (r.card_verdict ?? r.verdict ?? '').trim().toLowerCase();
-        const isRef =
-          r.card_arm?.trim().toLowerCase() === 'current' || (r.run_id === mid && verdictLower === 'no_baseline');
-        const isVoid = isSandboxVoidRow(r);
-        const isWithheld = cardVerdictLower === 'incomplete' && verdictLower !== 'no_baseline';
+      if (gateMatches.length > 0) {
+        const firstRow = gateMatches[0];
+        const digestFromTasks = taskRows.find((t) => t.measurement_id === mid && t.suite_digest)?.suite_digest ?? null;
+        const arms: CompareArmInput[] = gateMatches.map((r) => {
+          const cfg = configByRunId.get(r.run_id);
+          const verdictLower = (r.verdict ?? '').trim().toLowerCase();
+          const cardVerdictLower = (r.card_verdict ?? r.verdict ?? '').trim().toLowerCase();
+          const isRef =
+            r.card_arm?.trim().toLowerCase() === 'current' || (r.run_id === mid && verdictLower === 'no_baseline');
+          const isVoid = isSandboxVoidRow(r);
+          const isWithheld = cardVerdictLower === 'incomplete' && verdictLower !== 'no_baseline';
+          return {
+            runId: r.run_id,
+            isReference: isRef,
+            armLabel: r.card_arm?.trim() || (isRef ? 'current' : r.model || r.run_id),
+            isWithheld,
+            isSandboxVoid: isVoid,
+            configFingerprint: cfg?.config_fingerprint ?? null,
+            configVersionName: cfg?.config_version_name ?? null,
+            configSnapshot: cfg ?? null,
+            gatedPassAt1: r.pass_at_1 ?? null,
+            gatedBaselinePassAt1: r.baseline_pass_at_1 ?? null,
+            gatedDelta: isWithheld || isVoid ? null : (r.delta ?? null),
+            gatedTasks: r.tasks ?? null,
+            estListCostPerSuccess: r.est_list_cost_per_success ?? null,
+          };
+        });
+        measurements.push({
+          measurementId: mid,
+          suite: firstRow.suite ?? '',
+          suiteDigest: digestFromTasks,
+          latestGatedAt: firstRow.gated_at ?? '',
+          isSandboxVoid: arms.some((a) => a.isSandboxVoid),
+          isWithheld: arms.some((a) => !a.isReference && a.isWithheld),
+          arms,
+        });
+        continue;
+      }
+
+      // Fallback 2 (CMP-3): older direct-linked measurements beyond gate_results's 25-row cap
+      // still have full arm/task rows in eval_compare_tasks + eval_config_versions.
+      const measTaskRows = taskRows.filter((t) => t.measurement_id === mid);
+      if (measTaskRows.length === 0) continue;
+      const seenRunIds = new Map<string, (typeof measTaskRows)[number]>();
+      for (const tr of measTaskRows) {
+        if (!seenRunIds.has(tr.run_id)) seenRunIds.set(tr.run_id, tr);
+      }
+      const firstTask = measTaskRows[0];
+      const digestFromTasks = measTaskRows.find((t) => t.suite_digest)?.suite_digest ?? null;
+      const arms: CompareArmInput[] = [...seenRunIds.entries()].map(([runId, tr]) => {
+        const cfg = configByRunId.get(runId);
+        const isRef = tr.is_reference === true;
+        const isVoid = tr.is_sandbox_void === true;
+        const isWithheld = tr.is_withheld === true;
         return {
-          runId: r.run_id,
+          runId,
           isReference: isRef,
-          armLabel: r.card_arm?.trim() || (isRef ? 'current' : r.model || r.run_id),
+          armLabel: isRef ? 'current' : cfg?.variant?.replace(/^arm:/, '') || cfg?.model || runId,
           isWithheld,
           isSandboxVoid: isVoid,
           configFingerprint: cfg?.config_fingerprint ?? null,
           configVersionName: cfg?.config_version_name ?? null,
           configSnapshot: cfg ?? null,
-          gatedPassAt1: r.pass_at_1 ?? null,
-          gatedBaselinePassAt1: r.baseline_pass_at_1 ?? null,
-          gatedDelta: isWithheld || isVoid ? null : (r.delta ?? null),
-          gatedTasks: r.tasks ?? null,
-          estListCostPerSuccess: r.est_list_cost_per_success ?? null,
+          gatedPassAt1: null,
+          gatedBaselinePassAt1: null,
+          gatedDelta: null,
+          gatedTasks: null,
+          estListCostPerSuccess: null,
         };
       });
       measurements.push({
         measurementId: mid,
-        suite: firstRow.suite ?? '',
+        suite: firstTask.suite ?? '',
         suiteDigest: digestFromTasks,
-        latestGatedAt: firstRow.gated_at ?? '',
+        latestGatedAt: '',
         isSandboxVoid: arms.some((a) => a.isSandboxVoid),
         isWithheld: arms.some((a) => !a.isReference && a.isWithheld),
         arms,

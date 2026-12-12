@@ -90,15 +90,21 @@ function makeGroupHarness(opts: HarnessOpts = {}) {
     'utf8'
   ).toString('base64');
 
-  const spApiCall: ApiCall = vi.fn<ApiCall>(async (method, apiPath, query, body) => {
+  const oboApiCall: ApiCall = vi.fn<ApiCall>((method, apiPath, query) => {
     if (method === 'GET' && apiPath === '/api/2.0/workspace/export') {
       const p = String(query?.path ?? '');
-      if (p.includes('install.json') || p.includes('install-record.json')) return { content: installRecordB64 };
-      if (p.includes('prices.yaml')) {
-        return { content: Buffer.from(opts.pricesYaml ?? PRICED_YAML, 'utf8').toString('base64') };
+      if (p.includes('install.json') || p.includes('install-record.json')) {
+        return Promise.resolve({ content: installRecordB64 });
       }
-      throw new Error(`404 NOT_FOUND: ${p}`);
+      if (p.includes('prices.yaml')) {
+        return Promise.resolve({ content: Buffer.from(opts.pricesYaml ?? PRICED_YAML, 'utf8').toString('base64') });
+      }
+      return Promise.reject(new Error(`404 NOT_FOUND: ${p}`));
     }
+    return Promise.reject(new Error(`Unexpected oboApiCall ${method} ${apiPath}`));
+  });
+
+  const spApiCall: ApiCall = vi.fn<ApiCall>(async (method, apiPath, query, body) => {
     if (method === 'GET' && apiPath.startsWith('/api/2.1/unity-catalog/model-services/')) {
       const fqn = apiPath.split('/').pop() ?? '';
       if (missingModels.has(fqn)) {
@@ -197,10 +203,11 @@ function makeGroupHarness(opts: HarnessOpts = {}) {
     }),
     confirmStore,
     spApiCall,
+    oboApiCall,
     repoRoot: null,
   });
 
-  return { broker, confirmStore, spApiCall, oboRunSql, auditInserts, runNowCalls, cancelCalls };
+  return { broker, confirmStore, spApiCall, oboApiCall, oboRunSql, auditInserts, runNowCalls, cancelCalls };
 }
 
 describe('E8-launch: Measure it first measurement-group broker', () => {
@@ -824,6 +831,7 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
     registerActionRoutes(rawApp as Application, async (_req, fn) => fn(), BASE_ENV, {
       confirmStore: h.confirmStore,
       spApiCall: h.spApiCall,
+      oboApiCall: h.oboApiCall,
       oboRunSql: h.oboRunSql,
       actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
       repoRoot: null,
@@ -916,7 +924,7 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
       suite: 'envs/prod/suites/my_value.yaml',
       env: { ...BASE_ENV, target: "prod' OR '1'='1" },
       oboRunSql,
-      spApiCall,
+      oboApiCall: spApiCall,
       inputsRootCache: { loaded: false, value: null },
     });
     expect(count).toBeNull();
@@ -934,6 +942,7 @@ describe('E8-launch: Measure it first measurement-group broker', () => {
       env: { ...BASE_ENV, target: '../escape' },
       confirmStore: h.confirmStore,
       spApiCall: h.spApiCall,
+      oboApiCall: h.oboApiCall,
       actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '200' }),
       repoRoot: null,
     });

@@ -29,6 +29,7 @@ export const ACTIONS_CSRF_HEADER = 'x-cap-request';
 export interface ActionRoutesDeps {
   confirmStore?: ActionConfirmStore;
   spApiCall?: ApiCall;
+  oboApiCall?: ApiCall;
   oboRunSql?: SqlRunner;
   actionsEnv?: () => AppActionsEnv;
   now?: () => number;
@@ -59,6 +60,7 @@ export function registerActionRoutes(
   deps: ActionRoutesDeps = {}
 ): void {
   const spApiCall: ApiCall = deps.spApiCall ?? databricksRequest;
+  const rawOboApiCall: ApiCall = deps.oboApiCall ?? databricksRequest;
   const rawSqlRunner: SqlRunner =
     deps.oboRunSql ??
     ((statement, params = {}) => runSqlStatement(env.warehouse, statement, params, databricksRequest));
@@ -104,6 +106,11 @@ export function registerActionRoutes(
     (statement, params = {}) =>
       asUser(req, () => rawSqlRunner(statement, params));
 
+  const oboApiFor =
+    (req: Request): ApiCall =>
+    (method, path, query, payload) =>
+      asUser(req, () => rawOboApiCall(method, path, query, payload));
+
   const send = async (res: Response, statusOnOk: number, fn: () => Promise<unknown>): Promise<void> => {
     try {
       const body = await fn();
@@ -141,14 +148,14 @@ export function registerActionRoutes(
   app.post('/api/cc/actions/prepare', (req, res) =>
     send(res, 200, async () => {
       checkCsrfAndJson(req);
-      return broker.prepareLaunchEval(oboSqlFor(req), req.body);
+      return broker.prepareLaunchEval(oboSqlFor(req), req.body, oboApiFor(req));
     })
   );
 
   app.post('/api/cc/actions/confirm', (req, res) =>
     send(res, 200, async () => {
       checkCsrfAndJson(req);
-      return broker.confirmLaunchEval(oboSqlFor(req), req.body);
+      return broker.confirmLaunchEval(oboSqlFor(req), req.body, oboApiFor(req));
     })
   );
 
