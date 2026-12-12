@@ -367,25 +367,26 @@ export function buildMeasurementsPage(
   for (const [measurementId, armRows] of grouped.entries()) {
     const first = armRows[0];
     const allArms: MeasurementArmSummary[] = armRows.map((r) => {
+      const isRef = r.is_reference === true;
       const isSandboxVoid = isSandboxVoidBrokenKinds(r.card_broken_kinds);
       const rawStatus = normalizeArmStatus(r);
       // Owner fix (c): reference arm never shows "Incomplete" as its label.
-      const status: MeasurementVerdictStatus = r.is_reference && rawStatus === 'incomplete' ? 'no_baseline' : rawStatus;
+      const status: MeasurementVerdictStatus = isRef && rawStatus === 'incomplete' ? 'no_baseline' : rawStatus;
       const armLabel = resolveArmDisplayLabel({
-        isReference: r.is_reference,
+        isReference: isRef,
         cardArm: r.card_arm,
         variant: r.variant,
       });
-      const statusLabel = r.is_reference ? armLabel : formatMeasurementStatusLabel(status);
+      const statusLabel = isRef ? armLabel : formatMeasurementStatusLabel(status);
       const cfg = opts.configByRunId?.get(r.run_id);
       return {
         runId: r.run_id,
-        isReference: Boolean(r.is_reference),
+        isReference: isRef,
         armLabel,
         status,
         statusLabel,
         isSandboxVoid,
-        isWithheld: !r.is_reference && status === 'incomplete',
+        isWithheld: !isRef && status === 'incomplete',
         harness: r.harness,
         model: r.model,
         variant: r.variant ?? null,
@@ -427,8 +428,8 @@ export function buildMeasurementsPage(
       suiteDigest: first.suite_digest ?? null,
       suiteRole: first.suite_role ?? null,
       measurementGroup: first.measurement_group ?? null,
-      needsYou: Boolean(first.needs_you),
-      isSandboxVoid: resolved.status === 'sandbox_void' || Boolean(first.measurement_sandbox_void),
+      needsYou: first.needs_you === true,
+      isSandboxVoid: resolved.status === 'sandbox_void' || first.measurement_sandbox_void === true,
       status: resolved.status,
       statusLabel: resolved.label,
       referenceArm,

@@ -310,6 +310,8 @@ export interface RejudgeStatusResponse {
   run_page_url: string | null;
   done: boolean;
   succeeded: boolean;
+  start_time?: number | null;
+  end_time?: number | null;
 }
 
 export interface FreshGateResultsResponse {

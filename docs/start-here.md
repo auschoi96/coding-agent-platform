@@ -63,8 +63,8 @@ Tick these before you begin. Each is explained in `docs/prerequisites.md`; if yo
 - [ ] You're a workspace admin, and you know who your approver will be (it can be you).
 
 ## Your first three steps
-This is the install you do from inside Databricks, with no terminal. (Teams that manage everything from a Git repository and CI use
-`docs/quickstart.md` instead.) Plan on about 25 minutes of your time once the prerequisites are ready, and most of it is waiting
+This is the install you do from inside Databricks, with no terminal. (Teams that prefer running the bootstrap notebook from a terminal as a
+one-time serverless run, or managing everything from Git and CI, use `docs/quickstart.md` instead.) Plan on about 25 minutes of your time once the prerequisites are ready, and most of it is waiting
 while the installer runs.
 
 1. **Get the release into your workspace.** The kit comes as a release: a zip file, and a file holding a 64-character code, the anchor,
@@ -116,9 +116,7 @@ What to do next, in order (the admin playbook, `docs/admin-playbook.md`, has the
    Once you have a seeded value suite, the Value page shows the change, the test's verdict on it, and developers' sessions before and after.
 
 ## Changing things later
-You change the kit by proposing a change, not by editing settings. A proposal is called a **change set**. A new release of the kit
-works the same way: you run the same notebook in mode `upgrade` with the new release's anchor, it stores the release, drafts the upgrade as a
-change set and plans it, and you approve and apply it in the Command Center. The assistant in the Command
+You change the kit by proposing a change, not by editing settings. A proposal is called a **change set**. A new release of the kit works the same way: either run the bootstrap notebook in mode `upgrade` with the new release's anchor, or (for an ordinary release, without importing a notebook) stage the verified release, point the deploy Job at it, and draft the upgrade with the `cap-draft-change` Job (`docs/admin-playbook.md` section 7). Either way, the kit plans the move as a change set and you approve and apply it in the Command Center. The assistant in the Command
 Center can draft most kinds of change for you when you ask (models and who may use them, harness settings, add-on tools, skills,
 test prices and suites, and rolling a part back), and nothing is drafted until you confirm its card. The kit then shows a plan:
 exactly what would change. A person reads it and approves it, and then the kit applies it. Nothing changes before the approval.

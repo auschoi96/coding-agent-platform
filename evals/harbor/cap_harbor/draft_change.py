@@ -57,6 +57,7 @@ ACTIONS = (
     "draft_benchmark_task",
     "rollback_part",
     "add_model_service",
+    "upgrade",
 )
 VALID_ACTIONS = ACTIONS
 TASK_MODES = ("import_task", "remove_task")
@@ -971,9 +972,11 @@ def _invoke_changes_draft(
     base_release: str,
     installed_digest: str | None,
     note: str,
+    tree_release: str | None = None,
+    run_external_name_audit: bool = True,
 ) -> dict[str, Any]:
     audit_warnings: list[str] = []
-    if _ACTIVE_EXTERNAL_NAME_API_GET is not None:
+    if run_external_name_audit and _ACTIVE_EXTERNAL_NAME_API_GET is not None:
         audit = audit_draft_external_names(
             release=release,
             installed=installed,
@@ -993,6 +996,8 @@ def _invoke_changes_draft(
         "--base-release", base_release, "--release", str(release),
         "--out", str(out),
     ]
+    if tree_release:
+        cmd += ["--tree-release", tree_release]
     if installed_digest:
         cmd += ["--installed-digest", installed_digest]
     if note:
@@ -1004,6 +1009,95 @@ def _invoke_changes_draft(
     if audit_warnings:
         summary.setdefault("warnings", []).extend(audit_warnings)
     return summary
+
+
+def _other_upgrade_changes(
+    changes_volume: Path,
+    change_id: str,
+    base_release: str,
+    target_release: str,
+) -> list[str]:
+    """Return any other change sets under `changes_volume` that already move `base_release` -> `target_release`."""
+    found: list[str] = []
+    if not changes_volume.is_dir():
+        return found
+    for folder in sorted(changes_volume.iterdir()):
+        if folder.name == change_id or folder.is_symlink() or not folder.is_dir():
+            continue
+        if not CHANGE_ID_RE.fullmatch(folder.name):
+            continue
+        change_json = folder / "change.json"
+        if change_json.is_symlink() or not change_json.is_file():
+            continue
+        try:
+            body = json.loads(change_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(body, dict)
+            and (body.get("base") or {}).get("release") == base_release
+            and (body.get("tree") or {}).get("release") == target_release
+        ):
+            found.append(folder.name)
+    return found
+
+
+def _run_upgrade(
+    *,
+    installed: Path,
+    release: Path,
+    out: Path,
+    partial_dir: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    target_release: str,
+    installed_digest: str,
+    note: str,
+    tmp_root: Path,
+) -> dict[str, Any]:
+    """Draft a release-only upgrade change set (`up-<from12>-<to12>/change.json`, zero input changes).
+    Matches `ops/bootstrap.py:upgrade_draft`: idempotent when `out` already holds identical `change.json` and nothing else;
+    refuses otherwise."""
+    effective_note = note or f"upgrade {base_release[:12]} to {target_release[:12]}, drafted by cap-draft-change"
+    staged_out = tmp_root / "upgrade_draft"
+    summary = _invoke_changes_draft(
+        release=release,
+        installed=installed,
+        edited=installed,
+        out=staged_out,
+        env=env,
+        change_id=change_id,
+        base_release=base_release,
+        tree_release=target_release,
+        installed_digest=installed_digest or None,
+        note=effective_note,
+        run_external_name_audit=False,
+    )
+    body = (staged_out / "change.json").read_bytes()
+    if out.is_symlink():
+        raise ValueError(f"change destination must not be a symlink: {out}")
+    if out.exists():
+        if not out.is_dir():
+            raise ValueError(f"change destination already exists and is not a directory: {out}")
+        entries = sorted(p.name for p in out.iterdir())
+        target = out / "change.json"
+        if entries != ["change.json"] or target.is_symlink() or not target.is_file() or target.read_bytes() != body:
+            raise ValueError(
+                f"change destination already exists and does not match this upgrade draft: {out}"
+            )
+        return {**summary, "status": "already"}
+    partial_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        partial_target = partial_dir / "change.json"
+        partial_target.write_bytes(body)
+        if partial_target.read_bytes() != body:
+            raise RuntimeError(f"{partial_target} did not read back equal to what was written")
+        partial_dir.rename(out)
+    except Exception:
+        shutil.rmtree(partial_dir, ignore_errors=True)
+        raise
+    return {**summary, "status": "drafted"}
 
 
 def _verify_baseline_eligibility(
@@ -5975,8 +6069,9 @@ def draft_change(
     *,
     action: str,
     env: str,
-    change_id: str,
+    change_id: str = "",
     base_release: str,
+    target_release: str = "",
     installed_digest: str = "",
     note: str = "",
     edits_json: str = "",
@@ -6029,6 +6124,7 @@ def draft_change(
             env=env,
             change_id=change_id,
             base_release=base_release,
+            target_release=target_release,
             installed_digest=installed_digest,
             note=note,
             edits_json=edits_json,
@@ -6078,8 +6174,9 @@ def _draft_change_impl(
     *,
     action: str,
     env: str,
-    change_id: str,
+    change_id: str = "",
     base_release: str,
+    target_release: str = "",
     installed_digest: str = "",
     note: str = "",
     edits_json: str = "",
@@ -6125,9 +6222,24 @@ def _draft_change_impl(
     if action not in ACTIONS:
         raise ValueError(f"invalid action {action!r}: expected one of {ACTIONS}")
     _check_regex(ENV_RE, env, "env")
-    _check_regex(CHANGE_ID_RE, change_id, "change_id")
     _check_regex(SHA256_RE, base_release, "base_release")
     _check_regex(SHA256_RE, installed_digest, "installed_digest", allow_empty=True)
+    if action != "upgrade" and target_release.strip():
+        raise ValueError("target_release applies to action='upgrade' only")
+    if action == "upgrade":
+        _check_regex(SHA256_RE, target_release, "target_release")
+        if target_release == base_release:
+            raise ValueError(
+                f"no-op upgrade refused: target_release {target_release[:12]} equals base_release"
+            )
+        expected_upgrade_id = f"up-{base_release[:12]}-{target_release[:12]}"
+        if change_id == "":
+            change_id = expected_upgrade_id
+        elif change_id != expected_upgrade_id:
+            raise ValueError(
+                f"invalid change_id {change_id!r} for action='upgrade': expected {expected_upgrade_id!r}"
+            )
+    _check_regex(CHANGE_ID_RE, change_id, "change_id")
     clean_note = _sanitize_audit_text(note, "note")
 
     if (
@@ -6241,6 +6353,8 @@ def _draft_change_impl(
         parsed_task_payload = _parse_draft_benchmark_task_payload(edits_json)
         if parsed_task_payload["mode"] == "import_task" and staging_volume is None and sessions_volume is None:
             raise ValueError("staging_volume (or sessions_volume) is required for action='draft_benchmark_task' mode='import_task'")
+    elif action == "upgrade":
+        clean_by = _sanitize_audit_text(by, "by")
     else:  # rollback_part
         clean_by = _sanitize_audit_text(by, "by")
         parsed_rollback_payload = _parse_rollback_part_payload(
@@ -6254,12 +6368,20 @@ def _draft_change_impl(
                 f"no-op rollback refused: target_digest {installed_digest[:12]} equals currently applied inputs_digest"
             )
 
-    # Fail closed if destination or partial folder already exists (never overwrite).
+    # Fail closed if destination or partial folder already exists (never overwrite; upgrade allows identical idempotent draft).
     if changes_volume.is_symlink() or not changes_volume.is_dir():
         raise ValueError(f"changes_volume must be a non-symlink directory: {changes_volume}")
     out_dir = _check_contained(changes_volume, changes_volume / change_id, "out_dir")
     partial_dir = _check_contained(changes_volume, changes_volume / f"{change_id}.partial", "partial_dir")
-    if out_dir.exists() or out_dir.is_symlink():
+    if action == "upgrade":
+        others = _other_upgrade_changes(changes_volume, change_id, base_release, target_release)
+        if others:
+            raise ValueError(
+                f"other change set(s) already move {base_release[:12]} to {target_release[:12]}: {', '.join(others)}"
+            )
+        if out_dir.is_symlink():
+            raise ValueError(f"change destination must not be a symlink: {out_dir}")
+    elif out_dir.exists() or out_dir.is_symlink():
         raise ValueError(f"change destination already exists: {out_dir}")
     if partial_dir.exists() or partial_dir.is_symlink():
         raise ValueError(f"partial change destination already exists: {partial_dir}")
@@ -6274,9 +6396,10 @@ def _draft_change_impl(
         ) or (
             action == "edit_inputs" and any(op.get("file") == "kill-switch.json" for op in parsed_ops)
         )
+        release_anchor = target_release if action == "upgrade" else base_release
         release_dir = _extract_verified_release(
             releases_volume,
-            base_release,
+            release_anchor,
             tmp_path / "release",
             require_coding_agent_config=require_cac,
         )
@@ -6463,6 +6586,20 @@ def _draft_change_impl(
                 staging_volume=staging_volume,
                 code_dir=code_dir,
             )
+        elif action == "upgrade":
+            summary = _run_upgrade(
+                installed=installed_dir,
+                release=release_dir,
+                out=out_dir,
+                partial_dir=partial_dir,
+                env=env,
+                change_id=change_id,
+                base_release=base_release,
+                target_release=target_release,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
+                tmp_root=tmp_path,
+            )
         else:  # rollback_part
             summary = _run_rollback_part(
                 installed=installed_dir,
@@ -6509,6 +6646,8 @@ def _draft_change_impl(
         "task_path",
         "detached_suites",
         "removed_suites",
+        "status",
+        "upgrade_only",
     ):
         if extra_key in summary and summary[extra_key] is not None:
             result[extra_key] = summary[extra_key]
@@ -6530,8 +6669,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sessions-volume", type=Path, default=None)
     p.add_argument("--staging-volume", type=Path, default=None)
     p.add_argument("--action", required=True)
-    p.add_argument("--change-id", required=True)
+    p.add_argument("--change-id", default="")
     p.add_argument("--base-release", required=True)
+    p.add_argument("--target-release", default="")
     p.add_argument("--installed-digest", default="")
     p.add_argument("--note", default="")
     p.add_argument("--edits-json", default="")
@@ -6586,6 +6726,7 @@ def main(argv: list[str] | None = None) -> None:
             env=a.env,
             change_id=a.change_id,
             base_release=a.base_release,
+            target_release=a.target_release,
             installed_digest=a.installed_digest,
             note=a.note,
             edits_json=a.edits_json,

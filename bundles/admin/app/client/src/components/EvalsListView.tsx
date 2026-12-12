@@ -2,6 +2,7 @@ import { AlertTriangle, Check, Copy, Pin, Plus, Search, X } from 'lucide-react';
 import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { ConfigPopover } from '@/components/ConfigPopover';
 import { ExternalLink, StatusBadge } from '@/components/ui';
+import { formatElapsedDuration, formatWatchLifeCycleLabel, type MeasureRunWatchState } from '@/lib/measure-run-watch';
 import { cleanSuiteDisplayName } from '@/lib/measurement-r1';
 import { escapeInvisibleChars, utc, type Tone } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -64,6 +65,13 @@ export interface EvalsListViewProps {
   allTotalCount?: number | null;
   configByRunId?: ReadonlyMap<string, ConfigVersionRow>;
   onFilterByConfig?: (config: ConfigVersionRow) => void;
+  /** Active or recently settled Measure launches shown at the top of page 1 on the All tab. */
+  watchedRuns?: readonly MeasureRunWatchState[];
+  /** Freshly landed measurements replacing finished watched rows before the 5-min list cache expires. */
+  landedItems?: readonly MeasurementListItem[];
+  onDismissWatchedRun?: (measurementId: string) => void;
+  /** Current epoch ms for live elapsed-time formatting (injectable for deterministic tests). */
+  nowMs?: number;
 }
 
 const VERDICT_FILTER_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
@@ -193,9 +201,21 @@ export function EvalsListView({
   allTotalCount = null,
   configByRunId,
   onFilterByConfig,
+  watchedRuns = [],
+  landedItems = [],
+  onDismissWatchedRun,
+  nowMs,
 }: EvalsListViewProps) {
   const pinnedSet = new Set(pinnedIds);
   const selectedSet = new Set(selectedCompareIds);
+  const pageMeasurementIds = new Set(page.items.map((m) => m.measurementId));
+  const showTopLiveRows = activeTab === 'all' && page.page === 1 && !hasAnyActiveFilter(filters);
+  const visibleWatchedRuns = showTopLiveRows
+    ? watchedRuns.filter((w) => w.phase !== 'landed' && !pageMeasurementIds.has(w.spec.measurementId))
+    : [];
+  const visibleLandedItems = showTopLiveRows
+    ? landedItems.filter((item) => !pageMeasurementIds.has(item.measurementId))
+    : [];
 
   const visibleItems =
     activeTab === 'pinned'
@@ -224,6 +244,125 @@ export function EvalsListView({
     { id: 'needs_you', label: 'Needs you', count: page.needsYouCount },
     { id: 'pinned', label: 'Pinned', count: pinnedIds.length },
   ];
+
+  const renderWatchedRow = (watch: MeasureRunWatchState) => {
+    const { spec } = watch;
+    const isActive = watch.phase === 'running' || watch.phase === 'refreshing';
+    const badgeTone: Tone | 'info' = watch.phase === 'failed' ? 'bad' : watch.phase === 'fallback' ? 'good' : 'info';
+    const badgeLabel = formatWatchLifeCycleLabel(watch);
+    const startMs = watch.startTimeMs ?? spec.launchedAtMs;
+    const endOrNowMs = isActive ? (nowMs ?? startMs) : (watch.endTimeMs ?? nowMs ?? startMs);
+    const elapsedText = formatElapsedDuration(Math.max(0, endOrNowMs - startMs));
+    const startedIso = new Date(startMs).toISOString();
+
+    return (
+      <TableRow
+        key={`watch-${spec.measurementId}`}
+        data-testid={`evals-watched-row-${spec.measurementId}`}
+        data-watch-phase={watch.phase}
+        className="bg-muted/20 hover:bg-muted/30"
+      >
+        <TableCell className="w-[60px] pl-3 pr-1 align-top py-3">
+          <div className="flex items-center justify-center pt-1">
+            <span
+              className={cn(
+                'inline-block size-2 rounded-full',
+                watch.phase === 'failed'
+                  ? 'bg-destructive'
+                  : watch.phase === 'fallback'
+                    ? 'bg-success'
+                    : 'bg-link motion-safe:animate-pulse'
+              )}
+              aria-hidden="true"
+            />
+          </div>
+        </TableCell>
+
+        <TableCell className="align-top py-3 whitespace-normal break-words max-w-[300px]">
+          <div className="font-medium text-sm text-foreground whitespace-normal break-words">
+            {escapeInvisibleChars(spec.title)}
+          </div>
+          <div className="font-mono text-xs text-muted-foreground mt-0.5 break-all">{spec.measurementId}</div>
+          {spec.suiteRole && (
+            <div className="text-xs text-muted-foreground mt-0.5 capitalize">{spec.suiteRole} suite</div>
+          )}
+        </TableCell>
+
+        <TableCell className="align-top py-3 whitespace-normal break-words">
+          <div className="space-y-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <StatusBadge
+                tone={badgeTone}
+                busy={isActive}
+                icon={isActive ? 'clock' : 'default'}
+                data-testid={`evals-watched-badge-${spec.measurementId}`}
+              >
+                {badgeLabel}
+              </StatusBadge>
+              <span
+                data-testid={`evals-watched-elapsed-${spec.measurementId}`}
+                className="font-mono text-xs text-muted-foreground tabular-nums"
+              >
+                {elapsedText}
+              </span>
+            </div>
+            <div className="text-muted-foreground">{escapeInvisibleChars(spec.armSummary)}</div>
+            {watch.statusDetail && (
+              <div data-testid={`evals-watched-detail-${spec.measurementId}`} className="text-muted-foreground">
+                {escapeInvisibleChars(watch.statusDetail)}
+              </div>
+            )}
+            {watch.phase === 'fallback' && watch.fallbackMessage && (
+              <div data-testid={`evals-watched-fallback-${spec.measurementId}`} className="text-muted-foreground">
+                {watch.fallbackMessage}
+              </div>
+            )}
+            {watch.phase === 'failed' && watch.error && (
+              <div data-testid={`evals-watched-error-${spec.measurementId}`} className="space-y-0.5 text-destructive">
+                <div>{escapeInvisibleChars(watch.error)}</div>
+                {watch.nextAction && (
+                  <div className="text-muted-foreground">{escapeInvisibleChars(watch.nextAction)}</div>
+                )}
+              </div>
+            )}
+          </div>
+        </TableCell>
+
+        <TableCell className="align-top py-3 text-xs text-foreground whitespace-nowrap">
+          {formatHarnessDisplay(spec.harness)}
+        </TableCell>
+
+        <TableCell className="align-top py-3 text-xs text-foreground whitespace-nowrap">
+          {cleanSuiteDisplayName(spec.suite)}
+        </TableCell>
+
+        <TableCell
+          className="align-top py-3 text-xs text-muted-foreground whitespace-nowrap tabular-nums"
+          title={utc(startedIso)}
+        >
+          {formatShortUtcDate(startedIso)}
+        </TableCell>
+
+        <TableCell className="align-top py-3 pr-4 text-right whitespace-nowrap">
+          <div className="inline-flex items-center justify-end gap-2">
+            {watch.runPageUrl && <ExternalLink href={watch.runPageUrl}>Job run</ExternalLink>}
+            {onDismissWatchedRun && !isActive && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                data-testid={`evals-watched-dismiss-${spec.measurementId}`}
+                onClick={() => onDismissWatchedRun(spec.measurementId)}
+              >
+                Dismiss
+              </Button>
+            )}
+          </div>
+        </TableCell>
+      </TableRow>
+    );
+  };
 
   const renderRow = (item: MeasurementListItem) => {
     const isPinned = pinnedSet.has(item.measurementId);
@@ -678,11 +817,14 @@ export function EvalsListView({
           <div className="px-4 py-8 text-center text-xs text-destructive" data-testid="evals-list-error">
             {error}
           </div>
-        ) : loading && visibleItems.length === 0 ? (
+        ) : loading &&
+          visibleItems.length === 0 &&
+          visibleWatchedRuns.length === 0 &&
+          visibleLandedItems.length === 0 ? (
           <div className="px-4 py-10 text-center text-xs text-muted-foreground" data-testid="evals-list-loading">
             Loading measurements…
           </div>
-        ) : visibleItems.length === 0 ? (
+        ) : visibleItems.length === 0 && visibleWatchedRuns.length === 0 && visibleLandedItems.length === 0 ? (
           <div
             className="px-4 py-10 text-center text-xs text-muted-foreground space-y-2"
             data-testid="evals-list-empty"
@@ -723,6 +865,8 @@ export function EvalsListView({
                 </TableRow>
               </TableHeader>
               <TableBody>
+                {visibleWatchedRuns.map(renderWatchedRow)}
+                {visibleLandedItems.map(renderRow)}
                 {showSectionDividers ? (
                   <>
                     <TableRow className="bg-muted/15 hover:bg-muted/15">

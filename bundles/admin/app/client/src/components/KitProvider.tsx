@@ -1,5 +1,6 @@
 import { useEffect, type ReactNode } from 'react';
 import { AUTH_FAILURE_EVENT, KitContext, useJson, type Fetched } from '@/lib/kit';
+import { clearWatchedMeasureRuns, syncWatchedMeasureUser } from '@/lib/measure-run-watch';
 import { clearSwrCache, isAuthFailure, syncSwrUser } from '@/lib/swr-query';
 import type { ContextView } from '@/lib/types';
 
@@ -14,7 +15,10 @@ export function KitProvider({
   const state = useJson<ContextView>('/api/cc/context');
 
   useEffect(() => {
-    const onAuthFailure = () => clearSwrCache();
+    const onAuthFailure = () => {
+      clearSwrCache();
+      clearWatchedMeasureRuns();
+    };
     window.addEventListener(AUTH_FAILURE_EVENT, onAuthFailure);
     return () => window.removeEventListener(AUTH_FAILURE_EVENT, onAuthFailure);
   }, []);
@@ -22,10 +26,12 @@ export function KitProvider({
   useEffect(() => {
     if (state.error && isAuthFailure(state.error)) {
       clearSwrCache();
+      clearWatchedMeasureRuns();
       return;
     }
     if (state.data) {
       syncSwrUser(state.data.user);
+      syncWatchedMeasureUser(state.data.user);
     }
   }, [state.data, state.error]);
 

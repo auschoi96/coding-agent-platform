@@ -86,12 +86,14 @@ export function StudyRunSwitcher({
 export function PassHatKAndMovementStrip({
   candPassHatK,
   refPassHatK,
+  armLabel = null,
   refLabel,
   movement,
   comparisonWithheld,
 }: {
   candPassHatK: PassHatKSummary | null;
   refPassHatK: PassHatKSummary | null;
+  armLabel?: string | null;
   refLabel: string;
   movement: TaskMovementSummary | null;
   comparisonWithheld: boolean;
@@ -103,7 +105,10 @@ export function PassHatKAndMovementStrip({
     <div data-testid="r1-pass-hat-k-strip" className="grid grid-cols-1 md:grid-cols-2 gap-4 border-t border-rule pt-4">
       {candPassHatK && (
         <div data-testid="r1-pass-hat-k" className="space-y-1">
-          <div className="text-xs font-medium text-muted-foreground">Tasks where every attempt passes</div>
+          <div className="text-xs font-medium text-muted-foreground">
+            Tasks where every attempt passes
+            {armLabel ? <span className="font-normal"> · {escapeInvisibleChars(armLabel)}</span> : null}
+          </div>
           <div className="text-xl font-semibold tabular-nums text-foreground">
             {candPassHatK.allPassTasks} of {candPassHatK.totalTasks}
           </div>

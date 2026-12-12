@@ -9,6 +9,8 @@ import json
 import re
 import shutil
 import subprocess
+import sys
+import types
 import warnings
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -5652,3 +5654,96 @@ def test_the_first_cell_says_why_it_needs_an_admin_and_the_docs_say_the_same():
     assert why in (OPS / "bootstrap.py").read_text().split("# COMMAND ----------\n")[0]
     for doc in ("docs/quickstart.md", "docs/admin-playbook.md"):
         assert why in (REPO / doc).read_text().replace("\n", " "), doc
+
+
+# ---------------------------------------------------------------------------
+# own_source() serverless REPL context fallback (one-command first install)
+# ---------------------------------------------------------------------------
+
+def _legacy_dbutils(path):
+    opt = SimpleNamespace(get=lambda: path)
+    ctx = SimpleNamespace(notebookPath=lambda: opt)
+    nb = SimpleNamespace(getContext=lambda: ctx)
+    ep = SimpleNamespace(getDbutils=lambda: SimpleNamespace(notebook=lambda: nb))
+    return SimpleNamespace(notebook=SimpleNamespace(entry_point=ep))
+
+
+def _export_client(files: dict[str, str], *, fail: bool = False):
+    exported: list[str] = []
+
+    def export(path, format=None):
+        exported.append(path)
+        if fail or path not in files:
+            raise RuntimeError("export failed")
+        return SimpleNamespace(content=base64.b64encode(files[path].encode()).decode())
+
+    return SimpleNamespace(workspace=SimpleNamespace(export=export), exported=exported)
+
+
+def test_own_source_prefers_dbruntime_repl_context_path(monkeypatch):
+    """On serverless runtimes without JVM entry_point, own_source reads dbruntime.databricks_repl_context.get_context().notebookPath."""
+    path = "/Users/admin@example.invalid/cap-bootstrap-abc123"
+    fake_dbruntime = types.ModuleType("dbruntime")
+    fake_repl = types.ModuleType("dbruntime.databricks_repl_context")
+    fake_repl.get_context = lambda: SimpleNamespace(notebookPath=path)
+    fake_dbruntime.databricks_repl_context = fake_repl
+    monkeypatch.setitem(sys.modules, "dbruntime", fake_dbruntime)
+    monkeypatch.setitem(sys.modules, "dbruntime.databricks_repl_context", fake_repl)
+
+    client = _export_client({path: "# Databricks notebook source\nprint('ok')\n"})
+    # dbutils has no entry_point at all — only REPL context can supply the path.
+    got = bootstrap.own_source(SimpleNamespace(), client)
+    assert got == "# Databricks notebook source\nprint('ok')\n"
+    assert client.exported == [path]
+
+
+def test_own_source_falls_back_to_legacy_entry_point_when_repl_context_unavailable_or_non_absolute(monkeypatch):
+    """When dbruntime is absent or returns None / non-absolute path, own_source falls back to legacy dbutils entry_point."""
+    legacy_path = "/Users/admin@example.invalid/cap-bootstrap-legacy"
+    fake_dbruntime = types.ModuleType("dbruntime")
+    fake_repl = types.ModuleType("dbruntime.databricks_repl_context")
+    fake_repl.get_context = lambda: SimpleNamespace(notebookPath="relative/not-absolute.py")
+    fake_dbruntime.databricks_repl_context = fake_repl
+    monkeypatch.setitem(sys.modules, "dbruntime", fake_dbruntime)
+    monkeypatch.setitem(sys.modules, "dbruntime.databricks_repl_context", fake_repl)
+
+    client = _export_client({legacy_path: "# legacy source\n"})
+    got = bootstrap.own_source(_legacy_dbutils(legacy_path), client)
+    assert got == "# legacy source\n"
+    assert client.exported == [legacy_path]
+
+
+def test_own_source_returns_none_when_both_contexts_fail_or_export_errors(monkeypatch):
+    """If neither context provides an absolute workspace path or export raises, own_source returns None cleanly."""
+    fake_dbruntime = types.ModuleType("dbruntime")
+    fake_repl = types.ModuleType("dbruntime.databricks_repl_context")
+    fake_repl.get_context = lambda: SimpleNamespace(notebookPath=None)
+    fake_dbruntime.databricks_repl_context = fake_repl
+    monkeypatch.setitem(sys.modules, "dbruntime", fake_dbruntime)
+    monkeypatch.setitem(sys.modules, "dbruntime.databricks_repl_context", fake_repl)
+
+    client = _export_client({"/Users/a/nb": "src"})
+    assert bootstrap.own_source(SimpleNamespace(), client) is None
+    assert client.exported == []
+
+    # Export failure also returns None without raising.
+    bad_client = _export_client({}, fail=True)
+    assert bootstrap.own_source(_legacy_dbutils("/Users/a/nb"), bad_client) is None
+    assert bad_client.exported == ["/Users/a/nb"]
+
+
+def test_own_source_matches_or_flags_notebook_through_same_notebook(monkeypatch, kit):
+    """End-to-end check: exported source via REPL context passes same_notebook() when matching and fails when stale."""
+    path = "/Users/admin@example.invalid/cap-bootstrap-test"
+    fake_dbruntime = types.ModuleType("dbruntime")
+    fake_repl = types.ModuleType("dbruntime.databricks_repl_context")
+    fake_repl.get_context = lambda: SimpleNamespace(notebookPath=path)
+    fake_dbruntime.databricks_repl_context = fake_repl
+    monkeypatch.setitem(sys.modules, "dbruntime", fake_dbruntime)
+    monkeypatch.setitem(sys.modules, "dbruntime.databricks_repl_context", fake_repl)
+
+    expected = notebook(kit)
+    assert bootstrap.same_notebook(bootstrap.own_source(SimpleNamespace(), _export_client({path: expected})), kit["release"])
+    assert not bootstrap.same_notebook(
+        bootstrap.own_source(SimpleNamespace(), _export_client({path: expected + "\n# edited\n"})), kit["release"]
+    )

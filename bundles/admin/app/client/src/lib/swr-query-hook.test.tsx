@@ -43,6 +43,8 @@ import {
   writeSwrCache,
   type SwrAnalyticsQueryResult,
 } from './swr-query';
+import { buildCompareModel, type CompareMeasurementInput } from '../../../shared/evals-compare';
+import { buildMeasurementsPage } from '../../../shared/evals-measurements';
 
 describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
   let store: MemoryStorage;
@@ -408,5 +410,549 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
       error: 'Statement timed out',
       errorCode: null,
     });
+  });
+
+  it('SQL JSON_ARRAY string booleans ("false"/"true") flow through useSwrAnalyticsQuery -> coerceAnalyticsRows -> buildMeasurementsPage -> buildCompareModel without false quarantine or Run void', async () => {
+    const rawListRows = [
+      {
+        measurement_id: 'job-1001',
+        latest_gated_at: '2026-12-10T12:00:00Z',
+        measurement_started_at: '2026-12-10T11:30:00Z',
+        suite_digest: 'digest-example-v1',
+        needs_you: 'false',
+        measurement_sandbox_void: 'false',
+        needs_you_count: '0',
+        total_measurements: '2',
+        meas_row_num: '1',
+        is_reference: 'true',
+        normalized_verdict: 'no_baseline',
+        run_id: 'job-1001',
+        mlflow_run_id: 'mlflow-1001',
+        harness: 'claude-code',
+        model: 'test_cat.cap_gateway.coding_sonnet',
+        variant: 'current',
+        suite: 'suites/example-evaluation.yaml',
+        trigger: 'one_time',
+        verdict: 'no_baseline',
+        reasons: '[]',
+        mde: null,
+        pass_at_1: '0.25',
+        baseline_pass_at_1: null,
+        delta: null,
+        ci_low: null,
+        ci_high: null,
+        tasks: '2',
+        stable_tasks_broken: '[]',
+        valid_trials: '8',
+        excluded_trials: '0',
+        est_list_cost_per_success: '0.80',
+        gated_at: '2026-12-10T12:00:00Z',
+        card_verdict: 'no_baseline',
+        card_better: null,
+        card_costs_more: null,
+        card_margin: null,
+        card_broken: null,
+        card_broken_kinds: null,
+        card_incomplete_kinds: null,
+        card_hack_class: null,
+        card_behavior_hack_count: null,
+        card_quarantined_tasks: null,
+        card_quarantined_task_count: null,
+        card_review_provenance: null,
+        card_comparison: 'job-1001',
+        card_arm: 'current',
+        card_cross_time_caveat: null,
+        measurement_group: null,
+        suite_role: 'value',
+        card_launch_mode: 'measure_first',
+        pre_registered_claim: 'better',
+        card_mcp_replay: null,
+        card_fallback: null,
+        card_tested: null,
+        card_informative_tasks: null,
+        card_task_movement: null,
+        card_cost_basis: null,
+        card_cost_priced: null,
+        card_cost_left_out: null,
+        card_cost_left_out_reason: null,
+        card_price_list_version: null,
+        pass_at_1_basis: 'task_mean',
+        skills: '[]',
+      },
+      {
+        measurement_id: 'job-1001',
+        latest_gated_at: '2026-12-10T12:00:00Z',
+        measurement_started_at: '2026-12-10T11:30:00Z',
+        suite_digest: 'digest-example-v1',
+        needs_you: 'false',
+        measurement_sandbox_void: 'false',
+        needs_you_count: '0',
+        total_measurements: '2',
+        meas_row_num: '1',
+        is_reference: 'false',
+        normalized_verdict: 'better',
+        run_id: 'job-1001-cand',
+        mlflow_run_id: 'mlflow-1001-cand',
+        harness: 'claude-code',
+        model: 'test_cat.cap_gateway.coding_sonnet',
+        variant: 'arm:with-skill',
+        suite: 'suites/example-evaluation.yaml',
+        trigger: 'one_time',
+        verdict: 'improvement',
+        reasons: '[]',
+        mde: '0.15',
+        pass_at_1: '0.75',
+        baseline_pass_at_1: '0.25',
+        delta: '0.50',
+        ci_low: '0.20',
+        ci_high: '0.80',
+        tasks: '2',
+        stable_tasks_broken: '[]',
+        valid_trials: '8',
+        excluded_trials: '0',
+        est_list_cost_per_success: '0.60',
+        gated_at: '2026-12-10T12:00:00Z',
+        card_verdict: 'better',
+        card_better: 'true',
+        card_costs_more: null,
+        card_margin: '0.10',
+        card_broken: null,
+        card_broken_kinds: null,
+        card_incomplete_kinds: null,
+        card_hack_class: null,
+        card_behavior_hack_count: null,
+        card_quarantined_tasks: null,
+        card_quarantined_task_count: null,
+        card_review_provenance: null,
+        card_comparison: 'job-1001',
+        card_arm: 'with-skill',
+        card_cross_time_caveat: null,
+        measurement_group: null,
+        suite_role: 'value',
+        card_launch_mode: 'measure_first',
+        pre_registered_claim: 'better',
+        card_mcp_replay: null,
+        card_fallback: null,
+        card_tested: null,
+        card_informative_tasks: null,
+        card_task_movement: null,
+        card_cost_basis: null,
+        card_cost_priced: null,
+        card_cost_left_out: null,
+        card_cost_left_out_reason: null,
+        card_price_list_version: null,
+        pass_at_1_basis: 'task_mean',
+        skills: '["example-skill"]',
+      },
+      {
+        measurement_id: 'job-1002',
+        latest_gated_at: '2026-12-11T12:00:00Z',
+        measurement_started_at: '2026-12-11T11:30:00Z',
+        suite_digest: 'digest-example-v1',
+        needs_you: 'false',
+        measurement_sandbox_void: 'false',
+        needs_you_count: '0',
+        total_measurements: '2',
+        meas_row_num: '2',
+        is_reference: 'true',
+        normalized_verdict: 'no_baseline',
+        run_id: 'job-1002',
+        mlflow_run_id: 'mlflow-1002',
+        harness: 'codex',
+        model: 'test_cat.cap_gateway.coding_codex',
+        variant: 'current',
+        suite: 'suites/example-evaluation.yaml',
+        trigger: 'one_time',
+        verdict: 'no_baseline',
+        reasons: '[]',
+        mde: null,
+        pass_at_1: '0.25',
+        baseline_pass_at_1: null,
+        delta: null,
+        ci_low: null,
+        ci_high: null,
+        tasks: '2',
+        stable_tasks_broken: '[]',
+        valid_trials: '8',
+        excluded_trials: '0',
+        est_list_cost_per_success: '0.70',
+        gated_at: '2026-12-11T12:00:00Z',
+        card_verdict: 'no_baseline',
+        card_better: null,
+        card_costs_more: null,
+        card_margin: null,
+        card_broken: null,
+        card_broken_kinds: null,
+        card_incomplete_kinds: null,
+        card_hack_class: null,
+        card_behavior_hack_count: null,
+        card_quarantined_tasks: null,
+        card_quarantined_task_count: null,
+        card_review_provenance: null,
+        card_comparison: 'job-1002',
+        card_arm: 'current',
+        card_cross_time_caveat: null,
+        measurement_group: null,
+        suite_role: 'value',
+        card_launch_mode: 'measure_first',
+        pre_registered_claim: 'better',
+        card_mcp_replay: null,
+        card_fallback: null,
+        card_tested: null,
+        card_informative_tasks: null,
+        card_task_movement: null,
+        card_cost_basis: null,
+        card_cost_priced: null,
+        card_cost_left_out: null,
+        card_cost_left_out_reason: null,
+        card_price_list_version: null,
+        pass_at_1_basis: 'task_mean',
+        skills: '[]',
+      },
+      {
+        measurement_id: 'job-1002',
+        latest_gated_at: '2026-12-11T12:00:00Z',
+        measurement_started_at: '2026-12-11T11:30:00Z',
+        suite_digest: 'digest-example-v1',
+        needs_you: 'false',
+        measurement_sandbox_void: 'false',
+        needs_you_count: '0',
+        total_measurements: '2',
+        meas_row_num: '2',
+        is_reference: 'false',
+        normalized_verdict: 'better',
+        run_id: 'job-1002-cand',
+        mlflow_run_id: 'mlflow-1002-cand',
+        harness: 'codex',
+        model: 'test_cat.cap_gateway.coding_codex',
+        variant: 'arm:with-skill',
+        suite: 'suites/example-evaluation.yaml',
+        trigger: 'one_time',
+        verdict: 'improvement',
+        reasons: '[]',
+        mde: '0.15',
+        pass_at_1: '0.75',
+        baseline_pass_at_1: '0.25',
+        delta: '0.50',
+        ci_low: '0.20',
+        ci_high: '0.80',
+        tasks: '2',
+        stable_tasks_broken: '[]',
+        valid_trials: '8',
+        excluded_trials: '0',
+        est_list_cost_per_success: '0.55',
+        gated_at: '2026-12-11T12:00:00Z',
+        card_verdict: 'better',
+        card_better: 'true',
+        card_costs_more: null,
+        card_margin: '0.10',
+        card_broken: null,
+        card_broken_kinds: null,
+        card_incomplete_kinds: null,
+        card_hack_class: null,
+        card_behavior_hack_count: null,
+        card_quarantined_tasks: null,
+        card_quarantined_task_count: null,
+        card_review_provenance: null,
+        card_comparison: 'job-1002',
+        card_arm: 'with-skill',
+        card_cross_time_caveat: null,
+        measurement_group: null,
+        suite_role: 'value',
+        card_launch_mode: 'measure_first',
+        pre_registered_claim: 'better',
+        card_mcp_replay: null,
+        card_fallback: null,
+        card_tested: null,
+        card_informative_tasks: null,
+        card_task_movement: null,
+        card_cost_basis: null,
+        card_cost_priced: null,
+        card_cost_left_out: null,
+        card_cost_left_out_reason: null,
+        card_price_list_version: null,
+        pass_at_1_basis: 'task_mean',
+        skills: '["example-skill"]',
+      },
+    ];
+
+    // Live SQL Statement API JSON_ARRAY shape: booleans arrive as "true"/"false" strings, numbers as strings.
+    const rawCompareTaskRows = [
+      {
+        measurement_id: 'job-1001',
+        run_id: 'job-1001',
+        suite: 'suites/example-evaluation.yaml',
+        suite_digest: 'digest-example-v1',
+        task_name: 'task-alpha',
+        task_checksum: 'sha-task-a',
+        is_reference: 'true',
+        is_sandbox_void: 'false',
+        is_withheld: 'false',
+        is_quarantined: 'false',
+        card_quarantined_tasks: null,
+        pass_count: '1',
+        trial_count: '4',
+        agent_p50_sec: '42.5',
+      },
+      {
+        measurement_id: 'job-1001',
+        run_id: 'job-1001',
+        suite: 'suites/example-evaluation.yaml',
+        suite_digest: 'digest-example-v1',
+        task_name: 'task-beta',
+        task_checksum: 'sha-task-b',
+        is_reference: 'true',
+        is_sandbox_void: 'false',
+        is_withheld: 'false',
+        is_quarantined: 'false',
+        card_quarantined_tasks: null,
+        pass_count: '1',
+        trial_count: '4',
+        agent_p50_sec: '48.0',
+      },
+      {
+        measurement_id: 'job-1001',
+        run_id: 'job-1001-cand',
+        suite: 'suites/example-evaluation.yaml',
+        suite_digest: 'digest-example-v1',
+        task_name: 'task-alpha',
+        task_checksum: 'sha-task-a',
+        is_reference: 'false',
+        is_sandbox_void: 'false',
+        is_withheld: 'false',
+        is_quarantined: 'false',
+        card_quarantined_tasks: null,
+        pass_count: '3',
+        trial_count: '4',
+        agent_p50_sec: '39.0',
+      },
+      {
+        measurement_id: 'job-1001',
+        run_id: 'job-1001-cand',
+        suite: 'suites/example-evaluation.yaml',
+        suite_digest: 'digest-example-v1',
+        task_name: 'task-beta',
+        task_checksum: 'sha-task-b',
+        is_reference: 'false',
+        is_sandbox_void: 'false',
+        is_withheld: 'false',
+        is_quarantined: 'false',
+        card_quarantined_tasks: null,
+        pass_count: '3',
+        trial_count: '4',
+        agent_p50_sec: '41.0',
+      },
+      {
+        measurement_id: 'job-1002',
+        run_id: 'job-1002',
+        suite: 'suites/example-evaluation.yaml',
+        suite_digest: 'digest-example-v1',
+        task_name: 'task-alpha',
+        task_checksum: 'sha-task-a',
+        is_reference: 'true',
+        is_sandbox_void: 'false',
+        is_withheld: 'false',
+        is_quarantined: 'false',
+        card_quarantined_tasks: null,
+        pass_count: '1',
+        trial_count: '4',
+        agent_p50_sec: '35.0',
+      },
+      {
+        measurement_id: 'job-1002',
+        run_id: 'job-1002',
+        suite: 'suites/example-evaluation.yaml',
+        suite_digest: 'digest-example-v1',
+        task_name: 'task-beta',
+        task_checksum: 'sha-task-b',
+        is_reference: 'true',
+        is_sandbox_void: 'false',
+        is_withheld: 'false',
+        is_quarantined: 'false',
+        card_quarantined_tasks: null,
+        pass_count: '1',
+        trial_count: '4',
+        agent_p50_sec: '37.0',
+      },
+      {
+        measurement_id: 'job-1002',
+        run_id: 'job-1002-cand',
+        suite: 'suites/example-evaluation.yaml',
+        suite_digest: 'digest-example-v1',
+        task_name: 'task-alpha',
+        task_checksum: 'sha-task-a',
+        is_reference: 'false',
+        is_sandbox_void: 'false',
+        is_withheld: 'false',
+        is_quarantined: 'false',
+        card_quarantined_tasks: null,
+        pass_count: '3',
+        trial_count: '4',
+        agent_p50_sec: '33.0',
+      },
+      {
+        measurement_id: 'job-1002',
+        run_id: 'job-1002-cand',
+        suite: 'suites/example-evaluation.yaml',
+        suite_digest: 'digest-example-v1',
+        task_name: 'task-beta',
+        task_checksum: 'sha-task-b',
+        is_reference: 'false',
+        is_sandbox_void: 'false',
+        is_withheld: 'false',
+        is_quarantined: 'false',
+        card_quarantined_tasks: null,
+        pass_count: '3',
+        trial_count: '4',
+        agent_p50_sec: '34.0',
+      },
+      // Include one genuinely quarantined task ("true") to verify string "true" still quarantines that task only.
+      {
+        measurement_id: 'job-1001',
+        run_id: 'job-1001',
+        suite: 'suites/example-evaluation.yaml',
+        suite_digest: 'digest-example-v1',
+        task_name: 'task-quarantined',
+        task_checksum: 'sha-task-q',
+        is_reference: 'true',
+        is_sandbox_void: 'false',
+        is_withheld: 'false',
+        is_quarantined: 'true',
+        card_quarantined_tasks: null,
+        pass_count: '0',
+        trial_count: '4',
+        agent_p50_sec: '20.0',
+      },
+    ];
+
+    // 1. Run eval_measurements_list through useSwrAnalyticsQuery -> coerceAnalyticsRows
+    liveState = {
+      data: rawListRows,
+      loading: false,
+      error: null,
+      errorCode: null,
+      warehouseStatus: null,
+    };
+    const listResult: { current: SwrAnalyticsQueryResult<unknown> | null } = { current: null };
+    function ListHarness() {
+      const res = useSwrAnalyticsQuery('eval_measurements_list', { catalog: 'test_cat' } as never);
+      useEffect(() => {
+        listResult.current = res;
+      });
+      return null;
+    }
+    const mountedList = mountReact(<ListHarness />, dom.container);
+    let coercedListRows: Parameters<typeof buildMeasurementsPage>[0];
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(listResult.current?.data).toBeTruthy();
+      coercedListRows = listResult.current!.data as Parameters<typeof buildMeasurementsPage>[0];
+      expect(coercedListRows[0]?.is_reference).toBe(true);
+      expect(coercedListRows[1]?.is_reference).toBe(false);
+      expect(coercedListRows[0]?.needs_you).toBe(false);
+      expect(coercedListRows[0]?.measurement_sandbox_void).toBe(false);
+    } finally {
+      mountedList.unmount();
+    }
+
+    const page = buildMeasurementsPage(coercedListRows, { page: 1 });
+    expect(page.items).toHaveLength(2);
+    for (const item of page.items) {
+      expect(item.isSandboxVoid).toBe(false);
+      expect(item.needsYou).toBe(false);
+      expect(item.referenceArm?.isReference).toBe(true);
+      expect(item.candidateArms).toHaveLength(1);
+      expect(item.candidateArms[0]?.isReference).toBe(false);
+      expect(item.primaryCandidate?.runId).toBe(`${item.measurementId}-cand`);
+    }
+
+    // 2. Run eval_compare_tasks through useSwrAnalyticsQuery -> coerceAnalyticsRows
+    liveState = {
+      data: rawCompareTaskRows,
+      loading: false,
+      error: null,
+      errorCode: null,
+      warehouseStatus: null,
+    };
+    const compareResult: { current: SwrAnalyticsQueryResult<unknown> | null } = { current: null };
+    function CompareHarness() {
+      const res = useSwrAnalyticsQuery('eval_compare_tasks', {
+        catalog: 'test_cat',
+        measurement_ids: 'job-1001,job-1002',
+      } as never);
+      useEffect(() => {
+        compareResult.current = res;
+      });
+      return null;
+    }
+    const mountedCompare = mountReact(<CompareHarness />, dom.container);
+    let coercedTaskRows: Parameters<typeof buildCompareModel>[0]['taskRows'];
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(compareResult.current?.data).toBeTruthy();
+      coercedTaskRows = compareResult.current!.data as Parameters<typeof buildCompareModel>[0]['taskRows'];
+      expect(coercedTaskRows[0]?.is_quarantined).toBe(false);
+      expect(coercedTaskRows[0]?.is_sandbox_void).toBe(false);
+      expect(coercedTaskRows[0]?.is_withheld).toBe(false);
+      expect(coercedTaskRows[0]?.is_reference).toBe(true);
+      expect(coercedTaskRows[2]?.is_reference).toBe(false);
+      expect(coercedTaskRows[8]?.is_quarantined).toBe(true);
+    } finally {
+      mountedCompare.unmount();
+    }
+
+    // 3. Feed coerced list + coerced task rows into buildCompareModel (exact Evals.tsx pipeline)
+    const compareMeasurements: CompareMeasurementInput[] = page.items.map((item) => ({
+      measurementId: item.measurementId,
+      suite: item.suite,
+      suiteDigest: item.suiteDigest,
+      latestGatedAt: item.latestGatedAt,
+      isSandboxVoid: item.isSandboxVoid,
+      isWithheld: item.status === 'incomplete' && item.candidateArms.every((a) => a.isWithheld),
+      arms: item.allArms.map((arm) => ({
+        runId: arm.runId,
+        isReference: arm.isReference,
+        armLabel: arm.armLabel,
+        isWithheld: arm.isWithheld,
+        isSandboxVoid: arm.isSandboxVoid,
+        configFingerprint: arm.isReference ? `fp-ref-${item.measurementId}` : `fp-cand-${item.measurementId}`,
+        configVersionName: arm.armLabel,
+        gatedPassAt1: arm.passAt1,
+        gatedBaselinePassAt1: arm.baselinePassAt1,
+        gatedDelta: arm.isWithheld || arm.isSandboxVoid ? null : arm.delta,
+        gatedTasks: arm.tasks,
+        estListCostPerSuccess: arm.estListCostPerSuccess,
+      })),
+    }));
+
+    const model = buildCompareModel({ measurements: compareMeasurements, taskRows: coercedTaskRows });
+    expect(model.status).toBe('ready');
+    if (model.status !== 'ready') return;
+
+    // Only task-quarantined ("true") is excluded; task-alpha and task-beta ("false") MUST remain shared!
+    expect(model.sharedTaskNames).toEqual(['task-alpha', 'task-beta']);
+    expect(model.excludedTasks.map((t) => t.taskName)).toEqual(['task-quarantined']);
+
+    // Zero arms are void or withheld; pass rates and paired deltas match live math.
+    for (const armRes of model.armResults) {
+      expect(armRes.isSandboxVoid).toBe(false);
+      expect(armRes.isWithheld).toBe(false);
+      expect(armRes.sharedPassRate).not.toBeNull();
+    }
+    expect(model.armResults.find((a) => a.runId === 'job-1001')?.sharedPassRate).toBeCloseTo(0.25, 6);
+    expect(model.armResults.find((a) => a.runId === 'job-1001-cand')?.sharedPassRate).toBeCloseTo(0.75, 6);
+    expect(model.armResults.find((a) => a.runId === 'job-1001-cand')?.sharedDeltaFromRef).toBeCloseTo(0.5, 6);
+    expect(model.armResults.find((a) => a.runId === 'job-1002-cand')?.sharedDeltaFromRef).toBeCloseTo(0.5, 6);
+    for (const row of model.taskMatrix) {
+      for (const cell of Object.values(row.cells)) {
+        expect(cell.isSandboxVoid).toBe(false);
+        expect(cell.isWithheld).toBe(false);
+        expect(cell.isQuarantined).toBe(false);
+      }
+    }
   });
 });

@@ -109,7 +109,7 @@ export function buildGateResultsFreshSql(rawSql: string, runId: string): string 
   }
   return stripped.replace(
     QUALIFY_ANCHOR_RE,
-    "FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')\nWHERE run_id = :run_id\nQUALIFY"
+    "FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_results')\nWHERE run_id = :run_id OR try_element_at(labels, 'card.comparison') = :run_id\nQUALIFY"
   );
 }
 

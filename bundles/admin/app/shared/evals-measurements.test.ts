@@ -468,4 +468,42 @@ describe('evals-measurements (Head A)', () => {
     ]);
     expect(new Set(titles).size).toBe(3);
   });
+
+  it('uses strict === true on SQL boolean flags so uncoerced "false" strings never turn candidate arms into reference or mark measurements void', () => {
+    const refRow = makeListRow({
+      measurement_id: 'job-3001',
+      meas_row_num: 1,
+      run_id: 'job-3001',
+      is_reference: true,
+      needs_you: 'false' as never,
+      measurement_sandbox_void: 'false' as never,
+      card_arm: 'current',
+      verdict: 'no_baseline',
+      card_verdict: 'no_baseline',
+      normalized_verdict: 'no_baseline',
+    });
+    const candRow = makeListRow({
+      measurement_id: 'job-3001',
+      meas_row_num: 1,
+      run_id: 'job-3001-cand',
+      is_reference: 'false' as never,
+      needs_you: 'false' as never,
+      measurement_sandbox_void: 'false' as never,
+      card_arm: 'with-skill',
+      verdict: 'improvement',
+      card_verdict: 'better',
+      card_better: 'true',
+      normalized_verdict: 'better',
+    });
+
+    const page = buildMeasurementsPage([refRow, candRow], { page: 1, pageSize: 25 });
+    expect(page.items).toHaveLength(1);
+    const item = page.items[0];
+    expect(item.needsYou).toBe(false);
+    expect(item.isSandboxVoid).toBe(false);
+    expect(item.referenceArm?.runId).toBe('job-3001');
+    expect(item.candidateArms).toHaveLength(1);
+    expect(item.candidateArms[0]?.runId).toBe('job-3001-cand');
+    expect(item.primaryCandidate?.runId).toBe('job-3001-cand');
+  });
 });

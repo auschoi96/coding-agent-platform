@@ -71,7 +71,7 @@ import {
 import { UsageRollupStamp } from '@/components/UsageRollupStamp';
 import { count, formatHarnessDisplayName, formatRoutingSummary, money, ratio, shortModel, utc } from '@/lib/format';
 import { HOME_RATE_LIMIT_THRESHOLD } from '@/lib/home-attention';
-import { useCatalogParams, useJson } from '@/lib/kit';
+import { useCatalogParams, useJson, useKit } from '@/lib/kit';
 import {
   resolveInstalledHarnessDefaultModel,
   ucSkillFqnToFolder,
@@ -259,6 +259,7 @@ export function PartsPage() {
   const coverage = coverageRes.data;
   const catalog = parts?.catalog?.trim() || '';
   const target = parts?.target?.trim() || '';
+  const kit = useKit();
   const workspaceUrl = parts?.workspaceUrl || '';
 
   const modelRows: PartModelServiceRow[] = useMemo(() => {
@@ -1900,7 +1901,7 @@ export function PartsPage() {
         target={measureTarget}
         defaultSuite={defaultSuite}
         allowEvalLaunch={allowEvalLaunch}
-        workspaceUrl={workspaceUrl}
+        workspaceUrl={workspaceUrl || kit.workspaceUrl || ''}
         regressionJobId={parts?.harnesses.regressionJobId ?? null}
         codexJobId={parts?.harnesses.codexJobId ?? null}
         modelOptions={modelRows}
@@ -1909,6 +1910,8 @@ export function PartsPage() {
         skillOptions={measureSkillOptions}
         mcpOptions={measureMcpOptions}
         partCoverage={coverage}
+        watchCatalog={kit.catalog}
+        currentUser={kit.user ?? ''}
       />
 
       <GuidedMcpDrawer open={mcpGuideOpen} onOpenChange={setMcpGuideOpen} catalog={catalog} />

@@ -803,6 +803,29 @@ export function MeasurementDetailView({
 
   const isStandaloneIncomplete = suppressEffect && multiArms.length < 2;
 
+  // When a multi-arm measurement is opened by its reference `run_id`, key the pass^k strip to
+  // the primary candidate arm ("N of M" on candidate, "Was X of Y on <reference>") instead of
+  // displaying the reference arm's own pass^k as if it were the measurement's headline.
+  const viewingReferenceArm = multiArms.find((a) => a.runId === row.run_id && a.isReference) ?? null;
+  const primaryCandidateForStrip = viewingReferenceArm
+    ? (multiArms.find((a) => !a.isReference && !a.descriptiveSuppressed) ?? null)
+    : null;
+  const primaryCandidateSource = primaryCandidateForStrip
+    ? (measurementArms?.find((a) => a.runId === primaryCandidateForStrip.runId) ?? null)
+    : null;
+  const stripCandPassHatK = primaryCandidateForStrip ? primaryCandidateForStrip.passHatK : candPassHatK;
+  const stripCandLabel = primaryCandidateForStrip ? primaryCandidateForStrip.label : candArmLabel;
+  const stripRefPassHatK = primaryCandidateForStrip && viewingReferenceArm ? viewingReferenceArm.passHatK : refPassHatK;
+  const stripRefLabel = primaryCandidateForStrip && viewingReferenceArm ? viewingReferenceArm.label : refArmLabel;
+  const stripComparisonWithheld = primaryCandidateForStrip
+    ? suppressEffect || Boolean(primaryCandidateForStrip.comparisonWithheld)
+    : suppressEffect;
+  const stripTaskMovement =
+    taskMovement ??
+    (primaryCandidateForStrip && primaryCandidateSource?.taskRates && runTaskRates.length > 0
+      ? computeTaskComparison(runTaskRates, primaryCandidateSource.taskRates).movement
+      : null);
+
   const reliabilityInfo = buildReliabilityIntegritySentence({
     excludedTrials: row.excluded_trials,
     cardReviewProvenance: row.card_review_provenance,
@@ -1542,11 +1565,12 @@ export function MeasurementDetailView({
               )}
             {!suppressDescriptive && (
               <PassHatKAndMovementStrip
-                candPassHatK={candPassHatK}
-                refPassHatK={refPassHatK}
-                refLabel={refArmLabel}
-                movement={taskMovement}
-                comparisonWithheld={suppressEffect}
+                candPassHatK={stripCandPassHatK}
+                refPassHatK={stripRefPassHatK}
+                armLabel={stripCandLabel}
+                refLabel={stripRefLabel}
+                movement={stripTaskMovement}
+                comparisonWithheld={stripComparisonWithheld}
               />
             )}
 

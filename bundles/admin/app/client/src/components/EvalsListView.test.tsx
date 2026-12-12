@@ -43,6 +43,12 @@ import {
   type EvalMeasurementListRow,
 } from '../../../shared/evals-measurements';
 import { EvalsListView } from './EvalsListView';
+import {
+  applyMeasureWatchFreshOutcome,
+  applyMeasureWatchPollSuccess,
+  createInitialMeasureRunWatch,
+  MEASURE_WATCH_FALLBACK_MESSAGE,
+} from '@/lib/measure-run-watch';
 
 function makeRow(overrides: Partial<EvalMeasurementListRow> = {}): EvalMeasurementListRow {
   return {
@@ -271,5 +277,162 @@ describe('EvalsListView (Head B)', () => {
     expect(resolveEvalsHubView(new URLSearchParams('view=benchmarks&tab=suites'))).toBe('benchmarks');
     expect(resolveEvalsHubView(new URLSearchParams(''))).toBe('evals');
     expect(resolveEvalsHubView(new URLSearchParams('tab=needs_you'))).toBe('evals');
+  });
+
+  it('renders live watched runs at the top of page 1 (including empty list, fallback, and failed) without breaking server-side 25/page pagination', () => {
+    const t0 = 1_765_000_000_000;
+    const runningWatch = applyMeasureWatchPollSuccess(
+      createInitialMeasureRunWatch({
+        databricksRunId: 5001,
+        measurementId: 'job-5001',
+        jobKey: 'cap_harbor_regression',
+        harness: 'claude-code',
+        suite: 'suites/example-evaluation.yaml',
+        title: 'Measure example-skill',
+        armSummary: 'current vs with-skill',
+        runPageUrl: 'https://example.cloud.databricks.com/jobs/1/runs/5001',
+        launchedAtMs: t0,
+      }),
+      {
+        databricks_run_id: 5001,
+        job_name: 'cap-harbor-regression',
+        life_cycle_state: 'RUNNING',
+        result_state: null,
+        state_message: null,
+        run_page_url: 'https://example.cloud.databricks.com/jobs/1/runs/5001',
+        done: false,
+        succeeded: false,
+        start_time: t0 + 5_000,
+        end_time: null,
+      },
+      t0 + 65_000
+    );
+
+    const fallbackWatch = applyMeasureWatchFreshOutcome(
+      applyMeasureWatchPollSuccess(
+        createInitialMeasureRunWatch({
+          databricksRunId: 5002,
+          measurementId: 'job-5002',
+          jobKey: 'cap_harbor_codex',
+          harness: 'codex',
+          suite: 'suites/example-evaluation.yaml',
+          title: 'Measure codex-skill',
+          armSummary: 'current vs with-skill',
+          runPageUrl: 'https://example.cloud.databricks.com/jobs/2/runs/5002',
+          launchedAtMs: t0,
+        }),
+        {
+          databricks_run_id: 5002,
+          job_name: 'cap-harbor-codex',
+          life_cycle_state: 'TERMINATED',
+          result_state: 'SUCCESS',
+          state_message: null,
+          run_page_url: 'https://example.cloud.databricks.com/jobs/2/runs/5002',
+          done: true,
+          succeeded: true,
+          start_time: t0,
+          end_time: t0 + 180_000,
+        }
+      ),
+      { ok: false, reason: 'error' }
+    );
+
+    const failedWatch = applyMeasureWatchPollSuccess(
+      createInitialMeasureRunWatch({
+        databricksRunId: 5003,
+        measurementId: 'job-5003',
+        jobKey: 'cap_harbor_regression',
+        harness: 'claude-code',
+        suite: 'suites/example-evaluation.yaml',
+        title: 'Measure broken-candidate',
+        armSummary: 'current vs candidate',
+        runPageUrl: 'https://example.cloud.databricks.com/jobs/1/runs/5003',
+        launchedAtMs: t0,
+      }),
+      {
+        databricks_run_id: 5003,
+        job_name: 'cap-harbor-regression',
+        life_cycle_state: 'TERMINATED',
+        result_state: 'FAILED',
+        state_message: 'Sandbox startup timed out',
+        run_page_url: 'https://example.cloud.databricks.com/jobs/1/runs/5003',
+        done: true,
+        succeeded: false,
+        start_time: t0,
+        end_time: t0 + 90_000,
+      }
+    );
+
+    // 1. Even on an empty page 1, watched rows render in the table with live state, elapsed time, fallback, and failed error.
+    const emptyPage = buildMeasurementsPage([], { page: 1, pageSize: 25 });
+    const emptyHtml = renderToStaticMarkup(
+      <EvalsListView
+        page={emptyPage}
+        activeTab="all"
+        onTabChange={vi.fn()}
+        pinnedIds={[]}
+        onTogglePin={vi.fn()}
+        selectedCompareIds={[]}
+        onToggleSelectCompare={vi.fn()}
+        onClearCompareSelection={vi.fn()}
+        filters={{ search: '', harness: '', suite: '', model: '', skill: '', verdict: '' }}
+        filterOptions={{ harnesses: [], suites: [], models: [], skills: [] }}
+        onFilterChange={vi.fn()}
+        onClearFilters={vi.fn()}
+        onPageChange={vi.fn()}
+        onOpenMeasurement={vi.fn()}
+        onNewMeasurement={vi.fn()}
+        watchedRuns={[runningWatch, fallbackWatch, failedWatch]}
+        onDismissWatchedRun={vi.fn()}
+        nowMs={t0 + 125_000}
+      />
+    );
+    expect(emptyHtml).toContain('evals-measurements-table');
+    expect(emptyHtml).toContain('evals-watched-row-job-5001');
+    expect(emptyHtml).toContain('Running');
+    expect(emptyHtml).toContain('2m 00s');
+    expect(emptyHtml).toContain('evals-watched-fallback-job-5002');
+    expect(emptyHtml).toContain(MEASURE_WATCH_FALLBACK_MESSAGE);
+    expect(emptyHtml).toContain('evals-watched-error-job-5003');
+    expect(emptyHtml).toContain('Sandbox startup timed out');
+    expect(emptyHtml).toContain('evals-watched-dismiss-job-5002');
+    expect(emptyHtml).toContain('evals-watched-dismiss-job-5003');
+
+    // 2. On page 2, watched rows do NOT inject and server-side 25/page pagination summary stays intact.
+    const page2Rows = [
+      makeRow({
+        measurement_id: 'job-6001',
+        meas_row_num: 26,
+        run_id: 'job-6001-cand',
+        is_reference: false,
+        total_measurements: 60,
+        needs_you_count: 0,
+      }),
+    ];
+    const page2 = buildMeasurementsPage(page2Rows, { page: 2, pageSize: 25 });
+    const page2Html = renderToStaticMarkup(
+      <EvalsListView
+        page={page2}
+        activeTab="all"
+        onTabChange={vi.fn()}
+        pinnedIds={[]}
+        onTogglePin={vi.fn()}
+        selectedCompareIds={[]}
+        onToggleSelectCompare={vi.fn()}
+        onClearCompareSelection={vi.fn()}
+        filters={{ search: '', harness: '', suite: '', model: '', skill: '', verdict: '' }}
+        filterOptions={{ harnesses: [], suites: [], models: [], skills: [] }}
+        onFilterChange={vi.fn()}
+        onClearFilters={vi.fn()}
+        onPageChange={vi.fn()}
+        onOpenMeasurement={vi.fn()}
+        onNewMeasurement={vi.fn()}
+        watchedRuns={[runningWatch]}
+        nowMs={t0 + 125_000}
+      />
+    );
+    expect(page2Html).not.toContain('evals-watched-row-job-5001');
+    expect(page2Html).toContain('evals-measurement-row-job-6001');
+    expect(page2Html).toContain('26 to 50 of 60 measurements');
   });
 });

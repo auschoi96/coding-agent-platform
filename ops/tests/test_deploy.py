@@ -124,6 +124,10 @@ class Permissions:
         # The workspace's groups (SCIM), for command_center_group's check; an exception to raise instead
         self.workspace_groups: list[dict] | Exception = [{"id": "1", "displayName": "admins"}]
         self.group_reads: list[dict] = []
+        # GET /api/2.0/apps/<name> replies for admin_code's pre-check & bounded poll: None raises NotFound (legacy tests), or a
+        # dict/Exception, or a list popped in turn (repeating the last item once exhausted).
+        self.app_reply: dict | Exception | list | None = None
+        self.app_reads: list[str] = []
 
     def do(self, method, path, query=None, body=None):
         if path.startswith("/api/2.2/jobs/") or path.startswith("/api/2.0/permissions/jobs/"):
@@ -153,6 +157,16 @@ class Permissions:
             page = int((query or {}).get("page_token") or 0)
             more = page + 1 < len(self.schema_pages)
             return {"privilege_assignments": self.schema_pages[page], **({"next_page_token": str(page + 1)} if more else {})}
+        if method == "GET" and path.startswith("/api/2.0/apps/"):
+            self.app_reads.append(path)
+            if self.app_reply is None:
+                from databricks.sdk.errors import NotFound
+
+                raise NotFound("no app configured")
+            reply = (self.app_reply.pop(0) if len(self.app_reply) > 1 else self.app_reply[0]) if isinstance(self.app_reply, list) else self.app_reply
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
         self.calls.append((method, path, query, body))
         if method == "GET" and path.startswith("/api/2.1/unity-catalog/effective-permissions/catalog/"):
             if query["principal"] in self.refuse:
@@ -2771,3 +2785,261 @@ def test_command_center_group_is_an_access_key_a_change_can_move(kit):
     reserved = module.split("reserved = {", 1)[1].split("}", 1)[0]
     assert re.search(r"^\s*command_center_group\s*=", shared, re.M) and "command_center_group" not in reserved
     assert '"command_center_group"' in (REPO / "infra/terraform/workspace/kit.tf").read_text().split("kit_top_optional", 1)[1].split("\n", 1)[0]
+
+
+# ---------------------------------------------------------------------------
+# admin_code wedge pre-check, bounded poll, and before_deployment_id guard
+# ---------------------------------------------------------------------------
+
+_ADMIN_VARS = {"kit_folder": "/Workspace/kit", "environment": "prod"}
+_ADMIN_EXPECTED = "/Workspace/kit/.bundle/cap-admin/prod/files/app"
+_ADMIN_RELEASE = "a" * 64
+_ADMIN_CHANGE = "ch-next8-test"
+_ADMIN_PLAN_RUN = "987654321"
+
+
+def _owed_record() -> bytes:
+    return json.dumps({
+        "environment": "prod",
+        "release": _ADMIN_RELEASE,
+        "commit": "b" * 40,
+        "status": "finished",
+        "started_at": "2026-12-01T00:00:00Z",
+        "finished_at": "2026-12-01T00:05:00Z",
+        "applied_change": _ADMIN_CHANGE,
+        "applied_at": "2026-12-11T00:00:00Z",
+        "admin_code_at": None,
+    }).encode()
+
+
+def _dep(dep_id: str, state: str = "SUCCEEDED", source: str = _ADMIN_EXPECTED, *,
+         update_time: str | None = None, create_time: str | None = None, message: str = "") -> dict:
+    out: dict = {"deployment_id": dep_id, "source_code_path": source, "status": {"state": state, "message": message}}
+    if update_time is not None:
+        out["update_time"] = update_time
+    if create_time is not None:
+        out["create_time"] = create_time
+    return out
+
+
+class _FakeClock:
+    def __init__(self, wall_start: float = 1_797_000_000.0):
+        self.wall = wall_start
+        self.mono = 0.0
+        self.slept: list[float] = []
+
+    def now(self) -> float:
+        return self.wall
+
+    def clock(self) -> float:
+        return self.mono
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.wall += seconds
+        self.mono += seconds
+
+
+def _admin_code_events(out: str) -> list[dict]:
+    return [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+
+
+def _run_admin_code(kit: dict, client: Client, runner_fn, tmp_path: Path, clk: _FakeClock) -> bool:
+    return kit["deploy"].admin_code(
+        client, "https://example.invalid", tmp_path, tmp_path, tmp_path, "kit", _ADMIN_VARS,
+        runner_fn, RECORD_AT, _ADMIN_RELEASE, _ADMIN_CHANGE, plan_run=_ADMIN_PLAN_RUN,
+        now=clk.now, clock=clk.clock, sleep=clk.sleep,
+    )
+
+
+def test_admin_code_precheck_fails_fast_when_pending_stuck_10m(kit, tmp_path, capsys):
+    """Pre-check sees pending_deployment IN_PROGRESS >= 10 min without updating: fails fast, skips bundle run, prints exact stop + recovery."""
+    deploy = kit["deploy"]
+    clk = _FakeClock(wall_start=1_797_000_600.0)  # 2026-12-11T12:10:00Z approx; exact delta 600s below
+    stuck_ts = deploy.datetime.fromtimestamp(clk.wall - 660, tz=deploy.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    client = Client(workspace=Workspace({RECORD_AT: _owed_record()}))
+    client.api_client.app_reply = {
+        "active_deployment": _dep("dep-old"),
+        "pending_deployment": _dep("dep-wedged", state="IN_PROGRESS", update_time=stuck_ts, message="Preparing source code"),
+    }
+    calls = []
+    ok = _run_admin_code(kit, client, lambda cmd, env, cwd: (calls.append(cmd), (0, "", ""))[1], tmp_path, clk)
+    assert not ok
+    assert calls == []  # bundle run was never invoked
+    assert client.workspace.writes == []  # install record untouched
+    events = _admin_code_events(capsys.readouterr().out)
+    step = next(e for e in events if e["step"] == "admin_code")
+    assert step["ok"] is False and step["wedged"] is True
+    assert step["deployment_id"] == "dep-wedged" and step["stuck_seconds"] == 660
+    assert step["change_id"] == _ADMIN_CHANGE and step["plan_run"] == _ADMIN_PLAN_RUN
+    assert "databricks apps stop cap-admin" in step["fix"]
+    assert "ops/recovery.py" in step["fix"] and "mode=apply" in step["fix"]
+    assert _ADMIN_CHANGE in step["fix"] and _ADMIN_PLAN_RUN in step["fix"]
+
+
+def test_admin_code_precheck_proceeds_when_pending_fresh(kit, tmp_path, capsys):
+    """A pending deployment under 10 min old does not trip the wedge pre-check; normal bundle run + apps get succeeds and stamps record."""
+    deploy = kit["deploy"]
+    clk = _FakeClock(wall_start=1_797_000_600.0)
+    fresh_ts = deploy.datetime.fromtimestamp(clk.wall - 120, tz=deploy.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    client = Client(workspace=Workspace({RECORD_AT: _owed_record()}))
+    client.api_client.app_reply = {
+        "active_deployment": _dep("dep-old"),
+        "pending_deployment": _dep("dep-fresh", state="IN_PROGRESS", update_time=fresh_ts, message="Preparing source code"),
+    }
+    cmds = []
+
+    def fake_runner(cmd, env, cwd):
+        cmds.append(cmd[:4])
+        if cmd[:3] == ["databricks", "apps", "get"]:
+            return 0, json.dumps({"active_deployment": _dep("dep-fresh")}), ""
+        return 0, "", ""
+
+    assert _run_admin_code(kit, client, fake_runner, tmp_path, clk)
+    assert cmds == [["databricks", "bundle", "run", "cap_admin"], ["databricks", "apps", "get", "cap-admin"]]
+    assert json.loads(client.workspace.files[RECORD_AT])["admin_code_at"] is not None
+
+
+def test_admin_code_recovers_after_bundle_run_error_and_transient_poll_errors(kit, tmp_path, capsys):
+    """WaitGetDeploymentAppSucceeded aborts on 1 error: bounded poll tolerates up to 4 consecutive GetApp errors and stamps on new dep."""
+    deploy = kit["deploy"]
+    clk = _FakeClock(wall_start=1_797_000_600.0)
+    t0 = deploy.datetime.fromtimestamp(clk.wall, tz=deploy.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    client = Client(workspace=Workspace({RECORD_AT: _owed_record()}))
+    client.api_client.app_reply = [
+        {"active_deployment": _dep("dep-old")},  # pre-check
+        {"active_deployment": _dep("dep-old"), "pending_deployment": _dep("dep-new", state="IN_PROGRESS", update_time=t0)},
+        RuntimeError("transient 502"),
+        RuntimeError("transient 503"),
+        {"active_deployment": _dep("dep-old"), "pending_deployment": _dep("dep-new", state="IN_PROGRESS", update_time=t0)},
+        {"active_deployment": _dep("dep-new"), "pending_deployment": None},
+    ]
+    cmds = []
+
+    def failing_run(cmd, env, cwd):
+        cmds.append(cmd[:4])
+        return 1, "", "Error: GetDeployment 503 Service Unavailable"
+
+    assert _run_admin_code(kit, client, failing_run, tmp_path, clk)
+    assert cmds == [["databricks", "bundle", "run", "cap_admin"]]
+    assert len(clk.slept) == 4
+    events = _admin_code_events(capsys.readouterr().out)
+    poll_ev = next(e for e in events if e["step"] == "admin_code_poll")
+    assert poll_ev["ok"] is True and poll_ev["recovered"] is True and poll_ev["deployment_id"] == "dep-new"
+    assert json.loads(client.workspace.files[RECORD_AT])["admin_code_at"] is not None
+
+
+def test_admin_code_before_deployment_id_guard_refuses_stale_active_deployment(kit, tmp_path, capsys):
+    """Same source_code_path on previous release's active_deployment (same deployment_id) must NEVER count as recovery."""
+    clk = _FakeClock(wall_start=1_797_000_600.0)
+    client = Client(workspace=Workspace({RECORD_AT: _owed_record()}))
+    client.api_client.app_reply = [
+        {"active_deployment": _dep("dep-old")},  # pre-check captures before_dep_id="dep-old"
+        {"active_deployment": _dep("dep-old"), "pending_deployment": None},  # post-failure: still dep-old!
+    ]
+    assert not _run_admin_code(kit, client, lambda cmd, env, cwd: (1, "", "bundle run failed"), tmp_path, clk)
+    assert client.workspace.writes == []
+    events = _admin_code_events(capsys.readouterr().out)
+    step = next(e for e in events if e["step"] == "admin_code")
+    assert step["ok"] is False and "bundle run cap_admin failed" in step["reason"]
+
+
+def test_admin_code_before_deployment_id_guard_refuses_when_pending_vanishes_leaving_old_active(kit, tmp_path, capsys):
+    """If pending_deployment disappears mid-poll and active_deployment is still before_dep_id, fail closed (never stamp)."""
+    deploy = kit["deploy"]
+    clk = _FakeClock(wall_start=1_797_000_600.0)
+    t0 = deploy.datetime.fromtimestamp(clk.wall, tz=deploy.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    client = Client(workspace=Workspace({RECORD_AT: _owed_record()}))
+    client.api_client.app_reply = [
+        {"active_deployment": _dep("dep-old")},
+        {"active_deployment": _dep("dep-old"), "pending_deployment": _dep("dep-new", state="IN_PROGRESS", update_time=t0)},
+        {"active_deployment": _dep("dep-old"), "pending_deployment": None},
+    ]
+    assert not _run_admin_code(kit, client, lambda cmd, env, cwd: (1, "", "bundle run failed"), tmp_path, clk)
+    assert client.workspace.writes == []
+    events = _admin_code_events(capsys.readouterr().out)
+    step = next(e for e in events if e["step"] == "admin_code")
+    assert step["ok"] is False and "without replacing the active deployment" in step["reason"]
+
+
+def test_admin_code_recovers_immediately_when_new_deployment_id_replaced_stopped_app(kit, tmp_path, capsys):
+    """When app had no active_deployment before apply (e.g. after `apps stop`), a brand-new deployment_id SUCCEEDED counts as recovery."""
+    clk = _FakeClock(wall_start=1_797_000_600.0)
+    client = Client(workspace=Workspace({RECORD_AT: _owed_record()}))
+    client.api_client.app_reply = [
+        {"active_deployment": None, "pending_deployment": None},  # pre-check: stopped app
+        {"active_deployment": _dep("dep-brand-new"), "pending_deployment": None},  # post-failure: already succeeded!
+    ]
+    assert _run_admin_code(kit, client, lambda cmd, env, cwd: (1, "", "GetDeployment transient error"), tmp_path, clk)
+    assert clk.slept == []
+    assert json.loads(client.workspace.files[RECORD_AT])["admin_code_at"] is not None
+
+
+def test_admin_code_guard_fails_closed_when_precheck_failed_and_no_pending_observed(kit, tmp_path, capsys):
+    """If pre-check GET failed (before_ok=False) and no pending_deployment was observed, never guess an active_deployment is new."""
+    clk = _FakeClock(wall_start=1_797_000_600.0)
+    client = Client(workspace=Workspace({RECORD_AT: _owed_record()}))
+    client.api_client.app_reply = [
+        RuntimeError("precheck failed"),
+        {"active_deployment": _dep("dep-mystery"), "pending_deployment": None},
+    ]
+    assert not _run_admin_code(kit, client, lambda cmd, env, cwd: (1, "", "bundle run failed"), tmp_path, clk)
+    assert client.workspace.writes == []
+
+
+def test_admin_code_poll_detects_wedge_after_10m_and_prints_recovery(kit, tmp_path, capsys):
+    """If pending_deployment stays IN_PROGRESS without advancing update_time for 10 min during poll, emit wedged=True and stop."""
+    deploy = kit["deploy"]
+    clk = _FakeClock(wall_start=1_797_000_600.0)
+    t0 = deploy.datetime.fromtimestamp(clk.wall, tz=deploy.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    client = Client(workspace=Workspace({RECORD_AT: _owed_record()}))
+    client.api_client.app_reply = [
+        {"active_deployment": _dep("dep-old")},
+        {"active_deployment": _dep("dep-old"),
+         "pending_deployment": _dep("dep-stuck", state="IN_PROGRESS", update_time=t0, message="Preparing source code")},
+    ]
+    assert not _run_admin_code(kit, client, lambda cmd, env, cwd: (1, "", "timed out"), tmp_path, clk)
+    assert sum(clk.slept) == deploy.ADMIN_CODE_WEDGE_SECONDS
+    assert client.workspace.writes == []
+    events = _admin_code_events(capsys.readouterr().out)
+    step = next(e for e in events if e["step"] == "admin_code")
+    assert step["ok"] is False and step["wedged"] is True and step["deployment_id"] == "dep-stuck"
+    assert "databricks apps stop cap-admin" in step["fix"]
+    assert "ops/recovery.py" in step["fix"] and _ADMIN_CHANGE in step["fix"] and _ADMIN_PLAN_RUN in step["fix"]
+
+
+def test_admin_code_poll_stops_immediately_on_failed_deployment(kit, tmp_path, capsys):
+    """A real FAILED deployment stops immediately and directs the operator to inspect deployment logs (not wedged)."""
+    deploy = kit["deploy"]
+    clk = _FakeClock(wall_start=1_797_000_600.0)
+    t0 = deploy.datetime.fromtimestamp(clk.wall, tz=deploy.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    client = Client(workspace=Workspace({RECORD_AT: _owed_record()}))
+    client.api_client.app_reply = [
+        {"active_deployment": _dep("dep-old")},
+        {"active_deployment": _dep("dep-old"), "pending_deployment": _dep("dep-bad", state="IN_PROGRESS", update_time=t0)},
+        {"active_deployment": _dep("dep-old"),
+         "pending_deployment": _dep("dep-bad", state="FAILED", update_time=t0, message="Build crashed")},
+    ]
+    assert not _run_admin_code(kit, client, lambda cmd, env, cwd: (1, "", "err"), tmp_path, clk)
+    assert len(clk.slept) == 1
+    events = _admin_code_events(capsys.readouterr().out)
+    step = next(e for e in events if e["step"] == "admin_code")
+    assert step["ok"] is False and "wedged" not in step and step["state"] == "FAILED"
+    assert "deployment logs" in step["reason"]
+
+
+def test_admin_code_poll_fails_closed_after_max_consecutive_errors_without_leaking_body(kit, tmp_path, capsys):
+    """More than ADMIN_CODE_MAX_POLL_ERRORS consecutive GetApp errors fail closed with exception class only (no response body)."""
+    deploy = kit["deploy"]
+    clk = _FakeClock(wall_start=1_797_000_600.0)
+    t0 = deploy.datetime.fromtimestamp(clk.wall, tz=deploy.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    client = Client(workspace=Workspace({RECORD_AT: _owed_record()}))
+    client.api_client.app_reply = [
+        {"active_deployment": _dep("dep-old")},
+        {"active_deployment": _dep("dep-old"), "pending_deployment": _dep("dep-x", state="IN_PROGRESS", update_time=t0)},
+        ValueError("SECRET-BODY-DO-NOT-PRINT"),
+    ]
+    assert not _run_admin_code(kit, client, lambda cmd, env, cwd: (1, "", "err"), tmp_path, clk)
+    assert len(clk.slept) == deploy.ADMIN_CODE_MAX_POLL_ERRORS + 1
+    out = capsys.readouterr().out
+    assert "ValueError" in out and "SECRET-BODY-DO-NOT-PRINT" not in out

@@ -144,6 +144,15 @@ BOOTSTRAP_STAGES = [STAGES[:n] for n in range(1, len(STAGES) + 1)]
 # bundles/admin/resources/app.yml's app: its name, and where a deploy syncs its source_code_path (../app) under the bundle root
 # (bundles/admin/databricks.yml's kit target: <kit_folder>/.bundle/cap-admin/<environment>). A test keeps them equal.
 ADMIN_APP, ADMIN_APP_SOURCE = "cap-admin", "files/app"
+# admin_code wedge detection and bounded post-failure poll (gap #102):
+# - Databricks Apps can leave pending_deployment IN_PROGRESS ("Preparing source code") without advancing update_time; never auto-stop
+#   cap-admin (drops active sessions) — fail fast with exact stop + recovery apply instructions.
+# - databricks-sdk-go WaitGetDeploymentAppSucceeded (apps/api.go:771-773 @613a6e90) halts on a single GetDeployment error, so a transient
+#   API error exits `bundle run cap_admin` non-zero while the server-side deployment still finishes.
+ADMIN_CODE_WEDGE_SECONDS = 600
+ADMIN_CODE_POLL_INTERVAL = 15
+ADMIN_CODE_POLL_CAP = 900
+ADMIN_CODE_MAX_POLL_ERRORS = 4
 # The install record: one per kit folder, beside the bundles' roots (<kit_folder>/.bundle/...), which no bundle writes.
 RECORD = ".cap-deploy/install.json"
 RECORD_FIELDS = {"environment", "release", "commit", "status", "started_at", "finished_at"}
@@ -766,12 +775,77 @@ def app_ready(client, host: str, bindir: Path, home: Path, kit: Path, variables:
     return "" if ok else "admin_app"
 
 
+def _parse_iso_utc(value: object) -> float | None:
+    """Parse an ISO-8601 UTC timestamp string (accepting trailing 'Z' on Python 3.10+) into epoch seconds, or None."""
+    if not isinstance(value, str) or not value:
+        return None
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _get_admin_app(client) -> tuple[bool, dict | None, str | None]:
+    """Read GET /api/2.0/apps/cap-admin via the SDK client. Returns (ok, app_dict, error_class) without leaking error bodies."""
+    try:
+        resp = client.api_client.do("GET", f"/api/2.0/apps/{ADMIN_APP}")
+    except Exception as error:
+        return False, None, type(error).__name__
+    if not isinstance(resp, dict):
+        return False, None, "TypeError"
+    return True, resp, None
+
+
+def _pending_stuck_seconds(pending: dict, now_wall: float) -> int | None:
+    """Seconds since pending_deployment's update_time (or create_time if update_time is absent), clamped at 0, or None."""
+    ts = _parse_iso_utc(pending.get("update_time") or pending.get("create_time"))
+    return max(0, int(now_wall - ts)) if ts is not None else None
+
+
+def _wedge_fix(change_id: str, plan_run: str | None) -> str:
+    """Exact operator recovery instructions for a wedged cap-admin deployment (never auto-stop the app)."""
+    run_part = f", plan_run={plan_run}" if plan_run else ""
+    return (
+        f"Run `databricks apps stop {ADMIN_APP}`, wait for the app to stop, then re-run `ops/recovery.py` "
+        f"with mode=apply, change={change_id}{run_part} (naming change_id={change_id}{run_part}) — "
+        "nothing already applied is undone and only the command center's code step will resume."
+    )
+
+
+def _new_succeeded_deployment(app: dict, expected: str, before_ok: bool, before_dep_id: str | None,
+                              observed_pending_id: str | None) -> dict | None:
+    """Return active_deployment only if it is a NEW SUCCEEDED deployment of expected (with no IN_PROGRESS pending_deployment).
+    Guards against mistaking the previous release's active_deployment (same source_code_path) for the new deployment."""
+    pending = app.get("pending_deployment")
+    if isinstance(pending, dict) and (pending.get("status") or {}).get("state") == "IN_PROGRESS":
+        return None
+    dep = app.get("active_deployment")
+    if not isinstance(dep, dict):
+        return None
+    dep_id = dep.get("deployment_id")
+    if (dep.get("status") or {}).get("state") != "SUCCEEDED" or dep.get("source_code_path") != expected:
+        return None
+    if not isinstance(dep_id, str) or not dep_id:
+        return None
+    if before_ok and before_dep_id and dep_id == before_dep_id:
+        return None
+    if observed_pending_id:
+        return dep if dep_id == observed_pending_id else None
+    return dep if before_ok else None
+
+
 def admin_code(client, host: str, bindir: Path, home: Path, kit: Path, target: str, variables: dict, runner, path: str,
-               release: str, change_id: str) -> bool:
+               release: str, change_id: str, plan_run: str | None = None, *, now=time.time, clock=time.monotonic,
+               sleep=time.sleep) -> bool:
     """admin_code_step, whose every way out is a step: a refusal inside it (an unreadable reply or record) or an error becomes ok false,
     so the run still ends with its `done` line saying the change stands applied (the verifier)."""
     try:
-        return admin_code_step(client, host, bindir, home, kit, target, variables, runner, path, release, change_id)
+        return admin_code_step(client, host, bindir, home, kit, target, variables, runner, path, release, change_id,
+                               plan_run=plan_run, now=now, clock=clock, sleep=sleep)
     except SystemExit:  # refuse() printed its reason as a `refused` step
         say("admin_code", ok=False, reason=f"{ADMIN_APP}'s code step stopped at the refusal above: {ADMIN_APP} may still run the previous "
                                            "release's code")
@@ -782,28 +856,131 @@ def admin_code(client, host: str, bindir: Path, home: Path, kit: Path, target: s
 
 
 def admin_code_step(client, host: str, bindir: Path, home: Path, kit: Path, target: str, variables: dict, runner, path: str,
-                    release: str, change_id: str) -> bool:
+                    release: str, change_id: str, plan_run: str | None = None, *, now=time.time, clock=time.monotonic,
+                    sleep=time.sleep) -> bool:
     """An upgrade's last step (the owner's decision, 2026-11-28): the command center runs the code of the release the approver signed.
     A deploy ships an app's code only when the app's settings change, so `bundle run cap_admin` deploys it from the bundle's source, which
-    the admin stage just uploaded (`bundle run` uploads nothing: bundle/run/app.go:136-142 @v1.26.0). Then one read of the app: its
-    active deployment SUCCEEDED from that source. Compute isn't gated on. Then the record says so (ADMIN_CODE, a time), read again first:
-    it must still name this release and change, with the step owed. It runs after the record moved, so a failure undoes nothing: the step
-    says so (ok false, with the reason), the run fails (the owner: the Job run reads FAILED), and the step stays owed, so the same apply
-    run again resumes it alone. Returns whether it passed."""
+    the admin stage just uploaded (`bundle run` uploads nothing: bundle/run/app.go:136-142 @v1.26.0). Pre-checks for a pending deployment
+    already stuck >= 10 min (fails fast with stop + recovery apply instructions, never auto-stopping cap-admin). If `bundle run cap_admin`
+    exits non-zero (e.g., WaitGetDeploymentAppSucceeded halting on a single GetDeployment error), polls GET /api/2.0/apps/cap-admin boundedly
+    (tolerating transient API errors) and accepts recovery only when a NEW deployment_id SUCCEEDs from the bundle's source. Then the record
+    says so (ADMIN_CODE, a time), read again first: it must still name this release and change, with the step owed. It runs after the record
+    moved, so a failure undoes nothing: the step says so (ok false, with the reason), the run fails (the owner: the Job run reads FAILED),
+    and the step stays owed, so the same apply run again resumes it alone. Returns whether it passed."""
     stale = f"{ADMIN_APP} still runs the previous release's code"
+    expected = f"{variables.get('kit_folder')}/.bundle/{ADMIN_APP}/{variables.get('environment')}/{ADMIN_APP_SOURCE}"
+    run_field = {"plan_run": plan_run} if plan_run else {}
+
+    before_ok, before_app, _ = _get_admin_app(client)
+    before_dep_id = ((before_app or {}).get("active_deployment") or {}).get("deployment_id") if before_ok else None
+    if before_ok and isinstance((before_app or {}).get("pending_deployment"), dict):
+        pending = before_app["pending_deployment"]
+        p_state = (pending.get("status") or {}).get("state")
+        if p_state == "IN_PROGRESS":
+            stuck_s = _pending_stuck_seconds(pending, now())
+            if stuck_s is not None and stuck_s >= ADMIN_CODE_WEDGE_SECONDS:
+                p_id = pending.get("deployment_id") or ""
+                p_msg = str((pending.get("status") or {}).get("message") or "")[:200]
+                say("admin_code", ok=False, wedged=True, deployment_id=p_id, state=p_state, message=p_msg,
+                    stuck_seconds=stuck_s, change_id=change_id, **run_field,
+                    reason=f"{ADMIN_APP} pending deployment {p_id or '(unknown)'} has been IN_PROGRESS without updating for "
+                           f"{stuck_s // 60} min ({p_msg or 'no status message'}): {stale}",
+                    fix=_wedge_fix(change_id, plan_run))
+                return False
+
     token = mint(client)
     rc, out, err = runner(["databricks", "bundle", "run", "cap_admin", "-t", target], clean_env(bindir, home, host, token, variables),
                           kit / "bundles" / "admin")
+    recovered_deployment: dict | None = None
     if rc:
-        say("admin_code", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:], reason=f"bundle run cap_admin failed: {stale}")
-        return False
-    token = mint(client)
-    rc, out, err = runner(["databricks", "apps", "get", ADMIN_APP, "-o", "json"], clean_env(bindir, home, host, token), kit)
-    if rc:
-        say("admin_code", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:], reason=f"{ADMIN_APP} can't be read back after its run")
-        return False
-    deployment = parsed(out, f"apps get {ADMIN_APP}").get("active_deployment") or {}
-    expected = f"{variables.get('kit_folder')}/.bundle/{ADMIN_APP}/{variables.get('environment')}/{ADMIN_APP_SOURCE}"
+        ok_after, app_after, _ = _get_admin_app(client)
+        if not ok_after or not app_after:
+            say("admin_code", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:], reason=f"bundle run cap_admin failed: {stale}")
+            return False
+        recovered_deployment = _new_succeeded_deployment(app_after, expected, before_ok, before_dep_id, None)
+        if recovered_deployment is not None:
+            say("admin_code_poll", ok=True, recovered=True, deployment_id=recovered_deployment.get("deployment_id"))
+        else:
+            pending = app_after.get("pending_deployment") if isinstance(app_after.get("pending_deployment"), dict) else {}
+            p_state = (pending.get("status") or {}).get("state")
+            p_id = pending.get("deployment_id") or ""
+            p_msg = str((pending.get("status") or {}).get("message") or "")[:200]
+            if p_state == "FAILED":
+                say("admin_code", ok=False, rc=rc, deployment_id=p_id, state="FAILED", message=p_msg,
+                    tail=scrub(out + err, [token])[-10:],
+                    reason=f"{ADMIN_APP} deployment {p_id or '(unknown)'} failed ({p_msg or 'no status message'}): {stale}; "
+                           "inspect the app's deployment logs before retrying")
+                return False
+            if p_state != "IN_PROGRESS":
+                say("admin_code", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:], reason=f"bundle run cap_admin failed: {stale}")
+                return False
+            observed_pending_id = p_id or None
+            poll_started = clock()
+            last_update = pending.get("update_time") or pending.get("create_time")
+            last_progress_mono = poll_started
+            consecutive_errors = 0
+            while True:
+                wall_stuck = _pending_stuck_seconds(pending, now())
+                mono_stuck = max(0, int(clock() - last_progress_mono))
+                stuck_s = max(v for v in (wall_stuck, mono_stuck) if v is not None)
+                if stuck_s >= ADMIN_CODE_WEDGE_SECONDS or (clock() - poll_started) >= ADMIN_CODE_POLL_CAP:
+                    say("admin_code", ok=False, wedged=True, deployment_id=p_id, state=p_state, message=p_msg,
+                        stuck_seconds=stuck_s, change_id=change_id, **run_field,
+                        reason=f"{ADMIN_APP} pending deployment {p_id or '(unknown)'} stuck IN_PROGRESS for {stuck_s // 60} min "
+                               f"({p_msg or 'no status message'}): {stale}",
+                        fix=_wedge_fix(change_id, plan_run))
+                    return False
+                sleep(ADMIN_CODE_POLL_INTERVAL)
+                ok_poll, app_poll, err_poll = _get_admin_app(client)
+                if not ok_poll or not app_poll:
+                    consecutive_errors += 1
+                    if consecutive_errors > ADMIN_CODE_MAX_POLL_ERRORS:
+                        say("admin_code", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:],
+                            reason=f"bundle run cap_admin failed and app polling stopped after {consecutive_errors} consecutive errors "
+                                   f"({err_poll}): {stale}")
+                        return False
+                    if (clock() - poll_started) >= ADMIN_CODE_POLL_CAP:
+                        say("admin_code", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:],
+                            reason=f"bundle run cap_admin failed and app polling timed out after transient errors ({err_poll}): {stale}")
+                        return False
+                    continue
+                consecutive_errors = 0
+                dep = _new_succeeded_deployment(app_poll, expected, before_ok, before_dep_id, observed_pending_id)
+                if dep is not None:
+                    recovered_deployment = dep
+                    say("admin_code_poll", ok=True, recovered=True, deployment_id=dep.get("deployment_id"))
+                    break
+                pending = app_poll.get("pending_deployment") if isinstance(app_poll.get("pending_deployment"), dict) else {}
+                p_state = (pending.get("status") or {}).get("state")
+                p_id = pending.get("deployment_id") or p_id
+                p_msg = str((pending.get("status") or {}).get("message") or "")[:200]
+                if p_state == "FAILED":
+                    say("admin_code", ok=False, rc=rc, deployment_id=p_id, state="FAILED", message=p_msg,
+                        tail=scrub(out + err, [token])[-10:],
+                        reason=f"{ADMIN_APP} deployment {p_id or '(unknown)'} failed ({p_msg or 'no status message'}): {stale}; "
+                               "inspect the app's deployment logs before retrying")
+                    return False
+                if p_state != "IN_PROGRESS":
+                    say("admin_code", ok=False, rc=rc, deployment_id=p_id, tail=scrub(out + err, [token])[-10:],
+                        reason=f"bundle run cap_admin failed and pending deployment {p_id or '(unknown)'} ended without replacing the "
+                               f"active deployment: {stale}")
+                    return False
+                if pending.get("deployment_id") and not observed_pending_id:
+                    observed_pending_id = pending["deployment_id"]
+                cur_update = pending.get("update_time") or pending.get("create_time")
+                if cur_update and cur_update != last_update:
+                    last_update = cur_update
+                    last_progress_mono = clock()
+
+    if recovered_deployment is not None:
+        deployment = recovered_deployment
+    else:
+        token = mint(client)
+        rc, out, err = runner(["databricks", "apps", "get", ADMIN_APP, "-o", "json"], clean_env(bindir, home, host, token), kit)
+        if rc:
+            say("admin_code", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:], reason=f"{ADMIN_APP} can't be read back after its run")
+            return False
+        deployment = parsed(out, f"apps get {ADMIN_APP}").get("active_deployment") or {}
     found = {"deployment": (deployment.get("status") or {}).get("state"), "source_is_the_bundles": deployment.get("source_code_path") == expected}
     ok = found == {"deployment": "SUCCEEDED", "source_is_the_bundles": True}
     say("admin_code", ok=ok, **found, **({} if ok else {"reason": f"its active deployment isn't a successful one of {expected}: {stale}"}))
@@ -811,13 +988,13 @@ def admin_code_step(client, host: str, bindir: Path, home: Path, kit: Path, targ
         return False
     unrecorded = f"{ADMIN_APP} runs the new code, and the record doesn't say so: run the same apply again, which deploys it again and records it"
     try:  # the code is deployed: a failure from here on is the record's, and says so
-        now = read_record(client, path)
-        if now is None or now["release"] != release or now.get(APPLIED_CHANGE) != change_id or ADMIN_CODE not in now \
-                or now[ADMIN_CODE] is not None:
+        now_rec = read_record(client, path)
+        if now_rec is None or now_rec["release"] != release or now_rec.get(APPLIED_CHANGE) != change_id or ADMIN_CODE not in now_rec \
+                or now_rec[ADMIN_CODE] is not None:
             say("install_record", ok=False, path=path, reason=f"the record changed during this run: {unrecorded}")
             return False
         stamp = utc_now()
-        write_record(client, path, {**now, ADMIN_CODE: stamp}, overwrite=True)  # it reads the record back, equal, or refuses
+        write_record(client, path, {**now_rec, ADMIN_CODE: stamp}, overwrite=True)  # it reads the record back, equal, or refuses
     except (SystemExit, Exception) as error:
         say("install_record", ok=False, path=path, reason=f"the record couldn't be marked ({type(error).__name__}): {unrecorded}")
         return False
@@ -2235,7 +2412,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                         reason="the record names this change applied, with the command center's code from its release not yet deployed: "
                                "only that step runs, under the approval that applied it (nothing is planned or read again)")
                     if not admin_code(client, host, bindir, home, kit, values["target"], values["vars"].get("admin", {}), runner, record_at,
-                                      a.release, a.change_id):
+                                      a.release, a.change_id, plan_run=a.plan_run):
                         say("done", ok=False, failed="admin_code", applied=True)
                         return 1
                     say("done", ok=True, commit=commit, target=values["target"], resumed="admin_code")
@@ -2343,7 +2520,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                 return 1
             # last, after the record: what's applied stays applied, and a failure here fails the run with the step still owed
             if owed and not admin_code(client, host, bindir, home, kit, target, values["vars"].get("admin", {}), runner, apply_at,
-                                       a.release, a.change_id):
+                                       a.release, a.change_id, plan_run=a.plan_run):
                 for stage in ran:  # the app may still run the previous release's code, so its stage didn't end well
                     if stage["stage"] == "admin":
                         stage["conclusion"] = "failure"

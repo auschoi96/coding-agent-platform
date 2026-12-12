@@ -9,6 +9,46 @@ You end with the org model services behind Unity Gateway, the workspace's coding
 the policy files for developers' machines, the command center app (with governed change sets, benchmark drafting, and an approver-only in-app assistant), and (optionally) the eval Jobs. Developers then get `ug`, the
 harnesses and the managed files on their machines, from your MDM or with the kit's installer (step 8).
 
+### One-command workspace install (CLI to Serverless one-time run)
+If you prefer running the workspace-first bootstrap notebook from a terminal instead of filling widgets in the Databricks UI, import `ops/bootstrap.py` from the verified release zip and submit a one-time serverless `notebook_task` run as the workspace admin (no `run_as` field, so it runs with your admin rights):
+
+```bash
+# 1. Import ops/bootstrap.py from the verified release zip to your workspace home folder:
+ME=$(databricks current-user me --profile <admin-profile> -o json | jq -r .userName)
+databricks workspace import "/Users/$ME/cap-bootstrap-<sha12>" \
+  --file ops/bootstrap.py --format SOURCE --language PYTHON --overwrite --profile <admin-profile>
+
+# 2. Submit a one-time serverless run (pass mode=check first, or mode=install without confirm to read the scoped confirm word;
+#    always set catalog explicitly so the run never falls back to the metastore default):
+PAYLOAD=$(jq -n --arg nb "/Users/$ME/cap-bootstrap-<sha12>" '{
+  run_name: "cap-bootstrap-install",
+  performance_target: "PERFORMANCE_OPTIMIZED",
+  timeout_seconds: 1800,
+  tasks: [{
+    task_key: "bootstrap",
+    disable_auto_optimization: true,
+    notebook_task: {
+      notebook_path: $nb,
+      source: "WORKSPACE",
+      base_parameters: {
+        mode: "check",
+        release: "<64-hex-anchor>",
+        catalog: "<kit-catalog>",
+        env: "prod",
+        warehouse: "<sql-warehouse-id>",
+        trace_table: "<catalog.schema.table>",
+        confirm: ""
+      }
+    }
+  }]
+}')
+RUN=$(databricks jobs submit --profile <admin-profile> --timeout 30m -o json --json "$PAYLOAD")
+TASK_RUN_ID=$(printf '%s\n' "$RUN" | jq -r '.tasks[0].run_id')
+databricks jobs get-run-output "$TASK_RUN_ID" --profile <admin-profile> -o json | jq -r '.notebook_output.result' | jq .
+```
+
+Pass 1 (`mode=check` or `mode=install` with `confirm=""`) reports every `STOP`/`FIX`/`TODO` row and the exact scoped `confirm` word; pass 2 sets `mode="install"` and `confirm="<word>"` (never auto-filled or bypassed with `yes`).
+
 ## Before you start
 **You need:**
 - Workspace admin rights, plus ownership of (or `MANAGE` on) the catalog the kit will use.

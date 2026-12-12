@@ -571,4 +571,145 @@ describe('evals-compare (Head A)', () => {
       })
     ).toBe(0);
   });
+
+  it('uses strict === true on SQL boolean flags so uncoerced "false" strings never quarantine tasks or mark cells Run void', () => {
+    const m1: CompareMeasurementInput = {
+      measurementId: 'job-2001',
+      suite: 'suites/example-evaluation.yaml',
+      suiteDigest: 'digest-example-v1',
+      latestGatedAt: '2026-12-10T12:00:00Z',
+      isSandboxVoid: false,
+      isWithheld: false,
+      arms: [
+        {
+          runId: 'job-2001',
+          isReference: true,
+          armLabel: 'current',
+          isWithheld: false,
+          isSandboxVoid: false,
+          configFingerprint: 'fp-ref-1',
+          configVersionName: 'Claude Code · Sonnet · Dec 10',
+          gatedPassAt1: 0.25,
+          gatedBaselinePassAt1: null,
+          gatedDelta: null,
+          gatedTasks: 2,
+          estListCostPerSuccess: 0.8,
+        },
+        {
+          runId: 'job-2001-cand',
+          isReference: false,
+          armLabel: 'with-skill',
+          isWithheld: false,
+          isSandboxVoid: false,
+          configFingerprint: 'fp-cand-1',
+          configVersionName: 'Claude Code · Sonnet + example-skill · Dec 10',
+          gatedPassAt1: 0.75,
+          gatedBaselinePassAt1: 0.25,
+          gatedDelta: 0.5,
+          gatedTasks: 2,
+          estListCostPerSuccess: 0.6,
+        },
+      ],
+    };
+    const m2: CompareMeasurementInput = {
+      measurementId: 'job-2002',
+      suite: 'suites/example-evaluation.yaml',
+      suiteDigest: 'digest-example-v1',
+      latestGatedAt: '2026-12-11T12:00:00Z',
+      isSandboxVoid: false,
+      isWithheld: false,
+      arms: [
+        {
+          runId: 'job-2002',
+          isReference: true,
+          armLabel: 'current',
+          isWithheld: false,
+          isSandboxVoid: false,
+          configFingerprint: 'fp-ref-2',
+          configVersionName: 'Codex · Model · Dec 11',
+          gatedPassAt1: 0.25,
+          gatedBaselinePassAt1: null,
+          gatedDelta: null,
+          gatedTasks: 2,
+          estListCostPerSuccess: 0.7,
+        },
+        {
+          runId: 'job-2002-cand',
+          isReference: false,
+          armLabel: 'with-skill',
+          isWithheld: false,
+          isSandboxVoid: false,
+          configFingerprint: 'fp-cand-2',
+          configVersionName: 'Codex · Model + example-skill · Dec 11',
+          gatedPassAt1: 0.75,
+          gatedBaselinePassAt1: 0.25,
+          gatedDelta: 0.5,
+          gatedTasks: 2,
+          estListCostPerSuccess: 0.55,
+        },
+      ],
+    };
+
+    const stringFalseTaskRows = [
+      ...makeTaskRowsForRun({
+        measurementId: 'job-2001',
+        runId: 'job-2001',
+        suiteDigest: 'digest-example-v1',
+        isReference: true,
+        tasks: [
+          { name: 'task-alpha', pass: 1, trials: 4 },
+          { name: 'task-beta', pass: 1, trials: 4 },
+        ],
+      }),
+      ...makeTaskRowsForRun({
+        measurementId: 'job-2001',
+        runId: 'job-2001-cand',
+        suiteDigest: 'digest-example-v1',
+        isReference: false,
+        tasks: [
+          { name: 'task-alpha', pass: 3, trials: 4 },
+          { name: 'task-beta', pass: 3, trials: 4 },
+        ],
+      }),
+      ...makeTaskRowsForRun({
+        measurementId: 'job-2002',
+        runId: 'job-2002',
+        suiteDigest: 'digest-example-v1',
+        isReference: true,
+        tasks: [
+          { name: 'task-alpha', pass: 1, trials: 4 },
+          { name: 'task-beta', pass: 1, trials: 4 },
+        ],
+      }),
+      ...makeTaskRowsForRun({
+        measurementId: 'job-2002',
+        runId: 'job-2002-cand',
+        suiteDigest: 'digest-example-v1',
+        isReference: false,
+        tasks: [
+          { name: 'task-alpha', pass: 3, trials: 4 },
+          { name: 'task-beta', pass: 3, trials: 4 },
+        ],
+      }),
+    ].map((r) => ({
+      ...r,
+      is_quarantined: 'false' as never,
+      is_sandbox_void: 'false' as never,
+      is_withheld: 'false' as never,
+    }));
+
+    const model = buildCompareModel({ measurements: [m1, m2], taskRows: stringFalseTaskRows });
+    expect(model.status).toBe('ready');
+    if (model.status !== 'ready') return;
+    expect(model.excludedTasks).toHaveLength(0);
+    expect(model.sharedTaskNames).toEqual(['task-alpha', 'task-beta']);
+    for (const row of model.taskMatrix) {
+      for (const cell of Object.values(row.cells)) {
+        expect(cell.isQuarantined).toBe(false);
+        expect(cell.isSandboxVoid).toBe(false);
+        expect(cell.isWithheld).toBe(false);
+        expect(cell.passRate).not.toBeNull();
+      }
+    }
+  });
 });
