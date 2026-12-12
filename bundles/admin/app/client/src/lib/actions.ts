@@ -94,27 +94,38 @@ export async function rejudgeEvalRun(runId: string): Promise<RejudgeResponse> {
   return body as RejudgeResponse;
 }
 
+function parseRetryAfterHeader(res: Response): number | null {
+  const headerRetry = res.headers.get('retry-after');
+  const parsedRetry = headerRetry ? Number.parseInt(headerRetry, 10) : Number.NaN;
+  return Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry : null;
+}
+
 export async function getRejudgeStatus(
   databricksRunId: number,
-  repairId?: number | null
+  repairId?: number | null,
+  opts?: { signal?: AbortSignal }
 ): Promise<RejudgeStatusResponse> {
   const qs = repairId !== undefined && repairId !== null ? `?repair_id=${encodeURIComponent(String(repairId))}` : '';
   const res = await fetch(`/api/cc/actions/rejudge/${encodeURIComponent(String(databricksRunId))}/status${qs}`, {
     cache: 'no-store',
+    signal: opts?.signal,
   });
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const parsed = extractActionError(body, `Re-judge status failed (${res.status})`);
-    throw new AppActionError(parsed.error, res.status, parsed.nextAction);
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction, parseRetryAfterHeader(res));
   }
   return body as RejudgeStatusResponse;
 }
 
 /**
  * Fetches fresh `gate_results` rows through the uncached server path (`analytics.exports().query` with `asUser`).
- * Used strictly on Re-judge completion and the Measurement Detail manual Refresh control.
+ * Used on Re-judge completion, measurement-run watch completion, and the Measurement Detail manual Refresh control.
  */
-export async function fetchFreshGateResults(runId: string): Promise<FreshGateResultsResponse> {
+export async function fetchFreshGateResults(
+  runId: string,
+  opts?: { signal?: AbortSignal }
+): Promise<FreshGateResultsResponse> {
   const trimmed = runId.trim();
   if (!trimmed) {
     throw new AppActionError(
@@ -124,14 +135,14 @@ export async function fetchFreshGateResults(runId: string): Promise<FreshGateRes
     );
   }
   const qs = `?run_id=${encodeURIComponent(trimmed)}`;
-  const res = await fetch(`/api/cc/actions/gate-results/fresh${qs}`, { cache: 'no-store' });
+  const res = await fetch(`/api/cc/actions/gate-results/fresh${qs}`, {
+    cache: 'no-store',
+    signal: opts?.signal,
+  });
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const parsed = extractActionError(body, `Fresh gate_results fetch failed (${res.status})`);
-    const headerRetry = res.headers.get('retry-after');
-    const parsedRetry = headerRetry ? Number.parseInt(headerRetry, 10) : Number.NaN;
-    const retryAfterSec = Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry : null;
-    throw new AppActionError(parsed.error, res.status, parsed.nextAction, retryAfterSec);
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction, parseRetryAfterHeader(res));
   }
   return body as FreshGateResultsResponse;
 }

@@ -5,8 +5,10 @@ import { describe, expect, it } from 'vitest';
 import {
   coerceAnalyticsRows,
   coerceSqlArray,
+  coerceSqlBoolean,
   coerceSqlNumber,
   QUERY_ARRAY_COLUMNS,
+  QUERY_BOOLEAN_COLUMNS,
   QUERY_NUMERIC_COLUMNS,
   type CoercibleQueryKey,
 } from './query-coercion';
@@ -80,6 +82,40 @@ function extractAnalyticsArrayColumns(dts: string): Record<string, string[]> {
           sawSqlArrayComment = false;
         } else if (line.trim() !== '' && !line.trim().startsWith('/**') && !line.trim().startsWith('*')) {
           sawSqlArrayComment = false;
+        }
+      }
+    }
+    out[queryKey] = cols;
+  }
+  return out;
+}
+
+function extractAnalyticsBooleanColumns(dts: string): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  const queryRe = /^ {4}([a-z0-9_]+): \{\n([\s\S]*?)^ {6}\};/gm;
+  let m: RegExpExecArray | null;
+  while ((m = queryRe.exec(dts)) !== null) {
+    const queryKey = m[1];
+    const body = m[2];
+    const resultMatch = /result: Array<\{([\s\S]*?)\}>/.exec(body);
+    const cols: string[] = [];
+    if (resultMatch) {
+      const lines = resultMatch[1].split('\n');
+      let sawSqlBoolComment = false;
+      for (const line of lines) {
+        if (/@sqlType\s+BOOLEAN\b/i.test(line)) {
+          sawSqlBoolComment = true;
+          continue;
+        }
+        const fm = /^\s+(\w+):\s*([^;]+);/.exec(line);
+        if (fm) {
+          const typeExpr = fm[2].trim();
+          if (sawSqlBoolComment || typeExpr === 'boolean' || typeExpr === 'boolean | null') {
+            cols.push(fm[1]);
+          }
+          sawSqlBoolComment = false;
+        } else if (line.trim() !== '' && !line.trim().startsWith('/**') && !line.trim().startsWith('*')) {
+          sawSqlBoolComment = false;
         }
       }
     }
@@ -287,5 +323,126 @@ describe('D5b: query-coercion boundary', () => {
     ] as never);
     expect(chips?.[0]?.work_types).toEqual(['sql-migration', 'bugfix']);
     expect(chips?.[0]?.example_count).toBe(4);
+  });
+
+  it('pins QUERY_BOOLEAN_COLUMNS 100% key-for-key and column-for-column against shared/appkit-types/analytics.d.ts', () => {
+    const expected = extractAnalyticsBooleanColumns(ANALYTICS_DTS);
+    const expectedKeys = Object.keys(expected).sort();
+    const actualKeys = Object.keys(QUERY_BOOLEAN_COLUMNS).sort();
+    expect(actualKeys).toEqual(expectedKeys);
+
+    for (const key of expectedKeys) {
+      const actualCols = [...QUERY_BOOLEAN_COLUMNS[key as CoercibleQueryKey]].sort();
+      const expectedCols = [...expected[key]].sort();
+      expect(actualCols, `boolean columns mismatch for query "${key}"`).toEqual(expectedCols);
+    }
+
+    // Explicitly pin all 6 queries declaring SQL BOOLEAN columns
+    expect(QUERY_BOOLEAN_COLUMNS.eval_compare_tasks).toEqual([
+      'is_reference',
+      'is_sandbox_void',
+      'is_withheld',
+      'is_quarantined',
+    ]);
+    expect(QUERY_BOOLEAN_COLUMNS.eval_config_versions).toEqual(['is_reference']);
+    expect(QUERY_BOOLEAN_COLUMNS.eval_gate_metric_cis).toEqual(['post_gate_hack', 'baseline_post_gate_hack']);
+    expect(QUERY_BOOLEAN_COLUMNS.eval_measurements_list).toEqual([
+      'needs_you',
+      'measurement_sandbox_void',
+      'is_reference',
+    ]);
+    expect(QUERY_BOOLEAN_COLUMNS.integrity_run_flags).toEqual(['answered']);
+    expect(QUERY_BOOLEAN_COLUMNS.secret_expiry).toEqual(['newest']);
+  });
+
+  it('coerces SQL JSON_ARRAY string booleans ("true"/"false") to JS booleans and anything else to null', () => {
+    expect(coerceSqlBoolean(true)).toBe(true);
+    expect(coerceSqlBoolean(false)).toBe(false);
+    expect(coerceSqlBoolean('true')).toBe(true);
+    expect(coerceSqlBoolean('false')).toBe(false);
+    expect(coerceSqlBoolean(' TRUE ')).toBe(true);
+    expect(coerceSqlBoolean(' FALSE ')).toBe(false);
+
+    expect(coerceSqlBoolean(null)).toBeNull();
+    expect(coerceSqlBoolean(undefined)).toBeNull();
+    expect(coerceSqlBoolean('')).toBeNull();
+    expect(coerceSqlBoolean('   ')).toBeNull();
+    expect(coerceSqlBoolean('1')).toBeNull();
+    expect(coerceSqlBoolean('0')).toBeNull();
+    expect(coerceSqlBoolean('yes')).toBeNull();
+    expect(coerceSqlBoolean('no')).toBeNull();
+    expect(coerceSqlBoolean('invalid')).toBeNull();
+    expect(coerceSqlBoolean(1)).toBeNull();
+    expect(coerceSqlBoolean(0)).toBeNull();
+    expect(coerceSqlBoolean({})).toBeNull();
+
+    const compareRows = coerceAnalyticsRows('eval_compare_tasks', [
+      {
+        measurement_id: 'job-1001',
+        run_id: 'job-1001',
+        task_name: 'task-alpha',
+        is_reference: 'true',
+        is_sandbox_void: 'false',
+        is_withheld: 'false',
+        is_quarantined: 'false',
+        pass_count: '3',
+        trial_count: '4',
+        agent_p50_sec: '40.5',
+      },
+      {
+        measurement_id: 'job-1001',
+        run_id: 'job-1001-cand',
+        task_name: 'task-beta',
+        is_reference: 'false',
+        is_sandbox_void: 'unexpected',
+        is_withheld: null,
+        is_quarantined: 'true',
+        pass_count: '0',
+        trial_count: '4',
+        agent_p50_sec: null,
+      },
+    ] as never);
+    expect(compareRows?.[0]?.is_reference).toBe(true);
+    expect(compareRows?.[0]?.is_sandbox_void).toBe(false);
+    expect(compareRows?.[0]?.is_withheld).toBe(false);
+    expect(compareRows?.[0]?.is_quarantined).toBe(false);
+    expect(compareRows?.[0]?.pass_count).toBe(3);
+    expect(compareRows?.[1]?.is_reference).toBe(false);
+    expect(compareRows?.[1]?.is_sandbox_void).toBeNull();
+    expect(compareRows?.[1]?.is_withheld).toBeNull();
+    expect(compareRows?.[1]?.is_quarantined).toBe(true);
+
+    const listRows = coerceAnalyticsRows('eval_measurements_list', [
+      {
+        measurement_id: 'job-1001',
+        run_id: 'job-1001-cand',
+        is_reference: 'false',
+        needs_you: 'false',
+        measurement_sandbox_void: 'false',
+        total_measurements: '1',
+      },
+    ] as never);
+    expect(listRows?.[0]?.is_reference).toBe(false);
+    expect(listRows?.[0]?.needs_you).toBe(false);
+    expect(listRows?.[0]?.measurement_sandbox_void).toBe(false);
+
+    const cfgRows = coerceAnalyticsRows('eval_config_versions', [
+      { run_id: 'job-1001', is_reference: 'false', measurement_count: '2', skills: '["example-skill"]' },
+    ] as never);
+    expect(cfgRows?.[0]?.is_reference).toBe(false);
+
+    const ciRows = coerceAnalyticsRows('eval_gate_metric_cis', [
+      { run_id: 'job-1001', post_gate_hack: 'false', baseline_post_gate_hack: 'true' },
+    ] as never);
+    expect(ciRows?.[0]?.post_gate_hack).toBe(false);
+    expect(ciRows?.[0]?.baseline_post_gate_hack).toBe(true);
+
+    const flagRows = coerceAnalyticsRows('integrity_run_flags', [{ run_id: 'job-1001', answered: 'false' }] as never);
+    expect(flagRows?.[0]?.answered).toBe(false);
+
+    const secretRows = coerceAnalyticsRows('secret_expiry', [
+      { principal_name: 'cap-probe', newest: 'true', days_left: '45' },
+    ] as never);
+    expect(secretRows?.[0]?.newest).toBe(true);
   });
 });

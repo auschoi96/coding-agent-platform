@@ -217,9 +217,10 @@ describe('gate-results-fresh SQL & parameter helpers', () => {
     expect(() => parseFreshRunIdParam('job 1')).toThrow(/Invalid run_id/i);
   });
 
-  it('always injects WHERE run_id = :run_id before QUALIFY', () => {
+  it('always injects WHERE run_id = :run_id OR card.comparison = :run_id before QUALIFY so multi-arm measurements return all arms', () => {
     const scoped = buildGateResultsFreshSql(GATE_RESULTS_SQL, 'job-1001');
     expect(scoped).toContain('WHERE run_id = :run_id');
+    expect(scoped).toContain("try_element_at(labels, 'card.comparison') = :run_id");
     expect(scoped.indexOf('WHERE run_id = :run_id')).toBeLessThan(scoped.indexOf('QUALIFY'));
     expect(scoped).not.toMatch(/^--\s*@param/m);
   });

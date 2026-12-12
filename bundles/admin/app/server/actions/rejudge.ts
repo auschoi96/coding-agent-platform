@@ -418,6 +418,11 @@ export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
       }
     }
 
+    const epochMsOrNull = (val: unknown): number | null =>
+      typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : null;
+    const runStartTime = epochMsOrNull(runObj.start_time);
+    const runEndTime = epochMsOrNull(runObj.end_time);
+
     // When a specific repair_id is tracked, read that exact repair_history entry so polling
     // right after `runs/repair` never mistakes an earlier finished `gate` attempt for completion.
     if (requestedRepairId !== null) {
@@ -435,6 +440,8 @@ export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
           run_page_url: runPageUrl,
           done: false,
           succeeded: false,
+          start_time: runStartTime,
+          end_time: null,
         };
       }
       const st = taskState(matching);
@@ -448,6 +455,8 @@ export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
         run_page_url: runPageUrl,
         done,
         succeeded: done && st.lifeCycle === 'TERMINATED' && st.result === 'SUCCESS',
+        start_time: epochMsOrNull(matching.start_time) ?? runStartTime,
+        end_time: epochMsOrNull(matching.end_time) ?? (done ? runEndTime : null),
       };
     }
 
@@ -465,7 +474,14 @@ export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
           })
         : null;
 
-    const chosen = isActiveLifeCycleState(overall.lifeCycle) ? overall : latestGate ? taskState(latestGate) : overall;
+    const latestGateState = latestGate ? taskState(latestGate) : null;
+    // When the overall run has ended and an upstream task failed before gate ran, gate is SKIPPED —
+    // prefer the overall run state so measurement-run watchers see the real failure state and message.
+    const chosen = isActiveLifeCycleState(overall.lifeCycle)
+      ? overall
+      : latestGateState && latestGateState.lifeCycle !== 'SKIPPED'
+        ? latestGateState
+        : overall;
     const done = !isActiveLifeCycleState(chosen.lifeCycle);
     return {
       databricks_run_id: databricksRunId,
@@ -476,6 +492,8 @@ export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
       run_page_url: runPageUrl,
       done,
       succeeded: done && chosen.lifeCycle === 'TERMINATED' && chosen.result === 'SUCCESS',
+      start_time: runStartTime,
+      end_time: done ? runEndTime : null,
     };
   }
 

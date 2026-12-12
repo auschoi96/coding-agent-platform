@@ -19,7 +19,7 @@ const BASE_ENV: KitEnv & { warehouse: string } = {
   target: 'prod',
   probeAppId: 'probe-1',
   workspaceUrl: 'https://example.databricks.com',
-  warehouse: '76b2a4c983387be2',
+  warehouse: '0000111122223333',
   workspaceId: WORKSPACE_ID,
   evalAppId: EVAL_APP_ID,
 };
@@ -605,5 +605,57 @@ describe('POST /api/cc/actions/rejudge & GET /api/cc/actions/rejudge/:runId/stat
     const denied = makeHarness({ isApprover: false });
     const s3 = await denied.request('GET', '/api/cc/actions/rejudge/338473953304692/status');
     expect(s3.status).toBe(403);
+  });
+
+  it('GET /api/cc/actions/rejudge/:runId/status returns start_time/end_time and prefers overall failure when upstream task failed and gate is SKIPPED', async () => {
+    const runningHarness = makeHarness({
+      runResponse: makeRunResponse({
+        run_id: 400101,
+        start_time: 1_765_000_005_000,
+        end_time: 0,
+        state: { life_cycle_state: 'RUNNING', result_state: null, state_message: null },
+        tasks: [{ task_key: 'harbor', state: { life_cycle_state: 'RUNNING' }, start_time: 1_765_000_006_000 }],
+      }),
+    });
+    const r1 = await runningHarness.request('GET', '/api/cc/actions/rejudge/400101/status');
+    expect(r1.status).toBe(200);
+    expect(r1.body.done).toBe(false);
+    expect(r1.body.life_cycle_state).toBe('RUNNING');
+    expect(r1.body.start_time).toBe(1_765_000_005_000);
+    expect(r1.body.end_time).toBeNull();
+
+    const upstreamFailedHarness = makeHarness({
+      runResponse: makeRunResponse({
+        run_id: 400102,
+        start_time: 1_765_000_005_000,
+        end_time: 1_765_000_905_000,
+        state: {
+          life_cycle_state: 'TERMINATED',
+          result_state: 'FAILED',
+          state_message: 'Task harbor failed with exit code 1',
+        },
+        tasks: [
+          {
+            task_key: 'harbor',
+            state: { life_cycle_state: 'TERMINATED', result_state: 'FAILED' },
+            start_time: 1_765_000_006_000,
+          },
+          {
+            task_key: 'gate',
+            state: { life_cycle_state: 'SKIPPED', result_state: null },
+            start_time: 0,
+          },
+        ],
+      }),
+    });
+    const r2 = await upstreamFailedHarness.request('GET', '/api/cc/actions/rejudge/400102/status');
+    expect(r2.status).toBe(200);
+    expect(r2.body.done).toBe(true);
+    expect(r2.body.succeeded).toBe(false);
+    expect(r2.body.life_cycle_state).toBe('TERMINATED');
+    expect(r2.body.result_state).toBe('FAILED');
+    expect(r2.body.state_message).toBe('Task harbor failed with exit code 1');
+    expect(r2.body.start_time).toBe(1_765_000_005_000);
+    expect(r2.body.end_time).toBe(1_765_000_905_000);
   });
 });

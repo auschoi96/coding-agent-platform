@@ -285,10 +285,14 @@ has no error-code column), or the budget block (its response is undocumented). T
   that environment's `client.json` or `kit.yaml` says which version it runs.
 
 ## 7. Routine work
-- **Upgrade to a new release:** get the new release's zip and its anchor file from your Databricks account team, import its install
-  notebook, and run mode `upgrade` with the new anchor: it plans the move as a change set, which you approve and apply on the command
-  center's Change sets page. Type the anchor from the account team's message, never from anything the notebook printed. The command
-  center's assistant can walk you through it ("guide me through upgrading").
+- **Upgrade to a new release:** get the new release's zip and its anchor file from your Databricks account team, then choose either:
+  - **Job-first path (no notebook import for ordinary releases):**
+    1. Verify the downloaded release zip locally (`--verify-release --expect <to_anchor>`), build or verify `cap_kit_ops-*.whl` (`ops/build_ops_wheel.py`, checking its `RECORD` SHA-256), and upload both to `/Volumes/<catalog>/cap_ops/releases/<to_anchor>/`.
+    2. As the admin who owns `cap-deploy-<env>`, repoint that Job to `<to_anchor>` with `databricks jobs reset` (updating only the wheel dependency and the `--release` / `--release-zip` arguments while keeping `max_concurrent_runs: 1`, `run_as: cap-ci`, `approvers_group`, and ACL unchanged).
+    3. Draft the upgrade change set via `cap-draft-change` (`action=upgrade`, `base_release=<from_anchor>`, `target_release=<to_anchor>`, `installed_digest=<digest>` or empty for version 0; leave `change_id` empty to name it `up-<from12>-<to12>`). No new service-principal grants are needed: `cap-eval` reads the admin-staged release and writes only the unapproved draft in `cap_ops/changes/`.
+    4. On the Command Center's **Change sets** page, click **Plan**, review the envelope, **Approve** (human approver), and **Apply**.
+    *(Releases that add new bootstrap-level IAM, groups or grants still use the notebook path below; `cap-deploy plan` fails closed if any prerequisite grant or group is missing.)*
+  - **Bootstrap notebook path:** import the release's `ops/bootstrap.py` notebook and run mode `upgrade` with the new anchor (typed from the account team's message, never from anything the notebook printed): it stores the release, drafts the upgrade, resets `cap-deploy-<env>`, and plans the move as a change set, which you approve and apply on the Command Center's Change sets page. The Command Center's assistant can walk you through it ("guide me through upgrading").
 - **Rotate service-principal secrets before they expire:** see [Rotating secrets](#rotating-secrets) for each secret, where its expiry
   shows and how to check a rotation took.
 - **Probes and the runner.** The scheduled probes need a runner that can reach the workspace, in your network if the workspace has an IP

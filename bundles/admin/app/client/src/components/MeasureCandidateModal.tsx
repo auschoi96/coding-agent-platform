@@ -57,6 +57,11 @@ import {
   type PartSkillOption,
 } from '@/lib/measure-candidate';
 import {
+  buildWatchedSpecsFromConfirm,
+  upsertWatchedMeasureRuns,
+  type WatchedMeasureRunSpec,
+} from '@/lib/measure-run-watch';
+import {
   MAX_EVAL_ATTEMPTS,
   MAX_EVAL_CANDIDATE_ARMS,
   MAX_EVAL_CONCURRENT,
@@ -149,6 +154,9 @@ export function MeasureCandidateModal({
   currentSkills,
   currentMcpServers,
   partCoverage,
+  watchCatalog = '',
+  currentUser = '',
+  onLaunched,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -166,6 +174,9 @@ export function MeasureCandidateModal({
   currentSkills?: ReadonlyArray<string>;
   currentMcpServers?: ReadonlyArray<string>;
   partCoverage?: PartsCoverageResponse | null;
+  watchCatalog?: string;
+  currentUser?: string;
+  onLaunched?: (runs: WatchedMeasureRunSpec[]) => void;
 }) {
   const [jobKey, setJobKey] = useState<'cap_harbor_regression' | 'cap_harbor_codex'>('cap_harbor_regression');
   const [currentModel, setCurrentModel] = useState<string>('');
@@ -721,7 +732,7 @@ export function MeasureCandidateModal({
 
   const selectedJobId = jobKey === 'cap_harbor_codex' ? codexJobId : regressionJobId;
   const workspaceJobUrl = useMemo(() => {
-    const base = workspaceUrl.replace(/\/+$/, '');
+    const base = (workspaceUrl ?? '').replace(/\/+$/, '');
     if (!base.startsWith('http://') && !base.startsWith('https://')) return null;
     return selectedJobId ? `${base}/jobs/${selectedJobId}` : `${base}/jobs`;
   }, [workspaceUrl, selectedJobId]);
@@ -2057,6 +2068,17 @@ export function MeasureCandidateModal({
                 }}
                 onRefused={() => setConfirmRefused(true)}
                 onConfirmed={(res: ConfirmActionResponse) => {
+                  const armNames = (prepared.card.arms ?? []).map((a) => a.name).filter(Boolean);
+                  const armSummary = armNames.length > 0 ? `current vs ${armNames.join(', ')}` : 'current vs candidate';
+                  const specs = buildWatchedSpecsFromConfirm(res, {
+                    targetName: target?.name || prepared.card.target_part || 'candidate',
+                    suite: prepared.card.suite || suite,
+                    armSummary,
+                  });
+                  if (specs.length > 0) {
+                    upsertWatchedMeasureRuns({ workspaceUrl, catalog: watchCatalog, user: currentUser }, specs);
+                    onLaunched?.(specs);
+                  }
                   setPrepared(null);
                   setConfirmRefused(false);
                   setLaunched({

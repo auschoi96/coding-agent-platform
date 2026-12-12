@@ -33,6 +33,18 @@ import {
 import { resolveIntegrityFlagsQueryRunId } from '@/lib/measurement-p2';
 import { AppActionError, fetchFreshGateResults, getRejudgeStatus, rejudgeEvalRun } from '@/lib/actions';
 import {
+  buildWatchedStorageKey,
+  createInitialMeasureRunWatch,
+  gateRowsToMeasurementListItem,
+  readWatchedMeasureRuns,
+  removeWatchedMeasureRun,
+  startMeasureRunWatch,
+  type MeasureRunWatchController,
+  type MeasureRunWatchState,
+  type WatchedMeasureRunScope,
+  type WatchedMeasureRunSpec,
+} from '@/lib/measure-run-watch';
+import {
   coerceFreshGateRows,
   completeRejudgeWithFreshFetch,
   MANUAL_REFRESH_COOLDOWN_MS,
@@ -423,10 +435,52 @@ export function EvalsPage() {
   const manualRefreshGuardRef = useRef<ManualRefreshGuard>(new ManualRefreshGuard(MANUAL_REFRESH_COOLDOWN_MS));
   const mountedRef = useRef(true);
 
+  const watchScope: WatchedMeasureRunScope = useMemo(
+    () => ({
+      workspaceUrl: kit.workspaceUrl ?? '',
+      catalog: kit.catalog ?? '',
+      user: currentUser,
+    }),
+    [kit.workspaceUrl, kit.catalog, currentUser]
+  );
+  const watchScopeKey = useMemo(() => buildWatchedStorageKey(watchScope) ?? '', [watchScope]);
+  const [watchedSpecs, setWatchedSpecs] = useState<WatchedMeasureRunSpec[]>(() => readWatchedMeasureRuns(watchScope));
+  const [watchStateById, setWatchStateById] = useState<Record<string, MeasureRunWatchState>>({});
+  const [landedById, setLandedById] = useState<Record<string, MeasurementListItem>>({});
+  const [watchNowMs, setWatchNowMs] = useState<number>(() => Date.now());
+  const watchControllersRef = useRef<Map<string, MeasureRunWatchController>>(new Map());
+  const gateRef = useRef(gate);
+  const configByRunIdRef = useRef(configByRunId);
+  const watchScopeRef = useRef(watchScope);
+  const prevWatchScopeKeyRef = useRef(watchScopeKey);
+  useEffect(() => {
+    gateRef.current = gate;
+  }, [gate]);
+  useEffect(() => {
+    configByRunIdRef.current = configByRunId;
+  }, [configByRunId]);
+  useEffect(() => {
+    watchScopeRef.current = watchScope;
+  }, [watchScope]);
+
+  // Reset in-memory watch state and reload scoped storage whenever (workspaceUrl, catalog, user) changes.
+  useEffect(() => {
+    if (prevWatchScopeKeyRef.current === watchScopeKey) return;
+    prevWatchScopeKeyRef.current = watchScopeKey;
+    for (const ctrl of watchControllersRef.current.values()) {
+      ctrl.stop();
+    }
+    watchControllersRef.current.clear();
+    setWatchStateById({});
+    setLandedById({});
+    setWatchedSpecs(readWatchedMeasureRuns(watchScopeRef.current));
+  }, [watchScopeKey]);
+
   useEffect(() => {
     mountedRef.current = true;
     const timers = rejudgeTimersRef.current;
     const cooldownTimers = refreshCooldownTimersRef.current;
+    const watchControllers = watchControllersRef.current;
     return () => {
       mountedRef.current = false;
       for (const timer of timers.values()) {
@@ -437,7 +491,124 @@ export function EvalsPage() {
         clearTimeout(timer);
       }
       cooldownTimers.clear();
+      for (const ctrl of watchControllers.values()) {
+        ctrl.stop();
+      }
+      watchControllers.clear();
     };
+  }, []);
+
+  // Auto-prune watched runs and landed overlays once the server-paged list includes them.
+  const serverListMeasurementIds = useMemo(
+    () => new Set(measurementsPage.items.map((m) => m.measurementId)),
+    [measurementsPage.items]
+  );
+  useEffect(() => {
+    if (serverListMeasurementIds.size === 0) return;
+    setWatchedSpecs((prev) => {
+      const filtered = prev.filter((s) => !serverListMeasurementIds.has(s.measurementId));
+      if (filtered.length === prev.length) return prev;
+      for (const removed of prev) {
+        if (serverListMeasurementIds.has(removed.measurementId)) {
+          removeWatchedMeasureRun(watchScopeRef.current, removed.measurementId);
+        }
+      }
+      return filtered;
+    });
+    setLandedById((prev) => {
+      const next: Record<string, MeasurementListItem> = {};
+      let changed = false;
+      for (const [id, item] of Object.entries(prev)) {
+        if (serverListMeasurementIds.has(id)) {
+          changed = true;
+        } else {
+          next[id] = item;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [watchScopeKey, serverListMeasurementIds]);
+
+  // Manage one live polling controller per watched measurement run (stops cleanly on unmount/prune).
+  useEffect(() => {
+    const activeIds = new Set(watchedSpecs.map((s) => s.measurementId));
+    for (const [id, ctrl] of watchControllersRef.current.entries()) {
+      if (!activeIds.has(id)) {
+        ctrl.stop();
+        watchControllersRef.current.delete(id);
+      }
+    }
+
+    for (const spec of watchedSpecs) {
+      if (watchControllersRef.current.has(spec.measurementId)) continue;
+      if (serverListMeasurementIds.has(spec.measurementId)) continue;
+      const ctrl = startMeasureRunWatch(spec, {
+        onState(nextState) {
+          if (!mountedRef.current) return;
+          setWatchStateById((prev) => ({ ...prev, [spec.measurementId]: nextState }));
+        },
+        onLanded(landedSpec, freshRows, fetchedAtMs) {
+          if (!mountedRef.current) return;
+          gateRef.current.patchData?.(
+            (prev) => mergeFreshGateRows(prev, freshRows as NonNullable<typeof gate.data>),
+            fetchedAtMs
+          );
+          const item = gateRowsToMeasurementListItem(freshRows, landedSpec.measurementId, configByRunIdRef.current);
+          if (item) {
+            setLandedById((prev) => ({ ...prev, [landedSpec.measurementId]: item }));
+          }
+          removeWatchedMeasureRun(watchScopeRef.current, landedSpec.measurementId);
+          setWatchedSpecs((prev) => prev.filter((s) => s.measurementId !== landedSpec.measurementId));
+        },
+      });
+      watchControllersRef.current.set(spec.measurementId, ctrl);
+    }
+  }, [watchedSpecs, watchScopeKey, serverListMeasurementIds]);
+
+  const orderedWatchedRuns = useMemo(
+    () => watchedSpecs.map((spec) => watchStateById[spec.measurementId] ?? createInitialMeasureRunWatch(spec)),
+    [watchedSpecs, watchStateById]
+  );
+
+  const hasActiveMeasureWatch = useMemo(
+    () => orderedWatchedRuns.some((w) => w.phase === 'running' || w.phase === 'refreshing'),
+    [orderedWatchedRuns]
+  );
+
+  useEffect(() => {
+    if (!hasActiveMeasureWatch) return;
+    setWatchNowMs(Date.now());
+    const id = setInterval(() => {
+      setWatchNowMs(Date.now());
+    }, 1_000);
+    return () => clearInterval(id);
+  }, [hasActiveMeasureWatch]);
+
+  const orderedLandedItems = useMemo(() => Object.values(landedById), [landedById]);
+
+  const handleMeasureLaunched = useCallback((specs: WatchedMeasureRunSpec[]) => {
+    if (specs.length === 0) return;
+    setWatchNowMs(Date.now());
+    setWatchedSpecs((prev) => {
+      const incomingIds = new Set(specs.map((s) => s.measurementId));
+      return [...specs, ...prev.filter((s) => !incomingIds.has(s.measurementId))];
+    });
+  }, []);
+
+  const handleDismissWatchedRun = useCallback((measurementId: string) => {
+    const ctrl = watchControllersRef.current.get(measurementId);
+    if (ctrl) {
+      ctrl.stop();
+      watchControllersRef.current.delete(measurementId);
+    }
+    removeWatchedMeasureRun(watchScopeRef.current, measurementId);
+    setWatchedSpecs((prev) => prev.filter((s) => s.measurementId !== measurementId));
+    setWatchStateById((prev) => {
+      if (!(measurementId in prev)) return prev;
+      const next = { ...prev };
+      delete next[measurementId];
+      return next;
+    });
   }, []);
 
   const refreshRunGateResults = useCallback(
@@ -1476,6 +1647,10 @@ export function EvalsPage() {
             allTotalCount={unfilteredAllCount}
             configByRunId={configByRunId}
             onFilterByConfig={handleFilterByConfig}
+            watchedRuns={orderedWatchedRuns}
+            landedItems={orderedLandedItems}
+            onDismissWatchedRun={handleDismissWatchedRun}
+            nowMs={watchNowMs}
           />
         </div>
       )}
@@ -1646,7 +1821,7 @@ export function EvalsPage() {
         target={measureTarget}
         defaultSuite={defaultSuite}
         allowEvalLaunch={allowEvalLaunch}
-        workspaceUrl={workspaceUrl}
+        workspaceUrl={workspaceUrl || kit.workspaceUrl || ''}
         regressionJobId={parts?.harnesses?.regressionJobId ?? null}
         codexJobId={parts?.harnesses?.codexJobId ?? null}
         modelOptions={modelRows}
@@ -1654,6 +1829,9 @@ export function EvalsPage() {
         installedHarnessDefaults={installedHarnessDefaults}
         skillOptions={measureSkillOptions}
         mcpOptions={measureMcpOptions}
+        watchCatalog={kit.catalog ?? ''}
+        currentUser={currentUser}
+        onLaunched={handleMeasureLaunched}
       />
     </div>
   );

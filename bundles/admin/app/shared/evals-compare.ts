@@ -421,7 +421,7 @@ export function buildCompareModel(opts: {
     else rowsByRun.set(row.run_id, [row]);
 
     const parsedQuarantine = parseQuarantinedTaskChecksums(row.card_quarantined_tasks);
-    if (row.is_quarantined || parsedQuarantine.has(row.task_name)) {
+    if (row.is_quarantined === true || parsedQuarantine.has(row.task_name)) {
       const sha8 = parsedQuarantine.get(row.task_name) ?? (row.task_checksum ? row.task_checksum.slice(0, 8) : null);
       const entry = quarantinedByTask.get(row.task_name);
       if (entry) {
@@ -494,9 +494,9 @@ export function buildCompareModel(opts: {
     const cells: Record<string, CompareTaskCell> = {};
     for (const { meas, arm } of allArms) {
       const row = rowsByRunTask.get(`${arm.runId}::${taskName}`);
-      const isWithheld = meas.isWithheld || arm.isWithheld || Boolean(row?.is_withheld);
-      const isSandboxVoid = meas.isSandboxVoid || arm.isSandboxVoid || Boolean(row?.is_sandbox_void);
-      const isQuarantined = Boolean(row?.is_quarantined);
+      const isWithheld = meas.isWithheld === true || arm.isWithheld === true || row?.is_withheld === true;
+      const isSandboxVoid = meas.isSandboxVoid === true || arm.isSandboxVoid === true || row?.is_sandbox_void === true;
+      const isQuarantined = row?.is_quarantined === true;
       const passCount = isWithheld || isSandboxVoid ? 0 : (row?.pass_count ?? 0);
       const trialCount = isWithheld || isSandboxVoid ? 0 : (row?.trial_count ?? 0);
       cells[arm.runId] = {

@@ -8047,3 +8047,220 @@ def test_promote_baseline_quarantine_and_v3_eligibility_via_real_spark_path(
                 review_dataset="q", quarantine_table="qt", code_dir=str(code_dir),
             )
 
+
+# ---------------------------------------------------------------------------
+# action="upgrade" (release-only upgrade drafting via cap-draft-change)
+# ---------------------------------------------------------------------------
+
+
+def _setup_upgrade_env(tmp_path: Path, *, tamper_target: bool = False) -> dict[str, Any]:
+    env_dirs = _setup_env(tmp_path)
+    target_release = _make_release_zip(
+        env_dirs["releases_volume"],
+        extra_paths=["docs/next-release-marker.txt"],
+        tamper_manifest=tamper_target,
+    )
+    assert target_release != env_dirs["base_release"]
+    env_dirs["target_release"] = target_release
+    env_dirs["expected_id"] = f"up-{env_dirs['base_release'][:12]}-{target_release[:12]}"
+    return env_dirs
+
+
+def test_upgrade_action_drafts_valid_change_set_loadable_by_changes_py(tmp_path: Path) -> None:
+    """Happy path: empty change_id auto-names up-<from12>-<to12>, drafts zero-file upgrade_only change set, skips external-name audit."""
+    env_dirs = _setup_upgrade_env(tmp_path)
+    api_calls: list[str] = []
+
+    res = draft_change.draft_change(
+        action="upgrade",
+        env=ENV,
+        change_id="",
+        base_release=env_dirs["base_release"],
+        target_release=env_dirs["target_release"],
+        installed_digest=env_dirs["installed_digest"],
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        external_name_api_get=lambda path, query=None: api_calls.append(path),
+    )
+    assert api_calls == []
+    assert res["ok"] is True
+    assert res["status"] == "drafted"
+    assert res["upgrade_only"] is True
+    assert res["id"] == env_dirs["expected_id"]
+    assert res["files"] == []
+    assert res["base"] == [env_dirs["base_release"], env_dirs["installed_digest"]]
+    assert res["tree"] == [env_dirs["target_release"], env_dirs["installed_digest"]]
+
+    change_dir = env_dirs["changes_volume"] / env_dirs["expected_id"]
+    assert sorted(p.name for p in change_dir.iterdir()) == ["change.json"]
+    doc = json.loads((change_dir / "change.json").read_text(encoding="utf-8"))
+    assert doc["base"] == {"release": env_dirs["base_release"], "inputs": env_dirs["installed_digest"]}
+    assert doc["tree"] == {"release": env_dirs["target_release"], "inputs": env_dirs["installed_digest"]}
+
+    # Verify the target release's changes.py can load and apply the drafted change cleanly.
+    target_dir = tmp_path / "verify_target"
+    draft_change._extract_verified_release(env_dirs["releases_volume"], env_dirs["target_release"], target_dir)
+    rel_changes = draft_change._load_verified_changes_module(target_dir)
+    loaded = rel_changes.load_change(change_dir, ENV)
+    assert loaded.base == (env_dirs["base_release"], env_dirs["installed_digest"])
+    assert loaded.tree == (env_dirs["target_release"], env_dirs["installed_digest"])
+    installed_dir = env_dirs["inputs_volume"] / ENV / env_dirs["installed_digest"]
+    old_tree = rel_changes.read_tree(installed_dir, ENV, (installed_dir / "INPUTS").read_bytes())
+    rel_paths = {
+        line.split(" ", 2)[2]
+        for line in (target_dir / "MANIFEST").read_text(encoding="utf-8").splitlines()
+        if line
+    }
+    new_tree = rel_changes.apply_change(
+        old_tree, env_dirs["base_release"], loaded, env_dirs["target_release"], rel_paths, env=ENV
+    )
+    assert new_tree == old_tree
+
+
+def test_upgrade_action_supports_v0_installed_inputs_when_digest_empty(tmp_path: Path) -> None:
+    """When installed_digest is empty (version 0 install), upgrade reads releases/config/<env>/."""
+    env_dirs = _setup_upgrade_env(tmp_path)
+    _write_config_files(env_dirs["releases_volume"], env=ENV)
+    res = draft_change.draft_change(
+        action="upgrade",
+        env=ENV,
+        change_id=env_dirs["expected_id"],
+        base_release=env_dirs["base_release"],
+        target_release=env_dirs["target_release"],
+        installed_digest="",
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res["ok"] is True
+    assert res["status"] == "drafted"
+    assert res["files"] == []
+    assert res["tree"][0] == env_dirs["target_release"]
+    assert res["base"][0] == env_dirs["base_release"]
+    assert res["base"][1] == res["tree"][1]
+
+
+def test_upgrade_action_idempotent_on_identical_draft_and_refuses_mismatch_or_extra_files(tmp_path: Path) -> None:
+    """Identical existing up-<from12>-<to12>/change.json returns status='already'; modified bytes or extra files are refused."""
+    env_dirs = _setup_upgrade_env(tmp_path)
+    kwargs = dict(
+        action="upgrade",
+        env=ENV,
+        change_id="",
+        base_release=env_dirs["base_release"],
+        target_release=env_dirs["target_release"],
+        installed_digest=env_dirs["installed_digest"],
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    first = draft_change.draft_change(**kwargs)
+    assert first["status"] == "drafted"
+    second = draft_change.draft_change(**kwargs)
+    assert second["ok"] is True and second["status"] == "already"
+
+    # Extra file in existing upgrade folder must be refused.
+    change_dir = env_dirs["changes_volume"] / env_dirs["expected_id"]
+    extra = change_dir / "extra.txt"
+    extra.write_text("stray\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match this upgrade draft"):
+        draft_change.draft_change(**kwargs)
+    extra.unlink()
+
+    # Modified change.json bytes must be refused.
+    (change_dir / "change.json").write_text('{"tampered": true}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match this upgrade draft"):
+        draft_change.draft_change(**kwargs)
+
+
+def test_upgrade_action_refuses_other_change_moving_same_releases(tmp_path: Path) -> None:
+    """Another change set already moving base_release -> target_release is refused (bootstrap.py:other_changes parity)."""
+    env_dirs = _setup_upgrade_env(tmp_path)
+    other = env_dirs["changes_volume"] / "custom-upgrade-move"
+    other.mkdir()
+    (other / "change.json").write_text(
+        json.dumps({"base": {"release": env_dirs["base_release"]}, "tree": {"release": env_dirs["target_release"]}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="other change set\\(s\\) already move.*custom-upgrade-move"):
+        draft_change.draft_change(
+            action="upgrade",
+            env=ENV,
+            change_id="",
+            base_release=env_dirs["base_release"],
+            target_release=env_dirs["target_release"],
+            installed_digest=env_dirs["installed_digest"],
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+
+def test_upgrade_action_validation_refusals(tmp_path: Path) -> None:
+    """Refuse same release, bad/traversal target_release, mismatched change_id, and target_release on non-upgrade actions."""
+    env_dirs = _setup_upgrade_env(tmp_path)
+    base_kwargs = dict(
+        env=ENV,
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    with pytest.raises(ValueError, match="no-op upgrade refused"):
+        draft_change.draft_change(action="upgrade", change_id="", target_release=env_dirs["base_release"], **base_kwargs)
+    with pytest.raises(ValueError, match="invalid target_release"):
+        draft_change.draft_change(action="upgrade", change_id="", target_release="../escape", **base_kwargs)
+    with pytest.raises(ValueError, match="invalid target_release"):
+        draft_change.draft_change(action="upgrade", change_id="", target_release="not-64-hex", **base_kwargs)
+    with pytest.raises(ValueError, match="invalid change_id.*expected"):
+        draft_change.draft_change(
+            action="upgrade", change_id="wrong-id", target_release=env_dirs["target_release"], **base_kwargs
+        )
+    with pytest.raises(ValueError, match="target_release applies to action='upgrade' only"):
+        draft_change.draft_change(
+            action="edit_inputs",
+            change_id="edit-1",
+            target_release=env_dirs["target_release"],
+            edits_json="[]",
+            **base_kwargs,
+        )
+
+
+def test_upgrade_action_refuses_tampered_target_release_zip(tmp_path: Path) -> None:
+    """A tampered target release zip (MANIFEST SHA-256 mismatch) fails closed before drafting anything."""
+    env_dirs = _setup_upgrade_env(tmp_path, tamper_target=True)
+    with pytest.raises(ValueError, match="MANIFEST SHA-256 mismatch"):
+        draft_change.draft_change(
+            action="upgrade",
+            env=ENV,
+            change_id="",
+            base_release=env_dirs["base_release"],
+            target_release=env_dirs["target_release"],
+            installed_digest=env_dirs["installed_digest"],
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+    assert not (env_dirs["changes_volume"] / env_dirs["expected_id"]).exists()
+
+
+def test_job_run_drafts_upgrade_with_empty_change_id(tmp_path: Path, run_like_job: Any) -> None:
+    """End-to-end Job invocation via cap_kit_evals.run isolation drafts up-<from12>-<to12> cleanly."""
+    env_dirs = _setup_upgrade_env(tmp_path)
+    proc = run_like_job(
+        DRAFT_CHANGE_PY, "--env", ENV, *_volume_args(env_dirs),
+        "--action", "upgrade", "--change-id", "",
+        "--base-release", env_dirs["base_release"],
+        "--target-release", env_dirs["target_release"],
+        "--installed-digest", env_dirs["installed_digest"],
+    )
+    payload = _job_payload(proc)
+    assert proc.returncode == 0, proc.stderr[-1500:]
+    assert payload["ok"] is True
+    assert payload["status"] == "drafted"
+    assert payload["id"] == env_dirs["expected_id"]
+    assert payload["files"] == []
+    assert (env_dirs["changes_volume"] / env_dirs["expected_id"] / "change.json").is_file()
+

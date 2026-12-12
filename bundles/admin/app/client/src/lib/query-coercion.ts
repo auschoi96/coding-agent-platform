@@ -251,6 +251,66 @@ export const QUERY_ARRAY_COLUMNS: Record<CoercibleQueryKey, readonly string[]> =
 };
 
 /**
+ * Boolean SQL columns per analytics query, matching `shared/appkit-types/analytics.d.ts`.
+ * Pinned 100% column-for-column against `analytics.d.ts` by `query-coercion.test.ts`.
+ *
+ * Databricks SQL Statement Execution API (`format: "JSON_ARRAY"` in `@databricks/appkit`)
+ * returns BOOLEAN cells as strings (`"true"` / `"false"`). In JS, `Boolean("false")` and
+ * `if ("false")` are truthy — coercing once at the query boundary turns `"true"`/`"false"`
+ * into real JS booleans (and any other value into `null`) before any page or shared helper runs.
+ */
+export const QUERY_BOOLEAN_COLUMNS: Record<CoercibleQueryKey, readonly string[]> = {
+  canary_latest: [],
+  change_markers_daily: [],
+  changes: [],
+  ci_runs: [],
+  drift_check_history: [],
+  drift_check_latest: [],
+  eval_arm_latency: [],
+  eval_compare_tasks: ['is_reference', 'is_sandbox_void', 'is_withheld', 'is_quarantined'],
+  eval_config_versions: ['is_reference'],
+  eval_gate_metric_cis: ['post_gate_hack', 'baseline_post_gate_hack'],
+  eval_measurements_list: ['needs_you', 'measurement_sandbox_void', 'is_reference'],
+  eval_passing_pending_integrity: [],
+  eval_pilot_task_rates: [],
+  eval_run_metrics: [],
+  eval_run_task_rates: [],
+  eval_runs: [],
+  fleet_active_1h: [],
+  fleet_sessions_fast: [],
+  gate_results: [],
+  gateway_24h: [],
+  harness_session_reporting_7d: [],
+  harness_versions: [],
+  integrity_run_flags: ['answered'],
+  integrity_summary: [],
+  latest_deploys: [],
+  partial_group_launches: [],
+  probe_freshness: [],
+  quality_summary: [],
+  review_dataset: [],
+  review_pending: [],
+  secret_expiry: ['newest'],
+  service_usage_7d: [],
+  service_usage_daily_7d: [],
+  session_failure_clusters: [],
+  sessions_7d: [],
+  task_proof_status: [],
+  task_quarantine: [],
+  value_adoption_7d: [],
+  value_change_effects: [],
+  value_change_effects_unlinked: [],
+  value_non_value_counts: [],
+  value_sample_draws_latest: [],
+  value_sample_review_status: [],
+  value_session_outcomes: [],
+  value_suite_builder_presence: [],
+  value_table_presence: [],
+  value_work_type_chips: [],
+  value_work_types: [],
+};
+
+/**
  * Coerce a single SQL JSON_ARRAY cell in a numeric column to a finite JS number, or `null`.
  * Non-numeric strings (`""`, `"N/A"`, `"NaN"`, `"Infinity"`) become `null` — never `NaN` or `0` —
  * so unknown / missing values stay honest across the UI.
@@ -293,8 +353,26 @@ export function coerceSqlArray(value: unknown): unknown[] | null {
 }
 
 /**
- * Coerce every declared numeric and array column on each row of an analytics query result.
- * Returns a new array only when rows are present and the query declares numeric or array columns;
+ * Coerce a single SQL JSON_ARRAY cell in a BOOLEAN column to a JS boolean, or `null`.
+ * Accepts real booleans and `"true"` / `"false"` strings (trimmed, case-insensitive);
+ * anything else (`""`, `"1"`, `"0"`, `"yes"`, non-boolean values, `null`/`undefined`)
+ * becomes `null` — never silently truthy.
+ */
+export function coerceSqlBoolean(value: unknown): boolean | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Coerce every declared numeric, array, and boolean column on each row of an analytics query result.
+ * Returns a new array only when rows are present and the query declares coercible columns;
  * leaves all other columns and `null`/`undefined` untouched.
  */
 export function coerceAnalyticsRows<K extends CoercibleQueryKey>(
@@ -305,7 +383,14 @@ export function coerceAnalyticsRows<K extends CoercibleQueryKey>(
   if (!Array.isArray(rows)) return rows;
   const numCols = QUERY_NUMERIC_COLUMNS[queryKey];
   const arrCols = QUERY_ARRAY_COLUMNS[queryKey];
-  if ((!numCols || numCols.length === 0) && (!arrCols || arrCols.length === 0)) return rows;
+  const boolCols = QUERY_BOOLEAN_COLUMNS[queryKey];
+  if (
+    (!numCols || numCols.length === 0) &&
+    (!arrCols || arrCols.length === 0) &&
+    (!boolCols || boolCols.length === 0)
+  ) {
+    return rows;
+  }
   const out = rows.map((row) => {
     if (typeof row !== 'object' || row === null) return row;
     const record: Record<string, unknown> = { ...row };
@@ -325,6 +410,17 @@ export function coerceAnalyticsRows<K extends CoercibleQueryKey>(
       for (const col of arrCols) {
         if (col in record) {
           const coerced = coerceSqlArray(record[col]);
+          if (coerced !== record[col]) {
+            record[col] = coerced;
+            changed = true;
+          }
+        }
+      }
+    }
+    if (boolCols) {
+      for (const col of boolCols) {
+        if (col in record) {
+          const coerced = coerceSqlBoolean(record[col]);
           if (coerced !== record[col]) {
             record[col] = coerced;
             changed = true;

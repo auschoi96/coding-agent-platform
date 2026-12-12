@@ -1960,4 +1960,84 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(quarHtml).toContain('broken-grader@deadbeef, leaky-test@12345678');
     expect(quarHtml).toContain('2 quarantined');
   });
+
+  it('shows the candidate arm pass^k (labelled with arm name) and reference comparison when opened by the reference run_id', () => {
+    const refRow = makeRow({
+      run_id: 'job-4001',
+      variant: 'current',
+      card_arm: 'current',
+      card_comparison: 'job-4001',
+      verdict: 'no_baseline',
+      card_verdict: 'no_baseline',
+      pass_at_1: 0.25,
+      baseline_pass_at_1: null,
+      delta: null,
+      ci_low: null,
+      ci_high: null,
+    });
+    const candRow = makeRow({
+      run_id: 'job-4001-cand',
+      variant: 'arm:with-skill',
+      card_arm: 'with-skill',
+      card_comparison: 'job-4001',
+      verdict: 'improvement',
+      card_verdict: 'better',
+      card_better: 'true',
+      pass_at_1: 0.75,
+      baseline_pass_at_1: 0.25,
+      delta: 0.5,
+      ci_low: 0.2,
+      ci_high: 0.8,
+    });
+    const refTasks = [
+      { run_id: 'job-4001', task_name: 'task-alpha', pass_count: 1, trial_count: 4 },
+      { run_id: 'job-4001', task_name: 'task-beta', pass_count: 1, trial_count: 4 },
+    ];
+    const candTasks = [
+      { run_id: 'job-4001-cand', task_name: 'task-alpha', pass_count: 4, trial_count: 4 },
+      { run_id: 'job-4001-cand', task_name: 'task-beta', pass_count: 2, trial_count: 4 },
+    ];
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={refRow}
+          referenceRow={null}
+          runTaskRates={refTasks}
+          referenceTaskRates={[]}
+          measurementArms={[
+            {
+              runId: 'job-4001',
+              row: refRow,
+              label: 'current',
+              isReference: true,
+              metrics: [],
+              telemetry: null,
+              taskRates: refTasks,
+            },
+            {
+              runId: 'job-4001-cand',
+              row: candRow,
+              label: 'with-skill',
+              isReference: false,
+              metrics: [],
+              telemetry: null,
+              taskRates: candTasks,
+            },
+          ]}
+          promotable={false}
+          canMeasureAgain
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+
+    expect(html).toContain('data-testid="r1-pass-hat-k"');
+    expect(html).toContain('Tasks where every attempt passes');
+    expect(html).toContain('1 of 2');
+    expect(html).toContain('Was 0 of 2 on');
+    expect(html).toContain('with-skill');
+  });
 });

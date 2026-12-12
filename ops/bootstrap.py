@@ -3281,10 +3281,33 @@ def m2m_check(host: str):
     return check
 
 
+def _notebook_path(dbutils) -> str | None:
+    """This notebook's workspace path: modern serverless REPL context first (dbruntime.databricks_repl_context), then legacy JVM dbutils."""
+    try:
+        from dbruntime.databricks_repl_context import get_context
+
+        ctx = get_context()
+        raw = getattr(ctx, "notebookPath", None)
+        path = raw() if callable(raw) else raw
+        if isinstance(path, str) and path.startswith("/"):
+            return path
+    except Exception:
+        pass
+    try:
+        path = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
+        if isinstance(path, str) and path.startswith("/"):
+            return path
+    except Exception:
+        pass
+    return None
+
+
 def own_source(dbutils, client) -> str | None:
     """This notebook's source, through the Workspace API: serverless can't read /Workspace files reliably on a new workspace."""
     try:
-        path = dbutils.notebook.entry_point.getDbutils().notebook().getContext().notebookPath().get()
+        path = _notebook_path(dbutils)
+        if not path:
+            return None
         return base64.b64decode(client.workspace.export(path, format=ExportFormat.SOURCE).content).decode()
     except Exception:  # no path or no export (a job run of a copy, say): the mistake check is skipped, and the notebook says so
         return None
