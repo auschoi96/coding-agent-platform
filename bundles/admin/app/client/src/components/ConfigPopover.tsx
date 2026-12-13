@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
-import { escapeInvisibleChars } from '@/lib/format';
+import { escapeInvisibleChars, splitBreakableIdentifierKeyed } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import {
   buildConfigPopoverModel,
@@ -194,8 +194,16 @@ export function ConfigPopover({
     </div>
   ) : null;
 
+  const labelSegments = splitBreakableIdentifierKeyed(displayLabel);
+  const breakableLabel = labelSegments.map((seg, idx) => (
+    <Fragment key={seg.key}>
+      {seg.text}
+      {idx < labelSegments.length - 1 ? <wbr /> : null}
+    </Fragment>
+  ));
+
   return (
-    <span ref={containerRef} className={cn('relative inline-flex items-baseline max-w-full', className)}>
+    <span ref={containerRef} className={cn('relative inline-flex items-baseline max-w-full min-w-0', className)}>
       <button
         ref={triggerRef}
         type="button"
@@ -206,9 +214,9 @@ export function ConfigPopover({
           ev.stopPropagation();
           setOpen((v) => !v);
         }}
-        className="text-left underline decoration-dotted decoration-muted-foreground/60 underline-offset-4 hover:decoration-solid hover:text-link cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring break-words"
+        className="max-w-full text-left underline decoration-dotted decoration-muted-foreground/60 underline-offset-4 hover:decoration-solid hover:text-link cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring whitespace-normal [overflow-wrap:anywhere]"
       >
-        {escapeInvisibleChars(displayLabel)}
+        {breakableLabel}
       </button>
 
       {popoverNode && (typeof document !== 'undefined' ? createPortal(popoverNode, document.body) : popoverNode)}

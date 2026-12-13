@@ -14,6 +14,8 @@ import {
 } from './changes';
 import type { KitEnv } from './kit';
 import type { ChangeRef } from './change-binding';
+import { WATCH_TOKEN_HEADER, WATCH_TOKEN_REJECTED_CODE, WatchTokenStore } from './watch-token';
+import { nextShortRunPollDelayMs } from '../shared/poll-backoff';
 
 interface Case {
   name: string;
@@ -96,7 +98,10 @@ interface RouteRegistration {
   handler: RouteHandler;
 }
 
-function createTestHarness(envOverrides?: Partial<KitEnv & { warehouse: string }>) {
+function createTestHarness(
+  envOverrides?: Partial<KitEnv & { warehouse: string }>,
+  deps?: { watchTokens?: WatchTokenStore; now?: () => number }
+) {
   const routes: RouteRegistration[] = [];
   const appPartial: Partial<Application> = {};
   const app = appPartial as Application;
@@ -154,7 +159,7 @@ function createTestHarness(envOverrides?: Partial<KitEnv & { warehouse: string }
     ...envOverrides,
   };
 
-  registerChanges(app, asUser, defaultEnv);
+  registerChanges(app, asUser, defaultEnv, deps);
 
   async function dispatch(opts: TestRequestOptions): Promise<TestResponse> {
     const route = routes.find((r) => r.method === opts.method && r.pattern.test(opts.path));
@@ -2889,6 +2894,89 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       const detailNullUser = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg-1' });
       expect(detailNullUser.status).toBe(403);
       expect(spCallsNullUser).toEqual([]);
+    });
+  });
+
+  describe('GET /api/cc/change-sets/:id/runs/:run watch_token poll keep-alive', () => {
+    it('keeps OBO SQL calls at <= 2 over 10 simulated minutes, re-verifies after 10 min, and rejects cross-user/wrong-change tokens', async () => {
+      let nowMs = 1_765_000_000_000;
+      currentUser = 'alice@example.com';
+      const harness = createTestHarness(undefined, { now: () => nowMs });
+      const activeRun = {
+        ...GOOD_CASE.run,
+        job_id: 77,
+        run_id: 50501,
+        status: { state: 'RUNNING' },
+        state: { life_cycle_state: 'RUNNING', result_state: null },
+        tasks: [{ run_id: 50502 }],
+      };
+      mockRuns = [activeRun];
+
+      const aliceHeaders = {
+        'x-forwarded-email': 'alice@example.com',
+        'x-forwarded-access-token': 'tok-alice-change',
+      };
+
+      // Simulate 10 minutes of RunWatch polling with adaptive backoff (5s -> 15s -> 30s).
+      let watchToken: string | undefined;
+      let elapsedMs = 0;
+      let pollCount = 0;
+      while (elapsedMs < 10 * 60 * 1000) {
+        const res = await harness.dispatch({
+          method: 'GET',
+          path: '/api/cc/change-sets/chg/runs/50501',
+          headers: watchToken ? { ...aliceHeaders, [WATCH_TOKEN_HEADER]: watchToken } : aliceHeaders,
+        });
+        expect(res.status).toBe(200);
+        const body = res.body as { state: string; watch_token?: string };
+        expect(body.state).toBe('RUNNING');
+        if (body.watch_token) watchToken = body.watch_token;
+        pollCount += 1;
+        const step = nextShortRunPollDelayMs(body.state, elapsedMs);
+        elapsedMs += step;
+        nowMs += step;
+      }
+
+      expect(pollCount).toBeGreaterThanOrEqual(20);
+      expect(watchToken).toBeTruthy();
+      expect(sqlCalls.length).toBe(2);
+      expect(sqlCalls.length).toBeLessThanOrEqual(2);
+
+      // Cross-user replay (bob using alice's watch_token) -> immediate 403, 0 extra SQL.
+      const bobRes = await harness.dispatch({
+        method: 'GET',
+        path: '/api/cc/change-sets/chg/runs/50501',
+        headers: {
+          'x-forwarded-email': 'bob@example.com',
+          'x-forwarded-access-token': 'tok-bob-change',
+          [WATCH_TOKEN_HEADER]: watchToken!,
+        },
+      });
+      expect(bobRes.status).toBe(403);
+      expect((bobRes.body as { code?: string }).code).toBe(WATCH_TOKEN_REJECTED_CODE);
+      expect(sqlCalls.length).toBe(2);
+
+      // Wrong change set scope -> immediate 403, 0 extra SQL.
+      const wrongScopeRes = await harness.dispatch({
+        method: 'GET',
+        path: '/api/cc/change-sets/other-chg/runs/50501',
+        headers: { ...aliceHeaders, [WATCH_TOKEN_HEADER]: watchToken! },
+      });
+      expect(wrongScopeRes.status).toBe(403);
+      expect(sqlCalls.length).toBe(2);
+
+      // After 10-minute expiry -> transparently re-verifies OBO SQL (+2 = 4) and mints a fresh watch_token.
+      nowMs = 1_765_000_000_000 + 10 * 60 * 1000;
+      const recheckRes = await harness.dispatch({
+        method: 'GET',
+        path: '/api/cc/change-sets/chg/runs/50501',
+        headers: { ...aliceHeaders, [WATCH_TOKEN_HEADER]: watchToken! },
+      });
+      expect(recheckRes.status).toBe(200);
+      expect(sqlCalls.length).toBe(4);
+      const renewedToken = (recheckRes.body as { watch_token?: string }).watch_token;
+      expect(renewedToken).toBeTruthy();
+      expect(renewedToken).not.toBe(watchToken);
     });
   });
 });

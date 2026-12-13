@@ -1,36 +1,55 @@
-import type {
-  AppActionsStatusResponse,
-  ConfirmActionRequest,
-  ConfirmActionResponse,
-  FreshGateResultsResponse,
-  PrepareActionRequest,
-  PrepareActionResponse,
-  RejudgeResponse,
-  RejudgeStatusResponse,
+import {
+  WATCH_TOKEN_REJECTED_CODE,
+  type AppActionsStatusResponse,
+  type ConfirmActionRequest,
+  type ConfirmActionResponse,
+  type FreshGateResultsResponse,
+  type PrepareActionRequest,
+  type PrepareActionResponse,
+  type RejudgeResponse,
+  type RejudgeStatusResponse,
 } from '../../../shared/action-types';
+
+export { WATCH_TOKEN_REJECTED_CODE };
 
 export class AppActionError extends Error {
   readonly status: number;
   readonly nextAction: string | null;
   readonly retryAfterSec: number | null;
+  readonly code: string | null;
 
-  constructor(message: string, status: number, nextAction: string | null = null, retryAfterSec: number | null = null) {
+  constructor(
+    message: string,
+    status: number,
+    nextAction: string | null = null,
+    retryAfterSec: number | null = null,
+    code: string | null = null
+  ) {
     super(message);
     this.name = 'AppActionError';
     this.status = status;
     this.nextAction = nextAction;
     this.retryAfterSec = retryAfterSec;
+    this.code = code;
   }
 }
 
-export function extractActionError(raw: unknown, fallback: string): { error: string; nextAction: string | null } {
+export function isWatchTokenRejectedError(err: unknown): boolean {
+  return err instanceof AppActionError && err.status === 403 && err.code === WATCH_TOKEN_REJECTED_CODE;
+}
+
+export function extractActionError(
+  raw: unknown,
+  fallback: string
+): { error: string; nextAction: string | null; code: string | null } {
   if (typeof raw === 'object' && raw !== null) {
-    const rec = raw as { error?: unknown; nextAction?: unknown };
+    const rec = raw as { error?: unknown; nextAction?: unknown; code?: unknown };
     const error = typeof rec.error === 'string' && rec.error.trim() ? rec.error.trim() : fallback;
     const nextAction = typeof rec.nextAction === 'string' && rec.nextAction.trim() ? rec.nextAction.trim() : null;
-    return { error, nextAction };
+    const code = typeof rec.code === 'string' && rec.code.trim() ? rec.code.trim() : null;
+    return { error, nextAction, code };
   }
-  return { error: fallback, nextAction: null };
+  return { error: fallback, nextAction: null, code: null };
 }
 
 export async function getAppActionsStatus(): Promise<AppActionsStatusResponse> {
@@ -100,20 +119,24 @@ function parseRetryAfterHeader(res: Response): number | null {
   return Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry : null;
 }
 
+export const WATCH_TOKEN_HEADER = 'X-CAP-Watch-Token';
+
 export async function getRejudgeStatus(
   databricksRunId: number,
   repairId?: number | null,
-  opts?: { signal?: AbortSignal }
+  opts?: { signal?: AbortSignal; watchToken?: string | null }
 ): Promise<RejudgeStatusResponse> {
   const qs = repairId !== undefined && repairId !== null ? `?repair_id=${encodeURIComponent(String(repairId))}` : '';
+  const headers = opts?.watchToken ? { [WATCH_TOKEN_HEADER]: opts.watchToken } : undefined;
   const res = await fetch(`/api/cc/actions/rejudge/${encodeURIComponent(String(databricksRunId))}/status${qs}`, {
     cache: 'no-store',
     signal: opts?.signal,
+    ...(headers ? { headers } : {}),
   });
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const parsed = extractActionError(body, `Re-judge status failed (${res.status})`);
-    throw new AppActionError(parsed.error, res.status, parsed.nextAction, parseRetryAfterHeader(res));
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction, parseRetryAfterHeader(res), parsed.code);
   }
   return body as RejudgeStatusResponse;
 }

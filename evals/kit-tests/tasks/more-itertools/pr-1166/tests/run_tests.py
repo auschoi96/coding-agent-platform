@@ -493,24 +493,24 @@ def _run_split_phase_oracle(
                     if not grade_doc["passed"]:
                         results_doc["outcomes"]["oracle.grade"] = "failed"
                     raw_metrics = grade_doc.get("metrics")
+                    oracle_vals: dict[str, float] = {}
+                    oracle_prov: dict[str, str] = {}
                     if isinstance(raw_metrics, dict) and raw_metrics:
-                        clean_vals: dict[str, float] = {}
-                        prov_map: dict[str, str] = {}
                         for m_name, m_val in raw_metrics.items():
                             if isinstance(m_name, str) and not isinstance(m_val, bool) and isinstance(m_val, (int, float)):
                                 fval = float(m_val)
                                 if math.isfinite(fval):
-                                    clean_vals[m_name] = round(fval, 6)
-                                    prov_map[m_name] = provenance
-                        if clean_vals:
-                            (logs_dir / "metric-values.json").write_text(
-                                json.dumps(clean_vals, sort_keys=True),
-                                encoding="utf-8",
-                            )
-                            (logs_dir / "metric-provenance.json").write_text(
-                                json.dumps(prov_map, sort_keys=True),
-                                encoding="utf-8",
-                            )
+                                    oracle_vals[m_name] = round(fval, 6)
+                                    oracle_prov[m_name] = provenance
+                    _run_and_write_metrics_once(
+                        here=here,
+                        app_dir=Path(app),
+                        logs_dir=logs_dir,
+                        hidden_dir=hidden_dir,
+                        results_doc=results_doc,
+                        oracle_vals=oracle_vals,
+                        oracle_prov=oracle_prov,
+                    )
 
         if results_doc is not None:
             with open(out, "w", encoding="utf-8") as f:
@@ -542,6 +542,126 @@ def _run_split_phase_oracle(
                 shutil.rmtree(cleanup_dir, ignore_errors=True)
 
 
+def _load_declared_collectors(here: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Return `(collector_specs, subject_allowed_executables)` declared in `collectors.json` or `metrics.json`."""
+    specs: list[dict[str, Any]] = []
+    allowed_clis: list[str] = []
+    for fname in ("collectors.json", "metrics.json"):
+        p = here / fname
+        if p.is_symlink():
+            raise RuntimeError(f"FAIL-CLOSED: refused symlink collector config: {p}")
+        if not p.is_file():
+            continue
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            if fname == "collectors.json":
+                raise RuntimeError(f"FAIL-CLOSED: {p} must be a JSON object")
+            continue
+        raw_clis = doc.get("allowed_cli_executables")
+        if isinstance(raw_clis, list):
+            allowed_clis.extend(str(x) for x in raw_clis if isinstance(x, str))
+        if fname == "collectors.json":
+            raw_list = doc.get("collectors")
+            if raw_list is None:
+                continue
+            if not isinstance(raw_list, list):
+                raise RuntimeError(f"FAIL-CLOSED: {p} 'collectors' must be a list")
+            for entry in raw_list:
+                specs.append(entry)
+        else:
+            raw_list = doc.get("metrics")
+            if isinstance(raw_list, list):
+                for entry in raw_list:
+                    if isinstance(entry, dict) and entry.get("source") == "collector" and isinstance(entry.get("command"), dict):
+                        specs.append(entry)
+    return specs, allowed_clis
+
+
+def _load_metric_collectors_module(here: Path) -> Any:
+    """Load `run_metric_collectors.py` by explicit path via `importlib` (zero `sys.path` mutation)."""
+    candidates = (
+        here / "run_metric_collectors.py",
+        here.parent.parent.parent / "cap_harbor" / "run_metric_collectors.py",
+    )
+    target = next((c for c in candidates if c.is_file() and not c.is_symlink()), None)
+    if target is None:
+        raise RuntimeError(f"FAIL-CLOSED: run_metric_collectors.py not found near {here}")
+    mod_name = "_cap_run_metric_collectors"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, str(target))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"FAIL-CLOSED: unable to load {target}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run_and_write_metrics_once(
+    *,
+    here: Path,
+    app_dir: Path,
+    logs_dir: Path,
+    hidden_dir: Path | None,
+    results_doc: dict[str, Any] | None,
+    oracle_vals: dict[str, float],
+    oracle_prov: dict[str, str],
+) -> None:
+    """Single writer of `metric-values.json` and `metric-provenance.json` (Option (a)).
+
+    Runs declared Tier-2 `parent-process` collectors (if any), merges them with any oracle
+    metrics under a fail-closed no-duplicate rule (collectors can never overwrite oracle values),
+    and writes both JSON files atomically once.
+    """
+    try:
+        specs, allowed_clis = _load_declared_collectors(here)
+    except Exception as exc:
+        sys.stderr.write(f"run_tests.py: invalid collector config: {exc}\n")
+        if results_doc is not None:
+            results_doc.setdefault("outcomes", {})["collectors.run"] = "failed"
+        return
+    collector_vals: dict[str, float] = {}
+    collector_prov: dict[str, str] = {}
+    if specs:
+        rmc = _load_metric_collectors_module(here)
+        try:
+            collector_vals, collector_prov = rmc.run_collectors(
+                specs=specs,
+                app_dir=app_dir,
+                logs_dir=logs_dir,
+                hidden_dir=hidden_dir,
+                tests_dir=here,
+                subject_allowed_executables=allowed_clis,
+                process_boundary_path=here / "process_boundary.py",
+            )
+            merged_vals, merged_prov = rmc.merge_metric_outputs(
+                oracle_vals,
+                oracle_prov,
+                collector_vals,
+                collector_prov,
+            )
+            rmc.write_metric_files_atomic(logs_dir=logs_dir, values=merged_vals, provenance=merged_prov)
+        except Exception as exc:
+            sys.stderr.write(f"run_tests.py: collector failed: {exc}\n")
+            if results_doc is not None:
+                results_doc.setdefault("outcomes", {})["collectors.run"] = "failed"
+                if isinstance(exc, rmc.CollectorIntegrityError):
+                    results_doc.setdefault("foreign", []).append(f"collector_integrity:{exc}")
+            return
+        return
+
+    if oracle_vals:
+        (logs_dir / "metric-values.json").write_text(
+            json.dumps(oracle_vals, sort_keys=True),
+            encoding="utf-8",
+        )
+        (logs_dir / "metric-provenance.json").write_text(
+            json.dumps(oracle_prov, sort_keys=True),
+            encoding="utf-8",
+        )
+
+
 def main() -> None:
     here = Path(__file__).resolve().parent
     if len(sys.argv) >= 5 and sys.argv[1] in ("--_child-suite", "--_child-suite-tier2"):
@@ -559,7 +679,44 @@ def main() -> None:
     # Even without oracle_eval.py, refuse unapproved CAP_EVAL_SEED overrides fail-closed.
     if os.environ.get("CAP_EVAL_SEED", "").strip():
         _resolve_oracle_seed()
-    _run_suite_in_process(runner, app, out, targets)
+
+    has_collectors_cfg = (here / "collectors.json").exists() or (here / "collectors.json").is_symlink()
+    if not has_collectors_cfg:
+        specs, _ = _load_declared_collectors(here)
+        if not specs:
+            _run_suite_in_process(runner, app, out, targets)
+            return
+
+    # Declarative collectors present without oracle_eval.py: run the test suite in a child
+    # process so this parent remains 100% untainted (zero /app modules in sys.modules) for
+    # IsolatedGraderSession, then execute collectors and write metric files once.
+    subprocess.run(
+        [sys.executable, "-I", str(Path(__file__).resolve()), "--_child-suite", runner, app, out, *targets],
+        check=False,
+    )
+    results_doc: dict[str, Any] | None = None
+    out_path = Path(out)
+    if out_path.is_file() and not out_path.is_symlink():
+        try:
+            loaded = json.loads(out_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("outcomes"), dict) and isinstance(loaded.get("foreign"), list):
+                results_doc = loaded
+        except (OSError, ValueError):
+            results_doc = None
+    logs_dir = Path(os.path.dirname(os.path.abspath(out)))
+    hidden_dir_raw = os.environ.get("CAP_HIDDEN") or str(here / "hidden")
+    hidden_dir = Path(hidden_dir_raw) if hidden_dir_raw else None
+    if results_doc is not None and not results_doc["foreign"]:
+        _run_and_write_metrics_once(
+            here=here,
+            app_dir=Path(app),
+            logs_dir=logs_dir,
+            hidden_dir=hidden_dir,
+            results_doc=results_doc,
+            oracle_vals={},
+            oracle_prov={},
+        )
+        out_path.write_text(json.dumps(results_doc, indent=1, sort_keys=True), encoding="utf-8")
 
 
 if __name__ == "__main__":

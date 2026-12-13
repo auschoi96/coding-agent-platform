@@ -16,6 +16,7 @@
 // 5. Writes ZERO rows to `app_actions_v1` or any other table — the repaired `gate` task appends
 //    one `harbor_gate_results` row (per arm) when it finishes.
 
+import type { Request } from 'express';
 import {
   REJUDGE_ALLOWED_JOB_NAMES,
   parseDatabricksEvalRunId,
@@ -25,6 +26,7 @@ import {
 } from '../../shared/action-types';
 import { type ApiCall, type SqlRunner } from '../install-record';
 import { errorMessage, isEvalLaunchAllowed, type AppActionsEnv, type KitEnv } from '../kit';
+import { readWatchTokenHeader, WATCH_TOKEN_REJECTED_CODE, type WatchTokenStore } from '../watch-token';
 import { ActionRefused, resolveCurrentUserObo, verifyApproverObo } from './broker';
 
 type Json = Record<string, unknown>;
@@ -274,11 +276,13 @@ export interface RejudgeHandlerDeps {
   env: KitEnv & { warehouse: string };
   actionsEnv: () => AppActionsEnv;
   spApiCall: ApiCall;
+  watchTokens?: WatchTokenStore;
 }
 
 export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
-  const { env, actionsEnv, spApiCall } = deps;
+  const { env, actionsEnv, spApiCall, watchTokens } = deps;
   const evalAppId = env.evalAppId ?? '';
+  const watchScope = `rejudge_status:${env.workspaceId || env.catalog}:${env.target}`;
 
   async function fetchVerifiedKitEvalRun(databricksRunId: number): Promise<{
     runObj: Json;
@@ -398,13 +402,43 @@ export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
   async function getRejudgeStatus(
     oboRunSql: SqlRunner,
     runIdParam: string,
-    repairIdRaw?: string | null
+    repairIdRaw?: string | null,
+    req?: Request
   ): Promise<RejudgeStatusResponse> {
     const databricksRunId = parseStatusRunIdParam(runIdParam);
-    await resolveCurrentUserObo(oboRunSql);
-    await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+    const runIdKey = String(databricksRunId);
+
+    // Check optional HMAC watch_token before running OBO SQL so long-running Jobs API polls
+    // let the Serverless SQL warehouse auto-stop. Invalid / cross-user / wrong-run / wrong-scope
+    // tokens fail closed immediately with HTTP 403; expired valid tokens re-verify live via OBO SQL.
+    let verifiedUserForMint: string | null = null;
+    const rawWatchToken = req && watchTokens ? readWatchTokenHeader(req) : null;
+    if (rawWatchToken !== null && req && watchTokens) {
+      const verdict = watchTokens.verify(req, rawWatchToken, { runId: runIdKey, scope: watchScope });
+      if (verdict.status === 'invalid') {
+        throw new ActionRefused(
+          `Watch token rejected (${verdict.reason}).`,
+          403,
+          'Reload the page to resume live status updates.',
+          WATCH_TOKEN_REJECTED_CODE
+        );
+      }
+      if (verdict.status === 'expired') {
+        verifiedUserForMint = await resolveCurrentUserObo(oboRunSql);
+        await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+      }
+    } else {
+      verifiedUserForMint = await resolveCurrentUserObo(oboRunSql);
+      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+    }
 
     const { runObj, jobName } = await fetchVerifiedKitEvalRun(databricksRunId);
+    const mintedWatchToken =
+      verifiedUserForMint !== null && req && watchTokens
+        ? watchTokens.mint(req, { runId: runIdKey, scope: watchScope, verifiedUser: verifiedUserForMint })
+        : undefined;
+    const withWatchToken = (payload: RejudgeStatusResponse): RejudgeStatusResponse =>
+      mintedWatchToken ? { ...payload, watch_token: mintedWatchToken } : payload;
     const runPageUrl = strOrNull(runObj.run_page_url);
     let requestedRepairId: number | null = null;
     if (repairIdRaw !== undefined && repairIdRaw !== null && repairIdRaw.trim() !== '') {
@@ -431,7 +465,7 @@ export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
         (h): h is Json => isObj(h) && h.type === 'REPAIR' && safePositiveIntOrNull(h.id) === requestedRepairId
       );
       if (!matching) {
-        return {
+        return withWatchToken({
           databricks_run_id: databricksRunId,
           job_name: jobName,
           life_cycle_state: 'PENDING',
@@ -442,11 +476,11 @@ export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
           succeeded: false,
           start_time: runStartTime,
           end_time: null,
-        };
+        });
       }
       const st = taskState(matching);
       const done = !isActiveLifeCycleState(st.lifeCycle);
-      return {
+      return withWatchToken({
         databricks_run_id: databricksRunId,
         job_name: jobName,
         life_cycle_state: st.lifeCycle,
@@ -457,7 +491,7 @@ export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
         succeeded: done && st.lifeCycle === 'TERMINATED' && st.result === 'SUCCESS',
         start_time: epochMsOrNull(matching.start_time) ?? runStartTime,
         end_time: epochMsOrNull(matching.end_time) ?? (done ? runEndTime : null),
-      };
+      });
     }
 
     const overall = taskState(runObj);
@@ -483,7 +517,7 @@ export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
         ? latestGateState
         : overall;
     const done = !isActiveLifeCycleState(chosen.lifeCycle);
-    return {
+    return withWatchToken({
       databricks_run_id: databricksRunId,
       job_name: jobName,
       life_cycle_state: chosen.lifeCycle,
@@ -494,7 +528,7 @@ export function createRejudgeHandler(deps: RejudgeHandlerDeps) {
       succeeded: done && chosen.lifeCycle === 'TERMINATED' && chosen.result === 'SUCCESS',
       start_time: runStartTime,
       end_time: done ? runEndTime : null,
-    };
+    });
   }
 
   return {

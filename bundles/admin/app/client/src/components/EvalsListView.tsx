@@ -1,10 +1,11 @@
+import { Fragment } from 'react';
 import { AlertTriangle, Check, Copy, Pin, Plus, Search, X } from 'lucide-react';
 import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { ConfigPopover } from '@/components/ConfigPopover';
 import { ExternalLink, StatusBadge } from '@/components/ui';
 import { formatElapsedDuration, formatWatchLifeCycleLabel, type MeasureRunWatchState } from '@/lib/measure-run-watch';
 import { cleanSuiteDisplayName } from '@/lib/measurement-r1';
-import { escapeInvisibleChars, utc, type Tone } from '@/lib/format';
+import { escapeInvisibleChars, splitBreakableIdentifierKeyed, utc, type Tone } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { formatHarnessDisplay, type ConfigVersionRow } from '../../../shared/evals-config-version';
 import {
@@ -18,6 +19,16 @@ import {
   type MeasurementListPage,
   type MeasurementVerdictStatus,
 } from '../../../shared/evals-measurements';
+
+function renderBreakableText(value: string | null | undefined) {
+  const segments = splitBreakableIdentifierKeyed(value);
+  return segments.map((seg, idx) => (
+    <Fragment key={seg.key}>
+      {seg.text}
+      {idx < segments.length - 1 ? <wbr /> : null}
+    </Fragment>
+  ));
+}
 
 export type EvalsListTab = 'all' | 'needs_you' | 'pinned';
 
@@ -278,18 +289,22 @@ export function EvalsListView({
           </div>
         </TableCell>
 
-        <TableCell className="align-top py-3 whitespace-normal break-words max-w-[300px]">
-          <div className="font-medium text-sm text-foreground whitespace-normal break-words">
-            {escapeInvisibleChars(spec.title)}
+        <TableCell className="align-top py-3 whitespace-normal">
+          <div className="min-w-0 w-full [overflow-wrap:anywhere]">
+            <div className="font-medium text-sm text-foreground whitespace-normal [overflow-wrap:anywhere]">
+              {renderBreakableText(spec.title)}
+            </div>
+            <div className="font-mono text-xs text-muted-foreground mt-0.5 [overflow-wrap:anywhere]">
+              {renderBreakableText(spec.measurementId)}
+            </div>
+            {spec.suiteRole && (
+              <div className="text-xs text-muted-foreground mt-0.5 capitalize">{spec.suiteRole} suite</div>
+            )}
           </div>
-          <div className="font-mono text-xs text-muted-foreground mt-0.5 break-all">{spec.measurementId}</div>
-          {spec.suiteRole && (
-            <div className="text-xs text-muted-foreground mt-0.5 capitalize">{spec.suiteRole} suite</div>
-          )}
         </TableCell>
 
-        <TableCell className="align-top py-3 whitespace-normal break-words">
-          <div className="space-y-1.5 text-xs">
+        <TableCell className="align-top py-3 whitespace-normal">
+          <div className="space-y-1.5 text-xs min-w-0 w-full [overflow-wrap:anywhere]">
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge
                 tone={badgeTone}
@@ -306,9 +321,12 @@ export function EvalsListView({
                 {elapsedText}
               </span>
             </div>
-            <div className="text-muted-foreground">{escapeInvisibleChars(spec.armSummary)}</div>
+            <div className="text-muted-foreground [overflow-wrap:anywhere]">{renderBreakableText(spec.armSummary)}</div>
             {watch.statusDetail && (
-              <div data-testid={`evals-watched-detail-${spec.measurementId}`} className="text-muted-foreground">
+              <div
+                data-testid={`evals-watched-detail-${spec.measurementId}`}
+                className="text-muted-foreground [overflow-wrap:anywhere]"
+              >
                 {escapeInvisibleChars(watch.statusDetail)}
               </div>
             )}
@@ -328,12 +346,14 @@ export function EvalsListView({
           </div>
         </TableCell>
 
-        <TableCell className="align-top py-3 text-xs text-foreground whitespace-nowrap">
-          {formatHarnessDisplay(spec.harness)}
+        <TableCell className="align-top py-3 text-xs text-foreground whitespace-normal">
+          <div className="min-w-0 w-full [overflow-wrap:anywhere]">{formatHarnessDisplay(spec.harness)}</div>
         </TableCell>
 
-        <TableCell className="align-top py-3 text-xs text-foreground whitespace-nowrap">
-          {cleanSuiteDisplayName(spec.suite)}
+        <TableCell className="align-top py-3 text-xs text-foreground whitespace-normal">
+          <div className="min-w-0 w-full [overflow-wrap:anywhere]">
+            {renderBreakableText(cleanSuiteDisplayName(spec.suite))}
+          </div>
         </TableCell>
 
         <TableCell
@@ -407,36 +427,40 @@ export function EvalsListView({
           </div>
         </TableCell>
 
-        <TableCell className="align-top py-3 whitespace-normal break-words max-w-[300px]">
-          <button
-            type="button"
-            data-testid={`evals-open-measurement-${item.measurementId}`}
-            onClick={() => primaryRunId && onOpenMeasurement(primaryRunId)}
-            className="text-left font-medium text-sm text-foreground hover:text-link hover:underline underline-offset-4 cursor-pointer whitespace-normal break-words"
-          >
-            {escapeInvisibleChars(formatMeasurementListTitle(item))}
-          </button>
-          <div className="font-mono text-xs text-muted-foreground mt-0.5 break-all">{item.measurementId}</div>
+        <TableCell className="align-top py-3 whitespace-normal">
+          <div className="min-w-0 w-full [overflow-wrap:anywhere]">
+            <button
+              type="button"
+              data-testid={`evals-open-measurement-${item.measurementId}`}
+              onClick={() => primaryRunId && onOpenMeasurement(primaryRunId)}
+              className="w-full text-left font-medium text-sm text-foreground hover:text-link hover:underline underline-offset-4 cursor-pointer whitespace-normal [overflow-wrap:anywhere]"
+            >
+              {renderBreakableText(formatMeasurementListTitle(item))}
+            </button>
+            <div className="font-mono text-xs text-muted-foreground mt-0.5 [overflow-wrap:anywhere]">
+              {renderBreakableText(item.measurementId)}
+            </div>
+          </div>
         </TableCell>
 
-        <TableCell className="align-top py-3 whitespace-normal break-words">
-          <div className="space-y-2 min-w-0">
+        <TableCell className="align-top py-3 whitespace-normal">
+          <div className="space-y-2 min-w-0 w-full [overflow-wrap:anywhere]">
             {item.candidateArms.length > 0 ? (
               item.candidateArms.map((arm) => {
                 const deltaText = !arm.isWithheld && !arm.isSandboxVoid ? formatPtsDeltaAndCi(arm) : null;
                 const quarantinedCount = countQuarantinedTasks(arm.cardQuarantinedTasks);
                 const incompleteAction = arm.isWithheld ? resolveIncompleteActionLine(arm) : null;
                 return (
-                  <div key={arm.runId} className="space-y-1">
-                    <div className="flex flex-wrap items-start gap-2.5">
+                  <div key={arm.runId} className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-start gap-2.5 min-w-0">
                       <StatusBadge
                         tone={verdictToneForStatus(arm.status)}
                         icon={arm.status === 'incomplete' ? 'clock' : 'default'}
                       >
                         {arm.statusLabel}
                       </StatusBadge>
-                      <div className="min-w-0 flex-1 text-xs space-y-0.5">
-                        <div className="font-medium text-foreground">
+                      <div className="min-w-0 flex-1 text-xs space-y-0.5 [overflow-wrap:anywhere]">
+                        <div className="font-medium text-foreground min-w-0 [overflow-wrap:anywhere]">
                           {configByRunId?.get(arm.runId) ? (
                             <ConfigPopover
                               config={configByRunId.get(arm.runId)!}
@@ -447,7 +471,7 @@ export function EvalsListView({
                               onFilterByConfig={onFilterByConfig}
                             />
                           ) : (
-                            escapeInvisibleChars(formatCandidateShortSetup(arm))
+                            renderBreakableText(formatCandidateShortSetup(arm))
                           )}
                         </div>
                         {arm.isSandboxVoid ? (
@@ -493,7 +517,7 @@ export function EvalsListView({
               >
                 {/* Owner fix (c): reference arm reads "current" or "Reference", NEVER "Incomplete". */}
                 <StatusBadge tone="neutral">{item.referenceArm.armLabel}</StatusBadge>
-                <span className="text-xs text-muted-foreground">
+                <span className="text-xs text-muted-foreground min-w-0 [overflow-wrap:anywhere]">
                   {configByRunId?.get(item.referenceArm.runId) ? (
                     <ConfigPopover
                       config={configByRunId.get(item.referenceArm.runId)!}
@@ -501,7 +525,7 @@ export function EvalsListView({
                       onFilterByConfig={onFilterByConfig}
                     />
                   ) : (
-                    escapeInvisibleChars(item.referenceArm.configVersionName || 'Reference baseline')
+                    renderBreakableText(item.referenceArm.configVersionName || 'Reference baseline')
                   )}
                 </span>
               </div>
@@ -509,7 +533,7 @@ export function EvalsListView({
 
             {item.candidateArms.length > 0 && refLabel && (
               <div
-                className="text-xs text-muted-foreground"
+                className="text-xs text-muted-foreground min-w-0 [overflow-wrap:anywhere]"
                 data-testid={`evals-against-baseline-${item.measurementId}`}
               >
                 against{' '}
@@ -520,19 +544,23 @@ export function EvalsListView({
                     onFilterByConfig={onFilterByConfig}
                   />
                 ) : (
-                  escapeInvisibleChars(refLabel)
+                  renderBreakableText(refLabel)
                 )}
               </div>
             )}
           </div>
         </TableCell>
 
-        <TableCell className="align-top py-3 text-xs text-foreground whitespace-nowrap">
-          {item.harnesses.length > 0 ? item.harnesses.map((h) => formatHarnessDisplay(h)).join(', ') : '—'}
+        <TableCell className="align-top py-3 text-xs text-foreground whitespace-normal">
+          <div className="min-w-0 w-full [overflow-wrap:anywhere]">
+            {item.harnesses.length > 0 ? item.harnesses.map((h) => formatHarnessDisplay(h)).join(', ') : '—'}
+          </div>
         </TableCell>
 
-        <TableCell className="align-top py-3 text-xs text-foreground whitespace-nowrap">
-          {cleanSuiteDisplayName(item.suite)}
+        <TableCell className="align-top py-3 text-xs text-foreground whitespace-normal">
+          <div className="min-w-0 w-full [overflow-wrap:anywhere]">
+            {renderBreakableText(cleanSuiteDisplayName(item.suite))}
+          </div>
         </TableCell>
 
         <TableCell
@@ -846,20 +874,26 @@ export function EvalsListView({
           </div>
         ) : (
           <div className="w-full overflow-x-auto">
-            <Table data-testid="evals-measurements-table">
+            <Table data-testid="evals-measurements-table" className="table-fixed w-full min-w-[920px]">
               <TableHeader>
                 <TableRow className="bg-muted/25 hover:bg-muted/25">
-                  <TableHead className="w-[60px] pl-3 pr-1 text-xs font-medium text-muted-foreground">
+                  <TableHead className="w-[56px] pl-3 pr-1 text-xs font-medium text-muted-foreground">
                     <span className="sr-only">Select and pin</span>
                   </TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">What we&apos;re testing</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">
+                  <TableHead className="w-[250px] 2xl:w-[300px] whitespace-normal text-xs font-medium text-muted-foreground">
+                    What we&apos;re testing
+                  </TableHead>
+                  <TableHead className="min-w-0 whitespace-normal text-xs font-medium text-muted-foreground">
                     Result, each against its own baseline
                   </TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">Harness</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">Suite</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">Started</TableHead>
-                  <TableHead className="pr-3 text-right text-xs font-medium text-muted-foreground">
+                  <TableHead className="w-[96px] whitespace-normal text-xs font-medium text-muted-foreground">
+                    Harness
+                  </TableHead>
+                  <TableHead className="w-[132px] 2xl:w-[176px] whitespace-normal text-xs font-medium text-muted-foreground">
+                    Suite
+                  </TableHead>
+                  <TableHead className="w-[70px] text-xs font-medium text-muted-foreground">Started</TableHead>
+                  <TableHead className="w-[60px] pr-3 text-right text-xs font-medium text-muted-foreground">
                     <span className="sr-only">Actions</span>
                   </TableHead>
                 </TableRow>

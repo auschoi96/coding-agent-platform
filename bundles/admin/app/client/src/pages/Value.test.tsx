@@ -2031,9 +2031,11 @@ describe('ValuePage', () => {
     );
     expect(htmlNonZero).toContain('Only suites labelled value appear on this page.');
     expect(htmlNonZero).not.toContain('Only random-sampled value suites appear');
-    // Single primary button in ValueHeadlineCard empty state: "Build a value suite" -> /evals#build-value-suite
+    // Single primary button in ValueHeadlineCard empty state: "Build a value suite" -> /evals?view=benchmarks&runbook=value-suite
     expect(htmlNonZero).toContain('Build a value suite');
-    expect(htmlNonZero).toMatch(/data-testid="value-headline-build-value-suite"[^>]*href="\/evals#build-value-suite"/);
+    expect(htmlNonZero).toMatch(
+      /data-testid="value-headline-build-value-suite"[^>]*href="\/evals\?view=benchmarks(&amp;|&)runbook=value-suite"/
+    );
     expect(htmlNonZero.match(/data-testid="value-headline-build-value-suite"/g)).toHaveLength(1);
 
     // Case 2: Both counts zero (fresh install with empty harbor_gate_results)
@@ -2107,7 +2109,7 @@ describe('ValuePage', () => {
     expect(htmlNoSeed).toContain('data-headline-state="empty"');
     expect(htmlNoSeed).toContain('Not a value suite yet: no recorded sample');
     expect(htmlNoSeed).toContain('handpicked.yaml');
-    expect(htmlNoSeed).toContain('href="/evals#build-value-suite"');
+    expect(htmlNoSeed).toContain('href="/evals?view=benchmarks&amp;runbook=value-suite"');
     expect(htmlNoSeed).not.toContain('data-testid="value-headline-row-handpicked"');
     expect(htmlNoSeed).not.toContain('random sample of your sessions (seed');
     expect(htmlNoSeed).not.toContain('Cross-time comparison against stored baseline');
@@ -3022,7 +3024,7 @@ describe('ValuePage', () => {
     expect(unseededOnlyHtml).toContain('job-unseeded-99');
     expect(unseededOnlyHtml).not.toContain('data-testid="unseeded-value-suite-build-link"');
     expect(unseededOnlyHtml).toContain('data-testid="value-headline-build-value-suite"');
-    expect(unseededOnlyHtml).toContain('href="/evals#build-value-suite"');
+    expect(unseededOnlyHtml).toContain('href="/evals?view=benchmarks&amp;runbook=value-suite"');
 
     // W2 branch check: when NO unseeded value suites exist, keep today's approved strings verbatim.
     queryState.set('value_work_types', ok([]));

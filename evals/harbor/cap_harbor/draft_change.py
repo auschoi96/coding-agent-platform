@@ -55,6 +55,7 @@ ACTIONS = (
     "edit_eval_suite",
     "draft_skill_version",
     "draft_benchmark_task",
+    "draft_environment_image",
     "rollback_part",
     "add_model_service",
     "upgrade",
@@ -3452,6 +3453,163 @@ def _run_edit_eval_suite(
         return {**drafted, "gate_weakening_warnings": gate_weakening_warnings}
 
 
+def _parse_draft_environment_image_payload(edits_json: str) -> dict[str, Any]:
+    """Validate and normalize edits_json for action='draft_environment_image'."""
+    if not isinstance(edits_json, str) or not edits_json.strip():
+        raise ValueError("edits_json is required for action='draft_environment_image'")
+    if len(edits_json.encode("utf-8")) > MAX_EDITS_BYTES:
+        raise ValueError(f"edits_json exceeds {MAX_EDITS_BYTES} byte limit for draft_environment_image")
+    try:
+        raw = json.loads(edits_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid edits_json for draft_environment_image: {exc.msg}") from None
+    if not isinstance(raw, dict):
+        raise ValueError("edits_json for draft_environment_image must be a JSON object")
+
+    mode = raw.get("mode")
+    if mode not in ("set_image", "remove_image"):
+        raise ValueError("draft_environment_image mode must be 'set_image' or 'remove_image'")
+
+    slug = raw.get("slug")
+    if not isinstance(slug, str) or not SAFE_ID_RE.fullmatch(slug):
+        raise ValueError("draft_environment_image slug must match ^[a-z0-9][a-z0-9_-]{0,63}$")
+
+    if mode == "remove_image":
+        allowed_rm = {"mode", "slug"}
+        extra = sorted(k for k in raw if k not in allowed_rm)
+        if extra:
+            raise ValueError(f"unexpected key(s) for remove_image: {', '.join(extra)}")
+        return {"mode": "remove_image", "slug": slug}
+
+    allowed_set = {
+        "mode",
+        "slug",
+        "base_image",
+        "uc_volume_wheels",
+        "apt_packages",
+        "allowed_cli_executables",
+        "artifact_registry_tag",
+        "description",
+    }
+    extra = sorted(k for k in raw if k not in allowed_set)
+    if extra:
+        raise ValueError(f"unexpected key(s) for set_image: {', '.join(extra)}")
+
+    doc: dict[str, Any] = {
+        "schema_version": "1",
+        "slug": slug,
+        "base_image": raw.get("base_image"),
+        "uc_volume_wheels": raw.get("uc_volume_wheels", []),
+        "apt_packages": raw.get("apt_packages", []),
+        "allowed_cli_executables": raw.get("allowed_cli_executables", []),
+        "artifact_registry_tag": raw.get("artifact_registry_tag"),
+    }
+    if "description" in raw and raw["description"] is not None:
+        doc["description"] = raw["description"]
+
+    _reject_forbidden_config_unicode_recursive(doc, "draft_environment_image")
+    return {"mode": "set_image", "slug": slug, "doc": doc}
+
+
+def _yaml_quote_plain(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _render_image_pin_plain_yaml(doc: dict[str, Any]) -> str:
+    lines: list[str] = [
+        f'schema_version: {_yaml_quote_plain("1")}',
+        f'slug: {_yaml_quote_plain(str(doc["slug"]))}',
+        f'base_image: {_yaml_quote_plain(str(doc["base_image"]))}',
+    ]
+    wheels = doc.get("uc_volume_wheels") or []
+    if wheels:
+        lines.append("uc_volume_wheels:")
+        for w in wheels:
+            lines.append(f'  - path: {_yaml_quote_plain(str(w["path"]))}')
+            lines.append(f'    sha256: {_yaml_quote_plain(str(w["sha256"]))}')
+    else:
+        lines.append("uc_volume_wheels: []")
+
+    apt = doc.get("apt_packages") or []
+    if apt:
+        lines.append("apt_packages:")
+        for pkg in apt:
+            lines.append(f"  - {_yaml_quote_plain(str(pkg))}")
+    else:
+        lines.append("apt_packages: []")
+
+    clis = doc.get("allowed_cli_executables") or []
+    if clis:
+        lines.append("allowed_cli_executables:")
+        for exe in clis:
+            lines.append(f"  - {_yaml_quote_plain(str(exe))}")
+    else:
+        lines.append("allowed_cli_executables: []")
+
+    lines.append(f'artifact_registry_tag: {_yaml_quote_plain(str(doc["artifact_registry_tag"]))}')
+    if "description" in doc and doc["description"] is not None:
+        lines.append(f'description: {_yaml_quote_plain(str(doc["description"]))}')
+    return "\n".join(lines) + "\n"
+
+
+def _run_draft_environment_image(
+    *,
+    installed: Path,
+    release: Path,
+    out: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    installed_digest: str,
+    note: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    _ensure_harbor_path()
+    import yaml
+    from cap_harbor import plain_yaml
+
+    changes_mod = _load_verified_changes_module(release)
+    slug = payload["slug"]
+    with tempfile.TemporaryDirectory(prefix="cap-draft-image-") as tmp:
+        edited = Path(tmp) / "edited"
+        _copy_no_symlinks(installed, edited)
+        images_dir = edited / "evals" / "harbor" / "envs" / env / "images"
+        target = _check_contained(edited, images_dir / f"{slug}.yaml", "image_pin_path")
+
+        if payload["mode"] == "remove_image":
+            if not target.is_file():
+                raise ValueError(f"environment image pin {slug!r} does not exist in installed inputs")
+            target.unlink()
+        else:
+            doc = payload["doc"]
+            errs = changes_mod.check_image_pin(doc, expected_slug=slug)
+            if errs:
+                raise ValueError("invalid environment image pin: " + "; ".join(errs))
+            rendered = _render_image_pin_plain_yaml(doc)
+            py_errs = plain_yaml.problems(rendered)
+            if py_errs:
+                raise ValueError("rendered image pin YAML isn't plain: " + "; ".join(py_errs))
+            # Round-trip check through PyYAML
+            parsed = yaml.safe_load(rendered)
+            rt_errs = changes_mod.check_image_pin(parsed, expected_slug=slug)
+            if rt_errs:
+                raise ValueError("round-trip image pin validation failed: " + "; ".join(rt_errs))
+            images_dir.mkdir(parents=True, exist_ok=True)
+            target.write_text(rendered, encoding="utf-8")
+
+        return _invoke_changes_draft(
+            release=release,
+            installed=installed,
+            edited=edited,
+            out=out,
+            env=env,
+            change_id=change_id,
+            base_release=base_release,
+            installed_digest=installed_digest or None,
+            note=note,
+        )
+
+
 def _validate_skill_extra_rel_path(rel_path: str, where: str) -> str:
     """Validate a relative companion file path under `skills/<name>/v<N>/<name>/` (no traversal, symlinks, or SKILL.md)."""
     if _type_tag(rel_path) != "str" or not rel_path:
@@ -6353,6 +6511,9 @@ def _draft_change_impl(
         parsed_task_payload = _parse_draft_benchmark_task_payload(edits_json)
         if parsed_task_payload["mode"] == "import_task" and staging_volume is None and sessions_volume is None:
             raise ValueError("staging_volume (or sessions_volume) is required for action='draft_benchmark_task' mode='import_task'")
+    elif action == "draft_environment_image":
+        clean_by = _sanitize_audit_text(by, "by")
+        parsed_image_payload = _parse_draft_environment_image_payload(edits_json)
     elif action == "upgrade":
         clean_by = _sanitize_audit_text(by, "by")
     else:  # rollback_part
@@ -6585,6 +6746,18 @@ def _draft_change_impl(
                 sessions_volume=sessions_volume,
                 staging_volume=staging_volume,
                 code_dir=code_dir,
+            )
+        elif action == "draft_environment_image":
+            summary = _run_draft_environment_image(
+                installed=installed_dir,
+                release=release_dir,
+                out=out_dir,
+                env=env,
+                change_id=change_id,
+                base_release=base_release,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
+                payload=parsed_image_payload,
             )
         elif action == "upgrade":
             summary = _run_upgrade(

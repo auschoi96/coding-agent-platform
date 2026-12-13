@@ -27,7 +27,11 @@
    "-o",
    "<run>",
    "--ek",
-   "claude_settings_dirs=<run>/trial-settings"
+   "claude_settings_dirs=<run>/trial-settings",
+   "--ek",
+   "trial_run_id=<run-id>",
+   "--ek",
+   "trial_arm=current"
   ],
   "cwd": "<repo>/evals/harbor",
   "env": {
@@ -80,7 +84,11 @@
    "--ek",
    "mcp_servers=[{\"name\": \"c-tools-sql\", \"url\": \"https://ws.example/ai-gateway/mcp-services/c.tools.sql\"}]",
    "--ek",
-   "claude_settings_dirs=<run>/trial-settings"
+   "claude_settings_dirs=<run>/trial-settings",
+   "--ek",
+   "trial_run_id=<run-id>",
+   "--ek",
+   "trial_arm=current"
   ],
   "cwd": "<repo>/evals/harbor",
   "env": {
@@ -137,7 +145,11 @@
    "--ek",
    "image_schema=c.cap_images",
    "--ek",
-   "claude_settings_dirs=<run>/trial-settings:<run>/policy-tier"
+   "claude_settings_dirs=<run>/trial-settings:<run>/policy-tier",
+   "--ek",
+   "trial_run_id=<run-id>",
+   "--ek",
+   "trial_arm=current"
   ],
   "cwd": "<repo>/evals/harbor",
   "env": {

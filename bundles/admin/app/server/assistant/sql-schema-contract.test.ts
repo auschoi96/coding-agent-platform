@@ -774,6 +774,8 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
     apiCall,
     spApiCall,
     runSql,
+    readVolumeFileBytesObo: () => Promise.resolve(new Uint8Array(Buffer.from('# Sample README\n', 'utf8'))),
+    readDenylistObo: () => Promise.resolve([]),
     proposeDraft,
   };
 }
@@ -794,6 +796,32 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
     list_sessions_summary: { windowDays: 7, limit: 10 },
     list_mcp_services: { parent: 'schemas/system.ai' },
     read_staged_skill: { stagingId: 'stg-0123456789abcdef01234567' },
+    get_study_template: { templateId: 'metric_template_v1' },
+    read_workspace_file_obo: { path: '/Workspace/Users/admin/kit/README.md', mode: 'list' },
+    inspect_volume_artifact_obo: {
+      volumePath: `/Volumes/${TEST_CATALOG}/cap_evals/upload_inbox/sample.md`,
+      mode: 'inspect',
+    },
+    read_uploaded_session_summary: { limit: 5 },
+    get_study_state: { studyId: 'contract-study-1' },
+    propose_study_step: {
+      studyId: 'contract-study-1',
+      step: 3,
+      payloadJson: JSON.stringify({
+        claims: [
+          {
+            claim_id: 'C1',
+            claim_text: 'Guided bundle skill improves pass@1 on independent schema tasks.',
+            estimand: 'fixed_suite',
+            pre_registered_claim: 'better',
+            ground_truth_source: 'external_cli_grader',
+            ground_truth_ref: 'External validator CLI v1.0',
+            falsifier_rule: 'ci_low <= 0 vs current',
+            sequence_order: 1,
+          },
+        ],
+      }),
+    },
     propose_draft_adopt: {
       changeId: 'chg-adopt-1',
       primaryExampleId: 'ex_1',
@@ -930,6 +958,17 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
       },
       note: 'Schema contract check',
     },
+    propose_draft_environment_image: {
+      changeId: 'chg-img-1',
+      mode: 'set_image',
+      slug: 'python-data',
+      baseImage: `ubuntu:24.04@sha256:${'a'.repeat(64)}`,
+      ucVolumeWheels: [],
+      aptPackages: ['git'],
+      allowedCliExecutables: ['custom-cli'],
+      artifactRegistryTag: 'registry.example.invalid/cap/sandbox:python-data-v1',
+      note: 'Schema contract check',
+    },
     propose_draft_skill_version: {
       changeId: 'chg-skill-1',
       stagingId: 'stg-0123456789abcdef01234567',
@@ -941,6 +980,15 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
     propose_draft_set_skills: {
       changeId: 'chg-skills-list-1',
       names: [`${TEST_CATALOG}.cap_skills_stable.contract-skill-v1`],
+      note: 'Schema contract check',
+    },
+    propose_stage_byo_study_config: {
+      studyId: 'study-contract-1',
+      bundleSlug: 'factory-v1',
+      files: [
+        { relPath: 'config/driver.py', content: 'print("contract")\n' },
+        { relPath: 'requirements.lock', content: `custom-sdk==1.0.0 --hash=sha256:${'a'.repeat(64)}\n` },
+      ],
       note: 'Schema contract check',
     },
   };
@@ -959,6 +1007,55 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
 
 describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bundles, and bootstrap.py)', () => {
   const tfSchemas = loadTerraformSchemas();
+  // Pending Phase 0 (P0-1, eval_results.tf owned by co-owner): register plan-v2 study table/view schemas
+  // only when not yet present in eval_results.tf so contract tests automatically validate against real TF once P0-1 lands.
+  const studyCols = new Set([
+    'study_id',
+    'revision_num',
+    'status',
+    'current_step',
+    'owner_user',
+    'assistant_session_id',
+    'subject_json',
+    'purpose_brief_json',
+    'value_card_json',
+    'value_card_digest',
+    'card_locked_at',
+    'card_locked_by',
+    'metrics_json',
+    'claims_matrix_json',
+    'environment_json',
+    'arms_plan_json',
+    'study_lock_digest',
+    'study_locked_at',
+    'study_locked_by',
+    'created_at',
+  ]);
+  if (!tfSchemas.has('cap_evals.study_specs_v1')) tfSchemas.set('cap_evals.study_specs_v1', studyCols);
+  if (!tfSchemas.has('cap_evals.study_specs_locked_v1')) tfSchemas.set('cap_evals.study_specs_locked_v1', studyCols);
+  if (!tfSchemas.has('cap_evals.study_calibration_v1')) {
+    tfSchemas.set(
+      'cap_evals.study_calibration_v1',
+      new Set([
+        'calibration_id',
+        'study_id',
+        'value_card_digest',
+        'study_lock_digest',
+        'suite_digest',
+        'known_answer_job_run_id',
+        'known_answer_fp_upper_bound',
+        'known_answer_reference_pass',
+        'known_answer_nop_pass',
+        'gate_cal_run_id',
+        'aa_verdict',
+        'known_bad_verdict',
+        'known_good_verdict',
+        'overall_trust_status',
+        'recorded_at',
+        'recorded_by',
+      ])
+    );
+  }
   const declaredVolumes = loadDeclaredVolumes();
 
   it('parses real Terraform managed table and view schemas directly from infra/terraform/workspace/', () => {

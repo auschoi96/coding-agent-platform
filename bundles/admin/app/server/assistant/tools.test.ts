@@ -367,7 +367,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     const prefixedNames = tools.map((t) => `mcp__${ASSISTANT_SERVER_NAME}__${t.name}`);
 
     expect(prefixedNames).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);
-    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(17);
+    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(22);
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__check_viewer_readiness');
@@ -375,7 +375,12 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__read_eval_prices');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__list_eval_suites');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__read_staged_skill');
-    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(20);
+    expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_study_template');
+    expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__read_workspace_file_obo');
+    expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__inspect_volume_artifact_obo');
+    expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__read_uploaded_session_summary');
+    expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_study_state');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(21);
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__check_viewer_readiness');
@@ -388,6 +393,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_offer_system_ai_model');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_edit_prices');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_edit_eval_suite');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_environment_image');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_skill_version');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_set_skills');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_add_model_service');
@@ -424,7 +430,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
   });
 
   it('enforces bounded read-only subagent definitions without model overrides (V-7 static half)', () => {
-    expect(Object.keys(ASSISTANT_SUBAGENTS).sort()).toEqual(['change-reviewer', 'eval-analyst']);
+    expect(Object.keys(ASSISTANT_SUBAGENTS).sort()).toEqual(['change-reviewer', 'eval-analyst', 'study-researcher']);
 
     const readSet = new Set<string>(ASSISTANT_READ_TOOL_NAMES);
     const draftSet = new Set<string>(ASSISTANT_DRAFT_TOOL_NAMES);
@@ -432,7 +438,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
 
     for (const [name, agent] of Object.entries(ASSISTANT_SUBAGENTS)) {
       expect(agent.model, `${name} must NOT set model (must inherit parent model)`).toBeUndefined();
-      expect(agent.maxTurns).toBe(4);
+      expect(agent.maxTurns).toBe(name === 'study-researcher' ? 6 : 4);
       expect(Array.isArray(agent.tools)).toBe(true);
       const agentTools = agent.tools ?? [];
       expect(agentTools.length).toBeGreaterThan(0);

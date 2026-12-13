@@ -1,0 +1,1588 @@
+// Value Study Studio append-only OBO SQL store & server validators (Phase 1, P1-1).
+//
+// Pending Phase 0 (`infra/terraform/workspace/eval_results.tf` + `bundles/core/resources/volumes.yml`):
+// - Reads & appends strictly to `<catalog>.cap_evals.study_specs_v1` (zero UPDATE/DELETE, zero updated_at).
+// - Non-approver `eval_readers` read strictly from `<catalog>.cap_evals.study_specs_locked_v1`
+//   (explicit 20-column view, `WHERE status != 'draft'`, hiding all drafts).
+// - Reads calibration receipts from `<catalog>.cap_evals.study_calibration_v1`.
+// - Reads runtime G6 customer-name denylist strictly OBO from
+//   `/Volumes/<catalog>/cap_evals/study_config/scrub_denylist.txt` (zero kit.yaml denylist).
+// - Zero `cap-admin` SP SQL warehouse access: every query runs inside `asUser(req, ...)`.
+
+import { createHash } from 'node:crypto';
+import { getExecutionContext } from '@databricks/appkit';
+import type { Application, Request, Response } from 'express';
+import type { SkillOverlayFilePreview } from '../shared/assistant-types';
+import {
+  BYO_BUNDLE_SLUG_RE,
+  BYO_CLAUDE_DROPIN_NAME_RE,
+  BYO_COMBINED_SLUG_RE,
+  BYO_RESERVED_CLAUDE_DROPIN_NAMES,
+  BYO_SUBAGENT_FILENAME_RE,
+  canonicalJsonStringify,
+  findProductivityClaimViolations,
+  isBannedG3Executable,
+  MAX_STUDY_DENYLIST_BYTES,
+  parseDenylistText,
+  scanFileContentLineByLineForSensitiveTerms,
+  scanTextForSensitiveTerms,
+  STUDY_CALIBRATION_TABLE,
+  STUDY_CONFIG_VOLUME_SUBPATH,
+  STUDY_ID_RE,
+  STUDY_SPECS_EXPLICIT_COLUMNS,
+  STUDY_SPECS_LOCKED_VIEW,
+  STUDY_SPECS_TABLE,
+  STUDY_STATUSES,
+  STUDY_SUBJECT_KINDS,
+  STUDY_TASK_ORIGINS,
+  STUDY_TASK_SLUG_RE,
+  validateByoDriverArgvJson,
+  validateByoEnvAllowlist,
+  validateByoGovernedOverlayPath,
+  validateByoRequirementsLock,
+  validateByoRuntimeIntake,
+  validateByoRuntimePin,
+  validateStudyCardInput,
+  type StudyArmsPlan,
+  type StudyByoConfigStageResult,
+  type StudyByoExecutionBrief,
+  type StudyByoStagedFileInput,
+  type StudyCalibrationReceipt,
+  type StudyClaimsMatrix,
+  type StudyEnvironmentSpec,
+  type StudyPurposeBrief,
+  type StudySpecRevision,
+  type StudyStatus,
+  type StudySubjectInput,
+  type StudySubjectKind,
+  type StudyValueCard,
+} from '../shared/study-types';
+import { MAX_EVAL_ATTEMPTS, MAX_EVAL_CANDIDATE_ARMS, MAX_EVAL_CONCURRENT } from '../shared/action-types';
+import { ActionRefused, resolveCurrentUserObo, verifyApproverObo } from './actions/broker';
+import { checkCsrfAndJson } from './actions/routes';
+import { putVolumeFileAsUser } from './benchmarks';
+import {
+  classifyDatabricksError,
+  databricksRequest,
+  nextActionForPermission,
+  PLAIN_CATALOG_RE,
+  runSqlStatement,
+  type AsUser,
+  type SqlRunner,
+} from './install-record';
+import { errorMessage, type KitEnv } from './kit';
+import { validateMetricTemplates, type MetricTemplateSpec } from './metric-template';
+import {
+  VolumeReadError,
+  classifyVolumeReadFailure,
+  readVolumeStreamBounded,
+  type ReadVolumeStreamOptions,
+} from './volume-stream';
+
+export class StudyRefused extends Error {
+  readonly status: number;
+  readonly nextAction: string;
+
+  constructor(message: string, status = 400, nextAction = 'Review the study fields and retry.') {
+    super(message);
+    this.name = 'StudyRefused';
+    this.status = status;
+    this.nextAction = nextAction;
+  }
+}
+
+export type ReadDenylistObo = (req: Request, volumePath: string) => Promise<string[]>;
+
+export interface StudyRoutesDeps {
+  oboRunSql?: SqlRunner;
+  readDenylistObo?: ReadDenylistObo;
+  putVolumeFile?: typeof putVolumeFileAsUser;
+  getAuthenticate?: () => (headers: Headers) => Promise<void> | void;
+  nowIso?: () => string;
+}
+
+const VALID_STATUS_SET = new Set<string>(STUDY_STATUSES);
+const VALID_SUBJECT_KIND_SET = new Set<string>(STUDY_SUBJECT_KINDS);
+const VALID_ORIGIN_SET = new Set<string>(STUDY_TASK_ORIGINS);
+const ALLOWED_JOB_KEY_SET = new Set<string>(['cap_harbor_regression', 'cap_harbor_codex']);
+const SAFE_CLI_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const SAFE_ARM_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/**
+ * Stage 1 Lock Digest (Step 3): deterministic SHA-256 over canonical `value_card_json`.
+ */
+export function computeValueCardDigest(card: StudyValueCard): string {
+  return createHash('sha256').update(canonicalJsonStringify(card), 'utf8').digest('hex');
+}
+
+/**
+ * Stage 2 Lock Digest (Step 7): deterministic SHA-256 over canonical
+ * `{ value_card_digest, metrics_json, claims_matrix_json, environment_json, arms_plan_json }`.
+ */
+export function computeStudyLockDigest(input: {
+  value_card_digest: string;
+  metrics: MetricTemplateSpec[];
+  claims_matrix: StudyClaimsMatrix;
+  environment: StudyEnvironmentSpec;
+  arms_plan: StudyArmsPlan;
+}): string {
+  const payload = {
+    value_card_digest: input.value_card_digest,
+    metrics_json: canonicalJsonStringify(input.metrics),
+    claims_matrix_json: canonicalJsonStringify(input.claims_matrix),
+    environment_json: canonicalJsonStringify(input.environment),
+    arms_plan_json: canonicalJsonStringify(input.arms_plan),
+  };
+  return createHash('sha256').update(canonicalJsonStringify(payload), 'utf8').digest('hex');
+}
+
+export function validateStudyId(raw: unknown): string {
+  const id = typeof raw === 'string' ? raw.trim() : '';
+  if (!id || !STUDY_ID_RE.test(id)) {
+    throw new StudyRefused(
+      `Invalid study_id ${JSON.stringify(raw)}; must match ${STUDY_ID_RE.source}.`,
+      400,
+      'Choose a lowercase slug (letters, digits, hyphens, underscores).'
+    );
+  }
+  return id;
+}
+
+export function validateStudySubject(raw: unknown): StudySubjectInput {
+  if (!isPlainObject(raw)) {
+    throw new StudyRefused('subject must be a JSON object.', 400);
+  }
+  const exampleIdsRaw = raw.example_ids;
+  if (
+    !Array.isArray(exampleIdsRaw) ||
+    !exampleIdsRaw.every((v): v is string => typeof v === 'string' && v.trim().length > 0)
+  ) {
+    throw new StudyRefused('subject.example_ids must be an array of non-empty session example IDs.', 400);
+  }
+  const exampleIds: string[] = Array.from(new Set(exampleIdsRaw.map((v) => v.trim())));
+  let subjectKind: StudySubjectKind | undefined;
+  if (raw.subject_kind !== undefined) {
+    if (typeof raw.subject_kind !== 'string' || !VALID_SUBJECT_KIND_SET.has(raw.subject_kind)) {
+      throw new StudyRefused(`Invalid subject.subject_kind ${JSON.stringify(raw.subject_kind)}.`, 400);
+    }
+    subjectKind = raw.subject_kind as StudySubjectKind;
+  }
+  let subjectRef: string | null | undefined;
+  if (raw.subject_ref !== undefined) {
+    if (raw.subject_ref === null) subjectRef = null;
+    else if (typeof raw.subject_ref === 'string') subjectRef = raw.subject_ref.trim();
+    else throw new StudyRefused('subject.subject_ref must be a string or null.', 400);
+  }
+  let byoRuntime: StudySubjectInput['byo_runtime'];
+  if (raw.byo_runtime !== undefined && raw.byo_runtime !== null) {
+    const checked = validateByoRuntimeIntake(raw.byo_runtime);
+    if (!checked.ok) {
+      throw new StudyRefused(
+        `Invalid BYO runtime intake: ${checked.errors.join(' ')}`,
+        400,
+        'Pin exact SDK versions with SHA-256, use a /opt/ or /usr/local/bin/ driver argv (no shell), and avoid secret env vars.'
+      );
+    }
+    byoRuntime = checked.value;
+  } else if (subjectKind === 'byo_agent_runtime') {
+    throw new StudyRefused(
+      "subject_kind='byo_agent_runtime' requires subject.byo_runtime intake details (runtime_kind, agent_dir_ref, driver_argv_json, and pinned SDK when using python_sdk).",
+      400
+    );
+  }
+  return {
+    example_ids: exampleIds,
+    ...(subjectKind !== undefined ? { subject_kind: subjectKind } : {}),
+    ...(subjectRef !== undefined ? { subject_ref: subjectRef } : {}),
+    ...(typeof raw.redaction_checked === 'boolean' ? { redaction_checked: raw.redaction_checked } : {}),
+    ...(byoRuntime !== undefined ? { byo_runtime: byoRuntime } : {}),
+  };
+}
+
+export function validatePurposeBrief(raw: unknown): StudyPurposeBrief {
+  if (!isPlainObject(raw)) {
+    throw new StudyRefused('purpose_brief must be a JSON object.', 400);
+  }
+  const summary = typeof raw.summary === 'string' ? raw.summary.trim() : '';
+  if (!summary) {
+    throw new StudyRefused('purpose_brief.summary is required.', 400);
+  }
+  const citations = Array.isArray(raw.citations)
+    ? raw.citations
+        .filter((c): c is Record<string, unknown> => isPlainObject(c))
+        .map((c) => ({
+          source: typeof c.source === 'string' ? c.source.trim() : '',
+          ref: typeof c.ref === 'string' ? c.ref.trim() : '',
+          ...(typeof c.note === 'string' && c.note.trim() ? { note: c.note.trim() } : {}),
+        }))
+        .filter((c) => c.source && c.ref)
+    : [];
+  const pillars = Array.isArray(raw.pillars)
+    ? raw.pillars
+        .filter((p): p is Record<string, unknown> => isPlainObject(p))
+        .map((p) => ({
+          id: typeof p.id === 'string' ? p.id.trim() : '',
+          title: typeof p.title === 'string' ? p.title.trim() : '',
+          description: typeof p.description === 'string' ? p.description.trim() : '',
+          ...(typeof p.citation === 'string' && p.citation.trim() ? { citation: p.citation.trim() } : {}),
+        }))
+        .filter((p) => p.id && p.title && p.description)
+    : [];
+  const outOfScope = Array.isArray(raw.out_of_scope)
+    ? raw.out_of_scope.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map((v) => v.trim())
+    : [];
+  const discoveredGraders = Array.isArray(raw.discovered_graders)
+    ? raw.discovered_graders
+        .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        .map((v) => v.trim())
+    : undefined;
+
+  let byoExecutionBrief: StudyByoExecutionBrief | undefined;
+  if (raw.byo_execution_brief !== undefined && raw.byo_execution_brief !== null) {
+    if (!isPlainObject(raw.byo_execution_brief)) {
+      throw new StudyRefused('purpose_brief.byo_execution_brief must be an object.', 400);
+    }
+    const inv =
+      typeof raw.byo_execution_brief.invocation_summary === 'string'
+        ? raw.byo_execution_brief.invocation_summary.trim()
+        : '';
+    if (!inv) {
+      throw new StudyRefused('purpose_brief.byo_execution_brief.invocation_summary is required.', 400);
+    }
+    if (raw.byo_execution_brief.gateway_auth_mode !== 'sandbox_token_command') {
+      throw new StudyRefused(
+        "purpose_brief.byo_execution_brief.gateway_auth_mode must be 'sandbox_token_command' (never static tokens).",
+        400
+      );
+    }
+    if (raw.byo_execution_brief.trajectory_source !== '/logs/agent/events.jsonl') {
+      throw new StudyRefused(
+        "purpose_brief.byo_execution_brief.trajectory_source must be '/logs/agent/events.jsonl'.",
+        400
+      );
+    }
+    if (raw.byo_execution_brief.usage_source !== '/logs/agent/usage.json') {
+      throw new StudyRefused("purpose_brief.byo_execution_brief.usage_source must be '/logs/agent/usage.json'.", 400);
+    }
+    const volRoot =
+      typeof raw.byo_execution_brief.governed_config_volume_root === 'string'
+        ? raw.byo_execution_brief.governed_config_volume_root.trim()
+        : '';
+    const volErr = validateByoGovernedOverlayPath(
+      volRoot,
+      'purpose_brief.byo_execution_brief.governed_config_volume_root'
+    );
+    if (volErr) throw new StudyRefused(volErr, 400);
+    byoExecutionBrief = {
+      invocation_summary: inv,
+      gateway_auth_mode: 'sandbox_token_command',
+      trajectory_source: '/logs/agent/events.jsonl',
+      usage_source: '/logs/agent/usage.json',
+      governed_config_volume_root: volRoot,
+    };
+  }
+
+  return {
+    summary,
+    citations,
+    pillars,
+    out_of_scope: outOfScope,
+    ...(discoveredGraders ? { discovered_graders: discoveredGraders } : {}),
+    ...(byoExecutionBrief ? { byo_execution_brief: byoExecutionBrief } : {}),
+  };
+}
+
+export function validateClaimsMatrix(raw: unknown, requiredClaimIds?: ReadonlySet<string>): StudyClaimsMatrix {
+  if (!isPlainObject(raw) || !Array.isArray(raw.rows) || raw.rows.length === 0) {
+    throw new StudyRefused('claims_matrix.rows must include at least one task row.', 400);
+  }
+  const rows: StudyClaimsMatrix['rows'] = [];
+  const coveredClaims = new Set<string>();
+  const seenSlugs = new Set<string>();
+
+  for (let i = 0; i < raw.rows.length; i += 1) {
+    const item: unknown = raw.rows[i];
+    if (!isPlainObject(item)) {
+      throw new StudyRefused(`claims_matrix.rows[${i}] must be an object.`, 400);
+    }
+    const claimId = typeof item.claim_id === 'string' ? item.claim_id.trim() : '';
+    const taskSlug = typeof item.task_slug === 'string' ? item.task_slug.trim() : '';
+    const origin = typeof item.origin === 'string' ? item.origin.trim() : '';
+    const workType = typeof item.work_type === 'string' ? item.work_type.trim() : '';
+    const promptGoal = typeof item.prompt_goal === 'string' ? item.prompt_goal.trim() : '';
+    const gatingRule = typeof item.gating_reward_rule === 'string' ? item.gating_reward_rule.trim() : '';
+    const claimsCovered = Array.isArray(item.claims_covered)
+      ? item.claims_covered
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          .map((v) => v.trim())
+      : [];
+    const reportOnly = Array.isArray(item.report_only_metrics)
+      ? item.report_only_metrics
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          .map((v) => v.trim())
+      : [];
+
+    if (!claimId) throw new StudyRefused(`claims_matrix.rows[${i}].claim_id is required.`, 400);
+    if (!taskSlug || !STUDY_TASK_SLUG_RE.test(taskSlug)) {
+      throw new StudyRefused(`claims_matrix.rows[${i}].task_slug must match ${STUDY_TASK_SLUG_RE.source}.`, 400);
+    }
+    if (seenSlugs.has(taskSlug)) {
+      throw new StudyRefused(`Duplicate task_slug '${taskSlug}' in claims_matrix.`, 400);
+    }
+    seenSlugs.add(taskSlug);
+    if (!VALID_ORIGIN_SET.has(origin)) {
+      throw new StudyRefused(`claims_matrix.rows[${i}].origin must be from_session, from_pr, or uploaded.`, 400);
+    }
+    if (!workType) throw new StudyRefused(`claims_matrix.rows[${i}].work_type is required.`, 400);
+    if (claimsCovered.length === 0) {
+      throw new StudyRefused(`claims_matrix.rows[${i}].claims_covered must reference at least one claim.`, 400);
+    }
+    if (!promptGoal) throw new StudyRefused(`claims_matrix.rows[${i}].prompt_goal is required.`, 400);
+    if (!gatingRule) throw new StudyRefused(`claims_matrix.rows[${i}].gating_reward_rule is required.`, 400);
+
+    for (const cid of claimsCovered) coveredClaims.add(cid);
+    rows.push({
+      claim_id: claimId,
+      task_slug: taskSlug,
+      origin: origin as StudyClaimsMatrix['rows'][number]['origin'],
+      work_type: workType,
+      claims_covered: claimsCovered,
+      prompt_goal: promptGoal,
+      gating_reward_rule: gatingRule,
+      report_only_metrics: reportOnly,
+      ...(isPlainObject(item.proof_status)
+        ? {
+            proof_status: {
+              good: Boolean(item.proof_status.good),
+              weak: Boolean(item.proof_status.weak),
+              nop: Boolean(item.proof_status.nop),
+              integrity: Boolean(item.proof_status.integrity),
+              ...(typeof item.proof_status.proof_id === 'string' ? { proof_id: item.proof_status.proof_id } : {}),
+            },
+          }
+        : {}),
+    });
+  }
+
+  if (requiredClaimIds && requiredClaimIds.size > 0) {
+    const uncovered = Array.from(requiredClaimIds).filter((cid) => !coveredClaims.has(cid));
+    if (uncovered.length > 0) {
+      throw new StudyRefused(
+        `Claims-to-Tasks Matrix leaves locked claim(s) uncovered: ${uncovered.join(', ')}.`,
+        400,
+        'Map at least one task to every locked Value Card claim before sealing Step 7.'
+      );
+    }
+  }
+
+  const suiteName = typeof raw.suite_name === 'string' && raw.suite_name.trim() ? raw.suite_name.trim() : null;
+  return { ...(suiteName ? { suite_name: suiteName } : {}), rows };
+}
+
+export function validateEnvironmentSpec(raw: unknown): StudyEnvironmentSpec {
+  if (!isPlainObject(raw)) {
+    throw new StudyRefused('environment must be a JSON object.', 400);
+  }
+  const mode = raw.mode === 'custom_image' ? 'custom_image' : raw.mode === 'default_ubuntu' ? 'default_ubuntu' : null;
+  if (!mode) {
+    throw new StudyRefused("environment.mode must be 'default_ubuntu' or 'custom_image'.", 400);
+  }
+  const allowedCli: string[] = [];
+  if (raw.allowed_cli_executables !== undefined) {
+    if (!Array.isArray(raw.allowed_cli_executables)) {
+      throw new StudyRefused('environment.allowed_cli_executables must be an array of executable basenames.', 400);
+    }
+    for (const bin of raw.allowed_cli_executables) {
+      if (typeof bin !== 'string' || !SAFE_CLI_NAME_RE.test(bin.trim())) {
+        throw new StudyRefused(`Invalid environment.allowed_cli_executables entry ${JSON.stringify(bin)}.`, 400);
+      }
+      if (isBannedG3Executable(bin.trim())) {
+        throw new StudyRefused(
+          `environment.allowed_cli_executables cannot allow banned shell/exec-wrapper/interpreter alias ${JSON.stringify(bin)} (G3).`,
+          400
+        );
+      }
+      allowedCli.push(bin.trim());
+    }
+  }
+  if (mode === 'custom_image') {
+    const slug = typeof raw.image_slug === 'string' ? raw.image_slug.trim() : '';
+    if (!slug || !STUDY_ID_RE.test(slug)) {
+      throw new StudyRefused('custom_image environment requires a valid image_slug.', 400);
+    }
+  }
+  const baseImage = typeof raw.base_image === 'string' ? raw.base_image.trim() : undefined;
+  let byoRuntimePin: StudyEnvironmentSpec['byo_runtime_pin'];
+  if (raw.byo_runtime_pin !== undefined && raw.byo_runtime_pin !== null) {
+    const pinCheck = validateByoRuntimePin(raw.byo_runtime_pin, mode, baseImage ?? null);
+    if (!pinCheck.ok) {
+      throw new StudyRefused(
+        `Invalid Step 6 BYO runtime pin: ${pinCheck.errors.join(' ')}`,
+        400,
+        'Pin exact SDK versions with 64-hex SHA-256 digests in custom_image wheels or hash-pinned requirements.lock.'
+      );
+    }
+    byoRuntimePin = pinCheck.value;
+  }
+  return {
+    mode,
+    ...(baseImage ? { base_image: baseImage } : {}),
+    ...(typeof raw.image_slug === 'string' ? { image_slug: raw.image_slug.trim() } : {}),
+    ...(typeof raw.change_id === 'string' ? { change_id: raw.change_id.trim() } : {}),
+    ...(typeof raw.artifact_registry_uri === 'string'
+      ? { artifact_registry_uri: raw.artifact_registry_uri.trim() }
+      : {}),
+    allowed_cli_executables: allowedCli,
+    ...(byoRuntimePin !== undefined ? { byo_runtime_pin: byoRuntimePin } : {}),
+  };
+}
+
+export function validateArmsPlan(raw: unknown): StudyArmsPlan {
+  if (!isPlainObject(raw)) {
+    throw new StudyRefused('arms_plan must be a JSON object.', 400);
+  }
+  if ('allow_apt_venv' in raw || 'command_allow_apt_venv' in raw) {
+    throw new StudyRefused('allow_apt_venv / command_allow_apt_venv is refused on gated study arms plans.', 400);
+  }
+  const jobKey = typeof raw.job_key === 'string' ? raw.job_key.trim() : '';
+  if (!ALLOWED_JOB_KEY_SET.has(jobKey)) {
+    throw new StudyRefused("arms_plan.job_key must be 'cap_harbor_regression' or 'cap_harbor_codex'.", 400);
+  }
+  const baseAgent: 'claude-code' | 'codex' = jobKey === 'cap_harbor_codex' ? 'codex' : 'claude-code';
+  const attempts = typeof raw.attempts === 'number' && Number.isInteger(raw.attempts) ? raw.attempts : 0;
+  if (attempts < 1 || attempts > MAX_EVAL_ATTEMPTS) {
+    throw new StudyRefused(`arms_plan.attempts must be an integer between 1 and ${MAX_EVAL_ATTEMPTS}.`, 400);
+  }
+  let nConcurrent: number | undefined;
+  if (raw.n_concurrent !== undefined) {
+    if (
+      typeof raw.n_concurrent !== 'number' ||
+      !Number.isInteger(raw.n_concurrent) ||
+      raw.n_concurrent < 1 ||
+      raw.n_concurrent > MAX_EVAL_CONCURRENT
+    ) {
+      throw new StudyRefused(`arms_plan.n_concurrent must be an integer between 1 and ${MAX_EVAL_CONCURRENT}.`, 400);
+    }
+    nConcurrent = raw.n_concurrent;
+  }
+  if (!Array.isArray(raw.arms) || raw.arms.length < 1 || raw.arms.length > MAX_EVAL_CANDIDATE_ARMS) {
+    throw new StudyRefused(`arms_plan.arms must include 1..${MAX_EVAL_CANDIDATE_ARMS} candidate arms.`, 400);
+  }
+  const seen = new Set<string>();
+  const arms: StudyArmsPlan['arms'] = [];
+  for (let i = 0; i < raw.arms.length; i += 1) {
+    const a: unknown = raw.arms[i];
+    if (!isPlainObject(a)) throw new StudyRefused(`arms_plan.arms[${i}] must be an object.`, 400);
+    if ('allow_apt_venv' in a || 'command_allow_apt_venv' in a) {
+      throw new StudyRefused(`arms_plan.arms[${i}] cannot set allow_apt_venv / command_allow_apt_venv.`, 400);
+    }
+    const name = typeof a.name === 'string' ? a.name.trim() : '';
+    if (!name || !SAFE_ARM_NAME_RE.test(name) || name === 'current') {
+      throw new StudyRefused(`arms_plan.arms[${i}].name is invalid or reserved ('current').`, 400);
+    }
+    if (seen.has(name)) throw new StudyRefused(`Duplicate arm name '${name}' in arms_plan.`, 400);
+    seen.add(name);
+
+    const rawAgent = typeof a.agent === 'string' && a.agent.trim() ? a.agent.trim() : undefined;
+    if (rawAgent !== undefined && rawAgent !== baseAgent && rawAgent !== 'command') {
+      throw new StudyRefused(
+        `arms_plan.arms[${i}].agent (${JSON.stringify(rawAgent)}) must be '${baseAgent}' or 'command' for ${jobKey}.`,
+        400
+      );
+    }
+    const effectiveAgent: 'claude-code' | 'codex' | 'command' =
+      rawAgent === 'command' || a.kind === 'command' ? 'command' : baseAgent;
+
+    const subagentsDir = typeof a.subagents_dir === 'string' ? a.subagents_dir.trim() : '';
+    const instructionsFile = typeof a.instructions_file === 'string' ? a.instructions_file.trim() : '';
+    const claudeDropinsDir = typeof a.claude_dropins_dir === 'string' ? a.claude_dropins_dir.trim() : '';
+    const mcpServers = typeof a.mcp_servers === 'string' ? a.mcp_servers.trim() : '';
+    const cmdArgv = typeof a.command_argv_json === 'string' ? a.command_argv_json.trim() : '';
+    const cmdReqs = typeof a.command_setup_requirements === 'string' ? a.command_setup_requirements.trim() : '';
+    const cmdWheelhouse = typeof a.command_pip_find_links === 'string' ? a.command_pip_find_links.trim() : '';
+    const cmdConfigDir = typeof a.command_config_dir === 'string' ? a.command_config_dir.trim() : '';
+    const hasCmdEnv = a.command_env_allowlist !== undefined;
+
+    if (effectiveAgent === 'command') {
+      if (!cmdArgv) {
+        throw new StudyRefused(`arms_plan.arms[${i}] (command arm '${name}') requires command_argv_json.`, 400);
+      }
+      const argvErrs = validateByoDriverArgvJson(cmdArgv, `arms_plan.arms[${i}].command_argv_json`);
+      if (argvErrs.length > 0) throw new StudyRefused(argvErrs.join(' '), 400);
+      if (subagentsDir || instructionsFile || mcpServers) {
+        throw new StudyRefused(
+          `arms_plan.arms[${i}] (command arm '${name}') refuses subagents_dir, instructions_file, and mcp_servers.`,
+          400
+        );
+      }
+      if (cmdReqs) {
+        const err = validateByoGovernedOverlayPath(cmdReqs, `arms_plan.arms[${i}].command_setup_requirements`);
+        if (err) throw new StudyRefused(err, 400);
+      }
+      if (cmdWheelhouse) {
+        const err = validateByoGovernedOverlayPath(cmdWheelhouse, `arms_plan.arms[${i}].command_pip_find_links`);
+        if (err) throw new StudyRefused(err, 400);
+      }
+      if (cmdConfigDir) {
+        const err = validateByoGovernedOverlayPath(cmdConfigDir, `arms_plan.arms[${i}].command_config_dir`);
+        if (err) throw new StudyRefused(err, 400);
+      }
+      if (claudeDropinsDir) {
+        const err = validateByoGovernedOverlayPath(claudeDropinsDir, `arms_plan.arms[${i}].claude_dropins_dir`);
+        if (err) throw new StudyRefused(err, 400);
+      }
+      if (hasCmdEnv) {
+        const envErrs = validateByoEnvAllowlist(a.command_env_allowlist, `arms_plan.arms[${i}].command_env_allowlist`);
+        if (envErrs.length > 0) throw new StudyRefused(envErrs.join(' '), 400);
+      }
+    } else {
+      if (cmdArgv || cmdReqs || cmdWheelhouse || cmdConfigDir || hasCmdEnv) {
+        throw new StudyRefused(`arms_plan.arms[${i}] (non-command arm '${name}') refuses command_* fields.`, 400);
+      }
+      if (baseAgent === 'codex' && (subagentsDir || instructionsFile || claudeDropinsDir)) {
+        throw new StudyRefused(
+          `arms_plan.arms[${i}] (codex arm '${name}') refuses Claude-only subagents_dir, instructions_file, and claude_dropins_dir.`,
+          400
+        );
+      }
+      if (subagentsDir) {
+        const err = validateByoGovernedOverlayPath(subagentsDir, `arms_plan.arms[${i}].subagents_dir`);
+        if (err) throw new StudyRefused(err, 400);
+      }
+      if (instructionsFile) {
+        const err = validateByoGovernedOverlayPath(instructionsFile, `arms_plan.arms[${i}].instructions_file`);
+        if (err) throw new StudyRefused(err, 400);
+      }
+      if (claudeDropinsDir) {
+        const err = validateByoGovernedOverlayPath(claudeDropinsDir, `arms_plan.arms[${i}].claude_dropins_dir`);
+        if (err) throw new StudyRefused(err, 400);
+      }
+    }
+
+    const envAllowlist =
+      effectiveAgent === 'command' && Array.isArray(a.command_env_allowlist)
+        ? a.command_env_allowlist
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim())
+        : undefined;
+
+    arms.push({
+      name,
+      ...(rawAgent ? { agent: rawAgent } : effectiveAgent === 'command' ? { agent: 'command' } : {}),
+      ...(typeof a.model === 'string' && a.model.trim() ? { model: a.model.trim() } : {}),
+      ...(typeof a.skills === 'string' && a.skills.trim() ? { skills: a.skills.trim() } : {}),
+      ...(mcpServers ? { mcp_servers: mcpServers } : {}),
+      ...(typeof a.variant === 'string' && a.variant.trim() ? { variant: a.variant.trim() } : {}),
+      ...(subagentsDir ? { subagents_dir: subagentsDir } : {}),
+      ...(instructionsFile ? { instructions_file: instructionsFile } : {}),
+      ...(claudeDropinsDir ? { claude_dropins_dir: claudeDropinsDir } : {}),
+      ...(cmdArgv ? { command_argv_json: cmdArgv } : {}),
+      ...(cmdReqs ? { command_setup_requirements: cmdReqs } : {}),
+      ...(cmdWheelhouse ? { command_pip_find_links: cmdWheelhouse } : {}),
+      ...(cmdConfigDir ? { command_config_dir: cmdConfigDir } : {}),
+      ...(envAllowlist && envAllowlist.length > 0 ? { command_env_allowlist: envAllowlist } : {}),
+      ...(a.kind === 'command' || a.kind === 'harness' ? { kind: a.kind } : {}),
+    });
+  }
+  return {
+    job_key: jobKey as StudyArmsPlan['job_key'],
+    attempts,
+    ...(nConcurrent !== undefined ? { n_concurrent: nConcurrent } : {}),
+    ...(typeof raw.current_model === 'string' ? { current_model: raw.current_model.trim() } : {}),
+    arms,
+    ...(typeof raw.estimated_cost_usd === 'number' && Number.isFinite(raw.estimated_cost_usd)
+      ? { estimated_cost_usd: raw.estimated_cost_usd }
+      : {}),
+    ...(typeof raw.mde_note === 'string' && raw.mde_note.trim() ? { mde_note: raw.mde_note.trim() } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// P3-4 Governed `study_config` OBO staging for BYO agent config & driver files
+// ---------------------------------------------------------------------------
+
+export const BYO_STAGE_MAX_FILES = 32;
+export const BYO_STAGE_MAX_FILE_BYTES = 64 * 1024;
+export const BYO_STAGE_MAX_TOTAL_BYTES = 256 * 1024;
+
+const BYO_SAFE_REL_SEG_RE = /^[A-Za-z0-9._-]+$/;
+const BYO_BLOCKED_STAGE_FILENAME_RE =
+  /(?:^|\/)(?:\.env(?:\.[^/]+)?|\.databrickscfg|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|credentials(?:\.json)?|secrets?\.(?:ya?ml|json|toml)|.*\.pem|.*\.key|.*\.p12|.*\.pfx)$/i;
+
+export interface PreparedByoStudyConfigStage {
+  studyId: string;
+  bundleSlug: string;
+  combinedSlug: string;
+  rootVolumePath: string;
+  overlayFiles: SkillOverlayFilePreview[];
+  resultPreview: StudyByoConfigStageResult;
+}
+
+/**
+ * Validates and prepares customer BYO runtime files for governed staging in P3-3's flat 1-slug
+ * `cap_evals.study_config` layout (`combinedSlug = <study_id>-<bundle_slug>` matching
+ * `^[a-z0-9][a-z0-9_-]{0,63}$`, zero dots):
+ * - `config/<subpath>`       -> `/Volumes/<catalog>/cap_evals/study_config/byo/<slug>/config/<subpath>`
+ * - `requirements.lock`      -> `/Volumes/<catalog>/cap_evals/study_config/byo/<slug>/requirements.lock`
+ * - `dropins/5[6-9]-*.json`  -> `/Volumes/<catalog>/cap_evals/study_config/byo/<slug>/dropins/<name>`
+ *                               (refusing `56-trial-attribution.json`)
+ * - `subagents/<name>.md`    -> `/Volumes/<catalog>/cap_evals/study_config/subagents/<slug>/<name>.md`
+ * - `instructions/CLAUDE.md` -> `/Volumes/<catalog>/cap_evals/study_config/instructions/<slug>/CLAUDE.md`
+ *
+ * Security invariants:
+ * - Full-file UTF-8 + G6 secret & denylist scan BEFORE signing or writing; refusals report 1-based line
+ *   number and category label only — matched secret/denylist text is NEVER echoed.
+ * - `requirements.lock` enforces exact `pkg==version --hash=sha256:<64-hex>` (mirroring `command_agent.py`).
+ */
+export function validateAndPrepareByoStudyConfigStage(input: {
+  catalog: string;
+  studyId: string;
+  bundleSlug: string;
+  files: StudyByoStagedFileInput[];
+  denylistTerms?: readonly string[];
+}): PreparedByoStudyConfigStage {
+  if (!PLAIN_CATALOG_RE.test(input.catalog)) {
+    throw new StudyRefused(`Invalid catalog name: ${input.catalog || '(empty)'}`, 400);
+  }
+  const studyId = validateStudyId(input.studyId);
+  const bundleSlug = typeof input.bundleSlug === 'string' ? input.bundleSlug.trim() : '';
+  if (!BYO_BUNDLE_SLUG_RE.test(bundleSlug)) {
+    throw new StudyRefused(
+      `Invalid bundle_slug ${JSON.stringify(input.bundleSlug)}; must match ${BYO_BUNDLE_SLUG_RE.source}.`,
+      400
+    );
+  }
+  const combinedSlug = `${studyId}-${bundleSlug}`;
+  if (!BYO_COMBINED_SLUG_RE.test(combinedSlug)) {
+    throw new StudyRefused(
+      `Combined study_config slug ${JSON.stringify(combinedSlug)} (${combinedSlug.length} chars) must match ${BYO_COMBINED_SLUG_RE.source} (max 64 chars, lowercase [a-z0-9_-], no dots).`,
+      400,
+      'Use a shorter study_id or bundle_slug so <study_id>-<bundle_slug> fits within 64 characters.'
+    );
+  }
+  if (!Array.isArray(input.files) || input.files.length === 0 || input.files.length > BYO_STAGE_MAX_FILES) {
+    throw new StudyRefused(`files must include 1..${BYO_STAGE_MAX_FILES} governed UTF-8 files.`, 400);
+  }
+
+  const denylist = input.denylistTerms ?? [];
+  const studyConfigRoot = `/Volumes/${input.catalog}/cap_evals/study_config`;
+  const rootVolumePath = `${studyConfigRoot}/byo/${combinedSlug}`;
+  const seenRelPaths = new Set<string>();
+  const overlayFiles: SkillOverlayFilePreview[] = [];
+  const previewFiles: StudyByoConfigStageResult['files'] = [];
+  let totalBytes = 0;
+
+  let hasConfigDir = false;
+  let hasRequirements = false;
+  let hasDropinsDir = false;
+  let hasSubagentsDir = false;
+  let hasInstructionsFile = false;
+
+  for (let i = 0; i < input.files.length; i += 1) {
+    const rawFile = input.files[i];
+    if (!rawFile || typeof rawFile.relPath !== 'string' || typeof rawFile.content !== 'string') {
+      throw new StudyRefused(`files[${i}] must include string relPath and string content.`, 400);
+    }
+    const relPath = rawFile.relPath.trim();
+    if (
+      !relPath ||
+      relPath.startsWith('/') ||
+      relPath.endsWith('/') ||
+      relPath.includes('\\') ||
+      relPath.includes('\0')
+    ) {
+      throw new StudyRefused(
+        `files[${i}].relPath (${JSON.stringify(rawFile.relPath)}) must be a clean relative POSIX path.`,
+        400
+      );
+    }
+    const segs = relPath.split('/');
+    for (const seg of segs) {
+      if (!seg || seg === '.' || seg === '..' || !BYO_SAFE_REL_SEG_RE.test(seg)) {
+        throw new StudyRefused(
+          `files[${i}].relPath (${JSON.stringify(relPath)}) contains forbidden path segment.`,
+          400
+        );
+      }
+    }
+    if (BYO_BLOCKED_STAGE_FILENAME_RE.test(relPath)) {
+      throw new StudyRefused(`Refused secret-bearing filename ${JSON.stringify(relPath)}.`, 400);
+    }
+    if (seenRelPaths.has(relPath)) {
+      throw new StudyRefused(`Duplicate staged file path ${JSON.stringify(relPath)}.`, 400);
+    }
+    seenRelPaths.add(relPath);
+
+    // Closed governed destination mapping (strictly aligned with P3-3 broker.ts flat 1-slug layout)
+    let volumePath = '';
+    if (relPath === 'requirements.lock') {
+      hasRequirements = true;
+      volumePath = `${rootVolumePath}/requirements.lock`;
+    } else if (relPath === 'instructions/CLAUDE.md') {
+      hasInstructionsFile = true;
+      volumePath = `${studyConfigRoot}/instructions/${combinedSlug}/CLAUDE.md`;
+    } else if (segs[0] === 'config' && segs.length >= 2) {
+      hasConfigDir = true;
+      volumePath = `${rootVolumePath}/${relPath}`;
+    } else if (segs[0] === 'dropins' && segs.length === 2) {
+      const dropName = segs[1];
+      if (BYO_RESERVED_CLAUDE_DROPIN_NAMES.has(dropName)) {
+        throw new StudyRefused(
+          `File ${JSON.stringify(relPath)} is reserved (${dropName} is managed by Harbor trial attribution).`,
+          400
+        );
+      }
+      if (!BYO_CLAUDE_DROPIN_NAME_RE.test(dropName)) {
+        throw new StudyRefused(
+          `File ${JSON.stringify(relPath)} must match dropins/5[6-9]-*.json (excluding 56-trial-attribution.json).`,
+          400
+        );
+      }
+      hasDropinsDir = true;
+      volumePath = `${rootVolumePath}/dropins/${dropName}`;
+    } else if (segs[0] === 'subagents' && segs.length === 2) {
+      const subName = segs[1];
+      if (!BYO_SUBAGENT_FILENAME_RE.test(subName)) {
+        throw new StudyRefused(`File ${JSON.stringify(relPath)} must match subagents/[a-z0-9][a-z0-9_-]*.md.`, 400);
+      }
+      hasSubagentsDir = true;
+      volumePath = `${studyConfigRoot}/subagents/${combinedSlug}/${subName}`;
+    } else {
+      throw new StudyRefused(
+        `File ${JSON.stringify(relPath)} is outside governed study_config prefixes (allowed: config/*, requirements.lock, dropins/5[6-9]-*.json, subagents/*.md, instructions/CLAUDE.md).`,
+        400
+      );
+    }
+
+    const buf = Buffer.from(rawFile.content, 'utf8');
+    if (buf.byteLength === 0) {
+      throw new StudyRefused(`File ${JSON.stringify(relPath)} cannot be empty.`, 400);
+    }
+    if (buf.includes(0)) {
+      throw new StudyRefused(`File ${JSON.stringify(relPath)} appears to be binary (NUL byte refused).`, 400);
+    }
+    if (buf.byteLength > BYO_STAGE_MAX_FILE_BYTES) {
+      throw new StudyRefused(`File ${JSON.stringify(relPath)} exceeds ${BYO_STAGE_MAX_FILE_BYTES} byte limit.`, 400);
+    }
+    totalBytes += buf.byteLength;
+    if (totalBytes > BYO_STAGE_MAX_TOTAL_BYTES) {
+      throw new StudyRefused(`Total staged BYO bundle exceeds ${BYO_STAGE_MAX_TOTAL_BYTES} byte limit.`, 400);
+    }
+
+    // Condition 3: full-file secret & denylist scan BEFORE signing or writing; report 1-based line number, NEVER echo match.
+    const sensitiveHits = scanFileContentLineByLineForSensitiveTerms(rawFile.content, denylist);
+    if (sensitiveHits.length > 0) {
+      const first = sensitiveHits[0];
+      throw new StudyRefused(
+        `Blocked by G6 secret/denylist scan in ${JSON.stringify(relPath)} at line ${first.line}: ${first.label} detected (matched value masked).`,
+        400,
+        'Remove secrets, tokens, corporate emails, internal hosts, or denylisted terms and retry.'
+      );
+    }
+
+    if (relPath === 'requirements.lock') {
+      const lockErrs = validateByoRequirementsLock(rawFile.content, 'requirements.lock');
+      if (lockErrs.length > 0) {
+        throw new StudyRefused(`Invalid requirements.lock: ${lockErrs.join(' ')}`, 400);
+      }
+    } else if (segs[0] === 'dropins') {
+      let parsedDropin: unknown;
+      try {
+        parsedDropin = JSON.parse(rawFile.content) as unknown;
+      } catch {
+        throw new StudyRefused(`Drop-in file ${JSON.stringify(relPath)} must be valid JSON.`, 400);
+      }
+      if (!isPlainObject(parsedDropin)) {
+        throw new StudyRefused(`Drop-in file ${JSON.stringify(relPath)} must be a JSON object.`, 400);
+      }
+    }
+
+    const sha256 = createHash('sha256').update(buf).digest('hex');
+    overlayFiles.push({
+      path: relPath,
+      bytes: buf.byteLength,
+      sha256,
+      content: rawFile.content,
+    });
+    previewFiles.push({
+      relPath,
+      volumePath,
+      bytes: buf.byteLength,
+      sha256,
+    });
+  }
+
+  // Deterministic sorted order so SHA-256 preview and HMAC token are canonical.
+  overlayFiles.sort((a, b) => a.path.localeCompare(b.path));
+  previewFiles.sort((a, b) => a.relPath.localeCompare(b.relPath));
+
+  return {
+    studyId,
+    bundleSlug,
+    combinedSlug,
+    rootVolumePath,
+    overlayFiles,
+    resultPreview: {
+      study_id: studyId,
+      bundle_slug: bundleSlug,
+      combined_slug: combinedSlug,
+      root_volume_path: rootVolumePath,
+      command_config_dir: hasConfigDir ? `${rootVolumePath}/config` : null,
+      command_setup_requirements: hasRequirements ? `${rootVolumePath}/requirements.lock` : null,
+      claude_dropins_dir: hasDropinsDir ? `${rootVolumePath}/dropins` : null,
+      subagents_dir: hasSubagentsDir ? `${studyConfigRoot}/subagents/${combinedSlug}` : null,
+      instructions_file: hasInstructionsFile ? `${studyConfigRoot}/instructions/${combinedSlug}/CLAUDE.md` : null,
+      files: previewFiles,
+    },
+  };
+}
+
+/**
+ * Writes validated BYO runtime config/driver files strictly OBO as the human approver into
+ * `/Volumes/<catalog>/cap_evals/study_config/byo/<study_id>/<bundle_slug>/...`.
+ * NEVER falls back to service principal credentials; permission errors return HTTP 403 cleanly.
+ */
+export async function executeStageByoStudyConfigObo(opts: {
+  workspaceUrl: string;
+  catalog: string;
+  prepared: PreparedByoStudyConfigStage;
+  authenticate: (headers: Headers) => Promise<void> | void;
+  putVolumeFile?: typeof putVolumeFileAsUser;
+}): Promise<StudyByoConfigStageResult> {
+  const putImpl = opts.putVolumeFile ?? putVolumeFileAsUser;
+  const contentByRel = new Map(opts.prepared.overlayFiles.map((f) => [f.path, f]));
+  for (const fileMeta of opts.prepared.resultPreview.files) {
+    const fileEntry = contentByRel.get(fileMeta.relPath);
+    if (!fileEntry) {
+      throw new StudyRefused(`Missing prepared file payload for ${fileMeta.relPath}.`, 400);
+    }
+    const buf = Buffer.from(fileEntry.content, 'utf8');
+    const actualSha = createHash('sha256').update(buf).digest('hex');
+    if (actualSha !== fileMeta.sha256) {
+      throw new StudyRefused(`SHA-256 mismatch for ${fileMeta.relPath} before OBO staging.`, 400);
+    }
+    try {
+      await putImpl({
+        workspaceUrl: opts.workspaceUrl,
+        volumePath: fileMeta.volumePath,
+        catalog: opts.catalog,
+        body: buf,
+        authenticate: opts.authenticate,
+        overwrite: true,
+        principalKind: 'user',
+      });
+    } catch (e) {
+      if (classifyDatabricksError(e) === 'permission_denied' || /\b403\b|PERMISSION_DENIED/i.test(errorMessage(e))) {
+        throw new StudyRefused(
+          `OBO write to ${fileMeta.volumePath} was denied (only cap-approvers hold WRITE_VOLUME on cap_evals.study_config; no SP fallback).`,
+          403,
+          'Ensure you are a direct member of cap-approvers-<workspace_id>-<env> with WRITE_VOLUME on cap_evals.study_config.'
+        );
+      }
+      throw e;
+    }
+  }
+  return opts.prepared.resultPreview;
+}
+
+function assertCleanG2AndG6(payload: unknown, denylistTerms: readonly string[]): void {
+  const serialized = canonicalJsonStringify(payload);
+  const g2 = findProductivityClaimViolations(serialized);
+  if (g2.length > 0) {
+    throw new StudyRefused(
+      `Blocked by G2 non-productivity guardrail: ${g2[0].reason}`,
+      400,
+      'Remove assumed hours-saved, velocity multiplier, or dollar ROI wording and measure task outcomes directly.'
+    );
+  }
+  const g6 = scanTextForSensitiveTerms(serialized, denylistTerms);
+  if (g6.length > 0) {
+    const categories = Array.from(new Set(g6.map((f) => f.label))).join(', ');
+    throw new StudyRefused(
+      `Blocked by G6 sensitive-term / PII guardrail (${categories}).`,
+      400,
+      'Remove customer names, corporate emails, internal hosts, or credentials before saving.'
+    );
+  }
+}
+
+function parseJsonOrNull<T>(raw: unknown): T | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function strOrNull(v: string | number | null | undefined): string | null {
+  if (v === null || v === undefined) return null;
+  const s = String(v).trim();
+  return s ? s : null;
+}
+
+function numOrZero(v: string | number | null | undefined): number {
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function numOrNull(v: string | number | null | undefined): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function rowToStudyRevision(row: readonly (string | null | undefined)[]): StudySpecRevision {
+  const rawStatus = strOrNull(row[2]) ?? 'draft';
+  const status: StudyStatus = VALID_STATUS_SET.has(rawStatus) ? (rawStatus as StudyStatus) : 'draft';
+  const subject = parseJsonOrNull<StudySubjectInput>(row[6]) ?? { example_ids: [] };
+  return {
+    study_id: row[0] ?? '',
+    revision_num: numOrZero(row[1]),
+    status,
+    current_step: numOrZero(row[3]) || 1,
+    owner_user: row[4] ?? '',
+    assistant_session_id: strOrNull(row[5]),
+    subject,
+    purpose_brief: parseJsonOrNull<StudyPurposeBrief>(row[7]),
+    value_card: parseJsonOrNull<StudyValueCard>(row[8]),
+    value_card_digest: strOrNull(row[9]),
+    card_locked_at: strOrNull(row[10]),
+    card_locked_by: strOrNull(row[11]),
+    metrics: parseJsonOrNull<MetricTemplateSpec[]>(row[12]),
+    claims_matrix: parseJsonOrNull<StudyClaimsMatrix>(row[13]),
+    environment: parseJsonOrNull<StudyEnvironmentSpec>(row[14]),
+    arms_plan: parseJsonOrNull<StudyArmsPlan>(row[15]),
+    study_lock_digest: strOrNull(row[16]),
+    study_locked_at: strOrNull(row[17]),
+    study_locked_by: strOrNull(row[18]),
+    created_at: row[19] ?? '',
+  };
+}
+
+function rowToCalibrationReceipt(row: readonly (string | null | undefined)[]): StudyCalibrationReceipt {
+  const rawTrust = (strOrNull(row[13]) ?? 'fail').toLowerCase();
+  const overall: 'pass' | 'warn' | 'fail' = rawTrust === 'pass' || rawTrust === 'warn' ? rawTrust : 'fail';
+  return {
+    calibration_id: row[0] ?? '',
+    study_id: row[1] ?? '',
+    value_card_digest: row[2] ?? '',
+    study_lock_digest: row[3] ?? '',
+    suite_digest: row[4] ?? '',
+    known_answer_job_run_id: numOrNull(row[5]),
+    known_answer_fp_upper_bound: numOrNull(row[6]),
+    known_answer_reference_pass: numOrNull(row[7]),
+    known_answer_nop_pass: numOrNull(row[8]),
+    gate_cal_run_id: strOrNull(row[9]),
+    aa_verdict: strOrNull(row[10]),
+    known_bad_verdict: strOrNull(row[11]),
+    known_good_verdict: strOrNull(row[12]),
+    overall_trust_status: overall,
+    recorded_at: row[14] ?? '',
+    recorded_by: row[15] ?? '',
+  };
+}
+
+/**
+ * Default OBO reader for `/Volumes/<catalog>/cap_evals/study_config/scrub_denylist.txt`.
+ * Uses the shared `raw: true` streaming reader with a strict 64 KiB cap (early abort).
+ * Returns `[]` ONLY when the optional denylist file itself is missing inside an existing Volume;
+ * missing Phase 0 Volume / Schema / Catalog fails closed with HTTP 503 and Phase 0 nextAction.
+ */
+export function createDefaultReadDenylistObo(asUser: AsUser, streamOpts?: ReadVolumeStreamOptions): ReadDenylistObo {
+  return async (req: Request, volumePath: string): Promise<string[]> => {
+    try {
+      const bytes = await asUser(req, () => readVolumeStreamBounded(volumePath, MAX_STUDY_DENYLIST_BYTES, streamOpts));
+      return parseDenylistText(Buffer.from(bytes).toString('utf8'));
+    } catch (e) {
+      if (e instanceof StudyRefused) throw e;
+      const classified = e instanceof VolumeReadError ? e : classifyVolumeReadFailure(e, volumePath);
+      if (classified.kind === 'missing_file') return [];
+      throw new StudyRefused(classified.message, classified.status, classified.nextAction);
+    }
+  };
+}
+
+const EXPLICIT_COLS_SQL = STUDY_SPECS_EXPLICIT_COLUMNS.join(', ');
+
+const INSERT_REVISION_SQL = `INSERT INTO IDENTIFIER(:table) (
+  study_id,
+  revision_num,
+  status,
+  current_step,
+  owner_user,
+  assistant_session_id,
+  subject_json,
+  purpose_brief_json,
+  value_card_json,
+  value_card_digest,
+  card_locked_at,
+  card_locked_by,
+  metrics_json,
+  claims_matrix_json,
+  environment_json,
+  arms_plan_json,
+  study_lock_digest,
+  study_locked_at,
+  study_locked_by,
+  created_at
+) VALUES (
+  :study_id,
+  CAST(:revision_num AS INT),
+  :status,
+  CAST(:current_step AS INT),
+  :owner_user,
+  NULLIF(:assistant_session_id, ''),
+  :subject_json,
+  NULLIF(:purpose_brief_json, ''),
+  NULLIF(:value_card_json, ''),
+  NULLIF(:value_card_digest, ''),
+  CAST(NULLIF(:card_locked_at, '') AS TIMESTAMP),
+  NULLIF(:card_locked_by, ''),
+  NULLIF(:metrics_json, ''),
+  NULLIF(:claims_matrix_json, ''),
+  NULLIF(:environment_json, ''),
+  NULLIF(:arms_plan_json, ''),
+  NULLIF(:study_lock_digest, ''),
+  CAST(NULLIF(:study_locked_at, '') AS TIMESTAMP),
+  NULLIF(:study_locked_by, ''),
+  CAST(:created_at AS TIMESTAMP)
+)`;
+
+export function registerStudyRoutes(
+  app: Application,
+  asUser: AsUser,
+  env: KitEnv & { warehouse: string },
+  deps: StudyRoutesDeps = {}
+): void {
+  const rawSqlRunner: SqlRunner =
+    deps.oboRunSql ??
+    ((statement, params = {}) => runSqlStatement(env.warehouse, statement, params, databricksRequest));
+  const readDenylistObo: ReadDenylistObo = deps.readDenylistObo ?? createDefaultReadDenylistObo(asUser);
+  const nowIso = deps.nowIso ?? (() => new Date().toISOString());
+
+  const specsTable = `${env.catalog}.${STUDY_SPECS_TABLE}`;
+  const lockedView = `${env.catalog}.${STUDY_SPECS_LOCKED_VIEW}`;
+  const calibrationTable = `${env.catalog}.${STUDY_CALIBRATION_TABLE}`;
+  const denylistVolumePath = `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`;
+
+  const oboSqlFor =
+    (req: Request): SqlRunner =>
+    (statement, params = {}) =>
+      asUser(req, () => rawSqlRunner(statement, params));
+
+  const requireReadyCatalog = () => {
+    if (!PLAIN_CATALOG_RE.test(env.catalog) || !env.warehouse) {
+      throw new StudyRefused(
+        'Study Studio is not configured (missing valid catalog or SQL warehouse).',
+        503,
+        'Verify DATABRICKS_WAREHOUSE_ID and CAP_CATALOG.'
+      );
+    }
+  };
+
+  async function isCallerApprover(oboRunSql: SqlRunner): Promise<{ user: string; isApprover: boolean }> {
+    const user = await resolveCurrentUserObo(oboRunSql);
+    try {
+      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+      return { user, isApprover: true };
+    } catch (e) {
+      if (e instanceof ActionRefused && e.status === 403) {
+        return { user, isApprover: false };
+      }
+      throw e;
+    }
+  }
+
+  async function fetchLatestRevision(
+    oboRunSql: SqlRunner,
+    studyId: string,
+    includeDrafts: boolean
+  ): Promise<StudySpecRevision | null> {
+    const sourceTable = includeDrafts ? specsTable : lockedView;
+    const rows = await oboRunSql(
+      `SELECT ${EXPLICIT_COLS_SQL}
+       FROM IDENTIFIER(:table)
+       WHERE study_id = :study_id
+       QUALIFY row_number() OVER (PARTITION BY study_id ORDER BY revision_num DESC) = 1`,
+      { table: sourceTable, study_id: studyId }
+    );
+    if (rows.length === 0) return null;
+    return rowToStudyRevision(rows[0]);
+  }
+
+  async function appendRevision(oboRunSql: SqlRunner, rev: StudySpecRevision): Promise<StudySpecRevision> {
+    await oboRunSql(INSERT_REVISION_SQL, {
+      table: specsTable,
+      study_id: rev.study_id,
+      revision_num: String(rev.revision_num),
+      status: rev.status,
+      current_step: String(rev.current_step),
+      owner_user: rev.owner_user,
+      assistant_session_id: rev.assistant_session_id ?? '',
+      subject_json: canonicalJsonStringify(rev.subject),
+      purpose_brief_json: rev.purpose_brief ? canonicalJsonStringify(rev.purpose_brief) : '',
+      value_card_json: rev.value_card ? canonicalJsonStringify(rev.value_card) : '',
+      value_card_digest: rev.value_card_digest ?? '',
+      card_locked_at: rev.card_locked_at ?? '',
+      card_locked_by: rev.card_locked_by ?? '',
+      metrics_json: rev.metrics ? canonicalJsonStringify(rev.metrics) : '',
+      claims_matrix_json: rev.claims_matrix ? canonicalJsonStringify(rev.claims_matrix) : '',
+      environment_json: rev.environment ? canonicalJsonStringify(rev.environment) : '',
+      arms_plan_json: rev.arms_plan ? canonicalJsonStringify(rev.arms_plan) : '',
+      study_lock_digest: rev.study_lock_digest ?? '',
+      study_locked_at: rev.study_locked_at ?? '',
+      study_locked_by: rev.study_locked_by ?? '',
+      created_at: rev.created_at,
+    });
+    return rev;
+  }
+
+  const send = async (res: Response, statusOnOk: number, fn: () => Promise<unknown>): Promise<void> => {
+    try {
+      const body = await fn();
+      res.status(statusOnOk).json(body);
+    } catch (e) {
+      if (e instanceof StudyRefused || e instanceof ActionRefused) {
+        res.status(e.status).json({ error: errorMessage(e), nextAction: e.nextAction });
+        return;
+      }
+      if (classifyDatabricksError(e) === 'permission_denied') {
+        res.status(403).json({
+          error: errorMessage(e),
+          nextAction: nextActionForPermission(e, { catalog: env.catalog, kitFolder: env.kitFolder }),
+        });
+        return;
+      }
+      res.status(502).json({
+        error: errorMessage(e),
+        nextAction: 'Verify Phase 0 Study Studio tables are deployed and retry.',
+      });
+    }
+  };
+
+  // List latest revision of each study (approvers see drafts via study_specs_v1; eval_readers see locked-only view).
+  app.get('/api/cc/studies', (req, res) =>
+    send(res, 200, async () => {
+      requireReadyCatalog();
+      const oboRunSql = oboSqlFor(req);
+      const { isApprover } = await isCallerApprover(oboRunSql);
+      const sourceTable = isApprover ? specsTable : lockedView;
+      const rows = await oboRunSql(
+        `SELECT ${EXPLICIT_COLS_SQL}
+         FROM IDENTIFIER(:table)
+         QUALIFY row_number() OVER (PARTITION BY study_id ORDER BY revision_num DESC) = 1`,
+        { table: sourceTable }
+      );
+      return {
+        studies: rows.map(rowToStudyRevision),
+        canEdit: isApprover,
+      };
+    })
+  );
+
+  // Get single study latest revision + calibration receipts (drafts hidden from non-approvers).
+  app.get('/api/cc/studies/:id', (req, res) =>
+    send(res, 200, async () => {
+      requireReadyCatalog();
+      const studyId = validateStudyId(req.params.id);
+      const oboRunSql = oboSqlFor(req);
+      const { isApprover } = await isCallerApprover(oboRunSql);
+      const latest = await fetchLatestRevision(oboRunSql, studyId, isApprover);
+      if (!latest) {
+        throw new StudyRefused(`Study '${studyId}' was not found.`, 404, 'Check the study ID or create a new study.');
+      }
+      const calRows = await oboRunSql(
+        `SELECT calibration_id, study_id, value_card_digest, study_lock_digest, suite_digest,
+                known_answer_job_run_id, known_answer_fp_upper_bound, known_answer_reference_pass,
+                known_answer_nop_pass, gate_cal_run_id, aa_verdict, known_bad_verdict,
+                known_good_verdict, overall_trust_status, recorded_at, recorded_by
+         FROM IDENTIFIER(:table)
+         WHERE study_id = :study_id
+         ORDER BY recorded_at DESC`,
+        { table: calibrationTable, study_id: studyId }
+      ).catch((err: unknown) => {
+        if (
+          classifyDatabricksError(err) === 'not_found' &&
+          /TABLE_OR_VIEW_NOT_FOUND|study_calibration_v1/i.test(errorMessage(err))
+        ) {
+          return [] as string[][];
+        }
+        throw err;
+      });
+      return {
+        study: latest,
+        calibrations: calRows.map(rowToCalibrationReceipt),
+        canEdit: isApprover,
+      };
+    })
+  );
+
+  // Create new study (appends revision 1 as status='draft'). Strictly approver OBO + CSRF + G2/G6.
+  app.post('/api/cc/studies', (req, res) =>
+    send(res, 201, async () => {
+      requireReadyCatalog();
+      checkCsrfAndJson(req);
+      const oboRunSql = oboSqlFor(req);
+      const user = await resolveCurrentUserObo(oboRunSql);
+      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+
+      const body = isPlainObject(req.body) ? req.body : null;
+      if (!body) throw new StudyRefused('Request body must be a JSON object.', 400);
+      const studyId = validateStudyId(body.study_id);
+      const existing = await fetchLatestRevision(oboRunSql, studyId, true);
+      if (existing) {
+        throw new StudyRefused(
+          `Study '${studyId}' already exists (revision ${existing.revision_num}).`,
+          409,
+          'Append a new revision or choose a different study_id.'
+        );
+      }
+
+      const subject = validateStudySubject(body.subject);
+      const assistantSessionId =
+        typeof body.assistant_session_id === 'string' && body.assistant_session_id.trim()
+          ? body.assistant_session_id.trim()
+          : null;
+      const denylist = await readDenylistObo(req, denylistVolumePath);
+      assertCleanG2AndG6({ study_id: studyId, subject }, denylist);
+
+      const rev1: StudySpecRevision = {
+        study_id: studyId,
+        revision_num: 1,
+        status: 'draft',
+        current_step: 1,
+        owner_user: user,
+        assistant_session_id: assistantSessionId,
+        subject,
+        purpose_brief: null,
+        value_card: null,
+        value_card_digest: null,
+        card_locked_at: null,
+        card_locked_by: null,
+        metrics: null,
+        claims_matrix: null,
+        environment: null,
+        arms_plan: null,
+        study_lock_digest: null,
+        study_locked_at: null,
+        study_locked_by: null,
+        created_at: nowIso(),
+      };
+      return { study: await appendRevision(oboRunSql, rev1) };
+    })
+  );
+
+  // Append an immutable draft/progress revision (revision_num + 1). Refuses mutating locked artifacts (409).
+  app.post('/api/cc/studies/:id/revisions', (req, res) =>
+    send(res, 200, async () => {
+      requireReadyCatalog();
+      checkCsrfAndJson(req);
+      const studyId = validateStudyId(req.params.id);
+      const oboRunSql = oboSqlFor(req);
+      const user = await resolveCurrentUserObo(oboRunSql);
+      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+
+      const latest = await fetchLatestRevision(oboRunSql, studyId, true);
+      if (!latest) throw new StudyRefused(`Study '${studyId}' was not found.`, 404);
+
+      const body = isPlainObject(req.body) ? req.body : null;
+      if (!body) throw new StudyRefused('Request body must be a JSON object.', 400);
+
+      const isCardLocked = latest.status !== 'draft';
+      const isStudyLocked =
+        latest.status === 'study_locked' ||
+        latest.status === 'calibrated' ||
+        latest.status === 'running' ||
+        latest.status === 'completed' ||
+        latest.status === 'archived';
+
+      if (isCardLocked && body.value_card !== undefined) {
+        const nextCardJson = canonicalJsonStringify(body.value_card);
+        const existingCardJson = latest.value_card ? canonicalJsonStringify(latest.value_card) : '';
+        if (nextCardJson !== existingCardJson) {
+          throw new StudyRefused(
+            `Value Card is locked (${latest.value_card_digest?.slice(0, 12)}) and cannot be modified (G1).`,
+            409,
+            'Create a new study to change pre-registered claims.'
+          );
+        }
+      }
+
+      if (
+        isStudyLocked &&
+        (body.metrics !== undefined ||
+          body.claims_matrix !== undefined ||
+          body.environment !== undefined ||
+          body.arms_plan !== undefined)
+      ) {
+        throw new StudyRefused(
+          `Study lock (${latest.study_lock_digest?.slice(0, 12)}) is sealed and cannot be modified (G1).`,
+          409,
+          'Create a new study to change metrics, tasks, environment, or arms after Step 7.'
+        );
+      }
+
+      const subject = body.subject !== undefined ? validateStudySubject(body.subject) : latest.subject;
+      const purposeBrief =
+        body.purpose_brief !== undefined
+          ? body.purpose_brief === null
+            ? null
+            : validatePurposeBrief(body.purpose_brief)
+          : latest.purpose_brief;
+      const valueCard =
+        body.value_card !== undefined
+          ? body.value_card === null
+            ? null
+            : (() => {
+                const check = validateStudyCardInput(body.value_card);
+                if (!check.ok) throw new StudyRefused(check.errors.join(' '), 400);
+                return check.value;
+              })()
+          : latest.value_card;
+      const environment =
+        body.environment !== undefined
+          ? body.environment === null
+            ? null
+            : validateEnvironmentSpec(body.environment)
+          : latest.environment;
+      const metrics =
+        body.metrics !== undefined
+          ? body.metrics === null
+            ? null
+            : (() => {
+                const check = validateMetricTemplates(body.metrics, {
+                  subjectAllowedExecutables: environment?.allowed_cli_executables ?? [],
+                });
+                if (!check.ok) throw new StudyRefused(check.errors.join(' '), 400);
+                return check.value;
+              })()
+          : latest.metrics;
+      const claimsMatrix =
+        body.claims_matrix !== undefined
+          ? body.claims_matrix === null
+            ? null
+            : validateClaimsMatrix(body.claims_matrix)
+          : latest.claims_matrix;
+      const armsPlan =
+        body.arms_plan !== undefined
+          ? body.arms_plan === null
+            ? null
+            : validateArmsPlan(body.arms_plan)
+          : latest.arms_plan;
+
+      const currentStep =
+        typeof body.current_step === 'number' &&
+        Number.isInteger(body.current_step) &&
+        body.current_step >= 1 &&
+        body.current_step <= 10
+          ? body.current_step
+          : latest.current_step;
+
+      const denylist = await readDenylistObo(req, denylistVolumePath);
+      assertCleanG2AndG6(
+        {
+          subject,
+          purpose_brief: purposeBrief,
+          value_card: valueCard,
+          metrics,
+          claims_matrix: claimsMatrix,
+          environment,
+          arms_plan: armsPlan,
+        },
+        denylist
+      );
+
+      const nextRev: StudySpecRevision = {
+        ...latest,
+        revision_num: latest.revision_num + 1,
+        current_step: currentStep,
+        owner_user: user,
+        assistant_session_id:
+          typeof body.assistant_session_id === 'string' && body.assistant_session_id.trim()
+            ? body.assistant_session_id.trim()
+            : latest.assistant_session_id,
+        subject,
+        purpose_brief: purposeBrief,
+        value_card: valueCard,
+        metrics,
+        claims_matrix: claimsMatrix,
+        environment,
+        arms_plan: armsPlan,
+        created_at: nowIso(),
+      };
+      return { study: await appendRevision(oboRunSql, nextRev) };
+    })
+  );
+
+  // Stage 1 Lock (Step 3): seals immutable `value_card_digest` and advances status to `card_locked`.
+  app.post('/api/cc/studies/:id/lock-card', (req, res) =>
+    send(res, 200, async () => {
+      requireReadyCatalog();
+      checkCsrfAndJson(req);
+      const studyId = validateStudyId(req.params.id);
+      const oboRunSql = oboSqlFor(req);
+      const user = await resolveCurrentUserObo(oboRunSql);
+      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+
+      const latest = await fetchLatestRevision(oboRunSql, studyId, true);
+      if (!latest) throw new StudyRefused(`Study '${studyId}' was not found.`, 404);
+      if (latest.status !== 'draft') {
+        throw new StudyRefused(
+          `Value Card is already locked at revision ${latest.revision_num} (${latest.value_card_digest?.slice(0, 12)}).`,
+          409,
+          'Proceed to Step 4–7 or start a new study.'
+        );
+      }
+
+      const body = isPlainObject(req.body) ? req.body : {};
+      const candidateCard = body.value_card !== undefined ? body.value_card : latest.value_card;
+      const cardCheck = validateStudyCardInput(candidateCard);
+      if (!cardCheck.ok) {
+        throw new StudyRefused(
+          `Cannot lock Value Card (G1): ${cardCheck.errors.join(' ')}`,
+          400,
+          'Populate claim_text, estimand, ground_truth_source, ground_truth_ref, and falsifier_rule for every claim.'
+        );
+      }
+
+      const denylist = await readDenylistObo(req, denylistVolumePath);
+      assertCleanG2AndG6(cardCheck.value, denylist);
+
+      const digest = computeValueCardDigest(cardCheck.value);
+      const ts = nowIso();
+      const lockedRev: StudySpecRevision = {
+        ...latest,
+        revision_num: latest.revision_num + 1,
+        status: 'card_locked',
+        current_step: Math.max(latest.current_step, 4),
+        owner_user: user,
+        value_card: cardCheck.value,
+        value_card_digest: digest,
+        card_locked_at: ts,
+        card_locked_by: user,
+        created_at: ts,
+      };
+      return { study: await appendRevision(oboRunSql, lockedRev) };
+    })
+  );
+
+  // Stage 2 Seal (Step 7): seals immutable `study_lock_digest` and advances status to `study_locked`.
+  app.post('/api/cc/studies/:id/lock-study', (req, res) =>
+    send(res, 200, async () => {
+      requireReadyCatalog();
+      checkCsrfAndJson(req);
+      const studyId = validateStudyId(req.params.id);
+      const oboRunSql = oboSqlFor(req);
+      const user = await resolveCurrentUserObo(oboRunSql);
+      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+
+      const latest = await fetchLatestRevision(oboRunSql, studyId, true);
+      if (!latest) throw new StudyRefused(`Study '${studyId}' was not found.`, 404);
+      if (latest.status !== 'card_locked' || !latest.value_card_digest || !latest.value_card) {
+        throw new StudyRefused(
+          `Study '${studyId}' must have a locked Value Card (Step 3) before sealing Step 7 (current status: ${latest.status}).`,
+          409,
+          'Lock the Value Card in Step 3 first.'
+        );
+      }
+
+      const body = isPlainObject(req.body) ? req.body : {};
+      const environment = validateEnvironmentSpec(
+        body.environment !== undefined ? body.environment : latest.environment
+      );
+      const metricsCheck = validateMetricTemplates(body.metrics !== undefined ? body.metrics : latest.metrics, {
+        subjectAllowedExecutables: environment.allowed_cli_executables ?? [],
+      });
+      if (!metricsCheck.ok) {
+        throw new StudyRefused(`Cannot seal Study Lock (G3): ${metricsCheck.errors.join(' ')}`, 400);
+      }
+      const lockedClaimIds = new Set(latest.value_card.claims.map((c) => c.claim_id));
+      const claimsMatrix = validateClaimsMatrix(
+        body.claims_matrix !== undefined ? body.claims_matrix : latest.claims_matrix,
+        lockedClaimIds
+      );
+      const armsPlan = validateArmsPlan(body.arms_plan !== undefined ? body.arms_plan : latest.arms_plan);
+
+      const denylist = await readDenylistObo(req, denylistVolumePath);
+      assertCleanG2AndG6(
+        { metrics: metricsCheck.value, claims_matrix: claimsMatrix, environment, arms_plan: armsPlan },
+        denylist
+      );
+
+      const studyDigest = computeStudyLockDigest({
+        value_card_digest: latest.value_card_digest,
+        metrics: metricsCheck.value,
+        claims_matrix: claimsMatrix,
+        environment,
+        arms_plan: armsPlan,
+      });
+      const ts = nowIso();
+      const sealedRev: StudySpecRevision = {
+        ...latest,
+        revision_num: latest.revision_num + 1,
+        status: 'study_locked',
+        current_step: Math.max(latest.current_step, 8),
+        owner_user: user,
+        metrics: metricsCheck.value,
+        claims_matrix: claimsMatrix,
+        environment,
+        arms_plan: armsPlan,
+        study_lock_digest: studyDigest,
+        study_locked_at: ts,
+        study_locked_by: user,
+        created_at: ts,
+      };
+      return { study: await appendRevision(oboRunSql, sealedRev) };
+    })
+  );
+
+  // P3-4 OBO staging of customer BYO agent config, driver, lockfile, drop-ins, or subagents into `study_config`.
+  // Strictly OBO as the human approver (non-approvers get HTTP 403; never falls back to SP).
+  app.post('/api/cc/studies/:id/byo-config-stage', (req, res) =>
+    send(res, 200, async () => {
+      requireReadyCatalog();
+      checkCsrfAndJson(req);
+      const studyId = validateStudyId(req.params.id);
+      const oboRunSql = oboSqlFor(req);
+      await resolveCurrentUserObo(oboRunSql);
+      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+
+      const body = isPlainObject(req.body) ? req.body : null;
+      if (!body) throw new StudyRefused('Request body must be a JSON object.', 400);
+      const bundleSlug = typeof body.bundle_slug === 'string' ? body.bundle_slug.trim() : '';
+      const files = Array.isArray(body.files) ? (body.files as StudyByoStagedFileInput[]) : [];
+
+      const denylist = await readDenylistObo(req, denylistVolumePath);
+      const prepared = validateAndPrepareByoStudyConfigStage({
+        catalog: env.catalog,
+        studyId,
+        bundleSlug,
+        files,
+        denylistTerms: denylist,
+      });
+
+      const staged = await asUser(req, async () => {
+        const auth =
+          deps.getAuthenticate?.() ??
+          (() => {
+            const cfg = getExecutionContext().client.config;
+            return (headers: Headers) => cfg.authenticate(headers);
+          })();
+        return executeStageByoStudyConfigObo({
+          workspaceUrl: env.workspaceUrl,
+          catalog: env.catalog,
+          prepared,
+          authenticate: auth,
+          putVolumeFile: deps.putVolumeFile,
+        });
+      });
+
+      return { staged };
+    })
+  );
+}

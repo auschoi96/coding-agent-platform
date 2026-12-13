@@ -31,7 +31,20 @@ import {
   type RejudgeUiState,
 } from '@/components/MeasurementDetailView';
 import { resolveIntegrityFlagsQueryRunId } from '@/lib/measurement-p2';
-import { AppActionError, fetchFreshGateResults, getRejudgeStatus, rejudgeEvalRun } from '@/lib/actions';
+import {
+  AppActionError,
+  fetchFreshGateResults,
+  getRejudgeStatus,
+  isWatchTokenRejectedError,
+  rejudgeEvalRun,
+} from '@/lib/actions';
+import { isTransientHttpStatus } from '@/lib/changes';
+import {
+  createVisibilityAwareScheduler,
+  nextShortRunPollDelayMs,
+  SHORT_RUN_INITIAL_POLL_MS,
+} from '@/lib/poll-visibility';
+import { buildRecentMeasurementRecords } from '@/lib/measure-duplicate';
 import {
   buildWatchedStorageKey,
   createInitialMeasureRunWatch,
@@ -347,6 +360,11 @@ export function EvalsPage() {
     return [...byId.values()];
   }, [gate.data, measurementsListQuery.data]);
 
+  const recentMeasurementsForModal = useMemo(
+    () => buildRecentMeasurementRecords(mergedGateRows, configByRunId),
+    [mergedGateRows, configByRunId]
+  );
+
   const studies = useMemo(
     () => buildEvalStudies(mergedGateRows, { metricsByRun, passingPendingByRun }),
     [mergedGateRows, metricsByRun, passingPendingByRun]
@@ -430,7 +448,7 @@ export function EvalsPage() {
   const [refreshingResultsByRun, setRefreshingResultsByRun] = useState<Record<string, boolean>>({});
   const [refreshCooldownByRun, setRefreshCooldownByRun] = useState<Record<string, boolean>>({});
   const [freshResultsAsOfByRun, setFreshResultsAsOfByRun] = useState<Record<string, number>>({});
-  const rejudgeTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const rejudgeTimersRef = useRef<Map<string, () => void>>(new Map());
   const refreshCooldownTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const manualRefreshGuardRef = useRef<ManualRefreshGuard>(new ManualRefreshGuard(MANUAL_REFRESH_COOLDOWN_MS));
   const mountedRef = useRef(true);
@@ -483,8 +501,8 @@ export function EvalsPage() {
     const watchControllers = watchControllersRef.current;
     return () => {
       mountedRef.current = false;
-      for (const timer of timers.values()) {
-        clearTimeout(timer);
+      for (const stopRejudge of timers.values()) {
+        stopRejudge();
       }
       timers.clear();
       for (const timer of cooldownTimers.values()) {
@@ -661,9 +679,9 @@ export function EvalsPage() {
     async (row: MeasurementDetailRow) => {
       const runId = row.run_id;
       const initialGatedAt = row.gated_at ?? null;
-      const existingTimer = rejudgeTimersRef.current.get(runId);
-      if (existingTimer) {
-        clearTimeout(existingTimer);
+      const existingStop = rejudgeTimersRef.current.get(runId);
+      if (existingStop) {
+        existingStop();
         rejudgeTimersRef.current.delete(runId);
       }
       setRejudgeByRun((prev) => ({
@@ -685,12 +703,34 @@ export function EvalsPage() {
         }));
 
         let consecutiveErrors = 0;
+        let watchToken: string | null = null;
+        const startedAtMs = Date.now();
+        let active = true;
 
         const poll = async () => {
-          if (!mountedRef.current) return;
+          if (!active || !mountedRef.current) return;
+          const sentToken = watchToken;
           try {
-            const st = await getRejudgeStatus(res.databricks_run_id, res.repair_id);
-            if (!mountedRef.current) return;
+            let st;
+            try {
+              st = await getRejudgeStatus(
+                res.databricks_run_id,
+                res.repair_id,
+                sentToken ? { watchToken: sentToken } : undefined
+              );
+            } catch (firstErr) {
+              if (!active || !mountedRef.current) return;
+              if (sentToken && isWatchTokenRejectedError(firstErr)) {
+                watchToken = null;
+                st = await getRejudgeStatus(res.databricks_run_id, res.repair_id);
+              } else {
+                throw firstErr;
+              }
+            }
+            if (!active || !mountedRef.current) return;
+            if (typeof st.watch_token === 'string' && st.watch_token) {
+              watchToken = st.watch_token;
+            }
             consecutiveErrors = 0;
             if (!st.done) {
               setRejudgeByRun((prev) => ({
@@ -702,10 +742,11 @@ export function EvalsPage() {
                   statusLabel: st.life_cycle_state,
                 },
               }));
-              const t = setTimeout(() => void poll(), 5000);
-              rejudgeTimersRef.current.set(runId, t);
+              scheduler.schedule(nextShortRunPollDelayMs(st.life_cycle_state, Date.now() - startedAtMs));
               return;
             }
+            scheduler.stop();
+            rejudgeTimersRef.current.delete(runId);
             if (!st.succeeded) {
               setRejudgeByRun((prev) => ({
                 ...prev,
@@ -768,13 +809,17 @@ export function EvalsPage() {
               }));
             }
           } catch (err) {
-            if (!mountedRef.current) return;
+            if (!active || !mountedRef.current) return;
+            const status = err instanceof AppActionError ? err.status : null;
+            const isTransient = status === null || isTransientHttpStatus(status);
             consecutiveErrors += 1;
-            if (consecutiveErrors < 3) {
-              const t = setTimeout(() => void poll(), 5000);
-              rejudgeTimersRef.current.set(runId, t);
+            if (isTransient && consecutiveErrors < 3) {
+              scheduler.schedule(SHORT_RUN_INITIAL_POLL_MS);
               return;
             }
+            watchToken = null;
+            scheduler.stop();
+            rejudgeTimersRef.current.delete(runId);
             const msg = err instanceof Error ? err.message : String(err);
             const nextAction =
               err instanceof AppActionError
@@ -792,8 +837,15 @@ export function EvalsPage() {
           }
         };
 
-        const firstTimer = setTimeout(() => void poll(), 5000);
-        rejudgeTimersRef.current.set(runId, firstTimer);
+        const scheduler = createVisibilityAwareScheduler(() => {
+          void poll();
+        });
+        rejudgeTimersRef.current.set(runId, () => {
+          active = false;
+          watchToken = null;
+          scheduler.stop();
+        });
+        scheduler.schedule(SHORT_RUN_INITIAL_POLL_MS);
       } catch (err) {
         if (!mountedRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
@@ -1872,6 +1924,7 @@ export function EvalsPage() {
         installedHarnessDefaults={installedHarnessDefaults}
         skillOptions={measureSkillOptions}
         mcpOptions={measureMcpOptions}
+        recentMeasurements={recentMeasurementsForModal}
         watchCatalog={kit.catalog ?? ''}
         currentUser={currentUser}
         onLaunched={handleMeasureLaunched}

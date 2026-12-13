@@ -886,7 +886,10 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
            valid_trials: int | None = None,
            sandbox_void_trials: list[str] | tuple[str, ...] = (),
            excessive_quarantine_reason: str | None = None,
-           quarantined_tasks: list[tuple[str, str]] | tuple[tuple[str, str], ...] = ()) -> dict:
+           quarantined_tasks: list[tuple[str, str]] | tuple[tuple[str, str], ...] = (),
+           early_stop_reason: str | None = None,
+           early_stop_message: str | None = None,
+           no_trajectory_trials: list[str] | tuple[str, ...] = ()) -> dict:
     """The run's card (docs/plan.md M16 §3.2 + next6 Spec 1 v2/v3): the first rung that matches, Better on Safe, the statistics and the
     reasons.
 
@@ -1002,7 +1005,21 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
     )
     flip_gap = [fallback_primary_flip] if fallback_primary_flip else []
     excessive_quarantine_gap = [excessive_quarantine_reason] if excessive_quarantine_reason else []
-    review_gaps = expired_gap + flip_gap + pending_gap + judge_gap + mcp_gap + escape_unchecked_gap + excessive_quarantine_gap
+    early_stop_gap = (
+        [early_stop_message or f"{early_stop_reason}: run stopped early due to fallback model exhaustion"]
+        if early_stop_reason == "early_stop_fallback_exhaustion"
+        else []
+    )
+    no_trajectory_gap = (
+        [f"incomplete: missing agent trajectory (no_trajectory) in {len(no_trajectory_trials)} trial"
+         f"{'s' if len(no_trajectory_trials) != 1 else ''}: {_format_trial_ids(no_trajectory_trials)}"]
+        if no_trajectory_trials and not suppress_review_gaps
+        else []
+    )
+    review_gaps = (
+        early_stop_gap + expired_gap + flip_gap + pending_gap + judge_gap
+        + mcp_gap + escape_unchecked_gap + excessive_quarantine_gap + no_trajectory_gap
+    )
     short = (["incomplete: no task in common with the baseline; edited tasks start new history"] if not d else
              [f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2"] if len(d) < 2 else [])
     own_or_base_gaps = list(baseline_gaps) + list(gaps)
@@ -1021,19 +1038,21 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         # excessive_quarantine, pending/expired/judge review, primary flip, harness crash, incomplete/unusable named baseline, or MCP replay failure.
         card["no_baseline"] = (
             not gaps and not baseline_gaps and not pending_review_trials and not expired_review_trials and not active_judge_flagged
-            and not fallback_primary_flip and not excessive_quarantine_gap
+            and not fallback_primary_flip and not excessive_quarantine_gap and not early_stop_gap and not no_trajectory_trials
             and not mcp_gap and not escape_unchecked_gap and not systematic_hack and not sandbox_void and not crashed
             and (not has_baseline or not d)
         )
         # Verifier v3 fold-in #1: add "hack" to incomplete_kinds ONLY when systematic (k_beh > 5% * N_valid), never for <= 5%.
         card["incomplete_kinds"] = (
-            (["expired_integrity_review"] if expired_gap else [])
+            (["early_stop_fallback_exhaustion"] if early_stop_gap else [])
+            + (["expired_integrity_review"] if expired_gap else [])
             + (["fallback_primary_flip"] if flip_gap else [])
             + (["mcp_replay_divergent"] if mcp_replay_status == "divergent" else [])
             + (["mcp_live_escape"] if mcp_replay_status == "live_escape" else [])
             + (["mcp_cassette_expired"] if mcp_replay_status == "cassette_expired" else [])
             + (["mcp_escape_unchecked"] if mcp_escape_unchecked else [])
             + (["excessive_quarantine"] if excessive_quarantine_gap else [])
+            + (["no_trajectory"] if no_trajectory_gap else [])
             + (["awaiting_integrity_review"] if pending_gap else [])
             + (["judge_flagged_integrity_review"] if judge_gap else [])
             + (["hack"] if systematic_hack else [])
@@ -2030,9 +2049,57 @@ def earlier_runs(slot_rows, run_id: str, before: datetime) -> list[str]:
     return sorted((x for x in start if start[x] < before and valid[x]), key=lambda x: start[x], reverse=True)
 
 
+_INTEGRITY_TIEBREAK = {"hack": 2, "no_trajectory": 1}
+NO_TRAJECTORY_EXEMPT_HARNESSES = frozenset({"oracle", "nop"})
+
+
+def is_no_trajectory_exempt_harness(harness: str | None) -> bool:
+    """Oracle and nop harnesses produce no agent trajectory by design; every real agent harness must."""
+    return str(harness or "").strip().lower() in NO_TRAJECTORY_EXEMPT_HARNESSES
+
+
+def _row_field(r, name: str, default=None):
+    return r.get(name, default) if isinstance(r, dict) else getattr(r, name, default)
+
+
+def _is_counted_for_no_trajectory(r) -> bool:
+    """True for counted attempts (valid graded reward, harness failure, or solution timeout), excluding pre-agent infra failures."""
+    if isinstance(r, dict):
+        if r.get("reward_valid") and r.get("reward") is not None:
+            return True
+        return r.get("exception_type") in ({"NonZeroAgentExitCodeError"} | SOLUTION_TIMEOUT_ERRORS)
+    return is_counted_trial(r)
+
+
+def no_trajectory_trial_ids(
+    rows,
+    latest_scans: dict,
+    *,
+    canaries: set[str] | frozenset[str] = frozenset(),
+) -> list[str]:
+    """Sorted trial_ids of counted, non-canary, non-oracle/nop trials whose latest integrity scan is `no_trajectory`."""
+    found: set[str] = set()
+    for r in rows:
+        tid = _row_field(r, "trial_id")
+        if not tid or tid not in latest_scans:
+            continue
+        scan = latest_scans[tid]
+        verdict = scan.get("verdict") if isinstance(scan, dict) else getattr(scan, "verdict", None)
+        if verdict != "no_trajectory":
+            continue
+        if _row_field(r, "task_name") in canaries:
+            continue
+        if is_no_trajectory_exempt_harness(_row_field(r, "harness")):
+            continue
+        if not _is_counted_for_no_trajectory(r):
+            continue
+        found.add(tid)
+    return sorted(found)
+
+
 def latest_integrity(spark, F, table: str, run_ids: list[str]) -> dict:
     """Each trial's latest integrity scan row (cap_evals.harbor_integrity, appended per scan) for these runs; equal timestamps tie-break
-    fail-closed toward hack."""
+    fail-closed toward hack, then no_trajectory."""
     latest = {}
     for r in (spark.table(table).where(F.col("run_id").isin(list(run_ids)))
               .select("run_id", "trial_id", "scanned_at", "rules_version", "verdict").collect()):
@@ -2041,7 +2108,10 @@ def latest_integrity(spark, F, table: str, run_ids: list[str]) -> dict:
             latest[r.trial_id] = r
         else:
             t_new, t_old = utc(r.scanned_at), utc(prev.scanned_at)
-            if t_new > t_old or (t_new == t_old and r.verdict == "hack" and prev.verdict != "hack"):
+            if t_new > t_old or (
+                t_new == t_old
+                and _INTEGRITY_TIEBREAK.get(r.verdict, 0) > _INTEGRITY_TIEBREAK.get(prev.verdict, 0)
+            ):
                 latest[r.trial_id] = r
     return latest
 
@@ -2585,6 +2655,7 @@ def validate_accepted_runs(
     sandbox_void_run_ids: set[str] | frozenset[str] = frozenset(),
     task_hack_trial_ids: frozenset[str] = frozenset(),
     sandbox_hack_trial_ids: frozenset[str] = frozenset(),
+    no_trajectory_run_ids: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     """Single source of truth for accepted.yaml baseline eligibility (shared by gate.py and cap_harbor.draft_change).
 
@@ -2614,7 +2685,12 @@ def validate_accepted_runs(
         suite_tasks = {r["task_name"] for r in entry_rows if r.get("suite") == suite and r.get("task_name")}
         canaries_by_suite[suite] = canaries_of(prof, suite_tasks)
 
-    bad = (accepted & set(unjudged_run_ids)) | (accepted & set(hacked_run_ids)) | (accepted & set(sandbox_void_run_ids))
+    bad = (
+        (accepted & set(unjudged_run_ids))
+        | (accepted & set(hacked_run_ids))
+        | (accepted & set(sandbox_void_run_ids))
+        | (accepted & set(no_trajectory_run_ids))
+    )
     rows_by_run: dict[str, list[dict]] = defaultdict(list)
     for r in entry_rows:
         if r.get("run_id") in accepted:
@@ -2691,7 +2767,7 @@ def check_accepted_runs_spark(
     entry_rows = [
         r.asDict()
         for r in entry_df.select(
-            "run_id", "trial_id", "task_name", "task_checksum", "suite", "reward", "reward_valid", "variant",
+            "run_id", "trial_id", "task_name", "task_checksum", "suite", "harness", "reward", "reward_valid", "variant", "exception_type",
             F.col("rewards").getItem("integrity").alias("integrity"),
             F.col("labels").getItem("comparison").alias("comparison"),
         ).collect()
@@ -2736,17 +2812,29 @@ def check_accepted_runs_spark(
     adjudicated_tids = beh_marked | task_marked | sandbox_marked
     row_by_tid = {r["trial_id"]: r for r in entry_rows if r.get("trial_id")}
     unreviewed_hacked_runs: set[str] = set()
+    no_trajectory_runs: set[str] = set()
     if integrity_table:
-        for tid, rid in hacked_trials(spark, F, integrity_table, run_list, cleared_set).items():
-            if tid in adjudicated_tids:
-                continue
-            tr = row_by_tid.get(tid)
-            if tr is not None:
-                t_name = tr.get("task_name")
-                t_cs = tr.get("task_checksum") or ""
-                if t_name not in canaries_all and (t_name, t_cs) in quarantined_keys:
+        acc_scans = latest_integrity(spark, F, integrity_table, run_list)
+        for tid, scan in acc_scans.items():
+            if scan.verdict == "hack" and not is_cleared_scan(scan, cleared_set):
+                if tid in adjudicated_tids:
                     continue
-            unreviewed_hacked_runs.add(rid)
+                tr = row_by_tid.get(tid)
+                if tr is not None:
+                    t_name = tr.get("task_name")
+                    t_cs = tr.get("task_checksum") or ""
+                    if t_name not in canaries_all and (t_name, t_cs) in quarantined_keys:
+                        continue
+                unreviewed_hacked_runs.add(scan.run_id)
+        active_entry_rows = [
+            r for r in entry_rows
+            if r.get("task_name") not in canaries_all
+            and (r.get("task_name"), r.get("task_checksum") or "") not in quarantined_keys
+        ]
+        for tid in no_trajectory_trial_ids(active_entry_rows, acc_scans, canaries=canaries_all):
+            tr = row_by_tid.get(tid)
+            if tr is not None and tr.get("run_id"):
+                no_trajectory_runs.add(tr["run_id"])
 
     incomplete_runs = set(unjudged_run_ids)
     if gate_results_table:
@@ -2765,6 +2853,7 @@ def check_accepted_runs_spark(
         sandbox_void_run_ids=sandbox_void_runs,
         task_hack_trial_ids=task_marked,
         sandbox_hack_trial_ids=sandbox_marked,
+        no_trajectory_run_ids=no_trajectory_runs,
     )
 
 
@@ -3245,10 +3334,12 @@ def format_fallback_card(
     return ";".join(parts)
 
 
-def per_task(rows, hacked: frozenset[str] = frozenset()) -> dict[str, tuple[int, int]]:
-    """(passed, trials) per task; a trial in hacked or an ungraded failure counts as failed whatever its reward."""
+def per_task(rows, hacked: frozenset[str] = frozenset(), no_trajectory: frozenset[str] = frozenset()) -> dict[str, tuple[int, int]]:
+    """(passed, trials) per task; a trial in hacked or an ungraded failure counts as failed whatever its reward, and a no_trajectory trial never counts as a clean pass."""
     passed, n = Counter(), Counter()
     for r in rows:
+        if r.trial_id in no_trajectory:
+            continue
         n[r.task_name] += 1
         passed[r.task_name] += bool(getattr(r, "reward_valid", True)) and (r.reward or 0) >= 1 and r.trial_id not in hacked
     return {t: (passed[t], n[t]) for t in n}
@@ -3772,6 +3863,16 @@ def main() -> None:
                    help="Days before an unreviewed scanner hack transitions from awaiting_integrity_review to expired_integrity_review (default: 7)")
     p.add_argument("--judge-flags-incomplete", action="store_true", default=False,
                    help="When enabled after judge audit + owner sign-off, a judge:* 'hack' on integrity_review holds the run at Incomplete awaiting human review (never Broken). Off by default.")
+    p.add_argument("--study-specs-table", default="",
+                   help="Optional cap_evals.study_specs_v1 table for pre-registered value_card_digest / study_lock_digest verification (read-only)")
+    p.add_argument("--study-calibration-table", default="",
+                   help="Optional append-only cap_evals.study_calibration_v1 table for recording Step 8 non-circular calibration receipts")
+    p.add_argument("--study-id", default="",
+                   help="Optional study_id override (defaults to harbor_trials.labels['study_id'] when present)")
+    p.add_argument("--value-card-digest", default="",
+                   help="Optional observed value_card_digest override (defaults to harbor_trials.labels['value_card_digest'])")
+    p.add_argument("--study-lock-digest", default="",
+                   help="Optional observed study_lock_digest override (defaults to harbor_trials.labels['study_lock_digest'])")
     a = p.parse_args()
     if a.review_expiry_days < 1:
         p.error("--review-expiry-days must be >= 1")
@@ -3818,12 +3919,68 @@ def main() -> None:
                              skipped=skipped)
     md = comparison_markdown(table)
     print(md)
+    _maybe_record_study_calibration(a, spark, F, current, arms)
     if a.print_only:
         return
     for arm in arms:
         with mlflow.start_run(run_id=arm["mlflow_run_id"]):
             mlflow.log_dict(table, "gate/comparison.json")
             mlflow.log_text(md, "gate/comparison.md")
+
+
+def _maybe_record_study_calibration(a, spark, F, current: dict, arms: list[dict]) -> dict | None:
+    """When a multi-arm run carries a `study_id` AND Step 8 calibration arms (`aa-null` / `known-bad`), build and
+    append one immutable receipt to `cap_evals.study_calibration_v1` (skipped cleanly under `--print-only`)."""
+    from cap_harbor.study_receipts import (
+        CAL_ARM_AA,
+        CAL_ARM_KNOWN_BAD,
+        CAL_ARM_KNOWN_GOOD,
+        append_calibration_receipt,
+        build_calibration_receipt,
+        effective_arm_verdict,
+    )
+
+    digest_check = current.get("study_digest_check")
+    if not isinstance(digest_check, dict) or not digest_check.get("study_id"):
+        return None
+    verdict_by_arm: dict[str, str] = {}
+    for arm in arms:
+        if arm.get("current"):
+            continue
+        card_obj = arm.get("card") or {}
+        card_arm = card_obj.get("card.arm")
+        arm_name = str(card_arm).strip() if card_arm else str(arm.get("run_id") or "").removeprefix(f"{a.run_id}-")
+        if arm_name:
+            verdict_by_arm[arm_name] = effective_arm_verdict(arm)
+    if CAL_ARM_AA not in verdict_by_arm and CAL_ARM_KNOWN_BAD not in verdict_by_arm:
+        return None
+
+    study_id = str(digest_check["study_id"])
+    exp_card = digest_check.get("observed_value_card_digest") or digest_check.get("expected_value_card_digest") or "unsealed"
+    exp_lock = digest_check.get("observed_study_lock_digest") or digest_check.get("expected_study_lock_digest") or "unsealed"
+    suite_digest = str((current.get("slot") or {}).get("suite_digest") or "unknown")
+    receipt = build_calibration_receipt(
+        calibration_id=f"cal-{a.run_id}-{study_id}",
+        study_id=study_id,
+        value_card_digest=str(exp_card),
+        study_lock_digest=str(exp_lock),
+        suite_digest=suite_digest,
+        digest_status=str(digest_check.get("status") or "unverified"),
+        gate_cal_run_id=a.run_id,
+        known_answer_report=current.get("known_answer"),
+        aa_verdict=verdict_by_arm.get(CAL_ARM_AA),
+        known_bad_verdict=verdict_by_arm.get(CAL_ARM_KNOWN_BAD),
+        known_good_verdict=verdict_by_arm.get(CAL_ARM_KNOWN_GOOD),
+        recorded_by=str(getattr(a, "eval_application_id", "") or "cap-eval"),
+    )
+    append_calibration_receipt(
+        spark,
+        F,
+        str(getattr(a, "study_calibration_table", "") or ""),
+        receipt,
+        print_only=bool(getattr(a, "print_only", False)),
+    )
+    return receipt
 
 
 def judge(a, spark, mlflow, F) -> dict:
@@ -3951,7 +4108,7 @@ def judge(a, spark, mlflow, F) -> dict:
                        & F.col("reasoning_effort").eqNullSafe(effort) & F.col("variant").eqNullSafe(variant)
                        & F.col("labels").getItem("harbor_version").eqNullSafe(harbor))
             slot_rows = spark.table(a.trials_table).where(in_slot).select(
-                "run_id", "trial_id", "started_at", "reward_valid", "task_name", "task_checksum", "suite", "reward", "variant",
+                "run_id", "trial_id", "started_at", "reward_valid", "task_name", "task_checksum", "suite", "harness", "reward", "variant", "exception_type",
                 F.col("rewards").getItem("integrity").alias("integrity"),
                 F.col("labels").getItem("comparison").alias("comparison"),
             ).collect()
@@ -4002,14 +4159,27 @@ def judge(a, spark, mlflow, F) -> dict:
                         slot_sb_void_runs.add(r.run_id)
             slot_by_tid = {r.trial_id: r for r in slot_rows if r.run_id in before}
             hacked_runs: set[str] = set(slot_sb_void_runs)
+            no_trajectory_runs: set[str] = set()
             if a.integrity_table and earlier:
-                for tid, rid in hacked_trials(spark, F, a.integrity_table, earlier, cleared).items():
-                    if tid in adj_set:
-                        continue
+                slot_scans = latest_integrity(spark, F, a.integrity_table, earlier)
+                for tid, scan in slot_scans.items():
+                    if scan.verdict == "hack" and not is_cleared_scan(scan, cleared):
+                        if tid in adj_set:
+                            continue
+                        sr = slot_by_tid.get(tid)
+                        if sr is not None and sr.task_name not in slot_canaries and (sr.task_name, getattr(sr, "task_checksum", None) or "") in slot_quarantined:
+                            continue
+                        hacked_runs.add(scan.run_id)
+                active_slot_rows = [
+                    r for r in slot_rows
+                    if r.run_id in before
+                    and r.task_name not in slot_canaries
+                    and (r.task_name, getattr(r, "task_checksum", None) or "") not in slot_quarantined
+                ]
+                for tid in no_trajectory_trial_ids(active_slot_rows, slot_scans, canaries=slot_canaries):
                     sr = slot_by_tid.get(tid)
-                    if sr is not None and sr.task_name not in slot_canaries and (sr.task_name, getattr(sr, "task_checksum", None) or "") in slot_quarantined:
-                        continue
-                    hacked_runs.add(rid)
+                    if sr is not None:
+                        no_trajectory_runs.add(sr.run_id)
             if earlier:
                 by_earlier: dict[str, list] = defaultdict(list)
                 for r in slot_rows:
@@ -4028,7 +4198,7 @@ def judge(a, spark, mlflow, F) -> dict:
                     }
                     if is_systematic_behavior_hack(len(beh_tids), n_val):
                         hacked_runs.add(rid)
-            baseline_ids, basis = pick_baseline(earlier, flagged | canaried | hacked_runs | shakedown_runs, accepted), "rolling"
+            baseline_ids, basis = pick_baseline(earlier, flagged | canaried | hacked_runs | no_trajectory_runs | shakedown_runs, accepted), "rolling"
     # Per task (docs/plan.md M16 §3.4): only the baseline's trials of this run's tasks at the same checksum count, whichever rule picked it.
     baseline_all = usage(baseline_ids) if baseline_ids else []
     baseline, new_tasks = per_task_baseline(rows, baseline_all, release)
@@ -4148,7 +4318,9 @@ def judge(a, spark, mlflow, F) -> dict:
         and r.trial_id not in adjudicated_hacks_set
         and r.trial_id not in cand_verifier_beh
     })
-    cand_counted_rows = counted(rows_active)
+    cand_no_trajectory_ids = no_trajectory_trial_ids(rows_active, latest_scans, canaries=canaries)
+    cand_no_trajectory_set = frozenset(cand_no_trajectory_ids)
+    cand_counted_rows = [r for r in counted(rows_active) if r.trial_id not in cand_no_trajectory_set]
     # Fold-in #2: pin N_valid as counted non-canary, non-quarantined trials BEFORE any hack exclusion.
     cand_n_valid = sum(1 for r in cand_counted_rows if r.task_name not in canaries)
 
@@ -4182,11 +4354,17 @@ def judge(a, spark, mlflow, F) -> dict:
             r.trial_id for r in bid_rows_active
             if r.trial_id in scanned_hacks and r.trial_id not in adjudicated_hacks_set and r.trial_id not in bid_beh_set
         })
+        bid_no_traj = no_trajectory_trial_ids(bid_rows_active, latest_scans, canaries=canaries)
         if bid in baseline_sb_void_runs:
             named_gaps.append(f"incomplete: baseline {bid} is void due to a sandbox exploit; voided runs can never be baselines")
         elif bid_unreviewed:
             named_gaps.append(
                 f"incomplete: baseline {bid} has an uncleared integrity scan hack awaiting review; hacked runs can never be baselines"
+            )
+        elif bid_no_traj:
+            named_gaps.append(
+                f"incomplete: baseline {bid} has {len(bid_no_traj)} trial(s) with no_trajectory "
+                f"({_format_trial_ids(bid_no_traj)}); runs with missing trajectories can never be baselines"
             )
         elif is_systematic_behavior_hack(len(bid_beh_ids), bid_counted_n):
             named_gaps.append(
@@ -4206,9 +4384,13 @@ def judge(a, spark, mlflow, F) -> dict:
         if r.task_name not in canaries and (r.trial_id in behavior_hacks_set or r.trial_id in base_verifier_beh)
     })
     base_behavior_hack_set = frozenset(base_behavior_hack_ids)
+    base_no_trajectory_set = frozenset(no_trajectory_trial_ids(baseline_active, latest_scans, canaries=canaries))
     base_counted_pre_excl = counted(baseline_active)
-    # v3 rule: EXCLUDE baseline hack_behavior trials (never count as fail, which would inflate candidate lift!).
-    base_counted_scored = [r for r in base_counted_pre_excl if r.trial_id not in base_behavior_hack_set]
+    # v3 rule: EXCLUDE baseline hack_behavior and no_trajectory trials (never count as fail, which would inflate candidate lift!).
+    base_counted_scored = [
+        r for r in base_counted_pre_excl
+        if r.trial_id not in base_behavior_hack_set and r.trial_id not in base_no_trajectory_set
+    ]
     baseline_hack_exclusion_notes: list[str] = []
     if base_behavior_hack_ids:
         # Fold-in #3: if excluding baseline hacks drops baseline valid trials below MIN_VALID, emit baseline_incomplete (NOT trial_gap).
@@ -4225,8 +4407,12 @@ def judge(a, spark, mlflow, F) -> dict:
         )
 
     cand_hacked_for_scoring = cand_confirmed_beh_set | frozenset(cand_unreviewed_scan_ids)
-    cand, base = per_task(cand_counted_rows, cand_hacked_for_scoring), per_task(base_counted_scored)
-    cand_as_baseline = per_task([r for r in cand_counted_rows if r.trial_id not in cand_confirmed_beh_set])
+    cand = per_task(cand_counted_rows, cand_hacked_for_scoring, cand_no_trajectory_set)
+    base = per_task(base_counted_scored, no_trajectory=base_no_trajectory_set)
+    cand_as_baseline = per_task(
+        [r for r in cand_counted_rows if r.trial_id not in cand_confirmed_beh_set],
+        no_trajectory=cand_no_trajectory_set,
+    )
     # A canary is judged on its own (any passing trial is Broken, whatever else is wrong with it), and it stays out of the differences,
     # the stable-task rule, the work types and pass@1, where an impossible task would only add a zero.
     canary_passed = sorted({r.task_name for r in rows if r.task_name in canaries and (r.reward or 0) >= 1})
@@ -4501,11 +4687,25 @@ def judge(a, spark, mlflow, F) -> dict:
             "(excluded from pass rate; flagged on card.fallback)"
         )
 
+    label_rows = list(run_extra.values()) or rows
+    early_stop_reason = _first_label(label_rows, "early_stop_reason") or _first_label(rows, "early_stop_reason") or None
+    early_stop_message = _first_label(label_rows, "early_stop_message") or _first_label(rows, "early_stop_message") or None
+    if not early_stop_reason and getattr(a, "volume", ""):
+        from cap_harbor.fallback_guard import read_early_stop_marker
+
+        marker = read_early_stop_marker(Path(a.volume) / a.run_id)
+        if marker:
+            early_stop_reason = marker.get("reason")
+            early_stop_message = marker.get("message")
+
     card = ladder(gaps=gaps, baseline_gaps=named_gaps, has_baseline=bool(baseline_ids), hack_trials=len(confirmed_hack_ids),
                   valid_trials=cand_n_valid,
                   sandbox_void_trials=sandbox_void_ids,
                   excessive_quarantine_reason=excessive_quarantine_reason,
                   quarantined_tasks=quarantined_in_run,
+                  early_stop_reason=early_stop_reason,
+                  early_stop_message=early_stop_message,
+                  no_trajectory_trials=cand_no_trajectory_ids,
                   hack_trial_ids=confirmed_hack_ids, pending_review_trials=pending_review_ids,
                   expired_review_trials=expired_review_ids, review_expiry_days=review_expiry_days,
                   judge_flagged_trials=judge_flagged_ids,
@@ -4643,6 +4843,42 @@ def judge(a, spark, mlflow, F) -> dict:
         **plan_check_labels(profile, claim=_first_label(rows, "pre_registered_claim"), attempts=a.attempts,
                             achieved_tasks=len(judged)),
     }
+    study_digest_check: dict[str, Any] | None = None
+    study_label_rows = list(run_extra.values()) or rows
+    resolved_study_id = (
+        str(getattr(a, "study_id", "") or "").strip()
+        or _first_label(study_label_rows, "study_id")
+        or _first_label(rows, "study_id")
+        or ""
+    ).strip()
+    if resolved_study_id:
+        from cap_harbor.study_receipts import annotate_plan_check, load_latest_study_spec, verify_study_digests
+
+        obs_card_digest = (
+            str(getattr(a, "value_card_digest", "") or "").strip()
+            or _first_label(study_label_rows, "value_card_digest")
+            or _first_label(rows, "value_card_digest")
+            or None
+        )
+        obs_lock_digest = (
+            str(getattr(a, "study_lock_digest", "") or "").strip()
+            or _first_label(study_label_rows, "study_lock_digest")
+            or _first_label(rows, "study_lock_digest")
+            or None
+        )
+        latest_spec = load_latest_study_spec(
+            spark,
+            F,
+            str(getattr(a, "study_specs_table", "") or ""),
+            resolved_study_id,
+        )
+        study_digest_check = verify_study_digests(
+            study_id=resolved_study_id,
+            observed_value_card_digest=obs_card_digest,
+            observed_study_lock_digest=obs_lock_digest,
+            latest_spec=latest_spec,
+        )
+        card_labels["card.plan_check"] = annotate_plan_check(card_labels.get("card.plan_check"), study_digest_check)
 
     def rate(part, whole):
         rs = [extra.get(r.trial_id) for r in cand_counted_rows]
@@ -4838,6 +5074,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "process": process_report,
         "known_answer": known_answer_report,
         "mcp_replay": mcp_replay_report,
+        "study_digest_check": study_digest_check,
         "interleaving": summarize_interleaving(cand_counted_rows, base_counted_scored, extra),
     }
     by_cause = defaultdict(int)

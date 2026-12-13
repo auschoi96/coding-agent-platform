@@ -1,5 +1,6 @@
-import { AppActionError, fetchFreshGateResults, getRejudgeStatus } from '@/lib/actions';
+import { AppActionError, fetchFreshGateResults, getRejudgeStatus, isWatchTokenRejectedError } from '@/lib/actions';
 import { isTransientHttpStatus } from '@/lib/changes';
+import { createVisibilityAwareScheduler, nextMeasureWatchPollDelayMs } from '@/lib/poll-visibility';
 import { coerceFreshGateRows } from '@/lib/rejudge-freshness';
 import type {
   ConfirmActionResponse,
@@ -17,8 +18,12 @@ import {
   type MeasurementListItem,
 } from '../../../shared/evals-measurements';
 
-/** Poll interval for long-running Harbor measurement jobs (30-90 min). */
+/** Base poll interval while PENDING / QUEUED (and first RUNNING poll). */
 export const MEASURE_WATCH_POLL_INTERVAL_MS = 20_000;
+/** Adaptive backoff step on the second consecutive RUNNING poll. */
+export const MEASURE_WATCH_RUNNING_BACKOFF_STEP_MS = 30_000;
+/** Steady-state RUNNING poll interval for long-running Harbor measurement jobs (30-90+ min). */
+export const MEASURE_WATCH_RUNNING_POLL_INTERVAL_MS = 60_000;
 /** Initial delay before the first live status check so freshly launched runs show Databricks state promptly. */
 export const MEASURE_WATCH_INITIAL_POLL_DELAY_MS = 1_000;
 /** Bounded transient retries across cap-admin restarts / gateway blips (matches RunWatch / DraftRunWatch). */
@@ -70,6 +75,7 @@ export interface MeasureRunWatchState {
   transientErrorCount: number;
   rateLimitRetryCount: number;
   rateLimitUntilMs: number | null;
+  runningPollCount?: number;
   nextPollDelayMs: number | null;
   statusDetail: string | null;
   error: string | null;
@@ -131,6 +137,7 @@ export function createInitialMeasureRunWatch(spec: WatchedMeasureRunSpec): Measu
     transientErrorCount: 0,
     rateLimitRetryCount: 0,
     rateLimitUntilMs: null,
+    runningPollCount: 0,
     nextPollDelayMs: MEASURE_WATCH_POLL_INTERVAL_MS,
     statusDetail: null,
     error: null,
@@ -156,10 +163,14 @@ export function applyMeasureWatchPollSuccess(
   const runPageUrl = status.run_page_url ?? state.runPageUrl;
 
   if (!status.done) {
+    const nextLifeCycle = status.life_cycle_state || state.lifeCycleState;
+    const isRunning = nextLifeCycle.trim().toUpperCase() === 'RUNNING';
+    const runningPollCount = isRunning ? (state.runningPollCount ?? 0) + 1 : 0;
+    const nextPollDelayMs = nextMeasureWatchPollDelayMs(runningPollCount);
     return {
       ...state,
       phase: 'running',
-      lifeCycleState: status.life_cycle_state || state.lifeCycleState,
+      lifeCycleState: nextLifeCycle,
       resultState: status.result_state,
       stateMessage: status.state_message,
       startTimeMs,
@@ -168,7 +179,8 @@ export function applyMeasureWatchPollSuccess(
       transientErrorCount: 0,
       rateLimitRetryCount: 0,
       rateLimitUntilMs: null,
-      nextPollDelayMs: MEASURE_WATCH_POLL_INTERVAL_MS,
+      runningPollCount,
+      nextPollDelayMs,
       statusDetail: null,
       error: null,
       nextAction: null,
@@ -439,7 +451,7 @@ export function startMeasureRunWatch(
     getStatus?: (
       databricksRunId: number,
       repairId?: number | null,
-      opts?: { signal?: AbortSignal }
+      opts?: { signal?: AbortSignal; watchToken?: string | null }
     ) => Promise<RejudgeStatusResponse>;
     fetchFresh?: (runId: string, opts?: { signal?: AbortSignal }) => Promise<FreshGateResultsResponse>;
     initialDelayMs?: number;
@@ -454,7 +466,7 @@ export function startMeasureRunWatch(
 
   const controller = new AbortController();
   let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let watchToken: string | null = null;
   let state = createInitialMeasureRunWatch(spec);
 
   const emit = (next: MeasureRunWatchState) => {
@@ -463,21 +475,35 @@ export function startMeasureRunWatch(
     deps.onState(next);
   };
 
-  const schedule = (delayMs: number) => {
-    if (stopped || controller.signal.aborted) return;
-    if (timer !== null) clearTimeout(timer);
-    timer = setTimeout(() => {
-      timer = null;
-      void tick();
-    }, delayMs);
-  };
-
   const tick = async () => {
     if (stopped || controller.signal.aborted) return;
     let nextState: MeasureRunWatchState;
+    const sentWatchToken = watchToken;
     try {
-      const statusRes = await getStatus(spec.databricksRunId, null, { signal: controller.signal });
+      let statusRes: RejudgeStatusResponse;
+      try {
+        statusRes = await getStatus(spec.databricksRunId, null, {
+          signal: controller.signal,
+          ...(sentWatchToken ? { watchToken: sentWatchToken } : {}),
+        });
+      } catch (firstErr) {
+        if (stopped || controller.signal.aborted || isAbortError(firstErr)) return;
+        // On app restart / second instance / OAuth access-token rotation, the server returns
+        // HTTP 403 { code: 'watch_token_rejected' }. Clear the stale token and attempt AT MOST ONE
+        // live OBO re-mint without a token; if that also returns 403 (e.g. revoked user), fail closed.
+        if (sentWatchToken && isWatchTokenRejectedError(firstErr)) {
+          watchToken = null;
+          statusRes = await getStatus(spec.databricksRunId, null, {
+            signal: controller.signal,
+          });
+        } else {
+          throw firstErr;
+        }
+      }
       if (stopped || controller.signal.aborted) return;
+      if (typeof statusRes.watch_token === 'string' && statusRes.watch_token) {
+        watchToken = statusRes.watch_token;
+      }
       nextState = applyMeasureWatchPollSuccess(state, statusRes, now());
     } catch (err) {
       if (stopped || controller.signal.aborted || isAbortError(err)) return;
@@ -487,7 +513,7 @@ export function startMeasureRunWatch(
     emit(nextState);
 
     if (nextState.phase === 'running' && nextState.nextPollDelayMs !== null) {
-      schedule(nextState.nextPollDelayMs);
+      scheduler.schedule(nextState.nextPollDelayMs);
       return;
     }
 
@@ -509,16 +535,18 @@ export function startMeasureRunWatch(
     }
   };
 
+  const scheduler = createVisibilityAwareScheduler(() => {
+    void tick();
+  });
+
   deps.onState(state);
-  schedule(initialDelayMs);
+  scheduler.schedule(initialDelayMs);
 
   return {
     stop() {
       stopped = true;
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
+      watchToken = null;
+      scheduler.stop();
       controller.abort();
     },
   };
@@ -579,7 +607,9 @@ export function buildWatchedSpecsFromConfirm(
   },
   nowMs: number = Date.now()
 ): WatchedMeasureRunSpec[] {
-  const harness = ctx.harness?.trim() || harnessForEvalJobKey(res.job_key);
+  if (res.job_key === 'cap_known_answer') return [];
+  const evalJobKey: EvalJobKey = res.job_key;
+  const harness = ctx.harness?.trim() || harnessForEvalJobKey(evalJobKey);
   const cleanTarget = ctx.targetName.trim() || 'Candidate';
   const cleanArmSummary = ctx.armSummary.trim() || 'current vs candidate';
 
@@ -595,7 +625,7 @@ export function buildWatchedSpecsFromConfirm(
       out.push({
         databricksRunId: numericId,
         measurementId: `job-${numericId}`,
-        jobKey: res.job_key,
+        jobKey: evalJobKey,
         harness,
         suite: child.suite || ctx.suite,
         title: `Measure ${cleanTarget}`,

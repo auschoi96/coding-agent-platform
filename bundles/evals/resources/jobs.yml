@@ -61,6 +61,8 @@ resources:
         # Either needs a variant. Empty: none.
         - name: skills
           default: ""
+        - name: subagents_dir
+          default: ""
         - name: mcp_servers
           default: ""
         # config: the agent also gets the MCP servers and skills of the published coding-agent config, as developers do (a candidate skill
@@ -236,6 +238,8 @@ resources:
               - "{{job.parameters.skills}}"
               - --skills-root
               - "@kit"
+              - --subagents-dir
+              - "{{job.parameters.subagents_dir}}"
               - --mcp-servers
               - "{{job.parameters.mcp_servers}}"
               - --mcp-cassettes-dir
@@ -274,6 +278,8 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --results-table
               - ${var.catalog}.cap_evals.harbor_trials
+              - --live-usage-view
+              - ${var.catalog}.cap_evals.harbor_live_trial_usage
               - --kit-commit
               - ${var.kit_commit}
         # The run record that Harbor would otherwise send to PostHog (HARBOR_TELEMETRY=0), as an MLflow run in the eval experiment.
@@ -423,6 +429,11 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/harbor_runs/_known_answer
               - --eval-application-id
               - ${var.eval_application_id}
+              # Studio Phase 4 (P4-2): pre-registered study digest check (read-only) & Step 8 calibration receipts (append-only).
+              - --study-specs-table
+              - ${var.catalog}.cap_evals.study_specs_v1
+              - --study-calibration-table
+              - ${var.catalog}.cap_evals.study_calibration_v1
               - --volume
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --mcp-cassettes-dir
@@ -643,6 +654,8 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --results-table
               - ${var.catalog}.cap_evals.harbor_trials
+              - --live-usage-view
+              - ${var.catalog}.cap_evals.harbor_live_trial_usage
               - --kit-commit
               - ${var.kit_commit}
         # The run record that Harbor would otherwise send to PostHog (HARBOR_TELEMETRY=0), as an MLflow run in the eval experiment.
@@ -854,6 +867,8 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --results-table
               - ${var.catalog}.cap_evals.harbor_trials
+              - --live-usage-view
+              - ${var.catalog}.cap_evals.harbor_live_trial_usage
               - --kit-commit
               - ${var.kit_commit}
         - task_key: mlflow_run
@@ -1083,6 +1098,8 @@ resources:
           default: ""
         - name: dry_run
           default: "false"
+        - name: backfill_meta_only
+          default: "false"
       environments:
         - environment_key: review
           spec: *review_env
@@ -1111,6 +1128,8 @@ resources:
               - ${var.catalog}.cap_evals.faithfulness_answers
               - --meta-table
               - ${var.catalog}.cap_evals.faithfulness_item_meta
+              - --meta-volume
+              - /Volumes/${var.catalog}/cap_evals/faithfulness_meta
               - --hmac-secret
               - ${var.catalog}.cap_secrets.cap_faithfulness_hmac
               - --experiment
@@ -1127,6 +1146,8 @@ resources:
               - "{{job.parameters.pool_run_ids}}"
               - --dry-run
               - "{{job.parameters.dry_run}}"
+              - --backfill-meta-only
+              - "{{job.parameters.backfill_meta_only}}"
 
     cap_known_answer:
       name: cap-known-answer

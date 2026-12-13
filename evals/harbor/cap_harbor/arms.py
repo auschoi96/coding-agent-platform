@@ -12,6 +12,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
 
 CURRENT = "current"
 # harbor_job's control variant: the run without the kit's policy tier, which is the whole run's (every arm has it or none does).
@@ -19,7 +20,32 @@ CONTROL = "no-policy-tier"
 NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
 # A run id from a manifest becomes one folder name under the volume: no separators, no dots.
 RUN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,127}")
-KEYS = frozenset({"name", "model", "skills", "mcp_servers", "variant"})
+# Never expose allow_apt_venv / command_allow_apt_venv per-arm: gated multi-arm runs must never invoke apt.
+KEYS = frozenset({
+    "name",
+    "agent",
+    "model",
+    "skills",
+    "mcp_servers",
+    "variant",
+    "subagents_dir",
+    "instructions_file",
+    "claude_dropins_dir",
+    "command_argv_json",
+    "command_setup_requirements",
+    "command_pip_find_links",
+    "command_config_dir",
+    "command_env_allowlist",
+})
+_COMMAND_ONLY_KEYS = frozenset({
+    "command_argv_json",
+    "command_setup_requirements",
+    "command_pip_find_links",
+    "command_config_dir",
+    "command_env_allowlist",
+})
+_CLAUDE_ONLY_KEYS = frozenset({"subagents_dir", "instructions_file"})
+_ALLOWED_ARM_AGENTS = frozenset({"claude-code", "codex", "command"})
 MAX_CANDIDATES = 3
 # Sandboxes a workspace runs at once, the plan's figure (docs/plan.md M16 PR-I), measured in PR-I1's proof. Every arm runs at the Job's
 # n_concurrent.
@@ -34,6 +60,15 @@ class Arm:
     skills: tuple[str, ...]
     mcp_servers: tuple[str, ...]
     variant: str  # "" is the setup as shipped
+    subagents_dir: str = ""
+    agent: str = ""
+    instructions_file: str = ""
+    claude_dropins_dir: str = ""
+    command_argv_json: str = ""
+    command_setup_requirements: str = ""
+    command_pip_find_links: str = ""
+    command_config_dir: str = ""
+    command_env_allowlist: tuple[str, ...] = ()
 
 
 def _names(value, arm: str, key: str) -> tuple[str, ...]:
@@ -42,11 +77,66 @@ def _names(value, arm: str, key: str) -> tuple[str, ...]:
     return tuple(s.strip() for s in value.split(",") if s.strip())
 
 
-def parse(text: str, *, run_id: str, model: str, skills: list[str], mcp_servers: list[str], variant: str, n_concurrent: int,
-          variant_pattern: re.Pattern) -> list[Arm]:
+def _opt_str(spec: dict, key: str, arm: str, default: str = "") -> str:
+    if key not in spec:
+        return default
+    val = spec[key]
+    if not isinstance(val, str):
+        raise ValueError(f"arm {arm!r}: {key} must be a string")
+    return val.strip()
+
+
+def _opt_env_allowlist(spec: dict, arm: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
+    if "command_env_allowlist" not in spec:
+        return default
+    raw = spec["command_env_allowlist"]
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ValueError(f"arm {arm!r}: command_env_allowlist must be a list of KEY=VALUE strings")
+    return tuple(x.strip() for x in raw if x.strip())
+
+
+def parse(
+    text: str,
+    *,
+    run_id: str,
+    model: str,
+    skills: list[str],
+    mcp_servers: list[str],
+    variant: str,
+    n_concurrent: int,
+    variant_pattern: re.Pattern,
+    subagents_dir: str = "",
+    agent: str = "",
+    instructions_file: str = "",
+    claude_dropins_dir: str = "",
+    command_argv_json: str = "",
+    command_setup_requirements: str = "",
+    command_pip_find_links: str = "",
+    command_config_dir: str = "",
+    command_env_allowlist: Sequence[str] = (),
+) -> list[Arm]:
     """The arms of a run, `current` first. text is the Job parameter: empty for a single run, else a JSON list of candidates, each with a
-    name and any of model, skills, mcp_servers (overriding the Job's) and variant. Raises ValueError naming the arm at fault."""
-    current = Arm(CURRENT, run_id, model, tuple(skills), tuple(mcp_servers), variant)
+    name and any of agent, model, skills, mcp_servers, subagents_dir, instructions_file, claude_dropins_dir, command_* (overriding the Job's)
+    and variant. Raises ValueError naming the arm at fault."""
+    base_agent = agent.strip()
+    base_env = tuple(str(x).strip() for x in command_env_allowlist if str(x).strip())
+    current = Arm(
+        CURRENT,
+        run_id,
+        model,
+        tuple(skills),
+        tuple(mcp_servers),
+        variant,
+        subagents_dir=subagents_dir.strip(),
+        agent=base_agent,
+        instructions_file=instructions_file.strip(),
+        claude_dropins_dir=claude_dropins_dir.strip(),
+        command_argv_json=command_argv_json.strip(),
+        command_setup_requirements=command_setup_requirements.strip(),
+        command_pip_find_links=command_pip_find_links.strip(),
+        command_config_dir=command_config_dir.strip(),
+        command_env_allowlist=base_env,
+    )
     if not text.strip():
         return [current]
     try:
@@ -79,10 +169,61 @@ def parse(text: str, *, run_id: str, model: str, skills: list[str], mcp_servers:
         arm_model = spec.get("model", model)
         if not isinstance(arm_model, str) or not arm_model.strip():
             raise ValueError(f"arm {name!r}: model must be a non-empty string")
-        arms.append(Arm(name, f"{run_id}-{name}", arm_model.strip(),
-                        _names(spec["skills"], name, "skills") if "skills" in spec else tuple(skills),
-                        _names(spec["mcp_servers"], name, "mcp_servers") if "mcp_servers" in spec else tuple(mcp_servers),
-                        full))
+
+        raw_agent = _opt_str(spec, "agent", name, default=base_agent)
+        if "agent" in spec:
+            allowed_agents = ({base_agent, "command"} if base_agent else _ALLOWED_ARM_AGENTS)
+            if not raw_agent or raw_agent not in allowed_agents:
+                raise ValueError(
+                    f"arm {name!r}: agent must be one of {', '.join(sorted(allowed_agents))}, got {raw_agent!r}"
+                )
+        same_agent = (not base_agent) or (raw_agent == base_agent)
+        arm_subagents = _opt_str(spec, "subagents_dir", name, default=subagents_dir.strip() if same_agent else "")
+        arm_instructions = _opt_str(spec, "instructions_file", name, default=instructions_file.strip() if same_agent else "")
+        arm_dropins = _opt_str(spec, "claude_dropins_dir", name, default=claude_dropins_dir.strip() if same_agent else "")
+        arm_cmd_argv = _opt_str(spec, "command_argv_json", name, default=command_argv_json.strip() if same_agent else "")
+        arm_cmd_reqs = _opt_str(
+            spec, "command_setup_requirements", name, default=command_setup_requirements.strip() if same_agent else ""
+        )
+        arm_cmd_links = _opt_str(
+            spec, "command_pip_find_links", name, default=command_pip_find_links.strip() if same_agent else ""
+        )
+        arm_cmd_cfg = _opt_str(spec, "command_config_dir", name, default=command_config_dir.strip() if same_agent else "")
+        arm_cmd_env = _opt_env_allowlist(spec, name, default=base_env if same_agent else ())
+
+        if raw_agent == "command":
+            if bad_claude := sorted(k for k in _CLAUDE_ONLY_KEYS if spec.get(k)):
+                raise ValueError(f"arm {name!r}: {', '.join(bad_claude)} cannot be used with agent='command'")
+            if not arm_cmd_argv:
+                raise ValueError(f"arm {name!r}: agent='command' requires command_argv_json")
+        else:
+            if bad_cmd := sorted(k for k in _COMMAND_ONLY_KEYS if spec.get(k)):
+                raise ValueError(
+                    f"arm {name!r}: {', '.join(bad_cmd)} require agent='command' (got agent={raw_agent or 'default'!r})"
+                )
+            if raw_agent and raw_agent != "claude-code":
+                if bad_claude := sorted(k for k in _CLAUDE_ONLY_KEYS if spec.get(k)):
+                    raise ValueError(f"arm {name!r}: {', '.join(bad_claude)} require agent='claude-code'")
+
+        arms.append(
+            Arm(
+                name,
+                f"{run_id}-{name}",
+                arm_model.strip(),
+                _names(spec["skills"], name, "skills") if "skills" in spec else tuple(skills),
+                _names(spec["mcp_servers"], name, "mcp_servers") if "mcp_servers" in spec else tuple(mcp_servers),
+                full,
+                subagents_dir=arm_subagents,
+                agent=raw_agent,
+                instructions_file=arm_instructions,
+                claude_dropins_dir=arm_dropins,
+                command_argv_json=arm_cmd_argv,
+                command_setup_requirements=arm_cmd_reqs,
+                command_pip_find_links=arm_cmd_links,
+                command_config_dir=arm_cmd_cfg,
+                command_env_allowlist=arm_cmd_env,
+            )
+        )
     slots: dict[tuple[str, str], str] = {}
     for arm in arms:
         # The gate's slot includes the model and the variant: two arms in one slot would pool as each other's baseline.
@@ -107,8 +248,19 @@ def write_manifest(volume: Path, comparison: str, arms: list[Arm], digests: dict
     """The run's arms, written before any arm starts. Refuses an existing manifest: a run id is used once."""
     path = manifest_path(volume, comparison)
     body = {"schema": 1, "comparison": comparison,
-            "arms": [{"name": a.name, "run_id": a.run_id, "model": a.model, "variant": a.variant, "skills": list(a.skills),
-                      "mcp_servers": list(a.mcp_servers), "digest": digests[a.name]} for a in arms]}
+            "arms": [
+                {
+                    "name": a.name, "run_id": a.run_id, "model": a.model, "variant": a.variant, "skills": list(a.skills),
+                    "mcp_servers": list(a.mcp_servers), "digest": digests[a.name],
+                    **({"agent": a.agent} if a.agent else {}),
+                    **({"subagents_dir": a.subagents_dir} if a.subagents_dir else {}),
+                    **({"instructions_file": a.instructions_file} if a.instructions_file else {}),
+                    **({"claude_dropins_dir": a.claude_dropins_dir} if a.claude_dropins_dir else {}),
+                    **({"command_config_dir": a.command_config_dir} if a.command_config_dir else {}),
+                    **({"command_setup_requirements": a.command_setup_requirements} if a.command_setup_requirements else {}),
+                }
+                for a in arms
+            ]}
     with path.open("x") as f:
         f.write(json.dumps(body, indent=1) + "\n")
     return path

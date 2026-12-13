@@ -9,8 +9,11 @@ import type { ApiCall, AsUser, SqlRunner } from '../install-record';
 import type { AppActionsEnv, KitEnv } from '../kit';
 import { ALLOWED_APP_ACTIONS, MAX_EVAL_CANDIDATE_ARMS } from '../../shared/action-types';
 import {
+  ALLOWED_ARM_SPEC_KEYS,
+  CLAUDE_EXTRA_DROPIN_NAME_RE,
   MAX_DATASET_ARMS,
   REQUIRED_MODEL_PROVIDER_PREFIX,
+  RESERVED_CLAUDE_DROPIN_NAMES,
   SHIPPED_REGISTRY_DATASET_SUITES,
   SHIPPED_SUITE_COUNTS,
   buildJobParameters,
@@ -19,7 +22,11 @@ import {
   lookupShippedSuiteTaskCount,
   queryDailySpendUsdObo,
   resolveSuiteTaskCount,
+  validateClaudeDropinFilename,
+  validateCommandArgvJson,
+  validateCommandEnvAllowlist,
   validatePrepareRequest,
+  validateSubagentsDirPath,
   validateSuitePath,
   yamlDeclaresNonEmptyDatasets,
 } from './broker';
@@ -119,6 +126,7 @@ interface HarnessOptions {
   now?: () => number;
   repoRoot?: string | null;
   readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+  volumeDirs?: Record<string, Array<{ name: string; path?: string; is_directory?: boolean }>>;
   onRunNow?: () => Promise<void> | void;
 }
 
@@ -271,6 +279,25 @@ function startHarness(opts: HarnessOptions = {}) {
           release: 'a'.repeat(64),
           status: 'applied',
           inputs_digest: opts.inputsDigest === undefined ? 'b'.repeat(64) : opts.inputsDigest,
+        })
+      );
+    }
+    if (apiPath.startsWith('/api/2.0/fs/directories')) {
+      const rawDir = decodeURIComponent(apiPath.slice('/api/2.0/fs/directories'.length));
+      const dirMap = opts.volumeDirs ?? {};
+      if (Object.prototype.hasOwnProperty.call(dirMap, rawDir)) {
+        return Promise.resolve({
+          contents: dirMap[rawDir].map((entry) => ({
+            name: entry.name,
+            path: entry.path ?? `${rawDir}/${entry.name}`,
+            is_directory: Boolean(entry.is_directory),
+          })),
+        });
+      }
+      return Promise.reject(
+        Object.assign(new Error(`Directory '${rawDir}' does not exist.`), {
+          status: 404,
+          errorCode: 'NOT_FOUND',
         })
       );
     }
@@ -1196,7 +1223,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
     }
 
     // 6. P4: ALLOWED_APP_ACTIONS exact enum
-    expect(ALLOWED_APP_ACTIONS).toEqual(['launch_eval_run']);
+    expect(ALLOWED_APP_ACTIONS).toEqual(['launch_eval_run', 'launch_known_answer']);
 
     // 7. G1b: approver revoked between prepare and confirm -> 403 and 0 run-now calls
     let isMember = 'true';
@@ -2969,4 +2996,914 @@ describe('App Actions Broker (launch_eval_run)', () => {
     expect(regDefault!.startsWith(REQUIRED_MODEL_PROVIDER_PREFIX.cap_harbor_regression)).toBe(true);
     expect(codexDefault!.startsWith(REQUIRED_MODEL_PROVIDER_PREFIX.cap_harbor_codex)).toBe(true);
   });
+
+  it('P3-3 subagents_dir: accepts allowlisted overlay dirs on Claude Code, surfaces in card/summary/params, and lists via GET /api/cc/actions/subagents-dirs', async () => {
+    const appliedDigest = 'b'.repeat(64);
+    const appliedSubDir = `/Volumes/test_cat/cap_ops/inputs/dev/${appliedDigest}/evals/harbor/envs/dev/subagents/factory-v1`;
+    const studySubDir = '/Volumes/test_cat/cap_evals/study_config/subagents/factory-study';
+
+    const h = startHarness({
+      inputsDigest: appliedDigest,
+      volumeDirs: {
+        [`/Volumes/test_cat/cap_ops/inputs/dev/${appliedDigest}/evals/harbor/envs/dev/subagents`]: [
+          { name: 'factory-v1', is_directory: true },
+          { name: 'empty-dir', is_directory: true },
+          { name: 'BadUpper', is_directory: true },
+        ],
+        [appliedSubDir]: [{ name: 'implementer.md' }, { name: 'reviewer.md' }],
+        [`/Volumes/test_cat/cap_ops/inputs/dev/${appliedDigest}/evals/harbor/envs/dev/subagents/empty-dir`]: [],
+        '/Volumes/test_cat/cap_evals/study_config/subagents': [{ name: 'factory-study', is_directory: true }],
+        [studySubDir]: [{ name: 'planner.md' }],
+      },
+    });
+
+    // 1. Governed overlay discovery lists only valid non-empty lowercase .md directories.
+    const listRes = await h.request('GET', '/api/cc/actions/subagents-dirs');
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.dirs).toEqual([
+      {
+        path: studySubDir,
+        slug: 'factory-study',
+        source: 'study_config',
+        files: ['planner.md'],
+      },
+      {
+        path: appliedSubDir,
+        slug: 'factory-v1',
+        source: 'applied_inputs',
+        files: ['implementer.md', 'reviewer.md'],
+      },
+    ]);
+
+    // 2. Candidate arm with ONLY subagents_dir is distinct from current, prepares cleanly, surfaces in card & summary, and launches with exact arms JSON.
+    const prepRes = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        job_key: 'cap_harbor_regression',
+        arms: [{ name: 'f0-cc', subagents_dir: appliedSubDir }],
+      })
+    );
+    expect(prepRes.status).toBe(200);
+    const card = prepRes.body.card as {
+      arms: Array<{ name: string; subagents_dir?: string }>;
+      params_summary: string;
+    };
+    expect(card.arms).toEqual([{ name: 'f0-cc', subagents_dir: appliedSubDir }]);
+    expect(card.params_summary).toContain(`arm_subagents_dir=${appliedSubDir}`);
+
+    const confRes = await h.request('POST', '/api/cc/actions/confirm', {
+      confirm_token: prepRes.body.confirm_token,
+    });
+    expect(confRes.status).toBe(200);
+    const runNowCall = h.calls.spApi.find((c) => c.path === '/api/2.2/jobs/run-now');
+    expect(runNowCall).toBeDefined();
+    const jobParams = (runNowCall!.payload as { job_parameters: Record<string, string> }).job_parameters;
+    expect(JSON.parse(jobParams.arms)).toEqual([{ name: 'f0-cc', subagents_dir: appliedSubDir }]);
+
+    // 3. Top-level subagents_dir (with variant) passes through to job_parameters.subagents_dir.
+    const topPrep = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        job_key: 'cap_harbor_regression',
+        subagents_dir: studySubDir,
+        variant: 'subagents:factory-study',
+        arms: [],
+      })
+    );
+    expect(topPrep.status).toBe(200);
+    expect((topPrep.body.card as { subagents_dir?: string }).subagents_dir).toBe(studySubDir);
+    const builtTop = buildJobParameters(
+      validatePrepareRequest(
+        validLaunchBody({
+          job_key: 'cap_harbor_regression',
+          subagents_dir: studySubDir,
+          variant: 'subagents:factory-study',
+          arms: [],
+        }),
+        'test_cat',
+        'dev'
+      ).params
+    );
+    expect(builtTop.subagents_dir).toBe(studySubDir);
+  });
+
+  it('P3-3 subagents_dir: returns HTTP 400 before confirm for cap_harbor_codex, arbitrary paths, stale digest, missing/empty/invalid dirs, and TOCTOU deletion', async () => {
+    const appliedDigest = 'b'.repeat(64);
+    const validStudyDir = '/Volumes/test_cat/cap_evals/study_config/subagents/factory-ok';
+    const missingStudyDir = '/Volumes/test_cat/cap_evals/study_config/subagents/does-not-exist';
+    const emptyStudyDir = '/Volumes/test_cat/cap_evals/study_config/subagents/empty-bundle';
+    const invalidEntryDir = '/Volumes/test_cat/cap_evals/study_config/subagents/bad-entry';
+    const staleAppliedDir = `/Volumes/test_cat/cap_ops/inputs/dev/${'c'.repeat(64)}/evals/harbor/envs/dev/subagents/stale`;
+
+    const volumeDirs: Record<string, Array<{ name: string; path?: string; is_directory?: boolean }>> = {
+      [validStudyDir]: [{ name: 'implementer.md' }],
+      [emptyStudyDir]: [],
+      [invalidEntryDir]: [{ name: 'UpperCase.md' }],
+    };
+
+    const h = startHarness({
+      inputsDigest: appliedDigest,
+      volumeDirs,
+    });
+
+    // 1. cap_harbor_codex refuses subagents_dir (candidate arm AND top-level) with HTTP 400 before confirm.
+    const codexArmRes = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        job_key: 'cap_harbor_codex',
+        arms: [{ name: 'bad-codex', subagents_dir: validStudyDir }],
+      })
+    );
+    expect(codexArmRes.status).toBe(400);
+    expect(String(codexArmRes.body.error)).toMatch(/Claude Code|cap_harbor_regression/i);
+
+    const codexTopRes = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        job_key: 'cap_harbor_codex',
+        subagents_dir: validStudyDir,
+        variant: 'subagents:bad',
+      })
+    );
+    expect(codexTopRes.status).toBe(400);
+    expect(String(codexTopRes.body.error)).toMatch(/Claude Code|cap_harbor_regression/i);
+
+    // 2. Arbitrary, relative, traversal, unapplied staging/changes, cross-catalog, and cross-env paths -> HTTP 400.
+    const badPaths = [
+      '/etc/passwd',
+      '/tmp/subagents',
+      '/Workspace/Shared/subagents',
+      'subagents/factory-ok',
+      '/Volumes/other_cat/cap_evals/study_config/subagents/factory-ok',
+      `/Volumes/test_cat/cap_ops/inputs/prod/${appliedDigest}/evals/harbor/envs/prod/subagents/wrong-env`,
+      `/Volumes/test_cat/cap_ops/inputs/dev/${appliedDigest}/evals/harbor/envs/prod/subagents/mismatch-env`,
+      '/Volumes/test_cat/cap_ops/changes/chg-1/subagents/unapproved',
+      '/Volumes/test_cat/cap_evals/upload_inbox/_staging/subagents',
+      '/Volumes/test_cat/cap_evals/benchmark_sessions/subagents',
+      '/Volumes/test_cat/cap_evals/study_config/subagents/../scrub_denylist.txt',
+      '/Volumes/test_cat/cap_evals/study_config/subagents/nested/extra',
+      '/Volumes/test_cat/cap_evals/study_config/subagents/UpperCase',
+      '/Volumes/test_cat/cap_evals/study_config/subagents/factory-ok/',
+      ' /Volumes/test_cat/cap_evals/study_config/subagents/factory-ok',
+    ];
+    for (const badPath of badPaths) {
+      expect(() => validateSubagentsDirPath(badPath, 'test_cat', 'dev', 'subagents_dir'), badPath).toThrow();
+      const res = await h.request(
+        'POST',
+        '/api/cc/actions/prepare',
+        validLaunchBody({
+          arms: [{ name: 'bad-path', subagents_dir: badPath }],
+        })
+      );
+      expect(res.status, `expected 400 for ${badPath}`).toBe(400);
+    }
+
+    // 3. Top-level subagents_dir without variant -> HTTP 400.
+    const noVarRes = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        subagents_dir: validStudyDir,
+      })
+    );
+    expect(noVarRes.status).toBe(400);
+    expect(String(noVarRes.body.error)).toMatch(/variant/i);
+
+    // 4. Missing dir -> HTTP 400 before confirm.
+    const missingRes = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        arms: [{ name: 'missing-sub', subagents_dir: missingStudyDir }],
+      })
+    );
+    expect(missingRes.status).toBe(400);
+    expect(String(missingRes.body.error)).toMatch(/does not exist/i);
+
+    // 5. Empty dir and invalid entry dir -> HTTP 400 before confirm.
+    const emptyRes = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        arms: [{ name: 'empty-sub', subagents_dir: emptyStudyDir }],
+      })
+    );
+    expect(emptyRes.status).toBe(400);
+    expect(String(emptyRes.body.error)).toMatch(/empty/i);
+
+    const invalidEntryRes = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        arms: [{ name: 'bad-entry', subagents_dir: invalidEntryDir }],
+      })
+    );
+    expect(invalidEntryRes.status).toBe(400);
+    expect(String(invalidEntryRes.body.error)).toMatch(/invalid entry/i);
+
+    // 6. Stale applied inputs digest -> HTTP 400 before confirm.
+    const staleRes = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        arms: [{ name: 'stale-sub', subagents_dir: staleAppliedDir }],
+      })
+    );
+    expect(staleRes.status).toBe(400);
+    expect(String(staleRes.body.error)).toMatch(/applied inputs digest/i);
+
+    // 7. TOCTOU: dir exists at prepare, deleted before confirm -> HTTP 400 at confirm with ZERO audit inserts and ZERO jobs/run-now calls.
+    const prepOk = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        arms: [{ name: 'toctou-sub', subagents_dir: validStudyDir }],
+      })
+    );
+    expect(prepOk.status).toBe(200);
+    delete volumeDirs[validStudyDir];
+    const confMissing = await h.request('POST', '/api/cc/actions/confirm', {
+      confirm_token: prepOk.body.confirm_token,
+    });
+    expect(confMissing.status).toBe(400);
+    expect(String(confMissing.body.error)).toMatch(/does not exist/i);
+    expect(h.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now')).toHaveLength(0);
+    expect(h.calls.oboSql.filter((s) => /INSERT\s+INTO/i.test(s.statement))).toHaveLength(0);
+  });
+
+  it('P3-3 parity: broker ALLOWED_ARM_SPEC_KEYS and serialized subagents_dir match live cap_harbor.arms.parse and jobs.yml via CAP_HARBOR_PYTHON', () => {
+    const resolveHarborPython = (): string => {
+      const override = process.env.CAP_HARBOR_PYTHON?.trim();
+      const venvPy = path.join(os.homedir(), '.cap-dev', '.venv-evals-v026', 'bin', 'python');
+      const candidates = override ? [override] : [...(fs.existsSync(venvPy) ? [venvPy] : []), 'python3'];
+      const errors: string[] = [];
+      for (const bin of candidates) {
+        try {
+          execFileSync(
+            bin,
+            [
+              '-I',
+              '-c',
+              `import sys; sys.path.insert(0, ${JSON.stringify(path.join(REPO_ROOT, 'evals/harbor'))}); import harbor_job; from cap_harbor import arms`,
+            ],
+            { stdio: 'pipe' }
+          );
+          return bin;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`${JSON.stringify(bin)}: ${msg}`);
+        }
+      }
+      throw new Error(
+        `cap_harbor.arms and harbor_job are required to run the P3-3 parity test (tried ${candidates.map((c) => JSON.stringify(c)).join(', ')}; set CAP_HARBOR_PYTHON to a Python with evals/harbor dependencies installed): ${errors.join(' | ')}`
+      );
+    };
+
+    const pyBin = resolveHarborPython();
+    const subDir = '/Volumes/test_cat/cap_evals/study_config/subagents/factory-v1';
+    const topSubDir = '/Volumes/test_cat/cap_evals/study_config/subagents/base-v1';
+
+    const validatedMulti = validatePrepareRequest(
+      validLaunchBody({
+        job_key: 'cap_harbor_regression',
+        suite: 'suites/smoke.yaml',
+        subagents_dir: topSubDir,
+        variant: 'subagents:base-v1',
+        arms: [
+          { name: 'f0-cc', subagents_dir: subDir },
+          { name: 'opus-sub', model: 'anthropic/test_cat.cap_gateway.coding_opus', subagents_dir: subDir },
+        ],
+      }),
+      'test_cat',
+      'dev'
+    );
+    const jobParams = buildJobParameters(validatedMulti.params);
+
+    const pyScript = [
+      'import json, sys',
+      `sys.path.insert(0, ${JSON.stringify(path.join(REPO_ROOT, 'evals/harbor'))})`,
+      'import harbor_job',
+      'from cap_harbor import arms',
+      'payload = json.loads(sys.stdin.read())',
+      'parsed = arms.parse(',
+      '    payload["arms"],',
+      '    run_id="job-303",',
+      '    model="anthropic/test_cat.cap_gateway.coding_default",',
+      '    skills=[],',
+      '    mcp_servers=[],',
+      '    variant=payload.get("variant", ""),',
+      '    n_concurrent=2,',
+      '    variant_pattern=harbor_job.VARIANT,',
+      '    subagents_dir=payload.get("subagents_dir", ""),',
+      ')',
+      'print(json.dumps({',
+      '    "keys": sorted(arms.KEYS),',
+      '    "arms": [{"name": a.name, "variant": a.variant, "subagents_dir": a.subagents_dir} for a in parsed],',
+      '}))',
+    ].join('\n');
+
+    const pyOut = execFileSync(pyBin, ['-I', '-c', pyScript], {
+      input: JSON.stringify(jobParams),
+      encoding: 'utf8',
+    });
+    const parsedPy = JSON.parse(pyOut) as {
+      keys: string[];
+      arms: Array<{ name: string; variant: string; subagents_dir: string }>;
+    };
+
+    expect(Array.from(ALLOWED_ARM_SPEC_KEYS).sort()).toEqual(parsedPy.keys);
+    expect(parsedPy.arms).toEqual([
+      { name: 'current', variant: 'subagents:base-v1', subagents_dir: topSubDir },
+      { name: 'f0-cc', variant: 'subagents:base-v1+arm:f0-cc', subagents_dir: subDir },
+      { name: 'opus-sub', variant: 'subagents:base-v1+arm:opus-sub', subagents_dir: subDir },
+    ]);
+
+    // Pin jobs.yml: cap_harbor_regression declares subagents_dir; cap_harbor_codex does not.
+    const jobsYml = fs.readFileSync(JOBS_YML, 'utf8');
+    const regIdx = jobsYml.indexOf('    cap_harbor_regression:');
+    const codexIdx = jobsYml.indexOf('    cap_harbor_codex:');
+    expect(regIdx).toBeGreaterThan(-1);
+    expect(codexIdx).toBeGreaterThan(regIdx);
+    const regBlock = jobsYml.slice(regIdx, codexIdx);
+    const nextJobAfterCodex = jobsYml.indexOf('\n    cap_', codexIdx + 20);
+    const codexBlock =
+      nextJobAfterCodex > codexIdx ? jobsYml.slice(codexIdx, nextJobAfterCodex) : jobsYml.slice(codexIdx);
+    expect(regBlock).toMatch(/- name:\s*subagents_dir\b/);
+    expect(regBlock).toContain('--subagents-dir');
+    expect(codexBlock).not.toMatch(/- name:\s*subagents_dir\b/);
+  });
+
+  it('P3-3 commit 2 (BYO command + per-arm wiring): accepts 4-arm interleaved launch (U + factory-cc + 2 BYO command arms), discovers governed overlays, and launches via confirm', async () => {
+    const appliedDigest = 'b'.repeat(64);
+    const subagentsDir = '/Volumes/test_cat/cap_evals/study_config/subagents/factory-cc';
+    const instrFile = '/Volumes/test_cat/cap_evals/study_config/instructions/factory-cc/CLAUDE.md';
+    const goodDropinsDir = '/Volumes/test_cat/cap_evals/study_config/dropins/byo-ok';
+    const reservedDropinsDir = '/Volumes/test_cat/cap_evals/study_config/dropins/byo-reserved';
+    const byoACfg = '/Volumes/test_cat/cap_evals/study_config/byo/factory-a/config';
+    const byoBCfg = `/Volumes/test_cat/cap_ops/inputs/dev/${appliedDigest}/byo/factory-b/config`;
+    const reqFile = '/Volumes/test_cat/cap_evals/study_config/byo/factory-a/runtime.lock';
+    const wheelhouseDir = '/Volumes/test_cat/cap_evals/study_config/byo/factory-a/wheelhouse';
+
+    const h = startHarness({
+      inputsDigest: appliedDigest,
+      volumeDirs: {
+        '/Volumes/test_cat/cap_evals/study_config/subagents': [{ name: 'factory-cc', is_directory: true }],
+        [subagentsDir]: [{ name: 'reviewer.md' }],
+        '/Volumes/test_cat/cap_evals/study_config/instructions': [{ name: 'factory-cc', is_directory: true }],
+        '/Volumes/test_cat/cap_evals/study_config/instructions/factory-cc': [{ name: 'CLAUDE.md' }],
+        '/Volumes/test_cat/cap_evals/study_config/dropins': [
+          { name: 'byo-ok', is_directory: true },
+          { name: 'byo-reserved', is_directory: true },
+        ],
+        [goodDropinsDir]: [{ name: '57-mcp.json' }, { name: '59-tools.json' }],
+        [reservedDropinsDir]: [{ name: '56-trial-attribution.json' }],
+        '/Volumes/test_cat/cap_evals/study_config/byo': [{ name: 'factory-a', is_directory: true }],
+        '/Volumes/test_cat/cap_evals/study_config/byo/factory-a': [
+          { name: 'config', is_directory: true },
+          { name: 'wheelhouse', is_directory: true },
+          { name: 'runtime.lock' },
+        ],
+        [byoACfg]: [{ name: 'driver.py' }, { name: 'AGENTS.md' }],
+        [wheelhouseDir]: [{ name: 'demo_runtime-1.0.0-py3-none-any.whl' }],
+        [`/Volumes/test_cat/cap_ops/inputs/dev/${appliedDigest}/byo`]: [{ name: 'factory-b', is_directory: true }],
+        [`/Volumes/test_cat/cap_ops/inputs/dev/${appliedDigest}/byo/factory-b`]: [
+          { name: 'config', is_directory: true },
+        ],
+        [byoBCfg]: [{ name: 'driver.py' }],
+      },
+    });
+
+    // 1. Governed BYO overlay discovery omits reserved-dropin dir (56-trial-attribution.json) and returns valid overlays.
+    const overlaysRes = await h.request('GET', '/api/cc/actions/byo-overlays');
+    expect(overlaysRes.status).toBe(200);
+    expect(overlaysRes.body.instructionsFiles).toEqual([
+      { path: instrFile, label: 'factory-cc/CLAUDE.md', source: 'study_config' },
+    ]);
+    expect(overlaysRes.body.claudeDropinsDirs).toEqual([
+      { path: goodDropinsDir, label: 'byo-ok', source: 'study_config' },
+    ]);
+    expect(overlaysRes.body.commandConfigDirs).toEqual([
+      { path: byoACfg, label: 'factory-a/config', source: 'study_config' },
+      { path: byoBCfg, label: 'factory-b/config', source: 'applied_inputs' },
+    ]);
+    expect(overlaysRes.body.commandRequirementsFiles).toEqual([
+      { path: reqFile, label: 'factory-a/runtime.lock', source: 'study_config' },
+    ]);
+    expect(overlaysRes.body.commandWheelhouseDirs).toEqual([
+      { path: wheelhouseDir, label: 'factory-a/wheelhouse', source: 'study_config' },
+    ]);
+
+    // 2. Interleaved 4-arm prepare + confirm (U + factory-cc + factory-byo-a + factory-byo-b) on local-task suite.
+    const argvA = '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]';
+    const argvB = '["/usr/local/bin/custom-agent","--mode","strict"]';
+    const prepRes = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        job_key: 'cap_harbor_regression',
+        suite: 'suites/smoke.yaml',
+        arms: [
+          {
+            name: 'factory-cc',
+            variant: 'study:factory-cc',
+            subagents_dir: subagentsDir,
+            instructions_file: instrFile,
+          },
+          {
+            name: 'factory-byo-a',
+            agent: 'command',
+            variant: 'study:factory-byo-a',
+            claude_dropins_dir: goodDropinsDir,
+            command_argv_json: argvA,
+            command_setup_requirements: reqFile,
+            command_pip_find_links: wheelhouseDir,
+            command_config_dir: byoACfg,
+            command_env_allowlist: ['CAP_ARM_LABEL=env-val-not-in-summary'],
+          },
+          {
+            name: 'factory-byo-b',
+            agent: 'command',
+            variant: 'study:factory-byo-b',
+            claude_dropins_dir: goodDropinsDir,
+            command_argv_json: argvB,
+            command_config_dir: byoBCfg,
+          },
+        ],
+      })
+    );
+    expect(prepRes.status).toBe(200);
+    const card = prepRes.body.card as { params_summary: string; arms: Array<Record<string, unknown>> };
+    expect(card.arms).toHaveLength(3);
+    expect(card.params_summary).toContain(`arm[factory-cc]_instructions_file=${instrFile}`);
+    expect(card.params_summary).toContain('arm[factory-byo-a]_agent=command');
+    expect(card.params_summary).toContain(`arm[factory-byo-a]_command_config_dir=${byoACfg}`);
+    expect(card.params_summary).not.toContain('env-val-not-in-summary'); // env allowlist values are not leaked into summary
+    expect(card.arms[1].command_env_allowlist).toEqual(['CAP_ARM_LABEL']); // =VALUE stripped server-side before crossing the wire
+    expect(JSON.stringify(card)).not.toContain('env-val-not-in-summary');
+
+    const confRes = await h.request('POST', '/api/cc/actions/confirm', {
+      confirm_token: prepRes.body.confirm_token,
+    });
+    expect(confRes.status).toBe(200);
+    const runNowCall = h.calls.spApi.find((c) => c.path === '/api/2.2/jobs/run-now');
+    expect(runNowCall).toBeDefined();
+    const jobParams = (runNowCall!.payload as { job_parameters: Record<string, string> }).job_parameters;
+    const launchedArms = JSON.parse(jobParams.arms) as Array<Record<string, unknown>>;
+    expect(launchedArms[0]).toMatchObject({
+      name: 'factory-cc',
+      subagents_dir: subagentsDir,
+      instructions_file: instrFile,
+    });
+    expect(launchedArms[1]).toMatchObject({
+      name: 'factory-byo-a',
+      agent: 'command',
+      claude_dropins_dir: goodDropinsDir,
+      command_argv_json: argvA,
+      command_setup_requirements: reqFile,
+      command_pip_find_links: wheelhouseDir,
+      command_config_dir: byoACfg,
+      command_env_allowlist: ['CAP_ARM_LABEL=env-val-not-in-summary'],
+    });
+  });
+
+  it('P3-3 commit 2: returns HTTP 400 before confirm for allow_apt_venv, boundary mismatches, bad argv/shells, reserved 56-trial-attribution.json, bad dropins, bad env, and TOCTOU', async () => {
+    const appliedDigest = 'b'.repeat(64);
+    const goodDropins = '/Volumes/test_cat/cap_evals/study_config/dropins/good';
+    const reservedDropins = '/Volumes/test_cat/cap_evals/study_config/dropins/reserved';
+    const override60Dropins = '/Volumes/test_cat/cap_evals/study_config/dropins/bad60';
+    const clobber50Dropins = '/Volumes/test_cat/cap_evals/study_config/dropins/bad50';
+    const subDirDropins = '/Volumes/test_cat/cap_evals/study_config/dropins/nested';
+    const goodCfg = '/Volumes/test_cat/cap_evals/study_config/byo/ok/config';
+    const validSubagents = '/Volumes/test_cat/cap_evals/study_config/subagents/cc-ok';
+    const validInstr = '/Volumes/test_cat/cap_evals/study_config/instructions/cc-ok/CLAUDE.md';
+    const validArgv = '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]';
+
+    const volumeDirs: Record<string, Array<{ name: string; path?: string; is_directory?: boolean }>> = {
+      [goodDropins]: [{ name: '57-extra.json' }, { name: '59-tools.json' }],
+      [reservedDropins]: [{ name: '56-trial-attribution.json' }],
+      [override60Dropins]: [{ name: '60-override.json' }],
+      [clobber50Dropins]: [{ name: '50-gateway.json' }],
+      [subDirDropins]: [{ name: '57-subdir.json', is_directory: true }],
+      [goodCfg]: [{ name: 'driver.py' }],
+      [validSubagents]: [{ name: 'reviewer.md' }],
+      '/Volumes/test_cat/cap_evals/study_config/instructions/cc-ok': [{ name: 'CLAUDE.md' }],
+    };
+    const h = startHarness({ inputsDigest: appliedDigest, volumeDirs });
+
+    // 1. allow_apt_venv / command_allow_apt_venv refused on top-level AND per-arm with HTTP 400.
+    for (const aptKey of ['allow_apt_venv', 'command_allow_apt_venv']) {
+      const topRes = await h.request('POST', '/api/cc/actions/prepare', validLaunchBody({ [aptKey]: true }));
+      expect(topRes.status, `top ${aptKey}`).toBe(400);
+      expect(String(topRes.body.error)).toMatch(/allow_apt_venv/i);
+
+      const armRes = await h.request(
+        'POST',
+        '/api/cc/actions/prepare',
+        validLaunchBody({
+          arms: [{ name: 'byo', agent: 'command', command_argv_json: validArgv, [aptKey]: true }],
+        })
+      );
+      expect(armRes.status, `arm ${aptKey}`).toBe(400);
+      expect(String(armRes.body.error)).toMatch(/allow_apt_venv/i);
+    }
+
+    // 2. command requires command_argv_json and refuses subagents_dir / instructions_file / mcp_servers.
+    const missingArgv = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({ arms: [{ name: 'byo-no-argv', agent: 'command' }] })
+    );
+    expect(missingArgv.status).toBe(400);
+    expect(String(missingArgv.body.error)).toMatch(/requires command_argv_json/i);
+
+    for (const badArm of [
+      { name: 'byo-sub', agent: 'command', command_argv_json: validArgv, subagents_dir: validSubagents },
+      { name: 'byo-instr', agent: 'command', command_argv_json: validArgv, instructions_file: validInstr },
+      { name: 'byo-mcp', agent: 'command', command_argv_json: validArgv, mcp_servers: 'test_cat.mcp_tools.docs' },
+    ]) {
+      const res = await h.request('POST', '/api/cc/actions/prepare', validLaunchBody({ arms: [badArm] }));
+      expect(res.status, badArm.name).toBe(400);
+    }
+
+    // 3. Non-command arms refuse command_*; codex refuses instructions_file / claude_dropins_dir / agent='claude-code'.
+    for (const badArm of [
+      { name: 'cc-argv', command_argv_json: validArgv },
+      { name: 'cc-cfg', command_config_dir: goodCfg },
+      { name: 'cc-env', command_env_allowlist: ['FOO=bar'] },
+      { name: 'cc-wrong-agent', agent: 'codex', model: 'anthropic/test_cat.cap_gateway.coding_opus' },
+    ]) {
+      const res = await h.request('POST', '/api/cc/actions/prepare', validLaunchBody({ arms: [badArm] }));
+      expect(res.status, badArm.name).toBe(400);
+    }
+    for (const badCodexArm of [
+      { name: 'cx-instr', instructions_file: validInstr },
+      { name: 'cx-drop', claude_dropins_dir: goodDropins },
+      { name: 'cx-agent', agent: 'claude-code' },
+    ]) {
+      const res = await h.request(
+        'POST',
+        '/api/cc/actions/prepare',
+        validLaunchBody({ job_key: 'cap_harbor_codex', arms: [badCodexArm] })
+      );
+      expect(res.status, badCodexArm.name).toBe(400);
+    }
+
+    // 4. Bad command_argv_json (shell, relative, /usr/bin, .., bare /opt, /usr/local/bin, newline) -> 400.
+    for (const badArgv of [
+      '',
+      'not json',
+      '{}',
+      '[]',
+      '[""]',
+      '["/bin/sh","-c","id"]',
+      '["/bin/bash","-c","id"]',
+      '["/opt/bin/sh","-c","id"]',
+      '["/usr/local/bin/bash","-c","id"]',
+      '["/usr/bin/python3","-c","print(1)"]',
+      '["python3","run.py"]',
+      '["/opt/../bin/sh"]',
+      '["/opt"]',
+      '["/usr/local/bin"]',
+      '["/opt/a/bin","bad\\narg"]',
+    ]) {
+      expect(() => validateCommandArgvJson(badArgv, 'command_argv_json'), badArgv).toThrow();
+      const res = await h.request(
+        'POST',
+        '/api/cc/actions/prepare',
+        validLaunchBody({ arms: [{ name: 'bad-argv', agent: 'command', command_argv_json: badArgv }] })
+      );
+      expect(res.status, `expected 400 for argv ${badArgv}`).toBe(400);
+    }
+
+    // 5. Bad command_env_allowlist (secrets, bad syntax, bad var name) -> 400.
+    for (const badEnv of [
+      ['DATABRICKS_TOKEN=abc'],
+      ['ANTHROPIC_API_KEY=xyz'],
+      ['CAP_CLIENT_SECRET=123'],
+      ['MY_AUTH_HEADER=foo'],
+      ['BAD-NAME=1'],
+      ['NO_EQUALS'],
+      ['FOO=bar\nbaz'],
+    ]) {
+      expect(() => validateCommandEnvAllowlist(badEnv, 'command_env_allowlist'), JSON.stringify(badEnv)).toThrow();
+      const res = await h.request(
+        'POST',
+        '/api/cc/actions/prepare',
+        validLaunchBody({
+          arms: [{ name: 'bad-env', agent: 'command', command_argv_json: validArgv, command_env_allowlist: badEnv }],
+        })
+      );
+      expect(res.status, `expected 400 for env ${JSON.stringify(badEnv)}`).toBe(400);
+    }
+
+    // 6. claude_dropins_dir: refuses 56-trial-attribution.json (reserved), 60-*, 50-*, subdirs, missing dir -> 400 before confirm.
+    for (const badDrop of [
+      reservedDropins,
+      override60Dropins,
+      clobber50Dropins,
+      subDirDropins,
+      '/Volumes/test_cat/cap_evals/study_config/dropins/missing-dir',
+    ]) {
+      const res = await h.request(
+        'POST',
+        '/api/cc/actions/prepare',
+        validLaunchBody({
+          arms: [{ name: 'bad-drop', agent: 'command', command_argv_json: validArgv, claude_dropins_dir: badDrop }],
+        })
+      );
+      expect(res.status, `expected 400 for dropins ${badDrop}`).toBe(400);
+    }
+
+    // 7. Arbitrary paths (including https:// wheelhouse URLs) and missing files/dirs -> 400 before confirm.
+    for (const badArm of [
+      { name: 'bad-cfg', agent: 'command', command_argv_json: validArgv, command_config_dir: '/tmp/evil-cfg' },
+      {
+        name: 'bad-wh',
+        agent: 'command',
+        command_argv_json: validArgv,
+        command_pip_find_links: 'https://evil.example/wheels',
+      },
+      {
+        name: 'miss-cfg',
+        agent: 'command',
+        command_argv_json: validArgv,
+        command_config_dir: '/Volumes/test_cat/cap_evals/study_config/byo/missing/config',
+      },
+      {
+        name: 'miss-instr',
+        instructions_file: '/Volumes/test_cat/cap_evals/study_config/instructions/cc-ok/MISSING.md',
+      },
+    ]) {
+      const res = await h.request('POST', '/api/cc/actions/prepare', validLaunchBody({ arms: [badArm] }));
+      expect(res.status, badArm.name).toBe(400);
+    }
+
+    // 8. TOCTOU: reserved 56-trial-attribution.json added after prepare -> 400 at confirm with 0 audit writes & 0 run-now calls.
+    const prepOk = await h.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({
+        arms: [
+          { name: 'toctou-drop', agent: 'command', command_argv_json: validArgv, claude_dropins_dir: goodDropins },
+        ],
+      })
+    );
+    expect(prepOk.status).toBe(200);
+    volumeDirs[goodDropins].push({ name: '56-trial-attribution.json' });
+    const confBlocked = await h.request('POST', '/api/cc/actions/confirm', {
+      confirm_token: prepOk.body.confirm_token,
+    });
+    expect(confBlocked.status).toBe(400);
+    expect(String(confBlocked.body.error)).toContain('56-trial-attribution.json');
+    expect(h.calls.spApi.filter((c) => c.path === '/api/2.2/jobs/run-now')).toHaveLength(0);
+    expect(h.calls.oboSql.filter((s) => /INSERT\s+INTO/i.test(s.statement))).toHaveLength(0);
+  });
+
+  it('P3-3 commit 2 parity: ALLOWED_ARM_SPEC_KEYS == sorted(arms.KEYS), 4-arm interleaved BYO arms parse via live cap_harbor.arms.parse, and argv/dropin/env rules match Python via CAP_HARBOR_PYTHON', () => {
+    const subDir = '/Volumes/test_cat/cap_evals/study_config/subagents/factory-cc';
+    const instrFile = '/Volumes/test_cat/cap_evals/study_config/instructions/factory-cc/CLAUDE.md';
+    const dropinsDir = '/Volumes/test_cat/cap_evals/study_config/dropins/byo-ok';
+    const cfgDir = '/Volumes/test_cat/cap_evals/study_config/byo/factory-a/config';
+    const reqFile = '/Volumes/test_cat/cap_evals/study_config/byo/factory-a/runtime.lock';
+    const wheelDir = '/Volumes/test_cat/cap_evals/study_config/byo/factory-a/wheelhouse';
+    const argvA = '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]';
+    const argvB = '["/usr/local/bin/custom-agent","--mode","strict"]';
+
+    const validated = validatePrepareRequest(
+      validLaunchBody({
+        job_key: 'cap_harbor_regression',
+        suite: 'suites/smoke.yaml',
+        arms: [
+          { name: 'factory-cc', variant: 'study:factory-cc', subagents_dir: subDir, instructions_file: instrFile },
+          {
+            name: 'factory-byo-a',
+            agent: 'command',
+            variant: 'study:factory-byo-a',
+            claude_dropins_dir: dropinsDir,
+            command_argv_json: argvA,
+            command_setup_requirements: reqFile,
+            command_pip_find_links: wheelDir,
+            command_config_dir: cfgDir,
+            command_env_allowlist: ['CAP_ARM_LABEL=byo-a'],
+          },
+          {
+            name: 'factory-byo-b',
+            agent: 'command',
+            variant: 'study:factory-byo-b',
+            command_argv_json: argvB,
+            command_config_dir: cfgDir,
+          },
+        ],
+      }),
+      'test_cat',
+      'dev'
+    );
+    const jobParams = buildJobParameters(validated.params);
+
+    const dropinSamples = [
+      '56-trial-attribution.json',
+      '56-extra.json',
+      '57-mcp.json',
+      '59-tools.json',
+      '50-gateway.json',
+      '55-mcp.json',
+      '60-standard.json',
+      '61-after.json',
+      '99-override.json',
+    ];
+    const argvSamples = [
+      argvA,
+      argvB,
+      '["/bin/sh","-c","echo hi"]',
+      '["/usr/bin/python3","-c","print(1)"]',
+      '["/opt/../bin/sh"]',
+      '["python3","-m","agent"]',
+      '[]',
+    ];
+    const envSamples: string[][] = [
+      ['CAP_ARM_LABEL=byo-a', 'LOG_LEVEL=info'],
+      ['MY_API_TOKEN=nope'],
+      ['DB_PASSWORD=nope'],
+      ['BAD-NAME=1'],
+      ['NO_EQUALS_SIGN'],
+    ];
+
+    const pyScript = [
+      'import json, sys',
+      `sys.path.insert(0, ${JSON.stringify(path.join(REPO_ROOT, 'evals/harbor'))})`,
+      'import harbor_job',
+      'from cap_harbor import arms, command_agent, databricks_sandbox',
+      'payload = json.loads(sys.stdin.read())',
+      'parsed = arms.parse(',
+      '    payload["jobParams"]["arms"],',
+      '    run_id="job-303-byo",',
+      '    model="anthropic/test_cat.cap_gateway.coding_default",',
+      '    skills=[],',
+      '    mcp_servers=[],',
+      '    variant="",',
+      '    n_concurrent=2,',
+      '    variant_pattern=harbor_job.VARIANT,',
+      '    agent="claude-code",',
+      ')',
+      'dropin_checks = {}',
+      'for name in payload["dropinSamples"]:',
+      '    ok = (name not in databricks_sandbox._RESERVED_CLAUDE_DROPIN_NAMES) and bool(databricks_sandbox._CLAUDE_EXTRA_DROPIN_NAME.fullmatch(name))',
+      '    dropin_checks[name] = ok',
+      'argv_checks = {}',
+      'for raw in payload["argvSamples"]:',
+      '    try:',
+      '        command_agent.validate_command_argv(raw)',
+      '        argv_checks[raw] = True',
+      '    except ValueError:',
+      '        argv_checks[raw] = False',
+      'env_checks = []',
+      'for items in payload["envSamples"]:',
+      '    try:',
+      '        command_agent.validate_env_allowlist(items)',
+      '        env_checks.append(True)',
+      '    except ValueError:',
+      '        env_checks.append(False)',
+      'print(json.dumps({',
+      '    "keys": sorted(arms.KEYS),',
+      '    "reserved_dropins": sorted(databricks_sandbox._RESERVED_CLAUDE_DROPIN_NAMES),',
+      '    "dropin_checks": dropin_checks,',
+      '    "argv_checks": argv_checks,',
+      '    "env_checks": env_checks,',
+      '    "arms": [{',
+      '        "name": a.name,',
+      '        "agent": a.agent,',
+      '        "subagents_dir": a.subagents_dir,',
+      '        "instructions_file": a.instructions_file,',
+      '        "claude_dropins_dir": a.claude_dropins_dir,',
+      '        "command_argv_json": a.command_argv_json,',
+      '        "command_setup_requirements": a.command_setup_requirements,',
+      '        "command_pip_find_links": a.command_pip_find_links,',
+      '        "command_config_dir": a.command_config_dir,',
+      '        "command_env_allowlist": list(a.command_env_allowlist),',
+      '    } for a in parsed],',
+      '}))',
+    ].join('\n');
+
+    const runHarborPython = (): string => {
+      const override = process.env.CAP_HARBOR_PYTHON?.trim();
+      const venvPy = path.join(os.homedir(), '.cap-dev', '.venv-evals-v026', 'bin', 'python');
+      const candidates = override ? [override] : [...(fs.existsSync(venvPy) ? [venvPy] : []), 'python3'];
+      const errors: string[] = [];
+      for (const bin of candidates) {
+        try {
+          return execFileSync(bin, ['-I', '-c', pyScript], {
+            input: JSON.stringify({ jobParams, dropinSamples, argvSamples, envSamples }),
+            encoding: 'utf8',
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`${JSON.stringify(bin)}: ${msg}`);
+        }
+      }
+      throw new Error(
+        `cap_harbor.arms, command_agent, databricks_sandbox, and harbor_job are required for P3-3 commit 2 parity (tried ${candidates.map((c) => JSON.stringify(c)).join(', ')}; set CAP_HARBOR_PYTHON): ${errors.join(' | ')}`
+      );
+    };
+
+    const py = JSON.parse(runHarborPython()) as {
+      keys: string[];
+      reserved_dropins: string[];
+      dropin_checks: Record<string, boolean>;
+      argv_checks: Record<string, boolean>;
+      env_checks: boolean[];
+      arms: Array<Record<string, unknown>>;
+    };
+
+    // 1. Exact 14-key parity: ALLOWED_ARM_SPEC_KEYS == sorted(arms.KEYS) (allow_apt_venv excluded).
+    expect(Array.from(ALLOWED_ARM_SPEC_KEYS).sort()).toEqual(py.keys);
+    expect(py.keys).not.toContain('allow_apt_venv');
+    expect(py.keys).not.toContain('command_allow_apt_venv');
+
+    // 2. Exact reserved drop-in & 5[6-9]-*.json filename parity.
+    expect(Array.from(RESERVED_CLAUDE_DROPIN_NAMES).sort()).toEqual(py.reserved_dropins);
+    for (const name of dropinSamples) {
+      const tsOk = validateClaudeDropinFilename(name) === null;
+      expect(tsOk, `dropin parity mismatch on ${name}`).toBe(py.dropin_checks[name]);
+    }
+    expect(CLAUDE_EXTRA_DROPIN_NAME_RE.test('57-mcp.json')).toBe(true);
+
+    // 3. Exact argv & env_allowlist parity against live command_agent validators.
+    for (const raw of argvSamples) {
+      let tsOk = false;
+      try {
+        validateCommandArgvJson(raw, 'command_argv_json');
+        tsOk = true;
+      } catch {
+        tsOk = false;
+      }
+      expect(tsOk, `argv parity mismatch on ${raw}`).toBe(py.argv_checks[raw]);
+    }
+    envSamples.forEach((items, idx) => {
+      let tsOk = false;
+      try {
+        validateCommandEnvAllowlist(items, 'command_env_allowlist');
+        tsOk = true;
+      } catch {
+        tsOk = false;
+      }
+      expect(tsOk, `env_allowlist parity mismatch on ${JSON.stringify(items)}`).toBe(py.env_checks[idx]);
+    });
+
+    // 4. Exact 4-arm interleaved parse output from live Python arms.parse.
+    expect(py.arms).toEqual([
+      {
+        name: 'current',
+        agent: 'claude-code',
+        subagents_dir: '',
+        instructions_file: '',
+        claude_dropins_dir: '',
+        command_argv_json: '',
+        command_setup_requirements: '',
+        command_pip_find_links: '',
+        command_config_dir: '',
+        command_env_allowlist: [],
+      },
+      {
+        name: 'factory-cc',
+        agent: 'claude-code',
+        subagents_dir: subDir,
+        instructions_file: instrFile,
+        claude_dropins_dir: '',
+        command_argv_json: '',
+        command_setup_requirements: '',
+        command_pip_find_links: '',
+        command_config_dir: '',
+        command_env_allowlist: [],
+      },
+      {
+        name: 'factory-byo-a',
+        agent: 'command',
+        subagents_dir: '',
+        instructions_file: '',
+        claude_dropins_dir: dropinsDir,
+        command_argv_json: argvA,
+        command_setup_requirements: reqFile,
+        command_pip_find_links: wheelDir,
+        command_config_dir: cfgDir,
+        command_env_allowlist: ['CAP_ARM_LABEL=byo-a'],
+      },
+      {
+        name: 'factory-byo-b',
+        agent: 'command',
+        subagents_dir: '',
+        instructions_file: '',
+        claude_dropins_dir: '',
+        command_argv_json: argvB,
+        command_setup_requirements: '',
+        command_pip_find_links: '',
+        command_config_dir: cfgDir,
+        command_env_allowlist: [],
+      },
+    ]);
+  }, 20_000);
 });

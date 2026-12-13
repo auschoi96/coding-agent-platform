@@ -56,7 +56,7 @@ REQUIRED_UPLOADED_TASK_FILES = (
 )
 TEMPLATE_PARITY_FILES = ("tests/verify.sh", "tests/run_tests.py")
 OPTIONAL_TEMPLATE_PARITY_FILES = ("tests/process_boundary.py",)
-# Frozen v1 + A1a template SHA-256 digests so existing tasks stay valid alongside A1b templates.
+# Frozen v1 + A1a + A1b template SHA-256 digests so existing tasks stay valid alongside P1-3 templates.
 LEGACY_TEMPLATE_PARITY_SHA256: dict[str, frozenset[str]] = {
     "tests/verify.sh": frozenset({
         "545c83b3397e8a72a0f94f972f17d2a2ec2786c2bb8f1e8ca91f7e356f2e8d9d",
@@ -65,6 +65,7 @@ LEGACY_TEMPLATE_PARITY_SHA256: dict[str, frozenset[str]] = {
     "tests/run_tests.py": frozenset({
         "5b47bab74c42edf1d67f80bb3bf3c5e137fdb0627cf80d92cbf803f7e194822d",
         "bf64c4193dfde331c0dbde8c93058f3d747c7d1eab946fe7cf69d5a0d46784a7",
+        "c835c394c4b019105912fed3851d3aa8f75487ccda5e7f964e895eda0de084b2",
     }),
 }
 # H12 (E1.11 / C1.3): default and allowed per-task execution limits in `task.toml`.

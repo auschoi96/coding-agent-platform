@@ -279,7 +279,10 @@ def root_of(path: str, env: str) -> str | None:
     if parts[:2] == ["config", env] and len(parts) == 3 and parts[2] in REQUIRED:
         return "config"
     if parts[:4] == ["evals", "harbor", "envs", env] and (
-        parts[4:] in [[g] for g in GATE_INPUTS] or _own_suite(parts[4:]) or _proof_receipt(parts[4:])
+        parts[4:] in [[g] for g in GATE_INPUTS]
+        or _own_suite(parts[4:])
+        or _proof_receipt(parts[4:])
+        or _image_pin(parts[4:])
     ):
         return "envs"
     if parts[:3] == ["evals", "harbor", "tasks"] and len(parts) >= 5 and NAME.fullmatch(parts[3]):
@@ -289,6 +292,257 @@ def root_of(path: str, env: str) -> str | None:
     if env and env != "dev" and NAME.fullmatch(env) and parts == ["bundles", "core", "resources", f"model_services_{env}.yml"]:
         return "bundles"
     return None
+
+
+IMAGE_PIN_KEYS = frozenset({
+    "schema_version",
+    "slug",
+    "base_image",
+    "uc_volume_wheels",
+    "apt_packages",
+    "allowed_cli_executables",
+    "artifact_registry_tag",
+    "description",
+})
+IMAGE_PIN_REQUIRED_KEYS = frozenset({
+    "schema_version",
+    "slug",
+    "base_image",
+    "uc_volume_wheels",
+    "apt_packages",
+    "allowed_cli_executables",
+    "artifact_registry_tag",
+})
+IMAGE_WHEEL_KEYS = frozenset({"path", "sha256"})
+IMAGE_DIGEST_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$")
+IMAGE_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*:([a-z0-9][a-z0-9._-]{0,127})$")
+MUTABLE_IMAGE_TAGS = frozenset({"latest", "main", "master", "dev", "staging", "prod", "edge", "nightly", "canary"})
+IMAGE_CLI_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+ALLOWED_APT_PACKAGES = frozenset({
+    "build-essential",
+    "bzip2",
+    "ca-certificates",
+    "cmake",
+    "curl",
+    "diffutils",
+    "file",
+    "g++",
+    "gcc",
+    "git",
+    "graphviz",
+    "gzip",
+    "jq",
+    "less",
+    "libffi-dev",
+    "libpq-dev",
+    "libsqlite3-dev",
+    "libssl-dev",
+    "locales",
+    "make",
+    "openjdk-17-jre-headless",
+    "patch",
+    "pkg-config",
+    "python3",
+    "python3-dev",
+    "python3-pip",
+    "python3-venv",
+    "ripgrep",
+    "sqlite3",
+    "tar",
+    "tree",
+    "tzdata",
+    "unzip",
+    "xz-utils",
+    "zip",
+})
+# Exact superset of bundles/admin/app/shared/study-types.ts::BANNED_SHELL_EXECUTABLES
+# (all 67 G3 banned shells/exec-wrappers/runtimes + ash, node, nsenter, python3).
+BANNED_CLI_EXECUTABLES = frozenset({
+    "ash",
+    "awk",
+    "bash",
+    "bun",
+    "chroot",
+    "cmake",
+    "conda",
+    "csh",
+    "curl",
+    "dash",
+    "deno",
+    "docker",
+    "env",
+    "eval",
+    "exec",
+    "find",
+    "fish",
+    "gawk",
+    "julia",
+    "ksh",
+    "kubectl",
+    "ltrace",
+    "lua",
+    "luajit",
+    "make",
+    "mamba",
+    "mawk",
+    "nawk",
+    "nc",
+    "ncat",
+    "nice",
+    "node",
+    "nodejs",
+    "nohup",
+    "npx",
+    "nsenter",
+    "perl",
+    "php",
+    "pip",
+    "pip3",
+    "pipx",
+    "podman",
+    "poetry",
+    "pypy",
+    "pypy3",
+    "python",
+    "python2",
+    "python3",
+    "rscript",
+    "rsync",
+    "ruby",
+    "scp",
+    "sed",
+    "sh",
+    "socat",
+    "ssh",
+    "stdbuf",
+    "strace",
+    "su",
+    "sudo",
+    "tclsh",
+    "tcsh",
+    "time",
+    "timeout",
+    "uv",
+    "uvx",
+    "watch",
+    "wget",
+    "wish",
+    "xargs",
+    "zsh",
+})
+BANNED_INTERPRETER_ALIAS_PATTERNS = (
+    re.compile(r"^python[0-9.]*$"),
+    re.compile(r"^pypy[0-9.]*$"),
+    re.compile(r"^node(?:js)?[0-9.]*$"),
+    re.compile(r"^pip[0-9.]*$"),
+    re.compile(r"^perl[0-9.]*$"),
+    re.compile(r"^ruby[0-9.]*$"),
+    re.compile(r"^php[0-9.]*$"),
+    re.compile(r"^lua(?:jit)?[0-9.]*$"),
+)
+
+
+def _image_pin(rest: list[str]) -> str | None:
+    """slug for envs/<env>/images/<slug>.yaml, else None."""
+    if len(rest) != 2 or rest[0] != "images" or not rest[1].endswith(".yaml"):
+        return None
+    slug = rest[1][:-len(".yaml")]
+    if 1 <= len(slug) <= 64 and SUITE_NAME.fullmatch(slug):
+        return slug
+    return None
+
+
+def check_image_pin(doc, *, expected_slug: str) -> list[str]:
+    """Validate an environment image pin YAML under evals/harbor/envs/<env>/images/<slug>.yaml."""
+    if not isinstance(doc, dict):
+        return ["environment image pin must be a YAML mapping"]
+    problems: list[str] = []
+    extra = sorted(k for k in doc if k not in IMAGE_PIN_KEYS)
+    if extra:
+        problems.append(f"unknown key(s) in environment image pin: {', '.join(str(k) for k in extra)}")
+    missing = sorted(k for k in IMAGE_PIN_REQUIRED_KEYS if k not in doc)
+    if missing:
+        problems.append(f"missing required key(s) in environment image pin: {', '.join(missing)}")
+
+    sv = doc.get("schema_version")
+    if not (sv == "1" or (isinstance(sv, int) and not isinstance(sv, bool) and sv == 1)):
+        problems.append("schema_version must be '1'")
+
+    slug = doc.get("slug")
+    if not isinstance(slug, str) or not SUITE_NAME.fullmatch(slug) or len(slug) > 64:
+        problems.append("slug must match ^[a-z0-9][a-z0-9_-]*$ (max 64 chars)")
+    elif slug != expected_slug:
+        problems.append(f"slug {slug!r} doesn't match path slug {expected_slug!r}")
+
+    base_image = doc.get("base_image")
+    if not isinstance(base_image, str) or not IMAGE_DIGEST_RE.fullmatch(base_image):
+        problems.append("base_image must be digest-pinned with @sha256:<64 hex chars>")
+
+    wheels = doc.get("uc_volume_wheels")
+    if not isinstance(wheels, list) or len(wheels) > 32:
+        problems.append("uc_volume_wheels must be a list of at most 32 entries")
+    else:
+        seen_paths: set[str] = set()
+        seen_basenames: set[str] = set()
+        for idx, entry in enumerate(wheels):
+            if not isinstance(entry, dict):
+                problems.append(f"uc_volume_wheels[{idx}] must be a mapping with path and sha256")
+                continue
+            w_extra = sorted(k for k in entry if k not in IMAGE_WHEEL_KEYS)
+            if w_extra:
+                problems.append(f"uc_volume_wheels[{idx}] has unknown key(s): {', '.join(str(k) for k in w_extra)}")
+            w_path = entry.get("path")
+            w_sha = entry.get("sha256")
+            if not isinstance(w_path, str) or not w_path.startswith("/Volumes/") or not w_path.endswith(".whl"):
+                problems.append(f"uc_volume_wheels[{idx}].path must be a /Volumes/<catalog>/<schema>/<volume>/.../*.whl path")
+            elif ".." in w_path.split("/") or "\\" in w_path or len(w_path) > 256:
+                problems.append(f"uc_volume_wheels[{idx}].path contains traversal or exceeds 256 chars")
+            else:
+                segs = w_path.split("/")[1:]
+                fname = segs[-1] if segs else ""
+                if len(segs) < 5 or any(not SEGMENT.fullmatch(s) or s in (".", "..") or s.startswith("-") for s in segs):
+                    problems.append(f"uc_volume_wheels[{idx}].path has invalid path segments")
+                elif w_path in seen_paths:
+                    problems.append(f"uc_volume_wheels[{idx}].path is duplicated: {w_path}")
+                elif fname in seen_basenames:
+                    problems.append(f"uc_volume_wheels[{idx}].path duplicates wheel filename: {fname}")
+                else:
+                    seen_paths.add(w_path)
+                    seen_basenames.add(fname)
+            if not isinstance(w_sha, str) or not SHA256.fullmatch(w_sha):
+                problems.append(f"uc_volume_wheels[{idx}].sha256 must be 64 lowercase hex chars")
+
+    apt = doc.get("apt_packages")
+    if not isinstance(apt, list) or len(apt) > 32:
+        problems.append("apt_packages must be a list of at most 32 allowlisted package names")
+    else:
+        for idx, pkg in enumerate(apt):
+            if not isinstance(pkg, str) or pkg not in ALLOWED_APT_PACKAGES:
+                problems.append(f"apt_packages[{idx}] ({pkg!r}) is not in the allowlisted apt_packages set")
+
+    clis = doc.get("allowed_cli_executables")
+    if not isinstance(clis, list) or len(clis) > 32:
+        problems.append("allowed_cli_executables must be a list of at most 32 executable names")
+    else:
+        for idx, exe in enumerate(clis):
+            if not isinstance(exe, str) or not IMAGE_CLI_RE.fullmatch(exe):
+                problems.append(f"allowed_cli_executables[{idx}] ({exe!r}) must be a plain lowercase executable name")
+            elif exe in BANNED_CLI_EXECUTABLES or any(p.fullmatch(exe) for p in BANNED_INTERPRETER_ALIAS_PATTERNS):
+                problems.append(f"allowed_cli_executables[{idx}] ({exe!r}) is banned (shell, interpreter, or exec-wrapper)")
+
+    tag = doc.get("artifact_registry_tag")
+    m_tag = IMAGE_TAG_RE.fullmatch(tag) if isinstance(tag, str) else None
+    if not m_tag:
+        problems.append("artifact_registry_tag must be an immutable <registry>/<repo>:<tag> reference")
+    elif m_tag.group(1) in MUTABLE_IMAGE_TAGS:
+        problems.append(f"artifact_registry_tag tag {m_tag.group(1)!r} must be immutable (never latest/main/dev/prod)")
+
+    if "description" in doc:
+        desc = doc["description"]
+        if not isinstance(desc, str) or len(desc) > 512:
+            problems.append("description must be a string of at most 512 chars")
+
+    return problems
 
 
 def _own_suite(rest: list[str]) -> str | None:
@@ -939,6 +1193,7 @@ def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_s
             problems += [f"{path}: {p}" for p in check_config_invisible_unicode(data.decode("utf-8"))]
         kind = _own_suite(parts[4:]) if root == "envs" else None
         receipt_target = _proof_receipt(parts[4:]) if root == "envs" else None
+        image_slug = _image_pin(parts[4:]) if root == "envs" else None
         if kind:
             try:
                 doc = load_yaml(data.decode("utf-8"))
@@ -947,6 +1202,13 @@ def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_s
                 continue
             found = check_suite(doc, overlay, release_paths) if kind == "suite" else check_profile(doc)
             problems += [f"{path}: {p}" for p in found]
+        elif image_slug is not None:
+            try:
+                doc = load_yaml(data.decode("utf-8"))
+            except Exception as error:
+                problems.append(f"{path} isn't YAML ({type(error).__name__})")
+                continue
+            problems += [f"{path}: {p}" for p in check_image_pin(doc, expected_slug=image_slug)]
         elif receipt_target is not None:
             problems += [
                 f"{path}: {p}"
@@ -2717,6 +2979,16 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
         elif path.startswith(f"evals/harbor/envs/{env}/proofs/") and path.endswith(".json"):
             flags.append("task proof receipt removed" if op == "delete" else "task proof receipt changed")
             had_specialized = True
+        elif path.startswith(f"evals/harbor/envs/{env}/images/") and path.endswith(".yaml"):
+            flags.append(
+                "environment image pin removed"
+                if op == "delete"
+                else "environment image pin changed (adopter CI/Colima builds & pushes; never a Databricks Job)"
+            )
+            if op != "delete":
+                if diff_flag := _yaml_value_diff_flag("image pin", old, cur, load_yaml):
+                    flags.append(diff_flag)
+            had_specialized = True
         elif path.startswith(f"evals/harbor/envs/{env}/") and path.endswith(".profile.yaml"):
             flags.append("verdict profile changed: its margin, kind, anchors and canaries decide verdicts")
             flags.extend(profile_gate_weakening_flags(old[1] if old else None, cur[1] if cur else None, load_yaml))
@@ -3207,6 +3479,27 @@ def draft(installed: Path, edited: Path, out: Path, *, env: str, change_id: str,
     ]
     if bad_receipts:
         raise ChangeError("invalid proof receipt JSON: " + "; ".join(bad_receipts[:5]))
+    image_pins = [
+        (path, slug, data)
+        for path, (_, data) in sorted(new.items())
+        if root_of(path, env) == "envs" and (slug := _image_pin(path.split("/")[4:])) is not None
+    ]
+    if image_pins:
+        try:
+            import yaml  # optional in stdlib CLI; full check_image_pin always runs in cap-draft-change & cap-deploy plan (load_yaml=terraform_yamldecode)
+        except ImportError:
+            yaml = None
+        if yaml is not None:
+            bad_images: list[str] = []
+            for path, slug, data in image_pins:
+                try:
+                    doc = yaml.safe_load(data.decode("utf-8"))
+                except Exception as error:
+                    bad_images.append(f"{path}: invalid YAML ({type(error).__name__})")
+                    continue
+                bad_images += [f"{path}: {p}" for p in check_image_pin(doc, expected_slug=slug)]
+            if bad_images:
+                raise ChangeError("invalid environment image pin YAML: " + "; ".join(bad_images[:5]))
     body = {"format": FORMAT, "id": change_id, "env": env, "base": {"release": base_release, "inputs": digest(old)},
             "tree": {"release": tree_release, "inputs": digest(new)}, "files": files, **({"note": note} if note else {})}
     partial = out.with_name(out.name + ".partial")

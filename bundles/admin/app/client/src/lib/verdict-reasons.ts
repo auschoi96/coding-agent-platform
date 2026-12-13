@@ -16,6 +16,7 @@ import { escapeInvisibleChars, n, reasonLines } from '@/lib/format';
  * `evals/harbor/gate.py` (`card["incomplete_kinds"]`). Tested against `gate.py` directly.
  */
 export const GATE_INCOMPLETE_KINDS = [
+  'early_stop_fallback_exhaustion',
   'expired_integrity_review',
   'fallback_primary_flip',
   'mcp_replay_divergent',
@@ -23,6 +24,7 @@ export const GATE_INCOMPLETE_KINDS = [
   'mcp_cassette_expired',
   'mcp_escape_unchecked',
   'excessive_quarantine',
+  'no_trajectory',
   'awaiting_integrity_review',
   'judge_flagged_integrity_review',
   'hack',
@@ -172,6 +174,30 @@ export function describeIncompleteKind(
   const baseSub = context?.baselineReason ?? null;
 
   switch (kind) {
+    case 'early_stop_fallback_exhaustion':
+      return {
+        kind,
+        sentence: 'More than 20% of the planned trials fell back to another model, so the run stopped early.',
+        nextStep: 'Investigate the fallback routing or rate limits, then run the measurement again.',
+        action: {
+          kind: 'measure_again',
+          label: 'Run the measurement again',
+        },
+        scope: 'arm',
+      };
+
+    case 'no_trajectory':
+      return {
+        kind,
+        sentence: "Some trials left no trajectory, so they can't be scored or used as a baseline.",
+        nextStep: 'Investigate the agent runner so every trial writes a trajectory, then run the measurement again.',
+        action: {
+          kind: 'measure_again',
+          label: 'Run the measurement again',
+        },
+        scope: 'arm',
+      };
+
     case 'awaiting_integrity_review': {
       const sentence =
         pending && pending > 0

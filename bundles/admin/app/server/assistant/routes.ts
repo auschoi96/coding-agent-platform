@@ -12,6 +12,16 @@
 import { randomUUID } from 'node:crypto';
 import { getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
+import { STUDY_CONFIG_VOLUME_SUBPATH, type StudyByoConfigStageResult } from '../../shared/study-types';
+import { ActionRefused, verifyApproverObo } from '../actions/broker';
+import { putVolumeFileAsUser } from '../benchmarks';
+import {
+  StudyRefused,
+  createDefaultReadDenylistObo,
+  executeStageByoStudyConfigObo,
+  validateAndPrepareByoStudyConfigStage,
+  type ReadDenylistObo,
+} from '../studies';
 import {
   SKILL_UC_PUBLISH_NOTICE,
   type AssistantDraftAction,
@@ -25,6 +35,7 @@ import type { PriceEntry } from '../../shared/cost-preview';
 import { buildTourGuidePromptSection } from '../../shared/tour-content';
 import { loadPricesAsUser } from '../benchmarks';
 import { isValidChangeId } from '../change-binding';
+import { validateDraftEnvironmentImageInput } from '../image-pin';
 import {
   DraftRefused,
   EVAL_RUN_ID_RE,
@@ -106,6 +117,7 @@ export interface ConfirmDraftResponse {
   changeId: string;
   action: AssistantDraftAction;
   changeUrl: string;
+  staged?: StudyByoConfigStageResult;
 }
 
 export interface ValidatedChatRequest {
@@ -130,6 +142,9 @@ export interface AssistantRouteDeps {
   launchDraft?: (req: Request, asUser: AsUser, proposal: VerifiedDraftProposal) => Promise<LaunchedDraftRun>;
   destinationModel?: string | null;
   spGet?: (path: string, query?: Record<string, string>) => Promise<unknown>;
+  putVolumeFile?: typeof putVolumeFileAsUser;
+  getAuthenticate?: () => (headers: Headers) => Promise<void> | void;
+  readDenylistObo?: ReadDenylistObo;
   now?: () => number;
 }
 
@@ -859,6 +874,61 @@ export function registerAssistantRoutes(
         }
       }
       let launched: LaunchedDraftRun;
+      if (proposal.action === 'stage_byo_study_config') {
+        const studyId = typeof proposal.params.studyId === 'string' ? proposal.params.studyId.trim() : '';
+        const bundleSlug = typeof proposal.params.bundleSlug === 'string' ? proposal.params.bundleSlug.trim() : '';
+        const overlayFiles = proposal.overlayFiles ?? [];
+        const readDenylist = deps.readDenylistObo ?? createDefaultReadDenylistObo(asUser);
+        const denylistPath = `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`;
+
+        const staged = await asUser(req, async () => {
+          await verifyApproverObo(runSqlImpl, env.workspaceId, env.target);
+          const denylist = await readDenylist(req, denylistPath);
+          const prepared = validateAndPrepareByoStudyConfigStage({
+            catalog: env.catalog,
+            studyId,
+            bundleSlug,
+            files: overlayFiles.map((f) => ({ relPath: f.path, content: f.content })),
+            denylistTerms: denylist,
+          });
+          // Verify exact SHA-256 parity between signed overlayFiles and prepared bundle.
+          if (prepared.overlayFiles.length !== overlayFiles.length) {
+            throw new StudyRefused('Signed BYO file manifest count mismatch.', 400);
+          }
+          const signedByPath = new Map(overlayFiles.map((f) => [f.path, f.sha256]));
+          for (const pf of prepared.overlayFiles) {
+            if (signedByPath.get(pf.path) !== pf.sha256) {
+              throw new StudyRefused(`Signed SHA-256 mismatch for ${pf.path}.`, 400);
+            }
+          }
+          const auth =
+            deps.getAuthenticate?.() ??
+            (() => {
+              const cfg = getExecutionContext().client.config;
+              return (headers: Headers) => cfg.authenticate(headers);
+            })();
+          return executeStageByoStudyConfigObo({
+            workspaceUrl: env.workspaceUrl,
+            catalog: env.catalog,
+            prepared,
+            authenticate: auth,
+            putVolumeFile: deps.putVolumeFile,
+          });
+        });
+
+        started.commit();
+        const responseBody: ConfirmDraftResponse = {
+          runId: 0,
+          jobId: 0,
+          url: null,
+          changeId: proposal.changeId,
+          action: proposal.action,
+          changeUrl: `/evals?view=studio&study=${encodeURIComponent(staged.study_id)}`,
+          staged,
+        };
+        res.status(202).json(responseBody);
+        return;
+      }
       if (deps.launchDraft) {
         launched = await deps.launchDraft(req, asUser, proposal);
       } else if (proposal.action === 'adopt') {
@@ -1008,6 +1078,18 @@ export function registerAssistantRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await draftLauncher.launchEditPrices(req, asUser, checked.value);
+      } else if (proposal.action === 'draft_environment_image') {
+        const checked = validateDraftEnvironmentImageInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await draftLauncher.launchDraftEnvironmentImage(req, asUser, checked.value);
       } else {
         const checked = validateEditEvalSuiteDraftInput({
           changeId: proposal.changeId,
@@ -1037,7 +1119,7 @@ export function registerAssistantRoutes(
     } catch (e) {
       // Transient launch failure — release in-flight lock so the admin can retry without re-proposing.
       started.release();
-      if (e instanceof DraftRefused) {
+      if (e instanceof DraftRefused || e instanceof StudyRefused || e instanceof ActionRefused) {
         res.status(e.status).json({ error: safeErrorText(e), nextAction: e.nextAction });
         return;
       }

@@ -39,6 +39,7 @@ import {
   type AsUser,
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
+import { readWatchTokenHeader, WATCH_TOKEN_REJECTED_CODE, WatchTokenStore } from './watch-token';
 import type {
   ApprovalView,
   ChangeDetail,
@@ -1231,11 +1232,22 @@ type DraftedEntry =
     }
   | { ok: false; id: string; error: string; nextAction: string; fileUpdatedMs: number | null };
 
-export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & { warehouse: string }): void {
+export interface RegisterChangesDeps {
+  watchTokens?: WatchTokenStore;
+  now?: () => number;
+}
+
+export function registerChanges(
+  app: Application,
+  asUser: AsUser,
+  env: KitEnv & { warehouse: string },
+  deps: RegisterChangesDeps = {}
+): void {
   const name = `cap-deploy-${env.target}`;
   const changesDir = `/Volumes/${env.catalog}/cap_ops/changes`;
   const table = `${env.catalog}.${TABLE}`;
   const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.kitFolder.startsWith('/') && env.warehouse !== '';
+  const watchTokens = deps.watchTokens ?? new WatchTokenStore({ now: deps.now });
 
   // ---- as the signed-in admin (OBO) ----
   const user = async () => (await sql(env.warehouse, 'SELECT current_user()'))[0]?.[0] ?? null;
@@ -2349,8 +2361,11 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
 
   // Strictly OBO-gated: verifies the signed-in user can read this change set via asUser before the app's SP
   // fetches cap-deploy's Jobs run state and logs (user tokens cannot hold the Jobs scope in Databricks Apps).
-  app.get('/api/cc/change-sets/:id/runs/:run', (req, res) =>
-    send(res, async (): Promise<RunResult> => {
+  // After the initial OBO SQL check succeeds, mints a 10-min caller/run/scope-bound HMAC watch_token so
+  // intermediate Jobs API status polls do not keep the Serverless SQL warehouse awake.
+  app.get('/api/cc/change-sets/:id/runs/:run', (req, res) => {
+    if (typeof res.setHeader === 'function') res.setHeader('Cache-Control', 'no-store');
+    return send(res, async (): Promise<RunResult> => {
       const id = String(req.params.id ?? '');
       const runId = String(req.params.run ?? '');
       if (!isValidChangeId(id) || !RUN_ID.test(runId)) {
@@ -2360,13 +2375,40 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
           'Check the change set ID and numeric run ID, then reload the page.'
         );
       }
-      const me = await asUser(req, async () => {
-        const [u] = await Promise.all([user(), one(id)]);
-        return u;
-      });
-      if (!me) {
-        const why = "your user identity couldn't be read: sign in again";
-        throw new Refused(why, 403, nextActionForReason(why));
+      const watchScope = `changeset_run:${env.workspaceId || env.catalog}:${env.target}:${id}`;
+      let verifiedUserForMint: string | null = null;
+      const rawWatchToken = readWatchTokenHeader(req);
+      if (rawWatchToken !== null) {
+        const verdict = watchTokens.verify(req, rawWatchToken, { runId, scope: watchScope });
+        if (verdict.status === 'invalid') {
+          throw new Refused(
+            `watch token rejected (${verdict.reason})`,
+            403,
+            'Reload the change set page to resume live run status updates.',
+            WATCH_TOKEN_REJECTED_CODE
+          );
+        }
+        if (verdict.status === 'expired') {
+          const me = await asUser(req, async () => {
+            const [u] = await Promise.all([user(), one(id)]);
+            return u;
+          });
+          if (!me) {
+            const why = "your user identity couldn't be read: sign in again";
+            throw new Refused(why, 403, nextActionForReason(why));
+          }
+          verifiedUserForMint = me;
+        }
+      } else {
+        const me = await asUser(req, async () => {
+          const [u] = await Promise.all([user(), one(id)]);
+          return u;
+        });
+        if (!me) {
+          const why = "your user identity couldn't be read: sign in again";
+          throw new Refused(why, 403, nextActionForReason(why));
+        }
+        verifiedUserForMint = me;
       }
       const j = await job();
       const run = (await call('GET', '/api/2.2/jobs/runs/get', { run_id: runId })) as Json;
@@ -2377,6 +2419,10 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
           'Reload the change set page to view the latest run for this change set.'
         );
       }
+      const mintedWatchToken =
+        verifiedUserForMint !== null
+          ? watchTokens.mint(req, { runId, scope: watchScope, verifiedUser: verifiedUserForMint })
+          : undefined;
       const view = runView(run);
       const tasks = Array.isArray(run.tasks) ? run.tasks : [];
       const task = isObj(tasks[0]) ? tasks[0].run_id : null;
@@ -2384,7 +2430,11 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       const output = done
         ? ((await call('GET', '/api/2.2/jobs/runs/get-output', { run_id: String(task) })) as Json)
         : {};
-      return { ...view, steps: stepsOf(typeof output.logs === 'string' ? output.logs : '') };
-    })
-  );
+      return {
+        ...view,
+        steps: stepsOf(typeof output.logs === 'string' ? output.logs : ''),
+        ...(mintedWatchToken ? { watch_token: mintedWatchToken } : {}),
+      };
+    });
+  });
 }

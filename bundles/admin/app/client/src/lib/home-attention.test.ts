@@ -126,7 +126,7 @@ describe('buildHomeAttentionItems (Austin default thresholds, docs/plan.md)', ()
     const unmeasured = items.find((i) => i.id === 'unmeasured-changes')!;
     expect(unmeasured.to).toBe('/changes?view=change-sets#change-then-effect');
     const clusters = items.find((i) => i.id === 'flagged-session-clusters')!;
-    expect(clusters.to).toBe('/evals#where-agents-struggle');
+    expect(clusters.to).toBe('/evals?view=benchmarks&tab=suites#where-agents-struggle');
   });
 
   it('R1: classifies permission errors vs generic failures and summarizes per-check attention status', () => {

@@ -19,7 +19,8 @@ import {
   type SqlRunner,
 } from '../install-record';
 import { appActionsEnv, errorMessage, type AppActionsEnv, type KitEnv } from '../kit';
-import { ActionRefused, createActionBroker } from './broker';
+import { WatchTokenStore } from '../watch-token';
+import { ActionRefused, createActionBroker, type SubagentsDirEntry } from './broker';
 import { ActionConfirmStore } from './confirm';
 import { createGateResultsFreshHandler, RateLimitRefused, type UncachedGateResultsQuery } from './gate-results-fresh';
 import { createRejudgeHandler } from './rejudge';
@@ -28,6 +29,7 @@ export const ACTIONS_CSRF_HEADER = 'x-cap-request';
 
 export interface ActionRoutesDeps {
   confirmStore?: ActionConfirmStore;
+  watchTokens?: WatchTokenStore;
   spApiCall?: ApiCall;
   oboApiCall?: ApiCall;
   oboRunSql?: SqlRunner;
@@ -35,6 +37,7 @@ export interface ActionRoutesDeps {
   now?: () => number;
   repoRoot?: string | null;
   readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+  listSubagentsDir?: (dirPath: string) => Promise<SubagentsDirEntry[]>;
   uncachedGateResultsQuery?: UncachedGateResultsQuery;
   readGateResultsSql?: () => string;
   freshRateLimitMax?: number;
@@ -65,6 +68,7 @@ export function registerActionRoutes(
     deps.oboRunSql ??
     ((statement, params = {}) => runSqlStatement(env.warehouse, statement, params, databricksRequest));
   const confirmStore = deps.confirmStore ?? new ActionConfirmStore({ now: deps.now });
+  const watchTokens = deps.watchTokens ?? new WatchTokenStore({ now: deps.now });
   const actionsEnvFn = deps.actionsEnv ?? (() => appActionsEnv());
 
   const broker = createActionBroker({
@@ -75,12 +79,14 @@ export function registerActionRoutes(
     now: deps.now,
     repoRoot: deps.repoRoot,
     readSuiteBytes: deps.readSuiteBytes,
+    listSubagentsDir: deps.listSubagentsDir,
   });
 
   const rejudge = createRejudgeHandler({
     env,
     actionsEnv: actionsEnvFn,
     spApiCall,
+    watchTokens,
   });
 
   const gateResultsFresh = createGateResultsFreshHandler({
@@ -126,7 +132,11 @@ export function registerActionRoutes(
         return;
       }
       if (e instanceof ActionRefused) {
-        res.status(e.status).json({ error: errorMessage(e), nextAction: e.nextAction });
+        res.status(e.status).json({
+          error: errorMessage(e),
+          nextAction: e.nextAction,
+          ...(e.code ? { code: e.code } : {}),
+        });
         return;
       }
       if (classifyDatabricksError(e) === 'permission_denied') {
@@ -144,6 +154,14 @@ export function registerActionRoutes(
   };
 
   app.get('/api/cc/actions/status', (req, res) => send(res, 200, () => broker.getStatus(oboSqlFor(req))));
+
+  app.get('/api/cc/actions/subagents-dirs', (req, res) =>
+    send(res, 200, () => broker.listGovernedSubagentsDirs(oboSqlFor(req), oboApiFor(req)))
+  );
+
+  app.get('/api/cc/actions/byo-overlays', (req, res) =>
+    send(res, 200, () => broker.listGovernedByoOverlays(oboSqlFor(req), oboApiFor(req)))
+  );
 
   app.post('/api/cc/actions/prepare', (req, res) =>
     send(res, 200, async () => {
@@ -166,12 +184,13 @@ export function registerActionRoutes(
     })
   );
 
-  app.get('/api/cc/actions/rejudge/:runId/status', (req, res) =>
-    send(res, 200, () => {
+  app.get('/api/cc/actions/rejudge/:runId/status', (req, res) => {
+    if (typeof res.setHeader === 'function') res.setHeader('Cache-Control', 'no-store');
+    return send(res, 200, () => {
       const rawRepairId = typeof req.query.repair_id === 'string' ? req.query.repair_id : null;
-      return rejudge.getRejudgeStatus(oboSqlFor(req), String(req.params.runId ?? ''), rawRepairId);
-    })
-  );
+      return rejudge.getRejudgeStatus(oboSqlFor(req), String(req.params.runId ?? ''), rawRepairId, req);
+    });
+  });
 
   app.get('/api/cc/actions/gate-results/fresh', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');

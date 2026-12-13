@@ -1,0 +1,1196 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs, { readFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Application, Request, Response } from 'express';
+import { describe, expect, it } from 'vitest';
+import {
+  buildCanonicalByoStudyArmsPlan,
+  canonicalJsonStringify,
+  findProductivityClaimViolations,
+  projectStudyArmsPlanToBrokerArms,
+  scanTextForSensitiveTerms,
+  STUDY_CALIBRATION_TABLE,
+  STUDY_CONFIG_VOLUME_SUBPATH,
+  STUDY_SPECS_EXPLICIT_COLUMNS,
+  STUDY_SPECS_LOCKED_VIEW,
+  STUDY_SPECS_TABLE,
+  validateByoRequirementsLock,
+  validateStudyCardInput,
+  type StudyArmsPlan,
+  type StudyClaimsMatrix,
+  type StudyEnvironmentSpec,
+  type StudyValueCard,
+} from '../shared/study-types';
+import {
+  buildJobParameters,
+  parseGovernedOverlayPath,
+  validatePrepareRequest,
+  validateSubagentsDirPath,
+} from './actions/broker';
+import type { AsUser, SqlRunner } from './install-record';
+import type { KitEnv } from './kit';
+import {
+  computeStudyLockDigest,
+  computeValueCardDigest,
+  registerStudyRoutes,
+  validateAndPrepareByoStudyConfigStage,
+} from './studies';
+import type { MetricTemplateSpec } from './metric-template';
+
+const STUDIES_TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const STUDIES_REPO_ROOT = path.resolve(STUDIES_TEST_DIR, '../../../..');
+
+const SYNTHETIC_WORKSPACE_ID = '1234567890123456';
+
+const BASE_ENV: KitEnv & { warehouse: string } = {
+  catalog: 'test_cat',
+  kitFolder: '/Users/cap/kit',
+  target: 'prod',
+  probeAppId: 'probe-1',
+  workspaceUrl: 'https://example.databricks.com',
+  warehouse: '0000111122223333',
+  workspaceId: SYNTHETIC_WORKSPACE_ID,
+};
+
+type RouteHandler = (req: Request, res: Response) => void | Promise<void>;
+
+interface RegisteredRoute {
+  method: string;
+  pattern: RegExp;
+  paramKeys: string[];
+  handler: RouteHandler;
+}
+
+function createFakeApp() {
+  const routes: RegisteredRoute[] = [];
+  const register = (method: string) => (routePath: string, handler: RouteHandler) => {
+    const paramKeys: string[] = [];
+    const regexStr = routePath.replace(/:([a-zA-Z0-9_]+)/g, (_, key: string) => {
+      paramKeys.push(key);
+      return '([^/]+)';
+    });
+    routes.push({ method, pattern: new RegExp(`^${regexStr}$`), paramKeys, handler });
+  };
+
+  const appPartial: Partial<Application> = {};
+  const app = appPartial as Application;
+  Object.defineProperty(appPartial, 'get', { value: register('GET') });
+  Object.defineProperty(appPartial, 'post', { value: register('POST') });
+
+  async function dispatch(
+    method: string,
+    reqPath: string,
+    opts: { headers?: Record<string, string>; body?: unknown } = {}
+  ): Promise<{ status: number; body: unknown }> {
+    const route = routes.find((r) => r.method === method && r.pattern.test(reqPath));
+    if (!route) throw new Error(`Route not found: ${method} ${reqPath}`);
+    const match = route.pattern.exec(reqPath);
+    const params: Record<string, string> = {};
+    if (match) {
+      route.paramKeys.forEach((k, idx) => {
+        params[k] = decodeURIComponent(match[idx + 1]);
+      });
+    }
+    const lowerHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(opts.headers ?? {})) {
+      lowerHeaders[k.toLowerCase()] = v;
+    }
+    const reqPartial: Partial<Request> = {
+      params,
+      body: opts.body,
+      headers: lowerHeaders,
+      header: ((name: string) => lowerHeaders[name.toLowerCase()]) as Request['header'],
+      is: ((type: string) => ((lowerHeaders['content-type'] ?? '').includes(type) ? type : false)) as Request['is'],
+    };
+    let statusCode = 200;
+    let body: unknown = null;
+    const resPartial: Partial<Response> = {};
+    const res = resPartial as Response;
+    resPartial.status = (code: number) => {
+      statusCode = code;
+      return res;
+    };
+    resPartial.setHeader = () => res;
+    resPartial.json = (payload: unknown) => {
+      body = payload;
+      return res;
+    };
+    await route.handler(reqPartial as Request, res);
+    return { status: statusCode, body };
+  }
+
+  return { app, dispatch };
+}
+
+function makeValidCard(overrides: Partial<StudyValueCard> = {}): StudyValueCard {
+  return {
+    claims: [
+      {
+        claim_id: 'C1',
+        claim_text: 'Guided bundle skill passes external schema and CLI validation gates more often than raw model.',
+        estimand: 'fixed_suite',
+        pre_registered_claim: 'better',
+        ground_truth_source: 'external_cli_grader',
+        ground_truth_ref: 'External validator CLI v1.2.0 + maintainer merged PR pytests',
+        falsifier_rule: 'Candidate ci_low <= 0 vs current OR A/A calibration false-flags Better',
+        sequence_order: 1,
+      },
+    ],
+    non_productivity_caveat: 'Measured strictly on deterministic task pass rates; no developer hours assumed.',
+    planned_attempts: 4,
+    ...overrides,
+  };
+}
+
+function makeValidMetrics(): MetricTemplateSpec[] {
+  return [
+    {
+      schema_version: 1,
+      template_id: 'external_json_gate_fraction',
+      name: 'schema_gates',
+      description: 'Fraction of external schema validator gates passing',
+      kind: 'gating',
+      direction: 'higher_is_better',
+      range: [0, 1],
+      unit: null,
+      gating_threshold: 1.0,
+      source: 'collector',
+      provenance: 'parent-process',
+      command: { argv: ['ruff', 'check', '--output-format', 'json', '.'], cwd: '/app', timeout_sec: 120 },
+      parse: {
+        mode: 'json_path_ratio',
+        passed_expr: '$.passed',
+        total_expr: '$.total',
+        on_parse_error: 'fail_closed',
+      },
+    },
+  ];
+}
+
+function makeValidMatrix(): StudyClaimsMatrix {
+  return {
+    suite_name: 'envs/prod/suites/sdk-study.yaml',
+    rows: [
+      {
+        claim_id: 'C1',
+        task_slug: 'fix-bundle-schema',
+        origin: 'from_pr',
+        work_type: 'bug-fix',
+        claims_covered: ['C1'],
+        prompt_goal: 'Fix invalid schema field types in the target bundle without breaking unit tests.',
+        gating_reward_rule: 'tests_pass == 1 && schema_gates >= 1.0',
+        report_only_metrics: [],
+      },
+    ],
+  };
+}
+
+function makeValidEnv(): StudyEnvironmentSpec {
+  return { mode: 'default_ubuntu', base_image: 'ubuntu:24.04', allowed_cli_executables: [] };
+}
+
+function makeValidArms(): StudyArmsPlan {
+  return {
+    job_key: 'cap_harbor_regression',
+    attempts: 4,
+    n_concurrent: 4,
+    current_model: 'test_cat.cap_gateway.coding_default',
+    arms: [{ name: 'with-skill', skills: 'skills/bundle-hygiene/v1' }],
+  };
+}
+
+describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
+  it('pins Phase 0 table/view/volume names and explicit 20-column schema (zero updated_at)', () => {
+    expect(STUDY_SPECS_TABLE).toBe('cap_evals.study_specs_v1');
+    expect(STUDY_SPECS_LOCKED_VIEW).toBe('cap_evals.study_specs_locked_v1');
+    expect(STUDY_CALIBRATION_TABLE).toBe('cap_evals.study_calibration_v1');
+    expect(STUDY_CONFIG_VOLUME_SUBPATH).toBe('cap_evals/study_config/scrub_denylist.txt');
+    expect(STUDY_SPECS_EXPLICIT_COLUMNS).toHaveLength(20);
+    expect(STUDY_SPECS_EXPLICIT_COLUMNS).not.toContain('updated_at');
+  });
+
+  it('enforces G1 (ground_truth + falsifier required), G2 (non-productivity linter), and G6 (denylist + PII scan)', () => {
+    // G1: missing ground_truth_ref or falsifier_rule refused
+    const noGt = makeValidCard();
+    noGt.claims[0].ground_truth_ref = '   ';
+    expect(validateStudyCardInput(noGt).ok).toBe(false);
+
+    const noFalsifier = makeValidCard();
+    noFalsifier.claims[0].falsifier_rule = '';
+    expect(validateStudyCardInput(noFalsifier).ok).toBe(false);
+
+    // G2: productivity multipliers blocked
+    expect(findProductivityClaimViolations('Saves 4.5 hours per developer each week')).not.toEqual([]);
+    expect(findProductivityClaimViolations('Delivers 35% faster developers and ROI = $120,000')).not.toEqual([]);
+    expect(findProductivityClaimViolations('Passes 18% more deterministic schema validation gates')).toEqual([]);
+
+    const prodCard = makeValidCard();
+    prodCard.claims[0].claim_text = 'Skill makes engineers 40% faster and saves 3 hours per PR.';
+    const prodRes = validateStudyCardInput(prodCard);
+    expect(prodRes.ok).toBe(false);
+
+    // G6: runtime UC Volume denylist + corporate email + secret token refused
+    const g6Hits = scanTextForSensitiveTerms('Study for ContosoGlobal by bob@contoso.com', ['ContosoGlobal']);
+    expect(g6Hits.length).toBeGreaterThanOrEqual(2);
+    expect(scanTextForSensitiveTerms('Clean study notes for example@example.com', ['ContosoGlobal'])).toEqual([]);
+
+    // Canonical digest determinism across key orders
+    expect(canonicalJsonStringify({ b: 1, a: { d: 2, c: 3 } })).toBe('{"a":{"c":3,"d":2},"b":1}');
+  });
+
+  it('runs strictly append-only OBO SQL (0 UPDATE/DELETE), enforces two-stage lock immutability, and blocks G6 runtime denylist', async () => {
+    const executedSql: string[] = [];
+    const storedRows: Array<Record<string, string | number | null>> = [];
+    let isApprover = true;
+    let currentUser = 'alice@example.com';
+
+    const oboRunSql: SqlRunner = (statement, params = {}) => {
+      executedSql.push(statement);
+      // Hard invariant: ZERO UPDATE or DELETE SQL ever executed!
+      expect(/\b(UPDATE|DELETE|MERGE|DROP|TRUNCATE)\b/i.test(statement)).toBe(false);
+
+      if (statement.includes('SELECT current_user()')) return Promise.resolve([[currentUser]]);
+      if (statement.includes('is_account_group_member')) return Promise.resolve([[isApprover ? 'true' : 'false']]);
+
+      if (statement.includes('INSERT INTO IDENTIFIER(:table)')) {
+        const row: Record<string, string | number | null> = {
+          study_id: params.study_id,
+          revision_num: Number(params.revision_num),
+          status: params.status,
+          current_step: Number(params.current_step),
+          owner_user: params.owner_user,
+          assistant_session_id: params.assistant_session_id || null,
+          subject_json: params.subject_json,
+          purpose_brief_json: params.purpose_brief_json || null,
+          value_card_json: params.value_card_json || null,
+          value_card_digest: params.value_card_digest || null,
+          card_locked_at: params.card_locked_at || null,
+          card_locked_by: params.card_locked_by || null,
+          metrics_json: params.metrics_json || null,
+          claims_matrix_json: params.claims_matrix_json || null,
+          environment_json: params.environment_json || null,
+          arms_plan_json: params.arms_plan_json || null,
+          study_lock_digest: params.study_lock_digest || null,
+          study_locked_at: params.study_locked_at || null,
+          study_locked_by: params.study_locked_by || null,
+          created_at: '2026-12-12T09:30:00Z',
+        };
+        storedRows.push(row);
+        return Promise.resolve([]);
+      }
+
+      const tableName = String(params.table ?? '');
+      if (tableName.includes('study_calibration_v1')) {
+        return Promise.resolve([]);
+      }
+
+      if (tableName.includes('study_specs_locked_v1') || tableName.includes('study_specs_v1')) {
+        const lockedOnly = tableName.includes('study_specs_locked_v1');
+        let rows = storedRows.filter((r) => (!lockedOnly ? true : r.status !== 'draft'));
+        if (params.study_id) {
+          rows = rows.filter((r) => r.study_id === params.study_id);
+        }
+        // Latest revision per study_id if QUALIFY is used
+        if (statement.includes('QUALIFY')) {
+          const byId = new Map<string, Record<string, string | number | null>>();
+          for (const r of rows) {
+            const id = String(r.study_id);
+            const prev = byId.get(id);
+            if (!prev || Number(r.revision_num) > Number(prev.revision_num)) {
+              byId.set(id, r);
+            }
+          }
+          rows = [...byId.values()];
+        }
+        return Promise.resolve(
+          rows.map((r) =>
+            STUDY_SPECS_EXPLICIT_COLUMNS.map((col) => (r[col] === undefined || r[col] === null ? '' : String(r[col])))
+          )
+        );
+      }
+
+      return Promise.resolve([]);
+    };
+
+    const asUser: AsUser = async (_req, fn) => fn();
+    const { app, dispatch } = createFakeApp();
+    registerStudyRoutes(app, asUser, BASE_ENV, {
+      oboRunSql,
+      readDenylistObo: () => Promise.resolve(['AcmeSecretCorp']),
+      nowIso: () => '2026-12-12T09:30:00Z',
+    });
+
+    const csrfHeaders = { 'content-type': 'application/json', 'x-cap-request': '1' };
+
+    // 1. G6 blocks creating a draft containing a runtime UC Volume denylist term
+    const g6Blocked = await dispatch('POST', '/api/cc/studies', {
+      headers: csrfHeaders,
+      body: {
+        study_id: 'sdk-value-study',
+        subject: { example_ids: ['ex-1'], subject_kind: 'sessions_only', subject_ref: 'AcmeSecretCorp internal repo' },
+      },
+    });
+    expect(g6Blocked.status).toBe(400);
+    expect(storedRows).toHaveLength(0);
+
+    // 2. Create draft rev 1 cleanly
+    const created = await dispatch('POST', '/api/cc/studies', {
+      headers: csrfHeaders,
+      body: {
+        study_id: 'sdk-value-study',
+        subject: {
+          example_ids: ['ex-1', 'ex-2'],
+          subject_kind: 'workspace_git_folder',
+          subject_ref: '/Workspace/Users/alice/repo',
+        },
+      },
+    });
+    expect(created.status).toBe(201);
+    expect(storedRows).toHaveLength(1);
+    expect(storedRows[0].revision_num).toBe(1);
+    expect(storedRows[0].status).toBe('draft');
+
+    // Non-approver eval_readers MUST NOT see draft studies (reads study_specs_locked_v1)
+    isApprover = false;
+    currentUser = 'viewer@example.com';
+    const viewerListDraft = await dispatch('GET', '/api/cc/studies');
+    expect(viewerListDraft.status).toBe(200);
+    expect((viewerListDraft.body as { studies: unknown[] }).studies).toHaveLength(0);
+    const viewerGetDraft = await dispatch('GET', '/api/cc/studies/sdk-value-study');
+    expect(viewerGetDraft.status).toBe(404);
+
+    // Switch back to approver
+    isApprover = true;
+    currentUser = 'alice@example.com';
+
+    // 3. Stage 1 Lock (Step 3) refuses incomplete card (missing falsifier)
+    const badCard = makeValidCard();
+    badCard.claims[0].falsifier_rule = '';
+    const badLock = await dispatch('POST', '/api/cc/studies/sdk-value-study/lock-card', {
+      headers: csrfHeaders,
+      body: { value_card: badCard },
+    });
+    expect(badLock.status).toBe(400);
+    expect(storedRows).toHaveLength(1);
+
+    // 4. Stage 1 Lock (Step 3) appends rev 2 with deterministic value_card_digest
+    const validCard = makeValidCard();
+    const lockedCardRes = await dispatch('POST', '/api/cc/studies/sdk-value-study/lock-card', {
+      headers: csrfHeaders,
+      body: { value_card: validCard },
+    });
+    expect(lockedCardRes.status).toBe(200);
+    expect(storedRows).toHaveLength(2);
+    expect(storedRows[1].revision_num).toBe(2);
+    expect(storedRows[1].status).toBe('card_locked');
+    const expectedCardDigest = computeValueCardDigest(validCard);
+    expect(storedRows[1].value_card_digest).toBe(expectedCardDigest);
+    expect(storedRows[1].study_lock_digest).toBeNull();
+
+    // 5. Attempting to mutate value_card after Stage 1 lock is refused with 409
+    const mutatedCard = makeValidCard({ planned_attempts: 9 });
+    const mutateCardAttempt = await dispatch('POST', '/api/cc/studies/sdk-value-study/revisions', {
+      headers: csrfHeaders,
+      body: { current_step: 4, value_card: mutatedCard },
+    });
+    expect(mutateCardAttempt.status).toBe(409);
+
+    // 6. Stage 2 Seal (Step 7) appends rev 3 with study_lock_digest while preserving value_card_digest
+    const metrics = makeValidMetrics();
+    const matrix = makeValidMatrix();
+    const environment = makeValidEnv();
+    const armsPlan = makeValidArms();
+    const lockedStudyRes = await dispatch('POST', '/api/cc/studies/sdk-value-study/lock-study', {
+      headers: csrfHeaders,
+      body: { metrics, claims_matrix: matrix, environment, arms_plan: armsPlan },
+    });
+    expect(lockedStudyRes.status).toBe(200);
+    expect(storedRows).toHaveLength(3);
+    expect(storedRows[2].revision_num).toBe(3);
+    expect(storedRows[2].status).toBe('study_locked');
+    expect(storedRows[2].value_card_digest).toBe(expectedCardDigest);
+    const expectedStudyDigest = computeStudyLockDigest({
+      value_card_digest: expectedCardDigest,
+      metrics,
+      claims_matrix: matrix,
+      environment,
+      arms_plan: armsPlan,
+    });
+    expect(storedRows[2].study_lock_digest).toBe(expectedStudyDigest);
+
+    // 7. Non-approver eval_readers CAN now audit the locked study via study_specs_locked_v1
+    isApprover = false;
+    currentUser = 'viewer@example.com';
+    const viewerListLocked = await dispatch('GET', '/api/cc/studies');
+    expect(viewerListLocked.status).toBe(200);
+    expect((viewerListLocked.body as { studies: unknown[] }).studies).toHaveLength(1);
+
+    // Confirm zero UPDATE/DELETE SQL anywhere in executedSql
+    expect(executedSql.length).toBeGreaterThan(0);
+    for (const stmt of executedSql) {
+      expect(/\b(UPDATE|DELETE|MERGE)\b/i.test(stmt)).toBe(false);
+    }
+  });
+
+  it('enforces CSRF, approver-only writes, G6 fail-closed on denylist read error, and zero UPDATE/DELETE in studies.ts source', async () => {
+    const src = readFileSync(new URL('./studies.ts', import.meta.url), 'utf8');
+    expect(/\b(UPDATE\s+IDENTIFIER|DELETE\s+FROM|MERGE\s+INTO)\b/i.test(src)).toBe(false);
+    expect(src).not.toContain('cap_ops/config');
+
+    const oboRunSql: SqlRunner = (statement) => {
+      if (statement.includes('SELECT current_user()')) return Promise.resolve([['viewer@example.com']]);
+      if (statement.includes('is_account_group_member')) return Promise.resolve([['false']]);
+      return Promise.resolve([]);
+    };
+
+    const asUser: AsUser = async (_req, fn) => fn();
+    const { app, dispatch } = createFakeApp();
+    registerStudyRoutes(app, asUser, BASE_ENV, {
+      oboRunSql,
+      readDenylistObo: () => Promise.reject(new Error('Volume read error')),
+    });
+
+    // Missing CSRF header -> 400
+    const noCsrf = await dispatch('POST', '/api/cc/studies', {
+      headers: { 'content-type': 'application/json' },
+      body: { study_id: 's1', subject: { example_ids: ['ex-1'] } },
+    });
+    expect(noCsrf.status).toBe(400);
+
+    // Non-approver write attempt -> 403
+    const nonApprover = await dispatch('POST', '/api/cc/studies', {
+      headers: { 'content-type': 'application/json', 'x-cap-request': '1' },
+      body: { study_id: 's1', subject: { example_ids: ['ex-1'] } },
+    });
+    expect(nonApprover.status).toBe(403);
+
+    // Approver write when G6 denylist read errors -> fails closed (502, never silently bypasses G6)
+    const approverApp = createFakeApp();
+    registerStudyRoutes(approverApp.app, asUser, BASE_ENV, {
+      oboRunSql: (statement) => {
+        if (statement.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (statement.includes('is_account_group_member')) return Promise.resolve([['true']]);
+        return Promise.resolve([]);
+      },
+      readDenylistObo: () => Promise.reject(new Error('UC Volume unavailable')),
+    });
+    const failedG6Read = await approverApp.dispatch('POST', '/api/cc/studies', {
+      headers: { 'content-type': 'application/json', 'x-cap-request': '1' },
+      body: { study_id: 's2', subject: { example_ids: ['ex-1'] } },
+    });
+    expect(failedG6Read.status).toBe(502);
+  });
+
+  it('fails closed with 503 on missing Phase 0 Volume (never []) and does not swallow study_calibration_v1 errors', async () => {
+    const { createDefaultReadDenylistObo } = await import('./studies');
+    const asUser: AsUser = async (_req, fn) => fn();
+
+    // Missing Phase 0 Volume -> 503 with Phase 0 nextAction (never returns [])
+    const missingVolErr = Object.assign(new Error("Volume 'cat.cap_evals.study_config' does not exist."), {
+      statusCode: 404,
+      errorCode: 'RESOURCE_DOES_NOT_EXIST',
+    });
+    const readDenylistMissingVol = createDefaultReadDenylistObo(asUser, {
+      requestRaw: () => Promise.reject(missingVolErr),
+    });
+    await expect(
+      readDenylistMissingVol({} as Request, '/Volumes/cat/cap_evals/study_config/scrub_denylist.txt')
+    ).rejects.toMatchObject({ status: 503 });
+
+    // Missing optional file inside existing Volume -> returns []
+    const missingFileErr = Object.assign(
+      new Error("File '/Volumes/cat/cap_evals/study_config/scrub_denylist.txt' does not exist."),
+      { statusCode: 404, errorCode: 'FILE_NOT_FOUND' }
+    );
+    const readDenylistMissingFile = createDefaultReadDenylistObo(asUser, {
+      requestRaw: () => Promise.reject(missingFileErr),
+    });
+    await expect(
+      readDenylistMissingFile({} as Request, '/Volumes/cat/cap_evals/study_config/scrub_denylist.txt')
+    ).resolves.toEqual([]);
+
+    // GET /api/cc/studies/:id MUST NOT swallow study_calibration_v1 PERMISSION_DENIED errors
+    const fakeApp = createFakeApp();
+    registerStudyRoutes(fakeApp.app, asUser, BASE_ENV, {
+      oboRunSql: (statement, params) => {
+        if (statement.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (statement.includes('is_account_group_member')) return Promise.resolve([['true']]);
+        if (params?.table?.includes('study_calibration_v1')) {
+          return Promise.reject(
+            Object.assign(new Error('PERMISSION_DENIED on study_calibration_v1'), {
+              statusCode: 403,
+              errorCode: 'PERMISSION_DENIED',
+            })
+          );
+        }
+        return Promise.resolve([
+          [
+            'cal-err-study',
+            '1',
+            'draft',
+            '1',
+            'alice@example.com',
+            '',
+            JSON.stringify({ example_ids: ['ex-1'] }),
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '2026-12-12T10:00:00.000Z',
+          ],
+        ]);
+      },
+      readDenylistObo: () => Promise.resolve([]),
+    });
+    const detailRes = await fakeApp.dispatch('GET', '/api/cc/studies/cal-err-study');
+    expect(detailRes.status).toBe(403);
+  });
+
+  it('P3-4: validates BYO Studio Steps 1/2/6/7, blocks unpinned SDKs/shells/inline secrets/allow_apt_venv, stages study_config strictly OBO (403 for non-approver, zero SP fallback), and seals canonical 4-arm study_lock_digest', async () => {
+    const validSha = 'a'.repeat(64);
+    const validLock = `custom-agent-sdk==1.2.3 --hash=sha256:${validSha}\n`;
+    const driverContent = 'import json\nprint(json.dumps({"ok": True}))\n';
+    const subagentMd = '# Reviewer subagent\nCheck invariants.\n';
+    const dropinJson = JSON.stringify({ permissions: { allow: ['Read'] } });
+    const instrMd = '# Project coding standards\nRun tests before finishing.\n';
+
+    const store = new Map<string, Array<Record<string, string>>>();
+    const putCalls: Array<{ volumePath: string; bytes: number; principalKind?: string }> = [];
+    const sqlLog: string[] = [];
+
+    const makeSql =
+      (isApprover: boolean): SqlRunner =>
+      (statement, params = {}) => {
+        sqlLog.push(statement);
+        if (/SELECT\s+current_user\(\)/i.test(statement)) {
+          return Promise.resolve([[isApprover ? 'approver@example.com' : 'viewer@example.com']]);
+        }
+        if (/is_account_group_member/i.test(statement)) {
+          return Promise.resolve([[isApprover ? 'true' : 'false']]);
+        }
+        if (/INSERT\s+INTO/i.test(statement)) {
+          const sid = params.study_id;
+          const list = store.get(sid) ?? [];
+          list.push({ ...params });
+          store.set(sid, list);
+          return Promise.resolve([]);
+        }
+        if (/SELECT/i.test(statement) && params.study_id) {
+          const list = store.get(params.study_id) ?? [];
+          if (list.length === 0) return Promise.resolve([]);
+          const top = list[list.length - 1];
+          return Promise.resolve([
+            [
+              String(top.study_id ?? ''),
+              String(top.revision_num ?? '1'),
+              String(top.status ?? 'draft'),
+              String(top.current_step ?? '1'),
+              String(top.owner_user ?? ''),
+              String(top.assistant_session_id ?? ''),
+              String(top.subject_json ?? '{}'),
+              String(top.purpose_brief_json ?? ''),
+              String(top.value_card_json ?? ''),
+              String(top.value_card_digest ?? ''),
+              String(top.card_locked_at ?? ''),
+              String(top.card_locked_by ?? ''),
+              String(top.metrics_json ?? ''),
+              String(top.claims_matrix_json ?? ''),
+              String(top.environment_json ?? ''),
+              String(top.arms_plan_json ?? ''),
+              String(top.study_lock_digest ?? ''),
+              String(top.study_locked_at ?? ''),
+              String(top.study_locked_by ?? ''),
+              String(top.created_at ?? ''),
+            ],
+          ]);
+        }
+        return Promise.resolve([]);
+      };
+
+    // 1. Non-approver trying to stage into study_config MUST receive HTTP 403 with zero putVolumeFile calls (zero SP fallback).
+    const nonApproverApp = createFakeApp();
+    registerStudyRoutes(nonApproverApp.app, (_req, fn) => fn(), BASE_ENV, {
+      oboRunSql: makeSql(false),
+      readDenylistObo: () => Promise.resolve(['SecretCustomer']),
+      getAuthenticate: () => () => undefined,
+      putVolumeFile: (opts) => {
+        putCalls.push({ volumePath: opts.volumePath, bytes: opts.body.byteLength, principalKind: opts.principalKind });
+        return Promise.resolve();
+      },
+    });
+    const deniedStage = await nonApproverApp.dispatch('POST', '/api/cc/studies/byo-study-1/byo-config-stage', {
+      headers: { 'x-cap-request': '1', 'content-type': 'application/json' },
+      body: { bundle_slug: 'factory-v1', files: [{ relPath: 'config/driver.py', content: driverContent }] },
+    });
+    expect(deniedStage.status).toBe(403);
+    expect(putCalls).toHaveLength(0);
+
+    // 2. Approver full journey + refusals
+    const app = createFakeApp();
+    registerStudyRoutes(app.app, (_req, fn) => fn(), BASE_ENV, {
+      oboRunSql: makeSql(true),
+      readDenylistObo: () => Promise.resolve(['SecretCustomer']),
+      getAuthenticate: () => () => undefined,
+      putVolumeFile: (opts) => {
+        putCalls.push({ volumePath: opts.volumePath, bytes: opts.body.byteLength, principalKind: opts.principalKind });
+        return Promise.resolve();
+      },
+      nowIso: () => '2026-12-12T22:55:00.000Z',
+    });
+
+    const csrfHeaders = { 'x-cap-request': '1', 'content-type': 'application/json' };
+
+    // Step 1 blocks unpinned SDK (range >=), shell command (/bin/bash), and inline secret env var
+    const badSdkRes = await app.dispatch('POST', '/api/cc/studies', {
+      headers: csrfHeaders,
+      body: {
+        study_id: 'byo-study-1',
+        subject: {
+          example_ids: ['ex-byo-1'],
+          subject_kind: 'byo_agent_runtime',
+          subject_ref: 'custom-factory',
+          byo_runtime: {
+            runtime_kind: 'python_sdk',
+            sdk_package: 'custom-agent-sdk>=1.0.0',
+            sdk_wheel_sha256: validSha,
+            agent_dir_ref: '/Volumes/test_cat/cap_evals/study_config/byo/byo-study-1/factory-v1/config',
+            driver_argv_json: '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]',
+          },
+        },
+      },
+    });
+    expect(badSdkRes.status).toBe(400);
+    expect(String((badSdkRes.body as { error: string }).error)).toContain('exact');
+
+    const badShellRes = await app.dispatch('POST', '/api/cc/studies', {
+      headers: csrfHeaders,
+      body: {
+        study_id: 'byo-study-1',
+        subject: {
+          example_ids: ['ex-byo-1'],
+          subject_kind: 'byo_agent_runtime',
+          subject_ref: 'custom-factory',
+          byo_runtime: {
+            runtime_kind: 'python_sdk',
+            sdk_package: 'custom-agent-sdk==1.2.3',
+            sdk_wheel_sha256: validSha,
+            agent_dir_ref: '/Volumes/test_cat/cap_evals/study_config/byo/byo-study-1/factory-v1/config',
+            driver_argv_json: '["/bin/bash","-c","python driver.py"]',
+          },
+        },
+      },
+    });
+    expect(badShellRes.status).toBe(400);
+    expect(String((badShellRes.body as { error: string }).error)).toContain('/opt/');
+
+    const badEnvSecretRes = await app.dispatch('POST', '/api/cc/studies', {
+      headers: csrfHeaders,
+      body: {
+        study_id: 'byo-study-1',
+        subject: {
+          example_ids: ['ex-byo-1'],
+          subject_kind: 'byo_agent_runtime',
+          subject_ref: 'custom-factory',
+          byo_runtime: {
+            runtime_kind: 'python_sdk',
+            sdk_package: 'custom-agent-sdk==1.2.3',
+            sdk_wheel_sha256: validSha,
+            agent_dir_ref: '/Volumes/test_cat/cap_evals/study_config/byo/byo-study-1/factory-v1/config',
+            driver_argv_json: '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]',
+            env_allowlist: ['MY_API_TOKEN=never-allowed'],
+          },
+        },
+      },
+    });
+    expect(badEnvSecretRes.status).toBe(400);
+    expect(String((badEnvSecretRes.body as { error: string }).error)).toContain('MY_API_TOKEN');
+
+    // Condition 3: full-file secret & denylist scan reports 1-based line number and NEVER echoes the secret/denylist match
+    const syntheticApiMarker = ['sk-', 'SyntheticValue987654321'].join('');
+    const secretFileRes = await app.dispatch('POST', '/api/cc/studies/byo-study-1/byo-config-stage', {
+      headers: csrfHeaders,
+      body: {
+        bundle_slug: 'factory-v1',
+        files: [{ relPath: 'config/driver.py', content: `line1\nline2\nline3\nkey = "${syntheticApiMarker}"\n` }],
+      },
+    });
+    expect(secretFileRes.status).toBe(400);
+    const secretErr = String((secretFileRes.body as { error: string }).error);
+    expect(secretErr).toContain('line 4');
+    expect(secretErr).not.toContain(syntheticApiMarker);
+
+    const denyFileRes = await app.dispatch('POST', '/api/cc/studies/byo-study-1/byo-config-stage', {
+      headers: csrfHeaders,
+      body: {
+        bundle_slug: 'factory-v1',
+        files: [{ relPath: 'config/driver.py', content: 'ok1\nok2\n# built for SecretCustomer\n' }],
+      },
+    });
+    expect(denyFileRes.status).toBe(400);
+    const denyErr = String((denyFileRes.body as { error: string }).error);
+    expect(denyErr).toContain('line 3');
+    expect(denyErr).not.toContain('SecretCustomer');
+
+    // Reserved 56-trial-attribution.json & unpinned requirements.lock refused before staging
+    const reservedDropinRes = await app.dispatch('POST', '/api/cc/studies/byo-study-1/byo-config-stage', {
+      headers: csrfHeaders,
+      body: {
+        bundle_slug: 'factory-v1',
+        files: [{ relPath: 'dropins/56-trial-attribution.json', content: '{}' }],
+      },
+    });
+    expect(reservedDropinRes.status).toBe(400);
+    expect(String((reservedDropinRes.body as { error: string }).error)).toContain('56-trial-attribution.json');
+
+    // Over-length combined slug (<study_id>-<bundle_slug> > 64 chars) refused before staging
+    const tooLongSlugRes = await app.dispatch('POST', `/api/cc/studies/${'a'.repeat(40)}/byo-config-stage`, {
+      headers: csrfHeaders,
+      body: {
+        bundle_slug: 'b'.repeat(30),
+        files: [{ relPath: 'config/driver.py', content: driverContent }],
+      },
+    });
+    expect(tooLongSlugRes.status).toBe(400);
+    expect(String((tooLongSlugRes.body as { error: string }).error)).toContain('Combined study_config slug');
+
+    const unpinnedLockStageRes = await app.dispatch('POST', '/api/cc/studies/byo-study-1/byo-config-stage', {
+      headers: csrfHeaders,
+      body: {
+        bundle_slug: 'factory-v1',
+        files: [{ relPath: 'requirements.lock', content: 'custom-agent-sdk==1.2.3\n' }],
+      },
+    });
+    expect(unpinnedLockStageRes.status).toBe(400);
+    expect(String((unpinnedLockStageRes.body as { error: string }).error)).toContain('--hash=sha256:');
+    expect(putCalls).toHaveLength(0);
+
+    // Valid OBO staging into P3-3 flat 1-slug layout (combinedSlug = byo-study-1-factory-v1)
+    const stageOk = await app.dispatch('POST', '/api/cc/studies/byo-study-1/byo-config-stage', {
+      headers: csrfHeaders,
+      body: {
+        bundle_slug: 'factory-v1',
+        files: [
+          { relPath: 'config/driver.py', content: driverContent },
+          { relPath: 'requirements.lock', content: validLock },
+          { relPath: 'dropins/57-tools.json', content: dropinJson },
+          { relPath: 'subagents/reviewer.md', content: subagentMd },
+          { relPath: 'instructions/CLAUDE.md', content: instrMd },
+        ],
+      },
+    });
+    expect(stageOk.status).toBe(200);
+    const staged = (stageOk.body as { staged: Record<string, unknown> }).staged;
+    expect(staged.combined_slug).toBe('byo-study-1-factory-v1');
+    expect(staged.command_config_dir).toBe(
+      '/Volumes/test_cat/cap_evals/study_config/byo/byo-study-1-factory-v1/config'
+    );
+    expect(staged.command_setup_requirements).toBe(
+      '/Volumes/test_cat/cap_evals/study_config/byo/byo-study-1-factory-v1/requirements.lock'
+    );
+    expect(staged.claude_dropins_dir).toBe(
+      '/Volumes/test_cat/cap_evals/study_config/byo/byo-study-1-factory-v1/dropins'
+    );
+    expect(staged.subagents_dir).toBe('/Volumes/test_cat/cap_evals/study_config/subagents/byo-study-1-factory-v1');
+    expect(staged.instructions_file).toBe(
+      '/Volumes/test_cat/cap_evals/study_config/instructions/byo-study-1-factory-v1/CLAUDE.md'
+    );
+    expect(putCalls).toHaveLength(5);
+    expect(putCalls.every((c) => c.principalKind === 'user')).toBe(true);
+    const stagedFiles = staged.files as Array<{ relPath: string; sha256: string }>;
+    const driverRec = stagedFiles.find((f) => f.relPath === 'config/driver.py');
+    expect(driverRec?.sha256).toBe(createHash('sha256').update(driverContent, 'utf8').digest('hex'));
+
+    // Create valid BYO study (Step 1), save Step 2 brief, lock Step 3 card, save Step 6 pin, seal Step 7 canonical 4 arms
+    const createOk = await app.dispatch('POST', '/api/cc/studies', {
+      headers: csrfHeaders,
+      body: {
+        study_id: 'byo-study-1',
+        subject: {
+          example_ids: ['ex-byo-1'],
+          subject_kind: 'byo_agent_runtime',
+          subject_ref: 'custom-factory',
+          byo_runtime: {
+            runtime_kind: 'python_sdk',
+            sdk_package: 'custom-agent-sdk==1.2.3',
+            sdk_wheel_sha256: validSha,
+            agent_dir_ref: String(staged.command_config_dir),
+            driver_argv_json: '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]',
+            env_allowlist: ['CAP_ARM_LABEL=byo-factory'],
+          },
+        },
+      },
+    });
+    expect(createOk.status).toBe(201);
+
+    const step2Ok = await app.dispatch('POST', '/api/cc/studies/byo-study-1/revisions', {
+      headers: csrfHeaders,
+      body: {
+        current_step: 2,
+        purpose_brief: {
+          summary: 'Evaluate customer BYO runtime against Claude Code native subagents and base harness.',
+          citations: [{ source: 'benchmark_examples', ref: 'ex-byo-1' }],
+          pillars: [{ id: 'P1', title: 'Task completion', description: 'Deterministic verifier pass rate.' }],
+          out_of_scope: ['Live network access'],
+          byo_execution_brief: {
+            invocation_summary: 'Direct execve driver authenticating via SANDBOX_TOKEN_COMMAND.',
+            gateway_auth_mode: 'sandbox_token_command',
+            trajectory_source: '/logs/agent/events.jsonl',
+            usage_source: '/logs/agent/usage.json',
+            governed_config_volume_root: '/Volumes/test_cat/cap_evals/study_config/byo/byo-study-1/factory-v1',
+          },
+        },
+      },
+    });
+    expect(step2Ok.status).toBe(200);
+
+    const lockCardRes = await app.dispatch('POST', '/api/cc/studies/byo-study-1/lock-card', {
+      headers: csrfHeaders,
+      body: {
+        value_card: {
+          claims: [
+            {
+              claim_id: 'C1',
+              claim_text: 'Customer BYO factory improves deterministic task pass rate over bare harness.',
+              estimand: 'fixed_suite',
+              pre_registered_claim: 'better',
+              ground_truth_source: 'independent_test_suite',
+              ground_truth_ref: 'Hidden pytest suite v1',
+              falsifier_rule: 'ci_low <= 0 vs current',
+              sequence_order: 1,
+            },
+          ],
+          non_productivity_caveat: 'Measures task pass rate and settled gateway cost only.',
+          planned_attempts: 5,
+        },
+      },
+    });
+    expect(lockCardRes.status).toBe(200);
+
+    const canonicalArms = buildCanonicalByoStudyArmsPlan({
+      attempts: 5,
+      n_concurrent: 2,
+      instructions_file: String(staged.instructions_file),
+      subagents_dir: String(staged.subagents_dir),
+      command_argv_json: '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]',
+      command_config_dir: String(staged.command_config_dir),
+      command_setup_requirements: String(staged.command_setup_requirements),
+      claude_dropins_dir: String(staged.claude_dropins_dir),
+      command_env_allowlist: ['CAP_ARM_LABEL=byo-factory'],
+    });
+    expect(canonicalArms.arms.map((a) => a.name)).toEqual(['u-knowledge', 'generic-factory', 'byo-factory']);
+
+    const sealRes = await app.dispatch('POST', '/api/cc/studies/byo-study-1/lock-study', {
+      headers: csrfHeaders,
+      body: {
+        metrics: [
+          {
+            schema_version: 1,
+            template_id: 'pytest_gate',
+            name: 'pytest_pass_rate',
+            description: 'Independent pytest pass rate',
+            kind: 'gating',
+            direction: 'higher_is_better',
+            range: [0, 1],
+            unit: null,
+            gating_threshold: 1,
+            source: 'collector',
+            provenance: 'parent-process',
+            command: { argv: ['pytest', '-q', '/tests/test_outputs.py'], cwd: '/app', timeout_sec: 120 },
+            parse: { mode: 'exit_code_binary', on_parse_error: 'fail_closed' },
+          },
+        ],
+        claims_matrix: {
+          suite_name: 'envs/prod/suites/byo-study-1.yaml',
+          rows: [
+            {
+              claim_id: 'C1',
+              task_slug: 'task-byo-1',
+              origin: 'from_pr',
+              work_type: 'bug-fix',
+              claims_covered: ['C1'],
+              prompt_goal: 'Fix the failing module tests.',
+              gating_reward_rule: 'pytest_pass_rate >= 1.0',
+              report_only_metrics: [],
+            },
+          ],
+        },
+        environment: {
+          mode: 'default_ubuntu',
+          allowed_cli_executables: [],
+          byo_runtime_pin: {
+            strategy: 'hash_pinned_requirements',
+            setup_requirements_path: String(staged.command_setup_requirements),
+            setup_requirements_lock: validLock,
+            config_dir: String(staged.command_config_dir),
+            claude_dropins_dir: String(staged.claude_dropins_dir),
+            subagents_dir: String(staged.subagents_dir),
+            instructions_file: String(staged.instructions_file),
+          },
+        },
+        arms_plan: canonicalArms,
+      },
+    });
+    expect(sealRes.status).toBe(200);
+    const sealedStudy = (sealRes.body as { study: { status: string; study_lock_digest: string } }).study;
+    expect(sealedStudy.status).toBe('study_locked');
+    expect(sealedStudy.study_lock_digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(sqlLog.some((s) => /\b(?:UPDATE|DELETE)\b/i.test(s))).toBe(false);
+  });
+
+  it('P3-4 Condition 2 parity: validateByoRequirementsLock mirrors live cap_harbor.command_agent.validate_requirements_lock via CAP_HARBOR_PYTHON', () => {
+    const sha = 'b'.repeat(64);
+    const samples = [
+      { name: 'valid_single', text: `custom-sdk==1.2.3 --hash=sha256:${sha}\n` },
+      { name: 'valid_multiline', text: `# pinned\ncustom-sdk==1.2.3 \\\n  --hash=sha256:${sha}\n` },
+      { name: 'empty', text: '   \n# only comments\n' },
+      { name: 'missing_hash', text: 'custom-sdk==1.2.3\n' },
+      { name: 'editable', text: `-e ./local --hash=sha256:${sha}\n` },
+      {
+        name: 'extra_index',
+        text: `--extra-index-url https://pypi.example.com/simple\ncustom-sdk==1.2.3 --hash=sha256:${sha}\n`,
+      },
+      { name: 'vcs_git', text: `git+https://example.com/repo.git --hash=sha256:${sha}\n` },
+      { name: 'pip_option', text: `-r other.txt\ncustom-sdk==1.2.3 --hash=sha256:${sha}\n` },
+    ];
+
+    const pyScript = [
+      'import json, sys',
+      `sys.path.insert(0, ${JSON.stringify(path.join(STUDIES_REPO_ROOT, 'evals/harbor'))})`,
+      'from cap_harbor import command_agent',
+      'samples = json.loads(sys.stdin.read())',
+      'out = {}',
+      'for s in samples:',
+      '    try:',
+      '        command_agent.validate_requirements_lock(s["text"])',
+      '        out[s["name"]] = True',
+      '    except ValueError:',
+      '        out[s["name"]] = False',
+      'print(json.dumps(out))',
+    ].join('\n');
+
+    const override = process.env.CAP_HARBOR_PYTHON?.trim();
+    const venvPy = path.join(os.homedir(), '.cap-dev', '.venv-evals-v026', 'bin', 'python');
+    const candidates = override ? [override] : [...(fs.existsSync(venvPy) ? [venvPy] : []), 'python3'];
+    let rawOut: string | null = null;
+    const errors: string[] = [];
+    for (const bin of candidates) {
+      try {
+        rawOut = execFileSync(bin, ['-I', '-c', pyScript], {
+          input: JSON.stringify(samples),
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        break;
+      } catch (err) {
+        errors.push(`${JSON.stringify(bin)}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (rawOut === null) {
+      throw new Error(
+        `cap_harbor.command_agent.validate_requirements_lock is required for P3-4 lockfile parity (tried ${candidates.map((c) => JSON.stringify(c)).join(', ')}; set CAP_HARBOR_PYTHON): ${errors.join(' | ')}`
+      );
+    }
+
+    const pyChecks = JSON.parse(rawOut) as Record<string, boolean>;
+    for (const sample of samples) {
+      const tsOk = validateByoRequirementsLock(sample.text).length === 0;
+      expect(tsOk, `lockfile parity mismatch on ${sample.name}`).toBe(pyChecks[sample.name]);
+    }
+
+    // TS additionally blocks range specifiers (>=) and short non-64-hex hashes
+    expect(validateByoRequirementsLock(`custom-sdk>=1.2.3 --hash=sha256:${sha}\n`).length).toBeGreaterThan(0);
+    expect(validateByoRequirementsLock('custom-sdk==1.2.3 --hash=sha256:abcd\n').length).toBeGreaterThan(0);
+  }, 20_000);
+
+  it('P3-4 MUST-FIX round-trip: all 5 staged study_config paths pass P3-3 broker validators + projectStudyArmsPlanToBrokerArms strips kind + live Python arms.parse accepts all 4 arms via CAP_HARBOR_PYTHON', () => {
+    const sha = 'f'.repeat(64);
+    const prepared = validateAndPrepareByoStudyConfigStage({
+      catalog: 'test_cat',
+      studyId: 'byo-rt',
+      bundleSlug: 'v1',
+      files: [
+        { relPath: 'config/driver.py', content: 'print("driver")\n' },
+        { relPath: 'requirements.lock', content: `custom-agent-sdk==1.2.3 --hash=sha256:${sha}\n` },
+        { relPath: 'dropins/57-tools.json', content: JSON.stringify({ permissions: { allow: ['Read'] } }) },
+        { relPath: 'subagents/reviewer.md', content: '# Reviewer\nCheck tests.\n' },
+        { relPath: 'instructions/CLAUDE.md', content: '# Standards\nRun pytest.\n' },
+      ],
+    });
+    const preview = prepared.resultPreview;
+    expect(preview.combined_slug).toBe('byo-rt-v1');
+    expect(preview.command_config_dir).toBe('/Volumes/test_cat/cap_evals/study_config/byo/byo-rt-v1/config');
+    expect(preview.command_setup_requirements).toBe(
+      '/Volumes/test_cat/cap_evals/study_config/byo/byo-rt-v1/requirements.lock'
+    );
+    expect(preview.claude_dropins_dir).toBe('/Volumes/test_cat/cap_evals/study_config/byo/byo-rt-v1/dropins');
+    expect(preview.subagents_dir).toBe('/Volumes/test_cat/cap_evals/study_config/subagents/byo-rt-v1');
+    expect(preview.instructions_file).toBe('/Volumes/test_cat/cap_evals/study_config/instructions/byo-rt-v1/CLAUDE.md');
+
+    // 1. Every staged path MUST pass P3-3 broker.ts parseGovernedOverlayPath & validateSubagentsDirPath verbatim.
+    expect(
+      parseGovernedOverlayPath(preview.command_config_dir!, 'test_cat', 'prod', 'command_config_dir')
+    ).not.toBeNull();
+    expect(
+      parseGovernedOverlayPath(preview.command_setup_requirements!, 'test_cat', 'prod', 'command_setup_requirements')
+    ).not.toBeNull();
+    expect(
+      parseGovernedOverlayPath(preview.claude_dropins_dir!, 'test_cat', 'prod', 'claude_dropins_dir')
+    ).not.toBeNull();
+    expect(
+      parseGovernedOverlayPath(preview.instructions_file!, 'test_cat', 'prod', 'instructions_file')
+    ).not.toBeNull();
+    expect(validateSubagentsDirPath(preview.subagents_dir!, 'test_cat', 'prod', 'subagents_dir')).toBe(
+      preview.subagents_dir
+    );
+
+    // 2. Canonical 4-arm plan projected through projectStudyArmsPlanToBrokerArms strips `kind` before broker.
+    const argvJson = '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]';
+    const canonicalPlan = buildCanonicalByoStudyArmsPlan({
+      attempts: 5,
+      n_concurrent: 2,
+      instructions_file: preview.instructions_file!,
+      subagents_dir: preview.subagents_dir!,
+      command_argv_json: argvJson,
+      command_config_dir: preview.command_config_dir!,
+      command_setup_requirements: preview.command_setup_requirements!,
+      claude_dropins_dir: preview.claude_dropins_dir!,
+      command_env_allowlist: ['CAP_ARM_LABEL=byo-rt'],
+    });
+    expect(canonicalPlan.arms.some((a) => 'kind' in a)).toBe(true);
+    const brokerArms = projectStudyArmsPlanToBrokerArms(canonicalPlan);
+    expect(brokerArms).toHaveLength(3);
+    for (const arm of brokerArms) {
+      expect('kind' in arm).toBe(false);
+    }
+
+    // 3. validatePrepareRequest accepts all 5 paths + projected arms without error.
+    const validated = validatePrepareRequest(
+      {
+        action_name: 'launch_eval_run',
+        params: {
+          job_key: 'cap_harbor_regression',
+          suite: 'suites/smoke.yaml',
+          attempts: 5,
+          n_concurrent: 2,
+          arms: brokerArms,
+          reason: 'P3-4 round-trip parity verification',
+        },
+      },
+      'test_cat',
+      'prod'
+    );
+    const jobParams = buildJobParameters(validated.params);
+
+    // 4. Live Python cap_harbor.arms.parse (cd9d6e0e) accepts all 4 interleaved arms with exact 5 paths.
+    const pyScript = [
+      'import json, sys',
+      `sys.path.insert(0, ${JSON.stringify(path.join(STUDIES_REPO_ROOT, 'evals/harbor'))})`,
+      'import harbor_job',
+      'from cap_harbor import arms',
+      'payload = json.loads(sys.stdin.read())',
+      'parsed = arms.parse(',
+      '    payload["arms"],',
+      '    run_id="job-p3-4-rt",',
+      '    model="anthropic/test_cat.cap_gateway.coding_default",',
+      '    skills=[],',
+      '    mcp_servers=[],',
+      '    variant="",',
+      '    n_concurrent=2,',
+      '    variant_pattern=harbor_job.VARIANT,',
+      '    agent="claude-code",',
+      ')',
+      'print(json.dumps([{',
+      '    "name": a.name,',
+      '    "agent": a.agent,',
+      '    "subagents_dir": a.subagents_dir,',
+      '    "instructions_file": a.instructions_file,',
+      '    "claude_dropins_dir": a.claude_dropins_dir,',
+      '    "command_argv_json": a.command_argv_json,',
+      '    "command_setup_requirements": a.command_setup_requirements,',
+      '    "command_config_dir": a.command_config_dir,',
+      '    "command_env_allowlist": list(a.command_env_allowlist),',
+      '} for a in parsed]))',
+    ].join('\n');
+
+    const override = process.env.CAP_HARBOR_PYTHON?.trim();
+    const venvPy = path.join(os.homedir(), '.cap-dev', '.venv-evals-v026', 'bin', 'python');
+    const candidates = override ? [override] : [...(fs.existsSync(venvPy) ? [venvPy] : []), 'python3'];
+    let rawOut: string | null = null;
+    const errors: string[] = [];
+    for (const bin of candidates) {
+      try {
+        rawOut = execFileSync(bin, ['-I', '-c', pyScript], {
+          input: JSON.stringify({ arms: jobParams.arms }),
+          encoding: 'utf8',
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        break;
+      } catch (err) {
+        errors.push(`${JSON.stringify(bin)}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (rawOut === null) {
+      throw new Error(
+        `cap_harbor.arms.parse is required for P3-4 round-trip parity (tried ${candidates.map((c) => JSON.stringify(c)).join(', ')}; set CAP_HARBOR_PYTHON): ${errors.join(' | ')}`
+      );
+    }
+    const parsedArms = JSON.parse(rawOut) as Array<Record<string, unknown>>;
+    expect(parsedArms).toEqual([
+      {
+        name: 'current',
+        agent: 'claude-code',
+        subagents_dir: '',
+        instructions_file: '',
+        claude_dropins_dir: '',
+        command_argv_json: '',
+        command_setup_requirements: '',
+        command_config_dir: '',
+        command_env_allowlist: [],
+      },
+      {
+        name: 'u-knowledge',
+        agent: 'claude-code',
+        subagents_dir: '',
+        instructions_file: preview.instructions_file,
+        claude_dropins_dir: '',
+        command_argv_json: '',
+        command_setup_requirements: '',
+        command_config_dir: '',
+        command_env_allowlist: [],
+      },
+      {
+        name: 'generic-factory',
+        agent: 'claude-code',
+        subagents_dir: preview.subagents_dir,
+        instructions_file: preview.instructions_file,
+        claude_dropins_dir: '',
+        command_argv_json: '',
+        command_setup_requirements: '',
+        command_config_dir: '',
+        command_env_allowlist: [],
+      },
+      {
+        name: 'byo-factory',
+        agent: 'command',
+        subagents_dir: '',
+        instructions_file: '',
+        claude_dropins_dir: preview.claude_dropins_dir,
+        command_argv_json: argvJson,
+        command_setup_requirements: preview.command_setup_requirements,
+        command_config_dir: preview.command_config_dir,
+        command_env_allowlist: ['CAP_ARM_LABEL=byo-rt'],
+      },
+    ]);
+  }, 20_000);
+});

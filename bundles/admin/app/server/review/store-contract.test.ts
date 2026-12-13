@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { OboSqlReviewStore, type ReviewSqlRunner } from './adapter';
+import {
+  OboSqlReviewStore,
+  faithfulnessMetaFilePath,
+  type ReviewItemMetaFileReader,
+  type ReviewSqlRunner,
+} from './adapter';
 import { InMemoryReviewStore } from './in-memory-store';
 import {
   isItemEligibleForViewer,
@@ -204,16 +209,22 @@ function createOboSqlHarness(): ContractHarness {
     return Promise.reject(new Error(`Unexpected SQL statement in contract test: ${statement}`));
   };
 
-  const spRunSql: ReviewSqlRunner = (statement, params = {}) => {
-    if (statement.includes('FROM prod_cat.cap_evals.faithfulness_item_meta')) {
-      const requested = new Set(Object.values(params));
-      return Promise.resolve(
-        sampleItems()
-          .filter((item) => requested.has(item.itemId))
-          .map((item) => [item.itemId, item.cell ?? 'cand_pass', JSON.stringify(['coding_opus']), item.queuedAt])
-      );
+  const spReadMetaFile: ReviewItemMetaFileReader = (apiPath) => {
+    for (const item of sampleItems()) {
+      if (apiPath === faithfulnessMetaFilePath('prod_cat', item.itemId)) {
+        return Promise.resolve({
+          kind: 'ok',
+          text: JSON.stringify({
+            schema_version: 1,
+            sample_key: item.itemId,
+            cell: item.cell ?? 'cand_pass',
+            scrub_terms: ['coding_opus'],
+            created_at: item.queuedAt,
+          }),
+        });
+      }
     }
-    return Promise.reject(new Error(`Unexpected SP SQL statement in contract test: ${statement}`));
+    return Promise.resolve({ kind: 'not_found' });
   };
 
   const store = new OboSqlReviewStore({
@@ -222,7 +233,7 @@ function createOboSqlHarness(): ContractHarness {
     reviewersGroup: 'cap-reviewers-123456-kit',
     adminContact: 'admin@example.invalid',
     runSql,
-    spRunSql,
+    spReadMetaFile,
     now: () => FIXED_NOW,
   });
 
@@ -496,9 +507,9 @@ describe('OboSqlReviewStore dedicated cap-reviewers group enforcement', () => {
         }
         throw new Error(`Should not query ${stmt} for non-member`);
       },
-      spRunSql: () => {
+      spReadMetaFile: () => {
         spCalls += 1;
-        return Promise.resolve([]);
+        return Promise.resolve({ kind: 'not_found' });
       },
       now: () => FIXED_NOW,
     });
@@ -559,7 +570,7 @@ describe('OboSqlReviewStore dedicated cap-reviewers group enforcement', () => {
         }
         throw new Error(`Unexpected SQL: ${stmt}`);
       },
-      spRunSql: () => Promise.resolve([]),
+      spReadMetaFile: () => Promise.resolve({ kind: 'not_found' }),
       now: () => FIXED_NOW,
     });
 
@@ -602,7 +613,7 @@ describe('OboSqlReviewStore dedicated cap-reviewers group enforcement', () => {
         (err as Error & { errorCode?: string }).errorCode = 'RESOURCE_DOES_NOT_EXIST';
         return Promise.reject(err);
       },
-      spRunSql: () => Promise.resolve([]),
+      spReadMetaFile: () => Promise.resolve({ kind: 'not_found' }),
       now: () => FIXED_NOW,
     });
 

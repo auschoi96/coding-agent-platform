@@ -144,6 +144,61 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
               {card.arms.length === 0 ? 'current' : `current + ${card.arms.map((a) => a.name).join(', ')}`}
             </code>
           </div>
+          {(card.subagents_dir || card.arms.some((a) => Boolean(a.subagents_dir))) && (
+            <div className="col-span-2 break-all" data-testid="confirm-card-subagents">
+              <span className="text-muted-foreground">Subagents directory:</span>{' '}
+              <code className="text-xs">
+                {[
+                  ...(card.subagents_dir ? [`current=${card.subagents_dir}`] : []),
+                  ...card.arms.filter((a) => Boolean(a.subagents_dir)).map((a) => `${a.name}=${a.subagents_dir}`),
+                ].join(' · ')}
+              </code>
+            </div>
+          )}
+          {card.arms.some((a) => Boolean(a.instructions_file)) && (
+            <div className="col-span-2 break-all" data-testid="confirm-card-instructions">
+              <span className="text-muted-foreground">Lead instructions (CLAUDE.md):</span>{' '}
+              <code className="text-xs">
+                {card.arms
+                  .filter((a) => Boolean(a.instructions_file))
+                  .map((a) => `${a.name}=${a.instructions_file}`)
+                  .join(' · ')}
+              </code>
+            </div>
+          )}
+          {card.arms.some((a) => Boolean(a.claude_dropins_dir)) && (
+            <div className="col-span-2 break-all" data-testid="confirm-card-dropins">
+              <span className="text-muted-foreground">Claude drop-ins (5[6-9]-*.json):</span>{' '}
+              <code className="text-xs">
+                {card.arms
+                  .filter((a) => Boolean(a.claude_dropins_dir))
+                  .map((a) => `${a.name}=${a.claude_dropins_dir}`)
+                  .join(' · ')}
+              </code>
+            </div>
+          )}
+          {card.arms.some((a) => a.agent === 'command') && (
+            <div className="col-span-2 break-all space-y-0.5" data-testid="confirm-card-byo-arms">
+              <div className="text-muted-foreground">BYO command arm(s):</div>
+              {card.arms
+                .filter((a) => a.agent === 'command')
+                .map((a) => {
+                  const envKeys = (a.command_env_allowlist ?? []).map((kv) => kv.split('=')[0]).filter(Boolean);
+                  const details = [
+                    `argv=${a.command_argv_json ?? ''}`,
+                    ...(a.command_config_dir ? [`config=${a.command_config_dir}`] : []),
+                    ...(a.command_setup_requirements ? [`reqs=${a.command_setup_requirements}`] : []),
+                    ...(a.command_pip_find_links ? [`wheelhouse=${a.command_pip_find_links}`] : []),
+                    ...(envKeys.length > 0 ? [`env_keys=${envKeys.join(',')}`] : []),
+                  ];
+                  return (
+                    <div key={a.name} className="font-mono text-xs">
+                      <strong>{a.name}</strong> (<code>command</code>): {details.join(' · ')}
+                    </div>
+                  );
+                })}
+            </div>
+          )}
           <div>
             <span className="text-muted-foreground">Attempts:</span> {card.attempts}
           </div>

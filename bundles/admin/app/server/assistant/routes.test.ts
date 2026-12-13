@@ -85,7 +85,7 @@ function parseSsePayload(raw: string): AssistantSseEvent[] {
   return events;
 }
 
-function makeTestApp(deps: AssistantRouteDeps = {}, envOverride: Partial<typeof ENV> = {}) {
+function makeTestApp(deps: AssistantRouteDeps = {}, envOverride: Partial<typeof ENV> & { workspaceId?: string } = {}) {
   const routes = new Map<string, RouteHandler>();
   const appStub = {
     get: (path: string, handler: RouteHandler) => {
@@ -1211,6 +1211,17 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         },
         note: 'Add own-work suite',
       },
+      propose_draft_environment_image: {
+        changeId: 'img-pin-1',
+        mode: 'set_image',
+        slug: 'python-data',
+        baseImage: `ubuntu:24.04@sha256:${'a'.repeat(64)}`,
+        ucVolumeWheels: [],
+        aptPackages: ['git'],
+        allowedCliExecutables: ['custom-cli'],
+        artifactRegistryTag: 'registry.example.invalid/cap/sandbox:python-data-v1',
+        note: 'Pin governed sandbox image',
+      },
       propose_draft_skill_version: {
         changeId: 'skill-ver-1',
         stagingId: 'stg-abcdef0123456789abcdef01',
@@ -2236,5 +2247,114 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
     expect(prompt).toContain('size it with the planner');
     expect(prompt).toContain('tasks at mid difficulty (about 20–80% baseline pass rate) are most sensitive');
     expect(prompt).toContain('a low baseline (0–15%) plus a solvability proof is expected');
+  });
+
+  it('P3-4: confirms stage_byo_study_config strictly OBO via DraftConfirmStore (403 for non-approver with zero SP fallback, SHA-256 verified, replay -> 409)', async () => {
+    const validSha = 'd'.repeat(64);
+    const driver = 'print("byo-driver")\n';
+    const lock = `custom-agent-sdk==3.1.0 --hash=sha256:${validSha}\n`;
+    const overlayFiles = [
+      {
+        path: 'config/driver.py',
+        bytes: Buffer.byteLength(driver, 'utf8'),
+        sha256: sha256Hex(Buffer.from(driver, 'utf8')),
+        content: driver,
+      },
+      {
+        path: 'requirements.lock',
+        bytes: Buffer.byteLength(lock, 'utf8'),
+        sha256: sha256Hex(Buffer.from(lock, 'utf8')),
+        content: lock,
+      },
+    ];
+
+    // 1. Non-approver gets HTTP 403 and ZERO putVolumeFile calls (zero SP fallback)
+    const nonApproverStore = new DraftConfirmStore();
+    const nonApproverProposal = nonApproverStore.signDraftProposal({
+      userId: 'viewer@example.com',
+      sessionId: 'sess-non-approver',
+      action: 'stage_byo_study_config',
+      changeId: 'byo-study-a-v1',
+      summary: 'Stage 2 governed BYO files',
+      touchesAccess: false,
+      params: { studyId: 'byo-study-a', bundleSlug: 'v1' },
+      overlayFiles,
+    });
+    const deniedPuts: string[] = [];
+    const { invoke: invokeDenied } = makeTestApp(
+      {
+        draftConfirmStore: nonApproverStore,
+        readDenylistObo: () => Promise.resolve([]),
+        getAuthenticate: () => () => undefined,
+        runSql: (sql) => {
+          if (/is_account_group_member/i.test(sql)) return Promise.resolve([['false']]);
+          if (/current_user/i.test(sql)) return Promise.resolve([['viewer@example.com']]);
+          return Promise.resolve([]);
+        },
+        putVolumeFile: (opts) => {
+          deniedPuts.push(opts.volumePath);
+          return Promise.resolve();
+        },
+      },
+      { workspaceId: '1234567890123456' }
+    );
+    const deniedRes = await invokeDenied('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'viewer@example.com' },
+      body: { proposalToken: nonApproverProposal.proposalToken },
+    });
+    expect(deniedRes.status).toBe(403);
+    expect(deniedPuts).toHaveLength(0);
+
+    // 2. Approver succeeds strictly OBO, writes both files with principalKind='user', zero run-now, replay -> 409
+    const approverStore = new DraftConfirmStore();
+    const approverProposal = approverStore.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-approver',
+      action: 'stage_byo_study_config',
+      changeId: 'byo-study-a-v1',
+      summary: 'Stage 2 governed BYO files',
+      touchesAccess: false,
+      params: { studyId: 'byo-study-a', bundleSlug: 'v1' },
+      overlayFiles,
+    });
+    const puts: Array<{ path: string; principalKind?: string }> = [];
+    const spCalls: string[] = [];
+    const { invoke: invokeOk } = makeTestApp(
+      {
+        draftConfirmStore: approverStore,
+        readDenylistObo: () => Promise.resolve([]),
+        getAuthenticate: () => () => undefined,
+        spApiCall: (_m, p) => {
+          spCalls.push(p);
+          return Promise.resolve({});
+        },
+        runSql: (sql) => {
+          if (/is_account_group_member/i.test(sql)) return Promise.resolve([['true']]);
+          if (/current_user/i.test(sql)) return Promise.resolve([['alice@example.com']]);
+          return Promise.resolve([]);
+        },
+        putVolumeFile: (opts) => {
+          puts.push({ path: opts.volumePath, principalKind: opts.principalKind });
+          return Promise.resolve();
+        },
+      },
+      { workspaceId: '1234567890123456' }
+    );
+    const okRes = await invokeOk('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: approverProposal.proposalToken },
+    });
+    expect(okRes.status).toBe(202);
+    expect(puts).toEqual([
+      { path: '/Volumes/cap_cat/cap_evals/study_config/byo/byo-study-a-v1/config/driver.py', principalKind: 'user' },
+      { path: '/Volumes/cap_cat/cap_evals/study_config/byo/byo-study-a-v1/requirements.lock', principalKind: 'user' },
+    ]);
+    expect(spCalls).toHaveLength(0);
+
+    const replayRes = await invokeOk('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: approverProposal.proposalToken },
+    });
+    expect(replayRes.status).toBe(409);
   });
 });

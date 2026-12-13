@@ -2758,4 +2758,421 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     expect(isBtnDisabled(findButton(dom.container, 'Propose 2-arm evaluation'))).toBe(true);
     mountedNoop.unmount();
   });
+
+  it('P3-3: renders governed subagents_dir picker on Claude Code, surfaces in arm diff & confirm card, and hides/omits on Codex', async () => {
+    const governedDir = '/Volumes/cap_cat/cap_evals/study_config/subagents/factory-v1';
+    const secondDir = `/Volumes/cap_cat/cap_ops/inputs/dev/${'b'.repeat(64)}/evals/harbor/envs/dev/subagents/factory-v2`;
+    let capturedPrepareBody: Record<string, unknown> | null = null;
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('/api/cc/benchmarks/suites')) {
+        return Promise.resolve(new Response(JSON.stringify({ suites: [] }), { status: 200 }));
+      }
+      if (url.startsWith('/api/cc/actions/status')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              allowEvalLaunch: true,
+              maxLaunchUsd: 20,
+              dailyUsdCap: 50,
+              dailySpentUsd: 0,
+              dailyRemainingUsd: 50,
+              auditTableReady: true,
+              problem: null,
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/api/cc/benchmarks/cost-preview')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              preview: { known: true, estimated_median_usd: 1.5, estimated_p75_usd: 2.0, display: '$1.50' },
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/api/cc/actions/prepare') {
+        const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+        capturedPrepareBody = JSON.parse(rawBody) as Record<string, unknown>;
+        const reqParams = capturedPrepareBody.params as {
+          job_key: string;
+          suite: string;
+          arms: Array<{ name: string; subagents_dir?: string }>;
+        };
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              confirm_token: 'tok-subagents',
+              confirm_token_id: 'tok-id-subagents',
+              expires_at: '2026-12-12T23:00:00.000Z',
+              card: {
+                action_name: 'launch_eval_run',
+                job_key: reqParams.job_key,
+                target_resource: 'cap_harbor_regression:123',
+                suite: reqParams.suite,
+                arms: reqParams.arms,
+                attempts: 1,
+                n_concurrent: 2,
+                estimated_cost_usd: 3.0,
+                cost_basis_note: 'test',
+                spend_counting_note: "today's spend counts every launch started",
+                requires_unknown_cost_ack: false,
+                unknown_cost_warning: null,
+                reason: null,
+                target_part: 'coding_opus',
+                params_sha256: 'a'.repeat(64),
+                params_summary: `job=cap_harbor_regression arm_subagents_dir=${governedDir}`,
+                clicked_by: 'admin@example.com',
+                audit_notice: 'audit',
+                daily_spent_usd: 0,
+                daily_cap_usd: 50,
+                max_launch_usd: 20,
+                has_invisible_unicode: false,
+                expires_at: '2026-12-12T23:00:00.000Z',
+              },
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    }) as typeof fetch;
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'model',
+            name: 'coding_opus',
+            candidateValue: 'cap_cat.cap_gateway.coding_opus',
+            livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 0,
+            declaredTasks: [],
+          }}
+          defaultSuite="suites/calibrated.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="123"
+          codexJobId="456"
+          modelOptions={[
+            {
+              fqn: 'cap_cat.cap_gateway.coding_default',
+              shortName: 'coding_default',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_opus',
+              shortName: 'coding_opus',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+          ]}
+          installedHarnessDefaults={{ cap_harbor_regression: 'cap_cat.cap_gateway.coding_default' }}
+          subagentsDirOptions={[
+            { path: governedDir, slug: 'factory-v1', source: 'study_config', files: ['implementer.md', 'reviewer.md'] },
+            { path: secondDir, slug: 'factory-v2', source: 'applied_inputs', files: ['planner.md'] },
+          ]}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // 1. Governed picker is a <select> restricted strictly to allowlisted overlay dirs (no free-text input).
+    const subagentsSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'candidate-arm-subagents-0'
+    )[0];
+    expect(subagentsSelect).toBeDefined();
+    expect(subagentsSelect.tagName).toBe('SELECT');
+    const optionValues = findElements(subagentsSelect, (el) => el.tagName === 'OPTION').map(
+      (o) => o.getAttribute?.('value') ?? ''
+    );
+    expect(optionValues).toEqual(['', governedDir, secondDir]);
+
+    // 2. Selecting a governed subagents dir updates the arm diff summary AND measure-arm-models.
+    await act(async () => {
+      changeInputValue(subagentsSelect, governedDir);
+      await flushMicrotasks();
+    });
+    const summaryEl = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'arm-setup-summary-0'
+    )[0];
+    expect(summaryEl?.textContent).toContain('subagents factory-v1');
+    const armModelsEl = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'measure-arm-models'
+    )[0];
+    expect(armModelsEl?.textContent).toContain('subagents factory-v1');
+
+    // 3. Switching harness to Codex hides the picker, shows the Codex-unsupported notice, and strips subagents_dir.
+    const harnessSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('aria-label') === 'Evaluation Job harness'
+    )[0];
+    await act(async () => {
+      changeInputValue(harnessSelect, 'cap_harbor_codex');
+      await flushMicrotasks();
+    });
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'candidate-arm-subagents-0')
+    ).toHaveLength(0);
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'codex-subagents-unsupported-note')
+    ).toHaveLength(1);
+
+    // 4. Switching back to Claude Code and proposing sends subagents_dir and renders it in the confirm card.
+    await act(async () => {
+      changeInputValue(harnessSelect, 'cap_harbor_regression');
+      await flushMicrotasks();
+    });
+    const proposeBtn = findButton(dom.container, 'Propose 2-arm evaluation');
+    await act(async () => {
+      clickEl(proposeBtn);
+      await flushMicrotasks();
+    });
+    const sentParams = (capturedPrepareBody as { params: { arms: Array<{ subagents_dir?: string }> } } | null)?.params;
+    expect(sentParams?.arms?.[0]?.subagents_dir).toBe(governedDir);
+    const confirmSubagents = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'confirm-card-subagents'
+    )[0];
+    expect(confirmSubagents?.textContent).toContain(governedDir);
+
+    mounted.unmount();
+  });
+
+  it('P3-3 commit 2: supports BYO command arm runtime with governed pickers, blocks shell argv inline, and renders BYO details in arm diff & confirm card', async () => {
+    const dropinsDir = '/Volumes/cap_cat/cap_evals/study_config/dropins/byo-ok';
+    const cfgDir = '/Volumes/cap_cat/cap_evals/study_config/byo/factory-a/config';
+    const reqFile = '/Volumes/cap_cat/cap_evals/study_config/byo/factory-a/runtime.lock';
+    const validArgv = '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]';
+    let capturedBody: Record<string, unknown> | null = null;
+
+    globalThis.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith('/api/cc/benchmarks/suites')) {
+        return Promise.resolve(new Response(JSON.stringify({ suites: [] }), { status: 200 }));
+      }
+      if (url.startsWith('/api/cc/actions/status')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              allowEvalLaunch: true,
+              maxLaunchUsd: 20,
+              dailyUsdCap: 50,
+              dailySpentUsd: 0,
+              dailyRemainingUsd: 50,
+              auditTableReady: true,
+              problem: null,
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url.startsWith('/api/cc/benchmarks/cost-preview')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              preview: { known: true, estimated_median_usd: 1.5, estimated_p75_usd: 2.0, display: '$1.50' },
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      if (url === '/api/cc/actions/prepare') {
+        const rawBody = typeof init?.body === 'string' ? init.body : '{}';
+        capturedBody = JSON.parse(rawBody) as Record<string, unknown>;
+        const reqParams = capturedBody.params as {
+          job_key: string;
+          suite: string;
+          arms: Array<Record<string, unknown>>;
+        };
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              confirm_token: 'tok-byo',
+              confirm_token_id: 'tok-id-byo',
+              expires_at: '2026-12-12T23:00:00.000Z',
+              card: {
+                action_name: 'launch_eval_run',
+                job_key: reqParams.job_key,
+                target_resource: 'cap_harbor_regression:123',
+                suite: reqParams.suite,
+                arms: reqParams.arms,
+                attempts: 1,
+                n_concurrent: 2,
+                estimated_cost_usd: 3.0,
+                cost_basis_note: 'test',
+                spend_counting_note: "today's spend counts every launch started",
+                requires_unknown_cost_ack: false,
+                unknown_cost_warning: null,
+                reason: null,
+                target_part: 'coding_opus',
+                params_sha256: 'a'.repeat(64),
+                params_summary: 'job=cap_harbor_regression arm_agent=command',
+                clicked_by: 'admin@example.com',
+                audit_notice: 'audit',
+                daily_spent_usd: 0,
+                daily_cap_usd: 50,
+                max_launch_usd: 20,
+                has_invisible_unicode: false,
+                expires_at: '2026-12-12T23:00:00.000Z',
+              },
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    }) as typeof fetch;
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={() => undefined}
+          target={{
+            kind: 'model',
+            name: 'coding_opus',
+            candidateValue: 'cap_cat.cap_gateway.coding_opus',
+            livePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            currentLivePricingModel: 'system.ai.databricks-claude-sonnet-5-5',
+            declaredTaskCount: 0,
+            declaredTasks: [],
+          }}
+          defaultSuite="suites/smoke.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="123"
+          codexJobId="456"
+          modelOptions={[
+            {
+              fqn: 'cap_cat.cap_gateway.coding_default',
+              shortName: 'coding_default',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+            {
+              fqn: 'cap_cat.cap_gateway.coding_opus',
+              shortName: 'coding_opus',
+              pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+            },
+          ]}
+          installedHarnessDefaults={{ cap_harbor_regression: 'cap_cat.cap_gateway.coding_default' }}
+          byoOverlays={{
+            subagentsDirs: [
+              {
+                path: '/Volumes/cap_cat/cap_evals/study_config/subagents/factory-cc',
+                slug: 'factory-cc',
+                source: 'study_config',
+                files: ['reviewer.md'],
+              },
+            ],
+            instructionsFiles: [
+              {
+                path: '/Volumes/cap_cat/cap_evals/study_config/instructions/factory-cc/CLAUDE.md',
+                label: 'factory-cc/CLAUDE.md',
+                source: 'study_config',
+              },
+            ],
+            claudeDropinsDirs: [{ path: dropinsDir, label: 'byo-ok', source: 'study_config' }],
+            commandConfigDirs: [{ path: cfgDir, label: 'factory-a/config', source: 'study_config' }],
+            commandRequirementsFiles: [{ path: reqFile, label: 'factory-a/runtime.lock', source: 'study_config' }],
+            commandWheelhouseDirs: [],
+          }}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+    await act(async () => {
+      await flushMicrotasks();
+    });
+
+    // 1. Switch candidate 1 to BYO command runtime -> hides subagents/instructions, shows BYO fields, blocks launch until valid argv.
+    const agentSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'candidate-arm-agent-0'
+    )[0];
+    await act(async () => {
+      changeInputValue(agentSelect, 'command');
+      await flushMicrotasks();
+    });
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'candidate-arm-subagents-0')
+    ).toHaveLength(0);
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'candidate-arm-instructions-0')
+    ).toHaveLength(0);
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'candidate-arm-byo-fields-0')
+    ).toHaveLength(1);
+    expect(isBtnDisabled(findButton(dom.container, 'Propose 2-arm evaluation'))).toBe(true);
+
+    // 2. Shell argv is rejected inline.
+    const argvInput = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'candidate-arm-command-argv-0'
+    )[0];
+    await act(async () => {
+      changeInputValue(argvInput, '["/bin/sh","-c","id"]');
+      await flushMicrotasks();
+    });
+    expect(dom.container.textContent).toContain('argv[0] must reside under /opt/ or /usr/local/bin/');
+    expect(isBtnDisabled(findButton(dom.container, 'Propose 2-arm evaluation'))).toBe(true);
+
+    // 3. Valid /opt argv + governed config_dir + requirements + dropins enables Propose and renders on Confirm card.
+    const cfgSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'candidate-arm-command-config-0'
+    )[0];
+    const reqSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'candidate-arm-command-reqs-0'
+    )[0];
+    const dropSelect = findElements(
+      dom.container,
+      (el) => el.getAttribute?.('data-testid') === 'candidate-arm-dropins-0'
+    )[0];
+    await act(async () => {
+      changeInputValue(argvInput, validArgv);
+      changeInputValue(cfgSelect, cfgDir);
+      changeInputValue(reqSelect, reqFile);
+      changeInputValue(dropSelect, dropinsDir);
+      await flushMicrotasks();
+    });
+    expect(isBtnDisabled(findButton(dom.container, 'Propose 2-arm evaluation'))).toBe(false);
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'arm-setup-summary-0')[0]?.textContent
+    ).toContain('BYO');
+
+    await act(async () => {
+      clickEl(findButton(dom.container, 'Propose 2-arm evaluation'));
+      await flushMicrotasks();
+    });
+    const sentArms = (capturedBody as { params: { arms: Array<Record<string, unknown>> } } | null)?.params.arms ?? [];
+    expect(sentArms[0]).toMatchObject({
+      agent: 'command',
+      command_argv_json: validArgv,
+      command_config_dir: cfgDir,
+      command_setup_requirements: reqFile,
+      claude_dropins_dir: dropinsDir,
+    });
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'confirm-card-byo-arms')[0]?.textContent
+    ).toContain(cfgDir);
+    expect(
+      findElements(dom.container, (el) => el.getAttribute?.('data-testid') === 'confirm-card-dropins')[0]?.textContent
+    ).toContain(dropinsDir);
+
+    mounted.unmount();
+  });
 });

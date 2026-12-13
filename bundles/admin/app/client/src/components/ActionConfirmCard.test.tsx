@@ -216,4 +216,49 @@ describe('ActionConfirmCard', () => {
       'This run lists it for the eval trials only; developers won&#x27;t see it until a change set adds it.'
     );
   });
+
+  it('renders governed subagents_dir on the confirm card for candidate arms and top-level runs', () => {
+    const subDir = '/Volumes/test_cat/cap_evals/study_config/subagents/factory-v1';
+    const html = renderToStaticMarkup(
+      <ActionConfirmCard
+        prepared={makePrepared({
+          arms: [{ name: 'f0-cc', subagents_dir: subDir }],
+        })}
+      />
+    );
+    expect(html).toContain('data-testid="confirm-card-subagents"');
+    expect(html).toContain(`f0-cc=${subDir}`);
+  });
+
+  it('renders BYO command arm details, instructions_file, and claude_dropins_dir on the confirm card without leaking env values', () => {
+    const instr = '/Volumes/test_cat/cap_evals/study_config/instructions/factory-cc/CLAUDE.md';
+    const dropins = '/Volumes/test_cat/cap_evals/study_config/dropins/byo-ok';
+    const cfg = '/Volumes/test_cat/cap_evals/study_config/byo/factory-a/config';
+    const html = renderToStaticMarkup(
+      <ActionConfirmCard
+        prepared={makePrepared({
+          arms: [
+            { name: 'factory-cc', instructions_file: instr },
+            {
+              name: 'factory-byo',
+              agent: 'command',
+              claude_dropins_dir: dropins,
+              command_argv_json: '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]',
+              command_config_dir: cfg,
+              command_env_allowlist: ['CAP_ARM_LABEL=secret-free-val'],
+            },
+          ],
+        })}
+      />
+    );
+    expect(html).toContain('data-testid="confirm-card-instructions"');
+    expect(html).toContain(instr);
+    expect(html).toContain('data-testid="confirm-card-dropins"');
+    expect(html).toContain(dropins);
+    expect(html).toContain('data-testid="confirm-card-byo-arms"');
+    expect(html).toContain('factory-byo');
+    expect(html).toContain(cfg);
+    expect(html).toContain('env_keys=CAP_ARM_LABEL');
+    expect(html).not.toContain('secret-free-val');
+  });
 });

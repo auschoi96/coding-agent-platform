@@ -15,7 +15,7 @@ import {
 } from './kit';
 import type { ServicesResponse } from '../shared/cc-types';
 import { registerChanges } from './changes';
-import { databricksRequest, registerWorkspaceStatus, runSqlStatement } from './install-record';
+import { registerWorkspaceStatus } from './install-record';
 import { registerBenchmarks } from './benchmarks';
 import { registerDraftRoutes } from './draft';
 import { registerViewerReadiness } from './viewer-readiness';
@@ -27,8 +27,11 @@ import { registerActionRoutes } from './actions/routes';
 import { registerPartsRoutes } from './parts';
 import { extractBundleExperimentIds, registerIntegrityReviewQueueRoute } from './integrity-review-queue';
 import { registerReviewRoutes } from './review';
+import { createSpVolumeMetaFileReader } from './review/adapter';
 import { computeClientBuildId, registerBuildGuard } from './build-guard';
+import { registerPrStagingRoutes } from './pr-staging';
 import { StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
+import { registerStudyRoutes } from './studies';
 import { MAX_TASK_JSON_BODY, StagedTaskStore, registerTaskStagingRoutes } from './tasks-staging';
 
 const env = kitEnv();
@@ -159,9 +162,10 @@ createApp({
         }
       ); // Release L + next7: Closed App Actions Broker & Re-judge freshness
       registerPartsRoutes(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Item 9: Parts & access
-      const spRunSql = (statement: string, params: Record<string, string> = {}) =>
-        runSqlStatement(warehouse, statement, params, databricksRequest);
-      registerReviewRoutes(app, asUser, { ...env, warehouse }, { spRunSql }); // Release Y: Blind human review flow (/review, OBO SQL + SP item-meta only)
+      const spReadMetaFile = createSpVolumeMetaFileReader({ workspaceUrl: env.workspaceUrl, orgId: env.workspaceId });
+      registerReviewRoutes(app, asUser, { ...env, warehouse }, { spReadMetaFile }); // Release Y + S1-1: Blind human review flow (/review, OBO SQL + SP Files API item-meta only)
+      registerPrStagingRoutes(app, asUser, { ...env, warehouse }); // Value Study Studio (Phase 2, P2-1: OBO PR bundle staging & Git Folder extractor)
+      registerStudyRoutes(app, asUser, { ...env, warehouse }); // Value Study Studio (Phase 1, P1-1: OBO append-only store & G1/G2/G3/G6 validators)
     });
   },
 }).catch(console.error);

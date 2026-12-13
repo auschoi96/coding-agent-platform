@@ -321,7 +321,10 @@ export function ValueHeadlineCard({
                 <UnseededValueSuitesNotice suites={model.unseededSuites} />
                 <div className="flex flex-wrap items-center gap-4 pt-1">
                   <Button asChild size="default">
-                    <Link to="/evals#build-value-suite" data-testid="value-headline-build-value-suite">
+                    <Link
+                      to="/evals?view=benchmarks&runbook=value-suite"
+                      data-testid="value-headline-build-value-suite"
+                    >
                       Build a value suite
                     </Link>
                   </Button>
@@ -369,7 +372,7 @@ export function ValueHeadlineCard({
             <UnseededValueSuitesNotice suites={model.unseededSuites} />
             <div className="flex flex-wrap items-center gap-4 pt-1">
               <Button asChild size="default">
-                <Link to="/evals#build-value-suite" data-testid="value-headline-build-value-suite">
+                <Link to="/evals?view=benchmarks&runbook=value-suite" data-testid="value-headline-build-value-suite">
                   Build a value suite
                 </Link>
               </Button>
