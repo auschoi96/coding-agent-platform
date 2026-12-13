@@ -269,6 +269,7 @@ export function DraftProposalCard({
   const requiresFallbackAck = Boolean(proposal.requiresFallbackCompatibilityAck) || fallbackModelForAck.length > 0;
   const fallbackAckLabel = formatFallbackCompatibilityAckLabel(fallbackModelForAck, primaryModelForAck);
 
+  const isStaging = proposal.action === 'stage_byo_study_config';
   const safeChangeLink = state.result
     ? safeRelativeChangeUrl(state.result.changeUrl, state.result.changeId)
     : safeRelativeChangeUrl(null, proposal.changeId);
@@ -301,7 +302,9 @@ export function DraftProposalCard({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
           <FilePlus2 className={isSafety ? 'size-3.5 text-destructive shrink-0' : 'size-3.5 text-primary shrink-0'} />
-          <span className="font-semibold text-foreground">Proposed Draft Change Set</span>
+          <span className="font-semibold text-foreground">
+            {isStaging ? 'Proposed Study Configuration' : 'Proposed Draft Change Set'}
+          </span>
           <Badge variant={isSafety ? 'destructive' : 'secondary'} className="font-mono text-[10px]">
             {escapeInvisibleChars(proposal.displayAction ?? proposal.action)}
           </Badge>
@@ -521,13 +524,36 @@ export function DraftProposalCard({
 
       {state.status === 'confirmed' && state.result ? (
         <div className="space-y-2">
-          <DraftRunWatch
-            run={state.result.runId}
-            initialUrl={state.result.url}
-            initialChangeId={state.result.changeId}
-            onNavigateAway={onNavigate}
-          />
-          {safeChangeLink && (
+          {isStaging ? (
+            <>
+              {state.result.staged ? (
+                <div className="space-y-1 text-xs" role="status">
+                  <p>
+                    Staged {state.result.staged.files.length}{' '}
+                    {state.result.staged.files.length === 1 ? 'file' : 'files'} for study {state.result.staged.study_id}
+                    .
+                  </p>
+                  <code className="block break-all">{state.result.staged.root_volume_path}</code>
+                </div>
+              ) : (
+                <p role="status">Staging receipt unavailable. Check the study configuration in Studio.</p>
+              )}
+              <Button asChild size="sm" variant="outline" className="w-full" onClick={onNavigate}>
+                <Link to="/evals?view=studio">
+                  Open Studio
+                  <ArrowRight className="size-3.5 ml-1.5" />
+                </Link>
+              </Button>
+            </>
+          ) : state.result.runId > 0 ? (
+            <DraftRunWatch
+              run={state.result.runId}
+              initialUrl={state.result.url}
+              initialChangeId={state.result.changeId}
+              onNavigateAway={onNavigate}
+            />
+          ) : null}
+          {!isStaging && safeChangeLink && (
             <Button asChild size="sm" variant="outline" className="w-full" onClick={onNavigate}>
               <Link to={safeChangeLink}>
                 Open approval card ({safeChangeLink})
@@ -539,7 +565,9 @@ export function DraftProposalCard({
       ) : (
         <div className="flex items-center justify-between gap-2 pt-0.5">
           <span className="text-[10.5px] text-muted-foreground">
-            Drafts only — requires separate human Approve &amp; Apply.
+            {isStaging
+              ? 'Writes study configuration files. No measurement will start.'
+              : 'Drafts only — requires separate human Approve & Apply.'}
           </span>
           <Button
             type="button"
@@ -558,8 +586,10 @@ export function DraftProposalCard({
             {state.status === 'confirming' ? (
               <>
                 <Spinner className="size-3.5 mr-1.5" />
-                Drafting…
+                {isStaging ? 'Staging…' : 'Drafting…'}
               </>
+            ) : isStaging ? (
+              'Confirm & Stage'
             ) : (
               'Confirm & Draft'
             )}

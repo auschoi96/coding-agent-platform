@@ -53,12 +53,18 @@ locals {
   short = { for m in distinct(concat(local.claude_models, local.codex_models)) : m => reverse(split(".", m))[0] }
   label = { for m, s in local.short : m => lookup(local.labels, s, "${upper(substr(s, 0, 1))}${replace(substr(s, 1, -1), "_", " ")}") }
 
-  # The model each org service routes to first, from bundles/core's definitions (the shared ones and this environment's target only),
-  # which picks the Codex catalog entry: Codex's own metadata for that model, kept here per model (templates/codex-models/).
+  # The target that deploys this environment (same rule as modules/bundle-vars/main.tf): an environment-named target in any bundle
+  # if present (e.g. dev), otherwise the generic target `kit`.
+  bundle_names = ["core", "admin", "telemetry", "evals"]
+  bundles      = { for b in local.bundle_names : b => try(yamldecode(file("${var.repo}/bundles/${b}/databricks.yml")), {}) }
+  target       = anytrue([for b, c in local.bundles : contains(keys(try(c.targets, {})), var.environment)]) ? var.environment : "kit"
+
+  # The model each org service routes to first, from bundles/core's definitions (the shared ones and this environment's deploying
+  # target only), which picks the Codex catalog entry: Codex's own metadata for that model, kept here per model (templates/codex-models/).
   service_files = fileset("${var.repo}/bundles/core/resources", "model_services*.yml")
   service_defs = merge([for f in local.service_files : merge(
     try(yamldecode(file("${var.repo}/bundles/core/resources/${f}")).resources.model_services, {}),
-    try(yamldecode(file("${var.repo}/bundles/core/resources/${f}")).targets[var.environment].resources.model_services, {}),
+    try(yamldecode(file("${var.repo}/bundles/core/resources/${f}")).targets[local.target].resources.model_services, {}),
   )]...)
   # A backing model's name becomes a template's file name, so only plain names count (anything else is uncovered).
   backing = { for name, s in local.service_defs : try(s.model_service_id, name) => trimprefix(

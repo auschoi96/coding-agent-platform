@@ -66,6 +66,7 @@ import type { StudySpecRevision } from '../../../../shared/study-types';
 
 export type StudyReadoutLoadState =
   | { kind: 'loading' }
+  | { kind: 'unavailable' }
   | { kind: 'error'; error: string; nextAction?: string }
   | { kind: 'empty'; reason?: string }
   | { kind: 'ready'; payload: StudyReadoutPayload };
@@ -201,6 +202,17 @@ export function StudyReadoutView({
             </Button>
           )}
         </CardContent>
+      </Card>
+    );
+  }
+
+  if (loadState.kind === 'unavailable') {
+    return (
+      <Card data-testid="study-readout-unavailable">
+        <CardHeader>
+          <CardTitle className="text-base">Step 10 readout unavailable</CardTitle>
+          <CardDescription>Study Studio is not connected to evaluation results.</CardDescription>
+        </CardHeader>
       </Card>
     );
   }

@@ -18,6 +18,7 @@ const STUDIO_STEPS: ReadonlyArray<{ step: number; label: string; phaseNote?: str
   { step: 6, label: '6. Environment & BYO Runtime' },
   { step: 7, label: '7. Arms & Study Lock (Lock 2)' },
   { step: 8, label: '8. Trust Check' },
+  { step: 9, label: '9. Launch' },
   { step: 10, label: '10. Four-Layer Readout' },
 ];
 

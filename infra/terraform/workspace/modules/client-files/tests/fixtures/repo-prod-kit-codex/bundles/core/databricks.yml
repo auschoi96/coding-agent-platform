@@ -1,0 +1,5 @@
+bundle:
+  name: core
+targets:
+  dev: {}
+  kit: {}

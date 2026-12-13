@@ -1346,6 +1346,7 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
     let spCallsMember = 0;
     const appMember = createMockApp();
     registerReviewRoutes(appMember.app, passthroughAsUser, envWithExplicitGroup, {
+      now: () => Date.parse('2026-12-06T10:00:00Z'),
       runSql: (stmt) => {
         if (stmt.includes('is_account_group_member')) {
           return Promise.resolve([['reviewer@example.invalid', 'true']]);
@@ -1652,6 +1653,7 @@ describe('S1-1 Option 2: App SP UC Volume Files API reader for faithfulness_meta
     // Case A: Volume exists, backfill hasn't written item JSON yet (per-item 404) -> 503 meta_unavailable
     const appPreBackfill = createMockApp();
     registerReviewRoutes(appPreBackfill.app, passthroughAsUser, TEST_ENV, {
+      now: () => Date.parse('2026-12-12T07:00:00Z'),
       runSql,
       spReadMetaFile: () => Promise.resolve({ kind: 'not_found', volumeMissing: false }),
       logWarn: () => {},
@@ -1666,6 +1668,7 @@ describe('S1-1 Option 2: App SP UC Volume Files API reader for faithfulness_meta
     // Case B: Volume itself does not exist yet -> 404 on /summary, 503 on /sitting
     const appNoVolume = createMockApp();
     registerReviewRoutes(appNoVolume.app, passthroughAsUser, TEST_ENV, {
+      now: () => Date.parse('2026-12-12T07:00:00Z'),
       runSql,
       spReadMetaFile: () => Promise.resolve({ kind: 'not_found', volumeMissing: true }),
       logWarn: () => {},
@@ -1821,6 +1824,7 @@ describe('S1-1 Option 2: App SP UC Volume Files API reader for faithfulness_meta
     ]);
     const concApp = createMockApp();
     registerReviewRoutes(concApp.app, passthroughAsUser, TEST_ENV, {
+      now: () => Date.parse('2026-12-12T07:00:00Z'),
       runSql: (stmt) => {
         if (stmt.includes('is_account_group_member')) return Promise.resolve([['alice@example.invalid', 'true']]);
         if (stmt.includes('faithfulness_review')) return Promise.resolve(manyRows);

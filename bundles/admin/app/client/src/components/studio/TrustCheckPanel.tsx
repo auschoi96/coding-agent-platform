@@ -153,7 +153,11 @@ export function TrustCheckPanel({
               </span>
             </AlertTitle>
             <AlertDescription className="space-y-1 text-xs">
-              <div>{gate.message}</div>
+              <div>
+                {gate.allowed && !onProceedStep9
+                  ? 'Calibration digests verified. Study launch is unavailable in this release.'
+                  : gate.message}
+              </div>
               <div className="font-mono text-muted-foreground">
                 receipt: {latest.calibration_id} &middot; study_lock: {latest.study_lock_digest.slice(0, 12)} &middot;
                 recorded: {latest.recorded_at}
@@ -167,7 +171,7 @@ export function TrustCheckPanel({
               <EmptyDescription>
                 Run Layer A (<span className="font-mono">cap-known-answer</span>, $0.00 model spend) and Layer B
                 (single-window <span className="font-mono">current / aa-null / known-bad</span>; Zero study candidate
-                arms included) to unlock Step 9.
+                arms included) to verify calibration.
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
@@ -210,12 +214,13 @@ export function TrustCheckPanel({
                 variant="outline"
                 size="sm"
                 data-testid="launch-known-answer-btn"
-                disabled={!canEdit || !isStudyLocked || busy}
+                disabled={!onLaunchKnownAnswer || !canEdit || !isStudyLocked || busy}
                 onClick={onLaunchKnownAnswer}
               >
                 <Play className="mr-1.5 size-3.5" aria-hidden="true" />
                 Run Known-Answer Check ($0.00)
               </Button>
+              {!onLaunchKnownAnswer && <p className="text-xs text-muted-foreground">Not connected in this release</p>}
             </div>
           </div>
 
@@ -254,29 +259,32 @@ export function TrustCheckPanel({
                 variant="outline"
                 size="sm"
                 data-testid="launch-calibration-btn"
-                disabled={!canEdit || !isStudyLocked || busy}
+                disabled={!onLaunchCalibration || !canEdit || !isStudyLocked || busy}
                 onClick={onLaunchCalibration}
               >
                 <Play className="mr-1.5 size-3.5" aria-hidden="true" />
                 Run Single-Window Calibration
               </Button>
+              {!onLaunchCalibration && <p className="text-xs text-muted-foreground">Not connected in this release</p>}
             </div>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
           <div className="text-xs text-muted-foreground">
-            {gate.allowed
-              ? gate.withWarning
-                ? 'Step 9 unlocked with warnings — confirm caveats before launching study arms.'
-                : 'Step 9 unlocked — sealed study digests match this verified trust receipt.'
-              : 'Step 9 blocked until Step 8 trust check passes on the current sealed study digests.'}
+            {!onProceedStep9
+              ? 'Not connected in this release'
+              : gate.allowed
+                ? gate.withWarning
+                  ? 'Step 9 unlocked with warnings — confirm caveats before launching study arms.'
+                  : 'Step 9 unlocked — sealed study digests match this verified trust receipt.'
+                : 'Step 9 blocked until Step 8 trust check passes on the current sealed study digests.'}
           </div>
           <Button
             type="button"
             size="sm"
             data-testid="proceed-step9-btn"
-            disabled={!canEdit || busy || !gate.allowed}
+            disabled={!onProceedStep9 || !canEdit || busy || !gate.allowed}
             onClick={onProceedStep9}
           >
             <ShieldCheck className="mr-1.5 size-3.5" aria-hidden="true" />

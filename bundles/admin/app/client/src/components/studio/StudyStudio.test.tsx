@@ -1,6 +1,9 @@
-import type { ReactNode } from 'react';
+import { act, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { KitContext } from '@/lib/kit';
+import * as studies from '@/lib/studies';
+import { installTestDom, mountReact } from '@/lib/test-dom';
 import type {
   StudyArmsPlan,
   StudyClaimsMatrix,
@@ -15,6 +18,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
       children,
       variant,
       disabled,
+      onClick,
       className,
       title,
       'data-testid': testId,
@@ -23,6 +27,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
       children?: ReactNode;
       variant?: string;
       disabled?: boolean;
+      onClick?: (e: unknown) => void;
       className?: string;
       title?: string;
       'data-testid'?: string;
@@ -38,7 +43,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
       };
       if (tag === 'button') {
         return (
-          <button type="button" disabled={Boolean(disabled)} {...attrs}>
+          <button type="button" disabled={Boolean(disabled)} onClick={onClick} {...attrs}>
             {children}
           </button>
         );
@@ -207,6 +212,26 @@ describe('Value Study Studio navigation & /evals?view=studio', () => {
 });
 
 describe('StudyStudio loading / empty / error states', () => {
+  it('shows unavailable, not an empty run history, when production loads a Step 10 study', async () => {
+    const dom = installTestDom();
+    const list = vi.spyOn(studies, 'listStudies').mockResolvedValue({
+      studies: [makeStudy({ current_step: 10 })],
+      canEdit: true,
+    });
+    const mounted = mountReact(<StudyStudio />, dom.container);
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(dom.container.textContent).toContain('Study Studio is not connected to evaluation results.');
+      expect(dom.container.textContent).not.toContain('No completed Step 9 evaluation run yet');
+    } finally {
+      mounted.unmount();
+      list.mockRestore();
+      dom.cleanup();
+    }
+  });
+
   it('renders loading skeleton state cleanly', () => {
     const html = renderToStaticMarkup(<StudyStudio initialState={{ kind: 'loading' }} />);
     expect(html).toContain('data-testid="study-studio-loading"');
@@ -524,6 +549,42 @@ describe('Step 5 ClaimsMatrixView — locked claim coverage gate', () => {
 });
 
 describe('StudyStepRail & Step 7 Seal Study Lock — digest badges & two-stage lock', () => {
+  it('counts an explicit current once and requires a real directory for factory proposals', () => {
+    const study = makeStudy({
+      status: 'card_locked',
+      current_step: 7,
+      value_card_digest: '1'.repeat(64),
+      arms_plan: makeValidArmsPlan(),
+    });
+    const html = renderToStaticMarkup(
+      <StudyStudio
+        initialState={{
+          kind: 'ready',
+          studies: [study],
+          canEdit: true,
+          activeStudyId: study.study_id,
+          activeStep: 7,
+        }}
+      />
+    );
+    expect(html).toContain('Planned arms (1 candidate + current baseline U)');
+    expect(html).not.toContain('data-testid="step7-arm-current-baseline"');
+    expect(html).toMatch(/<button(?=[^>]*propose-canonical-byo-arms-btn)(?=[^>]*disabled)[^>]*>/);
+    expect(html).toContain('Set the governed subagents directory in Step 6');
+  });
+
+  it('shows the launch boundary for a saved Step 9 study', () => {
+    const study = makeStudy({ current_step: 9, status: 'calibrated' });
+    const html = renderToStaticMarkup(
+      <StudyStudio
+        initialState={{ kind: 'ready', studies: [study], canEdit: true, activeStudyId: study.study_id, activeStep: 9 }}
+      />
+    );
+    expect(html).toContain('studio-step-btn-9');
+    expect(html).toContain('Study launch is not connected in this release');
+    expect(html).toContain('That measurement is separate and will not be linked to this study');
+  });
+
   it('shows distinct value_card_digest vs study_lock_digest badges and gates Step 7 seal button', () => {
     const cardDigest = '1111222233334444'.repeat(4);
     const studyDigest = 'aaaabbbbccccdddd'.repeat(4);
@@ -790,6 +851,8 @@ describe('StudyStepRail & Step 7 Seal Study Lock — digest badges & two-stage l
     );
     expect(step7Html).toContain('data-testid="propose-canonical-byo-arms-btn"');
     expect(step7Html).toContain('data-testid="step7-arm-current-baseline"');
+    expect(step7Html).toContain('Planned arms (3 candidates + current baseline U)');
+    expect(step7Html).not.toMatch(/<button(?=[^>]*propose-canonical-byo-arms-btn)(?=[^>]*disabled)[^>]*>/);
     expect(step7Html).toContain('u-knowledge');
     expect(step7Html).toContain('generic-factory');
     expect(step7Html).toContain('subagents:s1-v1');
@@ -798,5 +861,380 @@ describe('StudyStepRail & Step 7 Seal Study Lock — digest badges & two-stage l
     expect(step7Html).toContain('env_keys:CAP_ARM_LABEL');
     expect(step7Html).not.toContain('never-show-this-val');
     expect(step7Html).not.toContain('data-testid="step7-refusals"');
+  });
+});
+
+describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => {
+  type DomNode = {
+    tagName?: string;
+    textContent?: string | null;
+    childNodes?: readonly object[];
+    getAttribute?: (name: string) => string | null;
+    [k: string]: unknown;
+  };
+  type ReactProps = {
+    onClick?: (e: unknown) => void;
+    onChange?: (e: unknown) => void;
+    disabled?: boolean;
+    value?: string;
+  };
+
+  function requestUrlOf(input: RequestInfo | URL): string {
+    return typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+  }
+
+  function propsOf(node: DomNode): ReactProps | undefined {
+    const k = Object.keys(node).find((key) => key.startsWith('__reactProps$'));
+    return k ? (node[k] as ReactProps | undefined) : undefined;
+  }
+
+  function findAll(root: object, pred: (n: DomNode) => boolean): DomNode[] {
+    const out: DomNode[] = [];
+    const walk = (raw: object) => {
+      const node = raw as DomNode;
+      if (pred(node)) out.push(node);
+      for (const c of node.childNodes ?? []) walk(c);
+    };
+    walk(root);
+    return out;
+  }
+
+  function byTestId(root: object, id: string): DomNode | undefined {
+    return findAll(root, (n) => n.getAttribute?.('data-testid') === id)[0];
+  }
+
+  function byId(root: object, id: string): DomNode | undefined {
+    return findAll(root, (n) => n.getAttribute?.('id') === id)[0];
+  }
+
+  async function changeVal(node: DomNode | undefined, value: string): Promise<void> {
+    if (!node) throw new Error('changeVal: node not found');
+    const fn = propsOf(node)?.onChange;
+    if (!fn) throw new Error('changeVal: no onChange handler');
+    await act(async () => {
+      fn({ target: { value } });
+      await Promise.resolve();
+    });
+  }
+
+  async function clickBtn(node: DomNode | undefined): Promise<void> {
+    if (!node) throw new Error('clickBtn: node not found');
+    const fn = propsOf(node)?.onClick;
+    if (!fn) throw new Error('clickBtn: no onClick handler');
+    await act(async () => {
+      fn({ preventDefault: () => {}, stopPropagation: () => {} });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('header renders New Study button when studies exist for editors and toggles the intake card', async () => {
+    const dom = installTestDom();
+    try {
+      const study = makeStudy();
+      const container = dom.document.createElement('div');
+      const mounted = mountReact(
+        <StudyStudio
+          initialState={{
+            kind: 'ready',
+            studies: [study],
+            canEdit: true,
+            activeStudyId: study.study_id,
+            activeStep: 1,
+          }}
+        />,
+        container
+      );
+
+      const newBtn = byTestId(container, 'new-study-btn');
+      expect(newBtn).toBeTruthy();
+      await clickBtn(newBtn);
+      expect(byTestId(container, 'study-studio-create')).toBeTruthy();
+
+      const cancelBtn = byTestId(container, 'cancel-new-study-btn');
+      expect(cancelBtn).toBeTruthy();
+      await clickBtn(cancelBtn);
+      expect(byTestId(container, 'study-studio')).toBeTruthy();
+      mounted.unmount();
+    } finally {
+      dom.cleanup();
+    }
+
+    // Read-only viewers must not see New Study button
+    const roHtml = renderToStaticMarkup(
+      <StudyStudio
+        initialState={{
+          kind: 'ready',
+          studies: [makeStudy()],
+          canEdit: false,
+          activeStudyId: 'sql-migration-study',
+          activeStep: 1,
+        }}
+      />
+    );
+    expect(roHtml).not.toContain('data-testid="new-study-btn"');
+  });
+
+  it('Step 1 empty-state intake supports creating a byo_agent_runtime study end-to-end', async () => {
+    const dom = installTestDom();
+    const calls: Array<{ url: string; body: unknown }> = [];
+    const sha = 'a'.repeat(64);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrlOf(input);
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+        calls.push({ url, body });
+        const created = makeStudy({
+          study_id: typeof body?.study_id === 'string' ? body.study_id : 'byo-study-1',
+          subject: (body?.subject as StudySpecRevision['subject']) ?? makeStudy().subject,
+          purpose_brief: null,
+          current_step: 2,
+        });
+        return Promise.resolve(
+          new Response(JSON.stringify({ study: created }), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      })
+    );
+
+    try {
+      const container = dom.document.createElement('div');
+      const mounted = mountReact(
+        <StudyStudio initialState={{ kind: 'ready', studies: [], canEdit: true, activeStudyId: null }} />,
+        container
+      );
+
+      await changeVal(byId(container, 'new-study-id'), 'byo-study-1');
+      await changeVal(byId(container, 'new-subject-kind'), 'byo_agent_runtime');
+      expect(byTestId(container, 'new-study-byo-intake')).toBeTruthy();
+
+      await changeVal(byId(container, 'new-subject-ref'), 'byo/factory-v1');
+      await changeVal(byId(container, 'new-example-ids'), 'ex-byo-1');
+      await changeVal(byId(container, 'new-byo-sdk-pkg'), 'custom-agent-sdk==1.2.3');
+      await changeVal(byId(container, 'new-byo-sdk-sha'), sha);
+      await changeVal(byId(container, 'new-byo-agent-dir'), '/Volumes/prod_cat/cap_evals/study_config/byo/f1/config');
+      await changeVal(
+        byId(container, 'new-byo-driver-argv'),
+        '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]'
+      );
+
+      const createBtn = byTestId(container, 'create-study-btn');
+      expect(propsOf(createBtn!)?.disabled).toBe(false);
+      await clickBtn(createBtn);
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toBe('/api/cc/studies');
+      const submitted = calls[0].body as { study_id: string; subject: StudySpecRevision['subject'] };
+      expect(submitted.subject.subject_kind).toBe('byo_agent_runtime');
+      expect(submitted.subject.byo_runtime?.sdk_package).toBe('custom-agent-sdk==1.2.3');
+      mounted.unmount();
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  it('Step 2 renders citations, pillars, and out_of_scope inputs so a new study can save Purpose Brief', async () => {
+    const dom = installTestDom();
+    const calls: Array<{ url: string; body: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrlOf(input);
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+        calls.push({ url, body });
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              study: makeStudy({
+                revision_num: 2,
+                current_step: 3,
+                purpose_brief: (body?.purpose_brief as StudySpecRevision['purpose_brief']) ?? null,
+              }),
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } }
+          )
+        );
+      })
+    );
+
+    try {
+      const freshStudy = makeStudy({ purpose_brief: null, current_step: 2 });
+      const container = dom.document.createElement('div');
+      const mounted = mountReact(
+        <StudyStudio
+          initialState={{
+            kind: 'ready',
+            studies: [freshStudy],
+            canEdit: true,
+            activeStudyId: freshStudy.study_id,
+            activeStep: 2,
+          }}
+        />,
+        container
+      );
+
+      // Initially disabled because summary, citation ref, and pillar title/description are blank
+      expect(propsOf(byTestId(container, 'save-step2-btn')!)?.disabled).toBe(true);
+
+      await changeVal(byId(container, 'step2-summary'), 'Evaluate governed SQL migration skill.');
+      await changeVal(byId(container, 'step2-citation-source-0'), 'benchmark_examples');
+      await changeVal(byId(container, 'step2-citation-ref-0'), 'ex-001');
+      await changeVal(byId(container, 'step2-pillar-title-0'), 'Correctness');
+      await changeVal(byId(container, 'step2-pillar-description-0'), 'Deterministic pytest verifier pass rate.');
+      await changeVal(byId(container, 'step2-out-of-scope'), 'Live production schemas\nDeveloper productivity claims');
+
+      const saveBtn = byTestId(container, 'save-step2-btn');
+      expect(propsOf(saveBtn!)?.disabled).toBe(false);
+      await clickBtn(saveBtn);
+
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toBe(`/api/cc/studies/${freshStudy.study_id}/revisions`);
+      const submitted = calls[0].body as { purpose_brief: NonNullable<StudySpecRevision['purpose_brief']> };
+      expect(submitted.purpose_brief.citations).toEqual([{ source: 'benchmark_examples', ref: 'ex-001' }]);
+      expect(submitted.purpose_brief.pillars).toEqual([
+        { id: 'P1', title: 'Correctness', description: 'Deterministic pytest verifier pass rate.' },
+      ]);
+      expect(submitted.purpose_brief.out_of_scope).toEqual([
+        'Live production schemas',
+        'Developer productivity claims',
+      ]);
+      mounted.unmount();
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  it('Step 2 BYO volume root uses real KitContext catalog when known and empty string when unknown (never /Volumes/catalog/)', async () => {
+    const dom = installTestDom();
+    const byoStudy = makeStudy({
+      study_id: 'byo-cat-check',
+      purpose_brief: null,
+      current_step: 2,
+      subject: {
+        example_ids: ['ex-1'],
+        subject_kind: 'byo_agent_runtime',
+        subject_ref: 'byo/v1',
+        byo_runtime: {
+          runtime_kind: 'python_sdk',
+          sdk_package: 'custom-sdk==1.0.0',
+          sdk_wheel_sha256: 'b'.repeat(64),
+          agent_dir_ref: '/Volumes/demo_kit/cap_evals/study_config/byo/v1/config',
+          driver_argv_json: '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]',
+        },
+      },
+    });
+
+    try {
+      // With real catalog in KitContext
+      const c1 = dom.document.createElement('div');
+      const m1 = mountReact(
+        <KitContext.Provider
+          value={{
+            catalog: 'demo_kit',
+            kitFolder: '/Workspace/Users/admin/kit',
+            target: 'prod',
+            probeAppId: 'probe-1',
+            workspaceUrl: 'https://ws.example.com',
+            user: 'admin@example.com',
+          }}
+        >
+          <StudyStudio
+            initialState={{
+              kind: 'ready',
+              studies: [byoStudy],
+              canEdit: true,
+              activeStudyId: byoStudy.study_id,
+              activeStep: 2,
+            }}
+          />
+        </KitContext.Provider>,
+        c1
+      );
+      await changeVal(byId(c1, 'step2-byo-invocation'), 'Direct execve driver');
+      const volRoot1 = propsOf(byId(c1, 'step2-byo-vol-root')!)?.value ?? '';
+      expect(volRoot1).toBe('/Volumes/demo_kit/cap_evals/study_config/byo/byo-cat-check');
+      expect(volRoot1).not.toContain('/Volumes/catalog/');
+      m1.unmount();
+
+      // Without KitContext (unknown catalog) -> empty string, never /Volumes/catalog/
+      const c2 = dom.document.createElement('div');
+      const m2 = mountReact(
+        <StudyStudio
+          initialState={{
+            kind: 'ready',
+            studies: [byoStudy],
+            canEdit: true,
+            activeStudyId: byoStudy.study_id,
+            activeStep: 2,
+          }}
+        />,
+        c2
+      );
+      await changeVal(byId(c2, 'step2-byo-invocation'), 'Direct execve driver');
+      const volRoot2 = propsOf(byId(c2, 'step2-byo-vol-root')!)?.value ?? '';
+      expect(volRoot2).toBe('');
+      expect(volRoot2).not.toContain('/Volumes/catalog/');
+      m2.unmount();
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  it('Step 6 exposes allowed_cli_executables input and states image recipes come through the Assistant', async () => {
+    const dom = installTestDom();
+    const calls: Array<{ url: string; body: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrlOf(input);
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+        calls.push({ url, body });
+        return Promise.resolve(
+          new Response(JSON.stringify({ study: makeStudy({ revision_num: 2, current_step: 7 }) }), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        );
+      })
+    );
+
+    try {
+      const study = makeStudy({ current_step: 6 });
+      const container = dom.document.createElement('div');
+      const mounted = mountReact(
+        <StudyStudio
+          initialState={{
+            kind: 'ready',
+            studies: [study],
+            canEdit: true,
+            activeStudyId: study.study_id,
+            activeStep: 6,
+          }}
+        />,
+        container
+      );
+
+      const step6Text = container.textContent ?? '';
+      expect(step6Text).toContain('images/<slug>.yaml');
+      expect(step6Text.toLowerCase()).toContain('assistant');
+
+      await changeVal(byId(container, 'step6-allowed-cli-executables'), 'pytest, ruff');
+      await clickBtn(byTestId(container, 'save-step6-btn'));
+
+      expect(calls).toHaveLength(1);
+      const submitted = calls[0].body as { environment: NonNullable<StudySpecRevision['environment']> };
+      expect(submitted.environment.allowed_cli_executables).toEqual(['pytest', 'ruff']);
+      mounted.unmount();
+    } finally {
+      dom.cleanup();
+    }
   });
 });

@@ -1,0 +1,5 @@
+bundle:
+  name: telemetry
+targets:
+  dev: {}
+  kit: {}

@@ -187,12 +187,15 @@ import type { ContextView } from '@/lib/types';
 import { AssistantDrawer, DraftProposalCard } from './AssistantDrawer';
 import { markGettingStartedCompleted } from './GettingStartedCard';
 
-function renderCard(proposal: PendingDraftProposal): string {
+function renderCard(
+  proposal: PendingDraftProposal,
+  state: React.ComponentProps<typeof DraftProposalCard>['state'] = { status: 'idle' }
+): string {
   return renderToStaticMarkup(
     <MemoryRouter>
       <DraftProposalCard
         proposal={proposal}
-        state={{ status: 'idle' }}
+        state={state}
         onConfirm={vi.fn()}
         onRequestRepropose={vi.fn()}
         onNavigate={vi.fn()}
@@ -202,6 +205,65 @@ function renderCard(proposal: PendingDraftProposal): string {
 }
 
 describe('DraftProposalCard (server-rendered diff table, comment-drop notice, and access alert)', () => {
+  const staging: PendingDraftProposal = {
+    proposalToken: 'tok.sig',
+    action: 'stage_byo_study_config',
+    changeId: 'study-1',
+    summary: 'Stage study files',
+    touchesAccess: false,
+    params: {},
+    installedDigest: 'b'.repeat(64),
+    baseRelease: 'a'.repeat(64),
+    expiresAt: '2026-11-30T01:00:00Z',
+  };
+  const confirmation = {
+    runId: 0,
+    jobId: 0,
+    url: null,
+    changeId: staging.changeId,
+    action: staging.action,
+    changeUrl: '/evals?view=studio&study=study-1',
+  };
+
+  it('distinguishes staging study files from starting a draft or measurement', () => {
+    const html = renderCard(staging);
+    expect(html).toContain('Confirm &amp; Stage');
+    expect(html).toContain('No measurement will start.');
+    expect(html).not.toContain('Confirm &amp; Draft');
+  });
+
+  it('shows the actual staging receipt without watching a nonexistent job', () => {
+    const root = '/Volumes/catalog/schema/config/study-1';
+    const html = renderCard(staging, {
+      status: 'confirmed',
+      result: {
+        ...confirmation,
+        staged: {
+          study_id: 'study-1',
+          bundle_slug: 'bundle',
+          combined_slug: 'study-1-bundle',
+          root_volume_path: root,
+          command_config_dir: null,
+          command_setup_requirements: null,
+          claude_dropins_dir: null,
+          subagents_dir: null,
+          instructions_file: null,
+          files: [{ relPath: 'config.json', volumePath: `${root}/config.json`, bytes: 2, sha256: 'c'.repeat(64) }],
+        },
+      },
+    });
+    expect(html).toContain('Staged 1 file for study study-1');
+    expect(html).toContain(root);
+    expect(html).toContain('href="/evals?view=studio"');
+    expect(html).not.toMatch(/approval|run #?0/i);
+  });
+
+  it('does not claim success when a staging receipt is missing', () => {
+    const html = renderCard(staging, { status: 'confirmed', result: confirmation });
+    expect(html).toContain('Staging receipt unavailable');
+    expect(html).not.toMatch(/approval|run #?0/i);
+  });
+
   it('renders the server-computed diff table, exact kit.yaml comment-drop notice, and red access banner', () => {
     const html = renderCard({
       proposalToken: 'tok.sig',
