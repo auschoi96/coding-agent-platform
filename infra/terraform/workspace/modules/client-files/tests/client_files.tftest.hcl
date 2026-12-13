@@ -246,3 +246,69 @@ run "mcp_server_name_256_chars_is_refused" {
     error_message = "A 256-character MCP server name is refused by mcp_problems and no Codex config/requirements are rendered."
   }
 }
+
+# Regression for prod/non-dev environments deployed via the generic `kit` target (matching modules/bundle-vars/main.tf):
+# an overlay service under targets.kit.resources.model_services in model_services_prod.yml must be resolved and covered.
+run "kit_target_prod_overlay_codex_service_is_covered" {
+  command = plan
+  variables {
+    environment = "prod"
+    repo        = "tests/fixtures/repo-prod-kit-codex"
+  }
+  assert {
+    condition     = length(output.codex_uncovered) == 0
+    error_message = "A kit-target prod overlay Codex service (targets.kit.resources.model_services) must resolve and be covered."
+  }
+  assert {
+    condition = (
+      contains(keys(output.files), "policies/codex/prod/model-catalog.json")
+      && [for m in jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models : m.slug] == [
+        "cat.cap_gateway.coding_codex",
+        "cat.cap_gateway.coding_astra",
+      ]
+      && [for m in jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models : m.display_name] == [
+        "Coding codex",
+        "GPT-6.3 Astra",
+      ]
+    )
+    error_message = "Rendered prod model-catalog.json must include both the base service and the kit-target prod overlay service."
+  }
+}
+
+# Template shape rationale for databricks-gpt-6-3-astra.json.tftpl:
+# Copy the kit's proven databricks-gpt-6-1-sol.json.tftpl shape (shell_type = unified_exec, reasoning efforts low..max,
+# context_window = 272000, max_context_window = 872000, effective_context_window_percent = 95, with availability_nux = null
+# so GPT-6.1 Sol's NUX banner is not shown for Astra), changing only slug, display_name, and description.
+# Do NOT copy Codex's bundled `gpt-6-astra` preset (shell_command, ultra effort, context_window = 872000): `gpt-6-astra` is a
+# different slug from `gpt-6-3-astra`, and the live system.ai.gpt-6-3-astra service exposes no context or effort metadata, so
+# bundled `gpt-6-astra` values are not evidence for databricks-gpt-6-3-astra.
+run "gpt_6_3_astra_catalog_entry_matches_proven_sol_shape" {
+  command = plan
+  variables {
+    environment = "prod"
+    repo        = "tests/fixtures/repo-prod-kit-codex"
+  }
+  assert {
+    condition = (
+      jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models[1].slug == "cat.cap_gateway.coding_astra"
+      && jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models[1].display_name == "GPT-6.3 Astra"
+      && jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models[1].description == "Org model service cap_gateway.coding_astra on the Databricks AI Gateway (GPT-6.3 Astra, no fallback)."
+      && jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models[1].shell_type == "unified_exec"
+      && jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models[1].default_reasoning_level == "low"
+      && [for l in jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models[1].supported_reasoning_levels : l.effort] == ["low", "medium", "high", "xhigh", "max"]
+      && jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models[1].context_window == 272000
+      && jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models[1].max_context_window == 872000
+      && jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models[1].effective_context_window_percent == 95
+      && jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models[1].availability_nux == null
+    )
+    error_message = "databricks-gpt-6-3-astra must preserve the proven Sol shape (unified_exec, low..max, 272k/872k/95%) with Astra identity and null availability_nux."
+  }
+  assert {
+    condition = (
+      { for k, v in jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models[1] : k => v if !contains(["slug", "display_name", "description", "availability_nux"], k) }
+      ==
+      { for k, v in jsondecode(output.files["policies/codex/prod/model-catalog.json"]).models[0] : k => v if !contains(["slug", "display_name", "description", "availability_nux"], k) }
+    )
+    error_message = "Every field of databricks-gpt-6-3-astra other than slug, display_name, description, and availability_nux must match databricks-gpt-6-1-sol identically."
+  }
+}

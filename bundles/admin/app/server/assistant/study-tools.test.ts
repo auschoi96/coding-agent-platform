@@ -254,6 +254,8 @@ describe('P1-2 Study Studio assistant tools & study-researcher subagent', () => 
     );
     const byName = new Map(tools.map((t) => [t.name, t]));
     const propose = byName.get('propose_study_step')!;
+    expect(propose.description).toContain('validated JSON');
+    expect(propose.description).not.toContain('diff card');
 
     // G1 refusal: missing falsifier
     const badG1 = await propose.handler(

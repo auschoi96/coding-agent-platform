@@ -1,0 +1,5 @@
+bundle:
+  name: admin
+targets:
+  dev: {}
+  kit: {}

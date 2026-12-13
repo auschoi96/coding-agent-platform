@@ -531,7 +531,7 @@ describe('Studio P5-1: study-readout pure logic', () => {
 });
 
 describe('Studio P5-1: StudyReadoutView UI states & all 4 layers', () => {
-  it('renders loading, error, and empty states cleanly', () => {
+  it('distinguishes unavailable results from loading, error, and confirmed empty states', () => {
     const study = makeStudy();
     const loadingHtml = renderToStaticMarkup(<StudyReadoutView study={study} loadState={{ kind: 'loading' }} />);
     expect(loadingHtml).toContain('data-testid="study-readout-loading"');
@@ -545,8 +545,17 @@ describe('Studio P5-1: StudyReadoutView UI states & all 4 layers', () => {
     expect(errorHtml).toContain('data-testid="study-readout-error"');
     expect(errorHtml).toContain('Warehouse unavailable');
 
+    const unavailableHtml = renderToStaticMarkup(
+      <StudyReadoutView study={study} loadState={{ kind: 'unavailable' }} />
+    );
+    expect(unavailableHtml).toContain('data-testid="study-readout-unavailable"');
+    expect(unavailableHtml).toContain('Study Studio is not connected to evaluation results.');
+    expect(unavailableHtml).not.toContain('study-readout-empty');
+    expect(unavailableHtml).not.toContain('rerun');
+
     const emptyHtml = renderToStaticMarkup(<StudyReadoutView study={study} loadState={{ kind: 'empty' }} />);
     expect(emptyHtml).toContain('data-testid="study-readout-empty"');
+    expect(emptyHtml).toContain('No completed Step 9 evaluation run yet');
   });
 
   it('renders all 4 layers, pass^k, dispatch counts, WebFetch flags, trust audit, and unpriced=unknown (never summed)', () => {

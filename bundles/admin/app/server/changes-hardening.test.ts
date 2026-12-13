@@ -129,10 +129,12 @@ const VALID_RECORD = {
   applied_at: null,
 };
 
-const PLAN_RUN = {
-  ...fixture.cases[0].run,
-  end_time: Date.now() - 60_000,
-};
+function makePlanRun() {
+  return {
+    ...fixture.cases[0].run,
+    end_time: Date.now() - 60_000,
+  };
+}
 const PLAN_OUTPUT = fixture.cases[0].output;
 const ENVELOPE_SHA = 'f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00';
 
@@ -217,13 +219,13 @@ function mockStandardDatabricks(
       });
     }
     if (req.path === '/api/2.2/jobs/runs/list') {
-      return Promise.resolve({ runs: [PLAN_RUN] });
+      return Promise.resolve({ runs: [makePlanRun()] });
     }
     if (req.path === '/api/2.2/jobs/runs/get') {
       if (opts.failBindRunId !== undefined && req.query?.run_id === String(opts.failBindRunId)) {
         return Promise.reject(new Error('500 internal jobs API error'));
       }
-      return Promise.resolve(PLAN_RUN);
+      return Promise.resolve(makePlanRun());
     }
     if (req.path === '/api/2.2/jobs/runs/get-output') {
       return Promise.resolve(opts.runGetOutput ?? { logs: planLogs, logs_truncated: false });

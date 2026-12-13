@@ -4,7 +4,7 @@
 // - inspect_volume_artifact_obo  (read-only, OBO files.files, bounded ZIP central-directory reader for .whl, zero execution)
 // - read_uploaded_session_summary (read-only, OBO SQL benchmark_examples, redacted & fenced)
 // - get_study_state              (read-only, OBO SQL study_specs_v1 / study_specs_locked_v1 + study_calibration_v1)
-// - propose_study_step           (proposal-only UI diff card validated via G1/G2/G3/G6; zero DB writes; never approves/applies)
+// - propose_study_step           (proposal-only JSON validated via G1/G2/G3/G6; zero DB writes; never approves/applies)
 
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
@@ -424,7 +424,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
 
   const proposeStudyStep = tool(
     'propose_study_step',
-    'Propose structured JSON for Value Study Studio Steps 2 (Purpose Brief), 3 (Value Card), 4 (Metric Catalog), 5 (Claims Matrix), 6 (Environment & BYO Runtime Pin), or 7 (Arms). Runs server-side G1/G2/G3/G6 & BYO validators before emitting a UI diff card. Performs ZERO database writes and NEVER approves, applies, or launches.',
+    'Propose structured JSON for Value Study Studio Steps 2 (Purpose Brief), 3 (Value Card), 4 (Metric Catalog), 5 (Claims Matrix), 6 (Environment & BYO Runtime Pin), or 7 (Arms). Runs server-side G1/G2/G3/G6 & BYO validators and returns validated JSON only on success. Performs ZERO database writes and NEVER approves, applies, or launches.',
     {
       studyId: z.string().min(1).max(64),
       step: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7)]),

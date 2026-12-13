@@ -13,6 +13,7 @@ import {
   type AssistantSseEvent,
   type AssistantUsageTotals,
 } from '../../../shared/assistant-types';
+import type { StudyByoConfigStageResult } from '../../../shared/study-types';
 
 export { KIT_YAML_COMMENTS_DROP_NOTICE, OFFER_SYSTEM_AI_ACK_LABEL, OFFER_SYSTEM_AI_WARNINGS, PRICES_UNKNOWN_NOTE };
 
@@ -109,6 +110,7 @@ export interface ConfirmDraftResponse {
   changeId: string;
   action: AssistantDraftAction;
   changeUrl: string;
+  staged?: StudyByoConfigStageResult;
 }
 
 export class AssistantApiError extends Error {

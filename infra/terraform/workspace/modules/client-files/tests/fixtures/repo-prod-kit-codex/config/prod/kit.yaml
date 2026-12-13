@@ -1,0 +1,5 @@
+catalog: "cat"
+workspace_host: "https://example.cloud.databricks.com"
+kit_folder: "/Workspace/Users/someone/kit"
+model_labels:
+  coding_astra: "GPT-6.3 Astra"

@@ -182,7 +182,12 @@ describe('Studio P4-3: TrustCheckPanel & Step 9 Gate', () => {
     expect(errorHtml).toContain('Retry in a few seconds.');
 
     const emptyHtml = renderToStaticMarkup(
-      <TrustCheckPanel study={study} loadState={{ kind: 'ready', calibrations: [] }} canEdit={true} />
+      <TrustCheckPanel
+        study={study}
+        loadState={{ kind: 'ready', calibrations: [] }}
+        canEdit={true}
+        onProceedStep9={() => undefined}
+      />
     );
     expect(emptyHtml).toContain('data-testid="trust-check-empty"');
     expect(emptyHtml).toContain('Zero study candidate arms');
@@ -192,12 +197,32 @@ describe('Studio P4-3: TrustCheckPanel & Step 9 Gate', () => {
     );
   });
 
+  it.each(['pass', 'warn'] as const)('keeps disconnected actions disabled after a %s calibration', (status) => {
+    const html = renderToStaticMarkup(
+      <TrustCheckPanel
+        study={makeLockedStudy()}
+        loadState={{
+          kind: 'ready',
+          calibrations: [makeReceipt({ overall_trust_status: status })],
+        }}
+        canEdit={true}
+      />
+    );
+    for (const id of ['launch-known-answer-btn', 'launch-calibration-btn', 'proceed-step9-btn']) {
+      expect(html.match(new RegExp(`<button[^>]*data-testid="${id}"[^>]*>`))?.[0]).toContain('disabled');
+    }
+    expect(html.match(/Not connected in this release/g)).toHaveLength(3);
+    expect(html).toContain('Calibration digests verified. Study launch is unavailable');
+    expect(html).not.toContain('unlocked');
+  });
+
   it('renders pass receipt with cap-known-answer metrics, A/A + known-bad verdicts, and Step 9 enabled', () => {
     const html = renderToStaticMarkup(
       <TrustCheckPanel
         study={makeLockedStudy()}
         loadState={{ kind: 'ready', calibrations: [makeReceipt({ overall_trust_status: 'pass' })] }}
         canEdit={true}
+        onProceedStep9={() => undefined}
       />
     );
     expect(html).toContain('data-testid="trust-status-banner"');
@@ -227,6 +252,7 @@ describe('Studio P4-3: TrustCheckPanel & Step 9 Gate', () => {
           calibrations: [makeReceipt({ overall_trust_status: 'warn', known_good_verdict: null })],
         }}
         canEdit={true}
+        onProceedStep9={() => undefined}
       />
     );
     expect(warnHtml).toContain('data-trust-status="warn"');
@@ -248,6 +274,7 @@ describe('Studio P4-3: TrustCheckPanel & Step 9 Gate', () => {
           ],
         }}
         canEdit={true}
+        onProceedStep9={() => undefined}
       />
     );
     expect(failHtml).toContain('data-trust-status="fail"');
@@ -265,6 +292,7 @@ describe('Studio P4-3: TrustCheckPanel & Step 9 Gate', () => {
           calibrations: [makeReceipt({ study_lock_digest: '9'.repeat(64), overall_trust_status: 'pass' })],
         }}
         canEdit={true}
+        onProceedStep9={() => undefined}
       />
     );
     expect(staleHtml).toContain('data-trust-status="stale"');
