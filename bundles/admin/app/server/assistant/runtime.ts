@@ -43,7 +43,7 @@ import { formatReplayedHistory } from './sessions';
 export const AGENT_BUILT_IN_NAME = 'Agent' as const;
 export const LEGACY_AGENT_TOOL_NAME = 'Task' as const;
 
-export const ALLOWED_SUBAGENT_TYPES = ['eval-analyst', 'change-reviewer'] as const;
+export const ALLOWED_SUBAGENT_TYPES = ['eval-analyst', 'change-reviewer', 'study-researcher'] as const;
 export type AllowedSubagentType = (typeof ALLOWED_SUBAGENT_TYPES)[number];
 
 export const BLOCKED_BUILTIN_TOOLS = [
@@ -79,7 +79,7 @@ export const DEFAULT_TURN_TIMEOUT_MS = 120_000;
 export const DEFAULT_RATE_LIMIT_PER_MIN = 10;
 export const DEFAULT_MAX_CONCURRENT_PER_USER = 1;
 const MCP_CAP_KIT_PREFIX = 'mcp__cap-kit__';
-const DRAFT_TOOL_PREFIX = 'mcp__cap-kit__propose_draft_';
+const PROPOSE_TOOL_PREFIX = 'mcp__cap-kit__propose_';
 
 export interface ToolGateAuditEntry {
   toolName: string;
@@ -176,9 +176,9 @@ export function createCanUseToolGate(
         );
       }
       if (agentID) {
-        if (draftToolSet.has(toolName) || toolName.startsWith(DRAFT_TOOL_PREFIX)) {
+        if (draftToolSet.has(toolName) || toolName.startsWith(PROPOSE_TOOL_PREFIX)) {
           return Promise.resolve(
-            record(toolName, 'deny', 'Subagents are read-only and cannot call draft proposal tools', null, agentID)
+            record(toolName, 'deny', 'Subagents are read-only and cannot call proposal tools', null, agentID)
           );
         }
         if (subagentReadOnlySet && !subagentReadOnlySet.has(toolName)) {
@@ -245,7 +245,7 @@ function validateAndFreezeSubagents(
         toolName === AGENT_BUILT_IN_NAME ||
         toolName === LEGACY_AGENT_TOOL_NAME ||
         !toolName.startsWith(MCP_CAP_KIT_PREFIX) ||
-        toolName.startsWith(DRAFT_TOOL_PREFIX) ||
+        toolName.startsWith(PROPOSE_TOOL_PREFIX) ||
         !allowedMcpTools.has(toolName)
       ) {
         throw new Error(`Subagent "${name}" tool "${toolName}" is forbidden (subagents are strictly read-only MCP)`);

@@ -1091,7 +1091,7 @@ def sweep_stale_staging(
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> list[str]:
-    """Remove abandoned `_staging/<example_id>/`, `_skills_staging/<user_hash>/<staging_id>/`, and `_tasks_staging/<user_hash>/<staging_id>/` folders older than `max_age_hours`.
+    """Remove abandoned `_staging/<example_id>/`, `_skills_staging/<user_hash>/<staging_id>/`, `_tasks_staging/<user_hash>/<staging_id>/`, and `_pr_staging/<user_hash>/<staging_id>/` folders older than `max_age_hours`.
 
     Judges age strictly by the newest regular file's st_mtime inside each folder (never the
     directory's synthesized UC Volume mtime), keeps folders with no readable file timestamps,
@@ -1129,7 +1129,7 @@ def sweep_stale_staging(
 
     user_hash_re = re.compile(r"^[0-9a-f]{16}$")
     staging_id_re = re.compile(r"^stg-[0-9a-f]{24}$")
-    for staged_kind in ("_skills_staging", "_tasks_staging"):
+    for staged_kind in ("_skills_staging", "_tasks_staging", "_pr_staging"):
         kind_root = root / staged_kind
         if kind_root.is_symlink():
             raise ValueError(f"{staged_kind} root must not be a symlink: {kind_root}")

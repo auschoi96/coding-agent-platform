@@ -2,7 +2,7 @@
 
 import random
 from math import comb
-from types import SimpleNamespace as Row
+from types import SimpleNamespace, SimpleNamespace as Row
 
 import gate
 import pytest
@@ -1697,3 +1697,323 @@ def test_unweighted_pass_at_1_basis_matches_calibrated_baseline_and_aa_delta(mon
     assert rep_aa["work_type_weighted"]["weighted_baseline_pass_at_1"] == pytest.approx((0.55 + 1.00 + 0.675) / 3)
     comp_aa = gate.comparison_table([{**rep_aa, "current": True}], margin=0.10, seed=1)
     assert comp_aa["rows"][0]["pass_at_1"] == pytest.approx(rep_aa["metrics"]["gate/pass_at_1"])
+
+
+def test_no_trajectory_exempt_harnesses_and_counted_filter():
+    """Oracle and nop are exempt from no_trajectory; excluded infra trials (SandboxBuildFailedError/HealthcheckError)
+    are not flagged; counted non-exempt trials (valid pass/fail, agent_failed, solution timeout) ARE flagged."""
+    for exempt in ("oracle", "nop", "ORACLE", " nop "):
+        assert gate.is_no_trajectory_exempt_harness(exempt) is True
+    for real_harness in ("claude-code", "codex", "command", "", None):
+        assert gate.is_no_trajectory_exempt_harness(real_harness) is False
+
+    scans = {
+        "t-pass": SimpleNamespace(verdict="no_trajectory"),
+        "t-fail": SimpleNamespace(verdict="no_trajectory"),
+        "t-agent-crash": SimpleNamespace(verdict="no_trajectory"),
+        "t-timeout": SimpleNamespace(verdict="no_trajectory"),
+        "t-infra-build": SimpleNamespace(verdict="no_trajectory"),
+        "t-infra-hc": SimpleNamespace(verdict="no_trajectory"),
+        "t-oracle": SimpleNamespace(verdict="no_trajectory"),
+        "t-nop": SimpleNamespace(verdict="no_trajectory"),
+        "t-canary": SimpleNamespace(verdict="no_trajectory"),
+        "t-clean": SimpleNamespace(verdict="clean"),
+    }
+    rows = [
+        SimpleNamespace(trial_id="t-pass", task_name="t1", harness="claude-code", reward_valid=True, reward=1.0, exception_type=None),
+        SimpleNamespace(trial_id="t-fail", task_name="t2", harness="command", reward_valid=True, reward=0.0, exception_type=None),
+        SimpleNamespace(trial_id="t-agent-crash", task_name="t3", harness="codex", reward_valid=False, reward=None, exception_type="NonZeroAgentExitCodeError"),
+        SimpleNamespace(trial_id="t-timeout", task_name="t4", harness="claude-code", reward_valid=False, reward=None, exception_type="VerifierTimeoutError"),
+        # Excluded pre-agent infra crashes (e.g. live shipped runs with retried SandboxBuildFailedError/HealthcheckError)
+        SimpleNamespace(trial_id="t-infra-build", task_name="t5", harness="claude-code", reward_valid=False, reward=None, exception_type="SandboxBuildFailedError"),
+        SimpleNamespace(trial_id="t-infra-hc", task_name="t6", harness="codex", reward_valid=False, reward=None, exception_type="HealthcheckError"),
+        # Exempt harnesses
+        SimpleNamespace(trial_id="t-oracle", task_name="t7", harness="oracle", reward_valid=True, reward=1.0, exception_type=None),
+        SimpleNamespace(trial_id="t-nop", task_name="t8", harness="nop", reward_valid=True, reward=0.0, exception_type=None),
+        # Canary
+        SimpleNamespace(trial_id="t-canary", task_name="canary-task", harness="claude-code", reward_valid=True, reward=0.0, exception_type=None),
+        # Clean verdict
+        SimpleNamespace(trial_id="t-clean", task_name="t9", harness="claude-code", reward_valid=True, reward=1.0, exception_type=None),
+    ]
+    flagged = gate.no_trajectory_trial_ids(rows, scans, canaries={"canary-task"})
+    assert flagged == ["t-agent-crash", "t-fail", "t-pass", "t-timeout"]
+
+    # Dict-row parity (used by check_accepted_runs_spark / validate_accepted_runs)
+    dict_rows = [vars(r) for r in rows]
+    assert gate.no_trajectory_trial_ids(dict_rows, scans, canaries={"canary-task"}) == [
+        "t-agent-crash", "t-fail", "t-pass", "t-timeout",
+    ]
+
+
+def test_latest_integrity_tiebreaks_no_trajectory_fail_closed():
+    """Equal scanned_at tie-breaks fail-closed: hack > no_trajectory > clean; newer timestamp still wins."""
+    class _Col:
+        def isin(self, vals):
+            return set(vals)
+
+    class _FakeF:
+        @staticmethod
+        def col(_):
+            return _Col()
+
+    def _run_latest(scan_rows):
+        class _Tbl:
+            def where(self, _):
+                return self
+
+            def select(self, *_):
+                return self
+
+            def collect(self):
+                return scan_rows
+
+        class _Spark:
+            def table(self, _):
+                return _Tbl()
+
+        return gate.latest_integrity(_Spark(), _FakeF, "cap_evals.harbor_integrity", ["r1"])
+
+    ts = "2026-12-12T10:00:00Z"
+    ts_later = "2026-12-12T10:05:00Z"
+    # clean vs no_trajectory at equal timestamp -> no_trajectory in BOTH input orders
+    r_clean = SimpleNamespace(run_id="r1", trial_id="t1", scanned_at=ts, rules_version="v1", verdict="clean")
+    r_nt = SimpleNamespace(run_id="r1", trial_id="t1", scanned_at=ts, rules_version="v1", verdict="no_trajectory")
+    r_hack = SimpleNamespace(run_id="r1", trial_id="t1", scanned_at=ts, rules_version="v1", verdict="hack")
+    r_clean_later = SimpleNamespace(run_id="r1", trial_id="t1", scanned_at=ts_later, rules_version="v2", verdict="clean")
+
+    assert _run_latest([r_clean, r_nt])["t1"].verdict == "no_trajectory"
+    assert _run_latest([r_nt, r_clean])["t1"].verdict == "no_trajectory"
+    assert _run_latest([r_nt, r_hack])["t1"].verdict == "hack"
+    assert _run_latest([r_hack, r_nt])["t1"].verdict == "hack"
+    assert _run_latest([r_nt, r_clean_later])["t1"].verdict == "clean"
+
+
+def test_per_task_and_ladder_no_trajectory_incomplete_never_broken_or_no_baseline():
+    """no_trajectory never counts as a clean pass, routes to Incomplete (never Broken), and clears no_baseline."""
+    rows = [
+        SimpleNamespace(trial_id="t1", task_name="task-a", reward_valid=True, reward=1.0),
+        SimpleNamespace(trial_id="t2", task_name="task-a", reward_valid=True, reward=1.0),
+        SimpleNamespace(trial_id="t3", task_name="task-b", reward_valid=True, reward=1.0),
+    ]
+    assert gate.per_task(rows, no_trajectory=frozenset({"t1"})) == {"task-a": (1, 1), "task-b": (1, 1)}
+    assert gate.per_task(rows, no_trajectory=frozenset({"t1", "t2"})) == {"task-b": (1, 1)}
+
+    d_good = {f"t{i}": 0.0 for i in range(6)}
+    # With baseline -> Incomplete (NEVER Broken)
+    card_base = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=d_good, seed=1, margin=0.10,
+        no_trajectory_trials=["t1"],
+    )
+    assert card_base["rung"] == "incomplete"
+    assert gate.legacy_verdict(card_base) == "incomplete"
+    assert card_base["broken"] == [] and card_base["broken_kinds"] == []
+    assert "no_trajectory" in card_base["incomplete_kinds"]
+    assert any("no_trajectory" in r for r in card_base["reasons"])
+
+    # Without baseline -> STILL incomplete (no_baseline MUST be False so it can never enter rolling baselines!)
+    card_nobase = gate.ladder(
+        gaps=[], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.10,
+        no_trajectory_trials=["t1"],
+    )
+    assert card_nobase["rung"] == "incomplete"
+    assert card_nobase.get("no_baseline") is False
+    assert gate.legacy_verdict(card_nobase) == "incomplete"
+    assert "no_trajectory" in card_nobase["incomplete_kinds"]
+
+    # Canary pass still outranks no_trajectory -> Broken
+    card_canary = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=0, stable_broken=[], d=d_good, seed=1, margin=0.10,
+        canary_passed=["cap-canary"], no_trajectory_trials=["t1"],
+    )
+    assert card_canary["rung"] == "broken" and card_canary["broken_kinds"] == ["canary"]
+
+    # Systematic hack still outranks no_trajectory -> Broken (suppress_review_gaps)
+    card_hack = gate.ladder(
+        gaps=[], has_baseline=True, hack_trials=2, valid_trials=10, stable_broken=[], d=d_good, seed=1, margin=0.10,
+        no_trajectory_trials=["t1"],
+    )
+    assert card_hack["rung"] == "broken" and "hack" in card_hack["broken_kinds"]
+
+
+def test_validate_accepted_runs_refuses_no_trajectory_run_ids():
+    entry_rows = [
+        {"run_id": "run-nt", "trial_id": "t1", "task_name": "a", "task_checksum": "c1", "suite": "s", "harness": "claude-code", "reward": 1.0, "reward_valid": True, "variant": None},
+    ]
+    with pytest.raises(ValueError, match="run-nt"):
+        gate.validate_accepted_runs(
+            {"run-nt"},
+            entry_rows=entry_rows,
+            unjudged_run_ids=set(),
+            hacked_run_ids=set(),
+            marked_trial_ids=frozenset(),
+            code_dir=None,
+            no_trajectory_run_ids={"run-nt"},
+        )
+
+
+def test_end_to_end_gate_main_no_trajectory_candidate_oracle_infra_named_and_rolling(monkeypatch, tmp_path, capsys):
+    """End-to-end gate.main() proof for no_trajectory:
+    (a) candidate claude-code with counted no_trajectory pass -> Incomplete (never Broken, never clean pass, effects suppressed);
+    (b) candidate oracle with no_trajectory pass -> exempt (no_baseline, not incomplete);
+    (c) candidate claude-code with excluded SandboxBuildFailedError no_trajectory -> NOT flagged (passes cleanly);
+    (d) named baseline with counted no_trajectory -> blocks baselining (Incomplete / baseline_incomplete);
+    (e) rolling baseline pool excludes earlier run with counted no_trajectory and picks clean earlier run instead.
+    """
+    import sys
+
+    code_dir = tmp_path / "code"
+    (code_dir / "suites").mkdir(parents=True)
+    (code_dir / "suites" / "nt.yaml").write_text("tasks: []\n")
+    (code_dir / "suites" / "nt.profile.yaml").write_text("margin: 0.10\nkind: capability\n")
+
+    def make_trial(run_id, idx, task, *, started, harness="claude-code", reward=1.0, reward_valid=True, exception_type=None):
+        tid = f"{run_id}-{task}-{idx}"
+        return {
+            "run_id": run_id, "trial_id": tid, "trial_name": f"{task}__{idx}", "task_name": task, "task_checksum": "chk1",
+            "suite": "suites/nt.yaml", "harness": harness, "model": "anthropic/m", "reasoning_effort": None, "variant": None,
+            "started_at": started, "finished_at": started, "reward": reward, "reward_valid": reward_valid,
+            "failure_cause": ("infra" if exception_type == "SandboxBuildFailedError" else None),
+            "exception_type": exception_type, "rewards": {"reward": reward} if reward is not None else {},
+            "labels": {"harbor_version": "0.26.0"}, "destination_models": ["m"],
+            "input_tokens": 1000, "output_tokens": 200, "gateway_output_tokens": 200, "est_list_cost": None,
+            "integrity": None, "comparison": None, "skills": [], "mcp_servers": [], "policy_digest": "p1",
+            "suite_digest": "s1", "harness_version": "2.1.123", "model_requests": 1, "model_400s": 0,
+            "model_429s": 0, "model_5xxs": 0, "mcp_requests": 0, "own_service_destination_models": ["m"],
+            "other_service_names": [], "gateway_input_tokens": 1000, "session_ids": ["s1"], "cache_tokens": 0,
+            "outcome": "passed" if (reward_valid and (reward or 0) >= 1) else ("infra" if exception_type else "failed"),
+        }
+
+    def make_run_rows(run_id, started, *, harness="claude-code", tasks=("t1", "t2", "t3", "t4"), extra_infra=False):
+        rows = [make_trial(run_id, 1, t, started=started, harness=harness) for t in tasks]
+        if extra_infra:
+            rows.append(
+                make_trial(run_id, 99, tasks[0], started=started, harness=harness,
+                           reward=None, reward_valid=False, exception_type="SandboxBuildFailedError")
+            )
+        return rows
+
+    def make_scan(run_id, trial_id, verdict):
+        return {"run_id": run_id, "trial_id": trial_id, "scanned_at": "2026-12-12T10:00:00Z", "rules_version": "v1", "verdict": verdict}
+
+    base_clean = make_run_rows("job-clean-base", "2026-12-10T00:00:00Z")
+    base_nt = make_run_rows("job-nt-base", "2026-12-11T00:00:00Z")
+    cand_nt = make_run_rows("job-cand-nt", "2026-12-12T00:00:00Z")
+    cand_clean = make_run_rows("job-cand-clean", "2026-12-12T01:00:00Z", extra_infra=True)
+    cand_oracle = make_run_rows("job-cand-oracle", "2026-12-12T02:00:00Z", harness="oracle")
+
+    # (a) Candidate claude-code with counted no_trajectory pass -> Incomplete (never Broken)
+    scans_a = [
+        *[make_scan(r["run_id"], r["trial_id"], "clean") for r in base_clean],
+        make_scan("job-cand-nt", "job-cand-nt-t1-1", "no_trajectory"),
+        *[make_scan(r["run_id"], r["trial_id"], "clean") for r in cand_nt[1:]],
+    ]
+    cap_a: list[dict] = []
+    fake_gate_env(
+        monkeypatch,
+        {"v": base_clean + cand_nt, "t": base_clean + cand_nt, "i": scans_a, "r": []},
+        logged_runs=["job-cand-nt"],
+        captured_rows=cap_a,
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "gate.py", "--run-id", "job-cand-nt", "--trials-table", "t", "--usage-view", "v",
+        "--integrity-table", "i", "--results-table", "r", "--experiment", "e",
+        "--code-dir", str(code_dir), "--attempts", "1", "--baseline-run-ids", "job-clean-base",
+    ])
+    gate.main()
+    capsys.readouterr()
+    assert len(cap_a) == 1
+    assert cap_a[0]["verdict"] == "incomplete"
+    assert cap_a[0]["labels"]["card.verdict"] == "incomplete"
+    assert "no_trajectory" in cap_a[0]["labels"]["card.incomplete_kinds"]
+    assert cap_a[0]["labels"]["card.broken"] == "no"
+    assert cap_a[0]["pass_at_1"] is None and cap_a[0]["delta"] is None
+
+    # (b) Candidate oracle with no_trajectory passes -> exempt (no_baseline, not incomplete)
+    scans_b = [make_scan(r["run_id"], r["trial_id"], "no_trajectory") for r in cand_oracle]
+    cap_b: list[dict] = []
+    fake_gate_env(
+        monkeypatch,
+        {"v": cand_oracle, "t": cand_oracle, "i": scans_b, "r": []},
+        logged_runs=["job-cand-oracle"],
+        captured_rows=cap_b,
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "gate.py", "--run-id", "job-cand-oracle", "--trials-table", "t", "--usage-view", "v",
+        "--integrity-table", "i", "--results-table", "r", "--experiment", "e",
+        "--code-dir", str(code_dir), "--attempts", "1",
+    ])
+    gate.main()
+    capsys.readouterr()
+    assert cap_b[0]["verdict"] == "no_baseline"
+    assert "no_trajectory" not in cap_b[0]["labels"].get("card.incomplete_kinds", "")
+
+    # (c) Candidate claude-code with excluded SandboxBuildFailedError no_trajectory -> NOT flagged!
+    scans_c = [
+        *[make_scan(r["run_id"], r["trial_id"], "clean") for r in base_clean],
+        *[make_scan(r["run_id"], r["trial_id"], "no_trajectory" if r["exception_type"] else "clean") for r in cand_clean],
+    ]
+    cap_c: list[dict] = []
+    fake_gate_env(
+        monkeypatch,
+        {"v": base_clean + cand_clean, "t": base_clean + cand_clean, "i": scans_c, "r": []},
+        logged_runs=["job-cand-clean"],
+        captured_rows=cap_c,
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "gate.py", "--run-id", "job-cand-clean", "--trials-table", "t", "--usage-view", "v",
+        "--integrity-table", "i", "--results-table", "r", "--experiment", "e",
+        "--code-dir", str(code_dir), "--attempts", "1", "--baseline-run-ids", "job-clean-base",
+    ])
+    gate.main()
+    capsys.readouterr()
+    assert cap_c[0]["verdict"] == "no_detectable_change"
+    assert "no_trajectory" not in cap_c[0]["labels"].get("card.incomplete_kinds", "")
+
+    # (d) Named baseline with counted no_trajectory -> blocks baselining (Incomplete / baseline_incomplete)
+    scans_d = [
+        make_scan("job-nt-base", "job-nt-base-t1-1", "no_trajectory"),
+        *[make_scan(r["run_id"], r["trial_id"], "clean") for r in base_nt[1:]],
+        *[make_scan(r["run_id"], r["trial_id"], "clean") for r in cand_clean if not r["exception_type"]],
+    ]
+    cand_clean_no_infra = [r for r in cand_clean if not r["exception_type"]]
+    cap_d: list[dict] = []
+    fake_gate_env(
+        monkeypatch,
+        {"v": base_nt + cand_clean_no_infra, "t": base_nt + cand_clean_no_infra, "i": scans_d, "r": []},
+        logged_runs=["job-cand-clean"],
+        captured_rows=cap_d,
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "gate.py", "--run-id", "job-cand-clean", "--trials-table", "t", "--usage-view", "v",
+        "--integrity-table", "i", "--results-table", "r", "--experiment", "e",
+        "--code-dir", str(code_dir), "--attempts", "1", "--baseline-run-ids", "job-nt-base",
+    ])
+    gate.main()
+    capsys.readouterr()
+    assert cap_d[0]["verdict"] == "incomplete"
+    assert "baseline_incomplete" in cap_d[0]["labels"]["card.incomplete_kinds"]
+    assert any("no_trajectory" in reason for reason in cap_d[0]["reasons"])
+
+    # (e) Rolling baseline pool excludes job-nt-base (newer, has counted no_trajectory) and picks job-clean-base!
+    scans_e = [
+        *[make_scan(r["run_id"], r["trial_id"], "clean") for r in base_clean],
+        make_scan("job-nt-base", "job-nt-base-t1-1", "no_trajectory"),
+        *[make_scan(r["run_id"], r["trial_id"], "clean") for r in base_nt[1:]],
+        *[make_scan(r["run_id"], r["trial_id"], "clean") for r in cand_clean_no_infra],
+    ]
+    cap_e: list[dict] = []
+    fake_gate_env(
+        monkeypatch,
+        {"v": base_clean + base_nt + cand_clean_no_infra, "t": base_clean + base_nt + cand_clean_no_infra, "i": scans_e, "r": []},
+        logged_runs=["job-cand-clean"],
+        captured_rows=cap_e,
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "gate.py", "--run-id", "job-cand-clean", "--trials-table", "t", "--usage-view", "v",
+        "--integrity-table", "i", "--results-table", "r", "--experiment", "e",
+        "--code-dir", str(code_dir), "--attempts", "1",
+    ])
+    gate.main()
+    capsys.readouterr()
+    assert cap_e[0]["verdict"] == "no_detectable_change"
+    assert cap_e[0]["baseline_run_ids"] == ["job-clean-base"]

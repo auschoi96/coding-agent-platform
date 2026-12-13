@@ -159,8 +159,8 @@ export interface ReviewStore {
   /** Runs strictly inside `asUser(req, ...)` (OBO identity). */
   loadQueueSnapshot(queue: string): Promise<ReviewStoreReadResult<ReviewQueueSnapshot>>;
   /**
-   * Runs strictly OUTSIDE `asUser(req, ...)` as the app's own SP identity (Contract v4 / M3).
-   * Reads `<catalog>.cap_evals.faithfulness_item_meta` for the requested opaque `sample_key`s.
+   * Runs strictly OUTSIDE `asUser(req, ...)` as the app's own SP identity (S1-1 Option 2).
+   * Reads `/Volumes/<catalog>/cap_evals/faithfulness_meta/v1/items/<sample_key>.json` via Files API.
    */
   loadItemMeta(sampleKeys: ReadonlyArray<string>): Promise<ReviewItemMetaResult>;
   /** Runs strictly inside `asUser(req, ...)` (OBO identity). */

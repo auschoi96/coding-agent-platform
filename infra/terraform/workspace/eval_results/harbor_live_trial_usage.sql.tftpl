@@ -1,0 +1,11 @@
+SELECT
+  r.request_tags['cap.run_id'] AS run_id,
+  r.request_tags['cap.trial_id'] AS trial_name,
+  r.service_name,
+  array_sort(collect_set(r.destination_model)) AS destination_models,
+  count(*) AS model_requests
+FROM ${catalog}.cap_obs.gateway_requests r
+WHERE r.service_type = 'MODEL_SERVICE'
+  AND nullif(r.request_tags['cap.run_id'], '') IS NOT NULL
+  AND nullif(r.request_tags['cap.trial_id'], '') IS NOT NULL
+GROUP BY 1, 2, 3

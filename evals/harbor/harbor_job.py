@@ -423,7 +423,7 @@ def resolve_configured_aux_services(agent: str, settings_dirs: Sequence[Path], *
     - Codex and other harnesses: declare no auxiliary services (`[]`, recorded as `"none"` in
       `harbor_trials.labels['configured_aux_services']`).
     """
-    if str(agent).strip().lower() != "claude-code":
+    if str(agent).strip().lower() not in ("claude-code", "command"):
         return []
     # Match databricks_sandbox.py: all *.json drop-ins flatten into one managed-settings.d/
     # (later settings_dirs win only on a filename clash) and Claude Code merges in sorted filename order.
@@ -474,6 +474,7 @@ def copy_settings(src: Path, out: Path) -> Path:
 _CODEX_TABLE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 _TOML_HEADER = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
 CAP_CODEX_AGENT_PATH = "cap_harbor.codex_agent:CapCodexAgent"
+CAP_COMMAND_AGENT_PATH = "cap_harbor.command_agent:CapCommandAgent"
 
 
 def codex_managed_config(host: str, token_command: str, mcp_servers: list[dict[str, Any]]) -> str:
@@ -1049,10 +1050,12 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
     """An arm's Harbor command, with its drop-ins written under its own /tmp/harbor-jobs/<run id>."""
     multi = n_arms > 1
     local_out = Path("/tmp/harbor-jobs") / arm.run_id
+    arm_agent = (getattr(arm, "agent", "") or a.agent).strip()
     settings_dirs = [*a.claude_settings]
-    agent_kwargs = [*a.agent_kwarg, *(a.policy_tier_kwarg if with_tier else [])]
+    # Policy-tier agent kwargs (e.g. Claude Code permission_mode=dontAsk / allowed_tools=...) apply to claude-code, not BYO command.
+    agent_kwargs = [*a.agent_kwarg, *(a.policy_tier_kwarg if (with_tier and arm_agent != "command") else [])]
     extra_eks: list[str] = []
-    if a.agent == "codex":
+    if arm_agent == "codex":
         trial_servers = trial_mcp(host, mcp)
         codex_cfg_arg = Path(a.codex_config) if getattr(a, "codex_config", None) else None
         codex_out = write_codex_trial_settings(
@@ -1079,16 +1082,106 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
     else:
         if with_tier:
             settings_dirs.append(str(copy_settings(Path(a.policy_tier), local_out / "policy-tier")))
-        if a.agent == "claude-code":
+        if arm_agent == "claude-code" or (arm_agent == "command" and getattr(a, "developer_settings", None)):
             settings_out = write_trial_settings(Path(a.developer_settings), local_out / "trial-settings", token_command,
                                                 tuple(mcp_name(f) for f in mcp), model=arm.model.split("/", 1)[-1])
             settings_dirs.insert(0, str(settings_out))
+        arm_dropins = (getattr(arm, "claude_dropins_dir", "") or (getattr(a, "claude_dropins_dir", "") if arm_agent == a.agent else "") or "").strip()
+        if arm_dropins:
+            from cap_harbor.databricks_sandbox import validate_claude_dropins_dir
+
+            validated_dropins = validate_claude_dropins_dir(Path(arm_dropins))
+            dropins_out = local_out / "claude-dropins"
+            dropins_out.mkdir(parents=True, exist_ok=True)
+            for src in validated_dropins:
+                shutil.copy2(src, dropins_out / src.name)
+            extra_eks.append(f"claude_dropins_dir={dropins_out}")
+    if arm_agent == "command":
+        from cap_harbor.command_agent import (
+            validate_command_argv,
+            validate_config_dir,
+            validate_env_allowlist,
+            validate_requirements_lock,
+        )
+
+        same_top = arm_agent == a.agent
+        raw_argv = (getattr(arm, "command_argv_json", "") or (getattr(a, "command_argv_json", "") if same_top else "") or "").strip()
+        norm_argv = validate_command_argv(raw_argv)
+        agent_kwargs.append(f"command_argv_json={json.dumps(norm_argv, separators=(',', ':'))}")
+        arm_reqs = (getattr(arm, "command_setup_requirements", "") or (getattr(a, "command_setup_requirements", "") if same_top else "") or "").strip()
+        if arm_reqs:
+            req_src = Path(arm_reqs)
+            if not req_src.is_file():
+                raise ValueError(f"--command-setup-requirements does not exist: {req_src}")
+            validate_requirements_lock(req_src.read_text(encoding="utf-8"))
+            local_out.mkdir(parents=True, exist_ok=True)
+            req_snap = local_out / "byo-requirements.lock"
+            shutil.copy2(req_src, req_snap)
+            agent_kwargs.append(f"setup_requirements_file={req_snap}")
+        arm_links = (getattr(arm, "command_pip_find_links", "") or (getattr(a, "command_pip_find_links", "") if same_top else "") or "").strip()
+        if arm_links:
+            agent_kwargs.append(f"pip_find_links={arm_links}")
+        # Never expose allow_apt_venv on candidate arms from --arms: opt-in applies only to single-arm / top-level current CLI.
+        if (not multi or arm.name == "current") and getattr(a, "command_allow_apt_venv", False):
+            if arm_links:
+                raise ValueError("--command-allow-apt-venv cannot be combined with --command-pip-find-links")
+            agent_kwargs.append("allow_apt_venv=true")
+            print(
+                f"[{arm.name}] WARNING: --command-allow-apt-venv enabled (explicit non-gated opt-in; "
+                "unpinned python3-venv apt install allowed if image lacks venv/uv/pip)"
+            )
+        arm_cfg_dir = (getattr(arm, "command_config_dir", "") or (getattr(a, "command_config_dir", "") if same_top else "") or "").strip()
+        if arm_cfg_dir:
+            cfg_src = Path(arm_cfg_dir)
+            cfg_files = validate_config_dir(cfg_src)
+            cfg_snap = local_out / "byo-config"
+            for src, rel in cfg_files:
+                dst = cfg_snap / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+            agent_kwargs.append(f"config_dir={cfg_snap}")
+        arm_env_raw = getattr(arm, "command_env_allowlist", None) or (getattr(a, "command_env_allowlist", None) if same_top else None)
+        if arm_env_raw:
+            env_map = validate_env_allowlist(list(arm_env_raw))
+            if env_map:
+                agent_kwargs.append(
+                    f"env_allowlist={json.dumps([f'{k}={v}' for k, v in sorted(env_map.items())], separators=(',', ':'))}"
+                )
     if getattr(a, "mcp_cassettes_dir", ""):
         extra_eks.append(f"mcp_cassettes_dir={a.mcp_cassettes_dir}")
+    extra_eks += [f"trial_run_id={arm.run_id}", f"trial_arm={arm.name}"]
+    arm_subagents = (getattr(arm, "subagents_dir", "") or (getattr(a, "subagents_dir", "") if arm_agent == a.agent else "") or "").strip()
+    if arm_subagents:
+        if arm_agent != "claude-code":
+            raise ValueError(f"--subagents-dir is supported only for claude-code, not {arm_agent!r}")
+        from cap_harbor.databricks_sandbox import validate_claude_subagents_dir
+
+        validated_subagents = validate_claude_subagents_dir(Path(arm_subagents))
+        subagents_out = local_out / "claude-subagents"
+        subagents_out.mkdir(parents=True, exist_ok=True)
+        for src in validated_subagents:
+            shutil.copy2(src, subagents_out / src.name)
+        extra_eks.append(f"claude_subagents_dir={subagents_out}")
+    arm_instructions = (
+        getattr(arm, "instructions_file", "")
+        or (getattr(a, "claude_instructions_file", "") if arm_agent == a.agent else "")
+        or ""
+    ).strip()
+    if arm_instructions:
+        if arm_agent != "claude-code":
+            raise ValueError(f"--claude-instructions-file is supported only for claude-code, not {arm_agent!r}")
+        from cap_harbor.databricks_sandbox import validate_claude_instructions_file
+
+        validated_instr = validate_claude_instructions_file(Path(arm_instructions))
+        instr_dir = local_out / "claude-instructions"
+        instr_dir.mkdir(parents=True, exist_ok=True)
+        instr_snap = instr_dir / "CLAUDE.md"
+        shutil.copy2(validated_instr, instr_snap)
+        extra_eks.append(f"claude_instructions_file={instr_snap}")
     component_args = [arg for d in skill_dirs for arg in ("--skill", str(d))]
     if mcp:
         component_args += ["--ek", f"mcp_servers={json.dumps(trial_mcp(host, mcp))}"]
-        if a.agent == "claude-code":
+        if arm_agent == "claude-code":
             # The standard tier's dontAsk mode runs only the tools it lists; trial-settings/57-trial-mcp.json allows the servers themselves.
             extra = ",".join(f"mcp__{mcp_name(f)}" for f in mcp)
             agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
@@ -1104,11 +1197,17 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
         source = ["-p", effective_task_path]
     else:
         source = ["-t", a.task]
-    harbor_agent = CAP_CODEX_AGENT_PATH if a.agent == "codex" else a.agent
+    harbor_agent = (
+        CAP_CODEX_AGENT_PATH
+        if arm_agent == "codex"
+        else CAP_COMMAND_AGENT_PATH
+        if arm_agent == "command"
+        else arm_agent
+    )
     cmd = [
         *HARBOR, "run", "-y", *source, "-a", harbor_agent, "-m", arm.model,
-        # terminus-2 installs nothing in the sandbox and refuses a version kwarg.
-        *([] if a.agent == "terminus-2" else ["--ak", f"version={a.agent_version}"]),
+        # terminus-2 and command (BYO) install no fixed npm/pip CLI version via --ak version=...
+        *([] if arm_agent in ("terminus-2", "command") else ["--ak", f"version={a.agent_version}"]),
         *[arg for kv in agent_kwargs for arg in ("--ak", kv)],
         "-k", str(a.attempts), "-n", str(a.n_concurrent),
         "-e", "cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment", "-o", str(local_out),
@@ -1116,7 +1215,7 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
     ]
     if a.image_schema:
         cmd += ["--ek", f"image_schema={a.image_schema}"]
-    if settings_dirs and a.agent != "codex":
+    if settings_dirs and arm_agent != "codex":
         cmd += ["--ek", f"claude_settings_dirs={':'.join(settings_dirs)}"]
     for ek in extra_eks:
         cmd += ["--ek", ek]
@@ -1125,11 +1224,43 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
                    copy_workers=32 // n_arms)
 
 
+_EPHEMERAL_AGENT_KWARG_PREFIXES = ("setup_requirements_file=", "config_dir=")
+
+
 def arm_config(a, plan: ArmPlan, digest) -> dict:
     """What an arm runs, for its digest in the manifest and excluded-trial resume guard."""
-    return {"agent": getattr(a, "agent", ""), "agent_version": getattr(a, "agent_version", ""), "model": plan.arm.model,
-            "variant": plan.arm.variant, "agent_kwargs": plan.agent_kwargs, "skills": digest(plan.skill_dirs),
-            "mcp_servers": plan.mcp, "settings": digest([Path(d) for d in plan.settings_dirs])}
+    # Ephemeral per-run_id snapshot paths (`setup_requirements_file=`, `config_dir=`) are hashed by content below;
+    # stripping them from `agent_kwargs` keeps `arm_config` deterministic across run_ids for identical inputs.
+    arm_agent = (getattr(plan.arm, "agent", "") or getattr(a, "agent", "")).strip()
+    stable_kwargs = [kv for kv in plan.agent_kwargs if not kv.startswith(_EPHEMERAL_AGENT_KWARG_PREFIXES)]
+    cfg = {
+        "agent": arm_agent,
+        "agent_version": "" if arm_agent in ("terminus-2", "command") else getattr(a, "agent_version", ""),
+        "model": plan.arm.model,
+        "variant": plan.arm.variant,
+        "agent_kwargs": stable_kwargs,
+        "skills": digest(plan.skill_dirs),
+        "mcp_servers": plan.mcp,
+        "settings": digest([Path(d) for d in plan.settings_dirs]),
+    }
+    subagents_snap = plan.local_out / "claude-subagents"
+    if subagents_snap.is_dir():
+        cfg["subagents"] = digest([subagents_snap])
+    instructions_snap = plan.local_out / "claude-instructions"
+    if instructions_snap.is_dir():
+        cfg["instructions"] = digest([instructions_snap])
+    dropins_snap = plan.local_out / "claude-dropins"
+    if dropins_snap.is_dir():
+        cfg["claude_dropins"] = digest([dropins_snap])
+    byo_cfg_snap = plan.local_out / "byo-config"
+    if byo_cfg_snap.is_dir():
+        cfg["byo_config"] = digest([byo_cfg_snap])
+    byo_req_snap = plan.local_out / "byo-requirements.lock"
+    if byo_req_snap.is_file():
+        cfg["byo_requirements"] = digest([byo_req_snap])
+    if "allow_apt_venv=true" in stable_kwargs:
+        cfg["byo_allow_apt_venv"] = True
+    return cfg
 
 
 def run_arms(plans: list[ArmPlan], run_one, cap: float | None = None, poll: float | None = None) -> dict[str, ArmOutcome]:
@@ -1216,6 +1347,7 @@ def run_interleaved_arms(
     finalize_one,
     cap: float | None = None,
     poll: float | None = None,
+    on_round_complete=None,
 ) -> dict[str, ArmOutcome]:
     """H4 (E1.3a): execute multi-arm runs attempt-by-attempt in interleaved rounds (`round_id = 1..attempts`).
 
@@ -1232,6 +1364,7 @@ def run_interleaved_arms(
     returncodes: dict[str, int] = {p.arm.name: 0 for p in plans}
     resumed_codes: dict[str, int] = {p.arm.name: 0 for p in plans}
     started_arms: set[str] = set()
+    stopped_early: set[str] = set()
     active: list[ArmPlan] = list(plans)
 
     def _guarded_round(plan: ArmPlan, round_id: int, log_mode: str) -> tuple[int, int, str]:
@@ -1243,7 +1376,7 @@ def run_interleaved_arms(
             return 1, 0, "raised (traceback above)"
 
     for round_id in range(1, n_rounds + 1):
-        ordered = round_arm_order([p for p in active if p.arm.name not in errors], round_id)
+        ordered = round_arm_order([p for p in active if p.arm.name not in errors and p.arm.name not in stopped_early], round_id)
         if not ordered:
             break
         log_mode = "w" if round_id == 1 else "a"
@@ -1277,6 +1410,15 @@ def run_interleaved_arms(
                         returncodes[name] = rc
                     if res and not resumed_codes[name]:
                         resumed_codes[name] = res
+        if on_round_complete is not None and round_id < n_rounds:
+            round_survivors = [p for p in active if p.arm.name not in errors and p.arm.name not in stopped_early]
+            if round_survivors:
+                newly_stopped = set(on_round_complete(round_id, round_survivors) or ())
+                if newly_stopped:
+                    if "current" in newly_stopped:
+                        stopped_early |= {p.arm.name for p in round_survivors}
+                    else:
+                        stopped_early |= newly_stopped
 
     outcomes: dict[str, ArmOutcome] = {}
     to_finalize = [p for p in plans if p.arm.name in started_arms and p.arm.name not in errors]
@@ -1299,6 +1441,91 @@ def run_interleaved_arms(
         if name not in outcomes:
             outcomes[name] = ArmOutcome(returncode=1, error=errors.get(name, "not started"))
     return {plan.arm.name: outcomes[plan.arm.name] for plan in plans}
+
+
+def evaluate_round_fallback_stop(
+    *,
+    round_id: int,
+    active_plans: list[ArmPlan],
+    attempts: int,
+    max_fallback_pct: int,
+    configured_routing: dict[str, dict],
+    live_usage_rows_fn,
+    aux_services_by_arm: dict[str, set[str]] | None = None,
+) -> set[str]:
+    """Zero-mid-run-write between-round fallback exhaustion guard (next10).
+
+    Reads ONLY settled rows from `cap_evals.harbor_live_trial_usage` (keyed by P3-0 `request_tags['cap.run_id']` and
+    `['cap.trial_id']`) — ZERO mid-run writes to `harbor_trials`. Writes `<local_out>/early_stop.json` before
+    `finalize_arm()` and the single end-of-run `append(..., fresh=True)` so every recorded row carries the labels and
+    `suite_digest` is computed once. Short runs (< ~30 min) rarely fire due to gateway view lag; long runs save the most.
+    """
+    from cap_harbor.fallback_guard import (
+        count_live_fallback_trials,
+        should_stop_for_fallbacks,
+        write_early_stop_marker,
+    )
+
+    stopped: set[str] = set()
+    stopped_info: dict[str, tuple[str, int, int]] = {}
+    aux_map = aux_services_by_arm or {}
+
+    for plan in active_plans:
+        cfg_info = configured_routing.get(plan.arm.model) or {}
+        primary = cfg_info.get("primary")
+        if not primary:
+            continue
+        seen_tasks: set[str] = set()
+        for res_path in plan.local_out.glob("*/*/result.json"):
+            try:
+                doc = json.loads(res_path.read_text(encoding="utf-8"))
+                tname = doc.get("task_name")
+                if isinstance(tname, str) and tname:
+                    seen_tasks.add(tname)
+            except (OSError, ValueError):
+                continue
+        planned_trials = len(seen_tasks) * max(1, int(attempts))
+        if planned_trials <= 0:
+            continue
+        live_rows = list(live_usage_rows_fn(plan) or ())
+        fb_count = count_live_fallback_trials(
+            live_rows,
+            own_service=plan.arm.model,
+            configured_primary=str(primary),
+            configured_aux_services=aux_map.get(plan.arm.name),
+        )
+        tripped, msg = should_stop_for_fallbacks(
+            planned_trials=planned_trials,
+            fallback_trials=fb_count,
+            max_fallback_pct=max_fallback_pct,
+        )
+        if tripped and msg:
+            stopped.add(plan.arm.name)
+            stopped_info[plan.arm.name] = (msg, fb_count, planned_trials)
+            write_early_stop_marker(
+                plan.local_out,
+                message=msg,
+                fallback_trials=fb_count,
+                planned_trials=planned_trials,
+                max_fallback_pct=max_fallback_pct,
+            )
+            print(f"{plan.prefix}[round {round_id}] {msg}")
+
+    if "current" in stopped_info:
+        cur_msg, cur_fb, cur_planned = stopped_info["current"]
+        cascade_msg = f"{cur_msg} (cascaded from current arm)"
+        for plan in active_plans:
+            if plan.arm.name not in stopped:
+                write_early_stop_marker(
+                    plan.local_out,
+                    message=cascade_msg,
+                    fallback_trials=cur_fb,
+                    planned_trials=cur_planned,
+                    max_fallback_pct=max_fallback_pct,
+                )
+                stopped.add(plan.arm.name)
+                print(f"{plan.prefix}[round {round_id}] {cascade_msg}")
+    return stopped
 
 
 def run_arm_round(plan: ArmPlan, round_id: int, a, env: dict, *, log_mode: str = "a") -> tuple[int, int]:
@@ -1489,6 +1716,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--include", action="append", default=[], help="Task name from --dataset (repeatable)")
     p.add_argument("--image-schema", help="UC schema with sandbox-ready task images (see evals/harbor/sandbox-image)")
     p.add_argument("--claude-settings", action="append", default=[], help="Directory of Claude Code managed-settings drop-ins to install in each sandbox (repeatable)")
+    p.add_argument("--claude-dropins-dir", default="",
+                   help="Optional governed directory of extra Claude Code drop-ins (5[6-9]-*.json JSON objects only; installed root-owned before agent starts)")
+    p.add_argument("--claude-instructions-file", default="",
+                   help="Optional governed Claude Code lead CLAUDE.md file mounted read-only (0444) at $CLAUDE_CONFIG_DIR/CLAUDE.md")
+    p.add_argument("--command-argv-json", default="",
+                   help="For --agent command (BYO): JSON array of argv strings (argv[0] under /opt/ or /usr/local/bin/)")
+    p.add_argument("--command-setup-requirements", default="",
+                   help="For --agent command (BYO): optional hash-pinned requirements lockfile installed into /opt/cap-byo-venv with .pth audit")
+    p.add_argument("--command-pip-find-links", default="",
+                   help="For --agent command (BYO): optional air-gapped wheelhouse directory/URL (--no-index --find-links)")
+    p.add_argument("--command-allow-apt-venv", action="store_true", default=False,
+                   help="For --agent command (BYO): explicit non-gated opt-in allowing apt-get install python3-venv when the image lacks venv/uv/pip (refused on gated runs and with --command-pip-find-links)")
+    p.add_argument("--command-config-dir", default="",
+                   help="For --agent command (BYO): optional governed overlay directory uploaded to /etc/cap-byo-agent/config/")
+    p.add_argument("--command-env-allowlist", action="append", default=[],
+                   help="For --agent command (BYO): optional non-secret KEY=VALUE env var (repeatable)")
     p.add_argument("--developer-settings", help="The environment's developer drop-ins as published to the clients volume (policies/claude/<env>/"
                                                 "managed-settings.d there); Claude Code trials get them as trial_settings makes them, in place of "
                                                 "the developer sign-in")
@@ -1504,6 +1747,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--policy-tier-kwarg", action="append", default=[], help="Agent kwarg key=value that the policy tier needs (repeatable; dropped with it)")
     p.add_argument("--skills", default="", help="Comma-separated skill roots relative to --skills-root (a version folder, skills/<name>/v<N>); empty: none")
     p.add_argument("--skills-root", help="Directory the --skills paths are relative to (the repository root in the bundle)")
+    p.add_argument("--subagents-dir", default="",
+                   help="Optional governed directory of Claude Code subagent .md files mounted 0444 root:root under $CLAUDE_CONFIG_DIR/agents/")
     p.add_argument("--mcp-servers", default="", help="Comma-separated Unity Catalog names of gateway MCP services for the agent; empty: none")
     p.add_argument("--shipped-components", choices=["config", "none"], default="none",
                    help="config: give the agent the MCP servers and skills of the published coding-agent config, as developers get them "
@@ -1522,6 +1767,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--volume", required=True, help="Volume path that gets each run directory (cap_evals/harbor_runs)")
     p.add_argument("--run-id", default=f"job-{int(time.time())}", help="Output directory name in --volume")
     p.add_argument("--results-table", help="UC table that gets one row per trial (cap_evals.harbor_trials)")
+    p.add_argument("--live-usage-view", default="",
+                   help="Optional narrow UC view (cap_evals.harbor_live_trial_usage) queried read-only between rounds for fallback early stop (zero mid-run writes)")
+    p.add_argument("--max-fallback-pct", type=int, default=20,
+                   help="Exact integer max fallback percentage (default 20) before between-round early stop trips")
     p.add_argument("--kit-commit", type=commit_sha, help="Git commit of the deployed bundle (a full SHA), recorded with each trial")
     p.add_argument("--rerun-excluded", action=argparse.BooleanOptionalAction, default=True,
                    help="Re-run excluded trials once with `harbor job resume`, keeping the excluded attempts under <run>/excluded/")
@@ -1559,8 +1808,25 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--codex-model-catalog is required for codex: trials install the environment's rendered model-catalog.json")
     if a.agent == "codex" and not a.policy_tier and a.variant != "no-policy-tier":
         p.error("--policy-tier is required for codex unless --variant no-policy-tier is set")
+    if a.subagents_dir and a.agent != "claude-code":
+        p.error("--subagents-dir is supported only for claude-code")
+    if a.claude_instructions_file and a.agent != "claude-code":
+        p.error("--claude-instructions-file is supported only for claude-code")
+    if a.agent == "command" and not a.command_argv_json:
+        p.error("--command-argv-json is required for --agent command")
+    if a.command_allow_apt_venv:
+        if a.agent != "command":
+            p.error("--command-allow-apt-venv is only valid with --agent command")
+        if a.command_pip_find_links:
+            p.error("--command-allow-apt-venv cannot be combined with --command-pip-find-links (air-gapped runs must use a pre-baked reviewed image)")
+        if a.results_table:
+            p.error("--command-allow-apt-venv is refused on gated runs (--results-table set); use a pre-baked reviewed image with python3-venv, uv, or pip installed")
+        if a.launch_mode in ("measure_first", "on_change"):
+            p.error("--command-allow-apt-venv is refused on gated launch modes; use a pre-baked reviewed image")
     if a.variant and not VARIANT.fullmatch(a.variant):
         p.error("--variant takes lowercase letters, digits and ._:@/+- (at most 80 characters)")
+    if not (0 <= a.max_fallback_pct <= 100):
+        p.error(f"--max-fallback-pct must be an integer in [0, 100], got {a.max_fallback_pct!r}")
     skills = [s.strip() for s in a.skills.split(",") if s.strip()]
     mcp = [s.strip() for s in a.mcp_servers.split(",") if s.strip()]
     if (skills or mcp) and not a.variant:
@@ -1591,13 +1857,35 @@ def main(argv: list[str] | None = None) -> int:
             effective_suite_role = check_launch_suite_role(a.suite_role, loaded_profile)
         except ValueError as e:
             p.error(str(e))
+    if a.command_allow_apt_venv and effective_suite_role in ("value", "guard"):
+        p.error(
+            f"--command-allow-apt-venv is refused on gated suite_role={effective_suite_role!r}; "
+            "use a pre-baked reviewed image with python3-venv, uv, or pip installed"
+        )
     from cap_harbor import arms as arms_
     from cap_harbor.databricks_sandbox import SANDBOX_TOKEN_COMMAND
     from cap_harbor.results import digest, model_mismatches
 
     try:
-        arms = arms_.parse(a.arms, run_id=a.run_id, model=a.model, skills=skills, mcp_servers=mcp, variant=a.variant,
-                           n_concurrent=a.n_concurrent, variant_pattern=VARIANT)
+        arms = arms_.parse(
+            a.arms,
+            run_id=a.run_id,
+            model=a.model,
+            skills=skills,
+            mcp_servers=mcp,
+            variant=a.variant,
+            n_concurrent=a.n_concurrent,
+            variant_pattern=VARIANT,
+            subagents_dir=a.subagents_dir,
+            agent=a.agent,
+            instructions_file=a.claude_instructions_file,
+            claude_dropins_dir=a.claude_dropins_dir,
+            command_argv_json=a.command_argv_json,
+            command_setup_requirements=a.command_setup_requirements,
+            command_pip_find_links=a.command_pip_find_links,
+            command_config_dir=a.command_config_dir,
+            command_env_allowlist=a.command_env_allowlist,
+        )
     except ValueError as e:
         p.error(f"--arms: {e}")
     multi = len(arms) > 1
@@ -1642,8 +1930,9 @@ def main(argv: list[str] | None = None) -> int:
         shipped = (shipped_mcp, shipped_skills)
     components = {}
     for arm in arms:
+        arm_agent = (getattr(arm, "agent", "") or a.agent).strip()
         arm_mcp, arm_skills = list(arm.mcp_servers), list(arm.skills)
-        if shipped is not None:
+        if shipped is not None and arm_agent in AGENT_IDS:
             arm_mcp = with_candidates(shipped[0], arm_mcp, key=lambda f: f)
             # A skill root holds <name>/SKILL.md, and <name> is what the agent sees, so a candidate replaces the shipped skill of that name.
             arm_skills = with_candidates(shipped[1], arm_skills, key=lambda s: skill_names(Path(a.skills_root or "") / s) or s)
@@ -1651,8 +1940,8 @@ def main(argv: list[str] | None = None) -> int:
         where = f" (arm {arm.name})" if multi else ""
         if missing := [str(d) for d in skill_dirs if not a.skills_root or not d.is_dir()]:
             p.error(f"--skills{where}: no such folder under --skills-root: {', '.join(missing)}")
-        if arm_mcp and a.agent not in ("claude-code", "codex"):
-            p.error(f"MCP servers go to Claude Code and Codex trials only, not {a.agent}")
+        if arm_mcp and arm_agent not in ("claude-code", "codex"):
+            p.error(f"MCP servers go to Claude Code and Codex trials only, not {arm_agent}")
         components[arm.name] = (arm_mcp, skill_dirs)
     with_tier = a.policy_tier is not None and a.variant != "no-policy-tier"
 
@@ -1703,12 +1992,40 @@ def main(argv: list[str] | None = None) -> int:
             print(f"arms: {', '.join(f'{plan.arm.name} as {plan.arm.run_id} (variant {plan.arm.variant or 'as shipped'})' for plan in plans)}; "
                   f"manifest {manifest}")
 
-        if multi:
+        use_early_stop = bool(getattr(a, "live_usage_view", "") and int(a.attempts) > 1)
+        on_round_complete = None
+        if use_early_stop:
+            from pyspark.sql import SparkSession as _SparkSession, functions as _F
+
+            _spark = _SparkSession.builder.getOrCreate()
+            _aux_by_arm = {
+                plan.arm.name: set(resolve_configured_aux_services(a.agent, plan.settings_dirs, own_model=plan.arm.model))
+                for plan in plans
+            }
+
+            def _query_live_usage(plan: ArmPlan):
+                return _spark.table(a.live_usage_view).where(_F.col("run_id") == plan.arm.run_id).collect()
+
+            def _on_round_complete(round_id: int, active_plans: list[ArmPlan]) -> set[str]:
+                return evaluate_round_fallback_stop(
+                    round_id=round_id,
+                    active_plans=active_plans,
+                    attempts=a.attempts,
+                    max_fallback_pct=a.max_fallback_pct,
+                    configured_routing=configured_routing,
+                    live_usage_rows_fn=_query_live_usage,
+                    aux_services_by_arm=_aux_by_arm,
+                )
+
+            on_round_complete = _on_round_complete
+
+        if multi or use_early_stop:
             outcomes = run_interleaved_arms(
                 plans,
                 a.attempts,
                 lambda plan, round_id, mode: run_arm_round(plan, round_id, a, env, log_mode=mode),
                 lambda plan, rc, res: finalize_arm(plan, a, scrub_values, model_mismatches, returncode=rc, resumed=res),
+                on_round_complete=on_round_complete,
             )
         else:
             outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, scrub_values, model_mismatches))
@@ -1736,7 +2053,8 @@ def main(argv: list[str] | None = None) -> int:
             cfg_primary = cfg_info.get("primary")
             cfg_fallbacks = cfg_info.get("fallbacks") or []
             cfg_lookup_ok = bool(cfg_info.get("lookup_ok"))
-            aux_services = resolve_configured_aux_services(a.agent, plan.settings_dirs, own_model=plan.arm.model)
+            arm_agent = (getattr(plan.arm, "agent", "") or a.agent).strip()
+            aux_services = resolve_configured_aux_services(arm_agent, plan.settings_dirs, own_model=plan.arm.model)
             run_labels = {
                 **({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}),
                 **(

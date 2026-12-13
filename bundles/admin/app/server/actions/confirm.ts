@@ -13,16 +13,20 @@ import {
   ALLOWED_APP_ACTIONS,
   ALLOWED_EVAL_JOB_KEYS,
   ALLOWED_EVAL_SUITE_ROLES,
+  ALLOWED_KNOWN_ANSWER_JOB_KEYS,
   ALLOWED_PRE_REGISTERED_CLAIMS,
   ALLOWED_REASONING_EFFORTS,
   MAX_EVAL_CANDIDATE_ARMS,
   MAX_MEASUREMENT_GROUP_SUITES,
   type AppActionName,
+  type BrokerJobKey,
   type EvalArmSpec,
   type EvalJobKey,
   type EvalPreRegisteredClaim,
   type EvalSuiteRole,
+  type KnownAnswerJobKey,
   type LaunchEvalRunInput,
+  type LaunchKnownAnswerInput,
   type ReasoningEffort,
   type SuiteLaunchSpec,
 } from '../../shared/action-types';
@@ -36,10 +40,27 @@ export const ACTION_CONFIRM_INVALID_ERROR = 'Invalid action confirmation token';
 const MAX_CONSUMED_TOKENS = 10_000;
 const VALID_ACTIONS: ReadonlySet<string> = new Set(ALLOWED_APP_ACTIONS);
 const VALID_JOB_KEYS: ReadonlySet<string> = new Set(ALLOWED_EVAL_JOB_KEYS);
+const VALID_KNOWN_ANSWER_JOB_KEYS: ReadonlySet<string> = new Set(ALLOWED_KNOWN_ANSWER_JOB_KEYS);
 const VALID_EFFORTS: ReadonlySet<string> = new Set(ALLOWED_REASONING_EFFORTS);
 const VALID_SUITE_ROLES: ReadonlySet<string> = new Set(ALLOWED_EVAL_SUITE_ROLES);
 const VALID_CLAIMS: ReadonlySet<string> = new Set(ALLOWED_PRE_REGISTERED_CLAIMS);
-const ARM_KEYS = new Set(['name', 'model', 'skills', 'mcp_servers', 'variant']);
+const ARM_KEYS = new Set([
+  'name',
+  'agent',
+  'model',
+  'skills',
+  'mcp_servers',
+  'variant',
+  'subagents_dir',
+  'instructions_file',
+  'claude_dropins_dir',
+  'command_argv_json',
+  'command_setup_requirements',
+  'command_pip_find_links',
+  'command_config_dir',
+  'command_env_allowlist',
+]);
+const VALID_ARM_AGENTS: ReadonlySet<string> = new Set(['claude-code', 'codex', 'command']);
 const SUITE_SPEC_KEYS = new Set([
   'suite',
   'role',
@@ -131,13 +152,33 @@ function parseArmSpecs(rawArms: unknown): EvalArmSpec[] | null {
     seen.add(item.name);
     for (const k of Object.keys(item)) {
       if (!ARM_KEYS.has(k)) return null;
-      if (typeof item[k] !== 'string') return null;
+      if (k === 'command_env_allowlist') {
+        if (!Array.isArray(item[k]) || !(item[k] as unknown[]).every((v) => typeof v === 'string')) return null;
+      } else if (typeof item[k] !== 'string') {
+        return null;
+      }
     }
     const spec: EvalArmSpec = { name: item.name };
+    if (typeof item.agent === 'string') {
+      if (!VALID_ARM_AGENTS.has(item.agent)) return null;
+      spec.agent = item.agent as EvalArmSpec['agent'];
+    }
     if (typeof item.model === 'string') spec.model = item.model;
     if (typeof item.skills === 'string') spec.skills = item.skills;
     if (typeof item.mcp_servers === 'string') spec.mcp_servers = item.mcp_servers;
     if (typeof item.variant === 'string') spec.variant = item.variant;
+    if (typeof item.subagents_dir === 'string') spec.subagents_dir = item.subagents_dir;
+    if (typeof item.instructions_file === 'string') spec.instructions_file = item.instructions_file;
+    if (typeof item.claude_dropins_dir === 'string') spec.claude_dropins_dir = item.claude_dropins_dir;
+    if (typeof item.command_argv_json === 'string') spec.command_argv_json = item.command_argv_json;
+    if (typeof item.command_setup_requirements === 'string') {
+      spec.command_setup_requirements = item.command_setup_requirements;
+    }
+    if (typeof item.command_pip_find_links === 'string') spec.command_pip_find_links = item.command_pip_find_links;
+    if (typeof item.command_config_dir === 'string') spec.command_config_dir = item.command_config_dir;
+    if (Array.isArray(item.command_env_allowlist)) {
+      spec.command_env_allowlist = [...(item.command_env_allowlist as string[])];
+    }
     out.push(spec);
   }
   return out;
@@ -146,7 +187,7 @@ function parseArmSpecs(rawArms: unknown): EvalArmSpec[] | null {
 export interface SignActionConfirmInput {
   clicked_by: string;
   action_name: AppActionName;
-  job_key: EvalJobKey;
+  job_key: BrokerJobKey;
   target_resource: string;
   job_id: string;
   params_sha256: string;
@@ -156,7 +197,8 @@ export interface SignActionConfirmInput {
   effective_cap_cost_usd?: number;
   /** Per-child resolved profile metadata for E8 multi-suite group launches. */
   child_metadata?: SignedChildProfileMeta[];
-  validated_params: LaunchEvalRunInput;
+  validated_params?: LaunchEvalRunInput;
+  validated_known_answer_params?: LaunchKnownAnswerInput;
 }
 
 export interface SignedActionConfirmPayload extends SignActionConfirmInput {
@@ -185,7 +227,6 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
   if (typeof raw.confirm_token_id !== 'string' || raw.confirm_token_id.length < 16) return null;
   if (typeof raw.clicked_by !== 'string' || !raw.clicked_by.trim()) return null;
   if (typeof raw.action_name !== 'string' || !VALID_ACTIONS.has(raw.action_name)) return null;
-  if (typeof raw.job_key !== 'string' || !VALID_JOB_KEYS.has(raw.job_key)) return null;
   if (typeof raw.target_resource !== 'string' || !raw.target_resource.trim()) return null;
   if (typeof raw.job_id !== 'string' || !raw.job_id.trim()) return null;
   if (typeof raw.params_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(raw.params_sha256)) return null;
@@ -199,6 +240,44 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     return null;
   }
   if (typeof raw.expires_at !== 'string' || Number.isNaN(Date.parse(raw.expires_at))) return null;
+
+  if (raw.action_name === 'launch_known_answer') {
+    if (raw.estimated_cost_usd !== 0 || raw.validated_params !== undefined) return null;
+    if (typeof raw.job_key !== 'string' || !VALID_KNOWN_ANSWER_JOB_KEYS.has(raw.job_key)) return null;
+    if (!isPlainObject(raw.validated_known_answer_params)) return null;
+    const ka = raw.validated_known_answer_params;
+    if (typeof ka.job_key !== 'string' || ka.job_key !== raw.job_key || typeof ka.suite !== 'string' || !ka.suite) {
+      return null;
+    }
+    if (ka.check_id !== undefined && typeof ka.check_id !== 'string') return null;
+    if (ka.suite_digest !== undefined && typeof ka.suite_digest !== 'string') return null;
+    if (ka.dry_run !== undefined && typeof ka.dry_run !== 'boolean') return null;
+    if (ka.reason !== undefined && typeof ka.reason !== 'string') return null;
+    return {
+      v: 1,
+      confirm_token_id: raw.confirm_token_id,
+      clicked_by: raw.clicked_by,
+      action_name: 'launch_known_answer',
+      job_key: raw.job_key as KnownAnswerJobKey,
+      target_resource: raw.target_resource,
+      job_id: raw.job_id,
+      params_sha256: raw.params_sha256,
+      params_summary: raw.params_summary,
+      estimated_cost_usd: raw.estimated_cost_usd,
+      validated_known_answer_params: {
+        job_key: ka.job_key as KnownAnswerJobKey,
+        suite: ka.suite,
+        ...(typeof ka.check_id === 'string' ? { check_id: ka.check_id } : {}),
+        ...(typeof ka.suite_digest === 'string' ? { suite_digest: ka.suite_digest } : {}),
+        ...(typeof ka.dry_run === 'boolean' ? { dry_run: ka.dry_run } : {}),
+        ...(typeof ka.reason === 'string' ? { reason: ka.reason } : {}),
+      },
+      expires_at: raw.expires_at,
+    };
+  }
+
+  if (raw.validated_known_answer_params !== undefined) return null;
+  if (typeof raw.job_key !== 'string' || !VALID_JOB_KEYS.has(raw.job_key)) return null;
   if (!isPlainObject(raw.validated_params)) return null;
 
   const vp = raw.validated_params;
@@ -211,6 +290,9 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     typeof vp.attempts !== 'number' ||
     typeof vp.n_concurrent !== 'number'
   ) {
+    return null;
+  }
+  if (vp.calibration_mode !== undefined && typeof vp.calibration_mode !== 'boolean') {
     return null;
   }
   if (
@@ -269,7 +351,9 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
       ...(typeof vp.skills === 'string' ? { skills: vp.skills } : {}),
       ...(typeof vp.mcp_servers === 'string' ? { mcp_servers: vp.mcp_servers } : {}),
       ...(typeof vp.variant === 'string' ? { variant: vp.variant } : {}),
+      ...(typeof vp.subagents_dir === 'string' ? { subagents_dir: vp.subagents_dir } : {}),
       ...(typeof vp.reasoning_effort === 'string' ? { reasoning_effort: vp.reasoning_effort as ReasoningEffort } : {}),
+      ...(typeof vp.calibration_mode === 'boolean' ? { calibration_mode: vp.calibration_mode } : {}),
       ...(typeof vp.reason === 'string' ? { reason: vp.reason } : {}),
       ...(typeof vp.target_part === 'string' ? { target_part: vp.target_part } : {}),
     },
@@ -313,7 +397,10 @@ export class ActionConfirmStore {
       estimated_cost_usd: input.estimated_cost_usd,
       ...(input.effective_cap_cost_usd !== undefined ? { effective_cap_cost_usd: input.effective_cap_cost_usd } : {}),
       ...(input.child_metadata !== undefined ? { child_metadata: input.child_metadata } : {}),
-      validated_params: input.validated_params,
+      ...(input.validated_params !== undefined ? { validated_params: input.validated_params } : {}),
+      ...(input.validated_known_answer_params !== undefined
+        ? { validated_known_answer_params: input.validated_known_answer_params }
+        : {}),
       expires_at: expiresAt,
     };
     const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');

@@ -533,7 +533,14 @@ def test_the_jobs_yml_job_and_gate_arguments_are_wired():
     assert job["name"] == "cap-faithfulness-sample"
     assert job["run_as"] == {"service_principal_name": "${var.eval_application_id}"}
     assert "schedule" not in job and "on_failure" in job["email_notifications"]
-    assert [p["name"] for p in job["parameters"]] == ["run_id", "per_cell", "seed", "pool_run_ids", "dry_run"]
+    assert [p["name"] for p in job["parameters"]] == [
+        "run_id",
+        "per_cell",
+        "seed",
+        "pool_run_ids",
+        "dry_run",
+        "backfill_meta_only",
+    ]
     task = job["tasks"][0]
     assert task["environment_key"] == "review" and task["max_retries"] == 0
     params = task["python_wheel_task"]["parameters"]
@@ -686,7 +693,14 @@ def test_main_enqueue_managed_queue_false_merges_records_without_queueing(tmp_pa
     monkeypatch.setattr(sys, "argv", _argv(volume, code, "--enqueue-managed-queue", "false"))
     fa.main()
     report = json.loads(capsys.readouterr().out)
-    assert report["queued"] == {"items": 0, "records": 2, "meta_written": 0, "queues": []}
+    assert report["queued"] == {
+        "items": 0,
+        "records": 2,
+        "meta_written": 0,
+        "meta_volume_written": 0,
+        "meta_volume_backfilled": 0,
+        "queues": [],
+    }
     assert len(ds._rows) == 2
 
 
@@ -1081,3 +1095,239 @@ def test_contract_v4_item_meta_tf_schema_twin_and_write_on_sampling(tmp_path, mo
     assert len(found["observations"]) == 1
     assert found["observations"][0]["sample_key"] == k1
     assert found["observations"][0]["value"] == "as_is"
+
+
+# ---- S1-1 Option 2: blind-review item-metadata sidecar volume ----
+
+
+def test_s1_1_faithfulness_meta_volume_declared_without_inline_grants_and_wired_in_jobs():
+    import yaml
+
+    vol_doc = yaml.safe_load((REPO / "bundles" / "core" / "resources" / "volumes.yml").read_text(encoding="utf-8"))
+    vol = vol_doc["resources"]["volumes"]["faithfulness_meta"]
+    assert vol["name"] == "faithfulness_meta"
+    assert vol["volume_type"] == "MANAGED"
+    assert "grants" not in vol, "grants must live authoritatively in eval_results.tf, never inline on volumes.yml"
+
+    jobs_doc = yaml.safe_load((REPO / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
+    job = jobs_doc["resources"]["jobs"]["cap_faithfulness_sample"]
+    param_names = {p["name"]: p.get("default") for p in job["parameters"]}
+    assert param_names["backfill_meta_only"] == "false"
+    argv = job["tasks"][0]["python_wheel_task"]["parameters"]
+    assert "--meta-volume" in argv
+    assert argv[argv.index("--meta-volume") + 1] == "/Volumes/${var.catalog}/cap_evals/faithfulness_meta"
+    assert "--backfill-meta-only" in argv
+    assert argv[argv.index("--backfill-meta-only") + 1] == "{{job.parameters.backfill_meta_only}}"
+
+
+def test_s1_1_meta_sidecar_validation_and_path_traversal_refusal():
+    from datetime import datetime, timezone
+
+    good_row = {
+        "sample_key": "h1_0123456789abcdef0123456789abcdef",
+        "cell": "current/pass",
+        "scrub_terms_json": json.dumps(["job-7", "coding_opus", "job-7"]),
+        "created_at": datetime(2026, 12, 12, 6, 54, tzinfo=timezone.utc),
+    }
+    doc = fa.build_meta_sidecar_doc(good_row)
+    assert set(doc) == fa.META_SIDECAR_KEYS
+    assert doc["schema_version"] == 1
+    assert doc["sample_key"] == good_row["sample_key"]
+    assert doc["cell"] == "current/pass"
+    assert doc["scrub_terms"] == ["coding_opus", "job-7"]
+    assert doc["created_at"] == "2026-12-12T06:54:00+00:00"
+
+    # Extra/forbidden keys (blind-safety invariant) must fail closed.
+    for forbidden in ("arm", "model", "reward", "run_id", "trial_id", "task_name"):
+        with pytest.raises(ValueError, match="disallowed key"):
+            fa.validate_meta_sidecar_doc({**doc, forbidden: "leak"})
+
+    # Wrong schema_version or bool must fail closed.
+    with pytest.raises(ValueError, match="schema_version"):
+        fa.validate_meta_sidecar_doc({**doc, "schema_version": 2})
+    with pytest.raises(ValueError, match="schema_version"):
+        fa.validate_meta_sidecar_doc({**doc, "schema_version": True})
+
+    # Path traversal / illegal characters in sample_key must fail closed.
+    for bad_key in ("../escape", "a/b", "key.json", "key with space", "", "a" * 129):
+        with pytest.raises(ValueError, match="invalid sample_key"):
+            fa.validate_sample_key_filename(bad_key)
+
+    # Oversize sidecar (> 256 KiB) must fail closed.
+    with pytest.raises(ValueError, match="exceeds max size"):
+        fa.validate_meta_sidecar_doc({**doc, "scrub_terms": ["x" * 300_000]})
+
+
+def test_s1_1_write_and_idempotent_backfill_meta_volume(tmp_path, monkeypatch, capsys):
+    from datetime import datetime, timezone
+
+    meta_vol = tmp_path / "faithfulness_meta"
+    k1 = "h1_11111111111111111111111111111111"
+    k2 = "h1_22222222222222222222222222222222"
+    r1 = {
+        "sample_key": k1,
+        "cell": "current/pass",
+        "scrub_terms_json": json.dumps(["coding_default", "job-1"]),
+        "created_at": datetime(2026, 12, 10, 1, 0, tzinfo=timezone.utc),
+    }
+    r2 = {
+        "sample_key": k2,
+        "cell": "candidate/fail",
+        "scrub_terms_json": json.dumps(["coding_opus", "job-2"]),
+        "created_at": datetime(2026, 12, 11, 2, 0, tzinfo=timezone.utc),
+    }
+    assert fa.write_item_meta_volume_files(meta_vol, [r1], overwrite=False) == 1
+    p1 = meta_vol / "v1" / "items" / f"{k1}.json"
+    assert p1.is_file()
+    first_bytes = p1.read_bytes()
+    # Second write with overwrite=False is idempotent (writes 0, preserves existing file).
+    assert fa.write_item_meta_volume_files(meta_vol, [{**r1, "cell": "changed/fail"}], overwrite=False) == 0
+    assert p1.read_bytes() == first_bytes
+
+    # --backfill-meta-only=true writes only missing r2 without needing --run-id or HMAC secret.
+    spark = _spark({"cat.cap_evals.faithfulness_item_meta": [r1, r2]})
+    _fake_pyspark(monkeypatch, spark)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "argv", [
+        "faithfulness.py",
+        "--trials-table", "t",
+        "--volume", str(tmp_path / "harbor_runs"),
+        "--code-dir", str(HARBOR_DIR),
+        "--dataset", "cat.cap_evals.faithfulness_review",
+        "--meta-table", "cat.cap_evals.faithfulness_item_meta",
+        "--meta-volume", str(meta_vol),
+        "--experiment", "/Shared/exp",
+        "--backfill-meta-only", "true",
+    ])
+    fa.main()
+    out = json.loads(capsys.readouterr().out)
+    assert out["mode"] == "backfill_meta_only"
+    assert out["meta_volume_backfilled"] == 1
+    p2 = meta_vol / "v1" / "items" / f"{k2}.json"
+    assert p2.is_file()
+    d2 = json.loads(p2.read_text(encoding="utf-8"))
+    assert set(d2) == fa.META_SIDECAR_KEYS
+    assert d2["sample_key"] == k2
+    assert d2["cell"] == "candidate/fail"
+    assert d2["scrub_terms"] == ["coding_opus", "job-2"]
+
+
+def test_s1_1_sampling_writes_volume_sidecars_and_backfills_preexisting_rows(tmp_path, monkeypatch, capsys):
+    from datetime import datetime, timezone
+    from cap_harbor import review as review_module
+
+    monkeypatch.setenv("MLFLOW_DATABRICKS_ENDPOINT_HTTP_RETRY_TIMEOUT", "60")
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(fa, "read_hmac_secret", lambda _name: _TEST_HMAC_KEY)
+    volume, code, trials = _job_fixture(tmp_path)
+    meta_vol = tmp_path / "faithfulness_meta"
+    pre_key = "h1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    pre_row = {
+        "sample_key": pre_key,
+        "cell": "current/pass",
+        "scrub_terms_json": json.dumps(["job-legacy", "coding_legacy"]),
+        "created_at": datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
+    }
+
+    written_meta: list[dict] = []
+
+    class _FakeMetaWriter:
+        def __init__(self, rows, schema):
+            self._rows = rows
+            self._schema = schema
+
+        @property
+        def write(self):
+            return SimpleNamespace(mode=lambda _m: SimpleNamespace(saveAsTable=self._save))
+
+        def _save(self, tbl):
+            cols = self._schema.fieldNames()
+            for r in self._rows:
+                written_meta.append({"table": tbl, **dict(zip(cols, r))})
+
+    base_spark = _spark({"t": trials, "cat.cap_evals.faithfulness_item_meta": [pre_row]})
+    meta_schema = SimpleNamespace(fieldNames=lambda: ["sample_key", "cell", "scrub_terms_json", "created_at"])
+
+    def _table(name):
+        if name == "cat.cap_evals.faithfulness_item_meta":
+            frame = base_spark.table(name)
+            return SimpleNamespace(schema=meta_schema, select=frame.select, collect=frame.collect)
+        return base_spark.table(name)
+
+    spark = SimpleNamespace(
+        table=_table,
+        catalog=base_spark.catalog,
+        conf=base_spark.conf,
+        createDataFrame=lambda rows, schema: _FakeMetaWriter(rows, schema),
+    )
+    _fake_pyspark(monkeypatch, spark)
+    monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace(set_tracking_uri=lambda uri: None,
+                                                              set_experiment=lambda name: SimpleNamespace(experiment_id="e1")))
+    ds = _FakeDataset()
+    monkeypatch.setattr(review_module, "dataset_for", lambda name, experiment_id, spark, reviewers: ds)
+    monkeypatch.setattr(sys, "argv", _argv(
+        volume, code,
+        "--enqueue-managed-queue", "false",
+        "--meta-table", "cat.cap_evals.faithfulness_item_meta",
+        "--meta-volume", str(meta_vol),
+    ))
+    fa.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["queued"]["meta_written"] == 2
+    assert report["queued"]["meta_volume_written"] == 2
+    assert report["queued"]["meta_volume_backfilled"] == 1
+    k1 = fa.sample_key("tid-1", hmac_key=_TEST_HMAC_KEY)
+    k2 = fa.sample_key("tid-2", hmac_key=_TEST_HMAC_KEY)
+    for k in (k1, k2, pre_key):
+        f = meta_vol / "v1" / "items" / f"{k}.json"
+        assert f.is_file(), f"missing sidecar {f}"
+        doc = json.loads(f.read_text(encoding="utf-8"))
+        assert set(doc) == fa.META_SIDECAR_KEYS
+        assert doc["sample_key"] == k
+
+
+def test_s1_1_meta_sidecar_exact_256kib_cap_boundary_writes_compact_bytes(tmp_path):
+    """Exact cap-boundary regression test: disk bytes equal measured compact bytes (no indent=2 overflow)."""
+    from datetime import datetime, timezone
+
+    meta_vol = tmp_path / "faithfulness_meta"
+    key_ok = "h1_11111111111111111111111111111111"
+    key_over = "h1_22222222222222222222222222222222"
+    ts = datetime(2026, 12, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Measure overhead with one placeholder term, then pad to hit exact MAX_META_SIDECAR_BYTES.
+    base_doc = fa.build_meta_sidecar_doc({
+        "sample_key": key_ok,
+        "cell": "current/pass",
+        "scrub_terms_json": json.dumps(["a"]),
+        "created_at": ts,
+    })
+    overhead = len(fa.serialize_meta_sidecar_bytes(base_doc)) - 1
+    exact_term = "x" * (fa.MAX_META_SIDECAR_BYTES - overhead)
+
+    # 1. Exactly MAX_META_SIDECAR_BYTES (262,144 B) succeeds and writes exact 262,144 bytes on disk.
+    written = fa.write_item_meta_volume_files(meta_vol, [{
+        "sample_key": key_ok,
+        "cell": "current/pass",
+        "scrub_terms_json": json.dumps([exact_term]),
+        "created_at": ts,
+    }])
+    assert written == 1
+    dest_ok = fa.meta_sidecar_path(meta_vol, key_ok)
+    raw = dest_ok.read_bytes()
+    assert len(raw) == fa.MAX_META_SIDECAR_BYTES
+    assert b"\n  " not in raw  # compact JSON, no indent=2 expansion
+    parsed = json.loads(raw.decode("utf-8"))
+    assert parsed["scrub_terms"] == [exact_term]
+
+    # 2. MAX_META_SIDECAR_BYTES + 1 (262,145 B) fails closed and writes nothing.
+    with pytest.raises(ValueError, match="exceeds max size"):
+        fa.write_item_meta_volume_files(meta_vol, [{
+            "sample_key": key_over,
+            "cell": "current/pass",
+            "scrub_terms_json": json.dumps([exact_term + "y"]),
+            "created_at": ts,
+        }])
+    assert not fa.meta_sidecar_path(meta_vol, key_over).exists()
+
+

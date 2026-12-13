@@ -104,7 +104,7 @@ function serializeToolResponse(response: unknown): string {
 
 export function classifyToolKind(toolName: string): AssistantToolEvent['kind'] {
   if (toolName === 'Agent' || toolName === 'Task') return 'subagent';
-  if (toolName.startsWith('mcp__cap-kit__propose_draft_')) return 'draft_proposal';
+  if (toolName.startsWith('mcp__cap-kit__propose_')) return 'draft_proposal';
   return 'read';
 }
 

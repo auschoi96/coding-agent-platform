@@ -1,11 +1,23 @@
 // Closed App Actions contract & shared types (Release L).
 // Security invariant: ZERO arbitrary URL, HTTP method, job_id, or free-form job_parameters bag.
 
-export const ALLOWED_APP_ACTIONS = ['launch_eval_run'] as const;
+export const ALLOWED_APP_ACTIONS = ['launch_eval_run', 'launch_known_answer'] as const;
 export type AppActionName = (typeof ALLOWED_APP_ACTIONS)[number];
 
 export const ALLOWED_EVAL_JOB_KEYS = ['cap_harbor_regression', 'cap_harbor_codex'] as const;
 export type EvalJobKey = (typeof ALLOWED_EVAL_JOB_KEYS)[number];
+
+export const ALLOWED_KNOWN_ANSWER_JOB_KEYS = ['cap_known_answer'] as const;
+export type KnownAnswerJobKey = (typeof ALLOWED_KNOWN_ANSWER_JOB_KEYS)[number];
+
+export type BrokerJobKey = EvalJobKey | KnownAnswerJobKey;
+
+/** Closed single-window calibration arm roster (Studio P4-1; strictly zero study arms allowed). */
+export const ALLOWED_CALIBRATION_ARM_NAMES = ['aa-null', 'known-bad', 'known-good-oracle-hint'] as const;
+export type CalibrationArmName = (typeof ALLOWED_CALIBRATION_ARM_NAMES)[number];
+
+export const ALLOWED_ARM_AGENTS = ['claude-code', 'codex', 'command'] as const;
+export type ArmAgentKind = (typeof ALLOWED_ARM_AGENTS)[number];
 
 export const ALLOWED_REASONING_EFFORTS = ['low', 'medium', 'high'] as const;
 export type ReasoningEffort = (typeof ALLOWED_REASONING_EFFORTS)[number];
@@ -34,6 +46,10 @@ export const MAX_EVAL_CANDIDATE_ARMS = 3;
 export const MULTI_ARM_TRADEOFF_NOTE = 'More arms mean more trials and a stricter regression test.';
 export const MAX_EVAL_SPEND_CAP_USD = 1000;
 export const MAX_SUITE_PATH_CHARS = 200;
+export const MAX_SUBAGENTS_DIR_CHARS = 300;
+export const MAX_BYO_ARGV_JSON_CHARS = 4096;
+export const MAX_BYO_ARGV_ITEMS = 64;
+export const MAX_BYO_ENV_ALLOWLIST_ITEMS = 32;
 export const MAX_REASON_CHARS = 160;
 export const MAX_ARM_NAME_CHARS = 40;
 
@@ -61,10 +77,61 @@ export function formatUnknownCostWarning(
 
 export interface EvalArmSpec {
   name: string;
+  /** Optional per-arm agent override (`claude-code` | `codex` | `command`; matches `cap_harbor/arms.py`). */
+  agent?: ArmAgentKind;
   model?: string;
   skills?: string;
   mcp_servers?: string;
   variant?: string;
+  /** Governed Claude Code subagents directory mounted 0444 under $CLAUDE_CONFIG_DIR/agents/ (Claude Code only). */
+  subagents_dir?: string;
+  /** Governed Claude Code lead instructions `.md` file mounted 0444 at $CLAUDE_CONFIG_DIR/CLAUDE.md (Claude Code only). */
+  instructions_file?: string;
+  /** Governed extra Claude Code drop-ins directory (`5[6-9]-*.json`, `56-trial-attribution.json` reserved). */
+  claude_dropins_dir?: string;
+  /** For `agent: 'command'` (BYO): JSON array of argv strings (argv[0] under `/opt/` or `/usr/local/bin/`, no shell, no `..`). */
+  command_argv_json?: string;
+  /** For `agent: 'command'` (BYO): optional governed hash-pinned requirements lockfile path. */
+  command_setup_requirements?: string;
+  /** For `agent: 'command'` (BYO): optional governed air-gapped wheelhouse directory path. */
+  command_pip_find_links?: string;
+  /** For `agent: 'command'` (BYO): optional governed overlay directory copied into `/etc/cap-byo-agent/config/`. */
+  command_config_dir?: string;
+  /** For `agent: 'command'` (BYO): optional non-secret `KEY=VALUE` env allowlist entries. */
+  command_env_allowlist?: string[];
+}
+
+export interface SubagentsDirOption {
+  /** Full governed Volume directory path under applied inputs overlay or study_config volume. */
+  path: string;
+  /** Lowercase slug directory name (`[a-z0-9][a-z0-9_-]{0,63}`). */
+  slug: string;
+  /** Governed overlay source. */
+  source: 'applied_inputs' | 'study_config';
+  /** Sorted lowercase `.md` subagent filenames found inside the directory. */
+  files: string[];
+}
+
+export interface SubagentsDirsResponse {
+  dirs: SubagentsDirOption[];
+}
+
+export interface GovernedOverlayOption {
+  /** Full governed Volume path under applied inputs overlay or study_config volume. */
+  path: string;
+  /** Human-readable short slug/filename label. */
+  label: string;
+  /** Governed overlay source. */
+  source: 'applied_inputs' | 'study_config';
+}
+
+export interface GovernedByoOverlaysResponse {
+  subagentsDirs: SubagentsDirOption[];
+  instructionsFiles: GovernedOverlayOption[];
+  claudeDropinsDirs: GovernedOverlayOption[];
+  commandConfigDirs: GovernedOverlayOption[];
+  commandRequirementsFiles: GovernedOverlayOption[];
+  commandWheelhouseDirs: GovernedOverlayOption[];
 }
 
 export interface SuiteLaunchSpec {
@@ -90,21 +157,34 @@ export interface LaunchEvalRunInput {
   skills?: string;
   mcp_servers?: string;
   variant?: string;
+  /** Optional top-level governed Claude Code subagents directory (cap_harbor_regression only). */
+  subagents_dir?: string;
   reasoning_effort?: ReasoningEffort;
+  /** Studio P4-1: non-circular Step 8 single-window calibration launch (`aa-null`, `known-bad`, optional `known-good-oracle-hint`; zero study arms). */
+  calibration_mode?: boolean;
   reason?: string;
   target_part?: string;
 }
 
-export interface PrepareActionRequest {
-  action_name: AppActionName;
-  params: LaunchEvalRunInput;
+export interface LaunchKnownAnswerInput {
+  job_key: KnownAnswerJobKey;
+  suite: string;
+  check_id?: string;
+  suite_digest?: string;
+  dry_run?: boolean;
+  reason?: string;
 }
+
+export type PrepareActionRequest =
+  | { action_name: 'launch_eval_run'; params: LaunchEvalRunInput }
+  | { action_name: 'launch_known_answer'; params: LaunchKnownAnswerInput };
 
 export interface ActionConfirmCardData {
   action_name: AppActionName;
-  job_key: EvalJobKey;
+  job_key: BrokerJobKey;
   target_resource: string;
   suite: string;
+  subagents_dir?: string;
   arms: EvalArmSpec[];
   attempts: number;
   n_concurrent: number;
@@ -128,6 +208,10 @@ export interface ActionConfirmCardData {
   suites?: SuiteLaunchSpec[];
   pre_registered_claim?: EvalPreRegisteredClaim;
   measurement_group_roles?: string;
+  calibration_mode?: boolean;
+  check_id?: string;
+  suite_digest?: string;
+  dry_run?: boolean;
 }
 
 export interface PrepareActionResponse {
@@ -166,7 +250,7 @@ export interface ChildCancelResult {
 export interface ConfirmActionResponse {
   action_id: string;
   action_name: AppActionName;
-  job_key: EvalJobKey;
+  job_key: BrokerJobKey;
   job_id: string;
   run_id: string;
   result_ref: string | null;
@@ -301,6 +385,8 @@ export interface RejudgeResponse {
   previous_repair_id: number | null;
 }
 
+export const WATCH_TOKEN_REJECTED_CODE = 'watch_token_rejected' as const;
+
 export interface RejudgeStatusResponse {
   databricks_run_id: number;
   job_name: RejudgeAllowedJobName;
@@ -312,6 +398,7 @@ export interface RejudgeStatusResponse {
   succeeded: boolean;
   start_time?: number | null;
   end_time?: number | null;
+  watch_token?: string;
 }
 
 export interface FreshGateResultsResponse {

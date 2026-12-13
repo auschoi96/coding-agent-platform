@@ -221,6 +221,205 @@ def task_mcp_replay_metadata(environment_dir: Path) -> tuple[str | None, list[st
     return sha, [s for s in servers if s]
 
 
+def codex_managed_config_with_attribution(
+    raw_toml: str,
+    *,
+    trial_name: str,
+    run_id: str,
+    arm: str | None = None,
+) -> str:
+    """Attach per-trial [model_providers.cap_gateway.http_headers] request tags to Codex managed_config.toml (valid TOML)."""
+    from cap_harbor.results import TRIAL_ATTRIBUTION_HEADER, build_trial_attribution_tags
+
+    parsed = tomllib.loads(raw_toml)
+    tags = build_trial_attribution_tags(trial_name, run_id=run_id, arm=arm)
+    tags_json = json.dumps(tags, separators=(",", ":"), sort_keys=True)
+    header_line = f'{json.dumps(TRIAL_ATTRIBUTION_HEADER)} = {json.dumps(tags_json)}'
+    existing_headers = ((parsed.get("model_providers") or {}).get("cap_gateway") or {}).get("http_headers")
+    if isinstance(existing_headers, dict):
+        # Replace/append inside existing [model_providers.cap_gateway.http_headers] table
+        lines = raw_toml.splitlines()
+        out_lines: list[str] = []
+        in_table = False
+        replaced = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                if in_table and not replaced:
+                    out_lines.append(header_line)
+                    replaced = True
+                in_table = stripped == "[model_providers.cap_gateway.http_headers]"
+                out_lines.append(line)
+                continue
+            if in_table and stripped.startswith(f'"{TRIAL_ATTRIBUTION_HEADER}"') or (
+                in_table and stripped.startswith(TRIAL_ATTRIBUTION_HEADER)
+            ):
+                out_lines.append(header_line)
+                replaced = True
+                continue
+            out_lines.append(line)
+        if in_table and not replaced:
+            out_lines.append(header_line)
+        rendered = "\n".join(out_lines) + "\n"
+    else:
+        rendered = (
+            raw_toml.rstrip("\n")
+            + "\n\n[model_providers.cap_gateway.http_headers]\n"
+            + header_line
+            + "\n"
+        )
+    reparsed = tomllib.loads(rendered)
+    got = (
+        (((reparsed.get("model_providers") or {}).get("cap_gateway") or {}).get("http_headers") or {}).get(
+            TRIAL_ATTRIBUTION_HEADER
+        )
+    )
+    if got != tags_json:
+        raise ValueError("Codex managed_config.toml attribution header mismatch after rendering")
+    return rendered
+
+
+_CLAUDE_SUBAGENTS_DIR = "/logs/agent/sessions/agents"
+_CLAUDE_INSTRUCTIONS_FILE = "/logs/agent/sessions/CLAUDE.md"
+_SUBAGENT_FILENAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\.md$")
+SUBAGENT_ALLOWED_FRONTMATTER_KEYS = frozenset({"name", "description", "tools", "disallowedTools"})
+SUBAGENT_MAX_BYTES = 65_536
+INSTRUCTIONS_MAX_BYTES = 65_536
+
+
+def validate_claude_instructions_file(instructions_file: Path) -> Path:
+    """Validate an optional Claude Code lead instructions file (`CLAUDE.md`) mounted 0444 root:root at `$CLAUDE_CONFIG_DIR/CLAUDE.md`.
+
+    Must be a plain UTF-8 regular `.md` file (no symlinks, <= 64 KiB, non-empty, no UTF-8 BOM, no NUL bytes).
+    """
+    if instructions_file.is_symlink() or not instructions_file.is_file():
+        raise ValueError(f"instructions_file must be an existing regular file (no symlinks): {instructions_file}")
+    if instructions_file.suffix.lower() != ".md":
+        raise ValueError(f"instructions_file must be a .md file: {instructions_file.name!r}")
+    raw = instructions_file.read_bytes()
+    if not raw:
+        raise ValueError(f"instructions_file is empty: {instructions_file.name!r}")
+    if len(raw) > INSTRUCTIONS_MAX_BYTES:
+        raise ValueError(f"instructions_file exceeds {INSTRUCTIONS_MAX_BYTES} bytes: {instructions_file.name!r}")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise ValueError(f"instructions_file refuses UTF-8 BOM: {instructions_file.name!r}")
+    if b"\x00" in raw:
+        raise ValueError(f"instructions_file refuses binary/NUL bytes: {instructions_file.name!r}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"instructions_file is not valid UTF-8: {exc}") from None
+    if not text.strip():
+        raise ValueError(f"instructions_file has no non-whitespace content: {instructions_file.name!r}")
+    return instructions_file
+
+
+def validate_claude_subagents_dir(subagents_dir: Path) -> list[Path]:
+    """Validate a governed Claude Code subagents directory fail-closed before upload into $CLAUDE_CONFIG_DIR/agents/.
+
+    Every entry must be a plain UTF-8 regular `.md` file (<= 64 KiB, no symlinks/subdirectories) with valid plain YAML
+    frontmatter (`cap_harbor.plain_yaml.problems`) containing ONLY keys from {name, description, tools, disallowedTools}.
+    Explicitly refuses `model`, `hooks`, `permissionMode`, `permissions`, `mcpServers`, `skills`, and unknown keys.
+    """
+    import yaml
+    from cap_harbor import plain_yaml
+
+    if not subagents_dir.is_dir():
+        raise ValueError(f"subagents_dir does not exist or is not a directory: {subagents_dir}")
+    entries = sorted(subagents_dir.iterdir(), key=lambda p: p.name)
+    if not entries:
+        raise ValueError(f"subagents_dir is empty: {subagents_dir}")
+    validated: list[Path] = []
+    for p in entries:
+        if p.is_symlink() or not p.is_file():
+            raise ValueError(f"subagents_dir refuses non-regular file or symlink: {p.name!r}")
+        if not _SUBAGENT_FILENAME_RE.fullmatch(p.name):
+            raise ValueError(
+                f"subagents_dir refuses {p.name!r}: expected lowercase slug .md matching {_SUBAGENT_FILENAME_RE.pattern}"
+            )
+        raw_bytes = p.read_bytes()
+        if len(raw_bytes) > SUBAGENT_MAX_BYTES:
+            raise ValueError(f"subagents_dir file {p.name!r} exceeds {SUBAGENT_MAX_BYTES} bytes ({len(raw_bytes)})")
+        if b"\x00" in raw_bytes:
+            raise ValueError(f"subagents_dir file {p.name!r} contains NUL byte")
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"subagents_dir file {p.name!r} is not valid UTF-8: {exc}") from None
+        lines = text.splitlines()
+        if not lines or lines[0].strip() != "---":
+            raise ValueError(f"subagents_dir file {p.name!r} must begin with YAML frontmatter '---'")
+        end_idx = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+        if end_idx is None:
+            raise ValueError(f"subagents_dir file {p.name!r} is missing closing frontmatter '---'")
+        fm_text = "\n".join(lines[1:end_idx])
+        if probs := plain_yaml.problems(fm_text):
+            raise ValueError(f"subagents_dir file {p.name!r} frontmatter failed plain YAML check: {'; '.join(probs)}")
+        try:
+            fm = yaml.safe_load(fm_text)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"subagents_dir file {p.name!r} frontmatter YAML invalid: {exc}") from None
+        if not isinstance(fm, dict) or not fm:
+            raise ValueError(f"subagents_dir file {p.name!r} frontmatter must be a non-empty mapping")
+        disallowed = sorted(set(fm.keys()) - SUBAGENT_ALLOWED_FRONTMATTER_KEYS)
+        if disallowed:
+            raise ValueError(
+                f"subagents_dir file {p.name!r} refuses disallowed frontmatter key(s): {', '.join(disallowed)} "
+                f"(allowed: {', '.join(sorted(SUBAGENT_ALLOWED_FRONTMATTER_KEYS))})"
+            )
+        for req_key in ("name", "description"):
+            val = fm.get(req_key)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(f"subagents_dir file {p.name!r} frontmatter requires non-empty string {req_key!r}")
+        validated.append(p)
+    return validated
+
+
+_CLAUDE_EXTRA_DROPIN_NAME = re.compile(r"^5[6-9]-[A-Za-z0-9._-]+\.json$")
+# Reserved kit-owned drop-in filenames in 56-59 that extra BYO/suite drop-ins must never overwrite (e.g. P3-0 attribution).
+_RESERVED_CLAUDE_DROPIN_NAMES = frozenset({"56-trial-attribution.json"})
+
+
+def validate_claude_dropins_dir(dropins_dir: Path) -> list[Path]:
+    """Validate an extra Claude Code drop-ins directory installed by the kit before a trial starts.
+
+    Every entry must be a regular file (no symlinks/subdirectories), named strictly `5[6-9]-*.json`
+    (excluding reserved kit filenames such as `56-trial-attribution.json`, so nothing can sort after
+    `60-cap-standard.json` and override the standard policy tier, nor clobber kit-owned drop-ins),
+    and parse as one UTF-8 JSON object without BOM or NaN/Infinity.
+    """
+    if not dropins_dir.is_dir():
+        raise ValueError(f"claude_dropins_dir does not exist or is not a directory: {dropins_dir}")
+    entries = sorted(dropins_dir.iterdir(), key=lambda p: p.name)
+    if not entries:
+        raise ValueError(f"claude_dropins_dir is empty: {dropins_dir}")
+    validated: list[Path] = []
+    for p in entries:
+        if p.is_symlink() or not p.is_file():
+            raise ValueError(f"claude_dropins_dir refuses non-regular file or symlink: {p.name!r}")
+        if p.name in _RESERVED_CLAUDE_DROPIN_NAMES:
+            raise ValueError(
+                f"claude_dropins_dir refuses reserved kit drop-in filename {p.name!r} "
+                "(choose another 5[6-9]-*.json filename)"
+            )
+        if not _CLAUDE_EXTRA_DROPIN_NAME.fullmatch(p.name):
+            raise ValueError(
+                f"claude_dropins_dir refuses {p.name!r}: files must match 5[6-9]-*.json so nothing overrides 60-cap-standard.json"
+            )
+        raw_bytes = p.read_bytes()
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            raise ValueError(f"claude_dropins_dir refuses UTF-8 BOM in {p.name!r}")
+        try:
+            text = raw_bytes.decode("utf-8")
+            doc = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"invalid JSON constant {c}")))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"claude_dropins_dir file {p.name!r} is not valid JSON: {exc}") from None
+        if not isinstance(doc, dict):
+            raise ValueError(f"claude_dropins_dir file {p.name!r} must be a single JSON object")
+        validated.append(p)
+    return validated
+
+
 class DatabricksSandboxOptions(EnvironmentOptions):
     """The provider's kwargs (Harbor's --ek). Harbor checks a job's kwargs against them before any trial, so a misspelt name fails the job
     instead of being ignored."""
@@ -232,6 +431,12 @@ class DatabricksSandboxOptions(EnvironmentOptions):
     image_tag_suffix: str = "-sandbox"
     # Colon-separated directories of Claude Code managed-settings drop-ins (the kit's policy tiers).
     claude_settings_dirs: str | None = None
+    # Optional governed directory of Claude Code subagent .md files mounted 0444 root:root under $CLAUDE_CONFIG_DIR/agents/.
+    claude_subagents_dir: str | None = None
+    # Optional governed lead instructions .md file mounted 0444 root:root at $CLAUDE_CONFIG_DIR/CLAUDE.md.
+    claude_instructions_file: str | None = None
+    # Optional governed directory of extra Claude Code drop-ins (strictly 5[6-9]-*.json JSON objects; never overrides 60-cap-standard.json).
+    claude_dropins_dir: str | None = None
     # Codex trial files installed root-owned under /etc/codex/ (harbor_job.py).
     codex_config: str | None = None
     codex_managed_config: str | None = None
@@ -242,6 +447,9 @@ class DatabricksSandboxOptions(EnvironmentOptions):
     mcp_servers: list[dict[str, Any]] = []
     # Optional governed cassettes volume root (/Volumes/<catalog>/cap_evals/mcp_cassettes) for offline MCP replay tasks.
     mcp_cassettes_dir: str | None = None
+    # Per-trial AI Gateway request_tags attribution (P3-0): arm run_id + arm name.
+    trial_run_id: str | None = None
+    trial_arm: str | None = None
 
 
 class DatabricksSandboxEnvironment(BaseEnvironment):
@@ -251,6 +459,11 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
     _codex_managed_config: Path | None = None
     _codex_requirements: Path | None = None
     _codex_model_catalog: Path | None = None
+    _claude_subagents: list[Path] = []
+    _claude_dropins: list[Path] = []
+
+    _trial_run_id: str | None = None
+    _trial_arm: str | None = None
 
     def __init__(
         self,
@@ -266,30 +479,45 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         image_schema: str | None = None,
         image_tag_suffix: str = "-sandbox",
         claude_settings_dirs: str | None = None,
+        claude_subagents_dir: str | None = None,
+        claude_instructions_file: str | None = None,
+        claude_dropins_dir: str | None = None,
         codex_config: str | None = None,
         codex_managed_config: str | None = None,
         codex_requirements: str | None = None,
         codex_model_catalog: str | None = None,
         mcp_servers: list[dict[str, Any]] | None = None,
         mcp_cassettes_dir: str | None = None,
+        trial_run_id: str | None = None,
+        trial_arm: str | None = None,
         **kwargs,
     ):
         # Set before BaseEnvironment's __init__, which then keeps it: the job's kwargs were checked against the model already.
         self.options = o = self.parse_options({
             "profile": profile, "inactivity_timeout_min": inactivity_timeout_min, "keep_sandbox": keep_sandbox, "image_schema": image_schema,
             "image_tag_suffix": image_tag_suffix, "claude_settings_dirs": claude_settings_dirs,
+            "claude_subagents_dir": claude_subagents_dir,
+            "claude_instructions_file": claude_instructions_file,
+            "claude_dropins_dir": claude_dropins_dir,
             "codex_config": codex_config,
             "codex_managed_config": codex_managed_config, "codex_requirements": codex_requirements,
             "codex_model_catalog": codex_model_catalog, "mcp_servers": mcp_servers or [],
-            "mcp_cassettes_dir": mcp_cassettes_dir,
+            "mcp_cassettes_dir": mcp_cassettes_dir, "trial_run_id": trial_run_id, "trial_arm": trial_arm,
         })
         self._client = trial_client(o.profile)
         self._mcp_servers = list(o.mcp_servers)
         self._mcp_cassettes_dir = Path(o.mcp_cassettes_dir) if o.mcp_cassettes_dir else None
+        self._trial_run_id = o.trial_run_id
+        self._trial_arm = o.trial_arm
         self._mcp_replay_active = False
         self._image_schema = o.image_schema
         self._image_tag_suffix = o.image_tag_suffix
         self._claude_settings = [f for d in (o.claude_settings_dirs or "").split(":") if d for f in sorted(Path(d).glob("*.json"))]
+        self._claude_subagents = validate_claude_subagents_dir(Path(o.claude_subagents_dir)) if o.claude_subagents_dir else []
+        self._claude_instructions_file = (
+            validate_claude_instructions_file(Path(o.claude_instructions_file)) if o.claude_instructions_file else None
+        )
+        self._claude_dropins = validate_claude_dropins_dir(Path(o.claude_dropins_dir)) if o.claude_dropins_dir else []
         self._codex_config = Path(o.codex_config) if o.codex_config else None
         self._codex_managed_config = Path(o.codex_managed_config) if o.codex_managed_config else None
         self._codex_requirements = Path(o.codex_requirements) if o.codex_requirements else None
@@ -397,6 +625,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             await self._upload_environment_dir_after_start()
             await self._install_mcp_replay()
             await self._install_claude_settings()
+            await self._install_claude_subagents()
+            await self._install_claude_instructions()
             await self._install_managed_mcp()
             await self._install_codex_settings()
         except Exception as exc:
@@ -476,19 +706,104 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             )
         self.logger.info(f"Installed MCP replay cassette {sha[:12]} for servers: {', '.join(servers)}")
 
+    def _trial_name(self) -> str:
+        """Exact Harbor trial_name matching harbor_trials.trial_name (Harbor sets session_id = '<trial_name>__env')."""
+        trial_dir = getattr(self.trial_paths, "trial_dir", None)
+        if trial_dir is not None and getattr(trial_dir, "name", ""):
+            return str(trial_dir.name)
+        return self.session_id.removesuffix("__env")
+
+    def _base_anthropic_custom_headers(self) -> str | None:
+        """Read ANTHROPIC_CUSTOM_HEADERS from drop-ins sorting before 56-trial-attribution.json (e.g. 50-cap-gateway.json)."""
+        base: str | None = None
+        for f in sorted(self._claude_settings, key=lambda p: p.name):
+            if f.name >= "56-trial-attribution.json":
+                continue
+            try:
+                doc = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            hdr = (doc.get("env") or {}).get("ANTHROPIC_CUSTOM_HEADERS") if isinstance(doc, dict) else None
+            if isinstance(hdr, str) and hdr.strip():
+                base = hdr.strip()
+        return base
+
     async def _install_claude_settings(self) -> None:
         """Install the kit's drop-ins as on a client machine, so trials run under the policy users get.
 
-        They sit next to the managed-settings.json the platform writes on default-image sandboxes, which they extend."""
-        if not self._claude_settings:
+        They sit next to the managed-settings.json the platform writes on default-image sandboxes, which they extend.
+        When trial_run_id is set (P3-0), also writes a per-trial root-owned 56-trial-attribution.json preserving
+        50-cap-gateway.json's ANTHROPIC_CUSTOM_HEADERS and attaching Databricks-Ai-Gateway-Request-Tags."""
+        extra_dropins = getattr(self, "_claude_dropins", []) or []
+        if not self._claude_settings and not extra_dropins:
             return
         for f in self._claude_settings:
+            await self.upload_file(f, f"{_CLAUDE_DROPIN_DIR}/{f.name}")
+        if getattr(self, "_trial_run_id", None):
+            from cap_harbor.results import build_trial_attribution_header
+
+            header_val = build_trial_attribution_header(
+                self._base_anthropic_custom_headers(),
+                trial_name=self._trial_name(),
+                run_id=self._trial_run_id,
+                arm=getattr(self, "_trial_arm", None),
+            )
+            with tempfile.TemporaryDirectory(prefix="harbor-attr-") as tmp:
+                attr_file = Path(tmp) / "56-trial-attribution.json"
+                attr_file.write_text(
+                    json.dumps({"env": {"ANTHROPIC_CUSTOM_HEADERS": header_val}}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                await self.upload_file(attr_file, f"{_CLAUDE_DROPIN_DIR}/56-trial-attribution.json")
+        for f in extra_dropins:
             await self.upload_file(f, f"{_CLAUDE_DROPIN_DIR}/{f.name}")
         d = shlex.quote(_CLAUDE_DROPIN_DIR)
         result = await self.exec(f"chown -R root:root {d} && chmod 0755 {d} && chmod 0644 {d}/*.json && ls -l {d}", user="root")
         if result.return_code != 0:
             raise RuntimeError(f"Failed to install Claude Code drop-ins: {result.stderr or result.stdout}")
         self.logger.info(f"Installed Claude Code drop-ins: {result.stdout.strip()}")
+
+    async def _install_claude_subagents(self) -> None:
+        """Install validated Claude Code subagent .md files read-only (0444 root:root) under $CLAUDE_CONFIG_DIR/agents/.
+
+        Harbor sets CLAUDE_CONFIG_DIR=/logs/agent/sessions and collects it at trial end, so the installed .md files
+        are preserved as part of the collected trial artifacts under <trial>/agent/sessions/agents/*.md.
+        """
+        subagents = getattr(self, "_claude_subagents", []) or []
+        if not subagents:
+            return
+        d = shlex.quote(_CLAUDE_SUBAGENTS_DIR)
+        mkdir_res = await self.exec(f"mkdir -p {d}", user="root")
+        if mkdir_res.return_code != 0:
+            raise RuntimeError(f"Failed to create Claude subagents dir: {mkdir_res.stderr or mkdir_res.stdout}")
+        for f in subagents:
+            await self.upload_file(f, f"{_CLAUDE_SUBAGENTS_DIR}/{f.name}")
+        result = await self.exec(
+            f"chown -R root:root {d} && chmod 0755 {d} && chmod 0444 {d}/*.md && ls -l {d}",
+            user="root",
+        )
+        if result.return_code != 0:
+            raise RuntimeError(f"Failed to install Claude subagents: {result.stderr or result.stdout}")
+        self.logger.info(f"Installed Claude Code subagents: {result.stdout.strip()}")
+
+    async def _install_claude_instructions(self) -> None:
+        """Install an optional validated lead CLAUDE.md read-only (0444 root:root) at $CLAUDE_CONFIG_DIR/CLAUDE.md."""
+        instructions = getattr(self, "_claude_instructions_file", None)
+        if instructions is None:
+            return
+        parent_q = shlex.quote(str(Path(_CLAUDE_INSTRUCTIONS_FILE).parent))
+        dest_q = shlex.quote(_CLAUDE_INSTRUCTIONS_FILE)
+        mkdir_res = await self.exec(f"mkdir -p {parent_q}", user="root")
+        if mkdir_res.return_code != 0:
+            raise RuntimeError(f"Failed to create Claude instructions dir: {mkdir_res.stderr or mkdir_res.stdout}")
+        await self.upload_file(instructions, _CLAUDE_INSTRUCTIONS_FILE)
+        result = await self.exec(
+            f"chown root:root {dest_q} && chmod 0444 {dest_q} && ls -l {dest_q}",
+            user="root",
+        )
+        if result.return_code != 0:
+            raise RuntimeError(f"Failed to install Claude Code instructions file: {result.stderr or result.stdout}")
+        self.logger.info(f"Installed Claude Code instructions file: {result.stdout.strip()}")
 
     async def _install_managed_mcp(self) -> None:
         if not self._mcp_servers or self._codex_managed_config is not None:
@@ -508,7 +823,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
 
         Atomically replaces any platform-written /etc/codex/managed_config.toml (gap 64; proven persistent across the
         30-minute token-refresh cycle in docs/evidence/m16-codex-restore.md) so default and -sandbox images run identically.
-        """
+        When trial_run_id is set (P3-0), adds per-trial [model_providers.cap_gateway.http_headers] request tags."""
         files = [
             (self._codex_config, _CODEX_CONFIG),
             (self._codex_managed_config, _CODEX_MANAGED_CONFIG),
@@ -518,8 +833,20 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         installed = [(src, dst) for src, dst in files if src is not None]
         if not installed:
             return
-        for src, dst in installed:
-            await self.upload_file(src, dst)
+        with tempfile.TemporaryDirectory(prefix="harbor-codex-attr-") as tmp:
+            for src, dst in installed:
+                if dst == _CODEX_MANAGED_CONFIG and getattr(self, "_trial_run_id", None):
+                    rendered = codex_managed_config_with_attribution(
+                        src.read_text(encoding="utf-8"),
+                        trial_name=self._trial_name(),
+                        run_id=self._trial_run_id,
+                        arm=getattr(self, "_trial_arm", None),
+                    )
+                    tagged_src = Path(tmp) / "managed_config.toml"
+                    tagged_src.write_text(rendered, encoding="utf-8")
+                    await self.upload_file(tagged_src, dst)
+                else:
+                    await self.upload_file(src, dst)
         d = shlex.quote(_CODEX_ETC_DIR)
         targets = " ".join(shlex.quote(dst) for _, dst in installed)
         stale: list[str] = []

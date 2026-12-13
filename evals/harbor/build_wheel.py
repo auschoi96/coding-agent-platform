@@ -69,6 +69,7 @@ INPUT_ENVS = re.compile(
     r"accepted[.]yaml|prices[.]yaml"
     r"|suites/[a-z0-9][a-z0-9_-]*([.]profile)?[.]yaml"
     r"|proofs/[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_-]*[.]json"
+    r"|images/[a-z0-9][a-z0-9_-]*[.]yaml"
 )
 MODES = {"100644": False, "100755": True}
 REFUSED_MODES = {"120000": "a symlink", "160000": "a submodule"}

@@ -172,6 +172,27 @@ describe('§8.3 verdicts, neutral chip, and per-kind Incomplete next steps', () 
     });
     expect(trialGap?.kind).toBe('trial_gap');
     expect(trialGap?.nextStep).toBe('Too few valid trials (13 of 50 valid). Run the measurement again.');
+
+    const earlyStop = resolveIncompleteReason({
+      rung: 'incomplete',
+      card_incomplete_kinds: 'trial_gap,early_stop_fallback_exhaustion',
+    });
+    expect(earlyStop?.kind).toBe('early_stop_fallback_exhaustion');
+    expect(earlyStop?.sentence).toContain('More than 20% of the planned trials fell back to another model');
+    expect(earlyStop?.nextStep).toContain('Investigate the fallback');
+    expect(earlyStop?.nextStep).not.toMatch(/\bRe-judge\b/);
+    expect(earlyStop?.scope).toBe('arm');
+    expect(earlyStop?.extraCount).toBe(1);
+
+    const noTraj = resolveIncompleteReason({
+      rung: 'incomplete',
+      card_incomplete_kinds: 'no_trajectory',
+    });
+    expect(noTraj?.kind).toBe('no_trajectory');
+    expect(noTraj?.sentence).toContain('left no trajectory');
+    expect(noTraj?.nextStep).toContain('Investigate the agent runner');
+    expect(noTraj?.nextStep).not.toMatch(/\bRe-judge\b/);
+    expect(noTraj?.scope).toBe('arm');
   });
 
   it('tracks priority order and extraCount for multi-reason Incomplete runs, and returns null for actual verdicts', () => {

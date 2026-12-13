@@ -878,7 +878,11 @@ def test_build_wheels_input_roots_are_changes_own(changes):
                                                   "proofs/custom/my-task.json", "proofs/custom/my_task_1.json",
                                                   "proofs/custom/my-task.yaml", "proofs/custom/my.task.json",
                                                   "proofs/Custom/my-task.json", "proofs/my-task.json",
-                                                  "proofs/custom/sub/my-task.json", "proofs/custom/.json")} | {
+                                                  "proofs/custom/sub/my-task.json", "proofs/custom/.json",
+                                                  "images/custom-py.yaml", "images/custom_py_1.yaml",
+                                                  "images/custom.py.yaml", "images/Custom.yaml",
+                                                  "images/sub/custom.yaml", "images/.yaml",
+                                                  "images/custom.json")} | {
         "evals/harbor/tasks/acme/fix/task.toml", "evals/harbor/tasks/Acme/fix/task.toml", "evals/harbor/tasks/acme", "evals/harbor/tasks/acme/-x/t",
         "evals/harbor/tasks/acme/fix/.git/config", "evals/harbor/tasks/acme/../x/y", "evals/harbor/cap_harbor/x.py", "evals/harbor/sitecustomize.py",
         "skills/notes/v1/notes/SKILL.md", "skills/notes/latest/SKILL.md", "skills/notes/v1/../x", "/config/prod/kit.yaml",
@@ -1251,3 +1255,166 @@ def test_proof_receipt_validation_classification_and_draft_refusal(changes, tmp_
                 (e / receipt_path).write_bytes(json.dumps({**valid_doc, "extra": 1}).encode()),
             ),
         )
+
+
+def test_environment_image_pin_overlay_validation_and_reporting(changes, tmp_path):
+    """P2-2: evals/harbor/envs/<env>/images/<slug>.yaml plain-YAML overlay validation,
+    root_of allowlist, and report() classification (never misclassified as an eval suite)."""
+    image_path = f"evals/harbor/envs/{ENV}/images/python-data.yaml"
+    digest_a = "a" * 64
+    digest_b = "b" * 64
+    valid_yaml = (
+        'schema_version: "1"\n'
+        'slug: "python-data"\n'
+        f'base_image: "ubuntu:24.04@sha256:{digest_a}"\n'
+        "uc_volume_wheels:\n"
+        '  - path: "/Volumes/demo_cat/cap_evals/upload_inbox/custom_sdk-1.0.0-py3-none-any.whl"\n'
+        f'    sha256: "{digest_b}"\n'
+        "apt_packages:\n"
+        '  - "git"\n'
+        '  - "jq"\n'
+        "allowed_cli_executables:\n"
+        '  - "custom-cli"\n'
+        'artifact_registry_tag: "registry.example.invalid/cap/sandbox:python-data-20261212-v1"\n'
+        'description: "Custom Python data sandbox image"\n'
+    ).encode("utf-8")
+
+    # 1. Valid image pin passes root_of, check_image_pin, and check_inputs.
+    assert changes.root_of(image_path, ENV) == "envs"
+    assert changes.root_of(f"evals/harbor/envs/{ENV}/images/python-data.json", ENV) is None
+    assert changes.root_of(f"evals/harbor/envs/{ENV}/images/PythonData.yaml", ENV) is None
+    assert changes.root_of(f"evals/harbor/envs/{ENV}/images/sub/python-data.yaml", ENV) is None
+    assert changes.check_image_pin(yaml.safe_load(valid_yaml.decode("utf-8")), expected_slug="python-data") == []
+    tree_with_img = {**inputs(), image_path: ("100644", valid_yaml)}
+    assert changes.check_inputs(tree_with_img, ENV, set(), yaml.safe_load) == []
+
+    # 2. report() flags image pin explicitly and NEVER mislabels it as "eval suite changed".
+    add_lines = changes.report(inputs(), tree_with_img, ENV, load_yaml=yaml.safe_load)
+    assert any("environment image pin" in ln for ln in add_lines)
+    assert not any("eval suite changed" in ln for ln in add_lines)
+
+    del_lines = changes.report(tree_with_img, inputs(), ENV, load_yaml=yaml.safe_load)
+    assert any("environment image pin" in ln for ln in del_lines)
+    assert not any("eval suite changed" in ln for ln in del_lines)
+
+    # 3. Malformed / unpinned / banned entries are rejected by check_image_pin and check_inputs.
+    valid_doc = yaml.safe_load(valid_yaml.decode("utf-8"))
+    bad_docs = [
+        ({**valid_doc, "extra_key": "nope"}, "unknown key"),
+        ({**valid_doc, "slug": "other-slug"}, "slug"),
+        ({**valid_doc, "base_image": "ubuntu:24.04"}, "@sha256:"),
+        ({**valid_doc, "uc_volume_wheels": [{"path": "/tmp/evil.whl", "sha256": digest_b}]}, "/Volumes/"),
+        ({**valid_doc, "uc_volume_wheels": [{"path": "/Volumes/c/s/v/../evil.whl", "sha256": digest_b}]}, "traversal"),
+        ({**valid_doc, "uc_volume_wheels": [{"path": "/Volumes/c/s/v/a.whl", "sha256": "not-sha"}]}, "sha256"),
+        ({**valid_doc, "apt_packages": ["netcat-openbsd"]}, "apt_packages"),
+        ({**valid_doc, "allowed_cli_executables": ["python3"]}, "banned"),
+        ({**valid_doc, "allowed_cli_executables": ["bash"]}, "banned"),
+        ({**valid_doc, "allowed_cli_executables": ["env"]}, "banned"),
+        ({**valid_doc, "artifact_registry_tag": "registry.example.invalid/cap/sandbox:latest"}, "immutable"),
+        ({**valid_doc, "artifact_registry_tag": "registry.example.invalid/cap/sandbox:main"}, "immutable"),
+    ]
+    for bad_doc, match in bad_docs:
+        errs = changes.check_image_pin(bad_doc, expected_slug="python-data")
+        assert errs and any(match.lower() in e.lower() for e in errs), (bad_doc, errs)
+
+    # 4. Non-plain YAML and invalid schema fail draft().
+    bad_yaml = valid_yaml.replace(b'base_image: "ubuntu:24.04@sha256:' + digest_a.encode() + b'"', b'base_image: "ubuntu:24.04"')
+    with pytest.raises(changes.ChangeError, match="environment image pin"):
+        drafted(
+            changes,
+            tmp_path / "bad_img_draft",
+            inputs(),
+            lambda e: (
+                (e / image_path).parent.mkdir(parents=True, exist_ok=True),
+                (e / image_path).write_bytes(bad_yaml),
+            ),
+        )
+
+
+def test_image_pin_draft_runs_without_pyyaml(changes, tmp_path, monkeypatch):
+    """P2-2 MUST-FIX #1: stdlib admin CLI (`changes.py draft`) must NOT crash with ModuleNotFoundError: yaml
+    when an image pin exists and PyYAML isn't installed; check_plain_yaml still runs."""
+    import builtins
+    import sys
+
+    image_path = f"evals/harbor/envs/{ENV}/images/python-data.yaml"
+    valid_yaml = (
+        'schema_version: "1"\n'
+        'slug: "python-data"\n'
+        f'base_image: "ubuntu:24.04@sha256:{"a" * 64}"\n'
+        "uc_volume_wheels: []\n"
+        "apt_packages: []\n"
+        "allowed_cli_executables: []\n"
+        'artifact_registry_tag: "registry.example.invalid/cap/sandbox:python-data-v1"\n'
+    ).encode("utf-8")
+
+    real_import = builtins.__import__
+
+    def _no_yaml(name, *args, **kwargs):
+        if name == "yaml" or name.startswith("yaml."):
+            raise ModuleNotFoundError("No module named 'yaml'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "yaml", raising=False)
+    monkeypatch.setattr(builtins, "__import__", _no_yaml)
+
+    # Drafting a tree containing an image pin must succeed cleanly without PyYAML.
+    _, _, res = drafted(
+        changes,
+        tmp_path / "stdlib_draft",
+        inputs(),
+        lambda e: (
+            (e / image_path).parent.mkdir(parents=True, exist_ok=True),
+            (e / image_path).write_bytes(valid_yaml),
+        ),
+    )
+    assert any(image_path in f for f in res["files"])
+
+
+def test_image_pin_rejects_duplicate_wheel_basename_and_g3_banned_parity(changes):
+    """P2-2 MUST-FIX #2 & G3 parity: duplicate wheel basenames fail closed; BANNED_CLI_EXECUTABLES
+    + interpreter alias patterns match study-types.ts G3 rules."""
+    digest_a = "a" * 64
+    digest_b = "b" * 64
+    digest_c = "c" * 64
+    base_doc = {
+        "schema_version": "1",
+        "slug": "python-data",
+        "base_image": f"ubuntu:24.04@sha256:{digest_a}",
+        "uc_volume_wheels": [
+            {"path": "/Volumes/cat/sch/vol/v1/demo-1.0.0-py3-none-any.whl", "sha256": digest_b},
+            {"path": "/Volumes/cat/sch/vol/v2/demo-1.0.0-py3-none-any.whl", "sha256": digest_c},
+        ],
+        "apt_packages": [],
+        "allowed_cli_executables": [],
+        "artifact_registry_tag": "registry.example.invalid/cap/sandbox:python-data-v1",
+    }
+    dup_errs = changes.check_image_pin(base_doc, expected_slug="python-data")
+    assert dup_errs and any("basename" in e.lower() or "filename" in e.lower() for e in dup_errs), dup_errs
+
+    # Every one of the 21 synced G3 banned executables + non-python3.* versioned interpreter aliases must fail closed.
+    must_ban = [
+        "cmake", "conda", "julia", "ltrace", "luajit", "make", "mamba", "nice", "nohup",
+        "pipx", "poetry", "rscript", "rsync", "stdbuf", "strace", "tclsh", "time", "timeout",
+        "uvx", "watch", "wish",
+        "perl5.38", "ruby3.2", "php8.3", "node20", "nodejs20", "pip3.12", "pypy3.10", "lua5.4",
+    ]
+    for exe in must_ban:
+        doc = {**base_doc, "uc_volume_wheels": [], "allowed_cli_executables": [exe]}
+        errs = changes.check_image_pin(doc, expected_slug="python-data")
+        assert errs and any("banned" in e.lower() for e in errs), (exe, errs)
+
+    # Pin exact G3 BANNED_SHELL_EXECUTABLES parity unconditionally against study-types.ts (next10 checklist item b).
+    from pathlib import Path as _Path
+    import re as _re
+
+    study_types_ts = _Path(__file__).resolve().parents[2] / "bundles" / "admin" / "app" / "shared" / "study-types.ts"
+    assert study_types_ts.is_file(), f"Missing study-types.ts for G3 banned CLI parity check: {study_types_ts}"
+    ts_text = study_types_ts.read_text(encoding="utf-8")
+    m = _re.search(r"export const BANNED_SHELL_EXECUTABLES[^=]*=\s*new Set\(\[(.*?)\]\);", ts_text, _re.DOTALL)
+    assert m is not None
+    ts_banned = set(_re.findall(r"'([^']+)'", m.group(1)))
+    assert len(ts_banned) >= 60
+    assert ts_banned <= set(changes.BANNED_CLI_EXECUTABLES), ts_banned - set(changes.BANNED_CLI_EXECUTABLES)
+
+

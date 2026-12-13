@@ -1111,8 +1111,34 @@ run "faithfulness_item_meta_has_no_admin_app_grant_without_admin_app" {
     kit_file = "tests/fixtures/good-minimal.yaml"
   }
   assert {
-    condition     = length(databricks_grant.admin_app_evals) == 0 && length(databricks_grant.faithfulness_item_meta_admin_app) == 0
-    error_message = "When admin_app_name is unset, no admin_app_sp grant may be planned on cap_evals or faithfulness_item_meta."
+    condition     = length(databricks_grant.admin_app_evals) == 0 && length(databricks_grant.faithfulness_item_meta_admin_app) == 0 && length(databricks_grant.faithfulness_meta_admin_app) == 0
+    error_message = "When admin_app_name is unset, no admin_app_sp grant may be planned on cap_evals, faithfulness_item_meta, or faithfulness_meta."
+  }
+}
+
+run "faithfulness_meta_volume_grants_are_strictly_scoped" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      databricks_grant.faithfulness_meta_eval.volume == "${local.kit.catalog}.cap_evals.faithfulness_meta" &&
+      databricks_grant.faithfulness_meta_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.faithfulness_meta_eval.privileges == toset(["READ_VOLUME", "WRITE_VOLUME"]) &&
+      length(databricks_grant.faithfulness_meta_admin_app) == 1 &&
+      databricks_grant.faithfulness_meta_admin_app[0].volume == "${local.kit.catalog}.cap_evals.faithfulness_meta" &&
+      databricks_grant.faithfulness_meta_admin_app[0].principal == local.admin_app_sp &&
+      databricks_grant.faithfulness_meta_admin_app[0].privileges == toset(["READ_VOLUME"]) &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "faithfulness_meta")
+        ]
+      ])) == toset(["faithfulness_meta_eval", "faithfulness_meta_admin_app"])
+    )
+    error_message = "cap_evals.faithfulness_meta must be granted ONLY to cap-eval (READ_VOLUME, WRITE_VOLUME) and admin_app_sp (READ_VOLUME only) — zero grants to cap-trial, eval_readers, approvers, reviewers, command_center, or transcript_readers."
   }
 }
 
@@ -1182,5 +1208,165 @@ run "usage_rollup_tables_plan_in_cap_obs_without_extra_grants" {
       ])) == 0
     )
     error_message = "Both usage rollup tables must be MANAGED DELTA tables in cap_obs (12 and 10 columns, non-null timestamp refreshed_at) with zero extra databricks_grant resources (obs_readers already holds schema-wide SELECT on cap_obs)."
+  }
+}
+
+run "studio_phase0_tables_view_and_study_config_grants_are_strictly_scoped" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      databricks_sql_table.study_specs_v1.schema_name == "cap_evals" &&
+      databricks_sql_table.study_specs_v1.name == "study_specs_v1" &&
+      databricks_sql_table.study_specs_v1.table_type == "MANAGED" &&
+      databricks_sql_table.study_specs_v1.data_source_format == "DELTA" &&
+      databricks_sql_table.study_specs_v1.properties == tomap({
+        "delta.appendOnly"        = "true"
+        "delta.enableRowTracking" = "true"
+      }) &&
+      length(databricks_sql_table.study_specs_v1.column) == 20 &&
+      !anytrue([for c in databricks_sql_table.study_specs_v1.column : c.name == "updated_at"]) &&
+      length(regexall("(?m)^resource\\s+\"databricks_sql_table\"\\s+\"study_specs_v1\"\\s*\\{[\\s\\S]*?prevent_destroy\\s*=\\s*true[\\s\\S]*?^\\}", file("eval_results.tf"))) == 1 &&
+      databricks_grant.study_specs_v1_approvers.principal == local.approvers_group &&
+      databricks_grant.study_specs_v1_approvers.privileges == toset(["SELECT", "MODIFY"]) &&
+      databricks_grant.study_specs_v1_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.study_specs_v1_eval.privileges == toset(["SELECT"]) &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "study_specs_v1")
+        ]
+      ])) == toset(["study_specs_v1_approvers", "study_specs_v1_eval"])
+    )
+    error_message = "cap_evals.study_specs_v1 must be a 20-column append-only, row-tracked MANAGED DELTA table with zero updated_at column and grants ONLY to local.approvers_group (SELECT, MODIFY) and cap-eval (SELECT) — zero grants to eval_readers, reviewers, cap-trial, or admin_app_sp."
+  }
+  assert {
+    condition = (
+      databricks_sql_table.study_specs_locked_v1.schema_name == "cap_evals" &&
+      databricks_sql_table.study_specs_locked_v1.name == "study_specs_locked_v1" &&
+      databricks_sql_table.study_specs_locked_v1.table_type == "VIEW" &&
+      !strcontains(databricks_sql_table.study_specs_locked_v1.view_definition, "SELECT *") &&
+      strcontains(databricks_sql_table.study_specs_locked_v1.view_definition, "WHERE status != 'draft'") &&
+      strcontains(databricks_sql_table.study_specs_locked_v1.view_definition, "value_card_digest") &&
+      strcontains(databricks_sql_table.study_specs_locked_v1.view_definition, "study_lock_digest") &&
+      !strcontains(databricks_sql_table.study_specs_locked_v1.view_definition, "updated_at") &&
+      databricks_grant.study_specs_locked_v1_approvers.principal == local.approvers_group &&
+      databricks_grant.study_specs_locked_v1_approvers.privileges == toset(["SELECT"]) &&
+      keys(databricks_grant.study_specs_locked_v1_readers) == ["admin@example.com"] &&
+      databricks_grant.study_specs_locked_v1_readers["admin@example.com"].privileges == toset(["SELECT"]) &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "study_specs_locked_v1")
+        ]
+      ])) == toset(["study_specs_locked_v1_approvers", "study_specs_locked_v1_readers"])
+    )
+    error_message = "cap_evals.study_specs_locked_v1 must be an explicit 20-column VIEW filtering WHERE status != 'draft' (no SELECT *, no updated_at), granted ONLY to local.approvers_group (SELECT) and setsubtract(eval_readers, [approvers_group]) (SELECT) — zero grants to reviewers, cap-trial, or admin_app_sp."
+  }
+  assert {
+    condition = (
+      databricks_sql_table.study_calibration_v1.schema_name == "cap_evals" &&
+      databricks_sql_table.study_calibration_v1.name == "study_calibration_v1" &&
+      databricks_sql_table.study_calibration_v1.table_type == "MANAGED" &&
+      databricks_sql_table.study_calibration_v1.data_source_format == "DELTA" &&
+      databricks_sql_table.study_calibration_v1.properties == tomap({
+        "delta.appendOnly"        = "true"
+        "delta.enableRowTracking" = "true"
+      }) &&
+      length(databricks_sql_table.study_calibration_v1.column) == 16 &&
+      !anytrue([for c in databricks_sql_table.study_calibration_v1.column : c.name == "updated_at"]) &&
+      length(regexall("(?m)^resource\\s+\"databricks_sql_table\"\\s+\"study_calibration_v1\"\\s*\\{[\\s\\S]*?prevent_destroy\\s*=\\s*true[\\s\\S]*?^\\}", file("eval_results.tf"))) == 1 &&
+      databricks_grant.study_calibration_v1_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.study_calibration_v1_eval.privileges == toset(["SELECT", "MODIFY"]) &&
+      databricks_grant.study_calibration_v1_approvers.principal == local.approvers_group &&
+      databricks_grant.study_calibration_v1_approvers.privileges == toset(["SELECT"]) &&
+      keys(databricks_grant.study_calibration_v1_readers) == ["admin@example.com"] &&
+      databricks_grant.study_calibration_v1_readers["admin@example.com"].privileges == toset(["SELECT"]) &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "study_calibration_v1")
+        ]
+      ])) == toset(["study_calibration_v1_eval", "study_calibration_v1_approvers", "study_calibration_v1_readers"])
+    )
+    error_message = "cap_evals.study_calibration_v1 must be a 16-column append-only, row-tracked MANAGED DELTA table with zero updated_at column and grants ONLY to cap-eval (SELECT, MODIFY), local.approvers_group (SELECT), and setsubtract(eval_readers, [approvers_group]) (SELECT) — zero grants to reviewers, cap-trial, or admin_app_sp."
+  }
+  assert {
+    condition = (
+      databricks_grant.study_config_approvers.volume == "${local.kit.catalog}.cap_evals.study_config" &&
+      databricks_grant.study_config_approvers.principal == local.approvers_group &&
+      databricks_grant.study_config_approvers.privileges == toset(["READ_VOLUME", "WRITE_VOLUME"]) &&
+      databricks_grant.study_config_eval.volume == "${local.kit.catalog}.cap_evals.study_config" &&
+      databricks_grant.study_config_eval.principal == local.kit.eval_client_id &&
+      databricks_grant.study_config_eval.privileges == toset(["READ_VOLUME"]) &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "study_config")
+        ]
+      ])) == toset(["study_config_approvers", "study_config_eval"])
+    )
+    error_message = "cap_evals.study_config must be granted ONLY to local.approvers_group (READ_VOLUME, WRITE_VOLUME) and cap-eval (READ_VOLUME) — zero grants to eval_readers, reviewers, cap-trial, or admin_app_sp."
+  }
+}
+
+run "studio_phase0_setsubtract_prevents_duplicate_approver_grants" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-approvers-eval-reader.yaml"
+  }
+  assert {
+    condition = (
+      databricks_grant.study_specs_locked_v1_approvers.principal == local.approvers_group &&
+      !contains(keys(databricks_grant.study_specs_locked_v1_readers), local.approvers_group) &&
+      databricks_grant.study_calibration_v1_approvers.principal == local.approvers_group &&
+      !contains(keys(databricks_grant.study_calibration_v1_readers), local.approvers_group)
+    )
+    error_message = "When local.approvers_group is also in eval_readers, setsubtract(eval_readers, [approvers_group]) must omit approvers_group from study_specs_locked_v1_readers and study_calibration_v1_readers so two authoritative grants never fight (#203)."
+  }
+}
+
+run "harbor_trial_usage_joins_tag_first_with_session_fallback" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      databricks_sql_table.harbor_trial_usage.schema_name == "cap_evals" &&
+      databricks_sql_table.harbor_trial_usage.name == "harbor_trial_usage" &&
+      databricks_sql_table.harbor_trial_usage.table_type == "VIEW" &&
+      strcontains(databricks_sql_table.harbor_trial_usage.view_definition, "r.request_tags['cap.run_id'] = t.run_id") &&
+      strcontains(databricks_sql_table.harbor_trial_usage.view_definition, "r.request_tags['cap.trial_id'] = t.trial_name") &&
+      strcontains(databricks_sql_table.harbor_trial_usage.view_definition, "fallback_requests") &&
+      strcontains(databricks_sql_table.harbor_trial_usage.view_definition, "r.client_session_id = s.session_id")
+    )
+    error_message = "cap_evals.harbor_trial_usage must remain a VIEW joining unambiguously on (cap.run_id, cap.trial_id) first with client_session_id fallback for legacy untagged trials."
+  }
+}
+
+run "harbor_live_trial_usage_narrow_eval_only_view" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      databricks_sql_table.harbor_live_trial_usage.schema_name == "cap_evals" &&
+      databricks_sql_table.harbor_live_trial_usage.name == "harbor_live_trial_usage" &&
+      databricks_sql_table.harbor_live_trial_usage.table_type == "VIEW" &&
+      strcontains(databricks_sql_table.harbor_live_trial_usage.view_definition, "r.request_tags['cap.run_id']") &&
+      strcontains(databricks_sql_table.harbor_live_trial_usage.view_definition, "r.request_tags['cap.trial_id']") &&
+      strcontains(databricks_sql_table.harbor_live_trial_usage.view_definition, "r.service_type = 'MODEL_SERVICE'") &&
+      toset(databricks_grant.harbor_live_trial_usage_eval.privileges) == toset(["SELECT"]) &&
+      databricks_grant.harbor_live_trial_usage_eval.principal == data.databricks_service_principal.eval.application_id
+    )
+    error_message = "cap_evals.harbor_live_trial_usage must be a narrow cap-eval-only VIEW keyed on (cap.run_id, cap.trial_id) for zero-mid-run-write fallback early stop."
   }
 }

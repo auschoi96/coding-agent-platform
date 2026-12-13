@@ -19,18 +19,25 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ALLOWED_APP_ACTIONS,
+  ALLOWED_ARM_AGENTS,
+  ALLOWED_CALIBRATION_ARM_NAMES,
   ALLOWED_EVAL_JOB_KEYS,
   ALLOWED_EVAL_SUITE_ROLES,
+  ALLOWED_KNOWN_ANSWER_JOB_KEYS,
   ALLOWED_PRE_REGISTERED_CLAIMS,
   ALLOWED_REASONING_EFFORTS,
   APP_ACTIONS_AUDIT_NOTICE,
   MAX_ARM_NAME_CHARS,
+  MAX_BYO_ARGV_ITEMS,
+  MAX_BYO_ARGV_JSON_CHARS,
+  MAX_BYO_ENV_ALLOWLIST_ITEMS,
   MAX_EVAL_ATTEMPTS,
   MAX_EVAL_CANDIDATE_ARMS,
   MAX_EVAL_CONCURRENT,
   MAX_EVAL_SPEND_CAP_USD,
   MAX_MEASUREMENT_GROUP_SUITES,
   MAX_REASON_CHARS,
+  MAX_SUBAGENTS_DIR_CHARS,
   MAX_SUITE_PATH_CHARS,
   SPEND_COUNTING_NOTE,
   UNKNOWN_COST_WARNING,
@@ -41,6 +48,8 @@ import {
   type AppActionErrorCode,
   type AppActionName,
   type AppActionsStatusResponse,
+  type ArmAgentKind,
+  type BrokerJobKey,
   type ChildCancelResult,
   type ChildRunResult,
   type ConfirmActionResponse,
@@ -49,9 +58,15 @@ import {
   type EvalPreRegisteredClaim,
   type EvalSuiteRole,
   type FailedChildLaunch,
+  type GovernedByoOverlaysResponse,
+  type GovernedOverlayOption,
+  type KnownAnswerJobKey,
   type LaunchEvalRunInput,
+  type LaunchKnownAnswerInput,
   type PrepareActionResponse,
   type ReasoningEffort,
+  type SubagentsDirOption,
+  type SubagentsDirsResponse,
   type SuiteLaunchSpec,
 } from '../../shared/action-types';
 import type { BenchmarkSuiteProfileSummary } from '../../shared/benchmark-types';
@@ -105,6 +120,76 @@ const MODEL_FQN_RE = /^(anthropic|openai)\/([A-Za-z0-9_]+)\.cap_gateway\.([a-z0-
 const SUITE_CHARS_RE = /^[A-Za-z0-9._/-]+$/;
 const PLAIN_DECIMAL_RE = /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/;
 const HARBOR_CONTROL_VARIANT = 'no-policy-tier';
+const SUBAGENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+// Mirrors evals/harbor/cap_harbor/databricks_sandbox.py _SUBAGENT_FILENAME_RE
+const SUBAGENT_FILENAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}\.md$/;
+const SUBAGENT_TARGET_ENV_RE = /^[a-z][a-z0-9-]{0,39}$/;
+// Governed overlay roots readable by both cap-approvers (OBO) and cap-eval (Harbor Job):
+// 1. Applied immutable inputs snapshot: /Volumes/<catalog>/cap_ops/inputs/<env>/<64-hex>/[evals/harbor/envs/<env>/]subagents/<slug>
+// 2. Governed study_config volume:      /Volumes/<catalog>/cap_evals/study_config/subagents/<slug>
+const APPLIED_INPUTS_SUBAGENTS_DIR_RE =
+  /^\/Volumes\/([A-Za-z0-9_]+)\/cap_ops\/inputs\/([a-z][a-z0-9-]{0,39})\/([0-9a-f]{64})\/(?:evals\/harbor\/envs\/([a-z][a-z0-9-]{0,39})\/)?subagents\/([a-z0-9][a-z0-9_-]{0,63})$/;
+const STUDY_CONFIG_SUBAGENTS_DIR_RE =
+  /^\/Volumes\/([A-Za-z0-9_]+)\/cap_evals\/study_config\/subagents\/([a-z0-9][a-z0-9_-]{0,63})$/;
+
+// Mirrors evals/harbor/cap_harbor/databricks_sandbox.py (_CLAUDE_EXTRA_DROPIN_NAME & _RESERVED_CLAUDE_DROPIN_NAMES)
+export const CLAUDE_EXTRA_DROPIN_NAME_RE = /^5[6-9]-[A-Za-z0-9._-]+\.json$/;
+export const RESERVED_CLAUDE_DROPIN_NAMES: ReadonlySet<string> = new Set(['56-trial-attribution.json']);
+
+// Mirrors evals/harbor/cap_harbor/command_agent.py (_ENV_NAME_RE & _SECRET_ENV_SUBSTRINGS)
+const BYO_ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const BYO_SECRET_ENV_SUBSTRINGS = [
+  'TOKEN',
+  'SECRET',
+  'KEY',
+  'PASSWORD',
+  'PASSWD',
+  'CREDENTIAL',
+  'AUTH',
+  'BEARER',
+  'COOKIE',
+  'PRIVATE',
+] as const;
+const BYO_SHELL_BASENAMES: ReadonlySet<string> = new Set([
+  'sh',
+  'bash',
+  'dash',
+  'zsh',
+  'ksh',
+  'csh',
+  'tcsh',
+  'fish',
+  'ash',
+  'busybox',
+]);
+const FORBIDDEN_APT_VENV_KEYS: ReadonlySet<string> = new Set(['allow_apt_venv', 'command_allow_apt_venv']);
+const COMMAND_ONLY_ARM_KEYS = [
+  'command_argv_json',
+  'command_setup_requirements',
+  'command_pip_find_links',
+  'command_config_dir',
+  'command_env_allowlist',
+] as const;
+const CLAUDE_ONLY_ARM_KEYS = ['subagents_dir', 'instructions_file'] as const;
+const JOB_KEY_BASE_AGENT: Readonly<Record<EvalJobKey, 'claude-code' | 'codex'>> = {
+  cap_harbor_regression: 'claude-code',
+  cap_harbor_codex: 'codex',
+};
+
+const APPLIED_INPUTS_ROOT_PREFIX_RE =
+  /^\/Volumes\/([A-Za-z0-9_]+)\/cap_ops\/inputs\/([a-z][a-z0-9-]{0,39})\/([0-9a-f]{64})\/(?:evals\/harbor\/envs\/([a-z][a-z0-9-]{0,39})\/)?(.+)$/;
+const STUDY_CONFIG_ROOT_PREFIX_RE = /^\/Volumes\/([A-Za-z0-9_]+)\/cap_evals\/study_config\/(.+)$/;
+
+const GOVERNED_INSTRUCTIONS_SUBPATH_RE =
+  /^(?:instructions|subagents|byo)\/(?:[a-z0-9][a-z0-9_-]{0,63}\/)?[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.md$/;
+const GOVERNED_DROPINS_SUBPATH_RE =
+  /^(?:(?:dropins|claude_dropins)\/[a-z0-9][a-z0-9_-]{0,63}|byo\/[a-z0-9][a-z0-9_-]{0,63}\/dropins)$/;
+const GOVERNED_BYO_CONFIG_SUBPATH_RE =
+  /^(?:(?:byo|command_configs)\/[a-z0-9][a-z0-9_-]{0,63}|byo\/[a-z0-9][a-z0-9_-]{0,63}\/config)$/;
+const GOVERNED_BYO_REQUIREMENTS_SUBPATH_RE =
+  /^(?:byo\/[a-z0-9][a-z0-9_-]{0,63}|requirements)\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.(?:lock|txt)$/;
+const GOVERNED_BYO_WHEELHOUSE_SUBPATH_RE =
+  /^(?:(?:wheelhouse|wheels)\/[a-z0-9][a-z0-9_-]{0,63}|byo\/[a-z0-9][a-z0-9_-]{0,63}\/wheelhouse)$/;
 
 export const EXPECTED_JOB_NAMES: Record<EvalJobKey, string> = {
   cap_harbor_regression: 'cap-harbor-regression',
@@ -117,6 +202,17 @@ export const REQUIRED_MODEL_PROVIDER_PREFIX: Readonly<Record<EvalJobKey, 'anthro
   cap_harbor_codex: 'openai/',
 };
 
+export const EXPECTED_KNOWN_ANSWER_JOB_NAME = 'cap-known-answer';
+
+export const EXPECTED_BROKER_JOB_NAMES: Record<BrokerJobKey, string> = {
+  ...EXPECTED_JOB_NAMES,
+  cap_known_answer: EXPECTED_KNOWN_ANSWER_JOB_NAME,
+};
+
+const KNOWN_ANSWER_CHECK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const KNOWN_ANSWER_SUITE_DIGEST_RE = /^[0-9a-f]{64}$/;
+const ALLOWED_KNOWN_ANSWER_PARAM_KEYS = new Set(['job_key', 'suite', 'check_id', 'suite_digest', 'dry_run', 'reason']);
+const CALIBRATION_ARM_SET: ReadonlySet<string> = new Set(ALLOWED_CALIBRATION_ARM_NAMES);
 const DEFAULT_GATEWAY_SERVICE: Record<EvalJobKey, string> = {
   cap_harbor_regression: 'coding_default',
   cap_harbor_codex: 'coding_codex',
@@ -169,11 +265,29 @@ const ALLOWED_LAUNCH_PARAM_KEYS = new Set([
   'skills',
   'mcp_servers',
   'variant',
+  'subagents_dir',
   'reasoning_effort',
+  'calibration_mode',
   'reason',
   'target_part',
 ]);
-const ALLOWED_ARM_SPEC_KEYS = new Set(['name', 'model', 'skills', 'mcp_servers', 'variant']);
+// Exact mirror of evals/harbor/cap_harbor/arms.py KEYS (allow_apt_venv / command_allow_apt_venv strictly excluded).
+export const ALLOWED_ARM_SPEC_KEYS = new Set([
+  'name',
+  'agent',
+  'model',
+  'skills',
+  'mcp_servers',
+  'variant',
+  'subagents_dir',
+  'instructions_file',
+  'claude_dropins_dir',
+  'command_argv_json',
+  'command_setup_requirements',
+  'command_pip_find_links',
+  'command_config_dir',
+  'command_env_allowlist',
+]);
 const ALLOWED_SUITE_SPEC_KEYS = new Set([
   'suite',
   'role',
@@ -203,7 +317,8 @@ export class ActionRefused extends Error {
   constructor(
     message: string,
     readonly status: number,
-    readonly nextAction: string
+    readonly nextAction: string,
+    readonly code?: string
   ) {
     super(message);
   }
@@ -439,14 +554,402 @@ function validateVariant(raw: unknown, fieldLabel: string): string {
   return raw;
 }
 
-function validateArmSpec(raw: unknown, catalog: string): EvalArmSpec {
+export interface ParsedGovernedSubagentsDir {
+  path: string;
+  source: 'applied_inputs' | 'study_config';
+  catalog: string;
+  slug: string;
+  target?: string;
+  digest?: string;
+}
+
+/**
+ * Parses and validates a governed Claude Code `subagents_dir` path against the two allowlisted
+ * Unity Catalog overlay roots (applied immutable `cap_ops/inputs/<env>/<digest>/...` or
+ * `cap_evals/study_config/subagents/<slug>`). Rejects arbitrary paths, relative paths,
+ * traversal segments, unapplied staging/changes volumes, and cross-catalog/cross-env paths.
+ */
+export function parseGovernedSubagentsDir(raw: string, catalog = '', target = ''): ParsedGovernedSubagentsDir | null {
+  if (raw !== raw.trim() || raw.length === 0 || raw.length > MAX_SUBAGENTS_DIR_CHARS) return null;
+  if (hasAsciiControlChars(raw) || hasInvisibleUnicode(raw)) return null;
+  if (
+    raw.includes('\\') ||
+    raw.includes('..') ||
+    raw.includes('//') ||
+    raw.includes(':') ||
+    raw.includes('?') ||
+    raw.includes('#')
+  ) {
+    return null;
+  }
+  if (path.posix.normalize(raw) !== raw) return null;
+
+  const applied = APPLIED_INPUTS_SUBAGENTS_DIR_RE.exec(raw);
+  if (applied) {
+    const [, cat, env1, digest, env2, slug] = applied;
+    if (env2 && env2 !== env1) return null;
+    if (PLAIN_CATALOG_RE.test(catalog) && cat !== catalog) return null;
+    if (SUBAGENT_TARGET_ENV_RE.test(target) && env1 !== target) return null;
+    return { path: raw, source: 'applied_inputs', catalog: cat, target: env1, digest, slug };
+  }
+
+  const studyCfg = STUDY_CONFIG_SUBAGENTS_DIR_RE.exec(raw);
+  if (studyCfg) {
+    const [, cat, slug] = studyCfg;
+    if (PLAIN_CATALOG_RE.test(catalog) && cat !== catalog) return null;
+    return { path: raw, source: 'study_config', catalog: cat, slug };
+  }
+
+  return null;
+}
+
+export function validateSubagentsDirPath(raw: unknown, catalog: string, target: string, fieldLabel: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new ActionRefused(
+      `${fieldLabel} must be a non-empty governed subagents directory path`,
+      400,
+      'Pick an allowlisted subagents directory from the governed overlay picker.'
+    );
+  }
+  if (raw !== raw.trim()) {
+    throw new ActionRefused(
+      `${fieldLabel} must not have leading or trailing whitespace`,
+      400,
+      'Pick an allowlisted subagents directory from the governed overlay picker.'
+    );
+  }
+  if (raw.length > MAX_SUBAGENTS_DIR_CHARS) {
+    throw new ActionRefused(
+      `${fieldLabel} must be at most ${MAX_SUBAGENTS_DIR_CHARS} characters`,
+      400,
+      'Pick a governed subagents directory path.'
+    );
+  }
+  if (hasAsciiControlChars(raw) || hasInvisibleUnicode(raw)) {
+    throw new ActionRefused(
+      `${fieldLabel} contains forbidden control or invisible Unicode characters`,
+      400,
+      'Use plain ASCII paths from the governed overlay picker.'
+    );
+  }
+  const parsed = parseGovernedSubagentsDir(raw, catalog, target);
+  if (!parsed) {
+    throw new ActionRefused(
+      `Invalid ${fieldLabel} ${JSON.stringify(raw)}: must be an allowlisted governed overlay directory under /Volumes/${catalog || '<catalog>'}/cap_ops/inputs/${target || '<env>'}/<digest>/[evals/harbor/envs/${target || '<env>'}/]subagents/<slug> or /Volumes/${catalog || '<catalog>'}/cap_evals/study_config/subagents/<slug>`,
+      400,
+      'Pick a governed subagents directory from the allowlisted overlay picker (never arbitrary paths or unapplied staging folders).'
+    );
+  }
+  return parsed.path;
+}
+
+export type GovernedOverlayArtifactKind =
+  | 'instructions_file'
+  | 'claude_dropins_dir'
+  | 'command_config_dir'
+  | 'command_setup_requirements'
+  | 'command_pip_find_links';
+
+export interface ParsedGovernedOverlayPath {
+  path: string;
+  source: 'applied_inputs' | 'study_config';
+  catalog: string;
+  relSubpath: string;
+  target?: string;
+  digest?: string;
+}
+
+const OVERLAY_SUBPATH_RE_BY_KIND: Readonly<Record<GovernedOverlayArtifactKind, RegExp>> = {
+  instructions_file: GOVERNED_INSTRUCTIONS_SUBPATH_RE,
+  claude_dropins_dir: GOVERNED_DROPINS_SUBPATH_RE,
+  command_config_dir: GOVERNED_BYO_CONFIG_SUBPATH_RE,
+  command_setup_requirements: GOVERNED_BYO_REQUIREMENTS_SUBPATH_RE,
+  command_pip_find_links: GOVERNED_BYO_WHEELHOUSE_SUBPATH_RE,
+};
+
+export function parseGovernedOverlayPath(
+  raw: string,
+  catalog = '',
+  target = '',
+  kind: GovernedOverlayArtifactKind
+): ParsedGovernedOverlayPath | null {
+  if (raw !== raw.trim() || raw.length === 0 || raw.length > MAX_SUBAGENTS_DIR_CHARS) return null;
+  if (hasAsciiControlChars(raw) || hasInvisibleUnicode(raw)) return null;
+  if (
+    raw.includes('\\') ||
+    raw.includes('..') ||
+    raw.includes('//') ||
+    raw.includes(':') ||
+    raw.includes('?') ||
+    raw.includes('#')
+  ) {
+    return null;
+  }
+  if (path.posix.normalize(raw) !== raw) return null;
+  const subRe = OVERLAY_SUBPATH_RE_BY_KIND[kind];
+
+  const applied = APPLIED_INPUTS_ROOT_PREFIX_RE.exec(raw);
+  if (applied) {
+    const [, cat, env1, digest, env2, relSubpath] = applied;
+    if (env2 && env2 !== env1) return null;
+    if (PLAIN_CATALOG_RE.test(catalog) && cat !== catalog) return null;
+    if (SUBAGENT_TARGET_ENV_RE.test(target) && env1 !== target) return null;
+    if (!subRe.test(relSubpath)) return null;
+    return { path: raw, source: 'applied_inputs', catalog: cat, target: env1, digest, relSubpath };
+  }
+
+  const studyCfg = STUDY_CONFIG_ROOT_PREFIX_RE.exec(raw);
+  if (studyCfg) {
+    const [, cat, relSubpath] = studyCfg;
+    if (PLAIN_CATALOG_RE.test(catalog) && cat !== catalog) return null;
+    if (!subRe.test(relSubpath)) return null;
+    return { path: raw, source: 'study_config', catalog: cat, relSubpath };
+  }
+
+  return null;
+}
+
+export function validateGovernedOverlayPath(
+  raw: unknown,
+  catalog: string,
+  target: string,
+  kind: GovernedOverlayArtifactKind,
+  fieldLabel: string
+): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new ActionRefused(
+      `${fieldLabel} must be a non-empty governed overlay path`,
+      400,
+      'Pick an allowlisted path from the governed overlay picker.'
+    );
+  }
+  if (raw !== raw.trim()) {
+    throw new ActionRefused(
+      `${fieldLabel} must not have leading or trailing whitespace`,
+      400,
+      'Pick an allowlisted path from the governed overlay picker.'
+    );
+  }
+  if (raw.length > MAX_SUBAGENTS_DIR_CHARS) {
+    throw new ActionRefused(
+      `${fieldLabel} must be at most ${MAX_SUBAGENTS_DIR_CHARS} characters`,
+      400,
+      'Pick a governed overlay path.'
+    );
+  }
+  if (hasAsciiControlChars(raw) || hasInvisibleUnicode(raw)) {
+    throw new ActionRefused(
+      `${fieldLabel} contains forbidden control or invisible Unicode characters`,
+      400,
+      'Use plain ASCII paths from the governed overlay picker.'
+    );
+  }
+  const parsed = parseGovernedOverlayPath(raw, catalog, target, kind);
+  if (!parsed) {
+    throw new ActionRefused(
+      `Invalid ${fieldLabel} ${JSON.stringify(raw)}: must be an allowlisted governed ${kind} path under /Volumes/${catalog || '<catalog>'}/cap_ops/inputs/${target || '<env>'}/<digest>/... or /Volumes/${catalog || '<catalog>'}/cap_evals/study_config/...`,
+      400,
+      'Pick a governed overlay path (never arbitrary paths, URLs, or unapplied staging folders).'
+    );
+  }
+  return parsed.path;
+}
+
+/**
+ * Mirrors `evals/harbor/cap_harbor/command_agent.py:validate_command_argv` plus explicit shell refusal:
+ * - JSON array of non-empty strings, no NUL/newlines/control/invisible chars.
+ * - argv[0] must be an absolute path under `/opt/` or `/usr/local/bin/` with no `..` segments and no shell binary.
+ */
+export function validateCommandArgvJson(raw: unknown, fieldLabel: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new ActionRefused(
+      `${fieldLabel} must be a non-empty JSON array of strings`,
+      400,
+      'Provide a JSON argv array whose executable resides under /opt/ or /usr/local/bin/.'
+    );
+  }
+  if (raw.length > MAX_BYO_ARGV_JSON_CHARS) {
+    throw new ActionRefused(
+      `${fieldLabel} exceeds ${MAX_BYO_ARGV_JSON_CHARS} characters`,
+      400,
+      'Shorten command_argv_json.'
+    );
+  }
+  if (hasInvisibleUnicode(raw)) {
+    throw new ActionRefused(
+      `${fieldLabel} contains forbidden invisible Unicode characters`,
+      400,
+      'Use plain ASCII characters in command_argv_json.'
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    throw new ActionRefused(
+      `${fieldLabel} is not valid JSON (${errorMessage(e)})`,
+      400,
+      'Provide a valid JSON array of argv strings, e.g. ["/opt/cap-byo-venv/bin/python", "-I", "/etc/cap-byo-agent/config/run.py"].'
+    );
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.length === 0 ||
+    parsed.length > MAX_BYO_ARGV_ITEMS ||
+    !parsed.every((a) => typeof a === 'string' && a.length > 0)
+  ) {
+    throw new ActionRefused(
+      `${fieldLabel} must be a non-empty JSON array of 1..${MAX_BYO_ARGV_ITEMS} non-empty strings`,
+      400,
+      'Provide a non-empty JSON array of non-empty strings.'
+    );
+  }
+  for (const item of parsed as string[]) {
+    if (
+      item.includes('\0') ||
+      item.includes('\n') ||
+      item.includes('\r') ||
+      hasAsciiControlChars(item) ||
+      hasInvisibleUnicode(item)
+    ) {
+      throw new ActionRefused(
+        `${fieldLabel} entries must not contain NUL, newline, control, or invisible Unicode characters`,
+        400,
+        'Remove control characters from command_argv_json.'
+      );
+    }
+  }
+  const exe = (parsed as string[])[0];
+  if (!exe.startsWith('/') || exe.includes('\\')) {
+    throw new ActionRefused(
+      `${fieldLabel} executable ${JSON.stringify(exe)} must be an absolute POSIX path under /opt/ or /usr/local/bin/`,
+      400,
+      'Use an executable under /opt/ or /usr/local/bin/ (never relative paths or shells).'
+    );
+  }
+  const rawSegments = exe.split('/');
+  if (rawSegments.includes('..')) {
+    throw new ActionRefused(
+      `${fieldLabel} executable ${JSON.stringify(exe)} must not contain ".." path segments`,
+      400,
+      'Provide a canonical path under /opt/ or /usr/local/bin/ with no ".." segments.'
+    );
+  }
+  const norm = path.posix.normalize(exe);
+  const parts = norm.split('/').filter(Boolean);
+  const underOpt = parts.length >= 2 && parts[0] === 'opt';
+  const underUsrLocalBin = parts.length >= 4 && parts[0] === 'usr' && parts[1] === 'local' && parts[2] === 'bin';
+  if (!underOpt && !underUsrLocalBin) {
+    throw new ActionRefused(
+      `${fieldLabel} executable ${JSON.stringify(exe)} must reside under /opt/ or /usr/local/bin/`,
+      400,
+      'Use an executable strictly under /opt/ or /usr/local/bin/.'
+    );
+  }
+  const baseName = parts[parts.length - 1].toLowerCase();
+  if (BYO_SHELL_BASENAMES.has(baseName)) {
+    throw new ActionRefused(
+      `${fieldLabel} refuses shell executable ${JSON.stringify(exe)} (no shell wrappers allowed)`,
+      400,
+      'Invoke the BYO runtime binary directly under /opt/ or /usr/local/bin/ without sh/bash.'
+    );
+  }
+  return JSON.stringify([norm, ...(parsed as string[]).slice(1)]);
+}
+
+/**
+ * Mirrors `evals/harbor/cap_harbor/command_agent.py:validate_env_allowlist` and `arms.py:_opt_env_allowlist`:
+ * accepts `string[]` of non-secret `KEY=VALUE` entries; refuses credential/secret key substrings.
+ */
+export function validateCommandEnvAllowlist(raw: unknown, fieldLabel: string): string[] {
+  if (!Array.isArray(raw) || raw.length > MAX_BYO_ENV_ALLOWLIST_ITEMS || !raw.every((x) => typeof x === 'string')) {
+    throw new ActionRefused(
+      `${fieldLabel} must be an array of at most ${MAX_BYO_ENV_ALLOWLIST_ITEMS} KEY=VALUE strings`,
+      400,
+      'Provide non-secret KEY=VALUE strings in command_env_allowlist.'
+    );
+  }
+  const seenKeys = new Set<string>();
+  const out: string[] = [];
+  for (const rawEntry of raw) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+    const eqIdx = entry.indexOf('=');
+    if (eqIdx <= 0) {
+      throw new ActionRefused(
+        `${fieldLabel} entry ${JSON.stringify(rawEntry)} must be KEY=VALUE`,
+        400,
+        'Format each command_env_allowlist entry as KEY=VALUE.'
+      );
+    }
+    const key = entry.slice(0, eqIdx);
+    const val = entry.slice(eqIdx + 1);
+    if (!BYO_ENV_NAME_RE.test(key)) {
+      throw new ActionRefused(
+        `${fieldLabel} contains invalid variable name ${JSON.stringify(key)}`,
+        400,
+        'Use valid POSIX env var names matching ^[A-Za-z_][A-Za-z0-9_]*$.'
+      );
+    }
+    const upper = key.toUpperCase();
+    if (BYO_SECRET_ENV_SUBSTRINGS.some((sub) => upper.includes(sub))) {
+      throw new ActionRefused(
+        `${fieldLabel} refuses credential/secret env var ${JSON.stringify(key)}`,
+        400,
+        'Pass only non-secret configuration env vars; runtime auth uses the Sandbox token helper.'
+      );
+    }
+    if (
+      val.includes('\0') ||
+      val.includes('\n') ||
+      val.includes('\r') ||
+      hasAsciiControlChars(val) ||
+      hasInvisibleUnicode(val)
+    ) {
+      throw new ActionRefused(
+        `${fieldLabel} value for ${JSON.stringify(key)} contains forbidden control or invisible characters`,
+        400,
+        'Use plain printable values in command_env_allowlist.'
+      );
+    }
+    if (seenKeys.has(key)) {
+      throw new ActionRefused(
+        `${fieldLabel} defines duplicate env var ${JSON.stringify(key)}`,
+        400,
+        'List each env var at most once.'
+      );
+    }
+    seenKeys.add(key);
+    out.push(`${key}=${val}`);
+  }
+  return out;
+}
+
+export function validateClaudeDropinFilename(name: string): string | null {
+  if (RESERVED_CLAUDE_DROPIN_NAMES.has(name)) {
+    return `refuses reserved kit drop-in filename ${JSON.stringify(name)} (choose another 5[6-9]-*.json filename)`;
+  }
+  if (!CLAUDE_EXTRA_DROPIN_NAME_RE.test(name)) {
+    return `refuses ${JSON.stringify(name)}: files must match 5[6-9]-*.json so nothing overrides 60-cap-standard.json`;
+  }
+  return null;
+}
+
+function validateArmSpec(raw: unknown, catalog: string, target = ''): EvalArmSpec {
   if (!isObj(raw)) {
     throw new ActionRefused('Each entry in arms must be a JSON object', 400, 'Provide an arm object with a name.');
   }
   for (const key of Object.keys(raw)) {
+    if (FORBIDDEN_APT_VENV_KEYS.has(key)) {
+      throw new ActionRefused(
+        `${JSON.stringify(key)} is refused on gated broker launches and is never a per-arm key (use a pre-baked reviewed image)`,
+        400,
+        'Remove allow_apt_venv / command_allow_apt_venv and use a pre-baked reviewed Sandbox image.'
+      );
+    }
     if (!ALLOWED_ARM_SPEC_KEYS.has(key)) {
       throw new ActionRefused(
-        `Unknown key ${JSON.stringify(key)} in arm spec (allowed: name, model, skills, mcp_servers, variant)`,
+        `Unknown key ${JSON.stringify(key)} in arm spec (allowed: ${Array.from(ALLOWED_ARM_SPEC_KEYS).sort().join(', ')})`,
         400,
         'Provide only allowed cap_harbor/arms.py keys.'
       );
@@ -469,6 +972,16 @@ function validateArmSpec(raw: unknown, catalog: string): EvalArmSpec {
     );
   }
   const spec: EvalArmSpec = { name };
+  if (raw.agent !== undefined) {
+    if (typeof raw.agent !== 'string' || !(ALLOWED_ARM_AGENTS as readonly string[]).includes(raw.agent)) {
+      throw new ActionRefused(
+        `Invalid arm ${name} agent ${JSON.stringify(raw.agent)} (allowed: ${ALLOWED_ARM_AGENTS.join(', ')})`,
+        400,
+        'Choose a supported arm agent (claude-code, codex, or command).'
+      );
+    }
+    spec.agent = raw.agent as ArmAgentKind;
+  }
   if (raw.model !== undefined) {
     spec.model = validateModelFqn(raw.model, catalog, `arm ${name} model`);
   }
@@ -480,6 +993,63 @@ function validateArmSpec(raw: unknown, catalog: string): EvalArmSpec {
   }
   if (raw.variant !== undefined) {
     spec.variant = validateVariant(raw.variant, `arm ${name} variant`);
+  }
+  if (raw.subagents_dir !== undefined) {
+    spec.subagents_dir = validateSubagentsDirPath(raw.subagents_dir, catalog, target, `arm ${name} subagents_dir`);
+  }
+  if (raw.instructions_file !== undefined) {
+    spec.instructions_file = validateGovernedOverlayPath(
+      raw.instructions_file,
+      catalog,
+      target,
+      'instructions_file',
+      `arm ${name} instructions_file`
+    );
+  }
+  if (raw.claude_dropins_dir !== undefined) {
+    spec.claude_dropins_dir = validateGovernedOverlayPath(
+      raw.claude_dropins_dir,
+      catalog,
+      target,
+      'claude_dropins_dir',
+      `arm ${name} claude_dropins_dir`
+    );
+  }
+  if (raw.command_argv_json !== undefined) {
+    spec.command_argv_json = validateCommandArgvJson(raw.command_argv_json, `arm ${name} command_argv_json`);
+  }
+  if (raw.command_setup_requirements !== undefined) {
+    spec.command_setup_requirements = validateGovernedOverlayPath(
+      raw.command_setup_requirements,
+      catalog,
+      target,
+      'command_setup_requirements',
+      `arm ${name} command_setup_requirements`
+    );
+  }
+  if (raw.command_pip_find_links !== undefined) {
+    spec.command_pip_find_links = validateGovernedOverlayPath(
+      raw.command_pip_find_links,
+      catalog,
+      target,
+      'command_pip_find_links',
+      `arm ${name} command_pip_find_links`
+    );
+  }
+  if (raw.command_config_dir !== undefined) {
+    spec.command_config_dir = validateGovernedOverlayPath(
+      raw.command_config_dir,
+      catalog,
+      target,
+      'command_config_dir',
+      `arm ${name} command_config_dir`
+    );
+  }
+  if (raw.command_env_allowlist !== undefined) {
+    spec.command_env_allowlist = validateCommandEnvAllowlist(
+      raw.command_env_allowlist,
+      `arm ${name} command_env_allowlist`
+    );
   }
   return spec;
 }
@@ -562,7 +1132,8 @@ function validateSuiteLaunchSpec(raw: unknown, idx: number): SuiteLaunchSpec {
 
 export function validatePrepareRequest(
   body: unknown,
-  catalog = ''
+  catalog = '',
+  target = ''
 ): { action_name: AppActionName; params: LaunchEvalRunInput } {
   if (!isObj(body)) {
     throw new ActionRefused('Request body must be a JSON object', 400, 'Send a valid JSON payload.');
@@ -585,6 +1156,13 @@ export function validatePrepareRequest(
     );
   }
   const action_name = body.action_name as AppActionName;
+  if (action_name !== 'launch_eval_run') {
+    throw new ActionRefused(
+      `Action ${JSON.stringify(action_name)} must use its dedicated validator`,
+      400,
+      'Submit launch_known_answer via POST /api/cc/actions/prepare.'
+    );
+  }
 
   if (!isObj(body.params)) {
     throw new ActionRefused('params must be a JSON object', 400, 'Provide typed launch_eval_run params.');
@@ -592,6 +1170,13 @@ export function validatePrepareRequest(
   const p = body.params;
   rejectForbiddenKeys(p, 'params');
   for (const key of Object.keys(p)) {
+    if (FORBIDDEN_APT_VENV_KEYS.has(key)) {
+      throw new ActionRefused(
+        `${JSON.stringify(key)} is refused on gated broker launches (use a pre-baked reviewed Sandbox image)`,
+        400,
+        'Remove allow_apt_venv / command_allow_apt_venv and use a pre-baked reviewed image.'
+      );
+    }
     if (!ALLOWED_LAUNCH_PARAM_KEYS.has(key)) {
       throw new ActionRefused(
         `Unknown parameter ${JSON.stringify(key)} for ${action_name}`,
@@ -671,7 +1256,7 @@ export function validatePrepareRequest(
       `Provide [] or 1 to ${MAX_EVAL_CANDIDATE_ARMS} candidate arm objects.`
     );
   }
-  const arms: EvalArmSpec[] = p.arms.map((a) => validateArmSpec(a, catalog));
+  const arms: EvalArmSpec[] = p.arms.map((a) => validateArmSpec(a, catalog, target));
   const totalArms = 1 + arms.length;
   if (totalArms > MAX_DATASET_ARMS) {
     const candidateSuites = suites && suites.length > 0 ? suites.map((s) => s.suite) : [suite];
@@ -685,6 +1270,8 @@ export function validatePrepareRequest(
     }
   }
   const requiredProviderPrefix = REQUIRED_MODEL_PROVIDER_PREFIX[job_key];
+  const baseAgent = JOB_KEY_BASE_AGENT[job_key];
+  const allowedAgentsForJob = new Set<ArmAgentKind>([baseAgent, 'command']);
   const seenArmNames = new Set<string>();
   for (const a of arms) {
     if (seenArmNames.has(a.name)) {
@@ -695,12 +1282,70 @@ export function validatePrepareRequest(
       );
     }
     seenArmNames.add(a.name);
+    if (a.agent !== undefined && !allowedAgentsForJob.has(a.agent)) {
+      throw new ActionRefused(
+        `${job_key} candidate arm ${JSON.stringify(a.name)} agent must be one of ${Array.from(allowedAgentsForJob).sort().join(', ')}, got ${JSON.stringify(a.agent)}`,
+        400,
+        `Use ${baseAgent} or command for ${job_key} candidate arms.`
+      );
+    }
+    const armAgent: ArmAgentKind = a.agent ?? baseAgent;
     if (a.model !== undefined && !a.model.startsWith(requiredProviderPrefix)) {
       throw new ActionRefused(
         `${job_key} candidate arm ${JSON.stringify(a.name)} model must use the ${requiredProviderPrefix} provider prefix`,
         400,
         `Use ${requiredProviderPrefix}<catalog>.cap_gateway.<service> for ${job_key} models.`
       );
+    }
+    if (armAgent === 'command') {
+      const badClaude = CLAUDE_ONLY_ARM_KEYS.filter((k) => a[k] !== undefined);
+      if (badClaude.length > 0) {
+        throw new ActionRefused(
+          `Candidate arm ${JSON.stringify(a.name)}: ${badClaude.join(', ')} cannot be used with agent='command'`,
+          400,
+          'Remove subagents_dir and instructions_file from BYO command arms.'
+        );
+      }
+      if (!a.command_argv_json) {
+        throw new ActionRefused(
+          `Candidate arm ${JSON.stringify(a.name)}: agent='command' requires command_argv_json`,
+          400,
+          'Provide command_argv_json (JSON array with argv[0] under /opt/ or /usr/local/bin/) for BYO command arms.'
+        );
+      }
+      if (a.mcp_servers !== undefined && a.mcp_servers.length > 0) {
+        throw new ActionRefused(
+          `Candidate arm ${JSON.stringify(a.name)}: mcp_servers is only supported on claude-code and codex arms, not command`,
+          400,
+          'Remove mcp_servers from BYO command arms (configure MCP via governed BYO config_dir/dropins instead).'
+        );
+      }
+    } else {
+      const badCmd = COMMAND_ONLY_ARM_KEYS.filter((k) => a[k] !== undefined);
+      if (badCmd.length > 0) {
+        throw new ActionRefused(
+          `Candidate arm ${JSON.stringify(a.name)}: ${badCmd.join(', ')} require agent='command' (got agent=${JSON.stringify(armAgent)})`,
+          400,
+          'Set agent="command" on BYO arms or remove command_* fields.'
+        );
+      }
+      if (armAgent !== 'claude-code') {
+        const badClaude = CLAUDE_ONLY_ARM_KEYS.filter((k) => a[k] !== undefined);
+        if (badClaude.length > 0) {
+          throw new ActionRefused(
+            `${job_key} candidate arm ${JSON.stringify(a.name)} cannot set ${badClaude.join(', ')} (Claude Code cap_harbor_regression only)`,
+            400,
+            'Remove subagents_dir / instructions_file or switch to cap_harbor_regression (Claude Code).'
+          );
+        }
+        if (a.claude_dropins_dir !== undefined) {
+          throw new ActionRefused(
+            `${job_key} candidate arm ${JSON.stringify(a.name)} cannot set claude_dropins_dir on agent=${JSON.stringify(armAgent)}`,
+            400,
+            'Use claude_dropins_dir only on Claude Code or BYO command arms.'
+          );
+        }
+      }
     }
   }
 
@@ -741,6 +1386,17 @@ export function validatePrepareRequest(
   const skills = p.skills !== undefined ? validateSkillsCsv(p.skills, 'skills') : undefined;
   const mcp_servers = p.mcp_servers !== undefined ? validateMcpServersCsv(p.mcp_servers, 'mcp_servers') : undefined;
   const variant = p.variant !== undefined ? validateVariant(p.variant, 'variant') : undefined;
+  let subagents_dir: string | undefined;
+  if (p.subagents_dir !== undefined) {
+    if (job_key !== 'cap_harbor_regression') {
+      throw new ActionRefused(
+        'subagents_dir is only supported for cap_harbor_regression (Claude Code)',
+        400,
+        'Remove subagents_dir for cap_harbor_codex.'
+      );
+    }
+    subagents_dir = validateSubagentsDirPath(p.subagents_dir, catalog, target, 'subagents_dir');
+  }
 
   // Mirrors `evals/harbor/harbor_job.py`: `if (skills or mcp) and not a.variant: p.error(...)`.
   const hasTopLevelSkills = Boolean(skills && skills.split(',').some((s) => s.trim().length > 0));
@@ -750,6 +1406,13 @@ export function validatePrepareRequest(
       'Top-level skills and mcp_servers require a variant name so the run does not join the as-shipped gate slot',
       400,
       'Provide a variant label, or configure skills/mcp_servers on a candidate arm instead of top-level params.'
+    );
+  }
+  if (subagents_dir && !variant) {
+    throw new ActionRefused(
+      'Top-level subagents_dir requires a variant name so the run does not join the as-shipped gate slot',
+      400,
+      'Provide a variant label, or configure subagents_dir on a candidate arm instead of top-level params.'
     );
   }
 
@@ -774,26 +1437,51 @@ export function validatePrepareRequest(
     const baseSkills = skills !== undefined ? canonicalCsv(skills) : undefined;
     const baseMcps = mcp_servers !== undefined ? canonicalCsv(mcp_servers) : undefined;
     const baseVariant = variant !== undefined ? variant.trim() : undefined;
+    const baseSubagents = subagents_dir !== undefined ? subagents_dir.trim() : undefined;
 
     const seenSetups = new Map<string, string>();
     for (const a of arms) {
+      const armAgent = a.agent ?? baseAgent;
       const armModel = a.model !== undefined ? stripProvider(a.model) : undefined;
       const armSkills = a.skills !== undefined ? canonicalCsv(a.skills) : undefined;
       const armMcps = a.mcp_servers !== undefined ? canonicalCsv(a.mcp_servers) : undefined;
       const armVariant = a.variant !== undefined ? a.variant.trim() : undefined;
+      const armSubagents = a.subagents_dir !== undefined ? a.subagents_dir.trim() : undefined;
+      const armInstructions = a.instructions_file?.trim();
+      const armDropins = a.claude_dropins_dir?.trim();
+      const armCmdArgv = a.command_argv_json?.trim();
+      const armCmdReqs = a.command_setup_requirements?.trim();
+      const armCmdLinks = a.command_pip_find_links?.trim();
+      const armCmdCfg = a.command_config_dir?.trim();
+      const armCmdEnv = a.command_env_allowlist ? [...a.command_env_allowlist].sort().join('\0') : undefined;
 
+      const agentChanged = armAgent !== baseAgent;
       const modelChanged =
         armModel !== undefined && (baseModel === undefined ? Boolean(armModel) : armModel !== baseModel);
       const skillsChanged = armSkills !== undefined && (baseSkills === undefined ? true : armSkills !== baseSkills);
       const mcpChanged = armMcps !== undefined && (baseMcps === undefined ? true : armMcps !== baseMcps);
       const variantChanged =
         armVariant !== undefined && (baseVariant === undefined ? Boolean(armVariant) : armVariant !== baseVariant);
+      const subagentsChanged =
+        armSubagents !== undefined &&
+        (baseSubagents === undefined ? Boolean(armSubagents) : armSubagents !== baseSubagents);
+      const byoOrExtraChanged = Boolean(
+        armInstructions || armDropins || armCmdArgv || armCmdReqs || armCmdLinks || armCmdCfg || armCmdEnv
+      );
 
-      if (!modelChanged && !skillsChanged && !mcpChanged && !variantChanged) {
+      if (
+        !agentChanged &&
+        !modelChanged &&
+        !skillsChanged &&
+        !mcpChanged &&
+        !variantChanged &&
+        !subagentsChanged &&
+        !byoOrExtraChanged
+      ) {
         throw new ActionRefused(
           `Candidate arm ${JSON.stringify(a.name)} is identical to current — this arm changes nothing`,
           400,
-          'Change at least one of model, skills, mcp_servers, or variant relative to current.'
+          'Change at least one of agent, model, skills, mcp_servers, subagents_dir, instructions_file, claude_dropins_dir, command_*, or variant relative to current.'
         );
       }
 
@@ -801,7 +1489,22 @@ export function validatePrepareRequest(
       const effSkills = armSkills !== undefined ? armSkills : (baseSkills ?? '__inherit_skills__');
       const effMcps = armMcps !== undefined ? armMcps : (baseMcps ?? '__inherit_mcp__');
       const effVariant = armVariant !== undefined ? armVariant : (baseVariant ?? '__inherit_variant__');
-      const setupKey = JSON.stringify([effModel, effSkills, effMcps, effVariant]);
+      const effSubagents = armSubagents !== undefined ? armSubagents : (baseSubagents ?? '__inherit_subagents__');
+      const setupKey = JSON.stringify([
+        armAgent,
+        effModel,
+        effSkills,
+        effMcps,
+        effVariant,
+        effSubagents,
+        armInstructions ?? '',
+        armDropins ?? '',
+        armCmdArgv ?? '',
+        armCmdReqs ?? '',
+        armCmdLinks ?? '',
+        armCmdCfg ?? '',
+        armCmdEnv ?? '',
+      ]);
       const priorName = seenSetups.get(setupKey);
       if (priorName) {
         throw new ActionRefused(
@@ -836,6 +1539,29 @@ export function validatePrepareRequest(
     reasoning_effort = p.reasoning_effort as ReasoningEffort;
   }
 
+  let calibration_mode: boolean | undefined;
+  if (p.calibration_mode !== undefined) {
+    if (typeof p.calibration_mode !== 'boolean') {
+      throw new ActionRefused(
+        'calibration_mode must be a boolean',
+        400,
+        'Pass calibration_mode: true only for Step 8 calibration runs.'
+      );
+    }
+    calibration_mode = p.calibration_mode;
+  }
+
+  if (calibration_mode) {
+    if (suites && suites.length > 0) {
+      throw new ActionRefused(
+        'calibration_mode only supports single-suite single-window runs (omit suites[])',
+        400,
+        'Run Step 8 calibration against a single suite without multi-suite group parameters.'
+      );
+    }
+    validateCalibrationArms(arms);
+  }
+
   const reason = validateOptionalLabel(p.reason, 'reason');
   const target_part = validateOptionalLabel(p.target_part, 'target_part');
 
@@ -853,10 +1579,248 @@ export function validatePrepareRequest(
       ...(skills !== undefined ? { skills } : {}),
       ...(mcp_servers !== undefined ? { mcp_servers } : {}),
       ...(variant !== undefined ? { variant } : {}),
+      ...(subagents_dir !== undefined ? { subagents_dir } : {}),
       ...(reasoning_effort !== undefined ? { reasoning_effort } : {}),
+      ...(calibration_mode !== undefined ? { calibration_mode } : {}),
       ...(reason !== undefined ? { reason } : {}),
       ...(target_part !== undefined ? { target_part } : {}),
     },
+  };
+}
+
+/**
+ * Enforces the non-circular Step 8 calibration arm roster (Studio P4-1):
+ * - ONLY `aa-null`, `known-bad`, and optional `known-good-oracle-hint` are allowed (ZERO study arms).
+ * - BOTH `aa-null` and `known-bad` are required.
+ * - `aa-null` must NOT override `model`, `skills`, or `mcp_servers` relative to `current`
+ *   (stays byte-identical to `current` aside from its non-baseline `variant`, e.g. `cal:aa-null`).
+ */
+export function validateCalibrationArms(arms: ReadonlyArray<EvalArmSpec>): void {
+  if (arms.length < 2 || arms.length > MAX_EVAL_CANDIDATE_ARMS) {
+    throw new ActionRefused(
+      'Calibration launch requires aa-null and known-bad (plus optional known-good-oracle-hint)',
+      400,
+      'Use buildCalibrationArmsPreset with aa-null and known-bad (and zero study arms).'
+    );
+  }
+  const byName = new Map<string, EvalArmSpec>();
+  for (const arm of arms) {
+    if (!CALIBRATION_ARM_SET.has(arm.name)) {
+      throw new ActionRefused(
+        `Calibration launches cannot include study arm ${JSON.stringify(arm.name)} (allowed: ${ALLOWED_CALIBRATION_ARM_NAMES.join(', ')})`,
+        400,
+        'Remove all study candidate arms from calibration runs; run calibration separately.'
+      );
+    }
+    byName.set(arm.name, arm);
+  }
+  const aaNull = byName.get('aa-null');
+  if (!aaNull) {
+    throw new ActionRefused(
+      'Calibration launch requires the aa-null arm',
+      400,
+      'Include aa-null alongside known-bad in single-window calibration.'
+    );
+  }
+  if (!byName.has('known-bad')) {
+    throw new ActionRefused(
+      'Calibration launch requires the known-bad arm',
+      400,
+      'Include known-bad alongside aa-null in single-window calibration.'
+    );
+  }
+  if (
+    aaNull.agent !== undefined ||
+    aaNull.model !== undefined ||
+    aaNull.skills !== undefined ||
+    aaNull.mcp_servers !== undefined ||
+    aaNull.subagents_dir !== undefined ||
+    aaNull.instructions_file !== undefined ||
+    aaNull.claude_dropins_dir !== undefined ||
+    aaNull.command_argv_json !== undefined ||
+    aaNull.command_setup_requirements !== undefined ||
+    aaNull.command_pip_find_links !== undefined ||
+    aaNull.command_config_dir !== undefined ||
+    aaNull.command_env_allowlist !== undefined
+  ) {
+    throw new ActionRefused(
+      'Calibration aa-null arm must not override agent, model, skills, mcp_servers, subagents_dir, instructions_file, claude_dropins_dir, or command_* (must stay identical to current)',
+      400,
+      'Leave all setup fields unset on aa-null (use only a non-baseline variant such as cal:aa-null).'
+    );
+  }
+}
+
+export interface CalibrationArmsPresetInput {
+  knownBad: Omit<EvalArmSpec, 'name'>;
+  knownGoodOracleHint?: Omit<EvalArmSpec, 'name'>;
+}
+
+/**
+ * Builds the closed single-window Step 8 calibration candidate-arm preset (`aa-null`, `known-bad`,
+ * and optional `known-good-oracle-hint`, strictly zero study arms) compatible with `cap_harbor.arms.parse`.
+ */
+export function buildCalibrationArmsPreset(input: CalibrationArmsPresetInput): EvalArmSpec[] {
+  const knownBadArm: EvalArmSpec = {
+    name: 'known-bad',
+    variant: input.knownBad.variant ?? 'cal:known-bad',
+    ...(input.knownBad.model !== undefined ? { model: input.knownBad.model } : {}),
+    ...(input.knownBad.skills !== undefined ? { skills: input.knownBad.skills } : {}),
+    ...(input.knownBad.mcp_servers !== undefined ? { mcp_servers: input.knownBad.mcp_servers } : {}),
+    ...(input.knownBad.subagents_dir !== undefined ? { subagents_dir: input.knownBad.subagents_dir } : {}),
+  };
+  const arms: EvalArmSpec[] = [{ name: 'aa-null', variant: 'cal:aa-null' }, knownBadArm];
+  if (input.knownGoodOracleHint) {
+    arms.push({
+      name: 'known-good-oracle-hint',
+      variant: input.knownGoodOracleHint.variant ?? 'cal:known-good-oracle-hint',
+      ...(input.knownGoodOracleHint.model !== undefined ? { model: input.knownGoodOracleHint.model } : {}),
+      ...(input.knownGoodOracleHint.skills !== undefined ? { skills: input.knownGoodOracleHint.skills } : {}),
+      ...(input.knownGoodOracleHint.mcp_servers !== undefined
+        ? { mcp_servers: input.knownGoodOracleHint.mcp_servers }
+        : {}),
+      ...(input.knownGoodOracleHint.subagents_dir !== undefined
+        ? { subagents_dir: input.knownGoodOracleHint.subagents_dir }
+        : {}),
+    });
+  }
+  validateCalibrationArms(arms);
+  return arms;
+}
+
+export function validateKnownAnswerPrepareRequest(body: unknown): {
+  action_name: 'launch_known_answer';
+  params: LaunchKnownAnswerInput;
+} {
+  if (!isObj(body)) {
+    throw new ActionRefused('Request body must be a JSON object', 400, 'Send a valid JSON payload.');
+  }
+  rejectForbiddenKeys(body, 'request');
+  for (const key of Object.keys(body)) {
+    if (!ALLOWED_PREPARE_KEYS.has(key)) {
+      throw new ActionRefused(
+        `Unknown field ${JSON.stringify(key)} in request`,
+        400,
+        'Send only action_name and params.'
+      );
+    }
+  }
+  if (body.action_name !== 'launch_known_answer') {
+    throw new ActionRefused(
+      `Expected action_name "launch_known_answer", got ${JSON.stringify(body.action_name)}`,
+      400,
+      'Use an allowlisted app action.'
+    );
+  }
+  if (!isObj(body.params)) {
+    throw new ActionRefused('params must be a JSON object', 400, 'Provide typed launch_known_answer params.');
+  }
+  const p = body.params;
+  rejectForbiddenKeys(p, 'params');
+  for (const key of Object.keys(p)) {
+    if (!ALLOWED_KNOWN_ANSWER_PARAM_KEYS.has(key)) {
+      throw new ActionRefused(
+        `Unknown parameter ${JSON.stringify(key)} for launch_known_answer`,
+        400,
+        'Provide only allowlisted launch_known_answer fields (job_key, suite, check_id, suite_digest, dry_run, reason).'
+      );
+    }
+  }
+  if (typeof p.job_key !== 'string' || !(ALLOWED_KNOWN_ANSWER_JOB_KEYS as readonly string[]).includes(p.job_key)) {
+    throw new ActionRefused(
+      `Invalid job_key ${JSON.stringify(p.job_key)} for launch_known_answer (allowed: ${ALLOWED_KNOWN_ANSWER_JOB_KEYS.join(', ')})`,
+      400,
+      'Set job_key to "cap_known_answer".'
+    );
+  }
+  const suite = validateSuitePath(p.suite);
+
+  let check_id: string | undefined;
+  if (p.check_id !== undefined) {
+    if (typeof p.check_id !== 'string' || !KNOWN_ANSWER_CHECK_ID_RE.test(p.check_id.trim())) {
+      throw new ActionRefused(
+        `Invalid check_id ${JSON.stringify(p.check_id)} (must match ${KNOWN_ANSWER_CHECK_ID_RE.source})`,
+        400,
+        'Use a lowercase alphanumeric slug for check_id.'
+      );
+    }
+    check_id = p.check_id.trim();
+  }
+
+  let suite_digest: string | undefined;
+  if (p.suite_digest !== undefined) {
+    if (typeof p.suite_digest !== 'string' || !KNOWN_ANSWER_SUITE_DIGEST_RE.test(p.suite_digest.trim())) {
+      throw new ActionRefused(
+        `Invalid suite_digest ${JSON.stringify(p.suite_digest)} (must be 64 lowercase hex characters)`,
+        400,
+        'Provide a valid SHA-256 hex digest or omit suite_digest.'
+      );
+    }
+    suite_digest = p.suite_digest.trim();
+  }
+
+  let dry_run: boolean | undefined;
+  if (p.dry_run !== undefined) {
+    if (typeof p.dry_run !== 'boolean') {
+      throw new ActionRefused('dry_run must be a boolean', 400, 'Pass dry_run: true or false.');
+    }
+    dry_run = p.dry_run;
+  }
+
+  const reason = validateOptionalLabel(p.reason, 'reason');
+
+  return {
+    action_name: 'launch_known_answer',
+    params: {
+      job_key: p.job_key as KnownAnswerJobKey,
+      suite,
+      ...(check_id !== undefined ? { check_id } : {}),
+      ...(suite_digest !== undefined ? { suite_digest } : {}),
+      ...(dry_run !== undefined ? { dry_run } : {}),
+      ...(reason !== undefined ? { reason } : {}),
+    },
+  };
+}
+
+/** Closed `jobs.yml` parameter builder for `cap_known_answer` (`cap-known-answer`). */
+export function buildKnownAnswerJobParameters(params: LaunchKnownAnswerInput): Record<string, string> {
+  const out: Record<string, string> = {
+    suite: params.suite,
+    dry_run: params.dry_run ? 'true' : 'false',
+  };
+  if (params.check_id !== undefined) out.check_id = params.check_id;
+  if (params.suite_digest !== undefined) out.suite_digest = params.suite_digest;
+  return out;
+}
+
+export function computeKnownAnswerParamsSha256(params: LaunchKnownAnswerInput): string {
+  const canonical = JSON.stringify({
+    action_name: 'launch_known_answer',
+    job_key: params.job_key,
+    suite: params.suite,
+    check_id: params.check_id ?? null,
+    suite_digest: params.suite_digest ?? null,
+    dry_run: params.dry_run ?? false,
+    estimated_cost_usd: 0,
+  });
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+export function buildKnownAnswerParamsSummary(params: LaunchKnownAnswerInput): {
+  summary: string;
+  hasInvisibleUnicode: boolean;
+} {
+  const parts = [
+    `job=${params.job_key}`,
+    `suite=${params.suite}`,
+    ...(params.check_id ? [`check_id=${params.check_id}`] : []),
+    ...(params.suite_digest ? [`suite_digest=${params.suite_digest.slice(0, 12)}`] : []),
+    `dry_run=${params.dry_run ? 'true' : 'false'}`,
+    'est_cost=$0.00',
+  ];
+  return {
+    summary: parts.join(' '),
+    hasInvisibleUnicode: Boolean(params.reason && hasInvisibleUnicode(params.reason)),
   };
 }
 
@@ -870,6 +1834,9 @@ export function buildJobParameters(params: LaunchEvalRunInput): Record<string, s
   if (params.skills !== undefined) base.skills = params.skills;
   if (params.mcp_servers !== undefined) base.mcp_servers = params.mcp_servers;
   if (params.variant !== undefined) base.variant = params.variant;
+  if (params.job_key === 'cap_harbor_regression' && params.subagents_dir !== undefined) {
+    base.subagents_dir = params.subagents_dir;
+  }
 
   if (params.arms.length > 0) {
     base.arms = JSON.stringify(params.arms);
@@ -953,7 +1920,9 @@ export function computeParamsSha256(params: LaunchEvalRunInput, estimatedCostUsd
     skills: params.skills ?? null,
     mcp_servers: params.mcp_servers ?? null,
     variant: params.variant ?? null,
+    ...(params.subagents_dir !== undefined ? { subagents_dir: params.subagents_dir } : {}),
     reasoning_effort: params.reasoning_effort ?? null,
+    ...(params.calibration_mode ? { calibration_mode: true } : {}),
     estimated_cost_usd: estimatedCostUsd,
   });
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
@@ -975,6 +1944,7 @@ export function buildParamsSummary(
     params.suites ? `suites=${params.suites.map((s) => `${s.role}:${s.suite}`).join(',')}` : `suite=${params.suite}`,
     ...(params.pre_registered_claim ? [`claim=${params.pre_registered_claim}`] : []),
     `arms=${armsStr}`,
+    ...(params.calibration_mode ? ['calibration=true'] : []),
     `attempts=${params.attempts}`,
     `n_concurrent=${params.n_concurrent}`,
     `est_cost=${costStr}`,
@@ -984,20 +1954,37 @@ export function buildParamsSummary(
   if (params.variant) parts.push(`variant=${params.variant}`);
   if (params.skills) parts.push(`skills=${params.skills}`);
   if (params.mcp_servers) parts.push(`mcp=${params.mcp_servers}`);
+  if (params.subagents_dir) parts.push(`subagents_dir=${params.subagents_dir}`);
   if (params.arms.length === 1) {
     const a = params.arms[0];
     const effectiveArmModel = a.model ?? params.model;
+    if (a.agent) parts.push(`arm_agent=${a.agent}`);
     if (effectiveArmModel) parts.push(`arm_model=${effectiveArmModel}`);
     if (a.variant) parts.push(`arm_variant=${a.variant}`);
     if (a.skills) parts.push(`arm_skills=${a.skills}`);
     if (a.mcp_servers) parts.push(`arm_mcp=${a.mcp_servers}`);
+    if (a.subagents_dir) parts.push(`arm_subagents_dir=${a.subagents_dir}`);
+    if (a.instructions_file) parts.push(`arm_instructions_file=${a.instructions_file}`);
+    if (a.claude_dropins_dir) parts.push(`arm_claude_dropins_dir=${a.claude_dropins_dir}`);
+    if (a.command_config_dir) parts.push(`arm_command_config_dir=${a.command_config_dir}`);
+    if (a.command_setup_requirements) parts.push(`arm_command_setup_requirements=${a.command_setup_requirements}`);
+    if (a.command_pip_find_links) parts.push(`arm_command_pip_find_links=${a.command_pip_find_links}`);
   } else if (params.arms.length > 1) {
     for (const a of params.arms) {
       const effectiveArmModel = a.model ?? params.model;
+      if (a.agent) parts.push(`arm[${a.name}]_agent=${a.agent}`);
       if (effectiveArmModel) parts.push(`arm[${a.name}]_model=${effectiveArmModel}`);
       if (a.variant) parts.push(`arm[${a.name}]_variant=${a.variant}`);
       if (a.skills) parts.push(`arm[${a.name}]_skills=${a.skills}`);
       if (a.mcp_servers) parts.push(`arm[${a.name}]_mcp=${a.mcp_servers}`);
+      if (a.subagents_dir) parts.push(`arm[${a.name}]_subagents_dir=${a.subagents_dir}`);
+      if (a.instructions_file) parts.push(`arm[${a.name}]_instructions_file=${a.instructions_file}`);
+      if (a.claude_dropins_dir) parts.push(`arm[${a.name}]_claude_dropins_dir=${a.claude_dropins_dir}`);
+      if (a.command_config_dir) parts.push(`arm[${a.name}]_command_config_dir=${a.command_config_dir}`);
+      if (a.command_setup_requirements) {
+        parts.push(`arm[${a.name}]_command_setup_requirements=${a.command_setup_requirements}`);
+      }
+      if (a.command_pip_find_links) parts.push(`arm[${a.name}]_command_pip_find_links=${a.command_pip_find_links}`);
     }
   }
 
@@ -1012,6 +1999,12 @@ export function buildParamsSummary(
   };
 }
 
+export interface SubagentsDirEntry {
+  name: string;
+  path: string;
+  is_directory: boolean;
+}
+
 export interface ActionBrokerDeps {
   env: KitEnv & { warehouse: string; workspaceId?: string };
   actionsEnv: () => AppActionsEnv;
@@ -1021,6 +2014,290 @@ export interface ActionBrokerDeps {
   now?: () => number;
   repoRoot?: string | null;
   readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+  listSubagentsDir?: (dirPath: string) => Promise<SubagentsDirEntry[]>;
+}
+
+function encodeVolumeApiPath(volPath: string): string {
+  return volPath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+async function listVolumeDirEntriesObo(oboApiCall: ApiCall, dirPath: string): Promise<SubagentsDirEntry[]> {
+  const encoded = encodeVolumeApiPath(dirPath);
+  const raw = await oboApiCall('GET', `/api/2.0/fs/directories${encoded}`);
+  if (!isObj(raw) || !Array.isArray(raw.contents)) return [];
+  return raw.contents
+    .filter((entry): entry is Json => isObj(entry))
+    .map((entry) => {
+      const entryPath = typeof entry.path === 'string' ? entry.path : '';
+      const entryName = typeof entry.name === 'string' && entry.name ? entry.name : path.posix.basename(entryPath);
+      return {
+        name: entryName,
+        path: entryPath,
+        is_directory: Boolean(entry.is_directory),
+      };
+    });
+}
+
+function collectRequestedSubagentsDirs(params: LaunchEvalRunInput): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const add = (dir: string | undefined) => {
+    const trimmed = dir?.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  add(params.subagents_dir);
+  for (const arm of params.arms) {
+    add(arm.subagents_dir);
+  }
+  return out;
+}
+
+/**
+ * Verifies every requested `subagents_dir` before confirm (and re-checks at confirm before spend):
+ * 1. Matches an allowlisted governed overlay root for the installed catalog + target env.
+ * 2. When under `cap_ops/inputs/<env>/<digest>/...`, `<digest>` matches the workspace's applied `inputsDigest`.
+ * 3. Exists on the Unity Catalog Volume, is non-empty, and contains only valid lowercase `.md` regular files
+ *    (matching `evals/harbor/cap_harbor/databricks_sandbox.py:validate_claude_subagents_dir`).
+ * Missing, empty, stale-digest, or invalid directories are refused with HTTP 400 before confirm.
+ */
+async function verifySubagentsDirsExistObo(opts: {
+  params: LaunchEvalRunInput;
+  env: KitEnv;
+  oboApiCall: ApiCall;
+  listSubagentsDir?: (dirPath: string) => Promise<SubagentsDirEntry[]>;
+}): Promise<void> {
+  const dirs = collectRequestedSubagentsDirs(opts.params);
+  if (dirs.length === 0) return;
+
+  let appliedInputsDigest: string | null | undefined;
+  const listDir = opts.listSubagentsDir ?? ((dirPath: string) => listVolumeDirEntriesObo(opts.oboApiCall, dirPath));
+
+  for (const dirPath of dirs) {
+    const parsed = parseGovernedSubagentsDir(dirPath, opts.env.catalog, opts.env.target);
+    if (!parsed) {
+      throw new ActionRefused(
+        `Invalid subagents_dir ${JSON.stringify(dirPath)}: not under an allowlisted governed overlay root`,
+        400,
+        'Pick a governed subagents directory from the allowlisted overlay picker.'
+      );
+    }
+
+    if (parsed.source === 'applied_inputs') {
+      if (appliedInputsDigest === undefined) {
+        try {
+          const rec = await readInstallRecord(opts.oboApiCall, opts.env.kitFolder, opts.env.catalog);
+          appliedInputsDigest = rec.ok && rec.record?.inputsDigest ? rec.record.inputsDigest : null;
+        } catch {
+          appliedInputsDigest = null;
+        }
+      }
+      if (!appliedInputsDigest || parsed.digest !== appliedInputsDigest) {
+        throw new ActionRefused(
+          `Subagents directory ${JSON.stringify(dirPath)} does not match the currently applied inputs digest (${appliedInputsDigest ?? 'unavailable'})`,
+          400,
+          'Select a subagents directory from the currently applied inputs overlay or study_config volume.'
+        );
+      }
+    }
+
+    let entries: SubagentsDirEntry[];
+    try {
+      entries = await listDir(dirPath);
+    } catch (e) {
+      const kind = classifyDatabricksError(e);
+      if (kind === 'not_found') {
+        throw new ActionRefused(
+          `Subagents directory ${JSON.stringify(dirPath)} does not exist`,
+          400,
+          'Select an existing governed subagents directory under the applied inputs overlay or study_config volume.'
+        );
+      }
+      if (kind === 'permission_denied') {
+        throw new ActionRefused(
+          `Permission denied reading subagents directory ${JSON.stringify(dirPath)} (${errorMessage(e)})`,
+          403,
+          'Ensure your account holds READ_VOLUME on the governed subagents volume (cap-approvers).'
+        );
+      }
+      throw new ActionRefused(
+        `Failed to verify subagents directory ${JSON.stringify(dirPath)} (${errorMessage(e)})`,
+        502,
+        'Retry once the Unity Catalog Files API is reachable.'
+      );
+    }
+
+    if (entries.length === 0) {
+      throw new ActionRefused(
+        `Subagents directory ${JSON.stringify(dirPath)} is empty (requires at least one lowercase .md subagent file)`,
+        400,
+        'Add at least one valid .md subagent definition or select another governed subagents directory.'
+      );
+    }
+    for (const entry of entries) {
+      if (entry.is_directory || !SUBAGENT_FILENAME_RE.test(entry.name)) {
+        throw new ActionRefused(
+          `Subagents directory ${JSON.stringify(dirPath)} contains invalid entry ${JSON.stringify(entry.name)} (expected lowercase regular .md files matching ${SUBAGENT_FILENAME_RE.source})`,
+          400,
+          'Ensure the subagents directory contains only lowercase .md regular files.'
+        );
+      }
+    }
+  }
+}
+
+interface OverlayVerifyItem {
+  kind: GovernedOverlayArtifactKind;
+  path: string;
+}
+
+function collectRequestedByoAndExtraOverlays(params: LaunchEvalRunInput): OverlayVerifyItem[] {
+  const seen = new Set<string>();
+  const out: OverlayVerifyItem[] = [];
+  const add = (kind: GovernedOverlayArtifactKind, raw: string | undefined) => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return;
+    const key = `${kind}\0${trimmed}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ kind, path: trimmed });
+  };
+  for (const arm of params.arms) {
+    add('instructions_file', arm.instructions_file);
+    add('claude_dropins_dir', arm.claude_dropins_dir);
+    add('command_config_dir', arm.command_config_dir);
+    add('command_setup_requirements', arm.command_setup_requirements);
+    add('command_pip_find_links', arm.command_pip_find_links);
+  }
+  return out;
+}
+
+/**
+ * Verifies every requested per-arm BYO / Claude extra overlay path before confirm (and re-checks at confirm):
+ * - Matches an allowlisted governed overlay root for `(env.catalog, env.target)`.
+ * - Applied-inputs paths match the workspace's installed `inputsDigest`.
+ * - Directories (`claude_dropins_dir`, `command_config_dir`, `command_pip_find_links`) exist and are non-empty;
+ *   `claude_dropins_dir` entries MUST all be regular files matching `5[6-9]-*.json` with `56-trial-attribution.json` refused.
+ * - Regular files (`instructions_file`, `command_setup_requirements`) exist as non-directory entries in their parent dir.
+ * Any mismatch returns HTTP 400 before confirm.
+ */
+async function verifyArmOverlaysExistObo(opts: {
+  params: LaunchEvalRunInput;
+  env: KitEnv;
+  oboApiCall: ApiCall;
+  listSubagentsDir?: (dirPath: string) => Promise<SubagentsDirEntry[]>;
+}): Promise<void> {
+  const items = collectRequestedByoAndExtraOverlays(opts.params);
+  if (items.length === 0) return;
+
+  let appliedInputsDigest: string | null | undefined;
+  const listDir = opts.listSubagentsDir ?? ((dirPath: string) => listVolumeDirEntriesObo(opts.oboApiCall, dirPath));
+
+  const requireAppliedDigest = async (digest: string, fullPath: string, kind: GovernedOverlayArtifactKind) => {
+    if (appliedInputsDigest === undefined) {
+      try {
+        const rec = await readInstallRecord(opts.oboApiCall, opts.env.kitFolder, opts.env.catalog);
+        appliedInputsDigest = rec.ok && rec.record?.inputsDigest ? rec.record.inputsDigest : null;
+      } catch {
+        appliedInputsDigest = null;
+      }
+    }
+    if (!appliedInputsDigest || digest !== appliedInputsDigest) {
+      throw new ActionRefused(
+        `${kind} ${JSON.stringify(fullPath)} does not match the currently applied inputs digest (${appliedInputsDigest ?? 'unavailable'})`,
+        400,
+        'Select a governed overlay from the currently applied inputs snapshot or study_config volume.'
+      );
+    }
+  };
+
+  for (const item of items) {
+    const parsed = parseGovernedOverlayPath(item.path, opts.env.catalog, opts.env.target, item.kind);
+    if (!parsed) {
+      throw new ActionRefused(
+        `Invalid ${item.kind} ${JSON.stringify(item.path)}: not under an allowlisted governed overlay root`,
+        400,
+        'Pick an allowlisted governed overlay path.'
+      );
+    }
+    if (parsed.source === 'applied_inputs' && parsed.digest) {
+      await requireAppliedDigest(parsed.digest, item.path, item.kind);
+    }
+
+    const isFileKind = item.kind === 'instructions_file' || item.kind === 'command_setup_requirements';
+    const targetDir = isFileKind ? path.posix.dirname(item.path) : item.path;
+    const expectedFile = isFileKind ? path.posix.basename(item.path) : null;
+
+    let entries: SubagentsDirEntry[];
+    try {
+      entries = await listDir(targetDir);
+    } catch (e) {
+      const errKind = classifyDatabricksError(e);
+      if (errKind === 'not_found') {
+        throw new ActionRefused(
+          `${item.kind} ${JSON.stringify(item.path)} does not exist`,
+          400,
+          'Select an existing governed overlay under the applied inputs snapshot or study_config volume.'
+        );
+      }
+      if (errKind === 'permission_denied') {
+        throw new ActionRefused(
+          `Permission denied reading ${item.kind} ${JSON.stringify(item.path)} (${errorMessage(e)})`,
+          403,
+          'Ensure your account holds READ_VOLUME on the governed overlay volume (cap-approvers).'
+        );
+      }
+      throw new ActionRefused(
+        `Failed to verify ${item.kind} ${JSON.stringify(item.path)} (${errorMessage(e)})`,
+        502,
+        'Retry once the Unity Catalog Files API is reachable.'
+      );
+    }
+
+    if (isFileKind && expectedFile) {
+      const matched = entries.find((entry) => entry.name === expectedFile && !entry.is_directory);
+      if (!matched) {
+        throw new ActionRefused(
+          `${item.kind} ${JSON.stringify(item.path)} does not exist as a regular file`,
+          400,
+          `Select an existing regular file for ${item.kind}.`
+        );
+      }
+      continue;
+    }
+
+    if (entries.length === 0) {
+      throw new ActionRefused(
+        `${item.kind} ${JSON.stringify(item.path)} is empty`,
+        400,
+        `Populate ${item.kind} or choose a non-empty governed directory.`
+      );
+    }
+
+    if (item.kind === 'claude_dropins_dir') {
+      for (const entry of entries) {
+        if (entry.is_directory) {
+          throw new ActionRefused(
+            `claude_dropins_dir ${JSON.stringify(item.path)} refuses subdirectory ${JSON.stringify(entry.name)} (regular 5[6-9]-*.json files only)`,
+            400,
+            'Keep only regular 5[6-9]-*.json files in claude_dropins_dir.'
+          );
+        }
+        const problem = validateClaudeDropinFilename(entry.name);
+        if (problem) {
+          throw new ActionRefused(
+            `claude_dropins_dir ${JSON.stringify(item.path)} ${problem}`,
+            400,
+            'Use only 5[6-9]-*.json drop-in filenames and never 56-trial-attribution.json.'
+          );
+        }
+      }
+    }
+  }
 }
 
 function tableName(catalog: string): string {
@@ -1149,8 +2426,8 @@ export async function verifyApproverObo(
   }
 }
 
-function verifyJobIdentity(jobObj: unknown, jobKey: EvalJobKey, jobId: string, evalAppId: string): void {
-  const expectedName = EXPECTED_JOB_NAMES[jobKey];
+function verifyJobIdentity(jobObj: unknown, jobKey: BrokerJobKey, jobId: string, evalAppId: string): void {
+  const expectedName = EXPECTED_BROKER_JOB_NAMES[jobKey];
   if (!isObj(jobObj) || !isObj(jobObj.settings)) {
     throw new ActionRefused(
       `Job ${jobId} returned invalid settings during identity verification`,
@@ -1185,8 +2462,8 @@ function verifyJobIdentity(jobObj: unknown, jobKey: EvalJobKey, jobId: string, e
   }
 }
 
-async function lookupAndVerifyEvalJobSp(spApiCall: ApiCall, jobKey: EvalJobKey, evalAppId: string): Promise<string> {
-  const expectedName = EXPECTED_JOB_NAMES[jobKey];
+async function lookupAndVerifyEvalJobSp(spApiCall: ApiCall, jobKey: BrokerJobKey, evalAppId: string): Promise<string> {
+  const expectedName = EXPECTED_BROKER_JOB_NAMES[jobKey];
   let listRes: unknown;
   try {
     listRes = await spApiCall('GET', '/api/2.2/jobs/list', { name: expectedName });
@@ -1223,7 +2500,7 @@ async function lookupAndVerifyEvalJobSp(spApiCall: ApiCall, jobKey: EvalJobKey, 
 
 async function verifyJobByIdSp(
   spApiCall: ApiCall,
-  jobKey: EvalJobKey,
+  jobKey: BrokerJobKey,
   jobId: string,
   evalAppId: string
 ): Promise<void> {
@@ -2148,7 +3425,7 @@ async function estimateGroupEvalCostServerSide(opts: {
 async function ensureActiveRunCapacitySp(
   spApiCall: ApiCall,
   jobId: string,
-  jobKey: EvalJobKey,
+  jobKey: BrokerJobKey,
   groupChildCount: number | null = null
 ): Promise<void> {
   const isGroup = groupChildCount !== null;
@@ -2399,16 +3676,99 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     return resolved;
   }
 
+  async function prepareKnownAnswer(oboRunSql: SqlRunner, body: unknown): Promise<PrepareActionResponse> {
+    const { action_name, params } = validateKnownAnswerPrepareRequest(body);
+    const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
+    const clickedBy = await resolveCurrentUserObo(oboRunSql);
+    await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+
+    const estimatedCostUsd = 0;
+    const table = tableName(env.catalog);
+    const dailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd);
+    checkSpendCeilings(estimatedCostUsd, guardrails.maxLaunchUsd, dailySpentUsd, guardrails.dailyUsdCap);
+
+    const jobId = await lookupAndVerifyEvalJobSp(spApiCall, params.job_key, evalAppId);
+    await ensureActiveRunCapacitySp(spApiCall, jobId, params.job_key, null);
+
+    const targetResource = `${params.job_key}:${jobId}`;
+    const paramsSha256 = computeKnownAnswerParamsSha256(params);
+    const { summary, hasInvisibleUnicode: hasInvisible } = buildKnownAnswerParamsSummary(params);
+
+    const { confirmToken, confirmTokenId, expiresAt } = confirmStore.sign({
+      clicked_by: clickedBy,
+      action_name,
+      job_key: params.job_key,
+      target_resource: targetResource,
+      job_id: jobId,
+      params_sha256: paramsSha256,
+      params_summary: summary,
+      estimated_cost_usd: estimatedCostUsd,
+      validated_known_answer_params: params,
+    });
+
+    const card: ActionConfirmCardData = {
+      action_name,
+      job_key: params.job_key,
+      target_resource: targetResource,
+      suite: params.suite,
+      arms: [],
+      attempts: 1,
+      n_concurrent: 1,
+      estimated_cost_usd: estimatedCostUsd,
+      cost_basis_note: 'Deterministic known-answer check (zero LLM calls; $0.00 model spend)',
+      spend_counting_note: SPEND_COUNTING_NOTE,
+      requires_unknown_cost_ack: false,
+      unknown_cost_warning: null,
+      reason: params.reason ?? null,
+      target_part: null,
+      params_sha256: paramsSha256,
+      params_summary: summary,
+      clicked_by: clickedBy,
+      audit_notice: APP_ACTIONS_AUDIT_NOTICE,
+      daily_spent_usd: dailySpentUsd,
+      daily_cap_usd: guardrails.dailyUsdCap,
+      max_launch_usd: guardrails.maxLaunchUsd,
+      has_invisible_unicode: hasInvisible,
+      expires_at: expiresAt,
+      ...(params.check_id !== undefined ? { check_id: params.check_id } : {}),
+      ...(params.suite_digest !== undefined ? { suite_digest: params.suite_digest } : {}),
+      ...(params.dry_run !== undefined ? { dry_run: params.dry_run } : {}),
+    };
+
+    return {
+      confirm_token: confirmToken,
+      confirm_token_id: confirmTokenId,
+      expires_at: expiresAt,
+      card,
+    };
+  }
+
   async function prepareLaunchEval(
     oboRunSql: SqlRunner,
     body: unknown,
     oboApiCall?: ApiCall
   ): Promise<PrepareActionResponse> {
+    if (isObj(body) && body.action_name === 'launch_known_answer') {
+      return prepareKnownAnswer(oboRunSql, body);
+    }
     const effectiveOboApiCall = requireOboApiCall(oboApiCall);
-    const { action_name, params } = validatePrepareRequest(body, env.catalog);
+    const { action_name, params } = validatePrepareRequest(body, env.catalog, env.target);
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
     await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+
+    await verifySubagentsDirsExistObo({
+      params,
+      env,
+      oboApiCall: effectiveOboApiCall,
+      listSubagentsDir: deps.listSubagentsDir,
+    });
+    await verifyArmOverlaysExistObo({
+      params,
+      env,
+      oboApiCall: effectiveOboApiCall,
+      listSubagentsDir: deps.listSubagentsDir,
+    });
 
     const candidateModels = params.arms
       .map((a) => a.model)
@@ -2530,10 +3890,21 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       job_key: params.job_key,
       target_resource: targetResource,
       suite: params.suite,
+      ...(params.subagents_dir !== undefined ? { subagents_dir: params.subagents_dir } : {}),
       ...(groupSuites ? { suites: groupSuites } : {}),
       ...(params.pre_registered_claim ? { pre_registered_claim: params.pre_registered_claim } : {}),
       ...(measurementGroupRoles ? { measurement_group_roles: measurementGroupRoles } : {}),
-      arms: params.arms,
+      ...(params.calibration_mode ? { calibration_mode: true } : {}),
+      arms: params.arms.map((arm) =>
+        arm.command_env_allowlist && arm.command_env_allowlist.length > 0
+          ? {
+              ...arm,
+              command_env_allowlist: arm.command_env_allowlist
+                .map((kv) => kv.split('=')[0]?.trim() ?? '')
+                .filter(Boolean),
+            }
+          : arm
+      ),
       attempts: params.attempts,
       n_concurrent: params.n_concurrent,
       estimated_cost_usd: estimatedCostUsd,
@@ -2605,27 +3976,32 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     confirmInFlight = true;
 
     try {
-      const groupSuites =
-        payload.validated_params.suites && payload.validated_params.suites.length > 0
-          ? payload.validated_params.suites
-          : null;
+      const evalParams = payload.validated_params;
+      const kaParams = payload.validated_known_answer_params;
+      if (payload.action_name === 'launch_known_answer' && !kaParams) {
+        throw new ActionRefused('Invalid known-answer confirmation payload', 400, 'Prepare the action again.');
+      }
+      if (payload.action_name === 'launch_eval_run' && !evalParams) {
+        throw new ActionRefused('Invalid eval-launch confirmation payload', 400, 'Prepare the action again.');
+      }
+      const groupSuites = evalParams && evalParams.suites && evalParams.suites.length > 0 ? evalParams.suites : null;
       // B1 server-side claim guard at confirm (mirrors e6-banner.ts Spec §4: valid margin for Better/Safe
       // and non-empty margin_rationale for Safe; re-reads live profile to block TOCTOU and direct-token
       // bypasses before any spend check, 'started' audit insert, or jobs/run-now call).
-      if (groupSuites) {
+      if (groupSuites && evalParams) {
         await verifyGroupSuiteProfilesObo({
           suites: groupSuites,
-          claim: payload.validated_params.pre_registered_claim ?? 'better',
+          claim: evalParams.pre_registered_claim ?? 'better',
           env,
           oboRunSql,
           oboApiCall: effectiveOboApiCall,
           repoRoot: effectiveRepoRoot,
           readSuiteBytes: deps.readSuiteBytes,
         });
-      } else if (payload.validated_params.pre_registered_claim !== undefined) {
+      } else if (evalParams && evalParams.pre_registered_claim !== undefined) {
         await verifySingleSuiteClaimProfileObo({
-          suite: payload.validated_params.suite,
-          claim: payload.validated_params.pre_registered_claim,
+          suite: evalParams.suite,
+          claim: evalParams.pre_registered_claim,
           env,
           oboRunSql,
           oboApiCall: effectiveOboApiCall,
@@ -2633,13 +4009,27 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           readSuiteBytes: deps.readSuiteBytes,
         });
       }
-      await verifyDatasetArmsLimitObo({
-        params: payload.validated_params,
-        env,
-        oboRunSql,
-        oboApiCall: effectiveOboApiCall,
-        readSuiteBytes: deps.readSuiteBytes,
-      });
+      if (evalParams) {
+        await verifySubagentsDirsExistObo({
+          params: evalParams,
+          env,
+          oboApiCall: effectiveOboApiCall,
+          listSubagentsDir: deps.listSubagentsDir,
+        });
+        await verifyArmOverlaysExistObo({
+          params: evalParams,
+          env,
+          oboApiCall: effectiveOboApiCall,
+          listSubagentsDir: deps.listSubagentsDir,
+        });
+        await verifyDatasetArmsLimitObo({
+          params: evalParams,
+          env,
+          oboRunSql,
+          oboApiCall: effectiveOboApiCall,
+          readSuiteBytes: deps.readSuiteBytes,
+        });
+      }
       const table = tableName(env.catalog);
       const dailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd);
       checkSpendCeilings(
@@ -2727,9 +4117,9 @@ export function createActionBroker(deps: ActionBrokerDeps) {
 
       const baseHost = env.workspaceUrl.replace(/\/+$/, '');
 
-      if (groupSuites) {
+      if (groupSuites && evalParams) {
         const roster = canonicalGroupRoles(groupSuites);
-        const claim: EvalPreRegisteredClaim = payload.validated_params.pre_registered_claim ?? 'better';
+        const claim: EvalPreRegisteredClaim = evalParams.pre_registered_claim ?? 'better';
         const metaByKey = new Map((payload.child_metadata ?? []).map((m) => [`${m.role}\0${m.suite}`, m] as const));
         const startedRuns: ChildRunResult[] = [];
         const failedChildren: FailedChildLaunch[] = [];
@@ -2737,7 +4127,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         // Launch children sequentially; NEVER retry silently on failure.
         for (const childSpec of groupSuites) {
           const childMeta = metaByKey.get(`${childSpec.role}\0${childSpec.suite}`);
-          const childJobParams = buildGroupChildJobParameters(payload.validated_params, childSpec, childMeta, {
+          const childJobParams = buildGroupChildJobParameters(evalParams, childSpec, childMeta, {
             actionId,
             roster,
             claim,
@@ -2906,7 +4296,10 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         };
       }
 
-      const jobParams = buildJobParameters(payload.validated_params);
+      const jobParams =
+        payload.action_name === 'launch_known_answer' && kaParams
+          ? buildKnownAnswerJobParameters(kaParams)
+          : buildJobParameters(evalParams!);
 
       let runId = '';
       let runNowErrorCode: AppActionErrorCode = 'RUN_NOW_FAILED';
@@ -2977,8 +4370,290 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     }
   }
 
+  async function listGovernedSubagentsDirs(oboRunSql: SqlRunner, oboApiCall?: ApiCall): Promise<SubagentsDirsResponse> {
+    await resolveCurrentUserObo(oboRunSql);
+    const effectiveOboApiCall = requireOboApiCall(oboApiCall);
+    if (!PLAIN_CATALOG_RE.test(env.catalog) || !SUBAGENT_TARGET_ENV_RE.test(env.target)) {
+      return { dirs: [] };
+    }
+
+    const listDir =
+      deps.listSubagentsDir ?? ((dirPath: string) => listVolumeDirEntriesObo(effectiveOboApiCall, dirPath));
+    const roots: Array<{ rootPath: string; source: 'applied_inputs' | 'study_config' }> = [];
+
+    try {
+      const rec = await readInstallRecord(effectiveOboApiCall, env.kitFolder, env.catalog);
+      const digest = rec.ok ? rec.record?.inputsDigest : null;
+      if (digest && /^[0-9a-f]{64}$/.test(digest)) {
+        roots.push({
+          rootPath: `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${digest}/evals/harbor/envs/${env.target}/subagents`,
+          source: 'applied_inputs',
+        });
+        roots.push({
+          rootPath: `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${digest}/subagents`,
+          source: 'applied_inputs',
+        });
+      }
+    } catch {
+      // Applied inputs record unavailable; fall through to study_config root.
+    }
+    roots.push({
+      rootPath: `/Volumes/${env.catalog}/cap_evals/study_config/subagents`,
+      source: 'study_config',
+    });
+
+    const discovered: SubagentsDirOption[] = [];
+    const seenPaths = new Set<string>();
+    for (const root of roots) {
+      let children: SubagentsDirEntry[];
+      try {
+        children = await listDir(root.rootPath);
+      } catch (e) {
+        if (classifyDatabricksError(e) === 'not_found') continue;
+        continue;
+      }
+      for (const child of children) {
+        if (!child.is_directory || !SUBAGENT_SLUG_RE.test(child.name)) continue;
+        const candidatePath = `${root.rootPath}/${child.name}`;
+        if (seenPaths.has(candidatePath)) continue;
+        if (!parseGovernedSubagentsDir(candidatePath, env.catalog, env.target)) continue;
+        let filesEntries: SubagentsDirEntry[];
+        try {
+          filesEntries = await listDir(candidatePath);
+        } catch {
+          continue;
+        }
+        if (filesEntries.length === 0) continue;
+        if (filesEntries.some((f) => f.is_directory || !SUBAGENT_FILENAME_RE.test(f.name))) continue;
+        seenPaths.add(candidatePath);
+        discovered.push({
+          path: candidatePath,
+          slug: child.name,
+          source: root.source,
+          files: filesEntries.map((f) => f.name).sort(),
+        });
+      }
+    }
+
+    discovered.sort((a, b) => a.slug.localeCompare(b.slug) || a.path.localeCompare(b.path));
+    return { dirs: discovered };
+  }
+
+  async function listGovernedByoOverlays(
+    oboRunSql: SqlRunner,
+    oboApiCall?: ApiCall
+  ): Promise<GovernedByoOverlaysResponse> {
+    const { dirs: subagentsDirs } = await listGovernedSubagentsDirs(oboRunSql, oboApiCall);
+    const effectiveOboApiCall = requireOboApiCall(oboApiCall);
+    if (!PLAIN_CATALOG_RE.test(env.catalog) || !SUBAGENT_TARGET_ENV_RE.test(env.target)) {
+      return {
+        subagentsDirs,
+        instructionsFiles: [],
+        claudeDropinsDirs: [],
+        commandConfigDirs: [],
+        commandRequirementsFiles: [],
+        commandWheelhouseDirs: [],
+      };
+    }
+
+    const listDir =
+      deps.listSubagentsDir ?? ((dirPath: string) => listVolumeDirEntriesObo(effectiveOboApiCall, dirPath));
+    const baseRoots: Array<{ rootPath: string; source: 'applied_inputs' | 'study_config' }> = [];
+    try {
+      const rec = await readInstallRecord(effectiveOboApiCall, env.kitFolder, env.catalog);
+      const digest = rec.ok ? rec.record?.inputsDigest : null;
+      if (digest && /^[0-9a-f]{64}$/.test(digest)) {
+        baseRoots.push({
+          rootPath: `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${digest}/evals/harbor/envs/${env.target}`,
+          source: 'applied_inputs',
+        });
+        baseRoots.push({
+          rootPath: `/Volumes/${env.catalog}/cap_ops/inputs/${env.target}/${digest}`,
+          source: 'applied_inputs',
+        });
+      }
+    } catch {
+      // Fall through to study_config root.
+    }
+    baseRoots.push({
+      rootPath: `/Volumes/${env.catalog}/cap_evals/study_config`,
+      source: 'study_config',
+    });
+
+    const safeList = async (dirPath: string): Promise<SubagentsDirEntry[]> => {
+      try {
+        return await listDir(dirPath);
+      } catch {
+        return [];
+      }
+    };
+
+    const instructionsFiles: GovernedOverlayOption[] = [];
+    const claudeDropinsDirs: GovernedOverlayOption[] = [];
+    const commandConfigDirs: GovernedOverlayOption[] = [];
+    const commandRequirementsFiles: GovernedOverlayOption[] = [];
+    const commandWheelhouseDirs: GovernedOverlayOption[] = [];
+    const seen = new Set<string>();
+    const pushUnique = (
+      bucket: GovernedOverlayOption[],
+      kind: GovernedOverlayArtifactKind,
+      fullPath: string,
+      label: string,
+      source: 'applied_inputs' | 'study_config'
+    ) => {
+      const key = `${kind}\0${fullPath}`;
+      if (seen.has(key)) return;
+      if (!parseGovernedOverlayPath(fullPath, env.catalog, env.target, kind)) return;
+      seen.add(key);
+      bucket.push({ path: fullPath, label, source });
+    };
+
+    for (const root of baseRoots) {
+      // instructions/*.md and instructions/<slug>/*.md
+      for (const entry of await safeList(`${root.rootPath}/instructions`)) {
+        if (!entry.is_directory && entry.name.toLowerCase().endsWith('.md')) {
+          pushUnique(
+            instructionsFiles,
+            'instructions_file',
+            `${root.rootPath}/instructions/${entry.name}`,
+            entry.name,
+            root.source
+          );
+        } else if (entry.is_directory && SUBAGENT_SLUG_RE.test(entry.name)) {
+          for (const sub of await safeList(`${root.rootPath}/instructions/${entry.name}`)) {
+            if (!sub.is_directory && sub.name.toLowerCase().endsWith('.md')) {
+              pushUnique(
+                instructionsFiles,
+                'instructions_file',
+                `${root.rootPath}/instructions/${entry.name}/${sub.name}`,
+                `${entry.name}/${sub.name}`,
+                root.source
+              );
+            }
+          }
+        }
+      }
+      // dropins/<slug> and claude_dropins/<slug>
+      for (const folder of ['dropins', 'claude_dropins'] as const) {
+        for (const entry of await safeList(`${root.rootPath}/${folder}`)) {
+          if (!entry.is_directory || !SUBAGENT_SLUG_RE.test(entry.name)) continue;
+          const dirPath = `${root.rootPath}/${folder}/${entry.name}`;
+          const files = await safeList(dirPath);
+          if (files.length === 0) continue;
+          if (files.some((f) => f.is_directory || validateClaudeDropinFilename(f.name) !== null)) continue;
+          pushUnique(claudeDropinsDirs, 'claude_dropins_dir', dirPath, entry.name, root.source);
+        }
+      }
+      // byo/<slug> (may contain config/, dropins/, wheelhouse/, *.lock|*.txt, or direct files)
+      for (const entry of await safeList(`${root.rootPath}/byo`)) {
+        if (!entry.is_directory || !SUBAGENT_SLUG_RE.test(entry.name)) continue;
+        const slugDir = `${root.rootPath}/byo/${entry.name}`;
+        const children = await safeList(slugDir);
+        if (children.length === 0) continue;
+        const hasConfigSubdir = children.some((c) => c.is_directory && c.name === 'config');
+        if (hasConfigSubdir) {
+          const cfgFiles = await safeList(`${slugDir}/config`);
+          if (cfgFiles.length > 0) {
+            pushUnique(
+              commandConfigDirs,
+              'command_config_dir',
+              `${slugDir}/config`,
+              `${entry.name}/config`,
+              root.source
+            );
+          }
+        } else {
+          pushUnique(commandConfigDirs, 'command_config_dir', slugDir, entry.name, root.source);
+        }
+        if (children.some((c) => c.is_directory && c.name === 'dropins')) {
+          const dFiles = await safeList(`${slugDir}/dropins`);
+          if (
+            dFiles.length > 0 &&
+            !dFiles.some((f) => f.is_directory || validateClaudeDropinFilename(f.name) !== null)
+          ) {
+            pushUnique(
+              claudeDropinsDirs,
+              'claude_dropins_dir',
+              `${slugDir}/dropins`,
+              `${entry.name}/dropins`,
+              root.source
+            );
+          }
+        }
+        if (children.some((c) => c.is_directory && c.name === 'wheelhouse')) {
+          const wFiles = await safeList(`${slugDir}/wheelhouse`);
+          if (wFiles.length > 0) {
+            pushUnique(
+              commandWheelhouseDirs,
+              'command_pip_find_links',
+              `${slugDir}/wheelhouse`,
+              `${entry.name}/wheelhouse`,
+              root.source
+            );
+          }
+        }
+        for (const c of children) {
+          if (!c.is_directory && /\.(?:lock|txt)$/i.test(c.name)) {
+            pushUnique(
+              commandRequirementsFiles,
+              'command_setup_requirements',
+              `${slugDir}/${c.name}`,
+              `${entry.name}/${c.name}`,
+              root.source
+            );
+          }
+        }
+      }
+      // requirements/*.lock|*.txt
+      for (const entry of await safeList(`${root.rootPath}/requirements`)) {
+        if (!entry.is_directory && /\.(?:lock|txt)$/i.test(entry.name)) {
+          pushUnique(
+            commandRequirementsFiles,
+            'command_setup_requirements',
+            `${root.rootPath}/requirements/${entry.name}`,
+            entry.name,
+            root.source
+          );
+        }
+      }
+      // wheelhouse/<slug>
+      for (const entry of await safeList(`${root.rootPath}/wheelhouse`)) {
+        if (!entry.is_directory || !SUBAGENT_SLUG_RE.test(entry.name)) continue;
+        const wFiles = await safeList(`${root.rootPath}/wheelhouse/${entry.name}`);
+        if (wFiles.length > 0) {
+          pushUnique(
+            commandWheelhouseDirs,
+            'command_pip_find_links',
+            `${root.rootPath}/wheelhouse/${entry.name}`,
+            entry.name,
+            root.source
+          );
+        }
+      }
+    }
+
+    const byLabel = (a: GovernedOverlayOption, b: GovernedOverlayOption) =>
+      a.label.localeCompare(b.label) || a.path.localeCompare(b.path);
+    instructionsFiles.sort(byLabel);
+    claudeDropinsDirs.sort(byLabel);
+    commandConfigDirs.sort(byLabel);
+    commandRequirementsFiles.sort(byLabel);
+    commandWheelhouseDirs.sort(byLabel);
+
+    return {
+      subagentsDirs,
+      instructionsFiles,
+      claudeDropinsDirs,
+      commandConfigDirs,
+      commandRequirementsFiles,
+      commandWheelhouseDirs,
+    };
+  }
+
   return {
     getStatus,
+    listGovernedSubagentsDirs,
+    listGovernedByoOverlays,
     prepareLaunchEval,
     confirmLaunchEval,
   };

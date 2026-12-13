@@ -114,6 +114,8 @@ KEPT_IN_PLACE = {
     "databricks_sql_table.judge_scores": "prevent_destroy (append-only): core's schema delete takes it",
     "databricks_sql_table.faithfulness_answers": "prevent_destroy (append-only): core's schema delete takes it",
     "databricks_sql_table.faithfulness_item_meta": "prevent_destroy (append-only): core's schema delete takes it",
+    "databricks_sql_table.study_specs_v1": "prevent_destroy (append-only): core's schema delete takes it",
+    "databricks_sql_table.study_calibration_v1": "prevent_destroy (append-only): core's schema delete takes it",
     "databricks_sql_table.ci_runs": "prevent_destroy: core's schema delete takes it",
     "databricks_sql_table.secret_expiry": "prevent_destroy: core's schema delete takes it",
     "databricks_sql_table.benchmark_examples": "prevent_destroy: core's schema delete takes it",

@@ -57,6 +57,11 @@ import {
   type PartSkillOption,
 } from '@/lib/measure-candidate';
 import {
+  detectOneTaskSuiteWarning,
+  findRecentMatchingRun,
+  type RecentMeasurementRecord,
+} from '@/lib/measure-duplicate';
+import {
   buildWatchedSpecsFromConfirm,
   upsertWatchedMeasureRuns,
   type WatchedMeasureRunSpec,
@@ -73,7 +78,11 @@ import {
   type EvalArmSpec,
   type EvalPreRegisteredClaim,
   type FailedChildLaunch,
+  type GovernedByoOverlaysResponse,
+  type GovernedOverlayOption,
   type PrepareActionResponse,
+  type SubagentsDirOption,
+  type SubagentsDirsResponse,
   type SuiteLaunchSpec,
 } from '../../../shared/action-types';
 import type { BenchmarkSuitesResponse, CostPreviewResponse } from '../../../shared/benchmark-types';
@@ -151,11 +160,14 @@ export function MeasureCandidateModal({
   installedHarnessDefaults,
   skillOptions = [],
   mcpOptions = [],
+  subagentsDirOptions,
+  byoOverlays,
   currentSkills,
   currentMcpServers,
   partCoverage,
   watchCatalog = '',
   currentUser = '',
+  recentMeasurements = [],
   onLaunched,
 }: {
   open: boolean;
@@ -171,11 +183,14 @@ export function MeasureCandidateModal({
   installedHarnessDefaults?: InstalledHarnessDefaults;
   skillOptions?: ReadonlyArray<PartSkillOption>;
   mcpOptions?: ReadonlyArray<PartMcpOption>;
+  subagentsDirOptions?: ReadonlyArray<SubagentsDirOption>;
+  byoOverlays?: GovernedByoOverlaysResponse;
   currentSkills?: ReadonlyArray<string>;
   currentMcpServers?: ReadonlyArray<string>;
   partCoverage?: PartsCoverageResponse | null;
   watchCatalog?: string;
   currentUser?: string;
+  recentMeasurements?: ReadonlyArray<RecentMeasurementRecord>;
   onLaunched?: (runs: WatchedMeasureRunSpec[]) => void;
 }) {
   const [jobKey, setJobKey] = useState<'cap_harbor_regression' | 'cap_harbor_codex'>('cap_harbor_regression');
@@ -188,6 +203,8 @@ export function MeasureCandidateModal({
   const [suitesData, setSuitesData] = useState<BenchmarkSuitesResponse | null>(null);
   const [actionsStatus, setActionsStatus] = useState<AppActionsStatusResponse | null>(null);
   const [fetchedPartCoverage, setFetchedPartCoverage] = useState<PartsCoverageResponse | null>(null);
+  const [fetchedSubagentsDirs, setFetchedSubagentsDirs] = useState<SubagentsDirOption[]>([]);
+  const [fetchedByoOverlays, setFetchedByoOverlays] = useState<GovernedByoOverlaysResponse | null>(null);
   const [attempts, setAttempts] = useState(1);
   const [nConcurrent, setNConcurrent] = useState(2);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -460,11 +477,64 @@ export function MeasureCandidateModal({
           // Optional coverage union enrichment; falls back to target/option declaredTasks.
         });
     }
+    if (subagentsDirOptions === undefined && byoOverlays === undefined) {
+      fetch('/api/cc/actions/byo-overlays', { signal: ctrl.signal })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((raw: unknown) => {
+          if (cancelled) return;
+          if (raw && typeof raw === 'object' && Array.isArray((raw as GovernedByoOverlaysResponse).subagentsDirs)) {
+            const parsed = raw as GovernedByoOverlaysResponse;
+            setFetchedByoOverlays(parsed);
+            setFetchedSubagentsDirs(parsed.subagentsDirs);
+          }
+        })
+        .catch(() => {
+          // Optional governed overlay picker; server enforces allowlist at prepare/confirm.
+        });
+    } else if (subagentsDirOptions === undefined) {
+      fetch('/api/cc/actions/subagents-dirs', { signal: ctrl.signal })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((raw: unknown) => {
+          if (cancelled) return;
+          if (raw && typeof raw === 'object' && Array.isArray((raw as SubagentsDirsResponse).dirs)) {
+            setFetchedSubagentsDirs((raw as SubagentsDirsResponse).dirs);
+          }
+        })
+        .catch(() => {
+          // Optional governed subagents picker; server enforces allowlist at prepare/confirm.
+        });
+    }
     return () => {
       cancelled = true;
       ctrl.abort();
     };
-  }, [open, partCoverage, skillOptions.length, mcpOptions.length]);
+  }, [open, partCoverage, skillOptions.length, mcpOptions.length, subagentsDirOptions, byoOverlays]);
+
+  const availableSubagentsOptions = useMemo<ReadonlyArray<SubagentsDirOption>>(
+    () => subagentsDirOptions ?? byoOverlays?.subagentsDirs ?? fetchedSubagentsDirs,
+    [subagentsDirOptions, byoOverlays, fetchedSubagentsDirs]
+  );
+  const effectiveByoOverlays = byoOverlays ?? fetchedByoOverlays;
+  const availableInstructionsFiles = useMemo<ReadonlyArray<GovernedOverlayOption>>(
+    () => effectiveByoOverlays?.instructionsFiles ?? [],
+    [effectiveByoOverlays]
+  );
+  const availableDropinsDirs = useMemo<ReadonlyArray<GovernedOverlayOption>>(
+    () => effectiveByoOverlays?.claudeDropinsDirs ?? [],
+    [effectiveByoOverlays]
+  );
+  const availableByoConfigDirs = useMemo<ReadonlyArray<GovernedOverlayOption>>(
+    () => effectiveByoOverlays?.commandConfigDirs ?? [],
+    [effectiveByoOverlays]
+  );
+  const availableByoReqFiles = useMemo<ReadonlyArray<GovernedOverlayOption>>(
+    () => effectiveByoOverlays?.commandRequirementsFiles ?? [],
+    [effectiveByoOverlays]
+  );
+  const availableByoWheelhouseDirs = useMemo<ReadonlyArray<GovernedOverlayOption>>(
+    () => effectiveByoOverlays?.commandWheelhouseDirs ?? [],
+    [effectiveByoOverlays]
+  );
 
   const effectivePartCoverage = partCoverage ?? fetchedPartCoverage;
 
@@ -664,6 +734,7 @@ export function MeasureCandidateModal({
       model: alternateModel?.fqn ?? '',
       skills: [...effectiveCurrentSkills],
       mcpServers: [...effectiveCurrentMcpServers],
+      subagentsDir: '',
       skillsExtraRaw: '',
       mcpExtraRaw: '',
     };
@@ -709,20 +780,33 @@ export function MeasureCandidateModal({
   const currentModelLabel = currentModel?.trim() || 'job default (coding_default)';
   const primarySummaryLabel = effectivePrimaryArm ? formatArmSetupSummary(effectivePrimaryArm, currentSetup) : '';
   const formatArmRealModelLabel = (draft: MultiPartArmDraft): string => {
-    const modelBase = draft.model.trim() || currentModelLabel;
-    const nonModelParts = getArmChangedParts(draft, currentSetup)
+    const effectiveDraft = jobKey === 'cap_harbor_regression' ? draft : { ...draft, subagentsDir: '' };
+    const modelBase = effectiveDraft.model.trim() || currentModelLabel;
+    const nonModelParts = getArmChangedParts(effectiveDraft, currentSetup)
       .filter((c) => c.kind !== 'model')
-      .map((c) =>
-        c.kind === 'skill'
-          ? c.action === 'add'
-            ? `skill ${c.label}`
-            : `without skill ${c.label}`
-          : c.action === 'add'
-            ? `MCP ${c.label}`
-            : `without MCP ${c.label}`
-      );
+      .map((c) => {
+        if (c.kind === 'skill') {
+          return c.action === 'add' ? `skill ${c.label}` : `without skill ${c.label}`;
+        }
+        if (c.kind === 'subagents') {
+          return c.action === 'add' ? `subagents ${c.label}` : `without subagents ${c.label}`;
+        }
+        if (c.kind === 'instructions') {
+          return `instructions ${c.label}`;
+        }
+        if (c.kind === 'dropins') {
+          return `dropins ${c.label}`;
+        }
+        if (c.kind === 'byo') {
+          return c.label;
+        }
+        return c.action === 'add' ? `MCP ${c.label}` : `without MCP ${c.label}`;
+      });
     return nonModelParts.length > 0 ? `${modelBase} + ${nonModelParts.join(' + ')}` : modelBase;
   };
+  const showCodexSubagentsNote =
+    jobKey === 'cap_harbor_codex' &&
+    allArmDrafts.some((d) => Boolean(d.subagentsDir && d.subagentsDir.trim().length > 0));
   const showCodexMcpWarning =
     jobKey === 'cap_harbor_codex' &&
     (target?.kind === 'mcp' || allCandidateArmSpecs.some((a) => a.mcp_servers !== undefined));
@@ -769,6 +853,61 @@ export function MeasureCandidateModal({
     () => (pilotEnabled ? buildShakedownVariant(effectiveSuitePath) : null),
     [pilotEnabled, effectiveSuitePath]
   );
+
+  // Pre-launch advisories (strictly non-blocking warnings — never disable Propose):
+  // 1) Duplicate-measurement advisory computed from already-loaded eval history (0 new SQL queries).
+  // 2) 1-task-suite warning for 2+ arm comparisons (paired CI needs >= 2 tasks, so gate marks run incomplete).
+  const duplicateMeasurementMatch = useMemo(() => {
+    if (recentMeasurements.length === 0 || allArmDrafts.length === 0) return null;
+    const candidateSuites =
+      selectedGroupSuites.length > 0 ? selectedGroupSuites.map((s) => s.suite) : [activeSuitePath];
+    let bestMatch: ReturnType<typeof findRecentMatchingRun> = null;
+    for (const suitePath of candidateSuites) {
+      for (const armDraft of allArmDrafts) {
+        const extraSkills = (armDraft.skillsExtraRaw ?? '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const extraMcps = (armDraft.mcpExtraRaw ?? '')
+          .split(',')
+          .map((m) => m.trim())
+          .filter(Boolean);
+        const match = findRecentMatchingRun({
+          suite: suitePath,
+          jobKey,
+          candidateModel: armDraft.model.trim() || currentSetup.model || '',
+          candidateSkills: [...armDraft.skills, ...extraSkills],
+          candidateMcpServers: [...armDraft.mcpServers, ...extraMcps],
+          candidateVariant: pilotVariant,
+          recentRuns: recentMeasurements,
+        });
+        if (match && (!bestMatch || match.ageHours < bestMatch.ageHours)) {
+          bestMatch = match;
+        }
+      }
+    }
+    return bestMatch;
+  }, [
+    recentMeasurements,
+    allArmDrafts,
+    selectedGroupSuites,
+    activeSuitePath,
+    jobKey,
+    currentSetup.model,
+    pilotVariant,
+  ]);
+
+  const oneTaskSuiteWarning = useMemo(() => {
+    const candidates =
+      selectedGroupSuites.length > 0
+        ? selectedGroupSuites.map((spec) => {
+            const info = allSuites.find((s) => s.suitePath === spec.suite) ?? null;
+            const taskCount = info && info.tasks.length > 0 ? info.tasks.length : shippedTaskCount(spec.suite);
+            return { suitePath: spec.suite, taskCount };
+          })
+        : [{ suitePath: activeSuitePath, taskCount: selectedSuiteTaskCount }];
+    return detectOneTaskSuiteWarning({ suites: candidates, totalArmCount });
+  }, [selectedGroupSuites, allSuites, activeSuitePath, selectedSuiteTaskCount, totalArmCount]);
 
   const cliCommand = useMemo(() => {
     if (!target) return '';
@@ -1273,6 +1412,18 @@ export function MeasureCandidateModal({
               </Alert>
             )}
 
+            {showCodexSubagentsNote && (
+              <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="codex-subagents-unsupported-note">
+                <AlertTriangle className="size-4 text-warning-foreground" />
+                <AlertTitle className="text-xs font-semibold">Subagents are Claude Code only</AlertTitle>
+                <AlertDescription className="text-[11px]">
+                  Codex (<code>cap_harbor_codex</code>) does not support <code>subagents_dir</code>; your subagents
+                  selection is omitted from Codex arms. Switch back to Claude Code (<code>cap_harbor_regression</code>)
+                  to include subagents.
+                </AlertDescription>
+              </Alert>
+            )}
+
             {selectedGroupSuites.length > 0 && (
               <div
                 data-testid="group-cap-arithmetic"
@@ -1327,7 +1478,9 @@ export function MeasureCandidateModal({
                   <div className="min-w-0 space-y-0.5">
                     <div className="font-medium text-foreground">Candidate arm 1</div>
                     <div data-testid="arm-setup-summary-0" className="text-[11px] text-muted-foreground break-words">
-                      {primarySummaryLabel}
+                      {jobKey === 'cap_harbor_regression'
+                        ? primarySummaryLabel
+                        : formatArmSetupSummary({ ...effectivePrimaryArm, subagentsDir: '' }, currentSetup)}
                     </div>
                   </div>
                   {whatChangedWhatPreset && (
@@ -1451,6 +1604,221 @@ export function MeasureCandidateModal({
                         );
                       })}
                     </div>
+                  </div>
+                )}
+
+                {jobKey === 'cap_harbor_regression' &&
+                  effectivePrimaryArm.agent !== 'command' &&
+                  availableSubagentsOptions.length > 0 && (
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-medium text-foreground">
+                        Subagents directory (Claude Code governed overlay)
+                      </span>
+                      <select
+                        aria-label="Candidate 1 subagents directory"
+                        data-testid="candidate-arm-subagents-0"
+                        className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                        value={effectivePrimaryArm.subagentsDir ?? ''}
+                        onChange={(e) =>
+                          updatePrimaryArm((prev) => ({
+                            ...prev,
+                            subagentsDir: e.target.value,
+                          }))
+                        }
+                      >
+                        <option value="">None (no subagents)</option>
+                        {availableSubagentsOptions.map((opt) => (
+                          <option key={opt.path} value={opt.path}>
+                            {opt.slug} ({opt.files.length} .md —{' '}
+                            {opt.source === 'applied_inputs' ? 'applied overlay' : 'study_config'})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-[11px] font-medium text-foreground">Arm runtime</span>
+                    <select
+                      aria-label="Candidate 1 arm runtime"
+                      data-testid="candidate-arm-agent-0"
+                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                      value={effectivePrimaryArm.agent === 'command' ? 'command' : 'default'}
+                      onChange={(e) => {
+                        const nextAgent = e.target.value === 'command' ? 'command' : 'default';
+                        updatePrimaryArm((prev) => ({
+                          ...prev,
+                          agent: nextAgent,
+                          ...(nextAgent === 'command' ? { subagentsDir: '', instructionsFile: '' } : {}),
+                        }));
+                      }}
+                    >
+                      <option value="default">
+                        Harness default ({jobKey === 'cap_harbor_codex' ? 'codex' : 'claude-code'})
+                      </option>
+                      <option value="command">BYO command runtime (agent=command)</option>
+                    </select>
+                  </label>
+
+                  {jobKey === 'cap_harbor_regression' &&
+                    effectivePrimaryArm.agent !== 'command' &&
+                    availableInstructionsFiles.length > 0 && (
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-foreground">
+                          Lead instructions (CLAUDE.md overlay)
+                        </span>
+                        <select
+                          aria-label="Candidate 1 instructions file"
+                          data-testid="candidate-arm-instructions-0"
+                          className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                          value={effectivePrimaryArm.instructionsFile ?? ''}
+                          onChange={(e) =>
+                            updatePrimaryArm((prev) => ({
+                              ...prev,
+                              instructionsFile: e.target.value,
+                            }))
+                          }
+                        >
+                          <option value="">None (no lead CLAUDE.md)</option>
+                          {availableInstructionsFiles.map((opt) => (
+                            <option key={opt.path} value={opt.path}>
+                              {opt.label} ({opt.source === 'applied_inputs' ? 'applied overlay' : 'study_config'})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+
+                  {(jobKey === 'cap_harbor_regression' || effectivePrimaryArm.agent === 'command') &&
+                    availableDropinsDirs.length > 0 && (
+                      <label className="space-y-1">
+                        <span className="text-[11px] font-medium text-foreground">
+                          Claude drop-ins (5[6-9]-*.json overlay)
+                        </span>
+                        <select
+                          aria-label="Candidate 1 claude dropins directory"
+                          data-testid="candidate-arm-dropins-0"
+                          className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                          value={effectivePrimaryArm.claudeDropinsDir ?? ''}
+                          onChange={(e) =>
+                            updatePrimaryArm((prev) => ({
+                              ...prev,
+                              claudeDropinsDir: e.target.value,
+                            }))
+                          }
+                        >
+                          <option value="">None</option>
+                          {availableDropinsDirs.map((opt) => (
+                            <option key={opt.path} value={opt.path}>
+                              {opt.label} ({opt.source === 'applied_inputs' ? 'applied overlay' : 'study_config'})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                </div>
+
+                {effectivePrimaryArm.agent === 'command' && (
+                  <div
+                    data-testid="candidate-arm-byo-fields-0"
+                    className="rounded-md border border-border/60 bg-background/80 p-2.5 space-y-2"
+                  >
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-medium text-foreground">
+                        BYO command argv JSON (argv[0] under /opt/ or /usr/local/bin/, no shell)
+                      </span>
+                      <input
+                        type="text"
+                        aria-label="Candidate 1 command_argv_json"
+                        data-testid="candidate-arm-command-argv-0"
+                        placeholder='["/opt/cap-byo-venv/bin/python", "-I", "/etc/cap-byo-agent/config/driver.py"]'
+                        className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                        value={effectivePrimaryArm.commandArgvJson ?? ''}
+                        onChange={(e) => updatePrimaryArm((prev) => ({ ...prev, commandArgvJson: e.target.value }))}
+                      />
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {availableByoConfigDirs.length > 0 && (
+                        <label className="space-y-1">
+                          <span className="text-[11px] font-medium text-foreground">BYO config_dir</span>
+                          <select
+                            aria-label="Candidate 1 command_config_dir"
+                            data-testid="candidate-arm-command-config-0"
+                            className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                            value={effectivePrimaryArm.commandConfigDir ?? ''}
+                            onChange={(e) =>
+                              updatePrimaryArm((prev) => ({ ...prev, commandConfigDir: e.target.value }))
+                            }
+                          >
+                            <option value="">None</option>
+                            {availableByoConfigDirs.map((opt) => (
+                              <option key={opt.path} value={opt.path}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                      {availableByoReqFiles.length > 0 && (
+                        <label className="space-y-1">
+                          <span className="text-[11px] font-medium text-foreground">Hash-pinned requirements</span>
+                          <select
+                            aria-label="Candidate 1 command_setup_requirements"
+                            data-testid="candidate-arm-command-reqs-0"
+                            className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                            value={effectivePrimaryArm.commandSetupRequirements ?? ''}
+                            onChange={(e) =>
+                              updatePrimaryArm((prev) => ({ ...prev, commandSetupRequirements: e.target.value }))
+                            }
+                          >
+                            <option value="">None (pre-baked image)</option>
+                            {availableByoReqFiles.map((opt) => (
+                              <option key={opt.path} value={opt.path}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                      {availableByoWheelhouseDirs.length > 0 && (
+                        <label className="space-y-1">
+                          <span className="text-[11px] font-medium text-foreground">Air-gapped wheelhouse</span>
+                          <select
+                            aria-label="Candidate 1 command_pip_find_links"
+                            data-testid="candidate-arm-command-wheelhouse-0"
+                            className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                            value={effectivePrimaryArm.commandPipFindLinks ?? ''}
+                            onChange={(e) =>
+                              updatePrimaryArm((prev) => ({ ...prev, commandPipFindLinks: e.target.value }))
+                            }
+                          >
+                            <option value="">None</option>
+                            {availableByoWheelhouseDirs.map((opt) => (
+                              <option key={opt.path} value={opt.path}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                    </div>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-medium text-foreground">
+                        Non-secret env allowlist (optional, one KEY=VALUE per line)
+                      </span>
+                      <textarea
+                        rows={2}
+                        aria-label="Candidate 1 command_env_allowlist"
+                        data-testid="candidate-arm-command-env-0"
+                        placeholder="CAP_ARM_LABEL=byo-a"
+                        className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                        value={effectivePrimaryArm.commandEnvAllowlistRaw ?? ''}
+                        onChange={(e) =>
+                          updatePrimaryArm((prev) => ({ ...prev, commandEnvAllowlistRaw: e.target.value }))
+                        }
+                      />
+                    </label>
                   </div>
                 )}
 
@@ -1879,7 +2247,10 @@ export function MeasureCandidateModal({
                               data-testid={`arm-setup-summary-${idx + 1}`}
                               className="text-[11px] text-muted-foreground break-words"
                             >
-                              {formatArmSetupSummary(extra, currentSetup)}
+                              {formatArmSetupSummary(
+                                jobKey === 'cap_harbor_regression' ? extra : { ...extra, subagentsDir: '' },
+                                currentSetup
+                              )}
                             </div>
                           </div>
                           <Button
@@ -2038,6 +2409,212 @@ export function MeasureCandidateModal({
                               />
                             </label>
                           )}
+                          {jobKey === 'cap_harbor_regression' &&
+                            extra.agent !== 'command' &&
+                            availableSubagentsOptions.length > 0 && (
+                              <label className="space-y-1 sm:col-span-2">
+                                <span className="text-[11px] font-medium text-foreground">
+                                  Subagents directory (Claude Code governed overlay)
+                                </span>
+                                <select
+                                  aria-label={`Extra candidate ${idx + 2} subagents directory`}
+                                  data-testid={`candidate-arm-subagents-${idx + 1}`}
+                                  className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                                  value={extra.subagentsDir ?? ''}
+                                  onChange={(e) =>
+                                    handleUpdateCandidate(extra.id, (prev) => ({
+                                      ...prev,
+                                      subagentsDir: e.target.value,
+                                    }))
+                                  }
+                                >
+                                  <option value="">None (no subagents)</option>
+                                  {availableSubagentsOptions.map((opt) => (
+                                    <option key={opt.path} value={opt.path}>
+                                      {opt.slug} ({opt.files.length} .md —{' '}
+                                      {opt.source === 'applied_inputs' ? 'applied overlay' : 'study_config'})
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            )}
+                          <label className="space-y-1">
+                            <span className="text-[11px] font-medium text-foreground">Arm runtime</span>
+                            <select
+                              aria-label={`Extra candidate ${idx + 2} arm runtime`}
+                              data-testid={`candidate-arm-agent-${idx + 1}`}
+                              className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                              value={extra.agent === 'command' ? 'command' : 'default'}
+                              onChange={(e) => {
+                                const nextAgent = e.target.value === 'command' ? 'command' : 'default';
+                                handleUpdateCandidate(extra.id, (prev) => ({
+                                  ...prev,
+                                  agent: nextAgent,
+                                  ...(nextAgent === 'command' ? { subagentsDir: '', instructionsFile: '' } : {}),
+                                }));
+                              }}
+                            >
+                              <option value="default">
+                                Harness default ({jobKey === 'cap_harbor_codex' ? 'codex' : 'claude-code'})
+                              </option>
+                              <option value="command">BYO command runtime (agent=command)</option>
+                            </select>
+                          </label>
+                          {(jobKey === 'cap_harbor_regression' || extra.agent === 'command') &&
+                            availableDropinsDirs.length > 0 && (
+                              <label className="space-y-1">
+                                <span className="text-[11px] font-medium text-foreground">
+                                  Claude drop-ins (5[6-9]-*.json)
+                                </span>
+                                <select
+                                  aria-label={`Extra candidate ${idx + 2} claude dropins directory`}
+                                  data-testid={`candidate-arm-dropins-${idx + 1}`}
+                                  className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                                  value={extra.claudeDropinsDir ?? ''}
+                                  onChange={(e) =>
+                                    handleUpdateCandidate(extra.id, (prev) => ({
+                                      ...prev,
+                                      claudeDropinsDir: e.target.value,
+                                    }))
+                                  }
+                                >
+                                  <option value="">None</option>
+                                  {availableDropinsDirs.map((opt) => (
+                                    <option key={opt.path} value={opt.path}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            )}
+                          {jobKey === 'cap_harbor_regression' &&
+                            extra.agent !== 'command' &&
+                            availableInstructionsFiles.length > 0 && (
+                              <label className="space-y-1 sm:col-span-2">
+                                <span className="text-[11px] font-medium text-foreground">
+                                  Lead instructions (CLAUDE.md)
+                                </span>
+                                <select
+                                  aria-label={`Extra candidate ${idx + 2} instructions file`}
+                                  data-testid={`candidate-arm-instructions-${idx + 1}`}
+                                  className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                                  value={extra.instructionsFile ?? ''}
+                                  onChange={(e) =>
+                                    handleUpdateCandidate(extra.id, (prev) => ({
+                                      ...prev,
+                                      instructionsFile: e.target.value,
+                                    }))
+                                  }
+                                >
+                                  <option value="">None</option>
+                                  {availableInstructionsFiles.map((opt) => (
+                                    <option key={opt.path} value={opt.path}>
+                                      {opt.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            )}
+                          {extra.agent === 'command' && (
+                            <div
+                              data-testid={`candidate-arm-byo-fields-${idx + 1}`}
+                              className="sm:col-span-2 rounded border border-border/60 bg-background/80 p-2 space-y-2"
+                            >
+                              <label className="block space-y-1">
+                                <span className="text-[11px] font-medium text-foreground">
+                                  BYO command argv JSON (argv[0] under /opt/ or /usr/local/bin/)
+                                </span>
+                                <input
+                                  type="text"
+                                  aria-label={`Extra candidate ${idx + 2} command_argv_json`}
+                                  data-testid={`candidate-arm-command-argv-${idx + 1}`}
+                                  placeholder='["/opt/cap-byo-venv/bin/python", "-I", "/etc/cap-byo-agent/config/driver.py"]'
+                                  className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                                  value={extra.commandArgvJson ?? ''}
+                                  onChange={(e) =>
+                                    handleUpdateCandidate(extra.id, (prev) => ({
+                                      ...prev,
+                                      commandArgvJson: e.target.value,
+                                    }))
+                                  }
+                                />
+                              </label>
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                {availableByoConfigDirs.length > 0 && (
+                                  <label className="space-y-1">
+                                    <span className="text-[11px] font-medium text-foreground">BYO config_dir</span>
+                                    <select
+                                      aria-label={`Extra candidate ${idx + 2} command_config_dir`}
+                                      data-testid={`candidate-arm-command-config-${idx + 1}`}
+                                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                                      value={extra.commandConfigDir ?? ''}
+                                      onChange={(e) =>
+                                        handleUpdateCandidate(extra.id, (prev) => ({
+                                          ...prev,
+                                          commandConfigDir: e.target.value,
+                                        }))
+                                      }
+                                    >
+                                      <option value="">None</option>
+                                      {availableByoConfigDirs.map((opt) => (
+                                        <option key={opt.path} value={opt.path}>
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                )}
+                                {availableByoReqFiles.length > 0 && (
+                                  <label className="space-y-1">
+                                    <span className="text-[11px] font-medium text-foreground">Requirements lock</span>
+                                    <select
+                                      aria-label={`Extra candidate ${idx + 2} command_setup_requirements`}
+                                      data-testid={`candidate-arm-command-reqs-${idx + 1}`}
+                                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                                      value={extra.commandSetupRequirements ?? ''}
+                                      onChange={(e) =>
+                                        handleUpdateCandidate(extra.id, (prev) => ({
+                                          ...prev,
+                                          commandSetupRequirements: e.target.value,
+                                        }))
+                                      }
+                                    >
+                                      <option value="">None</option>
+                                      {availableByoReqFiles.map((opt) => (
+                                        <option key={opt.path} value={opt.path}>
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                )}
+                                {availableByoWheelhouseDirs.length > 0 && (
+                                  <label className="space-y-1">
+                                    <span className="text-[11px] font-medium text-foreground">Wheelhouse</span>
+                                    <select
+                                      aria-label={`Extra candidate ${idx + 2} command_pip_find_links`}
+                                      data-testid={`candidate-arm-command-wheelhouse-${idx + 1}`}
+                                      className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                                      value={extra.commandPipFindLinks ?? ''}
+                                      onChange={(e) =>
+                                        handleUpdateCandidate(extra.id, (prev) => ({
+                                          ...prev,
+                                          commandPipFindLinks: e.target.value,
+                                        }))
+                                      }
+                                    >
+                                      <option value="">None</option>
+                                      {availableByoWheelhouseDirs.map((opt) => (
+                                        <option key={opt.path} value={opt.path}>
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                )}
+                              </div>
+                            </div>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -2187,6 +2764,53 @@ export function MeasureCandidateModal({
                   </pre>
                 </div>
               </details>
+            )}
+
+            {!prepared && duplicateMeasurementMatch && (
+              <Alert className="border-warning/50 bg-warning/10 py-2.5" data-testid="measure-duplicate-run-warning">
+                <AlertTriangle className="size-4 text-warning-foreground" />
+                <AlertTitle className="text-xs font-semibold text-warning-foreground">
+                  An identical measurement ran {duplicateMeasurementMatch.ageLabel}
+                </AlertTitle>
+                <AlertDescription className="mt-1 space-y-1.5 text-xs text-warning-foreground">
+                  <p>
+                    <code className="font-mono text-[11px]">{duplicateMeasurementMatch.runId}</code>
+                    {duplicateMeasurementMatch.passSummary ? ` (${duplicateMeasurementMatch.passSummary})` : ''} on{' '}
+                    <code className="font-mono text-[11px]">{duplicateMeasurementMatch.suite}</code>. You can compare
+                    against it instead of re-spending, or continue to launch a fresh run.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium">
+                    <Link
+                      to={duplicateMeasurementMatch.openHref}
+                      className="underline hover:opacity-80"
+                      onClick={() => onOpenChange(false)}
+                    >
+                      Open existing run
+                    </Link>
+                    {duplicateMeasurementMatch.compareHref && (
+                      <Link
+                        to={duplicateMeasurementMatch.compareHref}
+                        className="underline hover:opacity-80"
+                        onClick={() => onOpenChange(false)}
+                      >
+                        Compare runs
+                      </Link>
+                    )}
+                  </div>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {!prepared && oneTaskSuiteWarning && (
+              <Alert className="border-warning/50 bg-warning/10 py-2.5" data-testid="measure-one-task-suite-warning">
+                <AlertTriangle className="size-4 text-warning-foreground" />
+                <AlertTitle className="text-xs font-semibold text-warning-foreground">
+                  1-task suite comparison will be marked incomplete
+                </AlertTitle>
+                <AlertDescription className="mt-1 text-xs text-warning-foreground">
+                  {oneTaskSuiteWarning.message}
+                </AlertDescription>
+              </Alert>
             )}
 
             <DialogFooter className="gap-2 sm:justify-between">

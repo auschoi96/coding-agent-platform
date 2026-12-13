@@ -305,7 +305,7 @@ describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () =>
     expect(renderRoute('/usage')).toContain('data-page="overview"');
     expect(renderRoute('/usage', '?view=fleet')).toContain('data-page="fleet"');
     expect(renderRoute('/catalog')).toContain('data-page="parts"');
-    // B11: /evals defaults to EvalsPage so /evals#build-value-suite lands cleanly
+    // B11: /evals defaults to EvalsPage; Benchmarks (?view=benchmarks) hosts the value-suite runbook (?runbook=value-suite)
     expect(renderRoute('/evals')).toContain('data-page="evals"');
     expect(renderRoute('/evals', '?view=benchmarks')).toContain('data-page="benchmarks"');
     // Fable Changes list redesign: /changes renders the single-tab-row ChangeSetsPage directly

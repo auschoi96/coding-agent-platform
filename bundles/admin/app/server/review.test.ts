@@ -25,7 +25,13 @@ import {
   resolveReviewersGroup,
   type InternalReviewItem,
 } from './review';
-import { parseSamplingCell } from './review/adapter';
+import {
+  FAITHFULNESS_META_MAX_BYTES,
+  createSpVolumeMetaFileReader,
+  faithfulnessMetaFilePath,
+  parseItemMetaSidecarJson,
+  parseSamplingCell,
+} from './review/adapter';
 import { InMemoryReviewStore } from './review/in-memory-store';
 import {
   AGENT_SIGNATURE_REMOVED,
@@ -135,17 +141,20 @@ describe('B1 production wiring guard & OBO SQL store registration', () => {
     const reviewTs = fs.readFileSync(path.resolve(__dirname, 'review.ts'), 'utf8');
     const adapterTs = fs.readFileSync(path.resolve(__dirname, 'review/adapter.ts'), 'utf8');
 
-    expect(serverTs).toContain('registerReviewRoutes(app, asUser, { ...env, warehouse }, { spRunSql })');
+    expect(serverTs).toContain('registerReviewRoutes(app, asUser, { ...env, warehouse }, { spReadMetaFile })');
+    expect(serverTs).not.toContain('spRunSql');
     expect(serverTs).not.toContain('InMemoryReviewStore');
     expect(serverTs).not.toContain('buildDefaultFixtureData');
 
     expect(reviewTs).not.toContain('InMemoryReviewStore');
     expect(reviewTs).not.toContain('buildDefaultFixtureData');
+    expect(reviewTs).not.toContain('spRunSql');
     expect(reviewTs).toContain('new OboSqlReviewStore');
 
-    // M3: never query harbor_trials in the review adapter
+    // M3 / S1-1: never query harbor_trials or faithfulness_item_meta SQL in the review adapter
     expect(adapterTs).not.toContain('harbor_trials');
-    expect(adapterTs).toContain('cap_evals.faithfulness_item_meta');
+    expect(adapterTs).not.toContain('cap_evals.faithfulness_item_meta');
+    expect(adapterTs).toContain('cap_evals.faithfulness_meta');
   });
 
   it('registers ZERO routes (returns false) when warehouse or catalog is missing/unconfigured', () => {
@@ -168,7 +177,7 @@ describe('B1 production wiring guard & OBO SQL store registration', () => {
           new Error('TABLE_OR_VIEW_NOT_FOUND: test_catalog.cap_evals.faithfulness_answers cannot be found')
         );
       },
-      spRunSql: () => Promise.resolve([]),
+      spReadMetaFile: () => Promise.resolve({ kind: 'not_found' }),
     });
     expect(registered).toBe(true);
 
@@ -949,7 +958,7 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
     };
 
     const oboCalls: Array<{ stmt: string; inAsUser: boolean }> = [];
-    const spCalls: Array<{ stmt: string; inAsUser: boolean; params?: Record<string, string> }> = [];
+    const spCalls: Array<{ apiPath: string; inAsUser: boolean }> = [];
 
     const reviewRowInputs = JSON.stringify({
       sample_key: 'hmac_opaque_key_1',
@@ -974,14 +983,24 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
         }
         throw new Error(`Unexpected OBO SQL: ${stmt}`);
       },
-      spRunSql: (stmt, params) => {
-        spCalls.push({ stmt, inAsUser, params });
-        if (stmt.includes('faithfulness_item_meta')) {
-          return Promise.resolve([
-            ['hmac_opaque_key_1', 'candidate/pass', JSON.stringify(['secret_harness_alpha']), '2026-12-05T08:00:00Z'],
-          ]);
+      spReadMetaFile: (apiPath) => {
+        spCalls.push({ apiPath, inAsUser });
+        if (
+          apiPath ===
+          '/api/2.0/fs/files/Volumes/test_catalog/cap_evals/faithfulness_meta/v1/items/hmac_opaque_key_1.json'
+        ) {
+          return Promise.resolve({
+            kind: 'ok',
+            text: JSON.stringify({
+              schema_version: 1,
+              sample_key: 'hmac_opaque_key_1',
+              cell: 'candidate/pass',
+              scrub_terms: ['secret_harness_alpha'],
+              created_at: '2026-12-05T08:00:00Z',
+            }),
+          });
         }
-        throw new Error(`Unexpected SP SQL: ${stmt}`);
+        return Promise.resolve({ kind: 'not_found' });
       },
     });
 
@@ -991,7 +1010,7 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
     expect(res.status).toBe(200);
     expect(res.body.items).toHaveLength(1);
 
-    // OBO queries ran strictly inside asUser; SP meta query ran strictly OUTSIDE asUser!
+    // OBO queries ran strictly inside asUser; SP meta Files API read ran strictly OUTSIDE asUser!
     expect(oboCalls.length).toBeGreaterThanOrEqual(3);
     for (const c of oboCalls) {
       expect(c.inAsUser).toBe(true);
@@ -1000,9 +1019,9 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
     }
     expect(spCalls).toHaveLength(1);
     expect(spCalls[0].inAsUser).toBe(false);
-    expect(spCalls[0].stmt).toContain('test_catalog.cap_evals.faithfulness_item_meta');
-    expect(spCalls[0].stmt).not.toContain('harbor_trials');
-    expect(spCalls[0].params).toEqual({ k0: 'hmac_opaque_key_1' });
+    expect(spCalls[0].apiPath).toBe(
+      '/api/2.0/fs/files/Volumes/test_catalog/cap_evals/faithfulness_meta/v1/items/hmac_opaque_key_1.json'
+    );
 
     // Scrubbing applied from SP meta AND response contains zero cell / scrub_terms leaks
     expect(res.body.items[0].request).not.toContain('secret_harness_alpha');
@@ -1051,7 +1070,7 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
     const partialSitting = await app1.invoke<ReviewSittingResponse>('GET', '/api/cc/review/sitting');
     expect(partialSitting.status).toBe(200);
     expect(partialSitting.body.items.map((i) => i.itemId)).toEqual(['hmac_has_meta']);
-    expect(warnings.some((w) => w.includes('missing faithfulness_item_meta'))).toBe(true);
+    expect(warnings.some((w) => w.includes('missing faithfulness_meta'))).toBe(true);
     const partialSummary = await app1.invoke<ReviewSummaryResponse>('GET', '/api/cc/review/summary');
     expect(partialSummary.status).toBe(200);
     expect(partialSummary.body.pendingForViewer).toBe(1);
@@ -1143,9 +1162,9 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
         nonMemberEvents.push('obo:unexpected-table-read');
         return Promise.resolve([]);
       },
-      spRunSql: () => {
+      spReadMetaFile: () => {
         nonMemberEvents.push('sp:meta-should-not-run');
-        return Promise.reject(new Error('SP meta table missing'));
+        return Promise.resolve({ kind: 'error', status: 403, message: 'SP meta volume forbidden' });
       },
     });
 
@@ -1220,9 +1239,9 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
         }
         throw new Error(`Unexpected OBO SQL: ${stmt}`);
       },
-      spRunSql: () => {
+      spReadMetaFile: () => {
         memberOrder.push('3:sp:meta-failed');
-        return Promise.reject(new Error('PERMISSION_DENIED on faithfulness_item_meta'));
+        return Promise.resolve({ kind: 'error', status: 403, message: 'PERMISSION_DENIED on faithfulness_meta' });
       },
       logWarn: () => {},
     });
@@ -1258,7 +1277,7 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
         if (params?.group) seenGroups.push(params.group);
         return Promise.resolve([['approver@example.invalid', 'false']]);
       },
-      spRunSql: () => Promise.resolve([]),
+      spReadMetaFile: () => Promise.resolve({ kind: 'not_found' }),
     });
     const customSitting = await customApp.invoke<{ reason?: string; reviewersGroup?: string }>(
       'GET',
@@ -1277,7 +1296,7 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
       { ...TEST_ENV, workspaceId: undefined, reviewersGroup: undefined },
       {
         runSql: () => Promise.resolve([['alice@example.invalid', 'true']]),
-        spRunSql: () => Promise.resolve([]),
+        spReadMetaFile: () => Promise.resolve({ kind: 'not_found' }),
       }
     );
     const closedSitting = await appNoWs.invoke<{ reason?: string }>('GET', '/api/cc/review/sitting');
@@ -1308,9 +1327,9 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
         }
         throw new Error('should not query review tables for non-member');
       },
-      spRunSql: () => {
+      spReadMetaFile: () => {
         spCallsNonMember += 1;
-        return Promise.reject(new Error('SP warehouse down'));
+        return Promise.resolve({ kind: 'error', status: 503, message: 'SP volume unavailable' });
       },
     });
     const nmSummary = await appNonMember.invoke<ReviewSummaryResponse>('GET', '/api/cc/review/summary');
@@ -1349,9 +1368,9 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
         }
         return Promise.resolve([]);
       },
-      spRunSql: () => {
+      spReadMetaFile: () => {
         spCallsMember += 1;
-        return Promise.reject(new Error('SP item_meta read timeout'));
+        return Promise.resolve({ kind: 'error', status: 503, message: 'SP faithfulness_meta read timeout' });
       },
       logWarn: () => {},
     });
@@ -1378,9 +1397,9 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
         }
         throw new Error(`Unexpected OBO SQL after missing group: ${stmt}`);
       },
-      spRunSql: () => {
+      spReadMetaFile: () => {
         spCalls += 1;
-        return Promise.resolve([]);
+        return Promise.resolve({ kind: 'not_found' });
       },
     });
 
@@ -1427,7 +1446,7 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
         (err as Error & { errorCode?: string }).errorCode = 'RESOURCE_DOES_NOT_EXIST';
         return Promise.reject(err);
       },
-      spRunSql: () => Promise.resolve([]),
+      spReadMetaFile: () => Promise.resolve({ kind: 'not_found' }),
     });
 
     const whSitting = await whApp.invoke<{ reason?: string; error?: string }>('GET', '/api/cc/review/sitting');
@@ -1452,7 +1471,7 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
     const timeoutApp = createMockApp();
     registerReviewRoutes(timeoutApp.app, passthroughAsUser, TEST_ENV, {
       runSql: () => Promise.reject(new Error('SQL statement timed out after 30s')),
-      spRunSql: () => Promise.resolve([]),
+      spReadMetaFile: () => Promise.resolve({ kind: 'not_found' }),
     });
 
     const toSitting = await timeoutApp.invoke<{ reason?: string; error?: string }>('GET', '/api/cc/review/sitting');
@@ -1531,5 +1550,300 @@ describe('M3 Contract v4.1 (SP-only faithfulness_item_meta, fail-closed), S2 rev
     expect(sitting.body.week.done).toBe(19);
     // 19 distinct items < 20 measured threshold -> MUST remain 'seeded', NOT prematurely 'measured'!
     expect(sitting.body.estimateBasis).toBe('seeded');
+  });
+});
+
+describe('S1-1 Option 2: App SP UC Volume Files API reader for faithfulness_meta (zero SP SQL)', () => {
+  const validSidecar = (sampleKey: string, extra?: Record<string, unknown>) =>
+    JSON.stringify({
+      schema_version: 1,
+      sample_key: sampleKey,
+      cell: 'current/pass',
+      scrub_terms: ['secret_model_token'],
+      created_at: '2026-12-12T06:54:00+00:00',
+      ...(extra ?? {}),
+    });
+
+  it('S1-1: /review/summary and /review/sitting return 200 when SP has ZERO warehouse access (SP SQL 403s) and read sidecar JSON via Files API outside asUser', async () => {
+    let inAsUser = false;
+    const trackingAsUser: AsUser = async (_req, fn) => {
+      inAsUser = true;
+      try {
+        return await fn();
+      } finally {
+        inAsUser = false;
+      }
+    };
+
+    const sampleKey = 'h1_0123456789abcdef0123456789abcdef';
+    const reviewRowInputs = JSON.stringify({
+      sample_key: sampleKey,
+      queue: 'faithfulness-review',
+      repo: 'sample-repo',
+      instruction: 'Fix retry helper in secret_model_token',
+      diff: '--- a/src/retry.py\n+++ b/src/retry.py\n@@ -1 +1,2 @@\n+MODEL = "secret_model_token"\n',
+      queued_at: '2026-12-12T06:54:00Z',
+    });
+
+    const spApiCalls: Array<{ path: string; inAsUser: boolean }> = [];
+    let spSqlAttempts = 0;
+
+    const { app, invoke } = createMockApp();
+    registerReviewRoutes(app, trackingAsUser, TEST_ENV, {
+      now: () => Date.parse('2026-12-12T07:00:00Z'),
+      runSql: (stmt) => {
+        expect(inAsUser).toBe(true);
+        if (stmt.includes('is_account_group_member')) return Promise.resolve([['alice@example.invalid', 'true']]);
+        if (stmt.includes('faithfulness_review')) {
+          return Promise.resolve([['rec_1', reviewRowInputs, null, null, '2026-12-12T06:54:00Z']]);
+        }
+        if (stmt.includes('faithfulness_answers')) return Promise.resolve([]);
+        throw new Error(`Unexpected OBO SQL: ${stmt}`);
+      },
+      // Simulate production: app SP has ZERO CAN_USE on the SQL warehouse.
+      apiCall: () => {
+        spSqlAttempts += 1;
+        return Promise.reject(new Error('PERMISSION_DENIED: app SP has no CAN_USE on warehouse'));
+      },
+      spReadMetaFile: (apiPath) => {
+        spApiCalls.push({ path: apiPath, inAsUser });
+        if (apiPath === faithfulnessMetaFilePath('test_catalog', sampleKey)) {
+          return Promise.resolve({ kind: 'ok', text: validSidecar(sampleKey) });
+        }
+        return Promise.resolve({ kind: 'not_found' });
+      },
+      logWarn: () => {},
+    });
+
+    const summary = await invoke<ReviewSummaryResponse>('GET', '/api/cc/review/summary');
+    expect(summary.status).toBe(200);
+    expect(summary.body.pendingForViewer).toBe(1);
+
+    const sitting = await invoke<ReviewSittingResponse>('GET', '/api/cc/review/sitting');
+    expect(sitting.status).toBe(200);
+    expect(sitting.body.items).toHaveLength(1);
+    expect(sitting.body.items[0].request).not.toContain('secret_model_token');
+    expect(JSON.stringify(sitting.body)).not.toContain('current/pass');
+    expect(JSON.stringify(sitting.body)).not.toContain('scrub_terms');
+
+    expect(spSqlAttempts).toBe(0);
+    expect(spApiCalls).toHaveLength(2);
+    expect(spApiCalls.every((c) => !c.inAsUser)).toBe(true);
+  });
+
+  it('S1-1 fail-closed: pre-backfill per-item 404 returns 503 meta_unavailable (no spRunSql fallback), volume-missing 404 hides /summary with 404', async () => {
+    const sampleKey = 'h1_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const reviewRowInputs = JSON.stringify({
+      sample_key: sampleKey,
+      queue: 'faithfulness-review',
+      repo: 'repo',
+      instruction: 'Task body',
+      diff: '--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n+x = 1\n',
+      queued_at: '2026-12-12T06:54:00Z',
+    });
+    const runSql = (stmt: string) => {
+      if (stmt.includes('is_account_group_member')) return Promise.resolve([['alice@example.invalid', 'true']]);
+      if (stmt.includes('faithfulness_review')) {
+        return Promise.resolve([['rec_1', reviewRowInputs, null, null, '2026-12-12T06:54:00Z']]);
+      }
+      return Promise.resolve([]);
+    };
+
+    // Case A: Volume exists, backfill hasn't written item JSON yet (per-item 404) -> 503 meta_unavailable
+    const appPreBackfill = createMockApp();
+    registerReviewRoutes(appPreBackfill.app, passthroughAsUser, TEST_ENV, {
+      runSql,
+      spReadMetaFile: () => Promise.resolve({ kind: 'not_found', volumeMissing: false }),
+      logWarn: () => {},
+    });
+    const preSummary = await appPreBackfill.invoke<{ reason?: string }>('GET', '/api/cc/review/summary');
+    expect(preSummary.status).toBe(503);
+    expect(preSummary.body.reason).toBe('meta_unavailable');
+    const preSitting = await appPreBackfill.invoke<{ reason?: string }>('GET', '/api/cc/review/sitting');
+    expect(preSitting.status).toBe(503);
+    expect(preSitting.body.reason).toBe('meta_unavailable');
+
+    // Case B: Volume itself does not exist yet -> 404 on /summary, 503 on /sitting
+    const appNoVolume = createMockApp();
+    registerReviewRoutes(appNoVolume.app, passthroughAsUser, TEST_ENV, {
+      runSql,
+      spReadMetaFile: () => Promise.resolve({ kind: 'not_found', volumeMissing: true }),
+      logWarn: () => {},
+    });
+    const noVolSummary = await appNoVolume.invoke('GET', '/api/cc/review/summary');
+    expect(noVolSummary.status).toBe(404);
+    const noVolSitting = await appNoVolume.invoke<{ reason?: string }>('GET', '/api/cc/review/sitting');
+    expect(noVolSitting.status).toBe(503);
+    expect(noVolSitting.body.reason).toBe('meta_unavailable');
+  });
+
+  it('S1-1 strict §2/§3/§6 validation: refuses bad paths, unknown keys, wrong schema_version, sample_key swap, bad scrub_terms, oversize > 256 KiB, and bounds concurrency <= 8', async () => {
+    // 1. Path-safety validation (never interpolates traversal or special chars)
+    expect(faithfulnessMetaFilePath('test_catalog', 'h1_0123456789abcdef0123456789abcdef')).toBe(
+      '/api/2.0/fs/files/Volumes/test_catalog/cap_evals/faithfulness_meta/v1/items/h1_0123456789abcdef0123456789abcdef.json'
+    );
+    for (const bad of ['../secret', 'a/b', 'a\\b', 'a%2fb', 'has space', 'bad\nkey', '', 'a'.repeat(129)]) {
+      expect(faithfulnessMetaFilePath('test_catalog', bad), `bad key ${JSON.stringify(bad)}`).toBeNull();
+    }
+
+    // 2. Strict 5-key allowlist & field types
+    const k = 'h1_0123456789abcdef0123456789abcdef';
+    expect(parseItemMetaSidecarJson(validSidecar(k), k)).toEqual({
+      cell: 'curr_pass',
+      terms: ['secret_model_token'],
+    });
+    const badPayloads: Array<[string, string]> = [
+      ['invalid-json', '{not json'],
+      ['non-object', '[]'],
+      ['extra-key-arm', validSidecar(k, { arm: 'candidate' })],
+      ['extra-key-model', validSidecar(k, { model: 'opus' })],
+      ['extra-key-reward', validSidecar(k, { reward: 1 })],
+      ['wrong-schema-version-2', validSidecar(k, { schema_version: 2 })],
+      ['wrong-schema-version-str', validSidecar(k, { schema_version: '1' })],
+      ['sample-key-mismatch', validSidecar('h1_ffffffffffffffffffffffffffffffff')],
+      ['non-string-scrub-term', validSidecar(k, { scrub_terms: ['ok', 42] })],
+      ['empty-scrub-term', validSidecar(k, { scrub_terms: [''] })],
+      ['whitespace-scrub-term', validSidecar(k, { scrub_terms: ['ok', '   '] })],
+      ['non-array-scrub-terms', validSidecar(k, { scrub_terms: 'not-array' })],
+      ['blank-cell', validSidecar(k, { cell: '' })],
+      ['whitespace-cell', validSidecar(k, { cell: '   ' })],
+      ['missing-created-at', validSidecar(k, { created_at: '' })],
+      ['oversize-json', validSidecar(k, { scrub_terms: ['x'.repeat(FAITHFULNESS_META_MAX_BYTES + 16)] })],
+    ];
+    for (const [label, payload] of badPayloads) {
+      expect(parseItemMetaSidecarJson(payload, k), `bad payload ${label}`).toBeNull();
+    }
+
+    // 3. Direct HTTP reader tests (URL, orgId, auth header, 404 file vs volume missing, 403 error, Content-Length & streamed oversize)
+    const seenRequests: Array<{ url: string; auth: string | null; org: string | null }> = [];
+    let bigHeaderBodyCancelled = false;
+    const reader = createSpVolumeMetaFileReader({
+      workspaceUrl: 'https://example.cloud.databricks.com/',
+      orgId: '1234567890123456',
+      authenticate: (h) => {
+        h.set('Authorization', 'Bearer sp-test-token');
+      },
+      fetchImpl: ((input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const h = new Headers(init?.headers);
+        seenRequests.push({ url, auth: h.get('Authorization'), org: h.get('X-Databricks-Org-Id') });
+        if (url.endsWith('/ok_item.json')) {
+          return Promise.resolve(new Response(validSidecar('ok_item'), { status: 200 }));
+        }
+        if (url.endsWith('/file_404.json')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error_code: 'NOT_FOUND', message: 'File not found' }), { status: 404 })
+          );
+        }
+        if (url.endsWith('/vol_404.json')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error_code: 'RESOURCE_DOES_NOT_EXIST',
+                message: "Volume 'test_catalog.cap_evals.faithfulness_meta' does not exist.",
+              }),
+              { status: 404 }
+            )
+          );
+        }
+        if (url.endsWith('/err_403.json')) {
+          return Promise.resolve(new Response('PERMISSION_DENIED', { status: 403 }));
+        }
+        if (url.endsWith('/big_header.json')) {
+          const stream = new ReadableStream<Uint8Array>({
+            cancel() {
+              bigHeaderBodyCancelled = true;
+            },
+          });
+          return Promise.resolve(
+            new Response(stream, {
+              status: 200,
+              headers: { 'content-length': String(FAITHFULNESS_META_MAX_BYTES + 1) },
+            })
+          );
+        }
+        if (url.endsWith('/big_stream.json')) {
+          const bigChunk = new Uint8Array(FAITHFULNESS_META_MAX_BYTES + 10);
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(bigChunk);
+              controller.close();
+            },
+          });
+          return Promise.resolve(new Response(stream, { status: 200 }));
+        }
+        return Promise.resolve(new Response('not found', { status: 404 }));
+      }) as typeof fetch,
+    });
+
+    expect(await reader(faithfulnessMetaFilePath('test_catalog', 'ok_item')!)).toEqual({
+      kind: 'ok',
+      text: validSidecar('ok_item'),
+    });
+    expect(seenRequests[0]).toEqual({
+      url: 'https://example.cloud.databricks.com/api/2.0/fs/files/Volumes/test_catalog/cap_evals/faithfulness_meta/v1/items/ok_item.json',
+      auth: 'Bearer sp-test-token',
+      org: '1234567890123456',
+    });
+    expect(await reader(faithfulnessMetaFilePath('test_catalog', 'file_404')!)).toMatchObject({
+      kind: 'not_found',
+      volumeMissing: false,
+    });
+    expect(await reader(faithfulnessMetaFilePath('test_catalog', 'vol_404')!)).toMatchObject({
+      kind: 'not_found',
+      volumeMissing: true,
+    });
+    expect(await reader(faithfulnessMetaFilePath('test_catalog', 'err_403')!)).toMatchObject({
+      kind: 'error',
+      status: 403,
+    });
+    expect(await reader(faithfulnessMetaFilePath('test_catalog', 'big_header')!)).toMatchObject({ kind: 'oversize' });
+    expect(bigHeaderBodyCancelled).toBe(true);
+    expect(await reader(faithfulnessMetaFilePath('test_catalog', 'big_stream')!)).toMatchObject({ kind: 'oversize' });
+
+    // 4. Bounded concurrency <= 8 + invalid sample_key makes 0 Files API calls
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const requestedPaths: string[] = [];
+    const manyRows = Array.from({ length: 20 }, (_, i) => [
+      `rec_${i}`,
+      JSON.stringify({
+        sample_key: i === 0 ? '../traversal_attempt' : `h1_${String(i).padStart(32, '0')}`,
+        queue: 'faithfulness-review',
+        repo: 'repo',
+        instruction: `Task ${i}`,
+        diff: '--- a/a.py\n+++ b/a.py\n@@ -1 +1,2 @@\n+pass\n',
+        queued_at: '2026-12-12T06:54:00Z',
+      }),
+      null,
+      null,
+      '2026-12-12T06:54:00Z',
+    ]);
+    const concApp = createMockApp();
+    registerReviewRoutes(concApp.app, passthroughAsUser, TEST_ENV, {
+      runSql: (stmt) => {
+        if (stmt.includes('is_account_group_member')) return Promise.resolve([['alice@example.invalid', 'true']]);
+        if (stmt.includes('faithfulness_review')) return Promise.resolve(manyRows);
+        return Promise.resolve([]);
+      },
+      spReadMetaFile: async (apiPath) => {
+        requestedPaths.push(apiPath);
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 5));
+        inFlight -= 1;
+        const m = /\/([^/]+)\.json$/.exec(apiPath);
+        const key = m ? m[1] : '';
+        return { kind: 'ok', text: validSidecar(key) };
+      },
+      logWarn: () => {},
+    });
+    const concSummary = await concApp.invoke<ReviewSummaryResponse>('GET', '/api/cc/review/summary');
+    expect(concSummary.status).toBe(200);
+    expect(concSummary.body.pendingForViewer).toBe(19);
+    expect(requestedPaths).toHaveLength(19);
+    expect(requestedPaths.some((p) => p.includes('traversal'))).toBe(false);
+    expect(peakInFlight).toBeLessThanOrEqual(8);
+    expect(peakInFlight).toBeGreaterThan(1);
   });
 });

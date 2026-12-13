@@ -14,10 +14,109 @@ import re
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+import unicodedata
 
 if TYPE_CHECKING:
     from harbor.models.trial.result import TimingInfo
+
+TRIAL_ATTRIBUTION_HEADER = "Databricks-Ai-Gateway-Request-Tags"
+DEFAULT_CLAUDE_CUSTOM_HEADERS = "x-databricks-use-coding-agent-mode: true"
+
+
+def _validate_tag_value(value: str, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    cleaned = value.strip()
+    for ch in cleaned:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch) in ("Cf", "Cc", "Co"):
+            raise ValueError(f"{label} contains forbidden control or format character")
+    return cleaned
+
+
+def build_trial_attribution_tags(trial_name: str, *, run_id: str, arm: str | None = None) -> dict[str, str]:
+    """Unambiguous per-trial AI Gateway request_tags mapping (cap.run_id + cap.trial_id + optional cap.arm)."""
+    tags = {
+        "cap.run_id": _validate_tag_value(run_id, "run_id"),
+        "cap.trial_id": _validate_tag_value(trial_name, "trial_name"),
+    }
+    if arm is not None and arm.strip():
+        tags["cap.arm"] = _validate_tag_value(arm, "arm")
+    return dict(sorted(tags.items()))
+
+
+def build_trial_attribution_header(
+    base_headers: str | None,
+    *,
+    trial_name: str,
+    run_id: str,
+    arm: str | None = None,
+) -> str:
+    """Preserve existing ANTHROPIC_CUSTOM_HEADERS lines and append Databricks-Ai-Gateway-Request-Tags."""
+    tags = build_trial_attribution_tags(trial_name, run_id=run_id, arm=arm)
+    tags_json = json.dumps(tags, separators=(",", ":"), sort_keys=True)
+    kept: list[str] = []
+    prefix = f"{TRIAL_ATTRIBUTION_HEADER.lower()}:"
+    for raw_line in (base_headers or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.lower().startswith(prefix):
+            continue
+        kept.append(line)
+    if not kept:
+        kept.append(DEFAULT_CLAUDE_CUSTOM_HEADERS)
+    kept.append(f"{TRIAL_ATTRIBUTION_HEADER}: {tags_json}")
+    return "\n".join(kept)
+
+
+def join_gateway_usage_rows(
+    trials: list[dict[str, Any]],
+    gateway_rows: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Match gateway usage rows to trials: unambiguous (cap.run_id, cap.trial_id) tag first, else client_session_id fallback.
+
+    Mirrors infra/terraform/workspace/eval_results/harbor_trial_usage.sql.tftpl:
+      - Tagged rows carrying both cap.run_id and cap.trial_id match ONLY the trial with that exact (run_id, trial_name)
+        and NEVER fall back to client_session_id (preventing cross-run attribution on colliding trial_name or shared sessions).
+      - Legacy untagged trials (zero tag-matched rows) fall back to client_session_id in trial['session_ids'].
+    """
+    matched: dict[str, list[dict[str, Any]]] = {str(t["trial_id"]): [] for t in trials}
+    by_key: dict[tuple[str, str], str] = {}
+    for t in trials:
+        tid = str(t["trial_id"])
+        rid = t.get("run_id")
+        tname = t.get("trial_name")
+        if isinstance(rid, str) and rid and isinstance(tname, str) and tname:
+            by_key[(rid, tname)] = tid
+
+    tagged_trial_ids: set[str] = set()
+    untagged_rows: list[dict[str, Any]] = []
+    for row in gateway_rows:
+        tags = row.get("request_tags") if isinstance(row.get("request_tags"), dict) else {}
+        cap_run = tags.get("cap.run_id")
+        cap_trial = tags.get("cap.trial_id")
+        if isinstance(cap_run, str) and cap_run and isinstance(cap_trial, str) and cap_trial:
+            tid = by_key.get((cap_run, cap_trial))
+            if tid is not None:
+                matched[tid].append(row)
+                tagged_trial_ids.add(tid)
+            continue
+        untagged_rows.append(row)
+
+    by_session: dict[str, list[str]] = {}
+    for t in trials:
+        tid = str(t["trial_id"])
+        if tid in tagged_trial_ids:
+            continue
+        for sid in t.get("session_ids") or []:
+            if isinstance(sid, str) and sid:
+                by_session.setdefault(sid, []).append(tid)
+
+    for row in untagged_rows:
+        csid = row.get("client_session_id")
+        if isinstance(csid, str) and csid in by_session:
+            for tid in by_session[csid]:
+                matched[tid].append(row)
+    return matched
 
 # What each harness returns for a call to a tool it doesn't have: Claude Code 2.1.312 "<tool_use_error>Error: No such tool available: <name>"
 # (its CLI bundle), Codex 0.166.0 "unsupported call: <name>" or "unsupported custom tool call: <name>" (openai/codex rust-v0.166.0, commit
@@ -87,18 +186,93 @@ def digest(roots: list[Path]) -> str | None:
     return h.hexdigest() if found else None
 
 
+def _claude_subagent_jsonl_files(trial_dir: Path) -> list[Path]:
+    """Return sorted Claude Code subagent transcript files (`agent/sessions/projects/**/subagents/*.jsonl`)."""
+    projects_root = trial_dir / "agent" / "sessions" / "projects"
+    if not projects_root.is_dir():
+        return []
+    return sorted(p for p in projects_root.rglob("subagents/*.jsonl") if p.is_file())
+
+
+def claude_transcript_tokens(trial_dir: Path) -> dict[str, int] | None:
+    """Sum token usage across Claude Code lead (`projects/*/*.jsonl`) and subagent (`subagents/*.jsonl`) transcripts.
+
+    Deduplicates streaming assistant chunks by `(file, message.id or requestId)` taking the last event per unique
+    message so neither lead nor subagent tokens are double-counted. Returns None when no assistant usage events exist.
+    """
+    lead_files = sorted(p for p in trial_dir.glob("agent/sessions/projects/*/*.jsonl") if p.is_file())
+    sub_files = _claude_subagent_jsonl_files(trial_dir)
+    all_files = lead_files + [p for p in sub_files if p not in lead_files]
+    if not all_files:
+        return None
+
+    dedup: dict[tuple[str, str], tuple[int, int, int]] = {}
+    for path in all_files:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for idx, line in enumerate(lines):
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            msg = ev.get("message")
+            if not isinstance(msg, dict):
+                continue
+            usage = msg.get("usage")
+            if not isinstance(usage, dict):
+                continue
+            uncached = usage.get("input_tokens")
+            cache_read = usage.get("cache_read_input_tokens")
+            cache_create = usage.get("cache_creation_input_tokens")
+            out_tok = usage.get("output_tokens")
+            if not any(isinstance(v, int) and not isinstance(v, bool) for v in (uncached, cache_read, cache_create, out_tok)):
+                continue
+            u_in = uncached if isinstance(uncached, int) and not isinstance(uncached, bool) else 0
+            u_cr = cache_read if isinstance(cache_read, int) and not isinstance(cache_read, bool) else 0
+            u_cw = cache_create if isinstance(cache_create, int) and not isinstance(cache_create, bool) else 0
+            u_out = out_tok if isinstance(out_tok, int) and not isinstance(out_tok, bool) else 0
+            msg_key = str(msg.get("id") or ev.get("requestId") or f"line-{idx}")
+            dedup[(str(path), msg_key)] = (u_in + u_cr + u_cw, u_cr, u_out)
+
+    if not dedup:
+        return None
+    return {
+        "input_tokens": sum(v[0] for v in dedup.values()),
+        "cache_tokens": sum(v[1] for v in dedup.values()),
+        "output_tokens": sum(v[2] for v in dedup.values()),
+    }
+
+
 def session_ids(trial_dir: Path) -> list[str]:
-    # Claude Code keeps <session id>.jsonl per project, Codex rollout-<time>-<session id>.jsonl; both IDs are the usage rows' client_session_id.
-    claude = [f.stem for f in trial_dir.glob("agent/sessions/projects/*/*.jsonl")]
+    # Claude Code keeps <session id>.jsonl per project plus optional subagents/*.jsonl transcripts;
+    # Codex keeps rollout-<time>-<session id>.jsonl; all IDs are the usage rows' client_session_id.
+    claude_set = {f.stem for f in trial_dir.glob("agent/sessions/projects/*/*.jsonl")}
+    for sub in _claude_subagent_jsonl_files(trial_dir):
+        try:
+            for line in sub.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.startswith("{") or "sessionId" not in line:
+                    continue
+                ev = json.loads(line)
+                sid = ev.get("sessionId") if isinstance(ev, dict) else None
+                if isinstance(sid, str) and sid.strip():
+                    claude_set.add(sid.strip())
+        except (OSError, ValueError):
+            continue
+    claude = sorted(claude_set)
     codex = [f.stem[-36:] for f in trial_dir.glob("agent/sessions/*/*/*/rollout-*.jsonl")]
-    # terminus-2 keeps its session ID in its trajectory and sends it on every model call in the header the gateway records
-    # (cap-harbor-terminus's session_id_headers).
-    terminus = []
+    # terminus-2 and command (BYO) agents keep their session ID in trajectory.json and send it in the gateway header.
+    trajectory_sessions = []
     if not claude and not codex and (path := trial_dir / "agent" / "trajectory.json").is_file():
         trajectory = json.loads(path.read_text())
-        if (trajectory.get("agent") or {}).get("name") == "terminus-2" and trajectory.get("session_id"):
-            terminus = [trajectory["session_id"]]
-    return sorted(claude + codex + terminus)
+        if (trajectory.get("agent") or {}).get("name") in ("terminus-2", "command") and trajectory.get("session_id"):
+            trajectory_sessions = [trajectory["session_id"]]
+    return sorted(set(claude + codex + trajectory_sessions))
 
 
 def run_skills(run_dir: Path) -> list[str]:
@@ -368,10 +542,29 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
     suite_digest = hashlib.sha256("\n".join(checksums).encode()).hexdigest() if checksums else None
     recorded_at = datetime.now(timezone.utc)
     skills = run_skills(run_dir)
-    base_labels = {**harbor_build(run_dir), **(labels or {})}
+    from cap_harbor.fallback_guard import read_early_stop_marker
+
+    early_stop = read_early_stop_marker(run_dir)
+    early_stop_labels = (
+        {
+            "early_stop_reason": early_stop["reason"],
+            **({"early_stop_message": str(early_stop["message"])} if early_stop.get("message") else {}),
+        }
+        if early_stop
+        else {}
+    )
+    base_labels = {**harbor_build(run_dir), **early_stop_labels, **(labels or {})}
     rows = []
     for trial_dir, r in found:
         usage = r.agent_result
+        in_tok = usage.n_input_tokens if usage else None
+        cache_tok = usage.n_cache_tokens if usage else None
+        out_tok = usage.n_output_tokens if usage else None
+        if _claude_subagent_jsonl_files(trial_dir) or (in_tok is None and out_tok is None and cache_tok is None):
+            if summed := claude_transcript_tokens(trial_dir):
+                in_tok = summed["input_tokens"] if in_tok is None else max(in_tok, summed["input_tokens"])
+                cache_tok = summed["cache_tokens"] if cache_tok is None else max(cache_tok, summed["cache_tokens"])
+                out_tok = summed["output_tokens"] if out_tok is None else max(out_tok, summed["output_tokens"])
         # The trial's exception, or a step's (Harbor's order); its policy is the one Harbor applied, a suite's override included.
         exc = next(iter(r.recorded_exceptions()), None)
         rewards = {k: float(v) for k, v in ((r.verifier_result.rewards if r.verifier_result else None) or {}).items()}
@@ -400,9 +593,9 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "retryable": exc.policy.should_retry if exc else None,
             # Harbor's own: a reward was written and every exception's policy keeps it valid.
             "reward_valid": r.reward_valid,
-            "input_tokens": usage.n_input_tokens if usage else None,
-            "cache_tokens": usage.n_cache_tokens if usage else None,
-            "output_tokens": usage.n_output_tokens if usage else None,
+            "input_tokens": in_tok,
+            "cache_tokens": cache_tok,
+            "output_tokens": out_tok,
             "started_at": r.started_at,
             "finished_at": r.finished_at,
             "environment_setup_sec": _seconds(r.environment_setup),

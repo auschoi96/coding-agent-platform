@@ -1,0 +1,1433 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyTitle,
+  Label,
+  Skeleton,
+} from '@databricks/appkit-ui/react';
+import { Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
+import {
+  StudyApiError,
+  createStudy,
+  getStudy,
+  isStudyStatusSealed,
+  listStudies,
+  lockStudyCard,
+  saveStudyRevision,
+  sealStudyLock,
+  stageByoStudyConfig,
+  validateStep1Client,
+  validateStep2Client,
+  validateStep6EnvironmentClient,
+  validateStep7ArmsPlanClient,
+  type StudyServerError,
+} from '@/lib/studies';
+import {
+  STUDY_BYO_PIN_STRATEGIES,
+  STUDY_BYO_RUNTIME_KINDS,
+  STUDY_SUBJECT_KINDS,
+  buildCanonicalByoStudyArmsPlan,
+  type StudyArmsPlan,
+  type StudyByoConfigStageResult,
+  type StudyByoPinStrategy,
+  type StudyByoRuntimeIntake,
+  type StudyByoRuntimeKind,
+  type StudyByoRuntimePin,
+  type StudyClaimsMatrix,
+  type StudyEnvironmentSpec,
+  type StudyMetricTemplateSpec,
+  type StudyPurposeBrief,
+  type StudySpecRevision,
+  type StudySubjectInput,
+  type StudySubjectKind,
+  type StudyValueCard,
+} from '../../../../shared/study-types';
+import { ClaimsMatrixView } from './ClaimsMatrixView';
+import { MetricCatalogBuilder } from './MetricCatalogBuilder';
+import { StudyReadoutView, type StudyReadoutLoadState } from './StudyReadoutView';
+import { StudyStepRail } from './StudyStepRail';
+import { TrustCheckPanel, type TrustCheckLoadState } from './TrustCheckPanel';
+import { ValueCardEditor } from './ValueCardEditor';
+
+export type StudyStudioInitialState =
+  | { kind: 'loading' }
+  | { kind: 'error'; error: string; nextAction?: string }
+  | {
+      kind: 'ready';
+      studies: StudySpecRevision[];
+      canEdit: boolean;
+      activeStudyId: string | null;
+      activeStep?: number;
+      serverError?: StudyServerError | null;
+    };
+
+export interface StudyStudioProps {
+  initialState?: StudyStudioInitialState;
+  readoutLoadState?: StudyReadoutLoadState;
+}
+
+const DEFAULT_VALUE_CARD: StudyValueCard = {
+  claims: [
+    {
+      claim_id: 'C1',
+      claim_text: '',
+      estimand: 'fixed_suite',
+      pre_registered_claim: 'better',
+      ground_truth_source: 'independent_test_suite',
+      ground_truth_ref: '',
+      falsifier_rule: '',
+      sequence_order: 1,
+    },
+  ],
+  non_productivity_caveat: 'Measures deterministic task pass rate and settled token cost only.',
+  planned_attempts: 5,
+};
+
+const DEFAULT_PURPOSE_BRIEF: StudyPurposeBrief = {
+  summary: '',
+  citations: [{ source: 'benchmark_examples', ref: '' }],
+  pillars: [{ id: 'P1', title: '', description: '' }],
+  out_of_scope: [],
+};
+
+const DEFAULT_MATRIX: StudyClaimsMatrix = {
+  suite_name: '',
+  rows: [],
+};
+
+const DEFAULT_ARMS_PLAN: StudyArmsPlan = {
+  job_key: 'cap_harbor_regression',
+  attempts: 5,
+  n_concurrent: 2,
+  arms: [{ name: 'current' }, { name: 'candidate' }],
+};
+
+const DEFAULT_ENVIRONMENT: StudyEnvironmentSpec = {
+  mode: 'default_ubuntu',
+  allowed_cli_executables: [],
+};
+
+const DEFAULT_BYO_INTAKE: StudyByoRuntimeIntake = {
+  runtime_kind: 'python_sdk',
+  sdk_package: '',
+  sdk_wheel_sha256: '',
+  agent_dir_ref: '',
+  driver_argv_json: '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]',
+  env_allowlist: [],
+};
+
+function toServerError(e: unknown): StudyServerError {
+  if (e instanceof StudyApiError) {
+    return { error: e.message, nextAction: e.nextAction };
+  }
+  return {
+    error: e instanceof Error ? e.message : String(e),
+    nextAction: 'Verify Phase 0 Study Studio tables are deployed and retry.',
+  };
+}
+
+export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps) {
+  const [loadKind, setLoadKind] = useState<'loading' | 'error' | 'ready'>(initialState?.kind ?? 'loading');
+  const [loadError, setLoadError] = useState<StudyServerError | null>(
+    initialState?.kind === 'error' ? { error: initialState.error, nextAction: initialState.nextAction } : null
+  );
+  const [studies, setStudies] = useState<StudySpecRevision[]>(
+    initialState?.kind === 'ready' ? initialState.studies : []
+  );
+  const [canEdit, setCanEdit] = useState<boolean>(initialState?.kind === 'ready' ? initialState.canEdit : false);
+  const [activeStudyId, setActiveStudyId] = useState<string | null>(
+    initialState?.kind === 'ready' ? initialState.activeStudyId : null
+  );
+  const [activeStep, setActiveStep] = useState<number>(
+    initialState?.kind === 'ready' ? (initialState.activeStep ?? 1) : 1
+  );
+  const [serverError, setServerError] = useState<StudyServerError | null>(
+    initialState?.kind === 'ready' ? (initialState.serverError ?? null) : null
+  );
+  const [busy, setBusy] = useState(false);
+  const [trustLoadState, setTrustLoadState] = useState<TrustCheckLoadState>({ kind: 'ready', calibrations: [] });
+
+  // Create-study draft form state
+  const [newStudyId, setNewStudyId] = useState('');
+  const [newSubjectKind, setNewSubjectKind] = useState<StudySubjectKind>('skill');
+  const [newSubjectRef, setNewSubjectRef] = useState('');
+  const [newExampleIds, setNewExampleIds] = useState('');
+
+  const activeStudy = studies.find((s) => s.study_id === activeStudyId) ?? studies[0] ?? null;
+
+  // Editable draft buffers synchronized to active study
+  const [draftSubject, setDraftSubject] = useState<StudySubjectInput>(
+    activeStudy?.subject ?? { example_ids: [], subject_kind: 'skill', subject_ref: '' }
+  );
+  const [draftBrief, setDraftBrief] = useState<StudyPurposeBrief>(activeStudy?.purpose_brief ?? DEFAULT_PURPOSE_BRIEF);
+  const [draftCard, setDraftCard] = useState<StudyValueCard>(activeStudy?.value_card ?? DEFAULT_VALUE_CARD);
+  const [draftMetrics, setDraftMetrics] = useState<StudyMetricTemplateSpec[]>(activeStudy?.metrics ?? []);
+  const [draftMatrix, setDraftMatrix] = useState<StudyClaimsMatrix>(activeStudy?.claims_matrix ?? DEFAULT_MATRIX);
+  const [draftEnvironment, setDraftEnvironment] = useState<StudyEnvironmentSpec>(
+    activeStudy?.environment ?? DEFAULT_ENVIRONMENT
+  );
+  const [draftArmsPlan, setDraftArmsPlan] = useState<StudyArmsPlan>(activeStudy?.arms_plan ?? DEFAULT_ARMS_PLAN);
+  const [stageBundleSlug, setStageBundleSlug] = useState('factory-v1');
+  const [stageDriverContent, setStageDriverContent] = useState('');
+  const [stagedReceipt, setStagedReceipt] = useState<StudyByoConfigStageResult | null>(null);
+
+  const syncDraftsFromStudy = useCallback((study: StudySpecRevision | null) => {
+    if (!study) return;
+    setDraftSubject(study.subject);
+    setDraftBrief(study.purpose_brief ?? DEFAULT_PURPOSE_BRIEF);
+    setDraftCard(study.value_card ?? DEFAULT_VALUE_CARD);
+    setDraftMetrics(study.metrics ?? []);
+    setDraftMatrix(study.claims_matrix ?? DEFAULT_MATRIX);
+    setDraftEnvironment(study.environment ?? DEFAULT_ENVIRONMENT);
+    setDraftArmsPlan(study.arms_plan ?? DEFAULT_ARMS_PLAN);
+    setStagedReceipt(null);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    setLoadKind('loading');
+    setLoadError(null);
+    try {
+      const resp = await listStudies();
+      setStudies(resp.studies);
+      setCanEdit(resp.canEdit);
+      setLoadKind('ready');
+      if (resp.studies.length > 0) {
+        const chosen = resp.studies.find((s) => s.study_id === activeStudyId) ?? resp.studies[0];
+        setActiveStudyId(chosen.study_id);
+        setActiveStep(chosen.current_step === 9 ? 8 : Math.min(10, Math.max(1, chosen.current_step)));
+        syncDraftsFromStudy(chosen);
+      } else {
+        setActiveStudyId(null);
+      }
+    } catch (e) {
+      setLoadError(toServerError(e));
+      setLoadKind('error');
+    }
+  }, [activeStudyId, syncDraftsFromStudy]);
+
+  useEffect(() => {
+    if (initialState) return;
+    void refresh();
+  }, [initialState, refresh]);
+
+  const refreshCalibrations = useCallback(async (studyId: string) => {
+    setTrustLoadState({ kind: 'loading' });
+    try {
+      const detail = await getStudy(studyId);
+      setTrustLoadState({ kind: 'ready', calibrations: detail.calibrations });
+    } catch (e) {
+      const err = toServerError(e);
+      setTrustLoadState({ kind: 'error', error: err.error, nextAction: err.nextAction });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (initialState || activeStep !== 8 || !activeStudy) return;
+    void refreshCalibrations(activeStudy.study_id);
+  }, [initialState, activeStep, activeStudy, refreshCalibrations]);
+
+  const replaceStudyInList = (updated: StudySpecRevision) => {
+    setStudies((prev) => {
+      const exists = prev.some((s) => s.study_id === updated.study_id);
+      return exists ? prev.map((s) => (s.study_id === updated.study_id ? updated : s)) : [updated, ...prev];
+    });
+    setActiveStudyId(updated.study_id);
+    syncDraftsFromStudy(updated);
+  };
+
+  const handleCreateStudy = async () => {
+    const subject: StudySubjectInput = {
+      example_ids: newExampleIds
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      subject_kind: newSubjectKind,
+      subject_ref: newSubjectRef.trim() || null,
+      redaction_checked: true,
+    };
+    setBusy(true);
+    setServerError(null);
+    try {
+      const res = await createStudy({ study_id: newStudyId.trim(), subject });
+      replaceStudyInList(res.study);
+      setActiveStep(2);
+      setNewStudyId('');
+      setNewSubjectRef('');
+      setNewExampleIds('');
+    } catch (e) {
+      setServerError(toServerError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveStep = async (patch: Parameters<typeof saveStudyRevision>[1], nextStep?: number) => {
+    if (!activeStudy) return;
+    setBusy(true);
+    setServerError(null);
+    try {
+      const res = await saveStudyRevision(activeStudy.study_id, patch);
+      replaceStudyInList(res.study);
+      if (nextStep) setActiveStep(nextStep);
+    } catch (e) {
+      setServerError(toServerError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLockCard = async () => {
+    if (!activeStudy) return;
+    setBusy(true);
+    setServerError(null);
+    try {
+      const res = await lockStudyCard(activeStudy.study_id, draftCard);
+      replaceStudyInList(res.study);
+      setActiveStep(4);
+    } catch (e) {
+      setServerError(toServerError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSealStudy = async () => {
+    if (!activeStudy) return;
+    setBusy(true);
+    setServerError(null);
+    try {
+      const res = await sealStudyLock(activeStudy.study_id, {
+        metrics: draftMetrics,
+        claims_matrix: draftMatrix,
+        environment: draftEnvironment,
+        arms_plan: draftArmsPlan,
+      });
+      replaceStudyInList(res.study);
+    } catch (e) {
+      setServerError(toServerError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStageByoConfig = async () => {
+    if (!activeStudy) return;
+    const files: Array<{ relPath: string; content: string }> = [];
+    if (stageDriverContent.trim()) {
+      files.push({ relPath: 'config/driver.py', content: stageDriverContent });
+    }
+    const lockContent = draftEnvironment.byo_runtime_pin?.setup_requirements_lock?.trim();
+    if (lockContent) {
+      files.push({ relPath: 'requirements.lock', content: lockContent });
+    }
+    if (files.length === 0) return;
+    setBusy(true);
+    setServerError(null);
+    try {
+      const res = await stageByoStudyConfig(activeStudy.study_id, {
+        bundle_slug: stageBundleSlug.trim() || 'factory-v1',
+        files,
+      });
+      setStagedReceipt(res.staged);
+      const prevPin: StudyByoRuntimePin = draftEnvironment.byo_runtime_pin ?? {
+        strategy: 'hash_pinned_requirements',
+      };
+      setDraftEnvironment({
+        ...draftEnvironment,
+        byo_runtime_pin: {
+          ...prevPin,
+          ...(res.staged.command_config_dir ? { config_dir: res.staged.command_config_dir } : {}),
+          ...(res.staged.command_setup_requirements
+            ? { setup_requirements_path: res.staged.command_setup_requirements }
+            : {}),
+          ...(res.staged.claude_dropins_dir ? { claude_dropins_dir: res.staged.claude_dropins_dir } : {}),
+          ...(res.staged.subagents_dir ? { subagents_dir: res.staged.subagents_dir } : {}),
+          ...(res.staged.instructions_file ? { instructions_file: res.staged.instructions_file } : {}),
+        },
+      });
+    } catch (e) {
+      setServerError(toServerError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleProposeCanonicalByoArms = () => {
+    const byoIntake = draftSubject.byo_runtime;
+    const pin = draftEnvironment.byo_runtime_pin;
+    const subagentsDir =
+      pin?.subagents_dir?.trim() ||
+      byoIntake?.subagents_dir?.trim() ||
+      '/Volumes/catalog/cap_evals/study_config/subagents/generic-factory';
+    const driverArgv =
+      byoIntake?.driver_argv_json?.trim() ||
+      '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]';
+    const nextPlan = buildCanonicalByoStudyArmsPlan({
+      attempts: draftArmsPlan.attempts || 5,
+      n_concurrent: draftArmsPlan.n_concurrent ?? 2,
+      current_model: draftArmsPlan.current_model ?? null,
+      instructions_file: pin?.instructions_file ?? byoIntake?.instructions_file,
+      subagents_dir: subagentsDir,
+      command_argv_json: driverArgv,
+      command_config_dir: pin?.config_dir,
+      command_setup_requirements: pin?.setup_requirements_path,
+      command_pip_find_links: pin?.pip_find_links_dir,
+      claude_dropins_dir: pin?.claude_dropins_dir ?? byoIntake?.claude_dropins_dir,
+      command_env_allowlist: byoIntake?.env_allowlist,
+    });
+    setDraftArmsPlan(nextPlan);
+  };
+
+  if (loadKind === 'loading') {
+    return (
+      <div className="space-y-4 p-4" data-testid="study-studio-loading">
+        <div className="space-y-1">
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">Value Study Studio</h1>
+          <p className="text-sm text-muted-foreground">Loading pre-registered studies strictly OBO…</p>
+        </div>
+        <Skeleton className="h-16 w-full rounded-lg" />
+        <Skeleton className="h-48 w-full rounded-lg" />
+      </div>
+    );
+  }
+
+  if (loadKind === 'error' && loadError) {
+    return (
+      <div className="space-y-4 p-4" data-testid="study-studio-error">
+        <h1 className="text-xl font-semibold tracking-tight text-foreground">Value Study Studio</h1>
+        <Alert variant="destructive">
+          <AlertTitle>Could not load Value Study Studio</AlertTitle>
+          <AlertDescription className="space-y-2 text-xs">
+            <div>{loadError.error}</div>
+            {loadError.nextAction && <div className="text-muted-foreground">{loadError.nextAction}</div>}
+          </AlertDescription>
+        </Alert>
+        <Button type="button" variant="outline" size="sm" onClick={() => void refresh()}>
+          <RefreshCw className="mr-1.5 size-3.5" aria-hidden="true" />
+          Retry
+        </Button>
+      </div>
+    );
+  }
+
+  const createValidation = validateStep1Client(newStudyId, {
+    example_ids: newExampleIds
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    subject_kind: newSubjectKind,
+    subject_ref: newSubjectRef.trim() || null,
+  });
+
+  if (!activeStudy) {
+    return (
+      <div className="space-y-4 p-4" data-testid="study-studio-empty">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight text-foreground">Value Study Studio</h1>
+            <p className="text-sm text-muted-foreground">
+              Design pre-registered value studies with two-stage digests and deterministic G1–G6 guardrails.
+            </p>
+          </div>
+          {!canEdit && <Badge variant="outline">Read-only (eval reader)</Badge>}
+        </div>
+
+        <Empty>
+          <EmptyHeader>
+            <EmptyTitle>Create your first study</EmptyTitle>
+            <EmptyDescription>
+              Start a draft study by binding uploaded benchmark sessions or a governed skill/artifact reference.
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+
+        {canEdit && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-base">Step 1 — New Study Intake</CardTitle>
+              <CardDescription>
+                Appends revision 1 (draft) to <span className="font-mono">cap_evals.study_specs_v1</span> strictly OBO.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="grid gap-3 md:grid-cols-3">
+                <div className="space-y-1">
+                  <Label htmlFor="new-study-id">Study ID</Label>
+                  <input
+                    id="new-study-id"
+                    type="text"
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-sm"
+                    value={newStudyId}
+                    onChange={(e) => setNewStudyId(e.target.value)}
+                    placeholder="e.g., sql-migration-study"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="new-subject-kind">Subject kind</Label>
+                  <select
+                    id="new-subject-kind"
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    value={newSubjectKind}
+                    onChange={(e) => setNewSubjectKind(e.target.value as StudySubjectKind)}
+                  >
+                    {STUDY_SUBJECT_KINDS.map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="new-subject-ref">Subject reference</Label>
+                  <input
+                    id="new-subject-ref"
+                    type="text"
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    value={newSubjectRef}
+                    onChange={(e) => setNewSubjectRef(e.target.value)}
+                    placeholder="e.g., skills/sql-migration/v1"
+                  />
+                </div>
+                <div className="space-y-1 md:col-span-3">
+                  <Label htmlFor="new-example-ids">Uploaded session example IDs (comma-separated)</Label>
+                  <input
+                    id="new-example-ids"
+                    type="text"
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-sm"
+                    value={newExampleIds}
+                    onChange={(e) => setNewExampleIds(e.target.value)}
+                    placeholder="ex-001, ex-002"
+                  />
+                </div>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                data-testid="create-study-btn"
+                disabled={busy || !createValidation.ok}
+                onClick={() => void handleCreateStudy()}
+              >
+                <Plus className="mr-1.5 size-3.5" aria-hidden="true" />
+                Create Study Draft
+              </Button>
+            </CardContent>
+          </Card>
+        )}
+      </div>
+    );
+  }
+
+  const isStudyLocked = isStudyStatusSealed(activeStudy.status);
+  const step1Validation = validateStep1Client(activeStudy.study_id, draftSubject);
+  const step2Validation = validateStep2Client(draftBrief);
+  const step6Validation = validateStep6EnvironmentClient(draftEnvironment);
+  const step7Validation = validateStep7ArmsPlanClient(
+    activeStudy,
+    draftArmsPlan,
+    draftMetrics,
+    draftMatrix,
+    draftEnvironment
+  );
+  const isByoStudy = draftSubject.subject_kind === 'byo_agent_runtime' || Boolean(draftSubject.byo_runtime);
+
+  return (
+    <div className="space-y-4 p-4" data-testid="study-studio">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">Value Study Studio</h1>
+          <p className="text-sm text-muted-foreground">
+            Append-only study pre-registration (<span className="font-mono">{activeStudy.study_id}</span>) with
+            server-enforced G1–G6 guardrails.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {!canEdit && <Badge variant="outline">Read-only (eval reader)</Badge>}
+          {studies.length > 1 && (
+            <select
+              aria-label="Select study"
+              className="rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+              value={activeStudy.study_id}
+              onChange={(e) => {
+                const next = studies.find((s) => s.study_id === e.target.value) ?? null;
+                if (next) {
+                  setActiveStudyId(next.study_id);
+                  syncDraftsFromStudy(next);
+                }
+              }}
+            >
+              {studies.map((s) => (
+                <option key={s.study_id} value={s.study_id}>
+                  {s.study_id} (rev {s.revision_num}, {s.status})
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+      </div>
+
+      {serverError && (
+        <Alert variant="destructive" data-testid="study-server-error">
+          <AlertTitle>Server guardrail refusal</AlertTitle>
+          <AlertDescription className="space-y-1 text-xs">
+            <div>{serverError.error}</div>
+            {serverError.nextAction && <div className="text-muted-foreground">{serverError.nextAction}</div>}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      <StudyStepRail study={activeStudy} activeStep={activeStep} onSelectStep={setActiveStep} />
+
+      {activeStep === 1 && (
+        <Card data-testid="study-step-1">
+          <CardHeader>
+            <CardTitle className="text-base">Step 1 — Subject &amp; Intake</CardTitle>
+            <CardDescription>Bind the governed artifact or uploaded benchmark sessions under test.</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {!step1Validation.ok && (
+              <Alert variant="destructive" data-testid="step1-refusals">
+                <AlertTitle>Step 1 validation errors</AlertTitle>
+                <AlertDescription>
+                  <ul className="list-disc pl-4 text-xs">
+                    {step1Validation.errors.map((err) => (
+                      <li key={err}>{err}</li>
+                    ))}
+                  </ul>
+                </AlertDescription>
+              </Alert>
+            )}
+            <div className="grid gap-3 md:grid-cols-3">
+              <div className="space-y-1">
+                <Label htmlFor="step1-subject-kind">Subject kind</Label>
+                <select
+                  id="step1-subject-kind"
+                  disabled={!canEdit || isStudyLocked || busy}
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  value={draftSubject.subject_kind ?? 'skill'}
+                  onChange={(e) => {
+                    const nextKind = e.target.value as StudySubjectKind;
+                    setDraftSubject({
+                      ...draftSubject,
+                      subject_kind: nextKind,
+                      ...(nextKind === 'byo_agent_runtime' && !draftSubject.byo_runtime
+                        ? { byo_runtime: { ...DEFAULT_BYO_INTAKE } }
+                        : {}),
+                    });
+                  }}
+                >
+                  {STUDY_SUBJECT_KINDS.map((k) => (
+                    <option key={k} value={k}>
+                      {k}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="step1-ref">Subject reference</Label>
+                <input
+                  id="step1-ref"
+                  type="text"
+                  disabled={!canEdit || isStudyLocked || busy}
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  value={draftSubject.subject_ref ?? ''}
+                  onChange={(e) => setDraftSubject({ ...draftSubject, subject_ref: e.target.value })}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="step1-examples">Example IDs (comma-separated)</Label>
+                <input
+                  id="step1-examples"
+                  type="text"
+                  disabled={!canEdit || isStudyLocked || busy}
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-sm"
+                  value={draftSubject.example_ids.join(', ')}
+                  onChange={(e) =>
+                    setDraftSubject({
+                      ...draftSubject,
+                      example_ids: e.target.value
+                        .split(',')
+                        .map((x) => x.trim())
+                        .filter(Boolean),
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            {isByoStudy && (
+              <div className="space-y-3 rounded-md border border-border bg-muted/20 p-3" data-testid="step1-byo-intake">
+                <div className="text-xs font-medium text-foreground">
+                  Bring Your Own Agent / Runtime — How does your agent run?
+                </div>
+                <div className="grid gap-3 md:grid-cols-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="step1-byo-runtime-kind">Runtime kind</Label>
+                    <select
+                      id="step1-byo-runtime-kind"
+                      disabled={!canEdit || isStudyLocked || busy}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                      value={draftSubject.byo_runtime?.runtime_kind ?? 'python_sdk'}
+                      onChange={(e) =>
+                        setDraftSubject({
+                          ...draftSubject,
+                          byo_runtime: {
+                            ...(draftSubject.byo_runtime ?? DEFAULT_BYO_INTAKE),
+                            runtime_kind: e.target.value as StudyByoRuntimeKind,
+                          },
+                        })
+                      }
+                    >
+                      {STUDY_BYO_RUNTIME_KINDS.map((rk) => (
+                        <option key={rk} value={rk}>
+                          {rk}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="step1-byo-sdk-pkg">Exact SDK pin (name==version)</Label>
+                    <input
+                      id="step1-byo-sdk-pkg"
+                      type="text"
+                      disabled={!canEdit || isStudyLocked || busy}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                      value={draftSubject.byo_runtime?.sdk_package ?? ''}
+                      onChange={(e) =>
+                        setDraftSubject({
+                          ...draftSubject,
+                          byo_runtime: {
+                            ...(draftSubject.byo_runtime ?? DEFAULT_BYO_INTAKE),
+                            sdk_package: e.target.value,
+                          },
+                        })
+                      }
+                      placeholder="custom-agent-sdk==1.2.3"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="step1-byo-sdk-sha">SDK wheel SHA-256 (64 hex)</Label>
+                    <input
+                      id="step1-byo-sdk-sha"
+                      type="text"
+                      disabled={!canEdit || isStudyLocked || busy}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                      value={draftSubject.byo_runtime?.sdk_wheel_sha256 ?? ''}
+                      onChange={(e) =>
+                        setDraftSubject({
+                          ...draftSubject,
+                          byo_runtime: {
+                            ...(draftSubject.byo_runtime ?? DEFAULT_BYO_INTAKE),
+                            sdk_wheel_sha256: e.target.value,
+                          },
+                        })
+                      }
+                      placeholder="64-hex sha256 digest"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="step1-byo-agent-dir">Agent directory reference (UC Volume / Workspace)</Label>
+                    <input
+                      id="step1-byo-agent-dir"
+                      type="text"
+                      disabled={!canEdit || isStudyLocked || busy}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                      value={draftSubject.byo_runtime?.agent_dir_ref ?? ''}
+                      onChange={(e) =>
+                        setDraftSubject({
+                          ...draftSubject,
+                          byo_runtime: {
+                            ...(draftSubject.byo_runtime ?? DEFAULT_BYO_INTAKE),
+                            agent_dir_ref: e.target.value,
+                          },
+                        })
+                      }
+                      placeholder="/Volumes/<cat>/cap_evals/study_config/byo/<study>-<bundle>/config"
+                    />
+                  </div>
+                  <div className="space-y-1 md:col-span-2">
+                    <Label htmlFor="step1-byo-driver-argv">
+                      Driver argv JSON (/opt/ or /usr/local/bin/ only; no shells)
+                    </Label>
+                    <input
+                      id="step1-byo-driver-argv"
+                      type="text"
+                      disabled={!canEdit || isStudyLocked || busy}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                      value={draftSubject.byo_runtime?.driver_argv_json ?? ''}
+                      onChange={(e) =>
+                        setDraftSubject({
+                          ...draftSubject,
+                          byo_runtime: {
+                            ...(draftSubject.byo_runtime ?? DEFAULT_BYO_INTAKE),
+                            driver_argv_json: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="space-y-1 md:col-span-3">
+                    <Label htmlFor="step1-byo-env">
+                      Non-secret env allowlist (one KEY=VALUE per line; secrets &amp; token names blocked)
+                    </Label>
+                    <textarea
+                      id="step1-byo-env"
+                      rows={2}
+                      disabled={!canEdit || isStudyLocked || busy}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                      value={(draftSubject.byo_runtime?.env_allowlist ?? []).join('\n')}
+                      onChange={(e) =>
+                        setDraftSubject({
+                          ...draftSubject,
+                          byo_runtime: {
+                            ...(draftSubject.byo_runtime ?? DEFAULT_BYO_INTAKE),
+                            env_allowlist: e.target.value
+                              .split(/\r?\n/)
+                              .map((line) => line.trim())
+                              .filter(Boolean),
+                          },
+                        })
+                      }
+                      placeholder="CAP_ARM_LABEL=factory-v1"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              data-testid="save-step1-btn"
+              disabled={!canEdit || isStudyLocked || busy || !step1Validation.ok}
+              onClick={() => void handleSaveStep({ current_step: 2, subject: draftSubject }, 2)}
+            >
+              Save Intake &amp; Continue
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {activeStep === 2 && (
+        <Card data-testid="study-step-2">
+          <CardHeader>
+            <CardTitle className="text-base">Step 2 — Grounded Purpose Brief</CardTitle>
+            <CardDescription>
+              Summarize scope, citations, evaluation pillars, and explicit out-of-scope boundaries.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {!step2Validation.ok && (
+              <Alert variant="destructive" data-testid="step2-refusals">
+                <AlertTitle>Step 2 validation errors</AlertTitle>
+                <AlertDescription>
+                  <ul className="list-disc pl-4 text-xs">
+                    {step2Validation.errors.map((err) => (
+                      <li key={err}>{err}</li>
+                    ))}
+                  </ul>
+                </AlertDescription>
+              </Alert>
+            )}
+            <div className="space-y-1">
+              <Label htmlFor="step2-summary">Summary</Label>
+              <textarea
+                id="step2-summary"
+                rows={3}
+                disabled={!canEdit || isStudyLocked || busy}
+                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                value={draftBrief.summary}
+                onChange={(e) => setDraftBrief({ ...draftBrief, summary: e.target.value })}
+              />
+            </div>
+            {(isByoStudy || draftBrief.byo_execution_brief) && (
+              <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3" data-testid="step2-byo-brief">
+                <div className="text-xs font-medium text-foreground">
+                  BYO Runtime Execution Contract (Gateway auth via SANDBOX_TOKEN_COMMAND · ATIF /logs/agent/events.jsonl
+                  · /logs/agent/usage.json)
+                </div>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label htmlFor="step2-byo-invocation">How the BYO agent runs</Label>
+                    <input
+                      id="step2-byo-invocation"
+                      type="text"
+                      disabled={!canEdit || isStudyLocked || busy}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"
+                      value={draftBrief.byo_execution_brief?.invocation_summary ?? ''}
+                      onChange={(e) =>
+                        setDraftBrief({
+                          ...draftBrief,
+                          byo_execution_brief: {
+                            invocation_summary: e.target.value,
+                            gateway_auth_mode: 'sandbox_token_command',
+                            trajectory_source: '/logs/agent/events.jsonl',
+                            usage_source: '/logs/agent/usage.json',
+                            governed_config_volume_root:
+                              draftBrief.byo_execution_brief?.governed_config_volume_root ??
+                              `/Volumes/catalog/cap_evals/study_config/byo/${activeStudy.study_id}`,
+                          },
+                        })
+                      }
+                      placeholder="Direct execve driver calling AI Gateway with SANDBOX_TOKEN_COMMAND"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="step2-byo-vol-root">Governed study_config volume root</Label>
+                    <input
+                      id="step2-byo-vol-root"
+                      type="text"
+                      disabled={!canEdit || isStudyLocked || busy}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                      value={draftBrief.byo_execution_brief?.governed_config_volume_root ?? ''}
+                      onChange={(e) =>
+                        setDraftBrief({
+                          ...draftBrief,
+                          byo_execution_brief: {
+                            invocation_summary: draftBrief.byo_execution_brief?.invocation_summary ?? '',
+                            gateway_auth_mode: 'sandbox_token_command',
+                            trajectory_source: '/logs/agent/events.jsonl',
+                            usage_source: '/logs/agent/usage.json',
+                            governed_config_volume_root: e.target.value,
+                          },
+                        })
+                      }
+                      placeholder="/Volumes/<catalog>/cap_evals/study_config/byo/<study_id>"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              data-testid="save-step2-btn"
+              disabled={!canEdit || isStudyLocked || busy || !step2Validation.ok}
+              onClick={() => void handleSaveStep({ current_step: 3, purpose_brief: draftBrief }, 3)}
+            >
+              Save Purpose Brief &amp; Continue
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {activeStep === 3 && (
+        <ValueCardEditor
+          valueCard={draftCard}
+          status={activeStudy.status}
+          valueCardDigest={activeStudy.value_card_digest}
+          cardLockedBy={activeStudy.card_locked_by}
+          cardLockedAt={activeStudy.card_locked_at}
+          canEdit={canEdit}
+          busy={busy}
+          onChange={setDraftCard}
+          onSaveDraft={() => void handleSaveStep({ current_step: 3, value_card: draftCard })}
+          onLockCard={() => void handleLockCard()}
+        />
+      )}
+
+      {activeStep === 4 && (
+        <MetricCatalogBuilder
+          metrics={draftMetrics}
+          allowedCliExecutables={activeStudy.environment?.allowed_cli_executables ?? []}
+          isStudyLocked={isStudyLocked}
+          canEdit={canEdit}
+          busy={busy}
+          onChange={setDraftMetrics}
+          onSave={() => void handleSaveStep({ current_step: 5, metrics: draftMetrics }, 5)}
+        />
+      )}
+
+      {activeStep === 5 && (
+        <ClaimsMatrixView
+          matrix={draftMatrix}
+          valueCard={activeStudy.value_card}
+          isStudyLocked={isStudyLocked}
+          canEdit={canEdit}
+          busy={busy}
+          onChange={setDraftMatrix}
+          onSave={() => void handleSaveStep({ current_step: 6, claims_matrix: draftMatrix }, 6)}
+        />
+      )}
+
+      {activeStep === 6 && (
+        <Card data-testid="study-step-6">
+          <CardHeader>
+            <CardTitle className="text-base">Step 6 — Environment &amp; BYO Runtime Pin</CardTitle>
+            <CardDescription>
+              Pin the runtime SDK (exact version + 64-hex SHA-256) via a governed{' '}
+              <span className="font-mono">images/&lt;slug&gt;.yaml</span> recipe or hash-pinned{' '}
+              <span className="font-mono">requirements.lock</span>, and stage agent config/driver files strictly OBO
+              onto <span className="font-mono">cap_evals.study_config</span> (never in git).
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {!step6Validation.ok && (
+              <Alert variant="destructive" data-testid="step6-refusals">
+                <AlertTitle>Step 6 environment / BYO pin blocked</AlertTitle>
+                <AlertDescription>
+                  <ul className="list-disc space-y-1 pl-4 text-xs">
+                    {step6Validation.errors.map((err) => (
+                      <li key={err}>{err}</li>
+                    ))}
+                  </ul>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            <div className="grid gap-3 md:grid-cols-3">
+              <div className="space-y-1">
+                <Label htmlFor="step6-env-mode">Sandbox image mode</Label>
+                <select
+                  id="step6-env-mode"
+                  disabled={!canEdit || isStudyLocked || busy}
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  value={draftEnvironment.mode}
+                  onChange={(e) =>
+                    setDraftEnvironment({
+                      ...draftEnvironment,
+                      mode: e.target.value as StudyEnvironmentSpec['mode'],
+                    })
+                  }
+                >
+                  <option value="default_ubuntu">default_ubuntu</option>
+                  <option value="custom_image">custom_image</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="step6-byo-strategy">BYO SDK pin strategy</Label>
+                <select
+                  id="step6-byo-strategy"
+                  disabled={!canEdit || isStudyLocked || busy}
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  value={draftEnvironment.byo_runtime_pin?.strategy ?? ''}
+                  onChange={(e) => {
+                    const val = e.target.value as StudyByoPinStrategy | '';
+                    if (!val) {
+                      const nextEnv = { ...draftEnvironment };
+                      delete nextEnv.byo_runtime_pin;
+                      setDraftEnvironment(nextEnv);
+                      return;
+                    }
+                    setDraftEnvironment({
+                      ...draftEnvironment,
+                      ...(val === 'custom_image' ? { mode: 'custom_image' } : {}),
+                      byo_runtime_pin: {
+                        ...(draftEnvironment.byo_runtime_pin ?? { strategy: val }),
+                        strategy: val,
+                      },
+                    });
+                  }}
+                >
+                  <option value="">None (built-in harness only)</option>
+                  {STUDY_BYO_PIN_STRATEGIES.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="step6-image-slug">Image slug (for custom_image)</Label>
+                <input
+                  id="step6-image-slug"
+                  type="text"
+                  disabled={!canEdit || isStudyLocked || busy}
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                  value={draftEnvironment.image_slug ?? ''}
+                  onChange={(e) => setDraftEnvironment({ ...draftEnvironment, image_slug: e.target.value })}
+                  placeholder="byo-runtime-v1"
+                />
+              </div>
+            </div>
+
+            {draftEnvironment.mode === 'custom_image' && (
+              <div className="grid gap-3 md:grid-cols-2">
+                <div className="space-y-1">
+                  <Label htmlFor="step6-base-image">Digest-pinned base image (@sha256:...)</Label>
+                  <input
+                    id="step6-base-image"
+                    type="text"
+                    disabled={!canEdit || isStudyLocked || busy}
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                    value={draftEnvironment.base_image ?? ''}
+                    onChange={(e) => setDraftEnvironment({ ...draftEnvironment, base_image: e.target.value })}
+                    placeholder="ubuntu:24.04@sha256:..."
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="step6-registry-uri">Artifact Registry URI (built by adopter CI, never Jobs)</Label>
+                  <input
+                    id="step6-registry-uri"
+                    type="text"
+                    disabled={!canEdit || isStudyLocked || busy}
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                    value={draftEnvironment.artifact_registry_uri ?? ''}
+                    onChange={(e) =>
+                      setDraftEnvironment({ ...draftEnvironment, artifact_registry_uri: e.target.value })
+                    }
+                    placeholder="registry.example.com/team/byo-agent:v1"
+                  />
+                </div>
+              </div>
+            )}
+
+            {draftEnvironment.byo_runtime_pin && (
+              <div className="space-y-3 rounded-md border border-border bg-muted/20 p-3" data-testid="step6-byo-pin">
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label htmlFor="step6-config-dir">Governed command_config_dir (study_config)</Label>
+                    <input
+                      id="step6-config-dir"
+                      type="text"
+                      disabled={!canEdit || isStudyLocked || busy}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                      value={draftEnvironment.byo_runtime_pin.config_dir ?? ''}
+                      onChange={(e) =>
+                        setDraftEnvironment({
+                          ...draftEnvironment,
+                          byo_runtime_pin: {
+                            ...draftEnvironment.byo_runtime_pin!,
+                            config_dir: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="step6-subagents-dir">
+                      Governed Claude subagents_dir (for generic-factory cross-runtime arm)
+                    </Label>
+                    <input
+                      id="step6-subagents-dir"
+                      type="text"
+                      disabled={!canEdit || isStudyLocked || busy}
+                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                      value={draftEnvironment.byo_runtime_pin.subagents_dir ?? ''}
+                      onChange={(e) =>
+                        setDraftEnvironment({
+                          ...draftEnvironment,
+                          byo_runtime_pin: {
+                            ...draftEnvironment.byo_runtime_pin!,
+                            subagents_dir: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  {draftEnvironment.byo_runtime_pin.strategy === 'hash_pinned_requirements' && (
+                    <>
+                      <div className="space-y-1 md:col-span-2">
+                        <Label htmlFor="step6-reqs-path">Governed setup_requirements_path</Label>
+                        <input
+                          id="step6-reqs-path"
+                          type="text"
+                          disabled={!canEdit || isStudyLocked || busy}
+                          className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                          value={draftEnvironment.byo_runtime_pin.setup_requirements_path ?? ''}
+                          onChange={(e) =>
+                            setDraftEnvironment({
+                              ...draftEnvironment,
+                              byo_runtime_pin: {
+                                ...draftEnvironment.byo_runtime_pin!,
+                                setup_requirements_path: e.target.value,
+                              },
+                            })
+                          }
+                          placeholder="/Volumes/<cat>/cap_evals/study_config/byo/<study>-factory-v1/requirements.lock"
+                        />
+                      </div>
+                      <div className="space-y-1 md:col-span-2">
+                        <Label htmlFor="step6-reqs-lock">
+                          Hash-pinned requirements.lock (exact pkg==version --hash=sha256:...)
+                        </Label>
+                        <textarea
+                          id="step6-reqs-lock"
+                          rows={3}
+                          disabled={!canEdit || isStudyLocked || busy}
+                          className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                          value={draftEnvironment.byo_runtime_pin.setup_requirements_lock ?? ''}
+                          onChange={(e) =>
+                            setDraftEnvironment({
+                              ...draftEnvironment,
+                              byo_runtime_pin: {
+                                ...draftEnvironment.byo_runtime_pin!,
+                                setup_requirements_lock: e.target.value,
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {canEdit && !isStudyLocked && (
+                  <div className="space-y-2 border-t border-border pt-3" data-testid="step6-byo-stage-panel">
+                    <div className="text-xs font-medium text-foreground">
+                      Stage agent driver &amp; lockfile onto governed UC Volume (strictly OBO, approvers only)
+                    </div>
+                    <div className="grid gap-2 md:grid-cols-3">
+                      <div className="space-y-1">
+                        <Label htmlFor="step6-stage-slug">Bundle slug</Label>
+                        <input
+                          id="step6-stage-slug"
+                          type="text"
+                          disabled={busy}
+                          className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                          value={stageBundleSlug}
+                          onChange={(e) => setStageBundleSlug(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1 md:col-span-2">
+                        <Label htmlFor="step6-stage-driver">Driver file (config/driver.py)</Label>
+                        <textarea
+                          id="step6-stage-driver"
+                          rows={2}
+                          disabled={busy}
+                          className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                          value={stageDriverContent}
+                          onChange={(e) => setStageDriverContent(e.target.value)}
+                          placeholder="# Driver entrypoint staged to study_config/byo/..."
+                        />
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="stage-byo-config-btn"
+                      disabled={
+                        busy ||
+                        (!stageDriverContent.trim() &&
+                          !(draftEnvironment.byo_runtime_pin.setup_requirements_lock ?? '').trim())
+                      }
+                      onClick={() => void handleStageByoConfig()}
+                    >
+                      Stage to study_config (OBO)
+                    </Button>
+                    {stagedReceipt && (
+                      <div
+                        className="rounded border border-border bg-background p-2 font-mono text-xs"
+                        data-testid="step6-staged-receipt"
+                      >
+                        Staged {stagedReceipt.files.length} file(s) to {stagedReceipt.root_volume_path} (
+                        {stagedReceipt.files.map((f) => `${f.relPath}:${f.sha256.slice(0, 12)}`).join(', ')})
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <Button
+              type="button"
+              size="sm"
+              data-testid="save-step6-btn"
+              disabled={!canEdit || isStudyLocked || busy || !step6Validation.ok}
+              onClick={() => void handleSaveStep({ current_step: 7, environment: draftEnvironment }, 7)}
+            >
+              Save Environment &amp; Continue
+            </Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {activeStep === 7 && (
+        <Card data-testid="study-step-7">
+          <CardHeader>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <CardTitle className="text-base">Step 7 — Arms Plan &amp; Stage 2 Study Lock</CardTitle>
+                <CardDescription>
+                  Seal the full study contract (Value Card digest + Metrics + Claims Matrix + Environment + Arms Plan)
+                  into an immutable <span className="font-mono">study_lock_digest</span>.
+                </CardDescription>
+              </div>
+              {isStudyLocked && activeStudy.study_lock_digest && (
+                <Badge variant="outline" className="font-mono text-xs">
+                  <ShieldCheck className="mr-1 size-3" aria-hidden="true" />
+                  {activeStudy.study_lock_digest.slice(0, 12)}
+                </Badge>
+              )}
+            </div>
+          </CardHeader>
+
+          <CardContent className="space-y-4">
+            {isStudyLocked && (
+              <Alert data-testid="study-lock-sealed-banner">
+                <AlertTitle>Study Lock sealed (immutable Stage 2 pre-registration)</AlertTitle>
+                <AlertDescription className="space-y-1 text-xs">
+                  <div>
+                    value_card_digest: <span className="font-mono">{activeStudy.value_card_digest ?? '—'}</span>
+                  </div>
+                  <div>
+                    study_lock_digest: <span className="font-mono">{activeStudy.study_lock_digest ?? '—'}</span>
+                  </div>
+                  <div>
+                    Sealed by {activeStudy.study_locked_by ?? 'approver'} at {activeStudy.study_locked_at ?? '—'}.
+                  </div>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {!isStudyLocked && !step7Validation.ok && (
+              <Alert variant="destructive" data-testid="step7-refusals">
+                <AlertTitle>Step 7 Study Lock blocked until all prerequisites pass</AlertTitle>
+                <AlertDescription>
+                  <ul className="list-disc space-y-1 pl-4 text-xs">
+                    {step7Validation.errors.map((err) => (
+                      <li key={err}>{err}</li>
+                    ))}
+                  </ul>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            <div className="grid gap-3 md:grid-cols-3">
+              <div className="space-y-1">
+                <Label htmlFor="step7-job-key">Harbor job</Label>
+                <select
+                  id="step7-job-key"
+                  disabled={!canEdit || isStudyLocked || busy}
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-sm"
+                  value={draftArmsPlan.job_key}
+                  onChange={(e) =>
+                    setDraftArmsPlan({
+                      ...draftArmsPlan,
+                      job_key: e.target.value as StudyArmsPlan['job_key'],
+                    })
+                  }
+                >
+                  <option value="cap_harbor_regression">cap_harbor_regression</option>
+                  <option value="cap_harbor_codex">cap_harbor_codex</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="step7-attempts">Attempts per task (1–20)</Label>
+                <input
+                  id="step7-attempts"
+                  type="number"
+                  min={1}
+                  max={20}
+                  disabled={!canEdit || isStudyLocked || busy}
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  value={draftArmsPlan.attempts}
+                  onChange={(e) => setDraftArmsPlan({ ...draftArmsPlan, attempts: Number(e.target.value) || 1 })}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="step7-mde">Power / MDE note</Label>
+                <input
+                  id="step7-mde"
+                  type="text"
+                  disabled={!canEdit || isStudyLocked || busy}
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  value={draftArmsPlan.mde_note ?? ''}
+                  onChange={(e) => setDraftArmsPlan({ ...draftArmsPlan, mde_note: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-medium text-muted-foreground">
+                  Planned arms ({draftArmsPlan.arms.length} candidate arm(s) + implicit current baseline U)
+                </div>
+                {!isStudyLocked && canEdit && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="propose-canonical-byo-arms-btn"
+                    disabled={busy}
+                    onClick={handleProposeCanonicalByoArms}
+                  >
+                    Propose 4 canonical arms (U / U+knowledge / Generic Factory / BYO Factory)
+                  </Button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-2" data-testid="step7-planned-arms">
+                {!draftArmsPlan.arms.some((a) => a.name === 'current') && (
+                  <Badge variant="outline" className="font-mono text-xs" data-testid="step7-arm-current-baseline">
+                    current (U · base harness)
+                  </Badge>
+                )}
+                {draftArmsPlan.arms.map((arm) => {
+                  const envKeys = (arm.command_env_allowlist ?? [])
+                    .map((kv) => kv.split('=')[0]?.trim() ?? '')
+                    .filter(Boolean);
+                  return (
+                    <Badge key={arm.name} variant="outline" className="font-mono text-xs">
+                      {arm.name}
+                      {arm.agent ? ` · agent:${arm.agent}` : ''}
+                      {arm.skills ? ` · skills:${arm.skills}` : ''}
+                      {arm.instructions_file ? ` · instr:${arm.instructions_file.split('/').pop()}` : ''}
+                      {arm.subagents_dir ? ` · subagents:${arm.subagents_dir.split('/').pop()}` : ''}
+                      {arm.command_argv_json ? ` · byo-argv` : ''}
+                      {arm.command_config_dir ? ` · cfg:${arm.command_config_dir.split('/').pop()}` : ''}
+                      {arm.command_setup_requirements ? ` · lockfile` : ''}
+                      {arm.claude_dropins_dir ? ` · dropins:${arm.claude_dropins_dir.split('/').pop()}` : ''}
+                      {envKeys.length > 0 ? ` · env_keys:${envKeys.join(',')}` : ''}
+                      {arm.model ? ` · ${arm.model}` : ''}
+                    </Badge>
+                  );
+                })}
+              </div>
+            </div>
+
+            {!isStudyLocked && (
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="save-arms-plan-btn"
+                  disabled={!canEdit || busy}
+                  onClick={() => void handleSaveStep({ current_step: 7, arms_plan: draftArmsPlan })}
+                >
+                  Save Arms Draft
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="seal-study-lock-btn"
+                  disabled={!canEdit || busy || !step7Validation.ok}
+                  onClick={() => void handleSealStudy()}
+                >
+                  <Lock className="mr-1.5 size-3.5" aria-hidden="true" />
+                  Seal Study Lock (Step 7)
+                </Button>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {activeStep === 8 && (
+        <TrustCheckPanel
+          study={activeStudy}
+          loadState={trustLoadState}
+          canEdit={canEdit}
+          busy={busy}
+          onRefresh={() => void refreshCalibrations(activeStudy.study_id)}
+        />
+      )}
+
+      {activeStep === 10 && (
+        <StudyReadoutView study={activeStudy} loadState={readoutLoadState ?? { kind: 'empty' }} busy={busy} />
+      )}
+    </div>
+  );
+}

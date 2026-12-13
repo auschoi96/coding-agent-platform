@@ -72,7 +72,7 @@ def test_two_arms_run_as_two_runs_and_current_runs_exactly_the_single_run(monkey
     # current's command matches the single run's except -k 1 + --job-name round-01 for interleaved rounds.
     single = json.loads(FIXTURE.read_text())["skills-mcp-variant"]["argv"]
     expected_r1 = harbor_job.round_cmd(single, 1)
-    assert [a.replace(f"/tmp/harbor-jobs/{run_id}", "<run>").replace(sys.executable, "<python>").replace(str(REPO), "<repo>")
+    assert [a.replace(f"/tmp/harbor-jobs/{run_id}", "<run>").replace(run_id, "<run-id>").replace(sys.executable, "<python>").replace(str(REPO), "<repo>")
             for a in calls[0]["cmd"]] == expected_r1
     v1, fast = calls[1]["cmd"], calls[2]["cmd"]
     assert v1[v1.index("--skill") + 1] == str(REPO / "skills" / "release-notes" / "v1")

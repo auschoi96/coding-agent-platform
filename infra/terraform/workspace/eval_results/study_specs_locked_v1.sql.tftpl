@@ -1,0 +1,23 @@
+SELECT
+  study_id,
+  revision_num,
+  status,
+  current_step,
+  owner_user,
+  assistant_session_id,
+  subject_json,
+  purpose_brief_json,
+  value_card_json,
+  value_card_digest,
+  card_locked_at,
+  card_locked_by,
+  metrics_json,
+  claims_matrix_json,
+  environment_json,
+  arms_plan_json,
+  study_lock_digest,
+  study_locked_at,
+  study_locked_by,
+  created_at
+FROM ${catalog}.cap_evals.study_specs_v1
+WHERE status != 'draft'

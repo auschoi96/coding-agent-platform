@@ -52,3 +52,28 @@ resources:
       name: mcp_cassettes
       volume_type: MANAGED
       comment: Governed offline MCP replay cassettes referenced by SHA-256 hash (30-day retention via cap-benchmark-retention; redacted and secret-scanned by mcp_extract.py; cap-eval RW only).
+    # Runtime-only configuration volume for Value Study Studio G6 scrub denylist
+    # (/Volumes/<catalog>/cap_evals/study_config/scrub_denylist.txt), kept strictly outside git and kit.yaml.
+    # Destroyed cleanly by bundles/core on cap-deploy remove (leaves cap_ops KIT_VOLUMES untouched). Grants are
+    # managed authoritatively in infra/terraform/workspace/eval_results.tf (not inline here): local.approvers_group
+    # holds READ_VOLUME + WRITE_VOLUME and cap-eval holds READ_VOLUME only; zero grants to cap-trial, eval_readers,
+    # reviewers_group, or cap-admin's SP.
+    study_config:
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.cap_evals_schema.name}
+      name: study_config
+      volume_type: MANAGED
+      comment: Runtime-only Value Study Studio configuration volume holding the G6 scrub denylist (scrub_denylist.txt; approvers RW, cap-eval R only).
+    # Blind human-review server-side metadata sidecar (S1-1 Option 2). Stores per-item JSON files at
+    # v1/items/<sample_key>.json ({schema_version, sample_key, cell, scrub_terms, created_at}) written by
+    # cap-faithfulness-sample (evals/harbor/cap_harbor/faithfulness.py) and read strictly server-side via
+    # UC Files API by cap-admin's SP outside asUser() — keeping cap-admin free of SQL warehouse CAN_USE
+    # on cap-evals. Grants are managed authoritatively in infra/terraform/workspace/eval_results.tf (not
+    # inline here): cap-eval holds READ_VOLUME + WRITE_VOLUME and local.admin_app_sp holds READ_VOLUME
+    # ONLY; zero grants to cap-trial, eval_readers, approvers, reviewers, command_center, or transcript_readers.
+    faithfulness_meta:
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.cap_evals_schema.name}
+      name: faithfulness_meta
+      volume_type: MANAGED
+      comment: Server-side blind-review item metadata sidecar (v1/items/<sample_key>.json; cap-eval RW, cap-admin SP R-only, zero reviewer grants).

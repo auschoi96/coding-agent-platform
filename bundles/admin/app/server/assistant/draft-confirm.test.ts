@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ASSISTANT_DRAFT_ACTIONS, type AssistantDraftAction } from '../../shared/assistant-types';
+import { sha256Hex } from '../input-edits';
 import {
   DRAFT_EXPIRED_ERROR,
   DRAFT_PROPOSAL_TTL_MS,
@@ -386,6 +387,8 @@ describe('DraftConfirmStore (ephemeral HMAC-SHA256 & replay protection)', () => 
       edit_eval_suite: true,
       draft_skill_version: true,
       draft_benchmark_task: true,
+      draft_environment_image: true,
+      stage_byo_study_config: true,
       add_model_service: true,
       rollback_part: true,
     };
@@ -525,5 +528,62 @@ describe('DraftConfirmStore (ephemeral HMAC-SHA256 & replay protection)', () => 
         diffLines,
       })
     ).toThrow(/kitYamlHasComments boolean is required/i);
+  });
+
+  it('P3-4: stage_byo_study_config binds verbatim overlayFiles SHA-256 manifest, studyId, bundleSlug, and enforces one-time nonce replay protection', () => {
+    const store = new DraftConfirmStore();
+    const content = 'print("hello")\n';
+    const buf = Buffer.from(content, 'utf8');
+    const sha256 = sha256Hex(buf);
+
+    expect(() =>
+      store.signDraftProposal({
+        userId: 'alice@example.com',
+        sessionId: 'sess-byo',
+        action: 'stage_byo_study_config',
+        changeId: 'byo-study-1-v1',
+        summary: 'Stage BYO config',
+        touchesAccess: false,
+        params: { studyId: 'byo-study-1', bundleSlug: 'v1' },
+        overlayFiles: [],
+      })
+    ).toThrow(/non-empty verbatim overlayFiles/i);
+
+    // Tampered SHA-256 rejected at signing time
+    expect(() =>
+      store.signDraftProposal({
+        userId: 'alice@example.com',
+        sessionId: 'sess-byo',
+        action: 'stage_byo_study_config',
+        changeId: 'byo-study-1-v1',
+        summary: 'Stage BYO config',
+        touchesAccess: false,
+        params: { studyId: 'byo-study-1', bundleSlug: 'v1' },
+        overlayFiles: [{ path: 'config/driver.py', bytes: buf.byteLength, sha256: '0'.repeat(64), content }],
+      })
+    ).toThrow(/invalid overlayFiles/i);
+
+    const proposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-byo',
+      action: 'stage_byo_study_config',
+      changeId: 'byo-study-1-v1',
+      summary: 'Stage 1 governed BYO file',
+      touchesAccess: false,
+      params: { studyId: 'byo-study-1', bundleSlug: 'v1' },
+      overlayFiles: [{ path: 'config/driver.py', bytes: buf.byteLength, sha256, content }],
+    });
+    expect(proposal.overlayFiles).toHaveLength(1);
+    expect(proposal.overlayFiles?.[0].sha256).toBe(sha256);
+
+    const verified = store.verifyDraftProposal(proposal.proposalToken, 'alice@example.com', 'sess-byo');
+    expect(verified.ok).toBe(true);
+    if (verified.ok) {
+      expect(verified.proposal.action).toBe('stage_byo_study_config');
+      expect(verified.proposal.overlayFiles?.[0].sha256).toBe(sha256);
+    }
+
+    const replay = store.verifyDraftProposal(proposal.proposalToken, 'alice@example.com', 'sess-byo');
+    expect(replay).toEqual({ ok: false, status: 409, error: DRAFT_REPLAY_ERROR });
   });
 });

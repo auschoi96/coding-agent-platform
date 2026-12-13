@@ -939,3 +939,27 @@ export function escapeInvisibleUnicode(value: string | null | undefined): string
     return `<U+${hex}>`;
   });
 }
+
+const BREAKABLE_DELIMITER_RE = /(?<=[._/:+])(?=[^\s])/;
+
+/**
+ * Splits long identifier tokens (e.g. `catalog.schema.service_name` or `variant+arm:model`)
+ * after `.`, `_`, `/`, `:`, and `+` so callers can insert `<wbr />` break opportunities at
+ * natural segment boundaries without altering copied/selected text.
+ */
+export function splitBreakableIdentifier(value: string | null | undefined): string[] {
+  const escaped = escapeInvisibleChars(value);
+  if (!escaped) return [];
+  return escaped.split(BREAKABLE_DELIMITER_RE);
+}
+
+export function splitBreakableIdentifierKeyed(value: string | null | undefined): Array<{ key: string; text: string }> {
+  const parts = splitBreakableIdentifier(value);
+  const out: Array<{ key: string; text: string }> = [];
+  let offset = 0;
+  for (const text of parts) {
+    out.push({ key: `${offset}:${text}`, text });
+    offset += text.length;
+  }
+  return out;
+}

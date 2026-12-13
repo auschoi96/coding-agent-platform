@@ -6,20 +6,60 @@ vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
     function MockUi({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) {
       const testId = typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined;
+      const className = typeof rest.className === 'string' ? rest.className : undefined;
       if (tag === 'button')
         return (
-          <button type="button" data-testid={testId} disabled={Boolean(rest.disabled)}>
+          <button type="button" data-testid={testId} className={className} disabled={Boolean(rest.disabled)}>
             {children}
           </button>
         );
-      if (tag === 'span') return <span data-testid={testId}>{children}</span>;
-      if (tag === 'table') return <table data-testid={testId}>{children}</table>;
-      if (tag === 'thead') return <thead data-testid={testId}>{children}</thead>;
-      if (tag === 'tbody') return <tbody data-testid={testId}>{children}</tbody>;
-      if (tag === 'tr') return <tr data-testid={testId}>{children}</tr>;
-      if (tag === 'th') return <th data-testid={testId}>{children}</th>;
-      if (tag === 'td') return <td data-testid={testId}>{children}</td>;
-      return <div data-testid={testId}>{children}</div>;
+      if (tag === 'span')
+        return (
+          <span data-testid={testId} className={className}>
+            {children}
+          </span>
+        );
+      if (tag === 'table')
+        return (
+          <table data-testid={testId} className={className}>
+            {children}
+          </table>
+        );
+      if (tag === 'thead')
+        return (
+          <thead data-testid={testId} className={className}>
+            {children}
+          </thead>
+        );
+      if (tag === 'tbody')
+        return (
+          <tbody data-testid={testId} className={className}>
+            {children}
+          </tbody>
+        );
+      if (tag === 'tr')
+        return (
+          <tr data-testid={testId} className={className}>
+            {children}
+          </tr>
+        );
+      if (tag === 'th')
+        return (
+          <th data-testid={testId} className={className}>
+            {children}
+          </th>
+        );
+      if (tag === 'td')
+        return (
+          <td data-testid={testId} className={className}>
+            {children}
+          </td>
+        );
+      return (
+        <div data-testid={testId} className={className}>
+          {children}
+        </div>
+      );
     }
     return MockUi;
   };
@@ -36,6 +76,8 @@ vi.mock('@databricks/appkit-ui/react', () => {
 });
 
 import { resolveEvalsHubView } from '@/lib/navigation';
+import { splitBreakableIdentifier } from '@/lib/format';
+import type { ConfigVersionRow } from '../../../shared/evals-config-version';
 import {
   buildMeasurementsPage,
   readPinnedMeasurementIds,
@@ -434,5 +476,94 @@ describe('EvalsListView (Head B)', () => {
     expect(page2Html).not.toContain('evals-watched-row-job-5001');
     expect(page2Html).toContain('evals-measurement-row-job-6001');
     expect(page2Html).toContain('26 to 50 of 60 measurements');
+  });
+
+  it('wraps long three-part service names, variant+arm labels, and suite names with table-fixed, overflow-wrap:anywhere, and <wbr/>', () => {
+    const segs = splitBreakableIdentifier('example_harness_kit.cap_gateway.coding_opus?');
+    expect(segs.join('')).toBe('example_harness_kit.cap_gateway.coding_opus?');
+    expect(segs).toEqual(['example_', 'harness_', 'kit.', 'cap_', 'gateway.', 'coding_', 'opus?']);
+
+    const variantSegs = splitBreakableIdentifier('shakedown-pilot-20261209+arm:opus');
+    expect(variantSegs.join('')).toBe('shakedown-pilot-20261209+arm:opus');
+    expect(variantSegs).toEqual(['shakedown-pilot-20261209+', 'arm:', 'opus']);
+
+    const rows: EvalMeasurementListRow[] = [
+      makeRow({
+        measurement_id: 'job-9001',
+        run_id: 'job-9001-ref',
+        is_reference: true,
+        card_comparison: 'job-9001',
+        card_arm: 'example_harness_kit.cap_gateway.coding_default',
+        model: 'example_harness_kit.cap_gateway.coding_default',
+        variant: null,
+        suite: 'envs/prod/suites/example-value-study-v2.yaml',
+        skills: [],
+      }),
+      makeRow({
+        measurement_id: 'job-9001',
+        run_id: 'job-9001-cand',
+        is_reference: false,
+        card_comparison: 'job-9001',
+        card_arm: 'Claude Code + shakedown-pilot-20261209+arm:opus',
+        model: 'example_harness_kit.cap_gateway.coding_opus',
+        variant: 'shakedown-pilot-20261209+arm:opus',
+        suite: 'envs/prod/suites/example-value-study-v2.yaml',
+        skills: [],
+      }),
+    ];
+    const refConfig: ConfigVersionRow = {
+      run_id: 'job-9001-ref',
+      measurement_id: 'job-9001',
+      is_reference: true,
+      config_fingerprint: 'a'.repeat(64),
+      config_version_name: 'Claude Code · example_harness_kit.cap_gateway.coding_default',
+      harness: 'claude-code',
+      harness_version: '2.1.0',
+      model: 'example_harness_kit.cap_gateway.coding_default',
+      configured_primary_model: 'example_harness_kit.cap_gateway.coding_default',
+      reasoning_effort: '',
+      skills: [],
+      mcp_servers: [],
+      policy_digest: '',
+      variant: '',
+      kit_commit: '',
+      first_seen_at: '2026-12-09T10:00:00Z',
+      first_seen_date: '2026-12-09',
+      measurement_count: 3,
+      suite_digest: 'digest-platform-v1',
+      run_started_at: '2026-12-09T10:00:00Z',
+      baseline_config_fingerprint: null,
+      diff_fields: [],
+    };
+    const configByRunId = new Map<string, ConfigVersionRow>([['job-9001-ref', refConfig]]);
+    const page = buildMeasurementsPage(rows, { page: 1, pageSize: 25, configByRunId });
+    const html = renderToStaticMarkup(
+      <EvalsListView
+        page={page}
+        activeTab="all"
+        onTabChange={vi.fn()}
+        pinnedIds={[]}
+        onTogglePin={vi.fn()}
+        selectedCompareIds={[]}
+        onToggleSelectCompare={vi.fn()}
+        onClearCompareSelection={vi.fn()}
+        filters={{ search: '', harness: '', suite: '', model: '', skill: '', verdict: '' }}
+        filterOptions={{ harnesses: [], suites: [], models: [], skills: [] }}
+        onFilterChange={vi.fn()}
+        onClearFilters={vi.fn()}
+        onPageChange={vi.fn()}
+        onOpenMeasurement={vi.fn()}
+        onNewMeasurement={vi.fn()}
+        configByRunId={configByRunId}
+      />
+    );
+
+    expect(html).toContain('table-fixed');
+    expect(html).toContain('[overflow-wrap:anywhere]');
+    expect(html).not.toContain('max-w-[300px]');
+    expect(html).toContain('example_<wbr/>harness_<wbr/>kit.<wbr/>cap_<wbr/>gateway.<wbr/>coding_<wbr/>opus?');
+    expect(html).toContain('shakedown-pilot-20261209+<wbr/>arm:<wbr/>opus');
+    expect(html).toContain('against ');
+    expect(html).toContain('example_<wbr/>harness_<wbr/>kit.<wbr/>cap_<wbr/>gateway.<wbr/>coding_<wbr/>default');
   });
 });

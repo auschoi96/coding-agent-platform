@@ -272,6 +272,8 @@ export interface CurrentSetupSpec {
   skills?: ReadonlyArray<string>;
   /** Currently installed MCP server FQNs */
   mcpServers?: ReadonlyArray<string>;
+  /** Currently configured governed Claude Code subagents directory (optional) */
+  subagentsDir?: string | null;
   variant?: string | null;
 }
 
@@ -280,12 +282,30 @@ export interface MultiPartArmDraft {
   name: string;
   /** True once user manually edits the arm name so auto-suggest does not overwrite it */
   nameEdited?: boolean;
+  /** Optional arm runtime kind: `'default'` inherits harness; `'command'` launches BYO CommandAgent. */
+  agent?: 'default' | 'command';
   /** Selected model service FQN (empty string = inherit current model) */
   model: string;
   /** Selected FULL list of skill folders for this arm (e.g. `skills/example/v2`) */
   skills: string[];
   /** Selected FULL list of MCP server FQNs for this arm */
   mcpServers: string[];
+  /** Selected governed Claude Code subagents overlay directory (empty string = none / inherit current) */
+  subagentsDir?: string;
+  /** Selected governed Claude Code lead instructions `.md` file (Claude Code only) */
+  instructionsFile?: string;
+  /** Selected governed extra Claude Code drop-ins directory (`5[6-9]-*.json`, `56-trial-attribution.json` reserved) */
+  claudeDropinsDir?: string;
+  /** For `agent: 'command'`: JSON array of argv strings (argv[0] under /opt/ or /usr/local/bin/) */
+  commandArgvJson?: string;
+  /** For `agent: 'command'`: governed config_dir path */
+  commandConfigDir?: string;
+  /** For `agent: 'command'`: governed hash-pinned requirements lockfile path */
+  commandSetupRequirements?: string;
+  /** For `agent: 'command'`: governed air-gapped wheelhouse directory path */
+  commandPipFindLinks?: string;
+  /** For `agent: 'command'`: newline-separated non-secret KEY=VALUE env entries */
+  commandEnvAllowlistRaw?: string;
   /** Optional freeform comma-separated skills override (used when skill checkboxes are absent or for manual additions) */
   skillsExtraRaw?: string;
   /** Optional freeform comma-separated MCP servers override */
@@ -293,13 +313,13 @@ export interface MultiPartArmDraft {
 }
 
 export interface ChangedPartItem {
-  kind: CandidatePartKind;
+  kind: CandidatePartKind | 'subagents' | 'instructions' | 'dropins' | 'byo';
   action: 'change' | 'add' | 'remove';
-  /** Normalized value (model FQN, skill folder, or MCP FQN) */
+  /** Normalized value (model FQN, skill folder, MCP FQN, or governed overlay path) */
   value: string;
-  /** Short human-readable label (e.g. `coding_opus`, `example`, `docs`) */
+  /** Short human-readable label (e.g. `coding_opus`, `example`, `docs`, `factory-v1`) */
   label: string;
-  /** Compact slug token for auto-suggested arm names (e.g. `opus`, `example`, `docs`) */
+  /** Compact slug token for auto-suggested arm names (e.g. `opus`, `example`, `docs`, `factory-v1`) */
   slugToken: string;
 }
 
@@ -388,6 +408,87 @@ function mcpFqnToShortName(fqn: string): string {
   return fqn.split('.').pop()?.trim() || fqn.trim();
 }
 
+export function subagentsDirToSlug(dirPath: string): string {
+  const trimmed = dirPath.trim().replace(/\/+$/, '');
+  const seg = trimmed.split('/').pop()?.trim();
+  return seg || trimmed;
+}
+
+const CLIENT_BYO_SHELL_BASENAMES = new Set([
+  'sh',
+  'bash',
+  'dash',
+  'zsh',
+  'ksh',
+  'csh',
+  'tcsh',
+  'fish',
+  'ash',
+  'busybox',
+]);
+const CLIENT_BYO_SECRET_ENV_SUBSTRINGS = [
+  'TOKEN',
+  'SECRET',
+  'KEY',
+  'PASSWORD',
+  'PASSWD',
+  'CREDENTIAL',
+  'AUTH',
+  'BEARER',
+  'COOKIE',
+  'PRIVATE',
+] as const;
+
+export function parseEnvAllowlistLines(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+export function validateClientByoCommandArgv(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed)
+    return 'BYO command arms require command_argv_json (JSON array with argv[0] under /opt/ or /usr/local/bin/).';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return 'command_argv_json must be a valid JSON array of non-empty strings.';
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0 || !parsed.every((x) => typeof x === 'string' && x.length > 0)) {
+    return 'command_argv_json must be a non-empty JSON array of non-empty strings.';
+  }
+  const exe = (parsed as string[])[0];
+  if (!exe.startsWith('/') || exe.includes('\\') || exe.split('/').includes('..')) {
+    return 'command_argv_json argv[0] must be an absolute path under /opt/ or /usr/local/bin/ with no "..".';
+  }
+  const parts = exe.split('/').filter(Boolean);
+  const underOpt = parts.length >= 2 && parts[0] === 'opt';
+  const underUsrLocalBin = parts.length >= 4 && parts[0] === 'usr' && parts[1] === 'local' && parts[2] === 'bin';
+  if (!underOpt && !underUsrLocalBin) {
+    return 'command_argv_json argv[0] must reside under /opt/ or /usr/local/bin/.';
+  }
+  if (CLIENT_BYO_SHELL_BASENAMES.has(parts[parts.length - 1].toLowerCase())) {
+    return 'command_argv_json refuses shell wrappers (sh, bash, etc.).';
+  }
+  return null;
+}
+
+export function extractByoExecutableLabel(rawArgvJson: string | undefined): string {
+  if (!rawArgvJson) return 'command';
+  try {
+    const parsed = JSON.parse(rawArgvJson) as unknown;
+    if (Array.isArray(parsed) && typeof parsed[0] === 'string' && parsed[0].trim()) {
+      return subagentsDirToSlug(parsed[0]);
+    }
+  } catch {
+    // ignore malformed preview
+  }
+  return 'command';
+}
+
 function toSlugToken(raw: string): string {
   return raw
     .toLowerCase()
@@ -406,7 +507,20 @@ function modelShortToSlugToken(shortName: string): string {
  * in canonical order: model, then added/removed skills, then added/removed MCP servers.
  */
 export function getArmChangedParts(
-  draft: Pick<MultiPartArmDraft, 'model' | 'skills' | 'mcpServers' | 'skillsExtraRaw' | 'mcpExtraRaw'>,
+  draft: Pick<
+    MultiPartArmDraft,
+    | 'agent'
+    | 'model'
+    | 'skills'
+    | 'mcpServers'
+    | 'subagentsDir'
+    | 'instructionsFile'
+    | 'claudeDropinsDir'
+    | 'commandArgvJson'
+    | 'commandConfigDir'
+    | 'skillsExtraRaw'
+    | 'mcpExtraRaw'
+  >,
   current: CurrentSetupSpec
 ): ChangedPartItem[] {
   const changes: ChangedPartItem[] = [];
@@ -483,6 +597,67 @@ export function getArmChangedParts(
     }
   }
 
+  const isByo = draft.agent === 'command';
+  if (isByo) {
+    const exeLabel = extractByoExecutableLabel(draft.commandArgvJson);
+    const cfgLabel = draft.commandConfigDir?.trim() ? subagentsDirToSlug(draft.commandConfigDir) : exeLabel;
+    changes.push({
+      kind: 'byo',
+      action: 'change',
+      value: draft.commandArgvJson?.trim() || 'command',
+      label: `BYO ${cfgLabel}`,
+      slugToken: toSlugToken(`byo-${cfgLabel}`) || 'byo',
+    });
+  } else {
+    const curSubagents = (current.subagentsDir ?? '').trim();
+    const draftSubagents = (draft.subagentsDir ?? '').trim();
+    if (draftSubagents !== curSubagents) {
+      if (draftSubagents) {
+        const label = subagentsDirToSlug(draftSubagents);
+        changes.push({
+          kind: 'subagents',
+          action: 'add',
+          value: draftSubagents,
+          label,
+          slugToken: toSlugToken(label) || 'subagents',
+        });
+      } else if (curSubagents) {
+        const label = subagentsDirToSlug(curSubagents);
+        changes.push({
+          kind: 'subagents',
+          action: 'remove',
+          value: curSubagents,
+          label,
+          slugToken: toSlugToken(`no-${label}`) || 'no-subagents',
+        });
+      }
+    }
+
+    const draftInstructions = (draft.instructionsFile ?? '').trim();
+    if (draftInstructions) {
+      const label = subagentsDirToSlug(draftInstructions);
+      changes.push({
+        kind: 'instructions',
+        action: 'add',
+        value: draftInstructions,
+        label,
+        slugToken: toSlugToken(label.replace(/\.md$/i, '')) || 'instructions',
+      });
+    }
+  }
+
+  const draftDropins = (draft.claudeDropinsDir ?? '').trim();
+  if (draftDropins) {
+    const label = subagentsDirToSlug(draftDropins);
+    changes.push({
+      kind: 'dropins',
+      action: 'add',
+      value: draftDropins,
+      label,
+      slugToken: toSlugToken(label) || 'dropins',
+    });
+  }
+
   return changes;
 }
 
@@ -490,7 +665,20 @@ export function getArmChangedParts(
  * Formats a candidate arm as `"current setup + changes"` for human-readable review.
  */
 export function formatArmSetupSummary(
-  draft: Pick<MultiPartArmDraft, 'model' | 'skills' | 'mcpServers' | 'skillsExtraRaw' | 'mcpExtraRaw'>,
+  draft: Pick<
+    MultiPartArmDraft,
+    | 'agent'
+    | 'model'
+    | 'skills'
+    | 'mcpServers'
+    | 'subagentsDir'
+    | 'instructionsFile'
+    | 'claudeDropinsDir'
+    | 'commandArgvJson'
+    | 'commandConfigDir'
+    | 'skillsExtraRaw'
+    | 'mcpExtraRaw'
+  >,
   current: CurrentSetupSpec
 ): string {
   const changes = getArmChangedParts(draft, current);
@@ -500,6 +688,10 @@ export function formatArmSetupSummary(
   const phrases = changes.map((c) => {
     if (c.kind === 'model') return `model ${c.label}`;
     if (c.kind === 'skill') return c.action === 'add' ? `skill ${c.label}` : `without skill ${c.label}`;
+    if (c.kind === 'subagents') return c.action === 'add' ? `subagents ${c.label}` : `without subagents ${c.label}`;
+    if (c.kind === 'instructions') return `instructions ${c.label}`;
+    if (c.kind === 'dropins') return `dropins ${c.label}`;
+    if (c.kind === 'byo') return c.label;
     return c.action === 'add' ? `MCP ${c.label}` : `without MCP ${c.label}`;
   });
   return `current setup + ${phrases.join(' + ')}`;
@@ -510,7 +702,20 @@ export function formatArmSetupSummary(
  * (for example `opus-example-docs`), avoiding `"current"` and any names in `existingNames`.
  */
 export function suggestMultiPartArmName(
-  draft: Pick<MultiPartArmDraft, 'model' | 'skills' | 'mcpServers' | 'skillsExtraRaw' | 'mcpExtraRaw'>,
+  draft: Pick<
+    MultiPartArmDraft,
+    | 'agent'
+    | 'model'
+    | 'skills'
+    | 'mcpServers'
+    | 'subagentsDir'
+    | 'instructionsFile'
+    | 'claudeDropinsDir'
+    | 'commandArgvJson'
+    | 'commandConfigDir'
+    | 'skillsExtraRaw'
+    | 'mcpExtraRaw'
+  >,
   current: CurrentSetupSpec,
   existingNames?: ReadonlySet<string>
 ): string {
@@ -561,6 +766,7 @@ export function buildInitialMultiPartArmDraft(
     model: '',
     skills: [...curSkills],
     mcpServers: [...curMcps],
+    subagentsDir: (current.subagentsDir ?? '').trim(),
     skillsExtraRaw: '',
     mcpExtraRaw: '',
   };
@@ -609,8 +815,43 @@ export function buildMultiPartArmSpec(
 
   const curMcps = normalizeMcpList(current.mcpServers);
   const effMcps = getEffectiveArmMcpServers(draft);
-  if (canonicalSortedKey(effMcps) !== canonicalSortedKey(curMcps)) {
+  if (draft.agent !== 'command' && canonicalSortedKey(effMcps) !== canonicalSortedKey(curMcps)) {
     spec.mcp_servers = effMcps.join(',');
+  }
+
+  if (draft.agent === 'command') {
+    spec.agent = 'command';
+    if (draft.commandArgvJson?.trim()) {
+      spec.command_argv_json = draft.commandArgvJson.trim();
+    }
+    if (draft.commandConfigDir?.trim()) {
+      spec.command_config_dir = draft.commandConfigDir.trim();
+    }
+    if (draft.commandSetupRequirements?.trim()) {
+      spec.command_setup_requirements = draft.commandSetupRequirements.trim();
+    }
+    if (draft.commandPipFindLinks?.trim()) {
+      spec.command_pip_find_links = draft.commandPipFindLinks.trim();
+    }
+    const envLines = parseEnvAllowlistLines(draft.commandEnvAllowlistRaw);
+    if (envLines.length > 0) {
+      spec.command_env_allowlist = envLines;
+    }
+    if (draft.claudeDropinsDir?.trim()) {
+      spec.claude_dropins_dir = draft.claudeDropinsDir.trim();
+    }
+  } else if (jobKey === 'cap_harbor_regression') {
+    const curSubagents = (current.subagentsDir ?? '').trim();
+    const draftSubagents = (draft.subagentsDir ?? '').trim();
+    if (draftSubagents && draftSubagents !== curSubagents) {
+      spec.subagents_dir = draftSubagents;
+    }
+    if (draft.instructionsFile?.trim()) {
+      spec.instructions_file = draft.instructionsFile.trim();
+    }
+    if (draft.claudeDropinsDir?.trim()) {
+      spec.claude_dropins_dir = draft.claudeDropinsDir.trim();
+    }
   }
 
   return spec;
@@ -658,6 +899,7 @@ export function buildWhatChangedWhatPreset(
       model: '',
       skills: [...curSkills],
       mcpServers: [...curMcps],
+      subagentsDir: (current.subagentsDir ?? '').trim(),
       skillsExtraRaw: '',
       mcpExtraRaw: '',
     };
@@ -671,6 +913,8 @@ export function buildWhatChangedWhatPreset(
     } else if (item.kind === 'mcp') {
       single.mcpServers =
         item.action === 'add' ? normalizeMcpList([...curMcps, item.value]) : curMcps.filter((m) => m !== item.value);
+    } else if (item.kind === 'subagents') {
+      single.subagentsDir = item.action === 'add' ? item.value : '';
     }
     single.name = suggestMultiPartArmName(single, current, usedNames);
     usedNames.add(single.name);
@@ -696,7 +940,7 @@ export function buildWhatChangedWhatPreset(
  * across all changed parts in a candidate arm.
  */
 export function computeArmDeclaredCoverage(
-  draft: Pick<MultiPartArmDraft, 'model' | 'skills' | 'mcpServers' | 'skillsExtraRaw' | 'mcpExtraRaw'>,
+  draft: Pick<MultiPartArmDraft, 'model' | 'skills' | 'mcpServers' | 'subagentsDir' | 'skillsExtraRaw' | 'mcpExtraRaw'>,
   current: CurrentSetupSpec,
   lookup: PartCoverageLookup
 ): string[] {
@@ -756,7 +1000,9 @@ export function computeArmDeclaredCoverage(
  * Computes the union of declared `covers_*` tasks across all candidate arms.
  */
 export function computeCandidatesDeclaredCoverage(
-  drafts: ReadonlyArray<Pick<MultiPartArmDraft, 'model' | 'skills' | 'mcpServers' | 'skillsExtraRaw' | 'mcpExtraRaw'>>,
+  drafts: ReadonlyArray<
+    Pick<MultiPartArmDraft, 'model' | 'skills' | 'mcpServers' | 'subagentsDir' | 'skillsExtraRaw' | 'mcpExtraRaw'>
+  >,
   current: CurrentSetupSpec,
   lookup: PartCoverageLookup
 ): { declaredTasks: string[]; declaredTaskCount: number } {
@@ -824,6 +1070,7 @@ export interface MeasureProposeRequest {
     attempts: number;
     n_concurrent: number;
     model?: string;
+    subagents_dir?: string;
     variant?: string;
     reason?: string;
   };
@@ -852,28 +1099,66 @@ function canonicalizeArmSpecSetup(
   const curMcps =
     current?.mcpServers !== undefined ? canonicalSortedKey(normalizeMcpList(current.mcpServers)) : undefined;
   const curVariant = current?.variant !== undefined ? (current.variant ?? '').trim() : undefined;
+  const curSubagents = current?.subagentsDir !== undefined ? (current.subagentsDir ?? '').trim() : undefined;
 
+  const armAgent = arm.agent?.trim();
   const armModel = arm.model !== undefined ? stripHarborModelProvider(arm.model) : undefined;
   const armSkills =
     arm.skills !== undefined ? canonicalSortedKey(normalizeSkillList(splitCsvItems(arm.skills))) : undefined;
   const armMcps =
     arm.mcp_servers !== undefined ? canonicalSortedKey(normalizeMcpList(splitCsvItems(arm.mcp_servers))) : undefined;
   const armVariant = arm.variant !== undefined ? arm.variant.trim() : undefined;
+  const armSubagents = arm.subagents_dir !== undefined ? arm.subagents_dir.trim() : undefined;
+  const armInstructions = arm.instructions_file?.trim();
+  const armDropins = arm.claude_dropins_dir?.trim();
+  const armCmdArgv = arm.command_argv_json?.trim();
+  const armCmdReqs = arm.command_setup_requirements?.trim();
+  const armCmdLinks = arm.command_pip_find_links?.trim();
+  const armCmdCfg = arm.command_config_dir?.trim();
+  const armCmdEnv = arm.command_env_allowlist ? [...arm.command_env_allowlist].sort().join('\0') : undefined;
 
   const modelChanged = armModel !== undefined && (curModel === undefined ? Boolean(armModel) : armModel !== curModel);
   const skillsChanged = armSkills !== undefined && (curSkills === undefined ? true : armSkills !== curSkills);
   const mcpChanged = armMcps !== undefined && (curMcps === undefined ? true : armMcps !== curMcps);
   const variantChanged =
     armVariant !== undefined && (curVariant === undefined ? Boolean(armVariant) : armVariant !== curVariant);
+  const subagentsChanged =
+    armSubagents !== undefined && (curSubagents === undefined ? Boolean(armSubagents) : armSubagents !== curSubagents);
+  const byoOrExtraChanged = Boolean(
+    armAgent === 'command' ||
+      armInstructions ||
+      armDropins ||
+      armCmdArgv ||
+      armCmdReqs ||
+      armCmdLinks ||
+      armCmdCfg ||
+      armCmdEnv
+  );
 
   const effModel = armModel !== undefined ? armModel : (curModel ?? '__inherit_model__');
   const effSkills = armSkills !== undefined ? armSkills : (curSkills ?? '__inherit_skills__');
   const effMcps = armMcps !== undefined ? armMcps : (curMcps ?? '__inherit_mcp__');
   const effVariant = armVariant !== undefined ? armVariant : (curVariant ?? '__inherit_variant__');
+  const effSubagents = armSubagents !== undefined ? armSubagents : (curSubagents ?? '__inherit_subagents__');
 
   return {
-    changedFromCurrent: modelChanged || skillsChanged || mcpChanged || variantChanged,
-    signature: JSON.stringify([effModel, effSkills, effMcps, effVariant]),
+    changedFromCurrent:
+      modelChanged || skillsChanged || mcpChanged || variantChanged || subagentsChanged || byoOrExtraChanged,
+    signature: JSON.stringify([
+      armAgent ?? '__default_agent__',
+      effModel,
+      effSkills,
+      effMcps,
+      effVariant,
+      effSubagents,
+      armInstructions ?? '',
+      armDropins ?? '',
+      armCmdArgv ?? '',
+      armCmdReqs ?? '',
+      armCmdLinks ?? '',
+      armCmdCfg ?? '',
+      armCmdEnv ?? '',
+    ]),
   };
 }
 
@@ -892,6 +1177,31 @@ export function validateCandidateArmSpecs(arms: ReadonlyArray<EvalArmSpec>, curr
       return `Duplicate candidate arm name "${clean}". Give each candidate arm a distinct name.`;
     }
     seenNames.add(clean);
+    if (arm.agent === 'command') {
+      const argvErr = validateClientByoCommandArgv(arm.command_argv_json ?? '');
+      if (argvErr) return `Candidate arm "${clean}": ${argvErr}`;
+      if (arm.subagents_dir || arm.instructions_file) {
+        return `Candidate arm "${clean}": subagents_dir and instructions_file cannot be used with agent="command".`;
+      }
+      for (const entry of arm.command_env_allowlist ?? []) {
+        const eqIdx = entry.indexOf('=');
+        if (eqIdx <= 0) {
+          return `Candidate arm "${clean}": command_env_allowlist entries must be KEY=VALUE.`;
+        }
+        const key = entry.slice(0, eqIdx).trim();
+        if (CLIENT_BYO_SECRET_ENV_SUBSTRINGS.some((sub) => key.toUpperCase().includes(sub))) {
+          return `Candidate arm "${clean}": command_env_allowlist refuses secret/credential variable "${key}".`;
+        }
+      }
+    } else if (
+      arm.command_argv_json ||
+      arm.command_config_dir ||
+      arm.command_setup_requirements ||
+      arm.command_pip_find_links ||
+      (arm.command_env_allowlist && arm.command_env_allowlist.length > 0)
+    ) {
+      return `Candidate arm "${clean}": command_* fields require agent="command".`;
+    }
   }
   for (const arm of arms) {
     const clean = arm.name.trim();

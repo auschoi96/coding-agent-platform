@@ -275,7 +275,7 @@ export function buildHomeAttentionItems(inputs: HomeAttentionInputs): AttentionI
         sentence: `${count(totalFlagged)} ${totalFlagged === 1 ? 'session' : 'sessions'} flagged in review`,
         detail: `${count(inputs.failureClusters.length)} failure ${inputs.failureClusters.length === 1 ? 'cluster' : 'clusters'} ready to turn into a benchmark.`,
         linkLabel: 'Review clusters',
-        to: '/evals#where-agents-struggle',
+        to: '/evals?view=benchmarks&tab=suites#where-agents-struggle',
       });
     }
   }

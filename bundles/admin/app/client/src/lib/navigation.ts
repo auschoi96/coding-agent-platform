@@ -31,6 +31,7 @@ export const USAGE_HUB_TABS: readonly HubTabDef[] = [
 export const EVALS_HUB_TABS: readonly HubTabDef[] = [
   { view: 'evals', label: 'Evaluations', isDefault: true },
   { view: 'benchmarks', label: 'Benchmarks' },
+  { view: 'studio', label: 'Study Studio' },
 ] as const;
 
 // B11: bare /changes defaults to the historical Changes view so existing bookmarks
@@ -112,6 +113,13 @@ export const COMMAND_PALETTE_DESTINATIONS: readonly CommandPaletteDestination[] 
     section: 'Evals',
     to: '/evals?view=benchmarks&tab=create',
     keywords: ['benchmarks', 'suites', 'tasks', 'create from sessions', 'wizard'],
+  },
+  {
+    id: 'evals-studio',
+    label: 'Evals — Study Studio',
+    section: 'Evals',
+    to: '/evals?view=studio',
+    keywords: ['studio', 'study', 'value card', 'claims', 'metrics', 'lock', 'pre-registration'],
   },
   {
     id: 'changes-sets',
@@ -200,11 +208,12 @@ export function resolveHubView(
 }
 
 /**
- * Resolves the active Evals hub view (`evals` vs `benchmarks`).
+ * Resolves the active Evals hub view (`evals`, `benchmarks`, or `studio`).
  * Owner fix (b): Suites moved under Benchmarks while keeping `/evals?section=suites` working.
  */
-export function resolveEvalsHubView(searchParams: URLSearchParams): 'evals' | 'benchmarks' {
+export function resolveEvalsHubView(searchParams: URLSearchParams): 'evals' | 'benchmarks' | 'studio' {
   const rawView = searchParams.get('view');
+  if (rawView === 'studio') return 'studio';
   if (rawView === 'benchmarks') return 'benchmarks';
   if (rawView === 'evals') return 'evals';
   if (searchParams.get('section')?.trim().toLowerCase() === 'suites') return 'benchmarks';

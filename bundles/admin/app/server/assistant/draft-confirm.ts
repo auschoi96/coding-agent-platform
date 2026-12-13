@@ -42,6 +42,7 @@ function isInputEditAction(action: AssistantDraftAction): boolean {
     action === 'edit_eval_suite' ||
     action === 'draft_skill_version' ||
     action === 'draft_benchmark_task' ||
+    action === 'draft_environment_image' ||
     action === 'add_model_service' ||
     action === 'rollback_part'
   );
@@ -55,6 +56,7 @@ function requiresInstalledDigest(action: AssistantDraftAction): boolean {
     action === 'offer_system_ai_model' ||
     action === 'draft_skill_version' ||
     action === 'draft_benchmark_task' ||
+    action === 'draft_environment_image' ||
     action === 'add_model_service' ||
     action === 'rollback_part'
   );
@@ -360,6 +362,17 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
       return null;
     }
   }
+  if (action === 'stage_byo_study_config') {
+    if (!overlayFiles || overlayFiles.length === 0) {
+      return null;
+    }
+    if (typeof raw.params.studyId !== 'string' || !raw.params.studyId.trim()) {
+      return null;
+    }
+    if (typeof raw.params.bundleSlug !== 'string' || !raw.params.bundleSlug.trim()) {
+      return null;
+    }
+  }
 
   return {
     v: 1,
@@ -472,6 +485,26 @@ export class DraftConfirmStore {
       );
     }
     const requiresFallbackCompatibilityAck = hasFallback ? true : input.requiresFallbackCompatibilityAck;
+
+    if (input.action === 'stage_byo_study_config') {
+      if (!Array.isArray(input.overlayFiles) || input.overlayFiles.length === 0) {
+        throw new Error(
+          'non-empty verbatim overlayFiles with SHA-256 digests are required to sign a stage_byo_study_config proposal'
+        );
+      }
+      const checkedOverlay = parseOverlayFiles(input.overlayFiles);
+      if (!checkedOverlay) {
+        throw new Error(
+          `invalid overlayFiles or size exceeds ${MAX_SKILL_FILE_BYTES} bytes/file or ${MAX_SKILL_TOTAL_BYTES} bytes total`
+        );
+      }
+      if (typeof input.params.studyId !== 'string' || !input.params.studyId.trim()) {
+        throw new Error('params.studyId is required to sign a stage_byo_study_config proposal');
+      }
+      if (typeof input.params.bundleSlug !== 'string' || !input.params.bundleSlug.trim()) {
+        throw new Error('params.bundleSlug is required to sign a stage_byo_study_config proposal');
+      }
+    }
 
     const expiresAt = new Date(this.now() + this.ttlMs).toISOString();
     const warnings = input.warnings?.filter((w) => typeof w === 'string' && w.trim().length > 0);

@@ -15,6 +15,7 @@
  */
 
 import crypto from 'node:crypto';
+import { getExecutionContext } from '@databricks/appkit';
 import {
   DEFAULT_QUESTION_ID,
   DEFAULT_REVIEW_QUEUE,
@@ -56,12 +57,30 @@ import {
 
 export const FAITHFULNESS_REVIEW_TABLE = 'cap_evals.faithfulness_review';
 export const FAITHFULNESS_ANSWERS_TABLE = 'cap_evals.faithfulness_answers';
-export const FAITHFULNESS_ITEM_META_TABLE = 'cap_evals.faithfulness_item_meta';
+export const FAITHFULNESS_META_VOLUME = 'cap_evals.faithfulness_meta';
+export const FAITHFULNESS_META_SCHEMA_VERSION = 1;
+export const FAITHFULNESS_META_MAX_BYTES = 256 * 1024;
+export const FAITHFULNESS_META_CONCURRENCY = 8;
 
 const SP_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const META_QUERY_CHUNK_SIZE = 100;
+const SAFE_SAMPLE_KEY_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const ALLOWED_META_KEYS: ReadonlySet<string> = new Set([
+  'schema_version',
+  'sample_key',
+  'cell',
+  'scrub_terms',
+  'created_at',
+]);
 
 export type ReviewSqlRunner = (statement: string, params?: Record<string, string>) => Promise<(string | null)[][]>;
+
+export type ReviewVolumeFileReadResult =
+  | { kind: 'ok'; text: string }
+  | { kind: 'not_found'; volumeMissing?: boolean; message?: string }
+  | { kind: 'oversize'; message: string }
+  | { kind: 'error'; status?: number; message: string };
+
+export type ReviewItemMetaFileReader = (apiPath: string) => Promise<ReviewVolumeFileReadResult>;
 
 export interface OboSqlReviewStoreConfig {
   catalog: string;
@@ -73,10 +92,11 @@ export interface OboSqlReviewStoreConfig {
   /** Optional OBO SQL runner override for unit / contract tests (defaults to OBO `runSqlStatement`). */
   runSql?: ReviewSqlRunner;
   /**
-   * Server-side SP SQL runner executed strictly OUTSIDE `appkit.asUser(req).run(...)` (Contract v4 / M3).
-   * Reads `<catalog>.cap_evals.faithfulness_item_meta` as the app's own SP (`local.admin_app_sp`), never OBO.
+   * Server-side SP Files API reader executed strictly OUTSIDE `appkit.asUser(req).run(...)` (S1-1 Option 2).
+   * Reads `/Volumes/<catalog>/cap_evals/faithfulness_meta/v1/items/<sample_key>.json` as `local.admin_app_sp`,
+   * never OBO and with zero SP SQL calls.
    */
-  spRunSql?: ReviewSqlRunner;
+  spReadMetaFile?: ReviewItemMetaFileReader;
   /** Server-side warning logger for fail-closed item-meta failures. */
   logWarn?: (message: string) => void;
   now?: () => number;
@@ -287,21 +307,207 @@ export function parseSamplingCell(raw: string | null | undefined): ReviewSamplin
   return undefined;
 }
 
-function parseScrubTermsJson(raw: string | null | undefined): string[] | null {
-  if (typeof raw !== 'string' || !raw.trim()) return null;
+export function isSafeReviewSampleKey(sampleKey: string): boolean {
+  return SAFE_SAMPLE_KEY_RE.test(sampleKey);
+}
+
+/**
+ * Builds the Files API path for a single blind-review sidecar object:
+ * `/api/2.0/fs/files/Volumes/<catalog>/cap_evals/faithfulness_meta/v1/items/<sample_key>.json`.
+ * Returns `null` if either `catalog` or `sampleKey` fails strict path-safety validation.
+ */
+export function faithfulnessMetaFilePath(catalog: string, sampleKey: string): string | null {
+  if (!PLAIN_CATALOG_RE.test(catalog) || !SAFE_SAMPLE_KEY_RE.test(sampleKey)) {
+    return null;
+  }
+  return `/api/2.0/fs/files/Volumes/${encodeURIComponent(catalog)}/cap_evals/faithfulness_meta/v1/items/${encodeURIComponent(sampleKey)}.json`;
+}
+
+/**
+ * Strictly validates a sidecar JSON document from `cap_evals.faithfulness_meta` (S1-1 Option 2 §3 & §6).
+ * Fails closed (`null`) on:
+ * - UTF-8 byte length > 256 KiB
+ * - invalid JSON or non-object root
+ * - ANY unknown/extra key outside `{schema_version, sample_key, cell, scrub_terms, created_at}`
+ * - `schema_version !== 1` (must be strict number 1)
+ * - `sample_key !== expectedSampleKey`
+ * - non-string `cell` or empty/non-string `created_at`
+ * - non-array `scrub_terms` or any non-string element
+ */
+export function parseItemMetaSidecarJson(rawText: string, expectedSampleKey: string): ReviewItemMetaEntry | null {
+  if (typeof rawText !== 'string' || !rawText.trim()) return null;
+  if (Buffer.byteLength(rawText, 'utf8') > FAITHFULNESS_META_MAX_BYTES) return null;
+
+  let parsed: unknown;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return null;
-    const out: string[] = [];
-    for (const entry of parsed) {
-      if (typeof entry !== 'string') continue;
-      const trimmed = entry.trim();
-      if (trimmed.length > 0) out.push(trimmed);
-    }
-    return out;
+    parsed = JSON.parse(rawText);
   } catch {
     return null;
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_META_KEYS.has(key)) return null;
+  }
+
+  if (typeof obj.schema_version !== 'number' || obj.schema_version !== FAITHFULNESS_META_SCHEMA_VERSION) {
+    return null;
+  }
+  if (typeof obj.sample_key !== 'string' || obj.sample_key !== expectedSampleKey) {
+    return null;
+  }
+  if (typeof obj.cell !== 'string' || !obj.cell.trim()) {
+    return null;
+  }
+  if (typeof obj.created_at !== 'string' || !obj.created_at.trim()) {
+    return null;
+  }
+  if (!Array.isArray(obj.scrub_terms)) {
+    return null;
+  }
+
+  const terms: string[] = [];
+  for (const entry of obj.scrub_terms) {
+    if (typeof entry !== 'string') return null;
+    const trimmed = entry.trim();
+    if (!trimmed) return null;
+    terms.push(trimmed);
+  }
+
+  return {
+    cell: parseSamplingCell(obj.cell),
+    terms,
+  };
+}
+
+function isVolumeOrSchemaMissing404(rawBody: string): boolean {
+  if (!rawBody) return false;
+  if (/SCHEMA_DOES_NOT_EXIST|CATALOG_DOES_NOT_EXIST|VOLUME_DOES_NOT_EXIST/i.test(rawBody)) {
+    return true;
+  }
+  if (/\b(volume|schema|catalog)\b[^\n]{0,160}\b(does not exist|not found)\b/i.test(rawBody)) {
+    return true;
+  }
+  return false;
+}
+
+async function readResponseTextCapped(
+  resp: Response,
+  maxBytes: number
+): Promise<{ ok: true; text: string } | { ok: false }> {
+  const contentLengthHeader = resp.headers?.get?.('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await resp.body?.cancel?.().catch(() => {});
+      return { ok: false };
+    }
+  }
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const result: { done: boolean; value?: Uint8Array } = await reader.read();
+        if (result.done) break;
+        const value = result.value;
+        if (value instanceof Uint8Array) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            return { ok: false };
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return { ok: true, text: Buffer.concat(chunks, total).toString('utf8') };
+  }
+  const buf = Buffer.from(await resp.arrayBuffer());
+  if (buf.byteLength > maxBytes) {
+    return { ok: false };
+  }
+  return { ok: true, text: buf.toString('utf8') };
+}
+
+export interface SpVolumeMetaFileReaderOptions {
+  workspaceUrl?: string;
+  orgId?: string;
+  authenticate?: (headers: Headers) => Promise<void> | void;
+  fetchImpl?: typeof fetch;
+  maxBytes?: number;
+}
+
+/**
+ * Production App SP Files API reader for `cap_evals.faithfulness_meta`.
+ * Must be invoked strictly OUTSIDE `appkit.asUser(req).run(...)` so `getExecutionContext().client`
+ * authenticates as `local.admin_app_sp` (which holds `READ_VOLUME` only on `faithfulness_meta` and
+ * zero `CAN_USE` on the `cap-evals` SQL warehouse).
+ */
+export function createSpVolumeMetaFileReader(options: SpVolumeMetaFileReaderOptions = {}): ReviewItemMetaFileReader {
+  const maxBytes = options.maxBytes ?? FAITHFULNESS_META_MAX_BYTES;
+  const doFetch = options.fetchImpl ?? fetch;
+
+  return async (apiPath: string): Promise<ReviewVolumeFileReadResult> => {
+    if (!apiPath.startsWith('/api/2.0/fs/files/Volumes/')) {
+      return { kind: 'error', status: 400, message: 'Invalid Files API volume path.' };
+    }
+    try {
+      let rawHost = options.workspaceUrl?.trim() ?? '';
+      let clientConfig: { host?: string; authenticate: (headers: Headers) => Promise<void> | void } | null = null;
+      if (!rawHost || !options.authenticate) {
+        clientConfig = getExecutionContext().client.config;
+        if (!rawHost) rawHost = clientConfig.host?.trim() ?? '';
+      }
+      const base = rawHost.replace(/\/+$/, '');
+      if (!base.startsWith('https://') && !base.startsWith('http://')) {
+        return { kind: 'error', status: 500, message: 'Workspace URL is not configured for volume metadata reads.' };
+      }
+
+      const headers = new Headers();
+      if (options.authenticate) {
+        await options.authenticate(headers);
+      } else if (clientConfig) {
+        await clientConfig.authenticate(headers);
+      }
+      if (options.orgId && options.orgId.trim()) {
+        headers.set('X-Databricks-Org-Id', options.orgId.trim());
+      }
+
+      const resp = await doFetch(`${base}${apiPath}`, { method: 'GET', headers });
+      if (resp.status === 404) {
+        const rawBody = await resp.text().catch(() => '');
+        return {
+          kind: 'not_found',
+          volumeMissing: isVolumeOrSchemaMissing404(rawBody),
+          message: rawBody.slice(0, 200) || 'Metadata file not found.',
+        };
+      }
+      if (!resp.ok) {
+        const rawBody = await resp.text().catch(() => '');
+        return {
+          kind: 'error',
+          status: resp.status,
+          message: `HTTP ${resp.status} reading review metadata volume${rawBody ? `: ${rawBody.slice(0, 180)}` : ''}`,
+        };
+      }
+
+      const body = await readResponseTextCapped(resp, maxBytes);
+      if (!body.ok) {
+        return { kind: 'oversize', message: `Review metadata file exceeded ${maxBytes} byte limit.` };
+      }
+      return { kind: 'ok', text: body.text };
+    } catch (err) {
+      return {
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
 }
 
 export class OboSqlReviewStore implements ReviewStore {
@@ -311,7 +517,7 @@ export class OboSqlReviewStore implements ReviewStore {
   private readonly reviewersGroup: string;
   private readonly adminContact: string;
   private readonly runSql: ReviewSqlRunner;
-  private readonly spRunSql?: ReviewSqlRunner;
+  private readonly spReadMetaFile?: ReviewItemMetaFileReader;
   private readonly logWarn: (message: string) => void;
   private readonly now: () => number;
   private readonly uuid: () => string;
@@ -330,7 +536,7 @@ export class OboSqlReviewStore implements ReviewStore {
     const apiCall = config.apiCall ?? databricksRequest;
     this.runSql =
       config.runSql ?? ((statement, params = {}) => runSqlStatement(this.warehouse, statement, params, apiCall));
-    this.spRunSql = config.spRunSql;
+    this.spReadMetaFile = config.spReadMetaFile;
     this.logWarn = config.logWarn ?? ((msg) => console.warn(msg));
     this.now = config.now ?? (() => Date.now());
     this.uuid = config.uuid ?? (() => crypto.randomUUID());
@@ -342,10 +548,6 @@ export class OboSqlReviewStore implements ReviewStore {
 
   private get answersTable(): string {
     return `${this.catalog}.${FAITHFULNESS_ANSWERS_TABLE}`;
-  }
-
-  private get itemMetaTable(): string {
-    return `${this.catalog}.${FAITHFULNESS_ITEM_META_TABLE}`;
   }
 
   private notReviewerResult(): { ok: false; reason: 'not_reviewer'; ask: string; reviewersGroup?: string } {
@@ -454,23 +656,25 @@ LIMIT 1`.trim();
   }
 
   /**
-   * Contract v4 §6D / M3: reads `<catalog>.cap_evals.faithfulness_item_meta`
-   * (`sample_key, cell, scrub_terms_json, created_at`) strictly server-side using the app's own
-   * SP identity (`spRunSql`, invoked OUTSIDE `appkit.asUser(req).run(...)`).
+   * S1-1 Option 2: reads `/Volumes/<catalog>/cap_evals/faithfulness_meta/v1/items/<sample_key>.json`
+   * strictly server-side using the app's own SP identity (`spReadMetaFile`, invoked OUTSIDE
+   * `appkit.asUser(req).run(...)`), with ZERO SP SQL calls and NO `spRunSql` fallback.
    *
    * Security invariants:
-   * - NEVER reads raw eval trial tables, and NEVER runs OBO as the signed-in reviewer.
-   * - Treats `sample_key` as completely opaque (never computes HMAC/hash of `trial_id`).
-   * - Fails CLOSED when `spRunSql` is unconfigured, errors, or returns malformed `scrub_terms_json`.
+   * - NEVER reads raw eval trial tables, NEVER runs SP SQL, and NEVER runs OBO as the signed-in reviewer.
+   * - Validates every `sample_key` against `^[A-Za-z0-9_-]{1,128}$` before constructing any Files API URL.
+   * - Enforces bounded concurrency (`FAITHFULNESS_META_CONCURRENCY = 8`), 256 KiB cap, and strict 5-key JSON schema.
+   * - Fails CLOSED when `spReadMetaFile` is unconfigured, errors, or returns malformed/extra-key/mismatched JSON.
    */
   async loadItemMeta(sampleKeys: ReadonlyArray<string>): Promise<ReviewItemMetaResult> {
     const uniqueKeys = Array.from(new Set(sampleKeys.map((k) => k.trim()).filter(Boolean)));
     if (uniqueKeys.length === 0) {
       return { ok: true, bySampleKey: new Map(), globalTerms: [] };
     }
-    if (!this.spRunSql) {
+    const readMetaFile = this.spReadMetaFile;
+    if (!readMetaFile) {
       this.logWarn(
-        '[review] faithfulness_item_meta SP reader is not configured; refusing to serve un-scrubbed items (fail closed)'
+        '[review] faithfulness_meta SP Files API reader is not configured; refusing to serve un-scrubbed items (fail closed)'
       );
       return {
         ok: false,
@@ -479,62 +683,89 @@ LIMIT 1`.trim();
       };
     }
 
+    const validPairs: Array<{ sampleKey: string; apiPath: string }> = [];
+    for (const key of uniqueKeys) {
+      const apiPath = faithfulnessMetaFilePath(this.catalog, key);
+      if (!apiPath) {
+        this.logWarn(
+          `[review] invalid sample_key ${JSON.stringify(key.slice(0, 24))} rejected before Files API read; withholding item (fail closed)`
+        );
+        continue;
+      }
+      validPairs.push({ sampleKey: key, apiPath });
+    }
+    if (validPairs.length === 0) {
+      return { ok: true, bySampleKey: new Map(), globalTerms: [] };
+    }
+
     const bySampleKey = new Map<string, ReviewItemMetaEntry>();
     const globalTermSet = new Set<string>();
+    let volumeMissingCount = 0;
+    let errorCount = 0;
+    let firstErrorMessage = '';
 
-    try {
-      for (let offset = 0; offset < uniqueKeys.length; offset += META_QUERY_CHUNK_SIZE) {
-        const chunk = uniqueKeys.slice(offset, offset + META_QUERY_CHUNK_SIZE);
-        const params: Record<string, string> = {};
-        const placeholders: string[] = [];
-        for (let i = 0; i < chunk.length; i++) {
-          const name = `k${i}`;
-          params[name] = chunk[i];
-          placeholders.push(`:${name}`);
+    let cursor = 0;
+    const workerCount = Math.min(FAITHFULNESS_META_CONCURRENCY, validPairs.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (cursor < validPairs.length) {
+        const idx = cursor;
+        cursor += 1;
+        const { sampleKey, apiPath } = validPairs[idx];
+        let res: ReviewVolumeFileReadResult;
+        try {
+          res = await readMetaFile(apiPath);
+        } catch (err) {
+          res = { kind: 'error', message: err instanceof Error ? err.message : String(err) };
         }
-        const sql = `
-SELECT
-  sample_key,
-  cell,
-  scrub_terms_json,
-  CAST(created_at AS STRING) AS created_at
-FROM ${this.itemMetaTable}
-WHERE sample_key IN (${placeholders.join(', ')})
-ORDER BY created_at ASC`.trim();
-        const rows = await this.spRunSql(sql, params);
-        for (const r of rows) {
-          const sampleKey = (r[0] ?? '').trim();
-          if (!sampleKey) continue;
-          const terms = parseScrubTermsJson(r[2]);
-          if (terms === null) {
-            this.logWarn(
-              `[review] invalid scrub_terms_json in faithfulness_item_meta for sample_key ${sampleKey.slice(0, 12)}…; withholding item (fail closed)`
-            );
-            bySampleKey.delete(sampleKey);
-            continue;
+        if (res.kind === 'not_found') {
+          if (res.volumeMissing) {
+            volumeMissingCount += 1;
           }
-          const cell = parseSamplingCell(r[1]);
-          for (const t of terms) globalTermSet.add(t);
-          bySampleKey.set(sampleKey, { cell, terms });
+          continue;
         }
+        if (res.kind === 'oversize') {
+          this.logWarn(
+            `[review] oversize faithfulness_meta sidecar for sample_key ${sampleKey.slice(0, 12)}… (${res.message}); withholding item (fail closed)`
+          );
+          continue;
+        }
+        if (res.kind === 'error') {
+          errorCount += 1;
+          if (!firstErrorMessage) firstErrorMessage = res.message;
+          this.logWarn(
+            `[review] faithfulness_meta SP Files API read failed for ${sampleKey.slice(0, 12)}… (${res.message}); failing closed`
+          );
+          continue;
+        }
+        const parsed = parseItemMetaSidecarJson(res.text, sampleKey);
+        if (!parsed) {
+          this.logWarn(
+            `[review] invalid faithfulness_meta sidecar JSON for sample_key ${sampleKey.slice(0, 12)}…; withholding item (fail closed)`
+          );
+          continue;
+        }
+        for (const t of parsed.terms) globalTermSet.add(t);
+        bySampleKey.set(sampleKey, parsed);
       }
-      return { ok: true, bySampleKey, globalTerms: Array.from(globalTermSet) };
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      this.logWarn(`[review] faithfulness_item_meta SP query failed (${detail}); failing closed`);
-      if (isTableNotFoundError(err)) {
-        return {
-          ok: false,
-          reason: 'not_found',
-          message: 'Review item-metadata table is not initialized in this workspace.',
-        };
-      }
+    });
+
+    await Promise.all(workers);
+
+    if (volumeMissingCount === validPairs.length) {
+      return {
+        ok: false,
+        reason: 'not_found',
+        message: 'Review item-metadata volume is not initialized in this workspace.',
+      };
+    }
+    if (errorCount === validPairs.length) {
       return {
         ok: false,
         reason: 'unavailable',
-        message: detail || 'Failed to read review item metadata.',
+        message: firstErrorMessage || 'Failed to read review item metadata.',
       };
     }
+    return { ok: true, bySampleKey, globalTerms: Array.from(globalTermSet) };
   }
 
   async loadQueueSnapshot(queue: string): Promise<ReviewStoreReadResult<ReviewQueueSnapshot>> {

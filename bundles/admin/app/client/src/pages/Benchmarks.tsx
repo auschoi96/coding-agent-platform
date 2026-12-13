@@ -343,15 +343,41 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
   const taskQuarantine = useSwrAnalyticsQuery('task_quarantine', catalogParams, {
     autoStart: activeTab === 'suites',
   });
-  const [runbookOpen, setRunbookOpen] = useState(false);
+  const [runbookOpen, setRunbookOpen] = useState(() => searchParams.get('runbook') === 'value-suite');
   const [selectedRun, setSelectedRun] = useState<BenchmarkExamplesResponse['runs'][number] | null>(null);
   const [runTriggerEl, setRunTriggerEl] = useState<HTMLElement | null>(null);
   const runRowRefs = useRef<Map<number, HTMLTableRowElement>>(new Map());
+  const handleRunbookOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      setRunbookOpen(nextOpen);
+      if (!nextOpen && searchParams.get('runbook')) {
+        const qs = new URLSearchParams(searchParams);
+        qs.delete('runbook');
+        setSearchParams(qs, { replace: true });
+      }
+    },
+    [searchParams, setSearchParams]
+  );
+  useEffect(() => {
+    const paramTab = searchParams.get('tab');
+    if (isBenchmarksTab(paramTab)) {
+      setActiveTab((prev) => (prev === paramTab ? prev : paramTab));
+      if (paramTab === 'create' && searchParams.get('runbook') !== 'value-suite') {
+        setRunbookOpen(false);
+      }
+    } else if (searchParams.get('section')?.trim().toLowerCase() === 'suites') {
+      setActiveTab((prev) => (prev === 'suites' ? prev : 'suites'));
+    }
+    if (searchParams.get('runbook') === 'value-suite') {
+      setRunbookOpen(true);
+    }
+  }, [searchParams]);
   const handleTabChange = useCallback(
     (next: string) => {
       if (!isBenchmarksTab(next)) return;
       setActiveTab(next);
       const qs = new URLSearchParams(searchParams);
+      qs.delete('section');
       if (next === 'suites') qs.delete('tab');
       else qs.set('tab', next);
       setSearchParams(qs, { replace: true });
@@ -1127,7 +1153,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
         />
       </div>
 
-      <Dialog open={runbookOpen} onOpenChange={setRunbookOpen}>
+      <Dialog open={runbookOpen} onOpenChange={handleRunbookOpenChange}>
         <DialogContent className="sm:max-w-3xl max-h-[85vh] overflow-y-auto overflow-x-hidden">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">

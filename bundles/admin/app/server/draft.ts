@@ -86,6 +86,11 @@ import {
   type SqlRunner,
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
+import {
+  prepareDraftEnvironmentImageDraft,
+  validateDraftEnvironmentImageInput,
+  type ValidatedDraftEnvironmentImageInput,
+} from './image-pin';
 import { verifySystemAiDestinationModelExists } from './system-ai-models';
 import {
   auditExternalNames,
@@ -6119,6 +6124,48 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     };
   };
 
+  const launchDraftEnvironmentImage = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedDraftEnvironmentImageInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+      throw new DraftRefused(
+        `edits_json exceeds maximum allowed size of ${MAX_EDITS_BYTES} bytes`,
+        400,
+        'Keep the environment image pin payload within 8 KB and retry.'
+      );
+    }
+
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      assertInputsDigestAndNoDrift(rec, v.expectedInstalledDigest, v.expectedBaseRelease);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'draft_environment_image',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      edits_json: v.editsJson,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'draft_environment_image',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
   const launchAddModelService = async (
     req: Request,
     asUser: AsUser,
@@ -6219,6 +6266,7 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     launchEditEvalSuite,
     launchDraftSkillVersion,
     launchDraftBenchmarkTask,
+    launchDraftEnvironmentImage,
     launchAddModelService,
     launchRollbackPart,
   };
@@ -6243,6 +6291,7 @@ export type QuickDraftKind =
   | 'edit_eval_suite'
   | 'draft_benchmark_task'
   | 'remove_benchmark_task'
+  | 'draft_environment_image'
   | 'add_model_service'
   | 'rollback_part';
 
@@ -6424,6 +6473,7 @@ export function registerDraftRoutes(
         'edit_eval_suite',
         'draft_benchmark_task',
         'remove_benchmark_task',
+        'draft_environment_image',
         'add_model_service',
         'rollback_part',
       ]);
@@ -6926,6 +6976,40 @@ export function registerDraftRoutes(
         });
       }
 
+      if (kind === 'draft_environment_image') {
+        const prepared = await prepareDraftEnvironmentImageDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          payload: body.payload,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'draft_environment_image',
+          displayAction: 'draft_environment_image',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            mode: prepared.payload.mode,
+            slug: prepared.payload.slug,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          caveats: prepared.caveats,
+          kitYamlHasComments: false,
+        });
+      }
+
       if (kind === 'draft_benchmark_task') {
         const rawVolumeReader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
         const oboTaskVolumeReader: TaskVolumeReader = {
@@ -7362,6 +7446,18 @@ export function registerDraftRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await launcher.launchEditEvalSuite(req, asUser, checked.value);
+      } else if (proposal.action === 'draft_environment_image') {
+        const checked = validateDraftEnvironmentImageInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await launcher.launchDraftEnvironmentImage(req, asUser, checked.value);
       } else if (proposal.action === 'draft_benchmark_task') {
         const checked = validateDraftBenchmarkTaskInput({
           changeId: proposal.changeId,

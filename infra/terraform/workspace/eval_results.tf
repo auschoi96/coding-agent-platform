@@ -274,6 +274,20 @@ resource "databricks_sql_table" "harbor_trial_usage" {
   depends_on      = [databricks_sql_table.harbor_trials, databricks_sql_table.gateway_requests, databricks_sql_table.gateway_cost_daily]
 }
 
+# Narrow kit-owned view over cap_obs.gateway_requests keyed by P3-0 request_tags['cap.run_id'] and ['cap.trial_id'].
+# Queried read-only by harbor_job.py (as cap-eval) between interleaved rounds for fallback-model exhaustion early stop
+# with ZERO mid-run writes to harbor_trials. Granted SELECT to cap-eval only (never eval_readers or cap-trial).
+resource "databricks_sql_table" "harbor_live_trial_usage" {
+  catalog_name    = local.kit.catalog
+  schema_name     = "cap_evals"
+  name            = "harbor_live_trial_usage"
+  table_type      = "VIEW"
+  warehouse_id    = local.kit.warehouse_id
+  comment         = "Narrow cap-eval-only view of settled MODEL_SERVICE destination_models per (cap.run_id, cap.trial_id, service_name) for between-round fallback early stop without mid-run harbor_trials writes. Rows lag about 25 minutes."
+  view_definition = templatefile("${path.module}/eval_results/harbor_live_trial_usage.sql.tftpl", { catalog = local.kit.catalog })
+  depends_on      = [databricks_grant.evals_ci, databricks_sql_table.gateway_requests]
+}
+
 # Each trial's sessions in the unified trace table (trace_views.tf), matched on the session IDs Harbor recorded: the same tool, error,
 # loop and credential signals the online evals compute for developers, for both harnesses (Codex's own traces carry no tool calls).
 resource "databricks_sql_table" "harbor_trial_sessions" {
@@ -783,6 +797,13 @@ resource "databricks_grant" "eval_fixture_discounts_trial" {
 # The regression gate (evals/harbor/gate.py) runs as cap-eval and reads each trial's gateway rows.
 resource "databricks_grant" "harbor_trial_usage_eval" {
   table      = databricks_sql_table.harbor_trial_usage.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
+}
+
+# harbor_job.py (running as cap-eval) reads settled per-trial destination_models between rounds without writing harbor_trials mid-run.
+resource "databricks_grant" "harbor_live_trial_usage_eval" {
+  table      = databricks_sql_table.harbor_live_trial_usage.id
   principal  = data.databricks_service_principal.eval.application_id
   privileges = ["SELECT"]
 }
@@ -1537,6 +1558,27 @@ resource "databricks_grant" "mcp_cassettes_eval" {
   privileges = ["READ_VOLUME", "WRITE_VOLUME"]
 }
 
+# ---- Blind human-review item-metadata sidecar volume (S1-1 Option 2) -----------------------------
+# Volume cap_evals.faithfulness_meta is created by bundles/core/resources/volumes.yml (no inline grants).
+# cap-faithfulness-sample writes per-item JSON sidecars at v1/items/<sample_key>.json and cap-admin reads
+# them strictly server-side via UC Files API as local.admin_app_sp outside asUser() — avoiding any
+# cap-evals SQL warehouse grant on cap-admin's SP.
+# Access is strictly cap-eval (READ_VOLUME, WRITE_VOLUME) and local.admin_app_sp (READ_VOLUME ONLY).
+# ZERO grants to cap-trial, eval_readers, approvers_group, reviewers_group, command_center_group,
+# session_reviewers, or transcript_readers.
+resource "databricks_grant" "faithfulness_meta_eval" {
+  volume     = "${local.kit.catalog}.cap_evals.faithfulness_meta"
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["READ_VOLUME", "WRITE_VOLUME"]
+}
+
+resource "databricks_grant" "faithfulness_meta_admin_app" {
+  count      = local.admin_app_sp == null ? 0 : 1
+  volume     = "${local.kit.catalog}.cap_evals.faithfulness_meta"
+  principal  = local.admin_app_sp
+  privileges = ["READ_VOLUME"]
+}
+
 # ---- Per-metric paired 95% CIs (evals/harbor/gate.py, report-only) -------------------------------
 # Append-only sibling of harbor_gate_results: one row per (run_id, gated_at, metric_name) per arm.
 # Written ONLY after the sibling harbor_gate_results row succeeds, with the exact same gated_at
@@ -1814,4 +1856,319 @@ resource "databricks_grant" "harbor_task_quarantine_approvers" {
   table      = databricks_sql_table.harbor_task_quarantine.id
   principal  = local.approvers_group
   privileges = ["SELECT"]
+}
+
+# ---- Value Study Studio (Phase 0: immutable study specs, locked audit view, calibration receipts & G6 volume) ----
+# Append-only revisions of pre-registered Value Studies (zero updated_at; current state resolved via
+# QUALIFY row_number() OVER (PARTITION BY study_id ORDER BY revision_num DESC) = 1). Draft rows stay hidden
+# from eval_readers (zero grants to eval_readers, reviewers_group, cap-trial, or admin_app_sp); approvers
+# append via OBO SQL (SELECT, MODIFY) and cap-eval reads locked study digests at gate time (SELECT).
+resource "databricks_sql_table" "study_specs_v1" {
+  catalog_name       = local.kit.catalog
+  schema_name        = "cap_evals"
+  name               = "study_specs_v1"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = local.kit.warehouse_id
+  comment            = "Append-only Value Study Studio revisions (zero updated_at): intake, Step 2 brief, Step 3 value_card_digest, Step 4 metrics, Step 5 matrix, Step 6 environment, Step 7 arms plan and study_lock_digest. Approvers OBO SELECT+MODIFY and cap-eval SELECT only; drafts hidden from eval_readers."
+  properties = {
+    "delta.appendOnly"        = "true"
+    "delta.enableRowTracking" = "true"
+  }
+
+  column {
+    name     = "study_id"
+    type     = "string"
+    nullable = false
+    comment  = "Lowercase study slug matching ^[a-z0-9][a-z0-9_-]{0,63}$."
+  }
+  column {
+    name     = "revision_num"
+    type     = "int"
+    nullable = false
+    comment  = "Monotonically increasing 1-based revision number per study_id."
+  }
+  column {
+    name     = "status"
+    type     = "string"
+    nullable = false
+    comment  = "Lifecycle state: draft, card_locked, study_locked, calibrated, running, completed, or archived."
+  }
+  column {
+    name     = "current_step"
+    type     = "int"
+    nullable = false
+    comment  = "Active Study Studio step number (1..10)."
+  }
+  column {
+    name     = "owner_user"
+    type     = "string"
+    nullable = false
+    comment  = "OBO approver principal that appended this revision."
+  }
+  column {
+    name    = "assistant_session_id"
+    type    = "string"
+    comment = "Optional linked In-App Kit Assistant session ID."
+  }
+  column {
+    name     = "subject_json"
+    type     = "string"
+    nullable = false
+    comment  = "Canonical JSON of Step 1 subject intake (example_ids, subject_kind, subject_ref)."
+  }
+  column {
+    name    = "purpose_brief_json"
+    type    = "string"
+    comment = "Canonical JSON of Step 2 grounded purpose brief (summary, citations, pillars, out_of_scope)."
+  }
+  column {
+    name    = "value_card_json"
+    type    = "string"
+    comment = "Canonical JSON of Step 3 pre-registered Value-Hypothesis Card (claims, ground truth, falsifiers)."
+  }
+  column {
+    name    = "value_card_digest"
+    type    = "string"
+    comment = "Immutable Stage 1 SHA-256 over canonical value_card_json, sealed at Step 3."
+  }
+  column {
+    name    = "card_locked_at"
+    type    = "timestamp"
+    comment = "UTC timestamp when Stage 1 Value Card lock was sealed."
+  }
+  column {
+    name    = "card_locked_by"
+    type    = "string"
+    comment = "OBO approver principal who sealed Stage 1 Value Card lock."
+  }
+  column {
+    name    = "metrics_json"
+    type    = "string"
+    comment = "Canonical JSON of Step 4 declarative G3 metric templates."
+  }
+  column {
+    name    = "claims_matrix_json"
+    type    = "string"
+    comment = "Canonical JSON of Step 5 claims-to-tasks coverage matrix."
+  }
+  column {
+    name    = "environment_json"
+    type    = "string"
+    comment = "Canonical JSON of Step 6 environment specification and allowed CLI executables."
+  }
+  column {
+    name    = "arms_plan_json"
+    type    = "string"
+    comment = "Canonical JSON of Step 7 Harbor job, attempts, and comparison arms plan."
+  }
+  column {
+    name    = "study_lock_digest"
+    type    = "string"
+    comment = "Immutable Stage 2 SHA-256 over value_card_digest + metrics + claims_matrix + environment + arms_plan, sealed at Step 7."
+  }
+  column {
+    name    = "study_locked_at"
+    type    = "timestamp"
+    comment = "UTC timestamp when Stage 2 Study Lock was sealed."
+  }
+  column {
+    name    = "study_locked_by"
+    type    = "string"
+    comment = "OBO approver principal who sealed Stage 2 Study Lock."
+  }
+  column {
+    name     = "created_at"
+    type     = "timestamp"
+    nullable = false
+    comment  = "UTC timestamp when this immutable revision row was appended."
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
+resource "databricks_grant" "study_specs_v1_approvers" {
+  table      = databricks_sql_table.study_specs_v1.id
+  principal  = local.approvers_group
+  privileges = ["SELECT", "MODIFY"]
+}
+
+resource "databricks_grant" "study_specs_v1_eval" {
+  table      = databricks_sql_table.study_specs_v1.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
+}
+
+# Explicit 20-column UC view exposing only non-draft study revisions for workspace audit while keeping draft rows
+# hidden from eval_readers. Approvers hold a single SELECT grant; eval_readers subtracts approvers_group (#203).
+resource "databricks_sql_table" "study_specs_locked_v1" {
+  catalog_name    = local.kit.catalog
+  schema_name     = "cap_evals"
+  name            = "study_specs_locked_v1"
+  table_type      = "VIEW"
+  warehouse_id    = local.kit.warehouse_id
+  comment         = "Explicit 20-column view over cap_evals.study_specs_v1 filtering WHERE status != 'draft' so eval_readers audit locked/calibrated/running/completed studies without seeing drafts."
+  view_definition = templatefile("${path.module}/eval_results/study_specs_locked_v1.sql.tftpl", { catalog = local.kit.catalog })
+  depends_on      = [databricks_grant.evals_ci, databricks_sql_table.study_specs_v1]
+}
+
+resource "databricks_grant" "study_specs_locked_v1_approvers" {
+  table      = databricks_sql_table.study_specs_locked_v1.id
+  principal  = local.approvers_group
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "study_specs_locked_v1_readers" {
+  for_each   = setsubtract(toset(local.kit.eval_readers), toset([local.approvers_group]))
+  table      = databricks_sql_table.study_specs_locked_v1.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+# Append-only Step 8 non-circular trust-check calibration receipts (zero updated_at). Written by cap-eval
+# (SELECT, MODIFY); read by approvers (SELECT) and eval_readers minus approvers_group (#203).
+resource "databricks_sql_table" "study_calibration_v1" {
+  catalog_name       = local.kit.catalog
+  schema_name        = "cap_evals"
+  name               = "study_calibration_v1"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = local.kit.warehouse_id
+  comment            = "Append-only Step 8 Value Study Studio trust-check calibration receipts (zero updated_at): cap-known-answer mutant FP bound, solve/nop pass rates, and single-window A/A + known-bad gate verdicts."
+  properties = {
+    "delta.appendOnly"        = "true"
+    "delta.enableRowTracking" = "true"
+  }
+
+  column {
+    name     = "calibration_id"
+    type     = "string"
+    nullable = false
+    comment  = "Unique calibration receipt identifier."
+  }
+  column {
+    name     = "study_id"
+    type     = "string"
+    nullable = false
+    comment  = "Study ID matching cap_evals.study_specs_v1.study_id."
+  }
+  column {
+    name     = "value_card_digest"
+    type     = "string"
+    nullable = false
+    comment  = "Stage 1 value_card_digest locked when calibration ran."
+  }
+  column {
+    name     = "study_lock_digest"
+    type     = "string"
+    nullable = false
+    comment  = "Stage 2 study_lock_digest locked when calibration ran."
+  }
+  column {
+    name     = "suite_digest"
+    type     = "string"
+    nullable = false
+    comment  = "SHA-256 digest of the suite calibrated."
+  }
+  column {
+    name    = "known_answer_job_run_id"
+    type    = "bigint"
+    comment = "Databricks Job run ID of cap-known-answer."
+  }
+  column {
+    name    = "known_answer_fp_upper_bound"
+    type    = "double"
+    comment = "Upper bound on false-positive pass rate across known-bad mutants."
+  }
+  column {
+    name    = "known_answer_reference_pass"
+    type    = "double"
+    comment = "Reference (oracle/solve.sh) pass rate from cap-known-answer."
+  }
+  column {
+    name    = "known_answer_nop_pass"
+    type    = "double"
+    comment = "No-op baseline pass rate from cap-known-answer."
+  }
+  column {
+    name    = "gate_cal_run_id"
+    type    = "string"
+    comment = "Harbor gate calibration run ID (job-<id>) for single-window A/A and known-bad checks."
+  }
+  column {
+    name    = "aa_verdict"
+    type    = "string"
+    comment = "Gate verdict for the A/A null arm."
+  }
+  column {
+    name    = "known_bad_verdict"
+    type    = "string"
+    comment = "Gate verdict for the known-bad arm."
+  }
+  column {
+    name    = "known_good_verdict"
+    type    = "string"
+    comment = "Optional gate verdict for the known-good oracle-hint arm."
+  }
+  column {
+    name     = "overall_trust_status"
+    type     = "string"
+    nullable = false
+    comment  = "Overall Step 8 trust check outcome: pass, warn, or fail."
+  }
+  column {
+    name     = "recorded_at"
+    type     = "timestamp"
+    nullable = false
+    comment  = "UTC timestamp when this immutable calibration receipt was appended."
+  }
+  column {
+    name     = "recorded_by"
+    type     = "string"
+    nullable = false
+    comment  = "Principal or job identity that recorded this calibration receipt."
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
+resource "databricks_grant" "study_calibration_v1_eval" {
+  table      = databricks_sql_table.study_calibration_v1.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
+
+resource "databricks_grant" "study_calibration_v1_approvers" {
+  table      = databricks_sql_table.study_calibration_v1.id
+  principal  = local.approvers_group
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "study_calibration_v1_readers" {
+  for_each   = setsubtract(toset(local.kit.eval_readers), toset([local.approvers_group]))
+  table      = databricks_sql_table.study_calibration_v1.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+# Volume cap_evals.study_config is created by bundles/core/resources/volumes.yml (no inline grants).
+# Holds runtime-only G6 sensitive-term denylist (/Volumes/<catalog>/cap_evals/study_config/scrub_denylist.txt),
+# kept strictly outside git and kit.yaml. Granted ONLY to approvers (READ_VOLUME, WRITE_VOLUME) and cap-eval
+# (READ_VOLUME); ZERO grants to eval_readers, reviewers_group, cap-trial, or admin_app_sp.
+resource "databricks_grant" "study_config_approvers" {
+  volume     = "${local.kit.catalog}.cap_evals.study_config"
+  principal  = local.approvers_group
+  privileges = ["READ_VOLUME", "WRITE_VOLUME"]
+}
+
+resource "databricks_grant" "study_config_eval" {
+  volume     = "${local.kit.catalog}.cap_evals.study_config"
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["READ_VOLUME"]
 }

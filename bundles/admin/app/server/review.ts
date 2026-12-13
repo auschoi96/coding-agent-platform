@@ -35,9 +35,14 @@ import {
   type ReviewSummaryResponse,
 } from '../shared/review-types';
 import { requestProblem } from './change-binding';
-import { PLAIN_CATALOG_RE, databricksRequest, runSqlStatement, type ApiCall, type AsUser } from './install-record';
+import { PLAIN_CATALOG_RE, type ApiCall, type AsUser } from './install-record';
 import type { KitEnv } from './kit';
-import { OboSqlReviewStore, type ReviewSqlRunner } from './review/adapter';
+import {
+  OboSqlReviewStore,
+  createSpVolumeMetaFileReader,
+  type ReviewItemMetaFileReader,
+  type ReviewSqlRunner,
+} from './review/adapter';
 import {
   lintQuestionPrompt,
   scrubBlindFilePath,
@@ -192,10 +197,11 @@ export interface ReviewRoutesDeps {
   /** Optional OBO SQL runner override for unit/contract tests. */
   runSql?: ReviewSqlRunner;
   /**
-   * Server-side SP SQL runner invoked strictly OUTSIDE `asUser(req, ...)` (Contract v4 / M3).
-   * In production (`server.ts`), calls `runSqlStatement` on `getExecutionContext().client` outside `asUser`.
+   * Server-side SP Files API reader invoked strictly OUTSIDE `asUser(req, ...)` (S1-1 Option 2).
+   * In production (`server.ts`), reads `/Volumes/<catalog>/cap_evals/faithfulness_meta/v1/items/<sample_key>.json`
+   * using `getExecutionContext().client` as `local.admin_app_sp` with zero SP SQL calls.
    */
-  spRunSql?: ReviewSqlRunner;
+  spReadMetaFile?: ReviewItemMetaFileReader;
   /** Configured UC account group whose members may review (S2; defaults to cap-reviewers-<workspaceId>-<target>). */
   reviewersGroup?: string;
   /** Server-side warning logger for fail-closed item-meta failures. */
@@ -264,10 +270,13 @@ export function registerReviewRoutes(
       return false;
     }
     const warehouse = env.warehouse.trim();
-    // Contract v4 / M3: SP SQL runner runs strictly OUTSIDE `asUser(req, ...)` via `getExecutionContext().client`.
-    const spRunSql: ReviewSqlRunner =
-      deps.spRunSql ??
-      ((statement, params = {}) => runSqlStatement(warehouse, statement, params, deps.apiCall ?? databricksRequest));
+    // S1-1 Option 2: SP Files API reader runs strictly OUTSIDE `asUser(req, ...)` via `getExecutionContext().client`.
+    const spReadMetaFile: ReviewItemMetaFileReader =
+      deps.spReadMetaFile ??
+      createSpVolumeMetaFileReader({
+        workspaceUrl: env.workspaceUrl,
+        orgId: env.workspaceId,
+      });
     store = new OboSqlReviewStore({
       catalog: env.catalog,
       warehouse,
@@ -275,7 +284,7 @@ export function registerReviewRoutes(
       adminContact: deps.adminContact,
       apiCall: deps.apiCall,
       runSql: deps.runSql,
-      spRunSql,
+      spReadMetaFile,
       logWarn,
       now: deps.now,
     });
@@ -333,7 +342,7 @@ export function registerReviewRoutes(
       const rawEligible = snap.items.filter((item) => isItemEligibleForViewer(item, snap.viewerAnsweredBy, nowMs));
       let eligible = rawEligible;
       if (rawEligible.length > 0) {
-        // Contract v4.1 / M3: read `faithfulness_item_meta` strictly OUTSIDE `asUser(req, ...)` as app SP (fail closed).
+        // S1-1 Option 2: read `faithfulness_meta` sidecar JSON strictly OUTSIDE `asUser(req, ...)` as app SP (fail closed).
         const metaRes = await store.loadItemMeta(rawEligible.map((item) => item.itemId));
         if (!metaRes.ok) {
           if (metaRes.reason === 'not_found') {
@@ -350,9 +359,7 @@ export function registerReviewRoutes(
         }
         eligible = rawEligible.filter((item) => metaRes.bySampleKey.has(item.itemId));
         if (eligible.length === 0) {
-          logWarn(
-            `[review] /summary failing closed: 0 of ${rawEligible.length} eligible items have faithfulness_item_meta`
-          );
+          logWarn(`[review] /summary failing closed: 0 of ${rawEligible.length} eligible items have faithfulness_meta`);
           res.status(503).json({
             reason: 'meta_unavailable',
             error: "Reviews aren't available right now",
@@ -428,7 +435,7 @@ export function registerReviewRoutes(
       let allGlobalTerms: string[] = [...snap.scrubTerms];
 
       if (rawEligible.length > 0) {
-        // Contract v4.1 / M3: read `faithfulness_item_meta` strictly OUTSIDE `asUser(req, ...)` as app SP.
+        // S1-1 Option 2: read `faithfulness_meta` sidecar JSON strictly OUTSIDE `asUser(req, ...)` as app SP.
         // Fail CLOSED: never serve items whose scrub_terms / cell metadata could not be read.
         const metaRes = await store.loadItemMeta(rawEligible.map((item) => item.itemId));
         if (!metaRes.ok) {
@@ -445,7 +452,7 @@ export function registerReviewRoutes(
           const meta = metaRes.bySampleKey.get(item.itemId);
           if (!meta) {
             logWarn(
-              `[review] withholding item ${item.itemId.slice(0, 12)}…: missing faithfulness_item_meta row (fail closed)`
+              `[review] withholding item ${item.itemId.slice(0, 12)}…: missing faithfulness_meta sidecar (fail closed)`
             );
             continue;
           }
@@ -456,9 +463,7 @@ export function registerReviewRoutes(
           });
         }
         if (metaEligible.length === 0) {
-          logWarn(
-            `[review] /sitting failing closed: 0 of ${rawEligible.length} eligible items have faithfulness_item_meta`
-          );
+          logWarn(`[review] /sitting failing closed: 0 of ${rawEligible.length} eligible items have faithfulness_meta`);
           res.status(503).json({
             reason: 'meta_unavailable',
             error: "Reviews aren't available right now",

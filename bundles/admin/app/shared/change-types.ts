@@ -115,6 +115,7 @@ export interface ChangeList {
 
 export interface RunResult extends RunView {
   steps: Array<Record<string, unknown>>;
+  watch_token?: string;
 }
 
 export interface WorkspaceApprovalRow {

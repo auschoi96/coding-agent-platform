@@ -17,9 +17,15 @@ import {
   StatusBadge,
   Stepper,
 } from '@/components/ui';
+import { WATCH_TOKEN_HEADER, WATCH_TOKEN_REJECTED_CODE } from '@/lib/actions';
 import { useAssistantAvailability } from '@/lib/assistant-availability';
 import { useJson } from '@/lib/kit';
 import { ago, utc } from '@/lib/format';
+import {
+  createVisibilityAwareScheduler,
+  nextShortRunPollDelayMs,
+  SHORT_RUN_INITIAL_POLL_MS,
+} from '@/lib/poll-visibility';
 import type { ChangeDetail, ChangeFileOp, ChangeSetFilesResponse, RunResult, StageCard } from '@/lib/types';
 import {
   STATUS,
@@ -127,23 +133,34 @@ function RunWatch({ id, run, onEnd }: { id: string; run: number; onEnd: (result:
 
   useEffect(() => {
     let live = true;
-    let timer: ReturnType<typeof setTimeout> | null = null;
     let transientCount = 0;
-
-    const schedule = (fn: () => void, ms: number) => {
-      if (!live) return;
-      timer = setTimeout(fn, ms);
-    };
+    let watchToken: string | null = null;
+    const startedAtMs = Date.now();
 
     const tick = async () => {
+      if (!live) return;
       try {
-        const r = await fetch(`/api/cc/change-sets/${encodeURIComponent(id)}/runs/${run}`);
-        const raw: unknown = await r.json().catch(() => null);
+        const url = `/api/cc/change-sets/${encodeURIComponent(id)}/runs/${run}`;
+        const sentToken = watchToken;
+        let r = sentToken
+          ? await fetch(url, { cache: 'no-store', headers: { [WATCH_TOKEN_HEADER]: sentToken } })
+          : await fetch(url);
+        let raw: unknown = await r.json().catch(() => null);
+        if (!r.ok && sentToken && r.status === 403) {
+          const parsedRejected = extractErrorFields(raw, `HTTP ${r.status}`);
+          if (parsedRejected.code === WATCH_TOKEN_REJECTED_CODE) {
+            // App restart / second instance / OAuth rotation: clear stale token and perform
+            // AT MOST ONE live OBO re-mint without X-CAP-Watch-Token. If that also fails (403), stop immediately.
+            watchToken = null;
+            r = await fetch(url);
+            raw = await r.json().catch(() => null);
+          }
+        }
         if (!r.ok) {
           if (isTransientHttpStatus(r.status) && transientCount < MAX_TRANSIENT_RETRIES) {
             transientCount += 1;
             if (live) setRetrying(transientCount);
-            schedule(() => void tick(), 5000);
+            scheduler.schedule(SHORT_RUN_INITIAL_POLL_MS);
             return;
           }
           const parsed = extractErrorFields(raw, `HTTP ${r.status}`);
@@ -159,10 +176,14 @@ function RunWatch({ id, run, onEnd }: { id: string; run: number; onEnd: (result:
         transientCount = 0;
         setRetrying(0);
         const body = raw as RunResult;
+        if (typeof body.watch_token === 'string' && body.watch_token) {
+          watchToken = body.watch_token;
+        }
         setSeen(body);
         if (ACTIVE.includes(body.state)) {
-          schedule(() => void tick(), 5000);
+          scheduler.schedule(nextShortRunPollDelayMs(body.state, Date.now() - startedAtMs));
         } else {
+          scheduler.stop();
           onEndRef.current(body);
         }
       } catch (e) {
@@ -170,9 +191,10 @@ function RunWatch({ id, run, onEnd }: { id: string; run: number; onEnd: (result:
         if (!(e instanceof ActionError) && transientCount < MAX_TRANSIENT_RETRIES) {
           transientCount += 1;
           setRetrying(transientCount);
-          schedule(() => void tick(), 5000);
+          scheduler.schedule(SHORT_RUN_INITIAL_POLL_MS);
           return;
         }
+        scheduler.stop();
         setRetrying(0);
         setError({
           message: e instanceof Error ? e.message : String(e),
@@ -183,10 +205,15 @@ function RunWatch({ id, run, onEnd }: { id: string; run: number; onEnd: (result:
         });
       }
     };
-    void tick();
+
+    const scheduler = createVisibilityAwareScheduler(() => {
+      void tick();
+    });
+    scheduler.runNow();
     return () => {
       live = false;
-      if (timer !== null) clearTimeout(timer);
+      watchToken = null;
+      scheduler.stop();
     };
   }, [id, run]);
 

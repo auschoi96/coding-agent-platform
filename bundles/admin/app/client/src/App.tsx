@@ -47,6 +47,7 @@ import { GuidedTour } from '@/components/GuidedTour';
 import { HubTabs } from '@/components/HubTabs';
 import { KitProvider } from '@/components/KitProvider';
 import { StaleBuildBanner } from '@/components/StaleBuildBanner';
+import { StudyStudio } from '@/components/studio/StudyStudio';
 import { Failed, Loading } from '@/components/ui';
 import { AssistantAvailabilityProvider } from '@/lib/assistant-availability';
 import { shouldToggleAssistantShortcut } from '@/lib/assistant';
@@ -99,7 +100,7 @@ function EvalsHub() {
   return (
     <div data-testid="hub-evals">
       <HubTabs tabs={EVALS_HUB_TABS} activeView={activeView} ariaLabel="Evals views" />
-      {activeView === 'benchmarks' ? <BenchmarksPage /> : <EvalsPage />}
+      {activeView === 'studio' ? <StudyStudio /> : activeView === 'benchmarks' ? <BenchmarksPage /> : <EvalsPage />}
     </div>
   );
 }

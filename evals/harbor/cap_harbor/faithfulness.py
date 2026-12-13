@@ -21,9 +21,11 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import random
 import re
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,6 +70,12 @@ HMAC_KEY_PREFIX = "h1_"
 UNAVAILABLE_HMAC_LABEL = "faithfulness=unavailable:hmac_secret_missing"
 # Exact column schema of `<catalog>.cap_evals.faithfulness_item_meta` (infra/terraform/workspace/eval_results.tf).
 ITEM_META_COLUMNS = frozenset({"sample_key", "cell", "scrub_terms_json", "created_at"})
+# S1-1 Option 2 sidecar volume layout (`/Volumes/<catalog>/cap_evals/faithfulness_meta/v1/items/<sample_key>.json`).
+META_VOLUME_SUBDIR = "v1/items"
+META_SIDECAR_SCHEMA_VERSION = 1
+META_SIDECAR_KEYS = frozenset({"schema_version", "sample_key", "cell", "scrub_terms", "created_at"})
+SAMPLE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+MAX_META_SIDECAR_BYTES = 256 * 1024
 # Bare arm/variant names that collide with ordinary code/prose (`current = items[0]`, `default`, etc.) and must never be scrubbed bare.
 _COMMON_BARE_LABELS = frozenset({"current", "default", "baseline", "candidate", "control", "treatment", "test", "prod", "dev"})
 
@@ -118,6 +126,16 @@ def default_meta_table(dataset: str | None) -> str | None:
         return None
     if dataset.endswith(".faithfulness_review"):
         return f"{dataset.rsplit('.', 1)[0]}.faithfulness_item_meta"
+    return None
+
+
+def default_meta_volume(volume: Path | str | None) -> Path | None:
+    """Derive sibling `/Volumes/<catalog>/cap_evals/faithfulness_meta` when `volume` ends with `harbor_runs`."""
+    if not volume:
+        return None
+    p = Path(volume)
+    if p.name == "harbor_runs":
+        return p.parent / "faithfulness_meta"
     return None
 
 
@@ -1013,15 +1031,131 @@ def append_item_meta(spark, meta_table: str, rows: list[dict]) -> int:
     return len(validated)
 
 
+def validate_sample_key_filename(sample_key: str) -> str:
+    """Validate `sample_key` is a safe flat filename token (zero path traversal)."""
+    if not isinstance(sample_key, str) or not SAMPLE_KEY_RE.fullmatch(sample_key):
+        raise ValueError(f"invalid sample_key for sidecar path: {sample_key!r}")
+    return sample_key
+
+
+def _created_at_iso(value: object) -> str:
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    raise ValueError(f"invalid created_at value: {value!r}")
+
+
+def serialize_meta_sidecar_bytes(doc: dict) -> bytes:
+    """Serialize a sidecar JSON doc to compact UTF-8 bytes — single source of truth for size check and disk write."""
+    return (json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def validate_meta_sidecar_doc(doc: dict) -> dict:
+    """Validate one S1-1 Option 2 sidecar JSON object against the exact 5-key blind-safe schema."""
+    if not isinstance(doc, dict):
+        raise ValueError("meta sidecar must be a JSON object")
+    if extra := sorted(set(doc) - META_SIDECAR_KEYS):
+        raise ValueError(f"meta sidecar contains disallowed key(s): {extra}")
+    if missing := sorted(META_SIDECAR_KEYS - set(doc)):
+        raise ValueError(f"meta sidecar missing required key(s): {missing}")
+    sv = doc["schema_version"]
+    if isinstance(sv, bool) or sv != META_SIDECAR_SCHEMA_VERSION:
+        raise ValueError(f"meta sidecar schema_version must be {META_SIDECAR_SCHEMA_VERSION}, got {sv!r}")
+    validate_sample_key_filename(doc["sample_key"])
+    if not isinstance(doc["cell"], str) or not doc["cell"].strip():
+        raise ValueError("meta sidecar cell must be a non-empty string")
+    terms = doc["scrub_terms"]
+    if not isinstance(terms, list) or not all(isinstance(t, str) and t.strip() for t in terms):
+        raise ValueError("meta sidecar scrub_terms must be a list of non-empty strings")
+    if not isinstance(doc["created_at"], str) or not doc["created_at"].strip():
+        raise ValueError("meta sidecar created_at must be a non-empty ISO-8601 string")
+    encoded = serialize_meta_sidecar_bytes(doc)
+    if len(encoded) > MAX_META_SIDECAR_BYTES:
+        raise ValueError(f"meta sidecar exceeds max size ({len(encoded)} > {MAX_META_SIDECAR_BYTES} bytes)")
+    return doc
+
+
+def build_meta_sidecar_doc(row: dict) -> dict:
+    """Convert a validated `faithfulness_item_meta` row into the exact S1-1 Option 2 sidecar JSON shape."""
+    validated = validate_item_meta_row(row)
+    raw_terms = validated["scrub_terms_json"]
+    try:
+        parsed_terms = json.loads(raw_terms) if isinstance(raw_terms, str) else raw_terms
+    except ValueError as exc:
+        raise ValueError(f"invalid scrub_terms_json for {validated['sample_key']!r}: {exc}") from exc
+    if not isinstance(parsed_terms, list) or not all(isinstance(t, str) for t in parsed_terms):
+        raise ValueError(f"scrub_terms_json must decode to a list of strings for {validated['sample_key']!r}")
+    clean_terms = sorted({t.strip() for t in parsed_terms if t.strip()})
+    return validate_meta_sidecar_doc({
+        "schema_version": META_SIDECAR_SCHEMA_VERSION,
+        "sample_key": validate_sample_key_filename(str(validated["sample_key"]).strip()),
+        "cell": str(validated["cell"]).strip(),
+        "scrub_terms": clean_terms,
+        "created_at": _created_at_iso(validated["created_at"]),
+    })
+
+
+def meta_sidecar_path(meta_volume: Path, sample_key: str) -> Path:
+    """Return `<meta_volume>/v1/items/<sample_key>.json` after validating `sample_key`."""
+    safe_key = validate_sample_key_filename(sample_key)
+    return Path(meta_volume) / META_VOLUME_SUBDIR / f"{safe_key}.json"
+
+
+def write_item_meta_volume_files(meta_volume: Path, rows: list[dict], *, overwrite: bool = False) -> int:
+    """Atomically write validated per-item blind-review sidecar JSON files into `meta_volume`."""
+    if not rows:
+        return 0
+    items_dir = Path(meta_volume) / META_VOLUME_SUBDIR
+    items_dir.mkdir(parents=True, exist_ok=True)
+    written = 0
+    for row in rows:
+        doc = build_meta_sidecar_doc(row)
+        dest = meta_sidecar_path(meta_volume, doc["sample_key"])
+        if not overwrite and dest.exists():
+            continue
+        payload = serialize_meta_sidecar_bytes(doc)
+        if len(payload) > MAX_META_SIDECAR_BYTES:
+            raise ValueError(f"meta sidecar exceeds max size ({len(payload)} > {MAX_META_SIDECAR_BYTES} bytes)")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{doc['sample_key']}.", suffix=".tmp", dir=str(items_dir))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, dest)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+        written += 1
+    return written
+
+
+def backfill_item_meta_volume(spark, meta_table: str, meta_volume: Path) -> int:
+    """Idempotently backfill missing `v1/items/<sample_key>.json` sidecars from `meta_table`."""
+    tbl = spark.table(meta_table)
+    if hasattr(tbl, "select"):
+        tbl = tbl.select("sample_key", "cell", "scrub_terms_json", "created_at")
+    raw_rows = tbl.collect()
+    if not raw_rows:
+        return 0
+    converted: list[dict] = []
+    for r in raw_rows:
+        d = r.asDict() if hasattr(r, "asDict") else dict(r)
+        converted.append({k: d.get(k) for k in ("sample_key", "cell", "scrub_terms_json", "created_at")})
+    return write_item_meta_volume_files(meta_volume, converted, overwrite=False)
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--run-id", required=True, help="The measured run (job-<id>); its measurement is the runs labelled with its comparison")
+    p.add_argument("--run-id", default="", help="The measured run (job-<id>); required unless --backfill-meta-only=true")
     p.add_argument("--trials-table", required=True, help="cap_evals.harbor_trials")
     p.add_argument("--volume", required=True, help="/Volumes/<catalog>/cap_evals/harbor_runs")
     p.add_argument("--code-dir", required=True, help="evals/harbor, for the task folders and the cap_harbor package")
     p.add_argument("--dataset", required=True, help="<catalog>.cap_evals.faithfulness_review")
     p.add_argument("--answers-table", default="", help="Optional <catalog>.cap_evals.faithfulness_answers (default: sibling of --dataset)")
     p.add_argument("--meta-table", default="", help="Server-only <catalog>.cap_evals.faithfulness_item_meta (default: sibling of --dataset)")
+    p.add_argument("--meta-volume", default="", help="Server-only sidecar volume /Volumes/<catalog>/cap_evals/faithfulness_meta (S1-1 Option 2)")
     p.add_argument("--hmac-secret", default="", help="Required UC secret (<catalog>.cap_secrets.cap_faithfulness_hmac) for HMAC sample_key")
     p.add_argument("--enqueue-managed-queue", choices=("true", "false"), default="true",
                    help="Also enqueue new records into the legacy MLflow managed Review Queue (set false once /review is active)")
@@ -1031,7 +1165,10 @@ def main() -> None:
     p.add_argument("--seed", default="", help="The sample's seed (empty: the run ID)")
     p.add_argument("--pool-run-ids", default="", help="Current runs of other measurements of the same suite, to pool the report with")
     p.add_argument("--dry-run", choices=("true", "false"), default="false", help="Plan the sample and print it; write nothing")
+    p.add_argument("--backfill-meta-only", choices=("true", "false"), default="false",
+                   help="Idempotently backfill existing faithfulness_item_meta rows into --meta-volume and exit without sampling")
     a = p.parse_args()
+    backfill_only = a.backfill_meta_only == "true"
     if a.per_cell < 1:
         p.error("--per-cell must be >= 1")
     sys.path.insert(0, a.code_dir)
@@ -1039,17 +1176,39 @@ def main() -> None:
     from cap_harbor.review import bound_retries, dataset_for
 
     bound_retries()
+    if not backfill_only and not a.run_id.strip():
+        p.error("--run-id is required unless --backfill-meta-only=true")
     from pyspark.sql import SparkSession
     from pyspark.sql import functions as F
 
     from cap_harbor.session_review import enqueue_value_sample_batched
 
-    # Release Y MUST: fail closed if --hmac-secret is missing or unreadable so sample_key cannot be reversed.
-    hmac_key = read_hmac_secret(a.hmac_secret)
-
     spark = SparkSession.builder.getOrCreate()
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     dry_run = a.dry_run == "true"
+    meta_table = a.meta_table.strip() or default_meta_table(a.dataset)
+    meta_volume = Path(a.meta_volume.strip()) if a.meta_volume.strip() else None
+
+    if backfill_only:
+        if meta_volume is None:
+            raise RuntimeError("--meta-volume is required when --backfill-meta-only=true")
+        if not meta_table:
+            raise RuntimeError("--meta-table (or --dataset ending in .faithfulness_review) is required when --backfill-meta-only=true")
+        if not spark.catalog.tableExists(meta_table):
+            raise RuntimeError(f"{meta_table} does not exist: apply Terraform eval_results.tf first")
+        backfilled = 0 if dry_run else backfill_item_meta_volume(spark, meta_table, meta_volume)
+        print(json.dumps({
+            "mode": "backfill_meta_only",
+            "meta_table": meta_table,
+            "meta_volume": str(meta_volume),
+            "dry_run": dry_run,
+            "meta_volume_backfilled": backfilled,
+        }, indent=2, sort_keys=True))
+        return
+
+    # Release Y MUST: fail closed if --hmac-secret is missing or unreadable so sample_key cannot be reversed.
+    hmac_key = read_hmac_secret(a.hmac_secret)
+
     volume, code_dir = Path(a.volume), Path(a.code_dir)
 
     own = _trial_rows(spark, F, a.trials_table, run_ids=[a.run_id])
@@ -1081,7 +1240,6 @@ def main() -> None:
 
     # A sampled attempt already in the dataset keeps its record and any answer: a re-run with the same seed queues only the new ones.
     answers_table = a.answers_table or None
-    meta_table = a.meta_table.strip() or default_meta_table(a.dataset)
     existing = read_records(spark, F, a.dataset, [att["sample_key"] for att in sampled], answers_table=answers_table)
     new = [att for att in sampled if att["sample_key"] not in existing]
     report = {
@@ -1113,6 +1271,7 @@ def main() -> None:
         if not new:
             added, n, queues = 0, 0, []
             meta_written = 0
+            meta_vol_written = 0
         else:
             if a.enqueue_managed_queue == "true":
                 added, n, queues = enqueue_value_sample_batched(
@@ -1123,14 +1282,22 @@ def main() -> None:
                 dataset.merge_records(records)
                 added, n, queues = 0, len(records), []
             meta_written = 0
+            meta_vol_written = 0
+            meta_rows = build_item_meta_rows(new, terms=terms, created_at=now_dt)
             if meta_table:
                 if spark.catalog.tableExists(meta_table):
-                    meta_rows = build_item_meta_rows(new, terms=terms, created_at=now_dt)
                     meta_written = append_item_meta(spark, meta_table, meta_rows)
                 elif a.meta_table.strip():
                     raise RuntimeError(f"{meta_table} does not exist: apply Terraform eval_results.tf first")
+            if meta_volume is not None:
+                meta_vol_written = write_item_meta_volume_files(meta_volume, meta_rows, overwrite=False)
+        meta_vol_backfilled = 0
+        if meta_volume is not None and meta_table and spark.catalog.tableExists(meta_table):
+            meta_vol_backfilled = backfill_item_meta_volume(spark, meta_table, meta_volume)
         report["queued"] = {
             "items": added, "records": n, "meta_written": meta_written,
+            "meta_volume_written": meta_vol_written,
+            "meta_volume_backfilled": meta_vol_backfilled,
             "queues": [{"name": q, "queue_id": qid, "items": c} for q, qid, c in queues],
         }
         manifest_dir = volume / a.run_id / "faithfulness"

@@ -85,7 +85,7 @@ def run_main(monkeypatch, tmp_path: Path, name: str, args: list[str]) -> dict:
     def norm(s: str) -> str:
         # The interpreter first: in CI it lives inside the checkout (<repo>/.venv/bin/python).
         for real, label in ((sys.executable, "<python>"), (str(secret_file), "<secret-file>"), (str(local_out), "<run>"),
-                            (str(tier), "<tier>"), (str(volume), "<volume>"), (str(REPO), "<repo>")):
+                            (run_id, "<run-id>"), (str(tier), "<tier>"), (str(volume), "<volume>"), (str(REPO), "<repo>")):
             s = s.replace(real, label)
         return s
 

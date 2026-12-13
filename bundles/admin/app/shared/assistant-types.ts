@@ -18,6 +18,8 @@ export const ASSISTANT_DRAFT_ACTIONS = [
   'edit_eval_suite',
   'draft_skill_version',
   'draft_benchmark_task',
+  'draft_environment_image',
+  'stage_byo_study_config',
   'add_model_service',
   'rollback_part',
 ] as const;
