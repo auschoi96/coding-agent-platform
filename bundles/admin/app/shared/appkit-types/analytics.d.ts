@@ -381,6 +381,8 @@ declare module "@databricks/appkit-ui/react" {
           comparison: string | null;
           /** @sqlType STRING */
           hack_exclusion_note: string | null;
+          /** @sqlType STRING */
+          coverage_json: string | null;
           /** @sqlType BOOLEAN */
           post_gate_hack: boolean | null;
           /** @sqlType BOOLEAN */

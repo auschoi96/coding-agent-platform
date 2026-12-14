@@ -407,26 +407,15 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
   });
 
   describe('1. Configuration & Readiness', () => {
-    it('returns 500 when catalog violates PLAIN catalog identifier regex (e.g. contains hyphens)', async () => {
-      const badHarness = createTestHarness({ catalog: 'cap-with-hyphen' });
-      const res = await badHarness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
-      expect(res.status).toBe(500);
-      expect((res.body as { error: string }).error).toContain(
-        'the app has no catalog, kit folder or warehouse in its config'
-      );
-    });
-
-    it('returns 500 when kitFolder is relative', async () => {
-      const badHarness = createTestHarness({ kitFolder: 'relative/cap' });
-      const res = await badHarness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
-      expect(res.status).toBe(500);
-      expect((res.body as { error: string }).error).toContain(
-        'the app has no catalog, kit folder or warehouse in its config'
-      );
-    });
-
-    it('returns 500 when warehouse ID is empty string', async () => {
-      const badHarness = createTestHarness({ warehouse: '' });
+    it.each([
+      {
+        reason: 'catalog violates the PLAIN identifier regex (contains hyphens)',
+        config: { catalog: 'cap-with-hyphen' },
+      },
+      { reason: 'kitFolder is relative', config: { kitFolder: 'relative/cap' } },
+      { reason: 'warehouse ID is an empty string', config: { warehouse: '' } },
+    ])('returns 500 when $reason', async ({ config }) => {
+      const badHarness = createTestHarness(config);
       const res = await badHarness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
       expect(res.status).toBe(500);
       expect((res.body as { error: string }).error).toContain(
@@ -665,92 +654,37 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       expect(readFilesCall).toBeUndefined();
     });
 
-    it('surfaces changes drafted for another target environment as unreadable without failing route', async () => {
-      const devChange = {
-        ...defaultChange,
+    it.each([
+      {
+        reason: 'drafted for another target environment',
         id: 'dev_chg',
-        env: 'dev',
-      };
-      mockVolumeList = [
-        [null, 'chg/'],
-        [null, 'dev_chg/'],
-      ];
-      mockReadFilesAll = [
-        ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
-        ['/Volumes/cap_cat/cap_ops/changes/dev_chg/change.json', JSON.stringify(devChange)],
-      ];
-
-      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
-      expect(res.status).toBe(200);
-      const body = res.body as {
-        changes: Array<{ id: string; status: string; detail: string; nextAction?: string }>;
-      };
-      expect(body.changes).toHaveLength(2);
-      expect(body.changes[0]).toMatchObject({ id: 'chg', status: 'planned' });
-      expect(body.changes[1]).toMatchObject({ id: 'dev_chg', status: 'unreadable' });
-      expect(body.changes[1].detail).toContain('for prod');
-      expect(typeof body.changes[1].nextAction).toBe('string');
-    });
-
-    it('surfaces corrupted or non-JSON change files as unreadable without failing route', async () => {
-      mockVolumeList = [
-        [null, 'chg/'],
-        [null, 'corrupt/'],
-      ];
-      mockReadFilesAll = [
-        ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
-        ['/Volumes/cap_cat/cap_ops/changes/corrupt/change.json', '{ bad json'],
-      ];
-
-      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
-      expect(res.status).toBe(200);
-      const body = res.body as {
-        changes: Array<{ id: string; status: string; detail: string; nextAction?: string }>;
-      };
-      expect(body.changes).toHaveLength(2);
-      expect(body.changes[0]).toMatchObject({ id: 'chg', status: 'planned' });
-      expect(body.changes[1]).toMatchObject({ id: 'corrupt', status: 'unreadable' });
-      expect(typeof body.changes[1].nextAction).toBe('string');
-    });
-
-    it('surfaces change files where directory id does not match change.json id as unreadable', async () => {
-      const mismatchedChange = {
-        ...defaultChange,
-        id: 'chg_other',
-      };
-      mockVolumeList = [
-        [null, 'chg/'],
-        [null, 'dir_mismatch/'],
-      ];
-      mockReadFilesAll = [
-        ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
-        ['/Volumes/cap_cat/cap_ops/changes/dir_mismatch/change.json', JSON.stringify(mismatchedChange)],
-      ];
-
-      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
-      expect(res.status).toBe(200);
-      const body = res.body as {
-        changes: Array<{ id: string; status: string; detail: string; nextAction?: string }>;
-      };
-      expect(body.changes).toHaveLength(2);
-      expect(body.changes[0]).toMatchObject({ id: 'chg', status: 'planned' });
-      expect(body.changes[1]).toMatchObject({ id: 'dir_mismatch', status: 'unreadable' });
-      expect(typeof body.changes[1].nextAction).toBe('string');
-    });
-
-    it('surfaces change files with non-SHA hashes as unreadable without failing route', async () => {
-      const nonShaChange = {
-        ...defaultChange,
+        contents: () => JSON.stringify({ ...defaultChange, id: 'dev_chg', env: 'dev' }),
+        detail: 'for prod',
+      },
+      { reason: 'invalid JSON', id: 'corrupt', contents: () => '{ bad json' },
+      {
+        reason: 'directory id differs from change.json id',
+        id: 'dir_mismatch',
+        contents: () => JSON.stringify({ ...defaultChange, id: 'chg_other' }),
+      },
+      {
+        reason: 'non-SHA hashes',
         id: 'bad_sha',
-        base: { release: 'not-a-sha', inputs: 'not-a-sha' },
-      };
+        contents: () =>
+          JSON.stringify({
+            ...defaultChange,
+            id: 'bad_sha',
+            base: { release: 'not-a-sha', inputs: 'not-a-sha' },
+          }),
+      },
+    ])('lists a change as unreadable without failing the route ($reason)', async ({ id, contents, detail }) => {
       mockVolumeList = [
         [null, 'chg/'],
-        [null, 'bad_sha/'],
+        [null, `${id}/`],
       ];
       mockReadFilesAll = [
         ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
-        ['/Volumes/cap_cat/cap_ops/changes/bad_sha/change.json', JSON.stringify(nonShaChange)],
+        [`/Volumes/cap_cat/cap_ops/changes/${id}/change.json`, contents()],
       ];
 
       const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
@@ -760,7 +694,8 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       };
       expect(body.changes).toHaveLength(2);
       expect(body.changes[0]).toMatchObject({ id: 'chg', status: 'planned' });
-      expect(body.changes[1]).toMatchObject({ id: 'bad_sha', status: 'unreadable' });
+      expect(body.changes[1]).toMatchObject({ id, status: 'unreadable' });
+      if (detail !== undefined) expect(body.changes[1].detail).toContain(detail);
       expect(typeof body.changes[1].nextAction).toBe('string');
     });
 
@@ -788,22 +723,16 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       expect(configOnly?.upgrade).toBe(false);
     });
 
-    it('degrades gracefully with problem populated when 0 bootstrap jobs are found', async () => {
-      mockJobs = [];
+    it.each([
+      { count: 0, jobs: () => [] },
+      { count: 2, jobs: () => [defaultJob, { ...defaultJob, job_id: 78 }] },
+    ])('returns changes with a problem when $count bootstrap jobs are found', async ({ count, jobs }) => {
+      mockJobs = jobs();
       const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
       expect(res.status).toBe(200);
       const body = res.body as { changes: Array<{ id: string }>; problem: string | null };
       expect(body.changes).toHaveLength(1);
-      expect(body.problem).toContain('0 Jobs named cap-deploy-prod that the command center may run');
-    });
-
-    it('degrades gracefully with problem populated when multiple bootstrap jobs are found', async () => {
-      mockJobs = [defaultJob, { ...defaultJob, job_id: 78 }];
-      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
-      expect(res.status).toBe(200);
-      const body = res.body as { changes: Array<{ id: string }>; problem: string | null };
-      expect(body.changes).toHaveLength(1);
-      expect(body.problem).toContain('2 Jobs named cap-deploy-prod that the command center may run');
+      expect(body.problem).toContain(`${count} Jobs named cap-deploy-prod that the command center may run`);
     });
   });
 
@@ -2039,30 +1968,19 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       expect((badRunRes.body as { error: string }).error).toBe('not a change set and run');
     });
 
-    it('refuses with 404 when run belongs to another job ID', async () => {
-      const alienRun = {
-        ...GOOD_CASE.run,
-        job_id: 999, // different job
-      };
-      mockRuns = [alienRun];
-
-      const res = await harness.dispatch({
-        method: 'GET',
-        path: '/api/cc/change-sets/chg/runs/4242',
-      });
-      expect(res.status).toBe(404);
-      expect((res.body as { error: string }).error).toContain("run 4242 isn't cap-deploy-prod's run of chg");
-    });
-
-    it('refuses with 404 when run change parameter does not match requested change ID', async () => {
-      const otherChangeRun = {
-        ...GOOD_CASE.run,
-        job_parameters: [
-          { name: 'mode', value: 'plan' },
-          { name: 'change', value: 'other_change' },
-        ],
-      };
-      mockRuns = [otherChangeRun];
+    it.each([
+      { reason: 'run belongs to another job ID', overrides: { job_id: 999 } },
+      {
+        reason: 'run change parameter does not match requested change ID',
+        overrides: {
+          job_parameters: [
+            { name: 'mode', value: 'plan' },
+            { name: 'change', value: 'other_change' },
+          ],
+        },
+      },
+    ])('refuses with 404 when $reason', async ({ overrides }) => {
+      mockRuns = [{ ...GOOD_CASE.run, ...overrides }];
 
       const res = await harness.dispatch({
         method: 'GET',

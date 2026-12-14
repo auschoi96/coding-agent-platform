@@ -314,6 +314,8 @@ export interface StudyByoConfigStageResult {
 }
 
 export interface StudyArmsPlan {
+  /** Ordered candidates for a separate report, bound by the Step 7 lock. */
+  report_pair?: { reference: string; candidate: string };
   job_key: 'cap_harbor_regression' | 'cap_harbor_codex';
   attempts: number;
   n_concurrent?: number;
@@ -399,6 +401,7 @@ export interface StudyRunEvidence {
 }
 
 export interface StudyReadoutRun {
+  pair?: import('./study-pair').StudyPairResult;
   evidence?: StudyRunEvidence;
   runId: string;
   comparison: string;

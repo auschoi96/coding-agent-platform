@@ -591,7 +591,23 @@ export function validateArmsPlan(raw: unknown): StudyArmsPlan {
       ...(a.kind === 'command' || a.kind === 'harness' ? { kind: a.kind } : {}),
     });
   }
+  let reportPair: StudyArmsPlan['report_pair'];
+  if (raw.report_pair !== undefined) {
+    const pair = raw.report_pair;
+    if (
+      !isPlainObject(pair) ||
+      typeof pair.reference !== 'string' ||
+      typeof pair.candidate !== 'string' ||
+      !seen.has(pair.reference) ||
+      !seen.has(pair.candidate) ||
+      pair.reference === pair.candidate
+    ) {
+      throw new StudyRefused('Select two different named candidates for the direct comparison.', 400);
+    }
+    reportPair = { reference: pair.reference, candidate: pair.candidate };
+  }
   return {
+    ...(reportPair ? { report_pair: reportPair } : {}),
     job_key: jobKey as StudyArmsPlan['job_key'],
     attempts,
     ...(nConcurrent !== undefined ? { n_concurrent: nConcurrent } : {}),
@@ -1248,6 +1264,7 @@ export function registerStudyRoutes(
           revision: latest.revision_num,
           lockDigest: study_lock_digest,
           cardDigest: value_card_digest,
+          reportPair: arms_plan.report_pair,
         });
       } catch (error) {
         if (error instanceof StudyRefused || (error instanceof ActionRefused && error.status < 500)) throw error;

@@ -103,12 +103,12 @@ def _base_args(fx, *, agent: str = "command", reqs: str = "", links: str = "", c
 def test_wheelhouse_digest_deterministic_byte_sensitive_and_refuses_symlinks(tmp_path: Path):
     wh_a = tmp_path / "wh-a"
     wh_b = tmp_path / "wh-b"
-    (wh_a / "sub").mkdir(parents=True)
-    (wh_b / "sub").mkdir(parents=True)
+    wh_a.mkdir(parents=True)
+    wh_b.mkdir(parents=True)
     (wh_a / "a-1.0-py3-none-any.whl").write_bytes(b"wheel-a-v1")
-    (wh_a / "sub" / "b-1.0-py3-none-any.whl").write_bytes(b"wheel-b-v1")
+    (wh_a / "b-1.0-py3-none-any.whl").write_bytes(b"wheel-b-v1")
     (wh_b / "a-1.0-py3-none-any.whl").write_bytes(b"wheel-a-v1")
-    (wh_b / "sub" / "b-1.0-py3-none-any.whl").write_bytes(b"wheel-b-v1")
+    (wh_b / "b-1.0-py3-none-any.whl").write_bytes(b"wheel-b-v1")
 
     d_a = harbor_job.wheelhouse_digest(str(wh_a))
     d_b = harbor_job.wheelhouse_digest(str(wh_b))
@@ -137,6 +137,13 @@ def test_wheelhouse_digest_deterministic_byte_sensitive_and_refuses_symlinks(tmp
     (sym_wh / "link.whl").symlink_to(outside)
     with pytest.raises(ValueError, match="symlink"):
         harbor_job.wheelhouse_digest(str(sym_wh))
+
+    # Nested subdirectories inside a wheelhouse are refused fail-closed (`pip --find-links` does not recurse).
+    nested_wh = tmp_path / "wh-nested"
+    (nested_wh / "sub").mkdir(parents=True)
+    (nested_wh / "sub" / "b-1.0-py3-none-any.whl").write_bytes(b"wheel-b-v1")
+    with pytest.raises(ValueError, match="does not recurse"):
+        harbor_job.wheelhouse_digest(str(nested_wh))
 
 
 def test_provenance_labels_for_single_arm_byo_ab_true_aa_unpinned_and_manifest(tmp_path: Path):
@@ -232,13 +239,42 @@ def test_provenance_labels_for_single_arm_byo_ab_true_aa_unpinned_and_manifest(t
 
             shutil.rmtree(unpinned_plan.local_out, ignore_errors=True)
 
-        # In-place wheel byte mutation at the SAME path flips both byo_wheelhouse_digest and arm_config_digest!
+        # In-place wheel byte mutation at the SAME path leaves an already-staged plan frozen to its snapshot
+        # (TOCTOU protection), while a subsequent run at the SAME path flips both byo_wheelhouse_digest and arm_config_digest!
         before_wh = labels["current"]["byo_wheelhouse_digest"]
         before_cfg = labels["current"]["arm_config_digest"]
         (fx.wh_v1 / "my_sdk-1.0.0-py3-none-any.whl").write_bytes(b"PK\x03\x04sdk-v1-patched-in-place")
-        after_labels = harbor_job.build_arm_provenance_labels(a, plans["current"], results.digest)
-        assert after_labels["byo_wheelhouse_digest"] != before_wh
-        assert after_labels["arm_config_digest"] != before_cfg
+        frozen_labels = harbor_job.build_arm_provenance_labels(a, plans["current"], results.digest)
+        assert frozen_labels["byo_wheelhouse_digest"] == before_wh
+        assert frozen_labels["arm_config_digest"] == before_cfg
+        re_arm = SimpleNamespace(
+            name="current",
+            run_id=f"{run_id}-replanned",
+            model=plans["current"].arm.model,
+            variant=plans["current"].arm.variant,
+            agent="command",
+            command_argv_json=plans["current"].arm.command_argv_json,
+            command_setup_requirements=str(fx.lock_v1),
+            command_pip_find_links=str(fx.wh_v1),
+            command_config_dir=str(fx.cfg_v1),
+            command_env_allowlist=(),
+            subagents_dir="",
+            instructions_file="",
+            claude_dropins_dir="",
+        )
+        replanned = harbor_job.plan_arm(
+            a, re_arm, mcp=[], skill_dirs=[], with_tier=True, host="https://ws.example", token_command="echo tok", n_arms=len(parsed)
+        )
+        try:
+            after_labels = harbor_job.build_arm_provenance_labels(a, replanned, results.digest)
+            assert after_labels["byo_wheelhouse_digest"] != before_wh
+            assert after_labels["arm_config_digest"] != before_cfg
+        finally:
+            import shutil
+
+            shutil.rmtree(replanned.local_out, ignore_errors=True)
+            if replanned.wheelhouse_snapshot is not None:
+                shutil.rmtree(replanned.wheelhouse_snapshot, ignore_errors=True)
 
         # Manifest records command_pip_find_links alongside command_config_dir and command_setup_requirements.
         vol = tmp_path / "vol"

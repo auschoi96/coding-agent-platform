@@ -201,6 +201,10 @@ def test_four_arm_interleaved_plan_arm_parity_isolation_and_deterministic_arm_co
     byo_b_cfg.mkdir()
     (byo_b_cfg / "driver.py").write_text("print('byo-b')\n", encoding="utf-8")
 
+    byo_wh = tmp_path / "wheelhouse"
+    byo_wh.mkdir()
+    (byo_wh / "demo_runtime-1.0.0-py3-none-any.whl").write_bytes(b"PK\x03\x04demo-runtime-wheel")
+
     arms_json = json.dumps([
         {
             "name": "factory-cc",
@@ -215,7 +219,7 @@ def test_four_arm_interleaved_plan_arm_parity_isolation_and_deterministic_arm_co
             "claude_dropins_dir": str(dropins),
             "command_argv_json": '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]',
             "command_setup_requirements": str(lock),
-            "command_pip_find_links": "/tmp/wheelhouse",
+            "command_pip_find_links": str(byo_wh),
             "command_config_dir": str(byo_a_cfg),
             "command_env_allowlist": ["CAP_ARM_LABEL=byo-a"],
         },
@@ -226,7 +230,7 @@ def test_four_arm_interleaved_plan_arm_parity_isolation_and_deterministic_arm_co
             "claude_dropins_dir": str(dropins),
             "command_argv_json": '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]',
             "command_setup_requirements": str(lock),
-            "command_pip_find_links": "/tmp/wheelhouse",
+            "command_pip_find_links": str(byo_wh),
             "command_config_dir": str(byo_b_cfg),
             "command_env_allowlist": ["CAP_ARM_LABEL=byo-b"],
         },

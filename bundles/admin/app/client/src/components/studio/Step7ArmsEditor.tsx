@@ -63,6 +63,15 @@ export function Step7ArmsEditor({
 
   const candidateCount = armsPlan.arms.filter((a) => a.name.trim() !== '' && a.name.trim() !== 'current').length;
 
+  const names = [...new Set(armsPlan.arms.map((a) => a.name.trim()).filter((name) => name && name !== 'current'))];
+  const pairs = names.flatMap((reference) =>
+    names.filter((candidate) => candidate !== reference).map((candidate) => ({ reference, candidate }))
+  );
+  const selected = armsPlan.report_pair;
+  const pairIndex = selected
+    ? pairs.findIndex((p) => p.reference === selected.reference && p.candidate === selected.candidate)
+    : -1;
+
   const updateArmAt = (index: number, patch: Partial<StudyArmDraft>) => {
     onChange({
       ...armsPlan,
@@ -258,6 +267,39 @@ export function Step7ArmsEditor({
               </Badge>
             );
           })}
+        </div>
+
+        <div className="rounded-lg border border-border p-3 space-y-2">
+          <Label htmlFor="study-pair">Direct comparison (optional)</Label>
+          <select
+            id="study-pair"
+            disabled={!editable || (!selected && !pairs.length)}
+            className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+            value={selected ? String(pairIndex) : ''}
+            onChange={(event) => {
+              const next = { ...armsPlan };
+              if (event.target.value === '') delete next.report_pair;
+              else next.report_pair = pairs[Number(event.target.value)];
+              onChange(next);
+            }}
+          >
+            <option value="">Compare each candidate to current only</option>
+            {selected && pairIndex === -1 && (
+              <option disabled value="-1">
+                Select a new pair after editing arms
+              </option>
+            )}
+            {pairs.map((pair, index) => (
+              <option key={JSON.stringify(pair)} value={index}>
+                {pair.reference} → {pair.candidate}
+              </option>
+            ))}
+          </select>
+          <p className="text-xs text-muted-foreground">
+            {selected && pairIndex >= 0
+              ? `Use ${selected.reference} as the reference for ${selected.candidate}. Locking the study fixes this direction. Each candidate also keeps its verdict against current.`
+              : 'Add two named candidates to compare releases directly. Choose the reference on the left and the proposed change on the right before locking.'}
+          </p>
         </div>
 
         <div className="space-y-3 pt-1">

@@ -904,7 +904,7 @@ describe('ValuePage', () => {
     }
   });
 
-  it('renders populated Panel (e) with suite, work-type chips, n= beside score, sparkline, Fold-in 2 note, invisible-char escaping, report-only source, and never "improved"', () => {
+  it('avoids an improvement claim when trial and equal-task averages reverse direction in Panel (e)', () => {
     queryState.set(
       'value_table_presence',
       ok([{ table_name: 'harbor_gate_results' }, { table_name: 'benchmark_examples' }])
@@ -965,11 +965,32 @@ describe('ValuePage', () => {
         },
       ])
     );
+    // Both tasks get worse, but the easier task accounts for more observations in the latest run.
+    const raw = (run_id: string, tasks: [number, number][], taskMean: number) => {
+      expect(tasks.reduce((sum, [passes, n]) => sum + passes / n, 0) / tasks.length).toBe(taskMean);
+      const trial_count = tasks.reduce((sum, [, n]) => sum + n, 0);
+      const avg_score = tasks.reduce((sum, [passes]) => sum + passes, 0) / trial_count;
+      return { run_id, metric_name: 'schema\u200B_ok', avg_score, trial_count };
+    };
     queryState.set(
       'eval_run_metrics',
       ok([
-        { run_id: 'job-1', metric_name: 'schema\u200B_ok', avg_score: 0.7, trial_count: 10 },
-        { run_id: 'job-2', metric_name: 'schema\u200B_ok', avg_score: 0.82, trial_count: 10 },
+        raw(
+          'job-1',
+          [
+            [2, 2],
+            [2, 8],
+          ],
+          0.625
+        ),
+        raw(
+          'job-2',
+          [
+            [7, 8],
+            [0, 2],
+          ],
+          0.4375
+        ),
       ])
     );
 
@@ -982,7 +1003,7 @@ describe('ValuePage', () => {
     const panelEHtml = html.slice(html.indexOf('Your metrics'));
     expect(panelEHtml).toContain('Your metrics');
     expect(panelEHtml).toContain(
-      'Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous seeded run of this group.'
+      'Named metrics are report-only. The gate judges the pass rate, not this metric. Raw averages weight each trial equally.'
     );
     expect(panelEHtml).toContain('schema&lt;U+200B&gt;_ok');
     expect(panelEHtml).toContain('protein-fold.yaml');
@@ -991,10 +1012,12 @@ describe('ValuePage', () => {
     expect(panelEHtml).toContain('<span>high</span>');
     expect(panelEHtml).not.toContain('·');
     expect(panelEHtml).toContain('protein-folding-deploy');
-    expect(panelEHtml).toContain('82% (n=10)');
+    expect(panelEHtml).toContain('Latest raw average 70% (n=10)');
     expect(panelEHtml).toContain('<svg');
-    expect(panelEHtml).toContain('+12.0 pp on 10 trials (report-only)');
-    expect(panelEHtml).not.toMatch(/improved/i);
+    expect(panelEHtml).toContain('Unpaired (report-only)');
+    expect(panelEHtml).toContain('Previous raw average 40% (n=10)');
+    expect(panelEHtml).toContain('Differences in task coverage can skew raw averages.');
+    expect(panelEHtml.replace(/<[^>]*>/g, ' ')).not.toMatch(/improv|\s[+−-]\d|\bpp\b/i);
     expect(panelEHtml).toMatch(
       /Hack marks made in review after a run was gated apply from that run(?:&#x27;|&#39;|')s next gate\./
     );
@@ -1120,8 +1143,10 @@ describe('ValuePage', () => {
     );
 
     const panelEHtml = html.slice(html.indexOf('Your metrics'));
-    expect(panelEHtml).toContain('+25.0 pp on 12 trials (report-only)');
-    expect(panelEHtml).toContain('+14.0 pp on 15 trials (report-only)');
+    expect(panelEHtml).toContain('Latest raw average 75% (n=12)');
+    expect(panelEHtml).toContain('Previous raw average 50% (n=10)');
+    expect(panelEHtml).toContain('Latest raw average 74% (n=15)');
+    expect(panelEHtml).toContain('Previous raw average 60% (n=8)');
     expect(panelEHtml).not.toMatch(/improved/i);
   });
 
@@ -1134,7 +1159,7 @@ describe('ValuePage', () => {
     { label: 'worse', verdict: 'worse', cardVerdict: 'worse', cardBetter: 'false' },
     { label: 'broken', verdict: 'broken', cardVerdict: 'broken', cardBetter: 'false' },
   ])(
-    'Panel (e) always renders "<delta> on <n> trials (report-only)" and NEVER "improved" when verdict is $label',
+    'Panel (e) always renders "Unpaired (report-only)" and NEVER "improved" when verdict is $label',
     ({ verdict, cardVerdict, cardBetter }) => {
       queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
       queryState.set(
@@ -1213,7 +1238,7 @@ describe('ValuePage', () => {
       }
       const panelEHtml = html.slice(html.indexOf('Your metrics'));
       expect(panelEHtml).toContain('72% (n=10)');
-      expect(panelEHtml).toContain('+12.0 pp on 10 trials (report-only)');
+      expect(panelEHtml).toContain('Unpaired (report-only)');
       expect(panelEHtml).not.toMatch(/improved/i);
     }
   );
@@ -1254,7 +1279,7 @@ describe('ValuePage', () => {
     { field: 'reasoning_effort', a: 'medium', b: 'high' },
     { field: 'suite_digest', a: 'sha-1', b: 'sha-2' },
   ] as const)(
-    'Panel (e) scopes trends and deltas to the full gate slot and never mixes across $field',
+    'Panel (e) scopes raw averages to the full gate slot and never mixes across $field',
     ({ field, a, b }) => {
       const base = {
         suite: 'suites/protein-fold.yaml',
@@ -1320,6 +1345,8 @@ describe('ValuePage', () => {
       const panelEHtml = html.slice(html.indexOf('Your metrics'));
       expect(panelEHtml).toContain('60% (n=10)');
       expect(panelEHtml).toContain('90% (n=10)');
+      expect(panelEHtml).not.toContain('Previous raw average');
+      expect(panelEHtml).toContain('First run (report-only)');
       expect(panelEHtml).not.toContain('improved');
       expect(panelEHtml).not.toMatch(/\bpp\b/);
     }
@@ -3133,7 +3160,7 @@ describe('ValuePage', () => {
     expect(barsBlock).toContain('seeded-val.yaml');
     expect(barsBlock).not.toContain('unseeded-val.yaml');
     expect(mixedHtml).toContain('seeded_custom_metric');
-    expect(mixedHtml).toContain('The change is from the previous seeded run of this group.');
+    expect(mixedHtml).toContain('Raw averages weight each trial equally.');
     expect(mixedHtml).not.toContain('unseeded_custom_metric');
     expect(mixedHtml).toContain('data-testid="unseeded-value-suites"');
     expect(mixedHtml).toContain('Not a value suite yet: no recorded sample');
@@ -3540,7 +3567,7 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
     const fallbackMetrics = fallbackHtml.slice(fallbackHtml.indexOf('data-testid="home-your-metrics"'));
-    expect(fallbackMetrics).toContain('The change is from the previous seeded run of this group.');
+    expect(fallbackMetrics).toContain('Raw averages weight each trial equally.');
     expect(fallbackMetrics).not.toContain('baseline runs');
   });
 

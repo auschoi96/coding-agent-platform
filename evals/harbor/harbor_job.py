@@ -1,7 +1,6 @@
 """Run a Harbor job from a Databricks Job: the orchestrator runs here, each trial in its own Databricks Sandbox."""
 
 import argparse
-import hashlib
 import json
 import os
 import posixpath
@@ -30,6 +29,8 @@ HARBOR = [sys.executable, "-c", "from harbor.cli.main import app; app()"]
 # (known_answer.py, benchmark_gen.py) so secrets never appear in subprocess argv.
 # Intentionally EXCLUDED from HARBOR_ENV_ALLOWLIST so Harbor and Sandboxes never see it.
 TRIAL_SECRET_ENV = "CAP_TRIAL_SECRET"
+# Out-of-tree host staging root for BYO local wheelhouses (outside /tmp/harbor-jobs/<run_id> so copy_out never exports wheels).
+BYO_WHEELHOUSE_STAGING_ROOT = Path("/tmp/harbor-byo-wheelhouse")
 
 # Only non-secret host environment keys Harbor, Python, git and TLS need. Never pass **os.environ: Databricks Serverless
 # carries GRPC_GATEWAY_TOKEN and PYSPARK_GATEWAY_SECRET, and Harbor resolves ${VAR} in task [environment|verifier] env
@@ -794,6 +795,8 @@ class ArmPlan:
     prefix: str = ""
     # The arms' copies share the volume's throughput (about 16 operations a second at 32 workers, copy_out), so they share the workers.
     copy_workers: int = 32
+    # Out-of-tree local wheelhouse snapshot (staged outside local_out so copy_out never exports private wheels to harbor_runs/).
+    wheelhouse_snapshot: Path | None = None
 
 
 @dataclass
@@ -802,6 +805,32 @@ class ArmOutcome:
     resumed: int = 0
     mismatches: list[str] = field(default_factory=list)
     error: str = ""  # not started, or it raised: nothing of it is recorded
+
+
+def cleanup_wheelhouse_snapshots(plans: Sequence[ArmPlan]) -> int:
+    """Remove temporary out-of-tree BYO wheelhouse snapshots after provenance labels are recorded.
+
+    Attempts deletion of every owned snapshot even if an earlier removal fails, verifies each directory is gone
+    before counting it removed, and raises RuntimeError if any owned snapshot could not be deleted.
+    """
+    removed = 0
+    errors: list[str] = []
+    for plan in plans:
+        snap = getattr(plan, "wheelhouse_snapshot", None)
+        if snap is None or not snap.exists():
+            continue
+        try:
+            shutil.rmtree(snap)
+        except OSError as exc:
+            errors.append(f"{snap}: {exc}")
+            continue
+        if snap.exists():
+            errors.append(f"{snap}: still exists after rmtree")
+            continue
+        removed += 1
+    if errors:
+        raise RuntimeError("failed to clean up BYO wheelhouse snapshot(s): " + "; ".join(errors))
+    return removed
 
 
 def suite_problem(code_dir: str, suite: str) -> str | None:
@@ -1097,132 +1126,172 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
             for src in validated_dropins:
                 shutil.copy2(src, dropins_out / src.name)
             extra_eks.append(f"claude_dropins_dir={dropins_out}")
-    if arm_agent == "command":
-        from cap_harbor.command_agent import (
-            validate_command_argv,
-            validate_config_dir,
-            validate_env_allowlist,
-            validate_requirements_lock,
-        )
-
-        same_top = arm_agent == a.agent
-        raw_argv = (getattr(arm, "command_argv_json", "") or (getattr(a, "command_argv_json", "") if same_top else "") or "").strip()
-        norm_argv = validate_command_argv(raw_argv)
-        agent_kwargs.append(f"command_argv_json={json.dumps(norm_argv, separators=(',', ':'))}")
-        arm_reqs = (getattr(arm, "command_setup_requirements", "") or (getattr(a, "command_setup_requirements", "") if same_top else "") or "").strip()
-        if arm_reqs:
-            req_src = Path(arm_reqs)
-            if not req_src.is_file():
-                raise ValueError(f"--command-setup-requirements does not exist: {req_src}")
-            validate_requirements_lock(req_src.read_text(encoding="utf-8"))
-            local_out.mkdir(parents=True, exist_ok=True)
-            req_snap = local_out / "byo-requirements.lock"
-            shutil.copy2(req_src, req_snap)
-            agent_kwargs.append(f"setup_requirements_file={req_snap}")
-        arm_links = (getattr(arm, "command_pip_find_links", "") or (getattr(a, "command_pip_find_links", "") if same_top else "") or "").strip()
-        if arm_links:
-            agent_kwargs.append(f"pip_find_links={arm_links}")
-        # Never expose allow_apt_venv on candidate arms from --arms: opt-in applies only to single-arm / top-level current CLI.
-        if (not multi or arm.name == "current") and getattr(a, "command_allow_apt_venv", False):
-            if arm_links:
-                raise ValueError("--command-allow-apt-venv cannot be combined with --command-pip-find-links")
-            agent_kwargs.append("allow_apt_venv=true")
-            print(
-                f"[{arm.name}] WARNING: --command-allow-apt-venv enabled (explicit non-gated opt-in; "
-                "unpinned python3-venv apt install allowed if image lacks venv/uv/pip)"
+    wh_snap: Path | None = None
+    try:
+        if arm_agent == "command":
+            from cap_harbor.command_agent import (
+                resolve_local_wheelhouse_dir,
+                validate_command_argv,
+                validate_config_dir,
+                validate_env_allowlist,
+                validate_requirements_lock,
+                validate_wheelhouse_dir,
             )
-        arm_cfg_dir = (getattr(arm, "command_config_dir", "") or (getattr(a, "command_config_dir", "") if same_top else "") or "").strip()
-        if arm_cfg_dir:
-            cfg_src = Path(arm_cfg_dir)
-            cfg_files = validate_config_dir(cfg_src)
-            cfg_snap = local_out / "byo-config"
-            for src, rel in cfg_files:
-                dst = cfg_snap / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-            agent_kwargs.append(f"config_dir={cfg_snap}")
-        arm_env_raw = getattr(arm, "command_env_allowlist", None) or (getattr(a, "command_env_allowlist", None) if same_top else None)
-        if arm_env_raw:
-            env_map = validate_env_allowlist(list(arm_env_raw))
-            if env_map:
-                agent_kwargs.append(
-                    f"env_allowlist={json.dumps([f'{k}={v}' for k, v in sorted(env_map.items())], separators=(',', ':'))}"
+
+            same_top = arm_agent == a.agent
+            raw_argv = (getattr(arm, "command_argv_json", "") or (getattr(a, "command_argv_json", "") if same_top else "") or "").strip()
+            norm_argv = validate_command_argv(raw_argv)
+            # Harbor CLI `parse_kwargs` runs `json.loads()` on every `--ak` value, so JSON-encode every string kwarg
+            # (including the JSON string `command_argv_json`, paths, and hex digests) to guarantee an exact `str` round-trip.
+            agent_kwargs.append(f"command_argv_json={json.dumps(json.dumps(norm_argv, separators=(',', ':')))}")
+            arm_reqs = (getattr(arm, "command_setup_requirements", "") or (getattr(a, "command_setup_requirements", "") if same_top else "") or "").strip()
+            if arm_reqs:
+                req_src = Path(arm_reqs)
+                if not req_src.is_file():
+                    raise ValueError(f"--command-setup-requirements does not exist: {req_src}")
+                validate_requirements_lock(req_src.read_text(encoding="utf-8"))
+                local_out.mkdir(parents=True, exist_ok=True)
+                req_snap = local_out / "byo-requirements.lock"
+                shutil.copy2(req_src, req_snap)
+                agent_kwargs.append(f"setup_requirements_file={json.dumps(str(req_snap))}")
+            arm_links = (getattr(arm, "command_pip_find_links", "") or (getattr(a, "command_pip_find_links", "") if same_top else "") or "").strip()
+            if arm_links:
+                if not arm_reqs:
+                    raise ValueError("--command-pip-find-links requires --command-setup-requirements")
+                local_wh = resolve_local_wheelhouse_dir(arm_links)
+                if local_wh is not None:
+                    wh_files, src_digest = validate_wheelhouse_dir(local_wh)
+                    # Stage outside local_out (Harbor's -o dir) using a fixed-prefix 0700 mkdtemp dir (O_EXCL; collision-proof,
+                    # no untrusted run_id in the prefix) so copy_out never exports private wheels and concurrent runs never collide.
+                    BYO_WHEELHOUSE_STAGING_ROOT.mkdir(parents=True, exist_ok=True)
+                    wh_snap = Path(tempfile.mkdtemp(prefix="byo-wheelhouse-", dir=str(BYO_WHEELHOUSE_STAGING_ROOT)))
+                    for src, rel, _ in wh_files:
+                        dst = wh_snap / rel
+                        shutil.copy2(src, dst)
+                    _, snap_digest = validate_wheelhouse_dir(wh_snap)
+                    if snap_digest != src_digest:
+                        raise ValueError(f"wheelhouse changed during staging ({local_wh}): {src_digest} -> {snap_digest}")
+                    agent_kwargs.append(f"pip_find_links={json.dumps(str(wh_snap))}")
+                    agent_kwargs.append(f"wheelhouse_digest={json.dumps(snap_digest)}")
+                else:
+                    agent_kwargs.append(f"pip_find_links={json.dumps(arm_links)}")
+            # Never expose allow_apt_venv on candidate arms from --arms: opt-in applies only to single-arm / top-level current CLI.
+            if (not multi or arm.name == "current") and getattr(a, "command_allow_apt_venv", False):
+                if arm_links:
+                    raise ValueError("--command-allow-apt-venv cannot be combined with --command-pip-find-links")
+                agent_kwargs.append("allow_apt_venv=true")
+                print(
+                    f"[{arm.name}] WARNING: --command-allow-apt-venv enabled (explicit non-gated opt-in; "
+                    "unpinned python3-venv apt install allowed if image lacks venv/uv/pip)"
                 )
-    if getattr(a, "mcp_cassettes_dir", ""):
-        extra_eks.append(f"mcp_cassettes_dir={a.mcp_cassettes_dir}")
-    extra_eks += [f"trial_run_id={arm.run_id}", f"trial_arm={arm.name}"]
-    arm_subagents = (getattr(arm, "subagents_dir", "") or (getattr(a, "subagents_dir", "") if arm_agent == a.agent else "") or "").strip()
-    if arm_subagents:
-        if arm_agent != "claude-code":
-            raise ValueError(f"--subagents-dir is supported only for claude-code, not {arm_agent!r}")
-        from cap_harbor.databricks_sandbox import validate_claude_subagents_dir
+            arm_cfg_dir = (getattr(arm, "command_config_dir", "") or (getattr(a, "command_config_dir", "") if same_top else "") or "").strip()
+            if arm_cfg_dir:
+                cfg_src = Path(arm_cfg_dir)
+                cfg_files = validate_config_dir(cfg_src)
+                cfg_snap = local_out / "byo-config"
+                for src, rel in cfg_files:
+                    dst = cfg_snap / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst)
+                agent_kwargs.append(f"config_dir={json.dumps(str(cfg_snap))}")
+            arm_env_raw = getattr(arm, "command_env_allowlist", None) or (getattr(a, "command_env_allowlist", None) if same_top else None)
+            if arm_env_raw:
+                env_map = validate_env_allowlist(list(arm_env_raw))
+                if env_map:
+                    agent_kwargs.append(
+                        f"env_allowlist={json.dumps([f'{k}={v}' for k, v in sorted(env_map.items())], separators=(',', ':'))}"
+                    )
+        if getattr(a, "mcp_cassettes_dir", ""):
+            extra_eks.append(f"mcp_cassettes_dir={a.mcp_cassettes_dir}")
+        extra_eks += [f"trial_run_id={arm.run_id}", f"trial_arm={arm.name}"]
+        arm_subagents = (getattr(arm, "subagents_dir", "") or (getattr(a, "subagents_dir", "") if arm_agent == a.agent else "") or "").strip()
+        if arm_subagents:
+            if arm_agent != "claude-code":
+                raise ValueError(f"--subagents-dir is supported only for claude-code, not {arm_agent!r}")
+            from cap_harbor.databricks_sandbox import validate_claude_subagents_dir
 
-        validated_subagents = validate_claude_subagents_dir(Path(arm_subagents))
-        subagents_out = local_out / "claude-subagents"
-        subagents_out.mkdir(parents=True, exist_ok=True)
-        for src in validated_subagents:
-            shutil.copy2(src, subagents_out / src.name)
-        extra_eks.append(f"claude_subagents_dir={subagents_out}")
-    arm_instructions = (
-        getattr(arm, "instructions_file", "")
-        or (getattr(a, "claude_instructions_file", "") if arm_agent == a.agent else "")
-        or ""
-    ).strip()
-    if arm_instructions:
-        if arm_agent != "claude-code":
-            raise ValueError(f"--claude-instructions-file is supported only for claude-code, not {arm_agent!r}")
-        from cap_harbor.databricks_sandbox import validate_claude_instructions_file
+            validated_subagents = validate_claude_subagents_dir(Path(arm_subagents))
+            subagents_out = local_out / "claude-subagents"
+            subagents_out.mkdir(parents=True, exist_ok=True)
+            for src in validated_subagents:
+                shutil.copy2(src, subagents_out / src.name)
+            extra_eks.append(f"claude_subagents_dir={subagents_out}")
+        arm_instructions = (
+            getattr(arm, "instructions_file", "")
+            or (getattr(a, "claude_instructions_file", "") if arm_agent == a.agent else "")
+            or ""
+        ).strip()
+        if arm_instructions:
+            if arm_agent != "claude-code":
+                raise ValueError(f"--claude-instructions-file is supported only for claude-code, not {arm_agent!r}")
+            from cap_harbor.databricks_sandbox import validate_claude_instructions_file
 
-        validated_instr = validate_claude_instructions_file(Path(arm_instructions))
-        instr_dir = local_out / "claude-instructions"
-        instr_dir.mkdir(parents=True, exist_ok=True)
-        instr_snap = instr_dir / "CLAUDE.md"
-        shutil.copy2(validated_instr, instr_snap)
-        extra_eks.append(f"claude_instructions_file={instr_snap}")
-    component_args = [arg for d in skill_dirs for arg in ("--skill", str(d))]
-    if mcp:
-        component_args += ["--ek", f"mcp_servers={json.dumps(trial_mcp(host, mcp))}"]
-        if arm_agent == "claude-code":
-            # The standard tier's dontAsk mode runs only the tools it lists; trial-settings/57-trial-mcp.json allows the servers themselves.
-            extra = ",".join(f"mcp__{mcp_name(f)}" for f in mcp)
-            agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
-    # Trials export no live traces (M16): an agent under test could read or forge them, and every signal the kit uses comes from
-    # Harbor's saved trajectory (integrity, quality, results) and the gateway's own usage and trace tables.
-    effective_suite = suite_override if suite_override is not None else a.suite
-    effective_task_path = task_path_override if task_path_override is not None else getattr(a, "task_path", None)
-    if effective_suite:
-        source = ["-c", effective_suite]
-    elif a.dataset:
-        source = ["-d", a.dataset, *[arg for name in a.include for arg in ("-i", name)]]
-    elif effective_task_path:
-        source = ["-p", effective_task_path]
-    else:
-        source = ["-t", a.task]
-    harbor_agent = (
-        CAP_CODEX_AGENT_PATH
-        if arm_agent == "codex"
-        else CAP_COMMAND_AGENT_PATH
-        if arm_agent == "command"
-        else arm_agent
-    )
-    cmd = [
-        *HARBOR, "run", "-y", *source, "-a", harbor_agent, "-m", arm.model,
-        # terminus-2 and command (BYO) install no fixed npm/pip CLI version via --ak version=...
-        *([] if arm_agent in ("terminus-2", "command") else ["--ak", f"version={a.agent_version}"]),
-        *[arg for kv in agent_kwargs for arg in ("--ak", kv)],
-        "-k", str(a.attempts), "-n", str(a.n_concurrent),
-        "-e", "cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment", "-o", str(local_out),
-        *component_args,
-    ]
-    if a.image_schema:
-        cmd += ["--ek", f"image_schema={a.image_schema}"]
-    if settings_dirs and arm_agent != "codex":
-        cmd += ["--ek", f"claude_settings_dirs={':'.join(settings_dirs)}"]
-    for ek in extra_eks:
-        cmd += ["--ek", ek]
-    return ArmPlan(arm, local_out, cmd, settings_dirs, agent_kwargs, skill_dirs, list(mcp),
-                   log=local_out / "harbor.log" if multi else None, prefix=f"[{arm.name}] " if multi else "",
-                   copy_workers=32 // n_arms)
+            validated_instr = validate_claude_instructions_file(Path(arm_instructions))
+            instr_dir = local_out / "claude-instructions"
+            instr_dir.mkdir(parents=True, exist_ok=True)
+            instr_snap = instr_dir / "CLAUDE.md"
+            shutil.copy2(validated_instr, instr_snap)
+            extra_eks.append(f"claude_instructions_file={instr_snap}")
+        component_args = [arg for d in skill_dirs for arg in ("--skill", str(d))]
+        if mcp:
+            component_args += ["--ek", f"mcp_servers={json.dumps(trial_mcp(host, mcp))}"]
+            if arm_agent == "claude-code":
+                # The standard tier's dontAsk mode runs only the tools it lists; trial-settings/57-trial-mcp.json allows the servers themselves.
+                extra = ",".join(f"mcp__{mcp_name(f)}" for f in mcp)
+                agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
+        # Trials export no live traces (M16): an agent under test could read or forge them, and every signal the kit uses comes from
+        # Harbor's saved trajectory (integrity, quality, results) and the gateway's own usage and trace tables.
+        effective_suite = suite_override if suite_override is not None else a.suite
+        effective_task_path = task_path_override if task_path_override is not None else getattr(a, "task_path", None)
+        if effective_suite:
+            source = ["-c", effective_suite]
+        elif a.dataset:
+            source = ["-d", a.dataset, *[arg for name in a.include for arg in ("-i", name)]]
+        elif effective_task_path:
+            source = ["-p", effective_task_path]
+        else:
+            source = ["-t", a.task]
+        harbor_agent = (
+            CAP_CODEX_AGENT_PATH
+            if arm_agent == "codex"
+            else CAP_COMMAND_AGENT_PATH
+            if arm_agent == "command"
+            else arm_agent
+        )
+        cmd = [
+            *HARBOR, "run", "-y", *source, "-a", harbor_agent, "-m", arm.model,
+            # terminus-2 and command (BYO) install no fixed npm/pip CLI version via --ak version=...
+            *([] if arm_agent in ("terminus-2", "command") else ["--ak", f"version={a.agent_version}"]),
+            *[arg for kv in agent_kwargs for arg in ("--ak", kv)],
+            "-k", str(a.attempts), "-n", str(a.n_concurrent),
+            "-e", "cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment", "-o", str(local_out),
+            *component_args,
+        ]
+        if a.image_schema:
+            cmd += ["--ek", f"image_schema={a.image_schema}"]
+        if settings_dirs and arm_agent != "codex":
+            cmd += ["--ek", f"claude_settings_dirs={':'.join(settings_dirs)}"]
+        for ek in extra_eks:
+            cmd += ["--ek", ek]
+        return ArmPlan(arm, local_out, cmd, settings_dirs, agent_kwargs, skill_dirs, list(mcp),
+                       log=local_out / "harbor.log" if multi else None, prefix=f"[{arm.name}] " if multi else "",
+                       copy_workers=32 // n_arms, wheelhouse_snapshot=wh_snap)
+    except BaseException:
+        if wh_snap is not None and wh_snap.exists():
+            try:
+                shutil.rmtree(wh_snap)
+            except OSError as cleanup_exc:
+                print(
+                    f"WARNING: failed to clean up BYO wheelhouse snapshot {wh_snap}: {cleanup_exc}",
+                    file=sys.stderr,
+                )
+            else:
+                if wh_snap.exists():
+                    print(
+                        f"WARNING: failed to clean up BYO wheelhouse snapshot {wh_snap}: still exists after rmtree",
+                        file=sys.stderr,
+                    )
+        raise
 
 
 _EPHEMERAL_AGENT_KWARG_PREFIXES = ("setup_requirements_file=", "config_dir=")
@@ -1234,40 +1303,33 @@ def wheelhouse_digest(raw_links: str) -> str | None:
     Returns None when `raw_links` is empty, a remote URL, not an existing directory, or contains no regular files.
     Refuses symlinks inside the wheelhouse directory so hashed bytes always match staged wheel bytes.
     """
-    raw = (raw_links or "").strip()
-    if not raw:
+    from cap_harbor.command_agent import resolve_local_wheelhouse_dir, validate_wheelhouse_dir
+
+    root = resolve_local_wheelhouse_dir(raw_links)
+    if root is None or not root.is_dir():
         return None
-    if raw.startswith("file://"):
-        raw = raw.removeprefix("file://")
-    elif "://" in raw:
-        return None
-    root = Path(raw)
-    if not root.is_dir():
-        return None
-    entries: list[tuple[str, str]] = []
-    for p in sorted(root.rglob("*"), key=lambda x: x.relative_to(root).as_posix()):
-        if p.is_symlink():
-            raise ValueError(
-                f"wheelhouse directory {root} contains symlink {p.relative_to(root).as_posix()!r}; symlinks are not allowed"
-            )
-        if p.is_file():
-            rel = p.relative_to(root).as_posix()
-            file_hash = hashlib.sha256(p.read_bytes()).hexdigest()
-            entries.append((rel, file_hash))
-    if not entries:
-        return None
-    h = hashlib.sha256()
-    for rel, file_hash in entries:
-        h.update(f"{rel}\0{file_hash}\n".encode("utf-8"))
-    return h.hexdigest()
+    try:
+        _, digest_hex = validate_wheelhouse_dir(root)
+    except ValueError as exc:
+        if "wheelhouse directory is empty" in str(exc):
+            return None
+        raise
+    return digest_hex
 
 
 def arm_config(a, plan: ArmPlan, digest) -> dict:
     """What an arm runs, for its digest in the manifest and excluded-trial resume guard."""
-    # Ephemeral per-run_id snapshot paths (`setup_requirements_file=`, `config_dir=`) are hashed by content below;
-    # stripping them from `agent_kwargs` keeps `arm_config` deterministic across run_ids for identical inputs.
+    # Ephemeral per-run_id snapshot paths (`setup_requirements_file=`, `config_dir=`, and local `pip_find_links=`)
+    # are hashed by content below; stripping them from `agent_kwargs` keeps `arm_config` deterministic across run_ids.
     arm_agent = (getattr(plan.arm, "agent", "") or getattr(a, "agent", "")).strip()
-    stable_kwargs = [kv for kv in plan.agent_kwargs if not kv.startswith(_EPHEMERAL_AGENT_KWARG_PREFIXES)]
+    byo_wh_snap = plan.wheelhouse_snapshot
+    has_wh_snap = byo_wh_snap is not None and byo_wh_snap.is_dir()
+    ephemeral_prefixes = (
+        (*_EPHEMERAL_AGENT_KWARG_PREFIXES, "pip_find_links=")
+        if has_wh_snap
+        else _EPHEMERAL_AGENT_KWARG_PREFIXES
+    )
+    stable_kwargs = [kv for kv in plan.agent_kwargs if not kv.startswith(ephemeral_prefixes)]
     cfg = {
         "agent": arm_agent,
         "agent_version": "" if arm_agent in ("terminus-2", "command") else getattr(a, "agent_version", ""),
@@ -1294,22 +1356,35 @@ def arm_config(a, plan: ArmPlan, digest) -> dict:
     if byo_req_snap.is_file():
         cfg["byo_requirements"] = digest([byo_req_snap])
     if arm_agent == "command":
-        byo_links = ""
-        for kv in stable_kwargs:
-            if kv.startswith("pip_find_links="):
-                byo_links = kv.split("=", 1)[1].strip()
-                break
-        if not byo_links:
-            same_top = arm_agent == (getattr(a, "agent", "") or "").strip()
-            byo_links = (
-                getattr(plan.arm, "command_pip_find_links", "")
-                or (getattr(a, "command_pip_find_links", "") if same_top else "")
-                or ""
-            ).strip()
-        if byo_links:
-            wh_digest = wheelhouse_digest(byo_links)
+        if has_wh_snap and byo_wh_snap is not None:
+            wh_digest = wheelhouse_digest(str(byo_wh_snap))
             if wh_digest:
                 cfg["byo_wheelhouse"] = wh_digest
+        else:
+            byo_links = ""
+            for kv in stable_kwargs:
+                if kv.startswith("pip_find_links="):
+                    raw_links = kv.split("=", 1)[1].strip()
+                    if raw_links.startswith('"'):
+                        try:
+                            decoded = json.loads(raw_links)
+                            if isinstance(decoded, str):
+                                raw_links = decoded.strip()
+                        except ValueError:
+                            pass
+                    byo_links = raw_links
+                    break
+            if not byo_links:
+                same_top = arm_agent == (getattr(a, "agent", "") or "").strip()
+                byo_links = (
+                    getattr(plan.arm, "command_pip_find_links", "")
+                    or (getattr(a, "command_pip_find_links", "") if same_top else "")
+                    or ""
+                ).strip()
+            if byo_links:
+                wh_digest = wheelhouse_digest(byo_links)
+                if wh_digest:
+                    cfg["byo_wheelhouse"] = wh_digest
     if "allow_apt_venv=true" in stable_kwargs:
         cfg["byo_allow_apt_venv"] = True
     return cfg
@@ -2154,8 +2229,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"trials' Sandboxes are created as {me}")
     if multi:
         # A run id is used once: an arm's leftover output on this host would satisfy the stagger without caching anything.
-        outputs = [arms_.manifest_path(Path(a.volume), a.run_id),
-                   *[d for arm in arms for d in (Path(a.volume) / arm.run_id, Path("/tmp/harbor-jobs") / arm.run_id)]]
+        outputs = [
+            arms_.manifest_path(Path(a.volume), a.run_id),
+            *[d for arm in arms for d in (Path(a.volume) / arm.run_id, Path("/tmp/harbor-jobs") / arm.run_id)],
+        ]
         if taken := [str(d) for d in outputs if d.exists()]:
             raise RuntimeError(f"these run folders already exist, so the run id was used before: {taken}")
     preflight_mcp_cassettes(
@@ -2172,117 +2249,136 @@ def main(argv: list[str] | None = None) -> int:
         profile=loaded_profile,
         agent=a.agent,
     )
-    plans = [
-        plan_arm(
-            a, arm, *components[arm.name], with_tier, host, SANDBOX_TOKEN_COMMAND, len(arms),
-            suite_override=staged_suite, task_path_override=staged_task_path,
-        )
-        for arm in arms
-    ]
-    secret_dir, secret_file = write_secret_file(trial_secret)
-    scrub_values = (token, trial_secret, *canary_secrets.values())
+    plans: list[ArmPlan] = []
+    in_flight_exc = False
     try:
-        env = build_harbor_env(host, a.trial_client_id, secret_file, a.code_dir)
-        if multi:
-            manifest = arms_.write_manifest(Path(a.volume), a.run_id, arms,
-                                            {plan.arm.name: arms_.digest(arm_config(a, plan, digest)) for plan in plans})
-            print(f"arms: {', '.join(f'{plan.arm.name} as {plan.arm.run_id} (variant {plan.arm.variant or 'as shipped'})' for plan in plans)}; "
-                  f"manifest {manifest}")
-
-        use_early_stop = bool(getattr(a, "live_usage_view", "") and int(a.attempts) > 1)
-        on_round_complete = None
-        if use_early_stop:
-            from pyspark.sql import SparkSession as _SparkSession, functions as _F
-
-            _spark = _SparkSession.builder.getOrCreate()
-            _aux_by_arm = {
-                plan.arm.name: set(resolve_configured_aux_services(a.agent, plan.settings_dirs, own_model=plan.arm.model))
-                for plan in plans
-            }
-
-            def _query_live_usage(plan: ArmPlan):
-                return _spark.table(a.live_usage_view).where(_F.col("run_id") == plan.arm.run_id).collect()
-
-            def _on_round_complete(round_id: int, active_plans: list[ArmPlan]) -> set[str]:
-                return evaluate_round_fallback_stop(
-                    round_id=round_id,
-                    active_plans=active_plans,
-                    attempts=a.attempts,
-                    max_fallback_pct=a.max_fallback_pct,
-                    configured_routing=configured_routing,
-                    live_usage_rows_fn=_query_live_usage,
-                    aux_services_by_arm=_aux_by_arm,
+        for arm in arms:
+            plans.append(
+                plan_arm(
+                    a, arm, *components[arm.name], with_tier, host, SANDBOX_TOKEN_COMMAND, len(arms),
+                    suite_override=staged_suite, task_path_override=staged_task_path,
                 )
-
-            on_round_complete = _on_round_complete
-
-        if multi or use_early_stop:
-            outcomes = run_interleaved_arms(
-                plans,
-                a.attempts,
-                lambda plan, round_id, mode: run_arm_round(plan, round_id, a, env, log_mode=mode),
-                lambda plan, rc, res: finalize_arm(plan, a, scrub_values, model_mismatches, returncode=rc, resumed=res),
-                on_round_complete=on_round_complete,
             )
-        else:
-            outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, scrub_values, model_mismatches))
-    finally:
-        shutil.rmtree(secret_dir, ignore_errors=True)
-        if canary_stage_dir is not None:
-            shutil.rmtree(canary_stage_dir, ignore_errors=True)
-    failed = []
-    for plan in plans:
-        if (o := outcomes[plan.arm.name]).error:
-            failed.append(f"{plan.arm.name}: {o.error}")
-        elif o.mismatches:
-            failed.append(f"{plan.arm.name}: {len(o.mismatches)} trials ran another model than the one asked for; not recording it: "
-                          f"{o.mismatches[:5]}")
-    recordable = [plan for plan in plans if not outcomes[plan.arm.name].error and not outcomes[plan.arm.name].mismatches]
-    if a.results_table and recordable:
-        from cap_harbor.results import append, trial_rows
-        from pyspark.sql import SparkSession
+        secret_dir, secret_file = write_secret_file(trial_secret)
+        scrub_values = (token, trial_secret, *canary_secrets.values())
+        try:
+            env = build_harbor_env(host, a.trial_client_id, secret_file, a.code_dir)
+            if multi:
+                manifest = arms_.write_manifest(Path(a.volume), a.run_id, arms,
+                                                {plan.arm.name: arms_.digest(arm_config(a, plan, digest)) for plan in plans})
+                print(f"arms: {', '.join(f'{plan.arm.name} as {plan.arm.run_id} (variant {plan.arm.variant or 'as shipped'})' for plan in plans)}; "
+                      f"manifest {manifest}")
 
-        canary_names = set(canary_secrets)
-        spark = SparkSession.builder.getOrCreate()
-        group_labels = build_group_labels(a)
-        for plan in recordable:
-            cfg_info = configured_routing.get(plan.arm.model) or {}
-            cfg_primary = cfg_info.get("primary")
-            cfg_fallbacks = cfg_info.get("fallbacks") or []
-            cfg_lookup_ok = bool(cfg_info.get("lookup_ok"))
-            arm_agent = (getattr(plan.arm, "agent", "") or a.agent).strip()
-            aux_services = resolve_configured_aux_services(arm_agent, plan.settings_dirs, own_model=plan.arm.model)
-            provenance_labels = build_arm_provenance_labels(a, plan, digest)
-            if provenance_labels.get("byo_artifact_pinning") == "unpinned":
-                print(
-                    f"{plan.prefix}WARNING: BYO arm has no command_setup_requirements (--require-hashes) lockfile; "
-                    "recording byo_artifact_pinning=unpinned"
+            use_early_stop = bool(getattr(a, "live_usage_view", "") and int(a.attempts) > 1)
+            on_round_complete = None
+            if use_early_stop:
+                from pyspark.sql import SparkSession as _SparkSession, functions as _F
+
+                _spark = _SparkSession.builder.getOrCreate()
+                _aux_by_arm = {
+                    plan.arm.name: set(resolve_configured_aux_services(a.agent, plan.settings_dirs, own_model=plan.arm.model))
+                    for plan in plans
+                }
+
+                def _query_live_usage(plan: ArmPlan):
+                    return _spark.table(a.live_usage_view).where(_F.col("run_id") == plan.arm.run_id).collect()
+
+                def _on_round_complete(round_id: int, active_plans: list[ArmPlan]) -> set[str]:
+                    return evaluate_round_fallback_stop(
+                        round_id=round_id,
+                        active_plans=active_plans,
+                        attempts=a.attempts,
+                        max_fallback_pct=a.max_fallback_pct,
+                        configured_routing=configured_routing,
+                        live_usage_rows_fn=_query_live_usage,
+                        aux_services_by_arm=_aux_by_arm,
+                    )
+
+                on_round_complete = _on_round_complete
+
+            if multi or use_early_stop:
+                outcomes = run_interleaved_arms(
+                    plans,
+                    a.attempts,
+                    lambda plan, round_id, mode: run_arm_round(plan, round_id, a, env, log_mode=mode),
+                    lambda plan, rc, res: finalize_arm(plan, a, scrub_values, model_mismatches, returncode=rc, resumed=res),
+                    on_round_complete=on_round_complete,
                 )
-            run_labels = {
-                **({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}),
-                **(
-                    {
-                        **({"configured_primary_model": str(cfg_primary)} if cfg_primary else {}),
-                        "configured_fallback_models": (",".join(str(x) for x in cfg_fallbacks) if cfg_fallbacks else "none"),
-                    }
-                    if cfg_lookup_ok
-                    else {"configured_routing": "unknown"}
-                ),
-                "configured_aux_services": (",".join(aux_services) if aux_services else "none"),
-                **provenance_labels,
-                **group_labels,
-                **study_labels,
-            } or None
-            rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,
-                              digest([Path(d) for d in plan.settings_dirs]), variant=plan.arm.variant or None,
-                              labels=run_labels,
-                              canaries=canary_names or None, code_dir=a.code_dir)
-            # fresh: this run's first write, so any row already there for it came from somewhere else (a trial with table access).
-            recorded = append(spark, a.results_table, rows, fresh=True)
-            print(f"{plan.prefix}recorded {recorded} of {len(rows)} trials in {a.results_table}")
-    if failed:
-        raise RuntimeError("; ".join(failed))
-    return next((o.returncode or o.resumed for o in outcomes.values() if o.returncode or o.resumed), 0)
+            else:
+                outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, scrub_values, model_mismatches))
+        finally:
+            shutil.rmtree(secret_dir, ignore_errors=True)
+            if canary_stage_dir is not None:
+                shutil.rmtree(canary_stage_dir, ignore_errors=True)
+        failed = []
+        for plan in plans:
+            if (o := outcomes[plan.arm.name]).error:
+                failed.append(f"{plan.arm.name}: {o.error}")
+            elif o.mismatches:
+                failed.append(f"{plan.arm.name}: {len(o.mismatches)} trials ran another model than the one asked for; not recording it: "
+                              f"{o.mismatches[:5]}")
+        recordable = [plan for plan in plans if not outcomes[plan.arm.name].error and not outcomes[plan.arm.name].mismatches]
+        if a.results_table and recordable:
+            from cap_harbor.results import append, trial_rows
+            from pyspark.sql import SparkSession
+
+            canary_names = set(canary_secrets)
+            spark = SparkSession.builder.getOrCreate()
+            group_labels = build_group_labels(a)
+            for plan in recordable:
+                cfg_info = configured_routing.get(plan.arm.model) or {}
+                cfg_primary = cfg_info.get("primary")
+                cfg_fallbacks = cfg_info.get("fallbacks") or []
+                cfg_lookup_ok = bool(cfg_info.get("lookup_ok"))
+                arm_agent = (getattr(plan.arm, "agent", "") or a.agent).strip()
+                aux_services = resolve_configured_aux_services(arm_agent, plan.settings_dirs, own_model=plan.arm.model)
+                provenance_labels = build_arm_provenance_labels(a, plan, digest)
+                if provenance_labels.get("byo_artifact_pinning") == "unpinned":
+                    print(
+                        f"{plan.prefix}WARNING: BYO arm has no command_setup_requirements (--require-hashes) lockfile; "
+                        "recording byo_artifact_pinning=unpinned"
+                    )
+                run_labels = {
+                    **({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}),
+                    **(
+                        {
+                            **({"configured_primary_model": str(cfg_primary)} if cfg_primary else {}),
+                            "configured_fallback_models": (",".join(str(x) for x in cfg_fallbacks) if cfg_fallbacks else "none"),
+                        }
+                        if cfg_lookup_ok
+                        else {"configured_routing": "unknown"}
+                    ),
+                    "configured_aux_services": (",".join(aux_services) if aux_services else "none"),
+                    **provenance_labels,
+                    **group_labels,
+                    **study_labels,
+                } or None
+                rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,
+                                  digest([Path(d) for d in plan.settings_dirs]), variant=plan.arm.variant or None,
+                                  labels=run_labels,
+                                  canaries=canary_names or None, code_dir=a.code_dir)
+                # fresh: this run's first write, so any row already there for it came from somewhere else (a trial with table access).
+                recorded = append(spark, a.results_table, rows, fresh=True)
+                print(f"{plan.prefix}recorded {recorded} of {len(rows)} trials in {a.results_table}")
+        if failed:
+            raise RuntimeError("; ".join(failed))
+        return next((o.returncode or o.resumed for o in outcomes.values() if o.returncode or o.resumed), 0)
+    except BaseException:
+        in_flight_exc = True
+        raise
+    finally:
+        if canary_stage_dir is not None and canary_stage_dir.exists():
+            shutil.rmtree(canary_stage_dir, ignore_errors=True)
+        try:
+            cleaned = cleanup_wheelhouse_snapshots(plans)
+        except RuntimeError as cleanup_exc:
+            if in_flight_exc:
+                print(f"WARNING: {cleanup_exc}", file=sys.stderr)
+            else:
+                raise
+        else:
+            if cleaned:
+                print(f"cleaned up {cleaned} temporary BYO wheelhouse snapshot(s)")
 
 
 if __name__ == "__main__":

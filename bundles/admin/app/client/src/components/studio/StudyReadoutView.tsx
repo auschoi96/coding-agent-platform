@@ -25,6 +25,7 @@ import {
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
+import { StudyPairReport } from './StudyPairReport';
 import { escapeInvisibleChars } from '@/lib/format';
 import { shortDigest, verdictToTone } from '@/lib/study-readout';
 import { COST_UNAVAILABLE_LABEL, formatReadoutRunCost, summarizePartialReadoutCosts } from '@/lib/use-study-readout';
@@ -305,6 +306,8 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
             <span>&middot;</span>
             <span data-testid="partial-readout-total-cost">Estimated list cost: {costSummary.displayLabel}</span>
           </div>
+
+          {study.arms_plan?.report_pair && <StudyPairReport plan={study.arms_plan.report_pair} runs={loadState.runs} />}
 
           {costSummary.unknownCount > 0 && (
             <Alert data-testid="partial-readout-unpriced-note">

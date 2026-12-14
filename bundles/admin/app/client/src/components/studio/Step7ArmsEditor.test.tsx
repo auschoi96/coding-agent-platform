@@ -163,8 +163,14 @@ describe('Step7ArmsEditor (lossless Step 7 editable arms[])', () => {
     });
     await setVal(byTestId(container, 'step7-arm-env-2'), 'CAP_MODE=factory, LOG_LEVEL=info');
 
+    await setVal(byId(container, 'study-pair'), '1');
+    expect(latestPlan.report_pair).toEqual({ reference: 'byo-factory', candidate: 'candidate-harness' });
+    await setVal(byId(container, 'study-pair'), '');
+    expect(latestPlan.report_pair).toBeUndefined();
+    await setVal(byId(container, 'study-pair'), '0');
     const savedSnapshot = JSON.parse(JSON.stringify(latestPlan)) as StudyArmsPlan;
     expect(savedSnapshot).toEqual({
+      report_pair: { reference: 'candidate-harness', candidate: 'byo-factory' },
       job_key: 'cap_harbor_regression',
       attempts: 4,
       n_concurrent: 3,
@@ -223,6 +229,7 @@ describe('Step7ArmsEditor (lossless Step 7 editable arms[])', () => {
       await Promise.resolve();
     });
     expect(reactPropsOf(byTestId(reloadContainer, 'step7-arm-env-2')!)?.value).toBe('CAP_MODE=factory, LOG_LEVEL=info');
+    expect(reactPropsOf(byId(reloadContainer, 'study-pair')!)?.value).toBe('0');
     reloaded.unmount();
   });
 });

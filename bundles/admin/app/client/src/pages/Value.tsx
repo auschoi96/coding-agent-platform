@@ -363,7 +363,6 @@ export function ValuePage() {
         });
         const latest = sortedAsc[sortedAsc.length - 1];
         const prev = sortedAsc.length >= 2 ? sortedAsc[sortedAsc.length - 2] : null;
-        const delta = prev ? latest.avg_score - prev.avg_score : null;
         return {
           key: g.key,
           suiteSlug: g.suiteSlug,
@@ -377,7 +376,7 @@ export function ValuePage() {
           workTypeTags: g.workTypeTags,
           sparkline: sortedAsc.map((p) => p.avg_score),
           latest,
-          delta,
+          prev,
         };
       })
       .sort((a, b) => {
@@ -858,7 +857,7 @@ export function ValuePage() {
           );
           const metricsPopoverSource = hasVisibleMetricCis
             ? "cap_evals.harbor_trials (metric.*) and cap_evals.harbor_gate_metric_results. Per-metric CIs are report-only; the gate judges the pass rate. Per-metric CIs compare this run against the gate's baseline runs (named, accepted, or rolling last 3)."
-            : 'cap_evals.harbor_trials (metric.*). Named metrics are report-only. The gate judges the pass rate, not this metric. The change is from the previous seeded run of this group.';
+            : 'cap_evals.harbor_trials (metric.*). Named metrics are report-only. The gate judges the pass rate, not this metric. Raw averages weight each trial equally.';
           return (
             <section
               aria-label="Your metrics"
@@ -877,10 +876,6 @@ export function ValuePage() {
                 {(benchmarkMetricRows ?? []).map((m) => {
                   const ciRow = metricCiByRunAndName.get(`${m.latest.run_id}::${m.metricName}`) ?? null;
                   const ciSummary = ciRow ? formatMetricCiSummary(ciRow) : null;
-                  const pp = m.delta !== null ? m.delta * 100 : null;
-                  const ppText = pp !== null ? `${pp > 0 ? '+' : ''}${pp.toFixed(1)} pp` : null;
-                  const changeLabel =
-                    ppText === null ? 'First run' : `${ppText} on ${count(m.latest.trial_count)} trials (report-only)`;
                   const slotParts = [
                     m.harness ? { key: 'harness', value: escapeInvisibleChars(m.harness) } : null,
                     m.model ? { key: 'model', value: escapeInvisibleChars(shortModel(m.model)) } : null,
@@ -957,10 +952,21 @@ export function ValuePage() {
                             <div className="flex items-center justify-end gap-2 tabular-nums">
                               <Sparkline values={m.sparkline} />
                               <span className="text-sm font-semibold text-foreground">
-                                {pct(m.latest.avg_score)} (n={count(m.latest.trial_count)})
+                                Latest raw average {pct(m.latest.avg_score)} (n={count(m.latest.trial_count)})
                               </span>
                             </div>
-                            <div className="text-xs tabular-nums text-muted-foreground">{changeLabel}</div>
+                            <div className="text-xs tabular-nums text-muted-foreground">
+                              {m.prev ? (
+                                <>
+                                  <div>
+                                    Previous raw average {pct(m.prev.avg_score)} (n={count(m.prev.trial_count)})
+                                  </div>
+                                  Unpaired (report-only). Differences in task coverage can skew raw averages.
+                                </>
+                              ) : (
+                                'First run (report-only)'
+                              )}
+                            </div>
                           </>
                         )}
                       </div>

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { VersionMetricCoverage } from './VersionMetricCoverage';
 import { Link } from 'react-router';
 import { useStudyProposalHandoff } from '@/lib/study-proposal-handoff';
 import { escapeInvisibleChars, gateVerdict } from '@/lib/format';
@@ -100,17 +101,9 @@ function PairReport({ left, right, configs }: { left: Arm; right: Arm; configs?:
   const canPrefill = handoff && [left.runId, right.runId].every((id) => /^job-[A-Za-z0-9_-]{1,128}$/.test(id));
   const prompt = `Review the evaluated configuration in run ${right.runId} alongside ${left.runId}. Read both gate verdicts and the current harness configuration. Summarize the verified differences, risks and unknowns. Ask me which changes I want before drafting a configuration change set. Include the evaluation run ID in the proposal. Do not promote a baseline, approve or apply anything.`;
   const changes = diffConfigSnapshots(b, a).map(formatConfigDiffLabel);
-  const metricNames = Array.from(new Set([...left.metrics, ...right.metrics].map((m) => m.metric_name))).sort();
-  function metric(arm: Arm, key: string) {
-    const m = arm.metrics.find((m) => m.metric_name === key);
-    return m && m.trial_count > 0 && Number.isFinite(m.avg_score)
-      ? `${display(m.avg_score)} (${m.trial_count} trials)`
-      : 'Unknown';
-  }
   const rows = [
     ['Mean tokens per trial', display(left.telemetry?.avg_total_tokens), display(right.telemetry?.avg_total_tokens)],
     ['Median elapsed time', display(left.telemetry?.p50_sec, ' s'), display(right.telemetry?.p50_sec, ' s')],
-    ...metricNames.map((key) => [escapeInvisibleChars(key), metric(left, key), metric(right, key)]),
   ];
   const movement = paired?.movement;
   const shared = paired?.allTasks.filter((t) => t.diff !== null) ?? [];
@@ -188,9 +181,17 @@ function PairReport({ left, right, configs }: { left: Arm; right: Arm; configs?:
           </tbody>
         </table>
       </div>
+      <VersionMetricCoverage
+        left={left}
+        right={right}
+        leftName={name(left)}
+        rightName={name(right)}
+        suite={a.suite_digest!}
+        withheld={!clean}
+      />
       <p className="text-muted-foreground">
-        These differences describe observed results. Each formal verdict compares a candidate with the current
-        configuration. Review coverage and regressions before deciding.
+        This view describes observed results. Each standard verdict compares a candidate with current. For a direct
+        verdict, review the comparison locked in Studio before the run.
       </p>
       {canPrefill && (
         <button

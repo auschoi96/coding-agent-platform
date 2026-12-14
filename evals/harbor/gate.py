@@ -425,7 +425,7 @@ def compute_metric_ci_rows(
     suppressed_reason: str | None = None,
     labels: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Compute one report-only row per metric.<name> present in counted non-canary candidate or baseline trials.
+    """Report observed metrics and those declared for counted non-canary candidate trials.
 
     Strict counting rule: a trial counts for metric.<name> ONLY if its rewards map contains key
     'metric.<name>' with a non-None value (missing keys are excluded, never treated as 0).
@@ -444,6 +444,11 @@ def compute_metric_ci_rows(
                     if bare:
                         metric_names.add(bare)
 
+    from cap_harbor.metric_coverage import MetricCoverage
+
+    coverage = MetricCoverage(cand_filtered, declarations or {}, _trial_attr)
+    # A declared metric with eligible attempts but no values needs a visible 0/N.
+    metric_names.update(coverage.declared)
     if not metric_names:
         return []
 
@@ -477,7 +482,10 @@ def compute_metric_ci_rows(
         else:
             k_min = None
 
-        contributing_tasks = sorted(set(cand_by_task) | set(base_by_task))
+        # Preserve the original interval population. A silent task can make coverage
+        # ambiguous, but cannot change an estimate based on observed tasks.
+        declared_tasks = coverage.declared.get(metric_name, set())
+        contributing_tasks = sorted((set(cand_by_task) | set(base_by_task)) or declared_tasks)
         resolved_specs: dict[tuple[Any, ...], dict[str, Any]] = {}
         invalid_reason: str | None = None
         for task in contributing_tasks:
@@ -509,6 +517,19 @@ def compute_metric_ci_rows(
             range_max = spec["range_max"]
             unit = spec["unit"]
             spec_sha = canonical_metric_spec_sha256(metric_name, spec)
+
+        coverage_conflict = False
+        if spec_sha:
+            for task in declared_tasks.difference(contributing_tasks):
+                declaration = declarations[task][metric_name]
+                try:
+                    if (_METRIC_DECL_ERROR_KEY in declaration
+                            or canonical_metric_spec_sha256(metric_name, declaration) != spec_sha):
+                        coverage_conflict = True
+                        break
+                except (TypeError, ValueError, KeyError):
+                    coverage_conflict = True
+                    break
 
         arm_mean: float | None = None
         baseline_mean: float | None = None
@@ -593,7 +614,11 @@ def compute_metric_ci_rows(
             "ci_status": ci_status,
             "reason": reason,
             "baseline_run_ids": base_ids_list,
-            "labels": dict(row_labels),
+            "labels": {
+                **row_labels,
+                **({"coverage_v1": coverage.describe(metric_name, cand_by_task, ci_status, coverage_conflict)}
+                   if ci_status != "suppressed" else {}),
+            },
         })
     return out
 
@@ -1180,6 +1205,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.better",
     "card.broken",
     "card.broken_kinds",
+    "card.cleared_metric_scans",
     "card.comparison",
     "card.cost_basis",
     "card.cost_left_out",
@@ -1220,6 +1246,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.study_evidence_status",
     "card.study_id",
     "card.study_lock_digest",
+    "card.study_pair",
     "card.study_revision",
     "card.study_run_kind",
     "card.study_suite_digest",
@@ -2130,6 +2157,15 @@ def latest_integrity(spark, F, table: str, run_ids: list[str]) -> dict:
     return latest
 
 
+def cleared_metric_scan_id(scan) -> str:
+    """Opaque identifier for one reviewed scanner observation, mirrored by eval_run_metrics.obo.sql."""
+    def digest(value):
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    micros = (utc(scan.scanned_at) - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+    return digest(digest(scan.run_id) + digest(scan.trial_id) + digest(scan.rules_version) + str(micros))
+
+
 def is_cleared_scan(scan, cleared: frozenset[tuple[str, str]]) -> bool:
     """True iff a trajectory-scanner hack scan is cleared by a reviewer not_hack answer bound to its exact (trial_id, rules_version)."""
     return bool(scan.rules_version) and (scan.trial_id, scan.rules_version) in cleared
@@ -2864,9 +2900,18 @@ def check_accepted_runs_spark(
 
     incomplete_runs = set(unjudged_run_ids)
     if gate_results_table:
-        for r in spark.table(gate_results_table).where(F.col("run_id").isin(run_list)).select("run_id", "verdict").collect():
-            if str(r.verdict or "").lower() == "incomplete":
-                incomplete_runs.add(r.run_id)
+        # Gate results are append-only. An older Incomplete is superseded by a
+        # later repair, but a tie or an undated Incomplete cannot be cleared.
+        history = spark.table(gate_results_table).where(F.col("run_id").isin(run_list))
+        latest = {}
+        for r in history.select("run_id", "gated_at", "verdict").collect():
+            incomplete = str(r.verdict or "").lower() == "incomplete"
+            if r.gated_at is None:
+                if incomplete:
+                    incomplete_runs.add(r.run_id)
+                continue
+            latest[r.run_id] = max(latest.get(r.run_id, (r.gated_at, False)), (r.gated_at, incomplete))
+        incomplete_runs.update(run for run, (_, blocked) in latest.items() if blocked)
     validate_accepted_runs(
         accepted,
         entry_rows=entry_rows,
@@ -4103,10 +4148,27 @@ def main() -> None:
                   F.col("labels").getItem("arm_config_digest").alias("arm_config_digest"),
               ).collect()):
         tested[r.run_id].add(arm_tested_signature(r.asDict()))
+    # Use the same judge without any writes or historical baseline for the declared reference.
+    # Never feed a pair verdict into the regular comparison, accepted baselines or pick().
+    def evaluate(run_id, reference_id):
+        probe = argparse.Namespace(**{**vars(a), "run_id": run_id, "baseline_run_ids": reference_id or "",
+                                     "print_only": True, "pair_probe": True, "wait_minutes": 0,
+                                     "known_verdicts": {reference_id: "no_baseline"} if reference_id else {}})
+        return judge(probe, spark, mlflow, F)
+
+    pair_labels = {}
+    if ((current.get("study_latest_spec") or {}).get("arms_plan") or {}).get("report_pair"):
+        try:
+            from cap_harbor.study_pair import evaluate_pair
+
+            pair_labels = evaluate_pair(current, candidates, evaluate)
+        except Exception as exc:
+            print(f"Study pair unavailable ({type(exc).__name__}). Standard verdicts unaffected.", file=sys.stderr)
     arms, skipped = [{**current, "current": True}], {}
     for run_id in candidates:
         try:
             rep = judge(argparse.Namespace(**{**vars(a), "run_id": run_id, "baseline_run_ids": a.run_id,
+                                              "study_pair": pair_labels.get(run_id),
                                               "known_verdicts": {a.run_id: current["verdict"]}}), spark, mlflow, F)
         except NotJudged as e:  # raised before anything is written for the arm: current's verdict stands, the table says why
             skipped[run_id] = str(e)
@@ -4315,7 +4377,9 @@ def judge(a, spark, mlflow, F) -> dict:
     named_gaps, named_notes, rolling_notes, skip_tokens, segment, release, basis = [], [], [], None, None, [], "named"
     this_run = fields([a.run_id])
     slot_rows = []
-    if a.baseline_run_ids.split():
+    if getattr(a, "pair_probe", False) and not a.baseline_run_ids:
+        baseline_ids = []
+    elif a.baseline_run_ids.split():
         baseline_ids = list(dict.fromkeys(a.baseline_run_ids.split()))
         named_runs = fields(baseline_ids)
         # Runs judged earlier in this task (current, for its candidates) count by the verdict just computed, so a print-only run judges
@@ -5198,6 +5262,16 @@ def judge(a, spark, mlflow, F) -> dict:
         price_list_version=getattr(a, "price_list_version", None),
     )
     card_labels.update(cost_card_labels)
+    # OBO readers cannot access review identities. A later scan must be re-gated
+    # even when the rules version is unchanged. Never publish baseline clearances.
+    metric_clears = sorted({
+        cleared_metric_scan_id(cleared_scans[r.trial_id]) for r in cand_counted_rows
+        if r.trial_id in cleared_scans and cleared_scans[r.trial_id].run_id == a.run_id
+        and r.trial_id not in adjudicated_hacks_set
+        and r.trial_id not in cand_verifier_beh and r.task_name not in canaries
+    })
+    if metric_clears:
+        card_labels["card.cleared_metric_scans"] = ",".join(metric_clears)
     trials = cand_counted_rows
     card_labels.update(layer2_card_labels(trials, extra, task_diffs=d, verdict=verdict))
 
@@ -5436,6 +5510,18 @@ def judge(a, spark, mlflow, F) -> dict:
         report["metric_cis_error"] = masked_err
         print(f"warning: failed to compute per-metric CIs (verdict unaffected): {masked_err}", file=sys.stderr)
     report["metric_cis"] = metric_ci_rows
+
+    if getattr(a, "pair_probe", False):
+        from cap_harbor.study_pair import trial_identity
+
+        report["pair_identity"] = trial_identity(rows, run_extra, resolved_study_labels,
+                                                  arm_labels["card.arm"], arm_labels["card.comparison"])
+        return report
+    if (getattr(a, "study_pair", None) and card_labels.get("card.study_evidence_status") == "eligible"
+            and card["rung"] != "broken"
+            and (card["rung"] != "incomplete" or card_labels.get("card.incomplete_kinds") == "baseline_incomplete")):
+        card_labels["card.study_pair"] = a.study_pair
+        report["card"]["card.study_pair"] = a.study_pair
 
     if a.print_only:
         print(json.dumps(report, indent=2, default=str))
