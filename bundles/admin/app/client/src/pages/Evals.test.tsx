@@ -884,7 +884,7 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(detailHtml).toContain('job-wp38-exp');
     expect(detailHtml).toContain('Integrity review expired (&gt;7d)');
     expect(detailHtml).toContain('data-testid="measurement-details-toggle"');
-    expect(detailHtml).not.toContain('Propose this change');
+    expect(detailHtml).not.toContain('Propose as evaluation baseline');
   });
 
   it('excludes shakedown pilot variants from baseline promotion in hero, table, and measurement detail', () => {
@@ -947,9 +947,9 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
       </MemoryRouter>
     );
     expect(pilotDetailHtml).toContain('job-pilot-901');
-    expect(pilotDetailHtml).not.toContain('Propose this change');
+    expect(pilotDetailHtml).not.toContain('Propose as evaluation baseline');
 
-    // Control check: same Safe/Better verdict without shakedown variant still shows Propose this change in detail.
+    // The same verdict outside a shakedown still allows a baseline proposal.
     queryState.set(
       'gate_results',
       okState([
@@ -987,7 +987,7 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
       </MemoryRouter>
     );
     expect(realDetailHtml).toContain('job-real-902');
-    expect(realDetailHtml).toContain('Propose this change');
+    expect(realDetailHtml).toContain('Propose as evaluation baseline');
   });
 
   it('gates eval_pilot_task_rates on shakedown presence, hides Promote to Baseline on shakedown runs, and renders per-task pilot readout in detail view', () => {
@@ -1100,7 +1100,7 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(detailHtml).toContain('data-testid="pilot-task-readout"');
     expect(detailHtml).toContain('aced by every arm');
     expect(detailHtml).toContain('failed by every arm');
-    expect(detailHtml).not.toContain('Propose this change');
+    expect(detailHtml).not.toContain('Propose as evaluation baseline');
   });
 
   it('links Integrity review queue panel and awaiting_integrity_review surfaces to /ml/experiments/<cap_evals> and covers scanner hack rows', () => {

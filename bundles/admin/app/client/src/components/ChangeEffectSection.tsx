@@ -1,4 +1,5 @@
-import { useMemo, type RefObject } from 'react';
+import { useMemo, useState, type RefObject } from 'react';
+import type { BenchmarkSuitesResponse } from '../../../shared/benchmark-types';
 import { Link } from 'react-router';
 import { Badge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { ChevronDown, GitCommitHorizontal } from 'lucide-react';
@@ -7,6 +8,7 @@ import { DataState, SourceInfoPopover, StatusBadge, SwrBadge } from '@/component
 import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import {
+  observedWindow,
   formatSampleSizeLabel,
   formatSignedPtsOneDecimal,
   isLegacyWeightedBasis,
@@ -17,6 +19,52 @@ import {
 import { ON_CHANGE_CROSS_TIME_CAVEAT, rowHasCrossTimeCaveat } from '../../../shared/measurement-group';
 import { shouldSuppressReplayEffectFigure } from '../../../shared/mcp-replay';
 import { ago, costPerPass, count, escapeInvisibleChars, gateVerdict, pct, signed, utc } from '@/lib/format';
+
+function SampleCoverage() {
+  const [report, setReport] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  async function load() {
+    setLoading(true);
+    try {
+      const response = await fetch('/api/cc/benchmarks/suites?sampleCoverage=1', { cache: 'no-store' });
+      if (!response.ok) throw new Error();
+      const result = (await response.json()) as BenchmarkSuitesResponse;
+      const lines = result.suites
+        .filter((s) => s.profile?.suite_role === 'value')
+        .map((s) => {
+          const c = s.sampleCoverage;
+          return (
+            escapeInvisibleChars(s.suiteName) +
+            ' · ' +
+            (c
+              ? `${c.matched} of ${c.sampled} sampled sessions in the adopted manifest, ${c.unmatched} outside it. ${c.adopted} adopted in total.`
+              : 'Membership unavailable.')
+          );
+        });
+      setReport(lines.length ? lines : ['No readable installed value manifest.']);
+    } catch {
+      setReport(['Sample coverage unavailable. Check access and try again.']);
+    } finally {
+      setLoading(false);
+    }
+  }
+  return (
+    <div className="px-5 py-3 text-xs text-muted-foreground">
+      <button type="button" disabled={loading} className="text-link underline" onClick={() => void load()}>
+        {loading ? 'Checking coverage…' : 'Check benchmark coverage'}
+      </button>
+      <p>
+        All reviewed sessions from the ordinary sample across available history. The seven-day comparisons below keep
+        the full sample.
+      </p>
+      <div role="status">
+        {report.map((line) => (
+          <p key={line}>{line}</p>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 const EMPTY_MESSAGE =
   'No applied changes with before/after sessions yet. Apply a change set, let developers run sessions, and review 10 sampled sessions in MLflow (session-review) to see observed Done share and Cost per done session.';
@@ -58,37 +106,8 @@ export function ChangeEffectSection({ sectionRef }: { sectionRef?: RefObject<HTM
     return rows.map((r) => {
       const deployMs = Date.parse(r.recorded_at);
       const windowMs = 7 * 24 * 60 * 60 * 1000;
-      let preJudged = 0;
-      let preDone = 0;
-      let preCost = 0;
-      let preCostCount = 0;
-      let postJudged = 0;
-      let postDone = 0;
-      let postCost = 0;
-      let postCostCount = 0;
-
-      if (Number.isFinite(deployMs)) {
-        for (const o of outcomeRows) {
-          const ts = Date.parse(o.started_at);
-          if (!Number.isFinite(ts)) continue;
-          if (ts >= deployMs - windowMs && ts < deployMs) {
-            preJudged += o.sampled_judged ?? 0;
-            preDone += o.sampled_done ?? 0;
-            if (o.sampled_cost !== null && o.sampled_cost !== undefined) {
-              preCost += o.sampled_cost;
-              preCostCount += 1;
-            }
-          } else if (ts >= deployMs && ts < deployMs + windowMs) {
-            postJudged += o.sampled_judged ?? 0;
-            postDone += o.sampled_done ?? 0;
-            if (o.sampled_cost !== null && o.sampled_cost !== undefined) {
-              postCost += o.sampled_cost;
-              postCostCount += 1;
-            }
-          }
-        }
-      }
-
+      const pre = observedWindow(outcomeRows, deployMs - windowMs, deployMs);
+      const post = observedWindow(outcomeRows, deployMs, deployMs + windowMs);
       const isLinkedGateRow = Boolean(r.verdict_id && r.gate_run_id && r.verdict_id === r.gate_run_id && r.verdict);
       const isCausallyLinked = isLinkedGateRow && isValueSuiteRole(r.suite_role, VALUE_SUITES_ONLY);
       const isNonValueLinked = isLinkedGateRow && !isCausallyLinked;
@@ -96,12 +115,14 @@ export function ChangeEffectSection({ sectionRef }: { sectionRef?: RefObject<HTM
         ...r,
         isCausallyLinked,
         isNonValueLinked,
-        preJudged,
-        preDoneShare: preJudged > 0 ? preDone / preJudged : null,
-        preCostPerDone: preDone > 0 && preCostCount > 0 ? preCost / preDone : null,
-        postJudged,
-        postDoneShare: postJudged > 0 ? postDone / postJudged : null,
-        postCostPerDone: postDone > 0 && postCostCount > 0 ? postCost / postDone : null,
+        preJudged: pre.judged,
+        postJudged: post.judged,
+        preDoneShare: pre.share,
+        postDoneShare: post.share,
+        preCostPerDone: pre.cost,
+        postCostPerDone: post.cost,
+        pre,
+        post,
       };
     });
   }, [activeChangeEffects.data, outcomeRows]);
@@ -282,7 +303,12 @@ export function ChangeEffectSection({ sectionRef }: { sectionRef?: RefObject<HTM
                         {r.preCostPerDone !== null ? costPerPass(r.preCostPerDone) : 'unknown'} →{' '}
                         {r.postCostPerDone !== null ? costPerPass(r.postCostPerDone) : 'unknown'}
                       </div>
-                      <div className="text-xs text-muted-foreground">billing lags ~1 day; recent days may be low</div>
+                      <div className="text-xs text-muted-foreground">
+                        Completed sessions with pricing
+                        <br />
+                        {r.pre.pricedDone} of {r.pre.done} priced → {r.post.pricedDone} of {r.post.done} priced. Billing
+                        can lag by a day.
+                      </div>
                     </div>
                     <div>
                       <div className="text-xs text-muted-foreground">Sessions</div>
@@ -328,6 +354,7 @@ export function ChangeEffectSection({ sectionRef }: { sectionRef?: RefObject<HTM
             </div>
             <SwrBadge asOf={activeChangeEffects.asOf} refreshing={activeChangeEffects.refreshing} />
           </div>
+          {hasSessionReview && <SampleCoverage />}
           <DataState
             data={changeRowsWithOutcomes}
             loading={changeEffectsLoading}

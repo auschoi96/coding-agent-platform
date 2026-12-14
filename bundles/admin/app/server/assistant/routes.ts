@@ -10,9 +10,14 @@
 //   403 on user mismatch, 409 on replay) and launches cap-draft-change exclusively through server/draft.ts's launcher.
 
 import { randomUUID } from 'node:crypto';
+import { readVolumeStreamBounded } from '../volume-stream';
 import { getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
-import { STUDY_CONFIG_VOLUME_SUBPATH, type StudyByoConfigStageResult } from '../../shared/study-types';
+import {
+  STUDY_CONFIG_VOLUME_SUBPATH,
+  type StudyByoConfigStageResult,
+  type StudyStepProposal,
+} from '../../shared/study-types';
 import { ActionRefused, verifyApproverObo } from '../actions/broker';
 import { putVolumeFileAsUser } from '../benchmarks';
 import {
@@ -310,6 +315,14 @@ export function buildAssistantSystemPrompt(env: KitEnv): string {
       `${PLAN_UNAVAILABLE_NOTE}"`,
     '- Admin recipe guide (read-only): when asked about how change sets work, adding a brand-new governed model service, changing backing models or fallbacks, changing gateway rate limits, restricting direct `system.ai` calls, adding an external model provider, setting smart defaults / Unity Gateway spend limits, tightening policy tiers (e.g. strict tier / MDM), enabling MLflow tracing of Claude Code sessions, adding a Command Center page/query or viewer group, bumping harness/CLI/`ug` version pins, or permanently removing a model service, call `get_admin_recipe_guide` and present its `why_terminal_or_release`, `who_can_run`, concrete `terminal_steps`, real `doc_links`, and any `in_app_alternatives` — never refuse without giving the recipe.',
     '- Viewer readiness (read-only): when an admin asks "can `<user/group>` open the Command Center?" or "why can\'t `<user>` view cap-admin?", call `check_viewer_readiness` with the principal and report which of the four checks (app CAN_USE, warehouse CAN_USE, kit_folder CAN_READ, terraform.obs_readers) are granted, missing, or unverified, plus any home-folder recursion warning and exact remediation steps.',
+    '- For a Value Study Studio interview, identify the decision and the open study ID. Use get_study_state with the target step before proposing an edit. Preserve existing fields unless the user asks to change them. If the step is unreadable or truncated, pause the edit. If the study is missing, guide the user to create or open it in Studio.',
+    '- Ask one unresolved question at a time. Establish the current workflow and comparator, representative tasks and held-out examples, a measurable outcome, an independent check and a counterexample that should fail. Check confounders, attempts, budget and data sensitivity. Treat uploaded sessions as examples only.',
+    '- Use propose_study_step for one complete step at a time. Explain the proposed change, then wait for review and explicit Save in Studio. A proposal never saves, locks, stages or launches. If the revision changed, read the current study and rebuild the diff. Distinguish executed checks from proposed metrics. Leave unsupported business claims unresolved.',
+    '- The customer defines the value. Confirm the unit of work, what an acceptable deliverable looks like and what would disprove the claim. For a factory, test the final deliverable independently of each component. Only ask for unresolved choices.',
+    '- For releases, read the saved subject and environment. Inspect authorized workspace folders with read_workspace_file_obo and volume wheels or requirements.lock with inspect_volume_artifact_obo. Check both versions, entry point, dependencies and test instructions. Cite observed files. Never invent a hash, a successful install, a proof result or credentials. If dependencies are missing, ask for the governed artifact or lockfile.',
+    '- Keep tasks and checks constant across versions. Separate representative work, critical regression cases and diagnostic examples. For Step 5 supply the actual suite path and a proposed Harbor task per requirement with its expected outcome and independent failure case. A task declaration still needs generation, proof and adoption.',
+    '- For Step 6 propose the reviewed environment and for Step 7 name the versions distinctly. Keep prior runtime paths only when they match. Use separate pinned requirements for different SDK releases. Compare candidates to current. Two candidates are descriptive relative to one another.',
+    '- Guide the customer to generate and prove tasks, review cost, confirm calibration and then launch a separate measurement. Explain outcome, latency and tokens, custom checks and integrity. The human decides. A baseline edit only changes comparisons. A live configuration change requires a separate governed change set.',
     '- Be concise, accurate, and cite exact change IDs, run IDs, and verdicts.',
     '',
     buildTourGuidePromptSection(),
@@ -672,17 +685,25 @@ export function registerAssistantRoutes(
       });
 
       const pendingDrafts: PendingDraftProposal[] = [];
+      const studyProposals: StudyStepProposal[] = [];
+      const readStudyDenylist = deps.readDenylistObo ?? createDefaultReadDenylistObo(asUser);
       const mcpServer = (deps.createMcpServer ?? createAssistantMcpServer)({
         catalog: env.catalog,
         kitFolder: env.kitFolder,
         target: env.target,
         warehouse: env.warehouse,
+        workspaceId: env.workspaceId,
         workspaceHost: env.workspaceUrl,
         releasePageUrl: process.env.CAP_RELEASE_PAGE_URL,
         stagedSkillStore: deps.stagedSkillStore,
         apiCall: oboApiCall,
         spApiCall: spApiCallImpl,
         runSql: oboRunSql,
+        readVolumeFileBytesObo: (path, limit = 64 * 1024) => asUser(req, () => readVolumeStreamBounded(path, limit)),
+        readDenylistObo: () => readStudyDenylist(req, `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`),
+        onStudyProposal: (proposal) => {
+          studyProposals.push(proposal);
+        },
         proposeDraft: (input) => {
           const proposal = draftConfirmStore.signDraftProposal({
             userId,
@@ -749,6 +770,11 @@ export function registerAssistantRoutes(
         pendingDraftsCollector: () => [...pendingDrafts],
         signal: abortController.signal,
         onEvent: (event) => {
+          // Only the validated tool callback can populate these cards. Keep the snapshot
+          // out of stored chat history, where study access and revision may later differ.
+          if (event.type === 'done' && !abortController.signal.aborted) {
+            for (const proposal of studyProposals) writeSseEvent(res, { type: 'study_step_proposal', proposal });
+          }
           writeSseEvent(res, event);
         },
         queryFn: deps.queryFn,

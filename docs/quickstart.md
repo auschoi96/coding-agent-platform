@@ -131,7 +131,7 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 - **The session views** parse every request's messages when they're queried: each request repeats the whole conversation, so they read
   a lot of text. They look back 30 days (Terraform `trace_view_days`). The eval dashboard's session pages and the two online alerts
   query them on `cap-evals`; the daily review reads them from its Job's serverless compute.
-- **Model tokens:** pay per token, for everything developers send through the org services, plus approver turns in the Command Center's in-app assistant (`cap_gateway.cap_assistant`, bounded at 30 requests/min/user; roughly `$0.06–$0.15` for a typical 5-turn admin chat — an estimate, not measured, from fitted rates, as the kit ships no list prices; the drawer footer reads `"cost unknown"` until a later release prices it).
+- **Model tokens** are billed for developer traffic and for approver requests to the Kit Assistant. The assistant uses GPT-6.3 Astra with Claude Sonnet 5.5 and Sonnet 5 as fallbacks. Its dedicated service (`cap_gateway.cap_assistant`) defaults to 30 requests per minute per user. The drawer shows `cost unknown` when pricing is unavailable.
 - **The nightly eval run,** once you unpause it (step 6): about $4.30 a night at list price on the default suite (`suites/calibrated.yaml`, 10 tasks × 5 attempts,
   Claude Code), plus about an hour of serverless compute. Each run after an applied change costs the same. Codex evals are paused
   (`docs/admin-playbook.md` section 7), so they cost nothing.

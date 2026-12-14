@@ -52,9 +52,9 @@ words and its envelope hash, then three buttons:
 ## In-app kit assistant
 
 The top-bar `Assistant` button (`Cmd+K`) opens a collapsible assistant drawer for members of `cap-approvers-<workspace_id>-<env>`:
-- **Dedicated gateway service:** Routed through `<catalog>.cap_gateway.cap_assistant` (`30 req/min/user`, kill-switchable independently via `config/<env>/kill-switch.json`), never added to developer coding-agent configs.
+- **Dedicated gateway service** — General chat, troubleshooting, change-set drafts, evaluation design and read-only subagents all use `<catalog>.cap_gateway.cap_assistant`. GPT-6.3 Astra is the primary model, followed by Claude Sonnet 5.5 and Sonnet 5 as fallbacks. The service defaults to 30 requests per minute per user, has its own kill switch in `config/<env>/kill-switch.json` and stays out of developer coding-agent configs.
 - **Isolated runtime:** Runs in an isolated subprocess behind a `127.0.0.1` loopback broker with zero `DATABRICKS_*` or OBO credentials in the child environment and zero shell, filesystem, or web tools.
-- **Tools and draft proposals:** Exposes 10 read-only OBO tools, 2 read-only subagents, and 2 click-to-confirm draft tools (benchmark adoption and baseline promotion, HMAC-confirmed via **Confirm & Draft**); it never plans directly, approves, applies, or accesses secrets.
+- **Tools and draft proposals** — The assistant reads kit data on behalf of the signed-in approver. It can propose study steps and prepare draft change sets. Only **Confirm & Draft** starts the draft job. The assistant cannot approve or apply changes.
 - **Session storage:** Persisted in `<catalog>.cap_assistant.assistant_sessions_v1` with a mandatory `lower(owner_user) = lower(current_user())` Unity Catalog row filter and Delta commit-author verification. Expired sessions are hidden on read; **Delete conversation** removes the row (Delta keeps history until `VACUUM`).
 - **Gateway traces:** Because calls route through Unity Gateway, prompts and replies are logged in the unified trace table (`cap_traces.agent_turns`, `model_service = 'cap_assistant'`), readable by `transcript_readers`.
 

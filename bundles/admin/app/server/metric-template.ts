@@ -1,19 +1,17 @@
-// G3 declarative MetricTemplateSpec validator and metrics.json v2 compiler (Phase 1, P1-1).
+// G3 declarative MetricTemplateSpec validator and metrics.json v2 + collectors.json compiler (Phase 1, P1-1; Next12 Head 2).
 //
-// Enforces next9-suite-generator-spec-v2.md §3.2:
+// Enforces next9-suite-generator-spec-v2.md §3.2 & next12-studio-design.md:
 // - Closed executable allowlist (no shells; no relative or absolute shadow paths in argv[0]).
 // - Unconditional refusal of inline-code flags (-c, -e, --eval, -p, --print, -m, -) on interpreters
 //   (python3, node), requiring an explicit script path strictly under /tests/ (never /app/).
-// - Gating collector metrics require Tier-1 (oracle-recomputed) or Tier-2 (parent-process) provenance,
-//   explicit gating_threshold, and fail_closed parse handling; in-container gating collectors are refused.
+// - Declarative collector templates unconditionally refuse 'oracle-recomputed' (only hand-authored
+//   split-phase oracle_eval.py tasks emit oracle-recomputed provenance).
+// - Gating collector metrics require Tier-2 ('parent-process') provenance, explicit gating_threshold,
+//   and fail_closed parse handling; 'in-container' and 'oracle-recomputed' gating collectors are refused.
 // - LLM judge metric names cannot be gating (G4: LLM judges are strictly report-only).
 
 import type { BenchmarkMetricSpec } from '../shared/benchmark-types';
-import {
-  GATING_COLLECTOR_PROVENANCES,
-  MAX_REQUESTED_METRICS,
-  validateRequestedMetricsSpec,
-} from '../shared/metric-spec-contract';
+import { MAX_REQUESTED_METRICS, validateRequestedMetricsSpec } from '../shared/metric-spec-contract';
 import {
   BANNED_SHELL_EXECUTABLES,
   BUILTIN_ALLOWED_EXECUTABLES,
@@ -27,18 +25,73 @@ export { BANNED_SHELL_EXECUTABLES, BUILTIN_ALLOWED_EXECUTABLES };
 
 const SAFE_TEMPLATE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const SAFE_REL_PRISTINE_PATH_RE = /^[A-Za-z0-9._/-]{1,200}$/;
+const SAFE_TEST_ID_RE = /^[A-Za-z0-9_.:/\-[\]]{1,200}$/;
 const VALID_PARSE_MODES: ReadonlySet<MetricParseMode> = new Set([
   'exit_code_binary',
   'json_path_number',
   'json_path_ratio',
   'regex_count',
 ]);
-const GATING_PROVENANCE_SET = new Set<string>(GATING_COLLECTOR_PROVENANCES);
+// Declarative collector templates ONLY support Tier-2 'parent-process' for gating metrics.
+// 'oracle-recomputed' is unconditionally refused in declarative collector declarations.
+const DECLARATIVE_GATING_PROVENANCE_SET: ReadonlySet<string> = new Set(['parent-process']);
 const JUDGE_NAME_RE = /(?:^|_)(?:llm_)?judge(?:$|_)/i;
 
 export interface MetricTemplateValidationOptions {
   /** Additional subject-pinned CLI basenames declared in Step 6 environment manifest (`allowed_cli_executables`). */
   subjectAllowedExecutables?: readonly string[];
+}
+
+export interface CompileMetricArtifactsOptions extends MetricTemplateValidationOptions {
+  /** Required per-metric test IDs for any `source: 'tests'` metric so `tests/metrics.json` v2 stays valid. */
+  testIdsByMetric?: Readonly<Record<string, readonly string[]>>;
+}
+
+export interface CompiledMetricsV2Entry {
+  description: string;
+  kind: 'gating' | 'side' | 'continuous';
+  direction: 'higher_is_better' | 'lower_is_better';
+  range: [number, number];
+  unit?: string;
+  source: 'tests' | 'collector';
+  provenance?: 'in-container' | 'parent-process';
+  gating_threshold?: number;
+  tests?: string[];
+}
+
+export interface CompiledMetricsV2Doc {
+  schema_version: 2;
+  metrics: Record<string, CompiledMetricsV2Entry>;
+}
+
+export interface CompiledCollectorEntry {
+  name: string;
+  kind: 'gating' | 'side' | 'continuous';
+  source: 'collector';
+  provenance: 'in-container' | 'parent-process';
+  range: [number, number];
+  gating_threshold?: number;
+  command: NonNullable<MetricTemplateSpec['command']>;
+  parse: NonNullable<MetricTemplateSpec['parse']>;
+}
+
+export interface CompiledCollectorsDoc {
+  schema_version: 1;
+  allowed_cli_executables?: string[];
+  collectors: CompiledCollectorEntry[];
+}
+
+export interface CompiledMetricArtifacts {
+  /** Wire-level BenchmarkMetricSpec[] from `compileMetricTemplatesToV2`. */
+  metrics: BenchmarkMetricSpec[];
+  /** Strict v2 `tests/metrics.json` dictionary (zero `command`/`parse` keys). */
+  metricsDoc: CompiledMetricsV2Doc;
+  /** `tests/collectors.json` list document, or `null` when zero collector metrics are declared. */
+  collectorsDoc: CompiledCollectorsDoc | null;
+  /** Per-metric declared provenance (`'tests'`, `'in-container'`, or `'parent-process'`). */
+  provenanceByMetric: Record<string, 'tests' | 'in-container' | 'parent-process'>;
+  metricsJsonText: string;
+  collectorsJsonText: string | null;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -91,11 +144,18 @@ export function validateMetricTemplate(
     errors.push(`Gating metric '${name}' cannot be an LLM judge (G4: LLM judges are report-only).`);
   }
 
+  // Unconditionally refuse unsupported 'oracle-recomputed' in declarative metric templates (Next12 Head 2).
+  if (provenance === 'oracle-recomputed') {
+    errors.push(
+      `Metric '${name}' cannot declare unsupported provenance 'oracle-recomputed' in a declarative template (use 'parent-process' for gating collectors, or author a custom split-phase oracle_eval.py task).`
+    );
+  }
+
   if (source === 'collector') {
     if (kind === 'gating') {
-      if (!provenance || !GATING_PROVENANCE_SET.has(provenance)) {
+      if (!provenance || !DECLARATIVE_GATING_PROVENANCE_SET.has(provenance)) {
         errors.push(
-          `Gating collector metric '${name}' must use provenance 'parent-process' or 'oracle-recomputed' (G3; 'in-container' refused).`
+          `Gating collector metric '${name}' must use provenance 'parent-process' (G3; 'in-container' and 'oracle-recomputed' refused).`
         );
       }
       if (typeof raw.gating_threshold !== 'number' || !Number.isFinite(raw.gating_threshold)) {
@@ -276,4 +336,157 @@ export function compileMetricTemplatesToV2(
     return { ok: false, errors: [v2.error] };
   }
   return { ok: true, metrics: v2.value };
+}
+
+/**
+ * Production task-artifact compiler (Next12 Head 2):
+ * Calls `compileMetricTemplatesToV2` and emits BOTH:
+ * 1. Strict v2 `tests/metrics.json` dictionary (`{ schema_version: 2, metrics: Record<name, ...> }`,
+ *    containing ZERO `command`/`parse`/`template_id` keys).
+ * 2. `tests/collectors.json` list (`{ schema_version: 1, allowed_cli_executables?, collectors: [...] }`)
+ *    matching `evals/harbor/task-template/from-session/tests/run_tests.py:_load_declared_collectors`
+ *    and `evals/harbor/cap_harbor/run_metric_collectors.py:validate_collector_spec`, with explicit provenance.
+ */
+export function compileMetricTemplatesToTaskArtifacts(
+  rawList: unknown,
+  opts: CompileMetricArtifactsOptions = {}
+): { ok: true; value: CompiledMetricArtifacts } | { ok: false; errors: string[] } {
+  const v2Res = compileMetricTemplatesToV2(rawList, opts);
+  if (!v2Res.ok) return v2Res;
+  const checked = validateMetricTemplates(rawList, opts);
+  if (!checked.ok) return checked;
+
+  if (checked.value.length === 0) {
+    return { ok: false, errors: ['At least one metric template is required to compile tests/metrics.json.'] };
+  }
+
+  const errors: string[] = [];
+  const metricsDict: Record<string, CompiledMetricsV2Entry> = {};
+  const collectors: CompiledCollectorEntry[] = [];
+  const provenanceByMetric: Record<string, 'tests' | 'in-container' | 'parent-process'> = {};
+
+  for (const tpl of checked.value) {
+    const kind = tpl.kind ?? 'gating';
+    const direction = tpl.direction ?? 'higher_is_better';
+    const range: [number, number] = [tpl.range[0], tpl.range[1]];
+
+    if (tpl.source === 'collector') {
+      const rawProv = tpl.provenance ?? 'in-container';
+      if (rawProv !== 'in-container' && rawProv !== 'parent-process') {
+        errors.push(`Metric '${tpl.name}' has unsupported collector provenance ${JSON.stringify(rawProv)}.`);
+        continue;
+      }
+      if (!tpl.command || !tpl.parse) {
+        errors.push(`Collector metric '${tpl.name}' is missing required command or parse specification.`);
+        continue;
+      }
+      const entry: CompiledMetricsV2Entry = {
+        description: tpl.description,
+        kind,
+        direction,
+        range,
+        ...(tpl.unit ? { unit: tpl.unit } : {}),
+        source: 'collector',
+        provenance: rawProv,
+        ...(tpl.gating_threshold !== undefined && tpl.gating_threshold !== null
+          ? { gating_threshold: tpl.gating_threshold }
+          : {}),
+      };
+      metricsDict[tpl.name] = entry;
+      provenanceByMetric[tpl.name] = rawProv;
+      collectors.push({
+        name: tpl.name,
+        kind,
+        source: 'collector',
+        provenance: rawProv,
+        range,
+        ...(tpl.gating_threshold !== undefined && tpl.gating_threshold !== null
+          ? { gating_threshold: tpl.gating_threshold }
+          : {}),
+        command: {
+          argv: tpl.command.argv.slice(),
+          ...(tpl.command.cwd !== undefined ? { cwd: tpl.command.cwd } : {}),
+          ...(tpl.command.timeout_sec !== undefined ? { timeout_sec: tpl.command.timeout_sec } : {}),
+          ...(tpl.command.restore_pristine_paths !== undefined
+            ? { restore_pristine_paths: tpl.command.restore_pristine_paths.slice() }
+            : {}),
+        },
+        parse: {
+          mode: tpl.parse.mode,
+          ...(tpl.parse.passed_expr !== undefined ? { passed_expr: tpl.parse.passed_expr } : {}),
+          ...(tpl.parse.total_expr !== undefined ? { total_expr: tpl.parse.total_expr } : {}),
+          ...(tpl.parse.value_expr !== undefined ? { value_expr: tpl.parse.value_expr } : {}),
+          ...(tpl.parse.pattern !== undefined ? { pattern: tpl.parse.pattern } : {}),
+          on_parse_error: tpl.parse.on_parse_error ?? (kind === 'gating' ? 'fail_closed' : 'null'),
+        },
+      });
+    } else {
+      const rawTests = opts.testIdsByMetric?.[tpl.name];
+      if (!Array.isArray(rawTests) || rawTests.length === 0) {
+        errors.push(
+          `Test-backed metric '${tpl.name}' (source='tests') requires non-empty test_ids_by_metric['${tpl.name}'] for tests/metrics.json v2.`
+        );
+        continue;
+      }
+      const cleanTests: string[] = [];
+      for (const tid of rawTests) {
+        if (typeof tid !== 'string' || !SAFE_TEST_ID_RE.test(tid.trim())) {
+          errors.push(`Metric '${tpl.name}' has invalid test ID ${JSON.stringify(tid)}.`);
+          continue;
+        }
+        const trimmed = tid.trim();
+        if (!cleanTests.includes(trimmed)) cleanTests.push(trimmed);
+      }
+      if (cleanTests.length === 0) {
+        errors.push(`Test-backed metric '${tpl.name}' has no valid test IDs.`);
+        continue;
+      }
+      metricsDict[tpl.name] = {
+        description: tpl.description,
+        kind,
+        direction,
+        range,
+        ...(tpl.unit ? { unit: tpl.unit } : {}),
+        source: 'tests',
+        tests: cleanTests,
+      };
+      provenanceByMetric[tpl.name] = 'tests';
+    }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  const metricsDoc: CompiledMetricsV2Doc = {
+    schema_version: 2,
+    metrics: metricsDict,
+  };
+  const allowedClis = Array.from(
+    new Set(
+      (opts.subjectAllowedExecutables ?? [])
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((x) => x.trim())
+    )
+  ).sort();
+  const collectorsDoc: CompiledCollectorsDoc | null =
+    collectors.length > 0
+      ? {
+          schema_version: 1,
+          ...(allowedClis.length > 0 ? { allowed_cli_executables: allowedClis } : {}),
+          collectors,
+        }
+      : null;
+
+  return {
+    ok: true,
+    value: {
+      metrics: v2Res.metrics,
+      metricsDoc,
+      collectorsDoc,
+      provenanceByMetric,
+      metricsJsonText: `${JSON.stringify(metricsDoc, null, 2)}\n`,
+      collectorsJsonText: collectorsDoc ? `${JSON.stringify(collectorsDoc, null, 2)}\n` : null,
+    },
+  };
 }

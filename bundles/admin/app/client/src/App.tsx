@@ -52,6 +52,7 @@ import { Failed, Loading } from '@/components/ui';
 import { AssistantAvailabilityProvider } from '@/lib/assistant-availability';
 import { shouldToggleAssistantShortcut } from '@/lib/assistant';
 import { useKit } from '@/lib/kit';
+import { StudyProposalHandoffProvider } from '@/lib/study-proposal-handoff';
 import {
   buildPreservedRedirectTarget,
   EVALS_HUB_TABS,
@@ -142,13 +143,21 @@ function RedirectChangeSetDetail() {
 function Layout() {
   const kit = useKit();
   useWarehouseWarmup(kit.catalog);
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
+  const navigate = useNavigate();
   const topBar = topBarInfoFor(pathname);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [assistantPrefill, setAssistantPrefill] = useState<string | null>(null);
   const [tourActive, setTourActive] = useState(false);
   const [catalogCopied, setCatalogCopied] = useState(false);
+
+  const navigateToStudio = useCallback(() => {
+    const params = new URLSearchParams(search);
+    if (pathname !== '/evals' || params.get('view') !== 'studio') {
+      void navigate('/evals?view=studio');
+    }
+  }, [navigate, pathname, search]);
 
   const openAssistantWithPrompt = useCallback((prompt?: string) => {
     if (prompt) {
@@ -295,18 +304,23 @@ function Layout() {
             </div>
           </header>
 
-          <div className="flex-1 min-w-0 w-full max-w-[1160px] mx-auto px-4 py-6 md:px-8">
-            <Outlet />
-          </div>
+          <StudyProposalHandoffProvider
+            onNavigateToStudio={navigateToStudio}
+            onOpenAssistantWithPrompt={openAssistantWithPrompt}
+          >
+            <div className="flex-1 min-w-0 w-full max-w-[1160px] mx-auto px-4 py-6 md:px-8">
+              <Outlet />
+            </div>
 
-          <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} onAskAssistant={openAssistantWithPrompt} />
-          <AssistantDrawer
-            open={assistantOpen}
-            onOpenChange={setAssistantOpen}
-            nonModal={tourActive}
-            prefillPrompt={assistantPrefill}
-            onPrefillConsumed={() => setAssistantPrefill(null)}
-          />
+            <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} onAskAssistant={openAssistantWithPrompt} />
+            <AssistantDrawer
+              open={assistantOpen}
+              onOpenChange={setAssistantOpen}
+              nonModal={tourActive}
+              prefillPrompt={assistantPrefill}
+              onPrefillConsumed={() => setAssistantPrefill(null)}
+            />
+          </StudyProposalHandoffProvider>
           <GuidedTour onOpenAssistant={setAssistantOpen} onTourActiveChange={setTourActive} />
         </SidebarInset>
       </SidebarProvider>

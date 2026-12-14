@@ -730,6 +730,33 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
     if (params?.tbl?.includes('harbor_integrity') && statement.includes('count_if')) {
       return Promise.resolve([['0']]);
     }
+    if (statement.includes('is_account_group_member')) return Promise.resolve([['true']]);
+    if (params?.tbl?.includes('study_specs_v1')) {
+      return Promise.resolve([
+        [
+          String(params.study_id),
+          '1',
+          'draft',
+          '2',
+          'alice@example.com',
+          '',
+          '{"example_ids":["ex-1"]}',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '2026-12-12T09:30:00Z',
+        ],
+      ]);
+    }
     return Promise.resolve([]);
   });
 
@@ -769,6 +796,7 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
     catalog: TEST_CATALOG,
     kitFolder: '/Workspace/Users/admin/kit',
     target: 'prod',
+    workspaceId: '123456',
     warehouse: 'wh-123',
     stagedSkillStore,
     apiCall,
@@ -1282,6 +1310,10 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
           tfSchemas.has(histTbl),
           `${q.source}: DESCRIBE HISTORY table '${histTbl}' not found in infra/terraform/workspace/*.tf`
         ).toBe(true);
+        continue;
+      }
+      if (q.statement.trim() === 'SELECT is_account_group_member(:group) AS is_member') {
+        expect(q.params).toEqual({ group: 'cap-approvers-123456-prod' });
         continue;
       }
       if (

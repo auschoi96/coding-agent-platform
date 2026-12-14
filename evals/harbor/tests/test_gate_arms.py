@@ -82,6 +82,22 @@ def test_pick_is_the_cheapest_arm_safe_against_the_best():
     assert "job-1-tiny" in p["not_safe"]
 
 
+def test_pick_requires_safety_against_current_before_cost_or_rank():
+    current = report("job-1", "v2", WEAK, current=True, cost=4.0)
+    for rung in ("inconclusive", "no_breakage", "unknown"):
+        # Even a perfect observed score cannot qualify itself as the best safe option.
+        candidate = report("job-1-v3", "v3", GOOD, rung=rung, cost=0.1)
+        picked = gate.pick([candidate, current], margin=0.10, seed=1)
+        assert picked["arm"] == "job-1"
+        assert picked["not_safe"] == ["job-1-v3"]
+        # A cheap candidate with a lower score must not re-enter through a second comparison either.
+        other = report("job-1-v4", "v4", GOOD, cost=1.0)
+        candidate = report("job-1-v3", "v3", WEAK, rung=rung, cost=0.1)
+        picked = gate.pick([current, candidate, other], margin=0.10, seed=1)
+        assert picked["arm"] == "job-1-v4"
+        assert "job-1-v3" in picked["not_safe"]
+
+
 def test_no_pick_without_a_margin_an_unknown_cost_an_incomplete_arm_or_mixed_suites():
     base = [report("job-1", "big", GOOD, cost=3.0, current=True), report("job-1-small", "small", WEAK, cost=1.0)]
     assert gate.pick(base, margin=None, seed=1)["arm"] is None
@@ -719,3 +735,75 @@ def test_arms_print_only_recheck_after_clearing_current_scanner_hack(monkeypatch
     assert '"cleared_hack_trials": {' in out and '"t0__0"' in out
     assert "was judged a regression (not accepted)" not in out
     assert "provisional pick: job-2-fast (" in out
+
+
+def test_byo_distinct_arm_config_digest_is_not_aa_while_identical_digest_is_aa(monkeypatch, capsys):
+    """SDK provenance A/A fix: two BYO (agent='command') arms sharing model/skills/MCPs/policy with
+    harness_version=None must NOT be labelled (A/A) when labels['arm_config_digest'] differs, while
+    a true A/A arm (identical arm_config_digest, differing only in variant) still reads (A/A)."""
+    import sys
+
+    from test_gate import fake_gate_env, trial as base_trial, usage_row
+
+    model = "anthropic/c.cap_gateway.coding_default"
+
+    def byo_rows(run: str, passing: int, variant: str | None, arm: str, digest_hex: str, comparison: str | None = "job-byo"):
+        out = [
+            {
+                **usage_row(run, f"{task}__{j}", task, 1.0 if (i * 3 + j) < passing else 0.0),
+                "harness": "command",
+                "model": model,
+            }
+            for i, task in enumerate(f"t{n}" for n in range(6))
+            for j in range(3)
+        ]
+        trials = [
+            {
+                **base_trial(u["run_id"], u["task_name"], model=model),
+                "trial_id": u["trial_id"],
+                "harness": "command",
+                "harness_version": None,
+                "variant": variant,
+                "reward": u["reward"],
+                "suite": u["suite"],
+                "labels": {
+                    "harbor_version": "0.26.0",
+                    "arm_config_digest": digest_hex,
+                    "byo_artifact_pinning": "requirements_hashes",
+                    **({"comparison": comparison, "arm": arm} if comparison else {}),
+                },
+                "initial_context_tokens": 50,
+                **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")},
+            }
+            for u in out
+        ]
+        return out, trials
+
+    # 1. Distinct arm_config_digest (SDK v1 vs SDK v2 on same model/policy/skills/MCPs): MUST NOT be (A/A).
+    cu, ct = byo_rows("job-byo", 18, None, "current", "1" * 64)
+    v2u, v2t = byo_rows("job-byo-sdkv2", 12, "arm:sdkv2", "sdkv2", "2" * 64)
+    bu, bt = byo_rows("job-prev", 18, None, "current", "1" * 64, comparison=None)
+    fake_gate_env(monkeypatch, {"v": cu + v2u + bu, "t": ct + v2t + bt, "r": []}, logged_runs=["job-byo", "job-byo-sdkv2"])
+    monkeypatch.setattr(
+        sys, "argv",
+        ["gate.py", "--run-id", "job-byo", "--trials-table", "t", "--usage-view", "v", "--experiment", "e",
+         "--baseline-run-ids", "job-prev", "--attempts", "3", "--print-only"],
+    )
+    capsys.readouterr()
+    gate.main()
+    out_ab = capsys.readouterr().out
+    assert "| sdkv2 |" in out_ab
+    assert "(A/A)" not in out_ab
+
+    # 2. Identical arm_config_digest (true BYO A/A differing only in variant): MUST still be (A/A).
+    aau, aat = byo_rows("job-byo-aanull", 18, "arm:aa-null", "aa-null", "1" * 64)
+    fake_gate_env(monkeypatch, {"v": cu + aau + bu, "t": ct + aat + bt, "r": []}, logged_runs=["job-byo", "job-byo-aanull"])
+    monkeypatch.setattr(
+        sys, "argv",
+        ["gate.py", "--run-id", "job-byo", "--trials-table", "t", "--usage-view", "v", "--experiment", "e",
+         "--baseline-run-ids", "job-prev", "--attempts", "3", "--print-only"],
+    )
+    capsys.readouterr()
+    gate.main()
+    out_aa = capsys.readouterr().out
+    assert "| aanull (A/A) |" in out_aa

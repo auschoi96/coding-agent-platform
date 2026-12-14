@@ -1425,8 +1425,8 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });
 
-  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.10 §1c + cost, layer-2 & Spec 1 quarantine (56 card.* keys, zero bare reads)', () => {
-    // Canonical 56-key list: design-E8.md v3.10 §1c (44 keys) + 5 cost provenance + 3 layer-2 labels + 4 Spec 1 quarantine labels.
+  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.13 §1c-1f (64 card.* keys, zero bare reads)', () => {
+    // Canonical 64-key list: design-E8.md v3.10 §1c (44 keys) + 5 cost provenance + 3 layer-2 labels + 4 Spec 1 quarantine labels + 8 next12 study-binding labels (v3.13).
     // The only non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
     const DESIGN_E8_V32_CARD_LABEL_KEYS = [
       'card.arm',
@@ -1471,6 +1471,13 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.sample_seed',
       'card.segment',
       'card.signflip_p',
+      'card.study_evidence_reason',
+      'card.study_evidence_status',
+      'card.study_id',
+      'card.study_lock_digest',
+      'card.study_revision',
+      'card.study_run_kind',
+      'card.study_suite_digest',
       'card.suite_role',
       'card.task_movement',
       'card.tested',
@@ -1483,12 +1490,13 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.tool_calls_per_trial',
       'card.total_tokens_per_trial',
       'card.unfiled_change',
+      'card.value_card_digest',
       'card.verdict',
       'card.worse',
     ] as const;
 
     const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(56);
+    expect(allowedKeys.size).toBe(64);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)

@@ -342,7 +342,7 @@ export function computeStudyHeadline(comparisons: ReadonlyArray<{ arm: StudyArm 
       case 'improvement':
         return 'Measured better than baseline.';
       case 'safe':
-        return 'Safe to ship. Not proven better.';
+        return 'Within the agreed quality margin. Improvement remains unproven.';
       case 'no_breakage':
         return 'No breakage detected.';
       case 'inconclusive':

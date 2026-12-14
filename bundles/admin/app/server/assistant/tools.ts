@@ -84,7 +84,7 @@ import { summarizePlanCard } from '../../shared/plain-card';
 import { redactSecrets, sanitizeSourceLabel, wrapUntrustedData } from './hooks';
 import type { AllowedSubagentType } from './runtime';
 import { type RawVolumeRequester } from '../volume-stream';
-import { createStudyAssistantTools } from './study-tools';
+import { createStudyAssistantTools, type StudyToolDeps } from './study-tools';
 
 export { redactSecrets };
 
@@ -250,6 +250,7 @@ export interface AssistantToolDeps {
   kitFolder: string;
   target: string;
   warehouse: string;
+  workspaceId?: string;
   workspaceHost?: string;
   releasePageUrl?: string;
   stagedSkillStore?: StagedSkillStore;
@@ -260,6 +261,7 @@ export interface AssistantToolDeps {
   readVolumeFileBytesObo?: (volumePath: string, maxBytes?: number) => Promise<Uint8Array>;
   requestRawVolume?: RawVolumeRequester;
   readDenylistObo?: () => Promise<string[]>;
+  onStudyProposal?: StudyToolDeps['onStudyProposal'];
   proposeDraft: (input: ProposeDraftInput) => Promise<PendingDraftProposal> | PendingDraftProposal;
   wrapOutput?: (source: string, raw: unknown) => string;
 }
@@ -2953,11 +2955,14 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     proposeStageByoStudyConfig,
   ] = createStudyAssistantTools({
     catalog: deps.catalog,
+    target: deps.target,
+    workspaceId: deps.workspaceId,
     apiCall: deps.apiCall,
     runSql: deps.runSql,
     readVolumeFileBytesObo: deps.readVolumeFileBytesObo,
     requestRawVolume: deps.requestRawVolume,
     readDenylistObo: deps.readDenylistObo,
+    onStudyProposal: deps.onStudyProposal,
     proposeDraft: deps.proposeDraft,
     wrap,
   });

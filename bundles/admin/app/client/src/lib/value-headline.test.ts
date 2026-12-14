@@ -3,6 +3,8 @@ import { pct, pctInt } from './format';
 import { ON_CHANGE_CROSS_TIME_CAVEAT } from '../../../shared/measurement-group';
 import {
   buildValueHeadlineModel,
+  observedWindow,
+  splitValueAttempts,
   formatNonValueEmptyCopy,
   formatNonValuePopulatedCopy,
   formatObservedUsageLine,
@@ -15,6 +17,39 @@ import {
   VALUE_SUITES_ONLY,
   type ValueHeadlineGateRow,
 } from './value-headline';
+
+describe('Observed outcomes and the most recent value attempt', () => {
+  it('includes unsuccessful spend, counting only priced completions in the denominator', () => {
+    const row = (sampled_cost: number | null, sampled_done = 1, started_at = '2026-01-01') => ({
+      sampled_cost,
+      sampled_done,
+      sampled_judged: 1,
+      started_at,
+    });
+    const window = (...rows: ReturnType<typeof row>[]) =>
+      observedWindow(rows, Date.parse('2026-01-01'), Date.parse('2026-01-02'));
+    expect(window(row(3), row(null), row(1, 0), row(20, 1, '2026-01-02'))).toMatchObject({
+      cost: 4,
+      done: 2,
+      judged: 3,
+      pricedDone: 1,
+      share: 2 / 3,
+    });
+    expect(window(row(null), row(1, 0)).cost).toBeNull();
+    expect(window(row(0)).cost).toBe(0);
+  });
+  it('keeps a newer incomplete attempt distinct even when the older completed run was better', () => {
+    const older = makeRow({ gated_at: '2026-01-02' });
+    const attempt = makeRow({ run_id: 'job-2', card_verdict: 'incomplete', gated_at: '2026-01-03' });
+    expect(splitValueAttempts([attempt, older])).toEqual({
+      completed: [older],
+      warnings: [{ attempt, previous: older }],
+    });
+    expect(splitValueAttempts([attempt]).completed).toEqual([]);
+    expect(splitValueAttempts([attempt, { ...older, gated_at: '2026-01-04' }]).warnings).toEqual([]);
+    expect(splitValueAttempts([older, { ...attempt, suite: 'other' }]).warnings[0].previous).toBeUndefined();
+  });
+});
 
 function makeRow(overrides: Partial<ValueHeadlineGateRow> = {}): ValueHeadlineGateRow {
   return {

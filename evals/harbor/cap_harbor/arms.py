@@ -258,6 +258,7 @@ def write_manifest(volume: Path, comparison: str, arms: list[Arm], digests: dict
                     **({"claude_dropins_dir": a.claude_dropins_dir} if a.claude_dropins_dir else {}),
                     **({"command_config_dir": a.command_config_dir} if a.command_config_dir else {}),
                     **({"command_setup_requirements": a.command_setup_requirements} if a.command_setup_requirements else {}),
+                    **({"command_pip_find_links": a.command_pip_find_links} if a.command_pip_find_links else {}),
                 }
                 for a in arms
             ]}

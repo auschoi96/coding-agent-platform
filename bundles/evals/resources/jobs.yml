@@ -101,6 +101,18 @@ resources:
           default: ""
         - name: guard_catch_15pt
           default: ""
+        - name: study_id
+          default: ""
+        - name: study_revision
+          default: ""
+        - name: value_card_digest
+          default: ""
+        - name: study_lock_digest
+          default: ""
+        - name: study_suite_digest
+          default: ""
+        - name: study_run_kind
+          default: ""
       environments:
         # Every environment installs the kit's wheel (artifact kit_evals in databricks.yml) from the evals_code volume: each task runs its
         # script from the installed copy (cap_kit_evals.run), so no task reads /Workspace, where serverless reads can fail for hours on a
@@ -272,6 +284,18 @@ resources:
               - "{{job.parameters.guard_false_alarm_rate}}"
               - --guard-catch-15pt
               - "{{job.parameters.guard_catch_15pt}}"
+              - --study-id
+              - "{{job.parameters.study_id}}"
+              - --study-revision
+              - "{{job.parameters.study_revision}}"
+              - --value-card-digest
+              - "{{job.parameters.value_card_digest}}"
+              - --study-lock-digest
+              - "{{job.parameters.study_lock_digest}}"
+              - --study-suite-digest
+              - "{{job.parameters.study_suite_digest}}"
+              - --study-run-kind
+              - "{{job.parameters.study_run_kind}}"
               - --run-id
               - job-{{job.run_id}}
               - --volume
@@ -429,11 +453,23 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/harbor_runs/_known_answer
               - --eval-application-id
               - ${var.eval_application_id}
-              # Studio Phase 4 (P4-2): pre-registered study digest check (read-only) & Step 8 calibration receipts (append-only).
+              # Studio Phase 4 (P4-2) + next12 run binding: pre-registered study digest check (read-only) & Step 8 calibration receipts (append-only).
               - --study-specs-table
               - ${var.catalog}.cap_evals.study_specs_v1
               - --study-calibration-table
               - ${var.catalog}.cap_evals.study_calibration_v1
+              - --study-id
+              - "{{job.parameters.study_id}}"
+              - --study-revision
+              - "{{job.parameters.study_revision}}"
+              - --value-card-digest
+              - "{{job.parameters.value_card_digest}}"
+              - --study-lock-digest
+              - "{{job.parameters.study_lock_digest}}"
+              - --study-suite-digest
+              - "{{job.parameters.study_suite_digest}}"
+              - --study-run-kind
+              - "{{job.parameters.study_run_kind}}"
               - --volume
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --mcp-cassettes-dir
@@ -536,6 +572,18 @@ resources:
           default: ""
         - name: guard_catch_15pt
           default: ""
+        - name: study_id
+          default: ""
+        - name: study_revision
+          default: ""
+        - name: value_card_digest
+          default: ""
+        - name: study_lock_digest
+          default: ""
+        - name: study_suite_digest
+          default: ""
+        - name: study_run_kind
+          default: ""
       environments:
         - environment_key: base
           spec: *base_env
@@ -630,6 +678,18 @@ resources:
               - "{{job.parameters.guard_false_alarm_rate}}"
               - --guard-catch-15pt
               - "{{job.parameters.guard_catch_15pt}}"
+              - --study-id
+              - "{{job.parameters.study_id}}"
+              - --study-revision
+              - "{{job.parameters.study_revision}}"
+              - --value-card-digest
+              - "{{job.parameters.value_card_digest}}"
+              - --study-lock-digest
+              - "{{job.parameters.study_lock_digest}}"
+              - --study-suite-digest
+              - "{{job.parameters.study_suite_digest}}"
+              - --study-run-kind
+              - "{{job.parameters.study_run_kind}}"
               - --attempts
               - "{{job.parameters.attempts}}"
               - --n-concurrent
@@ -787,6 +847,18 @@ resources:
           default: ""
         - name: guard_catch_15pt
           default: ""
+        - name: study_id
+          default: ""
+        - name: study_revision
+          default: ""
+        - name: value_card_digest
+          default: ""
+        - name: study_lock_digest
+          default: ""
+        - name: study_suite_digest
+          default: ""
+        - name: study_run_kind
+          default: ""
       environments:
         - environment_key: harbor
           spec: *harbor_env
@@ -850,6 +922,18 @@ resources:
               - "{{job.parameters.guard_false_alarm_rate}}"
               - --guard-catch-15pt
               - "{{job.parameters.guard_catch_15pt}}"
+              - --study-id
+              - "{{job.parameters.study_id}}"
+              - --study-revision
+              - "{{job.parameters.study_revision}}"
+              - --value-card-digest
+              - "{{job.parameters.value_card_digest}}"
+              - --study-lock-digest
+              - "{{job.parameters.study_lock_digest}}"
+              - --study-suite-digest
+              - "{{job.parameters.study_suite_digest}}"
+              - --study-run-kind
+              - "{{job.parameters.study_run_kind}}"
               - --attempts
               - "{{job.parameters.attempts}}"
               - --n-concurrent

@@ -1625,6 +1625,7 @@ def allow_list(ws):
     (3, lambda ws: ws.extra_schemas.update({CATALOG: [("cap_gateway", "another-installs-ci")]}), '["cap_gateway"]', "FIX"),
     (3, lambda ws: ws.known_tables.add(f"{CATALOG}.default.orders"), "(0 expected): 1", "FIX"),
     (4, lambda ws: ws.missing_models.add("gpt-6-sol"), "gpt-6-sol: MISSING (NotFound)", "FIX"),
+    (4, lambda ws: ws.missing_models.add("gpt-6-3-astra"), "gpt-6-3-astra: MISSING (NotFound)", "FIX"),
     (6, lambda ws: ws.coding_agent_configs.update(coding_agent_configs=[{}]), "published: step 4 replaces it", "INFO"),
     (8, lambda ws: ws.everyone.pop("system.billing"), "system.billing readable by account users: false", "FIX"),
     (9, allow_list, '[{"name": "office", "type": "ALLOW", "enabled": true}]', "INFO"),
@@ -1689,7 +1690,7 @@ def test_each_check_has_one_row_per_line_the_block_prints(ws, kit):
     made = {}
     for r in preflight_rows(out):
         made[int(r["step"].split()[1])] = made.get(int(r["step"].split()[1]), 0) + 1
-    assert made == expected and expected[2] == 6 and expected[4] == 5 and expected[3] == expected[14] == 4  # 4: five models, no Haiku 4.5
+    assert made == expected and expected[2] == 6 and expected[4] == 6 and expected[3] == expected[14] == 4
 
 
 def test_step_1s_grants_are_made_only_where_needed_and_read_back(ws, kit):

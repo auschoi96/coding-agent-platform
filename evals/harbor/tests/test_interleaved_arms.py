@@ -111,7 +111,8 @@ def test_h4_round_id_recorded_by_trial_rows_and_matches_eval_results_tf(tmp_path
     block = re.search(r'resource "databricks_sql_table" "harbor_trials" \{(.*?)\n\}', tf_text, re.S)
     assert block is not None
     cols = re.findall(r'column\s*\{\s*name\s*=\s*"([^"]+)"\s*type\s*=\s*"([^"]+)"', block.group(1))
-    assert cols[-1] == ("round_id", "bigint")
+    assert ("round_id", "bigint") in cols
+    assert cols[-2:] == [("round_id", "bigint"), ("metric_provenance", "map<string,string>")]
     assert set(rows[0].keys()) <= {name for name, _ in cols}
 
 
@@ -123,17 +124,18 @@ def test_h4_gate_interleaving_summary_and_legacy_null_compatibility(monkeypatch,
     (tmp_path / "suites" / "s.yaml").write_text("tasks: []\n", encoding="utf-8")
     (tmp_path / "suites" / "s.profile.yaml").write_text('margin: 0.10\nmargin_rationale: "t"\nanchors: []\n', encoding="utf-8")
 
-    def _view_and_trial_rows(run_id: str, rewards_by_round: dict[int | None, list[float]]):
+    def _view_and_trial_rows(run_id: str, rewards_by_round: dict[int | None, list[float]], *, comparison: str | None = "job-base"):
         view_rows = []
         trial_rows = []
         for rid, vals in rewards_by_round.items():
+            round_offset = timedelta(minutes=(rid - 1) * 5) if isinstance(rid, int) else timedelta(0)
             for ti, rew in enumerate(vals):
                 base_u = {
                     **usage_row(run_id, f"t{ti}__r{rid}", f"t{ti}", rew),
                     "suite": "suites/s.yaml",
-                    "started_at": DAY,
-                    "finished_at": DAY + timedelta(minutes=1),
-                    "recorded_at": DAY + timedelta(minutes=1),
+                    "started_at": DAY + round_offset,
+                    "finished_at": DAY + round_offset + timedelta(minutes=1),
+                    "recorded_at": DAY + round_offset + timedelta(minutes=1),
                     "destination_models": ["claude-sonnet-5-5"],
                 }
                 # Production usage view does NOT project round_id (schema frozen at view creation).
@@ -141,7 +143,7 @@ def test_h4_gate_interleaving_summary_and_legacy_null_compatibility(monkeypatch,
                 view_rows.append(base_u)
                 trial_rows.append({
                     **base_u,
-                    "labels": {"harbor_version": "0.26.0"},
+                    "labels": {"harbor_version": "0.26.0", **({"comparison": comparison} if comparison else {})},
                     "initial_context_tokens": 50,
                     "policy_digest": "pd",
                     "harness_version": "2.1.312",
@@ -153,7 +155,7 @@ def test_h4_gate_interleaving_summary_and_legacy_null_compatibility(monkeypatch,
                 })
         return view_rows, trial_rows
 
-    # 1. Interleaved 3-round comparison: view rows omit round_id; harbor_trials rows supply round_id via SIGNALS.
+    # 1. Interleaved 3-round comparison: view rows omit round_id; harbor_trials rows supply round_id + comparison via SIGNALS.
     #    Round 1 delta +0.25, round 2 delta 0.0, round 3 delta +0.50.
     base_v, base_t = _view_and_trial_rows("job-base", {1: [1.0, 0.0, 1.0, 0.0], 2: [1.0, 1.0, 0.0, 0.0], 3: [0.0, 0.0, 1.0, 1.0]})
     cand_v, cand_t = _view_and_trial_rows("job-cand", {1: [1.0, 1.0, 1.0, 0.0], 2: [1.0, 1.0, 0.0, 0.0], 3: [1.0, 1.0, 1.0, 1.0]})
@@ -169,33 +171,89 @@ def test_h4_gate_interleaving_summary_and_legacy_null_compatibility(monkeypatch,
     rep = json.loads(out[: out.rindex("}") + 1])
     assert rep["interleaving"] == {
         "interleaved": True,
+        "same_comparison": True,
+        "comparison_id": "job-base",
         "candidate_rounds": [1, 2, 3],
         "baseline_rounds": [1, 2, 3],
         "shared_rounds": [1, 2, 3],
         "per_round_delta": {"1": 0.25, "2": 0.0, "3": 0.5},
+        "candidate_window": {
+            "start": DAY.isoformat(),
+            "end": (DAY + timedelta(minutes=11)).isoformat(),
+            "duration_sec": 660.0,
+        },
+        "baseline_window": {
+            "start": DAY.isoformat(),
+            "end": (DAY + timedelta(minutes=11)).isoformat(),
+            "duration_sec": 660.0,
+        },
+        "window_overlap_sec": 660.0,
+        "window_overlap_ratio": 1.0,
+        "max_round_skew_sec": 0.0,
+        "per_task_round_parity": {
+            "all_tasks_balanced": True,
+            "tasks_checked": 4,
+            "unbalanced_tasks": {},
+        },
     }
 
-    # 2. Direct helper check: view rows without round_id + extra_by_trial carrying round_id -> interleaved=True.
+    # 2. Direct helper check: view rows without round_id + extra_by_trial carrying round_id + matching comparison -> interleaved=True.
     direct = gate.summarize_interleaving(
         [SimpleNamespace(trial_id="c1", task_name="t0", reward=1.0, reward_valid=True, exception_type=None)],
         [SimpleNamespace(trial_id="b1", task_name="t0", reward=0.0, reward_valid=True, exception_type=None)],
-        extra_by_trial={"c1": SimpleNamespace(round_id=1), "b1": SimpleNamespace(round_id=1)},
+        extra_by_trial={
+            "c1": SimpleNamespace(round_id=1, labels={"comparison": "job-comp"}),
+            "b1": SimpleNamespace(round_id=1, labels={"comparison": "job-comp"}),
+        },
     )
-    assert direct == {
-        "interleaved": True,
-        "candidate_rounds": [1],
-        "baseline_rounds": [1],
-        "shared_rounds": [1],
-        "per_round_delta": {"1": 1.0},
-    }
+    assert direct["interleaved"] is True
+    assert direct["same_comparison"] is True
+    assert direct["comparison_id"] == "job-comp"
+    assert direct["candidate_rounds"] == [1]
+    assert direct["baseline_rounds"] == [1]
+    assert direct["shared_rounds"] == [1]
+    assert direct["per_round_delta"] == {"1": 1.0}
+    assert direct["per_task_round_parity"] == {"all_tasks_balanced": True, "tasks_checked": 1, "unbalanced_tasks": {}}
 
-    # 3. Legacy rows without round_id -> cleanly reports interleaved=False.
+    # 3. Non-interleaved / mismatched or missing labels['comparison'] MUST NOT claim interleaving even with identical round_ids.
+    no_comp = gate.summarize_interleaving(
+        [SimpleNamespace(trial_id="c1", task_name="t0", reward=1.0, reward_valid=True, exception_type=None)],
+        [SimpleNamespace(trial_id="b1", task_name="t0", reward=0.0, reward_valid=True, exception_type=None)],
+        extra_by_trial={"c1": SimpleNamespace(round_id=1, labels={}), "b1": SimpleNamespace(round_id=1, labels={})},
+    )
+    assert no_comp["interleaved"] is False
+    assert no_comp["same_comparison"] is False
+    assert no_comp["comparison_id"] is None
+    assert no_comp["shared_rounds"] == []
+    assert no_comp["per_round_delta"] == {}
+    assert no_comp["per_task_round_parity"]["all_tasks_balanced"] is False
+
+    diff_comp = gate.summarize_interleaving(
+        [SimpleNamespace(trial_id="c1", task_name="t0", reward=1.0, reward_valid=True, exception_type=None)],
+        [SimpleNamespace(trial_id="b1", task_name="t0", reward=0.0, reward_valid=True, exception_type=None)],
+        extra_by_trial={
+            "c1": SimpleNamespace(round_id=1, labels={"comparison": "job-a"}),
+            "b1": SimpleNamespace(round_id=1, labels={"comparison": "job-b"}),
+        },
+    )
+    assert diff_comp["interleaved"] is False
+    assert diff_comp["same_comparison"] is False
+    assert diff_comp["shared_rounds"] == []
+    assert diff_comp["per_round_delta"] == {}
+
+    # 4. Legacy rows without round_id -> cleanly reports interleaved=False.
     leg = gate.summarize_interleaving(
         [SimpleNamespace(trial_id="c0", task_name="t0", reward=1.0, reward_valid=True, exception_type=None)],
         [SimpleNamespace(trial_id="b0", task_name="t0", reward=1.0, reward_valid=True, exception_type=None, round_id=None)],
         extra_by_trial={"c0": SimpleNamespace(round_id=None), "b0": SimpleNamespace(round_id=None)},
     )
-    assert leg == {"interleaved": False, "candidate_rounds": [], "baseline_rounds": [], "shared_rounds": [], "per_round_delta": {}}
+    assert leg["interleaved"] is False
+    assert leg["same_comparison"] is False
+    assert leg["candidate_rounds"] == []
+    assert leg["baseline_rounds"] == []
+    assert leg["shared_rounds"] == []
+    assert leg["per_round_delta"] == {}
+    assert leg["per_task_round_parity"]["all_tasks_balanced"] is False
 
 
 def test_h4_round1_stagger_waits_for_lock_json_and_blocks_next_arm_if_missing(tmp_path: Path):

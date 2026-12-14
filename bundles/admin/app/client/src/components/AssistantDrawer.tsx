@@ -46,6 +46,8 @@ import {
 } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { SkillProposalDetails } from '@/components/SkillProposalDetails';
+import { StudyStepProposalCard } from '@/components/StudyStepProposalCard';
+import { useStudyProposalHandoff } from '@/lib/study-proposal-handoff';
 import {
   CAP_RECHECK_SETUP_EVENT,
   CAP_SETUP_STATE_CHANGED_EVENT,
@@ -97,6 +99,7 @@ import type {
   AssistantUsageTotals,
   PendingDraftProposal,
 } from '../../../shared/assistant-types';
+import type { StudyStepProposal } from '../../../shared/study-types';
 
 interface SubagentActivityItem {
   id: string;
@@ -614,6 +617,7 @@ export function AssistantDrawer({
   onPrefillConsumed?: () => void;
 }) {
   const kit = useContext(KitContext);
+  const studyHandoff = useStudyProposalHandoff();
   const { pathname, search } = useLocation();
   const pageContext = useMemo(() => extractPageContext(pathname, search), [pathname, search]);
   const [setupRevision, setSetupRevision] = useState(0);
@@ -661,6 +665,10 @@ export function AssistantDrawer({
   const [streamingTools, setStreamingTools] = useState<AssistantToolEvent[]>([]);
   const [streamingSubagents, setStreamingSubagents] = useState<SubagentActivityItem[]>([]);
   const [streamingDrafts, setStreamingDrafts] = useState<PendingDraftProposal[]>([]);
+  const [streamingStudyProposals, setStreamingStudyProposals] = useState<StudyStepProposal[]>([]);
+  const [studyProposalStates, setStudyProposalStates] = useState<Record<string, 'pending' | 'rejected' | 'handed_off'>>(
+    {}
+  );
   const [streamError, setStreamError] = useState<{ message: string; nextAction?: string | null } | null>(null);
   const [sessionActionError, setSessionActionError] = useState<{
     message: string;
@@ -711,7 +719,7 @@ export function AssistantDrawer({
 
   useEffect(() => {
     scrollAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages.length, streamingText, streamingTools.length, streamingDrafts.length]);
+  }, [messages.length, streamingText, streamingTools.length, streamingDrafts.length, streamingStudyProposals.length]);
 
   const resetForUserSwitch = useCallback(() => {
     const hadActiveTool = streamingRef.current && hasActiveToolRef.current;
@@ -733,6 +741,8 @@ export function AssistantDrawer({
     setStreamingTools([]);
     setStreamingSubagents([]);
     setStreamingDrafts([]);
+    setStreamingStudyProposals([]);
+    setStudyProposalStates({});
     setStreamError(null);
     setSessionActionError(null);
     setDraftStates({});
@@ -782,6 +792,8 @@ export function AssistantDrawer({
     setStreamingTools([]);
     setStreamingSubagents([]);
     setStreamingDrafts([]);
+    setStreamingStudyProposals([]);
+    setStudyProposalStates({});
     setStreamError(null);
     setDraftStates({});
   }, []);
@@ -804,6 +816,8 @@ export function AssistantDrawer({
       setStreamingTools([]);
       setStreamingSubagents([]);
       setStreamingDrafts([]);
+      setStreamingStudyProposals([]);
+      setStudyProposalStates({});
       setDraftStates({});
     } catch (e) {
       if (resetEpochRef.current !== epoch) return;
@@ -897,6 +911,7 @@ export function AssistantDrawer({
       setStreamingTools([]);
       setStreamingSubagents([]);
       setStreamingDrafts([]);
+      setStreamingStudyProposals([]);
 
       const ctrl = new AbortController();
       abortRef.current = ctrl;
@@ -908,6 +923,7 @@ export function AssistantDrawer({
       let accText = '';
       const accTools: AssistantToolEvent[] = [];
       const accDrafts: PendingDraftProposal[] = [];
+      const accStudyProposals: StudyStepProposal[] = [];
 
       const rollbackTurnSession = () => {
         if (receivedDone || resetEpochRef.current !== turnEpoch) return;
@@ -972,17 +988,25 @@ export function AssistantDrawer({
             } else if (evt.type === 'draft_proposal') {
               accDrafts.push(evt.proposal);
               setStreamingDrafts([...accDrafts]);
+            } else if (evt.type === 'study_step_proposal') {
+              accStudyProposals.push(evt.proposal);
+              setStreamingStudyProposals([...accStudyProposals]);
             } else if (evt.type === 'usage') {
               setSessionUsage((prev) => addUsageTotals(prev, evt.usage));
             } else if (evt.type === 'done') {
               receivedDone = true;
               hasActiveToolRef.current = false;
               setSessionId(evt.sessionId);
-              setMessages((prev) => [...prev, evt.message]);
+              const doneMessage: AssistantMessage =
+                accStudyProposals.length > 0 && !evt.message.studyProposals?.length
+                  ? { ...evt.message, studyProposals: [...accStudyProposals] }
+                  : evt.message;
+              setMessages((prev) => [...prev, doneMessage]);
               setStreamingText('');
               setStreamingTools([]);
               setStreamingSubagents([]);
               setStreamingDrafts([]);
+              setStreamingStudyProposals([]);
               const existing = sessionsRef.current.find((s) => s.sessionId === evt.sessionId);
               const entry: AssistantSessionSummary = {
                 sessionId: evt.sessionId,
@@ -1024,7 +1048,10 @@ export function AssistantDrawer({
       } finally {
         if (resetEpochRef.current === turnEpoch) {
           hasActiveToolRef.current = false;
-          if (!receivedDone && (accText || accTools.length > 0 || accDrafts.length > 0)) {
+          if (
+            !receivedDone &&
+            (accText || accTools.length > 0 || accDrafts.length > 0 || accStudyProposals.length > 0)
+          ) {
             setMessages((prev) => [
               ...prev,
               {
@@ -1034,12 +1061,14 @@ export function AssistantDrawer({
                 createdAt: new Date().toISOString(),
                 toolEvents: accTools.length > 0 ? accTools : undefined,
                 pendingDrafts: accDrafts.length > 0 ? accDrafts : undefined,
+                studyProposals: accStudyProposals.length > 0 ? accStudyProposals : undefined,
               },
             ]);
             setStreamingText('');
             setStreamingTools([]);
             setStreamingSubagents([]);
             setStreamingDrafts([]);
+            setStreamingStudyProposals([]);
           }
           setStreaming(false);
           abortRef.current = null;
@@ -1081,6 +1110,22 @@ export function AssistantDrawer({
       }
     },
     []
+  );
+
+  const studyProposalKey = (proposal: StudyStepProposal, scope: string, idx: number) =>
+    `${scope}:${proposal.studyId}:${proposal.expectedRevision}:${proposal.step}:${idx}`;
+
+  const handleRejectStudyProposal = useCallback((key: string) => {
+    setStudyProposalStates((prev) => ({ ...prev, [key]: 'rejected' }));
+  }, []);
+
+  const handleReviewStudyProposal = useCallback(
+    (key: string, proposal: StudyStepProposal) => {
+      setStudyProposalStates((prev) => ({ ...prev, [key]: 'handed_off' }));
+      studyHandoff?.reviewProposalInStudio(proposal);
+      onOpenChange(false);
+    },
+    [onOpenChange, studyHandoff]
   );
 
   const handleRequestRepropose = useCallback(
@@ -1262,6 +1307,18 @@ export function AssistantDrawer({
                       onNavigate={() => onOpenChange(false)}
                     />
                   ))}
+                  {msg.studyProposals?.map((proposal, idx) => {
+                    const key = studyProposalKey(proposal, msg.id, idx);
+                    return (
+                      <StudyStepProposalCard
+                        key={key}
+                        proposal={proposal}
+                        status={studyProposalStates[key] ?? 'pending'}
+                        onReject={() => handleRejectStudyProposal(key)}
+                        onReviewInStudio={(p) => handleReviewStudyProposal(key, p)}
+                      />
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1292,6 +1349,18 @@ export function AssistantDrawer({
                   onNavigate={() => onOpenChange(false)}
                 />
               ))}
+              {streamingStudyProposals.map((proposal, idx) => {
+                const key = studyProposalKey(proposal, 'streaming', idx);
+                return (
+                  <StudyStepProposalCard
+                    key={key}
+                    proposal={proposal}
+                    status={studyProposalStates[key] ?? 'pending'}
+                    onReject={() => handleRejectStudyProposal(key)}
+                    onReviewInStudio={(p) => handleReviewStudyProposal(key, p)}
+                  />
+                );
+              })}
             </div>
           )}
 

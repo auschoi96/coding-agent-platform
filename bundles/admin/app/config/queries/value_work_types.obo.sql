@@ -1,9 +1,6 @@
 -- @param catalog STRING
--- Recent harbor_gate_results for value suites only (suite_role = 'value', up to 10 points per suite for sparklines)
--- joined to harbor_trials latency (limited to selected run_ids). Excludes guard, diagnostic, targeted, unlabelled,
--- shakedown pilot runs (variant LIKE 'shakedown%'), and any value row from an incomplete measurement group
--- (complete_groups also excludes partial-launch groups without reading cap_obs.app_actions_v1, so eval_readers OBO
--- queries never fail).
+-- Return ten completed value results per suite plus the latest unfinished attempt.
+-- Keep incomplete groups visible as status only. The client splits them before computing effects.
 WITH gate_runs AS (
   SELECT
     run_id,
@@ -64,6 +61,51 @@ complete_groups AS (
       collect_set(CASE WHEN lower(trim(suite_role)) = 'targeted' THEN 'diagnostic' ELSE lower(trim(suite_role)) END)
     )) = 0
 ),
+classified AS (
+  SELECT
+    g.run_id,
+    g.suite,
+    g.suite_slug,
+    g.suite_digest,
+    g.harness,
+    g.model,
+    g.reasoning_effort,
+    g.variant,
+    g.verdict,
+    g.reasons,
+    g.pass_at_1,
+    g.baseline_pass_at_1,
+    g.delta,
+    g.ci_low,
+    g.ci_high,
+    g.mde,
+    g.est_list_cost_per_success,
+    g.gated_at,
+    g.valid_trials,
+    g.tasks,
+    g.suite_role,
+    g.launch_mode,
+    g.card_cross_time_caveat,
+    g.sample_seed,
+    g.sample_draws,
+    g.planned_power,
+    g.pre_registered_claim,
+    g.card_margin,
+    g.card_verdict,
+    g.card_better,
+    g.card_costs_more,
+    g.card_faithfulness,
+    g.card_informative_tasks,
+    g.card_mcp_replay,
+    g.card_incomplete_kinds,
+    g.pass_at_1_basis,
+    CASE WHEN lower(coalesce(g.card_verdict, g.verdict, '')) <> 'incomplete'
+      AND lower(coalesce(g.verdict, '')) <> 'incomplete'
+      AND (g.measurement_group IS NULL OR trim(g.measurement_group) = '' OR c.measurement_group IS NOT NULL)
+      THEN 1 ELSE 0 END AS is_complete
+  FROM gate_runs g
+  LEFT JOIN complete_groups c ON c.measurement_group = g.measurement_group
+),
 recent_per_suite AS (
   SELECT
     run_id,
@@ -94,7 +136,7 @@ recent_per_suite AS (
     planned_power,
     pre_registered_claim,
     card_margin,
-    card_verdict,
+    CASE WHEN is_complete = 1 THEN card_verdict ELSE 'incomplete' END AS card_verdict,
     card_better,
     card_costs_more,
     card_faithfulness,
@@ -102,16 +144,11 @@ recent_per_suite AS (
     card_mcp_replay,
     card_incomplete_kinds,
     pass_at_1_basis
-  FROM gate_runs
+  FROM classified
   WHERE suite_role = 'value'
-    AND lower(coalesce(card_verdict, verdict, '')) <> 'incomplete'
     AND lower(trim(coalesce(variant, ''))) NOT LIKE 'shakedown%'
-    AND (
-      measurement_group IS NULL
-      OR trim(measurement_group) = ''
-      OR measurement_group IN (SELECT measurement_group FROM complete_groups)
-    )
-  QUALIFY row_number() OVER (PARTITION BY suite ORDER BY gated_at DESC) <= 10
+  QUALIFY row_number() OVER (PARTITION BY suite, is_complete ORDER BY gated_at DESC, run_id DESC)
+    <= CASE WHEN is_complete = 1 THEN 10 ELSE 1 END
 ),
 trial_latency AS (
   SELECT

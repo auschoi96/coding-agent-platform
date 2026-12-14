@@ -55,6 +55,7 @@ import {
   parsePlainKitYaml,
   sha256Hex,
 } from './input-edits';
+import { sampleCoverage } from './sample-coverage';
 import {
   PLAIN_CATALOG_RE,
   classifyDatabricksError,
@@ -68,6 +69,11 @@ import {
   type SqlRunner,
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
+import {
+  compileMetricTemplatesToTaskArtifacts,
+  type CompiledCollectorsDoc,
+  type CompiledMetricsV2Doc,
+} from './metric-template';
 import { normalizeStagingUserId, stagingUserHashOf } from './skills-staging';
 
 export const MAX_TASK_FILES = 128;
@@ -146,7 +152,14 @@ export interface StagedTaskRecord {
   expiresAt: string;
 }
 
-const EDITABLE_EXACT_TASK_PATHS = new Set<string>(['instruction.md', 'tests/metrics.json', 'tests/test.sh']);
+const EDITABLE_EXACT_TASK_PATHS = new Set<string>([
+  'instruction.md',
+  'tests/metrics.json',
+  'tests/collectors.json',
+  'tests/test.sh',
+]);
+const STUDY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const STUDY_SPECS_TABLE = 'cap_evals.study_specs_v1';
 
 /**
  * Paths allowed for in-place editing under the collapsed Advanced editor before adoption.
@@ -1364,6 +1377,7 @@ function suiteMatchesGateLabel(suitePath: string, suiteName: string, gateSuiteRa
 }
 
 export async function listBenchmarkSuitesAndTasks(opts: {
+  includeSampleCoverage?: boolean;
   catalog: string;
   target: string;
   kitFolder: string;
@@ -1503,10 +1517,14 @@ export async function listBenchmarkSuitesAndTasks(opts: {
         readVolText(`${inputsRoot}/evals/harbor/${relSuite}`),
         readVolText(`${inputsRoot}/evals/harbor/${profileRel}`),
       ]);
+      const profile = profileTxt ? parseSuiteProfileYaml(profileTxt) : null;
       return {
         relSuite,
         tasks: txt ? parseSimpleSuiteTaskPaths(txt) : [],
-        profile: profileTxt ? parseSuiteProfileYaml(profileTxt) : null,
+        profile,
+        ...(opts.includeSampleCoverage && profileTxt && profile?.suite_role === 'value'
+          ? { sampleCoverage: await sampleCoverage(profileTxt, opts.catalog, opts.runSql) }
+          : {}),
       };
     })
   );
@@ -1756,6 +1774,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       unprovenTasks,
       hasContinuousMetrics,
       profile: sc.profile,
+      ...(sc.sampleCoverage !== undefined ? { sampleCoverage: sc.sampleCoverage } : {}),
       metricLock: buildMetricLockForSuite(sc.relSuite, suiteName, sc.tasks),
     });
     seenSuitePaths.add(sc.relSuite);
@@ -1892,6 +1911,7 @@ export function registerTaskStagingRoutes(
     try {
       const payload = await asUser(req, () =>
         listBenchmarkSuitesAndTasks({
+          includeSampleCoverage: req.query?.sampleCoverage === '1',
           catalog: env.catalog,
           target: env.target,
           kitFolder: env.kitFolder,
@@ -2234,7 +2254,7 @@ export function registerTaskStagingRoutes(
         const relPath = validateTaskRelPath(rawEdit.relPath, 'task edit');
         if (!isEditableTaskFilePath(relPath)) {
           throw new TaskStagingRefused(
-            `${JSON.stringify(relPath)} cannot be edited in-place; editable files are instruction.md, tests/metrics.json, tests/test.sh, and tests/hidden/**`,
+            `${JSON.stringify(relPath)} cannot be edited in-place; editable files are instruction.md, tests/metrics.json, tests/collectors.json, tests/test.sh, and tests/hidden/**`,
             400
           );
         }
@@ -2272,6 +2292,28 @@ export function registerTaskStagingRoutes(
           const metricKeys = Object.keys(metricsContainer).filter((k) => k !== 'schema_version');
           if (metricKeys.length === 0) {
             throw new TaskStagingRefused('tests/metrics.json must declare at least one metric before saving', 400);
+          }
+        }
+        if (relPath === 'tests/collectors.json') {
+          let parsedJson: unknown;
+          try {
+            parsedJson = JSON.parse(content);
+          } catch (err) {
+            throw new TaskStagingRefused(
+              `tests/collectors.json must be valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+              400
+            );
+          }
+          if (!isObj(parsedJson) || !Array.isArray(parsedJson.collectors)) {
+            throw new TaskStagingRefused('tests/collectors.json must be a JSON object with a collectors array', 400);
+          }
+          for (const entry of parsedJson.collectors) {
+            if (isObj(entry) && entry.provenance === 'oracle-recomputed') {
+              throw new TaskStagingRefused(
+                'tests/collectors.json cannot declare unsupported provenance "oracle-recomputed"',
+                400
+              );
+            }
           }
         }
         const bytes = Buffer.from(content, 'utf8');
@@ -2402,6 +2444,293 @@ export function registerTaskStagingRoutes(
         res.status(403).json({
           error: `Permission denied editing staged benchmark task: ${errorMessage(e)}`,
           nextAction: `Ask a workspace admin to add your account to the approvers group (grants READ_VOLUME and WRITE_VOLUME on ${env.catalog}.cap_evals.upload_inbox).`,
+        });
+        return;
+      }
+      res.status(502).json({ error: errorMessage(e) });
+    }
+  });
+
+  // Production caller for `compileMetricTemplatesToV2` (Next12 Head 2):
+  // Compiles validated declarative `MetricTemplateSpec[]` (either passed inline or loaded OBO from
+  // `cap_evals.study_specs_v1` via `study_id`) into BOTH v2 `tests/metrics.json` dictionary (no command/parse)
+  // AND `tests/collectors.json` list with provenance, writes both OBO to the staged task volume, updates
+  // `filesManifest` + `taskChecksum`, and invalidates any prior proof.
+  app.post('/api/cc/benchmarks/staged-task/:stagingId/compile-metrics', async (req: Request, res: Response) => {
+    try {
+      checkCsrfAndJson(req);
+      const rawStagingId = typeof req.params.stagingId === 'string' ? req.params.stagingId.trim() : '';
+      if (!STAGING_ID_RE.test(rawStagingId)) {
+        throw new TaskStagingRefused(`Invalid stagingId ${JSON.stringify(rawStagingId)}`, 400);
+      }
+      const body = isObj(req.body) ? req.body : {};
+      const hasInlineMetrics = body.metrics !== undefined;
+      const rawStudyId = typeof body.study_id === 'string' ? body.study_id.trim() : '';
+      if (!hasInlineMetrics && !rawStudyId) {
+        throw new TaskStagingRefused(
+          'Provide either a metrics array or a study_id to compile tests/metrics.json and tests/collectors.json',
+          400
+        );
+      }
+      if (hasInlineMetrics && rawStudyId) {
+        throw new TaskStagingRefused('Provide either metrics or study_id, not both', 400);
+      }
+      if (rawStudyId && !STUDY_ID_RE.test(rawStudyId)) {
+        throw new TaskStagingRefused(`Invalid study_id ${JSON.stringify(rawStudyId)}`, 400);
+      }
+      if (rawStudyId && body.subject_allowed_executables !== undefined) {
+        throw new TaskStagingRefused(
+          'subject_allowed_executables cannot be supplied in study_id mode; CLI executables come strictly from the study environment',
+          400
+        );
+      }
+      let subjectAllowedExecutables: string[] = [];
+      if (body.subject_allowed_executables !== undefined) {
+        if (
+          !Array.isArray(body.subject_allowed_executables) ||
+          !body.subject_allowed_executables.every((x) => typeof x === 'string')
+        ) {
+          throw new TaskStagingRefused('subject_allowed_executables must be an array of strings', 400);
+        }
+        subjectAllowedExecutables = body.subject_allowed_executables;
+      }
+      let testIdsByMetric: Record<string, string[]> | undefined;
+      if (body.test_ids_by_metric !== undefined) {
+        if (!isObj(body.test_ids_by_metric)) {
+          throw new TaskStagingRefused('test_ids_by_metric must be a JSON object mapping metric name to string[]', 400);
+        }
+        testIdsByMetric = {};
+        for (const [k, v] of Object.entries(body.test_ids_by_metric)) {
+          if (!Array.isArray(v) || !v.every((x) => typeof x === 'string')) {
+            throw new TaskStagingRefused(`test_ids_by_metric[${JSON.stringify(k)}] must be an array of strings`, 400);
+          }
+          testIdsByMetric[k] = v;
+        }
+      }
+
+      const result = await asUser(
+        req,
+        async (): Promise<
+          StagedTaskEditResponse & {
+            metricsDoc: CompiledMetricsV2Doc;
+            collectorsDoc: CompiledCollectorsDoc | null;
+            provenanceByMetric: Record<string, 'tests' | 'in-container' | 'parent-process'>;
+          }
+        > => {
+          const runSql = makeOboRunSql();
+          const userId = deps.getCurrentUser
+            ? await deps.getCurrentUser(runSql, req)
+            : await resolveOboUser(runSql, req);
+          const reader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
+          const found = await stagedTaskStore.getOrRehydrateForUser(rawStagingId, userId, {
+            catalog: env.catalog,
+            target: env.target,
+            reader,
+          });
+          if (!found.ok) {
+            throw new TaskStagingRefused(found.error, found.status);
+          }
+          const rec = found.record;
+          const previousChecksum = rec.taskChecksum;
+
+          let rawMetrics: unknown = body.metrics;
+          if (rawStudyId) {
+            if (!PLAIN_CATALOG_RE.test(env.catalog)) {
+              throw new TaskStagingRefused('Invalid catalog name for study_specs_v1 lookup', 500);
+            }
+            const specsTable = `${env.catalog}.${STUDY_SPECS_TABLE}`;
+            const specRows = await runSql(
+              [
+                'SELECT revision_num, metrics_json, environment_json',
+                'FROM IDENTIFIER(:tbl)',
+                'WHERE study_id = :study_id',
+                'ORDER BY revision_num DESC, created_at DESC',
+                'LIMIT 2',
+              ].join('\n'),
+              { tbl: specsTable, study_id: rawStudyId }
+            );
+            if (specRows.length === 0) {
+              throw new TaskStagingRefused(`Study ${JSON.stringify(rawStudyId)} not found in ${specsTable}`, 404);
+            }
+            if (specRows.length > 1 && String(specRows[0][0] ?? '').trim() === String(specRows[1][0] ?? '').trim()) {
+              throw new TaskStagingRefused(
+                `Ambiguous latest study revision for study ${JSON.stringify(rawStudyId)} (duplicate revision_num ${String(specRows[0][0] ?? '').trim()})`,
+                409
+              );
+            }
+            const [, metricsJsonRaw, envJsonRaw] = specRows[0];
+            try {
+              rawMetrics = JSON.parse(String(metricsJsonRaw ?? '[]'));
+            } catch {
+              throw new TaskStagingRefused(`Study ${JSON.stringify(rawStudyId)} has corrupted metrics_json`, 409);
+            }
+            subjectAllowedExecutables = [];
+            if (typeof envJsonRaw === 'string' && envJsonRaw.trim()) {
+              try {
+                const envParsed = JSON.parse(envJsonRaw) as unknown;
+                if (isObj(envParsed) && Array.isArray(envParsed.allowed_cli_executables)) {
+                  subjectAllowedExecutables = envParsed.allowed_cli_executables.filter(
+                    (x): x is string => typeof x === 'string'
+                  );
+                }
+              } catch {
+                throw new TaskStagingRefused(`Study ${JSON.stringify(rawStudyId)} has corrupted environment_json`, 409);
+              }
+            }
+          }
+
+          const compiled = compileMetricTemplatesToTaskArtifacts(rawMetrics, {
+            subjectAllowedExecutables,
+            testIdsByMetric,
+          });
+          if (!compiled.ok) {
+            throw new TaskStagingRefused(`Metric compilation refused: ${compiled.errors.join(' ')}`, 400);
+          }
+
+          const artifacts = compiled.value;
+          const nextFilesMap = new Map<string, StagedTaskFileEntry>();
+          for (const f of rec.files) {
+            nextFilesMap.set(f.relPath, { ...f });
+          }
+          const nextEditableContents: Record<string, string> = { ...(rec.editableContents ?? {}) };
+          const pendingWrites: Array<{ relPath: string; content: string; bytes: Buffer; sha256: string }> = [];
+
+          const metricsBytes = Buffer.from(artifacts.metricsJsonText, 'utf8');
+          pendingWrites.push({
+            relPath: 'tests/metrics.json',
+            content: artifacts.metricsJsonText,
+            bytes: metricsBytes,
+            sha256: sha256Hex(metricsBytes),
+          });
+
+          if (artifacts.collectorsJsonText !== null) {
+            const collectorsBytes = Buffer.from(artifacts.collectorsJsonText, 'utf8');
+            pendingWrites.push({
+              relPath: 'tests/collectors.json',
+              content: artifacts.collectorsJsonText,
+              bytes: collectorsBytes,
+              sha256: sha256Hex(collectorsBytes),
+            });
+          } else if (nextFilesMap.has('tests/collectors.json')) {
+            // Overwrite stale collectors.json with empty list (avoids needing UC Files DELETE grant).
+            const emptyCollectorsText = `${JSON.stringify({ schema_version: 1, collectors: [] }, null, 2)}\n`;
+            const emptyBytes = Buffer.from(emptyCollectorsText, 'utf8');
+            pendingWrites.push({
+              relPath: 'tests/collectors.json',
+              content: emptyCollectorsText,
+              bytes: emptyBytes,
+              sha256: sha256Hex(emptyBytes),
+            });
+          }
+
+          const changedWrites: Array<{ relPath: string; bytes: Buffer }> = [];
+          for (const w of pendingWrites) {
+            if (w.bytes.byteLength > MAX_TASK_FILE_BYTES) {
+              throw new TaskStagingRefused(
+                `Compiled ${w.relPath} (${w.bytes.byteLength} bytes) exceeds maximum file size of ${MAX_TASK_FILE_BYTES} bytes`,
+                400
+              );
+            }
+            const existing = nextFilesMap.get(w.relPath);
+            if (!existing || existing.sha256 !== w.sha256) {
+              changedWrites.push({ relPath: w.relPath, bytes: w.bytes });
+            }
+            nextFilesMap.set(w.relPath, {
+              relPath: w.relPath,
+              bytes: w.bytes.byteLength,
+              sha256: w.sha256,
+            });
+            nextEditableContents[w.relPath] = w.content;
+          }
+
+          if (changedWrites.length === 0) {
+            return {
+              staged: toStagedTaskSummary(rec),
+              metricsDoc: artifacts.metricsDoc,
+              collectorsDoc: artifacts.collectorsDoc,
+              provenanceByMetric: artifacts.provenanceByMetric,
+              changed: false,
+              proofInvalidated: false,
+              previousChecksum,
+              newChecksum: previousChecksum,
+            };
+          }
+
+          const nextFiles = Array.from(nextFilesMap.values()).sort((a, b) =>
+            a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0
+          );
+          if (nextFiles.length > MAX_TASK_FILES) {
+            throw new TaskStagingRefused(
+              `Task would have ${nextFiles.length} files; maximum allowed is ${MAX_TASK_FILES}`,
+              400
+            );
+          }
+          const nextTotalBytes = nextFiles.reduce((acc, f) => acc + f.bytes, 0);
+          if (nextTotalBytes > MAX_TASK_TOTAL_BYTES) {
+            throw new TaskStagingRefused(
+              `Task total size (${nextTotalBytes} bytes) exceeds maximum allowed size of ${MAX_TASK_TOTAL_BYTES} bytes`,
+              400
+            );
+          }
+
+          const putFile = deps.putVolumeFile ?? makeDefaultTaskVolumePutter(env.workspaceUrl, rec.catalog);
+          for (const ch of changedWrites) {
+            const volPath = taskStagingVolumePath(rec.catalog, rec.stagingUserHash, rec.stagingId, ch.relPath);
+            await putFile(volPath, ch.bytes, { overwrite: true });
+          }
+
+          const nextManifest: Record<string, string> = {};
+          for (const f of nextFiles) {
+            nextManifest[f.relPath] = f.sha256;
+          }
+          const nextChecksum = computeHarborTaskChecksum(nextManifest);
+
+          const updatedRes = stagedTaskStore.updateForUser(rawStagingId, userId, (current) => ({
+            ...current,
+            files: nextFiles,
+            filesManifest: nextManifest,
+            editableContents: nextEditableContents,
+            totalBytes: nextTotalBytes,
+            taskChecksum: nextChecksum,
+            hasMetricsJson: nextFilesMap.has('tests/metrics.json'),
+            usesFromSessionTemplate: nextFilesMap.has('tests/verify.sh') || nextFilesMap.has('tests/run_tests.py'),
+          }));
+          if (!updatedRes.ok) {
+            throw new TaskStagingRefused(updatedRes.error, updatedRes.status);
+          }
+
+          return {
+            staged: toStagedTaskSummary(updatedRes.record),
+            metricsDoc: artifacts.metricsDoc,
+            collectorsDoc: artifacts.collectorsDoc,
+            provenanceByMetric: artifacts.provenanceByMetric,
+            changed: true,
+            proofInvalidated: true,
+            previousChecksum,
+            newChecksum: nextChecksum,
+          };
+        }
+      );
+
+      res.status(200).json(result);
+    } catch (e) {
+      if (e instanceof ActionRefused) {
+        res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      if (e instanceof TaskStagingRefused) {
+        res.status(e.status).json({ error: e.message, nextAction: e.nextAction });
+        return;
+      }
+      if (e instanceof Refused) {
+        res.status(e.status).json({ error: e.message });
+        return;
+      }
+      const kind = classifyDatabricksError(e);
+      if (kind === 'permission_denied') {
+        res.status(403).json({
+          error: `Permission denied compiling metrics for staged task: ${errorMessage(e)}`,
+          nextAction: `Ask a workspace admin for READ_VOLUME/WRITE_VOLUME on ${env.catalog}.cap_evals.upload_inbox.`,
         });
         return;
       }

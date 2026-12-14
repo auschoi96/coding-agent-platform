@@ -3,6 +3,7 @@ import { Link } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft, Award, FlaskConical, RefreshCw } from 'lucide-react';
 import { AttemptsExplainerBlock } from '@/components/AttemptsExplainerBlock';
+import { VersionComparison } from './VersionComparison';
 import {
   PassHatKAndMovementStrip,
   StudyRunSwitcher,
@@ -188,6 +189,14 @@ export interface MeasurementDetailArmEntry {
   metrics: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
   telemetry?: ArmTelemetryRow | null;
   taskRates?: readonly RunTaskRateRow[];
+  pendingPassingTrials?: number;
+  versionTasks?: readonly (RunTaskRateRow & {
+    task_checksum: string | null;
+    suite_digest: string | null;
+    is_quarantined: boolean;
+    is_withheld: boolean;
+    is_sandbox_void: boolean;
+  })[];
   descriptiveSuppressed?: boolean;
   comparisonWithheld?: boolean;
   configVersionName?: string | null;
@@ -327,7 +336,7 @@ function verdictHeadline(rung: string): string {
     case 'improvement':
       return 'Measured better than baseline.';
     case 'safe':
-      return 'Safe to ship. Not proven better.';
+      return 'Within the agreed quality margin. Improvement remains unproven.';
     case 'no_breakage':
       return 'No breakage detected.';
     case 'inconclusive':
@@ -1244,7 +1253,7 @@ export function MeasurementDetailView({
               onClick={onProposeChange}
             >
               <Award className="size-3.5 mr-1.5" aria-hidden="true" />
-              Propose this change
+              Propose as evaluation baseline
             </Button>
           )}
         </div>
@@ -1437,6 +1446,14 @@ export function MeasurementDetailView({
               </div>
             ) : (
               <MeasurementIntervalFigure ciLow={ciLow} ciHigh={ciHigh} margin={margin} />
+            )}
+
+            {!isPilotRun && !suppressDescriptive && measurementArms && (
+              <VersionComparison
+                key={row.card_comparison ?? row.run_id}
+                arms={measurementArms}
+                configs={configByRunId}
+              />
             )}
 
             {armResults.rows.length >= 2 && suppressedEffectText !== null && (

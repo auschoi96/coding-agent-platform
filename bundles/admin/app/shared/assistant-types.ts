@@ -24,6 +24,8 @@ export const ASSISTANT_DRAFT_ACTIONS = [
   'rollback_part',
 ] as const;
 
+import type { StudyStepProposal } from './study-types';
+
 export type AssistantDraftAction = (typeof ASSISTANT_DRAFT_ACTIONS)[number];
 
 export const PRICES_UNKNOWN_NOTE = 'Unpriced models remain unknown (never $0).';
@@ -155,6 +157,7 @@ export interface AssistantMessage {
   createdAt: string;
   toolEvents?: AssistantToolEvent[];
   pendingDrafts?: PendingDraftProposal[];
+  studyProposals?: StudyStepProposal[];
 }
 
 export interface AssistantSessionSummary {
@@ -176,6 +179,7 @@ export type AssistantSseEvent =
   | { type: 'tool'; event: AssistantToolEvent }
   | { type: 'subagent'; subagentType: string; status: 'started' | 'completed' | 'denied'; description?: string }
   | { type: 'draft_proposal'; proposal: PendingDraftProposal }
+  | { type: 'study_step_proposal'; proposal: StudyStepProposal }
   | { type: 'usage'; usage: AssistantUsageTotals }
   | { type: 'done'; sessionId: string; message: AssistantMessage; usage: AssistantUsageTotals }
   | { type: 'error'; error: string; status?: number; nextAction?: string };

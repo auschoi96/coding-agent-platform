@@ -15,6 +15,15 @@ from typing import Any
 
 STUDY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 DIGEST_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+STUDY_RUN_KINDS: frozenset[str] = frozenset({"calibration", "measurement"})
+STUDY_LABEL_KEYS: tuple[str, ...] = (
+    "study_id",
+    "study_revision",
+    "value_card_digest",
+    "study_lock_digest",
+    "study_suite_digest",
+    "study_run_kind",
+)
 
 # Exact 16-column Phase 0 schema from infra/terraform/workspace/eval_results.tf (bf941fa8).
 STUDY_CALIBRATION_COLUMNS: tuple[str, ...] = (
@@ -95,6 +104,40 @@ def load_latest_study_spec(spark, F, specs_table: str, study_id: str) -> dict[st
     if not rows:
         return None
     latest = max(rows, key=lambda r: int(_field(r, "revision_num") or 0))
+    claims_matrix_raw = _field(latest, "claims_matrix_json")
+    suite_name: str | None = None
+    if isinstance(claims_matrix_raw, str) and claims_matrix_raw.strip():
+        try:
+            cm = json.loads(claims_matrix_raw)
+            if isinstance(cm, dict) and isinstance(cm.get("suite_name"), str) and cm["suite_name"].strip():
+                suite_name = cm["suite_name"].strip()
+        except ValueError:
+            suite_name = None
+
+    arms_plan_raw = _field(latest, "arms_plan_json")
+    arms_plan: dict[str, Any] | None = None
+    if isinstance(arms_plan_raw, str) and arms_plan_raw.strip():
+        try:
+            ap = json.loads(arms_plan_raw)
+            if isinstance(ap, dict):
+                raw_arms = ap.get("arms") if isinstance(ap.get("arms"), list) else []
+                cand_names = [
+                    str(item.get("name")).strip()
+                    for item in raw_arms
+                    if isinstance(item, dict)
+                    and isinstance(item.get("name"), str)
+                    and item["name"].strip()
+                    and item["name"].strip() != "current"
+                ]
+                arms_plan = {
+                    "job_key": str(ap.get("job_key") or "").strip() or None,
+                    "attempts": int(ap["attempts"]) if isinstance(ap.get("attempts"), int) and not isinstance(ap.get("attempts"), bool) else None,
+                    "current_model": str(ap.get("current_model") or "").strip() or None,
+                    "candidate_arm_names": sorted(cand_names),
+                }
+        except ValueError:
+            arms_plan = None
+
     return {
         "study_id": str(_field(latest, "study_id") or study_id),
         "revision_num": int(_field(latest, "revision_num") or 0),
@@ -105,7 +148,33 @@ def load_latest_study_spec(spark, F, specs_table: str, study_id: str) -> dict[st
         "study_lock_digest": (str(_field(latest, "study_lock_digest")).strip() or None)
         if _field(latest, "study_lock_digest") is not None
         else None,
+        "suite_name": suite_name,
+        "arms_plan": arms_plan,
     }
+
+
+def check_cross_arm_study_labels(
+    arms: list[dict[str, Any]],
+    expected_labels: dict[str, str],
+) -> list[str]:
+    """Ensure every arm (`current` + every sibling candidate arm) carries identical study provenance labels."""
+    if not expected_labels.get("study_id"):
+        return []
+    disagreements: list[str] = []
+    for arm in arms:
+        run_id = str(arm.get("run_id") or "arm")
+        arm_labels = arm.get("study_labels")
+        if not isinstance(arm_labels, dict):
+            disagreements.append(f"{run_id}: missing study_labels")
+            continue
+        for key in STUDY_LABEL_KEYS:
+            want = str(expected_labels.get(key) or "").strip()
+            got = str(arm_labels.get(key) or "").strip()
+            if want and got != want:
+                disagreements.append(f"{run_id}.{key}({got or 'missing'}!={_short(want)})")
+            elif not want and got:
+                disagreements.append(f"{run_id}.{key}(unexpected={_short(got)})")
+    return disagreements
 
 
 def verify_study_digests(
@@ -114,32 +183,57 @@ def verify_study_digests(
     observed_value_card_digest: str | None,
     observed_study_lock_digest: str | None,
     latest_spec: dict[str, Any] | None,
+    observed_revision: int | str | None = None,
+    observed_suite_digest: str | None = None,
+    actual_suite_digest: str | None = None,
+    observed_run_kind: str | None = None,
+    observed_attempts: int | str | None = None,
+    observed_candidate_arms: list[str] | tuple[str, ...] | None = None,
+    cross_arm_disagreements: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Compare observed launch digests against the latest sealed revision in `cap_evals.study_specs_v1`.
+    """Compare observed launch provenance against the latest sealed revision in `cap_evals.study_specs_v1`.
 
-    Returns a structured dict with `status` in `{"match", "mismatch", "unverified"}` and an explicit `warning` string
-    whenever the study is missing, unsealed (`draft`), missing a digest, or mismatched.
+    Fails closed (`status` in `{"mismatch", "unverified"}`, `study_evidence_status="ineligible"`, and explicit
+    `study_evidence_reason` / `warning`) on any missing/mismatched `value_card_digest`, `study_lock_digest`,
+    `study_revision`, `study_suite_digest` vs actual `suite_digest`, invalid `study_run_kind`, non-calibration arms
+    on a calibration run, changed locked `arms_plan` (`attempts` / candidate arms), or cross-arm label disagreements.
     """
-    obs_card = (observed_value_card_digest or "").strip() or None
-    obs_lock = (observed_study_lock_digest or "").strip() or None
+    obs_card = (observed_value_card_digest or "").strip().lower() or None
+    obs_lock = (observed_study_lock_digest or "").strip().lower() or None
+    obs_suite = (observed_suite_digest or "").strip().lower() or None
+    act_suite = (actual_suite_digest or "").strip().lower() or None
+    obs_kind = (observed_run_kind or "").strip().lower() or None
+    obs_rev_str = str(observed_revision).strip() if observed_revision is not None else ""
+    obs_rev: int | None = int(obs_rev_str) if obs_rev_str.isdigit() and int(obs_rev_str) > 0 else None
+    obs_rev_invalid = bool(obs_rev_str) and obs_rev is None
 
     base: dict[str, Any] = {
         "study_id": study_id,
         "revision_num": latest_spec.get("revision_num") if latest_spec else None,
+        "observed_revision": obs_rev,
         "study_status": latest_spec.get("status") if latest_spec else None,
         "expected_value_card_digest": latest_spec.get("value_card_digest") if latest_spec else None,
         "expected_study_lock_digest": latest_spec.get("study_lock_digest") if latest_spec else None,
         "observed_value_card_digest": obs_card,
         "observed_study_lock_digest": obs_lock,
+        "observed_suite_digest": obs_suite,
+        "actual_suite_digest": act_suite,
+        "observed_run_kind": obs_kind,
     }
 
     if latest_spec is None:
+        warn = f"study_digest_unverified: study_id={study_id!r} not found in study_specs_v1"
         return {
             **base,
             "status": "unverified",
+            "study_evidence_status": "ineligible",
+            "study_evidence_reason": warn,
             "value_card_match": False,
             "study_lock_match": False,
-            "warning": f"study_digest_unverified: study_id={study_id!r} not found in study_specs_v1",
+            "revision_match": False,
+            "suite_digest_match": False,
+            "plan_match": False,
+            "warning": warn,
         }
 
     exp_card = base["expected_value_card_digest"]
@@ -147,53 +241,136 @@ def verify_study_digests(
     rev = base["revision_num"]
     st = base["study_status"]
 
-    if st == "draft" or not exp_card or not exp_lock:
+    if st in ("draft", "card_locked") or not exp_card or not exp_lock:
+        warn = (
+            f"study_digest_unverified: study_id={study_id!r} rev {rev} (status={st!r}) "
+            "is not sealed with both value_card_digest and study_lock_digest"
+        )
         return {
             **base,
             "status": "unverified",
+            "study_evidence_status": "ineligible",
+            "study_evidence_reason": warn,
             "value_card_match": bool(exp_card and obs_card and exp_card == obs_card),
             "study_lock_match": bool(exp_lock and obs_lock and exp_lock == obs_lock),
-            "warning": (
-                f"study_digest_unverified: study_id={study_id!r} rev {rev} (status={st!r}) "
-                "is not sealed with both value_card_digest and study_lock_digest"
-            ),
+            "revision_match": bool(obs_rev is not None and rev == obs_rev),
+            "suite_digest_match": bool(obs_suite and act_suite and obs_suite == act_suite),
+            "plan_match": False,
+            "warning": warn,
         }
 
     if not obs_card or not obs_lock:
         missing = [k for k, v in (("value_card_digest", obs_card), ("study_lock_digest", obs_lock)) if not v]
+        warn = (
+            f"study_digest_mismatch: run is missing {', '.join(missing)} "
+            f"required by sealed study_id={study_id!r} rev {rev}"
+        )
         return {
             **base,
             "status": "mismatch",
+            "study_evidence_status": "ineligible",
+            "study_evidence_reason": warn,
             "value_card_match": bool(obs_card and exp_card == obs_card),
             "study_lock_match": bool(obs_lock and exp_lock == obs_lock),
-            "warning": (
-                f"study_digest_mismatch: run is missing {', '.join(missing)} "
-                f"required by sealed study_id={study_id!r} rev {rev}"
-            ),
+            "revision_match": bool(obs_rev is None or rev == obs_rev),
+            "suite_digest_match": bool(not obs_suite or (act_suite and obs_suite == act_suite)),
+            "plan_match": False,
+            "warning": warn,
         }
 
     card_ok = obs_card == exp_card
     lock_ok = obs_lock == exp_lock
-    if card_ok and lock_ok:
-        return {
-            **base,
-            "status": "match",
-            "value_card_match": True,
-            "study_lock_match": True,
-            "warning": None,
-        }
-
     diffs: list[str] = []
     if not card_ok:
         diffs.append(f"value_card_digest(sealed={_short(exp_card)}!=run={_short(obs_card)})")
     if not lock_ok:
         diffs.append(f"study_lock_digest(sealed={_short(exp_lock)}!=run={_short(obs_lock)})")
+
+    rev_ok = True
+    if obs_rev_invalid:
+        rev_ok = False
+        diffs.append(f"study_revision(invalid={obs_rev_str!r})")
+    elif obs_rev is not None and rev != obs_rev:
+        rev_ok = False
+        diffs.append(f"study_revision(sealed={rev}!=run={obs_rev})")
+
+    suite_ok = True
+    if obs_suite is not None:
+        if not DIGEST_HEX_RE.fullmatch(obs_suite):
+            suite_ok = False
+            diffs.append(f"study_suite_digest(invalid={_short(obs_suite)})")
+        elif not act_suite or obs_suite != act_suite:
+            suite_ok = False
+            diffs.append(f"suite_digest(bound={_short(obs_suite)}!=actual={_short(act_suite)})")
+    elif obs_kind == "measurement":
+        suite_ok = False
+        diffs.append("missing study_suite_digest for measurement run")
+
+    plan_ok = True
+    if obs_kind is not None and obs_kind not in STUDY_RUN_KINDS:
+        plan_ok = False
+        diffs.append(f"invalid study_run_kind={obs_kind!r}")
+
+    if obs_kind == "calibration" and observed_candidate_arms is not None:
+        allowed_cal = {CAL_ARM_AA, CAL_ARM_KNOWN_BAD, CAL_ARM_KNOWN_GOOD}
+        bad_cal = sorted(n for n in observed_candidate_arms if n not in allowed_cal)
+        if bad_cal:
+            plan_ok = False
+            diffs.append(f"non-calibration arm(s) in calibration run: {','.join(bad_cal)}")
+
+    arms_plan = latest_spec.get("arms_plan") if isinstance(latest_spec.get("arms_plan"), dict) else None
+    if obs_kind == "measurement" and arms_plan is not None:
+        locked_attempts = arms_plan.get("attempts")
+        att_str = str(observed_attempts).strip() if observed_attempts is not None else ""
+        if locked_attempts is not None and att_str:
+            if not att_str.isdigit() or int(att_str) != int(locked_attempts):
+                plan_ok = False
+                diffs.append(f"attempts(locked={locked_attempts}!=run={att_str})")
+        locked_arms = arms_plan.get("candidate_arm_names")
+        if locked_arms is None and isinstance(arms_plan.get("arms"), list):
+            locked_arms = sorted(
+                str(item.get("name")).strip()
+                for item in arms_plan["arms"]
+                if isinstance(item, dict)
+                and str(item.get("name") or "").strip()
+                and str(item.get("name") or "").strip() != "current"
+            )
+        if locked_arms is not None and observed_candidate_arms is not None:
+            got_arms = sorted(str(n).strip() for n in observed_candidate_arms if str(n).strip() and str(n).strip() != "current")
+            if got_arms != sorted(locked_arms):
+                plan_ok = False
+                diffs.append(f"arms(locked={locked_arms}!=run={got_arms})")
+
+    if cross_arm_disagreements:
+        plan_ok = False
+        diffs.append(f"cross_arm_provenance({'; '.join(cross_arm_disagreements)})")
+
+    if card_ok and lock_ok and rev_ok and suite_ok and plan_ok and not diffs:
+        return {
+            **base,
+            "status": "match",
+            "study_evidence_status": "eligible",
+            "study_evidence_reason": None,
+            "value_card_match": True,
+            "study_lock_match": True,
+            "revision_match": True,
+            "suite_digest_match": True,
+            "plan_match": True,
+            "warning": None,
+        }
+
+    warn = f"study_digest_mismatch: {', '.join(diffs)} against study_id={study_id!r} rev {rev}"
     return {
         **base,
         "status": "mismatch",
+        "study_evidence_status": "ineligible",
+        "study_evidence_reason": warn,
         "value_card_match": card_ok,
         "study_lock_match": lock_ok,
-        "warning": f"study_digest_mismatch: {', '.join(diffs)} against study_id={study_id!r} rev {rev}",
+        "revision_match": rev_ok,
+        "suite_digest_match": suite_ok,
+        "plan_match": plan_ok,
+        "warning": warn,
     }
 
 

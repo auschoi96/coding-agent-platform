@@ -8,7 +8,13 @@ import { CAP_OPEN_ASSISTANT_EVENT } from '@/components/GettingStartedCard';
 import { clearSwrCache } from '@/lib/swr-query';
 import { installTestDom, mountReact } from '@/lib/test-dom';
 import type { PendingDraftProposal } from '../../shared/assistant-types';
-import type { StudyCalibrationReceipt, StudySpecRevision, StudyValueCard } from '../../shared/study-types';
+import type {
+  StudyCalibrationReceipt,
+  StudyReadoutResponse,
+  StudySpecRevision,
+  StudyStepProposal,
+  StudyValueCard,
+} from '../../shared/study-types';
 
 // ---------------------------------------------------------------------------
 // Router & minimal UI-primitive shims for Vitest's node environment.
@@ -92,6 +98,7 @@ vi.mock('@databricks/appkit-ui/react', async () => {
       type: (type as string | undefined) ?? 'button',
       disabled: Boolean(disabled),
       onClick: onClick as ((e: unknown) => void) | undefined,
+      ...(typeof rest.variant === 'string' ? { 'data-variant': rest.variant } : {}),
     };
     for (const [k, v] of Object.entries(rest)) {
       if (k === 'className' || k === 'id' || k === 'title' || k.startsWith('data-') || k.startsWith('aria-')) {
@@ -440,7 +447,7 @@ function makeStudy(overrides: Partial<StudySpecRevision> = {}): StudySpecRevisio
       },
     ],
     claims_matrix: {
-      suite_name: 'sql-migration-suite',
+      suite_name: 'envs/prod/suites/sql-migration.yaml',
       rows: [
         {
           claim_id: 'C1',
@@ -523,11 +530,13 @@ interface RecordedFetchCall {
 interface MockServerOptions {
   studies?: StudySpecRevision[];
   calibrationsByStudy?: Record<string, StudyCalibrationReceipt[]>;
+  readoutByStudy?: Record<string, StudyReadoutResponse | { status: number; error: string; nextAction?: string }>;
   canEdit?: boolean;
   assistantSessions?: Array<{
     sessionId: string;
     title: string;
     pendingDrafts?: PendingDraftProposal[];
+    studyProposals?: StudyStepProposal[];
   }>;
   confirmDraftResponse?: Record<string, unknown>;
 }
@@ -623,6 +632,7 @@ function installFetchMock(opts: MockServerOptions = {}) {
             text: 'Ready to stage BYO config files to study_config.',
             createdAt: '2026-12-12T00:00:05Z',
             pendingDrafts: found.pendingDrafts ?? [],
+            studyProposals: found.studyProposals ?? [],
           },
         ],
       });
@@ -675,6 +685,24 @@ function installFetchMock(opts: MockServerOptions = {}) {
       return jsonResponse({ study: created }, 201);
     }
 
+    const studyReadoutMatch = url.match(/^\/api\/cc\/studies\/([^/?#]+)\/readout$/);
+    if (studyReadoutMatch && method === 'GET') {
+      const id = decodeURIComponent(studyReadoutMatch[1]);
+      const study = store.get(id);
+      if (!study) return jsonResponse({ error: 'Not found' }, 404);
+      const configured = opts.readoutByStudy?.[id];
+      if (configured && 'status' in configured) {
+        return jsonResponse({ error: configured.error, nextAction: configured.nextAction }, configured.status);
+      }
+      return jsonResponse(
+        configured ?? {
+          state: 'unavailable',
+          studyId: id,
+          reason: 'Study results are not connected yet.',
+        }
+      );
+    }
+
     const studyGetMatch = url.match(/^\/api\/cc\/studies\/([^/?#]+)$/);
     if (studyGetMatch && method === 'GET') {
       const id = decodeURIComponent(studyGetMatch[1]);
@@ -689,10 +717,34 @@ function installFetchMock(opts: MockServerOptions = {}) {
 
     const revMatch = url.match(/^\/api\/cc\/studies\/([^/?#]+)\/revisions$/);
     if (revMatch && method === 'POST') {
+      if (!canEdit) {
+        return jsonResponse(
+          { error: 'Only workspace approvers can save study revisions.', nextAction: 'Ask a workspace approver.' },
+          403
+        );
+      }
       const id = decodeURIComponent(revMatch[1]);
       const prev = store.get(id);
       if (!prev) return jsonResponse({ error: 'Not found' }, 404);
-      const patch = body as Partial<StudySpecRevision>;
+      const { expected_revision, ...patch } = body as Partial<StudySpecRevision> & { expected_revision?: unknown };
+      if (typeof expected_revision !== 'number' || !Number.isInteger(expected_revision) || expected_revision < 1) {
+        return jsonResponse(
+          {
+            error: 'expected_revision is required as a positive integer.',
+            nextAction: 'Reload the latest revision and retry.',
+          },
+          400
+        );
+      }
+      if (expected_revision !== prev.revision_num) {
+        return jsonResponse(
+          {
+            error: `Revision conflict: study "${id}" is at revision ${prev.revision_num}, not ${expected_revision}.`,
+            nextAction: 'Reload the latest revision and request a fresh diff before saving.',
+          },
+          409
+        );
+      }
       const updated: StudySpecRevision = {
         ...prev,
         ...patch,
@@ -740,6 +792,85 @@ function installFetchMock(opts: MockServerOptions = {}) {
       };
       store.set(id, updated);
       return jsonResponse({ study: updated }, 201);
+    }
+
+    if (url === '/api/cc/actions/prepare' && method === 'POST') {
+      const payload = body as {
+        action_name: 'launch_known_answer' | 'launch_eval_run';
+        params: {
+          job_key?: string;
+          suite?: string;
+          arms?: unknown[];
+          attempts?: number;
+          n_concurrent?: number;
+          reason?: string;
+          calibration_mode?: boolean;
+          study_id?: string;
+          study_revision?: number;
+          value_card_digest?: string;
+          study_lock_digest?: string;
+          study_suite_digest?: string;
+          study_run_kind?: 'calibration' | 'measurement';
+        };
+      };
+      const isKa = payload.action_name === 'launch_known_answer';
+      const isMeasurement = payload.params.study_run_kind === 'measurement';
+      const suite = payload.params.suite ?? '';
+      return jsonResponse({
+        confirm_token: isKa ? 'tok-ka-prod-1' : isMeasurement ? 'tok-meas-prod-1' : 'tok-cal-prod-1',
+        confirm_token_id: isKa ? 'tid-ka-1' : isMeasurement ? 'tid-meas-1' : 'tid-cal-1',
+        expires_at: '2026-12-12T01:00:00Z',
+        card: {
+          action_name: payload.action_name,
+          job_key: isKa ? 'cap_known_answer' : (payload.params.job_key ?? 'cap_harbor_regression'),
+          target_resource: isKa ? 'cap_known_answer:42' : 'cap_harbor_regression:77',
+          suite,
+          arms: Array.isArray(payload.params.arms) ? payload.params.arms : [],
+          attempts: Number(payload.params.attempts ?? 1),
+          n_concurrent: Number(payload.params.n_concurrent ?? 1),
+          estimated_cost_usd: isKa ? 0 : 1.25,
+          cost_basis_note: isKa ? 'Deterministic reference/nop check ($0.00).' : 'Estimated from prices.yaml.',
+          spend_counting_note: 'Counts against 24h cap.',
+          requires_unknown_cost_ack: false,
+          unknown_cost_warning: null,
+          reason: typeof payload.params.reason === 'string' ? payload.params.reason : null,
+          target_part: null,
+          params_sha256: ZERO_DIGEST_D,
+          params_summary: `suite=${suite}`,
+          clicked_by: 'admin@example.com',
+          audit_notice: 'Recorded to cap_obs.app_actions_v1.',
+          daily_spent_usd: 0,
+          daily_cap_usd: 50,
+          max_launch_usd: 25,
+          has_invisible_unicode: false,
+          expires_at: '2026-12-12T01:00:00Z',
+          calibration_mode: payload.params.calibration_mode === true,
+          study_binding: payload.params.study_id
+            ? {
+                study_id: payload.params.study_id,
+                study_revision: Number(payload.params.study_revision ?? 1),
+                value_card_digest: payload.params.value_card_digest ?? ZERO_DIGEST_B,
+                study_lock_digest: payload.params.study_lock_digest ?? ZERO_DIGEST_C,
+                ...(payload.params.study_suite_digest ? { study_suite_digest: payload.params.study_suite_digest } : {}),
+                study_run_kind: payload.params.study_run_kind ?? 'calibration',
+              }
+            : undefined,
+        },
+      });
+    }
+
+    if (url === '/api/cc/actions/confirm' && method === 'POST') {
+      const payload = body as { confirm_token: string };
+      const isKa = payload.confirm_token === 'tok-ka-prod-1';
+      return jsonResponse({
+        action_id: isKa ? 'act-ka-prod-1' : 'act-cal-prod-1',
+        action_name: isKa ? 'launch_known_answer' : 'launch_eval_run',
+        job_key: isKa ? 'cap_known_answer' : 'cap_harbor_regression',
+        job_id: isKa ? 42 : 77,
+        run_id: isKa ? 'job-ka-9001' : 'job-cal-9002',
+        result_ref: null,
+        estimated_cost_usd: isKa ? 0 : 1.25,
+      });
     }
 
     const stageMatch = url.match(/^\/api\/cc\/studies\/([^/?#]+)\/byo-config-stage$/);
@@ -980,6 +1111,9 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
       if (id.startsWith('row-goal-')) await setInputValue(input, 'Migrate legacy query to Unity Catalog SQL');
       if (id.startsWith('row-rule-')) await setInputValue(input, 'All verifier pytest assertions pass');
     }
+    // Bare suite name must keep Step 5 Save disabled; canonical suite path unlocks it.
+    expect(isButtonDisabled(findByTestId(app.container, 'save-matrix-btn')!)).toBe(true);
+    if (suiteNameInput) await setInputValue(suiteNameInput, 'envs/prod/suites/sql-migration.yaml');
     const saveMatrixBtnReady = findByTestId(app.container, 'save-matrix-btn');
     expect(saveMatrixBtnReady).toBeTruthy();
     expect(isButtonDisabled(saveMatrixBtnReady!)).toBe(false);
@@ -1112,6 +1246,9 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     expect(mock.calls.some((c) => c.method === 'POST' && c.url === '/api/cc/studies/new-step2-study/revisions')).toBe(
       true
     );
+    expect(mock.calls.find((c) => c.url === '/api/cc/studies/new-step2-study/revisions')?.body).toMatchObject({
+      expected_revision: 1,
+    });
     app.unmount();
   });
 
@@ -1169,7 +1306,14 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     expect(findByTestId(app.container, 'study-step-rail')).toBeTruthy();
 
     const step9Btn = findByTestId(app.container, 'studio-step-btn-9');
+    const step8Btn = findByTestId(app.container, 'studio-step-btn-8');
     expect(step9Btn).toBeTruthy();
+    expect(step8Btn).toBeTruthy();
+    expect(step9Btn!.getAttribute?.('data-variant')).toBe('default');
+    expect(step8Btn!.getAttribute?.('data-variant')).toBe('outline');
+    expect(findByTestId(app.container, 'step9-launch-panel')).toBeTruthy();
+    expect(findByTestId(app.container, 'trust-check-panel')).toBeUndefined();
+    expect(findByTestId(app.container, 'trust-check-controller')).toBeUndefined();
     app.unmount();
   });
 
@@ -1227,6 +1371,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
     const revCall = mock.calls.find((c) => c.method === 'POST' && c.url === '/api/cc/studies/byo-study-1/revisions');
     expect(revCall).toBeTruthy();
+    expect(revCall!.body).toMatchObject({ expected_revision: 1 });
     expect(JSON.stringify(revCall!.body)).not.toContain('/Volumes/catalog/');
     expect(serializeTreeValues(app.container)).not.toContain('/Volumes/catalog/');
     app.unmount();
@@ -1430,41 +1575,102 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     expect(toolsSrc).toContain('createStudyAssistantTools');
   });
 
-  it.fails(
-    'Part 4 [Audit Row 9b]: client production code invokes broker launch_known_answer and calibration_mode actions',
-    () => {
-      const clientDir = path.resolve(import.meta.dirname, '.');
-      const walk = (dir: string, out: string[] = []): string[] => {
-        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-          const full = path.join(dir, entry.name);
-          if (entry.isDirectory()) walk(full, out);
-          else if (/\.(ts|tsx)$/.test(entry.name) && !/\.test\./.test(entry.name)) out.push(full);
-        }
-        return out;
-      };
-      const corpus = walk(clientDir)
-        .map((f) => fs.readFileSync(f, 'utf8'))
-        .join('\n');
+  it('Part 4 [Audit Row 9b]: client production code invokes broker launch_known_answer and calibration_mode actions', () => {
+    const clientDir = path.resolve(import.meta.dirname, '.');
+    const walk = (dir: string, out: string[] = []): string[] => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full, out);
+        else if (/\.(ts|tsx)$/.test(entry.name) && !/\.test\./.test(entry.name)) out.push(full);
+      }
+      return out;
+    };
+    const corpus = walk(clientDir)
+      .map((f) => fs.readFileSync(f, 'utf8'))
+      .join('\n');
 
-      expect(corpus).toContain('launch_known_answer');
-      expect(corpus).toContain('calibration_mode');
-    }
-  );
+    expect(corpus).toContain('launch_known_answer');
+    expect(corpus).toContain('calibration_mode');
+  });
 
-  it.fails(
-    'Part 4 [Audit Row 9c]: broker.ts, bundles/evals/resources/jobs.yml, and evals/harbor/harbor_job.py propagate study_id / study_lock_digest so gate.py can write study_calibration_v1',
-    () => {
-      const repoRoot = path.resolve(import.meta.dirname, '../../../../..');
-      const brokerSrc = fs.readFileSync(path.join(repoRoot, 'bundles/admin/app/server/actions/broker.ts'), 'utf8');
-      const jobsYml = fs.readFileSync(path.join(repoRoot, 'bundles/evals/resources/jobs.yml'), 'utf8');
-      const harborJobPy = fs.readFileSync(path.join(repoRoot, 'evals/harbor/harbor_job.py'), 'utf8');
+  it('Part 4 [Audit Row 9b live mount]: Step 8 Trust Check prepares and confirms study-bound launch_known_answer and calibration_mode actions through real <App />', async () => {
+    const sealedStudy = makeStudy({
+      status: 'study_locked',
+      current_step: 8,
+      value_card_digest: ZERO_DIGEST_B,
+      card_locked_by: 'admin@example.com',
+      card_locked_at: '2026-12-12T00:05:00Z',
+      study_lock_digest: ZERO_DIGEST_C,
+      study_locked_by: 'admin@example.com',
+      study_locked_at: '2026-12-12T00:10:00Z',
+    });
+    const mock = installFetchMock({
+      studies: [sealedStudy],
+      calibrationsByStudy: { [sealedStudy.study_id]: [] },
+    });
 
-      expect(brokerSrc).toContain('study_id');
-      expect(jobsYml).toContain('study_id');
-      expect(harborJobPy).toContain('study_id');
-      expect(harborJobPy).toContain('study_lock_digest');
-    }
-  );
+    const app = await mountRealApp(dom);
+    expect(findByTestId(app.container, 'study-step-8')).toBeTruthy();
+
+    // Layer A: launch_known_answer (two-step prepare -> confirm)
+    const kaBtn = findByTestId(app.container, 'launch-known-answer-btn');
+    expect(isButtonDisabled(kaBtn!)).toBe(false);
+    await clickNode(kaBtn);
+    await flushMicrotasks(6);
+    expect(findByTestId(app.container, 'trust-check-confirm-card')).toBeTruthy();
+    await clickNode(findByTestId(app.container, 'trust-check-confirm-btn'));
+    await flushMicrotasks(6);
+    expect(findByTestId(app.container, 'trust-check-confirmed')?.textContent).toContain('job-ka-9001');
+
+    // Layer B: calibration_mode: true (two-step prepare -> confirm)
+    await clickNode(findByTestId(app.container, 'launch-calibration-btn'));
+    await flushMicrotasks(6);
+    expect(findByTestId(app.container, 'trust-check-confirm-card')).toBeTruthy();
+    await clickNode(findByTestId(app.container, 'trust-check-confirm-btn'));
+    await flushMicrotasks(6);
+    expect(findByTestId(app.container, 'trust-check-confirmed')?.textContent).toContain('job-cal-9002');
+
+    // Step 9 proceed button stays disabled until Step 9 launch is wired
+    expect(isButtonDisabled(findByTestId(app.container, 'proceed-step9-btn')!)).toBe(true);
+
+    const prepareCalls = mock.calls.filter((c) => c.url === '/api/cc/actions/prepare');
+    const confirmCalls = mock.calls.filter((c) => c.url === '/api/cc/actions/confirm');
+    expect(prepareCalls).toHaveLength(2);
+    expect(confirmCalls).toHaveLength(2);
+    expect((prepareCalls[0].body as { action_name: string; params: Record<string, unknown> }).action_name).toBe(
+      'launch_known_answer'
+    );
+    expect((prepareCalls[0].body as { params: Record<string, unknown> }).params.study_id).toBe(sealedStudy.study_id);
+    expect((prepareCalls[0].body as { params: Record<string, unknown> }).params.study_lock_digest).toBe(ZERO_DIGEST_C);
+    expect((prepareCalls[1].body as { params: Record<string, unknown> }).params.calibration_mode).toBe(true);
+    expect((prepareCalls[1].body as { params: Record<string, unknown> }).params.study_run_kind).toBe('calibration');
+    app.unmount();
+  });
+
+  it('Part 4 [Audit Row 9a/9b guard]: unsealed draft study keeps H4 disabled "Not connected in this release" state on Step 8', async () => {
+    const draftStudy = makeStudy({ status: 'draft', current_step: 8 });
+    installFetchMock({ studies: [draftStudy] });
+
+    const app = await mountRealApp(dom);
+    expect(findByTestId(app.container, 'study-step-8')).toBeTruthy();
+    expect(isButtonDisabled(findByTestId(app.container, 'launch-known-answer-btn')!)).toBe(true);
+    expect(isButtonDisabled(findByTestId(app.container, 'launch-calibration-btn')!)).toBe(true);
+    expect(isButtonDisabled(findByTestId(app.container, 'proceed-step9-btn')!)).toBe(true);
+    expect(serializeTreeValues(app.container)).toContain('Not connected in this release');
+    app.unmount();
+  });
+
+  it('Part 4 [Audit Row 9c]: broker.ts, bundles/evals/resources/jobs.yml, and evals/harbor/harbor_job.py propagate study_id / study_lock_digest so gate.py can write study_calibration_v1', () => {
+    const repoRoot = path.resolve(import.meta.dirname, '../../../../..');
+    const brokerSrc = fs.readFileSync(path.join(repoRoot, 'bundles/admin/app/server/actions/broker.ts'), 'utf8');
+    const jobsYml = fs.readFileSync(path.join(repoRoot, 'bundles/evals/resources/jobs.yml'), 'utf8');
+    const harborJobPy = fs.readFileSync(path.join(repoRoot, 'evals/harbor/harbor_job.py'), 'utf8');
+
+    expect(brokerSrc).toContain('study_id');
+    expect(jobsYml).toContain('study_id');
+    expect(harborJobPy).toContain('study_id');
+    expect(harborJobPy).toContain('study_lock_digest');
+  });
 
   it('Part 4 [Audit Row 13]: Assistant propose_study_step either renders a UI diff card in AssistantDrawer or stops claiming to emit one', () => {
     const appRoot = path.resolve(import.meta.dirname, '../..');
@@ -1498,4 +1704,816 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
       expect(jobsYml).toContain('pr_import');
     }
   );
+
+  // =========================================================================
+  // PART 5: Step 8 -> Step 9 Study-Bound Measurement Launch (Real <App /> Mount)
+  // =========================================================================
+
+  it('Part 5 [Step 9 Launch UI]: calibrated Step 8 Proceed-to-Step-9 unlocks study-bound Step 9 prepare -> confirm launch; uncalibrated study stays disabled with zero broker calls', async () => {
+    const calibratedStudy = makeStudy({
+      study_id: 'step9-prod-study',
+      revision_num: 5,
+      status: 'calibrated',
+      current_step: 8,
+      value_card_digest: ZERO_DIGEST_B,
+      card_locked_by: 'admin@example.com',
+      card_locked_at: '2026-12-12T00:05:00Z',
+      study_lock_digest: ZERO_DIGEST_C,
+      study_locked_by: 'admin@example.com',
+      study_locked_at: '2026-12-12T00:10:00Z',
+      claims_matrix: { suite_name: 'envs/prod/suites/sql-migration.yaml', rows: [] },
+    });
+    const receipt = makeCalibratedReceipt(calibratedStudy);
+
+    const mock = installFetchMock({
+      studies: [calibratedStudy],
+      calibrationsByStudy: { 'step9-prod-study': [receipt] },
+    });
+
+    const app = await mountRealApp(dom);
+    expect(findByTestId(app.container, 'trust-check-controller')).toBeTruthy();
+
+    // Step 8 Proceed to Step 9 is now wired and enabled when calibrated
+    const proceedBtn = findByTestId(app.container, 'proceed-step9-btn');
+    expect(proceedBtn).toBeTruthy();
+    expect(isButtonDisabled(proceedBtn!)).toBe(false);
+    await clickNode(proceedBtn);
+    await flushMicrotasks(8);
+
+    // Step 9 panel renders with prepare button enabled
+    expect(findByTestId(app.container, 'step9-launch-panel')).toBeTruthy();
+    expect(findByTestId(app.container, 'trust-check-controller')).toBeUndefined();
+    const prepareBtn = findByTestId(app.container, 'prepare-step9-launch-btn');
+    expect(prepareBtn).toBeTruthy();
+    expect(isButtonDisabled(prepareBtn!)).toBe(false);
+
+    // Step 1: Prepare (never auto-confirms)
+    await clickNode(prepareBtn);
+    await flushMicrotasks(8);
+    expect(findByTestId(app.container, 'step9-confirm-card')).toBeTruthy();
+    const prepareCalls = mock.calls.filter((c) => c.method === 'POST' && c.url === '/api/cc/actions/prepare');
+    expect(prepareCalls).toHaveLength(1);
+    expect(prepareCalls[0].body).toMatchObject({
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: 'envs/prod/suites/sql-migration.yaml',
+        study_id: 'step9-prod-study',
+        study_revision: 5,
+        value_card_digest: ZERO_DIGEST_B,
+        study_lock_digest: ZERO_DIGEST_C,
+        study_suite_digest: ZERO_DIGEST_D,
+        study_run_kind: 'measurement',
+      },
+    });
+    expect(mock.calls.filter((c) => c.method === 'POST' && c.url === '/api/cc/actions/confirm')).toHaveLength(0);
+
+    // Step 2: Explicit Confirm
+    await clickNode(findByTestId(app.container, 'step9-confirm-btn'));
+    await flushMicrotasks(8);
+    expect(mock.calls.filter((c) => c.method === 'POST' && c.url === '/api/cc/actions/confirm')).toHaveLength(1);
+    expect(findByTestId(app.container, 'step9-confirmed')).toBeTruthy();
+    app.unmount();
+
+    // Uncalibrated study at Step 9 keeps prepare-step9-launch-btn disabled with zero broker calls
+    const uncalibrated = makeStudy({
+      study_id: 'step9-uncal-study',
+      status: 'study_locked',
+      current_step: 9,
+      value_card_digest: ZERO_DIGEST_B,
+      study_lock_digest: ZERO_DIGEST_C,
+    });
+    const mockUncal = installFetchMock({ studies: [uncalibrated], calibrationsByStudy: { 'step9-uncal-study': [] } });
+    const appUncal = await mountRealApp(dom);
+    expect(findByTestId(appUncal.container, 'step9-launch-panel')).toBeTruthy();
+    expect(findByTestId(appUncal.container, 'step9-launch-blocked')).toBeTruthy();
+    expect(isButtonDisabled(findByTestId(appUncal.container, 'prepare-step9-launch-btn')!)).toBe(true);
+    expect(mockUncal.calls.filter((c) => c.url.startsWith('/api/cc/actions/'))).toHaveLength(0);
+    appUncal.unmount();
+  });
+
+  // =========================================================================
+  // PART 5: B2 Interview-to-Studio Proposal Review, Reject, Review in Studio,
+  //         Explicit Save (expected_revision), Canonical Reload, Guardrails,
+  //         Lossy Read-Only, and Concurrent Write Conflict (Real <App /> Mount)
+  // =========================================================================
+
+  async function openAssistantSession(container: object, sessionTitle: string): Promise<void> {
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(CAP_OPEN_ASSISTANT_EVENT));
+      await Promise.resolve();
+    });
+    await flushMicrotasks(10);
+
+    const sessBtn = findNodes(
+      container,
+      (n) => n.tagName === 'BUTTON' && (n.textContent ?? '').includes(sessionTitle)
+    )[0];
+    if (sessBtn) {
+      await clickNode(sessBtn);
+      await flushMicrotasks(8);
+    }
+  }
+
+  it('Part 5 [B2]: create/open -> propose (with removals) -> reject (0 writes) -> review in Studio (typed handoff, URL unchanged) -> explicit save (expected_revision) -> canonical reload -> reopen', async () => {
+    const rejectedProposal: StudyStepProposal = {
+      proposalKind: 'study_step_proposal',
+      studyId: 'study-b2',
+      expectedRevision: 1,
+      persisted: false,
+      step: 2,
+      field: 'purpose_brief',
+      before: null,
+      payload: {
+        summary: 'Discarded proposal summary',
+        citations: [{ source: 'doc', ref: 'discard.md' }],
+        pillars: [{ id: 'P1', title: 'Unused', description: 'Should never be saved' }],
+        out_of_scope: ['Should be discarded'],
+      },
+      guardrailsChecked: ['no_productivity_claim'],
+    };
+
+    const acceptedProposal: StudyStepProposal = {
+      proposalKind: 'study_step_proposal',
+      studyId: 'study-b2',
+      expectedRevision: 1,
+      persisted: false,
+      step: 2,
+      field: 'purpose_brief',
+      before: {
+        summary: 'Initial draft summary',
+        citations: [{ source: 'benchmark_examples', ref: 'ex-b2' }],
+        pillars: [{ id: 'P1', title: 'Correctness', description: 'Pass rate' }],
+        out_of_scope: ['Live prod', 'Removed scope item'],
+      },
+      payload: {
+        summary: 'Proposed SQL migration decision brief',
+        citations: [{ source: 'benchmark_examples', ref: 'ex-b2' }],
+        pillars: [{ id: 'P1', title: 'Correctness', description: 'Deterministic verifier pass rate' }],
+        out_of_scope: ['Live prod'],
+      },
+      guardrailsChecked: ['no_productivity_claim', 'grounded_in_draft'],
+    };
+
+    const mock = installFetchMock({
+      studies: [],
+      assistantSessions: [
+        {
+          sessionId: 'sess-b2',
+          title: 'B2 Study Interview',
+          studyProposals: [rejectedProposal, acceptedProposal],
+        },
+      ],
+    });
+
+    const app = await mountRealApp(dom);
+    expect(findByTestId(app.container, 'study-studio-empty')).toBeTruthy();
+
+    // Create a missing draft via existing Studio Step 1 create flow
+    await setInputValue(findById(app.container, 'new-study-id'), 'study-b2');
+    await setInputValue(findById(app.container, 'new-subject-ref'), 'skills/sql-b2/v1');
+    await setInputValue(findById(app.container, 'new-example-ids'), 'ex-b2');
+    await clickNode(findByTestId(app.container, 'create-study-btn'));
+    await flushMicrotasks(8);
+    expect(mock.store.has('study-b2')).toBe(true);
+    expect(findByTestId(app.container, 'study-studio')).toBeTruthy();
+
+    const urlBeforeHandoff = window.location?.href ?? '';
+    await openAssistantSession(app.container, 'B2 Study Interview');
+
+    const cards = findNodes(app.container, (n) => n.getAttribute?.('data-testid') === 'study-step-proposal-card');
+    expect(cards.length).toBe(2);
+    // Handoff uses typed React app state, never a URL anchor
+    expect(findNodes(cards[1], (n) => n.tagName === 'A')).toHaveLength(0);
+
+    // Removal diff row is rendered explicitly on the second proposal
+    const card2Text = serializeTreeValues(cards[1]);
+    expect(card2Text).toContain('purpose_brief.out_of_scope[1]');
+    expect(card2Text).toContain('Removed scope item');
+    expect(findByTestId(cards[1], 'study-diff-row-removed')).toBeTruthy();
+
+    // Reject first proposal -> discarded with ZERO revision writes
+    const rejectBtn = findByTestId(cards[0], 'study-proposal-reject-btn');
+    await clickNode(rejectBtn);
+    await flushMicrotasks(4);
+    expect(findByTestId(cards[0], 'study-proposal-rejected-note')).toBeTruthy();
+    expect(mock.calls.filter((c) => c.method === 'POST' && c.url.includes('/revisions'))).toHaveLength(0);
+
+    // Review in Studio on second proposal -> typed React handoff, URL unchanged, ZERO writes
+    const reviewBtn = findByTestId(cards[1], 'study-proposal-review-btn');
+    await clickNode(reviewBtn);
+    await flushMicrotasks(8);
+
+    expect(window.location?.href ?? '').toBe(urlBeforeHandoff);
+    expect(findByTestId(app.container, 'studio-proposal-staged')).toBeTruthy();
+    expect(mock.calls.filter((c) => c.method === 'POST' && c.url.includes('/revisions'))).toHaveLength(0);
+    expect(serializeTreeValues(findByTestId(app.container, 'study-step-2')!)).toContain(
+      'Proposed SQL migration decision brief'
+    );
+
+    // Explicit Save in Studio -> POST /revisions with expected_revision: 1 + canonical GET reload
+    const saveBtn = findNodes(
+      app.container,
+      (n) => n.tagName === 'BUTTON' && /save purpose brief/i.test(n.textContent ?? '')
+    )[0];
+    expect(saveBtn).toBeTruthy();
+    await clickNode(saveBtn);
+    await flushMicrotasks(10);
+
+    const revCalls = mock.calls.filter((c) => c.method === 'POST' && c.url === '/api/cc/studies/study-b2/revisions');
+    expect(revCalls).toHaveLength(1);
+    expect(revCalls[0].body).toMatchObject({ expected_revision: 1 });
+
+    // Canonical GET reload occurred after POST
+    const postIdx = mock.calls.findIndex((c) => c.method === 'POST' && c.url === '/api/cc/studies/study-b2/revisions');
+    const reloadAfterPost = mock.calls
+      .slice(postIdx + 1)
+      .some((c) => c.method === 'GET' && c.url === '/api/cc/studies/study-b2');
+    expect(reloadAfterPost).toBe(true);
+
+    // Next unresolved question banner appears; zero lock/stage/approve/launch calls happened
+    expect(findByTestId(app.container, 'studio-next-question')).toBeTruthy();
+    expect(
+      mock.calls.some((c) => /\/(lock-card|lock-study|byo-config-stage|approve|actions\/confirm)/.test(c.url))
+    ).toBe(false);
+
+    // Reopen Studio (unmount + remount real <App />) -> persisted rev 2 brief is loaded
+    app.unmount();
+    const reopened = await mountRealApp(dom);
+    expect(mock.store.get('study-b2')?.revision_num).toBe(2);
+    await clickNode(findByTestId(reopened.container, 'studio-step-btn-2'));
+    await flushMicrotasks(4);
+    expect(serializeTreeValues(findByTestId(reopened.container, 'study-step-2')!)).toContain(
+      'Proposed SQL migration decision brief'
+    );
+    reopened.unmount();
+  });
+
+  it('Part 5 [B2]: refuses stale revision, dirty draft, unauthorized caller, and wrong study ID without writing', async () => {
+    const baseStudy = makeStudy({ study_id: 'study-alpha', revision_num: 2, current_step: 2 });
+
+    // 1. Stale revision (expectedRevision: 1 vs open rev 2)
+    const staleProposal: StudyStepProposal = {
+      proposalKind: 'study_step_proposal',
+      studyId: 'study-alpha',
+      expectedRevision: 1,
+      persisted: false,
+      step: 2,
+      field: 'purpose_brief',
+      before: baseStudy.purpose_brief,
+      payload: { ...baseStudy.purpose_brief!, summary: 'Stale overwrite attempt' },
+      guardrailsChecked: [],
+    };
+    const mockStale = installFetchMock({
+      studies: [baseStudy],
+      assistantSessions: [{ sessionId: 's-stale', title: 'Stale Session', studyProposals: [staleProposal] }],
+    });
+    const appStale = await mountRealApp(dom);
+    await openAssistantSession(appStale.container, 'Stale Session');
+    await clickNode(findByTestId(appStale.container, 'study-proposal-review-btn'));
+    await flushMicrotasks(6);
+    expect(findByTestId(appStale.container, 'studio-proposal-refused')?.getAttribute?.('data-refusal-kind')).toBe(
+      'stale_revision'
+    );
+    expect(mockStale.calls.filter((c) => c.method === 'POST')).toHaveLength(0);
+    appStale.unmount();
+
+    // 2. Dirty draft never overwritten
+    const freshProposal: StudyStepProposal = {
+      ...staleProposal,
+      expectedRevision: 2,
+      payload: { ...baseStudy.purpose_brief!, summary: 'Proposal must not overwrite dirty edit' },
+    };
+    const mockDirty = installFetchMock({
+      studies: [baseStudy],
+      assistantSessions: [{ sessionId: 's-dirty', title: 'Dirty Session', studyProposals: [freshProposal] }],
+    });
+    const appDirty = await mountRealApp(dom);
+    const summaryInput = findById(appDirty.container, 'step2-summary');
+    await setInputValue(summaryInput, 'My unsaved local draft edit');
+    await flushMicrotasks(4);
+
+    await openAssistantSession(appDirty.container, 'Dirty Session');
+    await clickNode(findByTestId(appDirty.container, 'study-proposal-review-btn'));
+    await flushMicrotasks(6);
+    expect(findByTestId(appDirty.container, 'studio-proposal-refused')?.getAttribute?.('data-refusal-kind')).toBe(
+      'dirty_draft'
+    );
+    expect(serializeTreeValues(findByTestId(appDirty.container, 'study-step-2')!)).toContain(
+      'My unsaved local draft edit'
+    );
+    expect(mockDirty.calls.filter((c) => c.method === 'POST')).toHaveLength(0);
+    appDirty.unmount();
+
+    // 3. Unauthorized caller (canEdit: false)
+    const mockUnauth = installFetchMock({
+      studies: [baseStudy],
+      canEdit: false,
+      assistantSessions: [{ sessionId: 's-unauth', title: 'Unauth Session', studyProposals: [freshProposal] }],
+    });
+    const appUnauth = await mountRealApp(dom);
+    await openAssistantSession(appUnauth.container, 'Unauth Session');
+    await clickNode(findByTestId(appUnauth.container, 'study-proposal-review-btn'));
+    await flushMicrotasks(6);
+    expect(findByTestId(appUnauth.container, 'studio-proposal-refused')?.getAttribute?.('data-refusal-kind')).toBe(
+      'unauthorized'
+    );
+    expect(mockUnauth.calls.filter((c) => c.method === 'POST')).toHaveLength(0);
+    appUnauth.unmount();
+
+    // 4. Wrong study ID
+    const wrongStudyProposal: StudyStepProposal = {
+      ...freshProposal,
+      studyId: 'study-other',
+    };
+    const mockWrong = installFetchMock({
+      studies: [baseStudy],
+      assistantSessions: [{ sessionId: 's-wrong', title: 'Wrong Study Session', studyProposals: [wrongStudyProposal] }],
+    });
+    const appWrong = await mountRealApp(dom);
+    await openAssistantSession(appWrong.container, 'Wrong Study Session');
+    await clickNode(findByTestId(appWrong.container, 'study-proposal-review-btn'));
+    await flushMicrotasks(6);
+    expect(findByTestId(appWrong.container, 'studio-proposal-refused')?.getAttribute?.('data-refusal-kind')).toBe(
+      'wrong_study'
+    );
+    expect(mockWrong.calls.filter((c) => c.method === 'POST')).toHaveLength(0);
+    appWrong.unmount();
+  });
+
+  it('Part 5 [B2]: stages lossless Step 7 proposals into editable Arms Plan form and explicit Save persists the proposed arms_plan (including BYO wheelhouse)', async () => {
+    const baseStudy = makeStudy({ study_id: 'study-alpha', revision_num: 1, current_step: 2 });
+    const proposedArmsPlan = {
+      job_key: 'cap_harbor_regression' as const,
+      attempts: 5,
+      n_concurrent: 4,
+      current_model: 'anthropic/demo_cat.cap_gateway.claude-sonnet-4-5',
+      arms: [
+        { name: 'current' },
+        { name: 'candidate', skills: 'sql-v2' },
+        {
+          name: 'byo-arm',
+          kind: 'command' as const,
+          agent: 'command' as const,
+          command_argv_json: '["/opt/venv/bin/python","-I","/etc/cfg/driver.py"]',
+          command_pip_find_links: '/Volumes/demo_cat/cap_evals/study_config/byo/s1/wheelhouse',
+        },
+      ],
+    };
+    const step7Proposal: StudyStepProposal = {
+      proposalKind: 'study_step_proposal',
+      studyId: 'study-alpha',
+      expectedRevision: 1,
+      persisted: false,
+      step: 7,
+      field: 'arms_plan',
+      before: baseStudy.arms_plan,
+      payload: proposedArmsPlan,
+      guardrailsChecked: ['include_current_baseline'],
+    };
+
+    const mock = installFetchMock({
+      studies: [baseStudy],
+      assistantSessions: [{ sessionId: 's-step7', title: 'Step 7 Session', studyProposals: [step7Proposal] }],
+    });
+    const app = await mountRealApp(dom);
+    await openAssistantSession(app.container, 'Step 7 Session');
+
+    expect(findByTestId(app.container, 'study-proposal-lossy-badge')).toBeUndefined();
+    await clickNode(findByTestId(app.container, 'study-proposal-review-btn'));
+    await flushMicrotasks(6);
+
+    expect(findByTestId(app.container, 'studio-proposal-staged')).toBeTruthy();
+    expect(findByTestId(app.container, 'step7-arms-editor')).toBeTruthy();
+    expect(findByTestId(app.container, 'studio-proposal-readonly')).toBeUndefined();
+    expect(mock.calls.filter((c) => c.method === 'POST')).toHaveLength(0);
+
+    // Proposed Step 7 fields hydrated directly into editable Step7ArmsEditor
+    expect(findByTestId(app.container, 'step7-n-concurrent')?.getAttribute?.('value')).toBe('4');
+    expect(findByTestId(app.container, 'step7-arm-skills-1')?.getAttribute?.('value')).toBe('sql-v2');
+    expect(findByTestId(app.container, 'step7-arm-wheelhouse-2')?.getAttribute?.('value')).toBe(
+      '/Volumes/demo_cat/cap_evals/study_config/byo/s1/wheelhouse'
+    );
+
+    // Explicit Save persists the proposed arms_plan (NOT the old arms_plan)
+    const saveArmsBtn = findByTestId(app.container, 'save-arms-plan-btn');
+    expect(saveArmsBtn).toBeTruthy();
+    expect(isButtonDisabled(saveArmsBtn!)).toBe(false);
+    await clickNode(saveArmsBtn);
+    await flushMicrotasks(10);
+
+    const postCalls = mock.calls.filter(
+      (c) => c.method === 'POST' && c.url === '/api/cc/studies/study-alpha/revisions'
+    );
+    expect(postCalls).toHaveLength(1);
+    const expectedSanitizedArmsPlan = {
+      ...proposedArmsPlan,
+      arms: proposedArmsPlan.arms.filter((a) => a.name !== 'current'),
+    };
+    expect(postCalls[0].body).toMatchObject({
+      expected_revision: 1,
+      arms_plan: expectedSanitizedArmsPlan,
+    });
+    const serverStudiesPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../server/studies.ts');
+    const realStudiesMod = (await import(/* @vite-ignore */ serverStudiesPath)) as {
+      validateArmsPlan: (raw: unknown) => unknown;
+    };
+    expect(() =>
+      realStudiesMod.validateArmsPlan((postCalls[0].body as { arms_plan?: unknown }).arms_plan)
+    ).not.toThrow();
+    app.unmount();
+  });
+
+  it('Part 5 [B2]: on concurrent write 409 conflict, retains local edits, reloads latest server revision separately, and requires a fresh diff', async () => {
+    const baseStudy = makeStudy({ study_id: 'study-alpha', revision_num: 1, current_step: 2 });
+    const proposal: StudyStepProposal = {
+      proposalKind: 'study_step_proposal',
+      studyId: 'study-alpha',
+      expectedRevision: 1,
+      persisted: false,
+      step: 2,
+      field: 'purpose_brief',
+      before: baseStudy.purpose_brief,
+      payload: { ...baseStudy.purpose_brief!, summary: 'My staged proposal text before conflict' },
+      guardrailsChecked: ['no_productivity_claim'],
+    };
+
+    const mock = installFetchMock({
+      studies: [baseStudy],
+      assistantSessions: [{ sessionId: 's-conflict', title: 'Conflict Session', studyProposals: [proposal] }],
+    });
+    const app = await mountRealApp(dom);
+    await openAssistantSession(app.container, 'Conflict Session');
+    await clickNode(findByTestId(app.container, 'study-proposal-review-btn'));
+    await flushMicrotasks(6);
+
+    // User also refines the staged summary locally
+    await setInputValue(findById(app.container, 'step2-summary'), 'My local refined summary during conflict');
+    await flushMicrotasks(4);
+
+    // Concurrent writer advances server revision to rev 2 before Save clicks
+    const serverConcurrent = structuredClone(mock.store.get('study-alpha')!);
+    serverConcurrent.revision_num = 2;
+    serverConcurrent.owner_user = 'peer-approver@example.com';
+    serverConcurrent.purpose_brief = {
+      ...serverConcurrent.purpose_brief!,
+      summary: 'Concurrent peer update at rev 2',
+    };
+    mock.store.set('study-alpha', serverConcurrent);
+
+    const saveBtn = findNodes(
+      app.container,
+      (n) => n.tagName === 'BUTTON' && /save purpose brief/i.test(n.textContent ?? '')
+    )[0];
+    await clickNode(saveBtn);
+    await flushMicrotasks(10);
+
+    // Conflict banner rendered with separately reloaded server rev 2, while local edits are retained
+    expect(findByTestId(app.container, 'studio-revision-conflict')).toBeTruthy();
+    expect(findByTestId(app.container, 'studio-conflict-server-rev')?.textContent).toContain(
+      'latest server revision is rev 2'
+    );
+    expect(findByTestId(app.container, 'studio-conflict-server-rev')?.textContent).toContain(
+      'peer-approver@example.com'
+    );
+    expect(findByTestId(app.container, 'studio-conflict-fresh-diff-btn')).toBeTruthy();
+    expect(serializeTreeValues(findByTestId(app.container, 'study-step-2')!)).toContain(
+      'My local refined summary during conflict'
+    );
+
+    // Clicking Save again while conflicted must not fire another POST (fresh diff required)
+    const revPostsBefore = mock.calls.filter((c) => c.method === 'POST' && c.url.includes('/revisions')).length;
+    await clickNode(saveBtn);
+    await flushMicrotasks(6);
+    const revPostsAfter = mock.calls.filter((c) => c.method === 'POST' && c.url.includes('/revisions')).length;
+    expect(revPostsAfter).toBe(revPostsBefore);
+    app.unmount();
+  });
+
+  it('Part 5 [B2]: saving Step 2 and discarding a staged Step 2 proposal both preserve unsaved edits on Step 3', async () => {
+    const baseStudy = makeStudy({ study_id: 'study-alpha', revision_num: 1, current_step: 2 });
+    const rev2Proposal: StudyStepProposal = {
+      proposalKind: 'study_step_proposal',
+      studyId: 'study-alpha',
+      expectedRevision: 2,
+      persisted: false,
+      step: 2,
+      field: 'purpose_brief',
+      before: {
+        ...baseStudy.purpose_brief!,
+        summary: 'Saved Step 2 summary for rev 2',
+      },
+      payload: {
+        ...baseStudy.purpose_brief!,
+        summary: 'Staged Step 2 proposal to discard',
+      },
+      guardrailsChecked: ['no_productivity_claim'],
+    };
+
+    installFetchMock({
+      studies: [baseStudy],
+      assistantSessions: [{ sessionId: 's-preserve', title: 'Preserve Session', studyProposals: [rev2Proposal] }],
+    });
+
+    const app = await mountRealApp(dom);
+
+    // 1. Edit Step 2 summary AND edit Step 3 Value Card claim text without saving Step 3
+    await setInputValue(findById(app.container, 'step2-summary'), 'Saved Step 2 summary for rev 2');
+    await clickNode(findByTestId(app.container, 'studio-step-btn-3'));
+    await flushMicrotasks(4);
+    await setInputValue(findById(app.container, 'claim-text-C1'), 'Unsaved Step 3 edit must survive Step 2 save');
+    await flushMicrotasks(4);
+
+    // 2. Return to Step 2 and explicitly save ONLY Step 2
+    await clickNode(findByTestId(app.container, 'studio-step-btn-2'));
+    await flushMicrotasks(4);
+    const saveBtn = findNodes(
+      app.container,
+      (n) => n.tagName === 'BUTTON' && /save purpose brief/i.test(n.textContent ?? '')
+    )[0];
+    await clickNode(saveBtn);
+    await flushMicrotasks(10);
+
+    // 3. Verify Step 3 unsaved edit survived the Step 2 save
+    await clickNode(findByTestId(app.container, 'studio-step-btn-3'));
+    await flushMicrotasks(4);
+    expect(serializeTreeValues(findByTestId(app.container, 'value-card-editor')!)).toContain(
+      'Unsaved Step 3 edit must survive Step 2 save'
+    );
+
+    // 4. Stage a Step 2 proposal (against rev 2) and click Discard -> Step 2 reverts, Step 3 edit STILL survives
+    await openAssistantSession(app.container, 'Preserve Session');
+    await clickNode(findByTestId(app.container, 'study-proposal-review-btn'));
+    await flushMicrotasks(6);
+    expect(findByTestId(app.container, 'studio-proposal-staged')).toBeTruthy();
+    await clickNode(findByTestId(app.container, 'studio-proposal-discard-btn'));
+    await flushMicrotasks(6);
+    expect(serializeTreeValues(findByTestId(app.container, 'study-step-2')!)).toContain(
+      'Saved Step 2 summary for rev 2'
+    );
+
+    await clickNode(findByTestId(app.container, 'studio-step-btn-3'));
+    await flushMicrotasks(4);
+    expect(serializeTreeValues(findByTestId(app.container, 'value-card-editor')!)).toContain(
+      'Unsaved Step 3 edit must survive Step 2 save'
+    );
+    app.unmount();
+  });
+
+  it('Part 5 [Lossless Step 4]: staging a Step 4 proposal fills draftMetrics in Studio and explicit Save persists the proposed metrics with all lossless fields intact', async () => {
+    const baseStudy = makeStudy({ study_id: 'study-step4', revision_num: 1, current_step: 4 });
+    const proposedMetrics = [
+      {
+        schema_version: 1 as const,
+        template_id: 'sql_ratio_v2',
+        name: 'sql_migration_pass_rate',
+        description: 'Proposed parent-process ratio collector.',
+        kind: 'gating' as const,
+        direction: 'higher_is_better' as const,
+        range: [0.05, 1] as [number, number],
+        unit: 'fraction',
+        gating_threshold: 0.9,
+        source: 'collector' as const,
+        provenance: 'parent-process' as const,
+        command: {
+          argv: ['pytest', '/tests/sql migration/test_v2.py', '--json-report'],
+          cwd: '/workspace/sql',
+          timeout_sec: 150,
+          restore_pristine_paths: ['/tests', '/fixtures'],
+        },
+        parse: {
+          mode: 'json_path_ratio' as const,
+          passed_expr: 'summary.passed',
+          total_expr: 'summary.total',
+          on_parse_error: 'fail_closed' as const,
+        },
+      },
+    ];
+    const step4Proposal: StudyStepProposal = {
+      proposalKind: 'study_step_proposal',
+      studyId: 'study-step4',
+      expectedRevision: 1,
+      persisted: false,
+      step: 4,
+      field: 'metrics',
+      before: baseStudy.metrics,
+      payload: proposedMetrics,
+      guardrailsChecked: ['g3_allowlist'],
+    };
+
+    const mock = installFetchMock({
+      studies: [baseStudy],
+      assistantSessions: [{ sessionId: 's-step4', title: 'Step 4 Proposal', studyProposals: [step4Proposal] }],
+    });
+    const app = await mountRealApp(dom);
+    await openAssistantSession(app.container, 'Step 4 Proposal');
+
+    // Review in Studio stages proposedMetrics into draftMetrics with zero POST writes yet
+    expect(findByTestId(app.container, 'study-proposal-lossy-badge')).toBeUndefined();
+    await clickNode(findByTestId(app.container, 'study-proposal-review-btn'));
+    await flushMicrotasks(6);
+    expect(findByTestId(app.container, 'studio-proposal-staged')).toBeTruthy();
+    expect(mock.calls.filter((c) => c.method === 'POST')).toHaveLength(0);
+
+    // Proposed lossless fields are hydrated directly in MetricCatalogBuilder
+    expect(findByTestId(app.container, 'm-tid-0')?.getAttribute?.('value')).toBe('sql_ratio_v2');
+    expect(findByTestId(app.container, 'm-timeout-0')?.getAttribute?.('value')).toBe('150');
+    expect(findByTestId(app.container, 'm-argv-token-0-1')?.getAttribute?.('value')).toBe(
+      '/tests/sql migration/test_v2.py'
+    );
+    expect(findByTestId(app.container, 'm-parse-passed-0')?.getAttribute?.('value')).toBe('summary.passed');
+
+    // Explicit Save persists the proposed metrics (NOT old metrics) with expected_revision: 1
+    const saveBtn = findByTestId(app.container, 'save-metrics-btn');
+    expect(saveBtn).toBeTruthy();
+    expect(isButtonDisabled(saveBtn!)).toBe(false);
+    await clickNode(saveBtn);
+    await flushMicrotasks(10);
+
+    const postCalls = mock.calls.filter(
+      (c) => c.method === 'POST' && c.url === '/api/cc/studies/study-step4/revisions'
+    );
+    expect(postCalls).toHaveLength(1);
+    expect(postCalls[0].body).toMatchObject({
+      expected_revision: 1,
+      metrics: proposedMetrics,
+    });
+    app.unmount();
+  });
+
+  it('Part 5 [Lossless Step 5]: staging a Step 5 proposal fills draftMatrix in Studio and explicit Save persists claims_covered[], report_only_metrics[], and proof_status', async () => {
+    const baseStudy = makeStudy({ study_id: 'study-step5', revision_num: 1, current_step: 5 });
+    const proposedMatrix = {
+      suite_name: 'envs/prod/suites/sql-migration-v2.yaml',
+      rows: [
+        {
+          claim_id: 'C1',
+          task_slug: 'sql-merge-proposed',
+          origin: 'from_session' as const,
+          work_type: 'sql_migration',
+          claims_covered: ['C1'],
+          prompt_goal: 'Migrate complex MERGE statement with rollback verification.',
+          gating_reward_rule: 'pytest_pass_rate >= 0.95',
+          report_only_metrics: ['duration_sec', 'diff_line_count'],
+          proof_status: {
+            good: true,
+            weak: true,
+            nop: true,
+            integrity: true,
+            proof_id: 'proof-step5-001',
+          },
+        },
+      ],
+    };
+    const step5Proposal: StudyStepProposal = {
+      proposalKind: 'study_step_proposal',
+      studyId: 'study-step5',
+      expectedRevision: 1,
+      persisted: false,
+      step: 5,
+      field: 'claims_matrix',
+      before: baseStudy.claims_matrix,
+      payload: proposedMatrix,
+      guardrailsChecked: ['claims_covered'],
+    };
+
+    const mock = installFetchMock({
+      studies: [baseStudy],
+      assistantSessions: [{ sessionId: 's-step5', title: 'Step 5 Proposal', studyProposals: [step5Proposal] }],
+    });
+    const app = await mountRealApp(dom);
+    await openAssistantSession(app.container, 'Step 5 Proposal');
+
+    expect(findByTestId(app.container, 'study-proposal-lossy-badge')).toBeUndefined();
+    await clickNode(findByTestId(app.container, 'study-proposal-review-btn'));
+    await flushMicrotasks(6);
+    expect(findByTestId(app.container, 'studio-proposal-staged')).toBeTruthy();
+    expect(mock.calls.filter((c) => c.method === 'POST')).toHaveLength(0);
+
+    // Proposed lossless fields hydrated in ClaimsMatrixView
+    expect(findByTestId(app.container, 'row-slug-0')?.getAttribute?.('value')).toBe('sql-merge-proposed');
+    expect(findByTestId(app.container, 'row-report-metrics-0')?.getAttribute?.('value')).toBe(
+      'duration_sec, diff_line_count'
+    );
+    expect(findByTestId(app.container, 'row-proof-id-0')?.getAttribute?.('value')).toBe('proof-step5-001');
+
+    // Explicit Save persists the proposed claims_matrix (NOT the old one)
+    const saveBtn = findByTestId(app.container, 'save-matrix-btn');
+    expect(saveBtn).toBeTruthy();
+    expect(isButtonDisabled(saveBtn!)).toBe(false);
+    await clickNode(saveBtn);
+    await flushMicrotasks(10);
+
+    const postCalls = mock.calls.filter(
+      (c) => c.method === 'POST' && c.url === '/api/cc/studies/study-step5/revisions'
+    );
+    expect(postCalls).toHaveLength(1);
+    expect(postCalls[0].body).toMatchObject({
+      expected_revision: 1,
+      claims_matrix: proposedMatrix,
+    });
+    app.unmount();
+  });
+
+  // =========================================================================
+  // PART 5: Step 10 Study Readout UI wired to GET /api/cc/studies/:id/readout
+  //         (all 4 states distinct, unpriced as unknown never $0, no ROI claims)
+  // =========================================================================
+
+  it('Part 5 [Readout UI]: Step 10 fetches GET /api/cc/studies/:id/readout and renders unavailable, confirmed_empty, partial (unpriced as unknown never $0), and query_failed distinctly', async () => {
+    const completedStudy = makeStudy({
+      study_id: 'readout-study-1',
+      status: 'completed',
+      current_step: 10,
+      value_card_digest: ZERO_DIGEST_B,
+      card_locked_by: 'admin@example.com',
+      card_locked_at: '2026-12-12T00:05:00Z',
+      study_lock_digest: ZERO_DIGEST_C,
+      study_locked_by: 'admin@example.com',
+      study_locked_at: '2026-12-12T00:10:00Z',
+    });
+
+    // 1. unavailable (default server response)
+    const mockUnavailable = installFetchMock({ studies: [completedStudy] });
+    const appUnavailable = await mountRealApp(dom);
+    expect(
+      mockUnavailable.calls.some((c) => c.method === 'GET' && c.url === '/api/cc/studies/readout-study-1/readout')
+    ).toBe(true);
+    expect(findByTestId(appUnavailable.container, 'study-readout-unavailable')).toBeTruthy();
+    expect(findByTestId(appUnavailable.container, 'study-readout-confirmed-empty')).toBeUndefined();
+    expect(serializeTreeValues(appUnavailable.container)).toContain('Study results are not connected yet.');
+    appUnavailable.unmount();
+
+    // 2. confirmed_empty
+    installFetchMock({
+      studies: [completedStudy],
+      readoutByStudy: {
+        'readout-study-1': { state: 'confirmed_empty', studyId: 'readout-study-1' },
+      },
+    });
+    const appEmpty = await mountRealApp(dom);
+    expect(findByTestId(appEmpty.container, 'study-readout-confirmed-empty')).toBeTruthy();
+    expect(findByTestId(appEmpty.container, 'study-readout-unavailable')).toBeUndefined();
+    expect(findByTestId(appEmpty.container, 'study-readout-query-failed')).toBeUndefined();
+    appEmpty.unmount();
+
+    // 3. partial with priced + unpriced run (costUsd: null -> unknown, NEVER $0; zero productivity/ROI claims)
+    installFetchMock({
+      studies: [completedStudy],
+      readoutByStudy: {
+        'readout-study-1': {
+          state: 'partial',
+          studyId: 'readout-study-1',
+          runs: [
+            { runId: 'run-priced-1', comparison: 'candidate vs current', verdict: 'better', costUsd: 1.75 },
+            { runId: 'run-unpriced-2', comparison: 'alt-arm vs current', verdict: 'inconclusive', costUsd: null },
+          ],
+        },
+      },
+    });
+    const appPartial = await mountRealApp(dom);
+    const partialEl = findByTestId(appPartial.container, 'study-readout-partial');
+    expect(partialEl).toBeTruthy();
+    const partialText = serializeTreeValues(partialEl!);
+    expect(partialText).toContain('run-priced-1');
+    expect(partialText).toContain('run-unpriced-2');
+    expect(partialText).toContain('Estimated list cost');
+    expect(partialText).toContain('$1.75');
+    expect(partialText).toContain('Cost unavailable or suppressed');
+    expect(partialText).not.toContain('$0.00');
+    expect(partialText).not.toMatch(/settled cost/i);
+    expect(partialText).toContain('Decision unresolved');
+    expect(partialText).not.toMatch(/\bROI\b|hours saved|productivity gain/i);
+    appPartial.unmount();
+
+    // 4a. query_failed from server contract payload
+    installFetchMock({
+      studies: [completedStudy],
+      readoutByStudy: {
+        'readout-study-1': {
+          state: 'query_failed',
+          studyId: 'readout-study-1',
+          reason: 'SQL query failed on harbor_gate_results',
+        },
+      },
+    });
+    const appQueryFailed = await mountRealApp(dom);
+    expect(findByTestId(appQueryFailed.container, 'study-readout-query-failed')).toBeTruthy();
+    expect(findByTestId(appQueryFailed.container, 'study-readout-confirmed-empty')).toBeUndefined();
+    expect(serializeTreeValues(appQueryFailed.container)).toContain('SQL query failed on harbor_gate_results');
+    appQueryFailed.unmount();
+
+    // 4b. query_failed from HTTP 500 error (NEVER shown as confirmed_empty)
+    installFetchMock({
+      studies: [completedStudy],
+      readoutByStudy: {
+        'readout-study-1': { status: 500, error: 'SQL warehouse execution error' },
+      },
+    });
+    const appHttp500 = await mountRealApp(dom);
+    expect(findByTestId(appHttp500.container, 'study-readout-query-failed')).toBeTruthy();
+    expect(findByTestId(appHttp500.container, 'study-readout-confirmed-empty')).toBeUndefined();
+    expect(serializeTreeValues(appHttp500.container)).toContain('SQL warehouse execution error');
+    appHttp500.unmount();
+  });
 });

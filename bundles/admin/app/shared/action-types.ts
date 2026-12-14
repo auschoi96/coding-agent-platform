@@ -28,6 +28,18 @@ export type EvalSuiteRole = (typeof ALLOWED_EVAL_SUITE_ROLES)[number];
 export const ALLOWED_PRE_REGISTERED_CLAIMS = ['better', 'safe'] as const;
 export type EvalPreRegisteredClaim = (typeof ALLOWED_PRE_REGISTERED_CLAIMS)[number];
 
+export const ALLOWED_STUDY_RUN_KINDS = ['calibration', 'measurement'] as const;
+export type StudyRunKind = (typeof ALLOWED_STUDY_RUN_KINDS)[number];
+
+export interface StudyLaunchBinding {
+  study_id: string;
+  study_revision: number;
+  value_card_digest: string;
+  study_lock_digest: string;
+  study_suite_digest?: string;
+  study_run_kind: StudyRunKind;
+}
+
 export const MAX_MEASUREMENT_GROUP_SUITES = 3;
 
 export type AppActionErrorCode =
@@ -37,7 +49,8 @@ export type AppActionErrorCode =
   | 'ACTIVE_RUN_RACE'
   | 'ACTIVE_RUN_CHECK_FAILED'
   | 'JOB_IDENTITY_MISMATCH'
-  | 'PARTIAL_GROUP_LAUNCH';
+  | 'PARTIAL_GROUP_LAUNCH'
+  | 'STUDY_PLAN_DRIFT';
 
 export const MAX_EVAL_ATTEMPTS = 5;
 export const MAX_EVAL_CONCURRENT = 4;
@@ -162,6 +175,13 @@ export interface LaunchEvalRunInput {
   reasoning_effort?: ReasoningEffort;
   /** Studio P4-1: non-circular Step 8 single-window calibration launch (`aa-null`, `known-bad`, optional `known-good-oracle-hint`; zero study arms). */
   calibration_mode?: boolean;
+  /** next12 study-run binding: locked study identity verified at BOTH prepare and confirm against study_specs_v1 (+ study_calibration_v1 for measurement). */
+  study_id?: string;
+  study_revision?: number;
+  value_card_digest?: string;
+  study_lock_digest?: string;
+  study_suite_digest?: string;
+  study_run_kind?: StudyRunKind;
   reason?: string;
   target_part?: string;
 }
@@ -172,6 +192,10 @@ export interface LaunchKnownAnswerInput {
   check_id?: string;
   suite_digest?: string;
   dry_run?: boolean;
+  study_id?: string;
+  study_revision?: number;
+  value_card_digest?: string;
+  study_lock_digest?: string;
   reason?: string;
 }
 
@@ -209,6 +233,7 @@ export interface ActionConfirmCardData {
   pre_registered_claim?: EvalPreRegisteredClaim;
   measurement_group_roles?: string;
   calibration_mode?: boolean;
+  study_binding?: StudyLaunchBinding;
   check_id?: string;
   suite_digest?: string;
   dry_run?: boolean;

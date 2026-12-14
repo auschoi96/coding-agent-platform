@@ -265,6 +265,7 @@ export interface BenchmarkSuiteProfileSummary {
 }
 
 export interface BenchmarkSuiteSummary {
+  sampleCoverage?: { sampled: number; matched: number; unmatched: number; adopted: number } | null;
   suitePath: string;
   suiteName: string;
   group: SuiteGroup;
@@ -346,6 +347,19 @@ export interface StagedTaskEditResponse {
   proofInvalidated: boolean;
   previousChecksum: string;
   newChecksum: string;
+}
+
+export interface StagedTaskCompileMetricsResponse extends StagedTaskEditResponse {
+  metricsDoc: {
+    schema_version: 2;
+    metrics: Record<string, Record<string, unknown>>;
+  };
+  collectorsDoc: {
+    schema_version: 1;
+    allowed_cli_executables: string[];
+    collectors: Array<Record<string, unknown>>;
+  } | null;
+  provenanceByMetric: Record<string, 'tests' | 'in-container' | 'parent-process'>;
 }
 
 export interface GeneratedTaskPreviewFile {

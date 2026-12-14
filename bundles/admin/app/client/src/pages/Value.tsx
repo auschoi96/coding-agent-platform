@@ -20,6 +20,7 @@ import { formatMetricCiSummary, metricToneClass, type GateMetricCiRow } from '@/
 import { useSwrAnalyticsQuery, useSwrJson } from '@/lib/swr-query';
 import {
   buildValueHeadlineModel,
+  splitValueAttempts,
   hasRecordedSampleSeed,
   isValueSuiteRole,
   normalizeNonValueCounts,
@@ -130,10 +131,15 @@ export function ValuePage() {
   }, [activeChangeEffects.data]);
 
   // E10: defensively filter workTypes rows to value suites only (matching value_work_types.obo.sql WHERE suite_role = 'value').
-  const valueWorkTypeRows = useMemo(() => {
-    if (presenceReady && !hasGateResults) return [];
-    return (workTypes.data ?? []).filter((r) => isValueSuiteRole(r.suite_role, VALUE_SUITES_ONLY));
+  const allValueAttempts = useMemo(() => {
+    const rows = presenceReady && !hasGateResults ? [] : (workTypes.data ?? []);
+    return rows.filter((r) => isValueSuiteRole(r.suite_role, VALUE_SUITES_ONLY));
   }, [hasGateResults, presenceReady, workTypes.data]);
+
+  const { completed: valueWorkTypeRows, warnings: unfinishedAttempts } = useMemo(
+    () => splitValueAttempts(allValueAttempts),
+    [allValueAttempts]
+  );
 
   // Work-type chips by suite slug (approver-only table; degrade cleanly if unreadable).
   const chipsBySlug = useMemo(() => {
@@ -270,8 +276,8 @@ export function ValuePage() {
     if (presenceReady && !hasGateResults) return [];
     if (benchmarkMetricsEffectiveData === null) return null;
 
-    const latestBySuite = new Map<string, (typeof valueWorkTypeRows)[number]>();
-    for (const wt of valueWorkTypeRows) {
+    const latestBySuite = new Map<string, (typeof allValueAttempts)[number]>();
+    for (const wt of allValueAttempts) {
       const key = wt.suite ?? wt.suite_slug;
       const prev = latestBySuite.get(key);
       if (!prev || wt.gated_at.localeCompare(prev.gated_at) > 0) {
@@ -285,8 +291,8 @@ export function ValuePage() {
       }
     }
 
-    const workTypeByRunId = new Map<string, (typeof valueWorkTypeRows)[number]>();
-    for (const wt of valueWorkTypeRows) {
+    const workTypeByRunId = new Map<string, (typeof allValueAttempts)[number]>();
+    for (const wt of allValueAttempts) {
       const key = wt.suite ?? wt.suite_slug;
       if (VALUE_SUITES_ONLY && (!hasRecordedSampleSeed(wt.sample_seed) || !seededSuiteKeys.has(key))) continue;
       if (wt.run_id) workTypeByRunId.set(wt.run_id, wt);
@@ -378,7 +384,7 @@ export function ValuePage() {
         const cmp = b.latest.gated_at.localeCompare(a.latest.gated_at);
         return cmp !== 0 ? cmp : a.metricName.localeCompare(b.metricName);
       });
-  }, [benchmarkMetricsEffectiveData, chipsBySlug, hasGateResults, presenceReady, valueWorkTypeRows]);
+  }, [benchmarkMetricsEffectiveData, chipsBySlug, hasGateResults, presenceReady, allValueAttempts]);
 
   const metricCiByRunAndName = useMemo(() => {
     const map = new Map<string, GateMetricCiRow>();
@@ -674,6 +680,25 @@ export function ValuePage() {
     <div className="space-y-7">
       {/* 1. Hero Value card (unmeasured with 3-step progress, or measured with work-type bars) */}
       <div data-tour="value">
+        {!workTypesError &&
+          unfinishedAttempts.map(({ attempt, previous }) => (
+            <div
+              key={attempt.run_id}
+              role="status"
+              data-testid="value-incomplete-attempt"
+              className="mb-3 rounded-lg border border-warning-line bg-warning-subtle p-3 text-sm"
+            >
+              <strong>{escapeInvisibleChars(attempt.suite_slug)} · Latest attempt incomplete</strong>
+              <p>
+                {escapeInvisibleChars(attempt.run_id)} · {attempt.gated_at}
+              </p>
+              <p>
+                {previous
+                  ? `Last completed result for this suite (${escapeInvisibleChars(previous.run_id)}, ${previous.gated_at}).`
+                  : 'No completed result for this suite.'}
+              </p>
+            </div>
+          ))}
         <ValueHeadlineCard
           model={headlineModel}
           loading={workTypesLoading}

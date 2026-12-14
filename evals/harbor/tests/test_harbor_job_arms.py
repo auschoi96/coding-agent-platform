@@ -211,7 +211,10 @@ def test_an_arm_that_ran_another_model_is_not_recorded_and_fails_the_task_after_
         main_with(monkeypatch, tmp_path, [*SKILL_ARGS, "--results-table", "c.cap_evals.harbor_trials", "--arms",
                                           '[{"name": "b"}, {"name": "c"}]'], fake_harbor(calls), run_id="job-mm")
     expected_aux = ",".join(harbor_job.resolve_configured_aux_services("claude-code", [DEVELOPER])) or "none"
-    assert [(r["run_id"], r["labels"]) for r in recorded] == [
+    assert [r["run_id"] for r in recorded] == ["job-mm", "job-mm-c"]
+    digests = [r["labels"]["arm_config_digest"] for r in recorded]
+    assert all(isinstance(d, str) and len(d) == 64 for d in digests) and digests[0] == digests[1]
+    assert [(r["run_id"], {k: v for k, v in r["labels"].items() if k != "arm_config_digest"}) for r in recorded] == [
         ("job-mm", {"arm": "current", "comparison": "job-mm", "configured_routing": "unknown", "configured_aux_services": expected_aux}),
         ("job-mm-c", {"arm": "c", "comparison": "job-mm", "configured_routing": "unknown", "configured_aux_services": expected_aux}),
     ]

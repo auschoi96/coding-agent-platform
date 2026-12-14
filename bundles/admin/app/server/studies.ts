@@ -24,6 +24,7 @@ import {
   isBannedG3Executable,
   MAX_STUDY_DENYLIST_BYTES,
   parseDenylistText,
+  projectStudyArmsPlanToBrokerArms,
   scanFileContentLineByLineForSensitiveTerms,
   scanTextForSensitiveTerms,
   STUDY_CALIBRATION_TABLE,
@@ -52,13 +53,14 @@ import {
   type StudyEnvironmentSpec,
   type StudyPurposeBrief,
   type StudySpecRevision,
+  type StudyReadoutResponse,
   type StudyStatus,
   type StudySubjectInput,
   type StudySubjectKind,
   type StudyValueCard,
 } from '../shared/study-types';
 import { MAX_EVAL_ATTEMPTS, MAX_EVAL_CANDIDATE_ARMS, MAX_EVAL_CONCURRENT } from '../shared/action-types';
-import { ActionRefused, resolveCurrentUserObo, verifyApproverObo } from './actions/broker';
+import { ActionRefused, resolveCurrentUserObo, validatePrepareRequest, verifyApproverObo } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
 import { putVolumeFileAsUser } from './benchmarks';
 import {
@@ -71,6 +73,7 @@ import {
   type SqlRunner,
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
+import { readStudyEvidence } from './study-readout';
 import { validateMetricTemplates, type MetricTemplateSpec } from './metric-template';
 import {
   VolumeReadError,
@@ -936,7 +939,7 @@ function numOrNull(v: string | number | null | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-function rowToStudyRevision(row: readonly (string | null | undefined)[]): StudySpecRevision {
+export function rowToStudyRevision(row: readonly (string | null | undefined)[]): StudySpecRevision {
   const rawStatus = strOrNull(row[2]) ?? 'draft';
   const status: StudyStatus = VALID_STATUS_SET.has(rawStatus) ? (rawStatus as StudyStatus) : 'draft';
   const subject = parseJsonOrNull<StudySubjectInput>(row[6]) ?? { example_ids: [] };
@@ -1070,6 +1073,24 @@ export function registerStudyRoutes(
   const calibrationTable = `${env.catalog}.${STUDY_CALIBRATION_TABLE}`;
   const denylistVolumePath = `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`;
 
+  // Serialize writes within this app instance. Delta does not enforce unique revisions.
+  const writeTails = new Map<string, Promise<void>>();
+  async function withStudyWriteLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const previous = writeTails.get(id) ?? Promise.resolve();
+    let release!: () => void;
+    const tail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    writeTails.set(id, tail);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (writeTails.get(id) === tail) writeTails.delete(id);
+    }
+  }
+
   const oboSqlFor =
     (req: Request): SqlRunner =>
     (statement, params = {}) =>
@@ -1108,10 +1129,13 @@ export function registerStudyRoutes(
       `SELECT ${EXPLICIT_COLS_SQL}
        FROM IDENTIFIER(:table)
        WHERE study_id = :study_id
-       QUALIFY row_number() OVER (PARTITION BY study_id ORDER BY revision_num DESC) = 1`,
+       ORDER BY revision_num DESC, created_at DESC LIMIT 2`,
       { table: sourceTable, study_id: studyId }
     );
     if (rows.length === 0) return null;
+    if (rows.length > 1 && rows[0][1] === rows[1][1]) {
+      throw new StudyRefused('Ambiguous latest study revision.', 409);
+    }
     return rowToStudyRevision(rows[0]);
   }
 
@@ -1175,13 +1199,64 @@ export function registerStudyRoutes(
       const rows = await oboRunSql(
         `SELECT ${EXPLICIT_COLS_SQL}
          FROM IDENTIFIER(:table)
-         QUALIFY row_number() OVER (PARTITION BY study_id ORDER BY revision_num DESC) = 1`,
+         QUALIFY row_number() OVER (PARTITION BY study_id ORDER BY revision_num DESC, created_at DESC) = 1`,
         { table: sourceTable }
       );
       return {
         studies: rows.map(rowToStudyRevision),
         canEdit: isApprover,
       };
+    })
+  );
+
+  app.get('/api/cc/studies/:id/readout', (req, res) =>
+    send(res, 200, async () => {
+      requireReadyCatalog();
+      const studyId = validateStudyId(req.params.id);
+      const oboRunSql = oboSqlFor(req);
+      try {
+        const { isApprover } = await isCallerApprover(oboRunSql);
+        const latest = await fetchLatestRevision(oboRunSql, studyId, isApprover);
+        if (!latest) {
+          throw new StudyRefused(`Study '${studyId}' was not found.`, 404, 'Check the study ID or create a new study.');
+        }
+        const { value_card, value_card_digest, metrics, claims_matrix, environment, arms_plan, study_lock_digest } =
+          latest;
+        if (
+          latest.study_id !== studyId ||
+          !Number.isSafeInteger(latest.revision_num) ||
+          latest.revision_num < 1 ||
+          !['study_locked', 'calibrated', 'running', 'completed'].includes(latest.status) ||
+          !value_card ||
+          !value_card_digest ||
+          !metrics ||
+          !claims_matrix ||
+          !environment ||
+          !arms_plan ||
+          computeValueCardDigest(value_card) !== value_card_digest ||
+          computeStudyLockDigest({ value_card_digest, metrics, claims_matrix, environment, arms_plan }) !==
+            study_lock_digest
+        ) {
+          return {
+            state: 'unavailable',
+            studyId,
+            reason: 'A verified value card and sealed study plan are required.',
+          } satisfies StudyReadoutResponse;
+        }
+        return await readStudyEvidence(oboRunSql, env.catalog, {
+          studyId,
+          revision: latest.revision_num,
+          lockDigest: study_lock_digest,
+          cardDigest: value_card_digest,
+        });
+      } catch (error) {
+        if (error instanceof StudyRefused || (error instanceof ActionRefused && error.status < 500)) throw error;
+        return {
+          state: 'query_failed',
+          studyId,
+          reason: 'Unable to verify study evidence. Check read access and retry.',
+        } satisfies StudyReadoutResponse;
+      }
     })
   );
 
@@ -1234,46 +1309,99 @@ export function registerStudyRoutes(
       const body = isPlainObject(req.body) ? req.body : null;
       if (!body) throw new StudyRefused('Request body must be a JSON object.', 400);
       const studyId = validateStudyId(body.study_id);
-      const existing = await fetchLatestRevision(oboRunSql, studyId, true);
-      if (existing) {
-        throw new StudyRefused(
-          `Study '${studyId}' already exists (revision ${existing.revision_num}).`,
-          409,
-          'Append a new revision or choose a different study_id.'
-        );
-      }
+      return withStudyWriteLock(studyId, async () => {
+        const existing = await fetchLatestRevision(oboRunSql, studyId, true);
+        if (existing) {
+          throw new StudyRefused(
+            `Study '${studyId}' already exists (revision ${existing.revision_num}).`,
+            409,
+            'Append a new revision or choose a different study_id.'
+          );
+        }
 
-      const subject = validateStudySubject(body.subject);
-      const assistantSessionId =
-        typeof body.assistant_session_id === 'string' && body.assistant_session_id.trim()
-          ? body.assistant_session_id.trim()
-          : null;
-      const denylist = await readDenylistObo(req, denylistVolumePath);
-      assertCleanG2AndG6({ study_id: studyId, subject }, denylist);
+        let source: StudySpecRevision | null = null;
+        if (body.reuse_from !== undefined) {
+          if (
+            !isPlainObject(body.reuse_from) ||
+            Object.keys(body).some((k) => k !== 'study_id' && k !== 'reuse_from')
+          ) {
+            throw new StudyRefused(
+              'To reuse a saved setup, provide only the new study ID and the saved study reference.',
+              400
+            );
+          }
+          const id = validateStudyId(body.reuse_from.study_id);
+          const revision = body.reuse_from.revision_num;
+          if (
+            id === studyId ||
+            typeof revision !== 'number' ||
+            !Number.isSafeInteger(revision) ||
+            revision < 1 ||
+            Object.keys(body.reuse_from).some((k) => k !== 'study_id' && k !== 'revision_num')
+          ) {
+            throw new StudyRefused('Choose a different study ID and a valid saved revision.', 400);
+          }
+          source = await fetchLatestRevision(oboRunSql, id, true);
+          if (!source || source.study_id !== id) throw new StudyRefused('Saved study not found.', 404);
+          if (source.revision_num !== revision)
+            throw new StudyRefused('The source study changed. Refresh before reusing it.', 409);
+        }
+        const subject = validateStudySubject(source ? { ...source.subject, redaction_checked: false } : body.subject);
+        const assistantSessionId =
+          typeof body.assistant_session_id === 'string' && body.assistant_session_id.trim()
+            ? body.assistant_session_id.trim()
+            : null;
+        const denylist = await readDenylistObo(req, denylistVolumePath);
+        assertCleanG2AndG6({ study_id: studyId, subject }, denylist);
 
-      const rev1: StudySpecRevision = {
-        study_id: studyId,
-        revision_num: 1,
-        status: 'draft',
-        current_step: 1,
-        owner_user: user,
-        assistant_session_id: assistantSessionId,
-        subject,
-        purpose_brief: null,
-        value_card: null,
-        value_card_digest: null,
-        card_locked_at: null,
-        card_locked_by: null,
-        metrics: null,
-        claims_matrix: null,
-        environment: null,
-        arms_plan: null,
-        study_lock_digest: null,
-        study_locked_at: null,
-        study_locked_by: null,
-        created_at: nowIso(),
-      };
-      return { study: await appendRevision(oboRunSql, rev1) };
+        const rev1: StudySpecRevision = {
+          study_id: studyId,
+          revision_num: 1,
+          status: 'draft',
+          current_step: 1,
+          owner_user: user,
+          assistant_session_id: assistantSessionId,
+          subject,
+          purpose_brief: null,
+          value_card: null,
+          value_card_digest: null,
+          card_locked_at: null,
+          card_locked_by: null,
+          metrics: null,
+          claims_matrix: null,
+          environment: null,
+          arms_plan: null,
+          study_lock_digest: null,
+          study_locked_at: null,
+          study_locked_by: null,
+          created_at: nowIso(),
+        };
+        // Reuse inputs only. The new study must establish its own locks and prove its own tasks.
+        if (source) {
+          const environment = source.environment ? validateEnvironmentSpec(source.environment) : null;
+          const metrics = source.metrics
+            ? validateMetricTemplates(source.metrics, {
+                subjectAllowedExecutables: environment?.allowed_cli_executables ?? [],
+              })
+            : null;
+          if (metrics && !metrics.ok) throw new StudyRefused(metrics.errors.join(' '), 400);
+          const card = source.value_card ? validateStudyCardInput(source.value_card) : null;
+          if (card && !card.ok) throw new StudyRefused(card.errors.join(' '), 400);
+          const matrix = source.claims_matrix ? validateClaimsMatrix(source.claims_matrix) : null;
+          if (matrix) for (const row of matrix.rows) delete row.proof_status;
+          const recipe = {
+            purpose_brief: source.purpose_brief ? validatePurposeBrief(source.purpose_brief) : null,
+            value_card: card?.value ?? null,
+            metrics: metrics?.value ?? null,
+            claims_matrix: matrix,
+            environment,
+            arms_plan: source.arms_plan ? validateArmsPlan(source.arms_plan) : null,
+          };
+          assertCleanG2AndG6(recipe, denylist);
+          Object.assign(rev1, recipe);
+        }
+        return { study: await appendRevision(oboRunSql, rev1) };
+      });
     })
   );
 
@@ -1287,105 +1415,132 @@ export function registerStudyRoutes(
       const user = await resolveCurrentUserObo(oboRunSql);
       await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
 
-      const latest = await fetchLatestRevision(oboRunSql, studyId, true);
-      if (!latest) throw new StudyRefused(`Study '${studyId}' was not found.`, 404);
-
       const body = isPlainObject(req.body) ? req.body : null;
       if (!body) throw new StudyRefused('Request body must be a JSON object.', 400);
+      const expectedRevision = body.expected_revision;
+      if (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
+        throw new StudyRefused('expected_revision must be a positive integer.', 400);
+      }
 
-      const isCardLocked = latest.status !== 'draft';
-      const isStudyLocked =
-        latest.status === 'study_locked' ||
-        latest.status === 'calibrated' ||
-        latest.status === 'running' ||
-        latest.status === 'completed' ||
-        latest.status === 'archived';
+      return withStudyWriteLock(studyId, async () => {
+        const latest = await fetchLatestRevision(oboRunSql, studyId, true);
+        if (!latest) throw new StudyRefused(`Study '${studyId}' was not found.`, 404);
+        if (latest.revision_num !== expectedRevision) {
+          throw new StudyRefused('Study has changed. Refresh before saving this revision.', 409);
+        }
 
-      if (isCardLocked && body.value_card !== undefined) {
-        const nextCardJson = canonicalJsonStringify(body.value_card);
-        const existingCardJson = latest.value_card ? canonicalJsonStringify(latest.value_card) : '';
-        if (nextCardJson !== existingCardJson) {
+        const isCardLocked = latest.status !== 'draft';
+        const isStudyLocked =
+          latest.status === 'study_locked' ||
+          latest.status === 'calibrated' ||
+          latest.status === 'running' ||
+          latest.status === 'completed' ||
+          latest.status === 'archived';
+
+        if (isCardLocked && body.value_card !== undefined) {
+          const nextCardJson = canonicalJsonStringify(body.value_card);
+          const existingCardJson = latest.value_card ? canonicalJsonStringify(latest.value_card) : '';
+          if (nextCardJson !== existingCardJson) {
+            throw new StudyRefused(
+              `Value Card is locked (${latest.value_card_digest?.slice(0, 12)}) and cannot be modified (G1).`,
+              409,
+              'Create a new study to change pre-registered claims.'
+            );
+          }
+        }
+
+        if (
+          isStudyLocked &&
+          (body.metrics !== undefined ||
+            body.claims_matrix !== undefined ||
+            body.environment !== undefined ||
+            body.arms_plan !== undefined)
+        ) {
           throw new StudyRefused(
-            `Value Card is locked (${latest.value_card_digest?.slice(0, 12)}) and cannot be modified (G1).`,
+            `Study lock (${latest.study_lock_digest?.slice(0, 12)}) is sealed and cannot be modified (G1).`,
             409,
-            'Create a new study to change pre-registered claims.'
+            'Create a new study to change metrics, tasks, environment, or arms after Step 7.'
           );
         }
-      }
 
-      if (
-        isStudyLocked &&
-        (body.metrics !== undefined ||
-          body.claims_matrix !== undefined ||
-          body.environment !== undefined ||
-          body.arms_plan !== undefined)
-      ) {
-        throw new StudyRefused(
-          `Study lock (${latest.study_lock_digest?.slice(0, 12)}) is sealed and cannot be modified (G1).`,
-          409,
-          'Create a new study to change metrics, tasks, environment, or arms after Step 7.'
+        const subject = body.subject !== undefined ? validateStudySubject(body.subject) : latest.subject;
+        const purposeBrief =
+          body.purpose_brief !== undefined
+            ? body.purpose_brief === null
+              ? null
+              : validatePurposeBrief(body.purpose_brief)
+            : latest.purpose_brief;
+        const valueCard =
+          body.value_card !== undefined
+            ? body.value_card === null
+              ? null
+              : (() => {
+                  const check = validateStudyCardInput(body.value_card);
+                  if (!check.ok) throw new StudyRefused(check.errors.join(' '), 400);
+                  return check.value;
+                })()
+            : latest.value_card;
+        const environment =
+          body.environment !== undefined
+            ? body.environment === null
+              ? null
+              : validateEnvironmentSpec(body.environment)
+            : latest.environment;
+        const candidateMetrics = body.metrics !== undefined ? body.metrics : latest.metrics;
+        let metrics = latest.metrics;
+        if (candidateMetrics === null) {
+          metrics = null;
+        } else if (body.metrics !== undefined || body.environment !== undefined) {
+          const check = validateMetricTemplates(candidateMetrics, {
+            subjectAllowedExecutables: environment?.allowed_cli_executables ?? [],
+          });
+          if (!check.ok) throw new StudyRefused(check.errors.join(' '), 400);
+          metrics = check.value;
+        }
+        const claimsMatrix =
+          body.claims_matrix !== undefined
+            ? body.claims_matrix === null
+              ? null
+              : validateClaimsMatrix(body.claims_matrix)
+            : latest.claims_matrix;
+        const armsPlan =
+          body.arms_plan !== undefined
+            ? body.arms_plan === null
+              ? null
+              : validateArmsPlan(body.arms_plan)
+            : latest.arms_plan;
+
+        const currentStep =
+          typeof body.current_step === 'number' &&
+          Number.isInteger(body.current_step) &&
+          body.current_step >= 1 &&
+          body.current_step <= 10
+            ? body.current_step
+            : latest.current_step;
+
+        const denylist = await readDenylistObo(req, denylistVolumePath);
+        assertCleanG2AndG6(
+          {
+            subject,
+            purpose_brief: purposeBrief,
+            value_card: valueCard,
+            metrics,
+            claims_matrix: claimsMatrix,
+            environment,
+            arms_plan: armsPlan,
+          },
+          denylist
         );
-      }
 
-      const subject = body.subject !== undefined ? validateStudySubject(body.subject) : latest.subject;
-      const purposeBrief =
-        body.purpose_brief !== undefined
-          ? body.purpose_brief === null
-            ? null
-            : validatePurposeBrief(body.purpose_brief)
-          : latest.purpose_brief;
-      const valueCard =
-        body.value_card !== undefined
-          ? body.value_card === null
-            ? null
-            : (() => {
-                const check = validateStudyCardInput(body.value_card);
-                if (!check.ok) throw new StudyRefused(check.errors.join(' '), 400);
-                return check.value;
-              })()
-          : latest.value_card;
-      const environment =
-        body.environment !== undefined
-          ? body.environment === null
-            ? null
-            : validateEnvironmentSpec(body.environment)
-          : latest.environment;
-      const metrics =
-        body.metrics !== undefined
-          ? body.metrics === null
-            ? null
-            : (() => {
-                const check = validateMetricTemplates(body.metrics, {
-                  subjectAllowedExecutables: environment?.allowed_cli_executables ?? [],
-                });
-                if (!check.ok) throw new StudyRefused(check.errors.join(' '), 400);
-                return check.value;
-              })()
-          : latest.metrics;
-      const claimsMatrix =
-        body.claims_matrix !== undefined
-          ? body.claims_matrix === null
-            ? null
-            : validateClaimsMatrix(body.claims_matrix)
-          : latest.claims_matrix;
-      const armsPlan =
-        body.arms_plan !== undefined
-          ? body.arms_plan === null
-            ? null
-            : validateArmsPlan(body.arms_plan)
-          : latest.arms_plan;
-
-      const currentStep =
-        typeof body.current_step === 'number' &&
-        Number.isInteger(body.current_step) &&
-        body.current_step >= 1 &&
-        body.current_step <= 10
-          ? body.current_step
-          : latest.current_step;
-
-      const denylist = await readDenylistObo(req, denylistVolumePath);
-      assertCleanG2AndG6(
-        {
+        const nextRev: StudySpecRevision = {
+          ...latest,
+          revision_num: latest.revision_num + 1,
+          current_step: currentStep,
+          owner_user: user,
+          assistant_session_id:
+            typeof body.assistant_session_id === 'string' && body.assistant_session_id.trim()
+              ? body.assistant_session_id.trim()
+              : latest.assistant_session_id,
           subject,
           purpose_brief: purposeBrief,
           value_card: valueCard,
@@ -1393,29 +1548,10 @@ export function registerStudyRoutes(
           claims_matrix: claimsMatrix,
           environment,
           arms_plan: armsPlan,
-        },
-        denylist
-      );
-
-      const nextRev: StudySpecRevision = {
-        ...latest,
-        revision_num: latest.revision_num + 1,
-        current_step: currentStep,
-        owner_user: user,
-        assistant_session_id:
-          typeof body.assistant_session_id === 'string' && body.assistant_session_id.trim()
-            ? body.assistant_session_id.trim()
-            : latest.assistant_session_id,
-        subject,
-        purpose_brief: purposeBrief,
-        value_card: valueCard,
-        metrics,
-        claims_matrix: claimsMatrix,
-        environment,
-        arms_plan: armsPlan,
-        created_at: nowIso(),
-      };
-      return { study: await appendRevision(oboRunSql, nextRev) };
+          created_at: nowIso(),
+        };
+        return { study: await appendRevision(oboRunSql, nextRev) };
+      });
     })
   );
 
@@ -1429,45 +1565,47 @@ export function registerStudyRoutes(
       const user = await resolveCurrentUserObo(oboRunSql);
       await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
 
-      const latest = await fetchLatestRevision(oboRunSql, studyId, true);
-      if (!latest) throw new StudyRefused(`Study '${studyId}' was not found.`, 404);
-      if (latest.status !== 'draft') {
-        throw new StudyRefused(
-          `Value Card is already locked at revision ${latest.revision_num} (${latest.value_card_digest?.slice(0, 12)}).`,
-          409,
-          'Proceed to Step 4–7 or start a new study.'
-        );
-      }
+      return withStudyWriteLock(studyId, async () => {
+        const latest = await fetchLatestRevision(oboRunSql, studyId, true);
+        if (!latest) throw new StudyRefused(`Study '${studyId}' was not found.`, 404);
+        if (latest.status !== 'draft') {
+          throw new StudyRefused(
+            `Value Card is already locked at revision ${latest.revision_num} (${latest.value_card_digest?.slice(0, 12)}).`,
+            409,
+            'Proceed to Step 4–7 or start a new study.'
+          );
+        }
 
-      const body = isPlainObject(req.body) ? req.body : {};
-      const candidateCard = body.value_card !== undefined ? body.value_card : latest.value_card;
-      const cardCheck = validateStudyCardInput(candidateCard);
-      if (!cardCheck.ok) {
-        throw new StudyRefused(
-          `Cannot lock Value Card (G1): ${cardCheck.errors.join(' ')}`,
-          400,
-          'Populate claim_text, estimand, ground_truth_source, ground_truth_ref, and falsifier_rule for every claim.'
-        );
-      }
+        const body = isPlainObject(req.body) ? req.body : {};
+        const candidateCard = body.value_card !== undefined ? body.value_card : latest.value_card;
+        const cardCheck = validateStudyCardInput(candidateCard);
+        if (!cardCheck.ok) {
+          throw new StudyRefused(
+            `Cannot lock Value Card (G1): ${cardCheck.errors.join(' ')}`,
+            400,
+            'Populate claim_text, estimand, ground_truth_source, ground_truth_ref, and falsifier_rule for every claim.'
+          );
+        }
 
-      const denylist = await readDenylistObo(req, denylistVolumePath);
-      assertCleanG2AndG6(cardCheck.value, denylist);
+        const denylist = await readDenylistObo(req, denylistVolumePath);
+        assertCleanG2AndG6(cardCheck.value, denylist);
 
-      const digest = computeValueCardDigest(cardCheck.value);
-      const ts = nowIso();
-      const lockedRev: StudySpecRevision = {
-        ...latest,
-        revision_num: latest.revision_num + 1,
-        status: 'card_locked',
-        current_step: Math.max(latest.current_step, 4),
-        owner_user: user,
-        value_card: cardCheck.value,
-        value_card_digest: digest,
-        card_locked_at: ts,
-        card_locked_by: user,
-        created_at: ts,
-      };
-      return { study: await appendRevision(oboRunSql, lockedRev) };
+        const digest = computeValueCardDigest(cardCheck.value);
+        const ts = nowIso();
+        const lockedRev: StudySpecRevision = {
+          ...latest,
+          revision_num: latest.revision_num + 1,
+          status: 'card_locked',
+          current_step: Math.max(latest.current_step, 4),
+          owner_user: user,
+          value_card: cardCheck.value,
+          value_card_digest: digest,
+          card_locked_at: ts,
+          card_locked_by: user,
+          created_at: ts,
+        };
+        return { study: await appendRevision(oboRunSql, lockedRev) };
+      });
     })
   );
 
@@ -1481,63 +1619,83 @@ export function registerStudyRoutes(
       const user = await resolveCurrentUserObo(oboRunSql);
       await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
 
-      const latest = await fetchLatestRevision(oboRunSql, studyId, true);
-      if (!latest) throw new StudyRefused(`Study '${studyId}' was not found.`, 404);
-      if (latest.status !== 'card_locked' || !latest.value_card_digest || !latest.value_card) {
-        throw new StudyRefused(
-          `Study '${studyId}' must have a locked Value Card (Step 3) before sealing Step 7 (current status: ${latest.status}).`,
-          409,
-          'Lock the Value Card in Step 3 first.'
+      return withStudyWriteLock(studyId, async () => {
+        const latest = await fetchLatestRevision(oboRunSql, studyId, true);
+        if (!latest) throw new StudyRefused(`Study '${studyId}' was not found.`, 404);
+        if (latest.status !== 'card_locked' || !latest.value_card_digest || !latest.value_card) {
+          throw new StudyRefused(
+            `Study '${studyId}' must have a locked Value Card (Step 3) before sealing Step 7 (current status: ${latest.status}).`,
+            409,
+            'Lock the Value Card in Step 3 first.'
+          );
+        }
+
+        const body = isPlainObject(req.body) ? req.body : {};
+        const environment = validateEnvironmentSpec(
+          body.environment !== undefined ? body.environment : latest.environment
         );
-      }
+        const metricsCheck = validateMetricTemplates(body.metrics !== undefined ? body.metrics : latest.metrics, {
+          subjectAllowedExecutables: environment.allowed_cli_executables ?? [],
+        });
+        if (!metricsCheck.ok) {
+          throw new StudyRefused(`Cannot seal Study Lock (G3): ${metricsCheck.errors.join(' ')}`, 400);
+        }
+        const lockedClaimIds = new Set(latest.value_card.claims.map((c) => c.claim_id));
+        const claimsMatrix = validateClaimsMatrix(
+          body.claims_matrix !== undefined ? body.claims_matrix : latest.claims_matrix,
+          lockedClaimIds
+        );
+        const armsPlan = validateArmsPlan(body.arms_plan !== undefined ? body.arms_plan : latest.arms_plan);
 
-      const body = isPlainObject(req.body) ? req.body : {};
-      const environment = validateEnvironmentSpec(
-        body.environment !== undefined ? body.environment : latest.environment
-      );
-      const metricsCheck = validateMetricTemplates(body.metrics !== undefined ? body.metrics : latest.metrics, {
-        subjectAllowedExecutables: environment.allowed_cli_executables ?? [],
+        const denylist = await readDenylistObo(req, denylistVolumePath);
+        assertCleanG2AndG6(
+          { metrics: metricsCheck.value, claims_matrix: claimsMatrix, environment, arms_plan: armsPlan },
+          denylist
+        );
+
+        // Once sealed, the suite and arms cannot be corrected in place. Run the
+        // broker's pure request validator now, without preparing or launching a job.
+        validatePrepareRequest(
+          {
+            action_name: 'launch_eval_run',
+            params: {
+              job_key: armsPlan.job_key,
+              suite: claimsMatrix.suite_name,
+              attempts: armsPlan.attempts,
+              n_concurrent: armsPlan.n_concurrent ?? 2,
+              ...(armsPlan.current_model ? { model: armsPlan.current_model } : {}),
+              arms: projectStudyArmsPlanToBrokerArms(armsPlan),
+            },
+          },
+          env.catalog,
+          env.target
+        );
+
+        const studyDigest = computeStudyLockDigest({
+          value_card_digest: latest.value_card_digest,
+          metrics: metricsCheck.value,
+          claims_matrix: claimsMatrix,
+          environment,
+          arms_plan: armsPlan,
+        });
+        const ts = nowIso();
+        const sealedRev: StudySpecRevision = {
+          ...latest,
+          revision_num: latest.revision_num + 1,
+          status: 'study_locked',
+          current_step: Math.max(latest.current_step, 8),
+          owner_user: user,
+          metrics: metricsCheck.value,
+          claims_matrix: claimsMatrix,
+          environment,
+          arms_plan: armsPlan,
+          study_lock_digest: studyDigest,
+          study_locked_at: ts,
+          study_locked_by: user,
+          created_at: ts,
+        };
+        return { study: await appendRevision(oboRunSql, sealedRev) };
       });
-      if (!metricsCheck.ok) {
-        throw new StudyRefused(`Cannot seal Study Lock (G3): ${metricsCheck.errors.join(' ')}`, 400);
-      }
-      const lockedClaimIds = new Set(latest.value_card.claims.map((c) => c.claim_id));
-      const claimsMatrix = validateClaimsMatrix(
-        body.claims_matrix !== undefined ? body.claims_matrix : latest.claims_matrix,
-        lockedClaimIds
-      );
-      const armsPlan = validateArmsPlan(body.arms_plan !== undefined ? body.arms_plan : latest.arms_plan);
-
-      const denylist = await readDenylistObo(req, denylistVolumePath);
-      assertCleanG2AndG6(
-        { metrics: metricsCheck.value, claims_matrix: claimsMatrix, environment, arms_plan: armsPlan },
-        denylist
-      );
-
-      const studyDigest = computeStudyLockDigest({
-        value_card_digest: latest.value_card_digest,
-        metrics: metricsCheck.value,
-        claims_matrix: claimsMatrix,
-        environment,
-        arms_plan: armsPlan,
-      });
-      const ts = nowIso();
-      const sealedRev: StudySpecRevision = {
-        ...latest,
-        revision_num: latest.revision_num + 1,
-        status: 'study_locked',
-        current_step: Math.max(latest.current_step, 8),
-        owner_user: user,
-        metrics: metricsCheck.value,
-        claims_matrix: claimsMatrix,
-        environment,
-        arms_plan: armsPlan,
-        study_lock_digest: studyDigest,
-        study_locked_at: ts,
-        study_locked_by: user,
-        created_at: ts,
-      };
-      return { study: await appendRevision(oboRunSql, sealedRev) };
     })
   );
 

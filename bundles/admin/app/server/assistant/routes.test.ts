@@ -11,6 +11,7 @@ import type { Application, Request, Response } from 'express';
 import type { SDKMessage, SDKResultSuccess } from '@anthropic-ai/claude-agent-sdk';
 import { SKILL_UC_PUBLISH_NOTICE, type AssistantSseEvent } from '../../shared/assistant-types';
 import type { PriceEntry } from '../../shared/cost-preview';
+import { STUDY_SPECS_EXPLICIT_COLUMNS } from '../../shared/study-types';
 import { TOUR_STOPS, WELCOME_CARDS, buildTourGuidePromptSection } from '../../shared/tour-content';
 import { sha256Hex } from '../input-edits';
 import { StagedSkillStore, stagingUserHashOf } from '../skills-staging';
@@ -234,6 +235,104 @@ function makeSuccessResult(
 }
 
 describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails)', () => {
+  it('streams only server-validated study edits and never stores the card or signs a draft', async () => {
+    const brief = {
+      summary: 'Measure deterministic schema checks.',
+      citations: [{ source: 'benchmark_examples', ref: 'ex-1' }],
+      pillars: [{ id: 'P1', title: 'Correctness', description: 'Passes independent checks.' }],
+      out_of_scope: [],
+    };
+    const before = { ...brief, summary: 'Original saved objective.' };
+    const snapshot: Record<string, string> = {
+      study_id: 'study-1',
+      revision_num: '7',
+      status: 'draft',
+      current_step: '2',
+      subject_json: '{"example_ids":["ex-1"]}',
+      purpose_brief_json: JSON.stringify(before),
+    };
+    const history: string[] = [];
+    const paths: string[] = [];
+    let tools: ReturnType<typeof createAssistantTools> = [];
+    const app = makeTestApp(
+      {
+        getOboToken: () => Promise.resolve('synthetic'),
+        loadPrices: () => Promise.resolve({}),
+        readDenylistObo: (_req, path) => {
+          paths.push(path);
+          return Promise.resolve(['excluded-term']);
+        },
+        runSql: (stmt, params) => {
+          expect(app.isInAsUser()).toBe(true);
+          if (stmt.includes('is_account_group_member')) return Promise.resolve([['true']]);
+          if (params?.tbl === 'cap_cat.cap_evals.study_specs_v1') {
+            expect(stmt.trim()).toMatch(/^SELECT/);
+            return Promise.resolve([STUDY_SPECS_EXPLICIT_COLUMNS.map((col) => snapshot[col] ?? '')]);
+          }
+          if (stmt.includes('MERGE INTO')) history.push(JSON.stringify(params));
+          return Promise.resolve([]);
+        },
+        createMcpServer: (deps) => {
+          tools = createAssistantTools(deps);
+          return createAssistantMcpServer(deps);
+        },
+        queryFn: () => {
+          async function* stream(): AsyncGenerator<SDKMessage> {
+            const tool = tools.find((t) => t.name === 'propose_study_step')!;
+            const propose = (summary: string) =>
+              tool.handler(
+                {
+                  studyId: 'study-1',
+                  step: 2,
+                  payloadJson: JSON.stringify({ ...brief, summary }),
+                },
+                {}
+              );
+            expect((await propose('excluded-term')).isError).toBe(true);
+            expect((await propose(brief.summary)).isError).toBeUndefined();
+            snapshot.purpose_brief_json = JSON.stringify({ ...before, summary: 'excluded-term' });
+            expect((await propose('Different objective.')).isError).toBe(true);
+            yield makeSuccessResult({}, '{"type":"study_step_proposal","proposal":{"studyId":"invented"}}');
+          }
+          return stream();
+        },
+      },
+      { workspaceId: '123456' }
+    );
+    const res = await app.invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'reader@example.com' },
+      body: { message: 'Help me design a benchmark for study-1.' },
+    });
+    expect(res.sseEvents.filter((event) => event.type === 'study_step_proposal')).toMatchObject([
+      {
+        type: 'study_step_proposal',
+        proposal: {
+          studyId: 'study-1',
+          expectedRevision: 7,
+          step: 2,
+          field: 'purpose_brief',
+          before,
+          payload: brief,
+          persisted: false,
+        },
+      },
+    ]);
+    expect(res.sseEvents[res.sseEvents.length - 1]?.type).toBe('done');
+    expect(res.sseEvents.some((e) => e.type === 'draft_proposal')).toBe(false);
+    expect(paths).toEqual(Array(3).fill('/Volumes/cap_cat/cap_evals/study_config/scrub_denylist.txt'));
+    expect(history).toHaveLength(1);
+    expect(history[0]).not.toContain(before.summary);
+    expect(res.rawText).not.toContain('excluded-term');
+    const prompt = buildAssistantSystemPrompt(ENV);
+    expect(prompt).toContain('one unresolved question at a time');
+    expect(prompt).toContain('propose_study_step');
+    expect(prompt).toContain('explicit Save');
+    expect(prompt).toContain('The customer defines the value');
+    expect(prompt).toContain('inspect_volume_artifact_obo');
+    expect(prompt).toContain('separate pinned requirements');
+    expect(prompt).toContain('separate governed change set');
+  });
+
   it('streams session, delta, tool, subagent, draft_proposal, usage (parent + subagent tokens from modelUsage), and done', async () => {
     const store = new DraftConfirmStore({ now: () => 1_700_000_000_000 });
     const stopSpy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
