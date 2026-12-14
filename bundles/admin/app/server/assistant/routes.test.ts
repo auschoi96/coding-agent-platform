@@ -258,6 +258,9 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
           return createAssistantMcpServer(deps);
         },
         queryFn: ({ options }) => {
+          expect(options.systemPrompt).toContain('ask only for one real task');
+          expect(options.systemPrompt).toContain('Wait for the answer before asking what a good result looks like');
+          expect(options.systemPrompt).toContain('Do not open with a study plan');
           expect(options.systemPrompt).toContain('A bundle comparison cannot identify a component effect');
           expect(options.systemPrompt).toContain('get_study_template');
           expect(options.systemPrompt).toContain('at most 3 named candidates');

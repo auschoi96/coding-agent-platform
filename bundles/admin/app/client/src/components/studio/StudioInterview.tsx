@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { ArrowUp, Paperclip, Sparkles, Square } from 'lucide-react';
 import {
@@ -11,6 +11,8 @@ import {
 } from '@/lib/assistant';
 import { useAssistantAvailability } from '@/lib/assistant-availability';
 import { AUTH_FAILURE_EVENT } from '@/lib/kit';
+import { AssistantMarkdown } from '@/components/AssistantMarkdown';
+import { interviewQuestion } from '@/lib/interview-question';
 import { BenchmarksPage } from '@/pages/Benchmarks';
 import { StudyStepProposalCard } from '@/components/StudyStepProposalCard';
 import type { AssistantMessage } from '../../../../shared/assistant-types';
@@ -27,12 +29,22 @@ interface Props {
 
 const suggestions = [
   'How well does my coding agent do my work today?',
-  'I know what good work looks like. Help me turn it into tests.',
-  'I changed a tool, skill or model. Help me compare results.',
+  'Help me turn an example into a test.',
+  'I want to compare two setups.',
 ];
 
 type Turn = Pick<AssistantMessage, 'id' | 'role' | 'text'>;
 type Proposal = StudyIntakeProposal | StudyStepProposal;
+
+function Message({ turn }: { turn: Turn }) {
+  if (turn.role === 'user')
+    return (
+      <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-xl bg-muted px-4 py-3">
+        {turn.text}
+      </p>
+    );
+  return <AssistantMarkdown text={turn.text} />;
+}
 
 export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenEditor }: Props) {
   const availability = useAssistantAvailability();
@@ -179,6 +191,18 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
     study.revision_num === proposal.expectedRevision
       ? proposal
       : null;
+  const last = turns.at(-1);
+  const question = useMemo(() => {
+    if (last?.role !== 'assistant' || working || proposal || step >= 8 || error) return null;
+    return interviewQuestion(last.text, !study);
+  }, [last, working, proposal, step, error, study]);
+  const latestUserIndex = turns.map((turn) => turn.role).lastIndexOf('user');
+  const split = Math.max(0, latestUserIndex);
+  const history = turns.slice(0, split);
+  const visible = turns.slice(split, question ? -1 : undefined);
+  const start = !turns.length && !working;
+  const placeholder = question?.placeholder ?? (start && !study ? 'Describe a goal or a task…' : 'Write your reply…');
+  const foldDetails = !study && question && (question.details.length > 200 || question.details === last?.text);
   const disabled = working || busy || !availability.available;
   return (
     <section
@@ -209,53 +233,76 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
         role="log"
         aria-label="Conversation"
       >
-        <div className="space-y-2">
-          <h2 className="text-xl font-semibold tracking-tight">
-            {study ? 'What would you like to work on?' : 'What work should your agent do well?'}
-          </h2>
-          <p className="text-muted-foreground leading-relaxed">
-            {study
-              ? 'I can read the saved study and help you finish it. Save any manual edits you want me to use.'
-              : 'Start with a goal or an example. I’ll help you define success, build a benchmark and measure your current agent. You can compare changes later.'}
-          </p>
-        </div>
-        {!study && !turns.length && (
-          <div className="flex flex-col items-start gap-2">
-            {suggestions.map((text) => (
-              <button
-                key={text}
-                type="button"
-                className="rounded-lg border border-border px-3 py-2 text-left hover:bg-muted"
-                onClick={() => {
-                  setInput((prev) => (prev.trim() ? prev + '\n' + text : text));
-                  composer.current?.focus();
-                }}
-              >
-                {text}
-              </button>
-            ))}
+        {start && (
+          <div className="space-y-2">
+            <h2 className="text-xl font-semibold tracking-tight">
+              {study ? 'What would you like to work on?' : 'What work should your agent do well?'}
+            </h2>
+            <p className="text-muted-foreground">
+              {study
+                ? 'Save any manual edits you want me to use.'
+                : 'A sentence is enough. We’ll choose the metrics together.'}
+            </p>
+            {!study && (
+              <details>
+                <summary className="cursor-pointer text-sm text-link">See examples</summary>
+                <div className="mt-2 flex flex-col items-start gap-2">
+                  {suggestions.map((text) => (
+                    <button
+                      key={text}
+                      type="button"
+                      className="rounded-lg border border-border px-3 py-2 text-left hover:bg-muted"
+                      onClick={() => {
+                        setInput((prev) => (prev.trim() ? prev + '\n' + text : text));
+                        composer.current?.focus();
+                      }}
+                    >
+                      {text}
+                    </button>
+                  ))}
+                </div>
+              </details>
+            )}
           </div>
         )}
-        {turns.map(
-          (turn) =>
-            turn.text && (
-              <div
-                key={turn.id}
-                className={
-                  turn.role === 'user'
-                    ? 'ml-auto w-fit max-w-[90%] whitespace-pre-wrap break-words rounded-xl bg-muted px-4 py-3'
-                    : 'whitespace-pre-wrap break-words leading-relaxed'
-                }
-              >
-                {turn.text}
-              </div>
-            )
+        {history.length > 0 && (
+          <details key={history.at(-1)?.id} data-testid="studio-history">
+            <summary className="cursor-pointer text-sm text-link">Earlier messages ({history.length})</summary>
+            <div className="mt-3 space-y-4">
+              {history.map((turn) => (
+                <Message key={turn.id} turn={turn} />
+              ))}
+            </div>
+          </details>
         )}
+        {visible.map((turn) => (
+          <Message key={turn.id} turn={turn} />
+        ))}
         {working && (
-          <p className="whitespace-pre-wrap break-words" role="status">
-            {partial || 'Working on your study…'}
-          </p>
+          <div role="status">
+            {partial ? (
+              <div className={study ? undefined : 'line-clamp-3'}>
+                <AssistantMarkdown text={partial} />
+              </div>
+            ) : (
+              'Working on your study…'
+            )}
+          </div>
         )}
+        {question?.details &&
+          (foldDetails ? (
+            <details key={last?.id} className="group/details" data-testid="studio-details">
+              <summary className="cursor-pointer text-sm text-link">
+                <span className="group-open/details:hidden">Show details</span>
+                <span className="hidden group-open/details:inline">Hide details</span>
+              </summary>
+              <div className="mt-3">
+                <AssistantMarkdown text={question.details} />
+              </div>
+            </details>
+          ) : (
+            <AssistantMarkdown text={question.details} />
+          ))}
         {newProposal && session && (
           <div
             className="space-y-3 rounded-lg border border-border bg-muted/20 p-4"
@@ -315,7 +362,7 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
             The study agent is unavailable. You can continue in Manual setup.
           </p>
         )}
-        {study && !working && !edit && (
+        {study && !working && !edit && !question && (
           <div className="flex flex-wrap gap-2">
             {!session && study.assistant_session_id && (
               <Button
@@ -363,34 +410,32 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
             />
           </div>
         )}
+        {question && (
+          <div
+            id="studio-current-question"
+            data-testid="studio-current-question"
+            aria-live="polite"
+            className="space-y-1 font-semibold text-base text-foreground"
+          >
+            <AssistantMarkdown text={question.question} />
+          </div>
+        )}
         <form
-          className="flex items-end gap-2"
+          className="space-y-2"
           onSubmit={(e) => {
             e.preventDefault();
             void send(input);
           }}
         >
-          <Button
-            type="button"
-            variant="outline"
-            size="icon"
-            aria-label="Add a session example"
-            title="Add a session example"
-            data-testid="chat-add-example"
-            disabled={disabled}
-            aria-expanded={examples === 'open'}
-            onClick={() => setExamples(examples === 'open' ? 'hidden' : 'open')}
-          >
-            <Paperclip className="size-4" aria-hidden="true" />
-          </Button>
           <textarea
             ref={composer}
             rows={2}
-            className="min-w-0 flex-1 resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm"
+            className="block w-full min-w-0 resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm"
             aria-label="Message the study agent"
             data-testid="studio-message"
             disabled={working || busy}
-            placeholder={turns.length ? 'Reply or ask for a change…' : 'Describe your goal or choose an example…'}
+            aria-describedby={question ? 'studio-current-question' : undefined}
+            placeholder={placeholder}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -400,21 +445,35 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
               }
             }}
           />
-          {working ? (
-            <Button type="button" size="icon" aria-label="Stop response" onClick={() => request.current?.abort()}>
-              <Square className="size-4" />
-            </Button>
-          ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <Button
-              type="submit"
-              size="icon"
-              aria-label="Send to study agent"
-              data-testid="studio-send"
-              disabled={disabled || !input.trim()}
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-testid="chat-add-example"
+              disabled={disabled}
+              aria-expanded={examples === 'open'}
+              onClick={() => setExamples(examples === 'open' ? 'hidden' : 'open')}
             >
-              <ArrowUp className="size-4" />
+              <Paperclip className="size-4" aria-hidden="true" />
+              {examples === 'open' ? 'Hide session picker' : 'Attach a session'}
             </Button>
-          )}
+            {working ? (
+              <Button type="button" size="icon" aria-label="Stop response" onClick={() => request.current?.abort()}>
+                <Square className="size-4" />
+              </Button>
+            ) : (
+              <Button
+                type="submit"
+                size="sm"
+                aria-label="Send to study agent"
+                data-testid="studio-send"
+                disabled={disabled || !input.trim()}
+              >
+                Send <ArrowUp className="size-4" aria-hidden="true" />
+              </Button>
+            )}
+          </div>
         </form>
         <p className="text-xs text-muted-foreground">
           {TRACE_TRANSPARENCY_NOTE}. Keep secrets out of chat. {cost && 'Last turn · ' + cost}

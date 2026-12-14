@@ -845,9 +845,26 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         });
         await flush(6);
       };
-      server.replies.push([done('Which examples should I use?')]);
+      const reply = [
+        '### Suggested checks',
+        '',
+        '| Metric | Meaning |',
+        '| --- | --- |',
+        '| **Success** | Task passes |',
+        '',
+        '**What is one real task you would try, and what would a good result look like?**',
+      ].join('\n');
+      server.replies.push([done(reply)]);
       await submit();
-      expect(node('studio-interview')?.textContent).toContain('Which examples');
+      expect(node('studio-current-question')?.textContent).toBe('What is one real task you would try?');
+      expect(node('studio-message')?.getAttribute?.('aria-describedby')).toBe('studio-current-question');
+      const details = node('studio-details')!;
+      expect(details.tagName).toBe('DETAILS');
+      expect(details.getAttribute?.('open')).toBeNull();
+      expect(findNodes(details, (n) => n.tagName === 'TABLE')).toHaveLength(1);
+      expect(findNodes(details, (n) => n.tagName === 'STRONG')[0].textContent).toBe('Success');
+      expect(details.textContent).toContain('what would a good result look like?');
+      expect(details.textContent).not.toContain('**');
       expect(chatCalls()[0].body).toMatchObject({ pageContext: { pathname: '/evals', studio: 'new' } });
       await clickNode(node('chat-add-example'));
       await flush(8);
