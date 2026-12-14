@@ -2,6 +2,7 @@
 // Consumes shared StudyReadoutResponse / StudyReadoutRun directly without duplicating types.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { studyPairSchema } from '../../../shared/study-pair';
 import { getStudyReadout, StudyApiError } from '@/lib/studies';
 import { formatSettledCostUsd } from '@/lib/study-readout';
 import type { StudyReadoutLoadState } from '@/components/studio/StudyReadoutView';
@@ -19,6 +20,16 @@ function isValidReadoutRun(raw: unknown): raw is StudyReadoutRun {
   }
   if (obj.costUsd !== null && (typeof obj.costUsd !== 'number' || !Number.isFinite(obj.costUsd))) {
     return false;
+  }
+  if (obj.pair !== undefined) {
+    const pair = studyPairSchema.safeParse(obj.pair);
+    if (
+      !pair.success ||
+      pair.data.candidateRun !== obj.runId ||
+      pair.data.referenceRun !== `${obj.comparison}-${pair.data.reference}` ||
+      pair.data.candidateRun !== `${obj.comparison}-${pair.data.candidate}`
+    )
+      return false;
   }
   if (obj.evidence !== undefined) {
     const ev = obj.evidence;

@@ -5,12 +5,15 @@ import {
   type StudyTaskObservation,
 } from '../shared/study-types';
 import type { SqlRunner } from './install-record';
+import { studyPairSchema, type StudyPairResult } from '../shared/study-pair';
+import type { StudyArmsPlan } from '../shared/study-types';
 
 interface LockedIdentity {
   studyId: string;
   revision: number;
   lockDigest: string;
   cardDigest: string;
+  reportPair?: StudyArmsPlan['report_pair'];
 }
 
 // Rank before checking eligibility. Re-gating a run can invalidate previously published evidence.
@@ -29,6 +32,7 @@ WITH ranked AS (
 ), eligible AS (
   SELECT run_id, gated_at, verdict, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, labels['card.comparison'] AS comparison_id,
          labels['card.arm'] AS arm, labels['card.verdict'] AS rung,
+         labels['card.study_pair'] AS pair_result, labels['card.incomplete_kinds'] AS incomplete_kinds,
          labels['card.better'] AS better, labels['card.broken_kinds'] AS broken_kinds
   FROM ranked
   WHERE recency = 1 AND copies = 1
@@ -52,8 +56,14 @@ SELECT g.gated_at, g.run_id, g.comparison_id, g.verdict, g.rung, g.better, g.bro
        MIN(COALESCE(t.labels['byo_requirements_digest'],'')) AS requirements_min, MAX(COALESCE(t.labels['byo_requirements_digest'],'')) AS requirements_max,
        MIN(COALESCE(t.labels['byo_artifact_pinning'],'')) AS pinning_min, MAX(COALESCE(t.labels['byo_artifact_pinning'],'')) AS pinning_max,
        MIN(COALESCE(t.labels['byo_config_digest'],'')) AS config_min, MAX(COALESCE(t.labels['byo_config_digest'],'')) AS config_max,
-       MIN(COALESCE(t.labels['byo_wheelhouse_digest'],'')) AS wheelhouse_min, MAX(COALESCE(t.labels['byo_wheelhouse_digest'],'')) AS wheelhouse_max
+       MIN(COALESCE(t.labels['byo_wheelhouse_digest'],'')) AS wheelhouse_min, MAX(COALESCE(t.labels['byo_wheelhouse_digest'],'')) AS wheelhouse_max,
+       CASE WHEN MAX(i.last_hack) > g.gated_at THEN NULL ELSE MAX(g.pair_result) END AS pair_result,
+       MAX(g.incomplete_kinds) AS incomplete_kinds
 FROM eligible g JOIN IDENTIFIER(:usage) t ON g.run_id = t.run_id
+LEFT JOIN (
+  SELECT trial_id, MAX(scanned_at) AS last_hack FROM IDENTIFIER(:integrity)
+  WHERE verdict = 'hack' GROUP BY trial_id
+) i ON i.trial_id = t.trial_id
 GROUP BY g.run_id, g.comparison_id, g.gated_at, g.verdict, g.rung, g.better, g.broken_kinds,
          g.arm, g.pass_at_1, g.baseline_pass_at_1, g.delta, g.ci_low, g.ci_high
 HAVING COUNT(DISTINCT t.trial_id) = COUNT(*)
@@ -71,7 +81,7 @@ HAVING COUNT(DISTINCT t.trial_id) = COUNT(*)
 SELECT run_id, comparison_id, verdict, rung, better, broken_kinds, estimated_usd,
        arm, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, observed,
        COUNT(*) OVER () AS result_count, runtime_min, runtime_max, requirements_min, requirements_max,
-       pinning_min, pinning_max, config_min, config_max, wheelhouse_min, wheelhouse_max
+       pinning_min, pinning_max, config_min, config_max, wheelhouse_min, wheelhouse_max, pair_result, incomplete_kinds
 FROM matched
 ORDER BY gated_at DESC, run_id
 LIMIT 201`;
@@ -108,7 +118,7 @@ function observedTasks(raw: string | null): StudyTaskObservation[] {
 function runSummary(row: readonly (string | null)[], revision: number, suiteDigest: string): StudyReadoutRun {
   const [runId, comparison, legacy, rung, better, brokenKinds, rawCost] = row;
   if (
-    (row.length !== 7 && row.length !== 25) ||
+    (row.length !== 7 && row.length !== 25 && row.length !== 27) ||
     !runId?.trim() ||
     !comparison?.trim() ||
     !legacy?.trim() ||
@@ -172,7 +182,7 @@ function runSummary(row: readonly (string | null)[], revision: number, suiteDige
 export async function readStudyEvidence(
   oboRunSql: SqlRunner,
   catalog: string,
-  { studyId, revision, lockDigest, cardDigest }: LockedIdentity
+  { studyId, revision, lockDigest, cardDigest, reportPair }: LockedIdentity
 ): Promise<StudyReadoutResponse> {
   const identity = { study_id: studyId, lock_digest: lockDigest, card_digest: cardDigest };
   // Use the same latest receipt as launch. Never fall back past a failing calibration.
@@ -202,6 +212,7 @@ export async function readStudyEvidence(
     suite_digest: suite,
     gates: `${catalog}.cap_evals.harbor_gate_results`,
     usage: `${catalog}.cap_evals.harbor_trial_usage`,
+    integrity: `${catalog}.cap_evals.harbor_integrity`,
   });
   if (rows.length > 200) {
     return {
@@ -211,8 +222,52 @@ export async function readStudyEvidence(
     };
   }
   if (!rows.length) return { state: 'confirmed_empty', studyId };
-  if (rows.some((row) => row.length === 25 && Number(row[14]) !== rows.length))
+  if (rows.some((row) => row.length >= 25 && Number(row[14]) !== rows.length))
     throw new Error('Incomplete readout response.');
   // A gate verdict alone cannot resolve the study's individual claims.
-  return { state: 'partial', studyId, runs: rows.map((row) => runSummary(row, revision, suite)) };
+  const runs = rows.map((row) => runSummary(row, revision, suite));
+  if (reportPair) {
+    // Both latest gate rows must still carry the exact same evaluation. Re-gating
+    // either side alone invalidates a previous pair, even if the run IDs are reused.
+    for (const [i, row] of rows.entries()) {
+      if (row[7] !== reportPair.candidate || !row[25]) continue;
+      const refs = rows.filter((r) => r[1] === row[1] && r[7] === reportPair.reference);
+      if (refs.length !== 1 || refs[0][25] !== row[25]) continue;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(row[25]);
+      } catch {
+        continue;
+      }
+      const parsed = studyPairSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      const p = parsed.data;
+      if (
+        matchesPairSide(refs[0], p.referenceRun, p.left) &&
+        matchesPairSide(row, p.candidateRun, p.right) &&
+        p.reference === reportPair.reference &&
+        p.candidate === reportPair.candidate
+      ) {
+        runs[i].pair = p;
+      }
+    }
+  }
+  return { state: 'partial', studyId, runs };
+}
+
+function matchesPairSide(row: readonly (string | null)[], id: string, identity: StudyPairResult['left']) {
+  // A different base harness can invalidate a comparison to current while the
+  // two candidates still have a valid comparison with one another.
+  const baseOnly = row[3] === 'incomplete' && row[26] === 'baseline_incomplete';
+  return (
+    row[0] === id &&
+    id === `${row[1]}-${row[7]}` &&
+    (baseOnly || (row[2] !== 'incomplete' && !['incomplete', 'not_tested', 'broken'].includes(row[3] ?? ''))) &&
+    !row[5]?.trim() &&
+    row[15] === identity.runtime &&
+    row[17] === identity.requirements &&
+    row[21] === identity.config &&
+    row[23] === identity.wheelhouse &&
+    (identity.requirements ? row[19] === 'requirements_hashes' : !row[19])
+  );
 }

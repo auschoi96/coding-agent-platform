@@ -480,18 +480,24 @@ describe('AssistantDrawer first-timer starter prompts', () => {
     user: 'alice@example.com',
   };
 
-  it('renders FIRST_TIMER_STARTER_PROMPTS first ahead of operational prompts when setup is not yet complete', () => {
+  function renderDrawer(setup: 'fresh' | 'completed') {
     const store = new MemoryStorage();
     vi.stubGlobal('localStorage', store);
+    if (setup === 'completed') {
+      markGettingStartedCompleted('prod_cat', 'alice@example.com', store);
+    }
 
-    const html = renderToStaticMarkup(
+    return renderToStaticMarkup(
       <KitContext.Provider value={ctx}>
         <MemoryRouter initialEntries={['/']}>
           <AssistantDrawer open={true} onOpenChange={vi.fn()} />
         </MemoryRouter>
       </KitContext.Provider>
     );
+  }
 
+  it('renders FIRST_TIMER_STARTER_PROMPTS first ahead of operational prompts when setup is not yet complete', () => {
+    const html = renderDrawer('fresh');
     expect(FIRST_TIMER_STARTER_PROMPTS).toEqual(['Give me a tour', 'What can I do here?', 'What should I do first?']);
 
     const expectedOrder = [...FIRST_TIMER_STARTER_PROMPTS, ...OPERATIONAL_STARTER_PROMPTS];
@@ -504,17 +510,7 @@ describe('AssistantDrawer first-timer starter prompts', () => {
   });
 
   it('renders only operational starter prompts once setup is completed or dismissed for that catalog and user', () => {
-    const store = new MemoryStorage();
-    vi.stubGlobal('localStorage', store);
-    markGettingStartedCompleted('prod_cat', 'alice@example.com', store);
-
-    const html = renderToStaticMarkup(
-      <KitContext.Provider value={ctx}>
-        <MemoryRouter initialEntries={['/']}>
-          <AssistantDrawer open={true} onOpenChange={vi.fn()} />
-        </MemoryRouter>
-      </KitContext.Provider>
-    );
+    const html = renderDrawer('completed');
 
     for (const firstTimerPrompt of FIRST_TIMER_STARTER_PROMPTS) {
       expect(html).not.toContain(firstTimerPrompt);

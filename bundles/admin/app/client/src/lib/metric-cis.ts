@@ -64,6 +64,8 @@ export interface GateMetricCiRow {
   provenance?: string | null;
   /** Spec 1 v3: optional note when isolated confirmed behaviour-hack trial(s) were excluded from metric.* averages. */
   hack_exclusion_note?: string | null;
+  /** Per-run eligible and observed trials. Absent on measurements before metric coverage. */
+  coverage_json?: string | null;
 }
 
 export interface FormattedMetricCi {

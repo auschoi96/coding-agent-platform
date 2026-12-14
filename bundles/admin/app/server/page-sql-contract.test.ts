@@ -1131,13 +1131,24 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(sqlCols).toEqual(['avg_score', 'metric_name', 'run_id', 'trial_count']);
     expect(sqlCols).toEqual(dtsCols);
     expect(sql).toMatch(/LATERAL\s+VIEW\s+EXPLODE/i);
+    expect(sql).toMatch(/reward_val\s+IS\s+NOT\s+NULL/i);
     expect(sql).not.toMatch(/\b(prompt|transcript|requester|user_email|exception_message)\b/i);
   });
 
   it('eval_run_metrics.obo.sql (a) excludes scan-flagged hacks via harbor_integrity', () => {
     const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
-    expect(sql).toMatch(/PARTITION\s+BY\s+trial_id\s+ORDER\s+BY\s+scanned_at\s+DESC/i);
+    expect(sql).toMatch(/PARTITION\s+BY\s+run_id,\s*trial_id\s+ORDER\s+BY\s+scanned_at\s+DESC/i);
+    expect(sql).toContain('li.run_id = t.run_id AND li.trial_id = t.trial_id');
     expect(sql).toMatch(/COALESCE\(\s*li\.verdict\s*,\s*''\s*\)\s*(<>|!=)\s*'hack'/i);
+  });
+
+  it('binds a human clearance to the gate and the exact scan without reading review data', () => {
+    const sql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'eval_run_metrics.obo.sql'), 'utf8'));
+    expect(sql).not.toContain('integrity_review');
+    expect(sql).toContain("CASE verdict WHEN 'hack' THEN 2");
+    expect(sql).toContain('li.flagged_at_time = 1 AND li.scanned_at <= lg.gated_at');
+    expect(sql).toContain('count(*) OVER (PARTITION BY run_id, gated_at) = 1');
+    expect(sql).toContain("try_element_at(lg.labels, 'card.cleared_metric_scans')");
   });
 
   it('eval_run_metrics.obo.sql (b) excludes gate-recorded and reviewer-marked hacks via latest_gate', () => {
@@ -1425,8 +1436,8 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });
 
-  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to design-E8.md v3.13 §1c-1f (64 card.* keys, zero bare reads)', () => {
-    // Canonical 64-key list: design-E8.md v3.10 §1c (44 keys) + 5 cost provenance + 3 layer-2 labels + 4 Spec 1 quarantine labels + 8 next12 study-binding labels (v3.13).
+  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to 66 card.* keys, zero bare reads', () => {
+    // The 64 v3.13 keys plus the study comparison and reviewed scan identities.
     // The only non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
     const DESIGN_E8_V32_CARD_LABEL_KEYS = [
       'card.arm',
@@ -1435,6 +1446,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.better',
       'card.broken',
       'card.broken_kinds',
+      'card.cleared_metric_scans',
       'card.comparison',
       'card.cost_basis',
       'card.cost_left_out',
@@ -1475,6 +1487,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.study_evidence_status',
       'card.study_id',
       'card.study_lock_digest',
+      'card.study_pair',
       'card.study_revision',
       'card.study_run_kind',
       'card.study_suite_digest',
@@ -1496,7 +1509,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     ] as const;
 
     const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(64);
+    expect(allowedKeys.size).toBe(66);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)
@@ -1506,7 +1519,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const bareReads: string[] = [];
     const unknownCardKeys: string[] = [];
 
-    const allowedMetricResultLabelKeys = new Set(['arm', 'comparison', 'hack_exclusion_note']);
+    const allowedMetricResultLabelKeys = new Set(['arm', 'comparison', 'hack_exclusion_note', 'coverage_v1']);
     const allowedTrialLabelKeys = new Set(['configured_primary_model']);
     const badMetricResultLabels: string[] = [];
     const badTrialLabels: string[] = [];
@@ -2132,6 +2145,9 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       fs.readFileSync(path.join(QUERIES_DIR, 'eval_gate_metric_cis.obo.sql'), 'utf8')
     );
     expect(metricCisSql).toContain("try_element_at(m.labels, 'hack_exclusion_note') AS hack_exclusion_note");
+    expect(metricCisSql).toMatch(
+      /m\.ci_status = 'suppressed'\s+THEN CAST\(NULL AS STRING\) ELSE try_element_at\(m\.labels, 'coverage_v1'\) END AS coverage_json/i
+    );
     const metricCiBlock = analyticsDts.match(/eval_gate_metric_cis:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
     expect(metricCiBlock).not.toBeNull();
     expect(metricCiBlock![1]).toMatch(/\bhack_exclusion_note:\s*string\s*\|\s*null;/);

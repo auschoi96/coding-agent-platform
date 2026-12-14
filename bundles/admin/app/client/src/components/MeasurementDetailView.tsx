@@ -187,6 +187,8 @@ export interface MeasurementDetailArmEntry {
   label?: string;
   isReference: boolean;
   metrics: ReadonlyArray<{ metric_name: string; avg_score: number; trial_count: number }>;
+  metricEvidence?: readonly GateMetricCiRow[];
+  metricState?: 'loading' | 'error' | 'limited' | 'ready' | 'legacy';
   telemetry?: ArmTelemetryRow | null;
   taskRates?: readonly RunTaskRateRow[];
   pendingPassingTrials?: number;

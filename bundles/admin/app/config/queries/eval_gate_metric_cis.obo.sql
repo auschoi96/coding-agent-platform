@@ -83,6 +83,8 @@ SELECT
   try_element_at(m.labels, 'arm') AS arm,
   try_element_at(m.labels, 'comparison') AS comparison,
   try_element_at(m.labels, 'hack_exclusion_note') AS hack_exclusion_note,
+  CASE WHEN pgh.run_id IS NOT NULL OR bpgh.run_id IS NOT NULL OR m.ci_status = 'suppressed'
+       THEN CAST(NULL AS STRING) ELSE try_element_at(m.labels, 'coverage_v1') END AS coverage_json,
   (pgh.run_id IS NOT NULL) AS post_gate_hack,
   (bpgh.run_id IS NOT NULL) AS baseline_post_gate_hack
 FROM IDENTIFIER(:catalog || '.cap_evals.harbor_gate_metric_results') m

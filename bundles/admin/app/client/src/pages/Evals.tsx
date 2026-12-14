@@ -322,6 +322,7 @@ export function EvalsPage() {
 
   const metricsByRun = useMemo(() => {
     const map = new Map<string, Array<{ metric_name: string; avg_score: number; trial_count: number }>>();
+    if (runMetrics.error || runMetrics.isStale) return map;
     for (const row of runMetrics.data ?? []) {
       const list = map.get(row.run_id) ?? [];
       list.push(row);
@@ -331,11 +332,11 @@ export function EvalsPage() {
       list.sort((a, b) => a.metric_name.localeCompare(b.metric_name));
     }
     return map;
-  }, [runMetrics.data]);
+  }, [runMetrics.data, runMetrics.error, runMetrics.isStale]);
 
   const metricCisByRun = useMemo(() => {
     const map = new Map<string, GateMetricCiRow[]>();
-    if (gateMetricCis.error || !gateMetricCis.data) return map;
+    if (gateMetricCis.error || gateMetricCis.isStale || !gateMetricCis.data) return map;
     for (const row of gateMetricCis.data) {
       const list = map.get(row.run_id) ?? [];
       list.push(row);
@@ -345,7 +346,18 @@ export function EvalsPage() {
       list.sort((a, b) => a.metric_name.localeCompare(b.metric_name));
     }
     return map;
-  }, [gateMetricCis.data, gateMetricCis.error]);
+  }, [gateMetricCis.data, gateMetricCis.error, gateMetricCis.isStale]);
+
+  const metricQueries = hasGateMetricResults ? [runMetrics, tablePresence, gateMetricCis] : [runMetrics, tablePresence];
+  const metricState = metricQueries.some((q) => q.error)
+    ? 'error'
+    : metricQueries.some((q) => q.loading || q.isStale || q.refreshing || !q.data)
+      ? 'loading'
+      : !hasGateMetricResults
+        ? 'legacy'
+        : (gateMetricCis.data?.length ?? 0) >= 1000
+          ? 'limited'
+          : 'ready';
 
   const mergedGateRows = useMemo(() => {
     const byId = new Map<string, MeasurementDetailRow & MeasurementGroupChildRow>();
@@ -1538,6 +1550,8 @@ export function EvalsPage() {
                           configFingerprint: armCfg?.config_fingerprint ?? null,
                           isReference: a.isReference,
                           metrics: metricsByRun.get(a.row.run_id) ?? [],
+                          metricEvidence: metricCisByRun.get(a.row.run_id) ?? [],
+                          metricState,
                           telemetry: latencyByRun.get(a.row.run_id) ?? null,
                           taskRates: taskRatesByRun.get(a.row.run_id) ?? [],
                           pendingPassingTrials: passingPendingByRun.get(a.row.run_id),

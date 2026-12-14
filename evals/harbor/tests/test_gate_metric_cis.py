@@ -183,7 +183,9 @@ def test_structure_prediction_toy_fixture_all_metric_types_and_interval_parity()
     assert tm["n_tasks"] == 4 and tm["cand_tasks"] == 4 and tm["cand_trials"] == 8 and tm["baseline_trials"] == 8
     assert tm["k_min"] == 2
     assert tm["gated_at"] is gated_at
-    assert tm["labels"] == {"arm": "cand_v2", "comparison": "job-0"}
+    assert tm["labels"] == {"arm": "cand_v2", "comparison": "job-0",
+                                 "coverage_v1": tm["labels"]["coverage_v1"]}
+    assert json.loads(tm["labels"]["coverage_v1"])["eligible"] == tm["cand_trials"]
 
     # 2. rmsd_angstrom: [0, 20] in Å -> unsupported_range with NULL effects (interval() untouched)
     rmsd = by_name["rmsd_angstrom"]
@@ -577,7 +579,9 @@ def test_end_to_end_gate_main_write_order_same_gated_at_print_only_and_abort_on_
     assert metric_rows["tm_score"]["ci_status"] == "ok"
     assert metric_rows["rmsd_angstrom"]["ci_status"] == "unsupported_range"
     assert metric_rows["rmsd_angstrom"]["unit"] == "Å"
-    assert metric_rows["tm_score"]["labels"] == {"arm": "cand_v2", "comparison": "job-base"}
+    assert metric_rows["tm_score"]["labels"] == {"arm": "cand_v2", "comparison": "job-base",
+                                 "coverage_v1": metric_rows["tm_score"]["labels"]["coverage_v1"]}
+    assert json.loads(metric_rows["tm_score"]["labels"]["coverage_v1"])["eligible"] == metric_rows["tm_score"]["cand_trials"]
 
     # 3. Failing r write aborts before mr is written
     with pytest.raises(RuntimeError, match="simulated gate results write failure"):

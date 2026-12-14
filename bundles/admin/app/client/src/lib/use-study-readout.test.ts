@@ -31,6 +31,13 @@ function findByTestId(root: object, id: string): DomNode | undefined {
 }
 
 describe('use-study-readout pure helpers', () => {
+  it('refuses malformed direct comparison reports', () => {
+    const run = { runId: 'run-new', comparison: 'run', verdict: 'safe', costUsd: null, pair: { delta: 1 } };
+    expect(parseStudyReadoutResponse({ state: 'partial', studyId: 's1', runs: [run] }, 's1').state).toBe(
+      'query_failed'
+    );
+  });
+
   it('rejects incomplete or malformed task identities in an enriched run', () => {
     const raw = {
       state: 'partial',

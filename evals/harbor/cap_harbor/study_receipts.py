@@ -135,6 +135,9 @@ def load_latest_study_spec(spark, F, specs_table: str, study_id: str) -> dict[st
                     "current_model": str(ap.get("current_model") or "").strip() or None,
                     "candidate_arm_names": sorted(cand_names),
                 }
+                pair = ap.get("report_pair")
+                if isinstance(pair, dict) and all(isinstance(pair.get(k), str) for k in ("reference", "candidate")):
+                    arms_plan["report_pair"] = {k: pair[k] for k in ("reference", "candidate")}
         except ValueError:
             arms_plan = None
 

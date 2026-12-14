@@ -21,6 +21,7 @@ describe('Step 10 evidence selection', () => {
   beforeEach(() => {
     db = new DatabaseSync(':memory:');
     db.exec(`
+      CREATE TABLE harbor_integrity(trial_id, scanned_at, verdict);
       CREATE TABLE study_calibration_v1(study_id, study_lock_digest, value_card_digest, suite_digest, overall_trust_status, recorded_at);
       CREATE TABLE harbor_gate_results(run_id, gated_at, suite_digest, verdict, labels, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high);
       CREATE TABLE harbor_trial_usage(run_id, trial_id, suite_digest, labels, est_list_cost, task_name, task_checksum, reward_valid, reward, rewards);
@@ -40,7 +41,9 @@ describe('Step 10 evidence selection', () => {
       .replace('array_sort(map_keys(t.rewards))', 'json(t.rewards)')
       .replace(/IDENTIFIER\(:(\w+)\)/g, (_, key: string) => {
         const table = params[key];
-        expect(table).toMatch(/^test_cat\.cap_evals\.(study_calibration_v1|harbor_gate_results|harbor_trial_usage)$/);
+        expect(table).toMatch(
+          /^test_cat\.cap_evals\.(study_calibration_v1|harbor_gate_results|harbor_trial_usage|harbor_integrity)$/
+        );
         delete bindings[key];
         return table.split('.')[2];
       })
@@ -92,6 +95,50 @@ describe('Step 10 evidence selection', () => {
     );
   }
   const read = () => readStudyEvidence(sql, 'test_cat', locked);
+  it('requires both latest rows, a locked direction, matching artifacts and fresh integrity', async () => {
+    const reportPair = { reference: 'v2', candidate: 'candidate' };
+    const identity = (digit: string) => ({ runtime: digit.repeat(64), requirements: '', config: '', wheelhouse: '' });
+    const payload = {
+      ...reportPair,
+      id: 'f'.repeat(32),
+      referenceRun: 'run-v2',
+      candidateRun: 'run-candidate',
+      left: identity('1'),
+      right: identity('2'),
+      verdict: 'worse',
+      tasks: 3,
+      margin: 0.05,
+      delta: -0.15,
+      low: -0.18,
+      high: -0.12,
+      metrics: [],
+      metricsUnavailable: false,
+    };
+    const value = JSON.stringify(payload);
+    gate({ study_pair: value });
+    trial('cand', 1, { arm_config_digest: payload.right.runtime });
+    trial('ref', 1, { arm: 'v2', arm_config_digest: payload.left.runtime }, suite, 'run-v2');
+    const get = async (pair = reportPair) => {
+      const res = await readStudyEvidence(sql, 'test_cat', { ...locked, reportPair: pair });
+      expect(res.state).toBe('partial');
+      return res.state === 'partial' ? res.runs.find((r) => r.runId === 'run-candidate')?.pair : null;
+    };
+    expect(await get()).toBeUndefined();
+    gate({ arm: 'v2', study_pair: value }, 2);
+    db.exec("UPDATE harbor_gate_results SET run_id='run-v2' WHERE gated_at=2");
+    expect(await get()).toEqual(payload);
+    expect(await get({ candidate: 'v2', reference: 'candidate' })).toBeUndefined();
+    db.exec("INSERT INTO harbor_integrity VALUES ('ref',3,'hack')");
+    expect(await get()).toBeUndefined();
+    db.exec('DELETE FROM harbor_integrity');
+    gate({ study_pair: JSON.stringify({ ...payload, id: 'a'.repeat(32) }) }, 3);
+    expect(await get()).toBeUndefined();
+    gate({ study_pair: value }, 4);
+    db.exec(
+      "UPDATE harbor_trial_usage SET labels=json_set(labels,'$.arm_config_digest',printf('%064d',3)) WHERE trial_id='ref'"
+    );
+    expect(await get()).toBeUndefined();
+  });
   const empty = { state: 'confirmed_empty', studyId: locked.studyId };
 
   it('sums only matched trials once, ignores unrelated receipts and retains the newest verdict', async () => {

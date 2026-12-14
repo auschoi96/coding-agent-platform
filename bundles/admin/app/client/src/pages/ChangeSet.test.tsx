@@ -185,6 +185,17 @@ beforeEach(() => {
 });
 
 describe('ChangeSetPage — Finding 0 verbatim files panel & updated copy', () => {
+  function renderWithFiles(
+    detail: ChangeDetail,
+    files: ChangeSetFilesResponse = { changeId: detail.change.id, totalBytes: 0, truncatedFileList: false, files: [] }
+  ) {
+    const id = detail.change.id;
+    const loaded = { loading: false, error: null, nextAction: null };
+    jsonState.set(`/api/cc/change-sets/${id}?n=0`, { ...loaded, data: detail });
+    jsonState.set(`/api/cc/changes/${id}/files`, { ...loaded, data: files });
+    return renderPage(id);
+  }
+
   it('renders verbatim file content as escaped text inside <pre> (never raw HTML or live markdown links) with exact byte sizes', () => {
     const hostileSkillContent =
       '---\nname: triage\n---\n<script>window.__pwned = true;</script>\n<img src=x onerror=alert(1)>\n[Click me](javascript:alert(2))\n';
@@ -223,20 +234,7 @@ describe('ChangeSetPage — Finding 0 verbatim files panel & updated copy', () =
       ],
     };
 
-    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
-      data: BASE_DETAIL,
-      loading: false,
-      error: null,
-      nextAction: null,
-    });
-    jsonState.set('/api/cc/changes/chg-skill-1/files', {
-      data: filesPayload,
-      loading: false,
-      error: null,
-      nextAction: null,
-    });
-
-    const html = renderPage('chg-skill-1');
+    const html = renderWithFiles(BASE_DETAIL, filesPayload);
 
     // Fetches exact OBO files route
     expect(fetchedPaths).toContain('/api/cc/changes/chg-skill-1/files');
@@ -309,20 +307,7 @@ describe('ChangeSetPage — Finding 0 verbatim files panel & updated copy', () =
       ],
     };
 
-    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
-      data: BASE_DETAIL,
-      loading: false,
-      error: null,
-      nextAction: null,
-    });
-    jsonState.set('/api/cc/changes/chg-skill-1/files', {
-      data: filesPayload,
-      loading: false,
-      error: null,
-      nextAction: null,
-    });
-
-    const html = renderPage('chg-skill-1');
+    const html = renderWithFiles(BASE_DETAIL, filesPayload);
     expect(html).toContain('SHA-256 mismatch');
     expect(html).toContain('Integrity mismatch — refusing to display tampered file.');
     expect(html).not.toContain('TAMPERED_SECRET_CONTENT_DO_NOT_SHOW');
@@ -357,20 +342,7 @@ describe('ChangeSetPage — Finding 0 verbatim files panel & updated copy', () =
       },
     };
 
-    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
-      data: driftDetail,
-      loading: false,
-      error: null,
-      nextAction: null,
-    });
-    jsonState.set('/api/cc/changes/chg-skill-1/files', {
-      data: { changeId: 'chg-skill-1', totalBytes: 0, truncatedFileList: false, files: [] },
-      loading: false,
-      error: null,
-      nextAction: null,
-    });
-
-    const html = renderPage('chg-skill-1');
+    const html = renderWithFiles(driftDetail);
     expect(html).toContain('This undoes a change made outside the kit (1)');
     expect(html).toContain('models/system.ai.databricks-claude-opus-5-5');
     expect(html).toContain('models/system.ai.databricks-claude-sonnet-5-5');
@@ -402,20 +374,7 @@ describe('ChangeSetPage — Finding 0 verbatim files panel & updated copy', () =
       ],
     };
 
-    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
-      data: BASE_DETAIL,
-      loading: false,
-      error: null,
-      nextAction: null,
-    });
-    jsonState.set('/api/cc/changes/chg-skill-1/files', {
-      data: sneakyFiles,
-      loading: false,
-      error: null,
-      nextAction: null,
-    });
-
-    const html = renderPage('chg-skill-1');
+    const html = renderWithFiles(BASE_DETAIL, sneakyFiles);
     expect(html).toContain('invisible Unicode (U+200C, U+202E, U+200B, U+E0041, U+E000, U+F0000)');
     expect(html).toContain('Invisible, format, tag, or private-use Unicode detected');
     expect(html).toContain('&lt;U+200C&gt;');
@@ -456,20 +415,7 @@ describe('ChangeSetPage — Finding 0 verbatim files panel & updated copy', () =
       can: { plan: null, approve: 'not planned yet', apply: 'not approved yet' },
     };
 
-    jsonState.set('/api/cc/change-sets/chg-fresh-1?n=0', {
-      data: freshDetail,
-      loading: false,
-      error: null,
-      nextAction: null,
-    });
-    jsonState.set('/api/cc/changes/chg-fresh-1/files', {
-      data: { changeId: 'chg-fresh-1', totalBytes: 0, truncatedFileList: false, files: [] },
-      loading: false,
-      error: null,
-      nextAction: null,
-    });
-
-    const html = renderPage('chg-fresh-1');
+    const html = renderWithFiles(freshDetail);
     expect(html).toContain('Plan it to see what it changes.');
     expect(html).toContain('No input files in this change set (release upgrade only).');
     expect(html).toContain('no plan run yet');
@@ -513,39 +459,26 @@ describe('ChangeSetPage — Finding 0 verbatim files panel & updated copy', () =
   it('caps rendered file lines at MAX_FILE_DISPLAY_LINES and shows +N more lines indicator', () => {
     const totalLines = MAX_FILE_DISPLAY_LINES + 25;
     const longContent = Array.from({ length: totalLines }, (_, i) => `line-${i + 1}`).join('\n');
-    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
-      data: BASE_DETAIL,
-      loading: false,
-      error: null,
-      nextAction: null,
+    const html = renderWithFiles(BASE_DETAIL, {
+      changeId: 'chg-skill-1',
+      totalBytes: longContent.length,
+      truncatedFileList: false,
+      files: [
+        {
+          path: 'skills/long/v1/long/SKILL.md',
+          op: 'add',
+          mode: '100644',
+          sizeBytes: longContent.length,
+          sha256: SAMPLE_SHA,
+          verified: true,
+          integrityMismatch: false,
+          binary: false,
+          truncated: false,
+          refusedReason: null,
+          content: longContent,
+        },
+      ],
     });
-    jsonState.set('/api/cc/changes/chg-skill-1/files', {
-      data: {
-        changeId: 'chg-skill-1',
-        totalBytes: longContent.length,
-        truncatedFileList: false,
-        files: [
-          {
-            path: 'skills/long/v1/long/SKILL.md',
-            op: 'add',
-            mode: '100644',
-            sizeBytes: longContent.length,
-            sha256: SAMPLE_SHA,
-            verified: true,
-            integrityMismatch: false,
-            binary: false,
-            truncated: false,
-            refusedReason: null,
-            content: longContent,
-          },
-        ],
-      } satisfies ChangeSetFilesResponse,
-      loading: false,
-      error: null,
-      nextAction: null,
-    });
-
-    const html = renderPage('chg-skill-1');
     expect(html).toContain(`line-${MAX_FILE_DISPLAY_LINES}`);
     expect(html).not.toContain(`line-${totalLines}`);
     expect(html).toContain('+25 more lines');

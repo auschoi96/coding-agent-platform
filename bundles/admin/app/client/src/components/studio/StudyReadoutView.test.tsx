@@ -532,6 +532,58 @@ describe('Studio P5-1: study-readout pure logic', () => {
 });
 
 describe('Studio P5-1: StudyReadoutView UI states (server-backed 4-field partial readout)', () => {
+  it('shows the locked regression separately from base verdicts and explains missing coverage', () => {
+    const report_pair = { reference: 'sdk-v2', candidate: 'sdk-v3' };
+    const study = makeStudy({ arms_plan: { ...makeStudy().arms_plan!, report_pair } });
+    const left = { runtime: 'd'.repeat(64), requirements: 'e'.repeat(64), wheelhouse: '', config: '' };
+    const pair = {
+      ...report_pair,
+      id: 'a'.repeat(32),
+      referenceRun: 'job-1-sdk-v2',
+      candidateRun: 'job-1-sdk-v3',
+      left,
+      right: { ...left, runtime: 'c'.repeat(64) },
+      tasks: 40,
+      verdict: 'worse' as const,
+      margin: 0.05,
+      delta: -0.15,
+      low: -0.178,
+      high: -0.122,
+      metricsUnavailable: false,
+      metrics: [
+        {
+          metric_name: 'acceptance',
+          direction: 'higher_is_better' as const,
+          unit: null,
+          n_tasks: 0,
+          baseline_trials: 4,
+          cand_trials: 4,
+          arm_mean: 1,
+          baseline_mean: null,
+          ci_status: 'no_baseline' as const,
+          ci_low: null,
+          ci_high: null,
+          delta: null,
+        },
+      ],
+    };
+    const base = { runId: pair.referenceRun, comparison: 'job-1', costUsd: null, verdict: 'better' };
+    const candidate = { ...base, runId: pair.candidateRun, pair };
+    const render = (include: boolean) =>
+      renderToStaticMarkup(
+        <StudyReadoutView
+          study={study}
+          loadState={{ kind: 'partial', runs: include ? [base, candidate] : [candidate] }}
+        />
+      );
+    const html = render(true);
+    expect(html).toContain('Worse · -15.0 percentage points');
+    expect(html).toContain('95% interval -17.8 to -12.2');
+    expect(html).toContain('No shared tasks');
+    expect(html).toContain('Both requirements files match');
+    expect(render(false)).toContain('Direct result unavailable');
+  });
+
   it('maps observed tasks and missing metrics to claims without inferring a decision', () => {
     const evidence = {
       revision: 6,

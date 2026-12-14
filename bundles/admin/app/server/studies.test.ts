@@ -34,6 +34,7 @@ import type { AsUser, SqlRunner } from './install-record';
 import type { KitEnv } from './kit';
 import {
   computeStudyLockDigest,
+  validateArmsPlan,
   computeValueCardDigest,
   registerStudyRoutes,
   validateAndPrepareByoStudyConfigStage,
@@ -203,6 +204,30 @@ function makeValidArms(): StudyArmsPlan {
 }
 
 describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
+  it('locks the ordered candidate pair without changing the job arm payload', () => {
+    const plan = {
+      ...makeValidArms(),
+      arms: [
+        { name: 'old', skills: 'skills/docs/v1' },
+        { name: 'new', skills: 'skills/docs/v2' },
+      ],
+    };
+    const pair = (reference: string, candidate: string) =>
+      validateArmsPlan({ ...plan, report_pair: { reference, candidate } });
+    const lock = (arms_plan: StudyArmsPlan) =>
+      computeStudyLockDigest({
+        arms_plan,
+        metrics: makeValidMetrics(),
+        claims_matrix: makeValidMatrix(),
+        environment: makeValidEnv(),
+        value_card_digest: 'b'.repeat(64),
+      });
+    expect(lock(pair('old', 'new'))).not.toBe(lock(pair('new', 'old')));
+    expect(lock(pair('old', 'new'))).not.toBe(lock(validateArmsPlan(plan)));
+    expect(projectStudyArmsPlanToBrokerArms(pair('old', 'new'))).toEqual(projectStudyArmsPlanToBrokerArms(plan));
+    for (const name of ['old', 'missing', 'current'])
+      expect(() => pair('old', name)).toThrow(/different named candidates/);
+  });
   it('loads Step 10 strictly as the caller and distinguishes unreadable, unsealed and empty evidence', async () => {
     const value_card = makeValidCard();
     const plan = {

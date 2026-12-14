@@ -22,6 +22,7 @@ zero private runtime internals, and strict fail-closed governance:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import posixpath
@@ -57,8 +58,10 @@ from cap_harbor.databricks_sandbox import (
 CAP_BYO_VENV = "/opt/cap-byo-venv"
 CAP_BYO_DIR = "/etc/cap-byo-agent"
 CAP_BYO_CONFIG_DIR = f"{CAP_BYO_DIR}/config"
+CAP_BYO_WHEELHOUSE_DIR = f"{CAP_BYO_DIR}/wheelhouse"
 CAP_BYO_REQUIREMENTS = f"{CAP_BYO_DIR}/requirements.lock"
 CAP_BYO_PROMPT_FILE = "/tmp/.cap-byo-prompt.txt"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _ALLOWED_EVENT_TYPES = frozenset({"tool_call", "tool_result", "assistant_message", "policy_event", "error"})
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -81,14 +84,17 @@ _FORBIDDEN_REQ_RE = re.compile(
 )
 
 
-def validate_command_argv(command_argv_json: str) -> list[str]:
-    """Parse and validate `command_argv_json` strictly as a JSON list[str] with argv[0] under /opt/ or /usr/local/bin/."""
-    if not isinstance(command_argv_json, str) or not command_argv_json.strip():
+def validate_command_argv(command_argv_json: str | list[str]) -> list[str]:
+    """Parse and validate `command_argv_json` strictly as a JSON list[str] (or list[str] from Harbor `--ak`) with argv[0] under /opt/ or /usr/local/bin/."""
+    if isinstance(command_argv_json, list):
+        parsed: Any = command_argv_json
+    elif isinstance(command_argv_json, str) and command_argv_json.strip():
+        try:
+            parsed = json.loads(command_argv_json)
+        except ValueError as exc:
+            raise ValueError(f"command_argv_json is not valid JSON: {exc}") from None
+    else:
         raise ValueError("command_argv_json must be a non-empty JSON array of strings")
-    try:
-        parsed = json.loads(command_argv_json)
-    except ValueError as exc:
-        raise ValueError(f"command_argv_json is not valid JSON: {exc}") from None
     if not isinstance(parsed, list) or not parsed or not all(isinstance(a, str) and a for a in parsed):
         raise ValueError("command_argv_json must be a non-empty JSON array of non-empty strings")
     for item in parsed:
@@ -246,6 +252,86 @@ def validate_config_dir(config_dir: Path) -> list[tuple[Path, str]]:
     if not files:
         raise ValueError(f"config_dir is empty: {config_dir}")
     return files
+
+
+def resolve_local_wheelhouse_dir(raw_links: str | None) -> Path | None:
+    """Return a local filesystem Path for a local/file:// `pip_find_links` value, or None for empty/remote URLs."""
+    raw = (raw_links or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("file://"):
+        raw = raw.removeprefix("file://")
+    elif "://" in raw:
+        return None
+    return Path(raw)
+
+
+def validate_wheelhouse_digest(raw_digest: str | None) -> str | None:
+    """Validate an optional 64-char lowercase hex SHA-256 wheelhouse digest."""
+    if raw_digest is None:
+        return None
+    norm = raw_digest.strip()
+    if not norm:
+        return None
+    if not _SHA256_HEX_RE.fullmatch(norm):
+        raise ValueError(f"wheelhouse_digest must be a 64-char lowercase hex SHA-256, got {raw_digest!r}")
+    return norm
+
+
+def validate_wheelhouse_dir(wheelhouse_dir: Path) -> tuple[list[tuple[Path, str, str]], str]:
+    """Validate a flat local/Volume wheelhouse directory and return `([(src, rel_posix, sha256)], digest)`.
+
+    Refuses missing/non-directory/empty wheelhouses, symlinks, nested subdirectories (`pip --find-links` does not
+    recurse), and path-traversal escapes.
+    Digest format matches `harbor_job.wheelhouse_digest()`: SHA-256 over sorted `f"{rel}\\0{file_sha256}\\n"`.
+    """
+    if not wheelhouse_dir.is_dir():
+        raise ValueError(f"wheelhouse directory does not exist or is not a directory: {wheelhouse_dir}")
+    root = wheelhouse_dir.resolve()
+    entries: list[tuple[Path, str, str]] = []
+    for p in sorted(wheelhouse_dir.rglob("*"), key=lambda x: x.relative_to(wheelhouse_dir).as_posix()):
+        if p.is_symlink():
+            raise ValueError(
+                f"wheelhouse directory {wheelhouse_dir} contains symlink "
+                f"{p.relative_to(wheelhouse_dir).as_posix()!r}; symlinks are not allowed"
+            )
+        if p.is_dir():
+            raise ValueError(
+                f"wheelhouse directory {wheelhouse_dir} contains nested subdirectory "
+                f"{p.relative_to(wheelhouse_dir).as_posix()!r}; pip --find-links does not recurse "
+                "(place all wheel files directly at the wheelhouse root)"
+            )
+        resolved = p.resolve()
+        if root not in resolved.parents:
+            raise ValueError(f"wheelhouse path escapes root: {p}")
+        if p.is_file():
+            rel = p.relative_to(wheelhouse_dir).as_posix()
+            file_hash = hashlib.sha256(p.read_bytes()).hexdigest()
+            entries.append((p, rel, file_hash))
+    if not entries:
+        raise ValueError(f"wheelhouse directory is empty: {wheelhouse_dir}")
+    h = hashlib.sha256()
+    for _, rel, file_hash in entries:
+        h.update(f"{rel}\0{file_hash}\n".encode("utf-8"))
+    return entries, h.hexdigest()
+
+
+def _sandbox_wheelhouse_verify_script(wheelhouse_root: str, expected_digest: str) -> str:
+    """Self-contained Python one-liner executed inside the Sandbox to verify transferred wheelhouse bytes."""
+    return (
+        "import hashlib, pathlib, sys; "
+        f"root = pathlib.Path({wheelhouse_root!r}); "
+        f"want = {expected_digest!r}; "
+        "entries = []; "
+        "[(sys.exit(f'WHEELHOUSE_SYMLINK: {p}') if p.is_symlink() else "
+        "(sys.exit(f'WHEELHOUSE_NESTED_DIR: {p}') if p.is_dir() else "
+        "(entries.append((p.relative_to(root).as_posix(), hashlib.sha256(p.read_bytes()).hexdigest())) if p.is_file() else None))) "
+        "for p in sorted(root.rglob('*'), key=lambda x: x.relative_to(root).as_posix())]; "
+        "h = hashlib.sha256(); "
+        "[h.update(f'{rel}\\0{fh}\\n'.encode('utf-8')) for rel, fh in entries]; "
+        "got = h.hexdigest(); "
+        "sys.exit(f'WHEELHOUSE_DIGEST_MISMATCH: got={got} expected={want}') if (not entries or got != want) else print('WHEELHOUSE_DIGEST_OK')"
+    )
 
 
 def events_jsonl_to_trajectory(
@@ -417,8 +503,8 @@ def parse_usage_json(usage_path: Path) -> tuple[int | None, int | None, int | No
 class CapCommandOptions(InstalledAgentOptions):
     """Validated Harbor agent kwargs for CapCommandAgent (`--ak`)."""
 
-    command_argv_json: str = Field(
-        description="JSON array of argv strings; argv[0] must be an absolute path under /opt/ or /usr/local/bin/."
+    command_argv_json: list[str] | str = Field(
+        description="JSON array (or Harbor --ak parsed list) of argv strings; argv[0] must be an absolute path under /opt/ or /usr/local/bin/."
     )
     setup_requirements_file: str | None = Field(
         default=None,
@@ -427,6 +513,13 @@ class CapCommandOptions(InstalledAgentOptions):
     pip_find_links: str | None = Field(
         default=None,
         description="Optional air-gapped wheelhouse directory/URL passed with --no-index --find-links.",
+    )
+    wheelhouse_digest: str | None = Field(
+        default=None,
+        description=(
+            "Optional expected 64-hex SHA-256 digest of the local pip_find_links wheelhouse directory "
+            "(verified fail-closed before and after transfer into the Sandbox)."
+        ),
     )
     config_dir: str | None = Field(
         default=None,
@@ -483,6 +576,9 @@ class CapCommandAgent(BaseInstalledAgent):
                 "allow_apt_venv cannot be combined with pip_find_links "
                 "(air-gapped installs must use a pre-baked reviewed image with python3-venv, uv, or pip)"
             )
+        expected_wh_digest = validate_wheelhouse_digest(self.options.wheelhouse_digest)
+        if expected_wh_digest and (not self.options.setup_requirements_file or not self.options.pip_find_links):
+            raise ValueError("wheelhouse_digest requires both setup_requirements_file and pip_find_links")
 
         await self.exec_as_root(
             environment,
@@ -514,7 +610,39 @@ class CapCommandAgent(BaseInstalledAgent):
             await environment.upload_file(req_src, CAP_BYO_REQUIREMENTS)
             pip_extra = ""
             if self.options.pip_find_links:
-                pip_extra = f" --no-index --find-links {shlex.quote(self.options.pip_find_links)}"
+                local_wh = resolve_local_wheelhouse_dir(self.options.pip_find_links)
+                if local_wh is not None:
+                    wh_files, got_wh_digest = validate_wheelhouse_dir(local_wh)
+                    if expected_wh_digest is not None and got_wh_digest != expected_wh_digest:
+                        raise ValueError(
+                            f"wheelhouse digest mismatch for {local_wh}: "
+                            f"got {got_wh_digest}, expected {expected_wh_digest}"
+                        )
+                    target_digest = expected_wh_digest or got_wh_digest
+                    await self.exec_as_root(
+                        environment,
+                        command=(
+                            f"rm -rf {shlex.quote(CAP_BYO_WHEELHOUSE_DIR)} && "
+                            f"mkdir -p {shlex.quote(CAP_BYO_WHEELHOUSE_DIR)}"
+                        ),
+                    )
+                    for src, rel, _ in wh_files:
+                        await environment.upload_file(src, f"{CAP_BYO_WHEELHOUSE_DIR}/{rel}")
+                    verify_script = _sandbox_wheelhouse_verify_script(CAP_BYO_WHEELHOUSE_DIR, target_digest)
+                    await self.exec_as_root(
+                        environment,
+                        command=(
+                            "set -euo pipefail; "
+                            f"chown -R root:root {shlex.quote(CAP_BYO_WHEELHOUSE_DIR)} && "
+                            f"chmod -R a+rX,a-w {shlex.quote(CAP_BYO_WHEELHOUSE_DIR)} && "
+                            f"python3 -I -c {shlex.quote(verify_script)}"
+                        ),
+                    )
+                    pip_extra = f" --no-index --find-links {shlex.quote(CAP_BYO_WHEELHOUSE_DIR)}"
+                else:
+                    if expected_wh_digest is not None:
+                        raise ValueError("wheelhouse_digest cannot be set with a remote pip_find_links URL")
+                    pip_extra = f" --no-index --find-links {shlex.quote(self.options.pip_find_links)}"
             pip_flags = f"--only-binary=:all: --require-hashes --no-deps{pip_extra} -r {shlex.quote(CAP_BYO_REQUIREMENTS)}"
             venv_q = shlex.quote(CAP_BYO_VENV)
             venv_pip_q = shlex.quote(CAP_BYO_VENV + "/bin/pip")
