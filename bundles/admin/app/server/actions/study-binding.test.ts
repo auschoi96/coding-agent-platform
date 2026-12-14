@@ -1,0 +1,999 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Application, Request, Response } from 'express';
+import { describe, expect, it, vi } from 'vitest';
+import type { ApiCall, AsUser, SqlRunner } from '../install-record';
+import type { AppActionsEnv, KitEnv } from '../kit';
+import type {
+  StudyArmsPlan,
+  StudyClaimsMatrix,
+  StudyEnvironmentSpec,
+  StudyMetricTemplateSpec,
+  StudyValueCard,
+} from '../../shared/study-types';
+import { computeStudyLockDigest, computeValueCardDigest } from '../studies';
+import { buildCalibrationArmsPreset, buildJobParameters, buildParamsSummary } from './broker';
+import { ActionConfirmStore } from './confirm';
+import { registerActionRoutes } from './routes';
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(THIS_DIR, '../../../../..');
+const EVAL_APP_ID = '11111111-2222-3333-4444-555555555555';
+const CAL_SUITE_DIGEST = 'c'.repeat(64);
+const ALT_SUITE_DIGEST = 'd'.repeat(64);
+const DEFAULT_MODEL = 'anthropic/test_cat.cap_gateway.coding_default';
+const ALT_MODEL = 'anthropic/test_cat.cap_gateway.coding_alt';
+const CODEX_MODEL = 'openai/test_cat.cap_gateway.coding_default';
+const DEFAULT_SUITE = 'suites/smoke.yaml';
+
+const TEST_ENV: KitEnv & { warehouse: string } = {
+  catalog: 'test_cat',
+  kitFolder: '/Workspace/kit',
+  target: 'dev',
+  probeAppId: 'probe-1',
+  evalAppId: EVAL_APP_ID,
+  workspaceUrl: 'https://example.databricks.com',
+  warehouse: 'wh-123',
+  workspaceId: '123',
+};
+
+const ENABLED_ACTIONS_ENV = (): AppActionsEnv => ({
+  allowEvalLaunchRaw: 'true',
+  maxLaunchUsdRaw: '50',
+  dailyUsdCapRaw: '100',
+});
+
+const DEFAULT_PRICES_YAML = [
+  'claude-sonnet-5-5:',
+  '  input: 4.2965',
+  '  cache_read: 0.1190',
+  '  output: 10.8822',
+  '  kind: list',
+  '  source: "Databricks list rate"',
+].join('\n');
+
+interface SealedFixture {
+  study_id: string;
+  revision_num: number;
+  status: string;
+  value_card: StudyValueCard;
+  metrics: StudyMetricTemplateSpec[];
+  claims_matrix: StudyClaimsMatrix;
+  environment: StudyEnvironmentSpec;
+  arms_plan: StudyArmsPlan;
+  value_card_digest: string;
+  study_lock_digest: string;
+}
+
+function makeSealedStudy(
+  overrides: {
+    study_id?: string;
+    revision_num?: number;
+    status?: string;
+    suite_name?: string;
+    job_key?: StudyArmsPlan['job_key'];
+    attempts?: number;
+    n_concurrent?: number;
+    current_model?: string;
+    candidateModel?: string;
+    tamperStoredLockDigest?: string;
+    tamperStoredCardDigest?: string;
+  } = {}
+): SealedFixture {
+  const study_id = overrides.study_id ?? 'study-binding-1';
+  const revision_num = overrides.revision_num ?? 3;
+  const status = overrides.status ?? 'study_locked';
+  const value_card: StudyValueCard = {
+    claims: [
+      {
+        claim_id: 'claim-1',
+        claim_text: 'Candidate skill passes fixed-suite schema checks without regressing baseline.',
+        estimand: 'fixed_suite',
+        pre_registered_claim: 'better',
+        margin: 0.05,
+        ground_truth_source: 'external_cli_grader',
+        ground_truth_ref: 'external-validator-v1',
+        falsifier_rule: 'ci_low <= 0 vs current',
+        sequence_order: 1,
+      },
+    ],
+    planned_attempts: overrides.attempts ?? 3,
+  };
+  const metrics: StudyMetricTemplateSpec[] = [];
+  const claims_matrix: StudyClaimsMatrix = {
+    suite_name: overrides.suite_name ?? DEFAULT_SUITE,
+    rows: [],
+  };
+  const environment: StudyEnvironmentSpec = {
+    mode: 'default_ubuntu',
+  };
+  const arms_plan: StudyArmsPlan = {
+    job_key: overrides.job_key ?? 'cap_harbor_regression',
+    attempts: overrides.attempts ?? 3,
+    ...(overrides.n_concurrent !== undefined ? { n_concurrent: overrides.n_concurrent } : {}),
+    current_model: overrides.current_model ?? DEFAULT_MODEL,
+    arms: [
+      { name: 'current', model: overrides.current_model ?? DEFAULT_MODEL },
+      { name: 'cand-a', model: overrides.candidateModel ?? ALT_MODEL },
+    ],
+  };
+  const value_card_digest = overrides.tamperStoredCardDigest ?? computeValueCardDigest(value_card);
+  const study_lock_digest =
+    overrides.tamperStoredLockDigest ??
+    computeStudyLockDigest({
+      value_card_digest: computeValueCardDigest(value_card),
+      metrics,
+      claims_matrix,
+      environment,
+      arms_plan,
+    });
+  return {
+    study_id,
+    revision_num,
+    status,
+    value_card,
+    metrics,
+    claims_matrix,
+    environment,
+    arms_plan,
+    value_card_digest,
+    study_lock_digest,
+  };
+}
+
+interface CalReceiptFixture {
+  calibration_id: string;
+  suite_digest: string;
+  overall_trust_status: string;
+  recorded_at?: string;
+}
+
+type RouteHandler = (req: Request, res: Response) => unknown;
+
+function createStudyHarness(
+  opts: {
+    getStudy?: () => SealedFixture | null;
+    getStudyRows?: () => SealedFixture[];
+    getCalibration?: () => CalReceiptFixture | null;
+    getCalibrations?: () => CalReceiptFixture[];
+    confirmStore?: ActionConfirmStore;
+    now?: () => number;
+  } = {}
+) {
+  const routes = new Map<string, RouteHandler>();
+  const rawApp: unknown = {
+    get: (p: string, h: RouteHandler) => routes.set(`GET ${p}`, h),
+    post: (p: string, h: RouteHandler) => routes.set(`POST ${p}`, h),
+  };
+  const app = rawApp as Application;
+
+  const runNowCalls: Array<Record<string, unknown>> = [];
+  const auditInserts: Array<Record<string, string>> = [];
+  const studySqlQueries: Array<{ tbl: string; statement: string; params: Record<string, string> }> = [];
+
+  const oboRunSql: SqlRunner = vi.fn((statement: string, params: Record<string, string> = {}) => {
+    if (/SELECT\s+current_user\(\)/i.test(statement)) return Promise.resolve([['approver@example.com']]);
+    if (/is_account_group_member/i.test(statement)) return Promise.resolve([['true']]);
+    if (/read_files\(/i.test(statement) && /kill-switch\.json/i.test(statement)) {
+      return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+    }
+    if (/read_files\(/i.test(statement) && /coding-agent-config\.json/i.test(statement)) {
+      return Promise.resolve([
+        [
+          JSON.stringify({
+            enabled_agents: [
+              {
+                agent: 'CODING_AGENT_CLAUDE_CODE',
+                config: {
+                  models: {
+                    model_services: ['test_cat.cap_gateway.coding_default', 'test_cat.cap_gateway.coding_alt'],
+                  },
+                },
+              },
+              {
+                agent: 'CODING_AGENT_CODEX',
+                config: {
+                  models: {
+                    model_services: ['test_cat.cap_gateway.coding_default', 'test_cat.cap_gateway.coding_alt'],
+                  },
+                },
+              },
+            ],
+          }),
+        ],
+      ]);
+    }
+    if (/read_files\(/i.test(statement) && /prices\.yaml/i.test(statement)) {
+      return Promise.resolve([[DEFAULT_PRICES_YAML]]);
+    }
+    if (/FROM\s+IDENTIFIER\(:tbl\)/i.test(statement) && params.tbl?.endsWith('.study_specs_v1')) {
+      studySqlQueries.push({ tbl: params.tbl, statement, params });
+      const specs = opts.getStudyRows
+        ? opts.getStudyRows().filter((s) => s.study_id === params.study_id)
+        : (() => {
+            const spec = opts.getStudy ? opts.getStudy() : null;
+            return spec && spec.study_id === params.study_id ? [spec] : [];
+          })();
+      if (specs.length === 0) return Promise.resolve([]);
+      return Promise.resolve(
+        specs.map((spec) => [
+          String(spec.revision_num),
+          spec.status,
+          JSON.stringify(spec.value_card),
+          spec.value_card_digest,
+          JSON.stringify(spec.metrics),
+          JSON.stringify(spec.claims_matrix),
+          JSON.stringify(spec.environment),
+          JSON.stringify(spec.arms_plan),
+          spec.study_lock_digest,
+        ])
+      );
+    }
+    if (/FROM\s+IDENTIFIER\(:tbl\)/i.test(statement) && params.tbl?.endsWith('.study_calibration_v1')) {
+      studySqlQueries.push({ tbl: params.tbl, statement, params });
+      const cals = opts.getCalibrations
+        ? opts.getCalibrations()
+        : (() => {
+            const cal = opts.getCalibration ? opts.getCalibration() : null;
+            return cal ? [cal] : [];
+          })();
+      if (cals.length === 0) return Promise.resolve([]);
+      return Promise.resolve(
+        cals.map((cal) => [
+          cal.calibration_id,
+          cal.suite_digest,
+          cal.overall_trust_status,
+          cal.recorded_at ?? '2026-12-13T12:00:00Z',
+        ])
+      );
+    }
+    if (/COALESCE\(SUM\(/i.test(statement)) {
+      return Promise.resolve([['0']]);
+    }
+    if (/INSERT INTO/i.test(statement)) {
+      auditInserts.push(params);
+      return Promise.resolve([]);
+    }
+    return Promise.resolve([]);
+  });
+
+  const spApiCall: ApiCall = vi.fn(
+    (method: string, apiPath: string, query?: Record<string, string>, body?: unknown) => {
+      if (method === 'GET' && apiPath === '/api/2.0/workspace/export') {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) }),
+            'utf8'
+          ).toString('base64'),
+        });
+      }
+      if (method === 'GET' && apiPath.startsWith('/api/2.1/unity-catalog/model-services/')) {
+        return Promise.resolve({ config: { routing: { destinations: [{ name: 'models/claude-sonnet-5-5' }] } } });
+      }
+      if (method === 'GET' && apiPath === '/api/2.2/jobs/list') {
+        const name = query?.name ?? '';
+        const job_id = name === 'cap-known-answer' ? 9001 : name === 'cap-harbor-codex' ? 4002 : 4001;
+        return Promise.resolve({ jobs: [{ job_id, settings: { name } }] });
+      }
+      if (method === 'GET' && apiPath === '/api/2.2/jobs/get') {
+        const jid = Number(query?.job_id ?? 0);
+        const name = jid === 9001 ? 'cap-known-answer' : jid === 4002 ? 'cap-harbor-codex' : 'cap-harbor-regression';
+        return Promise.resolve({
+          job_id: jid,
+          settings: { name, run_as: { service_principal_name: EVAL_APP_ID } },
+        });
+      }
+      if (method === 'GET' && apiPath === '/api/2.2/jobs/runs/list') {
+        return Promise.resolve({ runs: [] });
+      }
+      if (method === 'POST' && apiPath === '/api/2.2/jobs/run-now') {
+        runNowCalls.push(body as Record<string, unknown>);
+        return Promise.resolve({ run_id: 888001 });
+      }
+      return Promise.reject(new Error(`Unexpected SP API call: ${method} ${apiPath}`));
+    }
+  );
+
+  const asUser: AsUser = (_req, fn) => fn();
+  const confirmStore = opts.confirmStore ?? new ActionConfirmStore({ now: opts.now });
+
+  registerActionRoutes(app, asUser, TEST_ENV, {
+    spApiCall,
+    oboApiCall: spApiCall,
+    oboRunSql,
+    confirmStore,
+    actionsEnv: ENABLED_ACTIONS_ENV,
+    now: opts.now,
+    repoRoot: REPO_ROOT,
+  });
+
+  async function callRoute(routeKey: string, body: unknown) {
+    const handler = routes.get(routeKey);
+    if (!handler) throw new Error(`Route not found: ${routeKey}`);
+    let statusCode = 200;
+    let jsonBody: Record<string, unknown> = {};
+    const headers: Record<string, string> = { 'x-cap-request': '1', 'content-type': 'application/json' };
+    const rawReq: unknown = {
+      body,
+      query: {},
+      params: {},
+      header: (name: string) => headers[name.toLowerCase()],
+      is: (type: string) => (headers['content-type'] ?? '').includes(type),
+    };
+    const rawRes: unknown = {
+      status(code: number) {
+        statusCode = code;
+        return this;
+      },
+      json(data: unknown) {
+        jsonBody = (typeof data === 'object' && data !== null ? data : {}) as Record<string, unknown>;
+        return this;
+      },
+    };
+    await handler(rawReq as Request, rawRes as Response);
+    return { status: statusCode, body: jsonBody };
+  }
+
+  return { callRoute, runNowCalls, auditInserts, studySqlQueries, confirmStore };
+}
+
+describe('Next12 Head 1: Study run binding in broker.ts (G1–G5)', () => {
+  it('G1: refuses orphan study provenance fields without study_id', async () => {
+    const h = createStudyHarness();
+    const res = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        arms: [],
+        attempts: 3,
+        n_concurrent: 2,
+        reason: 'Orphan digest attempt',
+        value_card_digest: 'a'.repeat(64),
+      },
+    });
+    expect(res.status).toBe(400);
+    expect(String(res.body.error)).toMatch(/require study_id/i);
+    expect(h.runNowCalls).toHaveLength(0);
+  });
+
+  it('G1: refuses study_run_kind contradicting calibration_mode', async () => {
+    const spec = makeSealedStudy();
+    const h = createStudyHarness({ getStudy: () => spec });
+    const res = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        arms: buildCalibrationArmsPreset({ knownBad: { variant: 'cal:known-bad' } }),
+        attempts: 1,
+        n_concurrent: 2,
+        calibration_mode: true,
+        reason: 'Contradictory kind',
+        study_id: spec.study_id,
+        study_run_kind: 'measurement',
+      },
+    });
+    expect(res.status).toBe(400);
+    expect(String(res.body.error)).toMatch(/calibration_mode: true cannot be combined with study_run_kind/i);
+  });
+
+  it('G2: refuses missing, unsealed (draft), or server-digest-tampered study rows', async () => {
+    // Missing study
+    const hMissing = createStudyHarness({ getStudy: () => null });
+    const rMissing = await hMissing.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        arms: [{ name: 'cand-a', model: ALT_MODEL }],
+        attempts: 3,
+        n_concurrent: 2,
+        model: DEFAULT_MODEL,
+        reason: 'Missing study',
+        study_id: 'study-does-not-exist',
+      },
+    });
+    expect(rMissing.status).toBe(404);
+    expect(String(rMissing.body.error)).toMatch(/not found/i);
+
+    // Unsealed draft
+    const draft = makeSealedStudy({ status: 'draft' });
+    const hDraft = createStudyHarness({ getStudy: () => draft });
+    const rDraft = await hDraft.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        arms: [{ name: 'cand-a', model: ALT_MODEL }],
+        attempts: 3,
+        n_concurrent: 2,
+        model: DEFAULT_MODEL,
+        reason: 'Draft study',
+        study_id: draft.study_id,
+      },
+    });
+    expect(rDraft.status).toBe(409);
+    expect(String(rDraft.body.error)).toMatch(/not sealed/i);
+
+    // Tampered stored study_lock_digest (stored digest != recomputed SHA-256 of JSON)
+    const tampered = makeSealedStudy({ tamperStoredLockDigest: 'f'.repeat(64) });
+    const hTamper = createStudyHarness({ getStudy: () => tampered });
+    const rTamper = await hTamper.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        arms: [{ name: 'cand-a', model: ALT_MODEL }],
+        attempts: 3,
+        n_concurrent: 2,
+        model: DEFAULT_MODEL,
+        reason: 'Tampered lock digest',
+        study_id: tampered.study_id,
+      },
+    });
+    expect(rTamper.status).toBe(409);
+    expect(String(rTamper.body.error)).toMatch(/digest integrity/i);
+  });
+
+  it('G3: refuses mismatched suite, job_key, attempts, current_model, or candidate arms vs locked arms_plan', async () => {
+    const spec = makeSealedStudy({ attempts: 3, current_model: DEFAULT_MODEL, candidateModel: ALT_MODEL });
+    const cal: CalReceiptFixture = {
+      calibration_id: 'cal-1',
+      suite_digest: CAL_SUITE_DIGEST,
+      overall_trust_status: 'pass',
+    };
+    const h = createStudyHarness({ getStudy: () => spec, getCalibration: () => cal });
+
+    const baseParams = {
+      job_key: 'cap_harbor_regression',
+      suite: DEFAULT_SUITE,
+      arms: [{ name: 'cand-a', model: ALT_MODEL }],
+      attempts: 3,
+      n_concurrent: 2,
+      model: DEFAULT_MODEL,
+      reason: 'Locked check',
+      study_id: spec.study_id,
+      study_revision: spec.revision_num,
+      value_card_digest: spec.value_card_digest,
+      study_lock_digest: spec.study_lock_digest,
+    };
+
+    // Wrong suite
+    const rSuite = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: { ...baseParams, suite: 'suites/calibrated.yaml' },
+    });
+    expect(rSuite.status).toBe(409);
+    expect(String(rSuite.body.error)).toMatch(/Suite mismatch/i);
+
+    // Wrong job_key
+    const rJob = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        ...baseParams,
+        job_key: 'cap_harbor_codex',
+        model: CODEX_MODEL,
+        arms: [{ name: 'cand-a', model: 'openai/test_cat.cap_gateway.coding_alt' }],
+      },
+    });
+    expect(rJob.status).toBe(409);
+    expect(String(rJob.body.error)).toMatch(/job_key mismatch/i);
+
+    // Wrong attempts
+    const rAttempts = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: { ...baseParams, attempts: 1 },
+    });
+    expect(rAttempts.status).toBe(409);
+    expect(String(rAttempts.body.error)).toMatch(/attempts/i);
+
+    // Wrong current model
+    const rModel = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: { ...baseParams, model: ALT_MODEL, arms: [{ name: 'cand-a', model: DEFAULT_MODEL }] },
+    });
+    expect(rModel.status).toBe(409);
+    expect(String(rModel.body.error)).toMatch(/current model/i);
+
+    // Wrong candidate arms
+    const rArms = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: { ...baseParams, arms: [{ name: 'cand-b', model: ALT_MODEL }] },
+    });
+    expect(rArms.status).toBe(409);
+    expect(String(rArms.body.error)).toMatch(/candidate arms do not match/i);
+  });
+
+  it('G4: Step 9 measurement launch requires pass/warn study_calibration_v1 receipt and binds study_suite_digest', async () => {
+    const spec = makeSealedStudy();
+    const baseParams = {
+      job_key: 'cap_harbor_regression',
+      suite: DEFAULT_SUITE,
+      arms: [{ name: 'cand-a', model: ALT_MODEL }],
+      attempts: 3,
+      n_concurrent: 2,
+      model: DEFAULT_MODEL,
+      reason: 'Step 9 measurement',
+      study_id: spec.study_id,
+    };
+
+    // Missing calibration receipt -> 409
+    const hNoCal = createStudyHarness({ getStudy: () => spec, getCalibration: () => null });
+    const rNoCal = await hNoCal.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: baseParams,
+    });
+    expect(rNoCal.status).toBe(409);
+    expect(String(rNoCal.body.error)).toMatch(/calibration receipt required/i);
+
+    // Failing calibration receipt -> 409
+    const hFailCal = createStudyHarness({
+      getStudy: () => spec,
+      getCalibration: () => ({
+        calibration_id: 'cal-fail',
+        suite_digest: CAL_SUITE_DIGEST,
+        overall_trust_status: 'fail',
+      }),
+    });
+    const rFailCal = await hFailCal.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: baseParams,
+    });
+    expect(rFailCal.status).toBe(409);
+    expect(String(rFailCal.body.error)).toMatch(/pass or warn required/i);
+
+    // Mismatched study_suite_digest -> 409
+    const hPass = createStudyHarness({
+      getStudy: () => spec,
+      getCalibration: () => ({
+        calibration_id: 'cal-pass',
+        suite_digest: CAL_SUITE_DIGEST,
+        overall_trust_status: 'pass',
+      }),
+    });
+    const rBadSuiteDigest = await hPass.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: { ...baseParams, study_suite_digest: ALT_SUITE_DIGEST },
+    });
+    expect(rBadSuiteDigest.status).toBe(409);
+    expect(String(rBadSuiteDigest.body.error)).toMatch(/study_suite_digest mismatch/i);
+
+    // Passing receipt -> prepare + confirm succeeds and forwards all 6 study_* Job parameters
+    const prep = await hPass.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: baseParams,
+    });
+    expect(prep.body.error).toBeUndefined();
+    expect(prep.status).toBe(200);
+    const card = prep.body.card as Record<string, unknown>;
+    expect(card.study_binding).toEqual({
+      study_id: spec.study_id,
+      study_revision: spec.revision_num,
+      value_card_digest: spec.value_card_digest,
+      study_lock_digest: spec.study_lock_digest,
+      study_suite_digest: CAL_SUITE_DIGEST,
+      study_run_kind: 'measurement',
+    });
+
+    const conf = await hPass.callRoute('POST /api/cc/actions/confirm', {
+      confirm_token: prep.body.confirm_token,
+    });
+    expect(conf.status).toBe(200);
+    expect(hPass.runNowCalls).toHaveLength(1);
+    const jobParams = (hPass.runNowCalls[0] as { job_parameters: Record<string, string> }).job_parameters;
+    expect(jobParams.study_id).toBe(spec.study_id);
+    expect(jobParams.study_revision).toBe(String(spec.revision_num));
+    expect(jobParams.value_card_digest).toBe(spec.value_card_digest);
+    expect(jobParams.study_lock_digest).toBe(spec.study_lock_digest);
+    expect(jobParams.study_suite_digest).toBe(CAL_SUITE_DIGEST);
+    expect(jobParams.study_run_kind).toBe('measurement');
+  });
+
+  it('G5: TOCTOU drift between prepare and confirm returns 409 STUDY_PLAN_DRIFT with 0 jobs/run-now calls', async () => {
+    let currentSpec = makeSealedStudy({ revision_num: 3 });
+    let currentCal: CalReceiptFixture = {
+      calibration_id: 'cal-pass',
+      suite_digest: CAL_SUITE_DIGEST,
+      overall_trust_status: 'pass',
+    };
+    const h = createStudyHarness({
+      getStudy: () => currentSpec,
+      getCalibration: () => currentCal,
+    });
+
+    const prep = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        arms: [{ name: 'cand-a', model: ALT_MODEL }],
+        attempts: 3,
+        n_concurrent: 2,
+        model: DEFAULT_MODEL,
+        reason: 'Step 9 drift check',
+        study_id: currentSpec.study_id,
+      },
+    });
+    expect(prep.status).toBe(200);
+
+    // Mutate the study in study_specs_v1 to rev 4 AFTER prepare, BEFORE confirm!
+    currentSpec = makeSealedStudy({ revision_num: 4, attempts: 3 });
+    currentCal = { ...currentCal, suite_digest: CAL_SUITE_DIGEST };
+
+    const conf = await h.callRoute('POST /api/cc/actions/confirm', {
+      confirm_token: prep.body.confirm_token,
+    });
+    expect(conf.status).toBe(409);
+    expect(conf.body.code).toBe('STUDY_PLAN_DRIFT');
+    expect(String(conf.body.error)).toMatch(/revision mismatch|drifted/i);
+    expect(h.runNowCalls).toHaveLength(0);
+    expect(h.auditInserts.filter((p) => p.status === 'started')).toHaveLength(0);
+  });
+
+  it('G5b: TOCTOU calibration suite_digest drift between prepare and confirm returns 409 STUDY_PLAN_DRIFT', async () => {
+    const currentSpec = makeSealedStudy({ revision_num: 3 });
+    let currentCal: CalReceiptFixture = {
+      calibration_id: 'cal-1',
+      suite_digest: CAL_SUITE_DIGEST,
+      overall_trust_status: 'pass',
+    };
+    const h = createStudyHarness({
+      getStudy: () => currentSpec,
+      getCalibration: () => currentCal,
+    });
+
+    const prep = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        arms: [{ name: 'cand-a', model: ALT_MODEL }],
+        attempts: 3,
+        n_concurrent: 2,
+        model: DEFAULT_MODEL,
+        reason: 'Step 9 cal drift check',
+        study_id: currentSpec.study_id,
+      },
+    });
+    expect(prep.status).toBe(200);
+
+    // Calibration suite_digest changes AFTER prepare, BEFORE confirm!
+    currentCal = {
+      calibration_id: 'cal-2',
+      suite_digest: ALT_SUITE_DIGEST,
+      overall_trust_status: 'pass',
+    };
+    const conf = await h.callRoute('POST /api/cc/actions/confirm', {
+      confirm_token: prep.body.confirm_token,
+    });
+    expect(conf.status).toBe(409);
+    expect(conf.body.code).toBe('STUDY_PLAN_DRIFT');
+    expect(h.runNowCalls).toHaveLength(0);
+  });
+
+  it('Step 8 calibration launch binds study_run_kind="calibration" without requiring a prior calibration receipt', async () => {
+    const spec = makeSealedStudy();
+    const h = createStudyHarness({ getStudy: () => spec, getCalibration: () => null });
+
+    const prep = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        arms: buildCalibrationArmsPreset({ knownBad: { variant: 'cal:known-bad' } }),
+        attempts: 1,
+        n_concurrent: 2,
+        calibration_mode: true,
+        reason: 'Step 8 calibration',
+        study_id: spec.study_id,
+      },
+    });
+    expect(prep.status).toBe(200);
+    const card = prep.body.card as Record<string, unknown>;
+    expect(card.study_binding).toEqual({
+      study_id: spec.study_id,
+      study_revision: spec.revision_num,
+      value_card_digest: spec.value_card_digest,
+      study_lock_digest: spec.study_lock_digest,
+      study_run_kind: 'calibration',
+    });
+
+    const conf = await h.callRoute('POST /api/cc/actions/confirm', {
+      confirm_token: prep.body.confirm_token,
+    });
+    expect(conf.status).toBe(200);
+    expect(h.runNowCalls).toHaveLength(1);
+    const jobParams = (h.runNowCalls[0] as { job_parameters: Record<string, string> }).job_parameters;
+    expect(jobParams.study_id).toBe(spec.study_id);
+    expect(jobParams.study_revision).toBe(String(spec.revision_num));
+    expect(jobParams.study_run_kind).toBe('calibration');
+    expect(jobParams.study_suite_digest).toBeUndefined();
+  });
+
+  it('launch_known_answer verifies optional study_id against study_specs_v1 at prepare and confirm', async () => {
+    let currentSpec = makeSealedStudy({ revision_num: 2 });
+    const h = createStudyHarness({ getStudy: () => currentSpec });
+
+    const prep = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_known_answer',
+      params: {
+        job_key: 'cap_known_answer',
+        suite: DEFAULT_SUITE,
+        reason: 'Step 8 Layer A',
+        study_id: currentSpec.study_id,
+        study_revision: 2,
+      },
+    });
+    expect(prep.status).toBe(200);
+    const card = prep.body.card as Record<string, unknown>;
+    expect(card.study_binding).toEqual({
+      study_id: currentSpec.study_id,
+      study_revision: 2,
+      value_card_digest: currentSpec.value_card_digest,
+      study_lock_digest: currentSpec.study_lock_digest,
+      study_run_kind: 'calibration',
+    });
+
+    // Drift between prepare and confirm on launch_known_answer also fails closed with STUDY_PLAN_DRIFT
+    currentSpec = makeSealedStudy({ revision_num: 3 });
+    const conf = await h.callRoute('POST /api/cc/actions/confirm', {
+      confirm_token: prep.body.confirm_token,
+    });
+    expect(conf.status).toBe(409);
+    expect(conf.body.code).toBe('STUDY_PLAN_DRIFT');
+    expect(h.runNowCalls).toHaveLength(0);
+  });
+
+  it('buildJobParameters and buildParamsSummary emit all 6 study_* fields cleanly', () => {
+    const params = buildJobParameters({
+      job_key: 'cap_harbor_regression',
+      suite: DEFAULT_SUITE,
+      arms: [],
+      attempts: 3,
+      n_concurrent: 2,
+      reason: 'Study summary test',
+      study_id: 'study-1',
+      study_revision: 5,
+      value_card_digest: '1'.repeat(64),
+      study_lock_digest: '2'.repeat(64),
+      study_suite_digest: '3'.repeat(64),
+      study_run_kind: 'measurement',
+    });
+    expect(params.study_id).toBe('study-1');
+    expect(params.study_revision).toBe('5');
+    expect(params.value_card_digest).toBe('1'.repeat(64));
+    expect(params.study_lock_digest).toBe('2'.repeat(64));
+    expect(params.study_suite_digest).toBe('3'.repeat(64));
+    expect(params.study_run_kind).toBe('measurement');
+
+    const summary = buildParamsSummary(
+      {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        arms: [],
+        attempts: 3,
+        n_concurrent: 2,
+        reason: 'Study summary test',
+        study_id: 'study-1',
+        study_revision: 5,
+        value_card_digest: '1'.repeat(64),
+        study_lock_digest: '2'.repeat(64),
+        study_suite_digest: '3'.repeat(64),
+        study_run_kind: 'measurement',
+      },
+      1.25
+    );
+    expect(summary.summary).toContain('study=study-1');
+    expect(summary.summary).toContain('study_rev=5');
+    expect(summary.summary).toContain('study_run_kind=measurement');
+    expect(summary.summary).toContain('study_lock=222222222222');
+    expect(summary.summary).toContain('study_suite=333333333333');
+  });
+
+  it('refuses n_concurrent mismatch against locked arms_plan.n_concurrent at prepare (409) and confirm (409 STUDY_PLAN_DRIFT), and allows exact match', async () => {
+    let study = makeSealedStudy({ n_concurrent: 4 });
+    const cal: CalReceiptFixture = {
+      calibration_id: 'cal-conc-1',
+      suite_digest: CAL_SUITE_DIGEST,
+      overall_trust_status: 'pass',
+      recorded_at: '2026-12-13T12:00:00Z',
+    };
+    const h = createStudyHarness({
+      getStudy: () => study,
+      getCalibration: () => cal,
+    });
+
+    const baseParams = {
+      job_key: 'cap_harbor_regression',
+      suite: DEFAULT_SUITE,
+      model: DEFAULT_MODEL,
+      arms: [{ name: 'cand-a', model: ALT_MODEL }],
+      attempts: 3,
+      reason: 'Study concurrency test',
+      study_id: study.study_id,
+      study_revision: study.revision_num,
+      value_card_digest: study.value_card_digest,
+      study_lock_digest: study.study_lock_digest,
+      study_run_kind: 'measurement',
+    };
+
+    // 1. Mismatched n_concurrent (2 vs locked 4) refused at prepare with 409
+    const badPrep = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: { ...baseParams, n_concurrent: 2 },
+    });
+    expect(badPrep.status).toBe(409);
+    expect(typeof badPrep.body.error === 'string' ? badPrep.body.error : '').toMatch(/n_concurrent/i);
+
+    // 2. Exact n_concurrent (4 === 4) prepares cleanly
+    const okPrep = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: { ...baseParams, n_concurrent: 4 },
+    });
+    expect(okPrep.status).toBe(200);
+
+    // 3. Plan drifts before confirm (locked n_concurrent changes from 2 to 6) -> 409 STUDY_PLAN_DRIFT
+    study = makeSealedStudy({ n_concurrent: 2 });
+    const okPrep2 = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        ...baseParams,
+        study_lock_digest: study.study_lock_digest,
+        n_concurrent: 2,
+      },
+    });
+    expect(okPrep2.status).toBe(200);
+    study = makeSealedStudy({ n_concurrent: 6 });
+    const driftedConfirm = await h.callRoute('POST /api/cc/actions/confirm', {
+      confirm_token: String(okPrep2.body.confirm_token),
+    });
+    expect(driftedConfirm.status).toBe(409);
+    expect(driftedConfirm.body.code).toBe('STUDY_PLAN_DRIFT');
+    expect(h.runNowCalls).toHaveLength(0);
+  });
+
+  it('refuses ambiguous duplicate latest revision_num rows with 409 (LIMIT 2 tie check) while accepting distinct revision rows', async () => {
+    const rev3a = makeSealedStudy({ revision_num: 3 });
+    const rev3b = makeSealedStudy({ revision_num: 3 });
+    const rev2 = makeSealedStudy({ revision_num: 2 });
+    const cal: CalReceiptFixture = {
+      calibration_id: 'cal-rev-1',
+      suite_digest: CAL_SUITE_DIGEST,
+      overall_trust_status: 'pass',
+      recorded_at: '2026-12-13T12:00:00Z',
+    };
+    let rows: SealedFixture[] = [rev3a, rev3b];
+    const h = createStudyHarness({
+      getStudyRows: () => rows,
+      getCalibration: () => cal,
+    });
+
+    const dupPrep = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        model: DEFAULT_MODEL,
+        arms: [{ name: 'cand-a', model: ALT_MODEL }],
+        attempts: 3,
+        n_concurrent: 2,
+        reason: 'Duplicate latest rev test',
+        study_id: rev3a.study_id,
+        study_revision: 3,
+        value_card_digest: rev3a.value_card_digest,
+        study_lock_digest: rev3a.study_lock_digest,
+        study_run_kind: 'measurement',
+      },
+    });
+    expect(dupPrep.status).toBe(409);
+    expect(typeof dupPrep.body.error === 'string' ? dupPrep.body.error : '').toMatch(
+      /Ambiguous latest study revision|duplicate revision_num/i
+    );
+    const specQ = h.studySqlQueries.find((q) => q.tbl.endsWith('.study_specs_v1'));
+    expect(specQ?.statement).toContain('ORDER BY revision_num DESC, created_at DESC');
+    expect(specQ?.statement).toContain('LIMIT 2');
+
+    // Distinct revisions [rev3a, rev2] -> unambiguous, selects rev 3 and prepares cleanly
+    rows = [rev3a, rev2];
+    const okPrep = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        model: DEFAULT_MODEL,
+        arms: [{ name: 'cand-a', model: ALT_MODEL }],
+        attempts: 3,
+        n_concurrent: 2,
+        reason: 'Distinct rev test',
+        study_id: rev3a.study_id,
+        study_revision: 3,
+        value_card_digest: rev3a.value_card_digest,
+        study_lock_digest: rev3a.study_lock_digest,
+        study_run_kind: 'measurement',
+      },
+    });
+    expect(okPrep.status).toBe(200);
+  });
+
+  it('refuses ambiguous tied latest Step 8 calibration receipts with 409 (LIMIT 2 recorded_at tie check) while accepting distinct timestamps', async () => {
+    const study = makeSealedStudy({ revision_num: 3 });
+    let calRows: CalReceiptFixture[] = [
+      {
+        calibration_id: 'cal-tie-a',
+        suite_digest: CAL_SUITE_DIGEST,
+        overall_trust_status: 'pass',
+        recorded_at: '2026-12-13T12:00:00Z',
+      },
+      {
+        calibration_id: 'cal-tie-b',
+        suite_digest: ALT_SUITE_DIGEST,
+        overall_trust_status: 'fail',
+        recorded_at: '2026-12-13T12:00:00Z',
+      },
+    ];
+    const h = createStudyHarness({
+      getStudy: () => study,
+      getCalibrations: () => calRows,
+    });
+
+    const tiedPrep = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        model: DEFAULT_MODEL,
+        arms: [{ name: 'cand-a', model: ALT_MODEL }],
+        attempts: 3,
+        n_concurrent: 2,
+        reason: 'Tied calibration receipt test',
+        study_id: study.study_id,
+        study_revision: 3,
+        value_card_digest: study.value_card_digest,
+        study_lock_digest: study.study_lock_digest,
+        study_run_kind: 'measurement',
+      },
+    });
+    expect(tiedPrep.status).toBe(409);
+    expect(typeof tiedPrep.body.error === 'string' ? tiedPrep.body.error : '').toMatch(
+      /unambiguous|tied or missing recorded_at/i
+    );
+    const calQ = h.studySqlQueries.find((q) => q.tbl.endsWith('.study_calibration_v1'));
+    expect(calQ?.statement).toContain('ORDER BY recorded_at DESC');
+    expect(calQ?.statement).toContain('LIMIT 2');
+
+    // Distinct recorded_at timestamps -> unambiguous latest receipt passes
+    calRows = [
+      {
+        calibration_id: 'cal-new',
+        suite_digest: CAL_SUITE_DIGEST,
+        overall_trust_status: 'pass',
+        recorded_at: '2026-12-13T12:05:00Z',
+      },
+      {
+        calibration_id: 'cal-old',
+        suite_digest: ALT_SUITE_DIGEST,
+        overall_trust_status: 'fail',
+        recorded_at: '2026-12-13T12:00:00Z',
+      },
+    ];
+    const okPrep = await h.callRoute('POST /api/cc/actions/prepare', {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: DEFAULT_SUITE,
+        model: DEFAULT_MODEL,
+        arms: [{ name: 'cand-a', model: ALT_MODEL }],
+        attempts: 3,
+        n_concurrent: 2,
+        reason: 'Distinct calibration receipt test',
+        study_id: study.study_id,
+        study_revision: 3,
+        value_card_digest: study.value_card_digest,
+        study_lock_digest: study.study_lock_digest,
+        study_run_kind: 'measurement',
+      },
+    });
+    expect(okPrep.status).toBe(200);
+  });
+});

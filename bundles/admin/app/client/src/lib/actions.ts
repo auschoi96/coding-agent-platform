@@ -57,7 +57,7 @@ export async function getAppActionsStatus(): Promise<AppActionsStatusResponse> {
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const parsed = extractActionError(body, `Status failed (${res.status})`);
-    throw new AppActionError(parsed.error, res.status, parsed.nextAction);
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction, null, parsed.code);
   }
   return body as AppActionsStatusResponse;
 }
@@ -74,7 +74,7 @@ export async function prepareAppAction(req: PrepareActionRequest): Promise<Prepa
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const parsed = extractActionError(body, `Prepare failed (${res.status})`);
-    throw new AppActionError(parsed.error, res.status, parsed.nextAction);
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction, null, parsed.code);
   }
   return body as PrepareActionResponse;
 }
@@ -91,7 +91,7 @@ export async function confirmAppAction(req: ConfirmActionRequest): Promise<Confi
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const parsed = extractActionError(body, `Confirm failed (${res.status})`);
-    throw new AppActionError(parsed.error, res.status, parsed.nextAction);
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction, null, parsed.code);
   }
   return body as ConfirmActionResponse;
 }
@@ -108,7 +108,7 @@ export async function rejudgeEvalRun(runId: string): Promise<RejudgeResponse> {
   const body: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const parsed = extractActionError(body, `Re-judge failed (${res.status})`);
-    throw new AppActionError(parsed.error, res.status, parsed.nextAction);
+    throw new AppActionError(parsed.error, res.status, parsed.nextAction, null, parsed.code);
   }
   return body as RejudgeResponse;
 }

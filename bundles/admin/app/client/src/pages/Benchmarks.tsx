@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
+import { StudyTaskImport } from '@/components/StudyTaskImport';
+import { generationPayload } from '@/lib/study-task-import';
 import {
   Alert,
   AlertDescription,
@@ -70,7 +72,7 @@ import {
   type WizardStep,
 } from '@/lib/benchmark-resume';
 import { formatRunEndedMessage, formatRunStatus } from '@/lib/benchmark-run-status';
-import { ago, count, parseClusterFilterParams, type Tone, utc } from '@/lib/format';
+import { ago, count, escapeInvisibleChars, parseClusterFilterParams, type Tone, utc } from '@/lib/format';
 import { useCatalogParams, useJson, useKit } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type {
@@ -781,17 +783,18 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
       const r = await fetch('/api/cc/benchmarks/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CC-Action': 'generate' },
-        body: JSON.stringify({
-          confirmed: true,
-          previewDigest: previewState.data.previewDigest,
-          primaryExampleId: primaryExampleId.trim(),
-          exampleIds: [primaryExampleId.trim(), ...pairedIds.filter((x) => x !== primaryExampleId.trim())],
-          taskSlug: taskSlug.trim(),
-          model: model.trim(),
-          workType: genWorkType.trim(),
-          suiteGoal: genSuiteGoal.trim(),
-          ...(cleanedMetrics.length > 0 ? { metrics: cleanedMetrics } : {}),
-        }),
+        body: JSON.stringify(
+          generationPayload({
+            previewDigest: previewState.data.previewDigest,
+            primaryExampleId,
+            pairedIds,
+            taskSlug,
+            model,
+            workType: genWorkType,
+            suiteGoal: genSuiteGoal,
+            metrics: cleanedMetrics,
+          })
+        ),
       });
       const body = (await r.json().catch(() => null)) as {
         run?: number;
@@ -1201,6 +1204,48 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
         </TabsContent>
 
         <TabsContent value="create" className="mt-0 space-y-5">
+          {activeTab === 'create' && searchParams.get('study') && step <= 3 && (
+            <StudyTaskImport
+              key={JSON.stringify([kit.user, kit.catalog, searchParams.get('study'), searchParams.get('revision')])}
+              studyId={searchParams.get('study')!}
+              revision={searchParams.get('revision')}
+              target={kit.target}
+              exampleIds={examples.map((ex) => ex.exampleId)}
+              busy={intakeBusy || genBusy || intakeRun !== null || genRun !== null || draftBusy}
+              hasDraft={Boolean(
+                taskSlug ||
+                  primaryExampleId ||
+                  metrics.length ||
+                  suiteGoal ||
+                  notes ||
+                  uploadFile ||
+                  selectedSession ||
+                  manualSessionId
+              )}
+              onUse={(seed, example) => {
+                hydratedExamplesRef.current = true;
+                setSourceMode('existing');
+                setPrimaryExampleId(example);
+                setPairedIds([]);
+                setTaskSlug(seed.taskSlug);
+                setGenWorkType(seed.workType);
+                setGenSuiteGoal(seed.suiteGoal);
+                setAdoptSuite(seed.suiteName);
+                setAdoptWorkType(seed.workType);
+                setAdoptChangeId('');
+                setAdoptNote('');
+                setMetrics(seed.metrics);
+                setCostConfirmed(false);
+                setGenError(null);
+                setGenSummary(null);
+                setGenStatus(null);
+                setGenMeta(null);
+                setDraftRun(null);
+                setStep(3);
+                if (step === 3) void fetchPreview(model);
+              }}
+            />
+          )}
           <Stepper
             steps={stepperSteps}
             onStepClick={(id) => {
@@ -1915,6 +1960,19 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                   iconTone="primary"
                 >
                   <div className="space-y-4">
+                    {searchParams.get('study') && metrics.length > 0 && (
+                      <div className="rounded border border-border p-3 text-xs">
+                        <strong>Requested checks</strong>
+                        <ul>
+                          {metrics.map((m) => (
+                            <li key={m.key}>
+                              {escapeInvisibleChars(m.name)} · {m.kind} · {escapeInvisibleChars(m.description)}
+                            </li>
+                          ))}
+                        </ul>
+                        {metricsPayloadError && <p role="alert">{metricsPayloadError}</p>}
+                      </div>
+                    )}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <label className="space-y-1 text-sm">
                         <span className="font-medium">Primary example ID</span>

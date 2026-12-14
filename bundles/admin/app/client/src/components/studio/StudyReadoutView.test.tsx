@@ -14,6 +14,8 @@ vi.mock('@databricks/appkit-ui/react', () => {
       title,
       'data-testid': testId,
       'data-plan-status': planStatus,
+      'data-readout-state': readoutState,
+      'data-cost-unknown': costUnknown,
       'aria-label': ariaLabel,
     }: {
       children?: ReactNode;
@@ -23,6 +25,8 @@ vi.mock('@databricks/appkit-ui/react', () => {
       title?: string;
       'data-testid'?: string;
       'data-plan-status'?: string;
+      'data-readout-state'?: string;
+      'data-cost-unknown'?: string;
       'aria-label'?: string;
       [k: string]: unknown;
     }) {
@@ -32,6 +36,8 @@ vi.mock('@databricks/appkit-ui/react', () => {
         ...(title ? { title } : {}),
         ...(testId ? { 'data-testid': testId } : {}),
         ...(planStatus ? { 'data-plan-status': planStatus } : {}),
+        ...(readoutState ? { 'data-readout-state': readoutState } : {}),
+        ...(costUnknown ? { 'data-cost-unknown': costUnknown } : {}),
         ...(ariaLabel ? { 'aria-label': ariaLabel } : {}),
       };
       if (tag === 'button') {
@@ -398,7 +404,7 @@ describe('Studio P5-1: study-readout pure logic', () => {
     expect(unverified.status).toBe('unverified');
   });
 
-  it('formats unpriced settled costs strictly as unknown, never $0, and never sums unpriced models into a total', () => {
+  it('formats unpriced estimated list costs strictly as unknown, never $0, and never sums unpriced models into a total', () => {
     expect(formatSettledCostUsd(null, 'unpriced')).toBe('unknown');
     expect(formatSettledCostUsd(0, 'unpriced')).toBe('unknown');
     expect(formatSettledCostUsd(undefined, null)).toBe('unknown');
@@ -493,11 +499,6 @@ describe('Studio P5-1: study-readout pure logic', () => {
       expect(md.markdown).toContain('| fast-only-arm | unknown | unknown | unpriced |');
       expect(md.markdown).not.toContain('$0.000');
     }
-
-    const html = renderToStaticMarkup(<StudyReadoutView study={study} loadState={{ kind: 'ready', payload }} />);
-    expect(html).toContain('fast-only-arm');
-    expect(html).toContain('unknown');
-    expect(html).not.toContain('$0.000');
   });
 
   it('gates Markdown Value Brief export with G2 non-productivity linter and includes dispatch counts + WebFetch flags', () => {
@@ -530,106 +531,127 @@ describe('Studio P5-1: study-readout pure logic', () => {
   });
 });
 
-describe('Studio P5-1: StudyReadoutView UI states & all 4 layers', () => {
-  it('distinguishes unavailable results from loading, error, and confirmed empty states', () => {
+describe('Studio P5-1: StudyReadoutView UI states (server-backed 4-field partial readout)', () => {
+  it('maps observed tasks and missing metrics to claims without inferring a decision', () => {
+    const evidence = {
+      revision: 6,
+      suiteDigest: 'b'.repeat(64),
+      arm: 'new',
+      passRate: 0.75,
+      baselineRate: 0.5,
+      delta: 0.25,
+      low: -0.1,
+      high: 0.6,
+      tasks: [{ name: 'repo/fix-parser-edge-case', checksum: 'a'.repeat(64), metrics: ['checks'] }],
+    };
+    const render = (verdict = 'inconclusive') =>
+      renderToStaticMarkup(
+        <StudyReadoutView
+          study={makeStudy()}
+          loadState={{
+            kind: 'partial',
+            runs: [{ runId: 'job-1-new', comparison: 'job-1', verdict, costUsd: null, evidence }],
+          }}
+        />
+      );
+    expect(render()).toContain('1 of 1 planned tasks observed');
+    expect(render()).toContain('Missing · diff_line_count');
+    expect(render()).toContain('95% interval -10.0 to +60.0 points');
+    expect(render()).toContain('/evals?run=job-1-new');
+    expect(render()).toContain('Decision unresolved');
+    expect(render('incomplete')).not.toContain('claim-coverage');
+    evidence.tasks.push({ ...evidence.tasks[0], checksum: 'c'.repeat(64) });
+    expect(render()).toContain('0 of 1 planned tasks observed');
+    expect(render()).toContain('Multiple task identities');
+    evidence.revision = 5;
+    expect(render()).not.toContain('claim-coverage');
+  });
+  it('renders loading, unavailable, confirmed_empty, partial, and query_failed distinctly with honest estimated list cost labels and zero fabricated paired-effect/ROI panels', () => {
     const study = makeStudy();
-    const loadingHtml = renderToStaticMarkup(<StudyReadoutView study={study} loadState={{ kind: 'loading' }} />);
-    expect(loadingHtml).toContain('data-testid="study-readout-loading"');
 
-    const errorHtml = renderToStaticMarkup(
+    // 0. loading
+    const htmlLoading = renderToStaticMarkup(<StudyReadoutView study={study} loadState={{ kind: 'loading' }} />);
+    expect(htmlLoading).toContain('data-testid="study-readout-loading"');
+    expect(htmlLoading).toContain('data-readout-state="loading"');
+
+    // 1. unavailable
+    const htmlUnavailable = renderToStaticMarkup(
       <StudyReadoutView
         study={study}
-        loadState={{ kind: 'error', error: 'Warehouse unavailable', nextAction: 'Retry later' }}
+        loadState={{ kind: 'unavailable', reason: 'Study results are not connected yet.' }}
       />
     );
-    expect(errorHtml).toContain('data-testid="study-readout-error"');
-    expect(errorHtml).toContain('Warehouse unavailable');
+    expect(htmlUnavailable).toContain('data-testid="study-readout-unavailable"');
+    expect(htmlUnavailable).toContain('data-readout-state="unavailable"');
+    expect(htmlUnavailable).toContain('Study results are not connected yet.');
+    expect(htmlUnavailable).not.toContain('study-readout-confirmed-empty');
 
-    const unavailableHtml = renderToStaticMarkup(
-      <StudyReadoutView study={study} loadState={{ kind: 'unavailable' }} />
+    // 2. confirmed_empty
+    const htmlEmpty = renderToStaticMarkup(<StudyReadoutView study={study} loadState={{ kind: 'confirmed_empty' }} />);
+    expect(htmlEmpty).toContain('data-testid="study-readout-confirmed-empty"');
+    expect(htmlEmpty).toContain('data-readout-state="confirmed_empty"');
+    expect(htmlEmpty).toContain('zero matched evaluation runs');
+    expect(htmlEmpty).not.toContain('study-readout-query-failed');
+
+    // 3. partial with priced + unpriced run (costUsd === null -> Cost unavailable or suppressed, NEVER $0, NEVER "Settled cost")
+    const htmlPartial = renderToStaticMarkup(
+      <StudyReadoutView
+        study={study}
+        loadState={{
+          kind: 'partial',
+          runs: [
+            { runId: 'job-101', comparison: 'candidate vs current', verdict: 'better', costUsd: 2.34 },
+            { runId: 'job-102', comparison: 'byo-arm vs current', verdict: 'inconclusive', costUsd: null },
+          ],
+        }}
+      />
     );
-    expect(unavailableHtml).toContain('data-testid="study-readout-unavailable"');
-    expect(unavailableHtml).toContain('Study Studio is not connected to evaluation results.');
-    expect(unavailableHtml).not.toContain('study-readout-empty');
-    expect(unavailableHtml).not.toContain('rerun');
+    expect(htmlPartial).toContain('data-testid="study-readout-partial"');
+    expect(htmlPartial).toContain('data-readout-state="partial"');
+    expect(htmlPartial).toContain('job-101');
+    expect(htmlPartial).toContain('job-102');
+    expect(htmlPartial).toContain('Estimated list cost');
+    expect(htmlPartial).toContain('estimated list costs');
+    expect(htmlPartial).toContain('$2.34');
+    expect(htmlPartial).toContain('data-cost-unknown="true"');
+    expect(htmlPartial).toContain('Cost unavailable or suppressed');
+    expect(htmlPartial).not.toContain('$0.00');
+    expect(htmlPartial).not.toMatch(/settled cost/i);
+    expect(htmlPartial).not.toContain('readout-layer-1');
+    expect(htmlPartial).not.toContain('readout-layer-2');
+    expect(htmlPartial).not.toContain('readout-layer-3');
+    expect(htmlPartial).not.toContain('readout-layer-4');
+    expect(htmlPartial).not.toMatch(/\bROI\b|hours saved|productivity gain|NOT FALSIFIED/i);
 
-    const emptyHtml = renderToStaticMarkup(<StudyReadoutView study={study} loadState={{ kind: 'empty' }} />);
-    expect(emptyHtml).toContain('data-testid="study-readout-empty"');
-    expect(emptyHtml).toContain('No completed Step 9 evaluation run yet');
-  });
-
-  it('renders all 4 layers, pass^k, dispatch counts, WebFetch flags, trust audit, and unpriced=unknown (never summed)', () => {
-    const study = makeStudy();
-    const html = renderToStaticMarkup(
-      <StudyReadoutView study={study} loadState={{ kind: 'ready', payload: makePayload() }} />
+    // 4. partial when all runs have priced estimated list cost -> sums estimated list cost cleanly
+    const htmlPricedPartial = renderToStaticMarkup(
+      <StudyReadoutView
+        study={study}
+        loadState={{
+          kind: 'partial',
+          runs: [
+            { runId: 'job-201', comparison: 'candidate vs current', verdict: 'safe', costUsd: 1.5 },
+            { runId: 'job-202', comparison: 'candidate-2 vs current', verdict: 'better', costUsd: 2.25 },
+          ],
+        }}
+      />
     );
+    expect(htmlPricedPartial).toContain('$3.75');
+    expect(htmlPricedPartial).toContain('Estimated list cost');
+    expect(htmlPricedPartial).not.toMatch(/settled cost/i);
 
-    expect(html).toContain('data-testid="study-readout-ready"');
-    expect(html).toContain('data-plan-status="match"');
-    expect(html).not.toContain('data-testid="plan-check-mismatch-banner"');
-
-    // Layer 1: executive verdict + pass^k
-    expect(html).toContain('data-testid="readout-layer-1"');
-    expect(html).toContain('candidate');
-    expect(html).toContain('70.0%');
-    expect(html).toContain('NOT FALSIFIED');
-
-    // Layer 2: gating vs report-only separated
-    expect(html).toContain('data-testid="readout-layer-2"');
-    expect(html).toContain('data-testid="readout-gating-metrics"');
-    expect(html).toContain('data-testid="readout-report-only-metrics"');
-    expect(html).toContain('external_cli_gates');
-    expect(html).toContain('diff_line_count');
-
-    // Layer 3: Trust audit + integrity + human blind review + dispatch counts + WebFetch flags + judge separation
-    expect(html).toContain('data-testid="readout-layer-3"');
-    expect(html).toContain('data-testid="readout-dispatch-summary"');
-    expect(html).toContain('data-testid="readout-webfetch-flags"');
-    expect(html).toContain('3.6%');
-    expect(html).toContain('12 / 12 blind items reviewed');
-    expect(html).toContain('https://workspace.example.com/ml/review-queues/rq-1');
-    expect(html).toContain('fix-parser-edge-case');
-    expect(html).toContain('1.80/trial');
-    expect(html).toMatch(/report-only/i);
-
-    // Layer 4: Settled cost with unpriced arm & unpriced model tokens rendered strictly as unknown (never $0, never summed)
-    expect(html).toContain('data-testid="readout-layer-4"');
-    expect(html).toContain('$0.196');
-    expect(html).toContain('fast-helper-model');
-    expect(html).toContain('unknown');
-    expect(html).not.toContain('$0.00');
-
-    // Export button enabled when G2 passes
-    expect(html).toMatch(/<button[^>]*data-testid="export-value-brief-btn"[^>]*>/);
-    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="export-value-brief-btn"/);
-  });
-
-  it('flags digest mismatch prominently with a destructive plan_check banner', () => {
-    const study = makeStudy();
-    const drifted = makePayload({
-      run: {
-        ...makePayload().run,
-        observed_value_card_digest: DRIFT_DIGEST,
-      },
-    });
-    const html = renderToStaticMarkup(
-      <StudyReadoutView study={study} loadState={{ kind: 'ready', payload: drifted }} />
+    // 5. query_failed (SQL error is never rendered as empty)
+    const htmlFailed = renderToStaticMarkup(
+      <StudyReadoutView
+        study={study}
+        loadState={{ kind: 'query_failed', error: 'Warehouse timeout querying harbor_gate_results' }}
+        onRefresh={() => {}}
+      />
     );
-    expect(html).toContain('data-plan-status="mismatch"');
-    expect(html).toContain('data-testid="plan-check-mismatch-banner"');
-    expect(html).toContain('value_card_digest');
-  });
-
-  it('blocks Value Brief export when an ungrounded productivity claim is present (G2)', () => {
-    const study = makeStudy();
-    const blockedPayload = makePayload({
-      narrative_notes: 'This makes developers 35% faster and saves 10 hours per sprint.',
-    });
-    const html = renderToStaticMarkup(
-      <StudyReadoutView study={study} loadState={{ kind: 'ready', payload: blockedPayload }} />
-    );
-
-    expect(html).toContain('data-testid="g2-export-blocked-alert"');
-    expect(html).toMatch(/<button[^>]*disabled=""[^>]*data-testid="export-value-brief-btn"/);
+    expect(htmlFailed).toContain('data-testid="study-readout-query-failed"');
+    expect(htmlFailed).toContain('data-readout-state="query_failed"');
+    expect(htmlFailed).toContain('Warehouse timeout querying harbor_gate_results');
+    expect(htmlFailed).toContain('data-testid="study-readout-retry-btn"');
+    expect(htmlFailed).not.toContain('study-readout-confirmed-empty');
   });
 });

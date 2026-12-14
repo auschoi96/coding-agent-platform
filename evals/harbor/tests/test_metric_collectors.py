@@ -576,3 +576,28 @@ def test_malformed_or_in_container_collectors_json_fails_closed_via_verify_sh(tm
     assert reward["reward"] == 0
     assert not (logs_dir / "metric-values.json").exists()
     assert "in-container" in (proc.stderr + proc.stdout)
+
+
+def test_g2_collector_runtime_unconditionally_refuses_oracle_recomputed() -> None:
+    """Verifier pin (Next12 Head 2): run_metric_collectors.GATING_PROVENANCES must NOT include
+    'oracle-recomputed', and validate_collector_spec must refuse 'oracle-recomputed' for both
+    gating and non-gating declarative collector specs."""
+    from cap_harbor import run_metric_collectors as rmc
+
+    assert rmc.GATING_PROVENANCES == frozenset({"parent-process"})
+    assert "oracle-recomputed" not in rmc.GATING_PROVENANCES
+
+    for kind in ("gating", "continuous", "side"):
+        spec = {
+            "name": "cli_score",
+            "kind": kind,
+            "source": "collector",
+            "provenance": "oracle-recomputed",
+            "range": [0, 1],
+            **({"gating_threshold": 1.0} if kind == "gating" else {}),
+            "command": {"argv": ["ruff", "check", "."], "cwd": "/app", "timeout_sec": 30},
+            "parse": {"mode": "exit_code_binary", "on_parse_error": "fail_closed"},
+        }
+        errs = rmc.validate_collector_spec(spec)
+        assert errs, f"expected oracle-recomputed to be refused for kind={kind}"
+        assert any("oracle-recomputed" in e for e in errs)

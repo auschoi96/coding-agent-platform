@@ -1,11 +1,27 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   BUILTIN_ALLOWED_EXECUTABLES,
+  compileMetricTemplatesToTaskArtifacts,
   compileMetricTemplatesToV2,
   validateMetricTemplate,
   validateMetricTemplates,
   type MetricTemplateSpec,
 } from './metric-template';
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(THIS_DIR, '../../../..');
+
+function resolveHarborPython(): string {
+  const explicit = process.env.CAP_HARBOR_PYTHON?.trim();
+  if (explicit && fs.existsSync(explicit)) return explicit;
+  const venvPy = path.join(os.homedir(), '.cap-dev', '.venv-evals-v026', 'bin', 'python');
+  return fs.existsSync(venvPy) ? venvPy : 'python3';
+}
 
 function makeValidCollectorTemplate(overrides: Partial<MetricTemplateSpec> = {}): MetricTemplateSpec {
   return {
@@ -219,5 +235,103 @@ describe('G3 metric-template validator and metrics.json v2 compiler', () => {
       },
     });
     expect(validateMetricTemplate(goodNodeWithPostScriptFlags).ok).toBe(true);
+  });
+
+  it('G1 (Next12 Head 2): unconditionally refuses unsupported oracle-recomputed at declaration and compile time', () => {
+    for (const kind of ['gating', 'continuous', 'side'] as const) {
+      const bad = makeValidCollectorTemplate({
+        name: `oracle_decl_${kind}`,
+        kind,
+        provenance: 'oracle-recomputed',
+        ...(kind === 'gating' ? { gating_threshold: 1.0 } : { gating_threshold: undefined }),
+      });
+      const val = validateMetricTemplate(bad);
+      expect(val.ok, `expected oracle-recomputed refused for kind=${kind}`).toBe(false);
+      if (!val.ok) {
+        expect(val.errors.some((e) => e.includes('oracle-recomputed'))).toBe(true);
+      }
+      const comp = compileMetricTemplatesToTaskArtifacts([bad]);
+      expect(comp.ok).toBe(false);
+    }
+  });
+
+  it('G3 (Next12 Head 2): compiles BOTH v2 tests/metrics.json dict (zero command/parse) AND tests/collectors.json list, verified against live Python validators', () => {
+    const gatingCollector = makeValidCollectorTemplate({
+      name: 'ruff_gate_ratio',
+      kind: 'gating',
+      provenance: 'parent-process',
+      gating_threshold: 1.0,
+    });
+    const testMetric: MetricTemplateSpec = {
+      schema_version: 1,
+      template_id: 'pytest_unit_suite',
+      name: 'unit_pass_ratio',
+      description: 'Fraction of hidden pytest checks passing',
+      kind: 'gating',
+      direction: 'higher_is_better',
+      range: [0, 1],
+      unit: null,
+      source: 'tests',
+    };
+
+    // Missing test_ids_by_metric for source='tests' -> refused fail-closed
+    const missingTests = compileMetricTemplatesToTaskArtifacts([testMetric]);
+    expect(missingTests.ok).toBe(false);
+
+    // Valid mixed compilation -> strict v2 dict + collectors list + provenance map
+    const compiled = compileMetricTemplatesToTaskArtifacts([gatingCollector, testMetric], {
+      subjectAllowedExecutables: ['sdk-cli'],
+      testIdsByMetric: { unit_pass_ratio: ['tests/hidden/test_core.py::test_ok'] },
+    });
+    expect(compiled.ok).toBe(true);
+    if (!compiled.ok) return;
+
+    const { metricsDoc, collectorsDoc, provenanceByMetric } = compiled.value;
+    expect(metricsDoc.schema_version).toBe(2);
+    expect(Object.keys(metricsDoc.metrics).sort()).toEqual(['ruff_gate_ratio', 'unit_pass_ratio']);
+    // ZERO command/parse/template_id leaked into tests/metrics.json
+    const metricKeys = Object.keys(metricsDoc.metrics.ruff_gate_ratio);
+    expect(metricKeys).not.toContain('command');
+    expect(metricKeys).not.toContain('parse');
+    expect(metricKeys).not.toContain('template_id');
+    expect(metricsDoc.metrics.ruff_gate_ratio.provenance).toBe('parent-process');
+    expect(metricsDoc.metrics.unit_pass_ratio.tests).toEqual(['tests/hidden/test_core.py::test_ok']);
+
+    expect(collectorsDoc).not.toBeNull();
+    expect(collectorsDoc?.schema_version).toBe(1);
+    expect(collectorsDoc?.allowed_cli_executables).toEqual(['sdk-cli']);
+    expect(collectorsDoc?.collectors).toHaveLength(1);
+    expect(collectorsDoc?.collectors[0]).toMatchObject({
+      name: 'ruff_gate_ratio',
+      source: 'collector',
+      provenance: 'parent-process',
+      gating_threshold: 1.0,
+    });
+    expect(provenanceByMetric).toEqual({
+      ruff_gate_ratio: 'parent-process',
+      unit_pass_ratio: 'tests',
+    });
+
+    // Cross-language live Python parity: validate metricsDoc via cap_harbor.benchmark_metrics
+    // AND collectorsDoc via cap_harbor.run_metric_collectors!
+    const py = resolveHarborPython();
+    const pyScript = [
+      'import json, sys',
+      `sys.path.insert(0, ${JSON.stringify(path.join(REPO_ROOT, 'evals/harbor'))})`,
+      'from cap_harbor.benchmark_metrics import validate_metrics_doc',
+      'from cap_harbor.run_metric_collectors import validate_collector_spec',
+      'payload = json.loads(sys.stdin.read())',
+      'doc = validate_metrics_doc(payload["metricsDoc"], expected_tests=["tests/hidden/test_core.py::test_ok"])',
+      'assert set(doc["metrics"].keys()) == {"ruff_gate_ratio", "unit_pass_ratio"}',
+      'for c in payload["collectorsDoc"]["collectors"]:',
+      '    errs = validate_collector_spec(c, subject_allowed_executables=payload["collectorsDoc"].get("allowed_cli_executables", []))',
+      '    assert not errs, f"collector validation failed: {errs}"',
+      'print("OK")',
+    ].join('\n');
+    const out = execFileSync(py, ['-c', pyScript], {
+      input: JSON.stringify({ metricsDoc, collectorsDoc }),
+      encoding: 'utf8',
+    });
+    expect(out.trim()).toBe('OK');
   });
 });

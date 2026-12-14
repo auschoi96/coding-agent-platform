@@ -82,6 +82,7 @@ const VALID_SSE_TYPES = new Set<AssistantSseEvent['type']>([
   'tool',
   'subagent',
   'draft_proposal',
+  'study_step_proposal',
   'usage',
   'done',
   'error',

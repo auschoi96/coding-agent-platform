@@ -241,6 +241,12 @@ resource "databricks_sql_table" "harbor_trials" {
     type    = "bigint"
     comment = "1-indexed attempt round (1..attempts) when multi-arm setups run interleaved round-by-round (E1.3a). Null for single-arm or legacy runs."
   }
+  # Last, so the provider adds it in place (Release next12): per-metric provenance from verifier/metric-provenance.json.
+  column {
+    name    = "metric_provenance"
+    type    = "map<string,string>"
+    comment = "Per-metric provenance (metric_name -> in-container / parent-process / oracle-recomputed) from verifier/metric-provenance.json. Null when the verifier wrote none."
+  }
 
   # The provider creates managed Delta tables with CREATE OR REPLACE, so a replacement would swap the history for an empty table. If state
   # is lost, import the table instead of applying (README).

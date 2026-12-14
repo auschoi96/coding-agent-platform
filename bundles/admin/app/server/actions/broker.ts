@@ -26,6 +26,7 @@ import {
   ALLOWED_KNOWN_ANSWER_JOB_KEYS,
   ALLOWED_PRE_REGISTERED_CLAIMS,
   ALLOWED_REASONING_EFFORTS,
+  ALLOWED_STUDY_RUN_KINDS,
   APP_ACTIONS_AUDIT_NOTICE,
   MAX_ARM_NAME_CHARS,
   MAX_BYO_ARGV_ITEMS,
@@ -65,12 +66,26 @@ import {
   type LaunchKnownAnswerInput,
   type PrepareActionResponse,
   type ReasoningEffort,
+  type StudyLaunchBinding,
+  type StudyRunKind,
   type SubagentsDirOption,
   type SubagentsDirsResponse,
   type SuiteLaunchSpec,
 } from '../../shared/action-types';
 import type { BenchmarkSuiteProfileSummary } from '../../shared/benchmark-types';
 import { getClaimRefusalReason, hasValidSuiteMargin } from '../../shared/claim-eligibility';
+import {
+  STUDY_CALIBRATION_TABLE,
+  STUDY_ID_RE,
+  STUDY_SPECS_TABLE,
+  canonicalJsonStringify,
+  type StudyArmDraft,
+  type StudyArmsPlan,
+  type StudyClaimsMatrix,
+  type StudyEnvironmentSpec,
+  type StudyMetricTemplateSpec,
+  type StudyValueCard,
+} from '../../shared/study-types';
 import { lookupPrice } from '../assistant/runtime';
 import { loadPricesAsUser } from '../benchmarks';
 import {
@@ -211,7 +226,19 @@ export const EXPECTED_BROKER_JOB_NAMES: Record<BrokerJobKey, string> = {
 
 const KNOWN_ANSWER_CHECK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const KNOWN_ANSWER_SUITE_DIGEST_RE = /^[0-9a-f]{64}$/;
-const ALLOWED_KNOWN_ANSWER_PARAM_KEYS = new Set(['job_key', 'suite', 'check_id', 'suite_digest', 'dry_run', 'reason']);
+const ALLOWED_KNOWN_ANSWER_PARAM_KEYS = new Set([
+  'job_key',
+  'suite',
+  'check_id',
+  'suite_digest',
+  'dry_run',
+  'study_id',
+  'study_revision',
+  'value_card_digest',
+  'study_lock_digest',
+  'reason',
+]);
+const SEALED_STUDY_STATUSES: ReadonlySet<string> = new Set(['study_locked', 'calibrated', 'running', 'completed']);
 const CALIBRATION_ARM_SET: ReadonlySet<string> = new Set(ALLOWED_CALIBRATION_ARM_NAMES);
 const DEFAULT_GATEWAY_SERVICE: Record<EvalJobKey, string> = {
   cap_harbor_regression: 'coding_default',
@@ -268,6 +295,12 @@ const ALLOWED_LAUNCH_PARAM_KEYS = new Set([
   'subagents_dir',
   'reasoning_effort',
   'calibration_mode',
+  'study_id',
+  'study_revision',
+  'value_card_digest',
+  'study_lock_digest',
+  'study_suite_digest',
+  'study_run_kind',
   'reason',
   'target_part',
 ]);
@@ -1562,6 +1595,12 @@ export function validatePrepareRequest(
     validateCalibrationArms(arms);
   }
 
+  const studyFields = validateOptionalStudyParams(p, {
+    calibrationMode: calibration_mode,
+    hasSuitesGroup: Boolean(suites && suites.length > 0),
+    allowRunKindAndSuiteDigest: true,
+  });
+
   const reason = validateOptionalLabel(p.reason, 'reason');
   const target_part = validateOptionalLabel(p.target_part, 'target_part');
 
@@ -1582,10 +1621,535 @@ export function validatePrepareRequest(
       ...(subagents_dir !== undefined ? { subagents_dir } : {}),
       ...(reasoning_effort !== undefined ? { reasoning_effort } : {}),
       ...(calibration_mode !== undefined ? { calibration_mode } : {}),
+      ...(studyFields.study_id !== undefined ? { study_id: studyFields.study_id } : {}),
+      ...(studyFields.study_revision !== undefined ? { study_revision: studyFields.study_revision } : {}),
+      ...(studyFields.value_card_digest !== undefined ? { value_card_digest: studyFields.value_card_digest } : {}),
+      ...(studyFields.study_lock_digest !== undefined ? { study_lock_digest: studyFields.study_lock_digest } : {}),
+      ...(studyFields.study_suite_digest !== undefined ? { study_suite_digest: studyFields.study_suite_digest } : {}),
+      ...(studyFields.study_run_kind !== undefined ? { study_run_kind: studyFields.study_run_kind } : {}),
       ...(reason !== undefined ? { reason } : {}),
       ...(target_part !== undefined ? { target_part } : {}),
     },
   };
+}
+
+interface ParsedOptionalStudyParams {
+  study_id?: string;
+  study_revision?: number;
+  value_card_digest?: string;
+  study_lock_digest?: string;
+  study_suite_digest?: string;
+  study_run_kind?: StudyRunKind;
+}
+
+function validateOptionalStudyParams(
+  p: Record<string, unknown>,
+  opts: { calibrationMode?: boolean; hasSuitesGroup?: boolean; allowRunKindAndSuiteDigest: boolean }
+): ParsedOptionalStudyParams {
+  const orphanKeys = (
+    opts.allowRunKindAndSuiteDigest
+      ? ['study_revision', 'value_card_digest', 'study_lock_digest', 'study_suite_digest', 'study_run_kind']
+      : ['study_revision', 'value_card_digest', 'study_lock_digest']
+  ).filter((k) => p[k] !== undefined);
+
+  if (p.study_id === undefined) {
+    if (orphanKeys.length > 0) {
+      throw new ActionRefused(
+        `Orphan study provenance field(s) (${orphanKeys.join(', ')}) require study_id`,
+        400,
+        'Provide study_id alongside study revision/digests, or omit all study_* fields for non-study runs.'
+      );
+    }
+    return {};
+  }
+
+  if (typeof p.study_id !== 'string' || !STUDY_ID_RE.test(p.study_id.trim())) {
+    throw new ActionRefused(
+      `Invalid study_id ${JSON.stringify(p.study_id)} (must match ${STUDY_ID_RE.source})`,
+      400,
+      'Provide a valid lowercase study_id slug.'
+    );
+  }
+  const study_id = p.study_id.trim();
+
+  if (opts.hasSuitesGroup) {
+    throw new ActionRefused(
+      'Study-bound launches run a single locked suite (omit multi-suite suites[])',
+      400,
+      'Launch the study against its single locked claims_matrix.suite_name.'
+    );
+  }
+
+  let study_revision: number | undefined;
+  if (p.study_revision !== undefined) {
+    if (typeof p.study_revision !== 'number' || !Number.isInteger(p.study_revision) || p.study_revision < 1) {
+      throw new ActionRefused(
+        `Invalid study_revision ${JSON.stringify(p.study_revision)} (must be a positive integer)`,
+        400,
+        'Pass the locked study revision_num as a positive integer.'
+      );
+    }
+    study_revision = p.study_revision;
+  }
+
+  const parseDigestField = (raw: unknown, label: string): string | undefined => {
+    if (raw === undefined) return undefined;
+    if (typeof raw !== 'string' || !KNOWN_ANSWER_SUITE_DIGEST_RE.test(raw.trim().toLowerCase())) {
+      throw new ActionRefused(
+        `Invalid ${label} ${JSON.stringify(raw)} (must be 64 lowercase hex characters)`,
+        400,
+        `Provide a valid 64-hex SHA-256 for ${label}.`
+      );
+    }
+    return raw.trim().toLowerCase();
+  };
+
+  const value_card_digest = parseDigestField(p.value_card_digest, 'value_card_digest');
+  const study_lock_digest = parseDigestField(p.study_lock_digest, 'study_lock_digest');
+  const study_suite_digest = opts.allowRunKindAndSuiteDigest
+    ? parseDigestField(p.study_suite_digest, 'study_suite_digest')
+    : undefined;
+
+  let study_run_kind: StudyRunKind | undefined;
+  if (opts.allowRunKindAndSuiteDigest) {
+    if (p.study_run_kind !== undefined) {
+      if (
+        typeof p.study_run_kind !== 'string' ||
+        !(ALLOWED_STUDY_RUN_KINDS as readonly string[]).includes(p.study_run_kind)
+      ) {
+        throw new ActionRefused(
+          `Invalid study_run_kind ${JSON.stringify(p.study_run_kind)} (allowed: ${ALLOWED_STUDY_RUN_KINDS.join(', ')})`,
+          400,
+          'Set study_run_kind to "calibration" or "measurement".'
+        );
+      }
+      study_run_kind = p.study_run_kind as StudyRunKind;
+    }
+    if (opts.calibrationMode && study_run_kind === 'measurement') {
+      throw new ActionRefused(
+        'calibration_mode: true cannot be combined with study_run_kind: "measurement"',
+        400,
+        'Use study_run_kind: "calibration" for Step 8 calibration runs.'
+      );
+    }
+    if (study_run_kind === 'calibration' && !opts.calibrationMode) {
+      throw new ActionRefused(
+        'study_run_kind: "calibration" requires calibration_mode: true',
+        400,
+        'Set calibration_mode: true so the non-circular calibration arm roster is enforced.'
+      );
+    }
+    study_run_kind = opts.calibrationMode ? 'calibration' : (study_run_kind ?? 'measurement');
+  }
+
+  return {
+    study_id,
+    ...(study_revision !== undefined ? { study_revision } : {}),
+    ...(value_card_digest !== undefined ? { value_card_digest } : {}),
+    ...(study_lock_digest !== undefined ? { study_lock_digest } : {}),
+    ...(study_suite_digest !== undefined ? { study_suite_digest } : {}),
+    ...(study_run_kind !== undefined ? { study_run_kind } : {}),
+  };
+}
+
+function canonicalizeArmForStudyCompare(arm: EvalArmSpec | StudyArmDraft): Record<string, unknown> {
+  const normCsv = (s?: string): string | undefined => {
+    if (typeof s !== 'string' || !s.trim()) return undefined;
+    return s
+      .split(',')
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .sort()
+      .join(',');
+  };
+  const normStr = (s?: string): string | undefined => (typeof s === 'string' && s.trim() ? s.trim() : undefined);
+  const out: Record<string, unknown> = { name: arm.name.trim() };
+  const agent = normStr(arm.agent);
+  if (agent) out.agent = agent;
+  const model = normStr(arm.model);
+  if (model) out.model = model;
+  const skills = normCsv(arm.skills);
+  if (skills) out.skills = skills;
+  const mcp = normCsv(arm.mcp_servers);
+  if (mcp) out.mcp_servers = mcp;
+  const variant = normStr(arm.variant);
+  if (variant) out.variant = variant;
+  const subagents = normStr(arm.subagents_dir);
+  if (subagents) out.subagents_dir = subagents;
+  const instr = normStr(arm.instructions_file);
+  if (instr) out.instructions_file = instr;
+  const dropins = normStr(arm.claude_dropins_dir);
+  if (dropins) out.claude_dropins_dir = dropins;
+  const argvJson = normStr(arm.command_argv_json);
+  if (argvJson) out.command_argv_json = argvJson;
+  const reqs = normStr(arm.command_setup_requirements);
+  if (reqs) out.command_setup_requirements = reqs;
+  const wheelhouse = normStr(arm.command_pip_find_links);
+  if (wheelhouse) out.command_pip_find_links = wheelhouse;
+  const cfgDir = normStr(arm.command_config_dir);
+  if (cfgDir) out.command_config_dir = cfgDir;
+  if (Array.isArray(arm.command_env_allowlist) && arm.command_env_allowlist.length > 0) {
+    out.command_env_allowlist = [...arm.command_env_allowlist].map((x) => x.trim()).sort();
+  }
+  return out;
+}
+
+function recomputeStudyDigestsFromRow(row: {
+  value_card: StudyValueCard;
+  value_card_digest: string;
+  metrics: StudyMetricTemplateSpec[];
+  claims_matrix: StudyClaimsMatrix;
+  environment: StudyEnvironmentSpec;
+  arms_plan: StudyArmsPlan;
+}): { value_card_digest: string; study_lock_digest: string } {
+  const value_card_digest = createHash('sha256').update(canonicalJsonStringify(row.value_card), 'utf8').digest('hex');
+  const lockPayload = {
+    value_card_digest,
+    metrics_json: canonicalJsonStringify(row.metrics),
+    claims_matrix_json: canonicalJsonStringify(row.claims_matrix),
+    environment_json: canonicalJsonStringify(row.environment),
+    arms_plan_json: canonicalJsonStringify(row.arms_plan),
+  };
+  const study_lock_digest = createHash('sha256').update(canonicalJsonStringify(lockPayload), 'utf8').digest('hex');
+  return { value_card_digest, study_lock_digest };
+}
+
+export async function resolveAndVerifyStudyBindingObo(opts: {
+  oboRunSql: SqlRunner;
+  catalog: string;
+  mode: 'eval' | 'known_answer';
+  suite: string;
+  study_id: string;
+  study_revision?: number;
+  value_card_digest?: string;
+  study_lock_digest?: string;
+  study_suite_digest?: string;
+  study_run_kind: StudyRunKind;
+  evalParams?: Pick<
+    LaunchEvalRunInput,
+    'job_key' | 'attempts' | 'n_concurrent' | 'model' | 'arms' | 'calibration_mode'
+  >;
+  expectedBinding?: StudyLaunchBinding;
+}): Promise<StudyLaunchBinding> {
+  if (!PLAIN_CATALOG_RE.test(opts.catalog)) {
+    throw new ActionRefused('Invalid catalog name for study binding lookup', 500, 'Check CAP_CATALOG configuration.');
+  }
+  const driftCode = opts.expectedBinding ? 'STUDY_PLAN_DRIFT' : undefined;
+  const specsTable = `${opts.catalog}.${STUDY_SPECS_TABLE}`;
+  let specRows: string[][];
+  try {
+    specRows = await opts.oboRunSql(
+      [
+        'SELECT revision_num, status, value_card_json, value_card_digest,',
+        '       metrics_json, claims_matrix_json, environment_json,',
+        '       arms_plan_json, study_lock_digest',
+        'FROM IDENTIFIER(:tbl)',
+        'WHERE study_id = :study_id',
+        'ORDER BY revision_num DESC, created_at DESC',
+        'LIMIT 2',
+      ].join('\n'),
+      { tbl: specsTable, study_id: opts.study_id }
+    );
+  } catch (e) {
+    throw new ActionRefused(
+      `Failed to read ${specsTable} for study ${JSON.stringify(opts.study_id)}: ${errorMessage(e)}`,
+      502,
+      'Ensure you hold SELECT on cap_evals.study_specs_v1 and retry.'
+    );
+  }
+
+  if (specRows.length === 0) {
+    throw new ActionRefused(
+      `Study ${JSON.stringify(opts.study_id)} not found in ${specsTable}`,
+      opts.expectedBinding ? 409 : 404,
+      'Create and seal the study in Value Study Studio before launching.',
+      driftCode
+    );
+  }
+  if (specRows.length > 1 && String(specRows[0][0] ?? '').trim() === String(specRows[1][0] ?? '').trim()) {
+    throw new ActionRefused(
+      `Ambiguous latest study revision for study ${JSON.stringify(opts.study_id)} (duplicate revision_num ${String(specRows[0][0] ?? '').trim()}).`,
+      409,
+      'Resolve duplicate latest revision rows in cap_evals.study_specs_v1 before launching.',
+      driftCode
+    );
+  }
+  const [
+    revRaw,
+    statusRaw,
+    valueCardJsonRaw,
+    storedCardRaw,
+    metricsJsonRaw,
+    claimsMatrixJsonRaw,
+    environmentJsonRaw,
+    armsPlanJsonRaw,
+    storedLockRaw,
+  ] = specRows[0];
+  const revNum = Number(revRaw);
+  const status = typeof statusRaw === 'string' ? statusRaw.trim() : '';
+  const storedCardDigest = typeof storedCardRaw === 'string' ? storedCardRaw.trim().toLowerCase() : '';
+  const storedLockDigest = typeof storedLockRaw === 'string' ? storedLockRaw.trim().toLowerCase() : '';
+
+  if (
+    !Number.isInteger(revNum) ||
+    revNum < 1 ||
+    !SEALED_STUDY_STATUSES.has(status) ||
+    !KNOWN_ANSWER_SUITE_DIGEST_RE.test(storedCardDigest) ||
+    !KNOWN_ANSWER_SUITE_DIGEST_RE.test(storedLockDigest)
+  ) {
+    throw new ActionRefused(
+      `Study ${JSON.stringify(opts.study_id)} rev ${revNum || '?'} (status=${JSON.stringify(status)}) is not sealed with both value_card_digest and study_lock_digest`,
+      409,
+      'Seal Lock 1 (Step 3) and Lock 2 (Step 7) in Value Study Studio before launching.',
+      driftCode
+    );
+  }
+
+  let valueCard: StudyValueCard;
+  let metrics: StudyMetricTemplateSpec[];
+  let claimsMatrix: StudyClaimsMatrix;
+  let environment: StudyEnvironmentSpec;
+  let armsPlan: StudyArmsPlan;
+  try {
+    valueCard = JSON.parse(String(valueCardJsonRaw ?? '')) as StudyValueCard;
+    metrics = JSON.parse(String(metricsJsonRaw ?? '')) as StudyMetricTemplateSpec[];
+    claimsMatrix = JSON.parse(String(claimsMatrixJsonRaw ?? '')) as StudyClaimsMatrix;
+    environment = JSON.parse(String(environmentJsonRaw ?? '')) as StudyEnvironmentSpec;
+    armsPlan = JSON.parse(String(armsPlanJsonRaw ?? '')) as StudyArmsPlan;
+  } catch {
+    throw new ActionRefused(
+      `Study ${JSON.stringify(opts.study_id)} rev ${revNum} has missing or corrupted locked spec JSON`,
+      409,
+      'Inspect the study_specs_v1 row and re-seal a valid study revision.',
+      driftCode
+    );
+  }
+
+  const recomputed = recomputeStudyDigestsFromRow({
+    value_card: valueCard,
+    value_card_digest: storedCardDigest,
+    metrics,
+    claims_matrix: claimsMatrix,
+    environment,
+    arms_plan: armsPlan,
+  });
+  if (recomputed.value_card_digest !== storedCardDigest || recomputed.study_lock_digest !== storedLockDigest) {
+    throw new ActionRefused(
+      `Study ${JSON.stringify(opts.study_id)} rev ${revNum} failed server-side digest integrity verification`,
+      409,
+      'Re-seal the study in Value Study Studio; stored digests do not match locked spec JSON.',
+      driftCode
+    );
+  }
+
+  if (opts.study_revision !== undefined && opts.study_revision !== revNum) {
+    throw new ActionRefused(
+      `Study revision mismatch for ${JSON.stringify(opts.study_id)}: requested rev ${opts.study_revision}, latest sealed rev is ${revNum}`,
+      409,
+      'Reload the latest sealed study revision and prepare the launch again.',
+      driftCode
+    );
+  }
+  if (opts.value_card_digest !== undefined && opts.value_card_digest !== storedCardDigest) {
+    throw new ActionRefused(
+      `value_card_digest mismatch for study ${JSON.stringify(opts.study_id)} rev ${revNum}`,
+      409,
+      'Reload the study and prepare the launch again against the current sealed digests.',
+      driftCode
+    );
+  }
+  if (opts.study_lock_digest !== undefined && opts.study_lock_digest !== storedLockDigest) {
+    throw new ActionRefused(
+      `study_lock_digest mismatch for study ${JSON.stringify(opts.study_id)} rev ${revNum}`,
+      409,
+      'Reload the study and prepare the launch again against the current sealed digests.',
+      driftCode
+    );
+  }
+
+  const lockedSuiteRaw = typeof claimsMatrix?.suite_name === 'string' ? claimsMatrix.suite_name.trim() : '';
+  if (!lockedSuiteRaw) {
+    throw new ActionRefused(
+      `Study ${JSON.stringify(opts.study_id)} rev ${revNum} has no locked claims_matrix.suite_name`,
+      400,
+      'Set claims_matrix.suite_name and re-seal the study before launching.'
+    );
+  }
+  const lockedSuite = validateSuitePath(lockedSuiteRaw);
+  if (lockedSuite !== opts.suite) {
+    throw new ActionRefused(
+      `Suite mismatch for study ${JSON.stringify(opts.study_id)} rev ${revNum}: locked suite is ${JSON.stringify(lockedSuite)}, requested ${JSON.stringify(opts.suite)}`,
+      409,
+      'Launch against the exact suite locked in claims_matrix.suite_name.',
+      driftCode
+    );
+  }
+
+  let resolvedSuiteDigest: string | undefined = opts.study_suite_digest;
+
+  if (opts.mode === 'eval' && opts.evalParams) {
+    if (armsPlan.job_key !== opts.evalParams.job_key) {
+      throw new ActionRefused(
+        `job_key mismatch for study ${JSON.stringify(opts.study_id)} rev ${revNum}: locked ${JSON.stringify(armsPlan.job_key)}, requested ${JSON.stringify(opts.evalParams.job_key)}`,
+        409,
+        'Launch using the harness job_key locked in Step 7 arms_plan.',
+        driftCode
+      );
+    }
+
+    if (opts.study_run_kind === 'measurement') {
+      if (opts.evalParams.attempts !== armsPlan.attempts) {
+        throw new ActionRefused(
+          `Changed study plan: attempts (${opts.evalParams.attempts}) does not match locked arms_plan.attempts (${armsPlan.attempts}) for study ${JSON.stringify(opts.study_id)} rev ${revNum}`,
+          409,
+          'Launch with the exact attempts locked in Step 7, or re-seal and re-calibrate the study.',
+          driftCode
+        );
+      }
+      if (typeof armsPlan.n_concurrent === 'number' && opts.evalParams.n_concurrent !== armsPlan.n_concurrent) {
+        throw new ActionRefused(
+          `Changed study plan: n_concurrent (${opts.evalParams.n_concurrent}) does not match locked arms_plan.n_concurrent (${armsPlan.n_concurrent}) for study ${JSON.stringify(opts.study_id)} rev ${revNum}`,
+          409,
+          'Launch with the exact n_concurrent locked in Step 7, or re-seal and re-calibrate the study.',
+          driftCode
+        );
+      }
+      const lockedCurrentModel =
+        typeof armsPlan.current_model === 'string' && armsPlan.current_model.trim()
+          ? armsPlan.current_model.trim()
+          : undefined;
+      if (lockedCurrentModel && opts.evalParams.model !== lockedCurrentModel) {
+        throw new ActionRefused(
+          `Changed study plan: current model (${JSON.stringify(opts.evalParams.model ?? null)}) does not match locked arms_plan.current_model (${JSON.stringify(lockedCurrentModel)})`,
+          409,
+          'Launch with the exact current baseline model locked in Step 7.',
+          driftCode
+        );
+      }
+
+      const lockedCandArms = (Array.isArray(armsPlan.arms) ? armsPlan.arms : [])
+        .filter((a) => a && typeof a.name === 'string' && a.name.trim() !== 'current')
+        .map(canonicalizeArmForStudyCompare)
+        .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+      const reqCandArms = opts.evalParams.arms
+        .map(canonicalizeArmForStudyCompare)
+        .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+      if (canonicalJsonStringify(lockedCandArms) !== canonicalJsonStringify(reqCandArms)) {
+        throw new ActionRefused(
+          `Changed study plan: launch candidate arms do not match locked arms_plan for study ${JSON.stringify(opts.study_id)} rev ${revNum}`,
+          409,
+          'Launch the exact candidate arms locked in Step 7, or re-seal and re-calibrate the study.',
+          driftCode
+        );
+      }
+
+      // G4: Step 9 measurement launches require a verified Step 8 calibration receipt matching the current sealed digests.
+      const calTable = `${opts.catalog}.${STUDY_CALIBRATION_TABLE}`;
+      let calRows: string[][];
+      try {
+        calRows = await opts.oboRunSql(
+          [
+            'SELECT calibration_id, suite_digest, overall_trust_status, recorded_at',
+            'FROM IDENTIFIER(:tbl)',
+            'WHERE study_id = :study_id',
+            '  AND value_card_digest = :value_card_digest',
+            '  AND study_lock_digest = :study_lock_digest',
+            'ORDER BY recorded_at DESC',
+            'LIMIT 2',
+          ].join('\n'),
+          {
+            tbl: calTable,
+            study_id: opts.study_id,
+            value_card_digest: storedCardDigest,
+            study_lock_digest: storedLockDigest,
+          }
+        );
+      } catch (e) {
+        throw new ActionRefused(
+          `Failed to read ${calTable} for study ${JSON.stringify(opts.study_id)}: ${errorMessage(e)}`,
+          502,
+          'Ensure you hold SELECT on cap_evals.study_calibration_v1 and retry.'
+        );
+      }
+      if (calRows.length === 0) {
+        throw new ActionRefused(
+          `Step 8 calibration receipt required for study ${JSON.stringify(opts.study_id)} rev ${revNum} on current sealed digests before launching Step 9 measurement arms`,
+          409,
+          'Run Step 8 calibration (calibration_mode: true) for the current sealed study digests first.',
+          driftCode
+        );
+      }
+      const [calIdRaw, calSuiteDigestRaw, trustStatusRaw, calRecordedAtRaw] = calRows[0];
+      const calRecordedAt = typeof calRecordedAtRaw === 'string' ? calRecordedAtRaw.trim() : '';
+      const secondRecordedAt = typeof calRows[1]?.[3] === 'string' ? calRows[1][3].trim() : '';
+      if (!calRecordedAt || (calRows.length > 1 && secondRecordedAt === calRecordedAt)) {
+        throw new ActionRefused(
+          `Step 8 needs a current, unambiguous passing or warning calibration receipt for study ${JSON.stringify(opts.study_id)} rev ${revNum} (tied or missing recorded_at).`,
+          409,
+          'Record a new unambiguous Step 8 calibration receipt before launching Step 9.',
+          driftCode
+        );
+      }
+      const calId = typeof calIdRaw === 'string' ? calIdRaw.trim() : '';
+      const trustStatus = typeof trustStatusRaw === 'string' ? trustStatusRaw.trim().toLowerCase() : '';
+      if (trustStatus !== 'pass' && trustStatus !== 'warn') {
+        throw new ActionRefused(
+          `Step 8 calibration receipt ${JSON.stringify(calId)} for study ${JSON.stringify(opts.study_id)} has overall_trust_status=${JSON.stringify(trustStatus)}; pass or warn required`,
+          409,
+          'Resolve the Step 8 trust-check blocker and obtain a passing or warning calibration receipt.',
+          driftCode
+        );
+      }
+      const calSuiteDigest = typeof calSuiteDigestRaw === 'string' ? calSuiteDigestRaw.trim().toLowerCase() : '';
+      if (!KNOWN_ANSWER_SUITE_DIGEST_RE.test(calSuiteDigest)) {
+        throw new ActionRefused(
+          `Step 8 calibration receipt ${JSON.stringify(calId)} is missing a valid 64-hex suite_digest`,
+          409,
+          'Re-run Step 8 calibration to produce a valid suite_digest receipt.',
+          driftCode
+        );
+      }
+      if (opts.study_suite_digest !== undefined && opts.study_suite_digest !== calSuiteDigest) {
+        throw new ActionRefused(
+          `study_suite_digest mismatch for study ${JSON.stringify(opts.study_id)}: requested ${opts.study_suite_digest.slice(0, 12)}, calibrated suite_digest is ${calSuiteDigest.slice(0, 12)}`,
+          409,
+          'Re-calibrate the edited suite before launching Step 9 measurement arms.',
+          driftCode
+        );
+      }
+      resolvedSuiteDigest = calSuiteDigest;
+    }
+  }
+
+  const resolved: StudyLaunchBinding = {
+    study_id: opts.study_id,
+    study_revision: revNum,
+    value_card_digest: storedCardDigest,
+    study_lock_digest: storedLockDigest,
+    ...(resolvedSuiteDigest !== undefined ? { study_suite_digest: resolvedSuiteDigest } : {}),
+    study_run_kind: opts.study_run_kind,
+  };
+
+  if (opts.expectedBinding) {
+    const exp = opts.expectedBinding;
+    if (
+      exp.study_id !== resolved.study_id ||
+      exp.study_revision !== resolved.study_revision ||
+      exp.value_card_digest !== resolved.value_card_digest ||
+      exp.study_lock_digest !== resolved.study_lock_digest ||
+      exp.study_suite_digest !== resolved.study_suite_digest ||
+      exp.study_run_kind !== resolved.study_run_kind
+    ) {
+      throw new ActionRefused(
+        `STUDY_PLAN_DRIFT: study binding drifted between prepare and confirm for study ${JSON.stringify(opts.study_id)} (prepared rev ${exp.study_revision}, current sealed rev ${resolved.study_revision})`,
+        409,
+        'Prepare the study launch again against the latest sealed revision.',
+        'STUDY_PLAN_DRIFT'
+      );
+    }
+  }
+
+  return resolved;
 }
 
 /**
@@ -1767,6 +2331,10 @@ export function validateKnownAnswerPrepareRequest(body: unknown): {
     dry_run = p.dry_run;
   }
 
+  const studyFields = validateOptionalStudyParams(p, {
+    allowRunKindAndSuiteDigest: false,
+  });
+
   const reason = validateOptionalLabel(p.reason, 'reason');
 
   return {
@@ -1777,6 +2345,10 @@ export function validateKnownAnswerPrepareRequest(body: unknown): {
       ...(check_id !== undefined ? { check_id } : {}),
       ...(suite_digest !== undefined ? { suite_digest } : {}),
       ...(dry_run !== undefined ? { dry_run } : {}),
+      ...(studyFields.study_id !== undefined ? { study_id: studyFields.study_id } : {}),
+      ...(studyFields.study_revision !== undefined ? { study_revision: studyFields.study_revision } : {}),
+      ...(studyFields.value_card_digest !== undefined ? { value_card_digest: studyFields.value_card_digest } : {}),
+      ...(studyFields.study_lock_digest !== undefined ? { study_lock_digest: studyFields.study_lock_digest } : {}),
       ...(reason !== undefined ? { reason } : {}),
     },
   };
@@ -1801,6 +2373,10 @@ export function computeKnownAnswerParamsSha256(params: LaunchKnownAnswerInput): 
     check_id: params.check_id ?? null,
     suite_digest: params.suite_digest ?? null,
     dry_run: params.dry_run ?? false,
+    ...(params.study_id !== undefined ? { study_id: params.study_id } : {}),
+    ...(params.study_revision !== undefined ? { study_revision: params.study_revision } : {}),
+    ...(params.value_card_digest !== undefined ? { value_card_digest: params.value_card_digest } : {}),
+    ...(params.study_lock_digest !== undefined ? { study_lock_digest: params.study_lock_digest } : {}),
     estimated_cost_usd: 0,
   });
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
@@ -1815,6 +2391,9 @@ export function buildKnownAnswerParamsSummary(params: LaunchKnownAnswerInput): {
     `suite=${params.suite}`,
     ...(params.check_id ? [`check_id=${params.check_id}`] : []),
     ...(params.suite_digest ? [`suite_digest=${params.suite_digest.slice(0, 12)}`] : []),
+    ...(params.study_id ? [`study=${params.study_id}`] : []),
+    ...(params.study_revision !== undefined ? [`study_rev=${params.study_revision}`] : []),
+    ...(params.study_lock_digest ? [`study_lock=${params.study_lock_digest.slice(0, 12)}`] : []),
     `dry_run=${params.dry_run ? 'true' : 'false'}`,
     'est_cost=$0.00',
   ];
@@ -1847,6 +2426,12 @@ export function buildJobParameters(params: LaunchEvalRunInput): Record<string, s
   if (params.pre_registered_claim !== undefined) {
     base.pre_registered_claim = params.pre_registered_claim;
   }
+  if (params.study_id !== undefined) base.study_id = params.study_id;
+  if (params.study_revision !== undefined) base.study_revision = String(params.study_revision);
+  if (params.value_card_digest !== undefined) base.value_card_digest = params.value_card_digest;
+  if (params.study_lock_digest !== undefined) base.study_lock_digest = params.study_lock_digest;
+  if (params.study_suite_digest !== undefined) base.study_suite_digest = params.study_suite_digest;
+  if (params.study_run_kind !== undefined) base.study_run_kind = params.study_run_kind;
   return base;
 }
 
@@ -1923,6 +2508,12 @@ export function computeParamsSha256(params: LaunchEvalRunInput, estimatedCostUsd
     ...(params.subagents_dir !== undefined ? { subagents_dir: params.subagents_dir } : {}),
     reasoning_effort: params.reasoning_effort ?? null,
     ...(params.calibration_mode ? { calibration_mode: true } : {}),
+    ...(params.study_id !== undefined ? { study_id: params.study_id } : {}),
+    ...(params.study_revision !== undefined ? { study_revision: params.study_revision } : {}),
+    ...(params.value_card_digest !== undefined ? { value_card_digest: params.value_card_digest } : {}),
+    ...(params.study_lock_digest !== undefined ? { study_lock_digest: params.study_lock_digest } : {}),
+    ...(params.study_suite_digest !== undefined ? { study_suite_digest: params.study_suite_digest } : {}),
+    ...(params.study_run_kind !== undefined ? { study_run_kind: params.study_run_kind } : {}),
     estimated_cost_usd: estimatedCostUsd,
   });
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
@@ -1945,6 +2536,11 @@ export function buildParamsSummary(
     ...(params.pre_registered_claim ? [`claim=${params.pre_registered_claim}`] : []),
     `arms=${armsStr}`,
     ...(params.calibration_mode ? ['calibration=true'] : []),
+    ...(params.study_id ? [`study=${params.study_id}`] : []),
+    ...(params.study_revision !== undefined ? [`study_rev=${params.study_revision}`] : []),
+    ...(params.study_run_kind ? [`study_run_kind=${params.study_run_kind}`] : []),
+    ...(params.study_lock_digest ? [`study_lock=${params.study_lock_digest.slice(0, 12)}`] : []),
+    ...(params.study_suite_digest ? [`study_suite=${params.study_suite_digest.slice(0, 12)}`] : []),
     `attempts=${params.attempts}`,
     `n_concurrent=${params.n_concurrent}`,
     `est_cost=${costStr}`,
@@ -3677,10 +4273,34 @@ export function createActionBroker(deps: ActionBrokerDeps) {
   }
 
   async function prepareKnownAnswer(oboRunSql: SqlRunner, body: unknown): Promise<PrepareActionResponse> {
-    const { action_name, params } = validateKnownAnswerPrepareRequest(body);
+    const { action_name, params: rawParams } = validateKnownAnswerPrepareRequest(body);
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
     await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+
+    let studyBinding: StudyLaunchBinding | undefined;
+    let params: LaunchKnownAnswerInput = rawParams;
+    if (rawParams.study_id) {
+      studyBinding = await resolveAndVerifyStudyBindingObo({
+        oboRunSql,
+        catalog: env.catalog,
+        mode: 'known_answer',
+        suite: rawParams.suite,
+        study_id: rawParams.study_id,
+        study_revision: rawParams.study_revision,
+        value_card_digest: rawParams.value_card_digest,
+        study_lock_digest: rawParams.study_lock_digest,
+        study_suite_digest: rawParams.suite_digest,
+        study_run_kind: 'calibration',
+      });
+      params = {
+        ...rawParams,
+        study_id: studyBinding.study_id,
+        study_revision: studyBinding.study_revision,
+        value_card_digest: studyBinding.value_card_digest,
+        study_lock_digest: studyBinding.study_lock_digest,
+      };
+    }
 
     const estimatedCostUsd = 0;
     const table = tableName(env.catalog);
@@ -3703,6 +4323,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       params_sha256: paramsSha256,
       params_summary: summary,
       estimated_cost_usd: estimatedCostUsd,
+      ...(studyBinding ? { study_binding: studyBinding } : {}),
       validated_known_answer_params: params,
     });
 
@@ -3730,6 +4351,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       max_launch_usd: guardrails.maxLaunchUsd,
       has_invisible_unicode: hasInvisible,
       expires_at: expiresAt,
+      ...(studyBinding ? { study_binding: studyBinding } : {}),
       ...(params.check_id !== undefined ? { check_id: params.check_id } : {}),
       ...(params.suite_digest !== undefined ? { suite_digest: params.suite_digest } : {}),
       ...(params.dry_run !== undefined ? { dry_run: params.dry_run } : {}),
@@ -3752,10 +4374,39 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       return prepareKnownAnswer(oboRunSql, body);
     }
     const effectiveOboApiCall = requireOboApiCall(oboApiCall);
-    const { action_name, params } = validatePrepareRequest(body, env.catalog, env.target);
+    const { action_name, params: rawParams } = validatePrepareRequest(body, env.catalog, env.target);
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
     await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+
+    let studyBinding: StudyLaunchBinding | undefined;
+    let params: LaunchEvalRunInput = rawParams;
+    if (rawParams.study_id) {
+      studyBinding = await resolveAndVerifyStudyBindingObo({
+        oboRunSql,
+        catalog: env.catalog,
+        mode: 'eval',
+        suite: rawParams.suite,
+        study_id: rawParams.study_id,
+        study_revision: rawParams.study_revision,
+        value_card_digest: rawParams.value_card_digest,
+        study_lock_digest: rawParams.study_lock_digest,
+        study_suite_digest: rawParams.study_suite_digest,
+        study_run_kind: rawParams.study_run_kind ?? (rawParams.calibration_mode ? 'calibration' : 'measurement'),
+        evalParams: rawParams,
+      });
+      params = {
+        ...rawParams,
+        study_id: studyBinding.study_id,
+        study_revision: studyBinding.study_revision,
+        value_card_digest: studyBinding.value_card_digest,
+        study_lock_digest: studyBinding.study_lock_digest,
+        ...(studyBinding.study_suite_digest !== undefined
+          ? { study_suite_digest: studyBinding.study_suite_digest }
+          : {}),
+        study_run_kind: studyBinding.study_run_kind,
+      };
+    }
 
     await verifySubagentsDirsExistObo({
       params,
@@ -3881,6 +4532,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       estimated_cost_usd: estimatedCostUsd,
       ...(effectiveCapCostUsd !== undefined ? { effective_cap_cost_usd: effectiveCapCostUsd } : {}),
       ...(childMetadata ? { child_metadata: childMetadata } : {}),
+      ...(studyBinding ? { study_binding: studyBinding } : {}),
       validated_params: params,
     });
 
@@ -3895,6 +4547,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       ...(params.pre_registered_claim ? { pre_registered_claim: params.pre_registered_claim } : {}),
       ...(measurementGroupRoles ? { measurement_group_roles: measurementGroupRoles } : {}),
       ...(params.calibration_mode ? { calibration_mode: true } : {}),
+      ...(studyBinding ? { study_binding: studyBinding } : {}),
       arms: params.arms.map((arm) =>
         arm.command_env_allowlist && arm.command_env_allowlist.length > 0
           ? {
@@ -3983,6 +4636,40 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       }
       if (payload.action_name === 'launch_eval_run' && !evalParams) {
         throw new ActionRefused('Invalid eval-launch confirmation payload', 400, 'Prepare the action again.');
+      }
+      // G5: Re-resolve locked study revision (+ calibration receipt for measurement runs) at confirm
+      // BEFORE spend check, 'started' audit insert, or jobs/run-now to block TOCTOU plan drift.
+      if (payload.study_binding) {
+        if (payload.action_name === 'launch_known_answer' && kaParams) {
+          await resolveAndVerifyStudyBindingObo({
+            oboRunSql,
+            catalog: env.catalog,
+            mode: 'known_answer',
+            suite: kaParams.suite,
+            study_id: payload.study_binding.study_id,
+            study_revision: payload.study_binding.study_revision,
+            value_card_digest: payload.study_binding.value_card_digest,
+            study_lock_digest: payload.study_binding.study_lock_digest,
+            study_suite_digest: payload.study_binding.study_suite_digest,
+            study_run_kind: payload.study_binding.study_run_kind,
+            expectedBinding: payload.study_binding,
+          });
+        } else if (evalParams) {
+          await resolveAndVerifyStudyBindingObo({
+            oboRunSql,
+            catalog: env.catalog,
+            mode: 'eval',
+            suite: evalParams.suite,
+            study_id: payload.study_binding.study_id,
+            study_revision: payload.study_binding.study_revision,
+            value_card_digest: payload.study_binding.value_card_digest,
+            study_lock_digest: payload.study_binding.study_lock_digest,
+            study_suite_digest: payload.study_binding.study_suite_digest,
+            study_run_kind: payload.study_binding.study_run_kind,
+            evalParams,
+            expectedBinding: payload.study_binding,
+          });
+        }
       }
       const groupSuites = evalParams && evalParams.suites && evalParams.suites.length > 0 ? evalParams.suites : null;
       // B1 server-side claim guard at confirm (mirrors e6-banner.ts Spec §4: valid margin for Better/Safe

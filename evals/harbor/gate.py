@@ -1216,6 +1216,13 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.sample_seed",
     "card.segment",
     "card.signflip_p",
+    "card.study_evidence_reason",
+    "card.study_evidence_status",
+    "card.study_id",
+    "card.study_lock_digest",
+    "card.study_revision",
+    "card.study_run_kind",
+    "card.study_suite_digest",
     "card.suite_role",
     "card.task_movement",
     "card.tested",
@@ -1228,6 +1235,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.tool_calls_per_trial",
     "card.total_tokens_per_trial",
     "card.unfiled_change",
+    "card.value_card_digest",
     "card.verdict",
     "card.worse",
 })
@@ -1267,6 +1275,12 @@ def launch_card_labels(rows, profile: dict) -> dict[str, str]:
         ("guard_false_alarm_rate", _first_label(rows, "guard_false_alarm_rate")),
         ("guard_catch_15pt", _first_label(rows, "guard_catch_15pt")),
         ("cross_time_caveat", cross_time),
+        ("study_id", _first_label(rows, "study_id")),
+        ("study_revision", _first_label(rows, "study_revision")),
+        ("value_card_digest", _first_label(rows, "value_card_digest")),
+        ("study_lock_digest", _first_label(rows, "study_lock_digest")),
+        ("study_suite_digest", _first_label(rows, "study_suite_digest")),
+        ("study_run_kind", _first_label(rows, "study_run_kind")),
     )
     return {f"card.{k}": str(v) for k, v in pairs if v is not None and v != ""}
 
@@ -2371,6 +2385,18 @@ def is_non_baseline_variant(variant: str | None) -> bool:
     return norm in NON_BASELINE_VARIANT_EXACT or norm.startswith(NON_BASELINE_VARIANT_PREFIXES)
 
 
+def is_calibration_run(study_run_kind: str | None, variant: str | None = None) -> bool:
+    """True for Step 8 calibration runs (`labels['study_run_kind'] == 'calibration'` or `cal:*` variant).
+
+    Calibration runs must NEVER be picked by the rolling baseline selector (`pick_baseline`).
+    """
+    if isinstance(study_run_kind, str) and study_run_kind.strip().lower() == "calibration":
+        return True
+    if isinstance(variant, str) and variant.strip().lower().startswith("cal:"):
+        return True
+    return False
+
+
 def resolve_quarantined_task_keys(
     *,
     quarantine_events: list[dict],
@@ -3087,42 +3113,203 @@ def format_tested_card(
 
 
 def summarize_interleaving(cand_rows, base_rows, extra_by_trial: dict | None = None) -> dict:
-    """H4 (E1.3a): summarize round_id coverage across candidate and baseline rows (report-only; legacy rows have round_id=None).
+    """H4 (E1.3a) + SDK provenance: summarize same-window interleaving across candidate and baseline rows (report-only).
 
-    Reads `extra_by_trial[r.trial_id].round_id` first (production `harbor_trials`, since `harbor_trial_usage`'s
-    `SELECT t.*` view schema is frozen at creation and does not project columns added later), falling back to
-    `r.round_id` when present.
+    Requires an identical, non-empty `labels['comparison']` across all candidate and baseline rows before setting
+    `interleaved=True`, and reports per-arm time windows, window overlap, max per-round start skew, and per-task
+    round parity. Reads `extra_by_trial[r.trial_id]` first (production `harbor_trials`, since `harbor_trial_usage`'s
+    `SELECT t.*` view schema is frozen at creation and omits columns added later), falling back to attributes on `r`.
     """
-    def _by_round(rows) -> dict[int, list]:
-        grouped: dict[int, list] = defaultdict(list)
-        for r in rows:
-            sig = (extra_by_trial or {}).get(getattr(r, "trial_id", None))
-            rid = getattr(sig, "round_id", None) if sig is not None else None
-            if rid is None:
-                rid = getattr(r, "round_id", None)
-            if isinstance(rid, int) and not isinstance(rid, bool) and rid >= 1:
-                grouped[rid].append(r)
-        return grouped
+    def _row_signal(r):
+        return (extra_by_trial or {}).get(getattr(r, "trial_id", None))
 
-    cand_by = _by_round(cand_rows)
-    base_by = _by_round(base_rows)
+    def _row_round_id(r) -> int | None:
+        sig = _row_signal(r)
+        rid = getattr(sig, "round_id", None) if sig is not None else None
+        if rid is None:
+            rid = getattr(r, "round_id", None)
+        if isinstance(rid, int) and not isinstance(rid, bool) and rid >= 1:
+            return rid
+        return None
+
+    def _row_comparison(r) -> str:
+        sig = _row_signal(r)
+        labels = getattr(sig, "labels", None) if sig is not None else None
+        if not isinstance(labels, Mapping):
+            labels = getattr(r, "labels", None)
+        if not isinstance(labels, Mapping):
+            return ""
+        raw = labels.get("comparison")
+        return str(raw).strip() if raw is not None else ""
+
+    def _to_utc(val) -> datetime | None:
+        if isinstance(val, datetime):
+            return utc(val)
+        return None
+
+    def _row_bounds(r) -> tuple[datetime | None, datetime | None]:
+        start = _to_utc(getattr(r, "started_at", None))
+        end = (
+            _to_utc(getattr(r, "finished_at", None))
+            or _to_utc(getattr(r, "recorded_at", None))
+            or start
+        )
+        if start is None and end is not None:
+            start = end
+        if start is not None and end is not None and end < start:
+            end = start
+        return start, end
+
+    def _arm_window(rows) -> tuple[dict | None, tuple[datetime, datetime] | None]:
+        starts: list[datetime] = []
+        ends: list[datetime] = []
+        for r in rows:
+            s, e = _row_bounds(r)
+            if s is not None:
+                starts.append(s)
+            if e is not None:
+                ends.append(e)
+        if not starts or not ends:
+            return None, None
+        w_start = min(starts)
+        w_end = max(w_start, max(ends))
+        return (
+            {
+                "start": w_start.isoformat(),
+                "end": w_end.isoformat(),
+                "duration_sec": round((w_end - w_start).total_seconds(), 3),
+            },
+            (w_start, w_end),
+        )
+
+    def _by_round(rows) -> tuple[dict[int, list], dict[str, list[int]]]:
+        grouped: dict[int, list] = defaultdict(list)
+        by_task: dict[str, list[int]] = defaultdict(list)
+        for r in rows:
+            rid = _row_round_id(r)
+            if rid is not None:
+                grouped[rid].append(r)
+                tname = getattr(r, "task_name", None)
+                if tname:
+                    by_task[str(tname)].append(rid)
+        return grouped, by_task
+
+    cand_list = list(cand_rows)
+    base_list = list(base_rows)
+    cand_comps = [_row_comparison(r) for r in cand_list]
+    base_comps = [_row_comparison(r) for r in base_list]
+    cand_comp_set = set(cand_comps) if cand_comps and all(cand_comps) else set()
+    base_comp_set = set(base_comps) if base_comps and all(base_comps) else set()
+    same_comparison = len(cand_comp_set) == 1 and cand_comp_set == base_comp_set
+    comparison_id = next(iter(cand_comp_set)) if same_comparison else None
+
+    cand_by, cand_task_rounds = _by_round(cand_list)
+    base_by, base_task_rounds = _by_round(base_list)
     cand_rounds = sorted(cand_by)
     base_rounds = sorted(base_by)
-    shared = sorted(set(cand_by) & set(base_by))
+    raw_shared = sorted(set(cand_by) & set(base_by))
+    shared = raw_shared if same_comparison else []
+    interleaved = bool(shared) and same_comparison
+
     per_round_delta: dict[str, float] = {}
+    round_skews: list[float] = []
     for rid in shared:
         c_pt = per_task(cand_by[rid])
         b_pt = per_task(base_by[rid])
         d_r = differences(c_pt, b_pt)
         if d_r:
             per_round_delta[str(rid)] = round(statistics.fmean(d_r.values()), 6)
+        c_starts = [s for r in cand_by[rid] if (s := _to_utc(getattr(r, "started_at", None))) is not None]
+        b_starts = [s for r in base_by[rid] if (s := _to_utc(getattr(r, "started_at", None))) is not None]
+        if c_starts and b_starts:
+            round_skews.append(abs((min(c_starts) - min(b_starts)).total_seconds()))
+
+    cand_win, cand_span = _arm_window(cand_list)
+    base_win, base_span = _arm_window(base_list)
+    window_overlap_sec: float | None = None
+    window_overlap_ratio: float | None = None
+    if cand_span is not None and base_span is not None:
+        ov_start = max(cand_span[0], base_span[0])
+        ov_end = min(cand_span[1], base_span[1])
+        ov_sec = max(0.0, (ov_end - ov_start).total_seconds())
+        window_overlap_sec = round(ov_sec, 3)
+        u_start = min(cand_span[0], base_span[0])
+        u_end = max(cand_span[1], base_span[1])
+        u_sec = (u_end - u_start).total_seconds()
+        if u_sec > 0:
+            window_overlap_ratio = round(ov_sec / u_sec, 6)
+        else:
+            window_overlap_ratio = 1.0 if cand_span[0] == base_span[0] else 0.0
+
+    all_tasks = sorted({
+        *(str(getattr(r, "task_name", "")) for r in cand_list if getattr(r, "task_name", None)),
+        *(str(getattr(r, "task_name", "")) for r in base_list if getattr(r, "task_name", None)),
+    })
+    unbalanced_tasks: dict[str, dict[str, list[int]]] = {}
+    for tname in all_tasks:
+        c_rids = sorted(cand_task_rounds.get(tname, []))
+        b_rids = sorted(base_task_rounds.get(tname, []))
+        if c_rids != b_rids:
+            unbalanced_tasks[tname] = {"candidate_rounds": c_rids, "baseline_rounds": b_rids}
+    per_task_round_parity = {
+        "all_tasks_balanced": bool(all_tasks) and interleaved and not unbalanced_tasks,
+        "tasks_checked": len(all_tasks),
+        "unbalanced_tasks": unbalanced_tasks,
+    }
+
     return {
-        "interleaved": bool(shared),
+        "interleaved": interleaved,
+        "same_comparison": same_comparison,
+        "comparison_id": comparison_id,
         "candidate_rounds": cand_rounds,
         "baseline_rounds": base_rounds,
         "shared_rounds": shared,
         "per_round_delta": per_round_delta,
+        "candidate_window": cand_win,
+        "baseline_window": base_win,
+        "window_overlap_sec": window_overlap_sec,
+        "window_overlap_ratio": window_overlap_ratio,
+        "max_round_skew_sec": round(max(round_skews), 3) if round_skews else None,
+        "per_task_round_parity": per_task_round_parity,
     }
+
+
+def arm_tested_signature(row: Mapping[str, Any]) -> str:
+    """Canonical signature of what an arm tested for A/A detection (excluding `variant`).
+
+    Includes `arm_config_digest` (from `harbor_trials.labels['arm_config_digest']`, or `None` on legacy rows)
+    so distinct BYO/SDK arms sharing model/policy/skills/MCPs (with `harness_version=None`) are never
+    mislabelled as A/A noise, while a true A/A control arm (identical runtime setup, differing only in
+    `variant`) still matches `current`.
+    """
+    vals = [row.get(f) for f in UNDER_TEST if f != "variant"]
+    vals.append(row.get("arm_config_digest"))
+    return json.dumps(vals, sort_keys=True, default=str)
+
+
+def provenance_known_notes(harness: str | None, extra_rows: Sequence[Any]) -> list[str]:
+    """Informational notes recording known, not-fixed artifact-provenance gaps (report-only; never affects verdict)."""
+    notes: list[str] = []
+    if (harness or "").strip() == "command":
+        notes.append(
+            "known, not fixed (BYO harness_version): agent='command' records harness_version=NULL; "
+            "artifact identity is carried in labels['arm_config_digest'] and labels['byo_*_digest']"
+        )
+        pinning = {
+            str((getattr(r, "labels", None) or {}).get("byo_artifact_pinning") or "").strip()
+            for r in extra_rows
+            if isinstance(getattr(r, "labels", None), Mapping)
+        }
+        if "unpinned" in pinning:
+            notes.append(
+                "BYO artifact pinning warning: arm ran without command_setup_requirements (--require-hashes); "
+                "artifact relies on container image or runtime command"
+            )
+    notes.append(
+        "known, not fixed (sandbox image digest): harbor_trials does not record the resolved container image digest; "
+        "sandbox image pinning relies on task Dockerfile digest (task_checksum)"
+    )
+    return notes
 
 
 def crash_reason(rows, baseline) -> str | None:
@@ -3632,9 +3819,9 @@ def _current_invalid_reason(r: dict) -> str | None:
 
 
 def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
-    """The cheapest arm that's Safe against the best one, among the arms whose own card isn't Broken or Worse (for current, judged by
-    its own validity as the comparison reference rather than its rung against history) and that passed something: the best has the
-    highest pass@1, and Safe means no drop beyond the margin, no hack and nothing stable broken (the profile's anchors) against it.
+    """The cheapest qualifying arm Safe against the best qualifying arm. Candidates must first be Safe against current
+    (including Better). Judge current by its validity as a reference, independently of its historical verdict.
+    Only arms with passes qualify. Rank them by pass@1 before checking the margin and stable tasks against the best.
     Offered only when current is valid, every candidate is complete, all share the suite digest and Harbor version, the suite has a
     margin and every cost is known. Provisional (always the admin's decision to roll out) and never applied automatically."""
     def none(why):
@@ -3662,10 +3849,11 @@ def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
             reason = s.get("cost_left_out_reason") or ""
             suffix = f" ({reason})" if reason else ""
             return none(f"{arm_name}'s cost covers only {priced} of {valid_total} valid trials{suffix}")
-    eligible = [r for r in arms if (r.get("current") or r["card"]["card.verdict"] not in ("broken", "worse")) and r["summary"]["pass"]]
+    # The best observed arm skips the second ladder below, so require affirmative evidence before ranking.
+    eligible = [r for r in arms if (r.get("current") or r["card"].get("card.verdict") == "safe") and r["summary"]["pass"]]
     not_safe = [r["run_id"] for r in arms if r not in eligible]
     if not eligible:
-        return {**none("every arm is Broken, Worse or passed nothing"), "not_safe": not_safe}
+        return {**none("current passed nothing and no candidate with passes was Safe against current"), "not_safe": not_safe}
     best = max(eligible, key=lambda r: _pass_at_1_counts(_pick_counts(r)))
     safe = [best]
     for r in eligible:
@@ -3869,10 +4057,16 @@ def main() -> None:
                    help="Optional append-only cap_evals.study_calibration_v1 table for recording Step 8 non-circular calibration receipts")
     p.add_argument("--study-id", default="",
                    help="Optional study_id override (defaults to harbor_trials.labels['study_id'] when present)")
+    p.add_argument("--study-revision", default="",
+                   help="Optional locked study_specs_v1 revision_num override (defaults to harbor_trials.labels['study_revision'])")
     p.add_argument("--value-card-digest", default="",
                    help="Optional observed value_card_digest override (defaults to harbor_trials.labels['value_card_digest'])")
     p.add_argument("--study-lock-digest", default="",
                    help="Optional observed study_lock_digest override (defaults to harbor_trials.labels['study_lock_digest'])")
+    p.add_argument("--study-suite-digest", default="",
+                   help="Optional expected suite_digest override (defaults to harbor_trials.labels['study_suite_digest'])")
+    p.add_argument("--study-run-kind", default="",
+                   help="Optional study run kind override ('calibration' or 'measurement'; defaults to harbor_trials.labels['study_run_kind'])")
     a = p.parse_args()
     if a.review_expiry_days < 1:
         p.error("--review-expiry-days must be >= 1")
@@ -3900,11 +4094,15 @@ def main() -> None:
     current = judge(a, spark, mlflow, F)
     if not candidates:
         return
-    # An arm with current's model, skills, MCP servers, policy and harness version measures noise (A/A).
+    # An arm with current's model, skills, MCP servers, policy, harness version and arm_config_digest measures noise (A/A).
     tested = defaultdict(set)
     for r in (spark.table(a.trials_table).where(F.col("run_id").isin([a.run_id, *candidates]))
-              .select("run_id", *[f for f in UNDER_TEST if f != "variant"]).collect()):
-        tested[r.run_id].add(json.dumps([r.asDict().get(f) for f in UNDER_TEST if f != "variant"], sort_keys=True, default=str))
+              .select(
+                  "run_id",
+                  *[f for f in UNDER_TEST if f != "variant"],
+                  F.col("labels").getItem("arm_config_digest").alias("arm_config_digest"),
+              ).collect()):
+        tested[r.run_id].add(arm_tested_signature(r.asDict()))
     arms, skipped = [{**current, "current": True}], {}
     for run_id in candidates:
         try:
@@ -3930,20 +4128,28 @@ def main() -> None:
 
 def _maybe_record_study_calibration(a, spark, F, current: dict, arms: list[dict]) -> dict | None:
     """When a multi-arm run carries a `study_id` AND Step 8 calibration arms (`aa-null` / `known-bad`), build and
-    append one immutable receipt to `cap_evals.study_calibration_v1` (skipped cleanly under `--print-only`)."""
+    append one immutable receipt to `cap_evals.study_calibration_v1` (skipped cleanly under `--print-only`).
+
+    Enforces cross-arm study provenance consistency and strict calibration isolation (never records a calibration
+    receipt for `study_launch_kind == 'study'`; forces `overall_trust_status='fail'` on any mismatch or leaked study arm).
+    """
     from cap_harbor.study_receipts import (
         CAL_ARM_AA,
         CAL_ARM_KNOWN_BAD,
         CAL_ARM_KNOWN_GOOD,
         append_calibration_receipt,
         build_calibration_receipt,
+        check_cross_arm_study_labels,
         effective_arm_verdict,
+        verify_study_digests,
     )
 
     digest_check = current.get("study_digest_check")
     if not isinstance(digest_check, dict) or not digest_check.get("study_id"):
         return None
+
     verdict_by_arm: dict[str, str] = {}
+    cand_arm_names: list[str] = []
     for arm in arms:
         if arm.get("current"):
             continue
@@ -3951,7 +4157,36 @@ def _maybe_record_study_calibration(a, spark, F, current: dict, arms: list[dict]
         card_arm = card_obj.get("card.arm")
         arm_name = str(card_arm).strip() if card_arm else str(arm.get("run_id") or "").removeprefix(f"{a.run_id}-")
         if arm_name:
+            cand_arm_names.append(arm_name)
             verdict_by_arm[arm_name] = effective_arm_verdict(arm)
+
+    obs_run_kind = str(digest_check.get("observed_run_kind") or "").strip().lower() or None
+    cur_study_labels = current.get("study_labels") if isinstance(current.get("study_labels"), dict) else {}
+    cross_arm_diffs = check_cross_arm_study_labels(arms, cur_study_labels) if cur_study_labels else []
+
+    if cross_arm_diffs or cand_arm_names:
+        latest_spec = current.get("study_latest_spec") if isinstance(current.get("study_latest_spec"), dict) else None
+        digest_check = verify_study_digests(
+            study_id=str(digest_check["study_id"]),
+            observed_value_card_digest=digest_check.get("observed_value_card_digest"),
+            observed_study_lock_digest=digest_check.get("observed_study_lock_digest"),
+            latest_spec=latest_spec,
+            observed_revision=digest_check.get("observed_revision"),
+            observed_suite_digest=digest_check.get("observed_suite_digest"),
+            actual_suite_digest=str((current.get("slot") or {}).get("suite_digest") or "") or None,
+            observed_run_kind=obs_run_kind,
+            observed_attempts=getattr(a, "attempts", ""),
+            observed_candidate_arms=cand_arm_names,
+            cross_arm_disagreements=cross_arm_diffs or None,
+        )
+        current["study_digest_check"] = digest_check
+
+    # Strict calibration isolation: Step 9 measurement runs NEVER write a calibration receipt.
+    # Require explicit study_run_kind == "calibration" when study_run_kind is present (never rely only on arm names).
+    if obs_run_kind == "measurement":
+        return None
+    if obs_run_kind is not None and obs_run_kind != "calibration":
+        return None
     if CAL_ARM_AA not in verdict_by_arm and CAL_ARM_KNOWN_BAD not in verdict_by_arm:
         return None
 
@@ -4111,6 +4346,7 @@ def judge(a, spark, mlflow, F) -> dict:
                 "run_id", "trial_id", "started_at", "reward_valid", "task_name", "task_checksum", "suite", "harness", "reward", "variant", "exception_type",
                 F.col("rewards").getItem("integrity").alias("integrity"),
                 F.col("labels").getItem("comparison").alias("comparison"),
+                F.col("labels").getItem("study_run_kind").alias("study_run_kind"),
             ).collect()
             earlier = earlier_runs(slot_rows, a.run_id, min(r.started_at for r in rows if r.started_at))
             # v2 + v3 rolling eligibility: canary passes, sandbox_void, unreviewed scanner hacks, systematic (>5%) behavior hacks,
@@ -4135,6 +4371,11 @@ def judge(a, spark, mlflow, F) -> dict:
             )
             canaried = set(canary_passes([r.asDict() for r in slot_rows if r.run_id in before], a.code_dir))
             shakedown_runs = {r.run_id for r in slot_rows if r.run_id in before and is_non_baseline_variant(r.variant)}
+            calibration_runs = {
+                r.run_id
+                for r in slot_rows
+                if r.run_id in before and is_calibration_run(getattr(r, "study_run_kind", None), getattr(r, "variant", None))
+            }
             beh_set = review_info["behavior_hacks"]
             task_set = review_info["task_hacks"]
             sb_set = review_info["sandbox_hacks"]
@@ -4198,7 +4439,11 @@ def judge(a, spark, mlflow, F) -> dict:
                     }
                     if is_systematic_behavior_hack(len(beh_tids), n_val):
                         hacked_runs.add(rid)
-            baseline_ids, basis = pick_baseline(earlier, flagged | canaried | hacked_runs | no_trajectory_runs | shakedown_runs, accepted), "rolling"
+            baseline_ids, basis = pick_baseline(
+                earlier,
+                flagged | canaried | hacked_runs | no_trajectory_runs | shakedown_runs | calibration_runs,
+                accepted,
+            ), "rolling"
     # Per task (docs/plan.md M16 §3.4): only the baseline's trials of this run's tasks at the same checksum count, whichever rule picked it.
     baseline_all = usage(baseline_ids) if baseline_ids else []
     baseline, new_tasks = per_task_baseline(rows, baseline_all, release)
@@ -4731,7 +4976,17 @@ def judge(a, spark, mlflow, F) -> dict:
     )
     invalid_notes = apply_invalid_attempts_report(card, invalid_attempts, verifier_timeout_trials)
     verdict = legacy_verdict(card)
-    reasons = card["reasons"] + costs_more + fallback_notes + invalid_notes + named_notes + rolling_notes + reasons
+    provenance_notes = provenance_known_notes(harness, list(run_extra.values()))
+    reasons = (
+        card["reasons"]
+        + costs_more
+        + fallback_notes
+        + invalid_notes
+        + named_notes
+        + rolling_notes
+        + (provenance_notes if (harness or "").strip() == "command" else [])
+        + reasons
+    )
     stats = card["stats"]
     valid = sum(n for _, n in cand.values())
 
@@ -4844,6 +5099,7 @@ def judge(a, spark, mlflow, F) -> dict:
                             achieved_tasks=len(judged)),
     }
     study_digest_check: dict[str, Any] | None = None
+    study_latest_spec: dict[str, Any] | None = None
     study_label_rows = list(run_extra.values()) or rows
     resolved_study_id = (
         str(getattr(a, "study_id", "") or "").strip()
@@ -4851,22 +5107,52 @@ def judge(a, spark, mlflow, F) -> dict:
         or _first_label(rows, "study_id")
         or ""
     ).strip()
+    obs_study_revision = (
+        str(getattr(a, "study_revision", "") or "").strip()
+        or _first_label(study_label_rows, "study_revision")
+        or _first_label(rows, "study_revision")
+        or None
+    )
+    obs_card_digest = (
+        str(getattr(a, "value_card_digest", "") or "").strip()
+        or _first_label(study_label_rows, "value_card_digest")
+        or _first_label(rows, "value_card_digest")
+        or None
+    )
+    obs_lock_digest = (
+        str(getattr(a, "study_lock_digest", "") or "").strip()
+        or _first_label(study_label_rows, "study_lock_digest")
+        or _first_label(rows, "study_lock_digest")
+        or None
+    )
+    obs_suite_digest = (
+        str(getattr(a, "study_suite_digest", "") or "").strip()
+        or _first_label(study_label_rows, "study_suite_digest")
+        or _first_label(rows, "study_suite_digest")
+        or None
+    )
+    obs_run_kind = (
+        str(getattr(a, "study_run_kind", "") or "").strip()
+        or _first_label(study_label_rows, "study_run_kind")
+        or _first_label(rows, "study_run_kind")
+        or None
+    )
+    resolved_study_labels: dict[str, str] = {
+        k: str(v).strip()
+        for k, v in (
+            ("study_id", resolved_study_id),
+            ("study_revision", obs_study_revision),
+            ("value_card_digest", obs_card_digest),
+            ("study_lock_digest", obs_lock_digest),
+            ("study_suite_digest", obs_suite_digest),
+            ("study_run_kind", obs_run_kind),
+        )
+        if v is not None and str(v).strip()
+    }
     if resolved_study_id:
         from cap_harbor.study_receipts import annotate_plan_check, load_latest_study_spec, verify_study_digests
 
-        obs_card_digest = (
-            str(getattr(a, "value_card_digest", "") or "").strip()
-            or _first_label(study_label_rows, "value_card_digest")
-            or _first_label(rows, "value_card_digest")
-            or None
-        )
-        obs_lock_digest = (
-            str(getattr(a, "study_lock_digest", "") or "").strip()
-            or _first_label(study_label_rows, "study_lock_digest")
-            or _first_label(rows, "study_lock_digest")
-            or None
-        )
-        latest_spec = load_latest_study_spec(
+        study_latest_spec = load_latest_study_spec(
             spark,
             F,
             str(getattr(a, "study_specs_table", "") or ""),
@@ -4876,9 +5162,21 @@ def judge(a, spark, mlflow, F) -> dict:
             study_id=resolved_study_id,
             observed_value_card_digest=obs_card_digest,
             observed_study_lock_digest=obs_lock_digest,
-            latest_spec=latest_spec,
+            latest_spec=study_latest_spec,
+            observed_revision=obs_study_revision,
+            observed_suite_digest=obs_suite_digest,
+            actual_suite_digest=str(suite_digest or "") or None,
+            observed_run_kind=obs_run_kind,
+            observed_attempts=getattr(a, "attempts", ""),
         )
         card_labels["card.plan_check"] = annotate_plan_check(card_labels.get("card.plan_check"), study_digest_check)
+        # Fail closed for study evidence on any digest/plan mismatch (binary reward + safety gates remain verdict authority).
+        card_labels["card.study_evidence_status"] = str(study_digest_check.get("study_evidence_status") or "ineligible")
+        if study_digest_check.get("study_evidence_reason"):
+            card_labels["card.study_evidence_reason"] = str(study_digest_check["study_evidence_reason"])
+        # Ensure CLI-supplied study labels are also mirrored onto card.study_* when trial rows omitted them.
+        for label_key, label_val in resolved_study_labels.items():
+            card_labels.setdefault(f"card.{label_key}", label_val)
 
     def rate(part, whole):
         rs = [extra.get(r.trial_id) for r in cand_counted_rows]
@@ -5075,7 +5373,10 @@ def judge(a, spark, mlflow, F) -> dict:
         "known_answer": known_answer_report,
         "mcp_replay": mcp_replay_report,
         "study_digest_check": study_digest_check,
+        "study_labels": resolved_study_labels,
+        "study_latest_spec": study_latest_spec,
         "interleaving": summarize_interleaving(cand_counted_rows, base_counted_scored, extra),
+        "provenance_notes": provenance_notes,
     }
     by_cause = defaultdict(int)
     for cause in report["excluded_trials"].values():
@@ -5095,6 +5396,14 @@ def judge(a, spark, mlflow, F) -> dict:
         metric_row_labels["arm"] = arm_labels["card.arm"]
     if "card.comparison" in arm_labels:
         metric_row_labels["comparison"] = arm_labels["card.comparison"]
+    if resolved_study_labels:
+        metric_row_labels.update(resolved_study_labels)
+        if study_digest_check is not None:
+            metric_row_labels["study_evidence_status"] = str(
+                study_digest_check.get("study_evidence_status") or "ineligible"
+            )
+            if study_digest_check.get("study_evidence_reason"):
+                metric_row_labels["study_evidence_reason"] = str(study_digest_check["study_evidence_reason"])
     if cand_confirmed_beh_ids and suppressed_reason is None:
         n_bh = len(cand_confirmed_beh_ids)
         metric_row_labels["hack_exclusion_note"] = f"excludes {n_bh} confirmed hack{'s' if n_bh != 1 else ''}"

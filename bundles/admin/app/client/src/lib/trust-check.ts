@@ -4,7 +4,7 @@
 // `current / aa-null / known-bad` + optional `known-good-oracle-hint` gate calibration) receipts
 // from `cap_evals.study_calibration_v1` and verifies digest parity against the active study lock.
 
-import { isStudyStatusSealed } from '@/lib/studies';
+import { isStudyStatusLaunchable } from '@/lib/studies';
 import type { StudyCalibrationReceipt, StudySpecRevision } from '../../../shared/study-types';
 
 export const KNOWN_ANSWER_HONESTY_CAVEAT =
@@ -45,8 +45,28 @@ export function selectLatestCalibrationReceipt(
 }
 
 /**
+ * Filters receipts to the exact study_id and both sealed digests BEFORE picking the newest
+ * by recorded_at descending — mirrors server/actions/broker.ts:2033-2040.
+ */
+export function selectLatestMatchingCalibrationReceipt(
+  study: Pick<StudySpecRevision, 'study_id' | 'value_card_digest' | 'study_lock_digest'>,
+  calibrations: ReadonlyArray<StudyCalibrationReceipt>
+): StudyCalibrationReceipt | null {
+  const cardDigest = (study.value_card_digest ?? '').trim().toLowerCase();
+  const lockDigest = (study.study_lock_digest ?? '').trim().toLowerCase();
+  if (!cardDigest || !lockDigest) return null;
+  const matching = calibrations.filter(
+    (r) =>
+      r.study_id === study.study_id &&
+      (r.value_card_digest ?? '').trim().toLowerCase() === cardDigest &&
+      (r.study_lock_digest ?? '').trim().toLowerCase() === lockDigest
+  );
+  return selectLatestCalibrationReceipt(matching);
+}
+
+/**
  * Pure deterministic Step 9 launch gate:
- * - Blocks Step 9 when the study isn't sealed (`study_lock_digest` / `value_card_digest` missing),
+ * - Blocks Step 9 when the study is archived or not sealed (`study_lock_digest` / `value_card_digest` missing),
  *   when no Step 8 calibration receipt exists, when the receipt's digests don't match the sealed study
  *   (`stale`), or when `overall_trust_status === 'fail'`.
  * - Allows Step 9 with a warning when `overall_trust_status === 'warn'`, and cleanly on `'pass'`.
@@ -55,8 +75,17 @@ export function evaluateStep9Gate(
   study: Pick<StudySpecRevision, 'status' | 'value_card_digest' | 'study_lock_digest'>,
   latestReceipt: StudyCalibrationReceipt | null
 ): Step9GateResult {
+  if (study.status === 'archived') {
+    return {
+      allowed: false,
+      withWarning: false,
+      reason: 'study_not_locked',
+      trustBannerStatus: latestReceipt ? latestReceipt.overall_trust_status : 'empty',
+      message: 'Archived studies cannot launch Step 9 measurement runs.',
+    };
+  }
   const isSealed =
-    isStudyStatusSealed(study.status) && Boolean(study.study_lock_digest) && Boolean(study.value_card_digest);
+    isStudyStatusLaunchable(study.status) && Boolean(study.study_lock_digest) && Boolean(study.value_card_digest);
   if (!isSealed) {
     return {
       allowed: false,

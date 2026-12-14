@@ -197,12 +197,94 @@ function makeValidArms(): StudyArmsPlan {
     job_key: 'cap_harbor_regression',
     attempts: 4,
     n_concurrent: 4,
-    current_model: 'test_cat.cap_gateway.coding_default',
+    current_model: 'anthropic/test_cat.cap_gateway.coding_default',
     arms: [{ name: 'with-skill', skills: 'skills/bundle-hygiene/v1' }],
   };
 }
 
 describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
+  it('loads Step 10 strictly as the caller and distinguishes unreadable, unsealed and empty evidence', async () => {
+    const value_card = makeValidCard();
+    const plan = {
+      value_card_digest: computeValueCardDigest(value_card),
+      metrics: makeValidMetrics(),
+      claims_matrix: makeValidMatrix(),
+      environment: makeValidEnv(),
+      arms_plan: makeValidArms(),
+    };
+    const snapshot: Record<string, string> = {
+      study_id: 'study-test',
+      revision_num: '5',
+      status: 'study_locked',
+      value_card_json: JSON.stringify(value_card),
+      value_card_digest: plan.value_card_digest,
+      metrics_json: JSON.stringify(plan.metrics),
+      claims_matrix_json: JSON.stringify(plan.claims_matrix),
+      environment_json: JSON.stringify(plan.environment),
+      arms_plan_json: JSON.stringify(plan.arms_plan),
+      study_lock_digest: computeStudyLockDigest(plan),
+    };
+    const { app, dispatch } = createFakeApp();
+    let inside = false;
+    let failure = '';
+    let runs: string[][] = [];
+    const calls: string[] = [];
+    registerStudyRoutes(
+      app,
+      async (_req, fn) => {
+        inside = true;
+        try {
+          return await fn();
+        } finally {
+          inside = false;
+        }
+      },
+      BASE_ENV,
+      {
+        oboRunSql: (statement, params = {}) => {
+          if (!inside) throw new Error('OBO context missing');
+          const source = params.table ?? params.receipts ?? params.gates ?? statement;
+          calls.push(source);
+          if (failure && source.includes(failure)) throw new Error('private warehouse details');
+          if (statement.includes('current_user()')) return Promise.resolve([['reader@example.com']]);
+          if (statement.includes('is_account_group_member')) return Promise.resolve([['false']]);
+          if (params.table === 'test_cat.cap_evals.study_specs_locked_v1') {
+            return Promise.resolve([STUDY_SPECS_EXPLICIT_COLUMNS.map((col) => snapshot[col] ?? '')]);
+          }
+          if (params.receipts) return Promise.resolve([['f'.repeat(64), 'pass', '2026-12-13']]);
+          if (params.gates && params.revision === '5') return Promise.resolve(runs);
+          throw new Error('Unexpected SQL');
+        },
+      }
+    );
+    const read = async () => (await dispatch('GET', '/api/cc/studies/study-test/readout')).body;
+    expect(await read()).toEqual({ state: 'confirmed_empty', studyId: 'study-test' });
+    expect(calls).toHaveLength(5);
+    runs = [['run-a', 'run', 'no_detectable_change', 'inconclusive', 'false', '', '']];
+    expect(await read()).toMatchObject({
+      state: 'partial',
+      runs: [{ runId: 'run-a', verdict: 'inconclusive', costUsd: null }],
+    });
+    for (failure of [
+      'current_user',
+      'is_account_group_member',
+      'study_specs_locked',
+      'study_calibration',
+      'harbor_gate_results',
+    ]) {
+      const result = await read();
+      expect(result).toMatchObject({ state: 'query_failed' });
+      expect(JSON.stringify(result)).not.toContain('private warehouse details');
+    }
+    failure = '';
+    runs = [['malformed']];
+    expect(await read()).toMatchObject({ state: 'query_failed' });
+    snapshot.metrics_json = '[]';
+    calls.length = 0;
+    expect(await read()).toMatchObject({ state: 'unavailable' });
+    expect(calls).toHaveLength(3);
+  });
+
   it('pins Phase 0 table/view/volume names and explicit 20-column schema (zero updated_at)', () => {
     expect(STUDY_SPECS_TABLE).toBe('cap_evals.study_specs_v1');
     expect(STUDY_SPECS_LOCKED_VIEW).toBe('cap_evals.study_specs_locked_v1');
@@ -293,6 +375,10 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
         if (params.study_id) {
           rows = rows.filter((r) => r.study_id === params.study_id);
         }
+        if (statement.includes('LIMIT 2')) {
+          expect(statement).toMatch(/ORDER BY revision_num DESC,\s*created_at DESC/i);
+          rows = rows.sort((a, b) => Number(b.revision_num) - Number(a.revision_num)).slice(0, 2);
+        }
         // Latest revision per study_id if QUALIFY is used
         if (statement.includes('QUALIFY')) {
           const byId = new Map<string, Record<string, string | number | null>>();
@@ -352,6 +438,9 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect(storedRows).toHaveLength(1);
     expect(storedRows[0].revision_num).toBe(1);
     expect(storedRows[0].status).toBe('draft');
+    const readout = await dispatch('GET', '/api/cc/studies/sdk-value-study/readout');
+    expect(readout.status).toBe(200);
+    expect(readout.body).toMatchObject({ state: 'unavailable', studyId: 'sdk-value-study' });
 
     // Non-approver eval_readers MUST NOT see draft studies (reads study_specs_locked_v1)
     isApprover = false;
@@ -361,10 +450,25 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect((viewerListDraft.body as { studies: unknown[] }).studies).toHaveLength(0);
     const viewerGetDraft = await dispatch('GET', '/api/cc/studies/sdk-value-study');
     expect(viewerGetDraft.status).toBe(404);
+    expect((await dispatch('GET', '/api/cc/studies/sdk-value-study/readout')).status).toBe(404);
 
     // Switch back to approver
     isApprover = true;
     currentUser = 'alice@example.com';
+
+    for (const expected_revision of [undefined, null, 0, -1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
+      const invalid = await dispatch('POST', '/api/cc/studies/sdk-value-study/revisions', {
+        headers: csrfHeaders,
+        body: { expected_revision, title: 'Invalid revision' },
+      });
+      expect(invalid.status).toBe(400);
+    }
+    const stale = await dispatch('POST', '/api/cc/studies/sdk-value-study/revisions', {
+      headers: csrfHeaders,
+      body: { expected_revision: 2, title: 'Stale revision' },
+    });
+    expect(stale.status).toBe(409);
+    expect(storedRows).toHaveLength(1);
 
     // 3. Stage 1 Lock (Step 3) refuses incomplete card (missing falsifier)
     const badCard = makeValidCard();
@@ -394,15 +498,36 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     const mutatedCard = makeValidCard({ planned_attempts: 9 });
     const mutateCardAttempt = await dispatch('POST', '/api/cc/studies/sdk-value-study/revisions', {
       headers: csrfHeaders,
-      body: { current_step: 4, value_card: mutatedCard },
+      body: { expected_revision: 2, current_step: 4, value_card: mutatedCard },
     });
     expect(mutateCardAttempt.status).toBe(409);
 
     // 6. Stage 2 Seal (Step 7) appends rev 3 with study_lock_digest while preserving value_card_digest
     const metrics = makeValidMetrics();
     const matrix = makeValidMatrix();
+    matrix.rows[0].proof_status = { good: true, weak: true, nop: true, integrity: true, proof_id: 'proof-source' };
     const environment = makeValidEnv();
     const armsPlan = makeValidArms();
+    for (const [suite, plan, reason] of [
+      [undefined, armsPlan, /suite/i],
+      ['sql-migration-v1', armsPlan, /suite/i],
+      ['suites/../suites/demo.yaml', armsPlan, /shortest/i],
+      [matrix.suite_name, { ...armsPlan, current_model: 'coding_default' }, /model/i],
+      [
+        matrix.suite_name,
+        { ...armsPlan, arms: [{ name: 'alternate', model: 'openai/test_cat.cap_gateway.other' }] },
+        /provider/i,
+      ],
+    ] as const) {
+      const refused = await dispatch('POST', '/api/cc/studies/sdk-value-study/lock-study', {
+        headers: csrfHeaders,
+        body: { metrics, claims_matrix: { ...matrix, suite_name: suite }, environment, arms_plan: plan },
+      });
+      expect(refused.status).toBe(400);
+      expect((refused.body as { error: string }).error).toMatch(reason);
+      expect(storedRows).toHaveLength(2);
+      expect(storedRows[1].status).toBe('card_locked');
+    }
     const lockedStudyRes = await dispatch('POST', '/api/cc/studies/sdk-value-study/lock-study', {
       headers: csrfHeaders,
       body: { metrics, claims_matrix: matrix, environment, arms_plan: armsPlan },
@@ -428,11 +553,145 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect(viewerListLocked.status).toBe(200);
     expect((viewerListLocked.body as { studies: unknown[] }).studies).toHaveLength(1);
 
+    currentUser = 'alice@example.com';
+    isApprover = true;
+    // A copied recipe is a new editable plan. The original locks, proof and assistant conversation stay behind.
+    const source = { study_id: 'sdk-value-study', revision_num: 3 };
+    const reuse = (body: Record<string, unknown>) =>
+      dispatch('POST', '/api/cc/studies', { headers: csrfHeaders, body: { study_id: 'next-release', ...body } });
+    expect((await reuse({ reuse_from: { ...source, revision_num: 2 } })).status).toBe(409);
+    expect((await reuse({ reuse_from: source, subject: { example_ids: [] } })).status).toBe(400);
+    expect((await reuse({ reuse_from: { ...source, study_id: 'missing' } })).status).toBe(404);
+    isApprover = false;
+    expect((await reuse({ reuse_from: source })).status).toBe(403);
+    isApprover = true;
+    expect(storedRows).toHaveLength(3);
+    const original = JSON.stringify(storedRows[2]);
+    const copy = await reuse({ reuse_from: source });
+    expect(copy.status).toBe(201);
+    expect(copy.body).toMatchObject({
+      study: {
+        study_id: 'next-release',
+        revision_num: 1,
+        status: 'draft',
+        current_step: 1,
+        assistant_session_id: null,
+        subject: { redaction_checked: false },
+        metrics,
+        environment,
+        arms_plan: armsPlan,
+        value_card: validCard,
+        value_card_digest: null,
+        card_locked_at: null,
+        card_locked_by: null,
+        study_lock_digest: null,
+        study_locked_at: null,
+        study_locked_by: null,
+      },
+    });
+    expect(storedRows).toHaveLength(4);
+    expect(storedRows[3].claims_matrix_json).not.toContain('proof_status');
+    expect(storedRows[2].claims_matrix_json).toContain('proof_status');
+    expect(JSON.stringify(storedRows[2])).toBe(original);
+    expect((await reuse({ reuse_from: source })).status).toBe(409);
+    expect(storedRows).toHaveLength(4);
+
     // Confirm zero UPDATE/DELETE SQL anywhere in executedSql
     expect(executedSql.length).toBeGreaterThan(0);
     for (const stmt of executedSql) {
       expect(/\b(UPDATE|DELETE|MERGE)\b/i.test(stmt)).toBe(false);
     }
+  });
+
+  it('serializes competing creates and saves, refuses ambiguous revisions, and revalidates metrics after environment edits', async () => {
+    const stored: Array<Record<string, string>> = [];
+    let insertGate: { entered: () => void; wait: Promise<void> } | null = null;
+    const oboRunSql: SqlRunner = async (statement, params = {}) => {
+      expect(statement).not.toMatch(/\b(UPDATE|DELETE|MERGE|DROP|TRUNCATE)\b/i);
+      if (statement.includes('SELECT current_user()')) return [['alice@example.com']];
+      if (statement.includes('is_account_group_member')) return [['true']];
+      if (statement.includes('INSERT INTO')) {
+        const gate = insertGate;
+        insertGate = null;
+        if (gate) {
+          gate.entered();
+          await gate.wait;
+        }
+        stored.push({ ...params });
+        return [];
+      }
+      if (String(params.table).endsWith('.study_specs_v1')) {
+        expect(statement).toMatch(/ORDER BY revision_num DESC,\s*created_at DESC LIMIT 2/);
+        return stored
+          .filter((r) => r.study_id === params.study_id)
+          .sort((a, b) => Number(b.revision_num) - Number(a.revision_num) || b.created_at.localeCompare(a.created_at))
+          .slice(0, 2)
+          .map((r) => STUDY_SPECS_EXPLICIT_COLUMNS.map((column) => r[column] ?? ''));
+      }
+      return [];
+    };
+    const { app, dispatch } = createFakeApp();
+    registerStudyRoutes(app, async (_req, fn) => fn(), BASE_ENV, {
+      oboRunSql,
+      readDenylistObo: () => Promise.resolve([]),
+      nowIso: () => '2026-12-12T09:30:00Z',
+    });
+    const headers = { 'content-type': 'application/json', 'x-cap-request': '1' };
+    const create = (id: string) =>
+      dispatch('POST', '/api/cc/studies', {
+        headers,
+        body: { study_id: id, subject: { example_ids: ['ex-1'] } },
+      });
+    const save = (id: string, body: unknown) => dispatch('POST', `/api/cc/studies/${id}/revisions`, { headers, body });
+
+    const creates = await Promise.all([create('concurrent-study'), create('concurrent-study')]);
+    expect(creates.map((result) => result.status).sort()).toEqual([201, 409]);
+    expect(stored).toHaveLength(1);
+    expect((await save('missing-study', { expected_revision: 1, current_step: 2 })).status).toBe(404);
+
+    let entered!: () => void;
+    let release!: () => void;
+    const firstInsertStarted = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    insertGate = { entered, wait };
+    const first = save('concurrent-study', { expected_revision: 1, current_step: 2 });
+    await firstInsertStarted;
+    const second = save('concurrent-study', { expected_revision: 1, current_step: 3 });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const countWhileFirstPending = stored.length;
+    release();
+    const results = await Promise.all([first, second]);
+    expect(countWhileFirstPending).toBe(1);
+    expect(results.map((result) => result.status)).toEqual([200, 409]);
+    expect(stored).toHaveLength(2);
+    expect(stored[1]).toMatchObject({ revision_num: '2', current_step: '2' });
+
+    stored.push({ ...stored[1], created_at: '2026-12-12T09:31:00Z' });
+    expect((await dispatch('GET', '/api/cc/studies/concurrent-study')).status).toBe(409);
+    expect((await save('concurrent-study', { expected_revision: 2, current_step: 4 })).status).toBe(409);
+    expect(stored).toHaveLength(3);
+
+    expect((await create('environment-study')).status).toBe(201);
+    const metrics = makeValidMetrics();
+    metrics[0].command!.argv = ['subject-check', 'verify'];
+    const environment = { ...makeValidEnv(), allowed_cli_executables: ['subject-check'] };
+    const metricSave = await save('environment-study', { expected_revision: 1, environment, metrics });
+    expect(metricSave.status).toBe(200);
+    const beforeInvalidEnvironment = stored.length;
+    for (const nextEnvironment of [makeValidEnv(), null]) {
+      const invalid = await save('environment-study', { expected_revision: 2, environment: nextEnvironment });
+      expect(invalid.status).toBe(400);
+      expect(invalid.body).toHaveProperty('error', expect.stringMatching(/G3|allowlist|executable/i));
+      expect(stored).toHaveLength(beforeInvalidEnvironment);
+    }
+    // A refused save must release the lock, and explicit clearing must remain possible.
+    const cleared = await save('environment-study', { expected_revision: 2, environment: null, metrics: null });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body).toMatchObject({ study: { revision_num: 3, environment: null, metrics: null } });
   });
 
   it('enforces CSRF, approver-only writes, G6 fail-closed on denylist read error, and zero UPDATE/DELETE in studies.ts source', async () => {
@@ -836,6 +1095,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     const step2Ok = await app.dispatch('POST', '/api/cc/studies/byo-study-1/revisions', {
       headers: csrfHeaders,
       body: {
+        expected_revision: 1,
         current_step: 2,
         purpose_brief: {
           summary: 'Evaluate customer BYO runtime against Claude Code native subagents and base harness.',

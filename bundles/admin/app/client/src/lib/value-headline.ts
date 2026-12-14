@@ -126,6 +126,57 @@ export function formatSampleSizeLabel(tasks: number | null | undefined, trials: 
   return 'n unavailable';
 }
 
+export function observedWindow(
+  rows: readonly { started_at: string; sampled_cost: number | null; sampled_done: number; sampled_judged: number }[],
+  start: number,
+  end: number
+) {
+  let judged = 0,
+    done = 0,
+    pricedDone = 0,
+    totalCost = 0;
+  for (const row of rows) {
+    const at = Date.parse(row.started_at);
+    if (!(at >= start && at < end) || !row.sampled_judged) continue;
+    judged += row.sampled_judged;
+    done += row.sampled_done;
+    if (row.sampled_cost != null && row.sampled_cost >= 0) {
+      totalCost += row.sampled_cost;
+      pricedDone += row.sampled_done;
+    }
+  }
+  return {
+    judged,
+    done,
+    pricedDone,
+    share: judged ? done / judged : null,
+    cost: pricedDone ? totalCost / pricedDone : null,
+  };
+}
+
+export function splitValueAttempts<
+  T extends Pick<ValueHeadlineGateRow, 'run_id' | 'suite' | 'suite_slug' | 'card_verdict' | 'verdict' | 'gated_at'>,
+>(rows: readonly T[]) {
+  const completed: T[] = [];
+  const lastComplete = new Map<string, T>();
+  const unfinished = new Map<string, T>();
+  for (const row of rows) {
+    const key = row.suite || row.suite_slug;
+    const incomplete = [row.card_verdict, row.verdict].some((v) => v?.toLowerCase() === 'incomplete');
+    if (!incomplete) completed.push(row);
+    const map = incomplete ? unfinished : lastComplete;
+    const old = map.get(key);
+    if (!old || row.gated_at > old.gated_at || (row.gated_at === old.gated_at && row.run_id > old.run_id))
+      map.set(key, row);
+  }
+  const warnings = [...unfinished.entries()].flatMap(([key, attempt]) => {
+    const previous = lastComplete.get(key);
+    if (previous && previous.gated_at > attempt.gated_at) return [];
+    return [{ attempt, previous }];
+  });
+  return { completed, warnings };
+}
+
 export interface ValueHeadlineGateRow {
   suite: string | null;
   suite_slug: string;

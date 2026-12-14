@@ -6,6 +6,7 @@
 // - get_study_state              (read-only, OBO SQL study_specs_v1 / study_specs_locked_v1 + study_calibration_v1)
 // - propose_study_step           (proposal-only JSON validated via G1/G2/G3/G6; zero DB writes; never approves/applies)
 
+import { createHash } from 'node:crypto';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { PendingDraftProposal } from '../../shared/assistant-types';
@@ -21,7 +22,10 @@ import {
   STUDY_SPECS_LOCKED_VIEW,
   STUDY_SPECS_TABLE,
   validateStudyCardInput,
+  validateByoRequirementsLock,
+  type StudyStepProposal,
 } from '../../shared/study-types';
+import { verifyApproverObo } from '../actions/broker';
 import { classifyDatabricksError, PLAIN_CATALOG_RE, type ApiCall, type SqlRunner } from '../install-record';
 import { errorMessage } from '../kit';
 import { validateMetricTemplates } from '../metric-template';
@@ -32,6 +36,7 @@ import {
   validateEnvironmentSpec,
   validatePurposeBrief,
   validateStudyId,
+  rowToStudyRevision,
 } from '../studies';
 import {
   classifyVolumeReadFailure,
@@ -56,11 +61,14 @@ type TextToolResult = {
 
 export interface StudyToolDeps {
   catalog: string;
+  target: string;
+  workspaceId?: string;
   apiCall: ApiCall;
   runSql: SqlRunner;
   readVolumeFileBytesObo?: (volumePath: string, maxBytes?: number) => Promise<Uint8Array>;
   requestRawVolume?: RawVolumeRequester;
   readDenylistObo?: () => Promise<string[]>;
+  onStudyProposal?: (proposal: StudyStepProposal) => void;
   proposeDraft?: (
     input: Omit<SignDraftProposalInput, 'userId' | 'sessionId'>
   ) => Promise<PendingDraftProposal> | PendingDraftProposal;
@@ -148,6 +156,41 @@ async function readDenylistForStudyTools(deps: StudyToolDeps): Promise<string[]>
     }
     throw new Error(`${classified.message} ${classified.nextAction}`);
   }
+}
+
+const INTERVIEW_FIELDS = [
+  'subject',
+  'purpose_brief',
+  'value_card',
+  'metrics',
+  'claims_matrix',
+  'environment',
+  'arms_plan',
+] as const;
+
+async function readProposalSnapshot(deps: StudyToolDeps, studyId: string) {
+  await verifyApproverObo(deps.runSql, deps.workspaceId, deps.target);
+  const rows = await deps.runSql(
+    `SELECT ${STUDY_SPECS_EXPLICIT_COLUMNS.join(', ')}
+     FROM IDENTIFIER(:tbl)
+     WHERE study_id = :study_id
+     ORDER BY revision_num DESC, created_at DESC LIMIT 2`,
+    { tbl: `${deps.catalog}.${STUDY_SPECS_TABLE}`, study_id: studyId }
+  );
+  if (rows.length === 0) throw new Error(`Study '${studyId}' was not found.`);
+  if (rows.length > 1 && rows[0][1] === rows[1][1]) {
+    throw new Error('Ambiguous latest study revision. Refresh before proposing an edit.');
+  }
+  const latest = rowToStudyRevision(rows[0]);
+  if (
+    latest.study_id !== studyId ||
+    !Number.isSafeInteger(latest.revision_num) ||
+    latest.revision_num < 1 ||
+    latest.status !== rows[0][2]
+  ) {
+    throw new Error('Invalid study snapshot. Refresh before proposing an edit.');
+  }
+  return { latest, row: rows[0] };
 }
 
 export function createStudyAssistantTools(deps: StudyToolDeps) {
@@ -254,7 +297,8 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
         }
 
         const isZipArchive = safePath.toLowerCase().endsWith('.whl') || safePath.toLowerCase().endsWith('.zip');
-        if (!isZipArchive && !ALLOWED_TEXT_EXT_RE.test(safePath)) {
+        const isRequirements = safePath.endsWith('/requirements.lock');
+        if (!isZipArchive && !isRequirements && !ALLOWED_TEXT_EXT_RE.test(safePath)) {
           throw new Error(
             `Unsupported artifact extension for ${safePath}; allowed: .whl, .zip, .md, .json, .yaml, .yml, .txt, .toml.`
           );
@@ -268,9 +312,23 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           if (!parsed.ok) {
             throw new Error(parsed.error);
           }
+          const metadata = Object.entries(parsed.metadataFiles).filter(([path]) =>
+            path.endsWith('.dist-info/METADATA')
+          );
+          const headers = metadata.length === 1 ? metadata[0][1].split(/\r?\n\r?\n/, 1)[0] : '';
+          const pkg = /^Name:\s*([A-Za-z0-9_.-]+)\s*$/im.exec(headers)?.[1];
+          const version = /^Version:\s*([A-Za-z0-9_.!+-]+)\s*$/im.exec(headers)?.[1];
+          const pin =
+            pkg && version && safePath.endsWith('.whl') ? `${pkg}==${version} --hash=sha256:${parsed.sha256}` : null;
           return ok(deps.wrap, `volume:${safePath}`, {
             volumePath: safePath,
             artifactKind: 'wheel_zip',
+            suggestedWheelPin: pin && !validateByoRequirementsLock(pin).length ? pin : null,
+            dependencies: headers
+              .split(/\r?\n/)
+              .filter((line) => /^Requires-Dist:/i.test(line))
+              .map((line) => line.slice(14).trim()),
+            installationVerified: false,
             sha256: parsed.sha256,
             archiveBytes: parsed.archiveBytes,
             entryCount: parsed.entryCount,
@@ -287,6 +345,22 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
         }
         if (buf.includes(0)) {
           throw new Error(`Refused binary volume artifact ${safePath}.`);
+        }
+        if (isRequirements) {
+          const content = buf.toString('utf8');
+          if (
+            validateByoRequirementsLock(content).length ||
+            scanTextForSensitiveTerms(content, await readDenylistForStudyTools(deps)).length
+          ) {
+            throw new Error('Cannot use this requirements.lock. Check exact versions, hashes and sensitive data.');
+          }
+          return ok(deps.wrap, `volume:${safePath}`, {
+            volumePath: safePath,
+            artifactKind: 'requirements_lock',
+            sha256: createHash('sha256').update(buf).digest('hex'),
+            content,
+            installationVerified: false,
+          });
         }
         return ok(deps.wrap, `volume:${safePath}`, {
           volumePath: safePath,
@@ -345,14 +419,50 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
 
   const getStudyState = tool(
     'get_study_state',
-    'Read the active Value Study Studio latest revision, digests (value_card_digest, study_lock_digest), and Step 8 calibration receipts strictly OBO (pending Phase 0 tables).',
+    'Read Study Studio revision, digests and calibration receipts. For an interview, supply step 1–7 to read only that saved step as an approver. A null value means the step is empty.',
     {
       studyId: z.string().min(1).max(64),
+      step: z.number().int().min(1).max(7).optional(),
     },
     async (args) => {
       try {
         assertValidCatalog(deps.catalog);
         const studyId = validateStudyId(args.studyId);
+        if (args.step !== undefined) {
+          const field = INTERVIEW_FIELDS[args.step - 1];
+          if (!field) throw new Error('Choose a study step from 1 to 7.');
+          const { latest, row } = await readProposalSnapshot(deps, studyId);
+          const column = STUDY_SPECS_EXPLICIT_COLUMNS.indexOf(`${field}_json`);
+          const raw = row[column];
+          if (raw === undefined) throw new Error('The saved study step is missing from the study snapshot.');
+          let value: unknown = null;
+          if (raw) {
+            try {
+              value = JSON.parse(raw) as unknown;
+            } catch {
+              throw new Error('The saved study step is unreadable. Check it in Studio before editing.');
+            }
+            if (!value || typeof value !== 'object' || Array.isArray(value) !== (field === 'metrics')) {
+              throw new Error('Unexpected saved study step format. Check it in Studio before editing.');
+            }
+            const denylist = await readDenylistForStudyTools(deps);
+            if (scanTextForSensitiveTerms(canonicalJsonStringify(value), denylist).length) {
+              throw new Error('G6 blocked the saved study step. Review sensitive fields in Studio.');
+            }
+          }
+          const result = ok(deps.wrap, `study:${studyId}`, {
+            study_id: studyId,
+            revision_num: latest.revision_num,
+            status: latest.status,
+            step: args.step,
+            field,
+            value,
+          });
+          if (result.content[0].text.includes('\n...[truncated]')) {
+            throw new Error('This step exceeds the assistant output limit. Review it in Studio before editing.');
+          }
+          return result;
+        }
         const cols = STUDY_SPECS_EXPLICIT_COLUMNS.join(', ');
         let rows: string[][];
         try {
@@ -360,7 +470,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             `SELECT ${cols}
              FROM IDENTIFIER(:tbl)
              WHERE study_id = :study_id
-             QUALIFY row_number() OVER (PARTITION BY study_id ORDER BY revision_num DESC) = 1`,
+             QUALIFY row_number() OVER (PARTITION BY study_id ORDER BY revision_num DESC, created_at DESC) = 1`,
             { tbl: `${deps.catalog}.${STUDY_SPECS_TABLE}`, study_id: studyId }
           );
         } catch {
@@ -368,7 +478,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             `SELECT ${cols}
              FROM IDENTIFIER(:tbl)
              WHERE study_id = :study_id
-             QUALIFY row_number() OVER (PARTITION BY study_id ORDER BY revision_num DESC) = 1`,
+             QUALIFY row_number() OVER (PARTITION BY study_id ORDER BY revision_num DESC, created_at DESC) = 1`,
             { tbl: `${deps.catalog}.${STUDY_SPECS_LOCKED_VIEW}`, study_id: studyId }
           );
         }
@@ -429,12 +539,18 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
       studyId: z.string().min(1).max(64),
       step: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7)]),
       payloadJson: z.string().min(2).max(65_536),
-      allowedCliExecutables: z.array(z.string().min(1).max(64)).max(20).optional(),
     },
     async (args) => {
       try {
         assertValidCatalog(deps.catalog);
         const studyId = validateStudyId(args.studyId);
+        const { latest } = await readProposalSnapshot(deps, studyId);
+        if (args.step === 3 && latest.status !== 'draft') {
+          throw new Error('Value Card is locked and cannot be modified (G1).');
+        }
+        if (args.step >= 4 && latest.status !== 'draft' && latest.status !== 'card_locked') {
+          throw new Error('Study lock is sealed and cannot be modified (G1).');
+        }
         let parsed: unknown;
         try {
           parsed = JSON.parse(args.payloadJson) as unknown;
@@ -442,48 +558,106 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           throw new Error('payloadJson must be valid JSON.');
         }
 
-        let validatedPayload: unknown;
+        const allowedKeys: Record<Exclude<StudyStepProposal['step'], 4>, readonly string[]> = {
+          2: ['summary', 'citations', 'pillars', 'out_of_scope', 'discovered_graders', 'byo_execution_brief'],
+          3: ['claims', 'non_productivity_caveat', 'planned_attempts'],
+          5: ['suite_name', 'rows'],
+          6: [
+            'mode',
+            'base_image',
+            'image_slug',
+            'change_id',
+            'artifact_registry_uri',
+            'allowed_cli_executables',
+            'byo_runtime_pin',
+          ],
+          7: ['job_key', 'attempts', 'n_concurrent', 'current_model', 'arms', 'estimated_cost_usd', 'mde_note'],
+        };
+        if (args.step === 4) {
+          if (!Array.isArray(parsed)) throw new Error('Step 4 payload must be a metrics array.');
+        } else {
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error(`Step ${args.step} payload must be a JSON object.`);
+          }
+          const keys = allowedKeys[args.step];
+          const unknownKeys = Object.keys(parsed).filter((key) => !keys.includes(key));
+          if (unknownKeys.length > 0) {
+            throw new Error(`Unknown Step ${args.step} payload fields: ${unknownKeys.join(', ')}.`);
+          }
+        }
+
+        const base = {
+          proposalKind: 'study_step_proposal' as const,
+          studyId,
+          expectedRevision: latest.revision_num,
+          persisted: false as const,
+          guardrailsChecked: ['G1', 'G2', 'G3', 'G4', 'G6'],
+        };
+        let proposal: StudyStepProposal;
         if (args.step === 2) {
-          validatedPayload = validatePurposeBrief(parsed);
+          proposal = {
+            ...base,
+            step: 2,
+            field: 'purpose_brief',
+            before: latest.purpose_brief,
+            payload: validatePurposeBrief(parsed),
+          };
         } else if (args.step === 3) {
           const check = validateStudyCardInput(parsed);
           if (!check.ok) throw new Error(`G1/G2 validation failed: ${check.errors.join(' ')}`);
-          validatedPayload = check.value;
+          proposal = { ...base, step: 3, field: 'value_card', before: latest.value_card, payload: check.value };
         } else if (args.step === 4) {
           const check = validateMetricTemplates(parsed, {
-            subjectAllowedExecutables: args.allowedCliExecutables ?? [],
+            subjectAllowedExecutables: latest.environment?.allowed_cli_executables ?? [],
           });
           if (!check.ok) throw new Error(`G3/G4 validation failed: ${check.errors.join(' ')}`);
-          validatedPayload = check.value;
+          proposal = { ...base, step: 4, field: 'metrics', before: latest.metrics, payload: check.value };
         } else if (args.step === 5) {
-          validatedPayload = validateClaimsMatrix(parsed);
+          proposal = {
+            ...base,
+            step: 5,
+            field: 'claims_matrix',
+            before: latest.claims_matrix,
+            payload: validateClaimsMatrix(parsed),
+          };
         } else if (args.step === 6) {
-          validatedPayload = validateEnvironmentSpec(parsed);
+          proposal = {
+            ...base,
+            step: 6,
+            field: 'environment',
+            before: latest.environment,
+            payload: validateEnvironmentSpec(parsed),
+          };
         } else {
-          validatedPayload = validateArmsPlan(parsed);
+          proposal = {
+            ...base,
+            step: 7,
+            field: 'arms_plan',
+            before: latest.arms_plan,
+            payload: validateArmsPlan(parsed),
+          };
         }
 
-        const serialized = canonicalJsonStringify(validatedPayload);
+        const serialized = canonicalJsonStringify(proposal.payload);
+        if (canonicalJsonStringify(proposal.before) === serialized) {
+          throw new Error('Proposal does not change the saved study step.');
+        }
         const g2Hits = findProductivityClaimViolations(serialized);
         if (g2Hits.length > 0) {
           throw new Error(`Blocked by G2 non-productivity guardrail: ${g2Hits[0].reason}`);
         }
         const denylist = await readDenylistForStudyTools(deps);
-        const g6Hits = scanTextForSensitiveTerms(serialized, denylist);
+        // The review card includes the stored before-value. Recheck it against the current denylist too.
+        const g6Hits = scanTextForSensitiveTerms(canonicalJsonStringify(proposal), denylist);
         if (g6Hits.length > 0) {
           throw new Error(
             `Blocked by G6 sensitive-term / PII guardrail (${Array.from(new Set(g6Hits.map((h) => h.label))).join(', ')}).`
           );
         }
 
-        return ok(deps.wrap, 'propose_study_step', {
-          proposalKind: 'study_step_proposal',
-          studyId,
-          step: args.step,
-          persisted: false,
-          guardrailsChecked: ['G1', 'G2', 'G3', 'G4', 'G6'],
-          payload: validatedPayload,
-        });
+        const result = ok(deps.wrap, 'propose_study_step', proposal);
+        deps.onStudyProposal?.(proposal);
+        return result;
       } catch (e) {
         return err(deps.wrap, 'propose_study_step', e);
       }

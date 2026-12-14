@@ -542,8 +542,495 @@ def test_gate_main_better_arm_shape_fails_aa_and_records_known_good(monkeypatch,
 def test_jobs_yml_wires_study_tables_to_gate_tasks():
     doc = yaml.safe_load(JOBS_YML.read_text(encoding="utf-8"))
     jobs = doc["resources"]["jobs"]
+    study_job_params = (
+        "study_id",
+        "study_revision",
+        "value_card_digest",
+        "study_lock_digest",
+        "study_suite_digest",
+        "study_run_kind",
+    )
     for job_key in ("cap_harbor_regression", "cap_harbor_codex", "cap_harbor_terminus"):
-        gate_task = next(t for t in jobs[job_key]["tasks"] if t["task_key"] == "gate")
+        job_spec = jobs[job_key]
+        declared = {p["name"]: p.get("default") for p in job_spec.get("parameters", [])}
+        for name in study_job_params:
+            assert name in declared, f"{job_key} missing job parameter {name}"
+            assert declared[name] == "", f"{job_key} parameter {name} must default to empty string"
+
+        harbor_task = next(t for t in job_spec["tasks"] if t["task_key"] == "harbor")
+        h_params = harbor_task["python_wheel_task"]["parameters"]
+        for name in study_job_params:
+            flag = f"--{name.replace('_', '-')}"
+            assert flag in h_params
+            assert h_params[h_params.index(flag) + 1] == f"{{{{job.parameters.{name}}}}}"
+
+        gate_task = next(t for t in job_spec["tasks"] if t["task_key"] == "gate")
         params = gate_task["python_wheel_task"]["parameters"]
         assert "--study-specs-table" in params and params[params.index("--study-specs-table") + 1] == "${var.catalog}.cap_evals.study_specs_v1"
         assert "--study-calibration-table" in params and params[params.index("--study-calibration-table") + 1] == "${var.catalog}.cap_evals.study_calibration_v1"
+        for name in study_job_params:
+            flag = f"--{name.replace('_', '-')}"
+            assert flag in params
+            assert params[params.index(flag) + 1] == f"{{{{job.parameters.{name}}}}}"
+
+
+def test_g7_verify_study_digests_fail_closed_evidence_status():
+    sealed = {
+        "study_id": "study-g7",
+        "revision_num": 4,
+        "status": "study_locked",
+        "value_card_digest": CARD_DIGEST,
+        "study_lock_digest": LOCK_DIGEST,
+        "claims_matrix": {"suite_name": "suites/smoke.yaml"},
+        "arms_plan": {
+            "attempts": 3,
+            "arms": [
+                {"name": "current", "model": "anthropic/c.cap_gateway.coding_default"},
+                {"name": "cand-a", "model": "anthropic/c.cap_gateway.coding_alt"},
+            ],
+        },
+    }
+    suite_d = "a" * 64
+    other_d = "b" * 64
+
+    # Clean match -> eligible
+    ok = sr.verify_study_digests(
+        study_id="study-g7",
+        observed_value_card_digest=CARD_DIGEST,
+        observed_study_lock_digest=LOCK_DIGEST,
+        observed_revision="4",
+        observed_suite_digest=suite_d,
+        actual_suite_digest=suite_d,
+        observed_run_kind="measurement",
+        observed_attempts=3,
+        observed_candidate_arms=["cand-a"],
+        latest_spec=sealed,
+    )
+    assert ok["status"] == "match"
+    assert ok["study_evidence_status"] == "eligible"
+    assert ok["study_evidence_reason"] is None
+
+    # Revision mismatch -> ineligible + named reason
+    bad_rev = sr.verify_study_digests(
+        study_id="study-g7",
+        observed_value_card_digest=CARD_DIGEST,
+        observed_study_lock_digest=LOCK_DIGEST,
+        observed_revision="3",
+        observed_suite_digest=suite_d,
+        actual_suite_digest=suite_d,
+        observed_run_kind="measurement",
+        latest_spec=sealed,
+    )
+    assert bad_rev["status"] == "mismatch"
+    assert bad_rev["study_evidence_status"] == "ineligible"
+    assert "study_revision" in (bad_rev["study_evidence_reason"] or "")
+
+    # Actual suite digest mismatch -> ineligible
+    bad_suite = sr.verify_study_digests(
+        study_id="study-g7",
+        observed_value_card_digest=CARD_DIGEST,
+        observed_study_lock_digest=LOCK_DIGEST,
+        observed_revision="4",
+        observed_suite_digest=suite_d,
+        actual_suite_digest=other_d,
+        observed_run_kind="measurement",
+        latest_spec=sealed,
+    )
+    assert bad_suite["status"] == "mismatch"
+    assert bad_suite["study_evidence_status"] == "ineligible"
+    assert "suite_digest" in (bad_suite["study_evidence_reason"] or "")
+
+    # Attempts mismatch -> ineligible
+    bad_attempts = sr.verify_study_digests(
+        study_id="study-g7",
+        observed_value_card_digest=CARD_DIGEST,
+        observed_study_lock_digest=LOCK_DIGEST,
+        observed_revision="4",
+        observed_suite_digest=suite_d,
+        actual_suite_digest=suite_d,
+        observed_run_kind="measurement",
+        observed_attempts=1,
+        observed_candidate_arms=["cand-a"],
+        latest_spec=sealed,
+    )
+    assert bad_attempts["status"] == "mismatch"
+    assert bad_attempts["study_evidence_status"] == "ineligible"
+    assert "attempts" in (bad_attempts["study_evidence_reason"] or "")
+
+    # Candidate arms mismatch -> ineligible
+    bad_arms = sr.verify_study_digests(
+        study_id="study-g7",
+        observed_value_card_digest=CARD_DIGEST,
+        observed_study_lock_digest=LOCK_DIGEST,
+        observed_revision="4",
+        observed_suite_digest=suite_d,
+        actual_suite_digest=suite_d,
+        observed_run_kind="measurement",
+        observed_attempts=3,
+        observed_candidate_arms=["cand-b"],
+        latest_spec=sealed,
+    )
+    assert bad_arms["status"] == "mismatch"
+    assert bad_arms["study_evidence_status"] == "ineligible"
+    assert "arms" in (bad_arms["study_evidence_reason"] or "")
+
+    # Cross-arm disagreement -> ineligible
+    expected_lbls = {
+        "study_id": "study-g7",
+        "study_revision": "4",
+        "value_card_digest": CARD_DIGEST,
+        "study_lock_digest": LOCK_DIGEST,
+        "study_suite_digest": suite_d,
+        "study_run_kind": "measurement",
+    }
+    cross_err = sr.check_cross_arm_study_labels(
+        [
+            {"run_id": "job-1", "study_labels": expected_lbls},
+            {"run_id": "job-1-cand-a", "study_labels": {**expected_lbls, "study_revision": "5"}},
+        ],
+        expected_lbls,
+    )
+    assert len(cross_err) == 1 and "study_revision" in cross_err[0]
+    bad_cross = sr.verify_study_digests(
+        study_id="study-g7",
+        observed_value_card_digest=CARD_DIGEST,
+        observed_study_lock_digest=LOCK_DIGEST,
+        observed_revision="4",
+        observed_suite_digest=suite_d,
+        actual_suite_digest=suite_d,
+        observed_run_kind="measurement",
+        cross_arm_disagreements=cross_err,
+        latest_spec=sealed,
+    )
+    assert bad_cross["status"] == "mismatch"
+    assert bad_cross["study_evidence_status"] == "ineligible"
+    assert "cross_arm" in (bad_cross["study_evidence_reason"] or "")
+
+
+def test_g7_rolling_baseline_never_picks_calibration_run(monkeypatch, tmp_path: Path):
+    """Verifier pin: rolling baseline selector MUST never pick a study_run_kind='calibration' run."""
+    assert gate.is_calibration_run("calibration", None) is True
+    assert gate.is_calibration_run("CALIBRATION", None) is True
+    assert gate.is_calibration_run("measurement", None) is False
+    assert gate.is_calibration_run(None, "cal:aa-null") is True
+    assert gate.is_calibration_run(None, None) is False
+
+    suites_dir = tmp_path / "suites"
+    suites_dir.mkdir(exist_ok=True)
+    (suites_dir / "x.profile.yaml").write_text("margin: 0.10\nanchors: []\n", encoding="utf-8")
+
+    usage, trials = [], []
+    for i in range(6):
+        task = f"task-{i:02d}"
+        # Older normal baseline run (valid rolling baseline)
+        good_base = {
+            **usage_row("job-good-base", f"{task}__g0", task, 1.0),
+            "started_at": DAY,
+            "finished_at": DAY + timedelta(minutes=2),
+            "recorded_at": DAY + timedelta(minutes=2),
+        }
+        # Newer calibration run with NO cal:* variant (relies strictly on labels['study_run_kind'] == 'calibration'!)
+        cal_run = {
+            **usage_row("job-cal-only", f"{task}__c0", task, 0.0),
+            "started_at": DAY + timedelta(days=1),
+            "finished_at": DAY + timedelta(days=1, minutes=2),
+            "recorded_at": DAY + timedelta(days=1, minutes=2),
+        }
+        # Current candidate run under test (uses rolling baseline — MUST pick job-good-base and NEVER job-cal-only)
+        cand = {
+            **usage_row("job-cand", f"{task}__n0", task, 1.0),
+            "started_at": DAY + timedelta(days=2),
+            "finished_at": DAY + timedelta(days=2, minutes=2),
+            "recorded_at": DAY + timedelta(days=2, minutes=2),
+        }
+        usage.extend([good_base, cal_run, cand])
+        trials.append({**good_base, "labels": {"harbor_version": "0.26.0"}})
+        trials.append({
+            **cal_run,
+            "labels": {
+                "harbor_version": "0.26.0",
+                "study_id": "study-cal",
+                "study_revision": "2",
+                "value_card_digest": CARD_DIGEST,
+                "study_lock_digest": LOCK_DIGEST,
+                "study_run_kind": "calibration",
+            },
+        })
+        trials.append({**cand, "labels": {"harbor_version": "0.26.0"}})
+
+    captured_gate_rows: list[dict] = []
+    fake_gate_env(
+        monkeypatch,
+        {"v": usage, "t": trials, "i": [], "q": [], "r": []},
+        logged_runs=["job-good-base", "job-cal-only", "job-cand"],
+        captured_rows=captured_gate_rows,
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gate.py",
+            "--run-id", "job-cand",
+            "--trials-table", "t",
+            "--usage-view", "v",
+            "--results-table", "r",
+            "--experiment", "e",
+            "--integrity-table", "i",
+            "--review-dataset", "q",
+            "--attempts", "1",
+            "--code-dir", str(tmp_path),
+            "--wait-minutes", "0",
+        ],
+    )
+    gate.main()
+    assert len(captured_gate_rows) == 1
+    assert captured_gate_rows[0]["baseline_run_ids"] == ["job-good-base"]
+    assert "job-cal-only" not in captured_gate_rows[0]["baseline_run_ids"]
+
+
+def test_g7_measurement_run_never_writes_calibration_receipt_and_propagates_study_labels(monkeypatch, tmp_path: Path):
+    """Measurement runs MUST propagate card.study_* + card.study_evidence_status on harbor_gate_results.labels,
+    bare study_* + study_evidence_status on harbor_gate_metric_results.labels, and NEVER write study_calibration_v1.
+    """
+    suites_dir = tmp_path / "suites"
+    suites_dir.mkdir(exist_ok=True)
+    (suites_dir / "x.profile.yaml").write_text("margin: 0.10\nanchors: []\n", encoding="utf-8")
+
+    spec_rows = [
+        {
+            "study_id": "study-meas",
+            "revision_num": 3,
+            "status": "study_locked",
+            "value_card_digest": CARD_DIGEST,
+            "study_lock_digest": LOCK_DIGEST,
+            "claims_matrix_json": '{"suite_name": "suites/x.yaml"}',
+            "arms_plan_json": '{"attempts": 1, "arms": [{"name": "current"}, {"name": "cand-a"}]}',
+        }
+    ]
+
+    real_suite_digest = "a" * 64
+    usage, trials = [], []
+    for i in range(6):
+        task = f"task-{i:02d}"
+        cur = {
+            **usage_row("job-meas", f"{task}__c0", task, 1.0),
+            "suite_digest": real_suite_digest,
+            "started_at": DAY,
+            "finished_at": DAY + timedelta(minutes=2),
+            "recorded_at": DAY + timedelta(minutes=2),
+        }
+        cand = {
+            **usage_row("job-meas-cand-a", f"{task}__a0", task, 1.0),
+            "suite_digest": real_suite_digest,
+            "started_at": DAY,
+            "finished_at": DAY + timedelta(minutes=2),
+            "recorded_at": DAY + timedelta(minutes=2),
+        }
+        usage.extend([cur, cand])
+        common_labels = {
+            "harbor_version": "0.26.0",
+            "comparison": "job-meas",
+            "study_id": "study-meas",
+            "study_revision": "3",
+            "value_card_digest": CARD_DIGEST,
+            "study_lock_digest": LOCK_DIGEST,
+            "study_suite_digest": real_suite_digest,
+            "study_run_kind": "measurement",
+        }
+        trials.append({**cur, "labels": {**common_labels, "arm": "current"}})
+        trials.append({**cand, "labels": {**common_labels, "arm": "cand-a"}})
+
+    captured_gate_rows: list[dict] = []
+    captured_cal_rows: list[dict] = []
+    fake_gate_env(
+        monkeypatch,
+        {"v": usage, "t": trials, "i": [], "q": [], "r": [], "specs": spec_rows, "cal": []},
+        logged_runs=["job-meas", "job-meas-cand-a"],
+        captured_rows=captured_gate_rows,
+    )
+    orig_spark = sys.modules["pyspark.sql"].SparkSession.builder.getOrCreate()
+    orig_table = orig_spark.table
+    orig_cdf = orig_spark.createDataFrame
+
+    class _CalSchema:
+        def fieldNames(self):
+            return list(sr.STUDY_CALIBRATION_COLUMNS)
+
+    def _wrapped_table(name: str):
+        df = orig_table(name)
+        if name == "cal":
+            return SimpleNamespace(schema=_CalSchema(), where=df.where, collect=df.collect)
+        return df
+
+    def _wrapped_cdf(rows_arg, schema=None):
+        if isinstance(schema, _CalSchema):
+            captured_cal_rows.extend([dict(zip(schema.fieldNames(), r)) for r in rows_arg])
+        return orig_cdf(rows_arg, schema)
+
+    orig_spark.table = _wrapped_table
+    orig_spark.createDataFrame = _wrapped_cdf
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "gate.py",
+            "--run-id", "job-meas",
+            "--trials-table", "t",
+            "--usage-view", "v",
+            "--results-table", "r",
+            "--experiment", "e",
+            "--integrity-table", "i",
+            "--review-dataset", "q",
+            "--study-specs-table", "specs",
+            "--study-calibration-table", "cal",
+            "--attempts", "1",
+            "--code-dir", str(tmp_path),
+            "--wait-minutes", "0",
+        ],
+    )
+    gate.main()
+    # Zero calibration receipts written for a measurement run
+    assert captured_cal_rows == []
+    cand_row = next(r for r in captured_gate_rows if r["labels"].get("card.arm") == "cand-a")
+    lbl = cand_row["labels"]
+    assert lbl["card.study_id"] == "study-meas"
+    assert lbl["card.study_revision"] == "3"
+    assert lbl["card.value_card_digest"] == CARD_DIGEST
+    assert lbl["card.study_lock_digest"] == LOCK_DIGEST
+    assert lbl["card.study_run_kind"] == "measurement"
+    assert lbl["card.study_evidence_status"] == "eligible"
+    assert "card.study_evidence_reason" not in lbl
+
+
+def test_g7_metric_results_receive_bare_study_labels_and_mismatch_marks_ineligible(monkeypatch, tmp_path: Path):
+    """Verifier pin: harbor_gate_metric_results.labels receives bare study_* + study_evidence_* keys,
+    and a digest mismatch marks BOTH gate & metric rows study_evidence_status='ineligible' with a named reason."""
+    import json
+
+    code_dir = tmp_path / "code"
+    for name in ("t1", "t2", "t3"):
+        tdir = code_dir / "tasks" / name / "tests"
+        tdir.mkdir(parents=True)
+        (code_dir / "tasks" / name / "task.toml").write_text(f'[task]\nname = "{name}"\n', encoding="utf-8")
+        (tdir / "metrics.json").write_text(
+            json.dumps({
+                "schema_version": 2,
+                "tm_score": {"kind": "continuous", "direction": "higher_is_better", "range": [0.0, 1.0], "unit": "score", "tests": ["x"]},
+            }),
+            encoding="utf-8",
+        )
+    (code_dir / "suites").mkdir(parents=True)
+    (code_dir / "suites" / "fold.yaml").write_text(
+        'tasks:\n  - path: "tasks/t1"\n  - path: "tasks/t2"\n  - path: "tasks/t3"\n',
+        encoding="utf-8",
+    )
+
+    spec_rows = [
+        {
+            "study_id": "study-metric",
+            "revision_num": 2,
+            "status": "study_locked",
+            "value_card_digest": CARD_DIGEST,
+            "study_lock_digest": LOCK_DIGEST,
+            "claims_matrix_json": '{"suite_name": "suites/fold.yaml"}',
+            "arms_plan_json": '{"attempts": 1, "arms": [{"name": "current"}, {"name": "cand-a"}]}',
+        }
+    ]
+    real_suite_digest = "a" * 64
+
+    def _run_case(bound_suite_digest: str):
+        usage, trials = [], []
+        for task in ("t1", "t2", "t3"):
+            rewards = {"metric.tm_score": 0.75, "integrity": 1.0}
+            cur = {
+                **usage_row("job-m", f"{task}__c0", task, 1.0),
+                "suite": "suites/fold.yaml",
+                "suite_digest": real_suite_digest,
+                "rewards": rewards,
+                "started_at": DAY,
+                "finished_at": DAY + timedelta(minutes=2),
+                "recorded_at": DAY + timedelta(minutes=2),
+            }
+            cand = {
+                **usage_row("job-m-cand-a", f"{task}__a0", task, 1.0),
+                "suite": "suites/fold.yaml",
+                "suite_digest": real_suite_digest,
+                "rewards": {"metric.tm_score": 0.85, "integrity": 1.0},
+                "started_at": DAY,
+                "finished_at": DAY + timedelta(minutes=2),
+                "recorded_at": DAY + timedelta(minutes=2),
+            }
+            usage.extend([cur, cand])
+            common = {
+                "harbor_version": "0.26.0",
+                "comparison": "job-m",
+                "study_id": "study-metric",
+                "study_revision": "2",
+                "value_card_digest": CARD_DIGEST,
+                "study_lock_digest": LOCK_DIGEST,
+                "study_suite_digest": bound_suite_digest,
+                "study_run_kind": "measurement",
+            }
+            trials.append({**cur, "labels": {**common, "arm": "current"}})
+            trials.append({**cand, "labels": {**common, "arm": "cand-a"}})
+
+        captured_gate_rows: list[dict] = []
+        captured_metric_rows: list[dict] = []
+        fake_gate_env(
+            monkeypatch,
+            {"v": usage, "t": trials, "i": [], "q": [], "r": [], "specs": spec_rows, "cal": []},
+            logged_runs=["job-m", "job-m-cand-a"],
+            captured_rows=captured_gate_rows,
+        )
+        monkeypatch.setattr(
+            gate,
+            "write_metric_ci_rows",
+            lambda _spark, _tbl, rows: (captured_metric_rows.extend(rows), len(rows))[1],
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "gate.py",
+                "--run-id", "job-m",
+                "--trials-table", "t",
+                "--usage-view", "v",
+                "--results-table", "r",
+                "--metric-results-table", "m",
+                "--experiment", "e",
+                "--integrity-table", "i",
+                "--review-dataset", "q",
+                "--study-specs-table", "specs",
+                "--study-calibration-table", "cal",
+                "--attempts", "1",
+                "--code-dir", str(code_dir),
+                "--wait-minutes", "0",
+            ],
+        )
+        gate.main()
+        return captured_gate_rows, captured_metric_rows
+
+    # 1. Exact match -> eligible on both gate and metric tables
+    g_ok, m_ok = _run_case(real_suite_digest)
+    cand_g_ok = next(r for r in g_ok if r["labels"].get("card.arm") == "cand-a")
+    cand_m_ok = next(r for r in m_ok if r["labels"].get("arm") == "cand-a")
+    assert cand_g_ok["labels"]["card.study_evidence_status"] == "eligible"
+    assert cand_m_ok["labels"]["study_id"] == "study-metric"
+    assert cand_m_ok["labels"]["study_revision"] == "2"
+    assert cand_m_ok["labels"]["value_card_digest"] == CARD_DIGEST
+    assert cand_m_ok["labels"]["study_lock_digest"] == LOCK_DIGEST
+    assert cand_m_ok["labels"]["study_suite_digest"] == real_suite_digest
+    assert cand_m_ok["labels"]["study_run_kind"] == "measurement"
+    assert cand_m_ok["labels"]["study_evidence_status"] == "eligible"
+    assert "study_evidence_reason" not in cand_m_ok["labels"]
+
+    # 2. Suite digest mismatch -> fail-closed ineligible with named reason on BOTH tables
+    g_bad, m_bad = _run_case("b" * 64)
+    cand_g_bad = next(r for r in g_bad if r["labels"].get("card.arm") == "cand-a")
+    cand_m_bad = next(r for r in m_bad if r["labels"].get("arm") == "cand-a")
+    assert cand_g_bad["labels"]["card.study_evidence_status"] == "ineligible"
+    assert "suite_digest" in cand_g_bad["labels"].get("card.study_evidence_reason", "")
+    assert cand_m_bad["labels"]["study_evidence_status"] == "ineligible"
+    assert "suite_digest" in cand_m_bad["labels"].get("study_evidence_reason", "")
+

@@ -191,7 +191,7 @@ VALID_PARSE_MODES: frozenset[str] = frozenset({
     "json_path_ratio",
     "regex_count",
 })
-GATING_PROVENANCES: frozenset[str] = frozenset({"parent-process", "oracle-recomputed"})
+GATING_PROVENANCES: frozenset[str] = frozenset({"parent-process"})
 
 
 class CollectorError(RuntimeError):
@@ -311,11 +311,16 @@ def validate_collector_spec(
         errors.append(f"metric {name_str!r}: source must be 'collector'")
 
     provenance = spec.get("provenance")
-    if kind == "gating":
-        if provenance != "parent-process":
+    if provenance == "oracle-recomputed":
+        errors.append(
+            f"Collector metric {name_str!r} cannot declare unsupported provenance 'oracle-recomputed' "
+            f"(only custom split-phase oracle_eval.py tasks emit oracle-recomputed metrics)."
+        )
+    elif kind == "gating":
+        if provenance not in GATING_PROVENANCES:
             errors.append(
                 f"Gating collector metric {name_str!r} must use provenance 'parent-process' "
-                f"(got {provenance!r}; 'in-container' refused)."
+                f"(got {provenance!r}; 'in-container' and 'oracle-recomputed' refused)."
             )
         if _finite_number(spec.get("gating_threshold")) is None:
             errors.append(f"Gating collector metric {name_str!r} requires a finite gating_threshold.")

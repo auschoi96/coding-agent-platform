@@ -3535,4 +3535,270 @@ describe('BUG-3 governed proof receipts (checksum-bound in tasks-staging.ts)', (
     expect(staleTask?.oraclePassed).toBe(false);
     expect(staleTask?.nopFailed).toBe(false);
   });
+
+  it('Next12 Head 2 (G4/G5): POST /compile-metrics writes BOTH v2 tests/metrics.json and tests/collectors.json, refuses oracle-recomputed, supports study_id OBO, and invalidates checksum/proof', async () => {
+    expect(isEditableTaskFilePath('tests/collectors.json')).toBe(true);
+    const { app, invoke } = makeMockApp();
+    const store = new StagedTaskStore();
+    let currentCaller = 'alice@example.com';
+    const putCalls: Array<{ path: string; text: string; overwrite?: boolean }> = [];
+
+    const collectorTemplate = {
+      schema_version: 1,
+      template_id: 'ruff_gate',
+      name: 'ruff_gate_ratio',
+      description: 'Fraction of ruff lint checks passing',
+      kind: 'gating',
+      direction: 'higher_is_better',
+      range: [0, 1],
+      unit: null,
+      gating_threshold: 1.0,
+      source: 'collector',
+      provenance: 'parent-process',
+      command: {
+        argv: ['sdk-cli', 'check', '--json'],
+        cwd: '/app',
+        timeout_sec: 90,
+      },
+      parse: {
+        mode: 'json_path_ratio',
+        passed_expr: '$.passed',
+        total_expr: '$.total',
+        on_parse_error: 'fail_closed',
+      },
+    };
+    const testOnlyTemplate = {
+      schema_version: 1,
+      template_id: 'unit_pass',
+      name: 'unit_pass_ratio',
+      description: 'Hidden pytest check fraction',
+      kind: 'gating',
+      direction: 'higher_is_better',
+      range: [0, 1],
+      unit: null,
+      source: 'tests',
+    };
+
+    const sqlQueries: Array<{ stmt: string; params: Record<string, string> }> = [];
+    registerTaskStagingRoutes(
+      app,
+      async (_req, fn) => fn(),
+      {
+        catalog: 'my_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/cap/prod',
+        workspaceUrl: 'https://ws.example',
+        probeAppId: '',
+        warehouse: 'wh1',
+      },
+      {
+        stagedTaskStore: store,
+        taskVolumeReader: makeExistingFolderVolumeReader(),
+        getCurrentUser: () => Promise.resolve(currentCaller),
+        oboRunSql: (stmt, params = {}) => {
+          sqlQueries.push({ stmt, params });
+          if (params.tbl?.endsWith('.study_specs_v1') && params.study_id === 'study-mc-1') {
+            return Promise.resolve([
+              ['3', JSON.stringify([collectorTemplate]), JSON.stringify({ allowed_cli_executables: ['sdk-cli'] })],
+              ['2', JSON.stringify([collectorTemplate]), JSON.stringify({ allowed_cli_executables: ['sdk-cli'] })],
+            ]);
+          }
+          if (params.tbl?.endsWith('.study_specs_v1') && params.study_id === 'study-mc-dup') {
+            return Promise.resolve([
+              ['4', JSON.stringify([collectorTemplate]), JSON.stringify({ allowed_cli_executables: ['sdk-cli'] })],
+              ['4', JSON.stringify([collectorTemplate]), JSON.stringify({ allowed_cli_executables: ['other-cli'] })],
+            ]);
+          }
+          if (params.tbl?.endsWith('.study_specs_v1') && params.study_id === 'study-mc-tests') {
+            return Promise.resolve([
+              ['2', JSON.stringify([testOnlyTemplate]), JSON.stringify({ allowed_cli_executables: ['sdk-cli'] })],
+            ]);
+          }
+          return Promise.resolve([]);
+        },
+        putVolumeFile: (volumePath, bytes, opts) => {
+          putCalls.push({ path: volumePath, text: bytes.toString('utf8'), overwrite: opts?.overwrite });
+          return Promise.resolve();
+        },
+      }
+    );
+
+    const stagedRes = await invoke(
+      'POST',
+      '/api/cc/benchmarks/stage-task',
+      {
+        files: [
+          { path: 'task.toml', contentBase64: Buffer.from('[task]\nname = "custom/mc-target"\n').toString('base64') },
+          { path: 'instruction.md', contentBase64: Buffer.from('# Task\n').toString('base64') },
+          { path: 'environment/Dockerfile', contentBase64: Buffer.from('FROM ubuntu:24.04\n').toString('base64') },
+          { path: 'tests/test.sh', contentBase64: Buffer.from('#!/usr/bin/env bash\nexit 0\n').toString('base64') },
+          { path: 'solution/solve.sh', contentBase64: Buffer.from('#!/usr/bin/env bash\nexit 0\n').toString('base64') },
+        ],
+      },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(stagedRes.status).toBe(201);
+    const staged = (stagedRes.body as { staged: { stagingId: string; taskChecksum: string } }).staged;
+    putCalls.length = 0;
+
+    // 1) Missing CSRF header -> 400
+    const noCsrf = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/compile-metrics`,
+      { study_id: 'study-mc-1' },
+      { 'content-type': 'application/json' }
+    );
+    expect(noCsrf.status).toBe(400);
+
+    // 2) Refuses oracle-recomputed in compile-metrics AND raw collectors.json edit (0 writes)
+    const oracleRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/compile-metrics`,
+      {
+        metrics: [{ ...collectorTemplate, provenance: 'oracle-recomputed' }],
+        subject_allowed_executables: ['sdk-cli'],
+      },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(oracleRes.status).toBe(400);
+    expect(String((oracleRes.body as { error: string }).error)).toContain('oracle-recomputed');
+    expect(putCalls).toHaveLength(0);
+
+    const badRawEdit = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/edit`,
+      {
+        edits: [
+          {
+            relPath: 'tests/collectors.json',
+            content: JSON.stringify({
+              schema_version: 1,
+              collectors: [{ name: 'x', provenance: 'oracle-recomputed' }],
+            }),
+          },
+        ],
+      },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(badRawEdit.status).toBe(400);
+    expect(putCalls).toHaveLength(0);
+
+    // 3) Non-owner gets 403 with 0 writes
+    currentCaller = 'bob@example.com';
+    const bobRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/compile-metrics`,
+      { study_id: 'study-mc-1' },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(bobRes.status).toBe(403);
+    expect(putCalls).toHaveLength(0);
+    currentCaller = 'alice@example.com';
+
+    // 3b) Study mode refuses manual subject_allowed_executables (400, 0 writes)
+    const studyManualCliRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/compile-metrics`,
+      { study_id: 'study-mc-1', subject_allowed_executables: ['sdk-cli'] },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(studyManualCliRes.status).toBe(400);
+    expect(String((studyManualCliRes.body as { error: string }).error)).toContain('subject_allowed_executables');
+    expect(putCalls).toHaveLength(0);
+
+    // 3c) Study mode refuses ambiguous duplicate latest revision_num (409, 0 writes)
+    const dupRevRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/compile-metrics`,
+      { study_id: 'study-mc-dup' },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(dupRevRes.status).toBe(409);
+    expect(String((dupRevRes.body as { error: string }).error)).toContain('Ambiguous latest study revision');
+    expect(putCalls).toHaveLength(0);
+    const dupSql = sqlQueries.find((q) => q.params.study_id === 'study-mc-dup')?.stmt ?? '';
+    expect(dupSql).toContain('ORDER BY revision_num DESC, created_at DESC');
+    expect(dupSql).toContain('LIMIT 2');
+
+    // 4) study_id OBO compile -> writes BOTH tests/metrics.json (v2 dict, no command/parse) AND tests/collectors.json
+    const okRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/compile-metrics`,
+      { study_id: 'study-mc-1' },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(okRes.status).toBe(200);
+    const okBody = okRes.body as {
+      changed: boolean;
+      proofInvalidated: boolean;
+      previousChecksum: string;
+      newChecksum: string;
+      metricsDoc: { schema_version: number; metrics: Record<string, Record<string, unknown>> };
+      collectorsDoc: {
+        schema_version: number;
+        allowed_cli_executables?: string[];
+        collectors: Array<Record<string, unknown>>;
+      };
+      provenanceByMetric: Record<string, string>;
+    };
+    expect(okBody.changed).toBe(true);
+    expect(okBody.proofInvalidated).toBe(true);
+    expect(okBody.previousChecksum).toBe(staged.taskChecksum);
+    expect(okBody.newChecksum).not.toBe(staged.taskChecksum);
+    expect(okBody.metricsDoc.schema_version).toBe(2);
+    expect('command' in okBody.metricsDoc.metrics.ruff_gate_ratio).toBe(false);
+    expect('parse' in okBody.metricsDoc.metrics.ruff_gate_ratio).toBe(false);
+    expect(okBody.collectorsDoc.allowed_cli_executables).toEqual(['sdk-cli']);
+    expect(okBody.collectorsDoc.collectors).toHaveLength(1);
+    expect(okBody.provenanceByMetric).toEqual({ ruff_gate_ratio: 'parent-process' });
+
+    const writtenMetrics = putCalls.find((c) => c.path.endsWith('/tests/metrics.json'));
+    const writtenCollectors = putCalls.find((c) => c.path.endsWith('/tests/collectors.json'));
+    expect(writtenMetrics).toBeTruthy();
+    expect(writtenCollectors).toBeTruthy();
+    expect((JSON.parse(writtenMetrics!.text) as { schema_version: number }).schema_version).toBe(2);
+    expect((JSON.parse(writtenCollectors!.text) as { collectors: unknown[] }).collectors).toHaveLength(1);
+
+    // 5) Recompiling with test-only metrics in study_id mode requires test_ids_by_metric and overwrites stale tests/collectors.json
+    putCalls.length = 0;
+    const missingTestIdsRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/compile-metrics`,
+      { study_id: 'study-mc-tests' },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(missingTestIdsRes.status).toBe(400);
+    expect(putCalls).toHaveLength(0);
+
+    const testOnlyRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/compile-metrics`,
+      {
+        study_id: 'study-mc-tests',
+        test_ids_by_metric: { unit_pass_ratio: ['tests/hidden/test_ok.py::test_a'] },
+      },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(testOnlyRes.status).toBe(200);
+    const clearedCollectors = putCalls.find((c) => c.path.endsWith('/tests/collectors.json'));
+    expect(clearedCollectors).toBeTruthy();
+    expect(JSON.parse(clearedCollectors!.text)).toEqual({ schema_version: 1, collectors: [] });
+
+    // 6) Recompiling identical test-only metrics returns changed=false, proofInvalidated=false with 0 writes
+    putCalls.length = 0;
+    const noopRes = await invoke(
+      'POST',
+      `/api/cc/benchmarks/staged-task/${staged.stagingId}/compile-metrics`,
+      {
+        study_id: 'study-mc-tests',
+        test_ids_by_metric: { unit_pass_ratio: ['tests/hidden/test_ok.py::test_a'] },
+      },
+      { 'content-type': 'application/json', 'x-cap-request': '1' }
+    );
+    expect(noopRes.status).toBe(200);
+    const noopBody = noopRes.body as { changed: boolean; proofInvalidated: boolean };
+    expect(noopBody.changed).toBe(false);
+    expect(noopBody.proofInvalidated).toBe(false);
+    expect(putCalls).toHaveLength(0);
+  });
 });

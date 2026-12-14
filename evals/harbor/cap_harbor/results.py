@@ -486,6 +486,28 @@ def round_id_from_dir(job_dir_name: str) -> int | None:
     return val if val >= 1 else None
 
 
+VALID_METRIC_PROVENANCES: frozenset[str] = frozenset({"in-container", "parent-process", "oracle-recomputed"})
+
+
+def metric_provenance(trial_dir: Path) -> dict[str, str] | None:
+    """Per-metric provenance from <trial>/verifier/metric-provenance.json (run_metric_collectors.py / run_tests.py).
+    Refuses symlinks and returns None (SQL NULL) when the file is missing, unreadable, malformed, or empty."""
+    path = trial_dir / "verifier" / "metric-provenance.json"
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    cleaned: dict[str, str] = {}
+    for k, v in doc.items():
+        if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip() in VALID_METRIC_PROVENANCES:
+            cleaned[k.strip()] = v.strip()
+    return cleaned or None
+
+
 def check_outcomes(trial_dir: Path) -> dict[str, str] | None:
     """Per-check verifier outcomes from <trial>/verifier/test-results.json (run_tests.py:139-140).
     Returns None (SQL NULL, never 0) when the file is missing, unreadable, malformed, or has no outcomes."""
@@ -609,6 +631,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "labels": trial_labels,
             "check_outcomes": check_outcomes(trial_dir),
             "round_id": round_id_from_dir(trial_dir.parent.name),
+            "metric_provenance": metric_provenance(trial_dir),
             **trajectory_signals(trial_dir),
         })
     return rows

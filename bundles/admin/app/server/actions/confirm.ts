@@ -16,6 +16,7 @@ import {
   ALLOWED_KNOWN_ANSWER_JOB_KEYS,
   ALLOWED_PRE_REGISTERED_CLAIMS,
   ALLOWED_REASONING_EFFORTS,
+  ALLOWED_STUDY_RUN_KINDS,
   MAX_EVAL_CANDIDATE_ARMS,
   MAX_MEASUREMENT_GROUP_SUITES,
   type AppActionName,
@@ -28,6 +29,8 @@ import {
   type LaunchEvalRunInput,
   type LaunchKnownAnswerInput,
   type ReasoningEffort,
+  type StudyLaunchBinding,
+  type StudyRunKind,
   type SuiteLaunchSpec,
 } from '../../shared/action-types';
 
@@ -44,6 +47,17 @@ const VALID_KNOWN_ANSWER_JOB_KEYS: ReadonlySet<string> = new Set(ALLOWED_KNOWN_A
 const VALID_EFFORTS: ReadonlySet<string> = new Set(ALLOWED_REASONING_EFFORTS);
 const VALID_SUITE_ROLES: ReadonlySet<string> = new Set(ALLOWED_EVAL_SUITE_ROLES);
 const VALID_CLAIMS: ReadonlySet<string> = new Set(ALLOWED_PRE_REGISTERED_CLAIMS);
+const VALID_STUDY_RUN_KINDS: ReadonlySet<string> = new Set(ALLOWED_STUDY_RUN_KINDS);
+const STUDY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const STUDY_BINDING_KEYS = new Set([
+  'study_id',
+  'study_revision',
+  'value_card_digest',
+  'study_lock_digest',
+  'study_suite_digest',
+  'study_run_kind',
+]);
 const ARM_KEYS = new Set([
   'name',
   'agent',
@@ -184,6 +198,31 @@ function parseArmSpecs(rawArms: unknown): EvalArmSpec[] | null {
   return out;
 }
 
+function parseStudyBinding(raw: unknown): StudyLaunchBinding | null {
+  if (!isPlainObject(raw)) return null;
+  for (const k of Object.keys(raw)) {
+    if (!STUDY_BINDING_KEYS.has(k)) return null;
+  }
+  if (typeof raw.study_id !== 'string' || !STUDY_ID_RE.test(raw.study_id)) return null;
+  if (typeof raw.study_revision !== 'number' || !Number.isInteger(raw.study_revision) || raw.study_revision < 1) {
+    return null;
+  }
+  if (typeof raw.value_card_digest !== 'string' || !SHA256_HEX_RE.test(raw.value_card_digest)) return null;
+  if (typeof raw.study_lock_digest !== 'string' || !SHA256_HEX_RE.test(raw.study_lock_digest)) return null;
+  if (typeof raw.study_run_kind !== 'string' || !VALID_STUDY_RUN_KINDS.has(raw.study_run_kind)) return null;
+  if (raw.study_suite_digest !== undefined) {
+    if (typeof raw.study_suite_digest !== 'string' || !SHA256_HEX_RE.test(raw.study_suite_digest)) return null;
+  }
+  return {
+    study_id: raw.study_id,
+    study_revision: raw.study_revision,
+    value_card_digest: raw.value_card_digest,
+    study_lock_digest: raw.study_lock_digest,
+    ...(typeof raw.study_suite_digest === 'string' ? { study_suite_digest: raw.study_suite_digest } : {}),
+    study_run_kind: raw.study_run_kind as StudyRunKind,
+  };
+}
+
 export interface SignActionConfirmInput {
   clicked_by: string;
   action_name: AppActionName;
@@ -197,6 +236,8 @@ export interface SignActionConfirmInput {
   effective_cap_cost_usd?: number;
   /** Per-child resolved profile metadata for E8 multi-suite group launches. */
   child_metadata?: SignedChildProfileMeta[];
+  /** Verified locked study provenance snapshot re-checked at confirm for TOCTOU drift. */
+  study_binding?: StudyLaunchBinding;
   validated_params?: LaunchEvalRunInput;
   validated_known_answer_params?: LaunchKnownAnswerInput;
 }
@@ -241,6 +282,11 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
   }
   if (typeof raw.expires_at !== 'string' || Number.isNaN(Date.parse(raw.expires_at))) return null;
 
+  const parsedStudyBinding = raw.study_binding !== undefined ? parseStudyBinding(raw.study_binding) : undefined;
+  if (raw.study_binding !== undefined && parsedStudyBinding === null) {
+    return null;
+  }
+
   if (raw.action_name === 'launch_known_answer') {
     if (raw.estimated_cost_usd !== 0 || raw.validated_params !== undefined) return null;
     if (typeof raw.job_key !== 'string' || !VALID_KNOWN_ANSWER_JOB_KEYS.has(raw.job_key)) return null;
@@ -252,6 +298,15 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     if (ka.check_id !== undefined && typeof ka.check_id !== 'string') return null;
     if (ka.suite_digest !== undefined && typeof ka.suite_digest !== 'string') return null;
     if (ka.dry_run !== undefined && typeof ka.dry_run !== 'boolean') return null;
+    if (ka.study_id !== undefined && typeof ka.study_id !== 'string') return null;
+    if (
+      ka.study_revision !== undefined &&
+      (typeof ka.study_revision !== 'number' || !Number.isInteger(ka.study_revision))
+    ) {
+      return null;
+    }
+    if (ka.value_card_digest !== undefined && typeof ka.value_card_digest !== 'string') return null;
+    if (ka.study_lock_digest !== undefined && typeof ka.study_lock_digest !== 'string') return null;
     if (ka.reason !== undefined && typeof ka.reason !== 'string') return null;
     return {
       v: 1,
@@ -264,12 +319,17 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
       params_sha256: raw.params_sha256,
       params_summary: raw.params_summary,
       estimated_cost_usd: raw.estimated_cost_usd,
+      ...(parsedStudyBinding ? { study_binding: parsedStudyBinding } : {}),
       validated_known_answer_params: {
         job_key: ka.job_key as KnownAnswerJobKey,
         suite: ka.suite,
         ...(typeof ka.check_id === 'string' ? { check_id: ka.check_id } : {}),
         ...(typeof ka.suite_digest === 'string' ? { suite_digest: ka.suite_digest } : {}),
         ...(typeof ka.dry_run === 'boolean' ? { dry_run: ka.dry_run } : {}),
+        ...(typeof ka.study_id === 'string' ? { study_id: ka.study_id } : {}),
+        ...(typeof ka.study_revision === 'number' ? { study_revision: ka.study_revision } : {}),
+        ...(typeof ka.value_card_digest === 'string' ? { value_card_digest: ka.value_card_digest } : {}),
+        ...(typeof ka.study_lock_digest === 'string' ? { study_lock_digest: ka.study_lock_digest } : {}),
         ...(typeof ka.reason === 'string' ? { reason: ka.reason } : {}),
       },
       expires_at: raw.expires_at,
@@ -293,6 +353,39 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     return null;
   }
   if (vp.calibration_mode !== undefined && typeof vp.calibration_mode !== 'boolean') {
+    return null;
+  }
+  if (vp.study_id !== undefined && (typeof vp.study_id !== 'string' || !STUDY_ID_RE.test(vp.study_id))) {
+    return null;
+  }
+  if (
+    vp.study_revision !== undefined &&
+    (typeof vp.study_revision !== 'number' || !Number.isInteger(vp.study_revision) || vp.study_revision < 1)
+  ) {
+    return null;
+  }
+  if (
+    vp.value_card_digest !== undefined &&
+    (typeof vp.value_card_digest !== 'string' || !SHA256_HEX_RE.test(vp.value_card_digest))
+  ) {
+    return null;
+  }
+  if (
+    vp.study_lock_digest !== undefined &&
+    (typeof vp.study_lock_digest !== 'string' || !SHA256_HEX_RE.test(vp.study_lock_digest))
+  ) {
+    return null;
+  }
+  if (
+    vp.study_suite_digest !== undefined &&
+    (typeof vp.study_suite_digest !== 'string' || !SHA256_HEX_RE.test(vp.study_suite_digest))
+  ) {
+    return null;
+  }
+  if (
+    vp.study_run_kind !== undefined &&
+    (typeof vp.study_run_kind !== 'string' || !VALID_STUDY_RUN_KINDS.has(vp.study_run_kind))
+  ) {
     return null;
   }
   if (
@@ -337,6 +430,7 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     estimated_cost_usd: raw.estimated_cost_usd,
     ...(typeof raw.effective_cap_cost_usd === 'number' ? { effective_cap_cost_usd: raw.effective_cap_cost_usd } : {}),
     ...(parsedChildMeta ? { child_metadata: parsedChildMeta } : {}),
+    ...(parsedStudyBinding ? { study_binding: parsedStudyBinding } : {}),
     validated_params: {
       job_key: vp.job_key as EvalJobKey,
       suite: vp.suite,
@@ -354,6 +448,12 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
       ...(typeof vp.subagents_dir === 'string' ? { subagents_dir: vp.subagents_dir } : {}),
       ...(typeof vp.reasoning_effort === 'string' ? { reasoning_effort: vp.reasoning_effort as ReasoningEffort } : {}),
       ...(typeof vp.calibration_mode === 'boolean' ? { calibration_mode: vp.calibration_mode } : {}),
+      ...(typeof vp.study_id === 'string' ? { study_id: vp.study_id } : {}),
+      ...(typeof vp.study_revision === 'number' ? { study_revision: vp.study_revision } : {}),
+      ...(typeof vp.value_card_digest === 'string' ? { value_card_digest: vp.value_card_digest } : {}),
+      ...(typeof vp.study_lock_digest === 'string' ? { study_lock_digest: vp.study_lock_digest } : {}),
+      ...(typeof vp.study_suite_digest === 'string' ? { study_suite_digest: vp.study_suite_digest } : {}),
+      ...(typeof vp.study_run_kind === 'string' ? { study_run_kind: vp.study_run_kind as StudyRunKind } : {}),
       ...(typeof vp.reason === 'string' ? { reason: vp.reason } : {}),
       ...(typeof vp.target_part === 'string' ? { target_part: vp.target_part } : {}),
     },
@@ -397,6 +497,7 @@ export class ActionConfirmStore {
       estimated_cost_usd: input.estimated_cost_usd,
       ...(input.effective_cap_cost_usd !== undefined ? { effective_cap_cost_usd: input.effective_cap_cost_usd } : {}),
       ...(input.child_metadata !== undefined ? { child_metadata: input.child_metadata } : {}),
+      ...(input.study_binding !== undefined ? { study_binding: input.study_binding } : {}),
       ...(input.validated_params !== undefined ? { validated_params: input.validated_params } : {}),
       ...(input.validated_known_answer_params !== undefined
         ? { validated_known_answer_params: input.validated_known_answer_params }

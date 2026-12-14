@@ -134,7 +134,7 @@ function makeValidMetrics(): StudyMetricTemplateSpec[] {
 
 function makeValidMatrix(): StudyClaimsMatrix {
   return {
-    suite_name: 'sql-migration-v1',
+    suite_name: 'envs/prod/suites/sql-migration.yaml',
     rows: [
       {
         claim_id: 'C1',
@@ -156,10 +156,13 @@ function makeValidArmsPlan(): StudyArmsPlan {
     job_key: 'cap_harbor_regression',
     attempts: 5,
     n_concurrent: 2,
-    current_model: 'databricks-claude-sonnet-4-6',
+    current_model: 'anthropic/demo_cat.cap_gateway.claude-sonnet-4-6',
     arms: [
-      { name: 'current', model: 'databricks-claude-sonnet-4-6' },
-      { name: 'candidate_skill', model: 'databricks-claude-sonnet-4-6', skills: 'skills/sql-migration/v1' },
+      {
+        name: 'candidate_skill',
+        model: 'anthropic/demo_cat.cap_gateway.claude-sonnet-4-6',
+        skills: 'skills/sql-migration/v1',
+      },
     ],
     estimated_cost_usd: 18.5,
     mde_note: 'MDE ~0.18 at 10 tasks x 5 attempts.',
@@ -218,15 +221,24 @@ describe('StudyStudio loading / empty / error states', () => {
       studies: [makeStudy({ current_step: 10 })],
       canEdit: true,
     });
+    const readout = vi.spyOn(studies, 'getStudyReadout').mockResolvedValue({
+      state: 'unavailable',
+      studyId: 'sql-migration-study',
+      reason: 'Study Studio is not connected to evaluation results.',
+    });
     const mounted = mountReact(<StudyStudio />, dom.container);
     try {
       await act(async () => {
         await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
       });
+      expect(readout).toHaveBeenCalledWith('sql-migration-study', expect.any(AbortSignal));
       expect(dom.container.textContent).toContain('Study Studio is not connected to evaluation results.');
       expect(dom.container.textContent).not.toContain('No completed Step 9 evaluation run yet');
     } finally {
       mounted.unmount();
+      readout.mockRestore();
       list.mockRestore();
       dom.cleanup();
     }
@@ -554,7 +566,10 @@ describe('StudyStepRail & Step 7 Seal Study Lock — digest badges & two-stage l
       status: 'card_locked',
       current_step: 7,
       value_card_digest: '1'.repeat(64),
-      arms_plan: makeValidArmsPlan(),
+      arms_plan: {
+        ...makeValidArmsPlan(),
+        arms: [{ name: 'current' }, ...makeValidArmsPlan().arms],
+      },
     });
     const html = renderToStaticMarkup(
       <StudyStudio
@@ -573,7 +588,7 @@ describe('StudyStepRail & Step 7 Seal Study Lock — digest badges & two-stage l
     expect(html).toContain('Set the governed subagents directory in Step 6');
   });
 
-  it('shows the launch boundary for a saved Step 9 study', () => {
+  it('renders Step 9 Study-Bound Measurement Launch panel for a saved Step 9 study (blocked until sealed & calibrated)', () => {
     const study = makeStudy({ current_step: 9, status: 'calibrated' });
     const html = renderToStaticMarkup(
       <StudyStudio
@@ -581,8 +596,9 @@ describe('StudyStepRail & Step 7 Seal Study Lock — digest badges & two-stage l
       />
     );
     expect(html).toContain('studio-step-btn-9');
-    expect(html).toContain('Study launch is not connected in this release');
-    expect(html).toContain('That measurement is separate and will not be linked to this study');
+    expect(html).toContain('data-testid="step9-launch-panel"');
+    expect(html).toContain('Step 9 — Study-Bound Measurement Launch');
+    expect(html).toContain('data-testid="step9-launch-blocked"');
   });
 
   it('shows distinct value_card_digest vs study_lock_digest badges and gates Step 7 seal button', () => {
@@ -632,7 +648,10 @@ describe('StudyStepRail & Step 7 Seal Study Lock — digest badges & two-stage l
       card_locked_at: '2026-12-12T10:05:00.000Z',
       metrics: makeValidMetrics(),
       claims_matrix: makeValidMatrix(),
-      arms_plan: makeValidArmsPlan(),
+      arms_plan: {
+        ...makeValidArmsPlan(),
+        arms: [{ name: 'current' }, ...makeValidArmsPlan().arms],
+      },
     });
     const step7ReadyHtml = renderToStaticMarkup(
       <StudyStudio
@@ -1095,8 +1114,10 @@ describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => 
       expect(propsOf(saveBtn!)?.disabled).toBe(false);
       await clickBtn(saveBtn);
 
-      expect(calls).toHaveLength(1);
+      expect(calls).toHaveLength(2);
       expect(calls[0].url).toBe(`/api/cc/studies/${freshStudy.study_id}/revisions`);
+      expect(calls[1].url).toBe(`/api/cc/studies/${freshStudy.study_id}`);
+      expect(calls[0].body).toMatchObject({ expected_revision: freshStudy.revision_num });
       const submitted = calls[0].body as { purpose_brief: NonNullable<StudySpecRevision['purpose_brief']> };
       expect(submitted.purpose_brief.citations).toEqual([{ source: 'benchmark_examples', ref: 'ex-001' }]);
       expect(submitted.purpose_brief.pillars).toEqual([
@@ -1229,11 +1250,290 @@ describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => 
       await changeVal(byId(container, 'step6-allowed-cli-executables'), 'pytest, ruff');
       await clickBtn(byTestId(container, 'save-step6-btn'));
 
-      expect(calls).toHaveLength(1);
-      const submitted = calls[0].body as { environment: NonNullable<StudySpecRevision['environment']> };
+      expect(calls).toHaveLength(2);
+      expect(calls[0].url).toBe(`/api/cc/studies/${study.study_id}/revisions`);
+      expect(calls[1].url).toBe(`/api/cc/studies/${study.study_id}`);
+      const submitted = calls[0].body as {
+        expected_revision?: number;
+        environment: NonNullable<StudySpecRevision['environment']>;
+      };
+      expect(submitted.expected_revision).toBe(study.revision_num);
       expect(submitted.environment.allowed_cli_executables).toEqual(['pytest', 'ruff']);
       mounted.unmount();
     } finally {
+      dom.cleanup();
+    }
+  });
+
+  it('refuses bare suite names and bare model names in Step 5 and Step 7 before sealing', () => {
+    const cardLockedStudy = makeStudy({
+      status: 'card_locked',
+      value_card_digest: 'a'.repeat(64),
+    });
+
+    const bareSuite = studies.validateStep5ClaimsMatrixClient(
+      { ...makeValidMatrix(), suite_name: 'sql-migration-v1' },
+      cardLockedStudy.value_card
+    );
+    expect(bareSuite.ok).toBe(false);
+    expect(bareSuite.errors.join(' ')).toMatch(/suite path/i);
+
+    const nonShortestSuite = studies.validateStep5ClaimsMatrixClient(
+      { ...makeValidMatrix(), suite_name: 'suites/../suites/demo.yaml' },
+      cardLockedStudy.value_card
+    );
+    expect(nonShortestSuite.ok).toBe(false);
+    expect(nonShortestSuite.errors.join(' ')).toMatch(/shortest/i);
+
+    const bareModelStep7 = studies.validateStep7ArmsPlanClient(
+      cardLockedStudy,
+      { ...makeValidArmsPlan(), current_model: 'databricks-claude-sonnet-4-6' },
+      makeValidMetrics(),
+      makeValidMatrix(),
+      cardLockedStudy.environment,
+      'demo_cat'
+    );
+    expect(bareModelStep7.ok).toBe(false);
+    expect(bareModelStep7.errors.join(' ')).toMatch(/cap_gateway/i);
+
+    const validStep7 = studies.validateStep7ArmsPlanClient(
+      cardLockedStudy,
+      makeValidArmsPlan(),
+      makeValidMetrics(),
+      makeValidMatrix(),
+      cardLockedStudy.environment,
+      'demo_cat'
+    );
+    expect(validStep7.ok).toBe(true);
+  });
+
+  it('prevents an in-flight getStudy(A) calibration response from replacing Study B after an A -> B switch', async () => {
+    const dom = installTestDom();
+    const cardDigestA = 'a'.repeat(64);
+    const lockDigestA = 'b'.repeat(64);
+    const cardDigestB = 'c'.repeat(64);
+    const lockDigestB = 'd'.repeat(64);
+    const suiteDigest = 'e'.repeat(64);
+
+    const studyA = makeStudy({
+      study_id: 'study-a',
+      revision_num: 3,
+      status: 'calibrated',
+      current_step: 9,
+      value_card_digest: cardDigestA,
+      study_lock_digest: lockDigestA,
+      claims_matrix: makeValidMatrix(),
+      arms_plan: {
+        ...makeValidArmsPlan(),
+        arms: [{ name: 'current' }, ...makeValidArmsPlan().arms],
+      },
+    });
+    const studyB = makeStudy({
+      study_id: 'study-b',
+      revision_num: 2,
+      status: 'study_locked',
+      current_step: 9,
+      value_card_digest: cardDigestB,
+      study_lock_digest: lockDigestB,
+      claims_matrix: makeValidMatrix(),
+      arms_plan: {
+        ...makeValidArmsPlan(),
+        arms: [{ name: 'current' }, ...makeValidArmsPlan().arms],
+      },
+    });
+
+    let resolveStudyA: ((detail: studies.StudyDetailResponse) => void) | null = null;
+    const listSpy = vi.spyOn(studies, 'listStudies').mockResolvedValue({
+      studies: [studyA, studyB],
+      canEdit: true,
+    });
+    const getSpy = vi.spyOn(studies, 'getStudy').mockImplementation((id: string) => {
+      if (id === 'study-a') {
+        return new Promise<studies.StudyDetailResponse>((resolve) => {
+          resolveStudyA = resolve;
+        });
+      }
+      return Promise.resolve({
+        study: studyB,
+        calibrations: [],
+        canEdit: true,
+      });
+    });
+
+    const container = dom.document.createElement('div');
+    const mounted = mountReact(<StudyStudio />, container);
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(resolveStudyA).not.toBeNull();
+
+      // Switch active study A -> B while getStudy('study-a') is still pending
+      const select = findAll(container, (n) => n.getAttribute?.('aria-label') === 'Select study')[0];
+      expect(select).toBeTruthy();
+      await changeVal(select, 'study-b');
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Study B has zero calibrations -> Step 9 blocked
+      expect(byTestId(container, 'step9-launch-blocked')).toBeTruthy();
+
+      // Delayed getStudy('study-a') now resolves with a passing receipt; must NOT replace Study B's receipts
+      await act(async () => {
+        resolveStudyA!({
+          study: studyA,
+          calibrations: [
+            {
+              calibration_id: 'cal-a',
+              study_id: 'study-a',
+              value_card_digest: cardDigestA,
+              study_lock_digest: lockDigestA,
+              suite_digest: suiteDigest,
+              known_answer_job_run_id: 9001,
+              known_answer_reference_pass: 1,
+              known_answer_nop_pass: 0,
+              known_answer_fp_upper_bound: 0.05,
+              gate_cal_run_id: 'job-9002',
+              aa_verdict: 'no_detectable_change',
+              known_bad_verdict: 'worse',
+              known_good_verdict: null,
+              overall_trust_status: 'pass',
+              recorded_by: 'admin@example.com',
+              recorded_at: '2026-12-12T01:00:00Z',
+            },
+          ],
+          canEdit: true,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(byTestId(container, 'step9-launch-blocked')).toBeTruthy();
+      const prepareBtn = byTestId(container, 'prepare-step9-launch-btn');
+      expect(prepareBtn).toBeTruthy();
+      expect(propsOf(prepareBtn!)?.disabled).toBe(true);
+    } finally {
+      mounted.unmount();
+      listSpy.mockRestore();
+      getSpy.mockRestore();
+      dom.cleanup();
+    }
+  });
+
+  it('mounts StudyGuide inside StudyStudio: Resume switches study/step and Reuse setup sends reuse_from without subject', async () => {
+    const dom = installTestDom();
+    const container = dom.document.createElement('div');
+    const studyA = makeStudy({
+      study_id: 'sdk-v2-study',
+      revision_num: 6,
+      status: 'study_locked',
+      current_step: 8,
+      value_card_digest: 'a'.repeat(64),
+      study_lock_digest: 'b'.repeat(64),
+    });
+    const studyB = makeStudy({
+      study_id: 'other-draft',
+      revision_num: 2,
+      status: 'draft',
+      current_step: 3,
+      value_card_digest: null,
+      study_lock_digest: null,
+    });
+    const reusedDraft = makeStudy({
+      study_id: 'sdk-v3-study',
+      revision_num: 1,
+      status: 'draft',
+      current_step: 1,
+      value_card_digest: null,
+      study_lock_digest: null,
+    });
+
+    const createSpy = vi.spyOn(studies, 'createStudy').mockResolvedValue({ study: reusedDraft });
+
+    const mounted = mountReact(
+      <StudyStudio
+        initialState={{
+          kind: 'ready',
+          studies: [studyA, studyB],
+          canEdit: true,
+          activeStudyId: 'sdk-v2-study',
+          activeStep: 2,
+        }}
+      />,
+      container
+    );
+
+    const walk = (root: object, pred: (n: Record<string, unknown>) => boolean): Record<string, unknown>[] => {
+      const out: Record<string, unknown>[] = [];
+      const visit = (raw: object) => {
+        const n = raw as Record<string, unknown> & { childNodes?: readonly object[] };
+        if (pred(n)) out.push(n);
+        for (const child of n.childNodes ?? []) visit(child);
+      };
+      visit(root);
+      return out;
+    };
+    const byTestId = (root: object, id: string) =>
+      walk(
+        root,
+        (n) =>
+          typeof n.getAttribute === 'function' && (n.getAttribute as (k: string) => string | null)('data-testid') === id
+      )[0];
+    const propsOf = (node: Record<string, unknown>) => {
+      const k = Object.keys(node).find((x) => x.startsWith('__reactProps$'));
+      return k
+        ? (node[k] as { onClick?: (e: unknown) => void; onChange?: (e: unknown) => void } | undefined)
+        : undefined;
+    };
+
+    try {
+      expect(byTestId(container, 'study-guide')).toBeTruthy();
+
+      // Resume switches to studyB at its saved current_step (3)
+      const resumeBtn = byTestId(container, 'guide-resume-study-other-draft');
+      expect(resumeBtn).toBeTruthy();
+      await act(async () => {
+        propsOf(resumeBtn)?.onClick?.({});
+        await Promise.resolve();
+      });
+      expect(byTestId(container, 'study-guide-active-badge')?.textContent).toContain('other-draft');
+      expect(byTestId(container, 'value-card-editor')).toBeTruthy();
+
+      // Reuse setup on sdk-v2-study sends { study_id, reuse_from } with NO subject
+      const reuseOpenBtn = byTestId(container, 'guide-reuse-open-sdk-v2-study');
+      expect(reuseOpenBtn).toBeTruthy();
+      await act(async () => {
+        propsOf(reuseOpenBtn)?.onClick?.({});
+        await Promise.resolve();
+      });
+      const reuseInput = byTestId(container, 'guide-reuse-new-id');
+      expect(reuseInput).toBeTruthy();
+      await act(async () => {
+        propsOf(reuseInput)?.onChange?.({ target: { value: 'sdk-v3-study' } });
+        await Promise.resolve();
+      });
+      const reuseSubmitBtn = byTestId(container, 'guide-reuse-submit-btn');
+      expect(reuseSubmitBtn).toBeTruthy();
+      await act(async () => {
+        propsOf(reuseSubmitBtn)?.onClick?.({});
+        await Promise.resolve();
+      });
+
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      const sent = createSpy.mock.calls[0]?.[0] as Record<string, unknown>;
+      expect(sent).toEqual({
+        study_id: 'sdk-v3-study',
+        reuse_from: { study_id: 'sdk-v2-study', revision_num: 6 },
+      });
+      expect('subject' in sent).toBe(false);
+      expect(byTestId(container, 'study-reuse-review-notice')).toBeTruthy();
+      expect(byTestId(container, 'study-step-1')).toBeTruthy();
+    } finally {
+      mounted.unmount();
+      createSpy.mockRestore();
       dom.cleanup();
     }
   });

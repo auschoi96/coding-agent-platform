@@ -333,6 +333,18 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
     const codingFast = res.body.models.rows.find((r) => r.shortName === 'coding_fast');
     expect(codingFast?.hasDrift).toBe(false);
     expect(codingFast?.pricingDestinationModel).toBe('system.ai.databricks-claude-haiku-5-5');
+
+    // Until the upgrade lands, price the installed assistant using its live Sonnet destination.
+    const assistant = res.body.models.rows.find((r) => r.shortName === 'cap_assistant');
+    expect(assistant).toMatchObject({
+      isAdminOnly: true,
+      hasDrift: true,
+      pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+      repo: {
+        destinations: ['system.ai.databricks-gpt-6-3-astra'],
+        fallbacks: ['system.ai.databricks-claude-sonnet-5-5', 'system.ai.databricks-claude-sonnet-5'],
+      },
+    });
   });
 
   it('proves Zero-Token Add model service form operations equal Assistant tool propose_draft_add_model_service byte-for-byte', async () => {

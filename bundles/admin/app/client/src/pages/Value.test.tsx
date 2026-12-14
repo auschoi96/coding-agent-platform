@@ -1204,6 +1204,13 @@ describe('ValuePage', () => {
         </MemoryRouter>
       );
 
+      if (verdict === 'incomplete') {
+        expect(html).toContain('Latest attempt incomplete');
+        expect(html).toContain('job-latest');
+        expect(html).toContain('Last completed result for this suite (job-prev');
+      } else {
+        expect(html).not.toContain('value-incomplete-attempt');
+      }
       const panelEHtml = html.slice(html.indexOf('Your metrics'));
       expect(panelEHtml).toContain('72% (n=10)');
       expect(panelEHtml).toContain('+12.0 pp on 10 trials (report-only)');

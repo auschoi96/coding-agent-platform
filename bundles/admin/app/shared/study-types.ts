@@ -346,6 +346,66 @@ export interface StudySpecRevision {
   created_at: string;
 }
 
+type ProposalFields = {
+  2: 'purpose_brief';
+  3: 'value_card';
+  4: 'metrics';
+  5: 'claims_matrix';
+  6: 'environment';
+  7: 'arms_plan';
+};
+
+export type StudyStepProposal = {
+  [Step in keyof ProposalFields]: {
+    proposalKind: 'study_step_proposal';
+    studyId: string;
+    expectedRevision: number;
+    persisted: false;
+    step: Step;
+    field: ProposalFields[Step];
+    before: StudySpecRevision[ProposalFields[Step]];
+    payload: NonNullable<StudySpecRevision[ProposalFields[Step]]>;
+    guardrailsChecked: string[];
+  };
+}[keyof ProposalFields];
+
+export type StudyReadoutResponse =
+  | { state: 'unavailable'; studyId: string; reason: string }
+  | { state: 'confirmed_empty'; studyId: string }
+  | { state: 'partial'; studyId: string; runs: StudyReadoutRun[] }
+  | { state: 'query_failed'; studyId: string; reason: string };
+
+export interface StudyTaskObservation {
+  name: string;
+  checksum: string;
+  metrics: string[];
+}
+
+export interface StudyRunEvidence {
+  runtimeDigest?: string;
+  configDigest?: string;
+  wheelhouseDigest?: string;
+  requirementsDigest?: string;
+  unpinned?: boolean;
+  revision: number;
+  arm: string;
+  suiteDigest: string;
+  passRate: number | null;
+  baselineRate: number | null;
+  delta: number | null;
+  low: number | null;
+  high: number | null;
+  tasks: StudyTaskObservation[];
+}
+
+export interface StudyReadoutRun {
+  evidence?: StudyRunEvidence;
+  runId: string;
+  comparison: string;
+  verdict: string;
+  costUsd: number | null;
+}
+
 export interface StudyCalibrationReceipt {
   calibration_id: string;
   study_id: string;

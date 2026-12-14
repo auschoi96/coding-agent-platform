@@ -4,6 +4,7 @@
 // Client-side validators mirror server G1/G2/G3/G6 rules so step-gate buttons stay disabled
 // until every required guardrail passes, while server refusals (400/403/409/502) remain authoritative.
 
+import { MAX_SUITE_PATH_CHARS, type EvalJobKey } from '../../../shared/action-types';
 import { GATING_COLLECTOR_PROVENANCES, MAX_REQUESTED_METRICS } from '../../../shared/metric-spec-contract';
 import {
   STUDY_ID_RE,
@@ -25,6 +26,7 @@ import {
   type StudyEnvironmentSpec,
   type StudyMetricTemplateSpec,
   type StudyPurposeBrief,
+  type StudyReadoutResponse,
   type StudySpecRevision,
   type StudySubjectInput,
   type StudyValueCard,
@@ -102,15 +104,88 @@ export function getStudy(studyId: string): Promise<StudyDetailResponse> {
   return studyFetchJson<StudyDetailResponse>(`/api/cc/studies/${encodeURIComponent(studyId)}`);
 }
 
-export function createStudy(payload: {
+export function getStudyReadout(studyId: string, signal?: AbortSignal): Promise<StudyReadoutResponse> {
+  return studyFetchJson<StudyReadoutResponse>(
+    `/api/cc/studies/${encodeURIComponent(studyId)}/readout`,
+    signal ? { signal } : undefined
+  );
+}
+
+export interface StudyReuseFrom {
   study_id: string;
-  subject: StudySubjectInput;
-  assistant_session_id?: string | null;
-}): Promise<StudyMutationResponse> {
+  revision_num: number;
+}
+
+export type CreateStudyPayload =
+  | {
+      study_id: string;
+      subject: StudySubjectInput;
+      assistant_session_id?: string | null;
+      reuse_from?: never;
+    }
+  | {
+      study_id: string;
+      reuse_from: StudyReuseFrom;
+      subject?: never;
+      assistant_session_id?: never;
+    };
+
+export function createStudy(payload: CreateStudyPayload): Promise<StudyMutationResponse> {
+  const body =
+    'reuse_from' in payload && payload.reuse_from
+      ? {
+          study_id: payload.study_id,
+          reuse_from: {
+            study_id: payload.reuse_from.study_id,
+            revision_num: payload.reuse_from.revision_num,
+          },
+        }
+      : {
+          study_id: payload.study_id,
+          subject: payload.subject,
+          ...(payload.assistant_session_id !== undefined ? { assistant_session_id: payload.assistant_session_id } : {}),
+        };
   return studyFetchJson<StudyMutationResponse>('/api/cc/studies', {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify(body),
   });
+}
+
+/**
+ * Returns true ONLY for the bare `{ name: 'current' }` display placeholder row
+ * from DEFAULT_ARMS_PLAN (no model, no overlays, no command_* fields, no agent override).
+ * Any configured `'current'` arm returns false so user-entered fields are never silently dropped.
+ */
+export function isBareCurrentArmPlaceholder(arm: StudyArmsPlan['arms'][number]): boolean {
+  if ((arm.name ?? '').trim() !== 'current') return false;
+  const hasAnyConfig =
+    Boolean(arm.kind && arm.kind !== 'harness') ||
+    Boolean(arm.agent?.trim()) ||
+    Boolean(arm.model?.trim()) ||
+    Boolean(arm.skills?.trim()) ||
+    Boolean(arm.mcp_servers?.trim()) ||
+    Boolean(arm.variant?.trim()) ||
+    Boolean(arm.subagents_dir?.trim()) ||
+    Boolean(arm.instructions_file?.trim()) ||
+    Boolean(arm.claude_dropins_dir?.trim()) ||
+    Boolean(arm.command_argv_json?.trim()) ||
+    Boolean(arm.command_setup_requirements?.trim()) ||
+    Boolean(arm.command_pip_find_links?.trim()) ||
+    Boolean(arm.command_config_dir?.trim()) ||
+    Boolean(arm.command_env_allowlist && arm.command_env_allowlist.length > 0);
+  return !hasAnyConfig;
+}
+
+/**
+ * Strips ONLY bare `{ name: 'current' }` display placeholders before sending `arms_plan`
+ * to server/studies.ts (which reserves 'current' for the baseline). Keeps explicit `current_model`
+ * and keeps any configured 'current' arm intact so fields are never silently lost.
+ */
+export function sanitizeArmsPlanForServer(plan: StudyArmsPlan): StudyArmsPlan {
+  return {
+    ...plan,
+    arms: plan.arms.filter((arm) => !isBareCurrentArmPlaceholder(arm)),
+  };
 }
 
 export function saveStudyRevision(
@@ -124,11 +199,14 @@ export function saveStudyRevision(
     claims_matrix: StudyClaimsMatrix | null;
     environment: StudyEnvironmentSpec | null;
     arms_plan: StudyArmsPlan | null;
-  }>
+  }>,
+  expectedRevision: number
 ): Promise<StudyMutationResponse> {
+  const sanitizedPayload =
+    payload.arms_plan != null ? { ...payload, arms_plan: sanitizeArmsPlanForServer(payload.arms_plan) } : payload;
   return studyFetchJson<StudyMutationResponse>(`/api/cc/studies/${encodeURIComponent(studyId)}/revisions`, {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...sanitizedPayload, expected_revision: expectedRevision }),
   });
 }
 
@@ -150,7 +228,7 @@ export function sealStudyLock(
 ): Promise<StudyMutationResponse> {
   return studyFetchJson<StudyMutationResponse>(`/api/cc/studies/${encodeURIComponent(studyId)}/lock-study`, {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, arms_plan: sanitizeArmsPlanForServer(payload.arms_plan) }),
   });
 }
 
@@ -177,6 +255,113 @@ export function stageByoStudyConfig(
 const GATING_PROVENANCE_SET = new Set<string>(GATING_COLLECTOR_PROVENANCES);
 const JUDGE_NAME_RE = /(?:^|_)(?:llm_)?judge(?:$|_)/i;
 const SAFE_TEMPLATE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const SUITE_CHARS_RE = /^[A-Za-z0-9._/-]+$/;
+const SUITE_ROOTS = ['evals/harbor/suites/', 'evals/kit-tests/suites/'] as const;
+const OWN_SUITE_RE = /^evals\/harbor\/envs\/[a-z][a-z0-9-]{0,39}\/suites\/[a-z0-9][a-z0-9_-]*\.yaml$/;
+const MODEL_FQN_RE = /^(anthropic|openai)\/([A-Za-z0-9_]+)\.cap_gateway\.([a-z0-9][a-z0-9_-]{0,62})$/;
+const PLAIN_CATALOG_RE = /^[A-Za-z0-9_]+$/;
+const INVISIBLE_UNICODE_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/;
+
+function hasAsciiControlChars(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function normalizePosixPath(input: string): string {
+  const parts = input.split('/');
+  const stack: string[] = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+        stack.pop();
+      } else {
+        stack.push('..');
+      }
+    } else {
+      stack.push(part);
+    }
+  }
+  return stack.join('/');
+}
+
+function relativePosixFromEvalsHarbor(resolved: string): string {
+  const from = ['evals', 'harbor'];
+  const to = resolved ? resolved.split('/') : [];
+  let i = 0;
+  while (i < from.length && i < to.length && from[i] === to[i]) i += 1;
+  const ups = from.slice(i).map(() => '..');
+  return [...ups, ...to.slice(i)].join('/');
+}
+
+/**
+ * Mirrors server/actions/broker.ts validateSuitePath: accepts only canonical shortest relative
+ * suite paths under suites/*.yaml, ../kit-tests/suites/*.yaml, or envs/<env>/suites/<name>.yaml.
+ */
+export function validateCanonicalSuitePathClient(raw: unknown): string | null {
+  if (typeof raw !== 'string') {
+    return 'Target suite path is required (e.g. suites/calibrated.yaml or envs/<env>/suites/<name>.yaml).';
+  }
+  if (raw !== raw.trim() || raw.length === 0) {
+    return 'Target suite path must be a non-empty relative path without leading/trailing whitespace (e.g. envs/<env>/suites/<name>.yaml).';
+  }
+  if (raw.length > MAX_SUITE_PATH_CHARS) {
+    return `Target suite path must be at most ${MAX_SUITE_PATH_CHARS} characters.`;
+  }
+  if (hasAsciiControlChars(raw) || INVISIBLE_UNICODE_RE.test(raw)) {
+    return 'Target suite path contains forbidden control or invisible Unicode characters.';
+  }
+  if (raw.includes(':') || raw.startsWith('/') || raw.includes('\\') || !SUITE_CHARS_RE.test(raw)) {
+    return 'Target suite path must be a relative path from evals/harbor using [A-Za-z0-9._/-] (e.g. envs/<env>/suites/<name>.yaml).';
+  }
+  const resolved = normalizePosixPath(`evals/harbor/${raw}`);
+  const plain = relativePosixFromEvalsHarbor(resolved);
+  if (raw !== plain) {
+    return `Target suite path must be a shortest relative path from evals/harbor (write ${JSON.stringify(plain)}).`;
+  }
+  const release =
+    SUITE_ROOTS.some((root) => resolved.startsWith(root)) &&
+    resolved.endsWith('.yaml') &&
+    !resolved.endsWith('.profile.yaml');
+  if (!release && !OWN_SUITE_RE.test(resolved)) {
+    return `Target suite path ${JSON.stringify(raw)} is neither a release suite (suites/*.yaml) nor an own-work suite (envs/<env>/suites/<name>.yaml).`;
+  }
+  return null;
+}
+
+/**
+ * Mirrors server/actions/broker.ts validateModelFqn + job_key provider check:
+ * expects <anthropic|openai>/<catalog>.cap_gateway.<service>.
+ */
+export function validateGatewayModelFqnClient(
+  raw: unknown,
+  opts?: { jobKey?: EvalJobKey; catalog?: string; fieldLabel?: string }
+): string | null {
+  const label = opts?.fieldLabel ?? 'model';
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return `${label} must be a non-empty model string (<provider>/<catalog>.cap_gateway.<service>).`;
+  }
+  if (hasAsciiControlChars(raw) || INVISIBLE_UNICODE_RE.test(raw)) {
+    return `${label} contains forbidden control or invisible characters.`;
+  }
+  const m = MODEL_FQN_RE.exec(raw);
+  if (!m) {
+    return `Invalid ${label} ${JSON.stringify(raw)} (expected <anthropic|openai>/<catalog>.cap_gateway.<service>).`;
+  }
+  if (opts?.catalog && PLAIN_CATALOG_RE.test(opts.catalog) && m[2] !== opts.catalog) {
+    return `Invalid ${label} catalog ${JSON.stringify(m[2])} (expected ${opts.catalog}).`;
+  }
+  if (opts?.jobKey) {
+    const requiredPrefix = opts.jobKey === 'cap_harbor_codex' ? 'openai/' : 'anthropic/';
+    if (!raw.startsWith(requiredPrefix)) {
+      return `${opts.jobKey} ${label} must use the ${requiredPrefix} provider prefix (${requiredPrefix}<catalog>.cap_gateway.<service>).`;
+    }
+  }
+  return null;
+}
 
 export interface StepValidationResult {
   ok: boolean;
@@ -369,6 +554,10 @@ export function validateStep5ClaimsMatrixClient(
     return { ok: false, errors: ['Add at least one task row to the Claims-to-Tasks Matrix (G1).'] };
   }
   const errors: string[] = [];
+  const suiteErr = validateCanonicalSuitePathClient(matrix.suite_name);
+  if (suiteErr) {
+    errors.push(suiteErr);
+  }
   const seenSlugs = new Set<string>();
   const coveredClaims = new Set<string>();
 
@@ -435,7 +624,8 @@ export function validateStep7ArmsPlanClient(
   armsPlan: StudyArmsPlan | null,
   metrics: readonly StudyMetricTemplateSpec[] | null,
   matrix: StudyClaimsMatrix | null,
-  environmentOverride?: StudyEnvironmentSpec | null
+  environmentOverride?: StudyEnvironmentSpec | null,
+  catalog?: string
 ): StepValidationResult {
   const errors: string[] = [];
   const effectiveEnv = environmentOverride ?? study.environment ?? { mode: 'default_ubuntu' as const };
@@ -460,19 +650,42 @@ export function validateStep7ArmsPlanClient(
     if (!Number.isInteger(armsPlan.attempts) || armsPlan.attempts < 1 || armsPlan.attempts > 20) {
       errors.push('arms_plan.attempts must be an integer between 1 and 20.');
     }
-    if (!Array.isArray(armsPlan.arms) || armsPlan.arms.length === 0) {
-      errors.push('Define at least one evaluation arm in Step 7.');
+    if (armsPlan.current_model?.trim()) {
+      const modelErr = validateGatewayModelFqnClient(armsPlan.current_model, {
+        jobKey: armsPlan.job_key,
+        catalog,
+        fieldLabel: 'arms_plan.current_model',
+      });
+      if (modelErr) errors.push(modelErr);
+    }
+    const effectiveArms = Array.isArray(armsPlan.arms)
+      ? armsPlan.arms.filter((arm) => !isBareCurrentArmPlaceholder(arm))
+      : [];
+    if (effectiveArms.length === 0) {
+      errors.push('Define at least one candidate evaluation arm in Step 7.');
     } else {
       const baseAgent = armsPlan.job_key === 'cap_harbor_codex' ? 'codex' : 'claude-code';
       const seenArmNames = new Set<string>();
-      armsPlan.arms.forEach((arm, idx) => {
+      effectiveArms.forEach((arm, idx) => {
         const name = arm.name.trim();
         if (!name) {
           errors.push(`arms[${idx}].name is required.`);
+        } else if (name === 'current') {
+          errors.push(
+            `arms[${idx}]: 'current' is reserved for the baseline (set 'Current baseline model' above, or rename this candidate arm so its settings are preserved).`
+          );
         } else if (seenArmNames.has(name)) {
           errors.push(`Duplicate arm name '${name}'.`);
         } else {
           seenArmNames.add(name);
+        }
+        if (arm.model?.trim()) {
+          const armModelErr = validateGatewayModelFqnClient(arm.model, {
+            jobKey: armsPlan.job_key,
+            catalog,
+            fieldLabel: `arms[${idx}].model`,
+          });
+          if (armModelErr) errors.push(armModelErr);
         }
         const effectiveAgent = arm.agent === 'command' || arm.kind === 'command' ? 'command' : baseAgent;
         if (effectiveAgent === 'command') {
@@ -530,4 +743,300 @@ export function isStudyStatusSealed(status: StudySpecRevision['status']): boolea
     status === 'completed' ||
     status === 'archived'
   );
+}
+
+/**
+ * Mirrors server/actions/broker.ts SEALED_STUDY_STATUSES: archived studies stay sealed read-only
+ * but are strictly refused for Step 9 study-bound launches.
+ */
+export function isStudyStatusLaunchable(status: StudySpecRevision['status']): boolean {
+  return status === 'study_locked' || status === 'calibrated' || status === 'running' || status === 'completed';
+}
+
+// ---------------------------------------------------------------------------
+// Guided setup, reusable study drafts, and benchmark task handoff helpers
+// ---------------------------------------------------------------------------
+
+export function validateReuseStudyIdClient(newStudyId: string, sourceStudyId?: string): StepValidationResult {
+  const errors: string[] = [];
+  const trimmed = newStudyId.trim();
+  if (!STUDY_ID_RE.test(trimmed)) {
+    errors.push('New study ID must match ^[a-z0-9][a-z0-9_-]{0,63}$ (1–64 lowercase chars).');
+  }
+  if (sourceStudyId && trimmed === sourceStudyId.trim()) {
+    errors.push(`New study ID must differ from source study '${sourceStudyId}'.`);
+  }
+  if (trimmed) {
+    for (const hit of scanTextForSensitiveTerms(trimmed)) {
+      errors.push(`New study ID blocked by G6 secret scan (${hit.label}).`);
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+export interface StudyBenchmarkTasksLink {
+  href: string;
+  hasSavedMatrix: boolean;
+}
+
+/**
+ * Builds the benchmark task-intake link for Study Guide.
+ * - With a saved claims matrix: /evals?view=benchmarks&tab=create&study=<encoded_id>&revision=<revision_num>
+ * - Without a saved claims matrix: ordinary /evals?view=benchmarks&tab=create (no study/revision params)
+ * Never puts goals, versions, artifacts, or config into URL query parameters.
+ */
+export function buildStudyBenchmarkTasksHref(
+  study: Pick<StudySpecRevision, 'study_id' | 'revision_num' | 'claims_matrix'> | null
+): StudyBenchmarkTasksLink {
+  const hasSavedMatrix = Boolean(study?.claims_matrix && study.claims_matrix.rows.length > 0);
+  if (hasSavedMatrix && study) {
+    return {
+      href: `/evals?view=benchmarks&tab=create&study=${encodeURIComponent(study.study_id)}&revision=${encodeURIComponent(String(study.revision_num))}`,
+      hasSavedMatrix: true,
+    };
+  }
+  return {
+    href: '/evals?view=benchmarks&tab=create',
+    hasSavedMatrix: false,
+  };
+}
+
+export interface GuidedInterviewPromptInput {
+  study: Pick<StudySpecRevision, 'study_id' | 'revision_num' | 'status' | 'current_step' | 'subject'> | null;
+  intendedOutcome: string;
+  versions: string;
+  artifactOrExamples: string;
+  pendingStudyId?: string;
+  mode: 'start' | 'resume';
+}
+
+/**
+ * Builds a prefill-only guided interview prompt for useStudyProposalHandoff().openInterviewPrompt.
+ * Always includes study_id and revision when a study is open, and never auto-sends or triggers writes.
+ */
+export function buildGuidedInterviewPrompt(input: GuidedInterviewPromptInput): string {
+  const outcome = input.intendedOutcome.trim();
+  const versions = input.versions.trim();
+  const artifact = input.artifactOrExamples.trim();
+  const lines: string[] = [];
+
+  if (input.study) {
+    const verb = input.mode === 'resume' ? 'Resume' : 'Start';
+    lines.push(
+      `${verb} the guided Value Study Studio interview for study_id=${input.study.study_id} (revision=${input.study.revision_num}, status=${input.study.status}, current_step=${input.study.current_step}).`
+    );
+  } else {
+    const pendingId = input.pendingStudyId?.trim();
+    lines.push(
+      pendingId
+        ? `Help me start a new Value Study Studio draft (planned study_id=${pendingId}, revision=0 — not yet created).`
+        : 'Help me start a new Value Study Studio draft (no study created yet).'
+    );
+  }
+
+  if (outcome) {
+    lines.push(`Intended outcome: ${outcome}`);
+  }
+  if (versions) {
+    lines.push(`Versions to compare: ${versions}`);
+  }
+  if (artifact) {
+    lines.push(`Repo, wheel, skill, or existing examples: ${artifact}`);
+  } else if (input.study) {
+    const savedParts: string[] = [];
+    if (input.study.subject.subject_ref) {
+      savedParts.push(`${input.study.subject.subject_kind}: ${input.study.subject.subject_ref}`);
+    }
+    if (input.study.subject.example_ids.length > 0) {
+      savedParts.push(`examples: ${input.study.subject.example_ids.join(', ')}`);
+    }
+    if (savedParts.length > 0) {
+      lines.push(`Saved study subject: ${savedParts.join('; ')}`);
+    }
+  }
+
+  lines.push(
+    'Propose reviewed step edits one step at a time. Explicit Save, Prove, and Launch remain human actions — do not auto-save, lock, or launch.'
+  );
+  return lines.join('\n');
+}
+
+export interface StudySetupStage {
+  id: 'brief' | 'card' | 'matrix' | 'lock' | 'trust' | 'readout';
+  label: string;
+  done: boolean;
+  step: number;
+}
+
+export interface StudySetupStatus {
+  stages: StudySetupStage[];
+  completedCount: number;
+  totalCount: number;
+  nextStep: number;
+  nextActionTitle: string;
+  nextActionDetail: string;
+}
+
+function findLatestMatchingReceiptForSetup(
+  study: StudySpecRevision | null,
+  calibrations: ReadonlyArray<StudyCalibrationReceipt> | null | undefined
+): StudyCalibrationReceipt | null {
+  if (!study || !calibrations || calibrations.length === 0) return null;
+  const cardDigest = (study.value_card_digest ?? '').trim().toLowerCase();
+  const lockDigest = (study.study_lock_digest ?? '').trim().toLowerCase();
+  if (!cardDigest || !lockDigest) return null;
+  const matching = calibrations.filter(
+    (r) =>
+      r.study_id === study.study_id &&
+      (r.value_card_digest ?? '').trim().toLowerCase() === cardDigest &&
+      (r.study_lock_digest ?? '').trim().toLowerCase() === lockDigest
+  );
+  if (matching.length === 0) return null;
+  matching.sort((a, b) => {
+    const ta = Date.parse(a.recorded_at);
+    const tb = Date.parse(b.recorded_at);
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+    return b.calibration_id.localeCompare(a.calibration_id);
+  });
+  return matching[0] ?? null;
+}
+
+/**
+ * Computes Study Guide setup milestones and concise next-action help.
+ * Calibration receipts are the SOLE authority for Trust Check qualification:
+ * a sealed study with status='study_locked' and a current pass/warn receipt qualifies
+ * for Step 9 without repeating Step 8 instructions, and `status` alone never proves
+ * Trust Check or Readout completion.
+ */
+export function computeStudySetupStatus(
+  study: StudySpecRevision | null,
+  calibrations?: ReadonlyArray<StudyCalibrationReceipt> | null,
+  opts?: { hasObservedReadoutRuns?: boolean }
+): StudySetupStatus {
+  const hasBrief = Boolean(study?.purpose_brief?.summary?.trim());
+  const hasCardLock = Boolean(study?.value_card_digest);
+  const hasMetrics = Boolean(study?.metrics && study.metrics.length > 0);
+  const hasMatrix = Boolean(study?.claims_matrix && study.claims_matrix.rows.length > 0);
+  const hasStudyLock = Boolean(study?.study_lock_digest);
+  const latestMatchingReceipt = findLatestMatchingReceiptForSetup(study, calibrations);
+  const hasQualifyingReceipt = Boolean(
+    latestMatchingReceipt &&
+      (latestMatchingReceipt.overall_trust_status === 'pass' || latestMatchingReceipt.overall_trust_status === 'warn')
+  );
+  const hasObservedReadout = Boolean(hasQualifyingReceipt && opts?.hasObservedReadoutRuns);
+
+  const stages: StudySetupStage[] = [
+    { id: 'brief', label: 'Purpose brief', done: hasBrief, step: 2 },
+    { id: 'card', label: 'Value Card lock', done: hasCardLock, step: 3 },
+    { id: 'matrix', label: 'Metrics & matrix', done: hasMetrics && hasMatrix, step: hasMetrics ? 5 : 4 },
+    { id: 'lock', label: 'Study Lock', done: hasStudyLock, step: 7 },
+    { id: 'trust', label: 'Trust Check', done: hasQualifyingReceipt, step: 8 },
+    { id: 'readout', label: 'Readout', done: hasObservedReadout, step: 10 },
+  ];
+  const completedCount = stages.filter((s) => s.done).length;
+
+  if (!study) {
+    return {
+      stages,
+      completedCount: 0,
+      totalCount: stages.length,
+      nextStep: 1,
+      nextActionTitle: 'Create a draft study or reuse a saved setup',
+      nextActionDetail:
+        'Describe your intended outcome, versions, and repo/wheel/skill/examples, then create Step 1 intake or prefill the guided interview.',
+    };
+  }
+  if (!hasBrief) {
+    return {
+      stages,
+      completedCount,
+      totalCount: stages.length,
+      nextStep: 2,
+      nextActionTitle: 'Save Step 2 Purpose Brief',
+      nextActionDetail: 'Record the scope, citations, and pillars, or prefill the guided interview to draft Step 2.',
+    };
+  }
+  if (!hasCardLock) {
+    return {
+      stages,
+      completedCount,
+      totalCount: stages.length,
+      nextStep: 3,
+      nextActionTitle: 'Review and lock Step 3 Value Card',
+      nextActionDetail: 'Define your claims, ground truth, and falsifiers, then explicitly lock the Value Card.',
+    };
+  }
+  if (!hasMetrics) {
+    return {
+      stages,
+      completedCount,
+      totalCount: stages.length,
+      nextStep: 4,
+      nextActionTitle: 'Define Step 4 deterministic metrics',
+      nextActionDetail:
+        'Add at least one deterministic metric before mapping claims to tasks. Test-backed metrics drive generation, and pinned commands compile through staging.',
+    };
+  }
+  if (!hasMatrix) {
+    return {
+      stages,
+      completedCount,
+      totalCount: stages.length,
+      nextStep: 5,
+      nextActionTitle: 'Save Step 5 Claims Matrix',
+      nextActionDetail:
+        'Map every Value Card claim to task rows and a canonical suite path, then build tasks in Benchmarks.',
+    };
+  }
+  if (!hasStudyLock) {
+    return {
+      stages,
+      completedCount,
+      totalCount: stages.length,
+      nextStep: 7,
+      nextActionTitle: 'Confirm Step 6–7 pins and seal Study Lock',
+      nextActionDetail: 'Verify environment pins, paths, and candidate arms, then explicitly seal Study Lock.',
+    };
+  }
+  if (hasQualifyingReceipt) {
+    if (hasObservedReadout) {
+      return {
+        stages,
+        completedCount,
+        totalCount: stages.length,
+        nextStep: 10,
+        nextActionTitle: 'Inspect Step 10 Readout',
+        nextActionDetail: 'Review run verdicts and estimated list cost, or reuse this setup for the next release.',
+      };
+    }
+    const warnSuffix =
+      latestMatchingReceipt?.overall_trust_status === 'warn' ? ' (with Step 8 warning acknowledged)' : '';
+    return {
+      stages,
+      completedCount,
+      totalCount: stages.length,
+      nextStep: 9,
+      nextActionTitle: `Prepare & confirm Step 9 Measurement Launch${warnSuffix}`,
+      nextActionDetail:
+        'Current Step 8 calibration receipt qualifies for the sealed digests. Review the confirmation card and explicitly confirm launch, or inspect Step 10 Readout.',
+    };
+  }
+  if (calibrations === null) {
+    return {
+      stages,
+      completedCount,
+      totalCount: stages.length,
+      nextStep: 8,
+      nextActionTitle: 'Checking Step 8 Trust Check receipts…',
+      nextActionDetail: 'Loading calibration receipts for the sealed digests before recommending Step 8 or Step 9.',
+    };
+  }
+  return {
+    stages,
+    completedCount,
+    totalCount: stages.length,
+    nextStep: 8,
+    nextActionTitle: 'Run Step 8 Trust Check',
+    nextActionDetail: 'Run Known-Answer ($0.00) and Single-Window Calibration before launching a measurement.',
+  };
 }

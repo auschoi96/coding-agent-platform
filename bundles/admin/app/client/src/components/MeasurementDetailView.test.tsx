@@ -42,7 +42,16 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   TableRow: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => <tr {...rest}>{children}</tr>,
 }));
 
-import { MeasurementDetailView, type MeasurementDetailRow } from './MeasurementDetailView';
+import {
+  MeasurementDetailView,
+  type MeasurementDetailArmEntry,
+  type MeasurementDetailRow,
+} from './MeasurementDetailView';
+import { VersionComparison } from './VersionComparison';
+import { StudyProposalHandoffProvider } from '@/lib/study-proposal-handoff';
+import { normalizeConfigSnapshot, type ConfigVersionRow } from '../../../shared/evals-config-version';
+import { act } from 'react';
+import { installTestDom, mountReact } from '@/lib/test-dom';
 import { combineGroupVerdicts } from '../../../shared/measurement-group';
 
 function makeRow(overrides: Partial<MeasurementDetailRow> = {}): MeasurementDetailRow {
@@ -75,6 +84,145 @@ function makeRow(overrides: Partial<MeasurementDetailRow> = {}): MeasurementDeta
   };
 }
 
+describe('Version comparison inside a measurement', () => {
+  function fixture() {
+    const configs = new Map<string, ConfigVersionRow>();
+    const arms: MeasurementDetailArmEntry[] = ['current', 'sdk-v2', 'sdk-v3'].map((name, index) => {
+      const runId = index === 0 ? 'job-9' : 'job-9-' + name;
+      configs.set(runId, {
+        ...normalizeConfigSnapshot({ variant: name }),
+        run_id: runId,
+        measurement_id: 'job-9',
+        is_reference: index === 0,
+        config_fingerprint: name,
+        first_seen_at: null,
+        first_seen_date: null,
+        measurement_count: 1,
+        suite_digest: 'abc',
+        run_started_at: null,
+        baseline_config_fingerprint: null,
+        diff_fields: ['variant'],
+        config_version_name: name,
+      });
+      return {
+        runId,
+        isReference: index === 0,
+        row: makeRow({ run_id: runId, card_arm: name, card_comparison: 'job-9', tasks: 2 }),
+        metrics: index === 1 ? [{ metric_name: 'schema_valid', avg_score: 0.9, trial_count: 10 }] : [],
+        pendingPassingTrials: index === 2 ? 1 : 0,
+        telemetry: { avg_total_tokens: index * 100, p50_sec: 50 - index, trial_count: 10, p95_sec: null },
+        versionTasks: [
+          { run_id: runId, task_name: 'schema', pass_count: index === 2 ? 2 : 4, trial_count: 4 },
+          { run_id: runId, task_name: 'migration', pass_count: index === 2 ? 8 : 0, trial_count: 8 },
+        ].map((t) => ({
+          ...t,
+          task_checksum: t.task_name + '-sha',
+          suite_digest: 'abc',
+          is_quarantined: false,
+          is_sandbox_void: false,
+          is_withheld: false,
+        })),
+      };
+    });
+    return { arms, configs };
+  }
+
+  function render({ arms, configs }: ReturnType<typeof fixture>) {
+    return renderToStaticMarkup(
+      <MemoryRouter>
+        <MeasurementDetailView
+          row={arms[2].row!}
+          configByRunId={configs}
+          measurementArms={arms}
+          promotable={false}
+          canMeasureAgain={false}
+          onBack={vi.fn()}
+          onMeasureAgain={vi.fn()}
+          onProposeChange={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+  }
+
+  it('weights matched tasks equally, surfaces losses, and hands decisions to Change sets', () => {
+    const html = render(fixture());
+    expect(html).toContain('version-pair-report');
+    expect(html).toContain('sdk-v2 → sdk-v3');
+    expect(html).toContain('+25 percentage points across 2 shared tasks');
+    expect(html).toContain('1 higher · 0 unchanged · 1 lower');
+    expect(html).toContain('schema · 4/4 → 2/4');
+    expect(html).toContain('0.9 (10 trials)');
+    expect(html).toContain('Unknown');
+    expect(html).toContain('Mean tokens per trial');
+    expect(html).toContain('Median elapsed time');
+    expect(html).toContain('includes 1 passing trial awaiting integrity review');
+    expect(html).toContain('href="/changes"');
+    expect(html).not.toContain('measurement-detail-propose');
+  });
+
+  it('switches comparison direction without a write', () => {
+    const dom = installTestDom();
+    const data = fixture();
+    const prefill = vi.fn();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <StudyProposalHandoffProvider onOpenAssistantWithPrompt={prefill}>
+          <VersionComparison {...data} />
+        </StudyProposalHandoffProvider>
+      </MemoryRouter>,
+      dom.container
+    );
+    try {
+      const select = dom.container.childNodes[0] as typeof dom.container;
+      const control = (select.childNodes[1] as typeof dom.container).childNodes[0] as typeof dom.container;
+      const picker = control.childNodes.find(
+        (node) => 'tagName' in node && node.tagName === 'SELECT'
+      ) as typeof dom.container;
+      const propKey = Object.keys(picker).find((k) => k.startsWith('__reactProps$'))!;
+      const props = Reflect.get(picker, propKey) as { onChange: (e: { target: { value: string } }) => void };
+      act(() => props.onChange({ target: { value: JSON.stringify(['job-9-sdk-v3', 'job-9-sdk-v2']) } }));
+      expect(dom.container.textContent).toContain('-25 percentage points');
+      expect(dom.container.textContent).toContain('migration · 8/8 → 0/8');
+      expect(prefill).not.toHaveBeenCalled();
+      const report = (select.childNodes[1] as typeof dom.container).childNodes[1] as typeof dom.container;
+      const button = report.childNodes.find((n) => 'tagName' in n && n.tagName === 'BUTTON') as typeof dom.container;
+      const buttonProps = Reflect.get(button, Object.keys(button).find((k) => k.startsWith('__reactProps$'))!) as {
+        onClick: () => void;
+      };
+      act(() => buttonProps.onClick());
+      expect(prefill).toHaveBeenCalledWith(expect.stringContaining('run job-9-sdk-v2 alongside job-9-sdk-v3'));
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it.each(['digest', 'measurement', 'withheld', 'void', 'incomplete', 'missing'])('withholds %s mismatches', (kind) => {
+    const data = fixture();
+    const other = data.arms[2];
+    const config = data.configs.get(other.runId)!;
+    if (kind === 'digest') config.suite_digest = 'different';
+    if (kind === 'measurement') config.measurement_id = 'job-2';
+    if (kind === 'withheld') other.comparisonWithheld = true;
+    if (kind === 'void') other.row!.card_hack_class = 'sandbox';
+    if (kind === 'incomplete') other.row!.card_verdict = 'incomplete';
+    if (kind === 'missing') data.configs.delete(other.runId);
+    expect(render(data)).not.toContain('version-pair-report');
+  });
+
+  it('never counts a missing task as a failure', () => {
+    const data = fixture();
+    data.arms[1].versionTasks = data.arms[1].versionTasks!.slice(0, 1);
+    const html = render(data);
+    expect(html).toContain('1 unmatched');
+    expect(html).toContain('-50 percentage points');
+    data.arms[1].versionTasks[0].task_checksum = 'changed';
+    expect(render(data)).toContain('Matched task results are unavailable');
+    data.arms[1].versionTasks = [];
+    expect(render(data)).toContain('Matched task results are unavailable');
+  });
+});
+
 describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
   it('renders Safe verdict chips, headline pass rates/lift/interval, 95% range bar with non-overlapping margin row, counts caption, merged checks without metric. prefix, and single navy Propose action', () => {
     const html = renderToStaticMarkup(
@@ -92,7 +240,7 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
 
     expect(html).toContain('All measurements');
     expect(html).toContain('coding_opus (candidate) · general (10 tasks)');
-    expect(html).toContain('Safe to ship. Not proven better.');
+    expect(html).toContain('Within the agreed quality margin. Improvement remains unproven.');
     expect(html).toContain('Not a proven gain');
     expect(html).toContain('data-testid="measurement-result-headline"');
     expect(html).toContain('84%');
@@ -110,7 +258,7 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).toContain('0 excluded');
     expect(html).toContain('The 95% interval spans -7 to +15 points, which includes zero.');
     expect(html).toContain('Measure again');
-    expect(html).toContain('Propose this change');
+    expect(html).toContain('Propose as evaluation baseline');
     // Cut 1 & Cut 6: check shown once inside What else changed, without `metric.` prefix in display.
     expect(html).toContain('data-testid="r1-measure-metric:schema_ok"');
     expect(html).toContain('>schema_ok<');
@@ -218,7 +366,7 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(groupIdx).toBeGreaterThan(-1);
     expect(childLabelIdx).toBeGreaterThan(groupIdx);
     expect(betterIdx).toBeGreaterThan(childLabelIdx);
-    expect(html).not.toContain('Propose this change');
+    expect(html).not.toContain('Propose as evaluation baseline');
   });
 
   it('shows honest missing-interval notice when ci_low/ci_high are absent and hides Propose when not promotable', () => {
@@ -244,7 +392,7 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).toContain('data-testid="measurement-interval-missing"');
     expect(html).toContain('Unknown');
     expect(html).toContain('canary task passed');
-    expect(html).not.toContain('Propose this change');
+    expect(html).not.toContain('Propose as evaluation baseline');
   });
 
   it('review-flow-spec §1 & §4.1: shows faithfulness review link only to reviewers, flags >20% unsure rate, and states cutoff + 4-level distribution from card.faithfulness', () => {
@@ -1347,7 +1495,7 @@ describe('MeasurementDetailView (Kit §9.4 board-evals-measurement)', () => {
     expect(html).toContain('vs 10%');
     expect(html).toContain('+78 pts');
     expect(html).toContain('95% CI +48 to +100 pts');
-    expect(html).not.toContain('Propose this change');
+    expect(html).not.toContain('Propose as evaluation baseline');
 
     // Must-fix 1: confirmed hack is NEVER called "cleared"; state counts read "21 flagged: 20 cleared, 1 confirmed hack."
     expect(html).toContain('21 flagged: 20 cleared, 1 confirmed hack.');

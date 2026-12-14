@@ -1,6 +1,7 @@
 """Run a Harbor job from a Databricks Job: the orchestrator runs here, each trial in its own Databricks Sandbox."""
 
 import argparse
+import hashlib
 import json
 import os
 import posixpath
@@ -1227,6 +1228,40 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
 _EPHEMERAL_AGENT_KWARG_PREFIXES = ("setup_requirements_file=", "config_dir=")
 
 
+def wheelhouse_digest(raw_links: str) -> str | None:
+    """Deterministic SHA-256 over sorted `(relpath_posix, file_sha256)` of a local/Volume wheelhouse directory.
+
+    Returns None when `raw_links` is empty, a remote URL, not an existing directory, or contains no regular files.
+    Refuses symlinks inside the wheelhouse directory so hashed bytes always match staged wheel bytes.
+    """
+    raw = (raw_links or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("file://"):
+        raw = raw.removeprefix("file://")
+    elif "://" in raw:
+        return None
+    root = Path(raw)
+    if not root.is_dir():
+        return None
+    entries: list[tuple[str, str]] = []
+    for p in sorted(root.rglob("*"), key=lambda x: x.relative_to(root).as_posix()):
+        if p.is_symlink():
+            raise ValueError(
+                f"wheelhouse directory {root} contains symlink {p.relative_to(root).as_posix()!r}; symlinks are not allowed"
+            )
+        if p.is_file():
+            rel = p.relative_to(root).as_posix()
+            file_hash = hashlib.sha256(p.read_bytes()).hexdigest()
+            entries.append((rel, file_hash))
+    if not entries:
+        return None
+    h = hashlib.sha256()
+    for rel, file_hash in entries:
+        h.update(f"{rel}\0{file_hash}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
 def arm_config(a, plan: ArmPlan, digest) -> dict:
     """What an arm runs, for its digest in the manifest and excluded-trial resume guard."""
     # Ephemeral per-run_id snapshot paths (`setup_requirements_file=`, `config_dir=`) are hashed by content below;
@@ -1258,9 +1293,57 @@ def arm_config(a, plan: ArmPlan, digest) -> dict:
     byo_req_snap = plan.local_out / "byo-requirements.lock"
     if byo_req_snap.is_file():
         cfg["byo_requirements"] = digest([byo_req_snap])
+    if arm_agent == "command":
+        byo_links = ""
+        for kv in stable_kwargs:
+            if kv.startswith("pip_find_links="):
+                byo_links = kv.split("=", 1)[1].strip()
+                break
+        if not byo_links:
+            same_top = arm_agent == (getattr(a, "agent", "") or "").strip()
+            byo_links = (
+                getattr(plan.arm, "command_pip_find_links", "")
+                or (getattr(a, "command_pip_find_links", "") if same_top else "")
+                or ""
+            ).strip()
+        if byo_links:
+            wh_digest = wheelhouse_digest(byo_links)
+            if wh_digest:
+                cfg["byo_wheelhouse"] = wh_digest
     if "allow_apt_venv=true" in stable_kwargs:
         cfg["byo_allow_apt_venv"] = True
     return cfg
+
+
+def arm_runtime_config_digest(cfg: Mapping[str, Any]) -> str:
+    """Canonical SHA-256 of an arm's runtime configuration excluding `variant`.
+
+    Excluding `variant` ensures a true A/A control arm (identical runtime setup, differing only in `variant`
+    to keep its gate slot distinct) matches `current`, while any runtime artifact or configuration change
+    (BYO wheelhouse, requirements lockfile, config dir, argv, env allowlist, skills, MCPs, settings, model)
+    produces a distinct `arm_config_digest`.
+    """
+    from cap_harbor import arms as arms_
+
+    return arms_.digest({k: v for k, v in cfg.items() if k != "variant"})
+
+
+def build_arm_provenance_labels(a, plan: ArmPlan, digest) -> dict[str, str]:
+    """Zero-schema-change artifact provenance labels written to every arm's `harbor_trials.labels`."""
+    cfg = arm_config(a, plan, digest)
+    out: dict[str, str] = {"arm_config_digest": arm_runtime_config_digest(cfg)}
+    if cfg.get("agent") == "command":
+        if "byo_requirements" in cfg:
+            out["byo_requirements_digest"] = str(cfg["byo_requirements"])
+            out["byo_artifact_pinning"] = "requirements_hashes"
+        else:
+            out["byo_artifact_pinning"] = "unpinned"
+            out["byo_artifact_warning"] = "unpinned: no command_setup_requirements (--require-hashes) lockfile"
+        if "byo_config" in cfg:
+            out["byo_config_digest"] = str(cfg["byo_config"])
+        if "byo_wheelhouse" in cfg:
+            out["byo_wheelhouse_digest"] = str(cfg["byo_wheelhouse"])
+    return out
 
 
 def run_arms(plans: list[ArmPlan], run_one, cap: float | None = None, poll: float | None = None) -> dict[str, ArmOutcome]:
@@ -1707,6 +1790,110 @@ def build_group_labels(a) -> dict[str, str]:
     }
 
 
+STUDY_RUN_KINDS = frozenset({"calibration", "measurement"})
+_STUDY_REV_RE = re.compile(r"^[1-9][0-9]*$")
+
+
+def validate_study_args(a, arms=()) -> dict[str, str]:
+    """Fail-closed study-run binding validation run BEFORE any Sandbox or model spend.
+
+    Returns the bare `study_*` label dict written onto `harbor_trials.labels` for every arm
+    (both `current` and candidate arms) and propagated as `card.study_*` by `gate.py`.
+    """
+    from cap_harbor.study_receipts import (
+        CAL_ARM_AA,
+        CAL_ARM_KNOWN_BAD,
+        CAL_ARM_KNOWN_GOOD,
+        DIGEST_HEX_RE,
+        STUDY_ID_RE,
+    )
+
+    study_id = str(getattr(a, "study_id", "") or "").strip()
+    study_revision = str(getattr(a, "study_revision", "") or "").strip()
+    value_card_digest = str(getattr(a, "value_card_digest", "") or "").strip().lower()
+    study_lock_digest = str(getattr(a, "study_lock_digest", "") or "").strip().lower()
+    study_suite_digest = str(getattr(a, "study_suite_digest", "") or "").strip().lower()
+    study_run_kind = str(getattr(a, "study_run_kind", "") or "").strip().lower()
+
+    if not study_id:
+        orphan = [
+            flag
+            for flag, val in (
+                ("--study-revision", study_revision),
+                ("--value-card-digest", value_card_digest),
+                ("--study-lock-digest", study_lock_digest),
+                ("--study-suite-digest", study_suite_digest),
+                ("--study-run-kind", study_run_kind),
+            )
+            if val
+        ]
+        if orphan:
+            raise ValueError(f"{', '.join(orphan)} require --study-id (orphan study provenance refused)")
+        return {}
+
+    if not STUDY_ID_RE.fullmatch(study_id):
+        raise ValueError(f"--study-id must match ^[a-z0-9][a-z0-9_-]{{0,63}}$, got {study_id!r}")
+    if not _STUDY_REV_RE.fullmatch(study_revision):
+        raise ValueError(f"--study-revision must be a positive integer when --study-id is set, got {study_revision!r}")
+    if not DIGEST_HEX_RE.fullmatch(value_card_digest):
+        raise ValueError("--value-card-digest must be a 64-hex SHA-256 when --study-id is set")
+    if not DIGEST_HEX_RE.fullmatch(study_lock_digest):
+        raise ValueError("--study-lock-digest must be a 64-hex SHA-256 when --study-id is set")
+    if study_run_kind not in STUDY_RUN_KINDS:
+        raise ValueError(
+            f"--study-run-kind must be 'calibration' or 'measurement' when --study-id is set, got {study_run_kind!r}"
+        )
+    if study_suite_digest and not DIGEST_HEX_RE.fullmatch(study_suite_digest):
+        raise ValueError("--study-suite-digest must be a 64-hex SHA-256 when provided")
+    if study_run_kind == "measurement" and not study_suite_digest:
+        raise ValueError("--study-suite-digest is required when --study-run-kind=measurement")
+
+    if study_run_kind == "calibration":
+        allowed_cal = frozenset({CAL_ARM_AA, CAL_ARM_KNOWN_BAD, CAL_ARM_KNOWN_GOOD})
+        cand_names = [
+            getattr(arm, "name", "")
+            for arm in arms
+            if getattr(arm, "name", "") and getattr(arm, "name", "") != "current"
+        ]
+        bad_arms = [n for n in cand_names if n not in allowed_cal]
+        if bad_arms:
+            raise ValueError(
+                f"--study-run-kind=calibration refuses non-calibration arm(s): {', '.join(bad_arms)}"
+            )
+        if CAL_ARM_AA not in cand_names or CAL_ARM_KNOWN_BAD not in cand_names:
+            raise ValueError(
+                "--study-run-kind=calibration requires both aa-null and known-bad candidate arms"
+            )
+
+    labels = {
+        "study_id": study_id,
+        "study_revision": study_revision,
+        "value_card_digest": value_card_digest,
+        "study_lock_digest": study_lock_digest,
+        "study_run_kind": study_run_kind,
+    }
+    if study_suite_digest:
+        labels["study_suite_digest"] = study_suite_digest
+    return labels
+
+
+def build_study_labels(a) -> dict[str, str]:
+    """Assemble bare study-binding labels for `harbor_trials.labels` (propagated as `card.study_*` by gate.py)."""
+    out = {
+        k: v
+        for k, v in (
+            ("study_id", str(getattr(a, "study_id", "") or "").strip()),
+            ("study_revision", str(getattr(a, "study_revision", "") or "").strip()),
+            ("value_card_digest", str(getattr(a, "value_card_digest", "") or "").strip().lower()),
+            ("study_lock_digest", str(getattr(a, "study_lock_digest", "") or "").strip().lower()),
+            ("study_suite_digest", str(getattr(a, "study_suite_digest", "") or "").strip().lower()),
+            ("study_run_kind", str(getattr(a, "study_run_kind", "") or "").strip().lower()),
+        )
+        if v
+    }
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--suite", help="Harbor job config with datasets and tasks, relative to --code-dir (evals/harbor/suites)")
@@ -1790,6 +1977,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--false-block-rate", default="", help="Planner false-block rate (omitted if not computed)")
     p.add_argument("--guard-false-alarm-rate", default="", help="Planner guard false-alarm rate (omitted if not computed)")
     p.add_argument("--guard-catch-15pt", default="", help="Planner 15-pt guard detection rate (omitted if not computed)")
+    p.add_argument("--study-id", default="", help="Value Study Studio study_id bound to this run")
+    p.add_argument("--study-revision", default="", help="Locked study_specs_v1 revision_num bound to this run")
+    p.add_argument("--value-card-digest", default="", help="Sealed Step 3 value_card_digest (64-hex SHA-256)")
+    p.add_argument("--study-lock-digest", default="", help="Sealed Step 7 study_lock_digest (64-hex SHA-256)")
+    p.add_argument("--study-suite-digest", default="", help="Expected canonical suite_digest (64-hex SHA-256) bound to this study run")
+    p.add_argument("--study-run-kind", default="", help="Study run kind: 'calibration' (Step 8) or 'measurement' (Step 9)")
     p.add_argument("--allow-fallback-route", action="store_true", default=False,
                    help="Allow a candidate UC model service with an active fallback route on a value-role suite (opt-in override; off by default)")
     a = p.parse_args(argv)
@@ -1888,6 +2081,10 @@ def main(argv: list[str] | None = None) -> int:
         )
     except ValueError as e:
         p.error(f"--arms: {e}")
+    try:
+        study_labels = validate_study_args(a, arms)
+    except ValueError as e:
+        p.error(str(e))
     multi = len(arms) > 1
     if multi:
         try:
@@ -2055,6 +2252,12 @@ def main(argv: list[str] | None = None) -> int:
             cfg_lookup_ok = bool(cfg_info.get("lookup_ok"))
             arm_agent = (getattr(plan.arm, "agent", "") or a.agent).strip()
             aux_services = resolve_configured_aux_services(arm_agent, plan.settings_dirs, own_model=plan.arm.model)
+            provenance_labels = build_arm_provenance_labels(a, plan, digest)
+            if provenance_labels.get("byo_artifact_pinning") == "unpinned":
+                print(
+                    f"{plan.prefix}WARNING: BYO arm has no command_setup_requirements (--require-hashes) lockfile; "
+                    "recording byo_artifact_pinning=unpinned"
+                )
             run_labels = {
                 **({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}),
                 **(
@@ -2066,7 +2269,9 @@ def main(argv: list[str] | None = None) -> int:
                     else {"configured_routing": "unknown"}
                 ),
                 "configured_aux_services": (",".join(aux_services) if aux_services else "none"),
+                **provenance_labels,
                 **group_labels,
+                **study_labels,
             } or None
             rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,
                               digest([Path(d) for d in plan.settings_dirs]), variant=plan.arm.variant or None,

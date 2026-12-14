@@ -92,16 +92,20 @@ resources:
     cap_assistant:
       parent: schemas/${resources.schemas.cap_gateway.id}
       model_service_id: cap_assistant
-      comment: In-app kit assistant model service (admin/approvers only; never listed in developer coding-agent-config.json). Primary Claude Sonnet 5.5, fallback Claude Sonnet 5.
+      comment: In-app Kit Assistant for approvers only. Primary GPT-6.3 Astra with Claude Sonnet 5.5 and Sonnet 5 fallbacks.
       config:
         routing:
           destinations:
-            - name: claude-sonnet-5-5
+            - name: gpt-6-3-astra
               destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
               pay_per_token_config:
-                model: models/system.ai.databricks-claude-sonnet-5-5
+                model: models/system.ai.databricks-gpt-6-3-astra
           fallback:
             destinations:
+              - name: claude-sonnet-5-5
+                destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
+                pay_per_token_config:
+                  model: models/system.ai.databricks-claude-sonnet-5-5
               - name: claude-sonnet-5
                 destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
                 pay_per_token_config:

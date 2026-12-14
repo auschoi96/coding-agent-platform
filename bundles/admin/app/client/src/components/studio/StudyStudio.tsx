@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   AlertDescription,
@@ -26,6 +26,7 @@ import {
   isStudyStatusSealed,
   listStudies,
   lockStudyCard,
+  sanitizeArmsPlanForServer,
   saveStudyRevision,
   sealStudyLock,
   stageByoStudyConfig,
@@ -33,6 +34,7 @@ import {
   validateStep2Client,
   validateStep6EnvironmentClient,
   validateStep7ArmsPlanClient,
+  type StudyReuseFrom,
   type StudyServerError,
 } from '@/lib/studies';
 import {
@@ -40,26 +42,37 @@ import {
   STUDY_BYO_RUNTIME_KINDS,
   STUDY_SUBJECT_KINDS,
   buildCanonicalByoStudyArmsPlan,
+  canonicalJsonStringify,
   type StudyArmsPlan,
   type StudyByoConfigStageResult,
   type StudyByoPinStrategy,
   type StudyByoRuntimeIntake,
   type StudyByoRuntimeKind,
   type StudyByoRuntimePin,
+  type StudyCalibrationReceipt,
   type StudyClaimsMatrix,
   type StudyEnvironmentSpec,
   type StudyMetricTemplateSpec,
   type StudyPurposeBrief,
   type StudySpecRevision,
+  type StudyStepProposal,
   type StudySubjectInput,
   type StudySubjectKind,
   type StudyValueCard,
 } from '../../../../shared/study-types';
+import { useStudyProposalReview } from '@/lib/use-study-proposal-review';
+import { isStepDraftDirty, type StudyEditorDrafts } from '@/lib/study-step-proposal';
+import { StudyGuide, type ReusedStudyNotice } from './StudyGuide';
+import { StudyProposalReviewBanner } from './StudyProposalReviewBanner';
 import { ClaimsMatrixView } from './ClaimsMatrixView';
 import { MetricCatalogBuilder } from './MetricCatalogBuilder';
-import { StudyReadoutView, type StudyReadoutLoadState } from './StudyReadoutView';
+import { Step7ArmsEditor } from './Step7ArmsEditor';
+import { Step9LaunchPanel } from './Step9LaunchPanel';
+import { StudyReadoutPanel } from './StudyReadoutPanel';
+import type { StudyReadoutLoadState } from './StudyReadoutView';
 import { StudyStepRail } from './StudyStepRail';
-import { TrustCheckPanel, type TrustCheckLoadState } from './TrustCheckPanel';
+import { TrustCheckController } from './TrustCheckController';
+import type { TrustCheckLoadState } from './TrustCheckPanel';
 import { ValueCardEditor } from './ValueCardEditor';
 
 export type StudyStudioInitialState =
@@ -71,6 +84,7 @@ export type StudyStudioInitialState =
       canEdit: boolean;
       activeStudyId: string | null;
       activeStep?: number;
+      calibrations?: StudyCalibrationReceipt[];
       serverError?: StudyServerError | null;
     };
 
@@ -158,12 +172,21 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
     initialState?.kind === 'ready' ? (initialState.serverError ?? null) : null
   );
   const [busy, setBusy] = useState(false);
-  const [trustLoadState, setTrustLoadState] = useState<TrustCheckLoadState>({ kind: 'ready', calibrations: [] });
+  const [trustLoadEntry, setTrustLoadEntry] = useState<{ key: string; state: TrustCheckLoadState }>({
+    key: '',
+    state: {
+      kind: 'ready',
+      calibrations: initialState?.kind === 'ready' ? (initialState.calibrations ?? []) : [],
+    },
+  });
+  const calReqIdRef = useRef(0);
+  const activeCalKeyRef = useRef('');
 
   // Create-study draft form state
   const kit = useContext(KitContext);
   const realCatalog = kit?.catalog?.trim() || '';
   const [creatingNew, setCreatingNew] = useState(false);
+  const [reusedNotice, setReusedNotice] = useState<ReusedStudyNotice | null>(null);
   const [newStudyId, setNewStudyId] = useState('');
   const [newSubjectKind, setNewSubjectKind] = useState<StudySubjectKind>('skill');
   const [newSubjectRef, setNewSubjectRef] = useState('');
@@ -229,21 +252,62 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
     void refresh();
   }, [initialState, refresh]);
 
-  const refreshCalibrations = useCallback(async (studyId: string) => {
-    setTrustLoadState({ kind: 'loading' });
+  const activeCalKey = activeStudy ? `${activeStudy.study_id}@r${activeStudy.revision_num}` : '';
+
+  useEffect(() => {
+    activeCalKeyRef.current = activeCalKey;
+  }, [activeCalKey]);
+
+  const refreshCalibrations = useCallback(async (studyId: string, revisionNum: number) => {
+    const requestKey = `${studyId}@r${revisionNum}`;
+    const reqId = calReqIdRef.current + 1;
+    calReqIdRef.current = reqId;
+    activeCalKeyRef.current = requestKey;
+    setTrustLoadEntry({ key: requestKey, state: { kind: 'loading' } });
     try {
       const detail = await getStudy(studyId);
-      setTrustLoadState({ kind: 'ready', calibrations: detail.calibrations });
+      if (calReqIdRef.current !== reqId || activeCalKeyRef.current !== requestKey) return;
+      if (detail.study.study_id !== studyId) return;
+      const matchingStudyCalibrations = detail.calibrations.filter((r) => r.study_id === studyId);
+      setTrustLoadEntry({ key: requestKey, state: { kind: 'ready', calibrations: matchingStudyCalibrations } });
     } catch (e) {
+      if (calReqIdRef.current !== reqId || activeCalKeyRef.current !== requestKey) return;
       const err = toServerError(e);
-      setTrustLoadState({ kind: 'error', error: err.error, nextAction: err.nextAction });
+      setTrustLoadEntry({
+        key: requestKey,
+        state: { kind: 'error', error: err.error, nextAction: err.nextAction },
+      });
     }
   }, []);
 
+  const prevCalFetchScopeRef = useRef('');
   useEffect(() => {
-    if (initialState || activeStep !== 8 || !activeStudy) return;
-    void refreshCalibrations(activeStudy.study_id);
+    if (initialState || !activeStudy) return;
+    const onTrustStep = activeStep === 8 || activeStep === 9;
+    if (!onTrustStep && !isStudyStatusSealed(activeStudy.status)) return;
+    const scope = onTrustStep
+      ? `${activeStudy.study_id}@r${activeStudy.revision_num}:step${activeStep}`
+      : `${activeStudy.study_id}@r${activeStudy.revision_num}:sealed`;
+    if (prevCalFetchScopeRef.current === scope) return;
+    prevCalFetchScopeRef.current = scope;
+    void refreshCalibrations(activeStudy.study_id, activeStudy.revision_num);
   }, [initialState, activeStep, activeStudy, refreshCalibrations]);
+
+  const trustLoadState: TrustCheckLoadState =
+    initialState || trustLoadEntry.key === activeCalKey ? trustLoadEntry.state : { kind: 'loading' };
+
+  const syncSingleStepDraftFromStudy = useCallback(
+    (study: StudySpecRevision | null, step: StudyStepProposal['step']) => {
+      if (!study) return;
+      if (step === 2) setDraftBrief(study.purpose_brief ?? DEFAULT_PURPOSE_BRIEF);
+      else if (step === 3) setDraftCard(study.value_card ?? DEFAULT_VALUE_CARD);
+      else if (step === 4) setDraftMetrics(study.metrics ?? []);
+      else if (step === 5) setDraftMatrix(study.claims_matrix ?? DEFAULT_MATRIX);
+      else if (step === 6) setDraftEnvironment(study.environment ?? DEFAULT_ENVIRONMENT);
+      else setDraftArmsPlan(study.arms_plan ?? DEFAULT_ARMS_PLAN);
+    },
+    []
+  );
 
   const replaceStudyInList = (updated: StudySpecRevision) => {
     setStudies((prev) => {
@@ -252,6 +316,34 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
     });
     setActiveStudyId(updated.study_id);
     syncDraftsFromStudy(updated);
+  };
+
+  const replaceStudyPreservingOtherDrafts = (
+    updated: StudySpecRevision,
+    savedPatch: Parameters<typeof saveStudyRevision>[1]
+  ) => {
+    setStudies((prev) => {
+      const exists = prev.some((s) => s.study_id === updated.study_id);
+      return exists ? prev.map((s) => (s.study_id === updated.study_id ? updated : s)) : [updated, ...prev];
+    });
+    setActiveStudyId(updated.study_id);
+    if (Object.prototype.hasOwnProperty.call(savedPatch, 'subject')) setDraftSubject(updated.subject);
+    if (Object.prototype.hasOwnProperty.call(savedPatch, 'purpose_brief')) {
+      setDraftBrief(updated.purpose_brief ?? DEFAULT_PURPOSE_BRIEF);
+    }
+    if (Object.prototype.hasOwnProperty.call(savedPatch, 'value_card')) {
+      setDraftCard(updated.value_card ?? DEFAULT_VALUE_CARD);
+    }
+    if (Object.prototype.hasOwnProperty.call(savedPatch, 'metrics')) setDraftMetrics(updated.metrics ?? []);
+    if (Object.prototype.hasOwnProperty.call(savedPatch, 'claims_matrix')) {
+      setDraftMatrix(updated.claims_matrix ?? DEFAULT_MATRIX);
+    }
+    if (Object.prototype.hasOwnProperty.call(savedPatch, 'environment')) {
+      setDraftEnvironment(updated.environment ?? DEFAULT_ENVIRONMENT);
+    }
+    if (Object.prototype.hasOwnProperty.call(savedPatch, 'arms_plan')) {
+      setDraftArmsPlan(updated.arms_plan ?? DEFAULT_ARMS_PLAN);
+    }
   };
 
   const handleCreateStudy = async () => {
@@ -270,6 +362,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
     try {
       const res = await createStudy({ study_id: newStudyId.trim(), subject });
       replaceStudyInList(res.study);
+      setReusedNotice(null);
       setCreatingNew(false);
       setActiveStep(2);
       setNewStudyId('');
@@ -284,16 +377,130 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
     }
   };
 
-  const handleSaveStep = async (patch: Parameters<typeof saveStudyRevision>[1], nextStep?: number) => {
-    if (!activeStudy) return;
+  const handleResumeStudy = (target: StudySpecRevision) => {
+    setServerError(null);
+    const sameActiveStudy = Boolean(activeStudy && !creatingNew && target.study_id === activeStudy.study_id);
+    setCreatingNew(false);
+    setActiveStudyId(target.study_id);
+    setActiveStep(Math.min(10, Math.max(1, target.current_step)));
+    // Preserve unsaved editor buffers when resuming the already-open study.
+    if (!sameActiveStudy) {
+      syncDraftsFromStudy(target);
+    }
+  };
+
+  const handleReuseStudy = async (reuseStudyId: string, source: StudyReuseFrom): Promise<boolean> => {
     setBusy(true);
     setServerError(null);
     try {
-      const res = await saveStudyRevision(activeStudy.study_id, patch);
+      const res = await createStudy({
+        study_id: reuseStudyId.trim(),
+        reuse_from: {
+          study_id: source.study_id,
+          revision_num: source.revision_num,
+        },
+      });
       replaceStudyInList(res.study);
-      if (nextStep) setActiveStep(nextStep);
+      setCreatingNew(false);
+      setActiveStep(Math.min(10, Math.max(1, res.study.current_step)));
+      setReusedNotice({
+        studyId: res.study.study_id,
+        sourceStudyId: source.study_id,
+        sourceRevision: source.revision_num,
+      });
+      return true;
     } catch (e) {
       setServerError(toServerError(e));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const baselineDrafts = useMemo<StudyEditorDrafts>(
+    () => ({
+      purposeBrief: activeStudy?.purpose_brief ?? DEFAULT_PURPOSE_BRIEF,
+      valueCard: activeStudy?.value_card ?? DEFAULT_VALUE_CARD,
+      metrics: activeStudy?.metrics ?? [],
+      claimsMatrix: activeStudy?.claims_matrix ?? DEFAULT_MATRIX,
+      environment: activeStudy?.environment ?? DEFAULT_ENVIRONMENT,
+      armsPlan: activeStudy?.arms_plan ?? DEFAULT_ARMS_PLAN,
+    }),
+    [activeStudy]
+  );
+
+  const currentDrafts = useMemo<StudyEditorDrafts>(
+    () => ({
+      purposeBrief: draftBrief,
+      valueCard: draftCard,
+      metrics: draftMetrics,
+      claimsMatrix: draftMatrix,
+      environment: draftEnvironment,
+      armsPlan: draftArmsPlan,
+    }),
+    [draftArmsPlan, draftBrief, draftCard, draftEnvironment, draftMatrix, draftMetrics]
+  );
+
+  const hasUnsavedEdits = useMemo(() => {
+    if (!activeStudy) return false;
+    if (canonicalJsonStringify(draftSubject) !== canonicalJsonStringify(activeStudy.subject)) {
+      return true;
+    }
+    const steps: ReadonlyArray<StudyStepProposal['step']> = [2, 3, 4, 5, 6, 7];
+    return steps.some((step) => isStepDraftDirty(step, activeStudy, currentDrafts, baselineDrafts));
+  }, [activeStudy, baselineDrafts, currentDrafts, draftSubject]);
+
+  const handleStageLosslessProposal = useCallback((proposal: StudyStepProposal) => {
+    if (proposal.step === 2) {
+      setDraftBrief(proposal.payload);
+    } else if (proposal.step === 3) {
+      setDraftCard(proposal.payload);
+    } else if (proposal.step === 4) {
+      setDraftMetrics(proposal.payload);
+    } else if (proposal.step === 5) {
+      setDraftMatrix(proposal.payload);
+    } else if (proposal.step === 6) {
+      setDraftEnvironment(proposal.payload);
+    } else if (proposal.step === 7) {
+      setDraftArmsPlan(proposal.payload);
+    }
+  }, []);
+
+  const proposalReview = useStudyProposalReview({
+    activeStudy,
+    canEdit,
+    drafts: currentDrafts,
+    baselineDrafts,
+    onStageLosslessProposal: handleStageLosslessProposal,
+    onNavigateStep: setActiveStep,
+    onDiscardToCanonical: (step) => syncSingleStepDraftFromStudy(activeStudy, step),
+  });
+
+  const handleSaveStep = async (patch: Parameters<typeof saveStudyRevision>[1], nextStep?: number) => {
+    if (!activeStudy || proposalReview.conflict) return;
+    const expectedRevision = proposalReview.stagedExpectedRevision ?? activeStudy.revision_num;
+    setBusy(true);
+    setServerError(null);
+    try {
+      const res = await saveStudyRevision(activeStudy.study_id, patch, expectedRevision);
+      let canonical = res.study;
+      try {
+        const detail = await getStudy(activeStudy.study_id);
+        if (detail?.study) {
+          canonical = detail.study;
+        }
+      } catch {
+        // Retain POST mutation response if GET reload is mocked out in isolated unit tests.
+      }
+      replaceStudyPreservingOtherDrafts(canonical, patch);
+      proposalReview.handleSaveSuccess(canonical);
+      if (nextStep) setActiveStep(nextStep);
+    } catch (e) {
+      if (e instanceof StudyApiError && e.status === 409) {
+        await proposalReview.handleSaveConflict(e, expectedRevision);
+      } else {
+        setServerError(toServerError(e));
+      }
     } finally {
       setBusy(false);
     }
@@ -323,7 +530,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
         metrics: draftMetrics,
         claims_matrix: draftMatrix,
         environment: draftEnvironment,
-        arms_plan: draftArmsPlan,
+        arms_plan: sanitizeArmsPlanForServer(draftArmsPlan),
       });
       replaceStudyInList(res.study);
     } catch (e) {
@@ -377,8 +584,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
 
   const byoIntake = draftSubject.byo_runtime;
   const pin = draftEnvironment.byo_runtime_pin;
-  const subagentsDir = pin?.subagents_dir?.trim() || byoIntake?.subagents_dir?.trim();
-  const candidateCount = draftArmsPlan.arms.filter((arm) => arm.name.trim() !== 'current').length;
+  const subagentsDir = pin?.subagents_dir?.trim() || byoIntake?.subagents_dir?.trim() || '';
   const handleProposeCanonicalByoArms = () => {
     if (!subagentsDir) return;
     const driverArgv =
@@ -493,6 +699,19 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
             </EmptyHeader>
           </Empty>
         )}
+
+        <StudyGuide
+          key="__new__"
+          studies={studies}
+          activeStudy={null}
+          calibrations={[]}
+          hasUnsavedEdits={false}
+          canEdit={canEdit}
+          busy={busy}
+          pendingStudyId={newStudyId}
+          onResumeStudy={handleResumeStudy}
+          onReuseStudy={handleReuseStudy}
+        />
 
         {canEdit && (
           <Card>
@@ -697,7 +916,8 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
     draftArmsPlan,
     draftMetrics,
     draftMatrix,
-    draftEnvironment
+    draftEnvironment,
+    realCatalog || undefined
   );
   const isByoStudy = draftSubject.subject_kind === 'byo_agent_runtime' || Boolean(draftSubject.byo_runtime);
 
@@ -762,6 +982,31 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
           </AlertDescription>
         </Alert>
       )}
+
+      <StudyProposalReviewBanner
+        reviewState={proposalReview.reviewState}
+        conflict={proposalReview.conflict}
+        nextQuestion={proposalReview.nextQuestion}
+        onDiscardStaged={proposalReview.discardStaged}
+        onDismissReview={proposalReview.dismissReview}
+        onDismissConflict={proposalReview.dismissConflict}
+        onRequestFreshDiff={proposalReview.requestFreshDiff}
+      />
+
+      <StudyGuide
+        key={activeStudy.study_id}
+        studies={studies}
+        activeStudy={activeStudy}
+        calibrations={trustLoadState.kind === 'ready' ? trustLoadState.calibrations : null}
+        hasUnsavedEdits={hasUnsavedEdits}
+        canEdit={canEdit}
+        busy={busy}
+        reusedNotice={reusedNotice && reusedNotice.studyId === activeStudy.study_id ? reusedNotice : null}
+        onDismissReusedNotice={() => setReusedNotice(null)}
+        onSelectStep={setActiveStep}
+        onResumeStudy={handleResumeStudy}
+        onReuseStudy={handleReuseStudy}
+      />
 
       <StudyStepRail study={activeStudy} activeStep={activeStep} onSelectStep={setActiveStep} />
 
@@ -1698,103 +1943,15 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
               </Alert>
             )}
 
-            <div className="grid gap-3 md:grid-cols-3">
-              <div className="space-y-1">
-                <Label htmlFor="step7-job-key">Harbor job</Label>
-                <select
-                  id="step7-job-key"
-                  disabled={!canEdit || isStudyLocked || busy}
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-sm"
-                  value={draftArmsPlan.job_key}
-                  onChange={(e) =>
-                    setDraftArmsPlan({
-                      ...draftArmsPlan,
-                      job_key: e.target.value as StudyArmsPlan['job_key'],
-                    })
-                  }
-                >
-                  <option value="cap_harbor_regression">cap_harbor_regression</option>
-                  <option value="cap_harbor_codex">cap_harbor_codex</option>
-                </select>
-              </div>
-              <div className="space-y-1">
-                <Label htmlFor="step7-attempts">Attempts per task (1–20)</Label>
-                <input
-                  id="step7-attempts"
-                  type="number"
-                  min={1}
-                  max={20}
-                  disabled={!canEdit || isStudyLocked || busy}
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                  value={draftArmsPlan.attempts}
-                  onChange={(e) => setDraftArmsPlan({ ...draftArmsPlan, attempts: Number(e.target.value) || 1 })}
-                />
-              </div>
-              <div className="space-y-1">
-                <Label htmlFor="step7-mde">Power / MDE note</Label>
-                <input
-                  id="step7-mde"
-                  type="text"
-                  disabled={!canEdit || isStudyLocked || busy}
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                  value={draftArmsPlan.mde_note ?? ''}
-                  onChange={(e) => setDraftArmsPlan({ ...draftArmsPlan, mde_note: e.target.value })}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-medium text-muted-foreground">
-                  Planned arms ({candidateCount} {candidateCount === 1 ? 'candidate' : 'candidates'} + current baseline
-                  U)
-                </div>
-                {!isStudyLocked && canEdit && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    data-testid="propose-canonical-byo-arms-btn"
-                    disabled={busy || !subagentsDir}
-                    onClick={handleProposeCanonicalByoArms}
-                  >
-                    Propose 4 canonical arms (U / U+knowledge / Generic Factory / BYO Factory)
-                  </Button>
-                )}
-              </div>
-              {!isStudyLocked && canEdit && !subagentsDir && (
-                <p className="text-xs text-muted-foreground">
-                  Set the governed subagents directory in Step 6 to propose factory arms.
-                </p>
-              )}
-              <div className="flex flex-wrap gap-2" data-testid="step7-planned-arms">
-                {!draftArmsPlan.arms.some((a) => a.name.trim() === 'current') && (
-                  <Badge variant="outline" className="font-mono text-xs" data-testid="step7-arm-current-baseline">
-                    current (U · base harness)
-                  </Badge>
-                )}
-                {draftArmsPlan.arms.map((arm) => {
-                  const envKeys = (arm.command_env_allowlist ?? [])
-                    .map((kv) => kv.split('=')[0]?.trim() ?? '')
-                    .filter(Boolean);
-                  return (
-                    <Badge key={arm.name} variant="outline" className="font-mono text-xs">
-                      {arm.name}
-                      {arm.agent ? ` · agent:${arm.agent}` : ''}
-                      {arm.skills ? ` · skills:${arm.skills}` : ''}
-                      {arm.instructions_file ? ` · instr:${arm.instructions_file.split('/').pop()}` : ''}
-                      {arm.subagents_dir ? ` · subagents:${arm.subagents_dir.split('/').pop()}` : ''}
-                      {arm.command_argv_json ? ` · byo-argv` : ''}
-                      {arm.command_config_dir ? ` · cfg:${arm.command_config_dir.split('/').pop()}` : ''}
-                      {arm.command_setup_requirements ? ` · lockfile` : ''}
-                      {arm.claude_dropins_dir ? ` · dropins:${arm.claude_dropins_dir.split('/').pop()}` : ''}
-                      {envKeys.length > 0 ? ` · env_keys:${envKeys.join(',')}` : ''}
-                      {arm.model ? ` · ${arm.model}` : ''}
-                    </Badge>
-                  );
-                })}
-              </div>
-            </div>
+            <Step7ArmsEditor
+              armsPlan={draftArmsPlan}
+              isStudyLocked={isStudyLocked}
+              canEdit={canEdit}
+              busy={busy}
+              subagentsDir={subagentsDir}
+              onChange={setDraftArmsPlan}
+              onProposeCanonicalByoArms={handleProposeCanonicalByoArms}
+            />
 
             {!isStudyLocked && (
               <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
@@ -1804,7 +1961,9 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
                   size="sm"
                   data-testid="save-arms-plan-btn"
                   disabled={!canEdit || busy}
-                  onClick={() => void handleSaveStep({ current_step: 7, arms_plan: draftArmsPlan })}
+                  onClick={() =>
+                    void handleSaveStep({ current_step: 7, arms_plan: sanitizeArmsPlanForServer(draftArmsPlan) })
+                  }
                 >
                   Save Arms Draft
                 </Button>
@@ -1825,28 +1984,28 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
       )}
 
       {activeStep === 8 && (
-        <TrustCheckPanel
+        <TrustCheckController
           study={activeStudy}
           loadState={trustLoadState}
           canEdit={canEdit}
           busy={busy}
-          onRefresh={() => void refreshCalibrations(activeStudy.study_id)}
+          onRefresh={() => void refreshCalibrations(activeStudy.study_id, activeStudy.revision_num)}
+          onProceedStep9={() => setActiveStep(9)}
         />
       )}
 
       {activeStep === 9 && (
-        <Alert>
-          <AlertTitle>Study launch is not connected in this release</AlertTitle>
-          <AlertDescription>
-            Launch from /evals → New measurement. That measurement is separate and will not be linked to this study.
-            Study binding arrives in a later release.
-          </AlertDescription>
-        </Alert>
+        <Step9LaunchPanel
+          study={activeStudy}
+          trustLoadState={trustLoadState}
+          canEdit={canEdit}
+          busy={busy}
+          onRefreshCalibrations={() => void refreshCalibrations(activeStudy.study_id, activeStudy.revision_num)}
+          onGoStep8={() => setActiveStep(8)}
+        />
       )}
 
-      {activeStep === 10 && (
-        <StudyReadoutView study={activeStudy} loadState={readoutLoadState ?? { kind: 'unavailable' }} busy={busy} />
-      )}
+      {activeStep === 10 && <StudyReadoutPanel study={activeStudy} overrideLoadState={readoutLoadState} busy={busy} />}
     </div>
   );
 }

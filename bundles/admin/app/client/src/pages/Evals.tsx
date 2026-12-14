@@ -1303,6 +1303,14 @@ export function EvalsPage() {
         : null,
     [selectedParentStudy, selectedRunRow]
   );
+  const versionMeasurement = selectedRunRow?.card_comparison?.trim() ?? '';
+  const versionParams = useMemo(
+    () => ({ catalog: sql.string(kit.catalog), measurement_ids: sql.string(versionMeasurement) }),
+    [kit.catalog, versionMeasurement]
+  );
+  const versionTasks = useSwrAnalyticsQuery('eval_compare_tasks', versionParams, {
+    autoStart: Boolean(versionMeasurement && (selectedParentMeasurement?.arms.length ?? 0) > 1 && !isCompareMode),
+  });
   const taskQuarantine = useSwrAnalyticsQuery('task_quarantine', params, {
     autoStart: isLegacySuitesLink,
   });
@@ -1532,6 +1540,12 @@ export function EvalsPage() {
                           metrics: metricsByRun.get(a.row.run_id) ?? [],
                           telemetry: latencyByRun.get(a.row.run_id) ?? null,
                           taskRates: taskRatesByRun.get(a.row.run_id) ?? [],
+                          pendingPassingTrials: passingPendingByRun.get(a.row.run_id),
+                          versionTasks: versionTasks.error
+                            ? []
+                            : versionTasks.data?.filter(
+                                (t) => t.run_id === a.row.run_id && t.measurement_id === versionMeasurement
+                              ),
                           descriptiveSuppressed: a.descriptiveSuppressed,
                           comparisonWithheld: a.isReference
                             ? a.comparisonWithheld && a.verdict.rung !== 'no_baseline'

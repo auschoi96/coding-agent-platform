@@ -157,6 +157,8 @@ export function BenchmarkTaskUploadPanel({
   const [stagingBusy, setStagingBusy] = useState(false);
   const [stageError, setStageError] = useState<{ error: string; nextAction: string | null } | null>(null);
   const [staged, setStaged] = useState<StagedBenchmarkTaskSummary | null>(null);
+  const activeStagingIdRef = useRef<string | null>(null);
+  activeStagingIdRef.current = staged?.stagingId ?? null;
   const [recentStaged, setRecentStaged] = useState<RecentStagedEntry[]>([]);
   const [volumeStaged, setVolumeStaged] = useState<StagedBenchmarkTaskListItem[]>([]);
   const [stagedLoading, setStagedLoading] = useState(false);
@@ -1814,7 +1816,7 @@ export function BenchmarkTaskUploadPanel({
                 <TaskAdvancedEditor
                   staged={staged}
                   onTaskEdited={(updated, proofInvalidated) => {
-                    setStaged(updated);
+                    setStaged((prev) => (prev?.stagingId === updated.stagingId ? updated : prev));
                     setRecentStaged((prev) =>
                       prev.map((item) =>
                         item.staged.stagingId === updated.stagingId ? { ...item, staged: updated } : item
@@ -1845,8 +1847,10 @@ export function BenchmarkTaskUploadPanel({
                           showBanner: true,
                         },
                       }));
-                      setProposal(null);
-                      setManualProofId('');
+                      if (activeStagingIdRef.current === sid) {
+                        setProposal(null);
+                        setManualProofId('');
+                      }
                       setManualProofIdByStagingId((prev) => {
                         const next = { ...prev };
                         delete next[sid];
