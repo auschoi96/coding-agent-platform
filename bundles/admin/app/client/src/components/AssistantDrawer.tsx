@@ -46,6 +46,7 @@ import {
 } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { SkillProposalDetails } from '@/components/SkillProposalDetails';
+import { AssistantMarkdown } from '@/components/AssistantMarkdown';
 import { StudyStepProposalCard } from '@/components/StudyStepProposalCard';
 import { useStudyProposalHandoff } from '@/lib/study-proposal-handoff';
 import {
@@ -1293,8 +1294,8 @@ export function AssistantDrawer({
                     <ToolActivityCollapsible toolEvents={msg.toolEvents} />
                   )}
                   {msg.text && (
-                    <div className="rounded-lg border border-border bg-card px-3 py-2.5 text-xs text-foreground leading-relaxed whitespace-pre-wrap break-words">
-                      {msg.text}
+                    <div className="rounded-lg border border-border bg-card px-3 py-2.5 text-xs text-foreground">
+                      <AssistantMarkdown text={msg.text} />
                     </div>
                   )}
                   {msg.pendingDrafts?.map((proposal) => (
@@ -1329,9 +1330,9 @@ export function AssistantDrawer({
               {(streamingTools.length > 0 || streamingSubagents.length > 0) && (
                 <ToolActivityCollapsible toolEvents={streamingTools} subagents={streamingSubagents} />
               )}
-              <div className="rounded-lg border border-primary/30 bg-card px-3 py-2.5 text-xs text-foreground leading-relaxed whitespace-pre-wrap break-words">
+              <div className="rounded-lg border border-primary/30 bg-card px-3 py-2.5 text-xs text-foreground">
                 {streamingText ? (
-                  streamingText
+                  <AssistantMarkdown text={streamingText} />
                 ) : (
                   <span className="inline-flex items-center gap-2 text-muted-foreground">
                     <Spinner className="size-3.5" />
