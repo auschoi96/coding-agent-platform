@@ -235,6 +235,58 @@ function makeSuccessResult(
 }
 
 describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails)', () => {
+  it('guides a new workflow and streams only the validated intake, with no study writes or stored cards', async () => {
+    const history: string[] = [];
+    let tools: ReturnType<typeof createAssistantTools> = [];
+    const subject = { subject_kind: 'workflow', subject_ref: 'New model and validation skill', example_ids: [] };
+    const app = makeTestApp(
+      {
+        getOboToken: () => Promise.resolve('synthetic'),
+        loadPrices: () => Promise.resolve({}),
+        readDenylistObo: () => Promise.resolve(['excluded-term']),
+        runSql: (stmt, params) => {
+          if (stmt.includes('is_account_group_member')) return Promise.resolve([['true']]);
+          if (params?.tbl === 'cap_cat.cap_evals.study_specs_v1') {
+            expect(app.isInAsUser()).toBe(true);
+            expect(stmt.trim()).toMatch(/^SELECT/);
+          }
+          if (stmt.includes('MERGE INTO')) history.push(JSON.stringify(params));
+          return Promise.resolve([]);
+        },
+        createMcpServer: (deps) => {
+          tools = createAssistantTools(deps);
+          return createAssistantMcpServer(deps);
+        },
+        queryFn: ({ options }) => {
+          expect(options.systemPrompt).toContain('A bundle comparison cannot identify a component effect');
+          expect(options.systemPrompt).toContain('get_study_template');
+          expect(options.systemPrompt).toContain('at most 3 named candidates');
+          async function* stream(): AsyncGenerator<SDKMessage> {
+            const tool = tools.find((t) => t.name === 'propose_study_step')!;
+            const propose = (payload: unknown) =>
+              tool.handler({ studyId: 'migration', step: 1, payloadJson: JSON.stringify(payload) }, {});
+            expect((await propose({ ...subject, redaction_checked: true })).isError).toBe(true);
+            expect((await propose({ ...subject, subject_ref: 'excluded-term' })).isError).toBe(true);
+            expect((await propose(subject)).isError).toBeUndefined();
+            yield makeSuccessResult({}, 'Review the draft.');
+          }
+          return stream();
+        },
+      },
+      { workspaceId: '123456' }
+    );
+    const res = await app.invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'reader@example.com' },
+      body: { message: 'Test our changes together.', pageContext: { pathname: '/evals', studio: 'new' } },
+    });
+    expect(res.sseEvents.filter((e) => e.type === 'study_intake_proposal')).toEqual([
+      { type: 'study_intake_proposal', proposal: { studyId: 'migration', subject, persisted: false } },
+    ]);
+    expect(res.sseEvents[res.sseEvents.length - 1]?.type).toBe('done');
+    expect(history).toHaveLength(1);
+    expect(history[0]).not.toContain(subject.subject_ref);
+  });
+
   it('streams only server-validated study edits and never stores the card or signs a draft', async () => {
     const brief = {
       summary: 'Measure deterministic schema checks.',
@@ -724,6 +776,17 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
       body: { message: 'hi', pageContext: { pathname: '/change-sets/x', changeId: '../etc/passwd' } },
     });
     expect(badChangeId.status).toBe(400);
+    for (const studio of [
+      { studyId: 'other/thing', step: 2, revision: 1 },
+      { studyId: 's', step: 11, revision: 1 },
+      { studyId: 's', step: 2, revision: 0 },
+    ]) {
+      const res = await invoke('POST', '/api/cc/assistant/chat', {
+        headers,
+        body: { message: 'hi', pageContext: { pathname: '/evals', studio } },
+      });
+      expect(res.status).toBe(400);
+    }
   });
 });
 

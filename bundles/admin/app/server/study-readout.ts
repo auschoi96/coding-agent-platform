@@ -1,5 +1,7 @@
+import { z } from 'zod';
 import {
   STUDY_CALIBRATION_TABLE,
+  type StudyMetricTemplateSpec,
   type StudyReadoutResponse,
   type StudyReadoutRun,
   type StudyTaskObservation,
@@ -14,6 +16,8 @@ interface LockedIdentity {
   lockDigest: string;
   cardDigest: string;
   reportPair?: StudyArmsPlan['report_pair'];
+  baselineOnly?: boolean;
+  metrics?: StudyMetricTemplateSpec[];
 }
 
 // Rank before checking eligibility. Re-gating a run can invalidate previously published evidence.
@@ -46,7 +50,7 @@ WITH ranked AS (
     AND labels['card.study_suite_digest'] = :suite_digest
     AND suite_digest = :suite_digest
 ), matched AS (
-SELECT g.gated_at, g.run_id, g.comparison_id, g.verdict, g.rung, g.better, g.broken_kinds,
+SELECT g.gated_at, MIN(COALESCE(t.started_at, t.recorded_at)) AS started, g.run_id, g.comparison_id, g.verdict, g.rung, g.better, g.broken_kinds,
        CASE WHEN COUNT(t.est_list_cost) = COUNT(*) AND MIN(t.est_list_cost) >= 0
             THEN SUM(t.est_list_cost) END AS estimated_usd,
        g.arm, g.pass_at_1, g.baseline_pass_at_1, g.delta, g.ci_low, g.ci_high,
@@ -58,7 +62,8 @@ SELECT g.gated_at, g.run_id, g.comparison_id, g.verdict, g.rung, g.better, g.bro
        MIN(COALESCE(t.labels['byo_config_digest'],'')) AS config_min, MAX(COALESCE(t.labels['byo_config_digest'],'')) AS config_max,
        MIN(COALESCE(t.labels['byo_wheelhouse_digest'],'')) AS wheelhouse_min, MAX(COALESCE(t.labels['byo_wheelhouse_digest'],'')) AS wheelhouse_max,
        CASE WHEN MAX(i.last_hack) > g.gated_at THEN NULL ELSE MAX(g.pair_result) END AS pair_result,
-       MAX(g.incomplete_kinds) AS incomplete_kinds
+       MAX(g.incomplete_kinds) AS incomplete_kinds,
+       CASE WHEN MAX(i.last_hack) > g.gated_at THEN 1 ELSE 0 END AS needs_review
 FROM eligible g JOIN IDENTIFIER(:usage) t ON g.run_id = t.run_id
 LEFT JOIN (
   SELECT trial_id, MAX(scanned_at) AS last_hack FROM IDENTIFIER(:integrity)
@@ -81,9 +86,9 @@ HAVING COUNT(DISTINCT t.trial_id) = COUNT(*)
 SELECT run_id, comparison_id, verdict, rung, better, broken_kinds, estimated_usd,
        arm, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, observed,
        COUNT(*) OVER () AS result_count, runtime_min, runtime_max, requirements_min, requirements_max,
-       pinning_min, pinning_max, config_min, config_max, wheelhouse_min, wheelhouse_max, pair_result, incomplete_kinds
+       pinning_min, pinning_max, config_min, config_max, wheelhouse_min, wheelhouse_max, pair_result, incomplete_kinds, started, needs_review, CAST(gated_at AS STRING) AS gate_time
 FROM matched
-ORDER BY gated_at DESC, run_id
+ORDER BY started DESC, run_id
 LIMIT 201`;
 
 function observedTasks(raw: string | null): StudyTaskObservation[] {
@@ -115,10 +120,15 @@ function observedTasks(raw: string | null): StudyTaskObservation[] {
   return [...tasks.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function runSummary(row: readonly (string | null)[], revision: number, suiteDigest: string): StudyReadoutRun {
+function runSummary(
+  row: readonly (string | null)[],
+  revision: number,
+  suiteDigest: string,
+  baselineOnly?: boolean
+): StudyReadoutRun {
   const [runId, comparison, legacy, rung, better, brokenKinds, rawCost] = row;
   if (
-    (row.length !== 7 && row.length !== 25 && row.length !== 27) ||
+    (row.length !== 7 && row.length !== 25 && row.length !== 27 && row.length !== 30) ||
     !runId?.trim() ||
     !comparison?.trim() ||
     !legacy?.trim() ||
@@ -126,11 +136,21 @@ function runSummary(row: readonly (string | null)[], revision: number, suiteDige
   ) {
     throw new Error('Invalid gate summary.');
   }
-  // gate.py suppresses effect and cost fields for incomplete and sandbox-void runs.
-  // Never reconstruct those fields from usage, or sum the gate's per-success price.
+  // A valid first run retains its own score even though a comparison needs
+  // history. Only accept the gate's explicit no_baseline result for current.
+  if (baselineOnly && (row[7] !== 'current' || comparison !== runId))
+    throw new Error('Current-only study has unexpected candidate evidence.');
+  const noHistory =
+    baselineOnly &&
+    legacy === 'no_baseline' &&
+    rung === 'incomplete' &&
+    !brokenKinds &&
+    row[26] === 'no_baseline' &&
+    row[28] === '0';
   const suppressed =
+    row[28] === '1' ||
     legacy === 'incomplete' ||
-    rung === 'incomplete' ||
+    (rung === 'incomplete' && !noHistory) ||
     rung === 'not_tested' ||
     brokenKinds?.split(',').some((kind) => kind.trim() === 'sandbox_void');
   const numberAt = (index: number) => {
@@ -162,27 +182,114 @@ function runSummary(row: readonly (string | null)[], revision: number, suiteDige
           ...(requirementsDigest && pinning === 'requirements_hashes' ? { requirementsDigest } : {}),
           ...(pinning && !(pinning === 'requirements_hashes' && requirementsDigest) ? { unpinned: true } : {}),
           passRate: numberAt(8),
-          baselineRate: numberAt(9),
-          delta: numberAt(10),
-          low: numberAt(11),
-          high: numberAt(12),
+          baselineRate: baselineOnly ? null : numberAt(9),
+          delta: baselineOnly ? null : numberAt(10),
+          low: baselineOnly ? null : numberAt(11),
+          high: baselineOnly ? null : numberAt(12),
           tasks: observedTasks(row[13]),
         }
       : undefined;
+  // The general gate can compare repeated current runs to historical runs
+  // outside this study. Never pass that directional claim into a baseline readout.
+  let verdict = rung === 'safe' && better === 'true' ? 'better' : rung;
+  if (row[28] === '1') verdict = 'incomplete';
+  else if (noHistory) verdict = 'no_baseline';
+  else if (baselineOnly && rung !== 'broken') {
+    verdict =
+      !suppressed &&
+      evidence?.passRate != null &&
+      ['safe', 'better', 'worse', 'inconclusive', 'no_breakage'].includes(rung)
+        ? 'measured'
+        : 'incomplete';
+  }
   const amount = rawCost?.trim() ? Number(rawCost) : null;
   return {
     runId,
     comparison,
     ...(evidence ? { evidence } : {}),
-    verdict: rung === 'safe' && better === 'true' ? 'better' : rung,
+    verdict,
     costUsd: !suppressed && amount !== null && Number.isFinite(amount) && amount >= 0 ? amount : null,
   };
+}
+
+// Use the gate's per-run coverage, never a paired mean from an unrelated historical baseline.
+const referenceCoverage = z.strictObject({
+  mean: z.number(),
+  eligible: z.int().positive(),
+  task_ids: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1),
+});
+
+async function referenceMetrics(
+  sql: SqlRunner,
+  catalog: string,
+  runId: string,
+  gateTime: string,
+  suite: string,
+  metrics: StudyMetricTemplateSpec[]
+): Promise<NonNullable<StudyReadoutRun['referenceMetrics']>> {
+  const rows = await sql(
+    `SELECT metric_name,kind,direction,range_min,range_max,unit,cand_trials,cand_tasks,
+      ci_status,labels['coverage_v1'],metric_spec_sha256
+    FROM IDENTIFIER(:metrics)
+    WHERE run_id=:run_id AND suite_digest=:suite_digest
+      AND CAST(gated_at AS STRING)=:gate_time
+      AND labels['arm']='current' AND labels['comparison']=:run_id
+      AND labels['study_evidence_status']='eligible'
+      AND gated_at=(SELECT MAX(gated_at) FROM IDENTIFIER(:gates) WHERE run_id=:run_id)
+    LIMIT 101`,
+    {
+      metrics: `${catalog}.cap_evals.harbor_gate_metric_results`,
+      gates: `${catalog}.cap_evals.harbor_gate_results`,
+      run_id: runId,
+      suite_digest: suite,
+      gate_time: gateTime,
+    }
+  );
+  if (rows.length > 100) return [];
+  return metrics.flatMap((spec) => {
+    const matches = rows.filter((row) => row[0] === spec.name);
+    if (matches.length !== 1) return [];
+    const [name, kind, direction, low, high, unit, trials, tasks, status, json, digest] = matches[0];
+    if (
+      kind !== spec.kind ||
+      direction !== spec.direction ||
+      !low ||
+      !high ||
+      Number(low) !== spec.range[0] ||
+      Number(high) !== spec.range[1] ||
+      (unit || null) !== (spec.unit || null) ||
+      !/^[a-f0-9]{64}$/.test(digest) ||
+      !['no_baseline', 'ok', 'single_task', 'unsupported_range', 'zero_variance_tie'].includes(status)
+    )
+      return [];
+    let raw: unknown;
+    try {
+      raw = JSON.parse(json) as unknown;
+    } catch {
+      return [];
+    }
+    const coverage = referenceCoverage.safeParse(raw);
+    if (!coverage.success) return [];
+    const { mean, eligible, task_ids } = coverage.data;
+    const observed = Number(trials);
+    if (
+      !Number.isSafeInteger(observed) ||
+      observed < task_ids.length ||
+      observed > eligible ||
+      task_ids.length !== Number(tasks) ||
+      new Set(task_ids).size !== task_ids.length ||
+      mean < spec.range[0] ||
+      mean > spec.range[1]
+    )
+      return [];
+    return [{ name, mean, observed, eligible }];
+  });
 }
 
 export async function readStudyEvidence(
   oboRunSql: SqlRunner,
   catalog: string,
-  { studyId, revision, lockDigest, cardDigest, reportPair }: LockedIdentity
+  { studyId, revision, lockDigest, cardDigest, reportPair, baselineOnly, metrics }: LockedIdentity
 ): Promise<StudyReadoutResponse> {
   const identity = { study_id: studyId, lock_digest: lockDigest, card_digest: cardDigest };
   // Use the same latest receipt as launch. Never fall back past a failing calibration.
@@ -225,7 +332,37 @@ export async function readStudyEvidence(
   if (rows.some((row) => row.length >= 25 && Number(row[14]) !== rows.length))
     throw new Error('Incomplete readout response.');
   // A gate verdict alone cannot resolve the study's individual claims.
-  const runs = rows.map((row) => runSummary(row, revision, suite));
+  const runs = rows.map((row) => runSummary(row, revision, suite, baselineOnly));
+  if (baselineOnly) {
+    // Chronology is based on the trials, so rejudging cannot reorder the series.
+    const usable = runs.filter(
+      (run) =>
+        (run.verdict === 'measured' || run.verdict === 'no_baseline') &&
+        run.evidence?.passRate != null &&
+        run.evidence.passRate >= 0 &&
+        run.evidence.passRate <= 1 &&
+        run.evidence.tasks.length > 0 &&
+        run.evidence.runtimeDigest
+    );
+    const first = usable[usable.length - 1];
+    if (first && rows.every((r) => r[27])) {
+      if (first === runs[runs.length - 1]) first.originalReference = true;
+      else first.referenceAfterExclusion = true;
+      const gateTime = rows[runs.indexOf(first)][29];
+      if (gateTime && metrics?.length) {
+        // If optional metric evidence is inaccessible, retain the independent
+        // suite score and show every unavailable metric explicitly.
+        first.referenceMetrics = await referenceMetrics(
+          oboRunSql,
+          catalog,
+          first.runId,
+          gateTime,
+          suite,
+          metrics
+        ).catch(() => []);
+      }
+    }
+  }
   if (reportPair) {
     // Both latest gate rows must still carry the exact same evaluation. Re-gating
     // either side alone invalidates a previous pair, even if the run IDs are reused.

@@ -1,0 +1,156 @@
+import { useState } from 'react';
+import { Button, Label } from '@databricks/appkit-ui/react';
+import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
+import { useCatalogParams } from '@/lib/kit';
+import { useSwrAnalyticsQuery } from '@/lib/swr-query';
+import { BenchmarksPage } from '@/pages/Benchmarks';
+import type { StudySpecRevision } from '../../../../shared/study-types';
+
+interface ExampleProps {
+  ids: string;
+  onChange: (ids: string) => void;
+  disabled: boolean;
+  editing?: boolean;
+  required?: boolean;
+}
+
+export function StudioExamples({ ids, onChange, disabled, editing, required }: ExampleProps) {
+  const [picker, setPicker] = useState<'closed' | 'open' | 'hidden'>('closed');
+  const open = picker === 'open';
+  const [text, setText] = useState(ids);
+  const field = editing ? 'step1-examples' : 'new-example-ids';
+  const examples = ids
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+  return (
+    <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-1">
+          <p className="text-sm font-medium">Session examples{!required && ' (optional with a reference)'}</p>
+          <p className="text-xs text-muted-foreground">
+            Use real work to build tasks later. Check for sensitive data first.
+          </p>
+        </div>
+        {!disabled && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="studio-add-example"
+            aria-expanded={open}
+            onClick={() => setPicker(open ? 'hidden' : 'open')}
+          >
+            {open ? 'Hide session picker' : 'Add a session'}
+          </Button>
+        )}
+      </div>
+      {examples.length > 0 && (
+        <p role="status" className="break-all text-sm">
+          Selected examples · {examples.join(', ')}
+        </p>
+      )}
+      <details>
+        <summary className="cursor-pointer text-xs text-link">Enter existing example IDs</summary>
+        <Label className="mt-3" htmlFor={field}>
+          Example IDs, separated by commas
+        </Label>
+        <input
+          id={field}
+          type="text"
+          disabled={disabled}
+          className="mt-1 w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+          value={editing ? text : ids}
+          onChange={(e) => {
+            setText(e.target.value);
+            onChange(e.target.value);
+          }}
+          placeholder="ex-001, ex-002"
+        />
+      </details>
+      {picker !== 'closed' && !disabled && (
+        <div hidden={!open}>
+          <BenchmarksPage
+            studio={{
+              kind: 'example',
+              onSelect: (id) => {
+                const next = Array.from(new Set([...examples, id])).join(', ');
+                setText(next);
+                onChange(next);
+                setPicker('closed');
+              },
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TaskFiles() {
+  const params = useCatalogParams();
+  const quarantine = useSwrAnalyticsQuery('task_quarantine', params);
+  return <BenchmarkTaskUploadPanel quarantinedTasks={quarantine.data ?? []} />;
+}
+
+export function StudioTasks({
+  study,
+  onSelectStep,
+}: {
+  study: StudySpecRevision;
+  onSelectStep: (step: number) => void;
+}) {
+  const [showFiles, setShowFiles] = useState<boolean | null>(null);
+  const [showBuilder, setShowBuilder] = useState<boolean | null>(null);
+  const sessionTask = study.claims_matrix?.rows.some((row) => row.origin === 'from_session');
+  return (
+    <section className="rounded-lg border border-border bg-card p-4 space-y-3 text-sm" data-testid="studio-tasks">
+      <h2 className="font-semibold">Do you already have working tasks?</h2>
+      <p className="text-muted-foreground">
+        If the tasks in <code className="break-all">{study.claims_matrix?.suite_name}</code> are ready, continue to the
+        environment below. Otherwise, build or upload them here, check the proof and record it in Step 5 before locking
+        the study.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        {sessionTask &&
+          (study.subject.example_ids.length ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="studio-build-task"
+              onClick={() => setShowBuilder(!showBuilder)}
+            >
+              {showBuilder ? 'Hide task builder' : 'Build from a saved session'}
+            </Button>
+          ) : (
+            <Button type="button" variant="outline" size="sm" onClick={() => onSelectStep(1)}>
+              Add a session in Step 1
+            </Button>
+          ))}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-testid="studio-upload-task"
+          onClick={() => setShowFiles(!showFiles)}
+        >
+          {showFiles ? 'Hide task editor' : 'Stage and prove task files'}
+        </Button>
+        <Button type="button" variant="ghost" size="sm" onClick={() => onSelectStep(5)}>
+          Review proof in Step 5
+        </Button>
+      </div>
+      {showFiles !== null && (
+        <div hidden={!showFiles}>
+          <TaskFiles />
+        </div>
+      )}
+      {showBuilder !== null && (
+        <div hidden={!showBuilder}>
+          <BenchmarksPage studio={{ kind: 'task', studyId: study.study_id, revision: study.revision_num }} />
+        </div>
+      )}
+    </section>
+  );
+}

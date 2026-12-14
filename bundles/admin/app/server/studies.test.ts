@@ -204,6 +204,23 @@ function makeValidArms(): StudyArmsPlan {
 }
 
 describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
+  it('requires explicit current-only intent and keeps locks for comparison studies unchanged', () => {
+    const plan = { ...makeValidArms(), arms: [] };
+    expect(() => validateArmsPlan(plan)).toThrow(/candidate arms/);
+    expect(validateArmsPlan({ ...plan, baseline_only: true })).toEqual({ ...plan, baseline_only: true });
+    expect(() => validateArmsPlan({ ...makeValidArms(), baseline_only: true })).toThrow(/empty candidate list/);
+    expect(() =>
+      validateArmsPlan({ ...plan, baseline_only: true, report_pair: { reference: 'a', candidate: 'b' } })
+    ).toThrow();
+    const criterion = { ...makeValidCard().claims[0], pre_registered_claim: 'baseline', margin: null };
+    expect(validateStudyCardInput({ claims: [criterion] }).ok).toBe(true);
+    expect(
+      validateStudyCardInput({
+        claims: [criterion, { ...criterion, claim_id: 'C2', pre_registered_claim: 'better', sequence_order: 2 }],
+      }).ok
+    ).toBe(false);
+  });
+
   it('locks the ordered candidate pair without changing the job arm payload', () => {
     const plan = {
       ...makeValidArms(),
@@ -535,6 +552,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     const armsPlan = makeValidArms();
     for (const [suite, plan, reason] of [
       [undefined, armsPlan, /suite/i],
+      [matrix.suite_name, { ...armsPlan, arms: [], baseline_only: true }, /measurement type/i],
       ['sql-migration-v1', armsPlan, /suite/i],
       ['suites/../suites/demo.yaml', armsPlan, /shortest/i],
       [matrix.suite_name, { ...armsPlan, current_model: 'coding_default' }, /model/i],

@@ -247,7 +247,7 @@ describe('StudyStudio loading / empty / error states', () => {
   it('renders loading skeleton state cleanly', () => {
     const html = renderToStaticMarkup(<StudyStudio initialState={{ kind: 'loading' }} />);
     expect(html).toContain('data-testid="study-studio-loading"');
-    expect(html).toContain('Value Study Studio');
+    expect(html).toContain('Study Studio');
   });
 
   it('renders empty state with study creation entry when no studies exist', () => {
@@ -256,6 +256,14 @@ describe('StudyStudio loading / empty / error states', () => {
     );
     expect(html).toContain('data-testid="study-studio-empty"');
     expect(html).toContain('Create your first study');
+    expect(html).toContain('Get started with Study Studio');
+    expect(html).not.toContain('new-study-id');
+    expect(html).not.toContain('benchmark task intake');
+    const reader = renderToStaticMarkup(
+      <StudyStudio initialState={{ kind: 'ready', studies: [], canEdit: false, activeStudyId: null }} />
+    );
+    expect(reader).toContain('read-only');
+    expect(reader).not.toContain('start-studio');
   });
 
   it('renders error state with retry action when Phase 0 tables or SQL fail', () => {
@@ -1008,6 +1016,8 @@ describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => 
       vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
         const url = requestUrlOf(input);
         const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : null;
+        if (url === '/api/cc/assistant/sessions' && !init?.method)
+          return Promise.resolve(new Response('{"sessions":[]}'));
         calls.push({ url, body });
         const created = makeStudy({
           study_id: typeof body?.study_id === 'string' ? body.study_id : 'byo-study-1',
@@ -1031,6 +1041,8 @@ describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => 
         container
       );
 
+      await clickBtn(byTestId(container, 'start-studio'));
+      await clickBtn(byTestId(container, 'studio-manual-mode'));
       await changeVal(byId(container, 'new-study-id'), 'byo-study-1');
       await changeVal(byId(container, 'new-subject-kind'), 'byo_agent_runtime');
       expect(byTestId(container, 'new-study-byo-intake')).toBeTruthy();
@@ -1370,9 +1382,8 @@ describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => 
       expect(resolveStudyA).not.toBeNull();
 
       // Switch active study A -> B while getStudy('study-a') is still pending
-      const select = findAll(container, (n) => n.getAttribute?.('aria-label') === 'Select study')[0];
-      expect(select).toBeTruthy();
-      await changeVal(select, 'study-b');
+      await clickBtn(byTestId(container, 'guide-resume-study-study-b'));
+      expect(listSpy).toHaveBeenCalledTimes(1);
       await act(async () => {
         await Promise.resolve();
         await Promise.resolve();

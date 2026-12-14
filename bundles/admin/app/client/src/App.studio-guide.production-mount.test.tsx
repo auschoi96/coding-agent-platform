@@ -44,14 +44,9 @@ async function loadRealStudyServerValidators(): Promise<RealStudyServerValidator
 }
 
 // ---------------------------------------------------------------------------
-// Production-mount proof for wip/next12-studio-guide-ui (real <App />,
-// fetch-only mocks, zero injected child props).
-// Proves:
-//   1. Guided start/resume prefill opens real <AssistantDrawer /> with
-//      study_id + revision + intended outcome + versions + artifacts, with
-//      ZERO auto-send and ZERO URL goal/config leakage;
-//   2. Benchmark handoff link omits study/revision when no saved claims matrix
-//      exists and carries study=<encoded_id>&revision=<rev> when saved;
+// Production-mount proof for Study Studio.
+//   1. Guidance stays in the editor, with no drawer, auto-send or goal in the URL.
+//   2. Selecting or saving a study does not reload the list.
 //   3. Resume opens a saved study at its saved current_step;
 //   4. Reuse setup POSTs strictly { study_id, reuse_from: { study_id, revision_num } }
 //      with NO subject key, clears locks/proof/calibrations into a fresh unsealed
@@ -105,6 +100,7 @@ vi.mock('@databricks/appkit-ui/js', () => ({
 vi.mock('@databricks/appkit-ui/react', async () => {
   const React = await import('react');
   const h = React.createElement;
+  const stableAnalytics = { data: [] as unknown[], loading: false, error: null, refetch: vi.fn() };
   type Props = Record<string, unknown> & { children?: ReactNode };
 
   const passthrough = (tag: 'div' | 'span' | 'main' | 'label' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
@@ -289,7 +285,7 @@ vi.mock('@databricks/appkit-ui/react', async () => {
     TooltipContent: Div,
     TooltipProvider: Div,
     TooltipTrigger: FragmentWrap,
-    useAnalyticsQuery: () => ({ data: [], loading: false, error: null, refetch: vi.fn() }),
+    useAnalyticsQuery: () => stableAnalytics,
   };
 });
 
@@ -313,6 +309,7 @@ type DomNode = {
 
 type ReactPropsBag = {
   onClick?: (e: unknown) => void;
+  onSubmit?: (e: unknown) => void;
   onChange?: (e: unknown) => void;
   disabled?: boolean;
   value?: unknown;
@@ -519,6 +516,7 @@ function installGuideMockServer(realServer: RealStudyServerValidators) {
     validateStudySubject,
   } = realServer;
   const calls: RecordedCall[] = [];
+  const replies: unknown[][] = [];
   const studies = makeInitialStudies();
   const calibrationsByStudy: Record<string, StudyCalibrationReceipt[]> = {
     'sdk-v2-release': [
@@ -571,6 +569,14 @@ function installGuideMockServer(realServer: RealStudyServerValidators) {
     }
     calls.push({ method, url, body });
 
+    if (url === '/api/cc/assistant/chat') {
+      const events = replies.shift() ?? [];
+      return Promise.resolve(
+        new Response(events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join(''), {
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      );
+    }
     if (url === '/api/cc/context') {
       return Promise.resolve(
         jsonResponse({
@@ -582,6 +588,12 @@ function installGuideMockServer(realServer: RealStudyServerValidators) {
           user: 'approver@example.com',
         })
       );
+    }
+    if (url.startsWith('/api/cc/benchmarks/examples?')) {
+      return Promise.resolve(jsonResponse({ examples: [{ exampleId: 'ex-101', label: 'good' }], runs: [] }));
+    }
+    if (url.startsWith('/api/cc/benchmarks/sessions?')) {
+      return Promise.resolve(jsonResponse({ sessions: [], notes: [] }));
     }
     if (url === '/api/cc/warmup') return Promise.resolve(jsonResponse({ ok: true }));
     if (url === '/api/cc/build') return Promise.resolve(jsonResponse({ buildId: 'guide-test-build' }));
@@ -761,7 +773,7 @@ function installGuideMockServer(realServer: RealStudyServerValidators) {
   });
 
   vi.stubGlobal('fetch', fetchMock);
-  return { calls, studies };
+  return { calls, studies, replies };
 }
 
 async function mountRealApp(dom: ReturnType<typeof installTestDom>) {
@@ -790,17 +802,185 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     clearSwrCache();
   });
 
-  it('prefills guided interview without auto-send or URL leakage, resumes saved studies, links saved matrix with study+revision, and reuses setup without subject', async () => {
+  it('starts with chat, creates only after review, then stages and saves a grounded brief in the same conversation', async () => {
+    const server = installGuideMockServer(await loadRealStudyServerValidators());
+    server.studies.length = 0;
+    const app = await mountRealApp(dom);
+    const node = (id: string) => byTestId(app.container, id);
+    const chatCalls = () => server.calls.filter((c) => c.url === '/api/cc/assistant/chat');
+    const writes = () => server.calls.filter((c) => c.method === 'POST' && c.url.startsWith('/api/cc/studies'));
+    const sessionId = 'sess-123';
+    const done = (text: string) => ({
+      type: 'done',
+      sessionId,
+      message: { role: 'assistant', text },
+      usage: {
+        inputTokens: 10,
+        outputTokens: 4,
+        cacheCreationTokens: 0,
+        cacheReadTokens: 0,
+        estimatedUsd: null,
+        priceStatus: 'unknown',
+      },
+    });
+    const subject = {
+      subject_kind: 'workflow',
+      subject_ref: 'New model plus validation skill',
+      example_ids: ['ex-101'],
+    };
+    const brief = makeInitialStudies()[1].purpose_brief;
+    try {
+      await clickNode(node('start-studio'));
+      expect(node('studio-chat-mode')?.getAttribute?.('aria-pressed')).toBe('true');
+      expect(chatCalls()).toHaveLength(0);
+      await setVal(node('studio-message'), 'Compare two changes together.');
+      await clickNode(node('studio-manual-mode'));
+      expect(node('studio-manual-mode')?.getAttribute?.('aria-pressed')).toBe('true');
+      await clickNode(node('studio-chat-mode'));
+      expect(reactPropsOf(node('studio-message')!)?.value).toBe('Compare two changes together.');
+      const submit = async () => {
+        const form = findNodes(node('studio-interview')!, (n) => n.tagName === 'FORM')[0];
+        act(() => {
+          reactPropsOf(form)!.onSubmit!({ preventDefault: () => {} });
+        });
+        await flush(6);
+      };
+      server.replies.push([done('Which examples should I use?')]);
+      await submit();
+      expect(node('studio-interview')?.textContent).toContain('Which examples');
+      expect(chatCalls()[0].body).toMatchObject({ pageContext: { pathname: '/evals', studio: 'new' } });
+      await clickNode(node('chat-add-example'));
+      await flush(8);
+      await clickNode(
+        findNodes(
+          node('studio-interview')!,
+          (n) => n.tagName === 'BUTTON' && n.textContent?.includes('ex-101') === true
+        )[0]
+      );
+      expect(reactPropsOf(node('studio-message')!)?.value).toContain('ex-101');
+      expect(chatCalls()).toHaveLength(1);
+      server.replies.push([
+        { type: 'study_intake_proposal', proposal: { studyId: 'workflow-1', subject, persisted: false } },
+        done('Review the proposed workflow.'),
+      ]);
+      await submit();
+      expect(writes()).toHaveLength(0);
+      expect(reactPropsOf(node('studio-create-proposal')!)?.disabled).toBe(true);
+      act(() => {
+        reactPropsOf(node('studio-intake-check')!)!.onChange!({ target: { checked: true } });
+      });
+      await clickNode(node('studio-create-proposal'));
+      await flush(6);
+      expect(writes()).toHaveLength(1);
+      expect(writes()[0].body).toEqual({
+        study_id: 'workflow-1',
+        subject: { ...subject, redaction_checked: true },
+        assistant_session_id: sessionId,
+      });
+      expect(chatCalls()).toHaveLength(2);
+      server.replies.push([
+        {
+          type: 'study_step_proposal',
+          proposal: {
+            proposalKind: 'study_step_proposal',
+            studyId: 'workflow-1',
+            expectedRevision: 1,
+            persisted: false,
+            step: 2,
+            field: 'purpose_brief',
+            before: null,
+            payload: brief,
+            guardrailsChecked: [],
+          },
+        },
+        done('Review your purpose brief.'),
+      ]);
+      await clickNode(node('studio-continue'));
+      await flush(8);
+      expect(chatCalls()[2].body).toMatchObject({
+        sessionId,
+        pageContext: { studio: { studyId: 'workflow-1', revision: 1, step: 2 } },
+      });
+      await clickNode(node('study-proposal-review-btn'));
+      expect(node('studio-proposal-staged')).toBeTruthy();
+      expect(writes()).toHaveLength(1);
+      await clickNode(node('save-step2-btn'));
+      await flush(8);
+      expect(writes()[1].body).toMatchObject({ expected_revision: 1, purpose_brief: brief });
+      expect(node('studio-chat-mode')?.getAttribute?.('aria-pressed')).toBe('true');
+      expect(chatCalls()).toHaveLength(3);
+      expect(routerHarness.lastRouter?.state.location.search).toBe('?view=studio');
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('keeps the in-progress form across Evals tabs and selects an example without starting a job', async () => {
+    const server = installGuideMockServer(await loadRealStudyServerValidators());
+    server.studies.length = 0;
+    const app = await mountRealApp(dom);
+    try {
+      const field = (id: string) => findNodes(app.container, (n) => n.getAttribute?.('id') === id)[0];
+      const tab = (view: string) => findNodes(app.container, (n) => n.getAttribute?.('data-hub-tab') === view)[0];
+      await clickNode(byTestId(app.container, 'start-studio'));
+      await clickNode(byTestId(app.container, 'studio-manual-mode'));
+      await setVal(field('new-study-id'), 'first-study');
+      await clickNode(tab('evals'));
+      await flush(6);
+      await clickNode(tab('studio'));
+      await flush(6);
+      expect(reactPropsOf(field('new-study-id'))?.value).toBe('first-study');
+      await clickNode(byTestId(app.container, 'studio-add-example'));
+      await flush(6);
+      expect(byTestId(app.container, 'benchmarks-main-tabs')).toBeUndefined();
+      await clickNode(
+        findNodes(app.container, (n) => n.tagName === 'BUTTON' && n.textContent?.includes('ex-101') === true)[0]
+      );
+      expect(reactPropsOf(field('new-example-ids'))?.value).toBe('ex-101');
+      expect(server.calls.filter((c) => c.method === 'GET' && c.url === '/api/cc/studies')).toHaveLength(1);
+      expect(server.calls.filter((c) => c.method === 'POST' && c.url.startsWith('/api/cc/'))).toHaveLength(0);
+      expect(routerHarness.lastRouter?.state.location.search).toBe('?view=studio');
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('uses the saved study revision for inline task generation and keeps collector proof checks in force', async () => {
+    const server = installGuideMockServer(await loadRealStudyServerValidators());
+    const study = server.studies[1];
+    study.current_step = 6;
+    study.status = 'card_locked';
+    study.study_lock_digest = null;
+    study.claims_matrix!.rows[0].origin = 'from_session';
+    server.studies.shift();
+    const app = await mountRealApp(dom);
+    try {
+      await clickNode(byTestId(app.container, 'studio-build-task'));
+      await flush(10);
+      expect(byTestId(app.container, 'study-task-import')?.textContent).toContain('Revision 7');
+      expect(byTestId(app.container, 'study-task-import')?.textContent).toContain('Requires separate compilation');
+      expect(reactPropsOf(byTestId(app.container, 'use-study-task')!)?.disabled).toBe(true);
+      expect(routerHarness.lastRouter?.state.location.search).toBe('?view=studio');
+      expect(server.calls.some((c) => c.method === 'POST')).toBe(false);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('guides in place, loads once, resumes and reuses studies without leaking draft inputs', async () => {
     const realServer = await loadRealStudyServerValidators();
     const { validateArmsPlan } = realServer;
     const server = installGuideMockServer(realServer);
     let app = await mountRealApp(dom);
 
     try {
-      // 1. Initial active study (draft-intake-v1) has NO saved matrix -> ordinary benchmark intake link
-      expect(byTestId(app.container, 'study-guide')).toBeTruthy();
-      const linkWithoutMatrix = byTestId(app.container, 'study-guide-benchmarks-link');
-      expect(linkWithoutMatrix?.getAttribute?.('href')).toBe('/evals?view=benchmarks&tab=create');
+      const listReads = () => server.calls.filter((c) => c.method === 'GET' && c.url === '/api/cc/studies');
+      expect(listReads()).toHaveLength(1);
+      expect(byTestId(app.container, 'study-guide-benchmarks-link')).toBeUndefined();
+      expect(byTestId(app.container, 'guide-start-interview-btn')).toBeUndefined();
+      const originalKey = routerHarness.lastRouter?.state.location.key;
+      await clickNode(findNodes(app.container, (n) => n.getAttribute?.('data-hub-tab') === 'studio')[0]);
+      expect(routerHarness.lastRouter?.state.location.key).toBe(originalKey);
 
       // 1b. Saving Step 7 from DEFAULT_ARMS_PLAN (which starts with bare {name:'current'} placeholder)
       // strips ONLY the bare placeholder while keeping current_model, passing REAL server validateArmsPlan!
@@ -817,9 +997,6 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       expect(server.studies.find((s) => s.study_id === 'draft-intake-v1')?.arms_plan?.current_model).toBe(
         'anthropic/prod_cat.cap_gateway.claude-sonnet'
       );
-
-      // 1c. Guide inputs typed on draft-intake-v1 MUST NOT leak when switching to sdk-v2-release!
-      await setVal(byTestId(app.container, 'guide-intended-outcome'), 'Draft-only outcome');
 
       // 1d. Unsaved edits on draft-intake-v1 are preserved when resuming draft-intake-v1,
       // and require explicit confirmation before switching to sdk-v2-release!
@@ -844,39 +1021,12 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       await flush(10);
       expect(byTestId(app.container, 'study-guide-active-badge')?.textContent).toContain('sdk-v2-release');
       expect(byTestId(app.container, 'trust-check-controller')).toBeTruthy();
-      // Guide state did NOT leak from draft-intake-v1!
-      expect(reactPropsOf(byTestId(app.container, 'guide-intended-outcome')!)?.value).toBe('');
       // Sealed study with status='study_locked' + matching pass receipt recommends Step 9 (not Step 8)!
       expect(byTestId(app.container, 'study-guide-next-action')?.textContent).toContain('Step 9');
       expect(byTestId(app.container, 'study-guide-next-action')?.textContent).not.toContain('Run Step 8');
 
-      const linkWithMatrix = byTestId(app.container, 'study-guide-benchmarks-link');
-      expect(linkWithMatrix?.getAttribute?.('href')).toBe(
-        '/evals?view=benchmarks&tab=create&study=sdk-v2-release&revision=7'
-      );
-
-      // 3. Guided interview prefill via useStudyProposalHandoff().openInterviewPrompt (NO auto-send, NO URL goal/config)
-      await setVal(byTestId(app.container, 'guide-intended-outcome'), 'Confirm SDK v3 avoids SQL regressions');
-      await setVal(byTestId(app.container, 'guide-versions'), 'sdk==2.4.0 vs sdk==3.0.0');
-      await setVal(byTestId(app.container, 'guide-artifacts'), 'skills/sql-migration/v3, wheelhouse, ex-101');
-      await clickNode(byTestId(app.container, 'guide-start-interview-btn'));
-      await flush(8);
-
-      const readTextValue = (node: DomNode): string => {
-        const v = reactPropsOf(node)?.value;
-        return typeof v === 'string' ? v : '';
-      };
-      const drawerTextarea = findNodes(
-        app.container,
-        (n) => n.tagName === 'TEXTAREA' && readTextValue(n).includes('study_id=sdk-v2-release')
-      )[0];
-      expect(drawerTextarea).toBeTruthy();
-      const prefilledPrompt = drawerTextarea ? readTextValue(drawerTextarea) : '';
-      expect(prefilledPrompt).toContain('study_id=sdk-v2-release');
-      expect(prefilledPrompt).toContain('revision=7');
-      expect(prefilledPrompt).toContain('Confirm SDK v3 avoids SQL regressions');
-      expect(prefilledPrompt).toContain('sdk==2.4.0 vs sdk==3.0.0');
-      expect(prefilledPrompt).toContain('skills/sql-migration/v3, wheelhouse, ex-101');
+      expect(listReads()).toHaveLength(1);
+      expect(byTestId(app.container, 'study-guide-benchmarks-link')).toBeUndefined();
 
       // Strictly NO auto-send (zero POSTs to assistant message/chat routes)
       const assistantWrites = server.calls.filter((c) => c.method === 'POST' && c.url.startsWith('/api/cc/assistant/'));
@@ -909,10 +1059,12 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       expect(byTestId(app.container, 'study-reuse-review-notice')?.textContent).toMatch(/Review pins and paths/i);
       expect(byTestId(app.container, 'study-step-1')).toBeTruthy();
 
-      // Saved matrix carried over to new rev 1 -> benchmark link points to new study_id & rev 1
-      expect(byTestId(app.container, 'study-guide-benchmarks-link')?.getAttribute?.('href')).toBe(
-        '/evals?view=benchmarks&tab=create&study=sdk-v3-release&revision=1'
-      );
+      // The saved matrix is available in context only at step 6.
+      expect(byTestId(app.container, 'studio-tasks')).toBeUndefined();
+      await clickNode(byTestId(app.container, 'studio-step-btn-6'));
+      expect(byTestId(app.container, 'studio-tasks')).toBeTruthy();
+      expect(byTestId(app.container, 'studio-upload-task')).toBeTruthy();
+      expect(listReads()).toHaveLength(1);
 
       // Unmount + remount real <App /> verifies fresh draft persisted on server with no inherited proof/locks
       app.unmount();

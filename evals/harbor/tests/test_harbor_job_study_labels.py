@@ -142,5 +142,17 @@ def test_g6_harbor_job_main_calls_validate_before_spend_and_merges_into_run_labe
     src = Path(harbor_job.__file__).read_text(encoding="utf-8")
     # validate_study_args must run before Sandbox execution / run_labels merge
     assert "study_labels = validate_study_args(a, arms)" in src
+    label_block = src.split("run_labels = {", 1)[1].split("rows = trial_rows(", 1)[0]
+    assert "**measurement_identity(plan.arm.name, a.run_id, multi, study_labels)," in label_block
     assert "**study_labels," in src
     assert src.index("study_labels = validate_study_args(a, arms)") < src.index("run_labels = {")
+
+
+def test_current_only_study_has_a_stable_readout_identity():
+    args = _args(study_id="first", study_revision="5", value_card_digest=CARD_DIGEST,
+                 study_lock_digest=LOCK_DIGEST, study_suite_digest=SUITE_DIGEST, study_run_kind="measurement")
+    labels = harbor_job.validate_study_args(args, [_arm("current")])
+    identity = harbor_job.measurement_identity
+    assert identity("current", "job-1", False, labels) == {"arm": "current", "comparison": "job-1"}
+    assert identity("current", "job-1", False, {}) == {}
+    assert identity("v2", "job-1", True, {}) == {"arm": "v2", "comparison": "job-1"}

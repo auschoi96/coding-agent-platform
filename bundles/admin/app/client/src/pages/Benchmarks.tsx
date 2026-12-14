@@ -306,10 +306,32 @@ export interface BenchmarksPageInitialState {
   showGrader?: boolean;
 }
 
-export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPageInitialState } = {}) {
+type StudioMode =
+  | { kind: 'example'; onSelect: (id: string) => void }
+  | { kind: 'task'; studyId: string; revision: number };
+
+export function BenchmarksPage({
+  initialState,
+  studio,
+}: { initialState?: BenchmarksPageInitialState; studio?: StudioMode } = {}) {
   const kit = useKit();
   const catalogParams = useCatalogParams();
-  const [searchParams, setSearchParams] = useSearchParams();
+  // Embedded workflows use only their own study and revision. Keep the separate
+  // Benchmarks tab's URL, session storage and in-progress wizard untouched.
+  const [routeParams, setSearchParams] = useSearchParams();
+  const embedded = Boolean(studio);
+  const selectExample = studio?.kind === 'example' ? studio.onSelect : undefined;
+  const studyId = studio?.kind === 'task' ? studio.studyId : null;
+  const revision = studio?.kind === 'task' ? studio.revision : null;
+  const searchParams = useMemo(() => {
+    if (!embedded) return routeParams;
+    const params = new URLSearchParams({ tab: 'create' });
+    if (studyId && revision) {
+      params.set('study', studyId);
+      params.set('revision', String(revision));
+    }
+    return params;
+  }, [embedded, routeParams, studyId, revision]);
   const partDeepLink = useMemo(() => parsePartDeepLink(searchParams.get('part')), [searchParams]);
 
   const wizardScope = useMemo<BenchmarkWizardScope>(
@@ -321,9 +343,11 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
     [kit.workspaceUrl, kit.catalog, kit.user]
   );
 
-  const [initialPlan] = useState<ResumePlan>(() => getInitialResumePlan(wizardScope));
+  const [initialPlan] = useState<ResumePlan>(() =>
+    embedded ? { step: 1, resumed: false, action: { kind: 'none' }, banner: null } : getInitialResumePlan(wizardScope)
+  );
   const [clusterFilter, setClusterFilter] = useState<{ rule: string | null; harness: string | null }>(() =>
-    typeof window === 'undefined' || !window.location
+    embedded || typeof window === 'undefined' || !window.location
       ? { rule: null, harness: null }
       : parseClusterFilterParams(window.location.search)
   );
@@ -398,7 +422,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
     if (partDeepLink) qs.set('part', partDeepLink.raw);
     return `/api/cc/benchmarks/sessions?${qs.toString()}`;
   }, [refreshTick, clusterFilter.rule, clusterFilter.harness, partDeepLink]);
-  const sessionsRes = useJson<WorkspaceSessionsResponse>(sessionsUrl);
+  const sessionsRes = useJson<WorkspaceSessionsResponse>(studio && !selectExample ? null : sessionsUrl);
 
   // Step 1 & 2 state: source + label
   const [sourceMode, setSourceMode] = useState<SourceMode>(() =>
@@ -529,7 +553,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
 
   // Persist wizard state to URL search params (primary) and sessionStorage (secondary).
   useEffect(() => {
-    if (typeof window === 'undefined' || !window.location) return;
+    if (embedded || typeof window === 'undefined' || !window.location) return;
     const activeExampleId =
       step >= 3
         ? primaryExampleId.trim() || undefined
@@ -545,10 +569,10 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
       ...(genRun !== null ? { genRunId: String(genRun) } : {}),
     };
     writeWizardState(nextState, window.history ?? null, getSafeSessionStorage(), window.location.href, wizardScope);
-  }, [step, exampleId, primaryExampleId, intakeRun, genRun, genSummary, genMeta, wizardScope]);
+  }, [step, exampleId, primaryExampleId, intakeRun, genRun, genSummary, genMeta, wizardScope, embedded]);
 
   const resetWizard = useCallback(() => {
-    if (typeof window !== 'undefined' && window.location) {
+    if (!embedded && typeof window !== 'undefined' && window.location) {
       clearWizardState(window.history ?? null, getSafeSessionStorage(), window.location.href, wizardScope);
     }
     setStep(1);
@@ -579,7 +603,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
     setDraftError(null);
     setDraftRun(null);
     setResumeBanner(null);
-  }, [wizardScope]);
+  }, [wizardScope, embedded]);
 
   // Fetch cost preview with AbortController so rapid typing or manual refresh cancels stale in-flight requests.
   const fetchPreview = useCallback(async (targetModel: string, signal?: AbortSignal) => {
@@ -652,6 +676,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
   };
 
   const selectExistingExample = (ex: BenchmarkExample) => {
+    if (selectExample) return selectExample(ex.exampleId);
     setPrimaryExampleId(ex.exampleId);
     setTaskSlug((prev) => prev || slugify(`bench-${ex.exampleId}`));
     setGenWorkType(ex.workType ?? '');
@@ -723,6 +748,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
       if (status.result === 'SUCCESS') {
         setIntakeResult(status.intakeSummary);
         const resolvedId = status.intakeSummary?.exampleId || exampleId.trim();
+        if (selectExample) return selectExample(resolvedId);
         setPrimaryExampleId(resolvedId);
         setTaskSlug(slugify(`bench-${resolvedId}`));
         setGenWorkType(workType.trim());
@@ -732,7 +758,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
         setIntakeError(status.error ?? formatRunEndedMessage('cap-benchmark-intake', status.state, status.result));
       }
     },
-    [exampleId, workType, suiteGoal, reload]
+    [exampleId, workType, suiteGoal, reload, selectExample]
   );
 
   const metricErrors = useMemo(() => metrics.map((row, idx) => metricDraftRowError(row, idx, metrics)), [metrics]);
@@ -1123,89 +1149,97 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
 
   return (
     <div className="space-y-5">
-      <div data-tour="benchmarks">
-        <PageHeader
-          title={PAGE_PLAIN_COPY.benchmarks.title}
-          badge={
-            <Badge variant="outline" className="text-xs gap-1">
-              <Sparkles className="size-3" />
-              Session-to-eval wizard
-            </Badge>
-          }
-          description={PAGE_PLAIN_COPY.benchmarks.subtitle}
-          actions={
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                data-testid="open-value-suite-runbook-drawer"
-                onClick={() => setRunbookOpen(true)}
-              >
-                <Compass className="size-3.5 mr-1.5" />
-                Value-suite CLI runbook
-              </Button>
-              {(step > 1 || resumeBanner) && (
-                <Button size="sm" variant="ghost" onClick={resetWizard} title="Clear resumed state and start over">
-                  <RotateCcw className="size-3.5 mr-1" />
-                  Start over
-                </Button>
-              )}
-            </div>
-          }
-        />
-      </div>
-
-      <Dialog open={runbookOpen} onOpenChange={handleRunbookOpenChange}>
-        <DialogContent className="sm:max-w-3xl max-h-[85vh] overflow-y-auto overflow-x-hidden">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Compass className="size-4 text-primary" />
-              Value-suite CLI runbook
-            </DialogTitle>
-            <DialogDescription>
-              Six-step workflow to plan, draw, label, and adopt a seeded random-sample value suite from developer
-              sessions.
-            </DialogDescription>
-          </DialogHeader>
-          <ValueSuiteBuilderPanel />
-        </DialogContent>
-      </Dialog>
-
-      <Tabs value={activeTab} onValueChange={handleTabChange} className="space-y-4">
-        <TabsList data-testid="benchmarks-main-tabs">
-          <TabsTrigger value="suites">Suites &amp; tasks</TabsTrigger>
-          <TabsTrigger value="create">Create from sessions</TabsTrigger>
-          <TabsTrigger value="runs">
-            Recent runs
-            {(examplesRes.data?.runs.length ?? 0) > 0 ? ` (${examplesRes.data?.runs.length})` : ''}
-          </TabsTrigger>
-        </TabsList>
-
-        <TabsContent value="suites" className="mt-0 space-y-5">
-          <div className="min-w-0 space-y-5" data-testid="evals-section-suites">
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-xs">
-              <div className="space-y-0.5 min-w-0">
-                <div className="font-semibold text-foreground">Create benchmarks from developer sessions</div>
-                <div className="text-muted-foreground">
-                  Pick workspace sessions or upload examples, generate tasks with 3-point proof, and adopt into a suite.
+      {!embedded && (
+        <>
+          <div data-tour="benchmarks">
+            <PageHeader
+              title={PAGE_PLAIN_COPY.benchmarks.title}
+              badge={
+                <Badge variant="outline" className="text-xs gap-1">
+                  <Sparkles className="size-3" />
+                  Session-to-eval wizard
+                </Badge>
+              }
+              description={PAGE_PLAIN_COPY.benchmarks.subtitle}
+              actions={
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="open-value-suite-runbook-drawer"
+                    onClick={() => setRunbookOpen(true)}
+                  >
+                    <Compass className="size-3.5 mr-1.5" />
+                    Value-suite CLI runbook
+                  </Button>
+                  {(step > 1 || resumeBanner) && (
+                    <Button size="sm" variant="ghost" onClick={resetWizard} title="Clear resumed state and start over">
+                      <RotateCcw className="size-3.5 mr-1" />
+                      Start over
+                    </Button>
+                  )}
                 </div>
-              </div>
-              <Link
-                to="/evals?view=benchmarks&tab=create"
-                className="shrink-0 font-medium text-link underline-offset-4 hover:underline"
-              >
-                Open session benchmark builder
-              </Link>
-            </div>
-            <BenchmarkTaskUploadPanel quarantinedTasks={taskQuarantine.data ?? []} />
-            <FailureClustersSection />
+              }
+            />
           </div>
-        </TabsContent>
 
+          <Dialog open={runbookOpen} onOpenChange={handleRunbookOpenChange}>
+            <DialogContent className="sm:max-w-3xl max-h-[85vh] overflow-y-auto overflow-x-hidden">
+              <DialogHeader>
+                <DialogTitle className="flex items-center gap-2">
+                  <Compass className="size-4 text-primary" />
+                  Value-suite CLI runbook
+                </DialogTitle>
+                <DialogDescription>
+                  Six-step workflow to plan, draw, label, and adopt a seeded random-sample value suite from developer
+                  sessions.
+                </DialogDescription>
+              </DialogHeader>
+              <ValueSuiteBuilderPanel />
+            </DialogContent>
+          </Dialog>
+        </>
+      )}
+      <Tabs value={activeTab} onValueChange={handleTabChange} className="space-y-4">
+        {!embedded && (
+          <>
+            <TabsList data-testid="benchmarks-main-tabs">
+              <TabsTrigger value="suites">Suites &amp; tasks</TabsTrigger>
+              <TabsTrigger value="create">Create from sessions</TabsTrigger>
+              <TabsTrigger value="runs">
+                Recent runs
+                {(examplesRes.data?.runs.length ?? 0) > 0 ? ` (${examplesRes.data?.runs.length})` : ''}
+              </TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="suites" className="mt-0 space-y-5">
+              <div className="min-w-0 space-y-5" data-testid="evals-section-suites">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-xs">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-semibold text-foreground">Create benchmarks from developer sessions</div>
+                    <div className="text-muted-foreground">
+                      Pick workspace sessions or upload examples, generate tasks with 3-point proof, and adopt into a
+                      suite.
+                    </div>
+                  </div>
+                  <Link
+                    to="/evals?view=benchmarks&tab=create"
+                    className="shrink-0 font-medium text-link underline-offset-4 hover:underline"
+                  >
+                    Open session benchmark builder
+                  </Link>
+                </div>
+                <BenchmarkTaskUploadPanel quarantinedTasks={taskQuarantine.data ?? []} />
+                <FailureClustersSection />
+              </div>
+            </TabsContent>
+          </>
+        )}
         <TabsContent value="create" className="mt-0 space-y-5">
           {activeTab === 'create' && searchParams.get('study') && step <= 3 && (
             <StudyTaskImport
+              embedded={embedded}
               key={JSON.stringify([kit.user, kit.catalog, searchParams.get('study'), searchParams.get('revision')])}
               studyId={searchParams.get('study')!}
               revision={searchParams.get('revision')}
@@ -1246,13 +1280,15 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
               }}
             />
           )}
-          <Stepper
-            steps={stepperSteps}
-            onStepClick={(id) => {
-              const idx = stepperSteps.findIndex((s) => s.id === id);
-              if (idx >= 0) setStep((idx + 1) as WizardStep);
-            }}
-          />
+          {!embedded && (
+            <Stepper
+              steps={stepperSteps}
+              onStepClick={(id) => {
+                const idx = stepperSteps.findIndex((s) => s.id === id);
+                if (idx >= 0) setStep((idx + 1) as WizardStep);
+              }}
+            />
+          )}
 
           {resumeBanner && (
             <Alert>
@@ -1275,9 +1311,9 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
           )}
 
           {/* ---- Step 1: Source ---- */}
-          {step === 1 && (
+          {step === 1 && !studyId && (
             <Panel
-              title="1. Choose a session source"
+              title={embedded ? 'Choose a session' : '1. Choose a session source'}
               description="Upload a local session export, pick a traced workspace session, or reuse an already-redacted example."
               source={`${kit.catalog}.cap_evals.benchmark_examples and workspace trace tables, read as you (OBO)`}
               icon={<FileUp />}
@@ -1287,7 +1323,9 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                 <div className="mb-4 rounded-md border border-border/70 bg-muted/30 p-3 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-medium text-foreground">Resume existing example</span>
-                    <span className="text-[11px] text-muted-foreground">Jump straight to Step 3</span>
+                    <span className="text-[11px] text-muted-foreground">
+                      {embedded ? 'Select an example to add it to this study' : 'Jump straight to Step 3'}
+                    </span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {examples.slice(0, 6).map((ex) => (
@@ -1306,7 +1344,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                 </div>
               )}
               <Tabs value={sourceMode} onValueChange={(v) => setSourceMode(v as SourceMode)} className="space-y-4">
-                <TabsList>
+                <TabsList className="h-auto max-w-full flex-wrap">
                   <TabsTrigger value="upload">Upload local file</TabsTrigger>
                   <TabsTrigger value="workspace">Pick from workspace</TabsTrigger>
                   <TabsTrigger value="existing">Use existing example ({examples.length})</TabsTrigger>
@@ -1362,7 +1400,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
 
                   <div className="flex justify-end">
                     <Button disabled={!uploadFile || !!fileError} onClick={() => setStep(2)}>
-                      Continue to Step 2: Label &amp; Intake
+                      {embedded ? 'Label this example' : 'Continue to Step 2: Label & Intake'}
                     </Button>
                   </div>
                 </TabsContent>
@@ -1512,7 +1550,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                       />
                     </label>
                     <Button disabled={!selectedSession && !manualSessionId.trim()} onClick={() => setStep(2)}>
-                      Continue to Step 2
+                      {embedded ? 'Label this example' : 'Continue to Step 2'}
                     </Button>
                   </div>
                 </TabsContent>
@@ -1564,7 +1602,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                               </TableCell>
                               <TableCell className="text-right">
                                 <Button size="sm" variant="outline" onClick={() => selectExistingExample(ex)}>
-                                  Use in Step 3
+                                  {embedded ? 'Add to study' : 'Use in Step 3'}
                                 </Button>
                               </TableCell>
                             </TableRow>
@@ -1581,7 +1619,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
           {/* ---- Step 2: Label & Intake ---- */}
           {step === 2 && (
             <Panel
-              title="2. Label example & run intake (zero model tokens)"
+              title={embedded ? 'Label and register your example' : '2. Label example & run intake (zero model tokens)'}
               description="Redacts credentials from the session, records it under your sign-in as a reusable benchmark example, and cleans up temporary upload files (zero model tokens)."
               source="cap-benchmark-intake (zero tokens, no Sandbox); OBO PUT staging when uploading a file"
               icon={<Database />}
@@ -1667,274 +1705,282 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                   />
                 </label>
 
-                <div className="rounded-md border border-border/80 bg-muted/20 p-3 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <div className="text-sm font-medium">What should this benchmark measure?</div>
-                      <div className="text-xs text-muted-foreground">
-                        Optional: name 1–5 metrics (gating, report-only side, or continuous) with custom ranges and
-                        units. Defaults stay gating, higher is better, [0, 1], hidden tests.
+                {!embedded && (
+                  <div className="rounded-md border border-border/80 bg-muted/20 p-3 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-medium">What should this benchmark measure?</div>
+                        <div className="text-xs text-muted-foreground">
+                          Optional: name 1–5 metrics (gating, report-only side, or continuous) with custom ranges and
+                          units. Defaults stay gating, higher is better, [0, 1], hidden tests.
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button type="button" variant="outline" size="sm" onClick={askAssistantForMetrics}>
+                          <Sparkles className="size-3.5 mr-1.5" />
+                          Ask assistant to suggest metrics
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={metrics.length >= MAX_REQUESTED_METRICS}
+                          onClick={() => {
+                            metricKeyRef.current += 1;
+                            setMetrics((prev) => [...prev, createMetricDraftRow(`m-${metricKeyRef.current}`)]);
+                          }}
+                        >
+                          Add metric ({metrics.length}/{MAX_REQUESTED_METRICS})
+                        </Button>
                       </div>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button type="button" variant="outline" size="sm" onClick={askAssistantForMetrics}>
-                        <Sparkles className="size-3.5 mr-1.5" />
-                        Ask assistant to suggest metrics
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={metrics.length >= MAX_REQUESTED_METRICS}
-                        onClick={() => {
-                          metricKeyRef.current += 1;
-                          setMetrics((prev) => [...prev, createMetricDraftRow(`m-${metricKeyRef.current}`)]);
-                        }}
-                      >
-                        Add metric ({metrics.length}/{MAX_REQUESTED_METRICS})
-                      </Button>
-                    </div>
-                  </div>
 
-                  {metrics.length > 0 && (
-                    <div className="space-y-2.5">
-                      {metrics.map((row, idx) => {
-                        const rowErr = metricErrors[idx];
-                        const rowSummary = formatMetricDeclarationSummary(serializeMetricRowForWire(row));
-                        return (
-                          <div
-                            key={row.key}
-                            data-testid={`wizard-metric-row-${idx}`}
-                            className="rounded-md border border-border bg-background p-2.5 space-y-2"
-                          >
-                            <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
-                              <label className="md:col-span-4 space-y-1 text-xs">
-                                <span className="font-medium">Metric name (slug)</span>
-                                <input
-                                  type="text"
-                                  aria-label={`Metric ${idx + 1} name`}
-                                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-mono"
-                                  value={row.name}
-                                  onChange={(e) => {
-                                    const val = e.target.value;
-                                    setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, name: val } : m)));
-                                  }}
-                                  onBlur={(e) => {
-                                    const slug = slugifyMetricName(e.target.value);
-                                    if (slug && slug !== e.target.value) {
-                                      setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, name: slug } : m)));
-                                    }
-                                  }}
-                                  placeholder="schema_accuracy"
-                                />
-                              </label>
-                              <label className="md:col-span-7 space-y-1 text-xs">
-                                <span className="font-medium">Description (&lt;= 200 chars)</span>
-                                <input
-                                  type="text"
-                                  aria-label={`Metric ${idx + 1} description`}
-                                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"
-                                  value={row.description}
-                                  maxLength={MAX_METRIC_DESCRIPTION_CHARS}
-                                  onChange={(e) => {
-                                    const val = e.target.value;
-                                    setMetrics((prev) =>
-                                      prev.map((m, i) =>
-                                        i === idx
-                                          ? {
-                                              ...m,
-                                              description: val,
-                                              name: m.name ? m.name : slugifyMetricName(val).slice(0, 32),
-                                            }
-                                          : m
-                                      )
-                                    );
-                                  }}
-                                  placeholder="Verifies output schema or quality property"
-                                />
-                              </label>
-                              <div className="md:col-span-1 pt-5 flex justify-end">
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="sm"
-                                  aria-label={`Remove metric ${idx + 1}`}
-                                  onClick={() => setMetrics((prev) => prev.filter((_, i) => i !== idx))}
-                                >
-                                  Remove
-                                </Button>
-                              </div>
-                            </div>
-
-                            <details
-                              data-testid={`metric-advanced-${idx}`}
-                              className="rounded border border-border/60 bg-muted/15 px-2.5 py-1.5"
+                    {metrics.length > 0 && (
+                      <div className="space-y-2.5">
+                        {metrics.map((row, idx) => {
+                          const rowErr = metricErrors[idx];
+                          const rowSummary = formatMetricDeclarationSummary(serializeMetricRowForWire(row));
+                          return (
+                            <div
+                              key={row.key}
+                              data-testid={`wizard-metric-row-${idx}`}
+                              className="rounded-md border border-border bg-background p-2.5 space-y-2"
                             >
-                              <summary className="cursor-pointer text-[11px] font-medium text-muted-foreground select-none">
-                                Advanced{rowSummary ? ` (${rowSummary})` : ' — kind, direction, source, range & unit'}
-                              </summary>
-                              <div className="mt-2 space-y-2">
-                                <div className="grid grid-cols-2 md:grid-cols-12 gap-2 items-start">
-                                  <label className="md:col-span-3 space-y-1 text-xs">
-                                    <span className="font-medium">Kind</span>
-                                    <select
-                                      aria-label={`Metric ${idx + 1} kind`}
-                                      className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
-                                      value={row.kind}
-                                      onChange={(e) => {
-                                        const nextKind = e.target.value as BenchmarkMetricKind;
+                              <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-start">
+                                <label className="md:col-span-4 space-y-1 text-xs">
+                                  <span className="font-medium">Metric name (slug)</span>
+                                  <input
+                                    type="text"
+                                    aria-label={`Metric ${idx + 1} name`}
+                                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-mono"
+                                    value={row.name}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, name: val } : m)));
+                                    }}
+                                    onBlur={(e) => {
+                                      const slug = slugifyMetricName(e.target.value);
+                                      if (slug && slug !== e.target.value) {
                                         setMetrics((prev) =>
-                                          prev.map((m, i) =>
-                                            i === idx
-                                              ? {
-                                                  ...m,
-                                                  kind: nextKind,
-                                                  gatingThreshold: '',
-                                                }
-                                              : m
-                                          )
+                                          prev.map((m, i) => (i === idx ? { ...m, name: slug } : m))
                                         );
-                                      }}
-                                    >
-                                      {METRIC_KINDS.map((k) => (
-                                        <option key={k} value={k}>
-                                          {METRIC_KIND_LABELS[k]}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </label>
-
-                                  <label className="md:col-span-3 space-y-1 text-xs">
-                                    <span className="font-medium">Direction</span>
-                                    <select
-                                      aria-label={`Metric ${idx + 1} direction`}
-                                      className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
-                                      value={row.direction}
-                                      onChange={(e) => {
-                                        const nextDir = e.target.value as BenchmarkMetricDirection;
-                                        setMetrics((prev) =>
-                                          prev.map((m, i) => (i === idx ? { ...m, direction: nextDir } : m))
-                                        );
-                                      }}
-                                    >
-                                      {METRIC_DIRECTIONS.map((d) => (
-                                        <option key={d} value={d}>
-                                          {METRIC_DIRECTION_LABELS[d]}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </label>
-
-                                  <label className="md:col-span-2 space-y-1 text-xs">
-                                    <span className="font-medium">Source</span>
-                                    <select
-                                      aria-label={`Metric ${idx + 1} source`}
-                                      className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
-                                      value={row.source}
-                                      onChange={(e) => {
-                                        const nextSource = e.target.value as BenchmarkMetricSource;
-                                        setMetrics((prev) =>
-                                          prev.map((m, i) =>
-                                            i === idx
-                                              ? {
-                                                  ...m,
-                                                  source: nextSource,
-                                                  gatingThreshold: '',
-                                                }
-                                              : m
-                                          )
-                                        );
-                                      }}
-                                    >
-                                      {METRIC_SOURCES.map((s) => (
-                                        <option key={s} value={s}>
-                                          {METRIC_SOURCE_LABELS[s]}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </label>
-
-                                  <label className="md:col-span-1 space-y-1 text-xs">
-                                    <span className="font-medium">Min</span>
-                                    <input
-                                      type="text"
-                                      inputMode="decimal"
-                                      aria-label={`Metric ${idx + 1} range min`}
-                                      className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs font-mono"
-                                      value={row.rangeMin}
-                                      onChange={(e) => {
-                                        const val = e.target.value;
-                                        setMetrics((prev) =>
-                                          prev.map((m, i) => (i === idx ? { ...m, rangeMin: val } : m))
-                                        );
-                                      }}
-                                      placeholder="0"
-                                    />
-                                  </label>
-
-                                  <label className="md:col-span-1 space-y-1 text-xs">
-                                    <span className="font-medium">Max</span>
-                                    <input
-                                      type="text"
-                                      inputMode="decimal"
-                                      aria-label={`Metric ${idx + 1} range max`}
-                                      className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs font-mono"
-                                      value={row.rangeMax}
-                                      onChange={(e) => {
-                                        const val = e.target.value;
-                                        setMetrics((prev) =>
-                                          prev.map((m, i) => (i === idx ? { ...m, rangeMax: val } : m))
-                                        );
-                                      }}
-                                      placeholder="1"
-                                    />
-                                  </label>
-
-                                  <label className="md:col-span-2 space-y-1 text-xs">
-                                    <span className="font-medium">Unit (&lt;= {MAX_METRIC_UNIT_CHARS})</span>
-                                    <input
-                                      type="text"
-                                      aria-label={`Metric ${idx + 1} unit`}
-                                      maxLength={MAX_METRIC_UNIT_CHARS}
-                                      className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs font-mono"
-                                      value={row.unit}
-                                      onChange={(e) => {
-                                        const val = e.target.value;
-                                        setMetrics((prev) => prev.map((m, i) => (i === idx ? { ...m, unit: val } : m)));
-                                      }}
-                                      placeholder="e.g. Å, ms"
-                                    />
-                                  </label>
-                                </div>
-
-                                {row.source === 'collector' && (
-                                  <div
-                                    data-testid={`metric-collector-provenance-${idx}`}
-                                    className="text-[11px] text-muted-foreground"
+                                      }
+                                    }}
+                                    placeholder="schema_accuracy"
+                                  />
+                                </label>
+                                <label className="md:col-span-7 space-y-1 text-xs">
+                                  <span className="font-medium">Description (&lt;= 200 chars)</span>
+                                  <input
+                                    type="text"
+                                    aria-label={`Metric ${idx + 1} description`}
+                                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"
+                                    value={row.description}
+                                    maxLength={MAX_METRIC_DESCRIPTION_CHARS}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setMetrics((prev) =>
+                                        prev.map((m, i) =>
+                                          i === idx
+                                            ? {
+                                                ...m,
+                                                description: val,
+                                                name: m.name ? m.name : slugifyMetricName(val).slice(0, 32),
+                                              }
+                                            : m
+                                        )
+                                      );
+                                    }}
+                                    placeholder="Verifies output schema or quality property"
+                                  />
+                                </label>
+                                <div className="md:col-span-1 pt-5 flex justify-end">
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    aria-label={`Remove metric ${idx + 1}`}
+                                    onClick={() => setMetrics((prev) => prev.filter((_, i) => i !== idx))}
                                   >
-                                    Measured inside the task container (<code>provenance: in-container</code>, not
-                                    tamper-proof); only <code>side</code> and <code>continuous</code> metrics may use{' '}
-                                    <code>collector</code>.
-                                  </div>
-                                )}
+                                    Remove
+                                  </Button>
+                                </div>
                               </div>
-                            </details>
 
-                            {rowErr && <div className="text-[11px] text-destructive">{rowErr}</div>}
-                          </div>
-                        );
-                      })}
-                      {metricsPayloadError && <div className="text-[11px] text-destructive">{metricsPayloadError}</div>}
-                    </div>
-                  )}
-                </div>
+                              <details
+                                data-testid={`metric-advanced-${idx}`}
+                                className="rounded border border-border/60 bg-muted/15 px-2.5 py-1.5"
+                              >
+                                <summary className="cursor-pointer text-[11px] font-medium text-muted-foreground select-none">
+                                  Advanced{rowSummary ? ` (${rowSummary})` : ' — kind, direction, source, range & unit'}
+                                </summary>
+                                <div className="mt-2 space-y-2">
+                                  <div className="grid grid-cols-2 md:grid-cols-12 gap-2 items-start">
+                                    <label className="md:col-span-3 space-y-1 text-xs">
+                                      <span className="font-medium">Kind</span>
+                                      <select
+                                        aria-label={`Metric ${idx + 1} kind`}
+                                        className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                                        value={row.kind}
+                                        onChange={(e) => {
+                                          const nextKind = e.target.value as BenchmarkMetricKind;
+                                          setMetrics((prev) =>
+                                            prev.map((m, i) =>
+                                              i === idx
+                                                ? {
+                                                    ...m,
+                                                    kind: nextKind,
+                                                    gatingThreshold: '',
+                                                  }
+                                                : m
+                                            )
+                                          );
+                                        }}
+                                      >
+                                        {METRIC_KINDS.map((k) => (
+                                          <option key={k} value={k}>
+                                            {METRIC_KIND_LABELS[k]}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+
+                                    <label className="md:col-span-3 space-y-1 text-xs">
+                                      <span className="font-medium">Direction</span>
+                                      <select
+                                        aria-label={`Metric ${idx + 1} direction`}
+                                        className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                                        value={row.direction}
+                                        onChange={(e) => {
+                                          const nextDir = e.target.value as BenchmarkMetricDirection;
+                                          setMetrics((prev) =>
+                                            prev.map((m, i) => (i === idx ? { ...m, direction: nextDir } : m))
+                                          );
+                                        }}
+                                      >
+                                        {METRIC_DIRECTIONS.map((d) => (
+                                          <option key={d} value={d}>
+                                            {METRIC_DIRECTION_LABELS[d]}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+
+                                    <label className="md:col-span-2 space-y-1 text-xs">
+                                      <span className="font-medium">Source</span>
+                                      <select
+                                        aria-label={`Metric ${idx + 1} source`}
+                                        className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                                        value={row.source}
+                                        onChange={(e) => {
+                                          const nextSource = e.target.value as BenchmarkMetricSource;
+                                          setMetrics((prev) =>
+                                            prev.map((m, i) =>
+                                              i === idx
+                                                ? {
+                                                    ...m,
+                                                    source: nextSource,
+                                                    gatingThreshold: '',
+                                                  }
+                                                : m
+                                            )
+                                          );
+                                        }}
+                                      >
+                                        {METRIC_SOURCES.map((s) => (
+                                          <option key={s} value={s}>
+                                            {METRIC_SOURCE_LABELS[s]}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+
+                                    <label className="md:col-span-1 space-y-1 text-xs">
+                                      <span className="font-medium">Min</span>
+                                      <input
+                                        type="text"
+                                        inputMode="decimal"
+                                        aria-label={`Metric ${idx + 1} range min`}
+                                        className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs font-mono"
+                                        value={row.rangeMin}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          setMetrics((prev) =>
+                                            prev.map((m, i) => (i === idx ? { ...m, rangeMin: val } : m))
+                                          );
+                                        }}
+                                        placeholder="0"
+                                      />
+                                    </label>
+
+                                    <label className="md:col-span-1 space-y-1 text-xs">
+                                      <span className="font-medium">Max</span>
+                                      <input
+                                        type="text"
+                                        inputMode="decimal"
+                                        aria-label={`Metric ${idx + 1} range max`}
+                                        className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs font-mono"
+                                        value={row.rangeMax}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          setMetrics((prev) =>
+                                            prev.map((m, i) => (i === idx ? { ...m, rangeMax: val } : m))
+                                          );
+                                        }}
+                                        placeholder="1"
+                                      />
+                                    </label>
+
+                                    <label className="md:col-span-2 space-y-1 text-xs">
+                                      <span className="font-medium">Unit (&lt;= {MAX_METRIC_UNIT_CHARS})</span>
+                                      <input
+                                        type="text"
+                                        aria-label={`Metric ${idx + 1} unit`}
+                                        maxLength={MAX_METRIC_UNIT_CHARS}
+                                        className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs font-mono"
+                                        value={row.unit}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          setMetrics((prev) =>
+                                            prev.map((m, i) => (i === idx ? { ...m, unit: val } : m))
+                                          );
+                                        }}
+                                        placeholder="e.g. Å, ms"
+                                      />
+                                    </label>
+                                  </div>
+
+                                  {row.source === 'collector' && (
+                                    <div
+                                      data-testid={`metric-collector-provenance-${idx}`}
+                                      className="text-[11px] text-muted-foreground"
+                                    >
+                                      Measured inside the task container (<code>provenance: in-container</code>, not
+                                      tamper-proof); only <code>side</code> and <code>continuous</code> metrics may use{' '}
+                                      <code>collector</code>.
+                                    </div>
+                                  )}
+                                </div>
+                              </details>
+
+                              {rowErr && <div className="text-[11px] text-destructive">{rowErr}</div>}
+                            </div>
+                          );
+                        })}
+                        {metricsPayloadError && (
+                          <div className="text-[11px] text-destructive">{metricsPayloadError}</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {intakeError && <Failed error={intakeError} />}
                 {intakeRun !== null && <BenchmarkRunWatch run={intakeRun} onDone={onIntakeDone} />}
 
                 <div className="flex items-center justify-between pt-2">
-                  <Button variant="outline" onClick={() => setStep(1)}>
-                    Back to Step 1
+                  <Button variant="outline" disabled={intakeBusy || intakeRun !== null} onClick={() => setStep(1)}>
+                    {embedded ? 'Change source' : 'Back to Step 1'}
                   </Button>
                   <Button
                     disabled={intakeBusy || intakeRun !== null || !exampleId.trim() || !hasIntakeSource}
@@ -1978,6 +2024,7 @@ export function BenchmarksPage({ initialState }: { initialState?: BenchmarksPage
                         <span className="font-medium">Primary example ID</span>
                         <select
                           className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
+                          disabled={Boolean(studyId)}
                           value={primaryExampleId}
                           onChange={(e) => {
                             setPrimaryExampleId(e.target.value);

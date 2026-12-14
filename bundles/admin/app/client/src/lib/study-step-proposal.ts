@@ -3,6 +3,7 @@
 
 import { isStudyStatusSealed } from '@/lib/studies';
 import {
+  isBaselineCard,
   canonicalJsonStringify,
   type StudyArmsPlan,
   type StudyClaimsMatrix,
@@ -428,6 +429,13 @@ export function getNextUnansweredInterviewQuestion(study: StudySpecRevision | nu
       step: 6,
       question:
         'Which container environment, CLI allowlist, and runtime pins keep arm differences explicit and auditable?',
+    };
+  }
+  if (isBaselineCard(study.value_card)) {
+    return {
+      topic: study.arms_plan?.baseline_only ? 'complete' : 'attempts_and_spend',
+      step: 7,
+      question: 'Which published harness should we measure, and how many attempts fit your budget?',
     };
   }
   const candidateArms = (study.arms_plan?.arms ?? []).filter((a) => a.name.trim() !== 'current');

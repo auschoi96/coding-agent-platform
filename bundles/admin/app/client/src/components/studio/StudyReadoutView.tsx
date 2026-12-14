@@ -267,6 +267,16 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
   }
 
   const costSummary = summarizePartialReadoutCosts(loadState.runs);
+  const baselineOnly = study.arms_plan?.baseline_only === true;
+  const original = baselineOnly
+    ? loadState.runs.find(
+        (r) =>
+          (r.originalReference || r.referenceAfterExclusion) &&
+          r.evidence?.arm === 'current' &&
+          r.evidence.revision === study.revision_num &&
+          r.evidence.passRate !== null
+      )
+    : undefined;
   const outOfScope = study.purpose_brief?.out_of_scope ?? [];
 
   return (
@@ -280,12 +290,11 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
                   Step 10 — Study Readout ({escapeInvisibleChars(study.study_id)} &middot; rev {study.revision_num})
                 </CardTitle>
                 <Badge variant="outline" className="text-xs font-mono" data-testid="readout-decision-status">
-                  Decision unresolved (partial run summary)
+                  {baselineOnly ? 'Current performance' : 'Decision unresolved (partial run summary)'}
                 </Badge>
               </div>
               <CardDescription className="text-xs">
-                Matched locked-identity run summaries from the gate ladder. Costs shown are estimated list costs from
-                attributed trial usage (unavailable or suppressed when incomplete).
+                Results for this study’s verified benchmark and scoring plan, with estimated list costs where available.
               </CardDescription>
             </div>
             {onRefresh && (
@@ -307,6 +316,73 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
             <span data-testid="partial-readout-total-cost">Estimated list cost: {costSummary.displayLabel}</span>
           </div>
 
+          {baselineOnly && (
+            <section data-testid="baseline-summary" className="space-y-2 rounded-lg border border-border p-4">
+              {original?.evidence?.passRate != null ? (
+                <>
+                  <h3 className="font-semibold">
+                    {original.referenceAfterExclusion ? 'Earliest eligible measurement' : 'First valid measurement'} ·{' '}
+                    {(original.evidence.passRate * 100).toFixed(1)}% mean task pass rate
+                  </h3>
+                  <p className="text-sm">
+                    {original.referenceAfterExclusion
+                      ? 'Earliest eligible result'
+                      : 'Original reference for this study'}{' '}
+                    ·{' '}
+                    <a className="underline text-link" href={`/evals?run=${encodeURIComponent(original.runId)}`}>
+                      {escapeInvisibleChars(original.runId)}
+                    </a>
+                    . This is a starting score for the tested work. The accepted baseline stays unchanged.
+                  </p>
+                  {original.referenceAfterExclusion && (
+                    <p role="status" className="text-sm text-warning-foreground">
+                      An earlier run is unavailable or no longer eligible. Review its status before using this result as
+                      a reference.
+                    </p>
+                  )}
+                  {Boolean(study.metrics?.length) && (
+                    <div className="space-y-1 rounded-md bg-muted/40 p-3 text-sm">
+                      <h4 className="font-medium">Your metrics on this run</h4>
+                      {study.metrics?.map((metric) => {
+                        const score = original.referenceMetrics?.find((m) => m.name === metric.name);
+                        return (
+                          <div key={metric.name} className="flex flex-wrap justify-between gap-2">
+                            <span>{escapeInvisibleChars(metric.name)}</span>
+                            <span className="tabular-nums">
+                              {score ? (
+                                <>
+                                  {score.mean.toLocaleString('en-US', { maximumSignificantDigits: 5 })}
+                                  {metric.unit && ' ' + escapeInvisibleChars(metric.unit)} · {score.observed}/
+                                  {score.eligible} eligible trials
+                                  {score.observed < score.eligible && ' · partial coverage'}
+                                </>
+                              ) : (
+                                'Verified score unavailable'
+                              )}
+                            </span>
+                          </div>
+                        );
+                      })}
+                      <p className="text-xs text-muted-foreground">
+                        Each score averages the observed trials. Review individual failures before deciding whether a
+                        requirement was met.
+                      </p>
+                    </div>
+                  )}
+                  <p className="text-sm text-muted-foreground">
+                    Review the task results and your custom checks. For a later comparison, reuse the setup and keep the
+                    tasks and scoring definitions consistent.
+                  </p>
+                </>
+              ) : (
+                <p>
+                  No verified starting score is available. Review run status and evidence before using a result as a
+                  reference.
+                </p>
+              )}
+            </section>
+          )}
+
           {study.arms_plan?.report_pair && <StudyPairReport plan={study.arms_plan.report_pair} runs={loadState.runs} />}
 
           {costSummary.unknownCount > 0 && (
@@ -325,8 +401,8 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
             <TableHeader>
               <TableRow>
                 <TableHead className="text-xs">Run ID</TableHead>
-                <TableHead className="text-xs">Comparison</TableHead>
-                <TableHead className="text-xs">Verdict</TableHead>
+                <TableHead className="text-xs">{baselineOnly ? 'Mean task pass rate' : 'Comparison'}</TableHead>
+                <TableHead className="text-xs">{baselineOnly ? 'Run status' : 'Verdict'}</TableHead>
                 <TableHead className="text-right text-xs">Estimated List Cost</TableHead>
               </TableRow>
             </TableHeader>
@@ -336,9 +412,21 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
                 return (
                   <TableRow key={`${run.runId}:${run.comparison}`} data-testid="partial-readout-run-row">
                     <TableCell className="font-mono text-xs">{escapeInvisibleChars(run.runId)}</TableCell>
-                    <TableCell className="text-xs">{escapeInvisibleChars(run.comparison)}</TableCell>
                     <TableCell className="text-xs">
-                      <StatusBadge tone={verdictToTone(run.verdict)}>{escapeInvisibleChars(run.verdict)}</StatusBadge>
+                      {baselineOnly
+                        ? run.evidence?.passRate != null
+                          ? `${(run.evidence.passRate * 100).toFixed(1)}%`
+                          : 'Unavailable'
+                        : escapeInvisibleChars(run.comparison)}
+                    </TableCell>
+                    <TableCell className="text-xs">
+                      {baselineOnly && run.evidence?.passRate != null ? (
+                        <a className="text-link underline" href={`/evals?run=${encodeURIComponent(run.runId)}`}>
+                          {run.originalReference ? 'Original reference' : 'Review results'}
+                        </a>
+                      ) : (
+                        <StatusBadge tone={verdictToTone(run.verdict)}>{escapeInvisibleChars(run.verdict)}</StatusBadge>
+                      )}
                     </TableCell>
                     <TableCell
                       className="text-right font-mono text-xs"

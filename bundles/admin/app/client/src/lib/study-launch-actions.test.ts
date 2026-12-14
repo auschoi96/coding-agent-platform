@@ -278,6 +278,23 @@ describe('study-launch-actions', () => {
     });
   });
 
+  it('runs the published setup alone only for an explicit baseline plan with a matching receipt', () => {
+    const study = makeCalibratedStudy();
+    study.arms_plan = { ...study.arms_plan!, baseline_only: true, arms: [] };
+    expect(resolveStep9LaunchContext(study, [makeReceipt()], true).ok).toBe(false);
+    study.value_card!.claims[0].pre_registered_claim = 'baseline';
+    expect(resolveStep9LaunchContext(study, [], true).ok).toBe(false);
+    expect(resolveStep9LaunchContext(study, [makeReceipt()], false).ok).toBe(false);
+    const result = resolveStep9LaunchContext(study, [makeReceipt()], true);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const launch = buildStep9MeasurementRequest(result.context);
+    expect(launch).toMatchObject({ arms: [], study_run_kind: 'measurement', study_suite_digest: SUITE_DIGEST });
+    expect(launch.pre_registered_claim).toBeUndefined();
+    study.arms_plan.arms = [{ name: 'unexpected' }];
+    expect(resolveStep9LaunchContext(study, [makeReceipt()], true).ok).toBe(false);
+  });
+
   it('builds exact study-bound LaunchEvalRunInput with study_run_kind="measurement", locked candidate arms only, and zero calibration_mode', () => {
     const study = makeCalibratedStudy();
     const res = resolveStep9LaunchContext(study, [makeReceipt()], true, 'demo_cat');

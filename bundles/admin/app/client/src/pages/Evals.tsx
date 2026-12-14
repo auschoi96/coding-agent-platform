@@ -1758,6 +1758,7 @@ export function EvalsPage() {
             onPageChange={handlePageChange}
             onOpenMeasurement={openRunDetail}
             onNewMeasurement={() => setNewMeasurePickerOpen(true)}
+            onStartStudio={() => setSearchParams({ view: 'studio' }, { state: 'start-studio' })}
             onRejudge={(runId) => {
               const target = mergedGateRows.find((r) => r.run_id === runId);
               if (target) void startRejudge(target);

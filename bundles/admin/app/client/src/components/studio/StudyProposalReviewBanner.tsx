@@ -201,19 +201,7 @@ export function StudyProposalReviewBanner({
       {nextQuestion && (
         <Alert data-testid="studio-next-question">
           <CheckCircle2 className="size-4 text-primary" aria-hidden="true" />
-          <AlertTitle className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span>Revision saved — next unresolved question (Step {nextQuestion.step})</span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="studio-resume-interview-btn"
-              onClick={() => onRequestFreshDiff(nextQuestion.question)}
-            >
-              <Sparkles className="mr-1.5 size-3.5" aria-hidden="true" />
-              Continue in Assistant
-            </Button>
-          </AlertTitle>
+          <AlertTitle className="text-xs">Revision saved</AlertTitle>
           <AlertDescription className="text-xs">{nextQuestion.question}</AlertDescription>
         </Alert>
       )}

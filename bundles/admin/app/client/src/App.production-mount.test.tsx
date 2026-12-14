@@ -1031,6 +1031,8 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
     // Starts from empty state returned by GET /api/cc/studies -> []
     expect(findByTestId(app.container, 'study-studio-empty')).toBeTruthy();
+    await clickNode(findByTestId(app.container, 'start-studio'));
+    await clickNode(findByTestId(app.container, 'studio-manual-mode'));
     expect(mock.calls.some((c) => c.method === 'GET' && c.url === '/api/cc/studies')).toBe(true);
 
     // Step 1: create standard (non-BYO) study via real inputs
@@ -1051,6 +1053,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     await flushMicrotasks(4);
     expect(findByTestId(app.container, 'value-card-editor')).toBeTruthy();
 
+    await setInputValue(findById(app.container, 'claim-dir-C1'), 'better');
     await setInputValue(findById(app.container, 'claim-text-C1'), 'Improves SQL migration pass rate');
     await setInputValue(findById(app.container, 'claim-gt-ref-C1'), 'pytest tests/sql_migration/');
     await setInputValue(findById(app.container, 'claim-falsifier-C1'), 'Worse or broken verdict on suite');
@@ -1178,6 +1181,8 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     const mock = installFetchMock({ studies: [] });
     const app = await mountRealApp(dom);
     expect(findByTestId(app.container, 'study-studio-empty')).toBeTruthy();
+    await clickNode(findByTestId(app.container, 'start-studio'));
+    await clickNode(findByTestId(app.container, 'studio-manual-mode'));
 
     await setInputValue(findById(app.container, 'new-study-id'), 'byo-walkthrough-study');
     await setInputValue(findById(app.container, 'new-subject-kind'), 'byo_agent_runtime');
@@ -1212,6 +1217,8 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     const mock = installFetchMock({ studies: [] });
     const app = await mountRealApp(dom);
     expect(findByTestId(app.container, 'study-studio-empty')).toBeTruthy();
+    await clickNode(findByTestId(app.container, 'start-studio'));
+    await clickNode(findByTestId(app.container, 'studio-manual-mode'));
 
     await setInputValue(findById(app.container, 'new-study-id'), 'new-step2-study');
     await setInputValue(findById(app.container, 'new-subject-ref'), 'skills/sql-migration/v1');
@@ -1868,6 +1875,8 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
     const app = await mountRealApp(dom);
     expect(findByTestId(app.container, 'study-studio-empty')).toBeTruthy();
+    await clickNode(findByTestId(app.container, 'start-studio'));
+    await clickNode(findByTestId(app.container, 'studio-manual-mode'));
 
     // Create a missing draft via existing Studio Step 1 create flow
     await setInputValue(findById(app.container, 'new-study-id'), 'study-b2');

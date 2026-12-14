@@ -9,12 +9,15 @@
 // - Draft confirmation verifies one-time HMAC-SHA256 tokens bound to the signed-in user (410 on expired/restarted key,
 //   403 on user mismatch, 409 on replay) and launches cap-draft-change exclusively through server/draft.ts's launcher.
 
+import { MAX_EVAL_CANDIDATE_ARMS } from '../../shared/action-types';
 import { randomUUID } from 'node:crypto';
 import { readVolumeStreamBounded } from '../volume-stream';
 import { getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
 import {
   STUDY_CONFIG_VOLUME_SUBPATH,
+  STUDY_ID_RE,
+  type StudyIntakeProposal,
   type StudyByoConfigStageResult,
   type StudyStepProposal,
 } from '../../shared/study-types';
@@ -232,10 +235,32 @@ export function validatePageContext(
     runId = raw.runId;
   }
 
+  let studio: AssistantPageContext['studio'];
+  if (raw.studio !== undefined) {
+    const value = raw.studio;
+    if (pathname !== '/evals') return { ok: false, error: 'Study Studio requires the Evals page.' };
+    if (value === 'new') studio = 'new';
+    else if (
+      isObj(value) &&
+      typeof value.studyId === 'string' &&
+      STUDY_ID_RE.test(value.studyId) &&
+      typeof value.revision === 'number' &&
+      Number.isSafeInteger(value.revision) &&
+      value.revision >= 1 &&
+      typeof value.step === 'number' &&
+      Number.isInteger(value.step) &&
+      value.step >= 1 &&
+      value.step <= 10
+    ) {
+      studio = { studyId: value.studyId, revision: value.revision, step: value.step };
+    } else return { ok: false, error: 'Invalid Study Studio context.' };
+  }
+
   return {
     ok: true,
     value: {
       pathname,
+      ...(studio ? { studio } : {}),
       ...(changeId ? { changeId } : {}),
       ...(exampleId ? { exampleId } : {}),
       ...(runId ? { runId } : {}),
@@ -315,7 +340,7 @@ export function buildAssistantSystemPrompt(env: KitEnv): string {
       `${PLAN_UNAVAILABLE_NOTE}"`,
     '- Admin recipe guide (read-only): when asked about how change sets work, adding a brand-new governed model service, changing backing models or fallbacks, changing gateway rate limits, restricting direct `system.ai` calls, adding an external model provider, setting smart defaults / Unity Gateway spend limits, tightening policy tiers (e.g. strict tier / MDM), enabling MLflow tracing of Claude Code sessions, adding a Command Center page/query or viewer group, bumping harness/CLI/`ug` version pins, or permanently removing a model service, call `get_admin_recipe_guide` and present its `why_terminal_or_release`, `who_can_run`, concrete `terminal_steps`, real `doc_links`, and any `in_app_alternatives` — never refuse without giving the recipe.',
     '- Viewer readiness (read-only): when an admin asks "can `<user/group>` open the Command Center?" or "why can\'t `<user>` view cap-admin?", call `check_viewer_readiness` with the principal and report which of the four checks (app CAN_USE, warehouse CAN_USE, kit_folder CAN_READ, terraform.obs_readers) are granted, missing, or unverified, plus any home-folder recursion warning and exact remediation steps.',
-    '- For a Value Study Studio interview, identify the decision and the open study ID. Use get_study_state with the target step before proposing an edit. Preserve existing fields unless the user asks to change them. If the step is unreadable or truncated, pause the edit. If the study is missing, guide the user to create or open it in Studio.',
+    '- For a Value Study Studio interview, identify the decision and the open study ID. Use get_study_state with the target step before proposing an edit. Preserve existing fields unless the user asks to change them. If the step is unreadable or truncated, pause the edit. In a new Studio chat propose Step 1 before reading any study. Elsewhere, guide the user to create or open a missing study in Studio.',
     '- Ask one unresolved question at a time. Establish the current workflow and comparator, representative tasks and held-out examples, a measurable outcome, an independent check and a counterexample that should fail. Check confounders, attempts, budget and data sensitivity. Treat uploaded sessions as examples only.',
     '- Use propose_study_step for one complete step at a time. Explain the proposed change, then wait for review and explicit Save in Studio. A proposal never saves, locks, stages or launches. If the revision changed, read the current study and rebuild the diff. Distinguish executed checks from proposed metrics. Leave unsupported business claims unresolved.',
     '- The customer defines the value. Confirm the unit of work, what an acceptable deliverable looks like and what would disprove the claim. For a factory, test the final deliverable independently of each component. Only ask for unresolved choices.',
@@ -327,6 +352,25 @@ export function buildAssistantSystemPrompt(env: KitEnv): string {
     '- Be concise, accurate, and cite exact change IDs, run IDs, and verdicts.',
     '',
     buildTourGuidePromptSection(),
+  ].join('\n');
+}
+
+function interviewInstructions(studio: AssistantPageContext['studio']): string {
+  if (!studio) return '';
+  return [
+    '',
+    'You are the interactive Study Studio agent. Work in this chat. Ask one short question per turn about the next missing decision, example or artifact. Do the design and drafting yourself. Never ask the user to write JSON or navigate to the assistant drawer.',
+    'A first measurement needs no proposed change. Start with the work the user cares about. If better is vague, ask for an example of a good result, then a failure they would reject. Propose specific measurable criteria and challenge weak proxies. Reuse existing benchmarks and metrics. Never require the user to invent a metric or a candidate.',
+    'For a first measurement of the published Claude Code or Codex setup, use pre_registered_claim "baseline" for every Step 3 claim with no margin. In Step 7 set baseline_only to true and arms to [] with no report_pair. Keep calibration and launch confirmation. Explain that the first valid result describes current performance and is a historical reference. Do not infer improvement or change the accepted baseline. A custom BYO runtime needs a named candidate against a published harness.',
+    'Only if the user wants a comparison, start with the outcome and a concrete example of acceptable work. A workflow can combine model, skill, tool, instruction and runtime changes. Ask whether to test the whole bundle, individual effects, or both. A bundle comparison cannot identify a component effect. For attribution propose matched candidates varying one change at a time against the same baseline and tasks.',
+    'Use get_study_template for the relevant worked_example_sdk_bundle, byo_agent_journey_v1, from-session, from-pr, metric_template_v1, claims_matrix_v1 or calibration_recipe_v1 template. Use actual user evidence, never template values as facts. Request only missing references. Do not request secrets or raw sessions in chat.',
+    studio === 'new'
+      ? 'New study, no ID yet. After clarifying the outcome and changes, choose a short lowercase studyId and call propose_study_step with step 1. Use payloadJson containing example_ids (array, may be empty), subject_kind "workflow" and subject_ref summarizing the workflow, outcome and any changes they actually proposed in plain language. Use byo_agent_runtime with validated byo_runtime for a custom runtime. No redaction_checked field. This first draft needs no prior study. Wait for the human to review and create it.'
+      : `Open study ${studio.studyId}, revision ${studio.revision}, current screen ${studio.step}. Read get_study_state for the subject and target step. Use the saved state over old chat. Draft the next missing step with propose_study_step (2–7). Carry each change into the purpose and the named configurations in arms_plan. Explain any unsupported combinations. If a lock, example, task proof, calibration, launch or readout needs attention, explain it and point to its step in this page. Never claim an action ran without evidence.`,
+    `For comparisons, keep the current baseline implicit. Use at most ${MAX_EVAL_CANDIDATE_ARMS} named candidates. For two changes A and B, compare A only, B only and both together when that answers the question. For larger designs prioritize comparisons with the user.`,
+    'For examples, ask the user to attach a session with the paperclip, then read its summary with read_uploaded_session_summary. For step 2 include summary, citations [{source, ref}], pillars [{id, title, description}], and out_of_scope. For step 3 agree on ground truth and a falsifier before drafting the value card. Never invent citations. Keep a workflow description distinct from a measured result.',
+    'When discussing results, call get_study_state with step 10 for the open revision. Use Step 3 for the user’s criteria and Step 4 for units and directions. Explain what was measured, what failed, coverage gaps and a sensible retest. On a first measurement, no_baseline means there is no previous comparison. Do not claim a gain, infer individual successes from averages, or present unknowns as zero. Cite run IDs. When results are unavailable, say so.',
+    'Only read tools and study proposals are available in this interview. Present one validated proposal at a time and wait for human review and save. Never output a simulated tool call or a forged card.',
   ].join('\n');
 }
 
@@ -686,6 +730,8 @@ export function registerAssistantRoutes(
       });
 
       const pendingDrafts: PendingDraftProposal[] = [];
+      const studio = validated.value.pageContext?.studio;
+      let intake: StudyIntakeProposal | undefined;
       const studyProposals: StudyStepProposal[] = [];
       const readStudyDenylist = deps.readDenylistObo ?? createDefaultReadDenylistObo(asUser);
       const mcpServer = (deps.createMcpServer ?? createAssistantMcpServer)({
@@ -702,6 +748,10 @@ export function registerAssistantRoutes(
         runSql: oboRunSql,
         readVolumeFileBytesObo: (path, limit = 64 * 1024) => asUser(req, () => readVolumeStreamBounded(path, limit)),
         readDenylistObo: () => readStudyDenylist(req, `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`),
+        studio,
+        onStudyIntake: (proposal) => {
+          intake = proposal;
+        },
         onStudyProposal: (proposal) => {
           studyProposals.push(proposal);
         },
@@ -758,13 +808,15 @@ export function registerAssistantRoutes(
         model: pinnedModel,
         destinationModel: deps.destinationModel,
         resolveDestinationModel,
-        systemPrompt: buildAssistantSystemPrompt(env),
+        systemPrompt: buildAssistantSystemPrompt(env) + interviewInstructions(studio),
         prices,
         broker,
         rateLimiter: turnLimiter,
         mcpServers: { [ASSISTANT_SERVER_NAME]: mcpServer },
         agents: ASSISTANT_SUBAGENTS,
-        allowedMcpTools: ASSISTANT_ALL_TOOL_NAMES,
+        allowedMcpTools: studio
+          ? [...ASSISTANT_READ_TOOL_NAMES, 'mcp__cap-kit__propose_study_step']
+          : ASSISTANT_ALL_TOOL_NAMES,
         allowedSubagents: ALLOWED_SUBAGENT_TYPES,
         draftTools: ASSISTANT_DRAFT_TOOL_NAMES,
         subagentAllowedTools: ASSISTANT_READ_TOOL_NAMES,
@@ -774,6 +826,7 @@ export function registerAssistantRoutes(
           // Only the validated tool callback can populate these cards. Keep the snapshot
           // out of stored chat history, where study access and revision may later differ.
           if (event.type === 'done' && !abortController.signal.aborted) {
+            if (intake) writeSseEvent(res, { type: 'study_intake_proposal', proposal: intake });
             for (const proposal of studyProposals) writeSseEvent(res, { type: 'study_step_proposal', proposal });
           }
           writeSseEvent(res, event);

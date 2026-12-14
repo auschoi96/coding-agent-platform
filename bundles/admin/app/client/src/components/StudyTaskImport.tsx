@@ -6,6 +6,7 @@ import type { StudySpecRevision } from '../../../shared/study-types';
 import { escapeInvisibleChars } from '@/lib/format';
 
 interface Props {
+  embedded?: boolean;
   studyId: string;
   target: string;
   revision: string | null;
@@ -93,9 +94,11 @@ export function StudyTaskImport(props: Props) {
     <section className="rounded-xl border border-border bg-card p-4 space-y-3 text-sm" data-testid="study-task-import">
       <div className="flex flex-wrap justify-between gap-2">
         <h2 className="font-semibold">Build a Harbor task from {escapeInvisibleChars(studyId)}</h2>
-        <Link className="text-link underline" to="/evals?view=studio">
-          Return to Studio
-        </Link>
+        {!props.embedded && (
+          <Link className="text-link underline" to="/evals?view=studio">
+            Return to Studio
+          </Link>
+        )}
       </div>
       {error ? (
         <p role="alert">{error}</p>
@@ -157,7 +160,13 @@ export function StudyTaskImport(props: Props) {
                 Revision {study.revision_num} · Suite {seed.suiteName} · {seed.metrics.length} generated test metrics.
                 Review costs before starting the job.
               </p>
-              {!examples.length && <p>Register an example below and add its ID to the study before importing.</p>}
+              {!examples.length && (
+                <p>
+                  {props.embedded
+                    ? 'Add a registered example in Step 1 and save it before importing.'
+                    : 'Register an example below and add its ID to the study before importing.'}
+                </p>
+              )}
               {seed.checksToCompile.length > 0 && (
                 <p role="status">
                   Requires separate compilation for {seed.checksToCompile.join(', ')}. Use the staged task editor to
@@ -181,9 +190,11 @@ export function StudyTaskImport(props: Props) {
               </button>
             </>
           )}
-          <Link className="inline-block text-link underline" to="/evals?view=benchmarks&tab=suites">
-            Open Suites &amp; tasks
-          </Link>
+          {!props.embedded && (
+            <Link className="inline-block text-link underline" to="/evals?view=benchmarks&tab=suites">
+              Open Suites &amp; tasks
+            </Link>
+          )}
         </>
       )}
     </section>

@@ -195,400 +195,415 @@ export function Step7ArmsEditor({
             placeholder="unknown"
           />
         </div>
-        <div className="space-y-1 md:col-span-3">
-          <Label htmlFor="step7-mde">Power / MDE note</Label>
-          <input
-            id="step7-mde"
-            type="text"
-            disabled={!editable}
-            className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-            value={armsPlan.mde_note ?? ''}
-            onChange={(e) => onChange({ ...armsPlan, mde_note: e.target.value })}
-          />
-        </div>
+        {!armsPlan.baseline_only && (
+          <div className="space-y-1 md:col-span-3">
+            <Label htmlFor="step7-mde">Power / MDE note</Label>
+            <input
+              id="step7-mde"
+              type="text"
+              disabled={!editable}
+              className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+              value={armsPlan.mde_note ?? ''}
+              onChange={(e) => onChange({ ...armsPlan, mde_note: e.target.value })}
+            />
+          </div>
+        )}
       </div>
 
-      <div className="space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-xs font-medium text-muted-foreground">
-            Planned arms ({candidateCount} {candidateCount === 1 ? 'candidate' : 'candidates'} + current baseline U)
+      {armsPlan.baseline_only ? (
+        <p className="rounded-lg bg-muted p-3 text-sm" data-testid="step7-baseline-only">
+          Current setup only. The job uses the published skills and MCP servers. This measurement does not change the
+          accepted baseline.
+        </p>
+      ) : (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-medium text-muted-foreground">
+              Planned arms ({candidateCount} {candidateCount === 1 ? 'candidate' : 'candidates'} + current baseline U)
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {!isStudyLocked && canEdit && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="propose-canonical-byo-arms-btn"
+                  disabled={busy || !subagentsDir}
+                  onClick={onProposeCanonicalByoArms}
+                >
+                  Propose 4 canonical arms (U / U+knowledge / Generic Factory / BYO Factory)
+                </Button>
+              )}
+              {editable && (
+                <Button type="button" variant="outline" size="sm" data-testid="step7-add-arm-btn" onClick={addArm}>
+                  <Plus className="mr-1.5 size-3.5" aria-hidden="true" />
+                  Add Arm
+                </Button>
+              )}
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {!isStudyLocked && canEdit && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                data-testid="propose-canonical-byo-arms-btn"
-                disabled={busy || !subagentsDir}
-                onClick={onProposeCanonicalByoArms}
-              >
-                Propose 4 canonical arms (U / U+knowledge / Generic Factory / BYO Factory)
-              </Button>
-            )}
-            {editable && (
-              <Button type="button" variant="outline" size="sm" data-testid="step7-add-arm-btn" onClick={addArm}>
-                <Plus className="mr-1.5 size-3.5" aria-hidden="true" />
-                Add Arm
-              </Button>
-            )}
-          </div>
-        </div>
-        {!isStudyLocked && canEdit && !subagentsDir && (
-          <p className="text-xs text-muted-foreground">
-            Set the governed subagents directory in Step 6 to propose factory arms.
-          </p>
-        )}
-
-        <div className="flex flex-wrap gap-2" data-testid="step7-planned-arms">
-          {!armsPlan.arms.some((a) => a.name.trim() === 'current') && (
-            <Badge variant="outline" className="font-mono text-xs" data-testid="step7-arm-current-baseline">
-              current (U · base harness)
-            </Badge>
+          {!isStudyLocked && canEdit && !subagentsDir && (
+            <p className="text-xs text-muted-foreground">
+              Set the governed subagents directory in Step 6 to propose factory arms.
+            </p>
           )}
-          {armsPlan.arms.map((arm, idx) => {
-            const envKeys = (arm.command_env_allowlist ?? [])
-              .map((kv) => kv.split('=')[0]?.trim() ?? '')
-              .filter(Boolean);
-            return (
-              <Badge key={rowKeys[idx] ?? arm.name} variant="outline" className="font-mono text-xs">
-                {arm.name}
-                {arm.agent ? ` · agent:${arm.agent}` : ''}
-                {arm.skills ? ` · skills:${arm.skills}` : ''}
-                {arm.instructions_file ? ` · instr:${arm.instructions_file.split('/').pop()}` : ''}
-                {arm.subagents_dir ? ` · subagents:${arm.subagents_dir.split('/').pop()}` : ''}
-                {arm.command_argv_json ? ` · byo-argv` : ''}
-                {arm.command_config_dir ? ` · cfg:${arm.command_config_dir.split('/').pop()}` : ''}
-                {arm.command_setup_requirements ? ` · lockfile` : ''}
-                {arm.command_pip_find_links ? ` · wheelhouse` : ''}
-                {arm.claude_dropins_dir ? ` · dropins:${arm.claude_dropins_dir.split('/').pop()}` : ''}
-                {envKeys.length > 0 ? ` · env_keys:${envKeys.join(',')}` : ''}
-                {arm.model ? ` · ${arm.model}` : ''}
+
+          <div className="flex flex-wrap gap-2" data-testid="step7-planned-arms">
+            {!armsPlan.arms.some((a) => a.name.trim() === 'current') && (
+              <Badge variant="outline" className="font-mono text-xs" data-testid="step7-arm-current-baseline">
+                current (U · base harness)
               </Badge>
-            );
-          })}
-        </div>
-
-        <div className="rounded-lg border border-border p-3 space-y-2">
-          <Label htmlFor="study-pair">Direct comparison (optional)</Label>
-          <select
-            id="study-pair"
-            disabled={!editable || (!selected && !pairs.length)}
-            className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-            value={selected ? String(pairIndex) : ''}
-            onChange={(event) => {
-              const next = { ...armsPlan };
-              if (event.target.value === '') delete next.report_pair;
-              else next.report_pair = pairs[Number(event.target.value)];
-              onChange(next);
-            }}
-          >
-            <option value="">Compare each candidate to current only</option>
-            {selected && pairIndex === -1 && (
-              <option disabled value="-1">
-                Select a new pair after editing arms
-              </option>
             )}
-            {pairs.map((pair, index) => (
-              <option key={JSON.stringify(pair)} value={index}>
-                {pair.reference} → {pair.candidate}
-              </option>
-            ))}
-          </select>
-          <p className="text-xs text-muted-foreground">
-            {selected && pairIndex >= 0
-              ? `Use ${selected.reference} as the reference for ${selected.candidate}. Locking the study fixes this direction. Each candidate also keeps its verdict against current.`
-              : 'Add two named candidates to compare releases directly. Choose the reference on the left and the proposed change on the right before locking.'}
-          </p>
-        </div>
-
-        <div className="space-y-3 pt-1">
-          {armsPlan.arms.map((arm, idx) => {
-            const keySlug = arm.name || `idx-${idx}`;
-            const isCommandArm =
-              arm.agent === 'command' ||
-              arm.kind === 'command' ||
-              Boolean(
-                arm.command_argv_json ||
-                  arm.command_setup_requirements ||
-                  arm.command_pip_find_links ||
-                  arm.command_config_dir ||
-                  (arm.command_env_allowlist && arm.command_env_allowlist.length > 0)
+            {armsPlan.arms.map((arm, idx) => {
+              const envKeys = (arm.command_env_allowlist ?? [])
+                .map((kv) => kv.split('=')[0]?.trim() ?? '')
+                .filter(Boolean);
+              return (
+                <Badge key={rowKeys[idx] ?? arm.name} variant="outline" className="font-mono text-xs">
+                  {arm.name}
+                  {arm.agent ? ` · agent:${arm.agent}` : ''}
+                  {arm.mcp_servers ? ` · MCP: ${arm.mcp_servers}` : ''}
+                  {arm.skills ? ` · skills:${arm.skills}` : ''}
+                  {arm.instructions_file ? ` · instr:${arm.instructions_file.split('/').pop()}` : ''}
+                  {arm.subagents_dir ? ` · subagents:${arm.subagents_dir.split('/').pop()}` : ''}
+                  {arm.command_argv_json ? ` · byo-argv` : ''}
+                  {arm.command_config_dir ? ` · cfg:${arm.command_config_dir.split('/').pop()}` : ''}
+                  {arm.command_setup_requirements ? ` · lockfile` : ''}
+                  {arm.command_pip_find_links ? ` · wheelhouse` : ''}
+                  {arm.claude_dropins_dir ? ` · dropins:${arm.claude_dropins_dir.split('/').pop()}` : ''}
+                  {envKeys.length > 0 ? ` · env_keys:${envKeys.join(',')}` : ''}
+                  {arm.model ? ` · ${arm.model}` : ''}
+                </Badge>
               );
-            return (
-              <div
-                key={rowKeys[idx] ?? `arm-row-${keySlug}`}
-                className="space-y-3 rounded-lg border border-border p-3"
-                data-testid={`step7-arm-card-${idx}`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-mono text-xs font-semibold text-foreground">
-                    Arm {idx + 1}: {arm.name || '(unnamed)'}
-                  </span>
-                  {editable && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      data-testid={`step7-remove-arm-${idx}`}
-                      onClick={() => removeArmAt(idx)}
-                    >
-                      <Trash2 className="mr-1 size-3.5" aria-hidden="true" />
-                      Remove
-                    </Button>
-                  )}
-                </div>
+            })}
+          </div>
 
-                <div className="grid gap-3 md:grid-cols-3">
-                  <div className="space-y-1">
-                    <Label htmlFor={`arm-name-${keySlug}`}>Arm name</Label>
-                    <input
-                      id={`arm-name-${keySlug}`}
-                      data-testid={`step7-arm-name-${idx}`}
-                      type="text"
-                      disabled={!editable}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                      value={arm.name}
-                      onChange={(e) => updateArmAt(idx, { name: e.target.value })}
-                    />
+          <div className="rounded-lg border border-border p-3 space-y-2">
+            <Label htmlFor="study-pair">Direct comparison (optional)</Label>
+            <select
+              id="study-pair"
+              disabled={!editable || (!selected && !pairs.length)}
+              className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+              value={selected ? String(pairIndex) : ''}
+              onChange={(event) => {
+                const next = { ...armsPlan };
+                if (event.target.value === '') delete next.report_pair;
+                else next.report_pair = pairs[Number(event.target.value)];
+                onChange(next);
+              }}
+            >
+              <option value="">Compare each candidate to current only</option>
+              {selected && pairIndex === -1 && (
+                <option disabled value="-1">
+                  Select a new pair after editing arms
+                </option>
+              )}
+              {pairs.map((pair, index) => (
+                <option key={JSON.stringify(pair)} value={index}>
+                  {pair.reference} → {pair.candidate}
+                </option>
+              ))}
+            </select>
+            <p className="text-xs text-muted-foreground">
+              {selected && pairIndex >= 0
+                ? `Use ${selected.reference} as the reference for ${selected.candidate}. Locking the study fixes this direction. Each candidate also keeps its verdict against current.`
+                : 'Add two named candidates to compare releases directly. Choose the reference on the left and the proposed change on the right before locking.'}
+            </p>
+          </div>
+
+          <div className="space-y-3 pt-1">
+            {armsPlan.arms.map((arm, idx) => {
+              const keySlug = arm.name || `idx-${idx}`;
+              const isCommandArm =
+                arm.agent === 'command' ||
+                arm.kind === 'command' ||
+                Boolean(
+                  arm.command_argv_json ||
+                    arm.command_setup_requirements ||
+                    arm.command_pip_find_links ||
+                    arm.command_config_dir ||
+                    (arm.command_env_allowlist && arm.command_env_allowlist.length > 0)
+                );
+              return (
+                <div
+                  key={rowKeys[idx] ?? `arm-row-${keySlug}`}
+                  className="space-y-3 rounded-lg border border-border p-3"
+                  data-testid={`step7-arm-card-${idx}`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-semibold text-foreground">
+                      Arm {idx + 1}: {arm.name || '(unnamed)'}
+                    </span>
+                    {editable && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        data-testid={`step7-remove-arm-${idx}`}
+                        onClick={() => removeArmAt(idx)}
+                      >
+                        <Trash2 className="mr-1 size-3.5" aria-hidden="true" />
+                        Remove
+                      </Button>
+                    )}
                   </div>
 
-                  <div className="space-y-1">
-                    <Label htmlFor={`arm-agent-${keySlug}`}>Agent override</Label>
-                    <select
-                      id={`arm-agent-${keySlug}`}
-                      data-testid={`step7-arm-agent-${idx}`}
-                      disabled={!editable}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                      value={arm.agent ?? ''}
-                      onChange={(e) =>
-                        updateArmAt(idx, {
-                          agent: (e.target.value || undefined) as StudyArmDraft['agent'],
-                        })
-                      }
-                    >
-                      <option value="">(inherit job default)</option>
-                      <option value="claude-code">claude-code</option>
-                      <option value="codex">codex</option>
-                      <option value="command">command (BYO)</option>
-                    </select>
-                  </div>
+                  <div className="grid gap-3 md:grid-cols-3">
+                    <div className="space-y-1">
+                      <Label htmlFor={`arm-name-${keySlug}`}>Arm name</Label>
+                      <input
+                        id={`arm-name-${keySlug}`}
+                        data-testid={`step7-arm-name-${idx}`}
+                        type="text"
+                        disabled={!editable}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                        value={arm.name}
+                        onChange={(e) => updateArmAt(idx, { name: e.target.value })}
+                      />
+                    </div>
 
-                  <div className="space-y-1">
-                    <Label htmlFor={`arm-kind-${keySlug}`}>Arm kind</Label>
-                    <select
-                      id={`arm-kind-${keySlug}`}
-                      data-testid={`step7-arm-kind-${idx}`}
-                      disabled={!editable}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                      value={arm.kind ?? ''}
-                      onChange={(e) =>
-                        updateArmAt(idx, {
-                          kind: (e.target.value || undefined) as StudyArmDraft['kind'],
-                        })
-                      }
-                    >
-                      <option value="">(unset)</option>
-                      <option value="harness">harness</option>
-                      <option value="command">command</option>
-                    </select>
-                  </div>
+                    <div className="space-y-1">
+                      <Label htmlFor={`arm-agent-${keySlug}`}>Agent override</Label>
+                      <select
+                        id={`arm-agent-${keySlug}`}
+                        data-testid={`step7-arm-agent-${idx}`}
+                        disabled={!editable}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                        value={arm.agent ?? ''}
+                        onChange={(e) =>
+                          updateArmAt(idx, {
+                            agent: (e.target.value || undefined) as StudyArmDraft['agent'],
+                          })
+                        }
+                      >
+                        <option value="">(inherit job default)</option>
+                        <option value="claude-code">claude-code</option>
+                        <option value="codex">codex</option>
+                        <option value="command">command (BYO)</option>
+                      </select>
+                    </div>
 
-                  <div className="space-y-1 md:col-span-2">
-                    <Label htmlFor={`arm-model-${keySlug}`}>Model (optional gateway FQN)</Label>
-                    <input
-                      id={`arm-model-${keySlug}`}
-                      data-testid={`step7-arm-model-${idx}`}
-                      type="text"
-                      disabled={!editable}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                      value={arm.model ?? ''}
-                      onChange={(e) => updateArmAt(idx, { model: e.target.value })}
-                      placeholder="anthropic/<catalog>.cap_gateway.<service>"
-                    />
-                  </div>
+                    <div className="space-y-1">
+                      <Label htmlFor={`arm-kind-${keySlug}`}>Arm kind</Label>
+                      <select
+                        id={`arm-kind-${keySlug}`}
+                        data-testid={`step7-arm-kind-${idx}`}
+                        disabled={!editable}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                        value={arm.kind ?? ''}
+                        onChange={(e) =>
+                          updateArmAt(idx, {
+                            kind: (e.target.value || undefined) as StudyArmDraft['kind'],
+                          })
+                        }
+                      >
+                        <option value="">(unset)</option>
+                        <option value="harness">harness</option>
+                        <option value="command">command</option>
+                      </select>
+                    </div>
 
-                  <div className="space-y-1">
-                    <Label htmlFor={`arm-variant-${keySlug}`}>Variant</Label>
-                    <input
-                      id={`arm-variant-${keySlug}`}
-                      data-testid={`step7-arm-variant-${idx}`}
-                      type="text"
-                      disabled={!editable}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                      value={arm.variant ?? ''}
-                      onChange={(e) => updateArmAt(idx, { variant: e.target.value })}
-                    />
-                  </div>
+                    <div className="space-y-1 md:col-span-2">
+                      <Label htmlFor={`arm-model-${keySlug}`}>Model (optional gateway FQN)</Label>
+                      <input
+                        id={`arm-model-${keySlug}`}
+                        data-testid={`step7-arm-model-${idx}`}
+                        type="text"
+                        disabled={!editable}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                        value={arm.model ?? ''}
+                        onChange={(e) => updateArmAt(idx, { model: e.target.value })}
+                        placeholder="anthropic/<catalog>.cap_gateway.<service>"
+                      />
+                    </div>
 
-                  <div className="space-y-1">
-                    <Label htmlFor={`arm-skills-${keySlug}`}>Skills CSV</Label>
-                    <input
-                      id={`arm-skills-${keySlug}`}
-                      data-testid={`step7-arm-skills-${idx}`}
-                      type="text"
-                      disabled={!editable}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                      value={arm.skills ?? ''}
-                      onChange={(e) => updateArmAt(idx, { skills: e.target.value })}
-                    />
-                  </div>
+                    <div className="space-y-1">
+                      <Label htmlFor={`arm-variant-${keySlug}`}>Variant</Label>
+                      <input
+                        id={`arm-variant-${keySlug}`}
+                        data-testid={`step7-arm-variant-${idx}`}
+                        type="text"
+                        disabled={!editable}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                        value={arm.variant ?? ''}
+                        onChange={(e) => updateArmAt(idx, { variant: e.target.value })}
+                      />
+                    </div>
 
-                  <div className="space-y-1">
-                    <Label htmlFor={`arm-mcp-${keySlug}`}>MCP servers CSV</Label>
-                    <input
-                      id={`arm-mcp-${keySlug}`}
-                      data-testid={`step7-arm-mcp-${idx}`}
-                      type="text"
-                      disabled={!editable}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                      value={arm.mcp_servers ?? ''}
-                      onChange={(e) => updateArmAt(idx, { mcp_servers: e.target.value })}
-                    />
-                  </div>
+                    <div className="space-y-1">
+                      <Label htmlFor={`arm-skills-${keySlug}`}>Skills CSV</Label>
+                      <input
+                        id={`arm-skills-${keySlug}`}
+                        data-testid={`step7-arm-skills-${idx}`}
+                        type="text"
+                        disabled={!editable}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                        value={arm.skills ?? ''}
+                        onChange={(e) => updateArmAt(idx, { skills: e.target.value })}
+                      />
+                    </div>
 
-                  <div className="space-y-1">
-                    <Label htmlFor={`arm-subagents-${keySlug}`}>Subagents dir</Label>
-                    <input
-                      id={`arm-subagents-${keySlug}`}
-                      data-testid={`step7-arm-subagents-${idx}`}
-                      type="text"
-                      disabled={!editable}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                      value={arm.subagents_dir ?? ''}
-                      onChange={(e) => updateArmAt(idx, { subagents_dir: e.target.value })}
-                    />
-                  </div>
+                    <div className="space-y-1">
+                      <Label htmlFor={`arm-mcp-${keySlug}`}>MCP servers (comma-separated)</Label>
+                      <input
+                        id={`arm-mcp-${keySlug}`}
+                        data-testid={`step7-arm-mcp-${idx}`}
+                        type="text"
+                        disabled={!editable}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                        placeholder="catalog.schema.server"
+                        value={arm.mcp_servers ?? ''}
+                        onChange={(e) => updateArmAt(idx, { mcp_servers: e.target.value })}
+                      />
+                    </div>
 
-                  <div className="space-y-1">
-                    <Label htmlFor={`arm-instr-${keySlug}`}>Instructions file</Label>
-                    <input
-                      id={`arm-instr-${keySlug}`}
-                      data-testid={`step7-arm-instructions-${idx}`}
-                      type="text"
-                      disabled={!editable}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                      value={arm.instructions_file ?? ''}
-                      onChange={(e) => updateArmAt(idx, { instructions_file: e.target.value })}
-                    />
-                  </div>
+                    <div className="space-y-1">
+                      <Label htmlFor={`arm-subagents-${keySlug}`}>Subagents dir</Label>
+                      <input
+                        id={`arm-subagents-${keySlug}`}
+                        data-testid={`step7-arm-subagents-${idx}`}
+                        type="text"
+                        disabled={!editable}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                        value={arm.subagents_dir ?? ''}
+                        onChange={(e) => updateArmAt(idx, { subagents_dir: e.target.value })}
+                      />
+                    </div>
 
-                  <div className="space-y-1 md:col-span-2">
-                    <Label htmlFor={`arm-dropins-${keySlug}`}>Claude drop-ins dir</Label>
-                    <input
-                      id={`arm-dropins-${keySlug}`}
-                      data-testid={`step7-arm-dropins-${idx}`}
-                      type="text"
-                      disabled={!editable}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                      value={arm.claude_dropins_dir ?? ''}
-                      onChange={(e) => updateArmAt(idx, { claude_dropins_dir: e.target.value })}
-                    />
-                  </div>
+                    <div className="space-y-1">
+                      <Label htmlFor={`arm-instr-${keySlug}`}>Instructions file</Label>
+                      <input
+                        id={`arm-instr-${keySlug}`}
+                        data-testid={`step7-arm-instructions-${idx}`}
+                        type="text"
+                        disabled={!editable}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                        value={arm.instructions_file ?? ''}
+                        onChange={(e) => updateArmAt(idx, { instructions_file: e.target.value })}
+                      />
+                    </div>
 
-                  {isCommandArm && (
-                    <>
-                      <div className="space-y-1 md:col-span-3">
-                        <Label htmlFor={`arm-argv-${keySlug}`}>BYO command_argv_json</Label>
-                        <input
-                          id={`arm-argv-${keySlug}`}
-                          data-testid={`step7-arm-argv-${idx}`}
-                          type="text"
-                          disabled={!editable}
-                          className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                          value={arm.command_argv_json ?? ''}
-                          onChange={(e) => updateArmAt(idx, { command_argv_json: e.target.value })}
-                        />
-                      </div>
+                    <div className="space-y-1 md:col-span-2">
+                      <Label htmlFor={`arm-dropins-${keySlug}`}>Claude drop-ins dir</Label>
+                      <input
+                        id={`arm-dropins-${keySlug}`}
+                        data-testid={`step7-arm-dropins-${idx}`}
+                        type="text"
+                        disabled={!editable}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                        value={arm.claude_dropins_dir ?? ''}
+                        onChange={(e) => updateArmAt(idx, { claude_dropins_dir: e.target.value })}
+                      />
+                    </div>
 
-                      <div className="space-y-1">
-                        <Label htmlFor={`arm-reqs-${keySlug}`}>BYO setup requirements path</Label>
-                        <input
-                          id={`arm-reqs-${keySlug}`}
-                          data-testid={`step7-arm-reqs-${idx}`}
-                          type="text"
-                          disabled={!editable}
-                          className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                          value={arm.command_setup_requirements ?? ''}
-                          onChange={(e) => updateArmAt(idx, { command_setup_requirements: e.target.value })}
-                        />
-                      </div>
-
-                      <div className="space-y-1">
-                        <Label htmlFor={`arm-wheelhouse-${keySlug}`}>BYO wheelhouse dir (command_pip_find_links)</Label>
-                        <input
-                          id={`arm-wheelhouse-${keySlug}`}
-                          data-testid={`step7-arm-wheelhouse-${idx}`}
-                          type="text"
-                          disabled={!editable}
-                          className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                          value={arm.command_pip_find_links ?? ''}
-                          onChange={(e) => updateArmAt(idx, { command_pip_find_links: e.target.value })}
-                        />
-                      </div>
-
-                      <div className="space-y-1">
-                        <Label htmlFor={`arm-cfg-${keySlug}`}>BYO config dir</Label>
-                        <input
-                          id={`arm-cfg-${keySlug}`}
-                          data-testid={`step7-arm-config-${idx}`}
-                          type="text"
-                          disabled={!editable}
-                          className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                          value={arm.command_config_dir ?? ''}
-                          onChange={(e) => updateArmAt(idx, { command_config_dir: e.target.value })}
-                        />
-                      </div>
-
-                      <div className="space-y-1 md:col-span-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <Label htmlFor={`arm-env-${keySlug}`}>
-                            BYO env allowlist keys:{' '}
-                            <span className="font-mono">
-                              {(arm.command_env_allowlist ?? [])
-                                .map((kv) => kv.split('=')[0]?.trim() ?? '')
-                                .filter(Boolean)
-                                .join(', ') || '(none)'}
-                            </span>
-                          </Label>
-                          {editable && (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              data-testid={`step7-arm-env-toggle-${idx}`}
-                              onClick={() => {
-                                const rowKey = rowKeys[idx] ?? `arm-row-${keySlug}`;
-                                setExpandedEnvRows((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }));
-                              }}
-                            >
-                              {expandedEnvRows[rowKeys[idx] ?? `arm-row-${keySlug}`]
-                                ? 'Hide env values'
-                                : 'Edit env values'}
-                            </Button>
-                          )}
-                        </div>
-                        {expandedEnvRows[rowKeys[idx] ?? `arm-row-${keySlug}`] && (
+                    {isCommandArm && (
+                      <>
+                        <div className="space-y-1 md:col-span-3">
+                          <Label htmlFor={`arm-argv-${keySlug}`}>BYO command_argv_json</Label>
                           <input
-                            id={`arm-env-${keySlug}`}
-                            data-testid={`step7-arm-env-${idx}`}
+                            id={`arm-argv-${keySlug}`}
+                            data-testid={`step7-arm-argv-${idx}`}
                             type="text"
                             disabled={!editable}
                             className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                            value={(arm.command_env_allowlist ?? []).join(', ')}
-                            onChange={(e) => updateArmAt(idx, { command_env_allowlist: parseCsvList(e.target.value) })}
-                            placeholder="CAP_MODE=factory, LOG_LEVEL=info"
+                            value={arm.command_argv_json ?? ''}
+                            onChange={(e) => updateArmAt(idx, { command_argv_json: e.target.value })}
                           />
-                        )}
-                      </div>
-                    </>
-                  )}
+                        </div>
+
+                        <div className="space-y-1">
+                          <Label htmlFor={`arm-reqs-${keySlug}`}>BYO setup requirements path</Label>
+                          <input
+                            id={`arm-reqs-${keySlug}`}
+                            data-testid={`step7-arm-reqs-${idx}`}
+                            type="text"
+                            disabled={!editable}
+                            className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                            value={arm.command_setup_requirements ?? ''}
+                            onChange={(e) => updateArmAt(idx, { command_setup_requirements: e.target.value })}
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <Label htmlFor={`arm-wheelhouse-${keySlug}`}>
+                            BYO wheelhouse dir (command_pip_find_links)
+                          </Label>
+                          <input
+                            id={`arm-wheelhouse-${keySlug}`}
+                            data-testid={`step7-arm-wheelhouse-${idx}`}
+                            type="text"
+                            disabled={!editable}
+                            className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                            value={arm.command_pip_find_links ?? ''}
+                            onChange={(e) => updateArmAt(idx, { command_pip_find_links: e.target.value })}
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <Label htmlFor={`arm-cfg-${keySlug}`}>BYO config dir</Label>
+                          <input
+                            id={`arm-cfg-${keySlug}`}
+                            data-testid={`step7-arm-config-${idx}`}
+                            type="text"
+                            disabled={!editable}
+                            className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                            value={arm.command_config_dir ?? ''}
+                            onChange={(e) => updateArmAt(idx, { command_config_dir: e.target.value })}
+                          />
+                        </div>
+
+                        <div className="space-y-1 md:col-span-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <Label htmlFor={`arm-env-${keySlug}`}>
+                              BYO env allowlist keys:{' '}
+                              <span className="font-mono">
+                                {(arm.command_env_allowlist ?? [])
+                                  .map((kv) => kv.split('=')[0]?.trim() ?? '')
+                                  .filter(Boolean)
+                                  .join(', ') || '(none)'}
+                              </span>
+                            </Label>
+                            {editable && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                data-testid={`step7-arm-env-toggle-${idx}`}
+                                onClick={() => {
+                                  const rowKey = rowKeys[idx] ?? `arm-row-${keySlug}`;
+                                  setExpandedEnvRows((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }));
+                                }}
+                              >
+                                {expandedEnvRows[rowKeys[idx] ?? `arm-row-${keySlug}`]
+                                  ? 'Hide env values'
+                                  : 'Edit env values'}
+                              </Button>
+                            )}
+                          </div>
+                          {expandedEnvRows[rowKeys[idx] ?? `arm-row-${keySlug}`] && (
+                            <input
+                              id={`arm-env-${keySlug}`}
+                              data-testid={`step7-arm-env-${idx}`}
+                              type="text"
+                              disabled={!editable}
+                              className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                              value={(arm.command_env_allowlist ?? []).join(', ')}
+                              onChange={(e) =>
+                                updateArmAt(idx, { command_env_allowlist: parseCsvList(e.target.value) })
+                              }
+                              placeholder="CAP_MODE=factory, LOG_LEVEL=info"
+                            />
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

@@ -933,7 +933,12 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
     clearSwrCache();
   });
 
-  it('walks ONE study end-to-end across all 10 Studio steps with reload persistence at every step, bare-suite preflight refusal, Trust Check, Step 9 launch, and all 4 Step 10 readout states', async () => {
+  it('walks ONE study end-to-end across all 10 Studio steps with reload persistence at every step, bare-suite preflight refusal, Trust Check, Step 9 launch, and all 4 Step 10 readout states', () =>
+    walkStudy(false));
+  it('measures a current setup without a proposed change, preserves the locks, and shows the original score', () =>
+    walkStudy(true));
+
+  async function walkStudy(baselineOnly: boolean) {
     const realServer = await loadRealStudyServerValidators();
     const server = installStatefulJourneyServer(realServer);
 
@@ -952,6 +957,8 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       // 1. CREATE STUDY (Step 1) + reload persistence
       // =====================================================================
       expect(byTestId(app.container, 'study-studio-empty')).toBeTruthy();
+      await clickNode(byTestId(app.container, 'start-studio'));
+      await clickNode(byTestId(app.container, 'studio-manual-mode'));
       await setVal(byId(app.container, 'new-study-id'), 'journey-sql-v1');
       await setVal(byId(app.container, 'new-subject-ref'), 'skills/sql-migration/v1');
       await setVal(byId(app.container, 'new-example-ids'), 'ex-journey-1');
@@ -966,6 +973,7 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       expect(app.container.textContent).toContain('journey-sql-v1');
 
       // =====================================================================
+      expect(reactPropsOf(byId(app.container, 'step2-citation-ref-0')!)?.value).toBe('ex-journey-1');
       // 2a. PURPOSE BRIEF (Step 2) + reload persistence
       // =====================================================================
       await setVal(byId(app.container, 'step2-summary'), 'Evaluate SQL migration skill on deterministic schema tasks.');
@@ -992,9 +1000,20 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       await flush(6);
       expect(byTestId(app.container, 'value-card-editor')).toBeTruthy();
 
-      await setVal(byId(app.container, 'claim-text-C1'), 'Skill improves SQL migration pass rate on fixed suite.');
+      if (baselineOnly) {
+        expect(reactPropsOf(byId(app.container, 'claim-dir-C1')!)?.value).toBe('baseline');
+      } else await setVal(byId(app.container, 'claim-dir-C1'), 'better');
+      await setVal(
+        byId(app.container, 'claim-text-C1'),
+        baselineOnly
+          ? 'Measure the share of correct migrations.'
+          : 'Skill improves SQL migration pass rate on fixed suite.'
+      );
       await setVal(byId(app.container, 'claim-gt-ref-C1'), 'pytest tests/test_sql_migration.py');
-      await setVal(byId(app.container, 'claim-falsifier-C1'), 'Worse gate verdict vs current on locked suite.');
+      await setVal(
+        byId(app.container, 'claim-falsifier-C1'),
+        baselineOnly ? 'Missing rows.' : 'Worse gate verdict vs current on locked suite.'
+      );
 
       const addClaimBtn = findNodes(
         byTestId(app.container, 'value-card-editor')!,
@@ -1003,8 +1022,10 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       await clickNode(addClaimBtn);
       await flush(4);
       await setVal(byId(app.container, 'claim-text-C2'), 'Preserves rollback safety across schema evolution.');
-      await setVal(byId(app.container, 'claim-dir-C2'), 'safe');
-      await setVal(byId(app.container, 'claim-margin-C2'), '0.05');
+      if (!baselineOnly) {
+        await setVal(byId(app.container, 'claim-dir-C2'), 'safe');
+        await setVal(byId(app.container, 'claim-margin-C2'), '0.05');
+      }
       await setVal(byId(app.container, 'claim-gt-ref-C2'), 'pytest tests/test_rollback.py');
       await setVal(byId(app.container, 'claim-falsifier-C2'), 'Any regression beyond 5pp margin.');
 
@@ -1130,39 +1151,43 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       await setVal(byTestId(app.container, 'step7-n-concurrent'), '3');
       await setVal(byTestId(app.container, 'step7-current-model'), MODEL_CLAUDE);
       await setVal(byTestId(app.container, 'step7-estimated-cost'), '22.5');
-      await setVal(byId(app.container, 'step7-mde'), 'MDE 15pp at 4 attempts');
+      if (baselineOnly) {
+        expect(byTestId(app.container, 'step7-baseline-only')).toBeTruthy();
+        expect(byTestId(app.container, 'step7-add-arm-btn')).toBeUndefined();
+      } else {
+        await setVal(byId(app.container, 'step7-mde'), 'MDE 15pp at 4 attempts');
 
-      // Remove bare 'current' placeholder row ONLY when arm 0 is actually named 'current'
-      // (works both on 2473e7e5 and after the guide fix drops the bare 'current' row).
-      const arm0Name = reactPropsOf(byTestId(app.container, 'step7-arm-name-0')!)?.value;
-      const removeCurrentArmBtn = byTestId(app.container, 'step7-remove-arm-0');
-      if (arm0Name === 'current' && removeCurrentArmBtn) {
-        await clickNode(removeCurrentArmBtn);
+        // Remove bare 'current' placeholder row ONLY when arm 0 is actually named 'current'
+        // (works both on 2473e7e5 and after the guide fix drops the bare 'current' row).
+        const arm0Name = reactPropsOf(byTestId(app.container, 'step7-arm-name-0')!)?.value;
+        const removeCurrentArmBtn = byTestId(app.container, 'step7-remove-arm-0');
+        if (arm0Name === 'current' && removeCurrentArmBtn) {
+          await clickNode(removeCurrentArmBtn);
+          await flush(4);
+        }
+
+        // Candidate harness arm (index 0)
+        await setVal(byTestId(app.container, 'step7-arm-name-0'), 'candidate-skill');
+        await setVal(byTestId(app.container, 'step7-arm-model-0'), MODEL_OPUS);
+        await setVal(byTestId(app.container, 'step7-arm-skills-0'), 'skills/sql-migration/v1');
+        await setVal(byTestId(app.container, 'step7-arm-subagents-0'), SUBAGENTS_DIR);
+        await setVal(byTestId(app.container, 'step7-arm-instructions-0'), INSTRUCTIONS_FILE);
+        await setVal(byTestId(app.container, 'step7-arm-dropins-0'), DROPINS_DIR);
+
+        // Add BYO command arm (index 1) including wheelhouse + env allowlist
+        await clickNode(byTestId(app.container, 'step7-add-arm-btn'));
         await flush(4);
+        await setVal(byTestId(app.container, 'step7-arm-name-1'), 'byo-factory');
+        await setVal(byTestId(app.container, 'step7-arm-kind-1'), 'command');
+        await setVal(byTestId(app.container, 'step7-arm-agent-1'), 'command');
+        await setVal(byTestId(app.container, 'step7-arm-argv-1'), '["/opt/venv/bin/python","-I","/etc/cfg/driver.py"]');
+        await setVal(byTestId(app.container, 'step7-arm-reqs-1'), REQS_LOCK);
+        await setVal(byTestId(app.container, 'step7-arm-wheelhouse-1'), WHEELHOUSE_DIR);
+        await setVal(byTestId(app.container, 'step7-arm-config-1'), CONFIG_DIR);
+        await clickNode(byTestId(app.container, 'step7-arm-env-toggle-1'));
+        await flush(4);
+        await setVal(byTestId(app.container, 'step7-arm-env-1'), 'CAP_MODE=factory');
       }
-
-      // Candidate harness arm (index 0)
-      await setVal(byTestId(app.container, 'step7-arm-name-0'), 'candidate-skill');
-      await setVal(byTestId(app.container, 'step7-arm-model-0'), MODEL_OPUS);
-      await setVal(byTestId(app.container, 'step7-arm-skills-0'), 'skills/sql-migration/v1');
-      await setVal(byTestId(app.container, 'step7-arm-subagents-0'), SUBAGENTS_DIR);
-      await setVal(byTestId(app.container, 'step7-arm-instructions-0'), INSTRUCTIONS_FILE);
-      await setVal(byTestId(app.container, 'step7-arm-dropins-0'), DROPINS_DIR);
-
-      // Add BYO command arm (index 1) including wheelhouse + env allowlist
-      await clickNode(byTestId(app.container, 'step7-add-arm-btn'));
-      await flush(4);
-      await setVal(byTestId(app.container, 'step7-arm-name-1'), 'byo-factory');
-      await setVal(byTestId(app.container, 'step7-arm-kind-1'), 'command');
-      await setVal(byTestId(app.container, 'step7-arm-agent-1'), 'command');
-      await setVal(byTestId(app.container, 'step7-arm-argv-1'), '["/opt/venv/bin/python","-I","/etc/cfg/driver.py"]');
-      await setVal(byTestId(app.container, 'step7-arm-reqs-1'), REQS_LOCK);
-      await setVal(byTestId(app.container, 'step7-arm-wheelhouse-1'), WHEELHOUSE_DIR);
-      await setVal(byTestId(app.container, 'step7-arm-config-1'), CONFIG_DIR);
-      await clickNode(byTestId(app.container, 'step7-arm-env-toggle-1'));
-      await flush(4);
-      await setVal(byTestId(app.container, 'step7-arm-env-1'), 'CAP_MODE=factory');
-
       await clickNode(byTestId(app.container, 'save-arms-plan-btn'));
       await flush(10);
       expect(byTestId(app.container, 'study-server-error')).toBeUndefined();
@@ -1171,15 +1196,19 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       expect(reactPropsOf(byTestId(app.container, 'step7-n-concurrent')!)?.value).toBe(3);
       expect(reactPropsOf(byTestId(app.container, 'step7-current-model')!)?.value).toBe(MODEL_CLAUDE);
       expect(reactPropsOf(byTestId(app.container, 'step7-estimated-cost')!)?.value).toBe(22.5);
-      expect(reactPropsOf(byTestId(app.container, 'step7-arm-subagents-0')!)?.value).toBe(SUBAGENTS_DIR);
-      expect(reactPropsOf(byTestId(app.container, 'step7-arm-wheelhouse-1')!)?.value).toBe(WHEELHOUSE_DIR);
-      // Env values stay masked by default after reload until explicitly toggled open
-      expect(byTestId(app.container, 'step7-arm-env-1')).toBeUndefined();
-      await clickNode(byTestId(app.container, 'step7-arm-env-toggle-1'));
-      await flush(4);
-      expect(reactPropsOf(byTestId(app.container, 'step7-arm-env-1')!)?.value).toBe('CAP_MODE=factory');
+      if (baselineOnly) {
+        expect(server.getLatestStudy()?.arms_plan).toMatchObject({ baseline_only: true, arms: [] });
+      } else {
+        expect(reactPropsOf(byTestId(app.container, 'step7-arm-subagents-0')!)?.value).toBe(SUBAGENTS_DIR);
+        expect(reactPropsOf(byTestId(app.container, 'step7-arm-wheelhouse-1')!)?.value).toBe(WHEELHOUSE_DIR);
+        // Env values stay masked by default after reload until explicitly toggled open
+        expect(byTestId(app.container, 'step7-arm-env-1')).toBeUndefined();
+        await clickNode(byTestId(app.container, 'step7-arm-env-toggle-1'));
+        await flush(4);
+        expect(reactPropsOf(byTestId(app.container, 'step7-arm-env-1')!)?.value).toBe('CAP_MODE=factory');
 
-      // =====================================================================
+        // =====================================================================
+      }
       // 7. SEAL STUDY LOCK (with bare-suite preflight refusal in Step 7 UI) + reload
       // =====================================================================
       // Mutate Step 5 draft suite to a bare name (unsaved), then jump to Step 7:
@@ -1259,7 +1288,8 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       expect(step9Params?.study_suite_digest).toBe(SUITE_DIGEST);
       expect(step9Params?.n_concurrent).toBe(3);
       const byoSpec = (step9Params?.arms ?? []).find((a: EvalArmSpec) => a.name === 'byo-factory');
-      expect(byoSpec?.command_pip_find_links).toBe(WHEELHOUSE_DIR);
+      if (baselineOnly) expect(step9Params?.arms).toEqual([]);
+      else expect(byoSpec?.command_pip_find_links).toBe(WHEELHOUSE_DIR);
 
       // Confirm stays disabled until unknown-cost ack checkbox is checked
       expect(isDisabled(byTestId(app.container, 'step9-confirm-btn'))).toBe(true);
@@ -1300,6 +1330,52 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       await flush(10);
       expect(byTestId(app.container, 'study-readout-confirmed-empty')).toBeTruthy();
 
+      if (baselineOnly) {
+        const baselineResponse: StudyReadoutResponse = {
+          state: 'partial',
+          studyId: 'journey-sql-v1',
+          runs: [
+            {
+              runId: 'job-9201',
+              comparison: 'job-9201',
+              verdict: 'no_baseline',
+              costUsd: null,
+              originalReference: true,
+              referenceMetrics: [{ name: 'sql_pass_rate', mean: 0.625, observed: 3, eligible: 4 }],
+              evidence: {
+                arm: 'current',
+                revision: server.getLatestStudy()!.revision_num,
+                suiteDigest: SUITE_DIGEST,
+                runtimeDigest: 'e'.repeat(64),
+                passRate: 0.5,
+                baselineRate: null,
+                delta: null,
+                low: null,
+                high: null,
+                tasks: [{ name: 'sql-merge-rollback', checksum: 'd'.repeat(64), metrics: ['sql_pass_rate'] }],
+              },
+            },
+          ],
+        };
+        server.setReadoutResponse(baselineResponse);
+        await reloadAtStep(10);
+        const summary = byTestId(app.container, 'baseline-summary')?.textContent;
+        expect(summary).toContain('50.0% mean task pass rate');
+        expect(summary).toContain('0.625 fraction');
+        expect(summary).toContain('3/4 eligible trials');
+        expect(summary).toContain('partial coverage');
+        expect(summary).not.toMatch(/percentage points|Better|Safe/);
+        const replacement = baselineResponse.runs[0];
+        delete replacement.originalReference;
+        replacement.referenceAfterExclusion = true;
+        replacement.verdict = 'measured';
+        baselineResponse.runs.push({ runId: 'job-9100', comparison: 'job-9100', verdict: 'incomplete', costUsd: null });
+        server.setReadoutResponse(baselineResponse);
+        await reloadAtStep(10);
+        expect(byTestId(app.container, 'baseline-summary')?.textContent).toContain('An earlier run is unavailable');
+        expect(byTestId(app.container, 'baseline-summary')?.textContent).not.toContain('Original reference');
+        return;
+      }
       // State 4: partial with priced + null costUsd ("Estimated list cost" + "Cost unavailable or suppressed") + reload
       // Separate per-arm runIds (job-9201-<arm>) with shared comparison ID job-9201 (matching server/study-readout.ts)
       server.setReadoutResponse({
@@ -1322,5 +1398,5 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
     } finally {
       app.unmount();
     }
-  });
+  }
 });

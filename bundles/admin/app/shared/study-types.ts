@@ -65,7 +65,7 @@ export type StudyStatus = (typeof STUDY_STATUSES)[number];
 export const STUDY_ESTIMANDS = ['fixed_suite', 'population'] as const;
 export type StudyEstimand = (typeof STUDY_ESTIMANDS)[number];
 
-export const STUDY_CLAIM_DIRECTIONS = ['better', 'safe'] as const;
+export const STUDY_CLAIM_DIRECTIONS = ['baseline', 'better', 'safe'] as const;
 export type StudyClaimDirection = (typeof STUDY_CLAIM_DIRECTIONS)[number];
 
 export const STUDY_GROUND_TRUTH_SOURCES = [
@@ -81,6 +81,7 @@ export const STUDY_TASK_ORIGINS = ['from_session', 'from_pr', 'uploaded'] as con
 export type StudyTaskOrigin = (typeof STUDY_TASK_ORIGINS)[number];
 
 export const STUDY_SUBJECT_KINDS = [
+  'workflow',
   'workspace_git_folder',
   'uc_volume_artifact',
   'skill',
@@ -125,6 +126,12 @@ export interface StudySubjectInput {
   subject_ref?: string | null;
   redaction_checked?: boolean;
   byo_runtime?: StudyByoRuntimeIntake | null;
+}
+
+export interface StudyIntakeProposal {
+  studyId: string;
+  subject: StudySubjectInput;
+  persisted: false;
 }
 
 export interface StudyByoExecutionBrief {
@@ -313,7 +320,13 @@ export interface StudyByoConfigStageResult {
   }>;
 }
 
+export function isBaselineCard(card?: StudyValueCard | null): boolean {
+  return Boolean(card?.claims?.length && card.claims.every((c) => c.pre_registered_claim === 'baseline'));
+}
+
 export interface StudyArmsPlan {
+  /** Explicit intent. An empty candidate list by itself is never a valid study plan. */
+  baseline_only?: true;
   /** Ordered candidates for a separate report, bound by the Step 7 lock. */
   report_pair?: { reference: string; candidate: string };
   job_key: 'cap_harbor_regression' | 'cap_harbor_codex';
@@ -323,6 +336,14 @@ export interface StudyArmsPlan {
   arms: StudyArmDraft[];
   estimated_cost_usd?: number | null;
   mde_note?: string | null;
+}
+
+export function studyModeError(card: StudyValueCard | null, plan: StudyArmsPlan): string | null {
+  if (isBaselineCard(card) !== (plan.baseline_only === true))
+    return 'Match the measurement type to the locked Value Card. Reuse the setup in a new study to change the goal.';
+  if (plan.baseline_only && (plan.arms.length || plan.report_pair))
+    return 'Measure the current setup alone without candidates or a direct comparison.';
+  return null;
 }
 
 export interface StudySpecRevision {
@@ -401,6 +422,11 @@ export interface StudyRunEvidence {
 }
 
 export interface StudyReadoutRun {
+  originalReference?: true;
+  /** An earlier matched run is unavailable or no longer eligible. */
+  referenceAfterExclusion?: true;
+  /** Mean of observed trials for a declared metric, without using a comparator. */
+  referenceMetrics?: Array<{ name: string; mean: number; observed: number; eligible: number }>;
   pair?: import('./study-pair').StudyPairResult;
   evidence?: StudyRunEvidence;
   runId: string;
@@ -691,11 +717,13 @@ export function validateStudyCardInput(raw: unknown): ValidationOutcome<StudyVal
 
     const direction = typeof item.pre_registered_claim === 'string' ? item.pre_registered_claim.trim() : '';
     if (!DIRECTION_SET.has(direction)) {
-      errors.push(`claims[${i}].pre_registered_claim must be 'better' or 'safe' (G1).`);
+      errors.push(`claims[${i}].pre_registered_claim must be 'baseline', 'better' or 'safe' (G1).`);
     }
 
     let margin: number | null | undefined;
-    if (direction === 'safe') {
+    if (direction === 'baseline' && item.margin != null) {
+      errors.push('A first measurement has no comparison margin.');
+    } else if (direction === 'safe') {
       if (typeof item.margin !== 'number' || !Number.isFinite(item.margin) || item.margin <= 0 || item.margin >= 1) {
         errors.push(`claims[${i}].margin must be a finite number strictly between 0 and 1 when claim is 'safe' (G1).`);
       } else {
@@ -743,6 +771,12 @@ export function validateStudyCardInput(raw: unknown): ValidationOutcome<StudyVal
     });
   }
 
+  if (
+    normalizedClaims.some((c) => c.pre_registered_claim === 'baseline') &&
+    normalizedClaims.some((c) => c.pre_registered_claim !== 'baseline')
+  ) {
+    errors.push('Choose a first measurement for all criteria or compare configurations for all criteria.');
+  }
   let nonProductivityCaveat: string | undefined;
   if (raw.non_productivity_caveat !== undefined && raw.non_productivity_caveat !== null) {
     if (typeof raw.non_productivity_caveat !== 'string') {

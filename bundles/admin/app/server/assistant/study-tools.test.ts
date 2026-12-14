@@ -1,6 +1,7 @@
+import { computeValueCardDigest, computeStudyLockDigest } from '../studies';
 import { createHash } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { STUDY_SPECS_EXPLICIT_COLUMNS } from '../../shared/study-types';
 import type { SqlRunner } from '../install-record';
 import {
@@ -191,6 +192,175 @@ describe('study step proposal authority', () => {
       calls,
     };
   }
+
+  it('requires a new Studio session, approver and unused ID before proposing intake', async () => {
+    const payloadJson = JSON.stringify({ subject_kind: 'workflow', subject_ref: 'Workflow A', example_ids: [] });
+    for (const [studio, member, exists] of [
+      [undefined, true, false],
+      ['new', false, false],
+      ['new', true, true],
+    ] as const) {
+      const onStudyIntake = vi.fn();
+      const tool = createAssistantTools(
+        makeBaseDeps({
+          studio,
+          onStudyIntake,
+          readDenylistObo: () => Promise.resolve([]),
+          runSql: (sql) =>
+            Promise.resolve(
+              sql.includes('is_account_group_member') ? [[String(member)]] : exists ? [['workflow']] : []
+            ),
+        })
+      ).find((t) => t.name === 'propose_study_step')!;
+      const result = await tool.handler({ studyId: 'workflow', step: 1, payloadJson }, {});
+      expect(result.isError).toBe(true);
+      expect(onStudyIntake).not.toHaveBeenCalled();
+    }
+  });
+
+  it('explains only the verified first score for the open revision without returning task details', async () => {
+    const card = {
+      claims: [
+        {
+          claim_id: 'C1',
+          claim_text: 'Check correctness',
+          estimand: 'fixed_suite' as const,
+          pre_registered_claim: 'baseline' as const,
+          ground_truth_source: 'independent_test_suite' as const,
+          ground_truth_ref: 'checks',
+          falsifier_rule: 'Missing rows',
+          sequence_order: 1,
+        },
+      ],
+    };
+    const plan = {
+      value_card_digest: computeValueCardDigest(card),
+      metrics: [],
+      claims_matrix: { suite_name: 'suites/example.yaml', rows: [] },
+      environment: { mode: 'default_ubuntu' as const },
+      arms_plan: { job_key: 'cap_harbor_regression' as const, attempts: 4, arms: [], baseline_only: true as const },
+    };
+    const row = studySnapshot({
+      status: 'study_locked',
+      value_card_digest: plan.value_card_digest,
+      study_lock_digest: computeStudyLockDigest(plan),
+      value_card_json: JSON.stringify(card),
+      claims_matrix_json: JSON.stringify(plan.claims_matrix),
+      environment_json: JSON.stringify(plan.environment),
+      arms_plan_json: JSON.stringify(plan.arms_plan),
+      metrics_json: '[]',
+    });
+    let later = false;
+    const tool = createAssistantTools(
+      makeBaseDeps({
+        studio: { studyId: 'study-1', revision: 1, step: 10 },
+        wrapOutput: (_source, data) => JSON.stringify(data),
+        readDenylistObo: () => Promise.resolve([]),
+        runSql: (sql) => {
+          if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+          if (sql.includes('FROM IDENTIFIER(:receipts)'))
+            return Promise.resolve([['c'.repeat(64), 'pass', '2026-12-14']]);
+          if (sql.includes('WITH ranked AS'))
+            return Promise.resolve([
+              [
+                'job-1',
+                'job-1',
+                later ? 'improvement' : 'no_baseline',
+                later ? 'safe' : 'incomplete',
+                later ? 'true' : 'false',
+                '',
+                '',
+                'current',
+                '0.75',
+                '',
+                '',
+                '',
+                '',
+                JSON.stringify([{ name: 'private-task', checksum: 'id', metrics: [] }]),
+                '1',
+                'e'.repeat(64),
+                'e'.repeat(64),
+                ...Array<string>(8).fill(''),
+                '',
+                later ? '' : 'no_baseline',
+                '1',
+                '0',
+                '2',
+              ],
+            ]);
+          return Promise.resolve([row]);
+        },
+      })
+    ).find((t) => t.name === 'get_study_state')!;
+    expect((await tool.handler({ studyId: 'another', step: 10 }, {})).isError).toBe(true);
+    const result = await tool.handler({ studyId: 'study-1', step: 10 }, {});
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(proposalText(result))).toMatchObject({
+      baselineOnly: true,
+      runs: [{ originalReference: true, meanTaskPassRate: 0.75 }],
+    });
+    expect(proposalText(result)).not.toContain('private-task');
+    later = true;
+    const repeat = await tool.handler({ studyId: 'study-1', step: 10 }, {});
+    expect(JSON.parse(proposalText(repeat))).toMatchObject({
+      baselineOnly: true,
+      runs: [{ verdict: 'measured', meanTaskPassRate: 0.75 }],
+    });
+    expect(proposalText(repeat)).not.toMatch(/better|worse|improvement/);
+  });
+
+  it('proposes a first measurement without inventing a candidate and rejects a mixed goal', async () => {
+    const card = JSON.stringify({ claims: [{ pre_registered_claim: 'baseline' }] });
+    const { propose } = setup({ rows: [studySnapshot({ value_card_json: card, status: 'card_locked' })] });
+    const plan = { job_key: 'cap_harbor_regression', attempts: 3, arms: [], baseline_only: true };
+    const call = (payload: unknown) =>
+      propose.handler({ studyId: 'study-1', step: 7, payloadJson: JSON.stringify(payload) }, {});
+    const result = await call(plan);
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(proposalText(result))).toMatchObject({ payload: plan, persisted: false });
+    expect(
+      (await call({ job_key: plan.job_key, attempts: 3, arms: [{ name: 'extra', skills: 'test' }] })).isError
+    ).toBe(true);
+  });
+
+  it('accepts combined changes and ordered comparisons only for the open revision', async () => {
+    const pair = { reference: 'model', candidate: 'both' };
+    const plan = {
+      job_key: 'cap_harbor_regression',
+      attempts: 5,
+      arms: [
+        { name: 'model', model: 'test-model' },
+        { name: 'skill', skills: 'checker' },
+        { name: 'both', model: 'test-model', skills: 'checker' },
+      ],
+      report_pair: pair,
+    };
+    const onStudyProposal = vi.fn<NonNullable<AssistantToolDeps['onStudyProposal']>>();
+    const tool = createAssistantTools(
+      makeBaseDeps({
+        studio: { studyId: 'study-1', revision: 1, step: 7 },
+        onStudyProposal,
+        readDenylistObo: () => Promise.resolve([]),
+      })
+    ).find((t) => t.name === 'propose_study_step')!;
+    const propose = (studyId: string, payload: unknown) =>
+      tool.handler({ studyId, step: 7, payloadJson: JSON.stringify(payload) }, {});
+    expect((await propose('study-2', plan)).isError).toBe(true);
+    expect((await propose('study-1', { ...plan, report_pair: { ...pair, candidate: 'model' } })).isError).toBe(true);
+    expect((await propose('study-1', plan)).isError).toBeUndefined();
+    expect(onStudyProposal).toHaveBeenCalledTimes(1);
+    expect(onStudyProposal.mock.calls[0][0].payload).toMatchObject({ report_pair: pair, arms: plan.arms });
+    const stale = createAssistantTools(
+      makeBaseDeps({
+        studio: { studyId: 'study-1', revision: 2, step: 7 },
+        onStudyProposal,
+        readDenylistObo: () => Promise.resolve([]),
+      })
+    ).find((t) => t.name === 'propose_study_step')!;
+    const result = await stale.handler({ studyId: 'study-1', step: 7, payloadJson: JSON.stringify(plan) }, {});
+    expect(proposalText(result)).toMatch(/revision changed/);
+    expect(onStudyProposal).toHaveBeenCalledTimes(1);
+  });
 
   it('reads one saved interview step, preserving its revision and omitting all other study fields', async () => {
     const row = studySnapshot({
