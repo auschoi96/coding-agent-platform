@@ -31,6 +31,7 @@ export interface ValueCardEditorProps {
   valueCardDigest: string | null;
   cardLockedBy: string | null;
   cardLockedAt: string | null;
+  customRuntime?: boolean;
   canEdit: boolean;
   busy: boolean;
   onChange: (next: StudyValueCard) => void;
@@ -44,6 +45,7 @@ export function ValueCardEditor({
   valueCardDigest,
   cardLockedBy,
   cardLockedAt,
+  customRuntime,
   canEdit,
   busy,
   onChange,
@@ -52,6 +54,8 @@ export function ValueCardEditor({
 }: ValueCardEditorProps) {
   const isLocked = status !== 'draft';
   const validation = validateStep3ValueCardClient(valueCard);
+  const baseline = valueCard.claims.some((c) => c.pre_registered_claim === 'baseline');
+  const incompatible = baseline && customRuntime;
   const editable = canEdit && !isLocked && !busy;
 
   const updateClaim = (claimId: string, patch: Partial<StudyClaimSpec>) => {
@@ -72,7 +76,7 @@ export function ValueCardEditor({
           claim_id: nextId,
           claim_text: '',
           estimand: 'fixed_suite',
-          pre_registered_claim: 'better',
+          pre_registered_claim: baseline ? 'baseline' : 'better',
           ground_truth_source: 'independent_test_suite',
           ground_truth_ref: '',
           falsifier_rule: '',
@@ -96,10 +100,9 @@ export function ValueCardEditor({
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <CardTitle className="text-base">Step 3 — Value-Hypothesis Card (Stage 1 Lock)</CardTitle>
+            <CardTitle className="text-base">Step 3 — Value Card</CardTitle>
             <CardDescription>
-              Pre-register falsifiable claims with external non-kit ground truth and falsifier rules before building
-              tasks or running evals (G1 / G2 / G6).
+              Use an independent source to check each claim. You can save a draft before locking the card.
             </CardDescription>
           </div>
           {isLocked && valueCardDigest && (
@@ -112,6 +115,11 @@ export function ValueCardEditor({
       </CardHeader>
 
       <CardContent className="space-y-4">
+        {incompatible && (
+          <p role="alert" className="text-sm text-destructive">
+            A custom runtime needs a comparison against the published harness. Select a comparison goal below.
+          </p>
+        )}
         {isLocked && (
           <Alert data-testid="value-card-locked-banner">
             <AlertTitle>Value Card locked (immutable Stage 1 pre-registration)</AlertTitle>
@@ -126,18 +134,20 @@ export function ValueCardEditor({
           </Alert>
         )}
 
-        {!isLocked && !validation.ok && (
-          <Alert variant="destructive" data-testid="value-card-refusals">
-            <AlertTitle>Step 3 lock blocked by guardrails (G1 / G2 / G6)</AlertTitle>
-            <AlertDescription>
-              <ul className="list-disc space-y-1 pl-4 text-xs">
-                {validation.errors.map((err) => (
-                  <li key={err}>{err}</li>
-                ))}
-              </ul>
-            </AlertDescription>
-          </Alert>
-        )}
+        {!isLocked &&
+          !validation.ok &&
+          valueCard.claims.some((c) => c.claim_text || c.ground_truth_ref || c.falsifier_rule) && (
+            <Alert variant="destructive" data-testid="value-card-refusals">
+              <AlertTitle>Before you lock the card</AlertTitle>
+              <AlertDescription>
+                <ul className="list-disc space-y-1 pl-4 text-xs">
+                  {validation.errors.map((err) => (
+                    <li key={err}>{err}</li>
+                  ))}
+                </ul>
+              </AlertDescription>
+            </Alert>
+          )}
 
         <div className="space-y-3">
           {valueCard.claims.map((claim) => (
@@ -160,7 +170,7 @@ export function ValueCardEditor({
 
               <div className="grid gap-3 md:grid-cols-2">
                 <div className="space-y-1 md:col-span-2">
-                  <Label htmlFor={`claim-text-${claim.claim_id}`}>Falsifiable claim text</Label>
+                  <Label htmlFor={`claim-text-${claim.claim_id}`}>What should the agent achieve?</Label>
                   <textarea
                     id={`claim-text-${claim.claim_id}`}
                     className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
@@ -168,12 +178,12 @@ export function ValueCardEditor({
                     disabled={!editable}
                     value={claim.claim_text}
                     onChange={(e) => updateClaim(claim.claim_id, { claim_text: e.target.value })}
-                    placeholder="e.g., Candidate raises deterministic pytest pass rate on migration tasks."
+                    placeholder="For example, migrated queries return the same rows and column types."
                   />
                 </div>
 
                 <div className="space-y-1">
-                  <Label htmlFor={`claim-estimand-${claim.claim_id}`}>Estimand</Label>
+                  <Label htmlFor={`claim-estimand-${claim.claim_id}`}>Which tasks does the claim cover?</Label>
                   <select
                     id={`claim-estimand-${claim.claim_id}`}
                     className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
@@ -183,14 +193,14 @@ export function ValueCardEditor({
                   >
                     {STUDY_ESTIMANDS.map((est) => (
                       <option key={est} value={est}>
-                        {est}
+                        {est === 'fixed_suite' ? 'Only the tasks in this suite' : 'The wider population of tasks'}
                       </option>
                     ))}
                   </select>
                 </div>
 
                 <div className="space-y-1">
-                  <Label htmlFor={`claim-dir-${claim.claim_id}`}>Pre-registered direction</Label>
+                  <Label htmlFor={`claim-dir-${claim.claim_id}`}>Measurement goal</Label>
                   <select
                     id={`claim-dir-${claim.claim_id}`}
                     className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
@@ -199,12 +209,17 @@ export function ValueCardEditor({
                     onChange={(e) =>
                       updateClaim(claim.claim_id, {
                         pre_registered_claim: e.target.value as StudyClaimDirection,
+                        margin: null,
                       })
                     }
                   >
                     {STUDY_CLAIM_DIRECTIONS.map((dir) => (
                       <option key={dir} value={dir}>
-                        {dir}
+                        {dir === 'baseline'
+                          ? 'Measure current performance'
+                          : dir === 'better'
+                            ? 'Test for a gain'
+                            : 'Check for an unacceptable drop'}
                       </option>
                     ))}
                   </select>
@@ -232,7 +247,7 @@ export function ValueCardEditor({
                 )}
 
                 <div className="space-y-1">
-                  <Label htmlFor={`claim-gt-src-${claim.claim_id}`}>External ground-truth source</Label>
+                  <Label htmlFor={`claim-gt-src-${claim.claim_id}`}>What determines the correct answer?</Label>
                   <select
                     id={`claim-gt-src-${claim.claim_id}`}
                     className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
@@ -246,14 +261,14 @@ export function ValueCardEditor({
                   >
                     {STUDY_GROUND_TRUTH_SOURCES.map((src) => (
                       <option key={src} value={src}>
-                        {src}
+                        {src.replaceAll('_', ' ')}
                       </option>
                     ))}
                   </select>
                 </div>
 
                 <div className="space-y-1">
-                  <Label htmlFor={`claim-gt-ref-${claim.claim_id}`}>Ground-truth reference</Label>
+                  <Label htmlFor={`claim-gt-ref-${claim.claim_id}`}>Reference or test command</Label>
                   <input
                     id={`claim-gt-ref-${claim.claim_id}`}
                     type="text"
@@ -266,7 +281,7 @@ export function ValueCardEditor({
                 </div>
 
                 <div className="space-y-1 md:col-span-2">
-                  <Label htmlFor={`claim-falsifier-${claim.claim_id}`}>Falsifier rule</Label>
+                  <Label htmlFor={`claim-falsifier-${claim.claim_id}`}>What result would disprove this claim?</Label>
                   <input
                     id={`claim-falsifier-${claim.claim_id}`}
                     type="text"
@@ -274,7 +289,7 @@ export function ValueCardEditor({
                     className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
                     value={claim.falsifier_rule}
                     onChange={(e) => updateClaim(claim.claim_id, { falsifier_rule: e.target.value })}
-                    placeholder="e.g., Reject if lower 95% CI <= 0 or integrity fails."
+                    placeholder="For example, one missing row fails the migration."
                   />
                 </div>
               </div>
@@ -284,7 +299,7 @@ export function ValueCardEditor({
 
         <div className="grid gap-3 md:grid-cols-2">
           <div className="space-y-1">
-            <Label htmlFor="value-card-caveat">Non-productivity scope caveat (G2)</Label>
+            <Label htmlFor="value-card-caveat">What are the limits of this claim?</Label>
             <input
               id="value-card-caveat"
               type="text"
@@ -326,7 +341,7 @@ export function ValueCardEditor({
                 variant="outline"
                 size="sm"
                 data-testid="save-value-card-btn"
-                disabled={!canEdit || busy || !validation.ok}
+                disabled={!canEdit || busy || !validation.ok || incompatible}
                 onClick={onSaveDraft}
               >
                 Save Draft Revision
@@ -335,7 +350,7 @@ export function ValueCardEditor({
                 type="button"
                 size="sm"
                 data-testid="lock-value-card-btn"
-                disabled={!canEdit || busy || !validation.ok}
+                disabled={!canEdit || busy || !validation.ok || incompatible}
                 onClick={onLockCard}
               >
                 <Lock className="mr-1.5 size-3.5" aria-hidden="true" />

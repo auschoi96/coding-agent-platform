@@ -21,10 +21,11 @@ describe('Step 10 evidence selection', () => {
   beforeEach(() => {
     db = new DatabaseSync(':memory:');
     db.exec(`
+      CREATE TABLE harbor_gate_metric_results(run_id, gated_at, suite_digest, metric_name, kind, direction, range_min, range_max, unit, cand_trials, cand_tasks, ci_status, labels, metric_spec_sha256);
       CREATE TABLE harbor_integrity(trial_id, scanned_at, verdict);
       CREATE TABLE study_calibration_v1(study_id, study_lock_digest, value_card_digest, suite_digest, overall_trust_status, recorded_at);
       CREATE TABLE harbor_gate_results(run_id, gated_at, suite_digest, verdict, labels, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high);
-      CREATE TABLE harbor_trial_usage(run_id, trial_id, suite_digest, labels, est_list_cost, task_name, task_checksum, reward_valid, reward, rewards);
+      CREATE TABLE harbor_trial_usage(run_id, trial_id, suite_digest, labels, est_list_cost, task_name, task_checksum, reward_valid, reward, rewards, started_at, recorded_at);
     `);
     receipt('pass', 1);
   });
@@ -42,7 +43,7 @@ describe('Step 10 evidence selection', () => {
       .replace(/IDENTIFIER\(:(\w+)\)/g, (_, key: string) => {
         const table = params[key];
         expect(table).toMatch(
-          /^test_cat\.cap_evals\.(study_calibration_v1|harbor_gate_results|harbor_trial_usage|harbor_integrity)$/
+          /^test_cat\.cap_evals\.(study_calibration_v1|harbor_gate_results|harbor_trial_usage|harbor_integrity|harbor_gate_metric_results)$/
         );
         delete bindings[key];
         return table.split('.')[2];
@@ -83,7 +84,7 @@ describe('Step 10 evidence selection', () => {
     actual = suite,
     run = 'run-candidate'
   ) {
-    db.prepare('INSERT INTO harbor_trial_usage VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?)').run(
+    db.prepare('INSERT INTO harbor_trial_usage VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, 1, 1)').run(
       run,
       id,
       actual,
@@ -95,6 +96,109 @@ describe('Step 10 evidence selection', () => {
     );
   }
   const read = () => readStudyEvidence(sql, 'test_cat', locked);
+  it('retains the first current measurement by trial time, never by re-judgment order', async () => {
+    const current = { arm: 'current', comparison: 'run-candidate', arm_config_digest: 'e'.repeat(64) };
+    const first = { ...current, verdict: 'incomplete', better: 'false', incomplete_kinds: 'no_baseline' };
+    gate(first, 5, suite, 'no_baseline');
+    trial('a', 1, current);
+    const coverage = JSON.stringify({ eligible: 4, mean: 0.5, task_ids: ['a'.repeat(64)] });
+    const addMetric = (at: number) =>
+      db
+        .prepare(
+          "INSERT INTO harbor_gate_metric_results VALUES ('run-candidate',?,?,'checks','gating','higher_is_better',0,1,NULL,2,1,'no_baseline',?,?)"
+        )
+        .run(
+          at,
+          suite,
+          JSON.stringify({ ...current, study_evidence_status: 'eligible', coverage_v1: coverage }),
+          'e'.repeat(64)
+        );
+    addMetric(3);
+    addMetric(5);
+    const history = () =>
+      readStudyEvidence(sql, 'test_cat', {
+        ...locked,
+        baselineOnly: true,
+        metrics: [
+          {
+            schema_version: 1,
+            template_id: 'required',
+            name: 'checks',
+            description: 'Required checks',
+            kind: 'gating',
+            direction: 'higher_is_better',
+            range: [0, 1],
+            unit: null,
+            source: 'tests',
+          },
+        ],
+      });
+    const initial = await history();
+    expect(initial).toMatchObject({
+      runs: [
+        {
+          verdict: 'no_baseline',
+          originalReference: true,
+          evidence: { passRate: 0.75, baselineRate: null, delta: null, low: null, high: null },
+        },
+      ],
+    });
+    expect(initial).toMatchObject({
+      runs: [{ referenceMetrics: [{ name: 'checks', mean: 0.5, observed: 2, eligible: 4 }] }],
+    });
+    addMetric(5);
+    expect(await history()).toMatchObject({ runs: [{ referenceMetrics: [] }] });
+    db.exec(`UPDATE harbor_gate_results SET run_id='earlier',labels=json_set(labels,'$."card.comparison"','earlier')`);
+    db.exec(`UPDATE harbor_trial_usage SET run_id='earlier',labels=json_set(labels,'$.comparison','earlier')`);
+    gate(current, 2);
+    trial('b', 1, current);
+    db.exec("UPDATE harbor_trial_usage SET started_at=2 WHERE trial_id='b'");
+    const later = await history();
+    expect(later).toMatchObject({
+      runs: [
+        { runId: 'run-candidate', verdict: 'measured' },
+        { runId: 'earlier', originalReference: true },
+      ],
+    });
+    if (later.state === 'partial') expect(later.runs[0].originalReference).toBeUndefined();
+    db.exec("INSERT INTO harbor_integrity VALUES ('a',6,'hack')");
+    const withdrawn = await history();
+    expect(withdrawn).toMatchObject({
+      runs: [
+        { runId: 'run-candidate', verdict: 'measured', referenceAfterExclusion: true },
+        { runId: 'earlier', verdict: 'incomplete' },
+      ],
+    });
+    if (withdrawn.state === 'partial') expect(withdrawn.runs.some((r) => r.originalReference)).toBe(false);
+  });
+
+  it.each(['safe', 'worse', 'inconclusive', 'no_breakage'])(
+    'withholds a historical %s verdict in a current-only study',
+    async (rung) => {
+      const current = { arm: 'current', comparison: 'run-candidate', arm_config_digest: 'e'.repeat(64) };
+      gate({ ...current, verdict: rung }, 1, suite, rung === 'worse' ? 'regression' : 'ok');
+      trial('single', 1, current);
+      expect(await readStudyEvidence(sql, 'test_cat', { ...locked, baselineOnly: true })).toMatchObject({
+        runs: [
+          { verdict: 'measured', evidence: { passRate: 0.75, baselineRate: null, delta: null, low: null, high: null } },
+        ],
+      });
+      expect(await read()).toMatchObject({ runs: [{ verdict: rung === 'safe' ? 'better' : rung }] });
+    }
+  );
+
+  it('never interprets a real integrity or trial gap as a usable first score', async () => {
+    const current = { arm: 'current', comparison: 'run-candidate', arm_config_digest: 'e'.repeat(64) };
+    gate({ ...current, verdict: 'incomplete', incomplete_kinds: 'no_baseline,trial_gap' }, 1, suite, 'no_baseline');
+    trial('a', 1, current);
+    const result = await readStudyEvidence(sql, 'test_cat', { ...locked, baselineOnly: true });
+    expect(result).toMatchObject({ runs: [{ verdict: 'incomplete', costUsd: null }] });
+    if (result.state === 'partial') {
+      expect(result.runs[0].evidence).toBeUndefined();
+      expect(result.runs[0].originalReference).toBeUndefined();
+    }
+  });
+
   it('requires both latest rows, a locked direction, matching artifacts and fresh integrity', async () => {
     const reportPair = { reference: 'v2', candidate: 'candidate' };
     const identity = (digit: string) => ({ runtime: digit.repeat(64), requirements: '', config: '', wheelhouse: '' });

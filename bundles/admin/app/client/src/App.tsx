@@ -98,10 +98,24 @@ function UsageHub() {
 function EvalsHub() {
   const [searchParams] = useSearchParams();
   const activeView = resolveEvalsHubView(searchParams);
+  const startInterview = useLocation().state === 'start-studio';
+  const kit = useKit();
+  const inStudio = activeView === 'studio';
+  // Keep unsaved work in memory only for this visit to the Evals hub.
+  const [visitedStudio, setVisitedStudio] = useState(inStudio);
+  if (inStudio && !visitedStudio) setVisitedStudio(true);
   return (
     <div data-testid="hub-evals">
       <HubTabs tabs={EVALS_HUB_TABS} activeView={activeView} ariaLabel="Evals views" />
-      {activeView === 'studio' ? <StudyStudio /> : activeView === 'benchmarks' ? <BenchmarksPage /> : <EvalsPage />}
+      {(visitedStudio || inStudio) && (
+        <div hidden={!inStudio}>
+          <StudyStudio
+            key={JSON.stringify([kit.workspaceUrl, kit.catalog, kit.user])}
+            startInterview={startInterview}
+          />
+        </div>
+      )}
+      {!inStudio && (activeView === 'benchmarks' ? <BenchmarksPage /> : <EvalsPage />)}
     </div>
   );
 }

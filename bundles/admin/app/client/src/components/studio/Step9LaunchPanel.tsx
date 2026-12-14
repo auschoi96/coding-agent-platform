@@ -122,9 +122,10 @@ export function Step9LaunchPanel({
                 <span>Step 9 — Study-Bound Measurement Launch</span>
               </CardTitle>
               <CardDescription className="text-xs">
-                Launches the locked Step 7 candidate arms against implicit current baseline U through the study-bound
-                App Actions Broker. Server re-verifies digests, arms, attempts, and Step 8 calibration at prepare and
-                confirm.
+                {study.arms_plan?.baseline_only
+                  ? 'Run the current setup alone to measure performance on your benchmark.'
+                  : 'Compare the selected configurations against the current setup.'}{' '}
+                The study and calibration are verified before you confirm.
               </CardDescription>
             </div>
             {onRefreshCalibrations && (
@@ -206,8 +207,10 @@ export function Step9LaunchPanel({
                 </div>
                 <div className="sm:col-span-2">
                   <dt className="text-muted-foreground">
-                    Locked Candidate Arms ({contextResult.context.candidateArms.length} + implicit current baseline U ·
-                    attempts {contextResult.context.attempts} · concurrency {contextResult.context.nConcurrent})
+                    {contextResult.context.candidateArms.length
+                      ? `Current setup and ${contextResult.context.candidateArms.length} candidate(s)`
+                      : 'Current setup only'}{' '}
+                    ( attempts {contextResult.context.attempts} · concurrency {contextResult.context.nConcurrent})
                   </dt>
                   <dd className="mt-1 flex flex-wrap gap-1.5">
                     <Badge variant="outline" className="font-mono text-[11px]">

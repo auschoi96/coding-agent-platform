@@ -76,6 +76,7 @@ function makeSealedStudy(
     n_concurrent?: number;
     current_model?: string;
     candidateModel?: string;
+    baselineOnly?: boolean;
     tamperStoredLockDigest?: string;
     tamperStoredCardDigest?: string;
   } = {}
@@ -117,6 +118,12 @@ function makeSealedStudy(
       { name: 'cand-a', model: overrides.candidateModel ?? ALT_MODEL },
     ],
   };
+  if (overrides.baselineOnly) {
+    value_card.claims[0].pre_registered_claim = 'baseline';
+    delete value_card.claims[0].margin;
+    arms_plan.arms = [];
+    arms_plan.baseline_only = true;
+  }
   const value_card_digest = overrides.tamperStoredCardDigest ?? computeValueCardDigest(value_card);
   const study_lock_digest =
     overrides.tamperStoredLockDigest ??
@@ -503,6 +510,51 @@ describe('Next12 Head 1: Study run binding in broker.ts (G1–G5)', () => {
     });
     expect(rArms.status).toBe(409);
     expect(String(rArms.body.error)).toMatch(/candidate arms do not match/i);
+  });
+
+  it('binds a current-only study through prepare and confirm and rejects extra settings', async () => {
+    const study = makeSealedStudy({ baselineOnly: true });
+    const h = createStudyHarness({
+      getStudy: () => study,
+      getCalibration: () => ({
+        calibration_id: 'cal-current',
+        suite_digest: CAL_SUITE_DIGEST,
+        overall_trust_status: 'pass',
+      }),
+    });
+    const prepare = (patch: Record<string, unknown> = {}) =>
+      h.callRoute('POST /api/cc/actions/prepare', {
+        action_name: 'launch_eval_run',
+        params: {
+          job_key: study.arms_plan.job_key,
+          suite: DEFAULT_SUITE,
+          attempts: 3,
+          n_concurrent: 2,
+          arms: [],
+          model: DEFAULT_MODEL,
+          study_id: study.study_id,
+          study_run_kind: 'measurement',
+          reason: 'Measure current performance',
+          ...patch,
+        },
+      });
+    expect((await prepare({ arms: [{ name: 'extra', model: ALT_MODEL }] })).status).toBe(409);
+    expect((await prepare({ variant: 'other', skills: 'additional' })).status).toBe(409);
+    const prep = await prepare();
+    expect(prep.status).toBe(200);
+    expect(h.runNowCalls).toHaveLength(0);
+    const confirmed = await h.callRoute('POST /api/cc/actions/confirm', { confirm_token: prep.body.confirm_token });
+    expect(confirmed.status).toBe(200);
+    expect(h.runNowCalls).toHaveLength(1);
+    const params = h.runNowCalls[0].job_parameters;
+    expect(params).toMatchObject({
+      study_id: study.study_id,
+      study_suite_digest: CAL_SUITE_DIGEST,
+      study_run_kind: 'measurement',
+      model: DEFAULT_MODEL,
+    });
+    expect(params).not.toHaveProperty('arms');
+    expect(params).not.toHaveProperty('pre_registered_claim');
   });
 
   it('G4: Step 9 measurement launch requires pass/warn study_calibration_v1 receipt and binds study_suite_digest', async () => {

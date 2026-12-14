@@ -1,27 +1,7 @@
 import { useState } from 'react';
-import { Link, useInRouterContext } from 'react-router';
-import {
-  Alert,
-  AlertDescription,
-  AlertTitle,
-  Badge,
-  Button,
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-  Label,
-} from '@databricks/appkit-ui/react';
-import { ArrowRight, CheckCircle2, Copy, ExternalLink, MessageSquare, Play } from 'lucide-react';
-import {
-  buildGuidedInterviewPrompt,
-  buildStudyBenchmarkTasksHref,
-  computeStudySetupStatus,
-  validateReuseStudyIdClient,
-  type StudyReuseFrom,
-} from '@/lib/studies';
-import { useStudyProposalHandoff } from '@/lib/study-proposal-handoff';
+import { Alert, AlertDescription, AlertTitle, Badge, Button, Label } from '@databricks/appkit-ui/react';
+import { ArrowRight, Copy, Play } from 'lucide-react';
+import { computeStudySetupStatus, validateReuseStudyIdClient, type StudyReuseFrom } from '@/lib/studies';
 import type { StudyCalibrationReceipt, StudySpecRevision } from '../../../../shared/study-types';
 
 export interface ReusedStudyNotice {
@@ -37,7 +17,7 @@ export interface StudyGuideProps {
   hasUnsavedEdits?: boolean;
   canEdit: boolean;
   busy: boolean;
-  pendingStudyId?: string;
+  activeStep?: number;
   reusedNotice?: ReusedStudyNotice | null;
   onDismissReusedNotice?: () => void;
   onSelectStep?: (step: number) => void;
@@ -45,47 +25,21 @@ export interface StudyGuideProps {
   onReuseStudy: (newStudyId: string, source: StudyReuseFrom) => Promise<boolean>;
 }
 
-interface GuideDraftInputs {
-  intendedOutcome: string;
-  versions: string;
-  artifactOrExamples: string;
-}
-
-const EMPTY_GUIDE_INPUTS: GuideDraftInputs = {
-  intendedOutcome: '',
-  versions: '',
-  artifactOrExamples: '',
-};
-
 export function StudyGuide({
   studies,
   activeStudy,
   calibrations,
   hasUnsavedEdits = false,
+  activeStep,
   canEdit,
   busy,
-  pendingStudyId,
   reusedNotice,
   onDismissReusedNotice,
   onSelectStep,
   onResumeStudy,
   onReuseStudy,
 }: StudyGuideProps) {
-  const handoff = useStudyProposalHandoff();
-  const inRouter = useInRouterContext();
-
   const studyKey = activeStudy?.study_id ?? '__new__';
-  const [inputsByStudy, setInputsByStudy] = useState<Record<string, GuideDraftInputs>>({});
-  const currentInputs = inputsByStudy[studyKey] ?? EMPTY_GUIDE_INPUTS;
-  const { intendedOutcome, versions, artifactOrExamples } = currentInputs;
-
-  const updateCurrentInput = (patch: Partial<GuideDraftInputs>) => {
-    setInputsByStudy((prev) => ({
-      ...prev,
-      [studyKey]: { ...(prev[studyKey] ?? EMPTY_GUIDE_INPUTS), ...patch },
-    }));
-  };
-
   const [reuseState, setReuseState] = useState<{
     forKey: string;
     source: StudySpecRevision | null;
@@ -102,28 +56,9 @@ export function StudyGuide({
     pendingResumeConfirm && pendingResumeConfirm.forKey === studyKey ? pendingResumeConfirm.target : null;
 
   const setupStatus = computeStudySetupStatus(activeStudy, calibrations);
-  const benchmarkLink = buildStudyBenchmarkTasksHref(activeStudy);
-  const interviewMode: 'start' | 'resume' =
-    activeStudy && (activeStudy.current_step > 1 || Boolean(activeStudy.purpose_brief?.summary?.trim()))
-      ? 'resume'
-      : 'start';
-
   const reuseValidation = reuseSource
     ? validateReuseStudyIdClient(reuseNewId, reuseSource.study_id)
     : { ok: false, errors: [] };
-
-  const handleOpenGuidedInterview = (targetStudy: StudySpecRevision | null, mode: 'start' | 'resume') => {
-    if (!handoff) return;
-    const prompt = buildGuidedInterviewPrompt({
-      study: targetStudy,
-      intendedOutcome,
-      versions,
-      artifactOrExamples,
-      pendingStudyId,
-      mode,
-    });
-    handoff.openInterviewPrompt(prompt);
-  };
 
   const handleResumeClick = (target: StudySpecRevision) => {
     const switchingStudies = Boolean(activeStudy && target.study_id !== activeStudy.study_id);
@@ -146,217 +81,101 @@ export function StudyGuide({
     }
   };
 
-  const linkClassName =
-    'inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted';
-
   return (
-    <Card data-testid="study-guide">
-      <CardHeader className="pb-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <CardTitle className="text-base">Study Setup Guide</CardTitle>
-            <CardDescription>
-              State your outcome, versions, and artifacts to prefill the guided interview, resume a saved study, or
-              reuse a setup for a new release.
-            </CardDescription>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {activeStudy && (
-              <Badge variant="outline" data-testid="study-guide-active-badge">
-                {activeStudy.study_id} · rev {activeStudy.revision_num} · {activeStudy.status}
-              </Badge>
-            )}
-            <Badge variant="secondary" data-testid="study-guide-progress-badge">
-              {setupStatus.completedCount}/{setupStatus.totalCount} milestones
-            </Badge>
-          </div>
-        </div>
-      </CardHeader>
-
-      <CardContent className="space-y-4">
-        {reusedNotice && (
-          <Alert data-testid="study-reuse-review-notice">
-            <AlertTitle>Review pins and paths for the new release</AlertTitle>
-            <AlertDescription className="space-y-2 text-xs">
-              <div>
-                Created fresh unsealed draft <span className="font-mono">{reusedNotice.studyId}</span> (rev 1) by
-                reusing <span className="font-mono">{reusedNotice.sourceStudyId}</span> (rev{' '}
-                {reusedNotice.sourceRevision}). No locks, proof, session, prior calibration receipts, or result links
-                were inherited.
-              </div>
-              <div>
-                Before saving or sealing, review every pin and path for the new release: Step 1 subject ref &amp; SDK
-                wheel SHA-256, Step 5 suite path, Step 6 environment pins &amp; volume paths, and Step 7 arm models
-                &amp; overlays.
-              </div>
-              <div className="flex flex-wrap items-center gap-2 pt-1">
-                {onSelectStep && (
-                  <>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      data-testid="reuse-jump-step1-btn"
-                      onClick={() => onSelectStep(1)}
-                    >
-                      Review Step 1 Pins
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      data-testid="reuse-jump-step6-btn"
-                      onClick={() => onSelectStep(6)}
-                    >
-                      Review Step 6 Paths
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      data-testid="reuse-jump-step7-btn"
-                      onClick={() => onSelectStep(7)}
-                    >
-                      Review Step 7 Arms
-                    </Button>
-                  </>
-                )}
-                {onDismissReusedNotice && (
+    <div data-testid="study-guide" className="space-y-3">
+      {reusedNotice && (
+        <Alert data-testid="study-reuse-review-notice">
+          <AlertTitle>Review pins and paths for the new release</AlertTitle>
+          <AlertDescription className="space-y-2 text-xs">
+            <div>
+              Created fresh unsealed draft <span className="font-mono">{reusedNotice.studyId}</span> (rev 1) by reusing{' '}
+              <span className="font-mono">{reusedNotice.sourceStudyId}</span> (rev {reusedNotice.sourceRevision}). No
+              locks, proof, session, prior calibration receipts, or result links were inherited.
+            </div>
+            <div>
+              Before saving or sealing, review every pin and path for the new release: Step 1 subject ref &amp; SDK
+              wheel SHA-256, Step 5 suite path, Step 6 environment pins &amp; volume paths, and Step 7 arm models &amp;
+              overlays.
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {onSelectStep && (
+                <>
                   <Button
                     type="button"
-                    variant="ghost"
+                    variant="outline"
                     size="sm"
-                    data-testid="reuse-dismiss-notice-btn"
-                    onClick={onDismissReusedNotice}
+                    data-testid="reuse-jump-step1-btn"
+                    onClick={() => onSelectStep(1)}
                   >
-                    Dismiss notice
+                    Review Step 1 Pins
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="reuse-jump-step6-btn"
+                    onClick={() => onSelectStep(6)}
+                  >
+                    Review Step 6 Paths
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="reuse-jump-step7-btn"
+                    onClick={() => onSelectStep(7)}
+                  >
+                    Review Step 7 Arms
+                  </Button>
+                </>
+              )}
+              {onDismissReusedNotice && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="reuse-dismiss-notice-btn"
+                  onClick={onDismissReusedNotice}
+                >
+                  Dismiss notice
+                </Button>
+              )}
+            </div>
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {studies.length > 0 && (
+        <details className="group rounded-lg border border-border bg-card p-3" data-testid="study-guide-saved-studies">
+          <summary className="cursor-pointer text-sm">
+            <span className="font-medium">Saved studies ({studies.length})</span>
+            {activeStudy && (
+              <span className="ml-3 break-all text-xs text-muted-foreground" data-testid="study-guide-active-badge">
+                {activeStudy.study_id} · rev {activeStudy.revision_num} · {activeStudy.status}
+              </span>
+            )}
+          </summary>
+          <div className="mt-3 space-y-3">
+            {activeStudy && onSelectStep && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 text-sm"
+                data-testid="study-guide-next-action"
+              >
+                <span>{setupStatus.nextActionTitle}</span>
+                {activeStep !== setupStatus.nextStep && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="study-guide-jump-next-btn"
+                    disabled={busy}
+                    onClick={() => onSelectStep(setupStatus.nextStep)}
+                  >
+                    Go to Step {setupStatus.nextStep} <ArrowRight className="size-4" aria-hidden="true" />
                   </Button>
                 )}
               </div>
-            </AlertDescription>
-          </Alert>
-        )}
-
-        {/* Setup status + concise next-action help + Benchmarks task handoff link */}
-        <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3" data-testid="study-guide-status">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="space-y-0.5" data-testid="study-guide-next-action">
-              <div className="text-xs font-medium text-foreground">Next action: {setupStatus.nextActionTitle}</div>
-              <div className="text-xs text-muted-foreground">{setupStatus.nextActionDetail}</div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {activeStudy && onSelectStep && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid="study-guide-jump-next-btn"
-                  disabled={busy}
-                  onClick={() => onSelectStep(setupStatus.nextStep)}
-                >
-                  <ArrowRight className="mr-1.5 size-3.5" aria-hidden="true" />
-                  Go to Step {setupStatus.nextStep}
-                </Button>
-              )}
-              {inRouter ? (
-                <Link to={benchmarkLink.href} className={linkClassName} data-testid="study-guide-benchmarks-link">
-                  <ExternalLink className="size-3.5" aria-hidden="true" />
-                  {benchmarkLink.hasSavedMatrix ? 'Build tasks from saved matrix' : 'Open benchmark task intake'}
-                </Link>
-              ) : (
-                <a href={benchmarkLink.href} className={linkClassName} data-testid="study-guide-benchmarks-link">
-                  <ExternalLink className="size-3.5" aria-hidden="true" />
-                  {benchmarkLink.hasSavedMatrix ? 'Build tasks from saved matrix' : 'Open benchmark task intake'}
-                </a>
-              )}
-            </div>
-          </div>
-
-          <div className="flex flex-wrap gap-1.5 pt-1">
-            {setupStatus.stages.map((stage) => (
-              <Badge
-                key={stage.id}
-                variant={stage.done ? 'secondary' : 'outline'}
-                className="text-[11px]"
-                data-testid={`study-guide-stage-${stage.id}`}
-              >
-                {stage.done && <CheckCircle2 className="mr-1 size-3" aria-hidden="true" />}
-                {stage.label}
-              </Badge>
-            ))}
-          </div>
-        </div>
-
-        {/* Guided interview start / resume (prefill only, no auto-send, no URL leakage) */}
-        <div className="space-y-3 rounded-md border border-border p-3" data-testid="study-guide-interview">
-          <div className="text-xs font-medium text-foreground">
-            Guided interview — prefill assistant without auto-sending
-          </div>
-          <div className="grid gap-3 md:grid-cols-3">
-            <div className="space-y-1">
-              <Label htmlFor="guide-intended-outcome">Intended outcome</Label>
-              <input
-                id="guide-intended-outcome"
-                data-testid="guide-intended-outcome"
-                type="text"
-                disabled={busy}
-                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"
-                value={intendedOutcome}
-                onChange={(e) => updateCurrentInput({ intendedOutcome: e.target.value })}
-                placeholder="e.g., Verify v3 SDK improves SQL migrations with zero regressions"
-              />
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor="guide-versions">Versions to compare</Label>
-              <input
-                id="guide-versions"
-                data-testid="guide-versions"
-                type="text"
-                disabled={busy}
-                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs"
-                value={versions}
-                onChange={(e) => updateCurrentInput({ versions: e.target.value })}
-                placeholder="e.g., current (sdk==2.4.0) vs candidate (sdk==3.0.0)"
-              />
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor="guide-artifacts">Repo, wheel, skill, or existing examples</Label>
-              <input
-                id="guide-artifacts"
-                data-testid="guide-artifacts"
-                type="text"
-                disabled={busy}
-                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                value={artifactOrExamples}
-                onChange={(e) => updateCurrentInput({ artifactOrExamples: e.target.value })}
-                placeholder="e.g., skills/sql-migration/v3, wheelhouse, ex-001"
-              />
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-[11px] text-muted-foreground">
-              Opens the assistant drawer with your context prefilled (no auto-send). Explicit Save, Prove, and Launch
-              stay human actions.
-            </p>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              data-testid="guide-start-interview-btn"
-              disabled={busy || !handoff}
-              onClick={() => handleOpenGuidedInterview(activeStudy, interviewMode)}
-            >
-              <MessageSquare className="mr-1.5 size-3.5" aria-hidden="true" />
-              {interviewMode === 'resume' ? 'Resume guided interview' : 'Start guided interview'}
-            </Button>
-          </div>
-        </div>
-
-        {/* Saved studies: Resume & Reuse setup */}
-        {studies.length > 0 && (
-          <div className="space-y-2 rounded-md border border-border p-3" data-testid="study-guide-saved-studies">
-            <div className="text-xs font-medium text-foreground">Saved studies — resume or reuse setup</div>
+            )}
             <div className="space-y-2">
               {studies.map((s) => {
                 const isCurrent = activeStudy?.study_id === s.study_id;
@@ -506,8 +325,8 @@ export function StudyGuide({
               </div>
             )}
           </div>
-        )}
-      </CardContent>
-    </Card>
+        </details>
+      )}
+    </div>
   );
 }

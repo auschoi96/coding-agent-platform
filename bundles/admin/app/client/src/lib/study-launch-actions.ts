@@ -21,6 +21,7 @@ import type {
 } from '../../../shared/action-types';
 import {
   projectStudyArmsPlanToBrokerArms,
+  studyModeError,
   type StudyCalibrationReceipt,
   type StudySpecRevision,
 } from '../../../shared/study-types';
@@ -52,7 +53,7 @@ export type PreparedStudyBindingResult = { ok: true; binding: StudyLaunchBinding
 /**
  * Evaluates all client-side preconditions for Step 9 study-bound measurement launch.
  * Never returns ok: true when archived/unsealed, read-only, invalid suite path or model FQN,
- * missing locked candidate arms, or missing a passing/warning Step 8 calibration receipt
+ * missing a locked measurement plan, or missing a passing/warning Step 8 calibration receipt
  * matching study_id + both sealed digests.
  */
 export function resolveStep9LaunchContext(
@@ -140,7 +141,9 @@ export function resolveStep9LaunchContext(
   // Use the single shared projection so every allowlisted broker arm key (including
   // command_pip_find_links) matches server/actions/broker.ts and server/studies.ts.
   const candidateArms = projectStudyArmsPlanToBrokerArms(armsPlan).filter((a) => a.name.trim().length > 0);
-  if (candidateArms.length === 0) {
+  const modeError = studyModeError(study.value_card, armsPlan);
+  if (modeError) return { ok: false, reason: modeError, needsCalibration: false };
+  if (candidateArms.length === 0 && !armsPlan.baseline_only) {
     return {
       ok: false,
       reason: 'Locked Step 7 arms_plan must include at least one candidate arm besides current.',

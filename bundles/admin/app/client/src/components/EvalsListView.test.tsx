@@ -186,6 +186,38 @@ function makeMemoryStorage(): Storage {
 }
 
 describe('EvalsListView (Head B)', () => {
+  it('offers Study Studio for an empty All view only after successful loading', () => {
+    const render = (tab: 'all' | 'pinned', search = '', loading = false, error: string | null = null) =>
+      renderToStaticMarkup(
+        <EvalsListView
+          page={buildMeasurementsPage([], { page: 1, pageSize: 25 })}
+          activeTab={tab}
+          loading={loading}
+          error={error}
+          onStartStudio={vi.fn()}
+          onTabChange={vi.fn()}
+          pinnedIds={[]}
+          onTogglePin={vi.fn()}
+          selectedCompareIds={[]}
+          onToggleSelectCompare={vi.fn()}
+          onClearCompareSelection={vi.fn()}
+          filters={{ search, harness: '', suite: '', model: '', skill: '', verdict: '' }}
+          filterOptions={{ harnesses: [], suites: [], models: [], skills: [] }}
+          onFilterChange={vi.fn()}
+          onClearFilters={vi.fn()}
+          onPageChange={vi.fn()}
+          onOpenMeasurement={vi.fn()}
+          onNewMeasurement={vi.fn()}
+        />
+      );
+    const action = 'Get started with Study Studio';
+    expect(render('all')).toContain(action);
+    expect(render('all', 'filter')).not.toContain(action);
+    expect(render('pinned')).not.toContain(action);
+    expect(render('all', '', true)).not.toContain(action);
+    expect(render('all', '', false, 'No access')).not.toContain(action);
+  });
+
   it('renders Fable EvalsList structure: All / Needs you / Pinned tabs (no Comparisons tab), needs-you banner, 5 filters, Pinned/Latest dividers, and 25/page pagination', () => {
     const rows: EvalMeasurementListRow[] = [
       makeRow({

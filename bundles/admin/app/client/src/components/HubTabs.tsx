@@ -19,6 +19,7 @@ export function HubTabs({
   const [searchParams, setSearchParams] = useSearchParams();
 
   const selectView = (tab: HubTabDef) => {
+    if (tab.view === activeView) return;
     const next = new URLSearchParams(searchParams);
     if (tab.isDefault) {
       next.delete('view');

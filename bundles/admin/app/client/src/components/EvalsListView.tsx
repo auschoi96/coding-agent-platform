@@ -67,6 +67,7 @@ export interface EvalsListViewProps {
   onPageChange: (nextPage: number) => void;
   onOpenMeasurement: (runId: string) => void;
   onNewMeasurement: () => void;
+  onStartStudio?: () => void;
   onRejudge?: (runId: string) => void;
   reviewQueuesHref?: string;
   loading?: boolean;
@@ -203,6 +204,7 @@ export function EvalsListView({
   onPageChange,
   onOpenMeasurement,
   onNewMeasurement,
+  onStartStudio,
   onRejudge,
   reviewQueuesHref,
   loading = false,
@@ -866,6 +868,18 @@ export function EvalsListView({
                     ? 'No measurements match the active filters.'
                     : 'No eval measurements recorded yet.'}
             </div>
+            {onStartStudio &&
+              activeTab === 'all' &&
+              !hasAnyActiveFilter(filters) &&
+              resolvedAllCount === 0 &&
+              !refreshing && (
+                <div className="space-y-4">
+                  <p className="text-sm">Define success on your own work and measure how your agent performs today.</p>
+                  <Button type="button" data-testid="evals-start-studio" onClick={onStartStudio}>
+                    Get started with Study Studio
+                  </Button>
+                </div>
+              )}
             {hasAnyActiveFilter(filters) && (
               <Button type="button" variant="outline" size="sm" onClick={onClearFilters}>
                 Clear filters

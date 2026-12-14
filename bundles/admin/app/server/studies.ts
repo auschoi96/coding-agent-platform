@@ -22,9 +22,11 @@ import {
   canonicalJsonStringify,
   findProductivityClaimViolations,
   isBannedG3Executable,
+  isBaselineCard,
   MAX_STUDY_DENYLIST_BYTES,
   parseDenylistText,
   projectStudyArmsPlanToBrokerArms,
+  studyModeError,
   scanFileContentLineByLineForSensitiveTerms,
   scanTextForSensitiveTerms,
   STUDY_CALIBRATION_TABLE,
@@ -472,7 +474,15 @@ export function validateArmsPlan(raw: unknown): StudyArmsPlan {
     }
     nConcurrent = raw.n_concurrent;
   }
-  if (!Array.isArray(raw.arms) || raw.arms.length < 1 || raw.arms.length > MAX_EVAL_CANDIDATE_ARMS) {
+  if (raw.baseline_only !== undefined && raw.baseline_only !== true)
+    throw new StudyRefused('Use baseline_only=true for a first measurement or omit the field.', 400);
+  if (raw.baseline_only && (!Array.isArray(raw.arms) || raw.arms.length !== 0 || raw.report_pair !== undefined))
+    throw new StudyRefused('A baseline measurement requires an empty candidate list and no direct comparison.', 400);
+  if (
+    !Array.isArray(raw.arms) ||
+    (!raw.baseline_only && raw.arms.length < 1) ||
+    raw.arms.length > MAX_EVAL_CANDIDATE_ARMS
+  ) {
     throw new StudyRefused(`arms_plan.arms must include 1..${MAX_EVAL_CANDIDATE_ARMS} candidate arms.`, 400);
   }
   const seen = new Set<string>();
@@ -607,6 +617,7 @@ export function validateArmsPlan(raw: unknown): StudyArmsPlan {
     reportPair = { reference: pair.reference, candidate: pair.candidate };
   }
   return {
+    ...(raw.baseline_only ? { baseline_only: true as const } : {}),
     ...(reportPair ? { report_pair: reportPair } : {}),
     job_key: jobKey as StudyArmsPlan['job_key'],
     attempts,
@@ -1072,6 +1083,45 @@ const INSERT_REVISION_SQL = `INSERT INTO IDENTIFIER(:table) (
   CAST(:created_at AS TIMESTAMP)
 )`;
 
+// Use the same locked identity, calibration and integrity checks for chat and the report.
+export async function readVerifiedStudyResults(
+  oboRunSql: SqlRunner,
+  catalog: string,
+  studyId: string,
+  latest: StudySpecRevision
+): Promise<StudyReadoutResponse> {
+  const { value_card, value_card_digest, metrics, claims_matrix, environment, arms_plan, study_lock_digest } = latest;
+  if (
+    latest.study_id !== studyId ||
+    !Number.isSafeInteger(latest.revision_num) ||
+    latest.revision_num < 1 ||
+    !['study_locked', 'calibrated', 'running', 'completed'].includes(latest.status) ||
+    !value_card ||
+    !value_card_digest ||
+    !metrics ||
+    !claims_matrix ||
+    !environment ||
+    !arms_plan ||
+    computeValueCardDigest(value_card) !== value_card_digest ||
+    computeStudyLockDigest({ value_card_digest, metrics, claims_matrix, environment, arms_plan }) !== study_lock_digest
+  ) {
+    return {
+      state: 'unavailable',
+      studyId,
+      reason: 'A verified value card and sealed study plan are required.',
+    } satisfies StudyReadoutResponse;
+  }
+  return await readStudyEvidence(oboRunSql, catalog, {
+    studyId,
+    revision: latest.revision_num,
+    lockDigest: study_lock_digest,
+    cardDigest: value_card_digest,
+    reportPair: arms_plan.report_pair,
+    baselineOnly: arms_plan.baseline_only,
+    metrics,
+  });
+}
+
 export function registerStudyRoutes(
   app: Application,
   asUser: AsUser,
@@ -1236,36 +1286,7 @@ export function registerStudyRoutes(
         if (!latest) {
           throw new StudyRefused(`Study '${studyId}' was not found.`, 404, 'Check the study ID or create a new study.');
         }
-        const { value_card, value_card_digest, metrics, claims_matrix, environment, arms_plan, study_lock_digest } =
-          latest;
-        if (
-          latest.study_id !== studyId ||
-          !Number.isSafeInteger(latest.revision_num) ||
-          latest.revision_num < 1 ||
-          !['study_locked', 'calibrated', 'running', 'completed'].includes(latest.status) ||
-          !value_card ||
-          !value_card_digest ||
-          !metrics ||
-          !claims_matrix ||
-          !environment ||
-          !arms_plan ||
-          computeValueCardDigest(value_card) !== value_card_digest ||
-          computeStudyLockDigest({ value_card_digest, metrics, claims_matrix, environment, arms_plan }) !==
-            study_lock_digest
-        ) {
-          return {
-            state: 'unavailable',
-            studyId,
-            reason: 'A verified value card and sealed study plan are required.',
-          } satisfies StudyReadoutResponse;
-        }
-        return await readStudyEvidence(oboRunSql, env.catalog, {
-          studyId,
-          revision: latest.revision_num,
-          lockDigest: study_lock_digest,
-          cardDigest: value_card_digest,
-          reportPair: arms_plan.report_pair,
-        });
+        return await readVerifiedStudyResults(oboRunSql, env.catalog, studyId, latest);
       } catch (error) {
         if (error instanceof StudyRefused || (error instanceof ActionRefused && error.status < 500)) throw error;
         return {
@@ -1605,6 +1626,8 @@ export function registerStudyRoutes(
         }
 
         const denylist = await readDenylistObo(req, denylistVolumePath);
+        if (latest.subject.byo_runtime && isBaselineCard(cardCheck.value))
+          throw new StudyRefused('A custom runtime requires a named candidate against the published harness.', 400);
         assertCleanG2AndG6(cardCheck.value, denylist);
 
         const digest = computeValueCardDigest(cardCheck.value);
@@ -1663,6 +1686,13 @@ export function registerStudyRoutes(
           lockedClaimIds
         );
         const armsPlan = validateArmsPlan(body.arms_plan !== undefined ? body.arms_plan : latest.arms_plan);
+        const modeError = studyModeError(latest.value_card, armsPlan);
+        if (modeError) throw new StudyRefused(modeError, 400);
+        if (armsPlan.baseline_only && (latest.subject.byo_runtime || environment.byo_runtime_pin))
+          throw new StudyRefused(
+            'A current-only measurement uses the published harness. A custom runtime requires a named candidate.',
+            400
+          );
 
         const denylist = await readDenylistObo(req, denylistVolumePath);
         assertCleanG2AndG6(

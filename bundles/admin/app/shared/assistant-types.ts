@@ -2,6 +2,7 @@
 
 export interface AssistantPageContext {
   pathname: string;
+  studio?: 'new' | { studyId: string; revision: number; step: number };
   changeId?: string | null;
   exampleId?: string | null;
   runId?: string | null;
@@ -24,7 +25,7 @@ export const ASSISTANT_DRAFT_ACTIONS = [
   'rollback_part',
 ] as const;
 
-import type { StudyStepProposal } from './study-types';
+import type { StudyIntakeProposal, StudyStepProposal } from './study-types';
 
 export type AssistantDraftAction = (typeof ASSISTANT_DRAFT_ACTIONS)[number];
 
@@ -179,6 +180,7 @@ export type AssistantSseEvent =
   | { type: 'tool'; event: AssistantToolEvent }
   | { type: 'subagent'; subagentType: string; status: 'started' | 'completed' | 'denied'; description?: string }
   | { type: 'draft_proposal'; proposal: PendingDraftProposal }
+  | { type: 'study_intake_proposal'; proposal: StudyIntakeProposal }
   | { type: 'study_step_proposal'; proposal: StudyStepProposal }
   | { type: 'usage'; usage: AssistantUsageTotals }
   | { type: 'done'; sessionId: string; message: AssistantMessage; usage: AssistantUsageTotals }

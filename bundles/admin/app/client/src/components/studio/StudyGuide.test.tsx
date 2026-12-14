@@ -158,102 +158,37 @@ describe('StudyGuide', () => {
     vi.restoreAllMocks();
   });
 
-  it('prefills guided interview via useStudyProposalHandoff().openInterviewPrompt with study_id & revision and never auto-sends', async () => {
+  it('keeps guidance inside Studio with no drawer, generic intake link or duplicate form', async () => {
     const dom = installTestDom();
     const container = dom.document.createElement('div');
     const openAssistant = vi.fn();
-    const active = makeStudy({ study_id: 'sdk-v2-study', revision_num: 5 });
-
+    const onSelectStep = vi.fn();
+    const study = makeStudy({ purpose_brief: null, current_step: 1 });
     const mounted = mountReact(
       <StudyProposalHandoffProvider onOpenAssistantWithPrompt={openAssistant}>
         <StudyGuide
-          studies={[active]}
-          activeStudy={active}
-          canEdit={true}
+          studies={[study]}
+          activeStudy={study}
+          activeStep={1}
+          canEdit
           busy={false}
+          onSelectStep={onSelectStep}
           onResumeStudy={vi.fn()}
-          onReuseStudy={vi.fn().mockResolvedValue(true)}
+          onReuseStudy={vi.fn()}
         />
       </StudyProposalHandoffProvider>,
       container
     );
-
     try {
-      await setVal(byTestId(container, 'guide-intended-outcome'), 'Validate SDK v3 SQL migrations');
-      await setVal(byTestId(container, 'guide-versions'), 'sdk==2.4.0 vs sdk==3.0.0');
-      await setVal(byTestId(container, 'guide-artifacts'), 'skills/sql-migration/v3, ex-001');
-      await clickNode(byTestId(container, 'guide-start-interview-btn'));
-
-      expect(openAssistant).toHaveBeenCalledTimes(1);
-      const prompt = String(openAssistant.mock.calls[0]?.[0] ?? '');
-      expect(prompt).toContain('study_id=sdk-v2-study');
-      expect(prompt).toContain('revision=5');
-      expect(prompt).toContain('Validate SDK v3 SQL migrations');
-      expect(prompt).toContain('sdk==2.4.0 vs sdk==3.0.0');
-      expect(prompt).toContain('skills/sql-migration/v3, ex-001');
-      expect(prompt).toMatch(/Explicit Save, Prove, and Launch remain human actions/i);
+      expect(byTestId(container, 'study-guide-benchmarks-link')).toBeUndefined();
+      expect(byTestId(container, 'study-guide-interview')).toBeUndefined();
+      await clickNode(byTestId(container, 'study-guide-jump-next-btn'));
+      expect(onSelectStep).toHaveBeenCalledWith(2);
+      expect(openAssistant).not.toHaveBeenCalled();
     } finally {
       mounted.unmount();
       dom.cleanup();
     }
-  });
-
-  it('links to /evals?view=benchmarks&tab=create&study=<id>&revision=<rev> only when a saved matrix exists', () => {
-    const dom = installTestDom();
-    const c1 = dom.document.createElement('div');
-    const noMatrix = makeStudy({ study_id: 'no-matrix', revision_num: 2, claims_matrix: null });
-    const m1 = mountReact(
-      <StudyGuide
-        studies={[noMatrix]}
-        activeStudy={noMatrix}
-        canEdit={true}
-        busy={false}
-        onResumeStudy={vi.fn()}
-        onReuseStudy={vi.fn().mockResolvedValue(true)}
-      />,
-      c1
-    );
-    const link1 = byTestId(c1, 'study-guide-benchmarks-link');
-    expect(link1?.getAttribute?.('href')).toBe('/evals?view=benchmarks&tab=create');
-    expect(link1?.textContent).toContain('Open benchmark task intake');
-    m1.unmount();
-
-    const c2 = dom.document.createElement('div');
-    const withMatrix = makeStudy({
-      study_id: 'with-matrix',
-      revision_num: 7,
-      claims_matrix: {
-        suite_name: 'envs/prod/suites/with-matrix.yaml',
-        rows: [
-          {
-            claim_id: 'C1',
-            task_slug: 'sql-merge',
-            origin: 'uploaded',
-            work_type: 'sql',
-            claims_covered: ['C1'],
-            prompt_goal: 'Check merge',
-            gating_reward_rule: 'm1 >= 0.9',
-            report_only_metrics: [],
-          },
-        ],
-      },
-    });
-    const m2 = mountReact(
-      <StudyGuide
-        studies={[withMatrix]}
-        activeStudy={withMatrix}
-        canEdit={true}
-        busy={false}
-        onResumeStudy={vi.fn()}
-        onReuseStudy={vi.fn().mockResolvedValue(true)}
-      />,
-      c2
-    );
-    const link2 = byTestId(c2, 'study-guide-benchmarks-link');
-    expect(link2?.getAttribute?.('href')).toBe('/evals?view=benchmarks&tab=create&study=with-matrix&revision=7');
-    expect(link2?.textContent).toContain('Build tasks from saved matrix');
-    m2.unmount();
-    dom.cleanup();
   });
 
   it('validates Reuse setup new study ID, calls onReuseStudy with reuse_from, and renders post-reuse pin/path notice', async () => {
@@ -331,7 +266,7 @@ describe('StudyGuide', () => {
     }
   });
 
-  it('scopes guided interview inputs to study_id and confirms before discarding unsaved edits when switching studies', async () => {
+  it('confirms before discarding unsaved edits when switching studies', async () => {
     const dom = installTestDom();
     const container = dom.document.createElement('div');
     const studyA = makeStudy({ study_id: 'study-alpha', revision_num: 3, current_step: 2 });
@@ -352,10 +287,6 @@ describe('StudyGuide', () => {
     );
 
     try {
-      await setVal(byTestId(container, 'guide-intended-outcome'), 'Alpha-only goal');
-      await setVal(byTestId(container, 'guide-versions'), 'alpha-v1 vs alpha-v2');
-      await setVal(byTestId(container, 'guide-artifacts'), 'skills/alpha/v2');
-
       // Clicking Resume on CURRENT study does NOT prompt to discard
       await clickNode(byTestId(container, 'guide-resume-study-study-alpha'));
       expect(byTestId(container, 'study-resume-discard-confirm')).toBeUndefined();
@@ -376,22 +307,6 @@ describe('StudyGuide', () => {
       await clickNode(byTestId(container, 'guide-resume-study-study-beta'));
       await clickNode(byTestId(container, 'study-resume-confirm-discard-btn'));
       expect(onResume).toHaveBeenCalledWith(studyB);
-
-      // Rerendering with activeStudy=studyB does NOT leak study-alpha's inputs
-      mounted.rerender(
-        <StudyGuide
-          studies={[studyA, studyB]}
-          activeStudy={studyB}
-          hasUnsavedEdits={false}
-          canEdit={true}
-          busy={false}
-          onResumeStudy={onResume}
-          onReuseStudy={vi.fn().mockResolvedValue(true)}
-        />
-      );
-      expect(reactPropsOf(byTestId(container, 'guide-intended-outcome')!)?.value).toBe('');
-      expect(reactPropsOf(byTestId(container, 'guide-versions')!)?.value).toBe('');
-      expect(reactPropsOf(byTestId(container, 'guide-artifacts')!)?.value).toBe('');
     } finally {
       mounted.unmount();
       dom.cleanup();

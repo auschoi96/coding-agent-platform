@@ -181,16 +181,16 @@ export function MetricCatalogBuilder({
   return (
     <Card data-testid="metric-catalog-builder">
       <CardHeader>
-        <CardTitle className="text-base">Step 4 — Declarative Metric Catalog (G3)</CardTitle>
+        <CardTitle className="text-base">Step 4 — Metrics</CardTitle>
         <CardDescription>
           Choose tests for generated Harbor tasks. Choose a collector to run a pinned check on a staged task.
         </CardDescription>
       </CardHeader>
 
       <CardContent className="space-y-4">
-        {!validation.ok && (
+        {metrics.length > 0 && !validation.ok && (
           <Alert variant="destructive" data-testid="metric-builder-refusals">
-            <AlertTitle>Step 4 blocked by G3 metric guardrails</AlertTitle>
+            <AlertTitle>Check these metrics before saving</AlertTitle>
             <AlertDescription>
               <ul className="list-disc space-y-1 pl-4 text-xs">
                 {validation.errors.map((err) => (

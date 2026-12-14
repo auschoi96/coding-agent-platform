@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   AlertDescription,
@@ -43,6 +43,7 @@ import {
   STUDY_SUBJECT_KINDS,
   buildCanonicalByoStudyArmsPlan,
   canonicalJsonStringify,
+  isBaselineCard,
   type StudyArmsPlan,
   type StudyByoConfigStageResult,
   type StudyByoPinStrategy,
@@ -51,6 +52,7 @@ import {
   type StudyByoRuntimePin,
   type StudyCalibrationReceipt,
   type StudyClaimsMatrix,
+  type StudyIntakeProposal,
   type StudyEnvironmentSpec,
   type StudyMetricTemplateSpec,
   type StudyPurposeBrief,
@@ -70,6 +72,9 @@ import { Step7ArmsEditor } from './Step7ArmsEditor';
 import { Step9LaunchPanel } from './Step9LaunchPanel';
 import { StudyReadoutPanel } from './StudyReadoutPanel';
 import type { StudyReadoutLoadState } from './StudyReadoutView';
+import { StudioInterview } from './StudioInterview';
+import { useStudyProposalHandoff } from '@/lib/study-proposal-handoff';
+import { StudioExamples, StudioTasks } from './StudioBenchmarks';
 import { StudyStepRail } from './StudyStepRail';
 import { TrustCheckController } from './TrustCheckController';
 import type { TrustCheckLoadState } from './TrustCheckPanel';
@@ -89,9 +94,21 @@ export type StudyStudioInitialState =
     };
 
 export interface StudyStudioProps {
+  startInterview?: boolean;
   initialState?: StudyStudioInitialState;
   readoutLoadState?: StudyReadoutLoadState;
 }
+
+const SUBJECT_LABELS: Record<StudySubjectKind, string> = {
+  workflow: 'Workflow or multiple changes',
+  skill: 'Skill',
+  workspace_git_folder: 'Workspace Git folder',
+  uc_volume_artifact: 'File in a volume',
+  mcp_server: 'MCP server',
+  pr_bundle: 'Pull request',
+  sessions_only: 'Session examples only',
+  byo_agent_runtime: 'Custom agent or SDK',
+};
 
 const DEFAULT_VALUE_CARD: StudyValueCard = {
   claims: [
@@ -99,23 +116,43 @@ const DEFAULT_VALUE_CARD: StudyValueCard = {
       claim_id: 'C1',
       claim_text: '',
       estimand: 'fixed_suite',
-      pre_registered_claim: 'better',
+      pre_registered_claim: 'baseline',
       ground_truth_source: 'independent_test_suite',
       ground_truth_ref: '',
       falsifier_rule: '',
       sequence_order: 1,
     },
   ],
-  non_productivity_caveat: 'Measures deterministic task pass rate and settled token cost only.',
+  non_productivity_caveat: 'Results cover the tested work and recorded checks only.',
   planned_attempts: 5,
 };
 
-const DEFAULT_PURPOSE_BRIEF: StudyPurposeBrief = {
-  summary: '',
-  citations: [{ source: 'benchmark_examples', ref: '' }],
-  pillars: [{ id: 'P1', title: '', description: '' }],
-  out_of_scope: [],
-};
+function initialCard(study: StudySpecRevision | null): StudyValueCard {
+  if (study?.value_card) return study.value_card;
+  if (!study?.subject.byo_runtime) return DEFAULT_VALUE_CARD;
+  return {
+    ...DEFAULT_VALUE_CARD,
+    claims: DEFAULT_VALUE_CARD.claims.map((c) => ({ ...c, pre_registered_claim: 'better' })),
+  };
+}
+
+function initialBrief(study: StudySpecRevision | null): StudyPurposeBrief {
+  if (study?.purpose_brief) return study.purpose_brief;
+  const subject = study?.subject;
+  const example = subject?.example_ids[0];
+  return {
+    summary: '',
+    citations: [
+      example
+        ? { source: 'benchmark_examples', ref: example }
+        : subject?.subject_kind === 'workflow'
+          ? { source: 'benchmark_examples', ref: '' }
+          : { source: subject?.subject_kind ?? 'artifact', ref: subject?.subject_ref ?? '' },
+    ],
+    pillars: [{ id: 'P1', title: '', description: '' }],
+    out_of_scope: [],
+  };
+}
 
 const DEFAULT_MATRIX: StudyClaimsMatrix = {
   suite_name: '',
@@ -128,6 +165,27 @@ const DEFAULT_ARMS_PLAN: StudyArmsPlan = {
   n_concurrent: 2,
   arms: [{ name: 'current' }, { name: 'candidate' }],
 };
+
+function initialPlan(study: StudySpecRevision | null): StudyArmsPlan {
+  const saved = study?.arms_plan;
+  if (isStudyStatusSealed(study?.status ?? 'draft') && saved) return saved;
+  // A reused setup may be relocked for a different purpose. Never copy a
+  // comparison into a baseline run or turn an empty plan into a comparison.
+  if (isBaselineCard(study?.value_card)) {
+    if (saved?.baseline_only) return saved;
+    return {
+      baseline_only: true,
+      job_key: saved?.job_key ?? DEFAULT_ARMS_PLAN.job_key,
+      attempts: study?.value_card?.planned_attempts ?? DEFAULT_ARMS_PLAN.attempts,
+      n_concurrent: saved?.n_concurrent ?? DEFAULT_ARMS_PLAN.n_concurrent,
+      ...(saved?.current_model ? { current_model: saved.current_model } : {}),
+      arms: [],
+    };
+  }
+  return saved?.baseline_only
+    ? { ...DEFAULT_ARMS_PLAN, job_key: saved.job_key, current_model: saved.current_model }
+    : (saved ?? DEFAULT_ARMS_PLAN);
+}
 
 const DEFAULT_ENVIRONMENT: StudyEnvironmentSpec = {
   mode: 'default_ubuntu',
@@ -153,7 +211,7 @@ function toServerError(e: unknown): StudyServerError {
   };
 }
 
-export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps) {
+export function StudyStudio({ initialState, readoutLoadState, startInterview }: StudyStudioProps) {
   const [loadKind, setLoadKind] = useState<'loading' | 'error' | 'ready'>(initialState?.kind ?? 'loading');
   const [loadError, setLoadError] = useState<StudyServerError | null>(
     initialState?.kind === 'error' ? { error: initialState.error, nextAction: initialState.nextAction } : null
@@ -186,9 +244,14 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
   const kit = useContext(KitContext);
   const realCatalog = kit?.catalog?.trim() || '';
   const [creatingNew, setCreatingNew] = useState(false);
+  const [mode, setMode] = useState<'chat' | 'manual' | 'review' | null>(null);
+  const [conversationKey, setConversationKey] = useState(0);
+  const handoff = useStudyProposalHandoff();
+  const [started, setStarted] = useState(Boolean(startInterview));
+  if (startInterview && !started) setStarted(true);
   const [reusedNotice, setReusedNotice] = useState<ReusedStudyNotice | null>(null);
   const [newStudyId, setNewStudyId] = useState('');
-  const [newSubjectKind, setNewSubjectKind] = useState<StudySubjectKind>('skill');
+  const [newSubjectKind, setNewSubjectKind] = useState<StudySubjectKind>('workflow');
   const [newSubjectRef, setNewSubjectRef] = useState('');
   const [newExampleIds, setNewExampleIds] = useState('');
   const [newByoRuntime, setNewByoRuntime] = useState<StudyByoRuntimeIntake>({ ...DEFAULT_BYO_INTAKE });
@@ -197,18 +260,25 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
 
   const activeStudy = studies.find((s) => s.study_id === activeStudyId) ?? studies[0] ?? null;
 
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (!heading.current || heading.current.closest?.('[hidden]')) return;
+    heading.current.focus?.({ preventScroll: true });
+    heading.current.scrollIntoView?.({ block: 'nearest' });
+  }, [activeStudyId, activeStep, creatingNew]);
+
   // Editable draft buffers synchronized to active study
   const [draftSubject, setDraftSubject] = useState<StudySubjectInput>(
     activeStudy?.subject ?? { example_ids: [], subject_kind: 'skill', subject_ref: '' }
   );
-  const [draftBrief, setDraftBrief] = useState<StudyPurposeBrief>(activeStudy?.purpose_brief ?? DEFAULT_PURPOSE_BRIEF);
-  const [draftCard, setDraftCard] = useState<StudyValueCard>(activeStudy?.value_card ?? DEFAULT_VALUE_CARD);
+  const [draftBrief, setDraftBrief] = useState<StudyPurposeBrief>(initialBrief(activeStudy));
+  const [draftCard, setDraftCard] = useState<StudyValueCard>(initialCard(activeStudy));
   const [draftMetrics, setDraftMetrics] = useState<StudyMetricTemplateSpec[]>(activeStudy?.metrics ?? []);
   const [draftMatrix, setDraftMatrix] = useState<StudyClaimsMatrix>(activeStudy?.claims_matrix ?? DEFAULT_MATRIX);
   const [draftEnvironment, setDraftEnvironment] = useState<StudyEnvironmentSpec>(
     activeStudy?.environment ?? DEFAULT_ENVIRONMENT
   );
-  const [draftArmsPlan, setDraftArmsPlan] = useState<StudyArmsPlan>(activeStudy?.arms_plan ?? DEFAULT_ARMS_PLAN);
+  const [draftArmsPlan, setDraftArmsPlan] = useState<StudyArmsPlan>(initialPlan(activeStudy));
   const [stageBundleSlug, setStageBundleSlug] = useState('factory-v1');
   const [stageDriverContent, setStageDriverContent] = useState('');
   const [stagedReceipt, setStagedReceipt] = useState<StudyByoConfigStageResult | null>(null);
@@ -216,25 +286,27 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
   const syncDraftsFromStudy = useCallback((study: StudySpecRevision | null) => {
     if (!study) return;
     setDraftSubject(study.subject);
-    setDraftBrief(study.purpose_brief ?? DEFAULT_PURPOSE_BRIEF);
-    setDraftCard(study.value_card ?? DEFAULT_VALUE_CARD);
+    setDraftBrief(initialBrief(study));
+    setDraftCard(initialCard(study));
     setDraftMetrics(study.metrics ?? []);
     setDraftMatrix(study.claims_matrix ?? DEFAULT_MATRIX);
     setDraftEnvironment(study.environment ?? DEFAULT_ENVIRONMENT);
-    setDraftArmsPlan(study.arms_plan ?? DEFAULT_ARMS_PLAN);
+    setDraftArmsPlan(initialPlan(study));
     setStagedReceipt(null);
   }, []);
 
+  // Only initial load and an explicit retry should replace the editor buffers.
+  const listRequest = useRef<ReturnType<typeof listStudies> | null>(null);
   const refresh = useCallback(async () => {
     setLoadKind('loading');
     setLoadError(null);
     try {
-      const resp = await listStudies();
+      const resp = await (listRequest.current ??= listStudies());
       setStudies(resp.studies);
       setCanEdit(resp.canEdit);
       setLoadKind('ready');
       if (resp.studies.length > 0) {
-        const chosen = resp.studies.find((s) => s.study_id === activeStudyId) ?? resp.studies[0];
+        const chosen = resp.studies[0];
         setActiveStudyId(chosen.study_id);
         setActiveStep(Math.min(10, Math.max(1, chosen.current_step)));
         syncDraftsFromStudy(chosen);
@@ -244,8 +316,10 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
     } catch (e) {
       setLoadError(toServerError(e));
       setLoadKind('error');
+    } finally {
+      listRequest.current = null;
     }
-  }, [activeStudyId, syncDraftsFromStudy]);
+  }, [syncDraftsFromStudy]);
 
   useEffect(() => {
     if (initialState) return;
@@ -299,12 +373,12 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
   const syncSingleStepDraftFromStudy = useCallback(
     (study: StudySpecRevision | null, step: StudyStepProposal['step']) => {
       if (!study) return;
-      if (step === 2) setDraftBrief(study.purpose_brief ?? DEFAULT_PURPOSE_BRIEF);
-      else if (step === 3) setDraftCard(study.value_card ?? DEFAULT_VALUE_CARD);
+      if (step === 2) setDraftBrief(initialBrief(study));
+      else if (step === 3) setDraftCard(initialCard(study));
       else if (step === 4) setDraftMetrics(study.metrics ?? []);
       else if (step === 5) setDraftMatrix(study.claims_matrix ?? DEFAULT_MATRIX);
       else if (step === 6) setDraftEnvironment(study.environment ?? DEFAULT_ENVIRONMENT);
-      else setDraftArmsPlan(study.arms_plan ?? DEFAULT_ARMS_PLAN);
+      else setDraftArmsPlan(initialPlan(study));
     },
     []
   );
@@ -327,12 +401,17 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
       return exists ? prev.map((s) => (s.study_id === updated.study_id ? updated : s)) : [updated, ...prev];
     });
     setActiveStudyId(updated.study_id);
-    if (Object.prototype.hasOwnProperty.call(savedPatch, 'subject')) setDraftSubject(updated.subject);
+    if (Object.prototype.hasOwnProperty.call(savedPatch, 'subject')) {
+      setDraftSubject(updated.subject);
+      if (!activeStudy?.purpose_brief && !isStepDraftDirty(2, activeStudy, currentDrafts, baselineDrafts)) {
+        setDraftBrief(initialBrief(updated));
+      }
+    }
     if (Object.prototype.hasOwnProperty.call(savedPatch, 'purpose_brief')) {
-      setDraftBrief(updated.purpose_brief ?? DEFAULT_PURPOSE_BRIEF);
+      setDraftBrief(initialBrief(updated));
     }
     if (Object.prototype.hasOwnProperty.call(savedPatch, 'value_card')) {
-      setDraftCard(updated.value_card ?? DEFAULT_VALUE_CARD);
+      setDraftCard(initialCard(updated));
     }
     if (Object.prototype.hasOwnProperty.call(savedPatch, 'metrics')) setDraftMetrics(updated.metrics ?? []);
     if (Object.prototype.hasOwnProperty.call(savedPatch, 'claims_matrix')) {
@@ -342,31 +421,49 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
       setDraftEnvironment(updated.environment ?? DEFAULT_ENVIRONMENT);
     }
     if (Object.prototype.hasOwnProperty.call(savedPatch, 'arms_plan')) {
-      setDraftArmsPlan(updated.arms_plan ?? DEFAULT_ARMS_PLAN);
+      setDraftArmsPlan(initialPlan(updated));
     }
   };
 
-  const handleCreateStudy = async () => {
+  const handleCreateStudy = async (proposal?: StudyIntakeProposal, sessionId?: string) => {
+    if (busy || !canEdit) return;
+    if (
+      proposal &&
+      (newStudyId || newSubjectRef || newExampleIds || newSubjectKind !== 'workflow') &&
+      !window.confirm('Use the proposed draft instead of your unsaved manual setup?')
+    )
+      return;
     const subject: StudySubjectInput = {
       example_ids: newExampleIds
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean),
       subject_kind: newSubjectKind,
-      subject_ref: newSubjectRef.trim() || null,
+      subject_ref: newSubjectKind === 'sessions_only' ? null : newSubjectRef.trim() || null,
       redaction_checked: true,
       ...(newSubjectKind === 'byo_agent_runtime' ? { byo_runtime: newByoRuntime } : {}),
     };
     setBusy(true);
     setServerError(null);
     try {
-      const res = await createStudy({ study_id: newStudyId.trim(), subject });
+      const res = await createStudy(
+        proposal
+          ? {
+              study_id: proposal.studyId,
+              subject: { ...proposal.subject, redaction_checked: true },
+              assistant_session_id: sessionId,
+            }
+          : { study_id: newStudyId.trim(), subject }
+      );
+      proposalReview.dismissReview();
+      proposalReview.dismissConflict();
+      setMode(proposal ? 'chat' : 'manual');
       replaceStudyInList(res.study);
       setReusedNotice(null);
       setCreatingNew(false);
       setActiveStep(2);
       setNewStudyId('');
-      setNewSubjectKind('skill');
+      setNewSubjectKind('workflow');
       setNewSubjectRef('');
       setNewExampleIds('');
       setNewByoRuntime({ ...DEFAULT_BYO_INTAKE });
@@ -385,11 +482,16 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
     setActiveStep(Math.min(10, Math.max(1, target.current_step)));
     // Preserve unsaved editor buffers when resuming the already-open study.
     if (!sameActiveStudy) {
+      proposalReview.dismissReview();
+      proposalReview.dismissConflict();
+      setMode(null);
+      setConversationKey((k) => k + 1);
       syncDraftsFromStudy(target);
     }
   };
 
   const handleReuseStudy = async (reuseStudyId: string, source: StudyReuseFrom): Promise<boolean> => {
+    if (hasUnsavedEdits && !window.confirm('Discard unsaved changes and reuse the saved revision?')) return false;
     setBusy(true);
     setServerError(null);
     try {
@@ -403,6 +505,8 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
       replaceStudyInList(res.study);
       setCreatingNew(false);
       setActiveStep(Math.min(10, Math.max(1, res.study.current_step)));
+      setMode('manual');
+      setConversationKey((k) => k + 1);
       setReusedNotice({
         studyId: res.study.study_id,
         sourceStudyId: source.study_id,
@@ -419,12 +523,12 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
 
   const baselineDrafts = useMemo<StudyEditorDrafts>(
     () => ({
-      purposeBrief: activeStudy?.purpose_brief ?? DEFAULT_PURPOSE_BRIEF,
-      valueCard: activeStudy?.value_card ?? DEFAULT_VALUE_CARD,
+      purposeBrief: initialBrief(activeStudy),
+      valueCard: initialCard(activeStudy),
       metrics: activeStudy?.metrics ?? [],
       claimsMatrix: activeStudy?.claims_matrix ?? DEFAULT_MATRIX,
       environment: activeStudy?.environment ?? DEFAULT_ENVIRONMENT,
-      armsPlan: activeStudy?.arms_plan ?? DEFAULT_ARMS_PLAN,
+      armsPlan: initialPlan(activeStudy),
     }),
     [activeStudy]
   );
@@ -467,12 +571,15 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
   }, []);
 
   const proposalReview = useStudyProposalReview({
-    activeStudy,
+    activeStudy: creatingNew ? null : activeStudy,
     canEdit,
     drafts: currentDrafts,
     baselineDrafts,
     onStageLosslessProposal: handleStageLosslessProposal,
-    onNavigateStep: setActiveStep,
+    onNavigateStep: (step) => {
+      setActiveStep(step);
+      setMode('review');
+    },
     onDiscardToCanonical: (step) => syncSingleStepDraftFromStudy(activeStudy, step),
   });
 
@@ -495,6 +602,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
       replaceStudyPreservingOtherDrafts(canonical, patch);
       proposalReview.handleSaveSuccess(canonical);
       if (nextStep) setActiveStep(nextStep);
+      if (mode === 'review' && nextStep && nextStep !== 6) setMode('chat');
     } catch (e) {
       if (e instanceof StudyApiError && e.status === 409) {
         await proposalReview.handleSaveConflict(e, expectedRevision);
@@ -514,6 +622,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
       const res = await lockStudyCard(activeStudy.study_id, draftCard);
       replaceStudyInList(res.study);
       setActiveStep(4);
+      if (mode === 'review') setMode('chat');
     } catch (e) {
       setServerError(toServerError(e));
     } finally {
@@ -533,6 +642,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
         arms_plan: sanitizeArmsPlanForServer(draftArmsPlan),
       });
       replaceStudyInList(res.study);
+      setActiveStep(8);
     } catch (e) {
       setServerError(toServerError(e));
     } finally {
@@ -610,8 +720,8 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
     return (
       <div className="space-y-4 p-4" data-testid="study-studio-loading">
         <div className="space-y-1">
-          <h1 className="text-xl font-semibold tracking-tight text-foreground">Value Study Studio</h1>
-          <p className="text-sm text-muted-foreground">Loading pre-registered studies strictly OBO…</p>
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">Study Studio</h1>
+          <p className="text-sm text-muted-foreground">Loading your studies…</p>
         </div>
         <Skeleton className="h-16 w-full rounded-lg" />
         <Skeleton className="h-48 w-full rounded-lg" />
@@ -622,9 +732,9 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
   if (loadKind === 'error' && loadError) {
     return (
       <div className="space-y-4 p-4" data-testid="study-studio-error">
-        <h1 className="text-xl font-semibold tracking-tight text-foreground">Value Study Studio</h1>
+        <h1 className="text-xl font-semibold tracking-tight text-foreground">Study Studio</h1>
         <Alert variant="destructive">
-          <AlertTitle>Could not load Value Study Studio</AlertTitle>
+          <AlertTitle>Could not load Study Studio</AlertTitle>
           <AlertDescription className="space-y-2 text-xs">
             <div>{loadError.error}</div>
             {loadError.nextAction && <div className="text-muted-foreground">{loadError.nextAction}</div>}
@@ -644,21 +754,112 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
       .map((s) => s.trim())
       .filter(Boolean),
     subject_kind: newSubjectKind,
-    subject_ref: newSubjectRef.trim() || null,
+    subject_ref: newSubjectKind === 'sessions_only' ? null : newSubjectRef.trim() || null,
     ...(newSubjectKind === 'byo_agent_runtime' ? { byo_runtime: newByoRuntime } : {}),
   });
 
+  if (!activeStudy && (!canEdit || !started)) {
+    return (
+      <Empty className="mx-auto max-w-2xl rounded-xl border bg-card py-14" data-testid="study-studio-empty">
+        <EmptyHeader>
+          <EmptyTitle>Create your first study</EmptyTitle>
+          <EmptyDescription>
+            Measure how well your coding agent does your work today. You can compare changes when you’re ready.
+          </EmptyDescription>
+        </EmptyHeader>
+        {canEdit ? (
+          <Button type="button" data-testid="start-studio" onClick={() => setStarted(true)}>
+            Get started with Study Studio
+          </Button>
+        ) : (
+          <p className="text-sm text-muted-foreground">You have read-only access. Ask an editor to create a study.</p>
+        )}
+      </Empty>
+    );
+  }
+
+  const current = creatingNew ? null : activeStudy;
+  const inChat = canEdit && (mode === 'chat' || (mode === null && !current));
+  // The interview stays mounted through creation and review. A different study
+  // starts a fresh conversation and aborts any previous in-flight turn.
+  function workspace(editor: ReactNode) {
+    if (!canEdit) return editor;
+    return (
+      <div className="space-y-4">
+        <div className="mx-auto max-w-3xl flex flex-wrap items-center justify-between gap-2">
+          <div role="group" aria-label="Study setup mode" className="inline-flex gap-1 rounded-lg bg-muted p-1">
+            <Button
+              type="button"
+              size="sm"
+              variant={inChat ? 'default' : 'ghost'}
+              aria-pressed={inChat}
+              data-testid="studio-chat-mode"
+              disabled={busy}
+              onClick={() => setMode('chat')}
+            >
+              Chat with agent
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={!inChat ? 'default' : 'ghost'}
+              aria-pressed={!inChat}
+              data-testid="studio-manual-mode"
+              disabled={busy}
+              onClick={() => setMode('manual')}
+            >
+              Manual setup
+            </Button>
+          </div>
+          {inChat && creatingNew && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => {
+                setCreatingNew(false);
+                setConversationKey((k) => k + 1);
+                setMode('manual');
+                setServerError(null);
+              }}
+            >
+              Cancel new study
+            </Button>
+          )}
+        </div>
+        <div hidden={!inChat} className="mx-auto max-w-3xl space-y-4">
+          {inChat && serverError && (
+            <p role="alert" className="text-sm text-destructive">
+              {serverError.error} {serverError.nextAction}
+            </p>
+          )}
+          <StudioInterview
+            key={conversationKey}
+            study={current}
+            step={activeStep}
+            busy={busy}
+            onCreate={(proposal, sessionId) => void handleCreateStudy(proposal, sessionId)}
+            onOpenEditor={() => setMode('review')}
+            onReview={(proposal) => {
+              handoff?.reviewProposalInStudio(proposal);
+              setMode('review');
+            }}
+          />
+        </div>
+        <div hidden={inChat}>{editor}</div>
+      </div>
+    );
+  }
+
   if (!activeStudy || creatingNew) {
     const isAdditionalStudy = Boolean(activeStudy);
-    return (
-      <div className="space-y-4 p-4" data-testid={isAdditionalStudy ? 'study-studio-create' : 'study-studio-empty'}>
+    return workspace(
+      <div className="mx-auto max-w-3xl space-y-4" data-testid="study-studio-create">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight text-foreground">Value Study Studio</h1>
-            <p className="text-sm text-muted-foreground">
-              Design pre-registered value studies with two-stage digests and deterministic G1–G6 guardrails.
-            </p>
-          </div>
+          <h1 ref={heading} tabIndex={-1} className="scroll-mt-20 text-xl font-semibold tracking-tight outline-none">
+            Study Studio
+          </h1>
           <div className="flex items-center gap-2">
             {!canEdit && <Badge variant="outline">Read-only (eval reader)</Badge>}
             {isAdditionalStudy && (
@@ -671,6 +872,8 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
                 onClick={() => {
                   setServerError(null);
                   setCreatingNew(false);
+                  setConversationKey((k) => k + 1);
+                  setMode('manual');
                 }}
               >
                 Cancel
@@ -689,101 +892,86 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
           </Alert>
         )}
 
-        {!isAdditionalStudy && (
-          <Empty>
-            <EmptyHeader>
-              <EmptyTitle>Create your first study</EmptyTitle>
-              <EmptyDescription>
-                Start a draft study by binding uploaded benchmark sessions or a governed skill/artifact reference.
-              </EmptyDescription>
-            </EmptyHeader>
-          </Empty>
-        )}
-
-        <StudyGuide
-          key="__new__"
-          studies={studies}
-          activeStudy={null}
-          calibrations={[]}
-          hasUnsavedEdits={false}
-          canEdit={canEdit}
-          busy={busy}
-          pendingStudyId={newStudyId}
-          onResumeStudy={handleResumeStudy}
-          onReuseStudy={handleReuseStudy}
-        />
-
         {canEdit && (
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">Step 1 — New Study Intake</CardTitle>
+              <p className="text-xs font-semibold tracking-wide text-muted-foreground">Step 1 of 10</p>
+              <CardTitle className="text-xl">What work should your agent do well?</CardTitle>
               <CardDescription>
-                Appends revision 1 (draft) to <span className="font-mono">cap_evals.study_specs_v1</span> strictly OBO.
+                Describe the work as it is today. A first measurement needs no proposed change.
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
-              {!createValidation.ok && (newStudyId.trim() !== '' || newSubjectKind === 'byo_agent_runtime') && (
-                <Alert variant="destructive" data-testid="create-study-refusals">
-                  <AlertTitle>Step 1 validation errors</AlertTitle>
-                  <AlertDescription>
-                    <ul className="list-disc pl-4 text-xs">
-                      {createValidation.errors.map((err) => (
-                        <li key={err}>{err}</li>
-                      ))}
-                    </ul>
-                  </AlertDescription>
-                </Alert>
-              )}
-              <div className="grid gap-3 md:grid-cols-3">
+              <div className="grid gap-4 sm:grid-cols-2">
                 <div className="space-y-1">
-                  <Label htmlFor="new-study-id">Study ID</Label>
-                  <input
-                    id="new-study-id"
-                    type="text"
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-sm"
-                    value={newStudyId}
-                    onChange={(e) => setNewStudyId(e.target.value)}
-                    placeholder="e.g., sql-migration-study"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label htmlFor="new-subject-kind">Subject kind</Label>
+                  <Label htmlFor="new-subject-kind">Scope</Label>
                   <select
                     id="new-subject-kind"
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    disabled={busy}
+                    className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
                     value={newSubjectKind}
                     onChange={(e) => setNewSubjectKind(e.target.value as StudySubjectKind)}
                   >
                     {STUDY_SUBJECT_KINDS.map((k) => (
                       <option key={k} value={k}>
-                        {k}
+                        {SUBJECT_LABELS[k]}
                       </option>
                     ))}
                   </select>
                 </div>
                 <div className="space-y-1">
-                  <Label htmlFor="new-subject-ref">Subject reference</Label>
+                  <Label htmlFor="new-study-id">Study ID</Label>
                   <input
-                    id="new-subject-ref"
+                    id="new-study-id"
                     type="text"
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                    value={newSubjectRef}
-                    onChange={(e) => setNewSubjectRef(e.target.value)}
-                    placeholder="e.g., skills/sql-migration/v1"
+                    disabled={busy}
+                    maxLength={64}
+                    className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                    value={newStudyId}
+                    onChange={(e) => setNewStudyId(e.target.value)}
+                    placeholder="sql-migration-v2"
                   />
-                </div>
-                <div className="space-y-1 md:col-span-3">
-                  <Label htmlFor="new-example-ids">Uploaded session example IDs (comma-separated)</Label>
-                  <input
-                    id="new-example-ids"
-                    type="text"
-                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-sm"
-                    value={newExampleIds}
-                    onChange={(e) => setNewExampleIds(e.target.value)}
-                    placeholder="ex-001, ex-002"
-                  />
+                  <p className="text-xs text-muted-foreground">
+                    Use lowercase letters, numbers, hyphens or underscores.
+                  </p>
                 </div>
               </div>
+              {newSubjectKind !== 'sessions_only' && (
+                <div className="space-y-1">
+                  <Label htmlFor="new-subject-ref">
+                    {newSubjectKind === 'workflow' ? 'Workflow and success criteria' : 'Path or reference'}
+                  </Label>
+                  {newSubjectKind === 'workflow' ? (
+                    <textarea
+                      id="new-subject-ref"
+                      rows={3}
+                      disabled={busy}
+                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                      value={newSubjectRef}
+                      onChange={(e) => setNewSubjectRef(e.target.value)}
+                      placeholder="For example, migrate SQL queries while preserving every row and column type."
+                    />
+                  ) : (
+                    <input
+                      id="new-subject-ref"
+                      type="text"
+                      disabled={busy}
+                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                      value={newSubjectRef}
+                      onChange={(e) => setNewSubjectRef(e.target.value)}
+                      placeholder={
+                        newSubjectKind === 'skill' ? 'skills/sql-migration/v2' : 'Enter a path or versioned reference'
+                      }
+                    />
+                  )}
+                </div>
+              )}
+              <StudioExamples
+                disabled={busy}
+                required={newSubjectKind === 'sessions_only'}
+                ids={newExampleIds}
+                onChange={setNewExampleIds}
+              />
 
               {newSubjectKind === 'byo_agent_runtime' && (
                 <div
@@ -890,15 +1078,24 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
                 </div>
               )}
 
+              {!createValidation.ok && newStudyId.trim() && (
+                <ul className="list-disc pl-4 text-xs text-muted-foreground" data-testid="create-study-refusals">
+                  {createValidation.errors.map((err) => (
+                    <li key={err}>{err}</li>
+                  ))}
+                </ul>
+              )}
+              <p className="text-sm text-muted-foreground">
+                Next, describe what a good result looks like. Creating a draft won’t start a run.
+              </p>
               <Button
                 type="button"
-                size="sm"
                 data-testid="create-study-btn"
                 disabled={busy || !createValidation.ok}
                 onClick={() => void handleCreateStudy()}
               >
                 <Plus className="mr-1.5 size-3.5" aria-hidden="true" />
-                Create Study Draft
+                {busy ? 'Creating draft…' : 'Create draft and continue'}
               </Button>
             </CardContent>
           </Card>
@@ -921,15 +1118,13 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
   );
   const isByoStudy = draftSubject.subject_kind === 'byo_agent_runtime' || Boolean(draftSubject.byo_runtime);
 
-  return (
-    <div className="space-y-4 p-4" data-testid="study-studio">
+  return workspace(
+    <div className="space-y-4" data-testid="study-studio">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-foreground">Value Study Studio</h1>
-          <p className="text-sm text-muted-foreground">
-            Append-only study pre-registration (<span className="font-mono">{activeStudy.study_id}</span>) with
-            server-enforced G1–G6 guardrails.
-          </p>
+          <h1 ref={heading} tabIndex={-1} className="scroll-mt-20 text-xl font-semibold tracking-tight outline-none">
+            Study Studio
+          </h1>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -942,33 +1137,17 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
               data-testid="new-study-btn"
               disabled={busy}
               onClick={() => {
+                if (hasUnsavedEdits && !window.confirm('Starting another study can discard unsaved changes. Continue?'))
+                  return;
                 setServerError(null);
                 setCreatingNew(true);
+                setConversationKey((k) => k + 1);
+                setMode('chat');
               }}
             >
               <Plus className="mr-1.5 size-3.5" aria-hidden="true" />
               New Study
             </Button>
-          )}
-          {studies.length > 1 && (
-            <select
-              aria-label="Select study"
-              className="rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-              value={activeStudy.study_id}
-              onChange={(e) => {
-                const next = studies.find((s) => s.study_id === e.target.value) ?? null;
-                if (next) {
-                  setActiveStudyId(next.study_id);
-                  syncDraftsFromStudy(next);
-                }
-              }}
-            >
-              {studies.map((s) => (
-                <option key={s.study_id} value={s.study_id}>
-                  {s.study_id} (rev {s.revision_num}, {s.status})
-                </option>
-              ))}
-            </select>
           )}
         </div>
       </div>
@@ -986,7 +1165,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
       <StudyProposalReviewBanner
         reviewState={proposalReview.reviewState}
         conflict={proposalReview.conflict}
-        nextQuestion={proposalReview.nextQuestion}
+        nextQuestion={proposalReview.nextQuestion?.step === activeStep ? proposalReview.nextQuestion : null}
         onDiscardStaged={proposalReview.discardStaged}
         onDismissReview={proposalReview.dismissReview}
         onDismissConflict={proposalReview.dismissConflict}
@@ -997,6 +1176,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
         key={activeStudy.study_id}
         studies={studies}
         activeStudy={activeStudy}
+        activeStep={activeStep}
         calibrations={trustLoadState.kind === 'ready' ? trustLoadState.calibrations : null}
         hasUnsavedEdits={hasUnsavedEdits}
         canEdit={canEdit}
@@ -1008,13 +1188,13 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
         onReuseStudy={handleReuseStudy}
       />
 
-      <StudyStepRail study={activeStudy} activeStep={activeStep} onSelectStep={setActiveStep} />
+      <StudyStepRail busy={busy} study={activeStudy} activeStep={activeStep} onSelectStep={setActiveStep} />
 
       {activeStep === 1 && (
         <Card data-testid="study-step-1">
           <CardHeader>
-            <CardTitle className="text-base">Step 1 — Subject &amp; Intake</CardTitle>
-            <CardDescription>Bind the governed artifact or uploaded benchmark sessions under test.</CardDescription>
+            <CardTitle className="text-base">Step 1 — Subject</CardTitle>
+            <CardDescription>Review your reference and the examples you want to use.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             {!step1Validation.ok && (
@@ -1029,9 +1209,9 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
                 </AlertDescription>
               </Alert>
             )}
-            <div className="grid gap-3 md:grid-cols-3">
+            <div className="grid gap-3 md:grid-cols-2">
               <div className="space-y-1">
-                <Label htmlFor="step1-subject-kind">Subject kind</Label>
+                <Label htmlFor="step1-subject-kind">Type</Label>
                 <select
                   id="step1-subject-kind"
                   disabled={!canEdit || isStudyLocked || busy}
@@ -1050,42 +1230,40 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
                 >
                   {STUDY_SUBJECT_KINDS.map((k) => (
                     <option key={k} value={k}>
-                      {k}
+                      {SUBJECT_LABELS[k]}
                     </option>
                   ))}
                 </select>
               </div>
               <div className="space-y-1">
-                <Label htmlFor="step1-ref">Subject reference</Label>
-                <input
+                <Label htmlFor="step1-ref">
+                  {draftSubject.subject_kind === 'workflow' ? 'Workflow and success criteria' : 'Subject reference'}
+                </Label>
+                <textarea
                   id="step1-ref"
-                  type="text"
+                  rows={draftSubject.subject_kind === 'workflow' ? 3 : 1}
                   disabled={!canEdit || isStudyLocked || busy}
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
                   value={draftSubject.subject_ref ?? ''}
                   onChange={(e) => setDraftSubject({ ...draftSubject, subject_ref: e.target.value })}
                 />
               </div>
-              <div className="space-y-1">
-                <Label htmlFor="step1-examples">Example IDs (comma-separated)</Label>
-                <input
-                  id="step1-examples"
-                  type="text"
-                  disabled={!canEdit || isStudyLocked || busy}
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-sm"
-                  value={draftSubject.example_ids.join(', ')}
-                  onChange={(e) =>
-                    setDraftSubject({
-                      ...draftSubject,
-                      example_ids: e.target.value
-                        .split(',')
-                        .map((x) => x.trim())
-                        .filter(Boolean),
-                    })
-                  }
-                />
-              </div>
             </div>
+            <StudioExamples
+              key={activeStudy.study_id}
+              disabled={!canEdit || isStudyLocked || busy}
+              editing
+              ids={draftSubject.example_ids.join(', ')}
+              onChange={(value) =>
+                setDraftSubject({
+                  ...draftSubject,
+                  example_ids: value
+                    .split(',')
+                    .map((id) => id.trim())
+                    .filter(Boolean),
+                })
+              }
+            />
 
             {isByoStudy && (
               <div className="space-y-3 rounded-md border border-border bg-muted/20 p-3" data-testid="step1-byo-intake">
@@ -1242,28 +1420,14 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
       {activeStep === 2 && (
         <Card data-testid="study-step-2">
           <CardHeader>
-            <CardTitle className="text-base">Step 2 — Grounded Purpose Brief</CardTitle>
-            <CardDescription>
-              Summarize scope, citations, evaluation pillars, and explicit out-of-scope boundaries.
-            </CardDescription>
+            <CardTitle className="text-base">Purpose brief</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
-            {!step2Validation.ok && (
-              <Alert variant="destructive" data-testid="step2-refusals">
-                <AlertTitle>Step 2 validation errors</AlertTitle>
-                <AlertDescription>
-                  <ul className="list-disc pl-4 text-xs">
-                    {step2Validation.errors.map((err) => (
-                      <li key={err}>{err}</li>
-                    ))}
-                  </ul>
-                </AlertDescription>
-              </Alert>
-            )}
             <div className="space-y-1">
-              <Label htmlFor="step2-summary">Summary</Label>
+              <Label htmlFor="step2-summary">Intended outcome</Label>
               <textarea
                 id="step2-summary"
+                placeholder="For example, migrate more SQL queries correctly without losing any rows."
                 rows={3}
                 disabled={!canEdit || isStudyLocked || busy}
                 className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
@@ -1275,7 +1439,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
             <div className="space-y-2 rounded-md border border-border bg-muted/10 p-3" data-testid="step2-citations">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-xs font-medium text-foreground">
-                  Grounded citations (at least one source + reference required)
+                  What evidence should we use? Add at least one source.
                 </div>
                 {canEdit && !isStudyLocked && (
                   <Button
@@ -1367,7 +1531,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
             <div className="space-y-2 rounded-md border border-border bg-muted/10 p-3" data-testid="step2-pillars">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-xs font-medium text-foreground">
-                  Evaluation pillars (at least one title + description required)
+                  How will you judge success? Add at least one criterion.
                 </div>
                 {canEdit && !isStudyLocked && (
                   <Button
@@ -1387,7 +1551,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
                     }
                   >
                     <Plus className="mr-1 size-3" aria-hidden="true" />
-                    Add pillar
+                    Add criterion
                   </Button>
                 )}
               </div>
@@ -1395,7 +1559,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
                 {draftBrief.pillars.map((pillar, idx) => (
                   <div key={pillar.id || `pillar-${idx}`} className="grid gap-2 md:grid-cols-[1fr_2fr_auto] items-end">
                     <div className="space-y-1">
-                      <Label htmlFor={`step2-pillar-title-${idx}`}>Pillar title ({pillar.id || `P${idx + 1}`})</Label>
+                      <Label htmlFor={`step2-pillar-title-${idx}`}>Criterion {idx + 1}</Label>
                       <input
                         id={`step2-pillar-title-${idx}`}
                         type="text"
@@ -1534,6 +1698,13 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
                 </div>
               </div>
             )}
+            {!step2Validation.ok && (
+              <ul className="list-disc pl-4 text-xs text-muted-foreground" data-testid="step2-refusals">
+                {step2Validation.errors.map((err) => (
+                  <li key={err}>{err}</li>
+                ))}
+              </ul>
+            )}
             <Button
               type="button"
               size="sm"
@@ -1556,6 +1727,7 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
           cardLockedAt={activeStudy.card_locked_at}
           canEdit={canEdit}
           busy={busy}
+          customRuntime={Boolean(activeStudy.subject.byo_runtime)}
           onChange={setDraftCard}
           onSaveDraft={() => void handleSaveStep({ current_step: 3, value_card: draftCard })}
           onLockCard={() => void handleLockCard()}
@@ -1586,18 +1758,31 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
         />
       )}
 
+      {activeStep === 6 && canEdit && !isStudyLocked && activeStudy.claims_matrix?.rows.length ? (
+        <StudioTasks
+          key={activeStudy.study_id + ':' + activeStudy.revision_num}
+          study={activeStudy}
+          onSelectStep={setActiveStep}
+        />
+      ) : null}
+
       {activeStep === 6 && (
         <Card data-testid="study-step-6">
           <CardHeader>
-            <CardTitle className="text-base">Step 6 — Environment &amp; BYO Runtime Pin</CardTitle>
+            <CardTitle className="text-base">Step 6 — Test environment</CardTitle>
             <CardDescription>
-              Draft governed <span className="font-mono">images/&lt;slug&gt;.yaml</span> recipes through the in-app Kit
-              Assistant (this form records the image slug and base digest only), or pin hash-pinned{' '}
-              <span className="font-mono">requirements.lock</span> and stage agent config/driver files strictly OBO onto{' '}
-              <span className="font-mono">cap_evals.study_config</span> (never in git).
+              Use the default environment for built-in tools. For a custom agent, choose a pinned image or a package
+              lockfile and supply the driver files.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
+            <details className="text-xs text-muted-foreground">
+              <summary className="cursor-pointer text-link">Need a custom image?</summary>
+              <p className="mt-2">
+                The Kit Assistant can draft <code>images/&lt;slug&gt;.yaml</code>. Build the image in your CI, then
+                enter the image details here.
+              </p>
+            </details>
             {!step6Validation.ok && (
               <Alert variant="destructive" data-testid="step6-refusals">
                 <AlertTitle>Step 6 environment / BYO pin blocked</AlertTitle>
@@ -1626,8 +1811,8 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
                     })
                   }
                 >
-                  <option value="default_ubuntu">default_ubuntu</option>
-                  <option value="custom_image">custom_image</option>
+                  <option value="default_ubuntu">Default Ubuntu</option>
+                  <option value="custom_image">Custom image</option>
                 </select>
               </div>
               <div className="space-y-1">
@@ -1663,18 +1848,20 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
                   ))}
                 </select>
               </div>
-              <div className="space-y-1">
-                <Label htmlFor="step6-image-slug">Image slug (for custom_image)</Label>
-                <input
-                  id="step6-image-slug"
-                  type="text"
-                  disabled={!canEdit || isStudyLocked || busy}
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                  value={draftEnvironment.image_slug ?? ''}
-                  onChange={(e) => setDraftEnvironment({ ...draftEnvironment, image_slug: e.target.value })}
-                  placeholder="byo-runtime-v1"
-                />
-              </div>
+              {draftEnvironment.mode === 'custom_image' && (
+                <div className="space-y-1">
+                  <Label htmlFor="step6-image-slug">Image slug (for custom_image)</Label>
+                  <input
+                    id="step6-image-slug"
+                    type="text"
+                    disabled={!canEdit || isStudyLocked || busy}
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                    value={draftEnvironment.image_slug ?? ''}
+                    onChange={(e) => setDraftEnvironment({ ...draftEnvironment, image_slug: e.target.value })}
+                    placeholder="byo-runtime-v1"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="space-y-1">
@@ -1897,10 +2084,11 @@ export function StudyStudio({ initialState, readoutLoadState }: StudyStudioProps
           <CardHeader>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <CardTitle className="text-base">Step 7 — Arms Plan &amp; Stage 2 Study Lock</CardTitle>
+                <CardTitle className="text-base">Step 7 — Measurement plan</CardTitle>
                 <CardDescription>
-                  Seal the full study contract (Value Card digest + Metrics + Claims Matrix + Environment + Arms Plan)
-                  into an immutable <span className="font-mono">study_lock_digest</span>.
+                  {draftArmsPlan.baseline_only
+                    ? 'Measure the current harness on your benchmark. Keep the first valid result as a reference for later runs.'
+                    : 'Compare one change or a whole configuration against the current setup on the same tasks.'}
                 </CardDescription>
               </div>
               {isStudyLocked && activeStudy.study_lock_digest && (

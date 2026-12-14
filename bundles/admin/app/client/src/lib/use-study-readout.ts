@@ -21,6 +21,32 @@ function isValidReadoutRun(raw: unknown): raw is StudyReadoutRun {
   if (obj.costUsd !== null && (typeof obj.costUsd !== 'number' || !Number.isFinite(obj.costUsd))) {
     return false;
   }
+  if (
+    obj.referenceAfterExclusion !== undefined &&
+    (obj.referenceAfterExclusion !== true || obj.originalReference !== undefined)
+  )
+    return false;
+  if (obj.originalReference !== undefined && obj.originalReference !== true) return false;
+  if (
+    obj.referenceMetrics !== undefined &&
+    ((!obj.originalReference && !obj.referenceAfterExclusion) ||
+      !Array.isArray(obj.referenceMetrics) ||
+      !obj.referenceMetrics.every((raw: unknown) => {
+        if (!raw || typeof raw !== 'object') return false;
+        const m = raw as Record<string, unknown>;
+        return (
+          typeof m.name === 'string' &&
+          Number.isFinite(m.mean) &&
+          typeof m.observed === 'number' &&
+          typeof m.eligible === 'number' &&
+          Number.isSafeInteger(m.observed) &&
+          Number.isSafeInteger(m.eligible) &&
+          m.observed > 0 &&
+          m.eligible >= m.observed
+        );
+      }))
+  )
+    return false;
   if (obj.pair !== undefined) {
     const pair = studyPairSchema.safeParse(obj.pair);
     if (

@@ -8,6 +8,7 @@ import { MAX_SUITE_PATH_CHARS, type EvalJobKey } from '../../../shared/action-ty
 import { GATING_COLLECTOR_PROVENANCES, MAX_REQUESTED_METRICS } from '../../../shared/metric-spec-contract';
 import {
   STUDY_ID_RE,
+  studyModeError,
   STUDY_TASK_SLUG_RE,
   findProductivityClaimViolations,
   scanTextForSensitiveTerms,
@@ -661,7 +662,13 @@ export function validateStep7ArmsPlanClient(
     const effectiveArms = Array.isArray(armsPlan.arms)
       ? armsPlan.arms.filter((arm) => !isBareCurrentArmPlaceholder(arm))
       : [];
-    if (effectiveArms.length === 0) {
+    const modeError = studyModeError(study.value_card, armsPlan);
+    if (modeError) errors.push(modeError);
+    if (armsPlan.baseline_only && (study.subject.byo_runtime || effectiveEnv.byo_runtime_pin))
+      errors.push(
+        'A current-only measurement uses the published harness. A custom runtime requires a named candidate.'
+      );
+    if (effectiveArms.length === 0 && !armsPlan.baseline_only) {
       errors.push('Define at least one candidate evaluation arm in Step 7.');
     } else {
       const baseAgent = armsPlan.job_key === 'cap_harbor_codex' ? 'codex' : 'claude-code';
@@ -942,8 +949,7 @@ export function computeStudySetupStatus(
       totalCount: stages.length,
       nextStep: 1,
       nextActionTitle: 'Create a draft study or reuse a saved setup',
-      nextActionDetail:
-        'Describe your intended outcome, versions, and repo/wheel/skill/examples, then create Step 1 intake or prefill the guided interview.',
+      nextActionDetail: 'Choose what to test and add a reference or a session example.',
     };
   }
   if (!hasBrief) {
@@ -953,7 +959,7 @@ export function computeStudySetupStatus(
       totalCount: stages.length,
       nextStep: 2,
       nextActionTitle: 'Save Step 2 Purpose Brief',
-      nextActionDetail: 'Record the scope, citations, and pillars, or prefill the guided interview to draft Step 2.',
+      nextActionDetail: 'Describe the outcome, cite an example and define a success criterion.',
     };
   }
   if (!hasCardLock) {
@@ -985,7 +991,7 @@ export function computeStudySetupStatus(
       nextStep: 5,
       nextActionTitle: 'Save Step 5 Claims Matrix',
       nextActionDetail:
-        'Map every Value Card claim to task rows and a canonical suite path, then build tasks in Benchmarks.',
+        'Map every Value Card claim to task rows and a canonical suite path, then build tasks in Step 6.',
     };
   }
   if (!hasStudyLock) {
@@ -993,8 +999,10 @@ export function computeStudySetupStatus(
       stages,
       completedCount,
       totalCount: stages.length,
-      nextStep: 7,
-      nextActionTitle: 'Confirm Step 6–7 pins and seal Study Lock',
+      nextStep: study.environment ? 7 : 6,
+      nextActionTitle: study.environment
+        ? 'Review and seal Step 7 Study Lock'
+        : 'Set up tasks and environment in Step 6',
       nextActionDetail: 'Verify environment pins, paths, and candidate arms, then explicitly seal Study Lock.',
     };
   }

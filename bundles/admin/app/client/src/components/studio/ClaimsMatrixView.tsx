@@ -105,17 +105,16 @@ export function ClaimsMatrixView({
   return (
     <Card data-testid="claims-matrix-view">
       <CardHeader>
-        <CardTitle className="text-base">Step 5 — Claims-to-Tasks Matrix</CardTitle>
+        <CardTitle className="text-base">Step 5 — Tasks for each claim</CardTitle>
         <CardDescription>
-          Map every locked Value Card claim to concrete deterministic tasks with explicit gating reward rules,
-          multi-claim coverage, report-only metrics, and proof status.
+          Choose a suite and add a task for each claim. You can fill in proof details after testing each task.
         </CardDescription>
       </CardHeader>
 
       <CardContent className="space-y-4">
-        {!validation.ok && (
+        {matrix.rows.length > 0 && !validation.ok && (
           <Alert variant="destructive" data-testid="claims-matrix-refusals">
-            <AlertTitle>Step 5 blocked until every locked claim is covered</AlertTitle>
+            <AlertTitle>Check the task list before saving</AlertTitle>
             <AlertDescription>
               <ul className="list-disc space-y-1 pl-4 text-xs">
                 {validation.errors.map((err) => (

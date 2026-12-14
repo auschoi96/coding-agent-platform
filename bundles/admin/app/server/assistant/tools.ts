@@ -261,6 +261,8 @@ export interface AssistantToolDeps {
   readVolumeFileBytesObo?: (volumePath: string, maxBytes?: number) => Promise<Uint8Array>;
   requestRawVolume?: RawVolumeRequester;
   readDenylistObo?: () => Promise<string[]>;
+  studio?: StudyToolDeps['studio'];
+  onStudyIntake?: StudyToolDeps['onStudyIntake'];
   onStudyProposal?: StudyToolDeps['onStudyProposal'];
   proposeDraft: (input: ProposeDraftInput) => Promise<PendingDraftProposal> | PendingDraftProposal;
   wrapOutput?: (source: string, raw: unknown) => string;
@@ -2962,6 +2964,8 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     readVolumeFileBytesObo: deps.readVolumeFileBytesObo,
     requestRawVolume: deps.requestRawVolume,
     readDenylistObo: deps.readDenylistObo,
+    studio: deps.studio,
+    onStudyIntake: deps.onStudyIntake,
     onStudyProposal: deps.onStudyProposal,
     proposeDraft: deps.proposeDraft,
     wrap,

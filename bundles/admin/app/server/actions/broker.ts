@@ -80,6 +80,7 @@ import {
   STUDY_SPECS_TABLE,
   canonicalJsonStringify,
   type StudyArmDraft,
+  studyModeError,
   type StudyArmsPlan,
   type StudyClaimsMatrix,
   type StudyEnvironmentSpec,
@@ -1827,7 +1828,18 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
   study_run_kind: StudyRunKind;
   evalParams?: Pick<
     LaunchEvalRunInput,
-    'job_key' | 'attempts' | 'n_concurrent' | 'model' | 'arms' | 'calibration_mode'
+    | 'job_key'
+    | 'attempts'
+    | 'n_concurrent'
+    | 'model'
+    | 'arms'
+    | 'calibration_mode'
+    | 'skills'
+    | 'mcp_servers'
+    | 'variant'
+    | 'subagents_dir'
+    | 'reasoning_effort'
+    | 'pre_registered_claim'
   >;
   expectedBinding?: StudyLaunchBinding;
 }): Promise<StudyLaunchBinding> {
@@ -2027,6 +2039,27 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
         );
       }
 
+      if (armsPlan.baseline_only || !armsPlan.arms?.length) {
+        const modeError = studyModeError(valueCard, armsPlan);
+        if (
+          modeError ||
+          !armsPlan.baseline_only ||
+          opts.evalParams.model !== lockedCurrentModel ||
+          opts.evalParams.skills ||
+          opts.evalParams.mcp_servers ||
+          opts.evalParams.variant ||
+          opts.evalParams.subagents_dir ||
+          opts.evalParams.reasoning_effort ||
+          opts.evalParams.pre_registered_claim
+        ) {
+          throw new ActionRefused(
+            modeError ?? 'Baseline run differs from the locked current configuration.',
+            409,
+            'Use the exact locked baseline plan without candidate settings.',
+            driftCode
+          );
+        }
+      }
       const lockedCandArms = (Array.isArray(armsPlan.arms) ? armsPlan.arms : [])
         .filter((a) => a && typeof a.name === 'string' && a.name.trim() !== 'current')
         .map(canonicalizeArmForStudyCompare)

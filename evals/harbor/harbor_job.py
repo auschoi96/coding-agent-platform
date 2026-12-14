@@ -1952,6 +1952,13 @@ def validate_study_args(a, arms=()) -> dict[str, str]:
     return labels
 
 
+def measurement_identity(arm: str, run_id: str, multi: bool, study_labels: dict[str, str]) -> dict[str, str]:
+    """Bind a current-only study to its own run, keeping ordinary standalone runs unchanged."""
+    if multi or study_labels.get("study_run_kind") == "measurement":
+        return {"arm": arm, "comparison": run_id}
+    return {}
+
+
 def build_study_labels(a) -> dict[str, str]:
     """Assemble bare study-binding labels for `harbor_trials.labels` (propagated as `card.study_*` by gate.py)."""
     out = {
@@ -2339,7 +2346,7 @@ def main(argv: list[str] | None = None) -> int:
                         "recording byo_artifact_pinning=unpinned"
                     )
                 run_labels = {
-                    **({"arm": plan.arm.name, "comparison": a.run_id} if multi else {}),
+                    **measurement_identity(plan.arm.name, a.run_id, multi, study_labels),
                     **(
                         {
                             **({"configured_primary_model": str(cfg_primary)} if cfg_primary else {}),

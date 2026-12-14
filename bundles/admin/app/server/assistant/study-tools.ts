@@ -9,7 +9,7 @@
 import { createHash } from 'node:crypto';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import type { PendingDraftProposal } from '../../shared/assistant-types';
+import type { AssistantPageContext, PendingDraftProposal } from '../../shared/assistant-types';
 import {
   canonicalJsonStringify,
   findProductivityClaimViolations,
@@ -23,6 +23,8 @@ import {
   STUDY_SPECS_TABLE,
   validateStudyCardInput,
   validateByoRequirementsLock,
+  studyModeError,
+  type StudyIntakeProposal,
   type StudyStepProposal,
 } from '../../shared/study-types';
 import { verifyApproverObo } from '../actions/broker';
@@ -36,7 +38,9 @@ import {
   validateEnvironmentSpec,
   validatePurposeBrief,
   validateStudyId,
+  validateStudySubject,
   rowToStudyRevision,
+  readVerifiedStudyResults,
 } from '../studies';
 import {
   classifyVolumeReadFailure,
@@ -68,6 +72,8 @@ export interface StudyToolDeps {
   readVolumeFileBytesObo?: (volumePath: string, maxBytes?: number) => Promise<Uint8Array>;
   requestRawVolume?: RawVolumeRequester;
   readDenylistObo?: () => Promise<string[]>;
+  studio?: AssistantPageContext['studio'];
+  onStudyIntake?: (proposal: StudyIntakeProposal) => void;
   onStudyProposal?: (proposal: StudyStepProposal) => void;
   proposeDraft?: (
     input: Omit<SignDraftProposalInput, 'userId' | 'sessionId'>
@@ -419,15 +425,70 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
 
   const getStudyState = tool(
     'get_study_state',
-    'Read Study Studio revision, digests and calibration receipts. For an interview, supply step 1–7 to read only that saved step as an approver. A null value means the step is empty.',
+    'Read Study Studio revision, digests and calibration receipts. For an interview, use steps 1–7 to read one saved step. Use step 10 for verified results of the open study. A null value means the step is empty.',
     {
       studyId: z.string().min(1).max(64),
-      step: z.number().int().min(1).max(7).optional(),
+      step: z.union([z.number().int().min(1).max(7), z.literal(10)]).optional(),
     },
     async (args) => {
       try {
         assertValidCatalog(deps.catalog);
         const studyId = validateStudyId(args.studyId);
+        if (args.step === 10) {
+          if (!deps.studio || deps.studio === 'new' || deps.studio.studyId !== studyId)
+            throw new Error('Open the study to discuss its results.');
+          const { latest } = await readProposalSnapshot(deps, studyId);
+          if (latest.revision_num !== deps.studio.revision)
+            throw new Error('Reload this study before discussing results.');
+          const readout = await readVerifiedStudyResults(deps.runSql, deps.catalog, studyId, latest);
+          if (readout.state !== 'partial') return ok(deps.wrap, 'study_results', readout);
+          const first = readout.runs.find((r) => r.originalReference || r.referenceAfterExclusion);
+          const recent = readout.runs.slice(0, 4);
+          if (first && !recent.includes(first)) recent.push(first);
+          const summary = {
+            studyId,
+            revision: latest.revision_num,
+            baselineOnly: Boolean(latest.arms_plan?.baseline_only),
+            totalRuns: readout.runs.length,
+            scope:
+              'At most four recent runs and the first valid reference. A metric mean cannot prove every task met a requirement.',
+            runs: recent.map((r) => ({
+              runId: r.runId,
+              originalReference: Boolean(r.originalReference),
+              ...(r.referenceAfterExclusion
+                ? {
+                    referenceWarning:
+                      'An earlier run is ineligible. This is the earliest eligible result, not the original reference.',
+                  }
+                : {}),
+              verdict: r.verdict,
+              estimatedCostUsd: r.costUsd,
+              arm: r.evidence?.arm,
+              meanTaskPassRate: r.evidence?.passRate,
+              observedTasks: r.evidence?.tasks.length,
+              referenceMetrics: r.referenceMetrics,
+              ...(r.pair
+                ? {
+                    lockedPair: {
+                      reference: r.pair.reference,
+                      candidate: r.pair.candidate,
+                      verdict: r.pair.verdict,
+                      delta: r.pair.delta,
+                      tasks: r.pair.tasks,
+                      low: r.pair.low,
+                      high: r.pair.high,
+                    },
+                  }
+                : {}),
+            })),
+          };
+          if (scanTextForSensitiveTerms(canonicalJsonStringify(summary), await readDenylistForStudyTools(deps)).length)
+            throw new Error('The readout contains restricted terms. Review it in Studio.');
+          const result = ok(deps.wrap, 'study_results', summary);
+          if (result.content[0].text.includes('\n...[truncated]'))
+            throw new Error('Review the full results in Studio.');
+          return result;
+        }
         if (args.step !== undefined) {
           const field = INTERVIEW_FIELDS[args.step - 1];
           if (!field) throw new Error('Choose a study step from 1 to 7.');
@@ -534,17 +595,61 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
 
   const proposeStudyStep = tool(
     'propose_study_step',
-    'Propose structured JSON for Value Study Studio Steps 2 (Purpose Brief), 3 (Value Card), 4 (Metric Catalog), 5 (Claims Matrix), 6 (Environment & BYO Runtime Pin), or 7 (Arms). Runs server-side G1/G2/G3/G6 & BYO validators and returns validated JSON only on success. Performs ZERO database writes and NEVER approves, applies, or launches.',
+    'Propose structured JSON for Value Study Studio Steps 1 (new Studio chat only, subject with example_ids, subject_kind and subject_ref), 2 (Purpose Brief), 3 (Value Card), 4 (Metric Catalog), 5 (Claims Matrix), 6 (Environment & BYO Runtime Pin), or 7 (Arms). Runs server-side G1/G2/G3/G6 & BYO validators and returns validated JSON only on success. Performs ZERO database writes and NEVER approves, applies, or launches.',
     {
       studyId: z.string().min(1).max(64),
-      step: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7)]),
+      step: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7)]),
       payloadJson: z.string().min(2).max(65_536),
     },
     async (args) => {
       try {
         assertValidCatalog(deps.catalog);
         const studyId = validateStudyId(args.studyId);
+        if (args.step === 1) {
+          if (deps.studio !== 'new' || !deps.onStudyIntake) throw new Error('Start a new study in Studio first.');
+          await verifyApproverObo(deps.runSql, deps.workspaceId, deps.target);
+          let raw: unknown;
+          try {
+            raw = JSON.parse(args.payloadJson) as unknown;
+          } catch {
+            throw new Error('Step 1 requires valid JSON.');
+          }
+          if (
+            !raw ||
+            typeof raw !== 'object' ||
+            Array.isArray(raw) ||
+            Object.keys(raw).some((k) => !['example_ids', 'subject_kind', 'subject_ref', 'byo_runtime'].includes(k))
+          ) {
+            throw new Error('Invalid Step 1 subject fields.');
+          }
+          const subject = validateStudySubject(raw);
+          if (!subject.example_ids.length && !subject.subject_ref)
+            throw new Error('Describe the workflow or supply an example.');
+          if (subject.byo_runtime && subject.subject_kind !== 'byo_agent_runtime')
+            throw new Error('Use the custom runtime type.');
+          const proposal: StudyIntakeProposal = { studyId, subject, persisted: false };
+          const serialized = canonicalJsonStringify(proposal);
+          if (
+            findProductivityClaimViolations(serialized).length ||
+            scanTextForSensitiveTerms(serialized, await readDenylistForStudyTools(deps)).length
+          ) {
+            throw new Error('Review the proposed outcome and remove sensitive terms before continuing.');
+          }
+          const existing = await deps.runSql(
+            'SELECT study_id FROM IDENTIFIER(:tbl) WHERE study_id = :study_id LIMIT 1',
+            { tbl: `${deps.catalog}.${STUDY_SPECS_TABLE}`, study_id: studyId }
+          );
+          if (existing.length) throw new Error('This study ID already exists. Choose another ID.');
+          deps.onStudyIntake(proposal);
+          return ok(deps.wrap, 'propose_study_step', proposal);
+        }
+        if (deps.studio === 'new' || (deps.studio && deps.studio.studyId !== studyId)) {
+          throw new Error('Propose edits only for the open study.');
+        }
         const { latest } = await readProposalSnapshot(deps, studyId);
+        if (deps.studio && deps.studio.revision !== latest.revision_num) {
+          throw new Error('The open study revision changed. Reload the study before proposing edits.');
+        }
         if (args.step === 3 && latest.status !== 'draft') {
           throw new Error('Value Card is locked and cannot be modified (G1).');
         }
@@ -571,7 +676,17 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             'allowed_cli_executables',
             'byo_runtime_pin',
           ],
-          7: ['job_key', 'attempts', 'n_concurrent', 'current_model', 'arms', 'estimated_cost_usd', 'mde_note'],
+          7: [
+            'job_key',
+            'attempts',
+            'n_concurrent',
+            'current_model',
+            'arms',
+            'estimated_cost_usd',
+            'mde_note',
+            'report_pair',
+            'baseline_only',
+          ],
         };
         if (args.step === 4) {
           if (!Array.isArray(parsed)) throw new Error('Step 4 payload must be a metrics array.');
@@ -636,6 +751,8 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             before: latest.arms_plan,
             payload: validateArmsPlan(parsed),
           };
+          const modeError = studyModeError(latest.value_card, proposal.payload);
+          if (modeError) throw new Error(modeError);
         }
 
         const serialized = canonicalJsonStringify(proposal.payload);
