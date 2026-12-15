@@ -5,7 +5,12 @@
 // from `cap_evals.study_calibration_v1` and verifies digest parity against the active study lock.
 
 import { isStudyStatusLaunchable } from '@/lib/studies';
+import { calibrationIssue } from '../../../shared/study-calibration';
 import type { StudyCalibrationReceipt, StudySpecRevision } from '../../../shared/study-types';
+export {
+  selectLatestCalibrationReceipt,
+  selectLatestMatchingCalibrationReceipt,
+} from '../../../shared/study-calibration';
 
 export const KNOWN_ANSWER_HONESTY_CAVEAT =
   'False-pass rate is an upper bound (diff-only equivalent-mutant exclusions; zero LLM calls, zero human labels).';
@@ -27,44 +32,6 @@ export interface Step9GateResult {
 }
 
 /**
- * Selects the newest calibration receipt by `recorded_at` descending (breaking ties by `calibration_id`).
- */
-export function selectLatestCalibrationReceipt(
-  calibrations: ReadonlyArray<StudyCalibrationReceipt>
-): StudyCalibrationReceipt | null {
-  if (!calibrations || calibrations.length === 0) return null;
-  const sorted = [...calibrations].sort((a, b) => {
-    const ta = Date.parse(a.recorded_at);
-    const tb = Date.parse(b.recorded_at);
-    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
-      return tb - ta;
-    }
-    return b.calibration_id.localeCompare(a.calibration_id);
-  });
-  return sorted[0] ?? null;
-}
-
-/**
- * Filters receipts to the exact study_id and both sealed digests BEFORE picking the newest
- * by recorded_at descending — mirrors server/actions/broker.ts:2033-2040.
- */
-export function selectLatestMatchingCalibrationReceipt(
-  study: Pick<StudySpecRevision, 'study_id' | 'value_card_digest' | 'study_lock_digest'>,
-  calibrations: ReadonlyArray<StudyCalibrationReceipt>
-): StudyCalibrationReceipt | null {
-  const cardDigest = (study.value_card_digest ?? '').trim().toLowerCase();
-  const lockDigest = (study.study_lock_digest ?? '').trim().toLowerCase();
-  if (!cardDigest || !lockDigest) return null;
-  const matching = calibrations.filter(
-    (r) =>
-      r.study_id === study.study_id &&
-      (r.value_card_digest ?? '').trim().toLowerCase() === cardDigest &&
-      (r.study_lock_digest ?? '').trim().toLowerCase() === lockDigest
-  );
-  return selectLatestCalibrationReceipt(matching);
-}
-
-/**
  * Pure deterministic Step 9 launch gate:
  * - Blocks Step 9 when the study is archived or not sealed (`study_lock_digest` / `value_card_digest` missing),
  *   when no Step 8 calibration receipt exists, when the receipt's digests don't match the sealed study
@@ -72,7 +39,7 @@ export function selectLatestMatchingCalibrationReceipt(
  * - Allows Step 9 with a warning when `overall_trust_status === 'warn'`, and cleanly on `'pass'`.
  */
 export function evaluateStep9Gate(
-  study: Pick<StudySpecRevision, 'status' | 'value_card_digest' | 'study_lock_digest'>,
+  study: Pick<StudySpecRevision, 'study_id' | 'status' | 'value_card_digest' | 'study_lock_digest'>,
   latestReceipt: StudyCalibrationReceipt | null
 ): Step9GateResult {
   if (study.status === 'archived') {
@@ -95,7 +62,7 @@ export function evaluateStep9Gate(
       message: 'Seal Step 7 Study Lock before running Step 8 Trust Check or proceeding to Step 9.',
     };
   }
-  if (!latestReceipt) {
+  if (!latestReceipt?.recorded_at?.trim()) {
     return {
       allowed: false,
       withWarning: false,
@@ -105,6 +72,7 @@ export function evaluateStep9Gate(
     };
   }
   if (
+    latestReceipt.study_id !== study.study_id ||
     latestReceipt.study_lock_digest !== study.study_lock_digest ||
     latestReceipt.value_card_digest !== study.value_card_digest
   ) {
@@ -117,7 +85,17 @@ export function evaluateStep9Gate(
         'Latest calibration receipt does not match the current sealed study digests — Step 9 blocked until Step 8 is re-run.',
     };
   }
-  if (latestReceipt.overall_trust_status === 'fail') {
+  const issue = calibrationIssue(latestReceipt);
+  if (issue === 'suite_digest') {
+    return {
+      allowed: false,
+      withWarning: false,
+      reason: 'digest_mismatch',
+      trustBannerStatus: 'stale',
+      message: 'Latest Step 8 calibration receipt is missing a valid 64-hex suite_digest. Re-run Step 8.',
+    };
+  }
+  if (issue === 'trust') {
     return {
       allowed: false,
       withWarning: false,

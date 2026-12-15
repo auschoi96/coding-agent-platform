@@ -17,6 +17,7 @@ on:
       - "bundles/core/**"
       # kit.yaml's checks (kit.tf, outputs.tf, tests/).
       - "infra/terraform/workspace/**"
+      - "tests/terraform/workspace/**"
       - ".agents/skills/**"
       - ".claude/skills/**"
       # Copies of client.json's versions.
@@ -81,6 +82,13 @@ jobs:
         shell: bash
         working-directory: infra/terraform/workspace
         run: |
+          # Only this disposable CI checkout needs module-local test directories.
+          cases="$GITHUB_WORKSPACE/tests/terraform/workspace"
+          mkdir tests
+          cp "$cases"/*.tftest.hcl tests/
+          cp -R "$cases/fixtures" tests/
+          cp -R "$cases/modules/client-files" modules/client-files/tests
+          cp -R "$cases/modules/bundle-vars" modules/bundle-vars/tests
           terraform init -backend=false -input=false -no-color -lockfile=readonly
           terraform test -no-color -filter=tests/kit.tftest.hcl
           # The client files module's known answers, dev's byte-for-byte render among them (no providers, so nothing to download).

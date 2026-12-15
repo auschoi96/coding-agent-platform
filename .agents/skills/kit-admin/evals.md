@@ -135,7 +135,7 @@ On the install's branch (or a new `evals-$KIT_ENV` branch after the install), af
   optional. Its step 6 is replaced by step 6 below. Aim for 3 to 5 tasks per repository: recent, human-written, each with tests that the
   change added or changed.
 - **From user-provided example sessions:** `evals/harbor/skills/task-from-session/SKILL.md`, `evals/harbor/task-template/from-session/`,
-  and the synthetic reference task `evals/kit-tests/tasks/examples/pii-detection/`.
+  and, in a source checkout, the optional synthetic example `evals/kit-tests/tasks/examples/pii-detection/`.
   Accept **only** explicit MLflow export files or transcript files provided by the admin—never auto-pull from `cap_traces`, and never use
   LLM judges. Normalize and credential-redact examples via `evals/harbor/cap_harbor/session_intake.py` (storing in UC volume
   `/Volumes/$KIT_CATALOG/cap_evals/benchmark_sessions` and table `$KIT_CATALOG.cap_evals.benchmark_examples` (see

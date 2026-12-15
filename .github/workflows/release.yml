@@ -10,6 +10,8 @@ on:
     paths:
       - "evals/harbor/build_wheel.py"
       - "ops/**"
+      - "tests/harbor/test_build_wheel.py"
+      - "evals/kit-tests/**"
       - ".github/workflows/release.yml"
   push:
     tags: ["v*"]
@@ -36,7 +38,7 @@ jobs:
         run: |
           git merge-base --is-ancestor HEAD origin/main \
             || { echo "::error::$GITHUB_REF_NAME isn't a commit on main: a release is built from reviewed code only"; exit 1; }
-      # The docs' plain layer carries a marked placeholder until it's filled (ops/tests/test_docs_plain_layer.py): a release can't ship it.
+      # The docs' plain layer carries a marked placeholder until it's filled (tests/ops/test_docs_plain_layer.py): a release can't ship it.
       - name: The plain layer has no unfilled placeholder
         if: github.ref_type == 'tag'
         run: |
@@ -54,13 +56,22 @@ jobs:
           ZIP: ${{ steps.write.outputs.zip }}
           ANCHOR: ${{ steps.write.outputs.manifest_sha256 }}
         run: python3 evals/harbor/build_wheel.py --verify-release "$ZIP" --expect "$ANCHOR" --into "$RUNNER_TEMP/unpacked"
-      - name: Its eval wheels equal this checkout's
+      - name: Check the production payload and checkout wheel parity
         run: |
-          for kt in "" --kit-tests; do
-            python3 evals/harbor/build_wheel.py --repo "$RUNNER_TEMP/unpacked" --out "$RUNNER_TEMP/release-wheel$kt" $kt
-            python3 evals/harbor/build_wheel.py --out "$RUNNER_TEMP/checkout-wheel$kt" $kt
-            cmp "$RUNNER_TEMP"/release-wheel$kt/*.whl "$RUNNER_TEMP"/checkout-wheel$kt/*.whl
+          for dir in tests docs/evidence evals/kit-tests; do
+            test ! -e "$RUNNER_TEMP/unpacked/$dir" || { echo "::error::Unexpected developer files under $dir"; exit 1; }
           done
+          python3 evals/harbor/build_wheel.py --repo "$RUNNER_TEMP/unpacked" --out "$RUNNER_TEMP/release-wheel"
+          python3 evals/harbor/build_wheel.py --out "$RUNNER_TEMP/checkout-wheel"
+          cmp "$RUNNER_TEMP"/release-wheel/*.whl "$RUNNER_TEMP"/checkout-wheel/*.whl
+      - name: Check development benchmark parity separately
+        run: |
+          python3 evals/harbor/build_wheel.py --write-release "$RUNNER_TEMP/dev.zip" --kit-tests
+          anchor=$(cut -c1-64 "$RUNNER_TEMP/dev.manifest.sha256")
+          python3 evals/harbor/build_wheel.py --verify-release "$RUNNER_TEMP/dev.zip" --expect "$anchor" --into "$RUNNER_TEMP/dev"
+          python3 evals/harbor/build_wheel.py --repo "$RUNNER_TEMP/dev" --out "$RUNNER_TEMP/dev-wheel" --kit-tests
+          python3 evals/harbor/build_wheel.py --out "$RUNNER_TEMP/checkout-dev-wheel" --kit-tests
+          cmp "$RUNNER_TEMP"/dev-wheel/*.whl "$RUNNER_TEMP"/checkout-dev-wheel/*.whl
       # cap-deploy's wheel builds from the verified release, as the bootstrap builds it: its files are the release's own, plus its COMMIT
       # (ops/build_ops_wheel.py). Not published. The summary shows its RECORD's SHA-256, which the bootstrap shows for its own build: the
       # wheel's bytes depend on zlib, its RECORD (every member's SHA-256) doesn't.

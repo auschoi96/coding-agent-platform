@@ -2,7 +2,7 @@
 //
 // Loaded from `shared/agent-native-ownership.json` — a byte-for-byte mirror of canonical
 // `ops/cap_kit_ops/data/agent_native_ownership.json` (pinned by
-// `server/coding-agent-config-parity.test.ts`).
+// `tests/admin/server/coding-agent-config-parity.test.ts`).
 
 import ownershipSpecJson from './agent-native-ownership.json';
 

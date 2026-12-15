@@ -2,7 +2,7 @@
 // environment's cap-deploy Job's plan of this change, on the change's release, ended within the hours an approval allows, with one
 // envelope of this change and one card of that envelope. It decides nothing else: the plan run ran the release's own checks of the
 // envelope and printed them as the card (`approvable`, `problems`), and cap-deploy's apply checks everything again as cap-ci. The
-// notebook's plan_envelope reads the same runs the same way; ops/tests/fixtures/plan-run-cases.json holds both to the same answers.
+// notebook's plan_envelope reads the same runs the same way; tests/ops/fixtures/plan-run-cases.json holds both to the same answers.
 
 export type BindingKey =
   | 'job'

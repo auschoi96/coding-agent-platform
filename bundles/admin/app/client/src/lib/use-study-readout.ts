@@ -2,15 +2,42 @@
 // Consumes shared StudyReadoutResponse / StudyReadoutRun directly without duplicating types.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { z } from 'zod';
+import { METRIC_NAME_RE } from '../../../shared/metric-spec-contract';
 import { studyPairSchema } from '../../../shared/study-pair';
 import { getStudyReadout, StudyApiError } from '@/lib/studies';
 import { formatSettledCostUsd } from '@/lib/study-readout';
 import type { StudyReadoutLoadState } from '@/components/studio/StudyReadoutView';
-import type { StudyReadoutResponse, StudyReadoutRun } from '../../../shared/study-types';
+import type { StudyReadoutResponse, StudyReadoutRun, StudySpecRevision } from '../../../shared/study-types';
 
 const VALID_READOUT_STATES = new Set(['unavailable', 'confirmed_empty', 'partial', 'query_failed']);
 
 export const COST_UNAVAILABLE_LABEL = 'Cost unavailable or suppressed';
+
+const mean = z.number().min(0).max(1);
+const change = z.number().min(-1).max(1);
+const comparisonMetric = z
+  .strictObject({
+    name: z.string().regex(METRIC_NAME_RE),
+    baselineMean: mean,
+    candidateMean: mean,
+    delta: change,
+    low: change.nullable(),
+    high: change.nullable(),
+    tasks: z.int().positive(),
+    candidateTrials: z.int().positive(),
+    baselineTrials: z.int().positive(),
+  })
+  .refine(
+    (m) =>
+      m.tasks <= Math.min(m.candidateTrials, m.baselineTrials) &&
+      Math.abs(m.candidateMean - m.baselineMean - m.delta) <= 1e-12 &&
+      ((m.low === null && m.high === null) ||
+        (m.tasks > 1 && m.low !== null && m.high !== null && m.low <= m.delta && m.delta <= m.high))
+  );
+const comparisonMetrics = z
+  .array(comparisonMetric)
+  .refine((rows) => new Set(rows.map((m) => m.name)).size === rows.length);
 
 function isValidReadoutRun(raw: unknown): raw is StudyReadoutRun {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
@@ -100,6 +127,14 @@ function isValidReadoutRun(raw: unknown): raw is StudyReadoutRun {
     )
       return false;
   }
+  if (obj.comparisonMetrics !== undefined) {
+    const result = comparisonMetrics.safeParse(obj.comparisonMetrics);
+    if (!result.success) return false;
+    if (result.data.length) {
+      const evidence = obj.evidence as StudyReadoutRun['evidence'];
+      if (!evidence || evidence.arm === 'current' || obj.originalReference || obj.referenceAfterExclusion) return false;
+    }
+  }
   return true;
 }
 
@@ -175,6 +210,144 @@ export function mapReadoutResponseToLoadState(resp: StudyReadoutResponse): Study
     return { kind: 'partial', runs: resp.runs };
   }
   return { kind: 'query_failed', error: resp.reason };
+}
+
+// The response already passed the server's lock checks and the client parser.
+// Keep the download a separate allowlist even if the API gains more fields.
+const exportUnit = (unit: string | null) =>
+  unit && unit.length <= 16 && /^[\p{L}\p{N}%$€£¥°µ_ -]+(?:\/(?:s|ms|min|hr|day|task|trial|request|run))?$/u.test(unit)
+    ? unit
+    : null;
+const exportVerdicts = new Set([
+  'measured',
+  'no_baseline',
+  'safe',
+  'better',
+  'worse',
+  'no_breakage',
+  'inconclusive',
+  'broken',
+  'incomplete',
+  'not_tested',
+  'sandbox_void',
+]);
+
+function pairMetricV1(m: NonNullable<StudyReadoutRun['pair']>['metrics'][number]) {
+  const usable = m.n_tasks > 0 && m.delta !== null;
+  return {
+    name: m.metric_name,
+    unit: exportUnit(m.unit),
+    direction: m.direction,
+    baselineMean: usable ? m.baseline_mean : null,
+    candidateMean: usable ? m.arm_mean : null,
+    delta: usable ? m.delta : null,
+    low: usable && m.ci_status === 'ok' ? m.ci_low : null,
+    high: usable && m.ci_status === 'ok' ? m.ci_high : null,
+    ciStatus: m.ci_status,
+    tasks: m.n_tasks,
+    baselineTrials: m.baseline_trials,
+    candidateTrials: m.cand_trials,
+  };
+}
+
+export function studyResultsV1(study: StudySpecRevision, state: StudyReadoutLoadState) {
+  if (
+    state.kind !== 'partial' ||
+    !state.runs.length ||
+    !Number.isSafeInteger(study.revision_num) ||
+    study.revision_num < 1 ||
+    !study.study_lock_digest ||
+    !study.value_card_digest ||
+    !['study_locked', 'calibrated', 'running', 'completed'].includes(study.status) ||
+    state.runs.some(
+      (r) => !/^[\w.:-]{1,128}$/.test(r.runId) || (r.evidence && r.evidence.revision !== study.revision_num)
+    )
+  )
+    return null;
+
+  const metrics = (study.metrics ?? [])
+    .filter((m) => METRIC_NAME_RE.test(m.name))
+    .map(({ name, unit, direction }) => ({ name, unit: exportUnit(unit), direction }));
+  const plan = study.arms_plan?.report_pair;
+  const baselineOnly = study.arms_plan?.baseline_only;
+  const runIds = new Set(state.runs.map((r) => r.runId));
+  return {
+    version: 1,
+    revision: study.revision_num,
+    metrics,
+    runs: state.runs.map((run) => {
+      const ev = ['broken', 'incomplete', 'not_tested', 'sandbox_void'].includes(run.verdict.toLowerCase())
+        ? undefined
+        : run.evidence;
+      const current = ev?.arm === 'current';
+      const reference =
+        baselineOnly && current && ev.passRate != null && (run.originalReference || run.referenceAfterExclusion);
+      const p = run.pair;
+      const lockedPair =
+        p &&
+        plan &&
+        p.reference === plan.reference &&
+        p.candidate === plan.candidate &&
+        p.candidateRun === run.runId &&
+        state.runs.some((r) => r.comparison === run.comparison && r.runId === p.referenceRun);
+      return {
+        runId: run.runId,
+        currentRunId: runIds.has(run.comparison) ? run.comparison : null,
+        verdict: exportVerdicts.has(run.verdict) ? run.verdict : null,
+        costUsd: run.costUsd,
+        evidence: ev
+          ? {
+              observedTasks: ev.tasks.length,
+              passRate: ev.passRate,
+              baselineRate: current || baselineOnly ? null : ev.baselineRate,
+              delta: current || baselineOnly ? null : ev.delta,
+              low: current || baselineOnly ? null : ev.low,
+              high: current || baselineOnly ? null : ev.high,
+            }
+          : null,
+        originalReference: Boolean(reference && run.originalReference),
+        referenceAfterExclusion: Boolean(reference && run.referenceAfterExclusion),
+        referenceMetrics: reference
+          ? metrics.map(({ name }) => {
+              const m = run.referenceMetrics?.find((score) => score.name === name);
+              return { name, mean: m?.mean ?? null, observed: m?.observed ?? null, eligible: m?.eligible ?? null };
+            })
+          : null,
+        comparisonMetrics:
+          ev && !current && !baselineOnly && !plan
+            ? metrics.map(({ name }) => {
+                const m = run.comparisonMetrics?.find((score) => score.name === name);
+                return {
+                  name,
+                  baselineMean: m?.baselineMean ?? null,
+                  candidateMean: m?.candidateMean ?? null,
+                  delta: m?.delta ?? null,
+                  low: m?.low ?? null,
+                  high: m?.high ?? null,
+                  tasks: m?.tasks ?? null,
+                  baselineTrials: m?.baselineTrials ?? null,
+                  candidateTrials: m?.candidateTrials ?? null,
+                };
+              })
+            : null,
+        pair: lockedPair
+          ? {
+              referenceRun: p.referenceRun,
+              candidateRun: p.candidateRun,
+              verdict: p.verdict,
+              tasks: p.tasks,
+              margin: p.margin,
+              delta: p.delta,
+              low: p.low,
+              high: p.high,
+              metrics: p.metricsUnavailable
+                ? null
+                : p.metrics.filter((m) => METRIC_NAME_RE.test(m.metric_name)).map(pairMetricV1),
+            }
+          : null,
+      };
+    }),
+  };
 }
 
 /**

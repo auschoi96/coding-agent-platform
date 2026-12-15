@@ -100,6 +100,8 @@ and the coding-agent config, so developers never get it.
   by pull request (`evals-adjust.md`).
 
 ## Task sources
+The examples under `evals/kit-tests/` are available in a source checkout or a development archive built with `--kit-tests`. Standard releases include the task templates.
+
 "Tested" means the kit has run the source on Databricks with the oracle and nop, or with real agents.
 
 | Source | Fits | Needs task images? | Tested in the kit |

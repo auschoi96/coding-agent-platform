@@ -1,7 +1,7 @@
 """Plain YAML, PR-10c's binding check: YAML that PyYAML (Harbor, the gate) and Terraform's yamldecode (cap-deploy, which checks a change
 set's files before the approver signs off) read alike. cap-deploy refuses the rest with a text scan (ops/cap_kit_ops/changes.py
 check_plain_yaml); this is the same rule on PyYAML's own events and nodes, run where PyYAML reads the file: harbor_job.py's --suite,
-and gate.py's profile, accepted.yaml and prices.yaml. evals/harbor/tests/fixtures/plain-yaml-cases.json keeps the two in step.
+and gate.py's profile, accepted.yaml and prices.yaml. tests/harbor/fixtures/plain-yaml-cases.json keeps the two in step.
 
 Refused:
 - a control character, a byte-order mark or a line break other than \\n;
@@ -17,7 +17,7 @@ import re
 import unicodedata
 
 # Two-tier invisible-Unicode rule (Co-owner + M17, 2026-12-01; kept in step with ops/cap_kit_ops/changes.py and
-# bundles/admin/app/server/input-edits.ts via evals/harbor/tests/fixtures/plain-yaml-cases.json):
+# bundles/admin/app/server/input-edits.ts via tests/harbor/fixtures/plain-yaml-cases.json):
 # 1. YAML config values (kit.yaml, envs/) refuse ALL Unicode Format (Cf, including ZWJ/ZWNJ/bidi), Default_Ignorable_Code_Point
 #    (including Tags U+E0000..U+E0FFF), and Private-Use (Co, all planes) characters, both raw and backslash-escaped in double-quoted
 #    scalars, naming 1-based line and U+XXXX.

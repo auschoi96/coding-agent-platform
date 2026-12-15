@@ -1,5 +1,5 @@
 // Pure TypeScript port of evals/harbor/cap_harbor/cost_preview.py's single-arm preview math (S6b).
-// Pinned to evals/harbor/tests/fixtures/cost-preview-cases.json via cost-preview.test.ts.
+// Pinned to tests/harbor/fixtures/cost-preview-cases.json via cost-preview.test.ts.
 // Rules: "unknown" outranks any number, always with a reason. Never $0, never a hard-coded default cost.
 
 import type { CostPreviewResult, CostRateLimitPreview, CostTimingPreview } from './benchmark-types';

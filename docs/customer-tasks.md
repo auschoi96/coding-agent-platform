@@ -16,8 +16,8 @@ one source, your merged pull requests. Each merged pull request that fixed a bug
   (the null agent), on Databricks, before the task counts.
 
 The kit's own dev tests this with 21 tasks from a public stand-in, `more-itertools/more-itertools` (MIT), in
-`evals/kit-tests/tasks/more-itertools/` and the suite `evals/kit-tests/suites/customer.yaml`. They're examples to read, not part of an
-install: only the dev target's wheel carries `evals/kit-tests`. Your own tasks go in `evals/harbor/tasks/<repo>/` and your suite in
+`evals/kit-tests/tasks/more-itertools/` and the suite `evals/kit-tests/suites/customer.yaml`. These examples are available in the
+source checkout and the optional development archive. Standard releases omit `evals/kit-tests`. Your own tasks go in `evals/harbor/tasks/<repo>/` and your suite in
 `evals/harbor/suites/`, which every environment's wheel carries.
 
 ## What you need

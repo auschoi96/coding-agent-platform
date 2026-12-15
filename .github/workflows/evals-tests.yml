@@ -3,15 +3,29 @@
 name: evals-tests
 
 on:
-  # All of evals/, because the ruff step lints all of it (and the tests read the stand-in task pr-1342 under evals/kit-tests).
+  # Harbor tests also read shared admin and Terraform fixtures and the dev corpus in evals/kit-tests.
   pull_request:
     paths:
       - "evals/**"
+      - "tests/harbor/**"
+      - "bundles/evals/resources/jobs.yml"
+      - "ops/cap_kit_ops/tools.json"
+      - "config/dev/kit.yaml"
+      - ".github/workflows/ops-tests.yml"
+      - "tests/admin/shared/__fixtures__/scrub-terms.json"
+      - "tests/terraform/workspace/fixtures/good-pilot-exclusive.yaml"
       - ".github/workflows/evals-tests.yml"
   push:
     branches: [main]
     paths:
       - "evals/**"
+      - "tests/harbor/**"
+      - "bundles/evals/resources/jobs.yml"
+      - "ops/cap_kit_ops/tools.json"
+      - "config/dev/kit.yaml"
+      - ".github/workflows/ops-tests.yml"
+      - "tests/admin/shared/__fixtures__/scrub-terms.json"
+      - "tests/terraform/workspace/fixtures/good-pilot-exclusive.yaml"
       - ".github/workflows/evals-tests.yml"
   workflow_dispatch:
 
@@ -35,10 +49,10 @@ jobs:
           # because harbor_job.py imports it.
           .venv/bin/pip install -q "harbor @ git+https://github.com/harbor-framework/harbor@3cb627394b95d3ae605f31e0d694edf508cf4b7b" \
             litellm==1.106.6 databricks-sdk==0.168.0 detect-secrets==1.5.0 pytest==8.4.2 ruff==0.15.0
-      - name: Ruff (the AGENTS.md command)
-        run: .venv/bin/ruff check evals/ --extend-exclude 'evals/kit-tests/tasks/*/*/tests/hidden'
+      - name: Ruff for the evaluation code and developer tests
+        run: .venv/bin/ruff check evals/ tests/harbor/ --extend-exclude 'evals/kit-tests/tasks/*/*/tests/hidden'
       - name: Known-answer tests
         env:
           HARBOR_TELEMETRY: "0"
           LITELLM_LOCAL_MODEL_COST_MAP: "True"
-        run: .venv/bin/python -m pytest -q -p no:cacheprovider evals/harbor/tests
+        run: .venv/bin/python -m pytest -q -p no:cacheprovider tests/harbor

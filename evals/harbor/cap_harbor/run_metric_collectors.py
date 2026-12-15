@@ -6,7 +6,7 @@ so it runs safely under `python3 -I` inside Databricks Sandboxes without site-pa
 Security & governance invariants:
 1. G3 executable allowlist & inline-code ban (exact Python mirror of
    `bundles/admin/app/shared/study-types.ts` `validateG3CollectorArgv`, pinned bidirectionally
-   by `evals/harbor/tests/test_metric_collectors.py`):
+   by `tests/harbor/test_metric_collectors.py`):
    - Closed executable allowlist (`BUILTIN_ALLOWED_EXECUTABLES` + optional Step-6
      `subject_allowed_executables`, never bypassing `is_banned_g3_executable`).
    - Bare basenames only in `argv[0]` (no `/`, `\\`, `..`).

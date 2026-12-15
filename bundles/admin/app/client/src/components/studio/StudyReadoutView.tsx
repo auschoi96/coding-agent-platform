@@ -23,12 +23,18 @@ import {
   TableHeader,
   TableRow,
 } from '@databricks/appkit-ui/react';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Download, RefreshCw } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
 import { StudyPairReport } from './StudyPairReport';
 import { escapeInvisibleChars } from '@/lib/format';
+import { formatMetricDelta, formatMetricInterval, formatMetricValue } from '@/lib/metric-cis';
 import { shortDigest, verdictToTone } from '@/lib/study-readout';
-import { COST_UNAVAILABLE_LABEL, formatReadoutRunCost, summarizePartialReadoutCosts } from '@/lib/use-study-readout';
+import {
+  COST_UNAVAILABLE_LABEL,
+  formatReadoutRunCost,
+  studyResultsV1,
+  summarizePartialReadoutCosts,
+} from '@/lib/use-study-readout';
 import type { StudyReadoutRun, StudySpecRevision } from '../../../../shared/study-types';
 
 export type StudyReadoutLoadState =
@@ -43,6 +49,74 @@ export interface StudyReadoutViewProps {
   loadState: StudyReadoutLoadState;
   busy?: boolean;
   onRefresh?: () => void;
+}
+
+function CustomerMetrics({ study, run }: { study: StudySpecRevision; run: StudyReadoutRun }) {
+  if (!study.metrics?.length || study.arms_plan?.baseline_only || study.arms_plan?.report_pair) return null;
+  const scores = new Map(run.comparisonMetrics?.map((score) => [score.name, score]));
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-left text-sm tabular-nums" data-testid="study-comparison-metrics">
+        <caption className="pb-2 text-left font-medium">Your metrics compared with current</caption>
+        <thead className="text-xs text-muted-foreground">
+          <tr>
+            {['Metric', 'Current', 'Candidate', 'Change', '95% interval for change', 'Shared tasks'].map((label) => (
+              <th key={label} scope="col" className="px-2 py-1 font-medium">
+                {label}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {study.metrics.map((metric) => {
+            const score = scores.get(metric.name);
+            const [min, max] = metric.range;
+            const unit = metric.unit;
+            return (
+              <tr key={metric.name} className="border-t border-border">
+                <th scope="row" className="px-2 py-2 font-medium">
+                  {escapeInvisibleChars(metric.name)}
+                  <div className="text-xs font-normal text-muted-foreground">
+                    {metric.kind === 'gating' ? 'Required' : 'Report only'} ·{' '}
+                    {metric.direction === 'lower_is_better' ? 'Lower is better' : 'Higher is better'}
+                  </div>
+                </th>
+                {score ? (
+                  <>
+                    <td className="px-2 py-2">
+                      {formatMetricValue(score.baselineMean, min, max, unit)}
+                      <div className="text-xs text-muted-foreground">
+                        {score.baselineTrials} {score.baselineTrials === 1 ? 'trial' : 'trials'}
+                      </div>
+                    </td>
+                    <td className="px-2 py-2">
+                      {formatMetricValue(score.candidateMean, min, max, unit)}
+                      <div className="text-xs text-muted-foreground">
+                        {score.candidateTrials} {score.candidateTrials === 1 ? 'trial' : 'trials'}
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap px-2 py-2">{formatMetricDelta(score.delta, min, max, unit)}</td>
+                    <td className="whitespace-nowrap px-2 py-2">
+                      {formatMetricInterval(score.low, score.high, min, max, unit) ?? 'Unavailable'}
+                    </td>
+                    <td className="px-2 py-2">{score.tasks}</td>
+                  </>
+                ) : (
+                  <td colSpan={5} className="px-2 py-2 text-muted-foreground">
+                    Comparison unavailable{unit && ` (${escapeInvisibleChars(unit)})`}
+                  </td>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <p className="mt-1 text-xs text-muted-foreground">
+        Each shared task counts equally. Trial counts include all observations for each metric. Change is candidate
+        minus current.
+      </p>
+    </div>
+  );
 }
 
 function ClaimCoverage({ study, run }: { study: StudySpecRevision; run: StudyReadoutRun }) {
@@ -88,6 +162,7 @@ function ClaimCoverage({ study, run }: { study: StudySpecRevision; run: StudyRea
           )}
         </p>
       )}
+      {ev.arm !== 'current' && <CustomerMetrics study={study} run={run} />}
       {claims.map((claim) => {
         const tasks = matrix.filter((row) => row.claims_covered.includes(claim.claim_id));
         const checks = tasks.map((task) => {
@@ -267,6 +342,19 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
   }
 
   const costSummary = summarizePartialReadoutCosts(loadState.runs);
+  const results = studyResultsV1(study, loadState);
+  const downloadResults = () => {
+    if (!results) return;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(results, null, 2)], { type: 'application/json' }));
+    try {
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `study-results-r${results.revision}-v1.json`;
+      link.click();
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    }
+  };
   const baselineOnly = study.arms_plan?.baseline_only === true;
   const original = baselineOnly
     ? loadState.runs.find(
@@ -297,12 +385,27 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
                 Results for this study’s verified benchmark and scoring plan, with estimated list costs where available.
               </CardDescription>
             </div>
-            {onRefresh && (
-              <Button type="button" variant="outline" size="sm" onClick={onRefresh} disabled={busy}>
-                <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-                Refresh
-              </Button>
-            )}
+            <div className="flex flex-wrap gap-2">
+              {results && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="download-study-results"
+                  onClick={downloadResults}
+                  disabled={busy}
+                >
+                  <Download className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                  Download results
+                </Button>
+              )}
+              {onRefresh && (
+                <Button type="button" variant="outline" size="sm" onClick={onRefresh} disabled={busy}>
+                  <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+                  Refresh
+                </Button>
+              )}
+            </div>
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -425,7 +528,15 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
                           {run.originalReference ? 'Original reference' : 'Review results'}
                         </a>
                       ) : (
-                        <StatusBadge tone={verdictToTone(run.verdict)}>{escapeInvisibleChars(run.verdict)}</StatusBadge>
+                        <>
+                          <StatusBadge tone={verdictToTone(run.verdict)}>
+                            {escapeInvisibleChars(run.verdict)}
+                          </StatusBadge>
+                          {!baselineOnly &&
+                            !study.arms_plan?.report_pair &&
+                            Boolean(study.metrics?.length) &&
+                            !run.evidence && <div className="text-muted-foreground">Metric evidence unavailable</div>}
+                        </>
                       )}
                     </TableCell>
                     <TableCell

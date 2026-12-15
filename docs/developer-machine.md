@@ -169,10 +169,10 @@ Your MDM runs `ug`'s provisioning script as root once a day (`docs/quickstart.md
 Developers launch with `UG_SKIP_OS_SETTINGS=1 ug claude` and sign in as themselves.
 
 ## What's been tested
-- **The kit's `ug`,** on macOS's `/bin/bash` 3.2, with stand-ins for the workspace, the updater and `ug` (`ops/tests/test_ug_launcher.py`):
+- **The kit's `ug`,** on macOS's `/bin/bash` 3.2, with stand-ins for the workspace, the updater and `ug` (`tests/ops/test_ug_launcher.py`):
   arguments passed through byte for byte, the two reads at once, a new config applied once, a failed check, new tool versions updated
   before the launch (and a failed update), two launches at once, a launch waiting for a running update, `ug upgrade` refused.
-- **Your own settings** (`ops/tests/test_user_settings.py`): added and removed key by key, a key you set kept, Codex's file kept valid
+- **Your own settings** (`tests/ops/test_user_settings.py`): added and removed key by key, a key you set kept, Codex's file kept valid
   TOML. In a container at the pinned versions, with no machine-wide files and stand-ins for the model APIs: with the kit's keys in
   `~/.claude/settings.json` alone, Claude Code made no connection beyond the API (3 without them), `claude doctor` reported auto-updates
   disabled, and the bundled skills weren't listed; with the kit's Codex list in `ug`'s place, Codex sent reasoning effort `low` for the

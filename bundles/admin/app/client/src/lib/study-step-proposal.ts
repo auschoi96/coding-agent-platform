@@ -362,101 +362,62 @@ export interface StudyInterviewQuestion {
   question: string;
 }
 
-/**
- * Returns the single next unresolved interview question for the authorized draft,
- * advancing one question at a time across the B2 spec checklist.
- */
+// Follow the saved cursor so an explicit jump in the editor is respected.
+// Creation persists Step 1, even after the subject has been reviewed. Reuse
+// deliberately clears that review and must stay on Step 1.
 export function getNextUnansweredInterviewQuestion(study: StudySpecRevision | null): StudyInterviewQuestion {
-  if (!study) {
-    return {
-      topic: 'subject',
-      step: 1,
-      question:
-        'What decision would this study change, and which harness, agent, or workflow subject do you want to create a draft for?',
-    };
+  if (!study) return { topic: 'subject', step: 1, question: 'What work should your agent do well?' };
+  const step = Math.min(10, Math.max(1, study.current_step));
+  if (step === 1 && !study.subject.redaction_checked) {
+    return { topic: 'data_sensitivity', step, question: 'Are these examples safe to use in this study?' };
   }
-  if (!study.subject.redaction_checked) {
-    return {
-      topic: 'data_sensitivity',
-      step: 1,
-      question:
-        'Confirm data sensitivity: have sensitive terms, credentials, and private hostnames been checked before staging tasks?',
-    };
+  if (step <= 2 && !study.purpose_brief?.summary.trim()) {
+    return { topic: 'decision', step: 2, question: 'What would a good result look like on one real task?' };
   }
-  if (!study.purpose_brief || !study.purpose_brief.summary.trim() || study.purpose_brief.pillars.length === 0) {
-    return {
-      topic: 'decision',
-      step: 2,
-      question:
-        'What decision would this evidence change, which evaluation pillars matter, and what is explicitly out of scope?',
-    };
+  if (step <= 2 && !study.purpose_brief?.pillars.length) {
+    return { topic: 'decision', step: 2, question: 'What matters most when you check the result?' };
   }
-  if (!study.purpose_brief.out_of_scope || study.purpose_brief.out_of_scope.length === 0) {
-    return {
-      topic: 'confounders',
-      step: 2,
-      question:
-        'Which confounders or out-of-scope factors (model, tools, runtime, or human intervention differences) should be documented?',
-    };
-  }
-  if (!study.value_card || study.value_card.claims.length === 0) {
+  if (step <= 3 && !study.value_card_digest) {
     return {
       topic: 'counterexamples',
       step: 3,
-      question:
-        'What falsifiable claim, external ground truth, and plausible-but-wrong counterexample (falsifier rule) should we pre-register?',
+      question: study.value_card?.claims.length
+        ? 'Are these success criteria ready to review and lock?'
+        : 'What would make a result look right but still be wrong?',
     };
   }
-  if (!study.metrics || study.metrics.length === 0) {
-    return {
-      topic: 'metrics',
-      step: 4,
-      question:
-        'Which deterministic gating reward or report-only metrics can be verified without inventing productivity claims?',
-    };
+  if (step <= 4 && !study.metrics?.length) {
+    return { topic: 'metrics', step: 4, question: 'Which check should decide whether the work passes?' };
   }
-  if (!study.claims_matrix || study.claims_matrix.rows.length === 0) {
-    return {
-      topic: 'tasks_and_holdouts',
-      step: 5,
-      question:
-        'Which representative tasks, exclusions, and holdouts cover each locked claim with a deterministic verifier?',
-    };
+  if (step <= 5 && !study.claims_matrix?.rows.length) {
+    return { topic: 'tasks_and_holdouts', step: 5, question: 'Which real task should we use to test that check?' };
   }
-  if (!study.environment) {
-    return {
-      topic: 'confounders',
-      step: 6,
-      question:
-        'Which container environment, CLI allowlist, and runtime pins keep arm differences explicit and auditable?',
-    };
+  if (step <= 6 && !study.environment) {
+    return { topic: 'confounders', step: 6, question: 'What does the agent need to run this task?' };
   }
-  if (isBaselineCard(study.value_card)) {
-    return {
-      topic: study.arms_plan?.baseline_only ? 'complete' : 'attempts_and_spend',
-      step: 7,
-      question: 'Which published harness should we measure, and how many attempts fit your budget?',
-    };
-  }
-  const candidateArms = (study.arms_plan?.arms ?? []).filter((a) => a.name.trim() !== 'current');
-  if (!study.arms_plan || candidateArms.length === 0) {
-    return {
-      topic: 'baseline_and_comparator',
-      step: 7,
-      question: 'Which current baseline and candidate comparator arm(s) should be compared in the locked arms plan?',
-    };
-  }
-  if (!study.arms_plan.attempts || study.arms_plan.attempts < 1 || !study.arms_plan.mde_note?.trim()) {
-    return {
-      topic: 'attempts_and_spend',
-      step: 7,
-      question: 'How many attempts per task, sensitivity (MDE), and spend limit apply — including any unpriced models?',
-    };
+  if (step <= 7) {
+    const baseline = isBaselineCard(study.value_card);
+    const plan = study.arms_plan;
+    if (!baseline && !plan?.arms.some((arm) => arm.name.trim() !== 'current')) {
+      return {
+        topic: 'baseline_and_comparator',
+        step: 7,
+        question: 'Which setup should we compare with your current agent?',
+      };
+    }
+    if (!plan?.attempts || (baseline && !plan.baseline_only)) {
+      return { topic: 'attempts_and_spend', step: 7, question: 'How many attempts per task fit your budget?' };
+    }
+    return { topic: 'complete', step: 7, question: 'Is the plan ready for your final review before locking?' };
   }
   return {
     topic: 'complete',
-    step: study.current_step,
+    step,
     question:
-      'All core study-design questions are populated in the saved draft. Review the locked digests or request a targeted step revision.',
+      step === 8
+        ? 'Are you ready to check that the tests catch mistakes?'
+        : step === 9
+          ? 'Would you like to review the run and its estimated cost?'
+          : 'Which result would you like to look at first?',
   };
 }

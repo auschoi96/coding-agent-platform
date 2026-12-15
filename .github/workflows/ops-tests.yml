@@ -7,7 +7,12 @@ on:
   pull_request:
     paths:
       - "ops/**"
+      - "tests/ops/**"
+      - "tests/harbor/fixtures/*-cases.json"
+      - "tests/terraform/workspace/modules/client-files/fixtures/*"
       - "evals/harbor/build_wheel.py"
+      - "evals/harbor/cap_harbor/data/agent_native_ownership.json"
+      - "infra/terraform/workspace/modules/client-files/**"
       - "infra/terraform/workspace/modules/bundle-vars/**"
       - "bundles/*/databricks.yml"
       - "bundles/*/resources/*.yml"
@@ -15,7 +20,6 @@ on:
       - "evals/harbor/gate.py"
       - "evals/**/suites/**"
       - "evals/**/tasks/**"
-      - "evals/harbor/tests/fixtures/plain-yaml-cases.json"
       - "skills/**"
       - "docs/prerequisites.md"
       - "docs/quickstart.md"
@@ -27,7 +31,12 @@ on:
     branches: [main]
     paths:
       - "ops/**"
+      - "tests/ops/**"
+      - "tests/harbor/fixtures/*-cases.json"
+      - "tests/terraform/workspace/modules/client-files/fixtures/*"
       - "evals/harbor/build_wheel.py"
+      - "evals/harbor/cap_harbor/data/agent_native_ownership.json"
+      - "infra/terraform/workspace/modules/client-files/**"
       - "infra/terraform/workspace/modules/bundle-vars/**"
       - "bundles/*/databricks.yml"
       - "bundles/*/resources/*.yml"
@@ -35,7 +44,6 @@ on:
       - "evals/harbor/gate.py"
       - "evals/**/suites/**"
       - "evals/**/tasks/**"
-      - "evals/harbor/tests/fixtures/plain-yaml-cases.json"
       - "skills/**"
       - "docs/prerequisites.md"
       - "docs/quickstart.md"
@@ -68,7 +76,7 @@ jobs:
           # The SDK is the one ops/bootstrap.py installs (its %pip cell).
           .venv/bin/pip install -q pytest==8.4.2 ruff==0.15.0 databricks-sdk==0.168.0 pyyaml==6.0.3
       - name: Ruff
-        run: .venv/bin/ruff check ops/
+        run: .venv/bin/ruff check ops/ tests/ops/
       # The bootstrap's golden runs the quickstart's own blocks with these, the way an admin runs them.
       - name: The quickstart's tools
         run: |
@@ -80,7 +88,7 @@ jobs:
       # A passed test's tmp_path is deleted when the test ends (policy failed; `none` keeps every one until the session ends). Kept,
       # test_bootstrap.py's release trees alone leave 15 GB, more than a hosted runner has free: both jobs ended "No space left on device".
       - name: Tests
-        run: .venv/bin/python -m pytest -q -p no:cacheprovider -o tmp_path_retention_policy=failed ops/tests
+        run: .venv/bin/python -m pytest -q -p no:cacheprovider -o tmp_path_retention_policy=failed tests/ops
       - name: Disk after the tests
         if: always()
         run: df -h
@@ -107,7 +115,7 @@ jobs:
       - name: Disk before the tests
         run: df -h
       - name: The bootstrap's tests
-        run: .venv/bin/python -m pytest -q -p no:cacheprovider -o tmp_path_retention_policy=failed ops/tests/test_bootstrap.py
+        run: .venv/bin/python -m pytest -q -p no:cacheprovider -o tmp_path_retention_policy=failed tests/ops/test_bootstrap.py
       - name: Disk after the tests
         if: always()
         run: df -h

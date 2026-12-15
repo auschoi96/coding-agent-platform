@@ -1,0 +1,101 @@
+# Choose where to start
+
+**In plain words**
+
+Analysts can check gateway traffic with one query on an existing SQL warehouse. No kit installation is needed.
+Teams with the kit already installed can evaluate an agent or review its configuration independently.
+You can stop after reading the results. Query time depends on the warehouse and the dates you choose.
+
+| What do you need today? | Start here | What you need |
+| --- | --- | --- |
+| How often are requests throttled? | [On-demand usage](#on-demand-usage) | Access to the gateway usage table |
+| How good is my agent at our work? | [Evaluations](#evaluations) | An installed evaluation Job, plus the app for Study Studio |
+| Which models and settings are available? | [Management](#management) | Access to the installed Command Center |
+
+## On-demand usage
+
+1. In the Databricks SQL editor, choose a warehouse you can use. Open [gateway-usage.sql](examples/gateway-usage.sql)
+   and paste the statement into the editor. You need existing read access to `system.ai_gateway.usage`.
+   Running the query uses warehouse compute. It creates no objects, schedules or Jobs.
+2. Set **workspace_id** to the numeric ID of one authorized workspace as a **String**. System tables can cover multiple
+   workspaces. Check the ID against the workspace URL or settings before running. The filter limits the report and
+   grants no access.
+3. Set **start_date** and **end_date** as **Date** parameters. For one day, choose yesterday and today respectively.
+   The start is inclusive and the end exclusive. Usage days follow the SQL session time zone.
+4. Run once. Expect one row per day and service type with traffic. Check a day with known activity. Each outcome
+   count should be at most `requests`. The selected outcomes omit some status codes. Latency percentiles in
+   milliseconds cover successful requests only. A missing latency or token count means the value is unknown.
+
+This covers **all gateway traffic** in scope. `requests_with_agent_tag` counts requests with a non-null coding-agent
+field. Untagged requests can include agent traffic. Neither count tells you how many people used an agent or
+whether they finished their work. Results omit identities, prompts, session IDs, service names and raw tags.
+If the result is empty, check the workspace, dates and gateway routing. Recent records can lag by about 25 minutes.
+If access is denied, stop and check the available reporting options with your data owner.
+
+**Optional list cost.** If you can already read both `system.billing.usage` and `system.billing.list_prices`, run
+[gateway-list-cost.sql](examples/gateway-list-cost.sql) separately with the same parameters. It reports Databricks
+units and list cost by billing date, product and currency for gateway and gateway-attributed usage. Keep currencies
+separate. Check every row, including those with a missing currency. Any `unpriced_rows` means the total is incomplete.
+Leave unknown prices unknown. Billing can arrive separately and list cost can differ from your invoice. These rows
+do not attribute spend to individual agents.
+
+The examples use the kit's [request fields](../infra/terraform/workspace/t0/gateway_requests.sql.tftpl),
+[daily measures](../infra/terraform/workspace/t0/gateway_daily.sql.tftpl) and
+[billing join](../infra/terraform/workspace/t0/gateway_cost_daily.sql.tftpl) directly. You can stop here without
+deploying the views, enabling tracing or changing any clients.
+
+## Evaluations
+
+**Use an existing suite without Studio.** In **Jobs & Pipelines**, find `cap-harbor-regression` for the intended
+environment. This is the kit's [Claude Code Job](../bundles/evals/resources/jobs.yml). It relies on the installed
+gateway, identities, Sandboxes, evaluation package and result storage. A SQL query alone provides none of these.
+
+- Open a completed run and check its suite, model, attempts and task statuses. For a single configuration, find
+  `harbor.run = job-<run ID>` in the kit's `cap-evals` MLflow experiment if you have access. Read `gate/report.json`
+  for the failures, counted trials and comparison baseline. If the report is missing, check the `mlflow_run` and
+  `gate` tasks. A successful Job alone says nothing about task quality.
+- To measure again, first review the deployed parameters and cost with the authorized runner. The
+  [starter suite](../evals/harbor/suites/calibrated.yaml) has 10 public tasks. Five attempts would plan 50 trials
+  before retries. Your installation can select a different suite. Only choose **Run now** if you intend to spend
+  compute and model tokens and write results. This requires run permission. Leave schedules and triggers alone.
+- For your own benchmark, choose representative tasks and define success and unacceptable failures.
+  [Build tasks from merged changes](customer-tasks.md) or use **Evals → Study Studio** in the app. Studio adds
+  design review, explicit saves, locks, proof checks and a separate launch confirmation. Running the Job directly
+  does not create a reviewed study. Keep the first valid measurement as a reference. A gain requires a
+  [comparable result](how-evals-work.md), and accepting a baseline is a separate decision.
+
+### Start from a document
+
+In **Evals → Study Studio → Chat with agent**, select **Attach document**. For a Google Doc, download a
+Markdown or PDF copy first. Studio accepts UTF-8 Markdown, TXT, JSON and CSV, plus PDFs with selectable
+text. The limits are 8 MiB per file, 30 PDF pages and 48 KiB of extracted text. Use a short excerpt for a
+long manual. A scanned PDF needs text recognition first.
+
+Review the extracted text and filename. Remove sensitive information and confirm that you can share the
+content. Choose **Draft benchmark** or add a goal and select **Send**. The browser keeps the original file.
+The filename and reviewed text accompany each design message while attached and may appear in workspace
+traces. Removing the document or reloading stops future attachments. Quotes in saved assistant replies
+remain in chat history and are reused when you resume the conversation. Check any proposed task, metric, citation and failure example before saving.
+
+For example, a migration guide might require that each region's totals stay the same. A useful test checks
+each region against an independent reference and includes a case where two regional errors cancel out.
+A correct grand total alone would miss the problem.
+
+### Use the results elsewhere
+
+In Step 10, **Download results** saves a versioned JSON summary when verified runs are available. It
+includes aggregate scores, evidence coverage, existing verdicts and any supported comparisons. Missing
+values stay unavailable. For an ordinary comparison, the side-by-side metric display requires a
+verified, fully covered metric on a zero-to-one scale across matching tasks. A missing value is never a
+zero. Keep the run IDs when sharing an interpretation so others can inspect the underlying measurement.
+
+## Management
+
+Open **Catalog** in the Command Center to inspect the models, access and agent settings for your environment.
+You can do this without starting a benchmark. To verify a previous rollout, open **Changes → Change sets** and
+match the change to its plan and deployment record. Stop here for a read-only review.
+
+For a new change, follow the [admin playbook](admin-playbook.md). Review the scope and any configured
+after-change evaluations before proceeding. Planning starts a Job. Approval by a human approver and applying
+the approved plan are separate actions. If you don't have an installation and want these controls or the
+evaluation Jobs, review the [installation prerequisites](start-here.md#before-you-start) first.

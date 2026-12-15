@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { canonicalMetricSpecSha256 } from '../shared/metric-lock';
 import {
   STUDY_CALIBRATION_TABLE,
   type StudyMetricTemplateSpec,
@@ -24,9 +26,9 @@ interface LockedIdentity {
 // Databricks needs a separate projection for the window count after the grouped collection.
 // The usage view projects every harbor_trials row, including trials without a price.
 // Check every trial of the run, so a mixed run cannot become eligible by dropping mismatches.
-const RUNS_SQL = `
+const MATCHED_SQL = `
 WITH ranked AS (
-  SELECT run_id, gated_at, suite_digest, verdict, labels, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high,
+  SELECT run_id, gated_at, suite_digest, verdict, labels, baseline_run_ids, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high,
          RANK() OVER (PARTITION BY run_id ORDER BY gated_at DESC) AS recency,
          COUNT(*) OVER (PARTITION BY run_id, gated_at) AS copies
   FROM IDENTIFIER(:gates)
@@ -34,7 +36,7 @@ WITH ranked AS (
     SELECT run_id FROM IDENTIFIER(:gates) WHERE labels['card.study_id'] = :study_id
   )
 ), eligible AS (
-  SELECT run_id, gated_at, verdict, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, labels['card.comparison'] AS comparison_id,
+  SELECT run_id, gated_at, verdict, baseline_run_ids, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, labels['card.comparison'] AS comparison_id,
          labels['card.arm'] AS arm, labels['card.verdict'] AS rung,
          labels['card.study_pair'] AS pair_result, labels['card.incomplete_kinds'] AS incomplete_kinds,
          labels['card.better'] AS better, labels['card.broken_kinds'] AS broken_kinds
@@ -53,7 +55,7 @@ WITH ranked AS (
 SELECT g.gated_at, MIN(COALESCE(t.started_at, t.recorded_at)) AS started, g.run_id, g.comparison_id, g.verdict, g.rung, g.better, g.broken_kinds,
        CASE WHEN COUNT(t.est_list_cost) = COUNT(*) AND MIN(t.est_list_cost) >= 0
             THEN SUM(t.est_list_cost) END AS estimated_usd,
-       g.arm, g.pass_at_1, g.baseline_pass_at_1, g.delta, g.ci_low, g.ci_high,
+       g.arm, g.baseline_run_ids, g.pass_at_1, g.baseline_pass_at_1, g.delta, g.ci_low, g.ci_high,
        to_json(collect_set(CASE WHEN t.reward_valid AND t.reward IS NOT NULL AND t.task_name IS NOT NULL AND t.task_checksum IS NOT NULL
           THEN named_struct('name',t.task_name,'checksum',t.task_checksum,'metrics',array_sort(map_keys(t.rewards))) END)) AS observed,
        MIN(COALESCE(t.labels['arm_config_digest'],'')) AS runtime_min, MAX(COALESCE(t.labels['arm_config_digest'],'')) AS runtime_max,
@@ -70,7 +72,7 @@ LEFT JOIN (
   WHERE verdict = 'hack' GROUP BY trial_id
 ) i ON i.trial_id = t.trial_id
 GROUP BY g.run_id, g.comparison_id, g.gated_at, g.verdict, g.rung, g.better, g.broken_kinds,
-         g.arm, g.pass_at_1, g.baseline_pass_at_1, g.delta, g.ci_low, g.ci_high
+         g.arm, g.baseline_run_ids, g.pass_at_1, g.baseline_pass_at_1, g.delta, g.ci_low, g.ci_high
 HAVING COUNT(DISTINCT t.trial_id) = COUNT(*)
    AND MIN(CASE WHEN t.labels['comparison'] = g.comparison_id
                  AND t.labels['arm'] = g.arm
@@ -82,7 +84,9 @@ HAVING COUNT(DISTINCT t.trial_id) = COUNT(*)
                  AND t.labels['study_suite_digest'] = :suite_digest
                  AND t.suite_digest = :suite_digest
                 THEN 1 ELSE 0 END) = 1
-)
+)`;
+
+const RUNS_SQL = `${MATCHED_SQL}
 SELECT run_id, comparison_id, verdict, rung, better, broken_kinds, estimated_usd,
        arm, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, observed,
        COUNT(*) OVER () AS result_count, runtime_min, runtime_max, requirements_min, requirements_max,
@@ -90,6 +94,39 @@ SELECT run_id, comparison_id, verdict, rung, better, broken_kinds, estimated_usd
 FROM matched
 ORDER BY started DESC, run_id
 LIMIT 201`;
+
+// Optional, bounded OBO read. Count duplicates before filtering metric labels. Recheck
+// both latest gates and integrity here in case either changed since the run summary.
+const COMPARISONS_SQL = `${MATCHED_SQL}, counted AS (
+  SELECT m.*, g.arm, g.comparison_id, g.baseline_run_ids AS gate_baselines,
+         COUNT(*) OVER (PARTITION BY m.run_id, m.metric_name) AS copies
+  FROM matched g JOIN IDENTIFIER(:metrics) m ON m.run_id=g.run_id AND m.gated_at=g.gated_at
+  WHERE g.needs_review=0
+), verified AS (
+  SELECT * FROM counted
+  WHERE copies=1 AND suite_digest=:suite_digest
+    AND labels['study_evidence_status']='eligible' AND labels['study_run_kind']='measurement'
+    AND labels['study_id']=:study_id AND labels['study_revision']=:revision
+    AND labels['study_lock_digest']=:lock_digest AND labels['value_card_digest']=:card_digest
+    AND labels['study_suite_digest']=:suite_digest
+    AND labels['arm']=arm AND labels['comparison']=comparison_id
+    AND baseline_run_ids=gate_baselines
+    AND ci_status IN ('ok','zero_variance_tie','single_task','no_baseline')
+)
+SELECT c.run_id, CAST(c.gated_at AS STRING) AS candidate_time, b.run_id AS current_id,
+       CAST(b.gated_at AS STRING) AS current_time, c.arm, c.metric_name, c.kind, c.direction,
+       c.range_min, c.range_max, c.unit, c.metric_spec_sha256, c.ci_status,
+       c.baseline_mean, c.arm_mean, c.delta, c.ci_low, c.ci_high,
+       c.n_tasks, c.cand_trials, c.baseline_trials, c.labels['coverage_v1'] AS candidate_coverage,
+       b.labels['coverage_v1'] AS current_coverage, COUNT(*) OVER () AS result_count
+FROM verified c JOIN verified b ON b.run_id=c.comparison_id AND b.metric_name=c.metric_name
+WHERE b.arm='current' AND b.comparison_id=b.run_id AND c.arm<>'current'
+  AND c.gated_at>=b.gated_at AND size(c.baseline_run_ids)=1 AND try_element_at(c.baseline_run_ids,1)=b.run_id
+  AND c.kind=b.kind AND c.direction=b.direction AND c.metric_spec_sha256=b.metric_spec_sha256
+  AND c.range_min=b.range_min AND c.range_max=b.range_max AND COALESCE(c.unit,'')=COALESCE(b.unit,'')
+  AND c.n_tasks=c.cand_tasks AND c.n_tasks=b.cand_tasks AND c.baseline_trials=b.cand_trials
+ORDER BY c.run_id, c.metric_name
+LIMIT 2001`;
 
 function observedTasks(raw: string | null): StudyTaskObservation[] {
   const parsed: unknown = JSON.parse(raw || '[]');
@@ -286,6 +323,169 @@ async function referenceMetrics(
   });
 }
 
+// The coverage mean weights trials. Only the candidate gate's paired means weight
+// tasks equally, so never substitute coverage.mean or the current gate's arm_mean.
+function coveredTasks(
+  json: string,
+  observed: StudyTaskObservation[],
+  name: string,
+  count: number,
+  trials: number,
+  pairedMean: number
+) {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json) as unknown;
+  } catch {
+    return;
+  }
+  const parsed = referenceCoverage.safeParse(raw);
+  if (!parsed.success) return;
+  const { mean, eligible, task_ids } = parsed.data;
+  if (mean < 0 || mean > 1 || eligible !== trials || trials < count || task_ids.length !== count) return;
+  // The two weightings must agree for one task or exactly one trial per task.
+  if ((count === 1 || count === trials) && Math.abs(mean - pairedMean) > 1e-12) return;
+  const ids = new Set(task_ids);
+  if (ids.size !== count) return;
+  // Same identity encoding as cap_harbor.metric_coverage.MetricCoverage.describe.
+  const names = new Set<string>();
+  const seen = new Set<string>();
+  for (const task of observed) {
+    if (!task.metrics.includes(name)) continue;
+    if (names.has(task.name)) return;
+    names.add(task.name);
+    seen.add(createHash('sha256').update(`${task.name}\0${task.checksum}`).digest('hex'));
+  }
+  return task_ids.every((id) => seen.has(id)) ? ids : undefined;
+}
+
+function addComparisonMetrics(
+  rows: string[][],
+  runs: StudyReadoutRun[],
+  results: string[][],
+  specs: StudyMetricTemplateSpec[],
+  revision: number,
+  suite: string
+) {
+  if (results.length > 2000 || results.some((r) => r.length !== 24 || Number(r[23]) !== results.length)) return;
+  const sides = new Map<string, { run: StudyReadoutRun; time: string; tasks: StudyTaskObservation[] }>();
+  for (const [i, run] of runs.entries()) {
+    const row = rows[i];
+    const current = row[7] === 'current';
+    if (
+      row[28] !== '0' ||
+      !row[29] ||
+      row[5]?.trim() ||
+      run.runId !== (current ? run.comparison : `${run.comparison}-${row[7]}`)
+    )
+      continue;
+    // Current may be a clean first measurement with no historical comparator.
+    // Reuse that eligibility rule without changing its published verdict.
+    const side = current ? runSummary(row, revision, suite, true) : run;
+    const evidence = side.evidence;
+    if (!evidence?.runtimeDigest || evidence.unpinned || !evidence.tasks.length) continue;
+    if (
+      current
+        ? !['measured', 'no_baseline'].includes(side.verdict)
+        : !['safe', 'better', 'worse', 'inconclusive', 'no_breakage'].includes(side.verdict)
+    )
+      continue;
+    if (row[26]?.trim() && side.verdict !== 'no_baseline') continue;
+    sides.set(run.runId, { run, time: row[29], tasks: evidence.tasks });
+  }
+  for (const row of results) {
+    const [
+      id,
+      at,
+      baseId,
+      baseAt,
+      arm,
+      name,
+      kind,
+      direction,
+      min,
+      max,
+      unit,
+      digest,
+      status,
+      base,
+      cand,
+      diff,
+      lo,
+      hi,
+      n,
+      ct,
+      bt,
+      candidateCoverage,
+      currentCoverage,
+    ] = row;
+    const candidate = sides.get(id),
+      current = sides.get(baseId);
+    if (
+      !candidate ||
+      !current ||
+      candidate.time !== at ||
+      current.time !== baseAt ||
+      current.run.comparison !== baseId ||
+      candidate.run.comparison !== baseId ||
+      candidate.run.evidence?.arm !== arm
+    )
+      continue;
+    const spec = specs.find((s) => s.name === name);
+    if (
+      !spec ||
+      spec.kind !== kind ||
+      spec.direction !== direction ||
+      (spec.unit ?? '') !== (unit ?? '') ||
+      spec.range[0] !== 0 ||
+      spec.range[1] !== 1 ||
+      !min?.trim() ||
+      Number(min) !== 0 ||
+      Number(max) !== 1 ||
+      canonicalMetricSpecSha256(name, { ...spec }) !== digest
+    )
+      continue;
+    const tasks = Number(n),
+      candidateTrials = Number(ct),
+      baselineTrials = Number(bt);
+    if (![tasks, candidateTrials, baselineTrials].every((v) => Number.isSafeInteger(v) && v > 0)) continue;
+    if ([base, cand, diff].some((v) => !v?.trim() || !Number.isFinite(Number(v)))) continue;
+    const baselineMean = Number(base),
+      candidateMean = Number(cand),
+      delta = Number(diff);
+    if (
+      baselineMean < 0 ||
+      baselineMean > 1 ||
+      candidateMean < 0 ||
+      candidateMean > 1 ||
+      Math.abs(delta) > 1 ||
+      Math.abs(candidateMean - baselineMean - delta) > 1e-12
+    )
+      continue;
+    const right = coveredTasks(candidateCoverage, candidate.tasks, name, tasks, candidateTrials, candidateMean);
+    const left = coveredTasks(currentCoverage, current.tasks, name, tasks, baselineTrials, baselineMean);
+    if (!right || !left || [...right].some((task) => !left.has(task))) continue;
+    const low = lo?.trim() ? Number(lo) : null,
+      high = hi?.trim() ? Number(hi) : null;
+    if (status === 'ok') {
+      if (tasks < 2 || low === null || high === null || !(-1 <= low && low <= delta && delta <= high && high <= 1))
+        continue;
+    } else if (status !== (tasks === 1 ? 'single_task' : 'zero_variance_tie') || low !== null || high !== null)
+      continue;
+    (candidate.run.comparisonMetrics ??= []).push({
+      name,
+      baselineMean,
+      candidateMean,
+      delta,
+      low,
+      high,
+      tasks,
+      candidateTrials,
+      baselineTrials,
+    });
+  }
+}
+
 export async function readStudyEvidence(
   oboRunSql: SqlRunner,
   catalog: string,
@@ -313,14 +513,15 @@ export async function readStudyEvidence(
       reason: 'Step 8 needs a current, unambiguous passing or warning calibration receipt.',
     };
   }
-  const rows = await oboRunSql(RUNS_SQL, {
+  const scope = {
     ...identity,
     revision: String(revision),
     suite_digest: suite,
     gates: `${catalog}.cap_evals.harbor_gate_results`,
     usage: `${catalog}.cap_evals.harbor_trial_usage`,
     integrity: `${catalog}.cap_evals.harbor_integrity`,
-  });
+  };
+  const rows = await oboRunSql(RUNS_SQL, scope);
   if (rows.length > 200) {
     return {
       state: 'unavailable',
@@ -333,6 +534,14 @@ export async function readStudyEvidence(
     throw new Error('Incomplete readout response.');
   // A gate verdict alone cannot resolve the study's individual claims.
   const runs = rows.map((row) => runSummary(row, revision, suite, baselineOnly));
+  if (!baselineOnly && !reportPair && metrics?.length && runs.some((run) => run.runId !== run.comparison)) {
+    // Optional metric access cannot invalidate the independent suite evidence.
+    const results = await oboRunSql(COMPARISONS_SQL, {
+      ...scope,
+      metrics: `${catalog}.cap_evals.harbor_gate_metric_results`,
+    }).catch(() => []);
+    if (results.length) addComparisonMetrics(rows, runs, results, metrics, revision, suite);
+  }
   if (baselineOnly) {
     // Chronology is based on the trials, so rejudging cannot reorder the series.
     const usable = runs.filter(

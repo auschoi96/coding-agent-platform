@@ -74,6 +74,7 @@ import {
 } from '../../shared/action-types';
 import type { BenchmarkSuiteProfileSummary } from '../../shared/benchmark-types';
 import { getClaimRefusalReason, hasValidSuiteMargin } from '../../shared/claim-eligibility';
+import { calibrationIssue, selectLatestCalibrationReceipt } from '../../shared/study-calibration';
 import {
   STUDY_CALIBRATION_TABLE,
   STUDY_ID_RE,
@@ -263,8 +264,7 @@ const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CANDIDATE_REPO_ROOT = path.resolve(MODULE_DIR, '../../../../..');
 // In a deployed Databricks App container only bundles/admin/app/dist is packaged (no evals/harbor/suites
 // checkout on disk), so DEFAULT_CHECKOUT_ROOT is null there and resolveSuiteTaskCount falls back to
-// SHIPPED_SUITE_COUNTS by path lookup (safe because the eval Job runs the anchored release's file and
-// change-set overlays cannot write under evals/harbor/suites/).
+// SHIPPED_SUITE_COUNTS only for suites in every standard release.
 const DEFAULT_CHECKOUT_ROOT: string | null = fs.existsSync(path.join(CANDIDATE_REPO_ROOT, 'evals/harbor/suites'))
   ? CANDIDATE_REPO_ROOT
   : null;
@@ -2112,10 +2112,15 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
           driftCode
         );
       }
-      const [calIdRaw, calSuiteDigestRaw, trustStatusRaw, calRecordedAtRaw] = calRows[0];
-      const calRecordedAt = typeof calRecordedAtRaw === 'string' ? calRecordedAtRaw.trim() : '';
-      const secondRecordedAt = typeof calRows[1]?.[3] === 'string' ? calRows[1][3].trim() : '';
-      if (!calRecordedAt || (calRows.length > 1 && secondRecordedAt === calRecordedAt)) {
+      const latest = selectLatestCalibrationReceipt(
+        calRows.map(([calibration_id, suite_digest, overall_trust_status, recorded_at]) => ({
+          calibration_id,
+          suite_digest,
+          overall_trust_status,
+          recorded_at,
+        }))
+      );
+      if (!latest) {
         throw new ActionRefused(
           `Step 8 needs a current, unambiguous passing or warning calibration receipt for study ${JSON.stringify(opts.study_id)} rev ${revNum} (tied or missing recorded_at).`,
           409,
@@ -2123,9 +2128,9 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
           driftCode
         );
       }
-      const calId = typeof calIdRaw === 'string' ? calIdRaw.trim() : '';
-      const trustStatus = typeof trustStatusRaw === 'string' ? trustStatusRaw.trim().toLowerCase() : '';
-      if (trustStatus !== 'pass' && trustStatus !== 'warn') {
+      const { calibration_id: calId, suite_digest: calSuiteDigest, overall_trust_status: trustStatus } = latest;
+      const issue = calibrationIssue(latest);
+      if (issue === 'trust') {
         throw new ActionRefused(
           `Step 8 calibration receipt ${JSON.stringify(calId)} for study ${JSON.stringify(opts.study_id)} has overall_trust_status=${JSON.stringify(trustStatus)}; pass or warn required`,
           409,
@@ -2133,8 +2138,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
           driftCode
         );
       }
-      const calSuiteDigest = typeof calSuiteDigestRaw === 'string' ? calSuiteDigestRaw.trim().toLowerCase() : '';
-      if (!KNOWN_ANSWER_SUITE_DIGEST_RE.test(calSuiteDigest)) {
+      if (issue === 'suite_digest') {
         throw new ActionRefused(
           `Step 8 calibration receipt ${JSON.stringify(calId)} is missing a valid 64-hex suite_digest`,
           409,
@@ -3489,11 +3493,9 @@ export async function resolveSuiteTaskCount(
       return null;
     }
   }
-  // Deployed app layout (DEFAULT_CHECKOUT_ROOT === null): evals/harbor/suites is absent from the
-  // packaged app container, so count from the built-in SHIPPED_SUITE_COUNTS table by normalized
-  // path. Safe because the eval Job runs the anchored release's shipped suite file and overlays
-  // cannot write under evals/harbor/suites/.
-  return SHIPPED_SUITE_COUNTS[resolved].taskCount;
+  // In a deployed app, a development benchmark needs positive evidence from the file
+  // reader above. Only standard release suites can be priced by path alone.
+  return resolved.startsWith('evals/harbor/suites/') ? SHIPPED_SUITE_COUNTS[resolved].taskCount : null;
 }
 
 interface CostUnknownReason {

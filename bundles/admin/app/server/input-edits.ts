@@ -401,7 +401,7 @@ export class InputEditError extends Error {
 
 // ---- Character & type helpers ----
 // Two-tier invisible-Unicode rule (Co-owner + M17, 2026-12-01; kept in step with ops/cap_kit_ops/changes.py and
-// evals/harbor/cap_harbor/plain_yaml.py via evals/harbor/tests/fixtures/plain-yaml-cases.json):
+// evals/harbor/cap_harbor/plain_yaml.py via tests/harbor/fixtures/plain-yaml-cases.json):
 // 1. YAML/JSON config values (kit.yaml, kill-switch.json, coding-agent-config.json, envs/) refuse ALL Unicode Format
 //    (Cf, including ZWJ/ZWNJ/bidi), Private-Use (Co, BMP + supplementary planes), and Tag (U+E0000..U+E007F) characters,
 //    both raw and backslash-escaped, naming the 1-based line and U+XXXX code point.

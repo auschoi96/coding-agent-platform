@@ -47,6 +47,7 @@ with tiers authored the way `ug setup spend-tiers` writes them (`databricks/ucod
 
 ## Checks
 - `terraform fmt -check`, `terraform validate` (CI: `.github/workflows/terraform-account.yml`).
-- `terraform test` runs `tests/budget.tftest.hcl` against a mocked provider, with no account and no credentials. It covers the blocking
+- In a disposable source checkout, copy `tests/terraform/account` to `infra/terraform/account/tests`. From the account module,
+  run `terraform init -backend=false -lockfile=readonly` and `terraform test`. The mock provider needs no account or credentials. It covers the blocking
   default, group overrides, the shared limit, the workspace filter, and the three refusals (no action, shared limit without email, zero
   limit). CI doesn't run it, because the dflook actions have no `terraform test`; run it locally before changing the module.

@@ -427,6 +427,18 @@ export interface StudyReadoutRun {
   referenceAfterExclusion?: true;
   /** Mean of observed trials for a declared metric, without using a comparator. */
   referenceMetrics?: Array<{ name: string; mean: number; observed: number; eligible: number }>;
+  /** Gate-reported paired task means for this candidate against the same launch's current arm. */
+  comparisonMetrics?: Array<{
+    name: string;
+    baselineMean: number;
+    candidateMean: number;
+    delta: number;
+    low: number | null;
+    high: number | null;
+    tasks: number;
+    candidateTrials: number;
+    baselineTrials: number;
+  }>;
   pair?: import('./study-pair').StudyPairResult;
   evidence?: StudyRunEvidence;
   runId: string;

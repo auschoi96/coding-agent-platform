@@ -17,12 +17,8 @@ import {
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, CheckCircle2, Play, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { isStudyStatusSealed } from '@/lib/studies';
-import {
-  KNOWN_ANSWER_HONESTY_CAVEAT,
-  evaluateStep9Gate,
-  formatTrustPct,
-  selectLatestCalibrationReceipt,
-} from '@/lib/trust-check';
+import { KNOWN_ANSWER_HONESTY_CAVEAT, evaluateStep9Gate, formatTrustPct } from '@/lib/trust-check';
+import { resolveStudyCalibration } from '../../../../shared/study-calibration';
 import type { StudyCalibrationReceipt, StudySpecRevision } from '../../../../shared/study-types';
 
 export type TrustCheckLoadState =
@@ -97,7 +93,7 @@ export function TrustCheckPanel({
     );
   }
 
-  const latest = selectLatestCalibrationReceipt(loadState.calibrations);
+  const { latest, state } = resolveStudyCalibration(study, loadState.calibrations);
   const gate = evaluateStep9Gate(study, latest);
 
   return (
@@ -162,6 +158,16 @@ export function TrustCheckPanel({
                 receipt: {latest.calibration_id} &middot; study_lock: {latest.study_lock_digest.slice(0, 12)} &middot;
                 recorded: {latest.recorded_at}
               </div>
+            </AlertDescription>
+          </Alert>
+        ) : state === 'stale' || state === 'ambiguous' ? (
+          <Alert variant="destructive" data-testid="trust-status-banner" data-trust-status={state}>
+            <AlertTitle>{state === 'stale' ? 'Calibration is stale' : 'Latest calibration is unclear'}</AlertTitle>
+            <AlertDescription>
+              {state === 'stale'
+                ? 'No receipt matches the current Value Card and Study Lock.'
+                : 'The matching receipts have tied or invalid timestamps.'}{' '}
+              Run Step 8 again before proceeding to Step 9.
             </AlertDescription>
           </Alert>
         ) : (

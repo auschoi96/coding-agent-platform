@@ -6,6 +6,7 @@
 
 import { MAX_SUITE_PATH_CHARS, type EvalJobKey } from '../../../shared/action-types';
 import { GATING_COLLECTOR_PROVENANCES, MAX_REQUESTED_METRICS } from '../../../shared/metric-spec-contract';
+import { calibrationIssue, selectLatestMatchingCalibrationReceipt } from '../../../shared/study-calibration';
 import {
   STUDY_ID_RE,
   studyModeError,
@@ -884,30 +885,6 @@ export interface StudySetupStatus {
   nextActionDetail: string;
 }
 
-function findLatestMatchingReceiptForSetup(
-  study: StudySpecRevision | null,
-  calibrations: ReadonlyArray<StudyCalibrationReceipt> | null | undefined
-): StudyCalibrationReceipt | null {
-  if (!study || !calibrations || calibrations.length === 0) return null;
-  const cardDigest = (study.value_card_digest ?? '').trim().toLowerCase();
-  const lockDigest = (study.study_lock_digest ?? '').trim().toLowerCase();
-  if (!cardDigest || !lockDigest) return null;
-  const matching = calibrations.filter(
-    (r) =>
-      r.study_id === study.study_id &&
-      (r.value_card_digest ?? '').trim().toLowerCase() === cardDigest &&
-      (r.study_lock_digest ?? '').trim().toLowerCase() === lockDigest
-  );
-  if (matching.length === 0) return null;
-  matching.sort((a, b) => {
-    const ta = Date.parse(a.recorded_at);
-    const tb = Date.parse(b.recorded_at);
-    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
-    return b.calibration_id.localeCompare(a.calibration_id);
-  });
-  return matching[0] ?? null;
-}
-
 /**
  * Computes Study Guide setup milestones and concise next-action help.
  * Calibration receipts are the SOLE authority for Trust Check qualification:
@@ -925,11 +902,8 @@ export function computeStudySetupStatus(
   const hasMetrics = Boolean(study?.metrics && study.metrics.length > 0);
   const hasMatrix = Boolean(study?.claims_matrix && study.claims_matrix.rows.length > 0);
   const hasStudyLock = Boolean(study?.study_lock_digest);
-  const latestMatchingReceipt = findLatestMatchingReceiptForSetup(study, calibrations);
-  const hasQualifyingReceipt = Boolean(
-    latestMatchingReceipt &&
-      (latestMatchingReceipt.overall_trust_status === 'pass' || latestMatchingReceipt.overall_trust_status === 'warn')
-  );
+  const latestMatchingReceipt = selectLatestMatchingCalibrationReceipt(study, calibrations);
+  const hasQualifyingReceipt = latestMatchingReceipt !== null && calibrationIssue(latestMatchingReceipt) === null;
   const hasObservedReadout = Boolean(hasQualifyingReceipt && opts?.hasObservedReadoutRuns);
 
   const stages: StudySetupStage[] = [

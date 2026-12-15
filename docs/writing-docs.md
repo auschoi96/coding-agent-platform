@@ -26,6 +26,6 @@ pages are written for knows Databricks, but has never heard of the kit. Write fo
 A short **In plain words** at the top, three to five lines: what the page is for, who it's for, and how long it takes.
 
 ## Check your change
-- Run the tests that read the docs: `ops/tests/test_bootstrap.py` pins the quickstart's command blocks and the prerequisites'
+- Run the tests that read the docs: `tests/ops/test_bootstrap.py` pins the quickstart's command blocks and the prerequisites'
   checks, so a rewording near them can break a test.
 - Read the plain layer aloud once. If you stumble, the reader will.

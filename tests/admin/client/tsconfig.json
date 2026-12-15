@@ -1,0 +1,15 @@
+{
+  "extends": "../../../bundles/admin/app/tsconfig.client.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "../node_modules/.tmp/tsconfig.tests.client.tsbuildinfo",
+    "paths": {
+      "@/*": ["./src/*"],
+      "@app/*": ["../*"]
+    }
+  },
+  "include": [
+    "src",
+    "../../../bundles/admin/app/client/src/vite-env.d.ts",
+    "../../../bundles/admin/app/shared/appkit-types"
+  ]
+}

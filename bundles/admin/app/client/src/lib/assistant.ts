@@ -402,6 +402,7 @@ export async function confirmAssistantDraft(
 }
 
 export interface StreamChatParams {
+  studyDocument?: { name: string; text: string };
   sessionId?: string | null;
   message: string;
   pageContext?: AssistantPageContext;
@@ -420,6 +421,7 @@ export async function streamAssistantChat(params: StreamChatParams): Promise<voi
     body: JSON.stringify({
       ...(params.sessionId ? { sessionId: params.sessionId } : {}),
       message: params.message,
+      ...(params.studyDocument ? { studyDocument: params.studyDocument } : {}),
       ...(params.pageContext ? { pageContext: params.pageContext } : {}),
     }),
     signal: params.signal,

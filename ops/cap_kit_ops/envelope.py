@@ -23,7 +23,7 @@ import json
 import re
 
 FORMAT = 1
-STAGES = ("core", "admin", "terraform", "telemetry", "evals")  # deploy.STAGES, kept equal by ops/tests: an envelope covers them all
+STAGES = ("core", "admin", "terraform", "telemetry", "evals")  # deploy.STAGES, kept equal by tests/ops: an envelope covers them all
 STATE_ONLY = " (state only)"  # deploy.bundle_plan's mark on a state-only delete: a delete here, kept apart from one the workspace sees
 SHA256 = re.compile(r"[0-9a-f]{64}")
 

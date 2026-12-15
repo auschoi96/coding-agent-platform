@@ -383,7 +383,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
 
   const readUploadedSessionSummary = tool(
     'read_uploaded_session_summary',
-    'Read credential-redacted metadata and summary for uploaded benchmark sessions from <catalog>.cap_evals.benchmark_examples strictly OBO.',
+    'Read metadata for selected active benchmark examples from <catalog>.cap_evals.benchmark_examples strictly OBO.',
     {
       exampleIds: z.array(z.string().min(1).max(128)).max(25).optional(),
       limit: z.number().int().min(1).max(25).default(10),
@@ -391,15 +391,17 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
     async (args) => {
       try {
         assertValidCatalog(deps.catalog);
+        // Filter attached examples before the limit so a selection remains readable on a busy workspace.
+        const wanted =
+          args.exampleIds && args.exampleIds.length > 0 ? new Set(args.exampleIds.map((id) => id.trim())) : null;
         const rows = await deps.runSql(
           `SELECT example_id, source_kind, harness, label, suite_goal, work_type, step_count, created_by, created_at, active
            FROM IDENTIFIER(:tbl)
+           WHERE active = true AND (:ids = '[]' OR array_contains(from_json(:ids, 'ARRAY<STRING>'), example_id))
            ORDER BY created_at DESC
-           LIMIT 50`,
-          { tbl: `${deps.catalog}.cap_evals.benchmark_examples` }
+           LIMIT 25`,
+          { tbl: `${deps.catalog}.cap_evals.benchmark_examples`, ids: JSON.stringify(wanted ? [...wanted] : []) }
         );
-        const wanted =
-          args.exampleIds && args.exampleIds.length > 0 ? new Set(args.exampleIds.map((id) => id.trim())) : null;
         const filtered = rows
           .filter((r) => !wanted || wanted.has(String(r[0] ?? '').trim()))
           .slice(0, args.limit)
@@ -467,6 +469,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
               meanTaskPassRate: r.evidence?.passRate,
               observedTasks: r.evidence?.tasks.length,
               referenceMetrics: r.referenceMetrics,
+              comparisonMetrics: r.comparisonMetrics,
               ...(r.pair
                 ? {
                     lockedPair: {

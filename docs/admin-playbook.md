@@ -213,7 +213,7 @@ has no error-code column), or the budget block (its response is undocumented). T
      new name.
   2. **Measure the current version** on the component's suite (`evals/harbor/suites/components/<name>.yaml`; write one if it has none:
      tasks whose verifier needs the component, so that a run without it fails. The kit's own examples, `release-notes` and `mcp-sql`, are
-     in `evals/kit-tests/`, which only its dev workspace deploys: copy their pattern):
+     under `evals/kit-tests/` in the source checkout, available separately from the standard release):
      `(cd bundles/evals && . "$KIT_OUT/bundle-vars/evals.env" && databricks bundle run cap_harbor_regression -t kit --params suite=suites/components/<name>.yaml,skills=skills/<name>/v<N>,variant=skill:<name>@v<N>)`.
   3. **Measure the candidate against it:** the same with `v<N+1>` and `baseline_run_ids=job-<run ID of step 2>`. Its `gate` task
      writes the verdict to `cap_evals.harbor_gate_results`, with its card in `labels`. Read `labels['card.verdict']`:

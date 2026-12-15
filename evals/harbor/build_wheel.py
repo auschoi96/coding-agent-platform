@@ -19,13 +19,14 @@ clean checkout of it. A release folder cap-deploy has applied a change set to (P
 environment's inputs, in MANIFEST's format. Its files under the roots ship too, each hash-checked, only at an input path
 (input_root) and never a release file's, so the release plus its inputs builds the same wheel as a checkout with them committed.
 
-A release (M17 PR-0) is a zip of the commit's files plus COMMIT (its full SHA) and MANIFEST (one "<git mode> <sha256> <path>" line
+A release zip omits developer suites in tests/, engineering records in docs/evidence/ and, unless --kit-tests is requested,
+the development benchmarks in evals/kit-tests/. It adds COMMIT (the full SHA) and MANIFEST (one "<git mode> <sha256> <path>" line
 per file, COMMIT included). MANIFEST's SHA-256, published beside the zip, is its only anchor: --verify-release checks it first, then
 everything else. Run the check from trusted code (the reviewed checkout that built the release, or cap-deploy's installed copy),
 never from the build_wheel.py inside the release being checked.
 
     python3 evals/harbor/build_wheel.py --out bundles/evals/dist [--kit-tests]
-    python3 evals/harbor/build_wheel.py --write-release <zip> [--commit <rev>]
+    python3 evals/harbor/build_wheel.py --write-release <zip> [--commit <rev>] [--kit-tests]
     python3 evals/harbor/build_wheel.py --verify-release <zip or folder> --expect <sha256> [--into <new folder>]
 """
 
@@ -47,6 +48,8 @@ NAME = "cap_kit_evals"
 BASE_VERSION = "0.1.0"
 ROOTS = ["evals/harbor", "config", "bundles/core/resources", "skills"]
 KIT_TEST_ROOTS = ["evals/kit-tests"]
+# Root-relative only. In particular, the tests/ below real benchmark tasks are runtime graders.
+DEVELOPER_DIRS = ("tests/", "docs/evidence/")
 SKIP_PARTS = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "dist", ".DS_Store"}
 # Terraform's and the bundles' input file: workspace IDs, client IDs and people's emails. No eval task reads it, and cap-eval and every
 # trial Sandbox can read the wheel, so it stays out.
@@ -58,10 +61,10 @@ MANIFEST = "MANIFEST"
 # Beside MANIFEST in a release, listed in it: the commit the release was made from (the full SHA and a newline).
 COMMIT = "COMMIT"
 # A change set's applied inputs (PR-10c), written by cap-deploy beside MANIFEST once apply_change has checked they give the change's
-# tree digest: the whole inputs tree (ops/cap_kit_ops/changes.py manifest()). input_root is changes.root_of's copy (ops/tests keeps
+# tree digest: the whole inputs tree (ops/cap_kit_ops/changes.py manifest()). input_root is changes.root_of's copy (tests/ops keeps
 # them equal): a listed file outside it, say evals/harbor/cap_harbor/x.py, would run as cap-eval from the wheel.
 INPUTS_FILE = "INPUTS"
-INPUT_REQUIRED = ("kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json")  # changes.REQUIRED, kept equal by ops/tests
+INPUT_REQUIRED = ("kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json")  # changes.REQUIRED, kept equal by tests/ops
 INPUT_SEGMENT = re.compile(r"[A-Za-z0-9._@+-]+")
 INPUT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 INPUT_SKILL_VERSION = re.compile(r"v[0-9]+")
@@ -190,7 +193,7 @@ def checked_file(repo: Path, root: Path, path: str, digest: str, name: str = MAN
 
 def input_root(path: str, env: str) -> str | None:
     """Which input root a path is under (config, envs, tasks or skills) for environment env, or None: ops/cap_kit_ops/changes.py
-    root_of's rules, copied here because this file is standard library only, and kept equal by ops/tests."""
+    root_of's rules, copied here because this file is standard library only, and kept equal by tests/ops."""
     parts = path.split("/")
     if path.startswith("/") or any(not INPUT_SEGMENT.fullmatch(p) or p in (".", "..") or p.startswith("-") or p.lower() == ".git"
                                    for p in parts):
@@ -294,11 +297,10 @@ def repo_files(repo: Path, roots: list[str]) -> list[tuple[str, bool, bytes]]:
     refuse(f"{repo} has neither .git (a checkout: the files git tracks) nor {MANIFEST} (a release: the files it lists)")
 
 
-def release_files(repo: Path, commit: str) -> tuple[str, list[tuple[str, str, bytes]], bytes]:
+def release_files(repo: Path, commit: str, *, kit_tests: bool = False) -> tuple[str, list[tuple[str, str, bytes]], bytes]:
     """A release of one commit, from the commit's objects only (no uncommitted or skip-worktree edit reaches it): its full SHA, its
-    files sorted by path as (path, git mode, bytes), every tracked file plus COMMIT, and MANIFEST's bytes, which list them all. The
-    roots apply only when a wheel is built from it, since a release carries more than the wheel. Everything is checked before any
-    file is written. The same commit always gives the same MANIFEST."""
+    files sorted by path as (path, git mode, bytes), including COMMIT, and MANIFEST's bytes, which list them all.
+    The commit and choice of development benchmarks determine the manifest. Validate paths and modes even on omitted files."""
     if commit.startswith("-"):
         refuse(f"--commit {commit!r} isn't a revision")
     sha = git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}").decode().strip()
@@ -311,6 +313,8 @@ def release_files(repo: Path, commit: str) -> tuple[str, list[tuple[str, str, by
             executable_bit(mode, f"{path} in {sha}")
             if path in (MANIFEST, COMMIT, INPUTS_FILE):
                 refuse(f"{sha} tracks a root {path}, which a release or cap-deploy writes: rename it")
+            if path.startswith(DEVELOPER_DIRS) or (not kit_tests and path.startswith("evals/kit-tests/")):
+                continue
             entries.append((path, mode, oid))
     blobs = git(repo, "cat-file", "--batch", stdin="".join(f"{oid}\n" for _, _, oid in entries).encode())
     files, pos = [], 0
@@ -327,11 +331,11 @@ def release_files(repo: Path, commit: str) -> tuple[str, list[tuple[str, str, by
     return sha, files, manifest
 
 
-def write_release(repo: Path, out: Path, commit: str) -> tuple[str, str, int]:
+def write_release(repo: Path, out: Path, commit: str, *, kit_tests: bool = False) -> tuple[str, str, int]:
     """The release zip at <out>: the commit's files, COMMIT and MANIFEST at its root, sorted, with fixed times (so the same commit and
     zlib give the same bytes) and no folder entries; and <out without .zip>.manifest.sha256 beside it, the anchor to publish
     ("<sha256>  MANIFEST", which `sha256sum -c` reads in an unpacked release). Returns the commit, MANIFEST's SHA-256 and the count."""
-    sha, files, manifest = release_files(repo, commit)
+    sha, files, manifest = release_files(repo, commit, kit_tests=kit_tests)
     with zipfile.ZipFile(out, "w") as z:
         for path, mode, data in sorted(files + [(MANIFEST, "100644", manifest)]):
             info, data = entry(path, data, executable=MODES[mode])
@@ -378,6 +382,8 @@ def record_line(name: str, data: bytes) -> str:
 
 def build(repo: Path, out: Path, kit_tests: bool) -> Path:
     shipped = repo_files(repo, ROOTS + (KIT_TEST_ROOTS if kit_tests else []))
+    if kit_tests and not any(path.startswith("evals/kit-tests/") for path, _, _ in shipped):
+        refuse("--kit-tests requires the development benchmarks. Use a checkout or a release built with --kit-tests.")
     init = next((data for p, _, data in shipped if p == f"evals/harbor/{NAME}/__init__.py"), None)
     if init is None:
         refuse(f"{repo} has no evals/harbor/{NAME}/__init__.py: run from the kit's repository or a release of it")
@@ -418,7 +424,7 @@ def build(repo: Path, out: Path, kit_tests: bool) -> Path:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--out", help="Directory for the wheel; older cap_kit_evals wheels there are removed")
-    p.add_argument("--kit-tests", action="store_true", help="Add evals/kit-tests (the dev target)")
+    p.add_argument("--kit-tests", action="store_true", help="Include development benchmarks in a wheel or release")
     p.add_argument("--repo", default=str(Path(__file__).resolve().parents[2]),
                    help="The kit repository's root, a checkout or a release (default: this file's)")
     p.add_argument("--write-release", metavar="ZIP", help="Instead of building, write the release zip of --commit and its anchor file")
@@ -433,7 +439,7 @@ def main() -> None:
     if bool(a.verify_release) != bool(a.expect) or (a.into and not a.verify_release):
         p.error("--verify-release takes --expect (and, for a zip, optionally --into)")
     if a.write_release:
-        sha, anchor, count = write_release(repo, Path(a.write_release).resolve(), a.commit or "HEAD")
+        sha, anchor, count = write_release(repo, Path(a.write_release).resolve(), a.commit or "HEAD", kit_tests=a.kit_tests)
         print(f"{a.write_release}: {count} files of {sha}; MANIFEST SHA-256 {anchor}")
     elif a.verify_release:
         target = Path(a.verify_release).resolve()
