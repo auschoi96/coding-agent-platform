@@ -6,6 +6,7 @@ import App from '@/App';
 import { clearSwrCache } from '@/lib/swr-query';
 import { installTestDom, mountReact } from './lib/test-dom';
 import { validateMetricTemplates } from '@app/server/metric-template';
+import type { WorkspaceSessionOption } from '@app/shared/benchmark-types';
 import type {
   StudyArmsPlan,
   StudyCalibrationReceipt,
@@ -195,6 +196,7 @@ vi.mock('@databricks/appkit-ui/react', async () => {
   const Span = passthrough('span');
   const Label = passthrough('label');
   const FragmentWrap = ({ children }: Props) => h(React.Fragment, null, children);
+  const TabChange = React.createContext<((value: string) => void) | undefined>(undefined);
 
   return {
     Alert: Div,
@@ -274,10 +276,25 @@ vi.mock('@databricks/appkit-ui/react', async () => {
     TableHead: passthrough('th'),
     TableHeader: passthrough('thead'),
     TableRow: passthrough('tr'),
-    Tabs: Div,
+    Tabs: ({ onValueChange, ...props }: Props & { onValueChange?: (value: string) => void }) => (
+      <TabChange.Provider value={onValueChange}>
+        <Div {...props} />
+      </TabChange.Provider>
+    ),
     TabsContent: Div,
     TabsList: Div,
-    TabsTrigger: Button,
+    TabsTrigger: ({ value, onClick, ...props }: Props & { value: string; onClick?: (e: unknown) => void }) => {
+      const change = React.useContext(TabChange);
+      return (
+        <Button
+          {...props}
+          onClick={(e: unknown) => {
+            onClick?.(e);
+            change?.(value);
+          }}
+        />
+      );
+    },
     Textarea,
     Tooltip: Div,
     TooltipContent: Div,
@@ -503,7 +520,7 @@ interface RecordedCall {
   body: Record<string, unknown> | null;
 }
 
-function installGuideMockServer(realServer: RealStudyServerValidators) {
+function installGuideMockServer(realServer: RealStudyServerValidators, sessions: WorkspaceSessionOption[] = []) {
   const {
     computeStudyLockDigest,
     validateArmsPlan,
@@ -514,6 +531,7 @@ function installGuideMockServer(realServer: RealStudyServerValidators) {
     validateStudySubject,
   } = realServer;
   const calls: RecordedCall[] = [];
+  const intakes = new Map<number, string>();
   const replies: unknown[][] = [];
   const studies = makeInitialStudies();
   const detailOverrides = new Map<string, StudySpecRevision>();
@@ -602,7 +620,21 @@ function installGuideMockServer(realServer: RealStudyServerValidators) {
       return Promise.resolve(jsonResponse({ examples: [{ exampleId: 'ex-101', label: 'good' }], runs: [] }));
     }
     if (url.startsWith('/api/cc/benchmarks/sessions?')) {
-      return Promise.resolve(jsonResponse({ sessions: [], notes: [] }));
+      return Promise.resolve(jsonResponse({ sessions, notes: [] }));
+    }
+    if (method === 'POST' && url === '/api/cc/benchmarks/ingest' && typeof body?.exampleId === 'string') {
+      const run = 501 + intakes.size;
+      intakes.set(run, body.exampleId);
+      return Promise.resolve(jsonResponse({ run }));
+    }
+    const intakeMatch = url.match(/^\/api\/cc\/benchmarks\/runs\/(\d+)$/);
+    if (method === 'GET' && intakeMatch) {
+      const run = Number(intakeMatch[1]);
+      const exampleId = intakes.get(run);
+      if (!exampleId) return Promise.resolve(jsonResponse({ error: 'Unknown intake run' }, 404));
+      return Promise.resolve(
+        jsonResponse({ job: 'intake', run, state: 'TERMINATED', result: 'SUCCESS', intakeSummary: { exampleId } })
+      );
     }
     if (url === '/api/cc/warmup') return Promise.resolve(jsonResponse({ ok: true }));
     if (url === '/api/cc/build') return Promise.resolve(jsonResponse({ buildId: 'guide-test-build' }));
@@ -1043,6 +1075,69 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       app.unmount();
     }
   });
+
+  it.each(['chat', 'manual'])(
+    'adds both workspace examples once in Studio %s without sending chat or saving a study',
+    async (mode) => {
+      const metadata = { codingAgent: null, model: null, turns: 3, lastTime: null };
+      const server = installGuideMockServer(await loadRealStudyServerValidators(), [
+        { ...metadata, sourceKind: 'agent_turns', sessionId: 'Session/A' },
+        { ...metadata, sourceKind: 'session_review', sessionId: 'Session/B' },
+      ]);
+      server.studies.length = 0;
+      const app = await mountRealApp(dom);
+      const node = (id: string) => byTestId(app.container, id);
+      const writes = () => server.calls.filter((c) => c.method !== 'GET' && c.url.startsWith('/api/cc/'));
+      try {
+        await clickNode(node('start-studio'));
+        if (mode === 'manual') await clickNode(node('studio-manual-mode'));
+        const draft = () =>
+          mode === 'chat'
+            ? node('studio-message')!
+            : findNodes(app.container, (n) => n.getAttribute?.('id') === 'new-example-ids')[0];
+        await setVal(draft(), mode === 'chat' ? 'Check these sessions.' : 'ex-101');
+        await clickNode(node(mode === 'chat' ? 'chat-add-example' : 'studio-add-example'));
+        await flush();
+        await clickNode(node('workspace-tab'));
+        for (const id of ['workspace-session-0', 'workspace-session-1']) {
+          const checkbox = reactPropsOf(node(id)!);
+          expect(checkbox?.disabled).toBe(false);
+          act(() => checkbox!.onChange!({ target: { checked: true } }));
+        }
+        await clickNode(node('workspace-review'));
+        expect(writes()).toHaveLength(0);
+        expect(reactPropsOf(node('workspace-intake')!)?.disabled).toBe(false);
+        await clickNode(node('workspace-intake'));
+        await flush(10);
+
+        expect(writes()).toMatchObject([
+          {
+            method: 'POST',
+            url: '/api/cc/benchmarks/ingest',
+            body: { sourceKind: 'agent_turns', sourceSessionId: 'Session/A', exampleId: 'session-a' },
+          },
+          {
+            method: 'POST',
+            url: '/api/cc/benchmarks/ingest',
+            body: { sourceKind: 'session_review', sourceSessionId: 'Session/B', exampleId: 'session-b' },
+          },
+        ]);
+        expect(server.calls).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ method: 'GET', url: '/api/cc/benchmarks/runs/501' }),
+            expect.objectContaining({ method: 'GET', url: '/api/cc/benchmarks/runs/502' }),
+          ])
+        );
+        expect(reactPropsOf(draft())?.value).toBe(
+          mode === 'chat'
+            ? 'Check these sessions.\nExample ID: session-a\nExample ID: session-b'
+            : 'ex-101, session-a, session-b'
+        );
+      } finally {
+        app.unmount();
+      }
+    }
+  );
 
   it('uses the saved study revision for inline task generation and keeps collector proof checks in force', async () => {
     const server = installGuideMockServer(await loadRealStudyServerValidators());

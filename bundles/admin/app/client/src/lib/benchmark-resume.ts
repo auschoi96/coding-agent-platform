@@ -4,6 +4,7 @@ export type WizardStep = 1 | 2 | 3 | 4 | 5;
 
 export interface PersistedWizardState {
   step: WizardStep;
+  batchInterrupted?: boolean;
   exampleId?: string;
   intakeRunId?: string;
   genId?: string;
@@ -127,7 +128,7 @@ export function syncBenchmarkWizardUser(
   }
 }
 
-const WIZARD_PARAM_KEYS = ['step', 'exampleId', 'intakeRunId', 'genId', 'genRunId'] as const;
+const WIZARD_PARAM_KEYS = ['step', 'batchInterrupted', 'exampleId', 'intakeRunId', 'genId', 'genRunId'] as const;
 const VALID_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const VALID_RUN_ID_RE = /^[1-9]\d{0,18}$/;
 
@@ -164,12 +165,15 @@ export function sanitizeStep(raw: unknown): WizardStep | undefined {
 
 function normalizeState(raw: {
   step?: unknown;
+  batchInterrupted?: unknown;
   exampleId?: unknown;
   intakeRunId?: unknown;
   genId?: unknown;
   genRunId?: unknown;
 }): PersistedWizardState {
   const step = sanitizeStep(raw.step) ?? 1;
+  // A single example or run cannot represent a batch, even if stale IDs are present.
+  if (raw.batchInterrupted === true) return { step, batchInterrupted: true };
   const exampleId = sanitizeId(raw.exampleId);
   const intakeRunId = sanitizeRunId(raw.intakeRunId);
   const genId = sanitizeId(raw.genId);
@@ -194,14 +198,16 @@ export function readWizardState(
 ): PersistedWizardState {
   const params = new URLSearchParams(search);
   const urlStep = sanitizeStep(params.get('step'));
+  const batchInterrupted = params.get('batchInterrupted') === 'true';
   const urlExampleId = sanitizeId(params.get('exampleId'));
   const urlIntakeRunId = sanitizeRunId(params.get('intakeRunId'));
   const urlGenId = sanitizeId(params.get('genId'));
   const urlGenRunId = sanitizeRunId(params.get('genRunId'));
 
-  if (urlStep !== undefined || urlExampleId || urlIntakeRunId || urlGenId || urlGenRunId) {
+  if (batchInterrupted || urlStep !== undefined || urlExampleId || urlIntakeRunId || urlGenId || urlGenRunId) {
     return normalizeState({
       step: urlStep ?? 1,
+      batchInterrupted,
       exampleId: urlExampleId,
       intakeRunId: urlIntakeRunId,
       genId: urlGenId,
@@ -230,6 +236,7 @@ export function readWizardState(
     const obj = parsed as Record<string, unknown>;
     return normalizeState({
       step: obj.step,
+      batchInterrupted: obj.batchInterrupted,
       exampleId: obj.exampleId,
       intakeRunId: obj.intakeRunId,
       genId: obj.genId,
@@ -248,7 +255,7 @@ export function writeWizardState(
   scope?: Partial<BenchmarkWizardScope> | null
 ): void {
   const normalized = normalizeState(state);
-  const empty = normalized.step === 1 && !hasAnyIdentity(normalized);
+  const empty = normalized.step === 1 && !normalized.batchInterrupted && !hasAnyIdentity(normalized);
 
   if (historyLike) {
     const base = currentUrl ?? (typeof window !== 'undefined' ? window.location.href : 'http://localhost/benchmarks');
@@ -257,6 +264,8 @@ export function writeWizardState(
       for (const key of WIZARD_PARAM_KEYS) url.searchParams.delete(key);
     } else {
       url.searchParams.set('step', String(normalized.step));
+      if (normalized.batchInterrupted) url.searchParams.set('batchInterrupted', 'true');
+      else url.searchParams.delete('batchInterrupted');
       if (normalized.exampleId) url.searchParams.set('exampleId', normalized.exampleId);
       else url.searchParams.delete('exampleId');
       if (normalized.intakeRunId) url.searchParams.set('intakeRunId', normalized.intakeRunId);
@@ -315,6 +324,16 @@ export function clearWizardState(
 
 export function resolveResumePlan(persisted: PersistedWizardState, examples: readonly BenchmarkExample[]): ResumePlan {
   const clean = normalizeState(persisted);
+
+  if (clean.batchInterrupted) {
+    return {
+      step: 1,
+      resumed: true,
+      action: { kind: 'none' },
+      banner:
+        'Your session batch was interrupted. Some intake jobs may still be running or have finished. Check Benchmarks → Recent runs and registered examples before reselecting sessions.',
+    };
+  }
 
   // 1. Mid-generation refresh: always resume Step 4 and poll existing genRunId (never start a Job).
   if (clean.genRunId) {

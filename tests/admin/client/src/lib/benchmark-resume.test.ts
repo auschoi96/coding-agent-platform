@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { BenchmarkExample } from '@app/shared/benchmark-types';
 import {
   BENCHMARK_RESUME_STORAGE_KEY,
+  buildWizardStorageKey,
   clearWizardState,
   readWizardState,
   resolveResumePlan,
@@ -213,6 +214,70 @@ describe('writeWizardState & clearWizardState', () => {
 
     expect(replaceState).toHaveBeenCalledWith(null, '', '/benchmarks');
     expect(storage.getItem(BENCHMARK_RESUME_STORAGE_KEY)).toBeNull();
+  });
+});
+
+describe('interrupted session batches', () => {
+  const scope = { workspaceUrl: 'https://host.example', catalog: 'cat', user: 'admin@example.com' };
+  const marker: PersistedWizardState = { step: 2, batchInterrupted: true };
+  const stale = { exampleId: 'ex-done', intakeRunId: '10', genId: 'gen-1', genRunId: '20' };
+  const staleQuery = new URLSearchParams(stale).toString();
+  const url = 'https://host.example/benchmarks?tab=create&step=2&batchInterrupted=true#review';
+
+  it('round-trips only the marker and step through the URL and scoped storage', () => {
+    const storage = makeMemoryStorage();
+    const replaceState = vi.fn();
+    const previous = `https://host.example/benchmarks?tab=create&step=4&${staleQuery}#review`;
+    writeWizardState({ ...marker, ...stale }, { replaceState }, storage, previous, scope);
+    expect(replaceState).toHaveBeenCalledWith(null, '', '/benchmarks?tab=create&step=2&batchInterrupted=true#review');
+    expect(readWizardState(new URL(url).search, null, scope)).toEqual(marker);
+    expect(storage.getItem(buildWizardStorageKey(scope)!)).toBe(JSON.stringify(marker));
+    expect(storage.getItem(BENCHMARK_RESUME_STORAGE_KEY)).toBeNull();
+    expect(readWizardState('', storage, scope)).toEqual(marker);
+    expect(readWizardState('', storage, { ...scope, catalog: 'other' })).toEqual({ step: 1 });
+  });
+
+  it('ignores stale IDs and returns to Step 1 without polling, posting or hydrating an example', () => {
+    const storage = makeMemoryStorage();
+    writeWizardState({ step: 4, ...stale }, null, storage, url, scope);
+    expect(readWizardState('?step=2&batchInterrupted=true', storage, scope)).toEqual(marker);
+    expect(readWizardState(`?step=2&batchInterrupted=true&${staleQuery}`, null)).toEqual(marker);
+    storage.setItem(buildWizardStorageKey(scope)!, JSON.stringify({ ...marker, ...stale }));
+    expect(readWizardState('', storage, scope)).toEqual(marker);
+    for (const state of [marker, { ...marker, ...stale }, { ...marker, exampleId: 'ex-done' }]) {
+      const { banner, ...plan } = resolveResumePlan(state, [makeExample('ex-done')]);
+      expect(plan).toEqual({ step: 1, resumed: true, action: { kind: 'none' } });
+      expect(banner).toContain('batch was interrupted');
+      expect(banner).toContain('Benchmarks → Recent runs and registered examples before reselecting sessions');
+    }
+  });
+
+  it('clears the marker on ordinary writes, bare Step 1 and explicit reset', () => {
+    const storage = makeMemoryStorage();
+    const replaceState = vi.fn();
+    const single: PersistedWizardState = { step: 3, exampleId: 'ex-new' };
+    writeWizardState(marker, null, storage, url, scope);
+    writeWizardState(single, { replaceState }, storage, url, scope);
+    expect(replaceState).toHaveBeenLastCalledWith(null, '', '/benchmarks?tab=create&step=3&exampleId=ex-new#review');
+    expect(readWizardState('', storage, scope)).toEqual(single);
+    for (const reset of ['step1', 'clear']) {
+      writeWizardState(marker, null, storage, url, scope);
+      if (reset === 'step1') writeWizardState({ step: 1 }, { replaceState }, storage, url, scope);
+      else clearWizardState({ replaceState }, storage, url, scope);
+      expect(replaceState).toHaveBeenLastCalledWith(null, '', '/benchmarks?tab=create#review');
+      expect(storage.getItem(buildWizardStorageKey(scope)!)).toBeNull();
+    }
+  });
+
+  it('requires an explicit true marker and preserves ordinary URL precedence', () => {
+    const storage = makeMemoryStorage();
+    writeWizardState(marker, null, storage, url, scope);
+    expect(readWizardState('?step=2&batchInterrupted=false&intakeRunId=10', storage, scope)).toEqual({
+      step: 2,
+      intakeRunId: '10',
+    });
+    storage.setItem(buildWizardStorageKey(scope)!, JSON.stringify({ step: 2, batchInterrupted: 'true' }));
+    expect(readWizardState('', storage, scope)).toEqual({ step: 2 });
   });
 });
 

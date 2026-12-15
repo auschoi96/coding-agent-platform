@@ -25,6 +25,7 @@ import {
   SHA256_RE,
   csrfProblem,
   generatedDirVolumePath,
+  intakeIdempotencyToken,
   parseGenerateLogs,
   parseGeneratedReportJson,
   parseIntakeLogs,
@@ -74,7 +75,8 @@ type Method = 'GET' | 'POST';
 
 const INTAKE_JOB_NAME = 'cap-benchmark-intake';
 const GENERATE_JOB_NAME = 'cap-benchmark-generate';
-const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
+const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING', 'WAITING_FOR_RETRY'];
+const NO_OUTPUT_STATES = ['SKIPPED', 'INTERNAL_ERROR'];
 const ENV_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -847,6 +849,16 @@ export function toRunView(r: Json, job: 'intake' | 'generate'): BenchmarkRunView
   };
 }
 
+function outputTaskRunId(run: Json, state: string, result: string | null): number | null {
+  if (ACTIVE_STATES.includes(state) || NO_OUTPUT_STATES.includes(state) || NO_OUTPUT_STATES.includes(result ?? ''))
+    return null;
+  const task: unknown = Array.isArray(run.tasks) ? run.tasks[0] : null;
+  if (!isObj(task) || typeof task.run_id !== 'number') return null;
+  const [taskState, taskResult] = runState(task);
+  if (NO_OUTPUT_STATES.includes(taskState) || NO_OUTPUT_STATES.includes(taskResult ?? '')) return null;
+  return task.run_id;
+}
+
 export function registerBenchmarks(
   app: Application,
   asUser: AsUser,
@@ -977,10 +989,11 @@ export function registerBenchmarks(
     return (Array.isArray(listed.runs) ? listed.runs : []).filter(isObj).map((r) => toRunView(r, job));
   };
 
-  const runNow = async (jobId: number, params: Record<string, string>): Promise<number> => {
+  const runNow = async (jobId: number, params: Record<string, string>, idempotencyToken?: string): Promise<number> => {
     const r = (await call('POST', '/api/2.2/jobs/run-now', undefined, {
       job_id: jobId,
       job_parameters: params,
+      ...(idempotencyToken ? { idempotency_token: idempotencyToken } : {}),
     })) as Json;
     return Number(r.run_id);
   };
@@ -1284,7 +1297,7 @@ export function registerBenchmarks(
       });
 
       const jobId = await findJobId(INTAKE_JOB_NAME);
-      const run = await runNow(jobId, {
+      const params = {
         example_id: v.exampleId,
         source_kind: v.sourceKind,
         label: v.label,
@@ -1293,7 +1306,9 @@ export function registerBenchmarks(
         suite_goal: v.suiteGoal,
         notes: v.notes,
         created_by: createdBy,
-      });
+      };
+      const token = v.intakeRequestId ? intakeIdempotencyToken(v.intakeRequestId, params) : undefined;
+      const run = await runNow(jobId, params, token);
       return { run, exampleId: v.exampleId };
     })
   );
@@ -1422,14 +1437,12 @@ export function registerBenchmarks(
 
       const [state, result] = runState(run);
       const url = typeof run.run_page_url === 'string' ? run.run_page_url : null;
-      const tasks = Array.isArray(run.tasks) ? run.tasks : [];
-      const taskRun = isObj(tasks[0]) && typeof tasks[0].run_id === 'number' ? tasks[0].run_id : null;
-      const done = !ACTIVE_STATES.includes(state) && taskRun !== null;
+      const taskRun = outputTaskRunId(run, state, result);
 
       let intakeSummary = null;
       let generateSummary = null;
       let error: string | null = null;
-      if (done) {
+      if (taskRun !== null) {
         const output = (await call('GET', '/api/2.2/jobs/runs/get-output', { run_id: String(taskRun) })) as Json;
         const logs = typeof output.logs === 'string' ? output.logs : '';
         const rawErr = typeof output.error === 'string' ? output.error : '';
@@ -1518,8 +1531,7 @@ export function registerBenchmarks(
             continue;
           }
           const [state, result] = runState(r);
-          const tasks = Array.isArray(r.tasks) ? r.tasks : [];
-          const taskRunId = isObj(tasks[0]) && typeof tasks[0].run_id === 'number' ? tasks[0].run_id : null;
+          const taskRunId = outputTaskRunId(r, state, result);
           matched.push({
             run: Number(r.run_id),
             proofId,

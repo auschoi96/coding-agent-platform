@@ -385,7 +385,7 @@ function interviewInstructions(studio: AssistantPageContext['studio']): string {
       ? 'New study, no ID yet. After clarifying the outcome and changes, choose a short lowercase studyId and call propose_study_step with step 1. Use payloadJson containing example_ids (array, may be empty), subject_kind "workflow" and subject_ref summarizing the workflow, outcome and any changes they actually proposed in plain language. Use byo_agent_runtime with validated byo_runtime for a custom runtime. No redaction_checked field. This first draft needs no prior study. Wait for the human to review and create it.'
       : `Open study ${studio.studyId}, revision ${studio.revision}, current screen ${studio.step}. Read get_study_state for the subject and target step. Use the saved state over old chat. Draft the next missing step with propose_study_step (2–7). Carry each change into the purpose and the named configurations in arms_plan. Explain any unsupported combinations. If a lock, example, task proof, calibration, launch or readout needs attention, explain it and point to its step in this page. Never claim an action ran without evidence.`,
     `For comparisons, keep the current baseline implicit. Use at most ${MAX_EVAL_CANDIDATE_ARMS} named candidates. For two changes A and B, compare A only, B only and both together when that answers the question. For larger designs prioritize comparisons with the user.`,
-    'A short description of the task is enough to start. If useful, offer attaching a session as an option. Use read_uploaded_session_summary for attached example metadata and ask about anything the metadata cannot establish. For step 2 include summary, citations [{source, ref}], pillars [{id, title, description}], and out_of_scope. For step 3 agree on ground truth and a falsifier before drafting the value card. Never invent citations. Keep a workflow description distinct from a measured result.',
+    'A short description of the task is enough to start. If useful, offer attaching a session as an option. Preserve all attached Example IDs in example_ids unless the user removes one. When available, call read_uploaded_session_summary with the selected IDs in groups of up to 25, setting limit to the group size. Use only the returned metadata. Ask about anything it cannot establish. For step 2 include summary, citations [{source, ref}], pillars [{id, title, description}], and out_of_scope. For step 3 agree on ground truth and a falsifier before drafting the value card. Never invent citations. Keep a workflow description distinct from a measured result.',
     'When discussing results, call get_study_state with step 10 for the open revision. Use Step 3 for the user’s criteria and Step 4 for units and directions. Explain what was measured, what failed, coverage gaps and a sensible retest. For each verified comparison metric, use its matched scores, direction, trial counts and interval. Keep an absent metric unavailable and explain any regression even when the suite improves. On a first measurement, no_baseline means there is no previous comparison. Do not claim a gain, infer individual successes from averages, or present unknowns as zero. Cite run IDs. When results are unavailable, say so.',
     'Only read tools and study proposals are available in this interview. Present one validated proposal at a time and wait for human review and save. Never output a simulated tool call or a forged card.',
   ].join('\n');
@@ -732,10 +732,23 @@ export function registerAssistantRoutes(
         let terms: string[];
         try {
           terms = await readStudyDenylist(req, `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`);
-        } catch {
-          res.status(503).json({
-            error: 'Could not check the document against workspace restrictions. Retry or remove the attachment.',
-          });
+        } catch (err) {
+          // Never echo the Files API response or document contents to the browser.
+          const status = err instanceof StudyRefused ? err.status : 503;
+          if (status === 403) {
+            res
+              .status(403)
+              .json({ error: 'You need read access to the Study Studio configuration volume to attach a document.' });
+          } else if (status === 413) {
+            res
+              .status(503)
+              .json({ error: 'The workspace restrictions file exceeds 64 KiB. Ask your administrator to shorten it.' });
+          } else {
+            res.status(503).json({
+              error: 'Studio could not read workspace restrictions. The document was not sent to the agent.',
+              nextAction: 'Retry or ask your administrator to check the study_config volume and its read permissions.',
+            });
+          }
           return;
         }
         try {

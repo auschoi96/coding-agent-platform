@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { STAGING_ID_RE } from './input-edits';
 import { redactSecrets } from './redact';
 import { canonicalCostPreviewPayload, type PriceEntry } from '../shared/cost-preview';
+import { canonicalJsonStringify } from '../shared/study-types';
 import {
   MAX_METRIC_DESCRIPTION_CHARS,
   MAX_METRICS_JSON_BYTES,
@@ -49,6 +50,7 @@ export const TASK_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const WORK_TYPE_RE = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,63}$/;
 export const MODEL_NAME_RE = /^[A-Za-z0-9._:/-]{1,160}$/;
 export const SESSION_ID_RE = /^[A-Za-z0-9._:/-]{1,160}$/;
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export const SHA256_RE = /^[0-9a-f]{64}$/;
 export const PLAIN_CATALOG_RE = /^[A-Za-z0-9_]+$/;
 export const RUN_ID_RE = /^[0-9]{1,30}$/;
@@ -155,6 +157,7 @@ export function validateUploadInput(input: {
 }
 
 export interface ValidatedIngest {
+  intakeRequestId?: string;
   exampleId: string;
   sourceKind: WorkspaceSourceKind;
   sourceSessionId: string;
@@ -170,6 +173,10 @@ export function validateIngestInput(
 ): ValidationResult<ValidatedIngest> {
   const csrf = csrfProblem(actionHeader, 'ingest');
   if (csrf) return { ok: false, status: 400, error: csrf };
+  const { intakeRequestId } = body;
+  if (intakeRequestId !== undefined && (typeof intakeRequestId !== 'string' || !UUID_V4_RE.test(intakeRequestId))) {
+    return { ok: false, status: 400, error: 'intakeRequestId must be a UUID v4' };
+  }
   if (typeof body.exampleId !== 'string' || !EXAMPLE_ID_RE.test(body.exampleId)) {
     return { ok: false, status: 400, error: 'exampleId must match ^[a-z0-9][a-z0-9_-]{0,63}$' };
   }
@@ -189,6 +196,7 @@ export function validateIngestInput(
   return {
     ok: true,
     value: {
+      ...(intakeRequestId ? { intakeRequestId: intakeRequestId.toLowerCase() } : {}),
       exampleId: body.exampleId,
       sourceKind: body.sourceKind as WorkspaceSourceKind,
       sourceSessionId: body.sourceSessionId.trim(),
@@ -198,6 +206,14 @@ export function validateIngestInput(
       notes: typeof body.notes === 'string' ? body.notes.trim().slice(0, 2000) : '',
     },
   };
+}
+
+// Bind retries to the exact Job inputs, including the verified caller in created_by.
+export function intakeIdempotencyToken(
+  intakeRequestId: string,
+  params: Record<string, string> & { created_by: string }
+): string {
+  return createHash('sha256').update(canonicalJsonStringify({ intakeRequestId, params })).digest('hex');
 }
 
 export interface ValidatedGenerate {

@@ -1,7 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { StudyTaskImport } from '@/components/StudyTaskImport';
 import { generationPayload } from '@/lib/study-task-import';
+import {
+  availableExampleId,
+  exampleIdIssue,
+  ingestSession,
+  IntakeRejected,
+  sessionKey,
+  validSession,
+  type WorkspacePick,
+} from '@/lib/workspace-intake';
+import { WorkspaceIntakeReview } from '@/components/WorkspaceIntakeReview';
 import {
   Alert,
   AlertDescription,
@@ -113,7 +123,7 @@ import type { DraftStartResponse } from '../../../shared/draft-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
+const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING', 'WAITING_FOR_RETRY'];
 
 function slugifyMetricName(raw: string): string {
   return raw
@@ -191,9 +201,21 @@ function labelTone(label: string): Tone {
   return 'neutral';
 }
 
-function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: BenchmarkRunStatusResponse) => void }) {
+function BenchmarkRunWatch({
+  run,
+  onDone,
+  expectedExample,
+  onPause,
+}: {
+  run: number;
+  onDone: (status: BenchmarkRunStatusResponse) => void;
+  expectedExample?: string;
+  onPause?: () => void;
+}) {
   const [seen, setSeen] = useState<BenchmarkRunStatusResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const finish = useEffectEvent(onDone);
 
   useEffect(() => {
     let live = true;
@@ -205,11 +227,25 @@ function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: Benc
         const body = (await r.json().catch(() => null)) as (BenchmarkRunStatusResponse & { error?: string }) | null;
         if (!r.ok || !body) throw new Error(body?.error ?? `HTTP ${r.status}`);
         if (!live || ctrl.signal.aborted) return;
+        if (
+          expectedExample &&
+          (body.run !== run ||
+            body.job !== 'intake' ||
+            (!ACTIVE_STATES.includes(body.state) &&
+              !['TERMINATED', 'SKIPPED', 'INTERNAL_ERROR'].includes(body.state)) ||
+            (body.state === 'TERMINATED' && !body.result) ||
+            (body.state === 'TERMINATED' &&
+              body.result === 'SUCCESS' &&
+              body.intakeSummary?.exampleId !== expectedExample))
+        ) {
+          throw new Error(`Cannot confirm the result of intake run ${run} for ${expectedExample}.`);
+        }
+        setError(null);
         setSeen(body);
         if (ACTIVE_STATES.includes(body.state)) {
           timer = setTimeout(() => void tick(), 4000);
         } else {
-          onDone(body);
+          finish(body);
         }
       } catch (e) {
         if (!live || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
@@ -222,9 +258,29 @@ function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: Benc
       ctrl.abort();
       if (timer !== null) clearTimeout(timer);
     };
-  }, [run, onDone]);
+  }, [run, attempt, expectedExample]);
 
-  if (error) return <Failed error={error} />;
+  if (error)
+    return (
+      <div className="space-y-2">
+        <Failed error={error} />
+        <Button
+          variant="outline"
+          data-testid="benchmark-retry-status"
+          onClick={() => {
+            setError(null);
+            setAttempt((n) => n + 1);
+          }}
+        >
+          Check run {run} again
+        </Button>
+        {onPause && (
+          <Button variant="ghost" onClick={onPause}>
+            Pause intake
+          </Button>
+        )}
+      </div>
+    );
   if (!seen) {
     return (
       <div className="space-y-2 text-sm">
@@ -235,7 +291,9 @@ function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: Benc
           <span>Run {run}</span>
         </div>
         <RunningNote heading="Starting benchmark job..." data-testid="benchmark-run-running-note">
-          This job is running in the background. You can leave this page; the status updates here while open.
+          {expectedExample
+            ? 'Keep this page open to continue intake.'
+            : 'This job is running in the background. You can leave this page; the status updates here while open.'}
         </RunningNote>
       </div>
     );
@@ -257,7 +315,9 @@ function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: Benc
       </div>
       {isRunActive && (
         <RunningNote heading="Running benchmark job..." data-testid="benchmark-run-running-note">
-          This job is running in the background. You can leave this page; the status updates here while open.
+          {expectedExample
+            ? 'Keep this page open to continue intake.'
+            : 'This job is running in the background. You can leave this page; the status updates here while open.'}
         </RunningNote>
       )}
       {seen.error && <div className="text-xs text-destructive break-words">{seen.error}</div>}
@@ -307,7 +367,7 @@ export interface BenchmarksPageInitialState {
 }
 
 type StudioMode =
-  | { kind: 'example'; onSelect: (id: string) => void }
+  | { kind: 'example'; onSelect: (id: string) => void; onSelectMany?: (ids: string[]) => void }
   | { kind: 'task'; studyId: string; revision: number };
 
 export function BenchmarksPage({
@@ -321,6 +381,8 @@ export function BenchmarksPage({
   const [routeParams, setSearchParams] = useSearchParams();
   const embedded = Boolean(studio);
   const selectExample = studio?.kind === 'example' ? studio.onSelect : undefined;
+  const selectMany = studio?.kind === 'example' ? studio.onSelectMany : undefined;
+  const allowMany = !embedded || Boolean(selectMany);
   const studyId = studio?.kind === 'task' ? studio.studyId : null;
   const revision = studio?.kind === 'task' ? studio.revision : null;
   const searchParams = useMemo(() => {
@@ -431,7 +493,14 @@ export function BenchmarksPage({
   const [uploadKind, setUploadKind] = useState<UploadSourceKind>('claude_code');
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
-  const [selectedSession, setSelectedSession] = useState<WorkspaceSessionOption | null>(null);
+  const [picks, setPicks] = useState<WorkspacePick[]>([]);
+  const selectedSession = picks[0];
+  const registered = picks.filter((pick) => pick.status === 'registered');
+  const batch = sourceMode === 'workspace' && (picks.length > 1 || picks.some((pick) => pick.status !== 'ready'));
+  const currentPick = picks.find((pick) => pick.status === 'running');
+  const unconfirmed = picks.some((pick) => pick.status === 'unconfirmed');
+  const batchController = useRef<AbortController | null>(null);
+  useEffect(() => () => batchController.current?.abort(), []);
   const [manualSessionKind, setManualSessionKind] = useState<'agent_turns' | 'session_review'>('agent_turns');
   const [manualSessionId, setManualSessionId] = useState('');
 
@@ -451,11 +520,13 @@ export function BenchmarksPage({
     initialPlan.action.kind === 'poll_intake' ? initialPlan.action.runId : null
   );
   const [intakeResult, setIntakeResult] = useState<ParsedIntakeSummary | null>(null);
+  const intakeActive = intakeBusy || intakeRun !== null;
 
   // Step 3 state: cost preview + generate
   const [primaryExampleId, setPrimaryExampleId] = useState(
     initialState?.primaryExampleId ?? (initialPlan.step >= 3 ? (initialPlan.exampleId ?? '') : '')
   );
+  const [recentlyRegistered, setRecentlyRegistered] = useState<WorkspacePick[]>([]);
   const [pairedIds, setPairedIds] = useState<string[]>([]);
   const [taskSlug, setTaskSlug] = useState(
     initialPlan.step >= 3 && initialPlan.exampleId ? slugify(`bench-${initialPlan.exampleId}`) : ''
@@ -515,11 +586,28 @@ export function BenchmarksPage({
   const hydratedExamplesRef = useRef(false);
 
   const examples = examplesRes.data?.examples ?? [];
+  const generationExamples = [
+    ...examples,
+    ...recentlyRegistered.filter((pick) => !examples.some((ex) => ex.exampleId === pick.exampleId)),
+  ];
+  const existingIds = generationExamples.map((ex) => ex.exampleId);
+  const pickIssues = picks.map((pick, index) =>
+    pick.status === 'registered' || pick.status === 'unconfirmed'
+      ? null
+      : exampleIdIssue(pick.exampleId, [...existingIds, ...picks.filter((_, i) => i !== index).map((p) => p.exampleId)])
+  );
+  const singleIssue = sourceMode === 'workspace' && !batch ? exampleIdIssue(exampleId.trim(), existingIds) : null;
   const filteredSessions = useMemo(() => {
     const all = sessionsRes.data?.sessions ?? [];
-    if (!clusterFilter.harness) return all;
-    const targetHarness = clusterFilter.harness.toLowerCase();
-    return all.filter((s) => (s.codingAgent ?? '').toLowerCase() === targetHarness);
+    const targetHarness = clusterFilter.harness?.toLowerCase();
+    const seen = new Set<string>();
+    return all.filter((s) => {
+      if (targetHarness && s.codingAgent?.toLowerCase() !== targetHarness) return false;
+      const key = sessionKey(s);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   }, [sessionsRes.data?.sessions, clusterFilter.harness]);
   const installBaseRelease = examplesRes.data?.installBaseRelease ?? null;
   const installInputsDigest = examplesRes.data?.installInputsDigest ?? null;
@@ -551,9 +639,27 @@ export function BenchmarksPage({
     }
   }, [examplesRes.data, initialPlan]);
 
+  useEffect(() => {
+    if (!batch || !intakeActive || typeof window === 'undefined' || !window.addEventListener) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [batch, intakeActive]);
+
   // Persist wizard state to URL search params (primary) and sessionStorage (secondary).
   useEffect(() => {
     if (embedded || typeof window === 'undefined' || !window.location) return;
+    // A single run cannot restore the rest of a queue or a set of paired examples.
+    if ((step === 2 && batch) || (step === 3 && pairedIds.length && !genRun)) {
+      writeWizardState(
+        { step: 2, batchInterrupted: true },
+        window.history ?? null,
+        getSafeSessionStorage(),
+        window.location.href,
+        wizardScope
+      );
+      return;
+    }
     const activeExampleId =
       step >= 3
         ? primaryExampleId.trim() || undefined
@@ -569,7 +675,19 @@ export function BenchmarksPage({
       ...(genRun !== null ? { genRunId: String(genRun) } : {}),
     };
     writeWizardState(nextState, window.history ?? null, getSafeSessionStorage(), window.location.href, wizardScope);
-  }, [step, exampleId, primaryExampleId, intakeRun, genRun, genSummary, genMeta, wizardScope, embedded]);
+  }, [
+    step,
+    exampleId,
+    primaryExampleId,
+    intakeRun,
+    genRun,
+    genSummary,
+    genMeta,
+    wizardScope,
+    embedded,
+    batch,
+    pairedIds.length,
+  ]);
 
   const resetWizard = useCallback(() => {
     if (!embedded && typeof window !== 'undefined' && window.location) {
@@ -579,7 +697,8 @@ export function BenchmarksPage({
     setSourceMode('upload');
     setUploadFile(null);
     setFileError(null);
-    setSelectedSession(null);
+    setPicks([]);
+    setRecentlyRegistered([]);
     setManualSessionId('');
     setExampleId(`ex-${Date.now().toString(36)}`);
     setIntakeBusy(false);
@@ -678,6 +797,7 @@ export function BenchmarksPage({
   const selectExistingExample = (ex: BenchmarkExample) => {
     if (selectExample) return selectExample(ex.exampleId);
     setPrimaryExampleId(ex.exampleId);
+    setPairedIds([]);
     setTaskSlug((prev) => prev || slugify(`bench-${ex.exampleId}`));
     setGenWorkType(ex.workType ?? '');
     setGenSuiteGoal(ex.suiteGoal ?? '');
@@ -689,10 +809,117 @@ export function BenchmarksPage({
     setPairedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
+  const toggleSession = (session: WorkspaceSessionOption) => {
+    const key = sessionKey(session);
+    const next = allowMany ? picks.filter((pick) => sessionKey(pick) !== key) : [];
+    if (!allowMany || next.length === picks.length) {
+      next.push({
+        sourceKind: session.sourceKind,
+        sessionId: session.sessionId.trim(),
+        exampleId: availableExampleId(slugify(session.sessionId), [...existingIds, ...next.map((p) => p.exampleId)]),
+        label,
+        status: 'ready',
+      });
+    }
+    setManualSessionId('');
+    setIntakeError(null);
+    setPicks(next);
+    if (next.length) {
+      setExampleId(next[0].exampleId);
+      setLabel(next[0].label);
+    }
+  };
+
+  const continueWithExamples = useCallback(
+    (ids: string[], completed: WorkspacePick[] = []) => {
+      if (completed.length) {
+        setRecentlyRegistered(completed);
+        setPicks([]);
+        setExampleId('');
+      }
+      if (selectExample) {
+        if (ids.length === 1) selectExample(ids[0]);
+        else selectMany?.(ids);
+        return;
+      }
+      setPrimaryExampleId(ids[0]);
+      setPairedIds(ids.slice(1));
+      setTaskSlug(slugify(`bench-${ids[0]}`));
+      setGenWorkType(workType.trim());
+      setGenSuiteGoal(suiteGoal.trim());
+      setCostConfirmed(false);
+      setStep(3);
+    },
+    [selectExample, selectMany, workType, suiteGoal]
+  );
+
+  // A click or a confirmed terminal run advances the queue. Re-renders never start a job.
+  const advanceBatch = useCallback(
+    async (rows: WorkspacePick[]) => {
+      const controller = batchController.current;
+      if (!controller || controller.signal.aborted) return;
+      setIntakeRun(null);
+      const next = [...rows];
+      for (const [index, pick] of rows.entries()) {
+        if (pick.status !== 'ready' && pick.status !== 'unconfirmed') continue;
+        const submission = pick.submission ?? {
+          exampleId: pick.exampleId,
+          label: pick.label,
+          workType: workType.trim(),
+          suiteGoal: suiteGoal.trim(),
+          notes: notes.trim(),
+          intakeRequestId: crypto.randomUUID(),
+        };
+        next[index] = { ...pick, submission, status: 'running', error: undefined };
+        setPicks([...next]);
+        try {
+          const run = await ingestSession(pick, submission, controller.signal);
+          if (!controller.signal.aborted) setIntakeRun(run);
+          return;
+        } catch (e) {
+          if (controller.signal.aborted) return;
+          if (e instanceof IntakeRejected && pick.status !== 'unconfirmed') {
+            next[index] = { ...pick, status: 'failed', error: e.message };
+            continue;
+          }
+          next[index] = {
+            ...pick,
+            submission,
+            status: 'unconfirmed',
+            error:
+              'This job may have started. Resume with the same request to recover its run, or check Benchmarks → Recent runs.',
+          };
+          break;
+        }
+      }
+      batchController.current = null;
+      setPicks(next);
+      setIntakeBusy(false);
+      reload();
+      if (next.every((pick) => pick.status === 'registered'))
+        continueWithExamples(
+          next.map((pick) => pick.exampleId),
+          next
+        );
+    },
+    [workType, suiteGoal, notes, reload, continueWithExamples]
+  );
+
   const startIntake = async () => {
+    if (intakeActive || batchController.current || (batch ? pickIssues.some(Boolean) : singleIssue)) return;
     setIntakeBusy(true);
     setIntakeError(null);
     setIntakeResult(null);
+    if (batch) {
+      batchController.current = new AbortController();
+      return advanceBatch(
+        picks.map((pick) =>
+          pick.status === 'failed' && !unconfirmed
+            ? { ...pick, status: 'ready', submission: undefined, error: undefined }
+            : pick
+        )
+      );
+    }
     try {
       if (sourceMode === 'upload') {
         if (!uploadFile) throw new Error('Choose a local session file first.');
@@ -714,25 +941,15 @@ export function BenchmarksPage({
         if (!r.ok || !body?.run) throw new Error(body?.error ?? `HTTP ${r.status}`);
         setIntakeRun(body.run);
       } else {
-        const sid = selectedSession?.sessionId ?? manualSessionId.trim();
-        const kind = selectedSession?.sourceKind ?? manualSessionKind;
-        if (!sid) throw new Error('Pick a workspace session or enter its session ID.');
-        const r = await fetch('/api/cc/benchmarks/ingest', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-CC-Action': 'ingest' },
-          body: JSON.stringify({
+        setIntakeRun(
+          await ingestSession(selectedSession ?? { sourceKind: manualSessionKind, sessionId: manualSessionId }, {
             exampleId: exampleId.trim(),
-            sourceKind: kind,
-            sourceSessionId: sid,
             label,
             workType: workType.trim(),
             suiteGoal: suiteGoal.trim(),
             notes: notes.trim(),
-          }),
-        });
-        const body = (await r.json().catch(() => null)) as { run?: number; exampleId?: string; error?: string } | null;
-        if (!r.ok || !body?.run) throw new Error(body?.error ?? `HTTP ${r.status}`);
-        setIntakeRun(body.run);
+          })
+        );
       }
     } catch (e) {
       setIntakeError(e instanceof Error ? e.message : String(e));
@@ -743,22 +960,36 @@ export function BenchmarksPage({
 
   const onIntakeDone = useCallback(
     (status: BenchmarkRunStatusResponse) => {
+      if (batch) {
+        void advanceBatch(
+          picks.map((pick) => {
+            if (pick.status !== 'running') return pick;
+            return status.state === 'TERMINATED' && status.result === 'SUCCESS'
+              ? { ...pick, status: 'registered' }
+              : {
+                  ...pick,
+                  status: 'failed',
+                  error: formatRunEndedMessage('cap-benchmark-intake', status.state, status.result),
+                };
+          })
+        );
+        return;
+      }
       setIntakeRun(null);
       reload();
       if (status.result === 'SUCCESS') {
         setIntakeResult(status.intakeSummary);
         const resolvedId = status.intakeSummary?.exampleId || exampleId.trim();
-        if (selectExample) return selectExample(resolvedId);
-        setPrimaryExampleId(resolvedId);
-        setTaskSlug(slugify(`bench-${resolvedId}`));
-        setGenWorkType(workType.trim());
-        setGenSuiteGoal(suiteGoal.trim());
-        setStep(3);
+        if (exampleIdIssue(resolvedId, [])) {
+          setIntakeError('Intake finished with an invalid example ID. Check recent runs before retrying.');
+          return;
+        }
+        continueWithExamples([resolvedId]);
       } else {
         setIntakeError(status.error ?? formatRunEndedMessage('cap-benchmark-intake', status.state, status.result));
       }
     },
-    [exampleId, workType, suiteGoal, reload, selectExample]
+    [exampleId, reload, batch, picks, advanceBatch, continueWithExamples]
   );
 
   const metricErrors = useMemo(() => metrics.map((row, idx) => metricDraftRowError(row, idx, metrics)), [metrics]);
@@ -776,7 +1007,9 @@ export function BenchmarksPage({
         ? `uploaded ${uploadKind} file (${uploadFile?.name ?? 'session'})`
         : `workspace session ${selectedSession?.sessionId ?? (manualSessionId || 'selected')} (${selectedSession?.sourceKind ?? manualSessionKind})`;
     const prompt = [
-      `Suggest 1-5 named benchmark metrics for example "${exampleId.trim() || 'new-example'}" (label: ${label}) from ${sourceContext}.`,
+      batch
+        ? `Suggest 1-5 named benchmark metrics for ${picks.length} workspace sessions. Outcomes in selection order: ${picks.map((p) => p.label).join(', ')}.`
+        : `Suggest 1-5 named benchmark metrics for example "${exampleId.trim() || 'new-example'}" (label: ${label}) from ${sourceContext}.`,
       workType.trim() ? `Work type: ${workType.trim()}.` : '',
       suiteGoal.trim() ? `Benchmark goal: ${suiteGoal.trim()}.` : '',
       'Return each metric as a snake_case slug (^[a-z0-9][a-z0-9_]{0,63}$), a plain description <= 200 chars, and optional kind (gating|side|continuous), direction (higher_is_better|lower_is_better), range [min, max], unit (<= 16 chars), and source (tests|collector; collector is only supported for side or continuous metrics with provenance in-container).',
@@ -791,6 +1024,8 @@ export function BenchmarksPage({
     uploadKind,
     uploadFile,
     selectedSession,
+    batch,
+    picks,
     manualSessionId,
     manualSessionKind,
     exampleId,
@@ -995,6 +1230,16 @@ export function BenchmarksPage({
         ? Boolean(selectedSession || manualSessionId.trim())
         : false;
 
+  const intakeButtonText = () => {
+    if (sourceMode === 'upload') return 'Upload & run intake';
+    if (!batch) return 'Run intake';
+    if (intakeActive) return 'Running intake…';
+    if (unconfirmed) return 'Resume with the same request';
+    if (!picks.some((pick) => pick.status === 'ready')) return 'Retry failed sessions';
+    const remaining = picks.length - registered.length;
+    return `Run intake for ${remaining} ${remaining === 1 ? 'session' : 'sessions'}`;
+  };
+
   const startDraftAdopt = async () => {
     setDraftBusy(true);
     setDraftError(null);
@@ -1174,7 +1419,13 @@ export function BenchmarksPage({
                     Value-suite CLI runbook
                   </Button>
                   {(step > 1 || resumeBanner) && (
-                    <Button size="sm" variant="ghost" onClick={resetWizard} title="Clear resumed state and start over">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={intakeActive}
+                      onClick={resetWizard}
+                      title="Clear resumed state and start over"
+                    >
                       <RotateCcw className="size-3.5 mr-1" />
                       Start over
                     </Button>
@@ -1205,9 +1456,11 @@ export function BenchmarksPage({
         {!embedded && (
           <>
             <TabsList data-testid="benchmarks-main-tabs">
-              <TabsTrigger value="suites">Suites &amp; tasks</TabsTrigger>
+              <TabsTrigger value="suites" disabled={batch && intakeActive}>
+                Suites &amp; tasks
+              </TabsTrigger>
               <TabsTrigger value="create">Create from sessions</TabsTrigger>
-              <TabsTrigger value="runs">
+              <TabsTrigger value="runs" disabled={batch && intakeActive}>
                 Recent runs
                 {(examplesRes.data?.runs.length ?? 0) > 0 ? ` (${examplesRes.data?.runs.length})` : ''}
               </TabsTrigger>
@@ -1283,18 +1536,22 @@ export function BenchmarksPage({
           {!embedded && (
             <Stepper
               steps={stepperSteps}
-              onStepClick={(id) => {
-                const idx = stepperSteps.findIndex((s) => s.id === id);
-                if (idx >= 0) setStep((idx + 1) as WizardStep);
-              }}
+              onStepClick={
+                intakeActive
+                  ? undefined
+                  : (id) => {
+                      const idx = stepperSteps.findIndex((s) => s.id === id);
+                      if (idx >= 0) setStep((idx + 1) as WizardStep);
+                    }
+              }
             />
           )}
 
           {resumeBanner && (
             <Alert>
               <AlertTitle className="flex items-center justify-between gap-2">
-                <span>Session restored</span>
-                <Button size="sm" variant="outline" onClick={resetWizard}>
+                <span>{initialPlan.step === 1 ? 'Selection interrupted' : 'Session restored'}</span>
+                <Button size="sm" variant="outline" disabled={intakeActive} onClick={resetWizard}>
                   <RotateCcw className="size-3.5 mr-1.5" />
                   Start over
                 </Button>
@@ -1314,7 +1571,7 @@ export function BenchmarksPage({
           {step === 1 && !studyId && (
             <Panel
               title={embedded ? 'Choose a session' : '1. Choose a session source'}
-              description="Upload a local session export, pick a traced workspace session, or reuse an already-redacted example."
+              description="Upload a local session export, pick traced workspace sessions, or reuse an already-redacted example."
               source={`${kit.catalog}.cap_evals.benchmark_examples and workspace trace tables, read as you (OBO)`}
               icon={<FileUp />}
               iconTone="primary"
@@ -1346,7 +1603,9 @@ export function BenchmarksPage({
               <Tabs value={sourceMode} onValueChange={(v) => setSourceMode(v as SourceMode)} className="space-y-4">
                 <TabsList className="h-auto max-w-full flex-wrap">
                   <TabsTrigger value="upload">Upload local file</TabsTrigger>
-                  <TabsTrigger value="workspace">Pick from workspace</TabsTrigger>
+                  <TabsTrigger value="workspace" data-testid="workspace-tab">
+                    Pick from workspace
+                  </TabsTrigger>
                   <TabsTrigger value="existing">Use existing example ({examples.length})</TabsTrigger>
                 </TabsList>
 
@@ -1459,6 +1718,33 @@ export function BenchmarksPage({
                     </div>
                   ))}
 
+                  {allowMany && (filteredSessions.length > 0 || picks.length > 0) && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm text-muted-foreground mr-auto" role="status">
+                        {picks.length
+                          ? `${picks.length} selected`
+                          : 'Check one or more sessions to review them together.'}
+                      </span>
+                      {picks.length > 0 && (
+                        <Button size="sm" variant="ghost" data-testid="workspace-clear" onClick={() => setPicks([])}>
+                          Clear selection
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        data-testid="workspace-review"
+                        disabled={!picks.length}
+                        onClick={() => {
+                          setExampleId(picks[0].exampleId);
+                          setLabel(picks[0].label);
+                          setIntakeError(null);
+                          setStep(2);
+                        }}
+                      >
+                        Review selected ({picks.length})
+                      </Button>
+                    </div>
+                  )}
                   {sessionsRes.loading ? (
                     <Loading rows={3} />
                   ) : sessionsRes.error ? (
@@ -1468,24 +1754,47 @@ export function BenchmarksPage({
                       <Table>
                         <TableHeader>
                           <TableRow>
+                            {allowMany && (
+                              <TableHead>
+                                <span className="sr-only">Select sessions</span>
+                              </TableHead>
+                            )}
                             <TableHead>Session ID</TableHead>
                             <TableHead>Source</TableHead>
                             <TableHead>Agent</TableHead>
                             <TableHead>Model</TableHead>
                             <TableHead className="text-right">Turns</TableHead>
                             <TableHead>Last seen</TableHead>
-                            <TableHead />
+                            {(!allowMany || !picks.length) && <TableHead />}
                           </TableRow>
                         </TableHeader>
                         <TableBody>
-                          {filteredSessions.map((s) => {
-                            const isPicked =
-                              selectedSession?.sessionId === s.sessionId &&
-                              selectedSession?.sourceKind === s.sourceKind;
+                          {filteredSessions.map((s, index) => {
+                            const isPicked = picks.some((pick) => sessionKey(pick) === sessionKey(s));
+                            const valid = validSession(s);
                             return (
-                              <TableRow key={`${s.sourceKind}-${s.sessionId}`}>
+                              <TableRow key={sessionKey(s)} data-state={isPicked ? 'selected' : undefined}>
+                                {allowMany && (
+                                  <TableCell>
+                                    <input
+                                      type="checkbox"
+                                      className="size-4 align-middle"
+                                      data-testid={`workspace-session-${index}`}
+                                      aria-label={`Select ${s.sourceKind} session ${s.sessionId}`}
+                                      checked={isPicked}
+                                      disabled={!valid}
+                                      aria-describedby={valid ? undefined : `invalid-session-${index}`}
+                                      onChange={() => toggleSession(s)}
+                                    />
+                                  </TableCell>
+                                )}
                                 <TableCell className="font-mono text-xs whitespace-normal break-all">
-                                  {s.sessionId}
+                                  {escapeInvisibleChars(s.sessionId)}
+                                  {!valid && (
+                                    <span id={`invalid-session-${index}`} className="block text-destructive">
+                                      Invalid session ID
+                                    </span>
+                                  )}
                                 </TableCell>
                                 <TableCell>
                                   <Badge variant="secondary" className="text-[11px]">
@@ -1500,19 +1809,22 @@ export function BenchmarksPage({
                                 <TableCell className="text-xs text-muted-foreground">
                                   {s.lastTime ? ago(s.lastTime) : '—'}
                                 </TableCell>
-                                <TableCell className="text-right">
-                                  <Button
-                                    size="sm"
-                                    variant={isPicked ? 'default' : 'outline'}
-                                    onClick={() => {
-                                      setSelectedSession(s);
-                                      setExampleId(slugify(s.sessionId));
-                                      setStep(2);
-                                    }}
-                                  >
-                                    {isPicked ? 'Selected' : 'Select'}
-                                  </Button>
-                                </TableCell>
+                                {(!allowMany || !picks.length) && (
+                                  <TableCell className="text-right">
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      disabled={!valid}
+                                      data-testid={`workspace-single-${index}`}
+                                      onClick={() => {
+                                        toggleSession(s);
+                                        setStep(2);
+                                      }}
+                                    >
+                                      Select
+                                    </Button>
+                                  </TableCell>
+                                )}
                               </TableRow>
                             );
                           })}
@@ -1528,6 +1840,7 @@ export function BenchmarksPage({
                       <span className="font-medium text-muted-foreground">Manual source table</span>
                       <select
                         className="w-full rounded-md border border-border bg-background px-2.5 py-2 text-sm"
+                        data-testid="workspace-manual-kind"
                         value={manualSessionKind}
                         onChange={(e) => setManualSessionKind(e.target.value as 'agent_turns' | 'session_review')}
                       >
@@ -1540,16 +1853,29 @@ export function BenchmarksPage({
                       <input
                         type="text"
                         placeholder="sess-..."
+                        data-testid="workspace-manual-id"
                         className="w-full rounded-md border border-border bg-background px-2.5 py-2 text-sm font-mono"
                         value={manualSessionId}
                         onChange={(e) => {
-                          setSelectedSession(null);
+                          setPicks([]);
+                          setIntakeError(null);
                           setManualSessionId(e.target.value);
-                          if (e.target.value.trim()) setExampleId(slugify(e.target.value.trim()));
+                          if (e.target.value.trim())
+                            setExampleId(availableExampleId(slugify(e.target.value.trim()), existingIds));
                         }}
                       />
+                      {manualSessionId.trim() &&
+                        !validSession({ sourceKind: manualSessionKind, sessionId: manualSessionId }) && (
+                          <span role="alert" className="text-destructive">
+                            Use 1–160 letters, numbers or . _ : / -
+                          </span>
+                        )}
                     </label>
-                    <Button disabled={!selectedSession && !manualSessionId.trim()} onClick={() => setStep(2)}>
+                    <Button
+                      data-testid="workspace-manual-review"
+                      disabled={!validSession({ sourceKind: manualSessionKind, sessionId: manualSessionId })}
+                      onClick={() => setStep(2)}
+                    >
                       {embedded ? 'Label this example' : 'Continue to Step 2'}
                     </Button>
                   </div>
@@ -1619,8 +1945,18 @@ export function BenchmarksPage({
           {/* ---- Step 2: Label & Intake ---- */}
           {step === 2 && (
             <Panel
-              title={embedded ? 'Label and register your example' : '2. Label example & run intake (zero model tokens)'}
-              description="Redacts credentials from the session, records it under your sign-in as a reusable benchmark example, and cleans up temporary upload files (zero model tokens)."
+              title={
+                batch
+                  ? `Review ${picks.length} workspace sessions`
+                  : embedded
+                    ? 'Label and register your example'
+                    : '2. Label example & run intake (zero model tokens)'
+              }
+              description={
+                batch
+                  ? 'Intake redacts credentials and registers each session under your sign-in as a reusable example. It uses no model tokens.'
+                  : 'Redacts credentials from the session, records it under your sign-in as a reusable benchmark example, and cleans up temporary upload files (zero model tokens).'
+              }
               source="cap-benchmark-intake (zero tokens, no Sandbox); OBO PUT staging when uploading a file"
               icon={<Database />}
               iconTone="primary"
@@ -1632,6 +1968,8 @@ export function BenchmarksPage({
                     <strong className="text-foreground">
                       Local {uploadKind} file ({uploadFile ? uploadFile.name : 'none selected'})
                     </strong>
+                  ) : batch ? (
+                    <strong className="text-foreground">{picks.length} workspace sessions</strong>
                   ) : (
                     <strong className="text-foreground">
                       {selectedSession?.sourceKind ?? manualSessionKind} ·{' '}
@@ -1641,69 +1979,94 @@ export function BenchmarksPage({
                   · Recorded uploader (OBO): <strong className="text-foreground">{kit.user ?? 'signed-in user'}</strong>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                  <label className="space-y-1 text-sm">
-                    <span className="font-medium">Example ID</span>
-                    <input
-                      type="text"
-                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
-                      value={exampleId}
-                      onChange={(e) => setExampleId(e.target.value)}
-                      placeholder="ex-fix-sql-nulls"
-                    />
-                    <span className="text-[11px] text-muted-foreground">
-                      Lowercase letters, digits, hyphens, underscores.
+                {batch && (
+                  <WorkspaceIntakeReview picks={picks} issues={pickIssues} busy={intakeActive} onChange={setPicks} />
+                )}
+                <fieldset disabled={intakeActive || (batch && unconfirmed)} className="space-y-4">
+                  <div className={batch ? '' : 'grid grid-cols-1 md:grid-cols-3 gap-4'}>
+                    {!batch && (
+                      <>
+                        <label className="space-y-1 text-sm">
+                          <span className="font-medium">Example ID</span>
+                          <input
+                            type="text"
+                            className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
+                            value={exampleId}
+                            data-testid="intake-example-id"
+                            onChange={(e) => {
+                              setExampleId(e.target.value);
+                              if (sourceMode === 'workspace' && selectedSession)
+                                setPicks([{ ...selectedSession, exampleId: e.target.value }]);
+                            }}
+                            placeholder="ex-fix-sql-nulls"
+                          />
+                          <span className="text-[11px] text-muted-foreground">
+                            {singleIssue ? (
+                              <span role="alert" className="text-destructive">
+                                {singleIssue}
+                              </span>
+                            ) : (
+                              'Lowercase letters, digits, hyphens, underscores.'
+                            )}
+                          </span>
+                        </label>
+
+                        <label className="space-y-1 text-sm">
+                          <span className="font-medium">Session outcome label</span>
+                          <select
+                            className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                            value={label}
+                            onChange={(e) => {
+                              const outcome = e.target.value as BenchmarkLabel;
+                              setLabel(outcome);
+                              if (sourceMode === 'workspace' && selectedSession)
+                                setPicks([{ ...selectedSession, label: outcome }]);
+                            }}
+                          >
+                            <option value="good">good — agent solved it well (reference behavior)</option>
+                            <option value="bad">bad — agent failed or regressed (catch this failure)</option>
+                            <option value="partly">partly — partially correct (mixed signal)</option>
+                          </select>
+                        </label>
+                      </>
+                    )}
+
+                    <label className="space-y-1 text-sm">
+                      <span className="font-medium">Work type (optional)</span>
+                      <input
+                        type="text"
+                        className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                        value={workType}
+                        onChange={(e) => setWorkType(e.target.value)}
+                        placeholder="e.g. sql-migration, bug-fix"
+                      />
+                    </label>
+                  </div>
+
+                  <label className="block space-y-1 text-sm">
+                    <span className="font-medium">
+                      Benchmark goal (what capability or failure mode should this test?)
                     </span>
-                  </label>
-
-                  <label className="space-y-1 text-sm">
-                    <span className="font-medium">Session outcome label</span>
-                    <select
-                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                      value={label}
-                      onChange={(e) => setLabel(e.target.value as BenchmarkLabel)}
-                    >
-                      <option value="good">good — agent solved it well (reference behavior)</option>
-                      <option value="bad">bad — agent failed or regressed (catch this failure)</option>
-                      <option value="partly">partly — partially correct (mixed signal)</option>
-                    </select>
-                  </label>
-
-                  <label className="space-y-1 text-sm">
-                    <span className="font-medium">Work type (optional)</span>
                     <input
                       type="text"
                       className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                      value={workType}
-                      onChange={(e) => setWorkType(e.target.value)}
-                      placeholder="e.g. sql-migration, bug-fix"
+                      value={suiteGoal}
+                      onChange={(e) => setSuiteGoal(e.target.value)}
+                      placeholder="e.g. Catch silent schema drift when rewriting Unity Catalog views"
                     />
                   </label>
-                </div>
 
-                <label className="block space-y-1 text-sm">
-                  <span className="font-medium">
-                    Benchmark goal (what capability or failure mode should this test?)
-                  </span>
-                  <input
-                    type="text"
-                    className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                    value={suiteGoal}
-                    onChange={(e) => setSuiteGoal(e.target.value)}
-                    placeholder="e.g. Catch silent schema drift when rewriting Unity Catalog views"
-                  />
-                </label>
-
-                <label className="block space-y-1 text-sm">
-                  <span className="font-medium">Notes (optional, credential-redacted on write)</span>
-                  <textarea
-                    rows={3}
-                    className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                    placeholder="Key expectations, edge cases, or why this session was good/bad..."
-                  />
-                </label>
+                  <label className="block space-y-1 text-sm">
+                    <span className="font-medium">Notes (optional, credential-redacted on write)</span>
+                    <textarea
+                      rows={3}
+                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                      value={notes}
+                      onChange={(e) => setNotes(e.target.value)}
+                      placeholder="Key expectations, edge cases, or why this session was good/bad..."
+                    />
+                  </label>
+                </fieldset>
 
                 {!embedded && (
                   <div className="rounded-md border border-border/80 bg-muted/20 p-3 space-y-3">
@@ -1976,19 +2339,68 @@ export function BenchmarksPage({
                 )}
 
                 {intakeError && <Failed error={intakeError} />}
-                {intakeRun !== null && <BenchmarkRunWatch run={intakeRun} onDone={onIntakeDone} />}
+                {intakeRun !== null && (
+                  <BenchmarkRunWatch
+                    key={intakeRun}
+                    run={intakeRun}
+                    expectedExample={currentPick?.exampleId}
+                    onDone={onIntakeDone}
+                    onPause={
+                      currentPick
+                        ? () => {
+                            batchController.current?.abort();
+                            batchController.current = null;
+                            setIntakeBusy(false);
+                            setIntakeRun(null);
+                            setPicks(
+                              picks.map((pick) =>
+                                pick === currentPick
+                                  ? {
+                                      ...pick,
+                                      status: 'unconfirmed',
+                                      error: `Run ${intakeRun} is unconfirmed. Resume to check the same run or see Benchmarks → Recent runs.`,
+                                    }
+                                  : pick
+                              )
+                            );
+                          }
+                        : undefined
+                    }
+                  />
+                )}
 
-                <div className="flex items-center justify-between pt-2">
+                <div className="flex flex-wrap gap-2 items-center justify-between pt-2">
                   <Button variant="outline" disabled={intakeBusy || intakeRun !== null} onClick={() => setStep(1)}>
                     {embedded ? 'Change source' : 'Back to Step 1'}
                   </Button>
-                  <Button
-                    disabled={intakeBusy || intakeRun !== null || !exampleId.trim() || !hasIntakeSource}
-                    onClick={() => void startIntake()}
-                  >
-                    <Play className="size-3.5 mr-1.5" />
-                    {sourceMode === 'upload' ? 'Upload & run intake' : 'Run intake'}
-                  </Button>
+                  {batch && registered.length > 0 && !intakeActive && (
+                    <Button
+                      variant={registered.length === picks.length ? 'default' : 'outline'}
+                      data-testid="workspace-continue"
+                      onClick={() =>
+                        continueWithExamples(
+                          registered.map((pick) => pick.exampleId),
+                          registered
+                        )
+                      }
+                    >
+                      Continue with {registered.length} registered
+                    </Button>
+                  )}
+                  {(!batch || registered.length < picks.length) && (
+                    <Button
+                      data-testid={sourceMode === 'workspace' ? 'workspace-intake' : undefined}
+                      disabled={
+                        intakeActive ||
+                        !hasIntakeSource ||
+                        (batch ? pickIssues.some(Boolean) : !exampleId.trim() || Boolean(singleIssue))
+                      }
+                      onClick={() => void startIntake()}
+                    >
+                      <Play className="size-3.5 mr-1.5" />
+                      {intakeButtonText()}
+                    </Button>
+                  )}
                 </div>
               </div>
             </Panel>
@@ -2025,19 +2437,25 @@ export function BenchmarksPage({
                         <select
                           className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
                           disabled={Boolean(studyId)}
+                          data-testid="benchmark-primary-example"
                           value={primaryExampleId}
                           onChange={(e) => {
+                            const id = e.target.value;
+                            if (pairedIds.includes(id))
+                              setPairedIds(
+                                pairedIds.map((pair) => (pair === id ? primaryExampleId : pair)).filter(Boolean)
+                              );
                             setPrimaryExampleId(e.target.value);
                             if (!taskSlug && e.target.value) setTaskSlug(slugify(`bench-${e.target.value}`));
                           }}
                         >
                           <option value="">Select a registered example…</option>
-                          {examples.map((ex) => (
+                          {generationExamples.map((ex) => (
                             <option key={ex.exampleId} value={ex.exampleId}>
                               {ex.exampleId} ({ex.label})
                             </option>
                           ))}
-                          {primaryExampleId && !examples.some((ex) => ex.exampleId === primaryExampleId) && (
+                          {primaryExampleId && !generationExamples.some((ex) => ex.exampleId === primaryExampleId) && (
                             <option value={primaryExampleId}>{primaryExampleId}</option>
                           )}
                         </select>
@@ -2089,13 +2507,13 @@ export function BenchmarksPage({
                       </label>
                     </div>
 
-                    {examples.length > 1 && (
+                    {generationExamples.some((ex) => ex.exampleId !== primaryExampleId) && (
                       <div className="space-y-1.5">
                         <div className="text-xs font-medium text-muted-foreground">
                           Optional paired examples (e.g. good + bad pair)
                         </div>
                         <div className="flex flex-wrap gap-1.5">
-                          {examples
+                          {generationExamples
                             .filter((ex) => ex.exampleId !== primaryExampleId)
                             .map((ex) => {
                               const on = pairedIds.includes(ex.exampleId);
@@ -2105,6 +2523,8 @@ export function BenchmarksPage({
                                   size="sm"
                                   type="button"
                                   variant={on ? 'default' : 'outline'}
+                                  aria-pressed={on}
+                                  data-testid={`benchmark-pair-${ex.exampleId}`}
                                   onClick={() => togglePaired(ex.exampleId)}
                                 >
                                   {ex.exampleId} ({ex.label})

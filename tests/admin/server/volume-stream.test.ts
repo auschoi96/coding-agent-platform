@@ -1,3 +1,4 @@
+import { parseErrorFromResponse } from '@databricks/sdk-experimental/dist/apierr';
 import { describe, expect, it, vi } from 'vitest';
 import {
   VolumeReadError,
@@ -77,6 +78,34 @@ describe('shared OBO raw:true streaming volume reader & missing-volume classifie
     ).rejects.toMatchObject({ kind: 'oversize', status: 413 });
     expect(zeroPulls).toBe(0);
     expect(zeroCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('recognizes the Files API missing-file reason through both SDK error representations', () => {
+    const path = '/Volumes/cat/cap_evals/study_config/scrub_denylist.txt';
+    const details = {
+      '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+      reason: 'FILES_API_FILE_NOT_FOUND',
+      domain: 'filesystem.databricks.com',
+    };
+    const error = (info: Record<string, unknown>, status = 404) =>
+      parseErrorFromResponse(
+        status,
+        'Not Found',
+        JSON.stringify({
+          error_code: 'NOT_FOUND',
+          message: 'The file being accessed is not found.',
+          details: [info],
+        })
+      );
+    for (const info of [details, { ...details, metadata: {} }]) {
+      expect(classifyVolumeReadFailure(error(info), path).kind).toBe('missing_file');
+      expect(classifyVolumeReadFailure(error(info, 403), path).kind).toBe('permission_denied');
+      expect(classifyVolumeReadFailure(error(info, 500), path).kind).toBe('other');
+      expect(classifyVolumeReadFailure(error({ ...info, reason: 'VOLUME_NOT_FOUND' }), path).kind).toBe(
+        'missing_container'
+      );
+      expect(classifyVolumeReadFailure(error({ ...info, domain: 'unknown' }), path).kind).toBe('missing_container');
+    }
   });
 
   it('distinguishes missing Volume/Schema/Catalog (503 Phase 0) from missing optional file (missing_file)', () => {

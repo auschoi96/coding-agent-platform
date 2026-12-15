@@ -1,7 +1,7 @@
 import { act, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { installTestDom, mountReact } from '../lib/test-dom';
 
 const jsonState = new Map<string, Record<string, unknown>>();
@@ -16,7 +16,9 @@ function extractNodeText(node: ReactNode): string {
   return '';
 }
 
-vi.mock('@databricks/appkit-ui/react', () => {
+vi.mock('@databricks/appkit-ui/react', async () => {
+  const { createContext, useContext } = await import('react');
+  const TabChange = createContext<((value: string) => void) | undefined>(undefined);
   const passthrough = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
     function MockUi({ children, ref, ...rest }: { children?: ReactNode; ref?: unknown; [k: string]: unknown }) {
       const attrs: Record<string, unknown> = {};
@@ -39,7 +41,13 @@ vi.mock('@databricks/appkit-ui/react', () => {
           text: extractNodeText(children),
         });
         return (
-          <button type="button" ref={ref as never} onClick={handler as never} {...attrs}>
+          <button
+            type="button"
+            ref={ref as never}
+            disabled={Boolean(rest.disabled)}
+            onClick={handler as never}
+            {...attrs}
+          >
             {children}
           </button>
         );
@@ -119,18 +127,31 @@ vi.mock('@databricks/appkit-ui/react', () => {
     TableHead: passthrough('th'),
     TableHeader: passthrough('thead'),
     TableRow: passthrough('tr'),
-    Tabs: ({ value, children }: { value?: string; children?: ReactNode }) => (
-      <div data-active-tab={value}>{children}</div>
+    Tabs: ({
+      value,
+      children,
+      onValueChange,
+    }: {
+      value?: string;
+      children?: ReactNode;
+      onValueChange?: (value: string) => void;
+    }) => (
+      <TabChange.Provider value={onValueChange}>
+        <div data-active-tab={value}>{children}</div>
+      </TabChange.Provider>
     ),
     TabsContent: ({ value, children }: { value?: string; children?: ReactNode }) => (
       <div data-tab-content={value}>{children}</div>
     ),
     TabsList: passthrough('div'),
-    TabsTrigger: ({ value, children }: { value?: string; children?: ReactNode }) => (
-      <button type="button" data-tab-trigger={value}>
-        {children}
-      </button>
-    ),
+    TabsTrigger: ({ value, children }: { value: string; children?: ReactNode }) => {
+      const change = useContext(TabChange);
+      return (
+        <button type="button" data-tab-trigger={value} onClick={() => change?.(value)}>
+          {children}
+        </button>
+      );
+    },
   };
 });
 
@@ -1304,5 +1325,356 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     mounted.unmount();
     dom.cleanup();
     vi.unstubAllGlobals();
+  });
+});
+
+describe('Pick from workspace', () => {
+  function mountPicker(mode: 'studio' | 'single' | 'wizard' = 'studio') {
+    const dom = installTestDom();
+    const replaceState = vi.fn();
+    Object.assign(dom.windowTarget, {
+      location: { search: '', href: 'http://localhost/benchmarks?tab=create' },
+      history: { replaceState },
+    });
+    const onSelect = vi.fn();
+    const onSelectMany = vi.fn();
+    const request = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>();
+    vi.stubGlobal('fetch', request);
+    jsonState.set('sessions', {
+      data: {
+        sessions: [
+          { sourceKind: 'agent_turns', sessionId: 'Fix.SQL' },
+          { sourceKind: 'session_review', sessionId: 'Fix.SQL' },
+          { sourceKind: 'agent_turns', sessionId: 'Fix/SQL' },
+          { sourceKind: 'agent_turns', sessionId: 'bad session' },
+        ],
+        notes: [],
+      },
+    });
+    jsonState.set('examples', { data: { examples: [{ exampleId: 'fix-sql', label: 'good' }], runs: [] } });
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/benchmarks?tab=create']}>
+        <BenchmarksPage
+          studio={
+            mode === 'wizard'
+              ? undefined
+              : {
+                  kind: 'example',
+                  onSelect,
+                  onSelectMany: mode === 'studio' ? onSelectMany : undefined,
+                }
+          }
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+    onTestFinished(() => {
+      mounted.unmount();
+      dom.cleanup();
+      jsonState.clear();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    });
+
+    type Props = {
+      'data-testid'?: string;
+      'data-tab-trigger'?: string;
+      'aria-pressed'?: boolean;
+      value?: string;
+      type?: string;
+      checked?: boolean;
+      disabled?: boolean;
+      onClick?: () => void;
+      onChange?: (event: { target: { value: string; checked: boolean } }) => void;
+    };
+    function props(id: string) {
+      function find(node: object): Props | undefined {
+        const entry = Object.entries(node).find(([k]) => k.startsWith('__reactProps$'));
+        const p = entry?.[1] as Props | undefined;
+        if (
+          p &&
+          (p['data-testid'] === id ||
+            p['data-tab-trigger'] === id ||
+            (id === 'confirm' && p.type === 'checkbox') ||
+            (id === 'generate' && p.onClick && (node as HTMLElement).textContent?.includes('Start generation')))
+        )
+          return p;
+        for (const child of (node as { childNodes?: object[] }).childNodes ?? []) {
+          const found = find(child);
+          if (found) return found;
+        }
+        return undefined;
+      }
+      const result = find(dom.container);
+      if (!result) throw new Error('Missing control ' + id);
+      return result;
+    }
+    const click = async (id: string) => {
+      const p = props(id);
+      expect(p.disabled).not.toBe(true);
+      await act(async () => {
+        p.onClick!();
+        await Promise.resolve();
+      });
+    };
+    const change = (id: string, value = '') => {
+      const p = props(id);
+      expect(p.disabled).not.toBe(true);
+      act(() => p.onChange!({ target: { value, checked: !p.checked } }));
+    };
+    act(() => props('workspace').onClick!());
+    const review = async (...indices: number[]) => {
+      for (const i of indices) change('workspace-session-' + i);
+      await click('workspace-review');
+    };
+    const posts = () =>
+      request.mock.calls
+        .filter(([, init]) => init?.method === 'POST')
+        .map(([, init]) => JSON.parse(init?.body as string) as Record<string, unknown>);
+    return {
+      replaceState,
+      props,
+      change,
+      click,
+      review,
+      posts,
+      request,
+      onSelect,
+      onSelectMany,
+      container: dom.container,
+    };
+  }
+
+  const started = (run: number) => Response.json({ run });
+  const ended = (run: number, exampleId: string | null = 'fix-sql-2', result = 'SUCCESS') =>
+    Response.json({
+      run,
+      job: 'intake',
+      state: 'TERMINATED',
+      result,
+      intakeSummary: exampleId ? { exampleId } : null,
+    });
+
+  it('reviews selections by source and session, disambiguates IDs, and blocks invalid or duplicate edits before POST', async () => {
+    const ui = mountPicker();
+    expect(ui.props('workspace-session-3').disabled).toBe(true);
+    ui.change('workspace-session-0');
+    ui.change('workspace-session-1');
+    ui.change('workspace-session-0');
+    expect(ui.props('workspace-session-1').checked).toBe(true);
+    await ui.click('workspace-clear');
+    expect(ui.props('workspace-review').disabled).toBe(true);
+    await ui.review(1, 0, 2);
+    expect([0, 1, 2].map((i) => ui.props('workspace-example-' + i).value)).toEqual([
+      'fix-sql-2',
+      'fix-sql-3',
+      'fix-sql-4',
+    ]);
+    for (const invalid of ['../bad', 'a'.repeat(65), 'fix-sql-2', 'fix-sql', '']) {
+      ui.change('workspace-example-1', invalid);
+      expect(ui.props('workspace-intake').disabled).toBe(true);
+    }
+    ui.change('workspace-example-1', 'custom');
+    expect(ui.props('workspace-intake').disabled).toBe(false);
+    expect(ui.request).not.toHaveBeenCalled();
+  });
+
+  it('waits for each terminal run, retries failed jobs only, and returns all IDs to Studio once in selection order', async () => {
+    const ui = mountPicker();
+    await ui.review(1, 0, 2);
+    ui.change('workspace-label-1', 'bad');
+    ui.change('workspace-example-1', 'custom');
+    vi.useFakeTimers();
+    ui.request
+      .mockResolvedValueOnce(started(10))
+      .mockResolvedValueOnce(Response.json({ run: 10, job: 'intake', state: 'RUNNING' }))
+      .mockResolvedValueOnce(ended(10))
+      .mockResolvedValueOnce(started(11))
+      .mockResolvedValueOnce(ended(11, null, 'FAILED'))
+      .mockResolvedValueOnce(started(12))
+      .mockResolvedValueOnce(ended(12, 'fix-sql-4'));
+    await ui.click('workspace-intake');
+    expect(ui.props('workspace-intake').disabled).toBe(true);
+    expect(ui.posts()).toHaveLength(1);
+    expect(ui.posts()[0]).toMatchObject({
+      sourceKind: 'session_review',
+      sourceSessionId: 'Fix.SQL',
+      exampleId: 'fix-sql-2',
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000);
+    });
+    expect(ui.request.mock.calls.map(([url]) => url.split('/').pop())).toEqual([
+      'ingest',
+      '10',
+      '10',
+      'ingest',
+      '11',
+      'ingest',
+      '12',
+    ]);
+    expect(ui.posts()[1]).toMatchObject({ sourceKind: 'agent_turns', exampleId: 'custom', label: 'bad' });
+    expect(ui.container.textContent).toContain('2 of 3 registered');
+    expect(ui.container.textContent).toContain('Retry failed sessions');
+    expect(ui.onSelectMany).not.toHaveBeenCalled();
+    ui.request.mockResolvedValueOnce(started(13)).mockResolvedValueOnce(ended(13, 'custom'));
+    await ui.click('workspace-intake');
+    expect(ui.posts().map((p) => p.exampleId)).toEqual(['fix-sql-2', 'custom', 'fix-sql-4', 'custom']);
+    expect(ui.posts()[1].intakeRequestId).not.toBe(ui.posts()[3].intakeRequestId);
+    expect(ui.onSelectMany).toHaveBeenCalledExactlyOnceWith(['fix-sql-2', 'custom', 'fix-sql-4']);
+    expect(ui.onSelect).not.toHaveBeenCalled();
+  });
+
+  it('rechecks an uncertain run without a second POST and allows explicit continuation after a rejected intake', async () => {
+    const ui = mountPicker();
+    await ui.review(0, 1);
+    ui.request
+      .mockResolvedValueOnce(started(20))
+      .mockRejectedValueOnce(new Error('Offline'))
+      .mockResolvedValueOnce(ended(20))
+      .mockResolvedValueOnce(Response.json({ error: 'Session unavailable' }, { status: 403 }));
+    await ui.click('workspace-intake');
+    expect(ui.posts()).toHaveLength(1);
+    await ui.click('benchmark-retry-status');
+    expect(ui.request.mock.calls.map(([url]) => url.split('/').pop())).toEqual(['ingest', '20', '20', 'ingest']);
+    expect(ui.container.textContent).toContain('Session unavailable');
+    expect(ui.onSelect).not.toHaveBeenCalled();
+    await ui.click('workspace-continue');
+    expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith('fix-sql-2');
+    expect(ui.onSelectMany).not.toHaveBeenCalled();
+  });
+
+  it('pauses on a lost submission response and preserves successes when resuming', async () => {
+    const ui = mountPicker();
+    await ui.review(0, 1, 2);
+    ui.request
+      .mockResolvedValueOnce(started(23))
+      .mockResolvedValueOnce(ended(23))
+      .mockRejectedValueOnce(new Error('Lost response'))
+      .mockResolvedValueOnce(started(24))
+      .mockResolvedValueOnce(ended(24, 'fix-sql-3'))
+      .mockResolvedValueOnce(started(25))
+      .mockResolvedValueOnce(ended(25, 'fix-sql-4'));
+    await ui.click('workspace-intake');
+    expect(ui.posts()).toHaveLength(2);
+    expect(ui.container.textContent).toContain('This job may have started');
+    expect(ui.onSelectMany).not.toHaveBeenCalled();
+    await ui.click('workspace-intake');
+    // The repeated HTTP request carries the original Jobs idempotency key.
+    expect(ui.posts()[1].intakeRequestId).toEqual(expect.any(String));
+    expect(ui.posts()[2]).toEqual(ui.posts()[1]);
+    expect(new Set(ui.posts().map((p) => p.intakeRequestId)).size).toBe(3);
+    expect(ui.request.mock.calls.filter(([url]) => url.endsWith('/24'))).toHaveLength(1);
+    expect(ui.onSelectMany).toHaveBeenCalledExactlyOnceWith(['fix-sql-2', 'fix-sql-3', 'fix-sql-4']);
+  });
+
+  it('waits through a retry and continues after skipped and internal-error runs without registering them', async () => {
+    const ui = mountPicker();
+    await ui.review(0, 1, 2);
+    vi.useFakeTimers();
+    ui.request
+      .mockResolvedValueOnce(started(51))
+      .mockResolvedValueOnce(Response.json({ run: 51, job: 'intake', state: 'WAITING_FOR_RETRY' }))
+      .mockResolvedValueOnce(Response.json({ run: 51, job: 'intake', state: 'SKIPPED', result: null }))
+      .mockResolvedValueOnce(started(52))
+      .mockResolvedValueOnce(Response.json({ run: 52, job: 'intake', state: 'INTERNAL_ERROR', result: null }))
+      .mockResolvedValueOnce(started(53))
+      .mockResolvedValueOnce(ended(53, 'fix-sql-4'));
+    await ui.click('workspace-intake');
+    expect(ui.posts()).toHaveLength(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000);
+    });
+    expect(ui.container.textContent).toContain('1 of 3 registered · 2 failed');
+    await ui.click('workspace-continue');
+    expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith('fix-sql-4');
+  });
+
+  it('persists an interruption warning instead of a single intake run for a batch', async () => {
+    const ui = mountPicker('wizard');
+    await ui.review(0, 1);
+    ui.request
+      .mockResolvedValueOnce(started(61))
+      .mockResolvedValueOnce(Response.json({ run: 61, job: 'intake', state: 'RUNNING' }));
+    await ui.click('workspace-intake');
+    const saved = String(ui.replaceState.mock.calls.at(-1)?.[2]);
+    expect(saved).toContain('batchInterrupted');
+    expect(saved).not.toMatch(/intakeRunId|exampleId|fix-sql/);
+  });
+
+  it('does not accept a mismatched intake result or start the next session until status is confirmed', async () => {
+    const ui = mountPicker();
+    await ui.review(1, 0);
+    ui.request
+      .mockResolvedValueOnce(started(26))
+      .mockResolvedValueOnce(
+        Response.json({
+          run: 26,
+          state: 'TERMINATED',
+          result: 'SUCCESS',
+          job: 'intake',
+          intakeSummary: { exampleId: '../unexpected' },
+        })
+      )
+      .mockResolvedValueOnce(ended(26, null))
+      .mockResolvedValueOnce(ended(26))
+      .mockResolvedValueOnce(started(27))
+      .mockResolvedValueOnce(ended(27, 'fix-sql-3'));
+    await ui.click('workspace-intake');
+    expect(ui.posts()).toHaveLength(1);
+    expect(ui.onSelectMany).not.toHaveBeenCalled();
+    await ui.click('benchmark-retry-status');
+    expect(ui.posts()).toHaveLength(1);
+    await ui.click('benchmark-retry-status');
+    expect(ui.posts()).toHaveLength(2);
+    expect(ui.onSelectMany).toHaveBeenCalledExactlyOnceWith(['fix-sql-2', 'fix-sql-3']);
+  });
+
+  it.each(['single', 'manual', 'checked'])('keeps the %s single-session flow', async (source) => {
+    const ui = mountPicker(source === 'single' ? 'single' : 'studio');
+    if (source === 'manual') {
+      ui.change('workspace-session-0');
+      ui.change('workspace-manual-id', ' My:manual ');
+      expect(ui.props('workspace-session-0').checked).toBe(false);
+      await ui.click('workspace-manual-review');
+    } else if (source === 'checked') await ui.review(0);
+    else await ui.click('workspace-single-0');
+    expect(ui.request).not.toHaveBeenCalled();
+    ui.request.mockResolvedValueOnce(started(30)).mockResolvedValueOnce(ended(30, null));
+    await ui.click('workspace-intake');
+    expect(ui.posts()[0].sourceSessionId).toBe(source === 'manual' ? 'My:manual' : 'Fix.SQL');
+    expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith(source === 'manual' ? 'my-manual' : 'fix-sql-2');
+    expect(ui.onSelectMany).not.toHaveBeenCalled();
+  });
+
+  it('passes only successful examples into generation even before the refreshed example list catches up', async () => {
+    const ui = mountPicker('wizard');
+    await ui.review(0, 1, 2);
+    vi.useFakeTimers();
+    ui.request
+      .mockResolvedValueOnce(started(40))
+      .mockResolvedValueOnce(ended(40, null, 'FAILED'))
+      .mockResolvedValueOnce(started(41))
+      .mockResolvedValueOnce(ended(41, 'fix-sql-3'))
+      .mockResolvedValueOnce(started(42))
+      .mockResolvedValueOnce(ended(42, 'fix-sql-4'))
+      .mockResolvedValueOnce(
+        Response.json({ previewDigest: 'a'.repeat(64), preview: { tasks: 1, attempts: 1, display: 'unknown' } })
+      )
+      .mockResolvedValueOnce(Response.json({ error: 'test ends at submission' }, { status: 400 }));
+    await ui.click('workspace-intake');
+    await ui.click('workspace-continue');
+    expect(ui.props('benchmark-primary-example').value).toBe('fix-sql-3');
+    expect(ui.props('benchmark-pair-fix-sql-4')['aria-pressed']).toBe(true);
+    ui.change('benchmark-primary-example', 'fix-sql-4');
+    expect(ui.props('benchmark-pair-fix-sql-3')['aria-pressed']).toBe(true);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(450);
+    });
+    expect(ui.props('generate').disabled).toBe(true);
+    ui.change('confirm');
+    await ui.click('generate');
+    expect(ui.request.mock.calls.at(-1)?.[0]).toBe('/api/cc/benchmarks/generate');
+    expect(ui.posts().at(-1)).toMatchObject({ primaryExampleId: 'fix-sql-4', exampleIds: ['fix-sql-4', 'fix-sql-3'] });
   });
 });
