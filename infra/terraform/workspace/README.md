@@ -32,8 +32,9 @@ The plan fails, naming the file and the key, when a required key is missing, a k
 wrong type, or one of the rules on `trace_writers`, `trace_table`, `sensitive_tool_pattern`, `grant_policies`, `secret_recorders` and `pilot_model_service_users` breaks
 (the preconditions in `outputs.tf`). The values the views' SQL names must be plain: the catalog letters, digits and underscores, the
 workspace ID digits, `trace_table` three such parts (or a backticked part, such as `` `my-cat` ``), and `trace_view_days` 1 to 365.
-`modules/bundle-vars` applies the same to the catalog and to the alert thresholds a bundle's SQL uses. `terraform test -filter=tests/kit.tftest.hcl` checks each case against the files in `tests/fixtures/`
-with mock providers (after `terraform init -backend=false`), and config-check also plans every `config/*/kit.yaml` that way.
+`modules/bundle-vars` applies the same to the catalog and to the alert thresholds a bundle's SQL uses. The mock plans live in
+`tests/terraform/workspace` in the source repository. Follow `tests/README.md` in a disposable checkout to place the fixtures
+next to the modules before initialization. The config-check workflow also checks each `config/*/kit.yaml` that way.
 
 **Bootstrap.** The kit's service principals come first, from the admin (`cap-ci`, `cap-probe`, `cap-eval`, `cap-trial`, and
 `cap-image-publisher` if eval tasks use custom images). `cap-ci` deploys `bundles/core`, which creates the schemas this module grants

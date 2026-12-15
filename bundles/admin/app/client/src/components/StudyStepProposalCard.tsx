@@ -18,6 +18,7 @@ export interface StudyStepProposalCardProps {
 export function StudyStepProposalCard({ proposal, status, onReject, onReviewInStudio }: StudyStepProposalCardProps) {
   const diff = computeStudyProposalDiff(proposal);
   const capability = getStepEditorCapability(proposal.step);
+  const removals = diff.filter((entry) => entry.kind === 'removed').length;
 
   return (
     <div
@@ -68,35 +69,41 @@ export function StudyStepProposalCard({ proposal, status, onReject, onReviewInSt
           No field differences relative to revision {proposal.expectedRevision}.
         </div>
       ) : (
-        <div
-          className="space-y-1 rounded border border-border bg-muted/20 p-2 font-mono text-[11px]"
-          data-testid="study-proposal-diff"
-        >
-          {diff.map((entry) => (
-            <div
-              key={`${entry.kind}:${entry.path}`}
-              className="space-y-0.5 border-b border-border/60 pb-1 last:border-b-0 last:pb-0"
-              data-testid={`study-diff-row-${entry.kind}`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-foreground">{escapeInvisibleChars(entry.path)}</span>
-                <Badge variant="outline" className="text-[10px]">
-                  {entry.kind}
-                </Badge>
+        <details className="space-y-2" data-testid="study-proposal-details">
+          <summary className="cursor-pointer text-link">
+            Review {diff.length} {diff.length === 1 ? 'change' : 'changes'}
+            {removals > 0 && ` including ${removals} ${removals === 1 ? 'removal' : 'removals'}`}
+          </summary>
+          <div
+            className="space-y-1 rounded border border-border bg-muted/20 p-2 font-mono text-[11px]"
+            data-testid="study-proposal-diff"
+          >
+            {diff.map((entry) => (
+              <div
+                key={`${entry.kind}:${entry.path}`}
+                className="space-y-0.5 border-b border-border/60 pb-1 last:border-b-0 last:pb-0"
+                data-testid={`study-diff-row-${entry.kind}`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground">{escapeInvisibleChars(entry.path)}</span>
+                  <Badge variant="outline" className="text-[10px]">
+                    {entry.kind}
+                  </Badge>
+                </div>
+                {entry.kind !== 'added' && (
+                  <div className="text-destructive break-all">
+                    - {escapeInvisibleChars(formatProposalDiffValue(entry.before))}
+                  </div>
+                )}
+                {entry.kind !== 'removed' && (
+                  <div className="text-primary break-all">
+                    + {escapeInvisibleChars(formatProposalDiffValue(entry.after))}
+                  </div>
+                )}
               </div>
-              {entry.kind !== 'added' && (
-                <div className="text-destructive break-all">
-                  - {escapeInvisibleChars(formatProposalDiffValue(entry.before))}
-                </div>
-              )}
-              {entry.kind !== 'removed' && (
-                <div className="text-primary break-all">
-                  + {escapeInvisibleChars(formatProposalDiffValue(entry.after))}
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        </details>
       )}
 
       {status === 'rejected' ? (

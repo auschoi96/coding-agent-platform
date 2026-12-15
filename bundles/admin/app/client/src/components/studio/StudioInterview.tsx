@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { ArrowUp, Paperclip, Sparkles, Square } from 'lucide-react';
 import {
@@ -12,7 +12,9 @@ import {
 import { useAssistantAvailability } from '@/lib/assistant-availability';
 import { AUTH_FAILURE_EVENT } from '@/lib/kit';
 import { AssistantMarkdown } from '@/components/AssistantMarkdown';
+import { getNextUnansweredInterviewQuestion, type StudyInterviewQuestion } from '@/lib/study-step-proposal';
 import { interviewQuestion } from '@/lib/interview-question';
+import { StudyDocumentPicker } from './StudyDocumentPicker';
 import { BenchmarksPage } from '@/pages/Benchmarks';
 import { StudyStepProposalCard } from '@/components/StudyStepProposalCard';
 import type { AssistantMessage } from '../../../../shared/assistant-types';
@@ -22,6 +24,7 @@ interface Props {
   study: StudySpecRevision | null;
   step: number;
   busy: boolean;
+  savedQuestion?: StudyInterviewQuestion | null;
   onCreate: (proposal: StudyIntakeProposal, sessionId: string) => void;
   onReview: (proposal: StudyStepProposal) => void;
   onOpenEditor: () => void;
@@ -33,7 +36,7 @@ const suggestions = [
   'I want to compare two setups.',
 ];
 
-type Turn = Pick<AssistantMessage, 'id' | 'role' | 'text'>;
+type Turn = Pick<AssistantMessage, 'id' | 'role' | 'text'> & { scope?: string };
 type Proposal = StudyIntakeProposal | StudyStepProposal;
 
 function Message({ turn }: { turn: Turn }) {
@@ -46,10 +49,25 @@ function Message({ turn }: { turn: Turn }) {
   return <AssistantMarkdown text={turn.text} />;
 }
 
-export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenEditor }: Props) {
+export function StudioInterview({ study, step, busy, savedQuestion, onCreate, onReview, onOpenEditor }: Props) {
   const availability = useAssistantAvailability();
   const [input, setInput] = useState('');
+  const [documentKey, setDocumentKey] = useState(0);
+  const [attachment, setAttachment] = useState<{ name: string; text: string } | null>(null);
+  const [documentSent, setDocumentSent] = useState(false);
+  const [documentPending, setDocumentPending] = useState(false);
+  const onDocumentChange = useCallback((value: { name: string; text: string } | null, pending: boolean) => {
+    setAttachment(value);
+    setDocumentSent(false);
+    setDocumentPending(pending);
+    setError('');
+  }, []);
+  const design = !study || step <= 7;
+  const reviewed = design ? attachment : null;
+  const pendingReview = design && documentPending;
+  const canDraft = Boolean(reviewed && !documentSent);
   const [examples, setExamples] = useState<'closed' | 'open' | 'hidden'>('closed');
+  const scope = study ? `${study.study_id}@${study.revision_num}` : 'new';
   const nextId = useRef(0);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [session, setSession] = useState<string | null>(null);
@@ -63,11 +81,16 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
   const transcript = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
 
+  useEffect(() => () => request.current?.abort(), [scope]);
+
   useEffect(() => {
     const reset = () => {
       request.current?.abort();
       setTurns([]);
       setExamples('closed');
+      setDocumentKey((k) => k + 1);
+      setAttachment(null);
+      setDocumentPending(false);
       setSession(null);
       setInput('');
       setPartial('');
@@ -99,6 +122,8 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
       // A saved transcript is context only. Never replay proposal cards from history.
       setTurns(detail.messages.map(({ id, role, text }) => ({ id, role, text })));
       setSession(id);
+      setProposal(null);
+      setChecked(false);
     } catch {
       if (!controller.signal.aborted)
         setError('This conversation is unavailable. Start a new one from the saved study.');
@@ -109,7 +134,8 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
   }
 
   async function send(raw: string) {
-    const message = raw.trim();
+    if (pendingReview) return;
+    const message = raw.trim() || (canDraft ? 'Draft a benchmark from this document.' : '');
     if (!message || request.current || busy || !availability.available) return;
     if (new TextEncoder().encode(message).byteLength > MAX_CHAT_MESSAGE_BYTES) {
       setError('Please shorten your message and send it in parts.');
@@ -123,7 +149,7 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
     setProposal(null);
     setChecked(false);
     const id = ++nextId.current;
-    setTurns((prev) => [...prev, { id: 'question-' + id, role: 'user', text: message }]);
+    setTurns((prev) => [...prev, { id: 'question-' + id, role: 'user', text: message, scope }]);
     let pending: Proposal | null = null;
     let done = false;
     let response = '';
@@ -131,6 +157,7 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
       await streamAssistantChat({
         sessionId: session,
         message,
+        ...(reviewed ? { studyDocument: reviewed } : {}),
         pageContext: {
           pathname: '/evals',
           studio: study ? { studyId: study.study_id, revision: study.revision_num, step } : 'new',
@@ -154,9 +181,10 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
           } else if (event.type === 'done') {
             done = true;
             setSession(event.sessionId);
+            if (reviewed) setDocumentSent(true);
             setTurns((prev) => [
               ...prev,
-              { id: 'response-' + id, role: 'assistant', text: event.message.text || response },
+              { id: 'response-' + id, role: 'assistant', text: event.message.text || response, scope },
             ]);
             setCost(formatUsageFooter(event.usage).costLabel);
             setProposal(pending);
@@ -191,18 +219,38 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
     study.revision_num === proposal.expectedRevision
       ? proposal
       : null;
+  const unsaved = Boolean(canDraft || pendingReview || input.trim() || newProposal || edit || working);
+  useEffect(() => {
+    if (!unsaved) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [unsaved]);
+
+  // Resumed messages and turns from earlier revisions are history, never
+  // instructions to act on a draft that has already been saved.
   const last = turns.at(-1);
+  const currentTurn = last?.scope === scope;
   const question = useMemo(() => {
-    if (last?.role !== 'assistant' || working || proposal || step >= 8 || error) return null;
+    if (!currentTurn || last?.role !== 'assistant' || working || proposal || step >= 8 || error) return null;
     return interviewQuestion(last.text, !study);
-  }, [last, working, proposal, step, error, study]);
+  }, [currentTurn, last, working, proposal, step, error, study]);
   const latestUserIndex = turns.map((turn) => turn.role).lastIndexOf('user');
-  const split = Math.max(0, latestUserIndex);
+  const split = currentTurn ? Math.max(0, latestUserIndex) : turns.length;
   const history = turns.slice(0, split);
   const visible = turns.slice(split, question ? -1 : undefined);
-  const start = !turns.length && !working;
-  const placeholder = question?.placeholder ?? (start && !study ? 'Describe a goal or a task…' : 'Write your reply…');
-  const foldDetails = !study && question && (question.details.length > 200 || question.details === last?.text);
+  const start = !currentTurn && !working;
+  const guidance = savedQuestion ?? getNextUnansweredInterviewQuestion(study);
+  const prompt = question?.question ?? (start && study && guidance.step === step ? guidance.question : null);
+  const placeholder =
+    canDraft && !input && !question
+      ? 'What should the benchmark focus on? (optional)'
+      : (question?.placeholder ?? (start && !study ? 'Describe a goal or a task…' : 'Write your reply…'));
+  const foldDetails =
+    question && (question.details.length > 200 || question.details === last?.text || question.details.includes('?'));
   const disabled = working || busy || !availability.available;
   return (
     <section
@@ -233,36 +281,28 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
         role="log"
         aria-label="Conversation"
       >
-        {start && (
+        {start && !study && (
           <div className="space-y-2">
-            <h2 className="text-xl font-semibold tracking-tight">
-              {study ? 'What would you like to work on?' : 'What work should your agent do well?'}
-            </h2>
-            <p className="text-muted-foreground">
-              {study
-                ? 'Save any manual edits you want me to use.'
-                : 'A sentence is enough. We’ll choose the metrics together.'}
-            </p>
-            {!study && (
-              <details>
-                <summary className="cursor-pointer text-sm text-link">See examples</summary>
-                <div className="mt-2 flex flex-col items-start gap-2">
-                  {suggestions.map((text) => (
-                    <button
-                      key={text}
-                      type="button"
-                      className="rounded-lg border border-border px-3 py-2 text-left hover:bg-muted"
-                      onClick={() => {
-                        setInput((prev) => (prev.trim() ? prev + '\n' + text : text));
-                        composer.current?.focus();
-                      }}
-                    >
-                      {text}
-                    </button>
-                  ))}
-                </div>
-              </details>
-            )}
+            <h2 className="text-xl font-semibold tracking-tight">{guidance.question}</h2>
+            <p className="text-muted-foreground">A sentence is enough. We’ll choose the metrics together.</p>
+            <details>
+              <summary className="cursor-pointer text-sm text-link">See examples</summary>
+              <div className="mt-2 flex flex-col items-start gap-2">
+                {suggestions.map((text) => (
+                  <button
+                    key={text}
+                    type="button"
+                    className="rounded-lg border border-border px-3 py-2 text-left hover:bg-muted"
+                    onClick={() => {
+                      setInput((prev) => (prev.trim() ? prev + '\n' + text : text));
+                      composer.current?.focus();
+                    }}
+                  >
+                    {text}
+                  </button>
+                ))}
+              </div>
+            </details>
           </div>
         )}
         {history.length > 0 && (
@@ -274,6 +314,12 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
               ))}
             </div>
           </details>
+        )}
+        {start && study && (
+          <p role="status" className="font-medium" data-testid="studio-revision-status">
+            {savedQuestion ? `Saved revision ${study.revision_num}.` : `Using saved revision ${study.revision_num}.`}
+            {session && turns.length > 0 && !last?.scope && ' Conversation resumed. Earlier drafts are in the history.'}
+          </p>
         )}
         {visible.map((turn) => (
           <Message key={turn.id} turn={turn} />
@@ -370,6 +416,7 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
                 variant="outline"
                 size="sm"
                 disabled={disabled}
+                data-testid="studio-resume-chat"
                 onClick={() => void resume(study.assistant_session_id!)}
               >
                 Resume conversation
@@ -380,7 +427,7 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
               variant="outline"
               size="sm"
               data-testid="studio-continue"
-              disabled={disabled || Boolean(input.trim())}
+              disabled={disabled || pendingReview || Boolean(input.trim())}
               onClick={() =>
                 void send(
                   step === 10
@@ -410,14 +457,14 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
             />
           </div>
         )}
-        {question && (
+        {prompt && (
           <div
             id="studio-current-question"
             data-testid="studio-current-question"
             aria-live="polite"
             className="space-y-1 font-semibold text-base text-foreground"
           >
-            <AssistantMarkdown text={question.question} />
+            <AssistantMarkdown text={prompt} />
           </div>
         )}
         <form
@@ -434,7 +481,7 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
             aria-label="Message the study agent"
             data-testid="studio-message"
             disabled={working || busy}
-            aria-describedby={question ? 'studio-current-question' : undefined}
+            aria-describedby={prompt ? 'studio-current-question' : undefined}
             placeholder={placeholder}
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -445,7 +492,10 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
               }
             }}
           />
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div hidden={!design} className={pendingReview ? 'w-full min-w-0' : 'min-w-0 max-w-full'}>
+              <StudyDocumentPicker key={documentKey} disabled={disabled || !design} onChange={onDocumentChange} />
+            </div>
             <Button
               type="button"
               variant="ghost"
@@ -458,24 +508,28 @@ export function StudioInterview({ study, step, busy, onCreate, onReview, onOpenE
               <Paperclip className="size-4" aria-hidden="true" />
               {examples === 'open' ? 'Hide session picker' : 'Attach a session'}
             </Button>
-            {working ? (
-              <Button type="button" size="icon" aria-label="Stop response" onClick={() => request.current?.abort()}>
-                <Square className="size-4" />
-              </Button>
-            ) : (
-              <Button
-                type="submit"
-                size="sm"
-                aria-label="Send to study agent"
-                data-testid="studio-send"
-                disabled={disabled || !input.trim()}
-              >
-                Send <ArrowUp className="size-4" aria-hidden="true" />
-              </Button>
-            )}
+            <div className="ml-auto">
+              {working ? (
+                <Button type="button" size="icon" aria-label="Stop response" onClick={() => request.current?.abort()}>
+                  <Square className="size-4" />
+                </Button>
+              ) : (
+                <Button
+                  type="submit"
+                  size="sm"
+                  aria-label={canDraft && !input.trim() ? 'Draft benchmark' : 'Send to study agent'}
+                  data-testid="studio-send"
+                  disabled={disabled || pendingReview || (!input.trim() && !canDraft)}
+                >
+                  {canDraft && !input.trim() ? 'Draft benchmark' : 'Send'}{' '}
+                  <ArrowUp className="size-4" aria-hidden="true" />
+                </Button>
+              )}
+            </div>
           </div>
         </form>
         <p className="text-xs text-muted-foreground">
+          {unsaved && 'Reloading loses unsent messages and unsaved proposals. '}
           {TRACE_TRANSPARENCY_NOTE}. Keep secrets out of chat. {cost && 'Last turn · ' + cost}
         </p>
       </div>

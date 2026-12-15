@@ -2,6 +2,7 @@
 # Runs as SP cap-ci. Repo secret DATABRICKS_CLIENT_SECRET holds its OAuth secret (UC secret cap_secrets.cap_ci_oauth).
 name: terraform-workspace
 
+# Keep tests/terraform/workspace/** in config-check's offline mock suite. Test-only changes must not trigger a live plan or apply.
 on:
   pull_request:
     paths:
@@ -96,7 +97,7 @@ jobs:
       # The approvals table is create-only (change_approvals.tf; docs/evidence/m17-cap-deploy.md, "PR-2b-1b"). Any other action
       # would ALTER it, and cap-deploy's history check then refuses every approval for good. dflook applies only the plan this pull
       # request approved, so a guarded PR plan guards the apply too. It reads dflook's own plan JSON (no second init or show), and
-      # prints only the address and its actions, never values. ops/tests/test_approvals.py runs this filter on known answers.
+      # prints only the address and its actions, never values. tests/ops/test_approvals.py runs this filter on known answers.
       - name: Guard the approvals table (create-only)
         if: github.event_name == 'pull_request'
         env:

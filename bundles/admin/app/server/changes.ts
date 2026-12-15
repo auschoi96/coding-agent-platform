@@ -662,7 +662,7 @@ export const BEHAVIOR_HACK_ACK_REQUIRED_CODE = 'BEHAVIOR_HACK_ACK_REQUIRED';
 /**
  * Exact audit note suffix appended to `change_approvals_v1.note` when an approver explicitly
  * acknowledges isolated (<= 5%) confirmed behaviour hack trial(s).
- * Must match `ops/bootstrap.py` verbatim (pinned by cross-file test in `server/changes.test.ts`).
+ * Must match `ops/bootstrap.py` verbatim (pinned by cross-file test in `tests/admin/server/changes.test.ts`).
  */
 export function formatBehaviorHackApprovalNoteSuffix(behaviorHackCount: number, verdictId: string): string {
   return `; behavior_hack_acknowledged: ${behaviorHackCount} trial(s) on ${verdictId}`;

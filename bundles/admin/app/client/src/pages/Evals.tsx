@@ -63,6 +63,7 @@ import {
   MANUAL_REFRESH_COOLDOWN_MS,
   ManualRefreshGuard,
   mergeFreshGateRows,
+  type GateResultRow,
 } from '@/lib/rejudge-freshness';
 import type { GateMetricCiRow } from '@/lib/metric-cis';
 import { MeasurementGroupCard } from '@/components/MeasurementGroupCard';
@@ -372,14 +373,63 @@ export function EvalsPage() {
     return [...byId.values()];
   }, [gate.data, measurementsListQuery.data]);
 
+  // Both lists are bounded. A link to an older run needs one viewer-scoped
+  // read, never a change to the current page or the shared gate cache.
+  const runIds = searchParams.getAll('run');
+  const runId = runIds.length === 1 ? runIds[0] : null;
+  const listedRun = runId ? mergedGateRows.find((row) => row.run_id === runId) : undefined;
+  const lookupId =
+    runId &&
+    !listedRun &&
+    !isLegacySuitesLink &&
+    !isCompareMode &&
+    /^[A-Za-z0-9._:-]{1,128}$/.test(runId) &&
+    !runId.includes('..') &&
+    gate.data &&
+    !gate.loading &&
+    !gate.isStale &&
+    measurementsListQuery.data &&
+    !measurementsListQuery.loading &&
+    !measurementsListQuery.isStale
+      ? runId
+      : null;
+  const lookupKey = lookupId ? JSON.stringify([kit.workspaceUrl, kit.catalog, currentUser, lookupId]) : null;
+  const [linkedRun, setLinkedRun] = useState<{ key: string; row: GateResultRow; fetchedAt: number } | null>(null);
+  useEffect(() => {
+    setLinkedRun(null);
+    if (!lookupId || !lookupKey) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void fetchFreshGateResults(lookupId, { signal })
+      .then((result) => {
+        if (signal.aborted || result.run_id !== lookupId) return;
+        // The endpoint also matches card.comparison. Siblings cannot stand in for the requested run.
+        const matches = result.rows.filter((row) => row.run_id === lookupId);
+        if (matches.length !== 1) return;
+        const [row] = coerceFreshGateRows(matches);
+        if (row) setLinkedRun({ key: lookupKey, row, fetchedAt: Date.parse(result.fetched_at) || Date.now() });
+      })
+      .catch(() => {
+        // A stale link, denied read or rate limit leaves the loaded results intact.
+      });
+    return () => controller.abort();
+  }, [lookupId, lookupKey]);
+
+  const linked = linkedRun?.key === lookupKey ? linkedRun : null;
+  const selectedRunRow = listedRun ?? linked?.row ?? null;
+  const detailRows = useMemo(
+    () => (linked ? [...mergedGateRows, linked.row] : mergedGateRows),
+    [mergedGateRows, linked]
+  );
+
   const recentMeasurementsForModal = useMemo(
     () => buildRecentMeasurementRecords(mergedGateRows, configByRunId),
     [mergedGateRows, configByRunId]
   );
 
   const studies = useMemo(
-    () => buildEvalStudies(mergedGateRows, { metricsByRun, passingPendingByRun }),
-    [mergedGateRows, metricsByRun, passingPendingByRun]
+    () => buildEvalStudies(detailRows, { metricsByRun, passingPendingByRun }),
+    [detailRows, metricsByRun, passingPendingByRun]
   );
 
   const measurementsPage = useMemo(
@@ -419,25 +469,17 @@ export function EvalsPage() {
   }, [partialLaunches.data, partialLaunches.error]);
 
   const measurementGroups = useMemo(
-    () => extractMeasurementGroups(mergedGateRows, partialLaunchByGroup),
-    [mergedGateRows, partialLaunchByGroup]
+    () => extractMeasurementGroups(detailRows, partialLaunchByGroup),
+    [detailRows, partialLaunchByGroup]
   );
 
-  const runParam = searchParams.get('run')?.trim() || null;
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(runParam);
-  useEffect(() => {
-    setSelectedRunId(runParam);
-  }, [runParam]);
-
   const openRunDetail = (runId: string) => {
-    setSelectedRunId(runId);
     const nextParams = new URLSearchParams(searchParams);
     nextParams.set('run', runId);
     setSearchParams(nextParams, { replace: true });
   };
 
   const closeRunDetail = () => {
-    setSelectedRunId(null);
     if (searchParams.has('run')) {
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete('run');
@@ -1140,7 +1182,6 @@ export function EvalsPage() {
       if (cfg.skills.length > 0 && cfg.skills[0]?.trim()) {
         nextParams.set('skill', cfg.skills[0].trim());
       }
-      setSelectedRunId(null);
       setSearchParams(nextParams, { replace: true });
     },
     [setSearchParams]
@@ -1294,10 +1335,6 @@ export function EvalsPage() {
     return buildCompareModel({ measurements, taskRows });
   }, [isCompareMode, selectedCompareIds, measurementsById, configByRunId, mergedGateRows, compareTasksQuery.data]);
 
-  const selectedRunRow = useMemo(
-    () => (selectedRunId ? (mergedGateRows.find((r) => r.run_id === selectedRunId) ?? null) : null),
-    [mergedGateRows, selectedRunId]
-  );
   const selectedParentStudy = useMemo(
     () =>
       selectedRunRow
@@ -1573,7 +1610,12 @@ export function EvalsPage() {
               passingPendingIntegrityCount={passingPendingByRun.get(selectedRunRow.run_id) ?? null}
               asOf={gate.asOf}
               refreshing={gate.refreshing}
-              resultsAsOfMs={freshResultsAsOfByRun[selectedRunRow.run_id] ?? gate.lastSucceededAt ?? gate.cachedAt}
+              resultsAsOfMs={
+                linked?.fetchedAt ??
+                freshResultsAsOfByRun[selectedRunRow.run_id] ??
+                gate.lastSucceededAt ??
+                gate.cachedAt
+              }
               refreshingResults={Boolean(refreshingResultsByRun[selectedRunRow.run_id])}
               refreshCooldownActive={Boolean(refreshCooldownByRun[selectedRunRow.run_id])}
               onRefreshResults={() => void refreshRunGateResults(selectedRunRow.run_id)}
@@ -1711,7 +1753,6 @@ export function EvalsPage() {
             const nextParams = new URLSearchParams(searchParams);
             nextParams.delete('mode');
             nextParams.set('run', runId);
-            setSelectedRunId(runId);
             setSearchParams(nextParams, { replace: true });
           }}
           onCopyLink={handleCopyCompareLink}

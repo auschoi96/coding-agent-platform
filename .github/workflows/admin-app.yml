@@ -8,6 +8,10 @@ on:
   pull_request:
     paths:
       - bundles/admin/app/**
+      - tests/admin/**
+      - bundles/evals/resources/jobs.yml
+      - tests/harbor/fixtures/**
+      - tests/ops/fixtures/**
       - .github/workflows/admin-app.yml
   workflow_dispatch:
 

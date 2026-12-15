@@ -37,7 +37,7 @@ CHANGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 SKILL_VERSION = re.compile(r"v[0-9]+")
 SEGMENT = re.compile(r"[A-Za-z0-9._@+-]+")
-REQUIRED = ("kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json")  # deploy.INPUTS, kept equal by ops/tests
+REQUIRED = ("kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json")  # deploy.INPUTS, kept equal by tests/ops
 SUITE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")  # no dot, so <name>.profile.yaml is always a profile (gate.py suite_profile)
 GATE_INPUTS = ("accepted.yaml", "prices.yaml")
 PROOF_RECEIPT_MAX = 4096
@@ -57,7 +57,7 @@ IMMUTABLE = ("catalog", "workspace_host", "workspace_id", "account_id", "kit_fol
 # derived, never kit.yaml's.
 BUNDLE_IMMUTABLE = ("catalog", "workspace_id", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
                     "trial_application_id", "trial_secret", "reviewers_group", "environment", "kit_commit")
-# Allowed schema keys in kit.yaml (infra/terraform/workspace/kit.tf and modules/bundle-vars/main.tf, kept equal by ops/tests):
+# Allowed schema keys in kit.yaml (infra/terraform/workspace/kit.tf and modules/bundle-vars/main.tf, kept equal by tests/ops):
 # unknown top-level, terraform.*, grant_policies.* or bundles.* keys are refused before report() runs.
 KIT_TOP_KEYS = frozenset({
     "catalog", "workspace_host", "workspace_id", "account_id", "warehouse_id", "kit_folder",
@@ -105,7 +105,7 @@ HUB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*") 
 REGISTRY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a dataset in Harbor's registry (no '/': harbor/models/job/config.py)
 DATASET_KEYS = {"name", "version", "task_names"}
 ENVIRONMENT_KEYS = {"force_build"}
-# gate.py load_profile's keys, kept equal by ops/tests.
+# gate.py load_profile's keys, kept equal by tests/ops.
 PROFILE_KEYS = {
     "work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase",
     "margin", "margin_rationale", "target_gain", "power", "pre_registration_digest",
@@ -125,7 +125,7 @@ NUMBERISH = re.compile(r"[-+]?[.]?[0-9]")
 # Every C0 control but tab and newline, DEL, NEL, the Unicode line and paragraph separators, and a byte-order mark: PyYAML breaks lines
 # on \r, NEL and the separators where Terraform doesn't, and reads a BOM's key differently (the verifier, #247).
 # Two-tier invisible-Unicode rule (Co-owner + M17, 2026-12-01; kept in step with evals/harbor/cap_harbor/plain_yaml.py and
-# bundles/admin/app/server/input-edits.ts via evals/harbor/tests/fixtures/plain-yaml-cases.json):
+# bundles/admin/app/server/input-edits.ts via tests/harbor/fixtures/plain-yaml-cases.json):
 # 1. YAML config values (kit.yaml, envs/) refuse ALL Unicode Format (Cf, including ZWJ/ZWNJ/bidi), Private-Use (Co, all planes),
 #    and Tag (U+E0000..U+E007F) characters, both raw and backslash-escaped in double-quoted scalars, naming 1-based line and U+XXXX.
 # 2. Skill text (checked in cap-deploy) refuses Tag, bidi, and Co while allowing other Cf (e.g. ZWNJ/ZWJ), and approval surfaces

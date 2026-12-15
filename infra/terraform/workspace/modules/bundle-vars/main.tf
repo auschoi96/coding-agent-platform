@@ -83,7 +83,7 @@ locals {
   })
   # Values that go into SQL text an alert runs as its owner, cap-ci (bundles/telemetry and bundles/evals resources/alerts.yml
   # query_text): the catalog as an unquoted identifier, these thresholds as bare numbers. Anything else could change the alert's SQL,
-  # and its mail sends the query's rows. ops/tests keeps sql_numbers equal to the variables query_text uses, and sql_catalog equal to
+  # and its mail sends the query's rows. tests/ops keeps sql_numbers equal to the variables query_text uses, and sql_catalog equal to
   # Terraform's kit_sql_patterns.catalog (kit.tf). A bundle's own default is the kit's and isn't checked here.
   sql_catalog = "^[A-Za-z0-9_]+$"
   sql_numbers = ["canary_missing_hours", "eval_alert_window_hours", "fast_burn_factor", "infra_error_min_trials", "infra_error_rate_max",

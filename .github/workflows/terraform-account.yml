@@ -1,16 +1,18 @@
 # infra/terraform/account: format check and validate. No credentials and no apply: this layer is plan/validate only.
-# The mock-provider tests (infra/terraform/account/tests) run locally with `terraform test`; dflook has no action for them.
+# dflook checks formatting and validation. Run the mock plans locally with terraform test in the prepared module.
 name: terraform-account
 
 on:
   pull_request:
     paths:
       - infra/terraform/account/**
+      - tests/terraform/account/**
       - .github/workflows/terraform-account.yml
   push:
     branches: [main]
     paths:
       - infra/terraform/account/**
+      - tests/terraform/account/**
       - .github/workflows/terraform-account.yml
 
 permissions:
@@ -23,6 +25,10 @@ jobs:
     runs-on: [self-hosted, cap-dev]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Terraform discovers only module-local test directories. Keep the copy in this validation checkout.
+      - name: Include the account mock tests in format and validation checks
+        run: cp -R tests/terraform/account infra/terraform/account/tests
 
       - uses: dflook/terraform-github-actions/terraform-fmt-check@dd5fb128af310eaa8050c9a19e908aa349a404cc # v3.1.2
         with:

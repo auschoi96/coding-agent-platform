@@ -99,7 +99,7 @@ Copy `evals/harbor/task-template/from-pr/` to `evals/harbor/tasks/<repo>/pr-<num
   `*_test.py`, not `conftest.py`, `sitecustomize.py`, `usercustomize.py` or `.pth` files) and for `javascript` or `typescript` (it may
   change `*.test.*` and `*.spec.*`, not `jest.config.*`, `vitest.config.*`, `vitest.workspace.*`, `.mocharc*`, `babel.config.*`,
   `.babelrc*`, `tsconfig*.json`, `package.json` or a lockfile). Any other language stops the verifier with "no integrity rules": add its two lists to the template's `case`, with known
-  answers in `evals/harbor/tests/test_from_pr_verifier.py`, before making its tasks, not in one task's copy. JavaScript and TypeScript
+  answers in `tests/harbor/test_from_pr_verifier.py`, before making its tasks, not in one task's copy. JavaScript and TypeScript
   have integrity rules but no runner in `run_tests.py` yet, so their tasks stop with "no test runner" until one is added there, with
   known answers. The eval Jobs' quality task lints Python only (ruff, Bandit); other languages get its scope and secret checks.
 - **`README.md`:** fill it in; the oracle and nop results come in step 6.

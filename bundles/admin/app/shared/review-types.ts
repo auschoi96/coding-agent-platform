@@ -120,7 +120,7 @@ export const BLIND_FILE_ALLOWED_KEYS = [
 
 /**
  * Forbidden field names that must NEVER appear anywhere in any `/api/cc/review/*`
- * response payload (enforced by server/review.test.ts §5 contract test).
+ * response payload (enforced by tests/admin/server/review.test.ts §5 contract test).
  */
 export const FORBIDDEN_BLIND_KEYS: ReadonlySet<string> = new Set([
   'arm',

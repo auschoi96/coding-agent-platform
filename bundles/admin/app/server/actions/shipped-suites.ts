@@ -1,8 +1,8 @@
-// Strict content-hash lookup table for the 12 suites shipped by the release under
+// Strict content-hash lookup for standard and optional development suites under
 // evals/harbor/suites/ and evals/kit-tests/suites/.
 //
 // Pinned against raw file SHA-256, cap_harbor.plain_yaml, PyYAML, and Harbor's
-// JobConfig / DatasetConfig in evals/harbor/tests/test_broker_arms_contract.py.
+// JobConfig / DatasetConfig in tests/harbor/test_broker_arms_contract.py.
 // Anything outside this exact (repo-relative path, SHA-256) table — own-work suites,
 // edited suites, 1-byte diffs, missing/unreadable files — resolves to null (unknown).
 

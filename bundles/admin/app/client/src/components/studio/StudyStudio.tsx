@@ -17,6 +17,7 @@ import {
   Label,
   Skeleton,
 } from '@databricks/appkit-ui/react';
+import { useInRouterContext, useSearchParams } from 'react-router';
 import { Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 import { KitContext } from '@/lib/kit';
 import {
@@ -63,7 +64,11 @@ import {
   type StudyValueCard,
 } from '../../../../shared/study-types';
 import { useStudyProposalReview } from '@/lib/use-study-proposal-review';
-import { isStepDraftDirty, type StudyEditorDrafts } from '@/lib/study-step-proposal';
+import {
+  getNextUnansweredInterviewQuestion,
+  isStepDraftDirty,
+  type StudyEditorDrafts,
+} from '@/lib/study-step-proposal';
 import { StudyGuide, type ReusedStudyNotice } from './StudyGuide';
 import { StudyProposalReviewBanner } from './StudyProposalReviewBanner';
 import { ClaimsMatrixView } from './ClaimsMatrixView';
@@ -211,7 +216,42 @@ function toServerError(e: unknown): StudyServerError {
   };
 }
 
-export function StudyStudio({ initialState, readoutLoadState, startInterview }: StudyStudioProps) {
+export function StudyStudio(props: StudyStudioProps) {
+  return useInRouterContext() ? <RoutedStudio {...props} /> : <StudioContent {...props} />;
+}
+
+function RoutedStudio(props: StudyStudioProps) {
+  const [params, setParams] = useSearchParams();
+  // Hub tabs retain each other's parameters. "study" belongs to benchmark import.
+  const [initialStudyId] = useState(() => params.get('studioStudy') ?? params.get('study'));
+  const rememberStudy = useCallback(
+    (id: string) => {
+      if (params.get('view') !== 'studio' || params.get('studioStudy') === id) return;
+      const next = new URLSearchParams(params);
+      next.set('studioStudy', id);
+      setParams(next, { replace: true, preventScrollReset: true });
+    },
+    [params, setParams]
+  );
+  return <StudioContent {...props} initialStudyId={initialStudyId} rememberStudy={rememberStudy} />;
+}
+
+function resumeStep(study: StudySpecRevision) {
+  if (study.current_step === 1 && study.subject.redaction_checked && !study.purpose_brief)
+    return getNextUnansweredInterviewQuestion(study).step;
+  return Math.min(10, Math.max(1, study.current_step));
+}
+
+function StudioContent({
+  initialState,
+  readoutLoadState,
+  startInterview,
+  initialStudyId,
+  rememberStudy,
+}: StudyStudioProps & {
+  initialStudyId?: string | null;
+  rememberStudy?: (id: string) => void;
+}) {
   const [loadKind, setLoadKind] = useState<'loading' | 'error' | 'ready'>(initialState?.kind ?? 'loading');
   const [loadError, setLoadError] = useState<StudyServerError | null>(
     initialState?.kind === 'error' ? { error: initialState.error, nextAction: initialState.nextAction } : null
@@ -248,7 +288,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
   const [conversationKey, setConversationKey] = useState(0);
   const handoff = useStudyProposalHandoff();
   const [started, setStarted] = useState(Boolean(startInterview));
-  if (startInterview && !started) setStarted(true);
+  const [handledStart, setHandledStart] = useState(false);
   const [reusedNotice, setReusedNotice] = useState<ReusedStudyNotice | null>(null);
   const [newStudyId, setNewStudyId] = useState('');
   const [newSubjectKind, setNewSubjectKind] = useState<StudySubjectKind>('workflow');
@@ -259,6 +299,10 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
   const [citationRowKeys, setCitationRowKeys] = useState<string[]>(['cit-0']);
 
   const activeStudy = studies.find((s) => s.study_id === activeStudyId) ?? studies[0] ?? null;
+
+  useEffect(() => {
+    if (loadKind === 'ready' && activeStudyId && !creatingNew) rememberStudy?.(activeStudyId);
+  }, [activeStudyId, creatingNew, loadKind, rememberStudy]);
 
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
@@ -293,6 +337,8 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
     setDraftEnvironment(study.environment ?? DEFAULT_ENVIRONMENT);
     setDraftArmsPlan(initialPlan(study));
     setStagedReceipt(null);
+    setStageDriverContent('');
+    setStageBundleSlug('factory-v1');
   }, []);
 
   // Only initial load and an explicit retry should replace the editor buffers.
@@ -306,9 +352,16 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
       setCanEdit(resp.canEdit);
       setLoadKind('ready');
       if (resp.studies.length > 0) {
-        const chosen = resp.studies[0];
+        const requested = resp.studies.find((study) => study.study_id === initialStudyId);
+        const chosen = requested ?? resp.studies[0];
+        if (initialStudyId && !requested) {
+          setServerError({ error: 'That study is unavailable. Check the selected study before editing.' });
+        }
+        // Show the resume choice on a direct link. Only the user's click
+        // may fetch a transcript, even if the study already has a session.
+        if (requested?.assistant_session_id && resp.canEdit) setMode('chat');
         setActiveStudyId(chosen.study_id);
-        setActiveStep(Math.min(10, Math.max(1, chosen.current_step)));
+        setActiveStep(resumeStep(chosen));
         syncDraftsFromStudy(chosen);
       } else {
         setActiveStudyId(null);
@@ -319,7 +372,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
     } finally {
       listRequest.current = null;
     }
-  }, [syncDraftsFromStudy]);
+  }, [initialStudyId, syncDraftsFromStudy]);
 
   useEffect(() => {
     if (initialState) return;
@@ -455,13 +508,12 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
             }
           : { study_id: newStudyId.trim(), subject }
       );
-      proposalReview.dismissReview();
-      proposalReview.dismissConflict();
+      const next = proposalReview.handleSaveSuccess(res.study);
       setMode(proposal ? 'chat' : 'manual');
       replaceStudyInList(res.study);
       setReusedNotice(null);
       setCreatingNew(false);
-      setActiveStep(2);
+      setActiveStep(next.step);
       setNewStudyId('');
       setNewSubjectKind('workflow');
       setNewSubjectRef('');
@@ -479,7 +531,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
     const sameActiveStudy = Boolean(activeStudy && !creatingNew && target.study_id === activeStudy.study_id);
     setCreatingNew(false);
     setActiveStudyId(target.study_id);
-    setActiveStep(Math.min(10, Math.max(1, target.current_step)));
+    setActiveStep(resumeStep(target));
     // Preserve unsaved editor buffers when resuming the already-open study.
     if (!sameActiveStudy) {
       proposalReview.dismissReview();
@@ -502,9 +554,11 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
           revision_num: source.revision_num,
         },
       });
+      proposalReview.dismissReview();
+      proposalReview.dismissConflict();
       replaceStudyInList(res.study);
       setCreatingNew(false);
-      setActiveStep(Math.min(10, Math.max(1, res.study.current_step)));
+      setActiveStep(resumeStep(res.study));
       setMode('manual');
       setConversationKey((k) => k + 1);
       setReusedNotice({
@@ -547,12 +601,44 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
 
   const hasUnsavedEdits = useMemo(() => {
     if (!activeStudy) return false;
+    if (stageDriverContent || stageBundleSlug !== 'factory-v1') return true;
     if (canonicalJsonStringify(draftSubject) !== canonicalJsonStringify(activeStudy.subject)) {
       return true;
     }
     const steps: ReadonlyArray<StudyStepProposal['step']> = [2, 3, 4, 5, 6, 7];
     return steps.some((step) => isStepDraftDirty(step, activeStudy, currentDrafts, baselineDrafts));
-  }, [activeStudy, baselineDrafts, currentDrafts, draftSubject]);
+  }, [activeStudy, baselineDrafts, currentDrafts, draftSubject, stageDriverContent, stageBundleSlug]);
+
+  const hasNewInput = Boolean(
+    newStudyId ||
+      newSubjectRef ||
+      newExampleIds ||
+      newSubjectKind !== 'workflow' ||
+      canonicalJsonStringify(newByoRuntime) !== canonicalJsonStringify(DEFAULT_BYO_INTAKE)
+  );
+  const warnOnReload = canEdit && (busy || hasUnsavedEdits || hasNewInput);
+  useEffect(() => {
+    if (!warnOnReload) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [warnOnReload]);
+
+  // The Evals landing page can request a new interview even after the hub
+  // mounted Studio. Keep existing local work until the editor chooses to leave.
+  if (handledStart && !startInterview) setHandledStart(false);
+  if (startInterview && !handledStart && loadKind === 'ready' && canEdit) {
+    setHandledStart(true);
+    setStarted(true);
+    if (activeStudy && !creatingNew && !hasUnsavedEdits && !busy) {
+      setCreatingNew(true);
+      setMode('chat');
+      setConversationKey((key) => key + 1);
+    }
+  }
 
   const handleStageLosslessProposal = useCallback((proposal: StudyStepProposal) => {
     if (proposal.step === 2) {
@@ -583,7 +669,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
     onDiscardToCanonical: (step) => syncSingleStepDraftFromStudy(activeStudy, step),
   });
 
-  const handleSaveStep = async (patch: Parameters<typeof saveStudyRevision>[1], nextStep?: number) => {
+  const handleSaveStep = async (patch: Parameters<typeof saveStudyRevision>[1]) => {
     if (!activeStudy || proposalReview.conflict) return;
     const expectedRevision = proposalReview.stagedExpectedRevision ?? activeStudy.revision_num;
     setBusy(true);
@@ -593,16 +679,17 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
       let canonical = res.study;
       try {
         const detail = await getStudy(activeStudy.study_id);
-        if (detail?.study) {
+        if (detail?.study?.study_id === res.study.study_id && detail.study.revision_num === res.study.revision_num) {
           canonical = detail.study;
         }
       } catch {
-        // Retain POST mutation response if GET reload is mocked out in isolated unit tests.
+        // The mutation response identifies exactly what this editor saved.
       }
       replaceStudyPreservingOtherDrafts(canonical, patch);
-      proposalReview.handleSaveSuccess(canonical);
-      if (nextStep) setActiveStep(nextStep);
-      if (mode === 'review' && nextStep && nextStep !== 6) setMode('chat');
+      const next = proposalReview.handleSaveSuccess(canonical);
+      setActiveStep(next.step);
+      // Keep the editor open for manual proof, review and lock actions.
+      if (mode === 'review' && next.step !== activeStep && next.step !== 6) setMode('chat');
     } catch (e) {
       if (e instanceof StudyApiError && e.status === 409) {
         await proposalReview.handleSaveConflict(e, expectedRevision);
@@ -620,8 +707,10 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
     setServerError(null);
     try {
       const res = await lockStudyCard(activeStudy.study_id, draftCard);
-      replaceStudyInList(res.study);
-      setActiveStep(4);
+      const planEdited = isStepDraftDirty(7, activeStudy, currentDrafts, baselineDrafts);
+      replaceStudyPreservingOtherDrafts(res.study, { value_card: res.study.value_card });
+      if (!planEdited) setDraftArmsPlan(initialPlan(res.study));
+      setActiveStep(proposalReview.handleSaveSuccess(res.study).step);
       if (mode === 'review') setMode('chat');
     } catch (e) {
       setServerError(toServerError(e));
@@ -642,7 +731,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
         arms_plan: sanitizeArmsPlanForServer(draftArmsPlan),
       });
       replaceStudyInList(res.study);
-      setActiveStep(8);
+      setActiveStep(proposalReview.handleSaveSuccess(res.study).step);
     } catch (e) {
       setServerError(toServerError(e));
     } finally {
@@ -779,6 +868,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
   }
 
   const current = creatingNew ? null : activeStudy;
+  const savedQuestion = proposalReview.nextQuestion?.step === activeStep ? proposalReview.nextQuestion : null;
   const inChat = canEdit && (mode === 'chat' || (mode === null && !current));
   // The interview stays mounted through creation and review. A different study
   // starts a fresh conversation and aborts any previous in-flight turn.
@@ -811,7 +901,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
               Manual setup
             </Button>
           </div>
-          {inChat && creatingNew && (
+          {inChat && creatingNew && activeStudy && (
             <Button
               type="button"
               size="sm"
@@ -824,10 +914,15 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
                 setServerError(null);
               }}
             >
-              Cancel new study
+              Return to saved studies ({studies.length})
             </Button>
           )}
         </div>
+        {warnOnReload && !busy && (
+          <p role="status" className="text-sm text-muted-foreground" data-testid="studio-unsaved-warning">
+            Reloading will discard unsaved edits.
+          </p>
+        )}
         <div hidden={!inChat} className="mx-auto max-w-3xl space-y-4">
           {inChat && serverError && (
             <p role="alert" className="text-sm text-destructive">
@@ -838,6 +933,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
             key={conversationKey}
             study={current}
             step={activeStep}
+            savedQuestion={savedQuestion}
             busy={busy}
             onCreate={(proposal, sessionId) => void handleCreateStudy(proposal, sessionId)}
             onOpenEditor={() => setMode('review')}
@@ -1165,7 +1261,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
       <StudyProposalReviewBanner
         reviewState={proposalReview.reviewState}
         conflict={proposalReview.conflict}
-        nextQuestion={proposalReview.nextQuestion?.step === activeStep ? proposalReview.nextQuestion : null}
+        nextQuestion={savedQuestion}
         onDiscardStaged={proposalReview.discardStaged}
         onDismissReview={proposalReview.dismissReview}
         onDismissConflict={proposalReview.dismissConflict}
@@ -1409,7 +1505,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
               size="sm"
               data-testid="save-step1-btn"
               disabled={!canEdit || isStudyLocked || busy || !step1Validation.ok}
-              onClick={() => void handleSaveStep({ current_step: 2, subject: draftSubject }, 2)}
+              onClick={() => void handleSaveStep({ current_step: 2, subject: draftSubject })}
             >
               Save Intake &amp; Continue
             </Button>
@@ -1710,7 +1806,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
               size="sm"
               data-testid="save-step2-btn"
               disabled={!canEdit || isStudyLocked || busy || !step2Validation.ok}
-              onClick={() => void handleSaveStep({ current_step: 3, purpose_brief: draftBrief }, 3)}
+              onClick={() => void handleSaveStep({ current_step: 3, purpose_brief: draftBrief })}
             >
               Save Purpose Brief &amp; Continue
             </Button>
@@ -1742,7 +1838,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
           canEdit={canEdit}
           busy={busy}
           onChange={setDraftMetrics}
-          onSave={() => void handleSaveStep({ current_step: 5, metrics: draftMetrics }, 5)}
+          onSave={() => void handleSaveStep({ current_step: 5, metrics: draftMetrics })}
         />
       )}
 
@@ -1754,7 +1850,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
           canEdit={canEdit}
           busy={busy}
           onChange={setDraftMatrix}
-          onSave={() => void handleSaveStep({ current_step: 6, claims_matrix: draftMatrix }, 6)}
+          onSave={() => void handleSaveStep({ current_step: 6, claims_matrix: draftMatrix })}
         />
       )}
 
@@ -2071,7 +2167,7 @@ export function StudyStudio({ initialState, readoutLoadState, startInterview }: 
               size="sm"
               data-testid="save-step6-btn"
               disabled={!canEdit || isStudyLocked || busy || !step6Validation.ok}
-              onClick={() => void handleSaveStep({ current_step: 7, environment: draftEnvironment }, 7)}
+              onClick={() => void handleSaveStep({ current_step: 7, environment: draftEnvironment })}
             >
               Save Environment &amp; Continue
             </Button>

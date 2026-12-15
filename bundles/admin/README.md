@@ -97,7 +97,8 @@ nobody needs it; the next CI deploy starts it again.
 
 ## Changing it
 
-No local dev server: the app is checked in CI and previewed on a deployed app. To check locally, from `app/`, with the corporate npm
+No local dev server: the app is checked in CI and previewed on a deployed app. The development checks use `tests/admin` in a source checkout.
+The deployed app builds without that directory. To check locally, from `app/`, with the corporate npm
 mirror where the public registry is blocked (`COREPACK_NPM_REGISTRY` and `npm_config_registry`):
 
 ```bash

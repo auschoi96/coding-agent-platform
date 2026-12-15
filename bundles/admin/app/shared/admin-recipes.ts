@@ -4,7 +4,7 @@
 // Invariants:
 // - Pure static data + deterministic bounded keyword matching; zero network calls, zero file I/O, zero writes.
 // - Every `doc_links` entry references a real repo doc path and an exact existing markdown heading
-//   (verified by `shared/admin-recipes.test.ts`).
+//   (verified by `tests/admin/shared/admin-recipes.test.ts`).
 // - Zero placeholder secrets or fake tokens in `terminal_steps`.
 
 export const ADMIN_RECIPE_TOPICS = [

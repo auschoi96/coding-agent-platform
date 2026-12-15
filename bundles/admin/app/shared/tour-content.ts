@@ -3,7 +3,7 @@
 //
 // Shared by BOTH `server/assistant/routes.ts` and `client/src/` so the UI tour, page subtitles, empty states,
 // Getting Started checklist, and Kit Assistant never drift apart.
-// Style invariant (enforced by `shared/tour-content.test.ts`): plain verbs, short sentences, kit terms defined
+// Style invariant (enforced by `tests/admin/shared/tour-content.test.ts`): plain verbs, short sentences, kit terms defined
 // in plain words, and zero internal ticket numbers, milestone labels, or raw `cap-*` internals outside code spans.
 
 export type WelcomeCardId = 'control' | 'cost' | 'safety' | 'evidence';

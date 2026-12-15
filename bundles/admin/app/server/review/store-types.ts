@@ -1,7 +1,7 @@
 /**
  * Shared server-side types, diff parsing, and pure review state-machine rules
  * used identically by both the production OBO SQL adapter (`adapter.ts`) and
- * the test-only `InMemoryReviewStore` (`in-memory-store.ts`).
+ * the test-only `InMemoryReviewStore` (`tests/admin/server/review/in-memory-store.ts`).
  */
 
 import {

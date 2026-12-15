@@ -32,7 +32,7 @@ export interface UseStudyProposalReviewResult {
   conflict: StudioRevisionConflictState | null;
   nextQuestion: StudyInterviewQuestion | null;
   stagedExpectedRevision: number | null;
-  handleSaveSuccess: (canonicalStudy: StudySpecRevision) => void;
+  handleSaveSuccess: (canonicalStudy: StudySpecRevision) => StudyInterviewQuestion;
   handleSaveConflict: (err: StudyApiError, attemptedExpectedRevision: number) => Promise<void>;
   discardStaged: () => void;
   dismissReview: () => void;
@@ -52,7 +52,13 @@ export function useStudyProposalReview({
   const handoff = useStudyProposalHandoff();
   const [reviewState, setReviewState] = useState<StudioProposalReviewState>({ kind: 'idle' });
   const [conflict, setConflict] = useState<StudioRevisionConflictState | null>(null);
-  const [nextQuestion, setNextQuestion] = useState<StudyInterviewQuestion | null>(null);
+  const [saved, setSaved] = useState<{ studyId: string; revision: number; question: StudyInterviewQuestion } | null>(
+    null
+  );
+  const nextQuestion =
+    saved && activeStudy?.study_id === saved.studyId && activeStudy.revision_num === saved.revision
+      ? saved.question
+      : null;
 
   useEffect(() => {
     handoff?.setActiveStudySnapshot(activeStudy);
@@ -68,7 +74,7 @@ export function useStudyProposalReview({
         canEdit,
       });
 
-      setNextQuestion(null);
+      setSaved(null);
 
       if (!verdict.ok) {
         setReviewState({
@@ -118,11 +124,14 @@ export function useStudyProposalReview({
   const handleSaveSuccess = useCallback((canonicalStudy: StudySpecRevision) => {
     setReviewState({ kind: 'idle' });
     setConflict(null);
-    setNextQuestion(getNextUnansweredInterviewQuestion(canonicalStudy));
+    const question = getNextUnansweredInterviewQuestion(canonicalStudy);
+    setSaved({ studyId: canonicalStudy.study_id, revision: canonicalStudy.revision_num, question });
+    return question;
   }, []);
 
   const handleSaveConflict = useCallback(
     async (err: StudyApiError, attemptedExpectedRevision: number) => {
+      setSaved(null);
       let serverRevision: StudySpecRevision | null = null;
       if (activeStudy) {
         try {
@@ -150,6 +159,7 @@ export function useStudyProposalReview({
   }, [onDiscardToCanonical, reviewState]);
 
   const dismissReview = useCallback(() => {
+    setSaved(null);
     setReviewState({ kind: 'idle' });
   }, []);
 

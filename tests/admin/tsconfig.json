@@ -1,0 +1,9 @@
+{
+  "extends": "../../bundles/admin/app/tsconfig.server.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.tests.server.tsbuildinfo",
+    "rootDir": "../..",
+    "paths": { "@app/*": ["../../bundles/admin/app/*"], "@/*": ["../../bundles/admin/app/client/src/*"] }
+  },
+  "include": ["server", "shared", "../../bundles/admin/app/shared/appkit-types"]
+}

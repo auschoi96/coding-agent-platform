@@ -197,7 +197,7 @@ KIT_SERVICES = re.compile(r"[.]cap_gateway[.]coding_(default|fast|codex)$")  # t
 KILL_SWITCH = b'{\n  "killed_model_services": []\n}\n'  # dev's file, empty: no service of a new environment is killed
 # The catalog and the trace table go into the kit's views' SQL unquoted, as cap-ci: plain names only. Terraform's kit_sql_patterns
 # (infra/terraform/workspace/kit.tf) are these, plus a backticked trace-table part, which the notebook refuses since it splits the
-# name for its grants and its system-catalog check. ops/tests keeps them in step, so a name the notebook accepts the plan accepts.
+# name for its grants and its system-catalog check. tests/ops keeps them in step, so a name the notebook accepts the plan accepts.
 NAME = r"[A-Za-z0-9_]+"
 CATALOG = re.compile(NAME)
 TABLE = re.compile(rf"{NAME}\.{NAME}\.{NAME}")

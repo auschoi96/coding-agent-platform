@@ -114,7 +114,7 @@ locals {
   # The values rendered into SQL that runs as cap-ci (t0/, traces/ and eval_results/*.sql.tftpl): the catalog and the trace table as
   # unquoted identifiers, the workspace ID inside a string literal. So each must be a plain name or number; anything else could change
   # the views' SQL. A trace table's part may instead be backticked (`my-cat`), which SQL takes as one name, as it could before. The
-  # bootstrap notebook takes plain names only (ops/bootstrap.py CATALOG and TABLE, kept equal to these by ops/tests), since it splits
+  # bootstrap notebook takes plain names only (ops/bootstrap.py CATALOG and TABLE, kept equal to these by tests/ops), since it splits
   # the name for its grants and its system-catalog check. The raw value is checked, so a missing key is named once, by its own check.
   # sensitive_tool_pattern, also in a string literal, has its own check (no quote or backslash).
   kit_sql_patterns = {

@@ -40,6 +40,11 @@ Shows a dry-run change plan broken down into access grants, developer-facing inp
 ![Command Center Change set plan screen rendered from synthetic sample data showing access warnings, resource summary, and human approval controls](docs/images/app-change-plan.png)
 
 ## Technical reference
+
+The standard release includes the runtime, task graders and adopter guides. References to `docs/evidence/`,
+`tests/` and development benchmarks under `evals/kit-tests/` point to the source checkout at the commit in `COMMIT`.
+[Choose a starting point](docs/adoption-paths.md) for on-demand SQL without installation, evaluations or management.
+
 **You don't need this part to get started:** [`docs/start-here.md`](docs/start-here.md) has what you need. The sections below are the
 detail for people who want it: what the install creates and runs, the scope of what's built, and the components. They are exact, and
 the pages above point here.
