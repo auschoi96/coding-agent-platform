@@ -63,20 +63,21 @@ resources:
     coding_codex:
       parent: schemas/${resources.schemas.cap_gateway.id}
       model_service_id: coding_codex
-      comment: Codex's coding model (OpenAI Responses API). Primary GPT-6.1 Sol (first in Codex 0.166's bundled catalog), fallback GPT-6 Sol.
+      comment: Codex's coding model (OpenAI Responses API). Primary GPT-6.2 Sol, fallback GPT-6.1 Sol.
       config:
         routing:
           destinations:
-            - name: gpt-6-1-sol
+            - name: system.ai.databricks-gpt-6-2-sol
+              traffic_percentage: 100
               destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
               pay_per_token_config:
-                model: models/system.ai.databricks-gpt-6-1-sol
+                model: models/system.ai.databricks-gpt-6-2-sol
           fallback:
             destinations:
-              - name: gpt-6-sol
+              - name: system.ai.databricks-gpt-6-1-sol
                 destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
                 pay_per_token_config:
-                  model: models/system.ai.databricks-gpt-6-sol
+                  model: models/system.ai.databricks-gpt-6-1-sol
         rate_limits:
           - key: RATE_LIMIT_KEY_USER_DEFAULT
             renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE

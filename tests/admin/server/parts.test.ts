@@ -288,8 +288,8 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         return Promise.resolve(
           makeLiveUcModelService(
             'cap_cat.cap_gateway.coding_codex',
-            'system.ai.databricks-gpt-6-1-sol',
-            'system.ai.databricks-gpt-6-sol'
+            'system.ai.databricks-gpt-6-2-sol',
+            'system.ai.databricks-gpt-6-1-sol'
           )
         );
       }
@@ -338,6 +338,16 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
     const codingFast = res.body.models.rows.find((r) => r.shortName === 'coding_fast');
     expect(codingFast?.hasDrift).toBe(false);
     expect(codingFast?.pricingDestinationModel).toBe('system.ai.databricks-claude-haiku-5-5');
+
+    const codingCodex = res.body.models.rows.find((r) => r.shortName === 'coding_codex');
+    expect(codingCodex).toMatchObject({
+      hasDrift: false,
+      pricingDestinationModel: 'system.ai.databricks-gpt-6-2-sol',
+      repo: {
+        destinations: ['system.ai.databricks-gpt-6-2-sol'],
+        fallbacks: ['system.ai.databricks-gpt-6-1-sol'],
+      },
+    });
 
     // Until the upgrade lands, price the installed assistant using its live Sonnet destination.
     const assistant = res.body.models.rows.find((r) => r.shortName === 'cap_assistant');
@@ -902,8 +912,8 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         return Promise.resolve(
           makeLiveUcModelService(
             'cap_cat.cap_gateway.coding_codex',
-            'system.ai.databricks-gpt-6-1-sol',
-            'system.ai.databricks-gpt-6-sol'
+            'system.ai.databricks-gpt-6-2-sol',
+            'system.ai.databricks-gpt-6-1-sol'
           )
         );
       }

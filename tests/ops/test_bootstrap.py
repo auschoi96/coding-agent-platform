@@ -1605,6 +1605,7 @@ def test_the_notebooks_lists_are_the_blocks():
 
 
 def test_a_good_workspace_passes_every_check_and_gets_no_grant_it_already_has(ws, kit):
+    ws.missing_models.add("gpt-6-sol")  # No default service needs the former Codex fallback.
     out, results = prepared(ws, kit)
     assert out["preflight"] == GOOD
     assert [r["fix"] != "" for r in preflight_rows(out) if r["result"] != "OK"] == [True, True]  # 5 and 14, each with the doc's words
@@ -1624,7 +1625,8 @@ def allow_list(ws):
     (3, lambda ws: ws.extra_schemas.update({CATALOG: [("sales", "someone")]}), 'own: ["sales"]', "FIX"),
     (3, lambda ws: ws.extra_schemas.update({CATALOG: [("cap_gateway", "another-installs-ci")]}), '["cap_gateway"]', "FIX"),
     (3, lambda ws: ws.known_tables.add(f"{CATALOG}.default.orders"), "(0 expected): 1", "FIX"),
-    (4, lambda ws: ws.missing_models.add("gpt-6-sol"), "gpt-6-sol: MISSING (NotFound)", "FIX"),
+    (4, lambda ws: ws.missing_models.add("gpt-6-2-sol"), "gpt-6-2-sol: MISSING (NotFound)", "FIX"),
+    (4, lambda ws: ws.missing_models.add("gpt-6-1-sol"), "gpt-6-1-sol: MISSING (NotFound)", "FIX"),
     (4, lambda ws: ws.missing_models.add("gpt-6-3-astra"), "gpt-6-3-astra: MISSING (NotFound)", "FIX"),
     (6, lambda ws: ws.coding_agent_configs.update(coding_agent_configs=[{}]), "published: step 4 replaces it", "INFO"),
     (8, lambda ws: ws.everyone.pop("system.billing"), "system.billing readable by account users: false", "FIX"),

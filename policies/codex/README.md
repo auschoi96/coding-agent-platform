@@ -26,12 +26,15 @@ environment's `requirements.toml` with that command in its allowlist (`perl -pe 
 the servers. Checked in the client container with `ug` at `83d9e3b` (`docs/evidence/m7-mdm-rollout.md`).
 
 **Model catalog.** `ug` gives Codex default metadata for a UC service name (a 32k window and reasoning effort `none`), and GPT models
-reject `none` with a `400` (gap 39). `<env>/model-catalog.json` holds the backing model's entry from Codex's own bundled catalog,
+reject `none` with a `400` (gap 39). `<env>/model-catalog.json` holds a compatible entry derived from Codex's bundled catalog,
 renamed to the org service, and the standard tier's `model_catalog_json` makes Codex use it. Users can still choose the effort.
 - **How it was built:** the entry template `infra/terraform/workspace/modules/client-files/templates/codex-models/databricks-gpt-6-1-sol.json.tftpl`
   is `codex debug models --bundled` (Codex 0.166.0, Apache-2.0) entry `gpt-6.1-sol`, with `visibility` and `priority` changed, and
   `slug`, `display_name` (`kit.yaml`'s `model_labels`) and `description` filled in per environment. The `ultra` effort is removed because the gateway's model
   accepts only `low` to `max`.
+- **GPT-6.2 Sol compatibility.** Codex 0.166.0 has no dedicated GPT-6.2 Sol entry. The kit uses the GPT-6.1 Sol profile for both
+  destinations of `coding_codex`, with the GPT-6.2 Sol description and without the GPT-6.1 announcement. The catalog keeps the same
+  context limits and reasoning options when the service falls back.
 - **When to rebuild it:** whenever the Codex pin (`codex` in `config/<env>/client.json`) changes. A Codex model service on another
   backing model needs that model's entry as a new template in `codex-models/` (named for the model, as `bundles/core` routes to it):
   without one, Terraform's plan stops and names the service.
