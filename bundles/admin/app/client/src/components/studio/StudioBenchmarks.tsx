@@ -23,6 +23,12 @@ export function StudioExamples({ ids, onChange, disabled, editing, required }: E
     .split(',')
     .map((id) => id.trim())
     .filter(Boolean);
+  function addExamples(selected: string[]) {
+    const next = Array.from(new Set([...examples, ...selected])).join(', ');
+    setText(next);
+    onChange(next);
+    setPicker('closed');
+  }
   return (
     <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -73,12 +79,8 @@ export function StudioExamples({ ids, onChange, disabled, editing, required }: E
           <BenchmarksPage
             studio={{
               kind: 'example',
-              onSelect: (id) => {
-                const next = Array.from(new Set([...examples, id])).join(', ');
-                setText(next);
-                onChange(next);
-                setPicker('closed');
-              },
+              onSelect: (id) => addExamples([id]),
+              onSelectMany: addExamples,
             }}
           />
         </div>

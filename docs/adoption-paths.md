@@ -64,6 +64,20 @@ gateway, identities, Sandboxes, evaluation package and result storage. A SQL que
   does not create a reviewed study. Keep the first valid measurement as a reference. A gain requires a
   [comparable result](how-evals-work.md), and accepting a baseline is a separate decision.
 
+### Use multiple workspace sessions
+
+In Study Studio, open the session picker and choose **Pick from workspace**. Check the sessions you want,
+then choose **Review selected**. Verify each example ID and outcome before starting intake. The shared goal,
+work type and notes apply to the selection. Keep the picker open while each session is registered.
+You can retry failed sessions or continue with the registered examples. If a submission is unconfirmed,
+choose **Resume with the same request** to recover the run without starting a duplicate. Reloading stops
+the queue. A job already submitted can still finish. Check **Benchmarks → Recent runs** and the registered
+examples before selecting any remaining sessions.
+
+In chat, review the example IDs before sending the message. In manual setup, review them before saving.
+In **Benchmarks → Create from sessions**, the first registered example is primary and the rest are paired.
+Review the selection before starting task generation.
+
 ### Start from a document
 
 In **Evals → Study Studio → Chat with agent**, select **Attach document**. For a Google Doc, download a

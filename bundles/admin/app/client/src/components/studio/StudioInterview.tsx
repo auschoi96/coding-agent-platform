@@ -133,6 +133,17 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
     }
   }
 
+  function attachExamples(ids: string[]) {
+    setInput((prev) => {
+      const lines = prev.trim().split('\n');
+      const seen = new Set(lines.map((line) => line.trim()));
+      const added = [...new Set(ids)].map((id) => 'Example ID: ' + id).filter((line) => !seen.has(line));
+      return [prev.trim(), ...added].filter(Boolean).join('\n');
+    });
+    setExamples('closed');
+    composer.current?.focus();
+  }
+
   async function send(raw: string) {
     if (pendingReview) return;
     const message = raw.trim() || (canDraft ? 'Draft a benchmark from this document.' : '');
@@ -443,16 +454,13 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
         {examples !== 'closed' && (
           <div hidden={examples !== 'open'} className="space-y-2">
             <p className="text-xs text-muted-foreground">
-              Select a session to add its example ID to your message. You can review it before sending.
+              Choose one or more sessions. Review the example IDs in your message before sending.
             </p>
             <BenchmarksPage
               studio={{
                 kind: 'example',
-                onSelect: (id) => {
-                  setInput((prev) => [prev.trim(), 'Example ID: ' + id].filter(Boolean).join('\n'));
-                  setExamples('closed');
-                  composer.current?.focus();
-                },
+                onSelect: (id) => attachExamples([id]),
+                onSelectMany: attachExamples,
               }}
             />
           </div>

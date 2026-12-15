@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { WorkspaceClient } from '@databricks/sdk-experimental';
 import type { Application, Request, Response } from 'express';
@@ -5,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   MAX_UPLOAD_BYTES,
   csrfProblem,
+  intakeIdempotencyToken,
   parseGenerateLogs,
   parseIntakeLogs,
   parsePricesYaml,
@@ -543,6 +545,38 @@ describe('S6b OBO PUT volume upload helper', () => {
 });
 
 describe('S6b ingest & generate confirmation digest guards', () => {
+  it('accepts UUID v4 intake request IDs and rejects malformed IDs, versions and variants', () => {
+    const input = { exampleId: 'ex-1', sourceKind: 'agent_turns', sourceSessionId: 's1', label: 'good' };
+    const id = randomUUID();
+    expect(validateIngestInput('ingest', { ...input, intakeRequestId: id.toUpperCase() })).toMatchObject({
+      ok: true,
+      value: { intakeRequestId: id },
+    });
+    const wrongVersion = '12345678-1234-5123-8123-123456789abc';
+    const wrongVariant = '12345678-1234-4123-c123-123456789abc';
+    for (const intakeRequestId of [null, 42, '', 'bad', [id], id + ' ', wrongVersion, wrongVariant]) {
+      expect(validateIngestInput('ingest', { ...input, intakeRequestId })).toMatchObject({
+        ok: false,
+        status: 400,
+        error: 'intakeRequestId must be a UUID v4',
+      });
+    }
+  });
+
+  it('binds the Jobs token to the request, verified caller and parameters independent of key order', () => {
+    const id = randomUUID();
+    const params = { created_by: 'alice@example.invalid', notes: 'a|b', source_session_id: 's1' };
+    const token = intakeIdempotencyToken(id, params);
+    expect(token).toMatch(/^[a-f0-9]{64}$/);
+    expect(intakeIdempotencyToken(id, { source_session_id: 's1', notes: 'a|b', created_by: params.created_by })).toBe(
+      token
+    );
+    expect(intakeIdempotencyToken(randomUUID(), params)).not.toBe(token);
+    expect(intakeIdempotencyToken(id, { ...params, created_by: 'bob@example.invalid' })).not.toBe(token);
+    expect(intakeIdempotencyToken(id, { ...params, notes: 'a' })).not.toBe(token);
+    expect(intakeIdempotencyToken(id, { ...params, source_session_id: 's2' })).not.toBe(token);
+  });
+
   it('validates workspace ingest and never accepts a client-supplied created_by field', () => {
     const ok = validateIngestInput('ingest', {
       exampleId: 'ws_sess_1',
@@ -1261,6 +1295,97 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     getExecutionContextMock.mockReset();
     getCallerContextMock.mockReset();
   });
+
+  it('recovers a lost /ingest response through Jobs and rechecks OBO access on every attempt', async () => {
+    let approver = true;
+    let readable = true;
+    const starts: { job_parameters: Record<string, string>; idempotency_token?: string }[] = [];
+    const request = vi.fn(({ path, payload }: MockRequestArg) => {
+      if (path === '/api/2.0/sql/statements') {
+        const stmt = payload?.statement;
+        if (stmt === 'SELECT current_user()') return sqlSucceeded([['alice@example.invalid']]);
+        if (stmt?.includes('is_account_group_member')) return sqlSucceeded([[String(approver)]]);
+        if (stmt?.includes('client_session_id = :sid')) return sqlSucceeded(readable ? [['1']] : []);
+      }
+      if (path === '/api/2.2/jobs/list') return { jobs: [{ job_id: 901, settings: { name: 'cap-benchmark-intake' } }] };
+      if (path === '/api/2.2/jobs/run-now') {
+        const start = payload as (typeof starts)[number];
+        starts.push(start);
+        if (starts.length === 1) throw new Error('Response lost after Jobs accepted run 777');
+        return { run_id: start.idempotency_token === starts[0].idempotency_token ? 777 : 778 };
+      }
+      throw new Error(`Unexpected call: ${path}`);
+    });
+    getExecutionContextMock.mockReturnValue({ client: { apiClient: { request } } });
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+    const input = { exampleId: 'ex-1', sourceKind: 'agent_turns', sourceSessionId: 's1', label: 'good' };
+    const post = (body: Record<string, unknown>) =>
+      invoke('POST', '/api/cc/benchmarks/ingest', { headers: { 'x-cc-action': 'ingest' }, body });
+    const attempt = { ...input, intakeRequestId: randomUUID(), created_by: 'ignored@example.invalid' };
+    expect((await post({ ...input, intakeRequestId: 'bad' })).status).toBe(400);
+    expect(request).not.toHaveBeenCalled();
+    expect((await post(attempt)).status).toBe(502);
+    expect(await post({ ...attempt, sourceSessionId: ' s1 ' })).toEqual({
+      status: 200,
+      json: { run: 777, exampleId: 'ex-1' },
+    });
+    expect(starts).toHaveLength(2);
+    expect(starts[0].idempotency_token).toMatch(/^[a-f0-9]{64}$/);
+    expect(starts[1]).toEqual(starts[0]);
+    expect(starts[0].job_parameters).toEqual({
+      example_id: 'ex-1',
+      source_kind: 'agent_turns',
+      source_session_id: 's1',
+      label: 'good',
+      work_type: '',
+      suite_goal: '',
+      notes: '',
+      created_by: 'alice@example.invalid',
+    });
+
+    approver = false;
+    expect((await post(attempt)).status).toBe(403);
+    approver = true;
+    readable = false;
+    expect((await post(attempt)).status).toBe(404);
+    expect(starts).toHaveLength(2);
+    readable = true;
+    expect((await post(input)).status).toBe(200);
+    expect(starts[2]).not.toHaveProperty('idempotency_token');
+  });
+
+  it.each(['WAITING_FOR_RETRY', 'SKIPPED', 'INTERNAL_ERROR', 'TERMINATED'])(
+    'reads intake output only when available for run state %s',
+    async (state) => {
+      const request = vi.fn(({ path, query }: MockRequestArg) => {
+        if (path === '/api/2.0/sql/statements') return sqlSucceeded([['1']]);
+        if (path === '/api/2.2/jobs/list') {
+          const name = query?.name;
+          return { jobs: [{ job_id: name === 'cap-benchmark-intake' ? 901 : 902, settings: { name } }] };
+        }
+        if (path === '/api/2.2/jobs/runs/get') {
+          const status = state === 'TERMINATED' ? { state, termination_details: { code: 'SUCCESS' } } : { state };
+          return { job_id: 901, status, tasks: [{ run_id: 778 }] };
+        }
+        if (path === '/api/2.2/jobs/runs/get-output') return { logs: '{"example_id":"ex-1","label":"good"}' };
+        throw new Error(`Unexpected call: ${path}`);
+      });
+      getExecutionContextMock.mockReturnValue({ client: { apiClient: { request } } });
+      const { app, invoke } = createTestRouter();
+      registerBenchmarks(app, async (_req, fn) => fn(), env);
+      const res = await invoke('GET', '/api/cc/benchmarks/runs/:run', { params: { run: '777' } });
+      expect(res.status).toBe(200);
+      expect(res.json).toMatchObject({
+        run: 777,
+        job: 'intake',
+        state,
+        intakeSummary: state === 'TERMINATED' ? { exampleId: 'ex-1' } : null,
+      });
+      const outputs = request.mock.calls.filter(([arg]) => arg.path.endsWith('/get-output'));
+      expect(outputs).toHaveLength(state === 'TERMINATED' ? 1 : 0);
+    }
+  );
 
   it('GET /api/cc/benchmarks/runs/:run enforces OBO SELECT on benchmark_examples BEFORE Jobs API calls', async () => {
     const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {

@@ -5,6 +5,8 @@
 // transient failure release/retry, 403 user mismatch, 410 expired & restarted-key, every registered draft tool confirmed),
 // strict OBO tool execution (R1), 403 gateway access denial, and zero secret leakage.
 
+import { parseErrorFromResponse } from '@databricks/sdk-experimental/dist/apierr';
+import { createDefaultReadDenylistObo } from '@app/server/studies';
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import type { Application, Request, Response } from 'express';
@@ -235,6 +237,77 @@ function makeSuccessResult(
 }
 
 describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails)', () => {
+  it('accepts reviewed text only for an explicitly missing optional file, keeping the built-in checks', async () => {
+    const details = [
+      {
+        '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+        domain: 'filesystem.databricks.com',
+        reason: 'FILES_API_FILE_NOT_FOUND',
+      },
+    ];
+    let oversize = false;
+    let failure = parseErrorFromResponse(
+      404,
+      'Not Found',
+      JSON.stringify({
+        error_code: 'NOT_FOUND',
+        message: 'The file being accessed is not found.',
+        details,
+      })
+    );
+    const prompts: string[] = [];
+    const app = makeTestApp(
+      {
+        getOboToken: () => Promise.resolve('synthetic'),
+        loadPrices: () => Promise.resolve({}),
+        readDenylistObo: createDefaultReadDenylistObo((_req, read) => read(), {
+          requestRaw: ({ path }) => {
+            expect(path).toBe('/api/2.0/fs/files/Volumes/cap_cat/cap_evals/study_config/scrub_denylist.txt');
+            if (oversize) return Promise.resolve({ contents: new Uint8Array(65537) });
+            return Promise.reject(failure);
+          },
+        }),
+        runSql: () => Promise.resolve([]),
+        queryFn: ({ prompt }) => {
+          prompts.push(prompt);
+          async function* stream(): AsyncGenerator<SDKMessage> {
+            yield await Promise.resolve(makeSuccessResult({}, 'Review the inventory.'));
+          }
+          return stream();
+        },
+      },
+      { workspaceId: '123456' }
+    );
+    const attach = (text: string) =>
+      app.invoke('POST', '/api/cc/assistant/chat', {
+        headers: { 'x-forwarded-email': 'reader@example.com' },
+        body: {
+          message: 'Design a test.',
+          studyDocument: { name: 'notes.md', text },
+          pageContext: { pathname: '/evals', studio: 'new' },
+        },
+      });
+    expect((await attach('Check totals by region.')).sseEvents.slice(-1)[0]?.type).toBe('done');
+    expect((await attach('user@sample.invalid')).status).toBe(400);
+    for (const status of [403, 404, 500]) {
+      failure = parseErrorFromResponse(
+        status,
+        'Error',
+        JSON.stringify({ error_code: 'NOT_FOUND', message: 'private-marker' })
+      );
+      const response = await attach('Check the inventory.');
+      expect(response.status).toBe(status === 403 ? 403 : 503);
+      expect(JSON.stringify(response.body)).not.toContain('private-marker');
+    }
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('Check totals by region.');
+    oversize = true;
+    const blocked = await attach('Check totals by region.');
+    expect(blocked.status).toBe(503);
+    expect(blocked.body.error).toContain('64 KiB');
+    expect(prompts).toHaveLength(1);
+  });
+
   it('checks document text before streaming and only includes it in the design turn', async () => {
     const prompts: string[] = [];
     const stored: string[] = [];

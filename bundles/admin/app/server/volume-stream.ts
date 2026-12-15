@@ -76,6 +76,33 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+// The JS SDK can return the original JSON string as ApiError.response when
+// ErrorInfo has no metadata. Require an explicit Files API reason in either form.
+function isFilesApiMissingFile(err: unknown): boolean {
+  if (!isRecord(err)) return false;
+  let body: unknown = err.response ?? err;
+  if (typeof body === 'string') {
+    try {
+      body = JSON.parse(body) as unknown;
+    } catch {
+      return false;
+    }
+  }
+  if (!isRecord(body) || (body.error_code ?? body.errorCode) !== 'NOT_FOUND' || !Array.isArray(body.details))
+    return false;
+  const details: unknown[] = body.details;
+  const info = details.filter(
+    (item: unknown) => isRecord(item) && (item.type ?? item['@type']) === 'type.googleapis.com/google.rpc.ErrorInfo'
+  );
+  const [detail] = info;
+  return (
+    info.length === 1 &&
+    isRecord(detail) &&
+    detail.domain === 'filesystem.databricks.com' &&
+    detail.reason === 'FILES_API_FILE_NOT_FOUND'
+  );
+}
+
 function extractErrorFields(e: unknown): { status: number | null; code: string; message: string } {
   const rec = isRecord(e) ? e : null;
   const status =
@@ -133,9 +160,11 @@ export function classifyVolumeReadFailure(err: unknown, volumePath: string): Cla
 
   // 3. Explicit missing file inside an existing Volume -> `missing_file` (404).
   if (
-    MISSING_FILE_CODES.has(code) ||
-    ((status === 404 || code === 'NOT_FOUND' || code === 'RESOURCE_DOES_NOT_EXIST') &&
-      MISSING_FILE_MSG_RE.test(message))
+    (status === null || status === 404) &&
+    ((status === 404 && isFilesApiMissingFile(err)) ||
+      MISSING_FILE_CODES.has(code) ||
+      ((status === 404 || code === 'NOT_FOUND' || code === 'RESOURCE_DOES_NOT_EXIST') &&
+        MISSING_FILE_MSG_RE.test(message)))
   ) {
     return {
       kind: 'missing_file',
@@ -146,7 +175,7 @@ export function classifyVolumeReadFailure(err: unknown, volumePath: string): Cla
   }
 
   // 4. Ambiguous 404 / RESOURCE_DOES_NOT_EXIST without a clear missing-file indicator fails closed as 503!
-  if (status === 404 || code === 'RESOURCE_DOES_NOT_EXIST' || code === 'NOT_FOUND') {
+  if (status === 404 || (status === null && (code === 'RESOURCE_DOES_NOT_EXIST' || code === 'NOT_FOUND'))) {
     return {
       kind: 'missing_container',
       status: 503,
