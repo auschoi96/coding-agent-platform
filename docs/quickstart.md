@@ -453,7 +453,7 @@ keys). If you add eval reviewers later, add each one to `terraform.eval_readers`
 
 The model pickers show each org service by its name ("coding_default" as "Coding default"). To give one a label instead, add a
 top-level `model_labels` mapping, as `config/dev/kit.yaml` does: `coding_default: "Coding default (Claude Sonnet 5.5)"`. Codex's model
-catalog has an entry for GPT-6.1 Sol, the backing model of the kit's `coding_codex`; a Codex service on another model needs its entry
+catalog has an entry for GPT-6.2 Sol, the backing model of the kit's `coding_codex`; a Codex service on another model needs its entry
 added first (`docs/gaps.md`, gap 39), or Terraform's plan in step 4 stops and names it.
 
 The `dev` config also lists the kit workspace's own extra services (`bundles/core/resources/model_services_dev.yml`), which your target

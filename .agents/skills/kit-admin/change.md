@@ -229,7 +229,7 @@ and say the repository needs the change that added `extra_model_services` first.
   `model_labels` (`<name>: "…"`; without one the pickers show the name). Add `$KIT_CATALOG.cap_gateway.<name>` to the harness's
   `models.model_services` in the config, and to its defaults if chosen: the Claude Code drop-in and the Codex catalog follow the config.
   For Codex, the service's backing model needs a catalog entry in `infra/terraform/workspace/modules/client-files/templates/codex-models/`
-  (`<model>.json.tftpl`; the kit ships `databricks-gpt-6-1-sol`). Without one, Terraform's plan stops and names the service: copy an
+  (`<model>.json.tftpl`; the kit includes `databricks-gpt-6-2-sol`, `databricks-gpt-6-1-sol` and `databricks-gpt-6-3-astra`). Without one, Terraform's plan stops and names the service: copy an
   existing entry for the new model (a repository change, so git mode), and the admin checks its reasoning levels. Done when: `true` once
   the config and `kit.yaml` name `<name>`.
 - **Ship:** Terraform (config and grants). Without MDM, the volume then publishes the drop-in and the catalog. With MDM, they go in a new

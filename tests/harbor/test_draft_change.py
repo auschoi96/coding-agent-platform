@@ -1076,9 +1076,7 @@ def test_anchored_refuses_duplicate_manifest_lines_and_suffix_only_path(tmp_path
 MODEL_SERVICES_YML_SRC = REPO_ROOT / "bundles" / "core" / "resources" / "model_services.yml"
 MODEL_SERVICES_DEV_YML_SRC = REPO_ROOT / "bundles" / "core" / "resources" / "model_services_dev.yml"
 MODEL_SERVICES_OVERLAY_PY_SRC = REPO_ROOT / "ops" / "cap_kit_ops" / "model_services_overlay.py"
-CODEX_GPT_TPL_REL = (
-    "infra/terraform/workspace/modules/client-files/templates/codex-models/databricks-gpt-6-1-sol.json.tftpl"
-)
+CODEX_GPT_TEMPLATES = "infra/terraform/workspace/modules/client-files/templates/codex-models"
 
 
 def _load_ops_changes_module() -> Any:
@@ -1203,7 +1201,8 @@ def _make_full_release_zip(
         "evals/harbor/suites/calibrated.yaml": b"tasks: []\n",
     }
     if include_codex_template:
-        entries[CODEX_GPT_TPL_REL] = b'{"slug": "${slug}"}\n'
+        for model in ("databricks-gpt-6-1-sol", "databricks-gpt-6-2-sol"):
+            entries[f"{CODEX_GPT_TEMPLATES}/{model}.json.tftpl"] = b'{"slug": "${slug}"}\n'
     if extra_entries:
         entries.update(extra_entries)
 

@@ -310,7 +310,7 @@ function makeFreshInstallOverview(overrides?: Partial<PartsOverviewResponse>): P
       rows: [
         baseRow('coding_default', 'system.ai.databricks-claude-sonnet-5-5', 'system.ai.databricks-claude-sonnet-5'),
         baseRow('coding_fast', 'system.ai.databricks-claude-haiku-5-5', 'system.ai.databricks-claude-sonnet-5'),
-        baseRow('coding_codex', 'system.ai.databricks-gpt-6-1-sol', 'system.ai.databricks-gpt-6-sol'),
+        baseRow('coding_codex', 'system.ai.databricks-gpt-6-2-sol', 'system.ai.databricks-gpt-6-1-sol'),
       ],
       principals: {},
       foundationModels: [],
@@ -557,6 +557,7 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     expect(dom.container.textContent).toContain('coding_default');
     expect(dom.container.textContent).toContain('coding_fast');
     expect(dom.container.textContent).toContain('coding_codex');
+    expect(dom.container.textContent).toContain('gpt-6-2-sol, then gpt-6-1-sol');
     expect(dom.container.textContent).not.toContain(DRIFT_BADGE_LABEL);
 
     // Tab 2 — Tools: 0 MCP services empty state + guided setup CTA

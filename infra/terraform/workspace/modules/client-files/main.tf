@@ -72,7 +72,7 @@ locals {
     if can(regex("^[a-z0-9-]+$", trimprefix(try(s.config.routing.destinations[0].pay_per_token_config.model, ""), "models/system.ai.")))
   }
   codex_entries = [for m in local.codex_models : {
-    model   = m
+    vars    = { slug = m, label = local.label[m], service = local.short[m] }
     service = local.short[m]
     backing = lookup(local.backing, local.short[m], "")
   }]
@@ -149,11 +149,14 @@ locals {
         servers     = [for n in local.mcp_servers : { name = replace(n, ".", "-"), uc_name = n }]
       })
       "policies/codex/${var.environment}/model-catalog.json" = templatefile("${path.module}/templates/model-catalog.json.tftpl", {
-        entries = [for e in local.codex_entries : templatefile("${path.module}/templates/codex-models/${e.backing}.json.tftpl", {
-          slug    = e.model
-          label   = local.label[e.model]
-          service = e.service
-        })]
+        # Codex 0.166 has no 6.2 preset. Share the tested 6.1 profile without duplicating the bundled instructions.
+        entries = [for e in local.codex_entries : templatefile("${path.module}/templates/codex-models/${e.backing}.json.tftpl",
+          merge(e.vars, {
+            sol_profile = e.backing == "databricks-gpt-6-2-sol" ? templatefile(
+              "${path.module}/templates/codex-models/databricks-gpt-6-1-sol.json.tftpl", e.vars
+            ) : null
+          })
+        )]
       })
       "policies/codex/${var.environment}/requirements.toml" = templatefile("${path.module}/templates/codex-requirements.toml.tftpl", {
         environment = var.environment

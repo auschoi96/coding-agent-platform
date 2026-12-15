@@ -1,7 +1,7 @@
 # Copy this directory to infra/terraform/workspace/modules/client-files/tests in a disposable checkout.
 # From the client-files module, terraform init -backend=false and terraform test need no providers.
-# Dev's files must render byte for byte as the per-environment copies did before this module (their md5s, recorded 2026-11-21 from
-# policies/{claude,claude/tracing,codex}/dev/ at 80907a9): a different byte would publish new drop-ins and start dev's on-change eval.
+# The original files use the md5s from 80907a9. The catalog digest reflects the GPT-6.2 Sol primary.
+# Keep the remaining drop-ins byte-identical when changing the Codex model.
 
 variables {
   environment = "dev"
@@ -16,9 +16,9 @@ run "dev_renders_byte_for_byte" {
       "policies/claude/dev/managed-settings.d/55-cap-mcp.json"                        = "295783fef09ead3385f7ed8170b80edf"
       "policies/claude/tracing/dev/managed-settings.d/66-cap-mlflow-tracing-dev.json" = "78c1d9c684936a05d66557b10e6048eb"
       "policies/codex/dev/managed_config.toml"                                        = "5e7d63e41ce8cd6c073e350cfc660f0c"
-      "policies/codex/dev/model-catalog.json"                                         = "beb69fc6a1a3b47d06233f1e12123f13"
+      "policies/codex/dev/model-catalog.json"                                         = "ea698f6fbe22b8880b75cf76fcebb2ac"
     }
-    error_message = "Dev's client files must render exactly as published before (md5s in this file's header)."
+    error_message = "Dev client files must match the reviewed digests."
   }
   assert {
     condition = (
@@ -32,6 +32,21 @@ run "dev_renders_byte_for_byte" {
   assert {
     condition     = length(output.codex_uncovered) == 0
     error_message = "Dev's Codex service has a catalog entry."
+  }
+}
+
+run "codex_sol_catalog_matches_primary_and_fallback" {
+  command = plan
+  assert {
+    condition = (
+      jsondecode(output.files["policies/codex/dev/model-catalog.json"]).models[0].display_name == "Coding (GPT-6.2 Sol)"
+      && strcontains(jsondecode(output.files["policies/codex/dev/model-catalog.json"]).models[0].description, "GPT-6.2 Sol")
+      && jsondecode(output.files["policies/codex/dev/model-catalog.json"]).models[0].availability_nux == null
+      && [for level in jsondecode(output.files["policies/codex/dev/model-catalog.json"]).models[0].supported_reasoning_levels : level.effort] == ["low", "medium", "high", "xhigh", "max"]
+      && jsondecode(output.files["policies/codex/dev/model-catalog.json"]).models[0].default_reasoning_level == "low"
+      && jsondecode(output.files["policies/codex/dev/model-catalog.json"]).models[0].context_window == 272000
+    )
+    error_message = "The Codex service must show the 6.2 Sol primary and keep the compatible Sol reasoning levels and context window."
   }
 }
 
