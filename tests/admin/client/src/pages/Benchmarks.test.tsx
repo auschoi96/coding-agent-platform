@@ -266,6 +266,7 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     expect(html).toContain('harness=claude-code');
     expect(html).toContain('sess-claude-1');
     expect(html).not.toContain('sess-codex-2');
+    expect(html).not.toContain('If the kit cannot read Unity Gateway transcripts');
     vi.unstubAllGlobals();
   });
 
@@ -295,6 +296,11 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     );
 
     expect(html).toContain('Choose a session source');
+    expect(html).toContain('If the kit cannot read Unity Gateway transcripts');
+    expect(html).toContain('usage and cost');
+    expect(html).toContain('draft a benchmark manually in Study Studio');
+    expect(html).toContain('Upload local file');
+    expect(html).not.toContain('have a developer run a session');
   });
 
   it('renders Step 2 named metrics controls and Step 4 proof table when step=2/4', () => {

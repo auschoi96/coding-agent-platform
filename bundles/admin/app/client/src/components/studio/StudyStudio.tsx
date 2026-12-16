@@ -180,12 +180,14 @@ const DEFAULT_ARMS_PLAN: StudyArmsPlan = {
 function initialPlan(study: StudySpecRevision | null): StudyArmsPlan {
   const saved = study?.arms_plan;
   if (isStudyStatusSealed(study?.status ?? 'draft') && saved) return saved;
+  const components = saved?.shipped_components === 'none' ? { shipped_components: 'none' as const } : {};
   // A reused setup may be relocked for a different purpose. Never copy a
   // comparison into a baseline run or turn an empty plan into a comparison.
   if (isBaselineCard(study?.value_card)) {
     if (saved?.baseline_only) return saved;
     return {
       baseline_only: true,
+      ...components,
       job_key: saved?.job_key ?? DEFAULT_ARMS_PLAN.job_key,
       attempts: study?.value_card?.planned_attempts ?? DEFAULT_ARMS_PLAN.attempts,
       n_concurrent: saved?.n_concurrent ?? DEFAULT_ARMS_PLAN.n_concurrent,
@@ -194,7 +196,7 @@ function initialPlan(study: StudySpecRevision | null): StudyArmsPlan {
     };
   }
   return saved?.baseline_only
-    ? { ...DEFAULT_ARMS_PLAN, job_key: saved.job_key, current_model: saved.current_model }
+    ? { ...DEFAULT_ARMS_PLAN, ...components, job_key: saved.job_key, current_model: saved.current_model }
     : (saved ?? DEFAULT_ARMS_PLAN);
 }
 
@@ -924,6 +926,7 @@ function StudioContent({
       claude_dropins_dir: pin?.claude_dropins_dir ?? byoIntake?.claude_dropins_dir,
       command_env_allowlist: byoIntake?.env_allowlist,
     });
+    if (draftArmsPlan.shipped_components === 'none') nextPlan.shipped_components = 'none';
     setDraftArmsPlan(nextPlan);
   };
 

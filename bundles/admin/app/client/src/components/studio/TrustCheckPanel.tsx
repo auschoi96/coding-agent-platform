@@ -18,6 +18,7 @@ import {
 import { AlertTriangle, CheckCircle2, Play, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { isStudyStatusSealed } from '@/lib/studies';
 import { KNOWN_ANSWER_HONESTY_CAVEAT, evaluateStep9Gate, formatTrustPct } from '@/lib/trust-check';
+import { calibrationControl, PLAN_ONLY_INSTRUCTIONS, REPEATABILITY_NOTICE } from '@/lib/trust-check-actions';
 import { resolveStudyCalibration } from '../../../../shared/study-calibration';
 import type { StudyCalibrationReceipt, StudySpecRevision } from '../../../../shared/study-types';
 
@@ -101,6 +102,34 @@ export function TrustCheckPanel({
 
   const { latest, state } = resolveStudyCalibration(study, loadState.calibrations);
   const gate = evaluateStep9Gate(study, latest);
+  const control = calibrationControl(study);
+  const reviewLabel = control === 'plan-only' ? 'Stage control and review cost' : 'Review repeatability only and cost';
+  const calibrationNotice = (
+    <div className="space-y-1 text-sm" data-testid="calibration-notice">
+      {control === 'plan-only' ? (
+        <>
+          <p>
+            Staging saves a new <code>instructions/CLAUDE.md</code> in this study’s configuration for the planning-only
+            control (known-bad). The file remains if you cancel. You’ll see the estimate before launch.
+          </p>
+          <blockquote className="border-l-2 pl-2 text-xs">{PLAN_ONLY_INSTRUCTIONS}</blockquote>
+          {latest && (
+            <p>A verdict alone cannot verify sensitivity. Check whether the control skipped implementation.</p>
+          )}
+        </>
+      ) : (
+        <>
+          {control === 'long-study-id' && (
+            <p>
+              This study ID leaves too little room for a unique planning-only control within the 64-character folder
+              name limit.
+            </p>
+          )}
+          <p>{REPEATABILITY_NOTICE}</p>
+        </>
+      )}
+    </div>
+  );
 
   const checks = (
     <Card data-testid="study-step-8">
@@ -109,8 +138,7 @@ export function TrustCheckPanel({
           <div>
             <CardTitle className="text-base">Step 8 — Can You Trust This Eval? (Non-Circular Trust Check)</CardTitle>
             <CardDescription>
-              Verifies grader mutant fidelity (<span className="font-mono">cap-known-answer</span>) and single-window
-              gate sensitivity (<span className="font-mono">current / aa-null / known-bad</span>) before Step 9.
+              Check the grader against known answers and compare repeated runs of the current setup before Step 9.
             </CardDescription>
           </div>
           <div className="flex items-center gap-2">
@@ -265,6 +293,7 @@ export function TrustCheckPanel({
               Runs <span className="font-mono">current</span>, <span className="font-mono">aa-null</span>, and{' '}
               <span className="font-mono">known-bad</span> in one window with zero study arms.
             </p>
+            {!guided && calibrationNotice}
             {(!guided || gate.allowed) && (
               <div className="pt-1">
                 <Button
@@ -276,7 +305,7 @@ export function TrustCheckPanel({
                   onClick={onLaunchCalibration}
                 >
                   <Play className="mr-1.5 size-3.5" aria-hidden="true" />
-                  {guided ? 'Review another calibration' : 'Run Single-Window Calibration'}
+                  {reviewLabel}
                 </Button>
                 {!onLaunchCalibration && <p className="text-xs text-muted-foreground">Not connected in this release</p>}
               </div>
@@ -319,7 +348,7 @@ export function TrustCheckPanel({
         <CardDescription>
           {gate.allowed || gate.reason === 'study_not_locked'
             ? gate.message
-            : 'Calibration checks whether the benchmark catches a known regression and treats identical setups alike. It can incur model costs. No candidate runs yet.'}
+            : 'Calibration checks whether identical setups score alike. It can incur model costs. No study candidates run.'}
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3 text-sm">
@@ -329,6 +358,7 @@ export function TrustCheckPanel({
         )}
         {state === 'ambiguous' && <p>There is no unique latest receipt. Calibrate again.</p>}
         {state === 'stale' && <p>The previous result doesn’t match this study lock.</p>}
+        {calibrationNotice}
         {gate.allowed ? (
           <Button
             type="button"
@@ -347,7 +377,7 @@ export function TrustCheckPanel({
             disabled={!onLaunchCalibration || !canEdit || !isStudyLocked || busy}
             onClick={onLaunchCalibration}
           >
-            Review calibration and cost
+            {reviewLabel}
           </Button>
         )}
         <details>

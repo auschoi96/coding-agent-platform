@@ -1838,7 +1838,11 @@ export function BenchmarksPage({
                       </Table>
                     </div>
                   ) : (
-                    <Nothing title={PAGE_PLAIN_COPY.benchmarks.sessionsEmptyState} />
+                    <Nothing title="No workspace sessions are visible for this selection.">
+                      If the kit cannot read Unity Gateway transcripts, this list stays empty even when usage and cost
+                      data are available. Check the trace table status in Catalog → Policy. You can upload a local file,
+                      reuse an example or draft a benchmark manually in Study Studio.
+                    </Nothing>
                   )}
 
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end pt-2 border-t border-border/60">

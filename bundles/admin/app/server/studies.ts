@@ -540,6 +540,8 @@ export function validateArmsPlan(raw: unknown): StudyArmsPlan {
     throw new StudyRefused("arms_plan.job_key must be 'cap_harbor_regression' or 'cap_harbor_codex'.", 400);
   }
   const baseAgent: 'claude-code' | 'codex' = jobKey === 'cap_harbor_codex' ? 'codex' : 'claude-code';
+  if (raw.shipped_components !== undefined && raw.shipped_components !== 'none')
+    throw new StudyRefused("Set arms_plan.shipped_components to 'none' or omit it to use published components.", 400);
   const attempts = typeof raw.attempts === 'number' && Number.isInteger(raw.attempts) ? raw.attempts : 0;
   if (attempts < 1 || attempts > MAX_EVAL_ATTEMPTS) {
     throw new StudyRefused(`arms_plan.attempts must be an integer between 1 and ${MAX_EVAL_ATTEMPTS}.`, 400);
@@ -572,6 +574,8 @@ export function validateArmsPlan(raw: unknown): StudyArmsPlan {
   for (let i = 0; i < raw.arms.length; i += 1) {
     const a: unknown = raw.arms[i];
     if (!isPlainObject(a)) throw new StudyRefused(`arms_plan.arms[${i}] must be an object.`, 400);
+    if ('shipped_components' in a)
+      throw new StudyRefused('Set shipped_components on the arms plan only. It applies to every arm.', 400);
     if ('allow_apt_venv' in a || 'command_allow_apt_venv' in a) {
       throw new StudyRefused(`arms_plan.arms[${i}] cannot set allow_apt_venv / command_allow_apt_venv.`, 400);
     }
@@ -702,6 +706,7 @@ export function validateArmsPlan(raw: unknown): StudyArmsPlan {
     ...(raw.baseline_only ? { baseline_only: true as const } : {}),
     ...(reportPair ? { report_pair: reportPair } : {}),
     job_key: jobKey as StudyArmsPlan['job_key'],
+    ...(raw.shipped_components === 'none' ? { shipped_components: 'none' as const } : {}),
     attempts,
     ...(nConcurrent !== undefined ? { n_concurrent: nConcurrent } : {}),
     ...(typeof raw.current_model === 'string' ? { current_model: raw.current_model.trim() } : {}),
@@ -1812,6 +1817,9 @@ export function registerStudyRoutes(
             action_name: 'launch_eval_run',
             params: {
               job_key: armsPlan.job_key,
+              ...(armsPlan.shipped_components
+                ? { study_id: studyId, shipped_components: armsPlan.shipped_components }
+                : {}),
               suite: claimsMatrix.suite_name,
               attempts: armsPlan.attempts,
               n_concurrent: armsPlan.n_concurrent ?? 2,

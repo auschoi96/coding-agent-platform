@@ -2326,6 +2326,27 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
       });
     });
 
+    it.each([
+      { table: 'cap_cat.default.otel_spans', configured: true, unavailable: false },
+      { table: 'unavailable', configured: false, unavailable: true },
+      { table: '', configured: false, unavailable: false },
+      { table: null, configured: false, unavailable: false },
+    ])(
+      'reports applied trace_table=$table independently of harness tracing',
+      async ({ table, configured, unavailable }) => {
+        const kitYaml = sampleKitYaml().replace(
+          '  trace_table: "cap_cat.default.otel_spans"',
+          table === null ? '' : `  trace_table: "${table}"`
+        );
+        const h = makeProbeHarness({ sp: healthySp, cfg: cfgWith([], []), kitYaml });
+        const res = await h.invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+        expect(res.status).toBe(200);
+        const tracing = res.body.harnesses.tracing;
+        expect(tracing.traceTableConfigured).toBe(configured);
+        expect('traceTableUnavailable' in tracing && tracing.traceTableUnavailable === true).toBe(unavailable);
+      }
+    );
+
     describe('CAP_ALLOW_EVAL_LAUNCH single source of truth', () => {
       it('isEvalLaunchAllowed is true only when CAP_ALLOW_EVAL_LAUNCH === "true"', () => {
         expect(isEvalLaunchAllowed({})).toBe(false);

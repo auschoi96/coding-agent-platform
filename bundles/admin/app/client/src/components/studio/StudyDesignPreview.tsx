@@ -1,6 +1,7 @@
 import { escapeInvisibleChars } from '@/lib/assistant';
 import { isBaselineCard } from '../../../../shared/study-types';
 import type { StudyClaimSpec, StudyDesign, StudyMetricTemplateSpec } from '../../../../shared/study-types';
+import { Step7ComponentsReview } from './Step7ComponentsReview';
 
 function label(name: string) {
   return escapeInvisibleChars(name.replaceAll('_', ' '));
@@ -56,6 +57,7 @@ function Defaults({ design }: { design: StudyDesign }) {
         {plan?.n_concurrent != null && ` · Up to ${plan.n_concurrent} at once`}
       </p>
       {plan && plan.arms.length > 0 && <p>Compare with · {plan.arms.map((arm) => label(arm.name)).join(', ')}</p>}
+      {plan && <Step7ComponentsReview plan={plan} />}
       {brief.citations.map(({ source, ref, note }) => (
         <p key={source + ref}>
           {escapeInvisibleChars(source)} · {escapeInvisibleChars(ref)}

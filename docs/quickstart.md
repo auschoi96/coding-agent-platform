@@ -114,8 +114,8 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 - **The coding-agent config.** Step 4 publishes it; if the workspace already has one, you import it first and Terraform overwrites it. It's what `ug` gives every developer in the workspace: Claude Code (the default) and Codex on the org services, plus the MCP server `system.ai.genie_one_mcp`.
 - **`admins` membership** for `cap-ci`.
 - **Nothing else**, apart from step 1's grants on the two system schemas and the trace table if `cap-ci` needs them: no previews, IP access
-  lists, network settings, metastore settings or `system.ai` grants. The unified trace table is a prerequisite (step 1); the kit only
-  reads it.
+  lists, network settings, metastore settings or `system.ai` grants. Session analysis requires a readable unified trace table. You can explicitly
+  skip trace reads in step 1.
 
 `cap-ci`'s OAuth secret reaches two Terraform providers: Databricks', and `magodo/restful` 0.25.2, which publishes the coding-agent config because the Databricks provider has no resource for it (gap 1).
 
@@ -227,7 +227,7 @@ echo "cap-ci's IDs in the values file: $([ -n "$CAP_CI_APP_ID" ] && [ -n "$CAP_C
 echo "KIT_FOLDER in the values file: $([ -n "$KIT_FOLDER" ] && echo true || echo false)"
 echo "cap-ci's catalog privileges: $(databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] as $p | all(["USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA"][]; . as $x | ($p | index($x) != null or index("ALL_PRIVILEGES") != null)) and ($p | index("MANAGE") != null)')"
 for s in system.ai_gateway system.billing; do echo "cap-ci reads $s: $(databricks grants get-effective schema $s --principal $CAP_CI_APP_ID -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null or index("ALL_PRIVILEGES") != null')"; done
-echo "cap-ci reads the trace table: $(databricks grants get-effective table $KIT_TRACE_TABLE --principal $CAP_CI_APP_ID -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null or index("ALL_PRIVILEGES") != null')"
+[ "$KIT_TRACE_TABLE" = unavailable ] || echo "cap-ci reads the trace table: $(databricks grants get-effective table $KIT_TRACE_TABLE --principal $CAP_CI_APP_ID -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null or index("ALL_PRIVILEGES") != null')"
 echo "cap-ci in admins: $(G=$(databricks groups list --filter 'displayName eq "admins"' -o json | jq -r '.[0].id'); databricks groups get "$G" -o json | jq --arg id "$CAP_CI_ID" '[.members[]?.value] | index($id) != null')"
 echo "cap-ci is a Manager of cap-eval: $(databricks api get "/api/2.0/preview/accounts/access-control/rule-sets?name=accounts/$KIT_ACCOUNT_ID/servicePrincipals/$CAP_EVAL_APP_ID/ruleSets/default&etag=" -o json | jq --arg p "servicePrincipals/$CAP_CI_APP_ID" '[.grant_rules[]? | select(.role == "roles/servicePrincipal.manager") | .principals[]] | index($p) != null')"
 echo "cap-eval reads cap-trial's secret: $(databricks grants get secret $KIT_CATALOG.cap_secrets.cap_trial_oauth -o json | jq --arg p "$CAP_EVAL_APP_ID" '[.privilege_assignments[]? | select(.principal == $p) | .privileges[]?] | index("READ_SECRET") != null')"
@@ -275,7 +275,12 @@ their lines from the file. Then:
   ```bash
   databricks grants update schema system.ai_gateway --json "{\"changes\": [{\"principal\": \"$CAP_CI_APP_ID\", \"add\": [\"USE_SCHEMA\", \"SELECT\"]}]}"
   ```
-- **The unified trace table (required).** The gateway logs every request there, and Unity Gateway managed tracing
+- **When the kit cannot read a unified trace table**, explicitly enter `unavailable` for the notebook's
+  `trace_table` or set `KIT_TRACE_TABLE=unavailable` before creating the values file. Skip the trace table lookup and
+  grants in that case. This keeps usage and spending reports, uploaded examples, synthetic tasks and benchmark runs
+  available. Transcript sessions and online review of those sessions have no new evidence. Gateway capture and existing
+  access grants remain under the administrator's control. A blank field or missing table still fails validation.
+- **The unified trace table for session analysis.** Unity Gateway managed tracing
   (`tracing.enabled: true`) is on by default in new installs: prompts, tool inputs/outputs, and replies are stored in Unity Catalog
   (`KIT_TRACE_TABLE`). Claude Code is traced when launched through `ug claude` (a bare `claude` isn't). For Codex, `ug configure`
   also points `~/.codex/config.toml` at a per-user relay service, so every Codex session on the machine is traced: `ug codex`,
@@ -797,7 +802,7 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
   `config/$KIT_ENV/kit.yaml` to start the nightly run, and `change_eval_pause_status: "UNPAUSED"` to run the Claude Code eval Job after
   every applied change (`docs/admin-playbook.md`, "Nightly canary, and runs after a change"); then write the bundle values again (step
   3's block) and deploy `bundles/evals` again.
-- **Sessions and online evals:** every coding-agent session through the gateway lands in `cap_obs.agent_sessions` once its usage row
+- **Sessions and online evals** require trace reads. Skip this check in `unavailable` mode. A session appears in `cap_obs.agent_sessions` once its usage row
   and its spans have landed (about 25 minutes; up to an hour on a new trace table). After a `ug claude` or `ug codex` session, or an eval
   run with a real agent, check once after the wait (not in a loop), in your own terminal:
   ```bash

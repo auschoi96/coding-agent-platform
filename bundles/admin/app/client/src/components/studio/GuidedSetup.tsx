@@ -6,6 +6,7 @@ import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types
 import { studyTaskDraftMetrics, type StudySpecRevision } from '../../../../shared/study-types';
 import { BenchmarksPage } from '@/pages/Benchmarks';
 import { StudioTasks } from './StudioBenchmarks';
+import { Step7ComponentsReview } from './Step7ComponentsReview';
 import { useTaskDraft } from './useTaskDraft';
 
 // Check the applied suite, not self-reported proof checkboxes. The broker
@@ -276,11 +277,14 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach }:
         </div>
       )}
       {canSeal && plan && (
-        <p className="text-sm font-medium">
-          {plan.baseline_only ? 'Current setup only' : 'Current setup vs ' + plan.arms.map((a) => a.name).join(', ')} ·{' '}
-          {plan.attempts} attempts per task · {count * plan.attempts * (1 + plan.arms.length)} planned trials before
-          calibration overhead
-        </p>
+        <div className="space-y-1">
+          <p className="text-sm font-medium">
+            {plan.baseline_only ? 'Current setup only' : 'Current setup vs ' + plan.arms.map((a) => a.name).join(', ')}{' '}
+            · {plan.attempts} attempts per task · {count * plan.attempts * (1 + plan.arms.length)} planned trials before
+            calibration overhead
+          </p>
+          <Step7ComponentsReview plan={plan} />
+        </div>
       )}
       <div className="flex flex-wrap gap-2">
         {canSeal && (

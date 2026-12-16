@@ -1120,9 +1120,11 @@ export function registerBenchmarks(
                 lastTime: nullableText(r[4]),
               });
             }
-          } catch {
+          } catch (e) {
             notes.push(
-              `Transcript turns (${turnsView}) unavailable: requires membership in transcript_readers and tracing enabled.`
+              isPermissionError(e)
+                ? `Access denied reading ${turnsView}. Check transcript_readers membership.`
+                : `Could not load transcript turns from ${turnsView}.`
             );
           }
         }
@@ -1180,8 +1182,12 @@ export function registerBenchmarks(
               lastTime: null,
             });
           }
-        } catch {
-          notes.push(`Session review (${reviewTable}) unavailable: requires membership in session_reviewers.`);
+        } catch (e) {
+          notes.push(
+            isPermissionError(e)
+              ? `Access denied reading ${reviewTable}. Check session_reviewers membership.`
+              : `Could not load reviewed sessions from ${reviewTable}.`
+          );
         }
       });
 

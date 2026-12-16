@@ -296,6 +296,29 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     for (const name of ['old', 'missing', 'current'])
       expect(() => pair('old', name)).toThrow(/different named candidates/);
   });
+
+  it('preserves the explicit component policy in the lock and leaves legacy plans unchanged', () => {
+    const plan = makeValidArms();
+    const explicit = { ...plan, shipped_components: 'none' as const };
+    expect(validateArmsPlan(plan)).toStrictEqual(plan);
+    expect(validateArmsPlan(explicit)).toStrictEqual(explicit);
+    const lock = (arms_plan: StudyArmsPlan) =>
+      computeStudyLockDigest({
+        arms_plan,
+        metrics: makeValidMetrics(),
+        claims_matrix: makeValidMatrix(),
+        environment: makeValidEnv(),
+        value_card_digest: 'b'.repeat(64),
+      });
+    expect(lock(validateArmsPlan(explicit))).not.toBe(lock(plan));
+    for (const shipped_components of ['config', 'NONE', ' none ', '', false, null, 0, ['none'], {}]) {
+      expect(() => validateArmsPlan({ ...plan, shipped_components })).toThrow(/shipped_components/);
+    }
+    expect(() => validateArmsPlan({ ...plan, arms: [{ ...plan.arms[0], shipped_components: 'none' }] })).toThrow(
+      /shipped_components/
+    );
+  });
+
   it('loads Step 10 strictly as the caller and distinguishes unreadable, unsealed and empty evidence', async () => {
     const value_card = makeValidCard();
     const plan = {
@@ -460,6 +483,9 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       });
     expect((await save(design, false)).status).toBe(400);
     expect((await save({ ...design, metrics: [] })).status).toBe(400);
+    expect((await save({ ...design, arms_plan: { ...design.arms_plan, shipped_components: 'config' } })).status).toBe(
+      400
+    );
     const missing = { ...design.claims_matrix.rows[0], required_metrics: ['unknown'] };
     expect((await save({ ...design, claims_matrix: { rows: [missing] } })).status).toBe(400);
     expect(
@@ -474,7 +500,8 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       (await save({ ...design, purpose_brief: { ...design.purpose_brief, summary: 'restricted-example' } })).status
     ).toBe(400);
     expect(writes).toHaveLength(0);
-    const saved = await save(design);
+    const arms_plan = { ...design.arms_plan, shipped_components: 'none' };
+    const saved = await save({ ...design, arms_plan });
     expect(saved.status).toBe(201);
     expect(saved.body).toMatchObject({
       study: {
@@ -488,7 +515,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
         value_card: design.value_card,
         claims_matrix: { suite_name: 'envs/prod/suites/daily.yaml', rows: design.claims_matrix.rows },
         environment: design.environment,
-        arms_plan: design.arms_plan,
+        arms_plan,
       },
     });
     expect(writes).toHaveLength(1);
@@ -687,9 +714,11 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     matrix.rows[0].required_metrics = ['schema_gates'];
     matrix.rows[0].proof_status = { good: true, weak: true, nop: true, integrity: true, proof_id: 'proof-source' };
     const environment = makeValidEnv();
-    const armsPlan = makeValidArms();
+    const armsPlan: StudyArmsPlan = { ...makeValidArms(), shipped_components: 'none' };
     for (const [suite, plan, reason] of [
       [undefined, armsPlan, /suite/i],
+      [matrix.suite_name, { ...armsPlan, shipped_components: null }, /shipped_components/i],
+      [matrix.suite_name, { ...armsPlan, arms: [{ name: 'long', variant: 'v'.repeat(80) }] }, /variant/i],
       [matrix.suite_name, { ...armsPlan, arms: [], baseline_only: true }, /measurement type/i],
       ['sql-migration-v1', armsPlan, /suite/i],
       ['suites/../suites/demo.yaml', armsPlan, /shortest/i],
@@ -717,6 +746,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect(storedRows).toHaveLength(3);
     expect(storedRows[2].revision_num).toBe(3);
     expect(storedRows[2].status).toBe('study_locked');
+    expect(JSON.parse(String(storedRows[2].arms_plan_json))).toEqual(armsPlan);
     expect(storedRows[2].value_card_digest).toBe(expectedCardDigest);
     const canonicalMatrix = makeValidMatrix();
     canonicalMatrix.rows[0] = { ...matrix.rows[0], gating_reward_rule: 'schema_gates >= 1' };

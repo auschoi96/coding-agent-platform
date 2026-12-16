@@ -211,9 +211,11 @@ export function ValuePage() {
       }))
       .sort((a, b) => b.requests - a.requests);
 
+    // Without a configuration signal, a successful empty trace view can also mean trace_table="unavailable".
+    const humanRows = sessions7d.data?.filter((r) => r.requester_type === 'USER');
     const humanSessions7d =
-      sessions7d.data !== null
-        ? sessions7d.data.filter((r) => r.requester_type === 'USER').reduce((acc, r) => acc + (r.sessions ?? 0), 0)
+      sessions7d.data?.length && humanRows?.every((r) => Number.isFinite(r.sessions))
+        ? humanRows.reduce((acc, r) => acc + r.sessions, 0)
         : null;
 
     const gwRows = gateway24h.data;
@@ -253,11 +255,13 @@ export function ValuePage() {
       hasAnyActivity:
         (activeDevs7d ?? 0) > 0 ||
         (summary?.requests_7d ?? 0) > 0 ||
+        (gwReqs ?? 0) > 0 ||
         (humanSessions7d ?? 0) > 0 ||
         services.length > 0 ||
         silentHarnesses.length > 0,
     };
   }, [adoption.data, gateway24h.data, serviceUsage.data, sessions7d.data]);
+  const missingSessionEvidence = !sessions7d.loading && !sessions7d.error && adoptionStats.humanSessions7d === null;
 
   const workTypesLoading =
     tablePresence.loading || (hasGateResults && (workTypes.loading || nonValueCountsQuery.loading));
@@ -539,7 +543,7 @@ export function ValuePage() {
           ? classifyCheckError(failureClusters.error, failureClusters.errorCode)
           : sessions7d.loading || tablePresence.loading || (hasSessionReview && failureClusters.loading)
             ? 'loading'
-            : sessions7d.data === null || !presenceReady || (hasSessionReview && failureClusters.data === null)
+            : !presenceReady || (hasSessionReview && failureClusters.data === null)
               ? 'failed'
               : 'ok';
 
@@ -549,7 +553,7 @@ export function ValuePage() {
       { id: 'approvals', label: 'approvals', status: approvalsStatus },
       { id: 'rate_limits', label: 'rate limits', status: sqlStatus(serviceUsage) },
       { id: 'changes', label: 'changes', status: changesStatus },
-      { id: 'sessions', label: 'sessions', status: sessionsStatus },
+      { id: 'sessions', label: missingSessionEvidence ? 'session reviews' : 'sessions', status: sessionsStatus },
       { id: 'silent_harnesses', label: 'silent harnesses', status: sqlStatus(adoption) },
     ];
   }, [
@@ -567,9 +571,9 @@ export function ValuePage() {
     failureClusters.errorCode,
     failureClusters.loading,
     hasSessionReview,
+    missingSessionEvidence,
     presenceReady,
     serviceUsage,
-    sessions7d.data,
     sessions7d.error,
     sessions7d.errorCode,
     sessions7d.loading,
@@ -579,6 +583,10 @@ export function ValuePage() {
   ]);
 
   const attentionCheckSummary = useMemo(() => summarizeAttentionChecks(attentionChecks), [attentionChecks]);
+  // Missing traces limit coverage even when all queries succeeded. Only query failures can be retried.
+  const uncheckedLabels = missingSessionEvidence
+    ? [...attentionCheckSummary.uncheckedLabels, 'sessions (trace data unavailable)']
+    : attentionCheckSummary.uncheckedLabels;
 
   const handleRetryUnchecked = useCallback(() => {
     let needsSqlRetry = false;
@@ -754,7 +762,8 @@ export function ValuePage() {
           </p>
         ) : !coreAdoptionLoading && !sessions7d.loading && !sessions7d.error && !adoptionStats.hasAnyActivity ? (
           <p className="text-sm text-muted-foreground" data-testid="value-empty-adoption">
-            No developer activity yet. Usage rows arrive about 25 minutes after the first request.
+            No developer activity in gateway usage yet. Usage rows arrive about 25 minutes after the first request.
+            {missingSessionEvidence && ' Session trace data unavailable.'}
           </p>
         ) : (
           <KitStatStrip columns={4} testId="home-adoption-strip">
@@ -774,20 +783,14 @@ export function ValuePage() {
               loading={adoptionStats.humanSessions7d === null && sessions7d.loading}
               loadingNote={sessions7d.warming ? 'Warming the SQL warehouse…' : 'Loading sessions…'}
               unknown={adoptionStats.humanSessions7d === null && !sessions7d.loading}
-              unknownReason={sessions7d.error ? 'Sessions query unavailable' : 'No sessions in the last 7 days'}
+              unknownReason={sessions7d.error ? 'Sessions query unavailable' : 'Session trace data unavailable'}
               partial={adoptionStats.silentHarnesses.length > 0 && adoptionStats.humanSessions7d !== null}
               caveat={
-                adoptionStats.humanSessions7d !== null
-                  ? sessions7d.error
-                    ? 'Showing cached sessions (refresh failed)'
-                    : adoptionStats.silentHarnesses.length > 0
-                      ? `Partial: ${silentNamesText} ${adoptionStats.silentHarnesses.length === 1 ? "doesn't" : "don't"} report session IDs`
-                      : undefined
-                  : sessions7d.loading
-                    ? sessions7d.warming
-                      ? 'Warming the SQL warehouse…'
-                      : 'Loading sessions…'
-                    : 'Sessions query unavailable'
+                sessions7d.error
+                  ? 'Showing cached sessions (refresh failed)'
+                  : adoptionStats.silentHarnesses.length > 0
+                    ? `Partial: ${silentNamesText} ${adoptionStats.silentHarnesses.length === 1 ? "doesn't" : "don't"} report session IDs`
+                    : undefined
               }
               comparison="Human sessions, last 7 days"
               asOf={sessions7d.asOf}
@@ -843,8 +846,8 @@ export function ValuePage() {
           items={attentionItems}
           loading={attentionCheckSummary.anyLoading}
           error={null}
-          uncheckedLabels={attentionCheckSummary.uncheckedLabels}
-          onRetryUnchecked={handleRetryUnchecked}
+          uncheckedLabels={uncheckedLabels}
+          onRetryUnchecked={attentionCheckSummary.uncheckedLabels.length ? handleRetryUnchecked : undefined}
           emptyText="Nothing needs you right now."
         />
       </div>

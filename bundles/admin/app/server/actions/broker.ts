@@ -137,6 +137,8 @@ const MODEL_FQN_RE = /^(anthropic|openai)\/([A-Za-z0-9_]+)\.cap_gateway\.([a-z0-
 const SUITE_CHARS_RE = /^[A-Za-z0-9._/-]+$/;
 const PLAIN_DECIMAL_RE = /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/;
 const HARBOR_CONTROL_VARIANT = 'no-policy-tier';
+// Keep the component policy and its separate Harbor baseline slot together.
+const EXPLICIT_COMPONENTS = { shipped_components: 'none', variant: 'study:explicit-components' } as const;
 const SUBAGENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 // Mirrors evals/harbor/cap_harbor/databricks_sandbox.py _SUBAGENT_FILENAME_RE
 const SUBAGENT_FILENAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}\.md$/;
@@ -283,6 +285,7 @@ const FORBIDDEN_REQUEST_KEYS = new Set([
 const ALLOWED_PREPARE_KEYS = new Set(['action_name', 'params']);
 const ALLOWED_LAUNCH_PARAM_KEYS = new Set([
   'job_key',
+  'shipped_components',
   'suite',
   'suites',
   'pre_registered_claim',
@@ -583,6 +586,13 @@ function validateVariant(raw: unknown, fieldLabel: string): string {
       `${fieldLabel} cannot include ${HARBOR_CONTROL_VARIANT}`,
       400,
       `Remove ${HARBOR_CONTROL_VARIANT} from ${fieldLabel}.`
+    );
+  }
+  if (raw.split('+')[0] === EXPLICIT_COMPONENTS.variant) {
+    throw new ActionRefused(
+      `${fieldLabel} uses the reserved ${EXPLICIT_COMPONENTS.variant} variant`,
+      400,
+      'Omit the variant. The broker assigns it for studies that exclude published components.'
     );
   }
   return raw;
@@ -1601,6 +1611,32 @@ export function validatePrepareRequest(
     hasSuitesGroup: Boolean(suites && suites.length > 0),
     allowRunKindAndSuiteDigest: true,
   });
+  if (p.shipped_components !== undefined) {
+    if (p.shipped_components !== 'none' || !studyFields.study_id) {
+      throw new ActionRefused(
+        "shipped_components must be 'none' and requires a sealed study_id",
+        400,
+        'Use the component setting locked in Step 7 or omit it for ordinary launches.'
+      );
+    }
+    if (variant !== undefined || skills !== undefined || mcp_servers !== undefined || subagents_dir !== undefined) {
+      throw new ActionRefused(
+        'shipped_components=none forbids top-level variant, skills, mcp_servers and subagents_dir',
+        400,
+        'Leave current unchanged and specify components on candidate arms only.'
+      );
+    }
+    // Harbor prefixes each arm variant with the Job variant before enforcing its 80-character limit.
+    for (const arm of arms) {
+      if (!VARIANT_RE.test(`${EXPLICIT_COMPONENTS.variant}+${arm.variant ?? `arm:${arm.name}`}`)) {
+        throw new ActionRefused(
+          `Combined study variant for arm ${arm.name} exceeds Harbor's limit`,
+          400,
+          'Shorten the arm variant or omit it.'
+        );
+      }
+    }
+  }
 
   const reason = validateOptionalLabel(p.reason, 'reason');
   const target_part = validateOptionalLabel(p.target_part, 'target_part');
@@ -1619,6 +1655,7 @@ export function validatePrepareRequest(
       ...(skills !== undefined ? { skills } : {}),
       ...(mcp_servers !== undefined ? { mcp_servers } : {}),
       ...(variant !== undefined ? { variant } : {}),
+      ...(p.shipped_components === 'none' ? EXPLICIT_COMPONENTS : {}),
       ...(subagents_dir !== undefined ? { subagents_dir } : {}),
       ...(reasoning_effort !== undefined ? { reasoning_effort } : {}),
       ...(calibration_mode !== undefined ? { calibration_mode } : {}),
@@ -1834,6 +1871,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
     | 'model'
     | 'arms'
     | 'calibration_mode'
+    | 'shipped_components'
     | 'skills'
     | 'mcp_servers'
     | 'variant'
@@ -2009,6 +2047,41 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
       );
     }
 
+    // Calibration and measurement share the same current setup, including omitted Job defaults.
+    const lockedVariant = armsPlan.shipped_components === 'none' ? EXPLICIT_COMPONENTS.variant : undefined;
+    if (
+      armsPlan.shipped_components !== opts.evalParams.shipped_components ||
+      opts.evalParams.variant !== lockedVariant
+    ) {
+      throw new ActionRefused(
+        'Changed study plan: shipped_components or variant does not match the sealed arms_plan.',
+        409,
+        'Launch with the component setting locked in Step 7.',
+        driftCode
+      );
+    }
+
+    const lockedCurrentModel =
+      typeof armsPlan.current_model === 'string' ? armsPlan.current_model.trim() || undefined : undefined;
+    if (opts.evalParams.model !== lockedCurrentModel) {
+      throw new ActionRefused(
+        `Changed study plan: current model (${JSON.stringify(opts.evalParams.model ?? null)}) does not match locked arms_plan.current_model (${JSON.stringify(lockedCurrentModel ?? null)})`,
+        409,
+        'Use the model locked in Step 7 or omit it if the study uses the Job default.',
+        driftCode
+      );
+    }
+    for (const key of ['skills', 'mcp_servers', 'subagents_dir', 'reasoning_effort', 'pre_registered_claim'] as const) {
+      if (opts.evalParams[key] !== undefined) {
+        throw new ActionRefused(
+          `Changed study plan: top-level ${key} is not part of the sealed arms_plan.`,
+          409,
+          `Omit ${key} and launch the setup locked in Step 7.`,
+          driftCode
+        );
+      }
+    }
+
     if (opts.study_run_kind === 'measurement') {
       if (opts.evalParams.attempts !== armsPlan.attempts) {
         throw new ActionRefused(
@@ -2026,32 +2099,10 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
           driftCode
         );
       }
-      const lockedCurrentModel =
-        typeof armsPlan.current_model === 'string' && armsPlan.current_model.trim()
-          ? armsPlan.current_model.trim()
-          : undefined;
-      if (lockedCurrentModel && opts.evalParams.model !== lockedCurrentModel) {
-        throw new ActionRefused(
-          `Changed study plan: current model (${JSON.stringify(opts.evalParams.model ?? null)}) does not match locked arms_plan.current_model (${JSON.stringify(lockedCurrentModel)})`,
-          409,
-          'Launch with the exact current baseline model locked in Step 7.',
-          driftCode
-        );
-      }
 
       if (armsPlan.baseline_only || !armsPlan.arms?.length) {
         const modeError = studyModeError(valueCard, armsPlan);
-        if (
-          modeError ||
-          !armsPlan.baseline_only ||
-          opts.evalParams.model !== lockedCurrentModel ||
-          opts.evalParams.skills ||
-          opts.evalParams.mcp_servers ||
-          opts.evalParams.variant ||
-          opts.evalParams.subagents_dir ||
-          opts.evalParams.reasoning_effort ||
-          opts.evalParams.pre_registered_claim
-        ) {
+        if (modeError || !armsPlan.baseline_only) {
           throw new ActionRefused(
             modeError ?? 'Baseline run differs from the locked current configuration.',
             409,
@@ -2269,6 +2320,7 @@ export function buildCalibrationArmsPreset(input: CalibrationArmsPresetInput): E
     ...(input.knownBad.skills !== undefined ? { skills: input.knownBad.skills } : {}),
     ...(input.knownBad.mcp_servers !== undefined ? { mcp_servers: input.knownBad.mcp_servers } : {}),
     ...(input.knownBad.subagents_dir !== undefined ? { subagents_dir: input.knownBad.subagents_dir } : {}),
+    ...(input.knownBad.instructions_file !== undefined ? { instructions_file: input.knownBad.instructions_file } : {}),
   };
   const arms: EvalArmSpec[] = [{ name: 'aa-null', variant: 'cal:aa-null' }, knownBadArm];
   if (input.knownGoodOracleHint) {
@@ -2449,7 +2501,8 @@ export function buildJobParameters(params: LaunchEvalRunInput): Record<string, s
   if (params.model !== undefined) base.model = params.model;
   if (params.skills !== undefined) base.skills = params.skills;
   if (params.mcp_servers !== undefined) base.mcp_servers = params.mcp_servers;
-  if (params.variant !== undefined) base.variant = params.variant;
+  if (params.shipped_components === 'none') Object.assign(base, EXPLICIT_COMPONENTS);
+  else if (params.variant !== undefined) base.variant = params.variant;
   if (params.job_key === 'cap_harbor_regression' && params.subagents_dir !== undefined) {
     base.subagents_dir = params.subagents_dir;
   }
@@ -2542,6 +2595,7 @@ export function computeParamsSha256(params: LaunchEvalRunInput, estimatedCostUsd
     skills: params.skills ?? null,
     mcp_servers: params.mcp_servers ?? null,
     variant: params.variant ?? null,
+    ...(params.shipped_components ? { shipped_components: params.shipped_components } : {}),
     ...(params.subagents_dir !== undefined ? { subagents_dir: params.subagents_dir } : {}),
     reasoning_effort: params.reasoning_effort ?? null,
     ...(params.calibration_mode ? { calibration_mode: true } : {}),
@@ -2584,6 +2638,7 @@ export function buildParamsSummary(
   ];
   if (params.model) parts.push(`model=${params.model}`);
   if (params.reasoning_effort) parts.push(`effort=${params.reasoning_effort}`);
+  if (params.shipped_components) parts.push(`shipped_components=${params.shipped_components}`);
   if (params.variant) parts.push(`variant=${params.variant}`);
   if (params.skills) parts.push(`skills=${params.skills}`);
   if (params.mcp_servers) parts.push(`mcp=${params.mcp_servers}`);
@@ -4597,7 +4652,10 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       n_concurrent: params.n_concurrent,
       estimated_cost_usd: estimatedCostUsd,
       cost_basis_note: costBasisNote,
-      spend_counting_note: SPEND_COUNTING_NOTE,
+      spend_counting_note:
+        params.shipped_components === 'none'
+          ? `${SPEND_COUNTING_NOTE} This run excludes published skills and MCP servers. Only explicitly configured arm components apply.`
+          : SPEND_COUNTING_NOTE,
       requires_unknown_cost_ack: estimatedCostUsd === null,
       unknown_cost_warning:
         estimatedCostUsd === null
@@ -4671,6 +4729,22 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       }
       if (payload.action_name === 'launch_eval_run' && !evalParams) {
         throw new ActionRefused('Invalid eval-launch confirmation payload', 400, 'Prepare the action again.');
+      }
+      // A component exclusion and its distinct baseline slot must travel together.
+      if (evalParams?.variant === EXPLICIT_COMPONENTS.variant || evalParams?.shipped_components === 'none') {
+        if (
+          !payload.study_binding ||
+          evalParams.shipped_components !== 'none' ||
+          evalParams.variant !== EXPLICIT_COMPONENTS.variant ||
+          computeParamsSha256(evalParams, payload.estimated_cost_usd) !== payload.params_sha256
+        ) {
+          throw new ActionRefused(
+            'Invalid explicit-components study confirmation',
+            409,
+            'Prepare the action again.',
+            'STUDY_PLAN_DRIFT'
+          );
+        }
       }
       // G5: Re-resolve locked study revision (+ calibration receipt for measurement runs) at confirm
       // BEFORE spend check, 'started' audit insert, or jobs/run-now to block TOCTOU plan drift.

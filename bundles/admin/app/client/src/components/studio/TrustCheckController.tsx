@@ -48,6 +48,7 @@ function ScopedTrustCheck({
 }: TrustCheckControllerProps & { catalog?: string }) {
   const launch = useTrustCheckLaunch({
     study,
+    catalog,
     guided,
     canEdit: canEdit && (!guided || isStudyStatusLaunchable(study.status)),
     onLaunchSucceeded: onRefresh,

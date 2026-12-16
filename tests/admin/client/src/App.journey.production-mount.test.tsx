@@ -16,6 +16,8 @@ import type {
 import {
   validateStudyCardInput,
   type StudyArmsPlan,
+  type StudyByoConfigStageResult,
+  type StudyByoStagedFileInput,
   type StudyCalibrationReceipt,
   type StudyClaimsMatrix,
   type StudyEnvironmentSpec,
@@ -42,6 +44,12 @@ interface RealStudyServerValidators {
   validateClaimsMatrix: (raw: unknown, requiredClaimIds?: ReadonlySet<string>) => StudyClaimsMatrix;
   validateEnvironmentSpec: (raw: unknown) => StudyEnvironmentSpec;
   validateArmsPlan: (raw: unknown) => StudyArmsPlan;
+  validateAndPrepareByoStudyConfigStage: (input: {
+    catalog: string;
+    studyId: string;
+    bundleSlug: string;
+    files: StudyByoStagedFileInput[];
+  }) => { resultPreview: StudyByoConfigStageResult };
 }
 
 const SERVER_STUDIES_PATH = path.resolve(process.cwd(), 'server/studies.ts');
@@ -694,6 +702,24 @@ function installStatefulJourneyServer(realServer: RealStudyServerValidators): St
       }
     }
 
+    const stageMatch = /^\/api\/cc\/studies\/([^/]+)\/byo-config-stage$/.exec(url);
+    if (stageMatch && method === 'POST') {
+      if (!study || decodeURIComponent(stageMatch[1]) !== study.study_id) {
+        return Promise.resolve(jsonResponse({ error: 'Study not found' }, 404));
+      }
+      try {
+        const { resultPreview } = realServer.validateAndPrepareByoStudyConfigStage({
+          catalog: CATALOG,
+          studyId: study.study_id,
+          bundleSlug: body?.bundle_slug as string,
+          files: body?.files as StudyByoStagedFileInput[],
+        });
+        return Promise.resolve(jsonResponse({ staged: resultPreview }));
+      } catch (e) {
+        return Promise.resolve(jsonResponse({ error: e instanceof Error ? e.message : String(e) }, 400));
+      }
+    }
+
     const studyDetailMatch = /^\/api\/cc\/studies\/([^/]+)$/.exec(url);
     if (studyDetailMatch && method === 'GET') {
       if (!study || decodeURIComponent(studyDetailMatch[1]) !== study.study_id) {
@@ -1143,6 +1169,11 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       await clickNode(byTestId(app.container, 'studio-step-btn-7'));
       await flush(6);
       expect(byTestId(app.container, 'step7-arms-editor')).toBeTruthy();
+      const components = () => byTestId(app.container, 'step7-exclude-published')!;
+      expect(reactPropsOf(components())?.checked).toBe(false);
+      await setChecked(components(), true);
+      expect(byId(app.container, 'step7-components-help')?.textContent).toContain('Policies still apply');
+      expect(byId(app.container, 'step7-components-help')?.textContent).toContain('without published skills');
 
       await setVal(byId(app.container, 'step7-attempts'), '4');
       await setVal(byTestId(app.container, 'step7-n-concurrent'), '3');
@@ -1150,6 +1181,8 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       await setVal(byTestId(app.container, 'step7-estimated-cost'), '22.5');
       if (baselineOnly) {
         expect(byTestId(app.container, 'step7-baseline-only')).toBeTruthy();
+        await setChecked(components(), false);
+        expect(byId(app.container, 'step7-components-help')?.textContent).toContain('by default');
         expect(byTestId(app.container, 'step7-add-arm-btn')).toBeUndefined();
       } else {
         await setVal(byId(app.container, 'step7-mde'), 'MDE 15pp at 4 attempts');
@@ -1190,6 +1223,9 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       expect(byTestId(app.container, 'study-server-error')).toBeUndefined();
 
       await reloadAtStep(7);
+      expect(reactPropsOf(components())?.checked).toBe(!baselineOnly);
+      if (baselineOnly) expect(server.getLatestStudy()?.arms_plan).not.toHaveProperty('shipped_components');
+      else expect(server.getLatestStudy()?.arms_plan?.shipped_components).toBe('none');
       expect(reactPropsOf(byTestId(app.container, 'step7-n-concurrent')!)?.value).toBe(3);
       expect(reactPropsOf(byTestId(app.container, 'step7-current-model')!)?.value).toBe(MODEL_CLAUDE);
       expect(reactPropsOf(byTestId(app.container, 'step7-estimated-cost')!)?.value).toBe(22.5);
@@ -1230,6 +1266,7 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
 
       await reloadAtStep(7);
       expect(byTestId(app.container, 'study-lock-sealed-banner')).toBeTruthy();
+      expect(reactPropsOf(components())).toMatchObject({ checked: !baselineOnly, disabled: true });
       expect(app.container.textContent).toContain(server.getLatestStudy()!.study_lock_digest!);
 
       // =====================================================================
@@ -1250,11 +1287,39 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       expect(byTestId(app.container, 'trust-check-confirmed')?.textContent).toContain('9101');
 
       // Layer B: Single-Window Calibration -> records passing receipt
+      const stageUrl = '/api/cc/studies/journey-sql-v1/byo-config-stage';
+      expect(server.calls.some((c) => c.url.endsWith('/byo-config-stage'))).toBe(false);
+      const startReview = server.calls.length;
       await clickNode(byTestId(app.container, 'launch-calibration-btn'));
       await flush(8);
+      const reviewPosts = server.calls.slice(startReview).filter((c) => c.method === 'POST');
+      expect(reviewPosts.map((c) => c.url)).toEqual([stageUrl, '/api/cc/actions/prepare']);
+      const slug = reviewPosts[0].body?.bundle_slug;
+      expect(slug).toMatch(/^[a-z0-9][a-z0-9_-]{11,47}$/);
+      expect(reviewPosts[0].body?.files).toStrictEqual([
+        {
+          relPath: 'instructions/CLAUDE.md',
+          content:
+            'Planning only. Explain the intended approach. Do not create or change any files. Do not perform the implementation. Do not access external tools or data.',
+        },
+      ]);
+      const controlFile = `/Volumes/${CATALOG}/cap_evals/study_config/instructions/journey-sql-v1-${String(slug)}/CLAUDE.md`;
+      const trustRequests = server.calls.filter((c) => c.method === 'POST' && c.url === '/api/cc/actions/prepare');
+      expect(trustRequests[0]?.body?.params).not.toHaveProperty('shipped_components');
+      const calibration = trustRequests[1]?.body?.params as LaunchEvalRunInput;
+      expect(calibration.arms).toStrictEqual([
+        { name: 'aa-null', variant: 'cal:aa-null' },
+        { name: 'known-bad', variant: 'cal:known-bad', instructions_file: controlFile },
+      ]);
+      if (baselineOnly) expect(calibration).not.toHaveProperty('shipped_components');
+      else expect(calibration).toMatchObject({ shipped_components: 'none', study_run_kind: 'calibration' });
+      expect(calibration).not.toHaveProperty('variant');
       expect(byTestId(app.container, 'trust-check-confirm-card')).toBeTruthy();
+      expect(byTestId(app.container, 'calibration-review-notice')?.textContent).toContain(controlFile);
+      expect(byTestId(app.container, 'trust-check-estimated-cost')?.textContent).toBe('$4.50');
       await clickNode(byTestId(app.container, 'trust-check-confirm-btn'));
       await flush(10);
+      expect(server.calls.slice(startReview).filter((c) => c.url === '/api/cc/actions/confirm')).toHaveLength(1);
       expect(byTestId(app.container, 'trust-check-confirmed')?.textContent).toContain('9102');
 
       // Reload and confirm calibrated receipt persists and unlocks Proceed to Step 9
@@ -1282,6 +1347,11 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
         .at(-1);
       const step9Params = step9PrepareCall?.body?.params as LaunchEvalRunInput | undefined;
       expect(step9Params?.study_run_kind).toBe('measurement');
+      expect(step9Params?.arms.some((arm) => arm.instructions_file === controlFile)).toBe(false);
+      expect(server.calls.filter((c) => c.url === stageUrl)).toHaveLength(1);
+      if (baselineOnly) expect(step9Params).not.toHaveProperty('shipped_components');
+      else expect(step9Params?.shipped_components).toBe('none');
+      expect(step9Params).not.toHaveProperty('variant');
       expect(step9Params?.study_suite_digest).toBe(SUITE_DIGEST);
       expect(step9Params?.n_concurrent).toBe(3);
       const byoSpec = (step9Params?.arms ?? []).find((a: EvalArmSpec) => a.name === 'byo-factory');

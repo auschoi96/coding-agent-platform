@@ -18,7 +18,8 @@ import type { StudyByoConfigStageResult } from '../../../shared/study-types';
 export { KIT_YAML_COMMENTS_DROP_NOTICE, OFFER_SYSTEM_AI_ACK_LABEL, OFFER_SYSTEM_AI_WARNINGS, PRICES_UNKNOWN_NOTE };
 
 export const DRAFT_EXPIRED_MESSAGE = 'Draft confirmation expired — ask the assistant to propose it again';
-export const TRACE_TRANSPARENCY_NOTE = "Prompts and replies are recorded in your workspace's unified trace table";
+export const TRACE_TRANSPARENCY_NOTE =
+  'Chats are saved when history is available. Unity Gateway may capture prompts and replies even when the kit cannot read transcripts';
 export const MAX_CHAT_MESSAGE_BYTES = 8 * 1024;
 
 const INVISIBLE_ESCAPE_RE = /[\p{Default_Ignorable_Code_Point}\p{Cc}\p{Cf}\p{Co}]/gu;

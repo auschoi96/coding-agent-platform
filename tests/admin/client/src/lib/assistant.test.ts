@@ -183,7 +183,10 @@ describe('shouldToggleAssistantShortcut & helpers', () => {
   it('strips mcp__cap-kit__ prefix and pins trace transparency note', () => {
     expect(shortToolName('mcp__cap-kit__get_gate_verdict')).toBe('get_gate_verdict');
     expect(shortToolName('Agent')).toBe('Agent');
-    expect(TRACE_TRANSPARENCY_NOTE).toBe("Prompts and replies are recorded in your workspace's unified trace table");
+    expect(TRACE_TRANSPARENCY_NOTE).toContain('Chats are saved when history is available');
+    expect(TRACE_TRANSPARENCY_NOTE).toContain('Unity Gateway may capture prompts and replies');
+    expect(TRACE_TRANSPARENCY_NOTE).toContain('even when the kit cannot read transcripts');
+    expect(TRACE_TRANSPARENCY_NOTE).not.toContain('unified trace table');
     expect(KIT_YAML_COMMENTS_DROP_NOTICE).toBe("kit.yaml's comments will be dropped by this edit");
     expect(formatDiffValue(null, 'old')).toBe('(unset)');
     expect(formatDiffValue(null, 'new')).toBe('(deleted)');

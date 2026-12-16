@@ -9,6 +9,8 @@ import { clearSwrCache } from '@/lib/swr-query';
 import { installTestDom, mountReact } from './lib/test-dom';
 import type { PendingDraftProposal } from '@app/shared/assistant-types';
 import type {
+  StudyByoConfigStageResult,
+  StudyByoStagedFileInput,
   StudyCalibrationReceipt,
   StudyReadoutResponse,
   StudySpecRevision,
@@ -548,6 +550,17 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+// Use the server's actual validation and destination mapping without calling the volume writer.
+const stagingModulePath = path.resolve(process.cwd(), 'server/studies.ts');
+const { validateAndPrepareByoStudyConfigStage } = (await import(/* @vite-ignore */ stagingModulePath)) as {
+  validateAndPrepareByoStudyConfigStage: (input: {
+    catalog: string;
+    studyId: string;
+    bundleSlug: string;
+    files: StudyByoStagedFileInput[];
+  }) => { resultPreview: StudyByoConfigStageResult };
+};
+
 function installFetchMock(opts: MockServerOptions = {}) {
   const store = new Map<string, StudySpecRevision>();
   for (const s of opts.studies ?? []) {
@@ -875,24 +888,20 @@ function installFetchMock(opts: MockServerOptions = {}) {
 
     const stageMatch = url.match(/^\/api\/cc\/studies\/([^/?#]+)\/byo-config-stage$/);
     if (stageMatch && method === 'POST') {
+      if (!canEdit) return jsonResponse({ error: 'Approver required' }, 403);
       const id = decodeURIComponent(stageMatch[1]);
-      const payload = body as { bundle_slug: string; files: Array<{ relPath: string; content: string }> };
-      const rootPath = `/Volumes/prod_cat/cap_evals/study_config/byo/${id}-${payload.bundle_slug}`;
-      return jsonResponse({
-        staged: {
-          study_id: id,
-          bundle_slug: payload.bundle_slug,
-          root_volume_path: rootPath,
-          command_config_dir: `${rootPath}/config`,
-          command_setup_requirements: `${rootPath}/requirements.lock`,
-          files: payload.files.map((f) => ({
-            relPath: f.relPath,
-            volumePath: `${rootPath}/${f.relPath}`,
-            sha256: ZERO_DIGEST_D,
-            bytes: f.content.length,
-          })),
-        },
-      });
+      const payload = body as { bundle_slug: string; files: StudyByoStagedFileInput[] };
+      try {
+        const { resultPreview } = validateAndPrepareByoStudyConfigStage({
+          catalog: 'prod_cat',
+          studyId: id,
+          bundleSlug: payload.bundle_slug,
+          files: payload.files,
+        });
+        return jsonResponse({ staged: resultPreview });
+      } catch (e) {
+        return jsonResponse({ error: e instanceof Error ? e.message : String(e) }, 400);
+      }
     }
 
     return jsonResponse({ ok: true });
@@ -1626,10 +1635,29 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     await flushMicrotasks(6);
     expect(findByTestId(app.container, 'trust-check-confirmed')?.textContent).toContain('job-ka-9001');
 
-    // Layer B: calibration_mode: true (two-step prepare -> confirm)
+    // Layer B stages only on explicit review, then waits for a separate spend confirmation.
+    const stageUrl = `/api/cc/studies/${sealedStudy.study_id}/byo-config-stage`;
+    expect(mock.calls.some((c) => c.url.endsWith('/byo-config-stage'))).toBe(false);
+    const notice = findByTestId(app.container, 'calibration-notice')?.textContent;
+    expect(notice).toContain('instructions/CLAUDE.md');
+    const startReview = mock.calls.length;
     await clickNode(findByTestId(app.container, 'launch-calibration-btn'));
     await flushMicrotasks(6);
+    const posts = mock.calls.slice(startReview).filter((c) => c.method === 'POST');
+    expect(posts.map((c) => c.url)).toEqual([stageUrl, '/api/cc/actions/prepare']);
+    const staged = posts[0].body as { bundle_slug: string; files: StudyByoStagedFileInput[] };
+    expect(staged.files).toHaveLength(1);
+    expect(staged.files[0].relPath).toBe('instructions/CLAUDE.md');
+    expect(staged.files[0].content).toContain('Do not perform the implementation');
+    expect(notice).toContain(staged.files[0].content);
+    const controlFile = `/Volumes/prod_cat/cap_evals/study_config/instructions/${sealedStudy.study_id}-${staged.bundle_slug}/CLAUDE.md`;
+    expect((posts[1].body as { params: { arms: unknown[] } }).params.arms).toStrictEqual([
+      { name: 'aa-null', variant: 'cal:aa-null' },
+      { name: 'known-bad', variant: 'cal:known-bad', instructions_file: controlFile },
+    ]);
     expect(findByTestId(app.container, 'trust-check-confirm-card')).toBeTruthy();
+    expect(findByTestId(app.container, 'trust-check-estimated-cost')?.textContent).toBe('$1.25');
+    expect(findByTestId(app.container, 'calibration-review-notice')?.textContent).toContain(controlFile);
     await clickNode(findByTestId(app.container, 'trust-check-confirm-btn'));
     await flushMicrotasks(6);
     expect(findByTestId(app.container, 'trust-check-confirmed')?.textContent).toContain('job-cal-9002');
@@ -1641,6 +1669,8 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     const confirmCalls = mock.calls.filter((c) => c.url === '/api/cc/actions/confirm');
     expect(prepareCalls).toHaveLength(2);
     expect(confirmCalls).toHaveLength(2);
+    expect(confirmCalls[1].body).toEqual({ confirm_token: 'tok-cal-prod-1' });
+    expect(mock.calls.filter((c) => c.url === stageUrl)).toHaveLength(1);
     expect((prepareCalls[0].body as { action_name: string; params: Record<string, unknown> }).action_name).toBe(
       'launch_known_answer'
     );

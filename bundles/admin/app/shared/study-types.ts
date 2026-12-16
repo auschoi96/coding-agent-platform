@@ -372,6 +372,8 @@ export function isBaselineCard(card?: StudyValueCard | null): boolean {
 }
 
 export interface StudyArmsPlan {
+  /** Omit to inherit the published skills and MCP servers. Applies to all arms. */
+  shipped_components?: 'none';
   /** Explicit intent. An empty candidate list by itself is never a valid study plan. */
   baseline_only?: true;
   /** Ordered candidates for a separate report, bound by the Step 7 lock. */

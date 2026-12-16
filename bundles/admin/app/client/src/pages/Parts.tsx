@@ -256,6 +256,9 @@ export function PartsPage() {
   const [showOutsideEndpoints, setShowOutsideEndpoints] = useState(false);
 
   const parts = partsRes.data;
+  const tracing = parts?.harnesses.tracing;
+  const transcriptsUnavailable =
+    tracing && 'traceTableUnavailable' in tracing && tracing.traceTableUnavailable === true;
   const coverage = coverageRes.data;
   const catalog = parts?.catalog?.trim() || '';
   const target = parts?.target?.trim() || '';
@@ -1108,8 +1111,13 @@ export function PartsPage() {
                               {formatCoverageBadge(cov, totalTrials30d)}
                             </Badge>
                             <div>
-                              <Link to={deepLink} className="text-xs text-link underline-offset-4 hover:underline">
-                                Build test from sessions using this part
+                              <Link
+                                to={transcriptsUnavailable ? '/evals?view=studio' : deepLink}
+                                className="text-xs text-link underline-offset-4 hover:underline"
+                              >
+                                {transcriptsUnavailable
+                                  ? 'Draft a test in Study Studio'
+                                  : 'Build test from sessions using this part'}
                               </Link>
                             </div>
                           </TableCell>
@@ -1317,10 +1325,12 @@ export function PartsPage() {
                             {declaredCount === 0 && (
                               <div>
                                 <Link
-                                  to={deepLink}
+                                  to={transcriptsUnavailable ? '/evals?view=studio' : deepLink}
                                   className="text-xs font-medium text-link underline-offset-4 hover:underline"
                                 >
-                                  Build test from sessions using this skill
+                                  {transcriptsUnavailable
+                                    ? 'Draft a test in Study Studio'
+                                    : 'Build test from sessions using this skill'}
                                 </Link>
                               </div>
                             )}
@@ -1759,8 +1769,12 @@ export function PartsPage() {
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
                   <span className="inline-flex items-center gap-1.5">
                     <span className="text-muted-foreground">Trace table:</span>
-                    <Badge variant={parts?.harnesses.tracing.traceTableConfigured ? 'secondary' : 'outline'}>
-                      {parts?.harnesses.tracing.traceTableConfigured ? 'Configured' : 'Not configured'}
+                    <Badge variant={tracing?.traceTableConfigured ? 'secondary' : 'outline'}>
+                      {transcriptsUnavailable
+                        ? 'Unavailable'
+                        : tracing?.traceTableConfigured
+                          ? 'Configured'
+                          : 'Not configured'}
                     </Badge>
                   </span>
                   <span className="inline-flex items-center gap-1.5">
@@ -1774,6 +1788,12 @@ export function PartsPage() {
                       <span className="text-muted-foreground">({parts.harnesses.tracing.traceViewDays}d window)</span>
                     )}
                 </div>
+                {transcriptsUnavailable && (
+                  <KitBanner variant="info" title="The kit cannot read Unity Gateway transcripts.">
+                    Workspace sessions won’t appear in the benchmark picker. You can still review usage and cost, upload
+                    examples or draft benchmarks manually in Study Studio.
+                  </KitBanner>
+                )}
                 <div className="flex flex-wrap items-center gap-1.5" data-testid="mlflow-plugin-tier-status">
                   <span className="text-muted-foreground">MLflow plugin tier:</span>
                   <Badge
@@ -1809,7 +1829,7 @@ export function PartsPage() {
                     <KitBanner
                       variant="caution"
                       testId="tracing-double-storage-warning"
-                      title="Unity Gateway tracing and the MLflow plugin tier are both on — Claude Code sessions are stored twice."
+                      title="Unity Gateway tracing and the MLflow plugin tier are both on. Claude Code sessions may be stored twice."
                     >
                       Turn off the MLflow plugin tier unless traces need a separate table.
                     </KitBanner>

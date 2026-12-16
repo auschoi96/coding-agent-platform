@@ -97,7 +97,9 @@ export function UsageAdoptionBreakdown() {
               <Loading warming={adoption.warming} />
             ) : stats.components.length === 0 ? (
               <div className="text-xs text-muted-foreground">
-                No shipped skill or MCP calls recorded in human sessions over the last 30 days.
+                {stats.total30d > 0
+                  ? 'No shipped skill or MCP calls recorded in human sessions over the last 30 days.'
+                  : 'Skill and tool usage is unknown. No human session traces are available for the last 30 days.'}
               </div>
             ) : (
               <div className="space-y-2">

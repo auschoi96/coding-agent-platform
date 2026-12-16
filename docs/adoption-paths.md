@@ -82,6 +82,12 @@ and adoption. A small pilot can show what happened on those tasks.
 Broader claims require a representative sample and enough tasks to detect the change you care about.
 
 Review the run setup and lock the test plan. A comparison also needs an actual candidate configuration.
+If a tool is already published, adding it again gives both setups the same tool. In manual setup, choose
+**Exclude published skills and MCP servers for this study** to start both setups without those components.
+Add the tool to the candidate and keep the model, tasks, attempts and policy tier fixed. This choice also
+applies to calibration. The run uses a separate variant so it cannot stand in for the published setup.
+Check the run evidence for tool use before attributing a result to the tool.
+
 Confirm calibration and measurement separately. Keep Studio open for automatic checks of calibration
 receipts and results. If a read fails, use Refresh to check again. You can switch to **Manual setup** for individual fields.
 

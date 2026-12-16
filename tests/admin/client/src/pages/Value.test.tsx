@@ -581,12 +581,14 @@ describe('ValuePage', () => {
     expect(html).not.toContain('Explore in Genie');
     expect(html).not.toContain('/genie');
     expect(html).toContain('No measured engineering outcome yet.');
-    expect(html).toContain('0 of 3 steps done');
+    expect(html).toContain('Setup progress unavailable');
+    expect(html).not.toContain('0 of 3 steps done');
     expect(html).toContain('Build a value suite');
     expect(html).toContain('data-testid="value-empty-adoption"');
-    expect(html).toContain('No developer activity yet.');
+    expect(html).toContain('No developer activity in gateway usage yet.');
+    expect(html).toContain('Session trace data unavailable');
     expect(html).toContain('data-testid="home-spend-empty"');
-    expect(html).toContain('Nothing needs you right now.');
+    expect(html).not.toContain('Nothing needs you right now.');
     // Empty Home hides Your metrics (no empty-table clutter)
     expect(html).not.toContain('data-testid="home-your-metrics"');
     expect(html).not.toContain('Query execution failed');
@@ -2500,6 +2502,69 @@ describe('ValuePage', () => {
     expect(html).toContain('Agents touched credentials in 2 sessions');
   });
 
+  it('keeps gateway usage and spend when session evidence is missing', () => {
+    queryState.set(
+      'value_adoption_7d',
+      ok([
+        { kind: 'summary', active_devs_7d: '4', requests_7d: '250', cost_per_active_dev_day: '18.50' },
+        { kind: 'total_30d', sessions_30d: '0' },
+        { kind: 'component', component: 'MCP (any server)', sessions_30d: '0' },
+      ])
+    );
+    queryState.set('gateway_24h', ok([{ requests: '250', succeeded: '245' }]));
+    queryState.set('sessions_7d', ok([]));
+
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    const stat = html.slice(html.indexOf('home-stat-sessions'), html.indexOf('home-stat-spend-per-dev-day'));
+    expect(stat).toContain('>Unknown<');
+    expect(stat).toContain('Session trace data unavailable');
+    expect(stat).not.toContain('>0<');
+    expect(html).toContain('Sessions unavailable');
+    expect(html).not.toContain('No sessions recorded yet');
+    expect(html).not.toContain('0 of 3 steps done');
+    expect(html).not.toContain('Nothing needs you right now.');
+    expect(html).toContain('sessions (trace data unavailable)');
+    expect(html.slice(html.indexOf('attention-unchecked'))).not.toContain('Retry');
+    expect(html).not.toContain('as of 5m ago');
+    expect(html).not.toContain('Agents looped');
+    expect(html).not.toContain('sessions flagged in review');
+    expect(html).toContain('>4<');
+    expect(html).toContain('$18.50');
+    expect(html).toContain('250 requests');
+    expect(html).not.toContain('home-error-banner');
+  });
+
+  it('shows gateway activity before any completed developer-days or session traces are available', () => {
+    queryState.set('gateway_24h', ok([{ requests: '17', succeeded: '16' }]));
+    queryState.set('value_adoption_7d', ok([{ kind: 'summary', active_devs_7d: '0', requests_7d: '0' }]));
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    expect(html).toContain('17 requests');
+    expect(html).toContain('Session trace data unavailable');
+    expect(html).not.toContain('value-empty-adoption');
+  });
+
+  it('keeps a measured zero for human sessions when traces cover only service principals', () => {
+    queryState.set('sessions_7d', ok([{ requester_type: 'SERVICE_PRINCIPAL', sessions: '3' }]));
+    queryState.set('value_adoption_7d', ok([{ kind: 'summary', active_devs_7d: '1', requests_7d: '10' }]));
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    const stat = html.slice(html.indexOf('home-stat-sessions'), html.indexOf('home-stat-spend-per-dev-day'));
+    expect(stat).toContain('>0<');
+    expect(html).toContain('0 of 3 steps done');
+    expect(html).toContain('Nothing needs you right now.');
+  });
+
   it('sessions_7d loading race: shows loading state (never 0) in Sessions stat and setup progress while sessions_7d is in flight', () => {
     queryState.set(
       'value_adoption_7d',
@@ -2710,6 +2775,10 @@ describe('ValuePage', () => {
   });
 
   it('R1: Needs attention never prints a false all-clear when any check is loading, failed, or not permitted', () => {
+    queryState.set(
+      'sessions_7d',
+      ok([{ requester_type: 'USER', sessions: '2', looped: '0', touched_credentials: '0' }])
+    );
     // 1. All checks ok & empty -> says "Nothing needs you right now."
     const allOkHtml = renderToStaticMarkup(
       <MemoryRouter>
