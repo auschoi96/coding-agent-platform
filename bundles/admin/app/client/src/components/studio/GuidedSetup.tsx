@@ -1,9 +1,12 @@
-import { useContext, useState } from 'react';
+import { useContext, useState, useEffect, useRef } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { KitContext, useJson } from '@/lib/kit';
 import { validateStep7ArmsPlanClient } from '@/lib/studies';
 import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
-import { studyTaskDraftMetrics, type StudySpecRevision } from '../../../../shared/study-types';
+import { studyTaskDraftMetrics, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
+import type { DraftStages } from '../BenchmarkTaskUploadPanel';
+import { PrepareTaskSuite } from './PrepareTaskSuite';
+import { useGuidedPlan } from './useGuidedPlan';
 import { BenchmarksPage } from '@/pages/Benchmarks';
 import { StudioTasks } from './StudioBenchmarks';
 import { Step7ComponentsReview } from './Step7ComponentsReview';
@@ -37,22 +40,29 @@ interface Props {
   busy: boolean;
   hasEdits: boolean;
   onEdit: (step: number) => void;
-  onSeal: () => void;
+  onSeal: (plan: StudyArmsPlan) => void;
+  prepare?: boolean;
+  onPrepared?: () => void;
   onAttach: (ids: string[]) => void;
 }
 
-export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach }: Props) {
+export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach, prepare, onPrepared }: Props) {
   const kit = useContext(KitContext);
   const suites = useJson<BenchmarkSuitesResponse>('/api/cc/benchmarks/suites');
   const matrix = study.claims_matrix!;
-  const plan = study.arms_plan;
+  const setup = useGuidedPlan(study, kit?.catalog);
+  const [answer, setAnswer] = useState('');
+  const [preparingSuite, setPreparingSuite] = useState(false);
+  const [stages, setStages] = useState<DraftStages>(new Map());
+  const [batch, setBatch] = useState(false);
+  const plan = setup.proposal ?? study.arms_plan;
   const readiness = taskReadiness(study, suites.data);
   const checking = suites.loading;
   const valid = validateStep7ArmsPlanClient(study, plan, study.metrics, matrix, study.environment, kit?.catalog);
   const missingSetup = !study.environment || !plan || !valid.ok;
   const canSeal = !hasEdits && !missingSetup && readiness === 'ready' && !checking && !suites.error;
   const taskDraft = useTaskDraft(study.study_id, study.revision_num);
-  const disabled = busy || checking || taskDraft.working;
+  const disabled = busy || checking || taskDraft.working || setup.working || preparingSuite;
   const build = !hasEdits && !suites.error && ['missing', 'partial', 'unproven'].includes(readiness);
   const [source, setSource] = useState<'session' | 'files' | 'plan' | null>(null);
   const [selected, setSelected] = useState('');
@@ -75,6 +85,8 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach }:
       })
     : [];
   const candidate = remaining.find(({ row }) => row.task_slug === selected) ?? remaining[0];
+  const pending = remaining.map(({ row }) => row.task_slug).filter((slug) => !taskDraft.drafts.has(slug));
+  const readyCount = remaining.length - pending.length;
   const task = candidate?.row;
   const lastDraft = task && taskDraft.drafts.get(task.task_slug);
   const draft = source === 'plan' ? lastDraft : undefined;
@@ -86,7 +98,44 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach }:
     matrix.rows.every((r) => r.origin === 'uploaded' && !r.proof_status) &&
     study.metrics?.every((m) => m.source === 'tests');
   // A read-only recheck must not discard generation progress or unsaved task files.
-  const showBuilder = build && (!canBuildFromExample || source === 'files' || !!draft);
+  const proposals = remaining.flatMap(({ row }) => {
+    const p = taskDraft.drafts.get(row.task_slug)?.proposal;
+    return p ? [p] : [];
+  });
+  const reviewTogether = batch && proposals.length > 0 && !pending.length && !stages.size && source === 'plan';
+  const showBuilder = build && !reviewTogether && (!canBuildFromExample || source === 'files' || !!draft);
+  const eligibleSetup = !!study.environment && !study.subject.byo_runtime && missingSetup && !hasEdits;
+  const beginPreparation = async () => {
+    if (disabled || hasEdits) return;
+    if (pending.length) {
+      setBatch(!stages.size);
+      setSource('plan');
+      setSelected(pending[0]);
+      // The assistant permits one active request per user, including setup turns.
+      if (!(await taskDraft.draft(pending))) return;
+    }
+    if (eligibleSetup && !setup.question) void setup.propose();
+  };
+  const consumed = useRef(false);
+  useEffect(() => {
+    if (!prepare) {
+      consumed.current = false;
+      return;
+    }
+    if (consumed.current || disabled || suites.error || readiness === 'unavailable' || hasEdits) return;
+    // Queue the continuation only for the explicit lock-and-prepare action.
+    // Cancel a discarded render before the first request (including StrictMode).
+    let live = true;
+    queueMicrotask(() => {
+      if (!live || consumed.current) return;
+      consumed.current = true;
+      onPrepared?.();
+      void beginPreparation();
+    });
+    return () => {
+      live = false;
+    };
+  });
   const [builderMounted, setBuilderMounted] = useState(false);
   if (showBuilder && !builderMounted) setBuilderMounted(true);
   const count = matrix.rows.length;
@@ -127,6 +176,59 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach }:
           </p>
         )}
       </div>
+      {eligibleSetup && (
+        <div className="space-y-2 text-sm" data-testid="agent-run-setup">
+          {setup.working ? (
+            <p role="status">Preparing the comparison from your goal and available tools…</p>
+          ) : setup.question ? (
+            <div className="space-y-2">
+              <p className="whitespace-pre-wrap">{setup.question}</p>
+              <div className="flex flex-wrap gap-2">
+                {['Same agent with and without a tool', 'Same tasks with a different model'].map((choice) => (
+                  <Button
+                    key={choice}
+                    variant="outline"
+                    size="sm"
+                    disabled={disabled}
+                    onClick={() => setAnswer(choice + ': ')}
+                  >
+                    {choice}
+                  </Button>
+                ))}
+              </div>
+              <input
+                className="w-full rounded border p-2"
+                aria-label="Clarify the comparison"
+                placeholder="Describe what should change"
+                value={answer}
+                onChange={(e) => setAnswer(e.target.value)}
+              />
+              <Button disabled={disabled || !answer.trim()} onClick={() => void setup.propose(answer.trim())}>
+                Continue with the agent
+              </Button>
+            </div>
+          ) : (
+            (!pending.length || remaining.length === 1) && (
+              <Button disabled={disabled} onClick={() => void setup.propose()}>
+                Prepare my run setup
+              </Button>
+            )
+          )}
+        </div>
+      )}
+      {setup.proposal && (
+        <div className="space-y-2 text-sm" data-testid="proposed-setup">
+          <p className="font-medium">
+            Proposed setup · {setup.proposal.job_key === 'cap_harbor_codex' ? 'Codex' : 'Claude Code'} ·{' '}
+            {setup.proposal.attempts} attempts per task
+          </p>
+          <Step7ComponentsReview plan={setup.proposal} />
+          <details>
+            <summary className="cursor-pointer">Full run settings</summary>
+            <pre className="overflow-auto text-xs">{JSON.stringify(setup.proposal, null, 2)}</pre>
+          </details>
+        </div>
+      )}
       <details className="text-sm">
         <summary className="cursor-pointer text-link">Tasks and setup</summary>
         <p className="break-all py-2">{matrix.suite_name || 'No target suite chosen'}</p>
@@ -143,77 +245,157 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach }:
         </p>
       </details>
       {task && (
-        <div className="space-y-2 text-sm">
-          <label className="block font-medium">
-            Planned task
-            <select
-              data-testid="guided-plan-task"
-              className="mt-1 block w-full rounded-md border border-border bg-background p-2"
-              value={task.task_slug}
-              disabled={disabled}
-              onChange={(e) => {
-                setSelected(e.target.value);
-                setSource('plan');
-                taskDraft.clearError();
-              }}
-            >
-              {remaining.map(({ row }) => (
-                <option key={row.task_slug} value={row.task_slug}>
-                  {row.task_slug}
-                </option>
-              ))}
-            </select>
-          </label>
-          <p className="break-words">{task.prompt_goal}</p>
-          <p className="break-words">Required result · {task.gating_reward_rule}</p>
-          <p className="break-words">
-            Required checks ·{' '}
-            {candidate.metrics
-              .filter((m) => m.kind === 'gating')
-              .map((m) => m.name)
-              .join(', ')}
-          </p>
-          {task.report_only_metrics.length > 0 && (
-            <p className="break-words">Report-only checks · {task.report_only_metrics.join(', ')}</p>
-          )}
-          <p className="text-muted-foreground">
-            The assistant model uses your locked criteria to draft one synthetic task without a session example. Model
-            usage may cost money. No evaluation runs. Review the files before staging.
-          </p>
-          {taskDraft.working ? (
+        <div className="space-y-3 text-sm">
+          <div className="space-y-1">
+            <p className="font-medium">Build tests for this suite</p>
+            <p className="text-muted-foreground">
+              The evaluation covers the whole suite. Choose one scenario below to preview or draft it separately.
+              Drafting uses the model and may cost money. It doesn’t start an evaluation.
+            </p>
+            {remaining.length + installed.size < count && (
+              <p>
+                Only {remaining.length} of {count} planned tasks can be drafted here. Check the other tasks under Tasks
+                and setup.
+              </p>
+            )}
+          </div>
+          {taskDraft.progress ? (
             <div className="flex items-center gap-3">
-              <span role="status">Drafting tests…</span>
+              <span role="status">
+                Drafting {taskDraft.progress.index} of {taskDraft.progress.total} · {taskDraft.progress.slug}
+              </span>
               <Button type="button" variant="outline" data-testid="guided-stop-draft" onClick={taskDraft.stop}>
                 Stop
               </Button>
             </div>
-          ) : (
+          ) : remaining.length > 1 && pending.length > 0 ? (
             <Button
               type="button"
               disabled={disabled}
-              data-testid="guided-draft-task"
-              onClick={() => {
-                setSource('plan');
-                void taskDraft.draft(task.task_slug);
-              }}
+              data-testid="guided-draft-all"
+              onClick={() => void beginPreparation()}
             >
-              Draft tests from plan
+              {readyCount ? 'Draft all remaining tasks' : 'Draft all eligible tasks'} ({pending.length})
             </Button>
+          ) : null}
+          {source === 'plan' && (readyCount > 0 || taskDraft.errors.size > 0 || taskDraft.working) && (
+            <div className="space-y-2 rounded-lg border p-3" data-testid="guided-draft-summary">
+              <p role="status">
+                {readyCount} of {remaining.length} drafts ready for review. Stage files before reloading.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {remaining.map(({ row }) => {
+                  const slug = row.task_slug;
+                  const proposal = taskDraft.drafts.get(slug)?.proposal;
+                  const stage = proposal && stages.get(proposal);
+                  const status =
+                    stage === 'proven'
+                      ? 'Proven'
+                      : stage === 'staged'
+                        ? 'Staged'
+                        : slug === taskDraft.progress?.slug
+                          ? 'Drafting'
+                          : taskDraft.errors.has(slug)
+                            ? 'Needs attention'
+                            : taskDraft.drafts.has(slug)
+                              ? 'Ready'
+                              : 'Pending';
+                  return (
+                    <Button
+                      key={slug}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      aria-pressed={task.task_slug === slug}
+                      disabled={disabled}
+                      onClick={() => setSelected(slug)}
+                    >
+                      {slug} · {status}
+                    </Button>
+                  );
+                })}
+              </div>
+              {[...taskDraft.errors].map(([slug, message]) => (
+                <p key={slug} role="alert" className="text-destructive">
+                  {slug} · {message}
+                </p>
+              ))}
+            </div>
           )}
-          {lastDraft && !draft && (
-            <Button type="button" variant="outline" disabled={disabled} onClick={() => setSource('plan')}>
-              Review last draft
-            </Button>
-          )}
-          {source === 'plan' && taskDraft.error && (
-            <p role="alert" className="text-destructive">
-              {taskDraft.error}
+          <details open={reviewTogether ? false : true}>
+            <summary className="cursor-pointer font-medium">Individual task options</summary>
+            <label className="block font-medium">
+              Preview a scenario
+              <select
+                data-testid="guided-plan-task"
+                className="mt-1 block w-full rounded-md border border-border bg-background p-2"
+                value={task.task_slug}
+                disabled={disabled}
+                onChange={(e) => {
+                  setSelected(e.target.value);
+                  setSource('plan');
+                }}
+              >
+                {remaining.map(({ row }) => (
+                  <option key={row.task_slug} value={row.task_slug}>
+                    {row.task_slug}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <p className="break-words">{task.prompt_goal}</p>
+            <p className="break-words">
+              Required checks ·{' '}
+              {candidate.metrics
+                .filter((m) => m.kind === 'gating')
+                .map((m) => m.name)
+                .join(', ')}
             </p>
-          )}
-          {draft && <p role="status">Last completed draft · {draft.cost} · Unstaged files are lost on reload.</p>}
+            {task.report_only_metrics.length > 0 && (
+              <p className="break-words">Report-only checks · {task.report_only_metrics.join(', ')}</p>
+            )}
+            {!taskDraft.working && (
+              <Button
+                type="button"
+                variant={remaining.length > 1 ? 'outline' : 'default'}
+                disabled={disabled}
+                data-testid="guided-draft-task"
+                onClick={() => {
+                  setSource('plan');
+                  setBatch(false);
+                  void taskDraft.draft([task.task_slug]);
+                }}
+              >
+                {taskDraft.errors.has(task.task_slug)
+                  ? 'Retry this task'
+                  : lastDraft
+                    ? 'Redraft this task'
+                    : 'Draft this task'}
+              </Button>
+            )}
+            {lastDraft && !draft && (
+              <Button type="button" variant="outline" disabled={disabled} onClick={() => setSource('plan')}>
+                Review last draft
+              </Button>
+            )}
+            {draft && (
+              <p className="text-muted-foreground">
+                Draft for {task.task_slug} · {draft.cost}
+              </p>
+            )}
+          </details>
         </div>
       )}
-      {canBuildFromExample && (
+      {reviewTogether && (
+        <PrepareTaskSuite
+          study={study}
+          drafts={proposals}
+          disabled={busy || checking || hasEdits || taskDraft.working || setup.working}
+          onWorkingChange={setPreparingSuite}
+          onApplied={suites.reload}
+        />
+      )}
+      {canBuildFromExample && !reviewTogether && (
         <>
           <div className="flex flex-wrap gap-2">
             <Button
@@ -271,8 +453,10 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach }:
             study={study}
             onSelectStep={onEdit}
             guided
-            draftTask={draft?.proposal}
+            draftTask={reviewTogether ? undefined : draft?.proposal}
             draftDisabled={disabled || !showBuilder}
+            onDraftStagesChange={setStages}
+            onSuiteApplied={suites.reload}
           />
         </div>
       )}
@@ -288,7 +472,7 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach }:
       )}
       <div className="flex flex-wrap gap-2">
         {canSeal && (
-          <Button data-testid="guided-seal" disabled={disabled} onClick={onSeal}>
+          <Button data-testid="guided-seal" disabled={disabled || !plan} onClick={() => plan && onSeal(plan)}>
             Lock test plan
           </Button>
         )}
@@ -297,7 +481,7 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach }:
             Check again
           </Button>
         )}
-        {readiness === 'ready' && missingSetup && (
+        {readiness === 'ready' && missingSetup && !eligibleSetup && (
           <Button disabled={disabled} onClick={() => onEdit(!study.environment ? 6 : 7)}>
             {!study.environment ? 'Choose runtime' : plan ? 'Finish setup' : 'Set up comparison'}
           </Button>

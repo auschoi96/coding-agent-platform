@@ -55,6 +55,7 @@ import {
 import { errorMessage, type KitEnv } from './kit';
 import { previewCost, type HistoryRow, type PriceEntry } from '../shared/cost-preview';
 import type { RecordView } from '../shared/change-types';
+import { BENCHMARK_SAFE_ID_RE } from '../shared/benchmark-types';
 import type {
   BenchmarkExample,
   BenchmarkExamplesResponse,
@@ -63,6 +64,8 @@ import type {
   CostPreviewResponse,
   GeneratedTaskPreviewFile,
   GeneratedTaskPreviewResponse,
+  ParsedGenerateSummary,
+  ProofRunIssue,
   UploadedProofRunSummary,
   UploadedProofRunsResponse,
   WorkspaceSessionOption,
@@ -859,6 +862,68 @@ function outputTaskRunId(run: Json, state: string, result: string | null): numbe
   return task.run_id;
 }
 
+// benchmark_gen prints this line after writing the uploaded report. Only a single
+// complete stdout marker matching the Job parameters can describe this proof.
+function uploadedProofOutput(
+  output: Json,
+  proofId: string,
+  taskSlug: string,
+  state: string,
+  result: string | null
+): { summary: ParsedGenerateSummary | null; proofIssue?: ProofRunIssue } {
+  const logs = typeof output.logs === 'string' ? output.logs : '';
+  if (output.logs_truncated || !logs) return { summary: null };
+  const markers = logs.split(/\r?\n/).filter((line) => /^(proof_id|gen_id)=/.test(line));
+  const mismatch = { summary: null, proofIssue: 'summary_mismatch' } as const;
+  if (!markers.length) return { summary: null };
+  if (!BENCHMARK_SAFE_ID_RE.test(proofId) || !BENCHMARK_SAFE_ID_RE.test(taskSlug)) return mismatch;
+  const marker = /^proof_id=(\S+) task_slug=(\S+) status=(\S+) proof_passed=(True|False) advisories=(\d+)$/.exec(
+    markers[0]
+  );
+  if (!marker || markers.length !== 1 || marker[1] !== proofId || marker[2] !== taskSlug) return mismatch;
+  const summary = parseGenerateLogs(logs);
+  if (
+    !summary ||
+    summary.genId !== proofId ||
+    summary.taskSlug !== taskSlug ||
+    summary.status !== marker[3] ||
+    summary.proofPassed !== (marker[4] === 'True') ||
+    summary.proofPassed !== (summary.status === 'passed')
+  )
+    return mismatch;
+  if (!summary.proofPassed) {
+    // Keep per-point failure details from stderr, but never use it to supply a passing marker.
+    const details = typeof output.error === 'string' ? parseGenerateLogs(`${output.error}\n${logs}`) : null;
+    return { summary: details ?? summary };
+  }
+  const points = summary.proofPoints;
+  if (
+    summary.proofErrors?.length ||
+    (typeof output.error === 'string' && /proof failed for |proof_passed=False/.test(output.error)) ||
+    points?.integrity === 'fail' ||
+    (points && [points.good, points.weak, points.nop].some((point) => point.status === 'fail'))
+  )
+    return mismatch;
+  if (state !== 'TERMINATED' || result !== 'SUCCESS' || output.error) {
+    return { summary: null, proofIssue: 'passed_summary_only' };
+  }
+  // Older stdout has no per-point data. A passing proof requires good and nop,
+  // but weak is optional. Its absence from the summary says nothing about execution.
+  if (!points) {
+    summary.proofPoints = {
+      good: { status: 'pass', reward: null, integrity: null },
+      nop: { status: 'pass', reward: null, integrity: null },
+      weak: {
+        status: summary.metrics?.some((m) => m.weak !== null) ? 'pass' : 'unknown',
+        reward: null,
+        integrity: null,
+      },
+      integrity: 'unknown',
+    };
+  }
+  return { summary };
+}
+
 export function registerBenchmarks(
   app: Application,
   asUser: AsUser,
@@ -1447,13 +1512,31 @@ export function registerBenchmarks(
 
       let intakeSummary = null;
       let generateSummary = null;
+      let proofIssue: ProofRunIssue | undefined;
       let error: string | null = null;
       if (taskRun !== null) {
-        const output = (await call('GET', '/api/2.2/jobs/runs/get-output', { run_id: String(taskRun) })) as Json;
+        const params = runParams(run);
+        const uploaded = job === 'generate' && params.mode === 'prove_uploaded';
+        let output: Json;
+        try {
+          output = (await call('GET', '/api/2.2/jobs/runs/get-output', { run_id: String(taskRun) })) as Json;
+        } catch (e) {
+          // A historical Job can outlive its output. Keep its actual status and no proof verdict.
+          if (!uploaded || classifyDatabricksError(e) !== 'not_found') throw e;
+          output = {};
+        }
         const logs = typeof output.logs === 'string' ? output.logs : '';
         const rawErr = typeof output.error === 'string' ? output.error : '';
         if (job === 'intake') intakeSummary = parseIntakeLogs(logs);
-        else generateSummary = parseGenerateLogs(rawErr ? `${logs}\n${rawErr}` : logs);
+        else if (uploaded) {
+          const proof = uploadedProofOutput(output, params.proof_id ?? '', params.task_slug ?? '', state, result);
+          generateSummary = proof.summary;
+          proofIssue = proof.proofIssue;
+        } else if (/proof_id=\S+\s+task_slug=/.test(logs) || /proof_id=\S+\s+task_slug=/.test(rawErr)) {
+          proofIssue = 'summary_mismatch';
+        } else {
+          generateSummary = parseGenerateLogs(rawErr ? `${logs}\n${rawErr}` : logs);
+        }
         if (result !== 'SUCCESS') {
           const outErr = rawErr ? rawErr.split('\n')[0].slice(0, 260) : null;
           error = outErr || `run ended with ${result ?? state}`;
@@ -1467,6 +1550,7 @@ export function registerBenchmarks(
         url,
         intakeSummary,
         generateSummary,
+        ...(proofIssue ? { proofIssue } : {}),
         error,
       };
     })
@@ -1541,7 +1625,7 @@ export function registerBenchmarks(
           matched.push({
             run: Number(r.run_id),
             proofId,
-            taskSlug: (params.task_slug ?? '').trim() || 'task',
+            taskSlug: (params.task_slug ?? '').trim(),
             stagingId,
             state,
             result,
@@ -1562,35 +1646,29 @@ export function registerBenchmarks(
         const chunk = matched.slice(offset, offset + PROOF_RUNS_OUTPUT_CONCURRENCY);
         const resolvedChunk = await Promise.all(
           chunk.map(async (item): Promise<UploadedProofRunSummary> => {
-            const done = !ACTIVE_STATES.includes(item.state);
             let proofPassed: boolean | null = null;
-            if (done) {
-              if (item.result !== 'SUCCESS') {
-                proofPassed = false;
-              } else if (item.taskRunId !== null) {
-                try {
-                  const output = (await call('GET', '/api/2.2/jobs/runs/get-output', {
-                    run_id: String(item.taskRunId),
-                  })) as Json;
-                  const logs = typeof output.logs === 'string' ? output.logs : '';
-                  const parsed = parseGenerateLogs(logs);
-                  // Fail-closed: only mark passed when stdout explicitly reports proof_passed=True
-                  // (rejected_integrity / failed_lint exit 0 with proof_passed=False).
-                  proofPassed = parsed ? parsed.proofPassed : null;
-                } catch {
-                  // Fail-closed: if output could not be inspected, do not mark passed.
-                  proofPassed = null;
-                }
+            let proofIssue: ProofRunIssue | undefined;
+            if (item.taskRunId !== null) {
+              try {
+                const output = (await call('GET', '/api/2.2/jobs/runs/get-output', {
+                  run_id: String(item.taskRunId),
+                })) as Json;
+                const proof = uploadedProofOutput(output, item.proofId, item.taskSlug, item.state, item.result);
+                proofPassed = proof.summary?.proofPassed ?? null;
+                proofIssue = proof.proofIssue;
+              } catch {
+                // Unavailable output leaves the proof unknown, independent of the Job result.
               }
             }
             return {
               run: item.run,
               proofId: item.proofId,
-              taskSlug: item.taskSlug,
+              taskSlug: item.taskSlug || 'task',
               stagingId: item.stagingId,
               state: item.state,
               result: item.result,
               proofPassed,
+              ...(proofIssue ? { proofIssue } : {}),
               url: item.url,
               startedAt: item.startedAt,
             };

@@ -107,7 +107,15 @@ type LinkedVerdict = {
   card_review_provenance?: string | null;
   measurementGroup?: MeasurementGroupSummary | null;
 };
-type ActionOut = { run?: number; verdict?: LinkedVerdict | null };
+type ActionOut = {
+  run?: number;
+  verdict?: LinkedVerdict | null;
+  approved?: string;
+  plan_run?: number;
+  sha256?: string;
+};
+
+export { ActionError, post as postChangeAction, RunWatch };
 
 // A POST to one of the change set's actions: its action in a header, so a cross-site form can't send it.
 async function post(id: string, action: 'plan' | 'approve' | 'apply', body: object): Promise<ActionOut> {

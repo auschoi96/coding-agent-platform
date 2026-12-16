@@ -238,6 +238,8 @@ export interface SignActionConfirmInput {
   child_metadata?: SignedChildProfileMeta[];
   /** Verified locked study provenance snapshot re-checked at confirm for TOCTOU drift. */
   study_binding?: StudyLaunchBinding;
+  /** Installed tree at review time, independent of the chosen historical config. */
+  gateway_binding?: { installed_inputs_digest: string; installed_release: string };
   validated_params?: LaunchEvalRunInput;
   validated_known_answer_params?: LaunchKnownAnswerInput;
 }
@@ -288,6 +290,7 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
   }
 
   if (raw.action_name === 'launch_known_answer') {
+    if (raw.gateway_binding !== undefined) return null;
     if (raw.estimated_cost_usd !== 0 || raw.validated_params !== undefined) return null;
     if (typeof raw.job_key !== 'string' || !VALID_KNOWN_ANSWER_JOB_KEYS.has(raw.job_key)) return null;
     if (!isPlainObject(raw.validated_known_answer_params)) return null;
@@ -341,6 +344,29 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
   if (!isPlainObject(raw.validated_params)) return null;
 
   const vp = raw.validated_params;
+  let gatewayBinding: SignActionConfirmInput['gateway_binding'];
+  if (vp.gateway_config_inputs !== undefined || raw.gateway_binding !== undefined) {
+    const binding = raw.gateway_binding;
+    if (
+      typeof vp.gateway_config_inputs !== 'string' ||
+      !SHA256_HEX_RE.test(vp.gateway_config_inputs) ||
+      !isPlainObject(binding) ||
+      typeof binding.installed_inputs_digest !== 'string' ||
+      !SHA256_HEX_RE.test(binding.installed_inputs_digest) ||
+      typeof binding.installed_release !== 'string' ||
+      !SHA256_HEX_RE.test(binding.installed_release) ||
+      raw.job_key !== vp.job_key ||
+      raw.study_binding !== undefined ||
+      raw.child_metadata !== undefined ||
+      raw.effective_cap_cost_usd !== undefined
+    ) {
+      return null;
+    }
+    gatewayBinding = {
+      installed_inputs_digest: binding.installed_inputs_digest,
+      installed_release: binding.installed_release,
+    };
+  }
   if (vp.shipped_components !== undefined && vp.shipped_components !== 'none') return null;
   const parsedArms = parseArmSpecs(vp.arms);
   if (
@@ -431,10 +457,12 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     estimated_cost_usd: raw.estimated_cost_usd,
     ...(typeof raw.effective_cap_cost_usd === 'number' ? { effective_cap_cost_usd: raw.effective_cap_cost_usd } : {}),
     ...(parsedChildMeta ? { child_metadata: parsedChildMeta } : {}),
+    ...(gatewayBinding ? { gateway_binding: gatewayBinding } : {}),
     ...(parsedStudyBinding ? { study_binding: parsedStudyBinding } : {}),
     validated_params: {
       job_key: vp.job_key as EvalJobKey,
       suite: vp.suite,
+      ...(typeof vp.gateway_config_inputs === 'string' ? { gateway_config_inputs: vp.gateway_config_inputs } : {}),
       ...(parsedSuites ? { suites: parsedSuites } : {}),
       ...(typeof vp.pre_registered_claim === 'string'
         ? { pre_registered_claim: vp.pre_registered_claim as EvalPreRegisteredClaim }
@@ -500,6 +528,7 @@ export class ActionConfirmStore {
       ...(input.effective_cap_cost_usd !== undefined ? { effective_cap_cost_usd: input.effective_cap_cost_usd } : {}),
       ...(input.child_metadata !== undefined ? { child_metadata: input.child_metadata } : {}),
       ...(input.study_binding !== undefined ? { study_binding: input.study_binding } : {}),
+      ...(input.gateway_binding !== undefined ? { gateway_binding: input.gateway_binding } : {}),
       ...(input.validated_params !== undefined ? { validated_params: input.validated_params } : {}),
       ...(input.validated_known_answer_params !== undefined
         ? { validated_known_answer_params: input.validated_known_answer_params }

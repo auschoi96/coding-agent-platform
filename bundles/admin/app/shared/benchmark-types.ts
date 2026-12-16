@@ -197,6 +197,9 @@ export interface ParsedIntakeSummary {
   trajectorySha256: string | null;
 }
 
+// Diagnostic only. Neither a conflicting log nor a passing summary from an unsuccessful Job authorizes reuse.
+export type ProofRunIssue = 'summary_mismatch' | 'passed_summary_only';
+
 export interface BenchmarkRunStatusResponse {
   run: number;
   job: 'intake' | 'generate';
@@ -205,6 +208,7 @@ export interface BenchmarkRunStatusResponse {
   url: string | null;
   intakeSummary: ParsedIntakeSummary | null;
   generateSummary: ParsedGenerateSummary | null;
+  proofIssue?: ProofRunIssue;
   error: string | null;
 }
 
@@ -216,6 +220,7 @@ export interface UploadedProofRunSummary {
   state: string;
   result: string | null;
   proofPassed: boolean | null;
+  proofIssue?: ProofRunIssue;
   url: string | null;
   startedAt: number | null;
 }

@@ -1,5 +1,7 @@
 import type { jobs } from '@databricks/sdk-experimental';
 import type { Tone } from '@/lib/format';
+import { ACTIVE_PROOF_STATES, describeProofRunStatus, type ProofRunStatusView } from '@/lib/staged-tasks';
+import type { ProofRunIssue } from '../../../shared/benchmark-types';
 
 type TerminationCodeCode = jobs.TerminationCodeCode;
 
@@ -56,6 +58,7 @@ const NON_TERMINAL_LABELS: Readonly<Record<string, string>> = {
 // Python databricks-sdk 0.168 failure code not yet in @databricks/sdk-experimental 0.17.0 TerminationCodeCode.
 const EXTRA_TERMINATION_CODE_DISPLAY: Readonly<Record<string, RunStatusDisplay>> = {
   BREAKING_CHANGE: FAILED,
+  FAILED,
 };
 
 /**
@@ -89,4 +92,32 @@ export function formatRunEndedMessage(jobName: string, state: string, result: st
   const { label } = formatRunStatus(state, result);
   const raw = result || state;
   return `${jobName} ended: ${label} (${raw})`;
+}
+
+export function describeUploadedProof(
+  run: Parameters<typeof describeProofRunStatus>[0] & { proofIssue?: ProofRunIssue }
+): ProofRunStatusView {
+  if (ACTIVE_PROOF_STATES.has(run.state)) return describeProofRunStatus(run);
+  const job = formatRunStatus(run.state, run.result);
+  const jobLabel = `Job ${job.label.toLowerCase()}`;
+  if (run.proofIssue === 'summary_mismatch') {
+    return { label: `${jobLabel} · Proof summary mismatch`, tone: 'bad', busy: false, detail: null };
+  }
+  if (run.proofIssue === 'passed_summary_only') {
+    return {
+      label: job.label === 'Failed' ? 'Job failed after a passing proof summary' : `${jobLabel} · Passing summary only`,
+      tone: 'bad',
+      busy: false,
+      detail: 'This run cannot be used as a passing proof.',
+    };
+  }
+  const proof = describeProofRunStatus(run);
+  if (run.summary?.proofPassed === false) return { ...proof, label: `${proof.label} · ${jobLabel}` };
+  if (run.summary?.proofPassed && run.result === 'SUCCESS' && !run.error) return proof;
+  return {
+    label: `${jobLabel} · Proof unverified`,
+    tone: job.tone === 'bad' ? 'bad' : 'neutral',
+    busy: false,
+    detail: null,
+  };
 }

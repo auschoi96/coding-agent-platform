@@ -38,6 +38,7 @@ import {
   toRunView,
 } from '@app/server/benchmarks';
 import { StagedTaskStore } from '@app/server/tasks-staging';
+import type { BenchmarkRunStatusResponse, UploadedProofRunSummary } from '@app/shared/benchmark-types';
 import { previewCost } from '@app/shared/cost-preview';
 
 const { getExecutionContextMock, getCallerContextMock } = vi.hoisted(() => ({
@@ -2385,6 +2386,90 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(lastRunNowParams?.task_slug).toBe('bob-task');
   });
 
+  it('keeps Job status, matching stdout and proof reuse consistent between active and recent runs', async () => {
+    const pass = 'proof_id=proof-1 task_slug=sample status=passed proof_passed=True advisories=0';
+    const fail = pass.replace('status=passed proof_passed=True', 'status=failed_proof proof_passed=False');
+    let code: string | null = null;
+    let output: Record<string, unknown> = {};
+    const request = vi.fn(({ path, query }: MockRequestArg) => {
+      if (path === '/api/2.0/sql/statements') return sqlSucceeded([['alice@example.invalid']]);
+      if (path === '/api/2.2/jobs/list') {
+        const name = query?.name;
+        return { jobs: [{ job_id: name === 'cap-benchmark-intake' ? 901 : 902, settings: { name } }] };
+      }
+      const run = {
+        job_id: 902,
+        run_id: 777,
+        status: { state: 'TERMINATED', termination_details: { code } },
+        job_parameters: [
+          { name: 'mode', value: 'prove_uploaded' },
+          { name: 'proof_id', value: 'proof-1' },
+          { name: 'task_slug', value: 'sample' },
+          { name: 'task_dir', value: '@kit/evals/harbor/tasks/custom/sample' },
+        ],
+        tasks: [{ run_id: 778 }],
+      };
+      if (path === '/api/2.2/jobs/runs/get') return run;
+      if (path === '/api/2.2/jobs/runs/list') return { runs: [run] };
+      if (path === '/api/2.2/jobs/runs/get-output' && query?.run_id === '778') {
+        if (output.expired) throw Object.assign(new Error('Output expired'), { statusCode: 404 });
+        return output;
+      }
+      throw new Error(`Unexpected call: ${path}`);
+    });
+    getExecutionContextMock.mockReturnValue({ client: { apiClient: { request } } });
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+    async function check(result: string | null, data: Record<string, unknown>, passed: boolean | null, issue?: string) {
+      code = result;
+      output = data;
+      const active = await invoke('GET', '/api/cc/benchmarks/runs/:run', { params: { run: '777' } });
+      const recent = await invoke('GET', '/api/cc/benchmarks/proof-runs');
+      expect(active.status).toBe(200);
+      expect(recent.status).toBe(200);
+      const row = (recent.json as { runs: UploadedProofRunSummary[] }).runs[0];
+      const detail = active.json as BenchmarkRunStatusResponse;
+      expect(row).toMatchObject({ state: 'TERMINATED', result, proofPassed: passed });
+      expect(detail).toMatchObject({ state: 'TERMINATED', result });
+      expect(detail.generateSummary?.proofPassed ?? null).toBe(passed);
+      expect(row.proofIssue).toBe(issue);
+      expect(detail.proofIssue).toBe(issue);
+      return detail;
+    }
+    const failed = await check(
+      'RUN_EXECUTION_ERROR',
+      { logs: pass, error: 'cleanup failed' },
+      null,
+      'passed_summary_only'
+    );
+    expect(failed.error).toBe('cleanup failed');
+    expect(failed.generateSummary).toBeNull();
+    await check(null, { logs: pass }, null, 'passed_summary_only');
+    await check('RUN_EXECUTION_ERROR', { expired: true }, null);
+    await check('FAILED', { logs: 'no summary', error: pass }, null);
+    await check('FAILED', { logs: pass, error: fail }, null, 'summary_mismatch');
+    await check('FAILED', { logs: fail }, false);
+    await check('SUCCESS', { logs: fail }, false);
+    await check('SUCCESS', { logs: pass, logs_truncated: true }, null);
+    await check('SUCCESS', { logs: 'quoted output: ' + pass }, null);
+    for (const logs of [
+      pass.replace('proof-1', 'proof-2'),
+      pass.replace('sample', 'another'),
+      pass.replace('proof_id=', 'gen_id='),
+      pass.replace('status=passed', 'status=failed_proof'),
+      fail + '\n' + pass,
+      'proof_point=weak status=fail reward=1\n' + pass,
+    ]) {
+      await check('SUCCESS', { logs }, null, 'summary_mismatch');
+    }
+    const legacy = await check('SUCCESS', { logs: pass }, true);
+    expect(legacy.generateSummary?.proofPoints?.weak).toEqual({ status: 'unknown', reward: null, integrity: null });
+    const explicit = await check('SUCCESS', { logs: 'proof_point=weak reward=0.25\n' + pass }, true);
+    expect(explicit.generateSummary?.proofPoints?.weak).toMatchObject({ status: 'pass', reward: 0.25 });
+    const skipped = await check('SUCCESS', { logs: 'proof_point=weak status=skipped\n' + pass }, true);
+    expect(skipped.generateSummary?.proofPoints?.weak).toMatchObject({ status: 'not_run', reward: null });
+  });
+
   it('GET /api/cc/benchmarks/proof-runs enforces OBO access, isolates staged runs by caller hash, and parses proofPassed fail-closed', async () => {
     const { stagingUserHashOf } = await import('@app/server/skills-staging');
     const aliceHash = stagingUserHashOf('alice@example.invalid');
@@ -2505,7 +2590,7 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
                 ],
                 tasks: [{ run_id: 7106 }],
               },
-              // 7) H4: Terminated non-SUCCESS run (result='FAILED') -> MUST force proofPassed: false without calling get-output
+              // 7) A failed Job may have printed a passing proof summary before failing.
               {
                 run_id: 7007,
                 start_time: 1700000250000,
@@ -2623,7 +2708,8 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(body.runs.find((r) => r.proofId === 'proof-alice-job-failed')).toMatchObject({
       stagingId: 'stg-alice-04',
       result: 'FAILED',
-      proofPassed: false,
+      proofPassed: null,
+      proofIssue: 'passed_summary_only',
     });
     expect(body.runs.find((r) => r.proofId === 'proof-alice-pass')).toMatchObject({
       stagingId: 'stg-alice-01',

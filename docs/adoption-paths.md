@@ -71,14 +71,25 @@ propose the goal, criteria, checks, task examples and initial setup together. It
 when an answer changes the design. Pick a suggested reply or write your own.
 
 Check the short summary. Expand **Review criteria, tasks and setup** for the pass rules, failure cases and evidence.
-Ask for changes in the same chat. Choose **Save as editable draft** to keep editing, or **Save study and lock
-criteria** to fix the success criteria. Neither action launches an evaluation.
+Ask for changes in the same chat. Choose **Save as editable draft** to keep editing, or **Lock criteria
+and prepare tests** to fix the success criteria. The agent checks installed tasks and drafts missing
+eligible tests from your plan on Default Ubuntu. It can also propose the comparison settings. Drafting
+can incur model costs. Neither action launches an evaluation.
 
-Studio checks which tasks are installed and have proof. A document describes tasks. To make them runnable,
-use **Draft tests from plan** to draft a synthetic task for locked, test-backed criteria on Default Ubuntu.
-Select a task, review its files, and stage them before proof. No past session is needed for this path.
-You can also use a real session as a starting point or provide task files. The tests still need proof
-and adoption. A small pilot can show what happened on those tasks.
+Review the scenarios together. If drafting stops, resume the remaining tasks without recreating finished drafts.
+You can also use a real session or provide task files. Stage and prove the drafts before closing the page.
+For a complete set, review the combined change and plan in Studio. **Approve and apply** records the approval,
+checks it against the plan and submits that change. Wait for installation before locking the run setup.
+An existing runner is available for each supported agent. No new job is required.
+
+To reuse a benchmark, open **Benchmarks**, select a suite and choose **Test this suite**. The YAML reference
+identifies an approved coding-agent configuration in this workspace. It contains no credentials or service
+routing definitions. Selecting it leaves the workspace unchanged. Review and deploy any required changes
+through the usual approval process. Refresh and verify the deployed configuration before confirming cost.
+The evaluation uses the runner's configured model and the deployed skills and tools. Check actual service
+destinations in the results. This action does not change the default suite or create a new Studio study.
+
+A small pilot can show what happened on those tasks.
 Broader claims require a representative sample and enough tasks to detect the change you care about.
 
 Review the run setup and lock the test plan. A comparison also needs an actual candidate configuration.

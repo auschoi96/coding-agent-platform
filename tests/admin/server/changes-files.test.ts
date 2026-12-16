@@ -119,6 +119,7 @@ interface MockVolumeState {
   user?: string | null;
   changeJson?: Record<string, unknown> | null;
   files?: Record<string, { bytes: Buffer; metaPath?: string }>;
+  readRawFile?: (req: ApiRequest) => Promise<unknown>;
 }
 
 function setupMockVolume(state: MockVolumeState) {
@@ -130,6 +131,7 @@ function setupMockVolume(state: MockVolumeState) {
     const payload = (req.payload ?? {}) as { statement?: string };
     calls.push({ path: req.path, statement: payload.statement, asUser: isUser });
 
+    if (req.path.startsWith('/api/2.0/fs/files/') && state.readRawFile) return state.readRawFile(req);
     if (req.path !== '/api/2.0/sql/statements') {
       return Promise.reject(new Error(`unexpected non-SQL call: ${req.method} ${req.path}`));
     }
@@ -230,6 +232,115 @@ describe('GET /api/cc/changes/:id/files (Finding 0 verbatim approval content)', 
     const nullRes = await invoke('/api/cc/changes/:id/files', 'chg-obo');
     expect(nullRes.status).toBe(403);
     expect(nullUserCalls).toHaveLength(1);
+  });
+
+  describe('adopted task files skipped by Spark discovery', () => {
+    const root = 'evals/harbor/tasks/demo/fix-1';
+    const init = `${root}/tests/hidden/checks/__init__.py`;
+    const prefix = '/api/2.0/fs/files/Volumes/cap_cat/cap_ops/changes/chg-task/files/';
+    const empty = Buffer.alloc(0);
+
+    function taskManifest(entries: Record<string, Buffer>) {
+      return {
+        format: 1,
+        id: 'chg-task',
+        env: 'prod',
+        base: { release: ANCHOR, inputs: INPUTS_BASE },
+        tree: { release: ANCHOR, inputs: INPUTS_TREE },
+        files: Object.entries(entries).map(([path, bytes]) => ({
+          path,
+          op: 'add',
+          mode: '100644',
+          sha256: sha256Hex(bytes),
+        })),
+      };
+    }
+
+    it('reads an actual zero-byte __init__.py as the caller alongside ordinary SQL files', async () => {
+      const instruction = `${root}/instruction.md`;
+      const text = Buffer.from('Fix the task.');
+      const readRawFile = vi.fn(() =>
+        Promise.resolve({
+          'content-length': '0',
+          contents: new ReadableStream<Uint8Array>({ start: (controller) => controller.close() }),
+        })
+      );
+      const { calls } = setupMockVolume({
+        changeJson: taskManifest({ [init]: empty, [instruction]: text }),
+        files: { [instruction]: { bytes: text } },
+        readRawFile,
+      });
+      const res = await makeApp().invoke('/api/cc/change-sets/:id/files', 'chg-task');
+      expect(res.status).toBe(200);
+      expect(calls.every((c) => c.asUser)).toBe(true);
+      expect(calls.filter((c) => c.statement?.includes('binaryFile'))).toHaveLength(1);
+      expect(readRawFile).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ method: 'GET', path: prefix + init, raw: true })
+      );
+      expect(res.body.totalBytes).toBe(text.length);
+      expect(res.body.files[0]).toMatchObject({
+        path: init,
+        sizeBytes: 0,
+        verified: true,
+        integrityMismatch: false,
+        binary: false,
+        truncated: false,
+        content: '',
+      });
+      expect(res.body.files[1]).toMatchObject({ verified: true, content: text.toString() });
+    });
+
+    it('never infers empty content from the manifest when the file is missing or changed', async () => {
+      const marker = `${root}/marker.txt`;
+      setupMockVolume({
+        changeJson: taskManifest({ [init]: empty, [marker]: empty }),
+        readRawFile: ({ path }) =>
+          path === prefix + init
+            ? Promise.reject(
+                Object.assign(new Error('File not found'), { statusCode: 404, errorCode: 'FILE_NOT_FOUND' })
+              )
+            : Promise.resolve({ contents: Buffer.from('unexpected') }),
+      });
+      const res = await makeApp().invoke('/api/cc/changes/:id/files', 'chg-task');
+      expect(res.status).toBe(200);
+      expect(res.body.files[0].refusedReason).toMatch(/missing/);
+      expect(res.body.files[1].refusedReason).toMatch(/SHA-256 mismatch/);
+      for (const file of res.body.files) {
+        expect(file).toMatchObject({ verified: false, integrityMismatch: true, content: null });
+      }
+    });
+
+    it('refuses denied reads and absent response bodies without falling back to SQL or the app identity', async () => {
+      const readRawFile = vi
+        .fn()
+        .mockRejectedValueOnce(Object.assign(new Error('Permission denied'), { statusCode: 403 }))
+        .mockResolvedValueOnce({ 'content-length': '0' });
+      const { calls } = setupMockVolume({ changeJson: taskManifest({ [init]: empty }), readRawFile });
+      const { invoke } = makeApp();
+      const denied = await invoke('/api/cc/changes/:id/files', 'chg-task');
+      expect(denied.status).toBe(403);
+      expect(denied.body.nextAction).toContain('READ_VOLUME');
+      expect((await invoke('/api/cc/changes/:id/files', 'chg-task')).status).toBe(502);
+      expect(calls.every((c) => c.asUser && !c.statement?.includes('binaryFile'))).toBe(true);
+      expect(readRawFile).toHaveBeenCalledTimes(2);
+    });
+
+    it('bounds hidden reads and applies binary checks and redaction to the verified bytes', async () => {
+      const entries: Record<string, Buffer> = {
+        [init]: Buffer.from([0]),
+        [`${root}/_checks/large.py`]: Buffer.alloc(MAX_CHANGE_FILE_BYTES + 1),
+        [`${root}/.settings.json`]: Buffer.from('{"api_key":"sensitive-value"}'),
+      };
+      setupMockVolume({
+        changeJson: taskManifest(entries),
+        readRawFile: ({ path }) => Promise.resolve({ contents: entries[path.slice(prefix.length)] }),
+      });
+      const res = await makeApp().invoke('/api/cc/changes/:id/files', 'chg-task');
+      expect(res.status).toBe(200);
+      expect(res.body.files[0]).toMatchObject({ verified: true, binary: true, content: null });
+      expect(res.body.files[1]).toMatchObject({ verified: false, truncated: true, content: null });
+      expect(res.body.files[2]).toMatchObject({ verified: true, content: '{"api_key":"<redacted>"}' });
+    });
   });
 
   it('returns verified verbatim UTF-8 content, executable mode, and deleted file metadata', async () => {

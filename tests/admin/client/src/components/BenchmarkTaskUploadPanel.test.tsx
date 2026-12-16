@@ -5,6 +5,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, mountReact } from '../lib/test-dom';
 import type { BenchmarkSuitesResponse } from '@app/shared/benchmark-types';
 
+vi.mock('@/components/SuiteGatewayRun', () => ({
+  SuiteGatewayRun: ({ suite }: { suite: BenchmarkSuitesResponse['suites'][number] }) => (
+    <div>Gateway for {suite.suitePath}</div>
+  ),
+}));
+
 const capturedButtons: Array<{
   onClick?: () => unknown;
   disabled?: boolean;
@@ -188,12 +194,103 @@ function collectOptgroupLabels(root: object): string[] {
   return out;
 }
 
+function clickPanelControl(id: string) {
+  const button = [...capturedButtons].reverse().find((candidate) => candidate.testId === id);
+  expect(button, id).toBeDefined();
+  expect(button?.disabled).not.toBe(true);
+  act(() => {
+    button!.onClick!();
+  });
+}
+
 afterEach(() => {
   capturedButtons.length = 0;
   vi.restoreAllMocks();
 });
 
 describe('BenchmarkTaskUploadPanel', () => {
+  it('groups shared tasks by exact paths and offers the gateway only for a selected installed suite', async () => {
+    const [general, targeted, shipped] = SAMPLE_SUITES_RESPONSE.suites;
+    const extra = {
+      ...SAMPLE_SUITES_RESPONSE.customTasks[0],
+      taskRepo: 'other',
+      taskName: 'other/general-task',
+      taskRelPath: 'tasks/other/general-task',
+      suites: [],
+    };
+    const response = {
+      ...SAMPLE_SUITES_RESPONSE,
+      suites: [{ ...targeted, tasks: [...targeted.tasks, ...general.tasks] }, general, shipped],
+      customTasks: [...SAMPLE_SUITES_RESPONSE.customTasks, extra],
+    };
+    vi.stubGlobal('fetch', (url: string) =>
+      Promise.resolve(Response.json(url.endsWith('/suites') ? response : { tasks: [], runs: [] }))
+    );
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(dom.container.textContent).toContain('Gateway for ' + general.suitePath);
+      expect(dom.container.textContent).toContain('tasks/custom/general-task');
+      expect(dom.container.textContent).not.toContain(extra.taskRelPath);
+      clickPanelControl('select-suite-' + targeted.suitePath);
+      expect(dom.container.textContent).toContain('Gateway for ' + targeted.suitePath);
+      expect(dom.container.textContent).not.toContain('Gateway for ' + general.suitePath);
+      expect(dom.container.textContent).toContain('tasks/custom/general-task');
+      expect(dom.container.textContent).toContain('tasks/custom/tool-check');
+      clickPanelControl('select-suite-' + shipped.suitePath);
+      expect(dom.container.textContent).toContain('Gateway for ' + shipped.suitePath);
+      expect(dom.container.textContent).not.toContain('tasks/custom/');
+      expect(dom.container.textContent).toContain('No custom tasks listed for this suite.');
+      clickPanelControl('select-unassigned');
+      expect(dom.container.textContent).toContain(extra.taskRelPath);
+      expect(dom.container.textContent).not.toContain('tasks/custom/');
+      expect(dom.container.textContent).not.toContain('Gateway for');
+      clickPanelControl('manage-membership-' + extra.taskRelPath);
+      expect(dom.container.textContent).toContain('Enable in own-work');
+      expect(dom.container.textContent).not.toContain('Enable in calibrated');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('does not offer the gateway for fallback shipped suites without installed inputs', async () => {
+    const fallback = {
+      ...SAMPLE_SUITES_RESPONSE,
+      installInputsDigest: null,
+      suites: [SAMPLE_SUITES_RESPONSE.suites[2]],
+      customTasks: [],
+    };
+    vi.stubGlobal('fetch', (url: string) =>
+      Promise.resolve(Response.json(url.endsWith('/suites') ? fallback : { tasks: [], runs: [] }))
+    );
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter>
+        <BenchmarkTaskUploadPanel />
+      </MemoryRouter>,
+      dom.container
+    );
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(dom.container.textContent).toContain('suites/calibrated.yaml');
+      expect(dom.container.textContent).not.toContain('Gateway for');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
   it('shows up-front UTF-8 text-only notice, honest proof badges, guards last active task, and wires edit_eval_suite + remove_benchmark_task', async () => {
     const fetchCalls: Array<{ url: string; body?: Record<string, unknown> }> = [];
     vi.stubGlobal(
@@ -244,27 +341,21 @@ describe('BenchmarkTaskUploadPanel', () => {
       expect(initialTxt).not.toContain('UTF-8 text-only tasks (no binary files)');
       expect(initialTxt).toContain('Upload task');
 
-      // Honest proof status badges & suite groups are immediately visible
+      // Start with the active suite and expand membership only for the requested task.
       expect(initialTxt).toContain('Verified');
-      expect(initialTxt).toContain('Not proven');
+      expect(initialTxt).not.toContain('custom/tool-check');
+      expect(initialTxt).not.toContain('Disable in');
+      expect(initialTxt).not.toContain('Enable in');
       expect(initialTxt).toContain('Active default & general suites');
       expect(initialTxt).toContain('Opt-in targeted suites');
-
-      // K1: Upload task button must be outline so Suites keeps at most one navy button (New measurement)
-      const uploadTrigger = [...capturedButtons].reverse().find((b) => b.text.includes('Upload task'));
-      expect(uploadTrigger).toBeDefined();
-      expect(uploadTrigger?.variant).toBe('outline');
-      await act(async () => {
-        uploadTrigger?.onClick?.();
-        await Promise.resolve();
-      });
-      const txt = dom.container.textContent ?? '';
-      expect(txt).toContain('UTF-8 text-only tasks (no binary files)');
-      expect(txt).toContain('repo.tar.gz');
-
-      // Last remaining task in active default suite `own-work` must be disabled
+      clickPanelControl('manage-membership-tasks/custom/general-task');
       const disableOwnWork = [...capturedButtons].reverse().find((b) => b.text.trim() === 'Disable in own-work');
       expect(disableOwnWork?.disabled).toBe(true);
+      clickPanelControl('select-suite-envs/prod/suites/targeted-tool.yaml');
+      expect(dom.container.textContent).toContain('Not proven');
+      expect(dom.container.textContent).not.toContain('custom/general-task');
+      expect(dom.container.textContent).not.toContain('Disable in');
+      clickPanelControl('manage-membership-tasks/custom/tool-check');
 
       // Disabling in opt-in targeted suite calls quick-preview with kind='edit_eval_suite'
       const disableTargeted = [...capturedButtons].reverse().find((b) => b.text.trim() === 'Disable in targeted-tool');
@@ -297,6 +388,19 @@ describe('BenchmarkTaskUploadPanel', () => {
         (c) => c.url === '/api/cc/draft/quick-preview' && c.body?.kind === 'remove_benchmark_task'
       );
       expect(removeCall?.body?.taskSlug).toBe('tool-check');
+      expect(removeCall?.body?.detachFromSuites).toBe('all');
+
+      // K1: Upload task button must be outline so Suites keeps at most one navy button (New measurement)
+      const uploadTrigger = [...capturedButtons].reverse().find((b) => b.text.includes('Upload task'));
+      expect(uploadTrigger).toBeDefined();
+      expect(uploadTrigger?.variant).toBe('outline');
+      await act(async () => {
+        uploadTrigger?.onClick?.();
+        await Promise.resolve();
+      });
+      const txt = dom.container.textContent ?? '';
+      expect(txt).toContain('UTF-8 text-only tasks (no binary files)');
+      expect(txt).toContain('repo.tar.gz');
     } finally {
       mounted.unmount();
       dom.cleanup();
@@ -344,6 +448,7 @@ describe('BenchmarkTaskUploadPanel', () => {
         await Promise.resolve();
       });
 
+      clickPanelControl('manage-membership-tasks/custom/tool-check');
       const toggleBtn = [...capturedButtons]
         .reverse()
         .find((b) => b.text.includes('Disable in custom-long-targeted-suite-bundle'));
@@ -410,6 +515,7 @@ describe('BenchmarkTaskUploadPanel', () => {
         await Promise.resolve();
       });
 
+      clickPanelControl('select-suite-envs/prod/suites/targeted-tool.yaml');
       const proveBtn = [...capturedButtons].reverse().find((b) => b.text.trim() === 'Prove');
       expect(proveBtn).toBeDefined();
       expect(proveBtn?.title).toBe("Runs the task's reference and empty solutions in a Sandbox; no model calls");
@@ -477,6 +583,7 @@ describe('BenchmarkTaskUploadPanel', () => {
         await Promise.resolve();
       });
 
+      clickPanelControl('select-suite-envs/prod/suites/targeted-tool.yaml');
       const proveBtn = [...capturedButtons].reverse().find((b) => b.text.trim() === 'Prove');
       await act(async () => {
         proveBtn?.onClick?.();
@@ -716,7 +823,7 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
                 result: 'SUCCESS',
                 url: 'https://x/#job/1/run/9955',
                 generateSummary: {
-                  proofId: 'proof-session-1',
+                  genId: 'proof-session-1',
                   taskSlug: 'sample',
                   status: 'passed',
                   proofPassed: true,
@@ -857,12 +964,8 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       state: 'TERMINATED',
       result: 'FAILED',
       url: null,
-      generateSummary: {
-        kind: 'prove',
-        proofPassed: false,
-        proofChecks: { oraclePassed: false, nopPassed: false, agentRan: true },
-        reasons: ['oracle failed'],
-      },
+      generateSummary: null,
+      proofIssue: 'passed_summary_only',
       error: null,
     };
 
@@ -1024,6 +1127,8 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       });
 
       const marginAfterFail = findElement((n) => n.tagName === 'INPUT' && n.getAttribute?.('id') === 'byob-margin');
+      expect(dom.container.textContent).toContain('Job failed after a passing proof summary');
+      expect(dom.container.textContent).not.toContain('Proof passed');
       expect(isInputDisabled(marginAfterFail)).toBe(true);
       expect(findElement((n) => n.getAttribute?.('id') === 'byob-margin-unproven-hint')).not.toBeNull();
 
@@ -1035,8 +1140,8 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
         result: 'SUCCESS',
         url: 'https://workspace.example.invalid/jobs/77/runs/901',
         generateSummary: {
-          genId: 'proof-struct-901',
-          taskSlug: 'my-task',
+          genId: 'prf-901',
+          taskSlug: 'margin-task-1',
           status: 'passed',
           proofPassed: true,
           advisories: 0,
@@ -1143,9 +1248,22 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
                     stagingId: 'stg-old-fail',
                     state: 'TERMINATED',
                     result: 'FAILED',
-                    proofPassed: false,
+                    proofPassed: null,
+                    proofIssue: 'passed_summary_only',
                     url: 'https://ws.example/#job/902/run/5502',
                     startedAt: 1700000400000,
+                  },
+                  {
+                    run: 5503,
+                    proofId: 'proof-srv-mismatch',
+                    taskSlug: 'struct-fold-c',
+                    stagingId: 'stg-old-mismatch',
+                    state: 'TERMINATED',
+                    result: 'SUCCESS',
+                    proofPassed: null,
+                    proofIssue: 'summary_mismatch',
+                    url: null,
+                    startedAt: 1700000300000,
                   },
                 ],
               }),
@@ -1286,6 +1404,9 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       const initialTxt = dom.container.textContent ?? '';
       expect(initialTxt).toContain('proof-srv-passed-01');
       expect(initialTxt).toContain('proof-srv-failed-02');
+      expect(initialTxt).toContain('Job failed after a passing proof summary');
+      expect(initialTxt).toContain('Job succeeded · Proof summary mismatch');
+      expect(findElement((n) => n.getAttribute?.('data-testid') === 'proof-run-history')).toBeNull();
 
       // Open upload dialog and stage Task 1
       const openUploadBtn = [...capturedButtons].reverse().find((b) => b.testId === 'open-upload-task-dialog');
@@ -1296,7 +1417,15 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
       });
       await triggerZipStage();
 
+      const history = findElement((n) => n.getAttribute?.('data-testid') === 'proof-run-history');
+      expect(history?.tagName).toBe('DETAILS');
+      expect(history?.getAttribute?.('open')).toBeNull();
+      expect(history?.textContent).toContain('Recent proof runs (3)');
+      const runList = findElement((n) => n.getAttribute?.('data-testid') === 'proof-run-list');
+      expect(runList?.getAttribute?.('class')).toMatch(/max-h-\S+ .*overflow-y-auto/);
+
       // Failed server proof run does NOT offer "Use proof ID"; passed server proof run DOES
+      expect(capturedButtons.some((b) => b.testId === 'use-proof-id-proof-srv-mismatch')).toBe(false);
       expect(capturedButtons.find((b) => b.testId === 'use-proof-id-proof-srv-failed-02')).toBeUndefined();
       const usePassedBtn = [...capturedButtons].reverse().find((b) => b.testId === 'use-proof-id-proof-srv-passed-01');
       expect(usePassedBtn).toBeDefined();
@@ -1362,6 +1491,10 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
         proofId: 'proof-srv-passed-01',
         margin: 0.1,
       });
+      const text = dom.container.textContent ?? '';
+      expect(text).toContain('Confirm & draft change set');
+      expect(text.indexOf('Confirm & draft change set')).toBeLessThan(text.indexOf('Recent proof runs (3)'));
+      expect(text.indexOf('Started proof run')).toBeLessThan(text.indexOf('Recent proof runs (3)'));
 
       // 6. Clicking "Select" on Task 1 in recent-staged-tasks switches back to Task 1 without re-uploading
       const selectTask1Btn = [...capturedButtons].reverse().find((b) => b.testId === 'select-staged-stg-task-1');

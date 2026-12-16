@@ -51,15 +51,22 @@ function makeRollbackChangeId(target: RollbackTarget): string {
   return `chg-rb-${slug}-${stamp}`.slice(0, 64);
 }
 
-export function RollbackPartDialog({
+export function RollbackPartDialog(props: Parameters<typeof RollbackReview>[0]) {
+  const key = JSON.stringify([props.snapshotDigest, props.target?.partKind, props.target?.partName]);
+  return <RollbackReview key={key} {...props} />;
+}
+
+function RollbackReview({
   open,
   onOpenChange,
   target,
+  snapshotDigest,
   returnFocusTo,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   target: RollbackTarget | null;
+  snapshotDigest?: string;
   returnFocusTo?: FocusableElement | null;
 }) {
   const wasOpenRef = useRef(false);
@@ -120,6 +127,18 @@ export function RollbackPartDialog({
       })
       .then((data) => {
         if (cancelled) return;
+        if (snapshotDigest) {
+          const match = data.entries.find(
+            (e) => e.treeInputs === snapshotDigest && e.snapshotReadable && !e.isCurrent && e.differsFromCurrent
+          );
+          if (!match)
+            throw new Error(
+              'This setting is already active or the snapshot is no longer available. Refresh the suite.'
+            );
+          setHistoryData({ ...data, entries: [match] });
+          setSelectedDigest(snapshotDigest);
+          return;
+        }
         setHistoryData(data);
         const firstEligible = data.entries.find((e) => !e.isCurrent && e.snapshotReadable && e.differsFromCurrent);
         const fallbackCandidate = data.entries.find((e) => !e.isCurrent && e.snapshotReadable);
@@ -136,7 +155,7 @@ export function RollbackPartDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, target]);
+  }, [open, target, snapshotDigest]);
 
   const handlePreview = async () => {
     if (!target || !selectedDigest) return;

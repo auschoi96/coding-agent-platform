@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { compileStudyDesign } from '@app/server/assistant/study-design';
 import { compileStudyTaskFiles, taskPlanContext } from '@app/server/assistant/study-task-files';
 import { computeValueCardDigest } from '@app/server/studies';
-import { parseTaskNameFromToml } from '@app/server/tasks-staging';
+import { normalizeUploadedTaskFiles, parseTaskNameFromToml } from '@app/server/tasks-staging';
 import type { StudyClaimsMatrixRow, StudySpecRevision } from '@app/shared/study-types';
 
 const slug = 'refund-summary_2';
@@ -103,7 +103,9 @@ describe('compileStudyTaskFiles', () => {
       const source = new URL('../../../../evals/harbor/task-template/from-session/' + path, import.meta.url);
       expect(Buffer.from(files.get(path) ?? '').equals(readFileSync(source)), path).toBe(true);
     }
-    expect(parseTaskNameFromToml(files.get('task.toml') ?? '')).toBe('study/refund-summary_2');
+    expect(parseTaskNameFromToml(files.get('task.toml') ?? '')).toBe(
+      'study-53dadc1e32dc6485a501f79421a602ff/refund-summary_2'
+    );
     expect(files.get('task.toml')).toContain('environment_mode = "separate"');
     expect(files.get('tests/test.sh')).toContain('export CAP_TESTS="checks.test_task"');
     expect(files.get('tests/test.sh')).toContain('exec bash "$(dirname "$0")/verify.sh"');
@@ -126,6 +128,26 @@ describe('compileStudyTaskFiles', () => {
         'tests/metrics.json',
       ].sort()
     );
+  });
+
+  it('isolates the same slug by saved study, even when staging would normalize the IDs alike', () => {
+    const taskSlug = 's'.repeat(64);
+    const compile = (study_id: string, revision_num: number) => {
+      const proposal = compileStudyTaskFiles(
+        { ...withTask({ task_slug: taskSlug }), study_id, revision_num },
+        taskSlug,
+        draft
+      );
+      return normalizeUploadedTaskFiles(proposal.files.map((f) => ({ path: f.path, bytes: Buffer.from(f.content) })));
+    };
+    const first = compile('forecast-study', 1);
+    expect(first.suggestedRepo).toBe('study-198a8a6f47103e1bbc4b07f5accc2849');
+    expect(first.suggestedSlug).toBe(taskSlug);
+    expect(first.taskName).toBe(first.suggestedRepo + '/' + taskSlug);
+    expect(compile('forecast-study', 2).taskName).toBe(first.taskName);
+    expect(compile('forecast--study', 1).suggestedRepo).not.toBe(first.suggestedRepo);
+    expect(compile('a'.repeat(64), 1).taskName!.length).toBeLessThanOrEqual(128);
+    expect(() => compile('../other', 1)).toThrow(/study ID/);
   });
 
   it('keeps both required gates and maps them by name, independent of mapping order', () => {
