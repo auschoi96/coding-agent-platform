@@ -212,7 +212,7 @@ def test_gate_main_digest_mismatch_warning_and_calibration_receipt_append(monkey
         {"study_id": "study-cal", "revision_num": 2, "status": "study_locked", "value_card_digest": CARD_DIGEST, "study_lock_digest": LOCK_DIGEST},
     ]
 
-    def _run_case(*, lock_digest: str, print_only: bool, with_cal_arms: bool):
+    def _run_case(*, lock_digest: str, print_only: bool, with_cal_arms: bool, repeat_reward: float | None = None):
         usage, trials = [], []
         for i in range(6):
             task = f"task-{i:02d}"
@@ -247,7 +247,7 @@ def test_gate_main_digest_mismatch_warning_and_calibration_receipt_append(monkey
                     "recorded_at": DAY + timedelta(days=1, minutes=2),
                 }
                 kb = {
-                    **usage_row("job-cal-known-bad", f"{task}__kb0", task, 0.0),
+                    **usage_row("job-cal-known-bad", f"{task}__kb0", task, 0.0 if repeat_reward is None else repeat_reward),
                     "started_at": DAY + timedelta(days=1),
                     "finished_at": DAY + timedelta(days=1, minutes=2),
                     "recorded_at": DAY + timedelta(days=1, minutes=2),
@@ -270,6 +270,7 @@ def test_gate_main_digest_mismatch_warning_and_calibration_receipt_append(monkey
                         "harbor_version": "0.26.0",
                         "comparison": "job-cal",
                         "arm": "known-bad",
+                        **({"arm_config_digest": "a" * 64} if repeat_reward is None else {}),
                         "study_id": "study-cal",
                         "value_card_digest": CARD_DIGEST,
                         "study_lock_digest": lock_digest,
@@ -373,6 +374,27 @@ def test_gate_main_digest_mismatch_warning_and_calibration_receipt_append(monkey
     assert rec["known_bad_verdict"] == "worse"
     # Layer A known_answer_dir not set -> warn (never silently pass without Layer A!)
     assert rec["overall_trust_status"] == "warn"
+
+    # Repeating current with just a different label is inconclusive about sensitivity,
+    # whether the repeat passed everything or appeared to regress.
+    for reward in (1.0, 0.0):
+        _, receipts, _ = _run_case(lock_digest=LOCK_DIGEST, print_only=False, with_cal_arms=True, repeat_reward=reward)
+        assert len(receipts) == 1
+        assert receipts[0]["known_bad_verdict"] == "unverified"
+        assert receipts[0]["overall_trust_status"] == "warn"
+
+
+@pytest.mark.parametrize("digest,aa,reference,expected", [
+    ("match", "safe", 1.0, "warn"),
+    ("mismatch", "safe", 1.0, "fail"),
+    ("match", "better", 1.0, "fail"),
+    ("match", "safe", 0.0, "fail"),
+])
+def test_repeatability_only_cannot_establish_sensitivity_or_clear_failures(digest, aa, reference, expected):
+    assert sr.compute_overall_trust_status(
+        digest_status=digest, known_answer_job_run_id=111, fp_upper_bound=0.05,
+        reference_pass=reference, nop_pass=0.0, aa_verdict=aa, known_bad_verdict="unverified",
+    ) == expected
 
 
 def test_effective_arm_verdict_maps_safe_plus_better_true():
