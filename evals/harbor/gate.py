@@ -4220,7 +4220,12 @@ def _maybe_record_study_calibration(a, spark, F, current: dict, arms: list[dict]
         arm_name = str(card_arm).strip() if card_arm else str(arm.get("run_id") or "").removeprefix(f"{a.run_id}-")
         if arm_name:
             cand_arm_names.append(arm_name)
-            verdict_by_arm[arm_name] = effective_arm_verdict(arm)
+            # A repeat of current cannot establish sensitivity, even when sampling
+            # noise moves its score. Keep the raw verdict in the arm report only.
+            if arm_name == CAL_ARM_KNOWN_BAD and arm.get("aa") is True:
+                verdict_by_arm[arm_name] = "unverified"
+            else:
+                verdict_by_arm[arm_name] = effective_arm_verdict(arm)
 
     obs_run_kind = str(digest_check.get("observed_run_kind") or "").strip().lower() or None
     cur_study_labels = current.get("study_labels") if isinstance(current.get("study_labels"), dict) else {}

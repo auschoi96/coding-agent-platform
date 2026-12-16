@@ -159,6 +159,8 @@ export interface SuiteLaunchSpec {
 export interface LaunchEvalRunInput {
   job_key: EvalJobKey;
   suite: string;
+  /** Only for calibration and measurement of a sealed study that excludes published components. */
+  shipped_components?: 'none';
   /** E8-launch: 1..3 suites launched as one same-window measurement group (`launch_mode = measure_first`). */
   suites?: SuiteLaunchSpec[];
   /** E8-launch: pre-registered claim fixed before launch (`better` | `safe`; defaults to `better`). */

@@ -1379,7 +1379,7 @@ def test_every_kit_yaml_the_notebook_renders_is_plain(ws, kit):
     check_plain_yaml passes, so a change set can be planned on the install."""
     for name in bootstrap.SERVICE_PRINCIPALS:
         ws.add_sp(name)
-    for trace in (None, ""):
+    for trace in (None, "", "unavailable"):
         v = values_for(ws) if trace is None else values_for(ws, trace=trace)
         files, _ = bootstrap.render_inputs(kit["release"], v)
         assert kit["deploy"].changes.check_plain_yaml(files["kit.yaml"].decode()) == [], files["kit.yaml"].decode()
@@ -1445,7 +1445,45 @@ def test_the_trace_table_is_written_only_when_typed(ws, kit):
     assert f'  trace_table: "{CATALOG}.default.unity_gateway_otel_spans"\n' in (inbox(ws) / "config/prod/kit.yaml").read_text()
 
 
+def test_explicit_unavailable_installs_without_looking_up_or_granting_trace_access(ws, kit):
+    ws.tracing = {"enabled": True, "catalog_name": "other_catalog", "schema_name": "traces", "table_name_prefix": "unity_gateway"}
+    ws.tables.get = lambda name: pytest.fail(f"unexpected table lookup {name}")
+    ready(ws, kit)
+    record_for_after_run(ws, kit)
+    out, results = install_run(ws, kit, trace_table="unavailable", confirm="yes")
+    assert results["stopped"] == "STOP" and f"type `{accept_word(kit)}` in confirm" in out["rows"][-1]["detail"]
+    assert not ws.run_now_params and not (inbox(ws) / "config/prod/kit.yaml").exists()
+    out, results = install_run(ws, kit, trace_table="unavailable", confirm=accept_word(kit))
+    assert out["summary"]["status"] == "DONE" and results["deploy result"] == "OK"
+    assert '  trace_table: "unavailable"\n' in (inbox(ws) / "config/prod/kit.yaml").read_text()
+    assert results["trace table"] == "INFO" and "trace table outside" not in results and "trace access" not in results
+    assert out["preflight"] == {**GOOD, "14": "INFO"}
+    for row in preflight_rows(out, 14):
+        assert not row["fix"] and "no trace sessions or transcript-dependent features until a trace table is configured" in row["detail"]
+    out, results = checked(ws, kit)  # version zero explicitly opted out
+    assert "stopped" not in results and out["preflight"]["14"] == "INFO"
+    assert not any("tracing-config" in p or "other_catalog" in p or "unavailable" in p or "/table/" in p for p in ws.api_paths)
+    assert not any(kind == "table" for kind, _, _ in ws.grant_bodies)
+
+
+def test_unavailable_does_not_override_kept_install_inputs_or_other_preflight_checks(ws, kit):
+    prepared(ws, kit)
+    path = inbox(ws) / "config/prod/kit.yaml"
+    before = path.read_bytes()
+    for mode in ("install", "upgrade"):
+        out, results = run(ws, mode=mode, release=kit["anchor"], source=notebook(kit), trace_table="unavailable")
+        assert results["stopped"] == "STOP" and "approved config change set" in out["rows"][-1]["detail"]
+        assert path.read_bytes() == before and not ws.run_now_params
+    path.unlink()  # a fresh render before first install
+    ws.known_tables.add(f"{CATALOG}.default.orders")
+    out, results = install_run(ws, kit, trace_table="unavailable")
+    assert out["preflight"] == {**GOOD, "3": "FIX", "14": "INFO"}
+    assert results["stopped"] == "STOP" and "pre-flight 3 (FIX)" in out["rows"][-1]["detail"] and not ws.run_now_params
+
+
 @pytest.mark.parametrize("widgets, message", [({"trace_table": "not-a-table"}, "trace_table 'not-a-table'"),
+                                              ({"trace_table": "Unavailable"}, "trace_table 'Unavailable'"),
+                                              ({"trace_table": " unavailable "}, "trace_table ' unavailable '"),
                                               ({"warehouse": "nope"}, "there's no SQL warehouse 'nope'")])
 def test_a_bad_input_value_stops_it(ws, kit, widgets, message):
     out, results = prepared(ws, kit, **widgets)
@@ -4491,8 +4529,9 @@ def upgrade_plan_logs(ws, **pairs):
         stages = {s: [] for s in envelope.STAGES}
         stages.update({"evals": [("resources.jobs.j", "update")]}, **pairs)
         step_ = envelope.envelope(tree["release"], (base["release"], base["inputs"]), (tree["release"], tree["inputs"]), stages)
+        diff = [f"{f['op']} {f['path']}" for f in change["files"]] or ["upgrade only: no input changes"]
         return "\n".join([json.dumps({"step": "start", "t": 0.0, "release": tree["release"], "env": "prod", "mode": "plan"}),
-                          json.dumps({"step": "change", "t": 1.0, "id": given["change"], "diff": ["upgrade only: no input changes"]}),
+                          json.dumps({"step": "change", "t": 1.0, "id": given["change"], "diff": diff}),
                           json.dumps({"step": "envelope", "t": 9.0, **step_}), json.dumps({"step": "done", "t": 9.5, "ok": True}), ""])
 
     ws.next_run["logs"] = logs
@@ -4594,6 +4633,10 @@ def test_the_trace_table_is_still_never_filled_in_when_the_stored_kit_yaml_names
     ('catalog: "kit_catalog"\nwarehouse_id: \'abc123\'\n', {}),  # single-quoted: valid YAML, not this notebook's render: not trusted
     ('catalog: "kit_catalog"\nwarehouse_id: abc123\n', {}),  # not quoted
     ('catalog: "kit_catalog"\nwarehouse_id: "a b"\nterraform:\n  trace_table: "not a table"\n', {}),  # neither is a name
+    ('catalog: "kit_catalog"\nterraform:\n  trace_table: "unavailable"\n', {"trace_table": "unavailable"}),
+    ('catalog: "kit_catalog"\nterraform:\n  trace_table: "UNAVAILABLE"\n', {}),
+    ('catalog: "kit_catalog"\nterraform:\n  trace_table: "unavailable "\n', {}),
+    ('catalog: "kit_catalog"\nterraform:\n  trace_table: unavailable\n', {}),
     ('catalog: "kit_catalog"\nwarehouse_id: ""\n', {}),
     ('catalog: "kit_catalog"\nbundles:\n  evals:\n    trace_table: "kit_catalog.default.spans"\n', {}),  # only terraform:'s counts
     ('catalog: "kit_catalog"\nterraform:\n  obs_readers: []\ntrace_table: "kit_catalog.default.spans"\n', {}),  # not indented under it
@@ -4666,7 +4709,7 @@ def test_an_applied_digest_whose_kit_yaml_cant_be_read_gives_nothing_not_version
     assert detail == "the applied kit.yaml can't be read: not used, so the widgets decide" and out["preflight"]["14"] == "FIX"
 
 
-@pytest.mark.parametrize("typed", [{"warehouse": "wh2"}, {"trace_table": f"{CATALOG}.default.other_spans"}])
+@pytest.mark.parametrize("typed", [{"warehouse": "wh2"}, {"trace_table": f"{CATALOG}.default.other_spans"}, {"trace_table": "unavailable"}])
 def test_a_typed_value_that_disagrees_with_the_applied_kit_yaml_stops_an_upgrade_and_only_shows_in_check_and_prepare(ws, kit, typed):
     ws.known_tables.update({INSTALL_TRACE, f"{CATALOG}.default.other_spans"})
     applied_inputs(ws, kit)
@@ -4687,6 +4730,136 @@ def test_an_upgrade_with_the_same_values_typed_is_fine(ws, kit):
     upgrade_plan_logs(ws)
     out, results = upgrade_run(ws, kit, warehouse="wh1", trace_table=INSTALL_TRACE)
     assert "stopped" not in results and results["next"] == "INFO"
+
+
+def test_upgrade_uses_applied_unavailable_without_reading_the_old_table(ws, kit):
+    folder = applied_inputs(ws, kit, trace="unavailable")
+    ws.known_tables.remove(INSTALL_TRACE)
+    ws.api_paths.clear()
+    upgrade_plan_logs(ws)
+    out, results = upgrade_run(ws, kit, trace_table=INSTALL_TRACE)
+    assert results["stopped"] == "STOP" and "change it with a config change set" in out["rows"][-1]["detail"]
+    out, results = upgrade_run(ws, kit)
+    assert "stopped" not in results and results["next"] == "INFO" and out["preflight"]["14"] == "INFO"
+    assert not any("tracing-config" in p or INSTALL_TRACE in p or "unavailable" in p for p in ws.api_paths)
+    body = json.loads((changes_dir(ws) / upgrade_id_of(kit) / "change.json").read_text())
+    assert body["tree"]["inputs"] == body["base"]["inputs"] == folder.name and body["files"] == []
+
+
+def draft_trace_change(ws, kit, tmp_path, *, trace="unavailable", installed=None):
+    import cap_kit_ops.changes as changes
+
+    if installed is None:
+        installed = tmp_path / "installed"
+        (installed / "config/prod").mkdir(parents=True)
+        for name in bootstrap.INPUT_FILES:
+            shutil.copyfile(inbox(ws) / "config/prod" / name, installed / "config/prod" / name)
+    edited = tmp_path / "edited"
+    shutil.copytree(installed, edited)
+    if trace is None:
+        path = edited / "config/prod/client.json"
+        path.write_bytes(path.read_bytes() + b"\n")
+    else:
+        path = edited / "config/prod/kit.yaml"
+        path.write_bytes(path.read_bytes().replace(INSTALL_TRACE.encode(), trace.encode()))
+    return changes.draft(installed, edited, changes_dir(ws) / CHG, env="prod", change_id=CHG, base_release=FROM,
+                         tree_release=kit["anchor"], release_paths=changes.release_paths_of(kit["release"]))
+
+
+def test_dead_trace_table_blocks_an_unrelated_change_with_or_without_the_recovery_opt_out(ws, kit, tmp_path):
+    upgrade_scene(ws, kit)
+    draft = draft_trace_change(ws, kit, tmp_path, trace=None)
+    assert draft["files"] == ["modify config/prod/client.json"]
+    upgrade_plan_logs(ws)
+    widgets = dict(release=kit["anchor"], source=notebook(kit), change=CHG)
+    word = approve_word_of(run(ws, mode="approve", **widgets)[0])
+    plan = word.split()[-1]
+    ws.known_tables.remove(INSTALL_TRACE)
+    runs = list(ws.run_now_params)
+    for trace in ("", "unavailable"):
+        for mode, extra in (("approve", {}), ("approve", {"confirm": word}), ("apply", {"plan_run": plan})):
+            out, results = run(ws, mode=mode, trace_table=trace, **widgets, **extra)
+            assert results["stopped"] == "STOP" and mode not in results
+            if trace:
+                assert "must modify config/prod/kit.yaml" in out["rows"][-1]["detail"]
+            else:
+                assert out["preflight"]["14"] == "FIX" and INSTALL_TRACE in out["rows"][-1]["detail"]
+            assert ws.run_now_params == runs and not ws.approval_rows
+
+
+@pytest.mark.parametrize("fault, reason", [
+    ("other destination", "must modify config/prod/kit.yaml"),
+    ("file", "SHA-256 differs"),
+    ("tree", "tree digest"),
+])
+def test_recovery_opt_out_checks_the_drafted_target_and_both_digests(ws, kit, tmp_path, fault, reason):
+    upgrade_scene(ws, kit)
+    ws.known_tables.remove(INSTALL_TRACE)
+    draft_trace_change(ws, kit, tmp_path, trace=f"{CATALOG}.default.other" if fault == "other destination" else "unavailable")
+    folder = changes_dir(ws) / CHG
+    if fault == "file":
+        path = folder / "files/config/prod/kit.yaml"
+        path.write_bytes(path.read_bytes() + b"\n")  # still says unavailable
+    elif fault == "tree":
+        path = folder / "change.json"
+        body = json.loads(path.read_text())
+        body["tree"]["inputs"] = TREE_IN
+        path.write_text(json.dumps(body))
+    runs = list(ws.run_now_params)
+    for mode in ("approve", "apply"):
+        out, results = run(ws, mode=mode, release=kit["anchor"], source=notebook(kit), change=CHG, plan_run="123", trace_table="unavailable")
+        assert results["stopped"] == "STOP" and reason in out["rows"][-1]["detail"]
+        assert ws.run_now_params == runs and not ws.approval_rows
+
+
+def test_recovery_apply_requires_the_planned_opt_out_tree_even_under_the_same_change_id(ws, kit, tmp_path):
+    installed = applied_inputs(ws, kit)
+    draft_trace_change(ws, kit, tmp_path, trace=None, installed=installed)
+    upgrade_plan_logs(ws)
+    widgets = dict(release=kit["anchor"], source=notebook(kit), change=CHG)
+    word = approve_word_of(run(ws, mode="approve", **widgets)[0])
+    out, _ = run(ws, mode="approve", confirm=word, **widgets)
+    plan = str(out["approved"]["plan_run"])
+    runs = list(ws.run_now_params)
+    ws.known_tables.remove(INSTALL_TRACE)
+    (changes_dir(ws) / CHG).rename(tmp_path / "original")
+    draft_trace_change(ws, kit, tmp_path / "replacement", installed=installed)
+    out, results = run(ws, mode="apply", plan_run=plan, trace_table="unavailable", **widgets)
+    assert results["stopped"] == "STOP" and "its release, base or tree isn't this change's" in out["rows"][-1]["detail"]
+    assert ws.run_now_params == runs
+
+
+def test_recovery_can_prepare_approve_and_apply_unavailable_over_a_dead_trace_table(ws, kit, tmp_path):
+    at = upgrade_scene(ws, kit)
+    ws.known_tables.remove(INSTALL_TRACE)
+    path = inbox(ws) / "config/prod/kit.yaml"
+    before = path.read_bytes()
+    out, results = run(ws, mode="prepare", release=kit["anchor"], source=notebook(kit))
+    assert results["stopped"] == "STOP" and out["preflight"]["14"] == "FIX"  # no automatic fallback
+    ws.api_paths.clear()
+    ws.tables.get = lambda name: pytest.fail(f"unexpected table lookup {name}")
+    widgets = dict(release=kit["anchor"], source=notebook(kit), trace_table="unavailable")
+    out, results = run(ws, mode="prepare", **widgets)
+    assert "stopped" not in results and results["input kit.yaml"] == "KEPT" and out["preflight"]["14"] == "INFO"
+    assert "approved config change set" in next(r["fix"] for r in out["rows"] if r["step"] == "input kit.yaml")
+    assert path.read_bytes() == before
+
+    draft = draft_trace_change(ws, kit, tmp_path)
+    assert draft["files"] == ["modify config/prod/kit.yaml"]
+    upgrade_plan_logs(ws)
+    out, results = run(ws, mode="approve", change=CHG, **widgets)
+    assert results["approve"] == "TODO" and not ws.approval_rows and out["preflight"]["14"] == "INFO"
+    out, results = run(ws, mode="approve", change=CHG, confirm=approve_word_of(out), **widgets)
+    assert results["approve"] == "DONE" and ws.approval_rows[0]["tree_inputs"] == draft["tree"][1]
+    plan = str(out["approved"]["plan_run"])
+    ws.next_run["logs"] = DONE_LOGS
+    applied = json.dumps({**json.loads(ws.files[at]), "release": kit["anchor"], "inputs_digest": draft["tree"][1],
+                          "applied_change": CHG, "applied_at": stamp(NOW)}).encode()
+    ws.clock.on_sleep = lambda _: ws.files.update({at: applied})  # the fake Job finishes after intake reads the old table name
+    out, results = run(ws, mode="apply", change=CHG, plan_run=plan, **widgets)
+    assert results["apply"] == "DONE" and out["preflight"]["14"] == "INFO"
+    assert ws.run_now_params[-1] == bootstrap.apply_run_params(CHG, plan)
+    assert path.read_bytes() == before and not any("tracing-config" in p or INSTALL_TRACE in p or "unavailable" in p for p in ws.api_paths)
 
 
 def test_the_confirm_word_is_built_from_the_effective_trace_table(ws, kit):

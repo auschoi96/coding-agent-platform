@@ -16,6 +16,7 @@ import {
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, Play, ShieldCheck, X } from 'lucide-react';
 import { StudioLaunchResult } from './StudioLaunchResult';
+import { REPEATABILITY_NOTICE } from '@/lib/trust-check-actions';
 import type { TrustCheckLaunchKind, UseTrustCheckLaunchResult } from '@/lib/use-trust-check-launch';
 import type { ActionConfirmCardData } from '../../../../shared/action-types';
 
@@ -102,6 +103,7 @@ export function TrustCheckLaunchCard({ launch, guided = false, busy = false }: T
 
   const { prepared, ackUnknownCost } = state;
   const { card } = prepared;
+  const controlFile = card.arms.find((arm) => arm.name === 'known-bad')?.instructions_file;
   const isConfirming = state.kind === 'confirming';
   const confirmDisabled = busy || isConfirming || (card.requires_unknown_cost_ack && !ackUnknownCost);
 
@@ -117,7 +119,7 @@ export function TrustCheckLaunchCard({ launch, guided = false, busy = false }: T
             <CardDescription className="text-xs">
               {guided
                 ? state.launchKind === 'calibration'
-                  ? 'Run the current setup, an identical copy and a known regression. This won’t launch the measurement.'
+                  ? 'Run calibration only. This won’t launch the measurement.'
                   : 'Test the grader against known answers. This won’t start calibration.'
                 : 'Review the study-bound broker parameters below. No Databricks Job starts until you click Confirm & Launch.'}
             </CardDescription>
@@ -130,6 +132,19 @@ export function TrustCheckLaunchCard({ launch, guided = false, busy = false }: T
         </div>
       </CardHeader>
       <CardContent className="space-y-3 text-xs">
+        {state.launchKind === 'calibration' && (
+          <div className="[overflow-wrap:anywhere]" data-testid="calibration-review-notice">
+            <p>The current setup and its identical copy (aa-null) run without study candidates.</p>
+            {controlFile ? (
+              <p>
+                Only known-bad gets the planning-only instructions in <code>{controlFile}</code>. Check whether it
+                skipped implementation before drawing conclusions about sensitivity.
+              </p>
+            ) : (
+              <p>{REPEATABILITY_NOTICE}</p>
+            )}
+          </div>
+        )}
         <StudyLaunchPlan card={card} guided={guided} />
 
         {card.requires_unknown_cost_ack && (
@@ -257,7 +272,10 @@ export function StudyLaunchPlan({
           </details>
         </>
       ) : (
-        plan
+        <>
+          {plan}
+          <p>{card.spend_counting_note}</p>
+        </>
       )}
       <p className="text-muted-foreground">{card.cost_basis_note}</p>
       <p className="text-muted-foreground">{card.audit_notice}</p>

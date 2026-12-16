@@ -19,6 +19,16 @@ run "minimal_file_plans_with_the_old_defaults" {
     kit_file = "tests/fixtures/good-minimal.yaml"
   }
   assert {
+    condition = alltrue([for name, view in {
+      agent_turns     = databricks_sql_table.agent_turns
+      agent_mcp_calls = databricks_sql_table.agent_mcp_calls
+      } : view.view_definition == templatefile("traces/${name}.sql.tftpl", merge(local.trace_vars, {
+        trace_table = "cat.default.unity_gateway_otel_spans"
+      }))
+    ])
+    error_message = "A normal trace table must reach both view templates unchanged, including whitespace."
+  }
+  assert {
     condition     = strcontains(databricks_sql_table.agent_turns.view_definition, "INTERVAL 30 DAYS")
     error_message = "trace_view_days left out should default to 30, as the variable did."
   }
@@ -476,6 +486,86 @@ run "neither_the_secret_nor_a_token_is_refused" {
 
 # Values rendered into the views' SQL as cap-ci must be plain names or numbers (kit_sql_patterns): the catalog and the trace table
 # unquoted, the workspace ID in a string literal. A trace table that only had two dots used to pass.
+run "unavailable_replaces_only_the_three_span_sources" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-trace-unavailable.yaml"
+  }
+  assert {
+    condition = (
+      local.trace_vars.trace_table == "(SELECT CAST(NULL AS TIMESTAMP) AS time, CAST(NULL AS STRING) AS trace_id, CAST(NULL AS STRING) AS kind, CAST(NULL AS VARIANT) AS attributes WHERE FALSE)" &&
+      length(split("FROM ${local.trace_vars.trace_table}\n", databricks_sql_table.agent_turns.view_definition)) == 2 &&
+      length(split("FROM ${local.trace_vars.trace_table} s\n", databricks_sql_table.agent_mcp_calls.view_definition)) == 3
+    )
+    error_message = "The turn scan and both MCP scans must use a fixed, typed, zero-row relation."
+  }
+  assert {
+    condition = alltrue([for name, view in {
+      agent_turns          = databricks_sql_table.agent_turns
+      agent_mcp_calls      = databricks_sql_table.agent_mcp_calls
+      agent_requests       = databricks_sql_table.agent_requests
+      agent_sessions       = databricks_sql_table.agent_sessions
+      agent_mcp_call_stats = databricks_sql_table.agent_mcp_call_stats
+      agent_session_costs  = databricks_sql_table.agent_session_costs
+      } : view.table_type == "VIEW" && view.name == name &&
+      replace(view.view_definition, local.trace_vars.trace_table, "cat.default.spans") ==
+      templatefile("traces/${name}.sql.tftpl", merge(local.trace_vars, { trace_table = "cat.default.spans" }))
+    ])
+    error_message = "The view definitions must match normal mode byte for byte apart from the span source."
+  }
+  assert {
+    condition = (
+      databricks_grant.agent_turns_readers["reviewers"].privileges == toset(["SELECT"]) &&
+      databricks_grant.agent_mcp_calls_readers["reviewers"].privileges == toset(["SELECT"]) &&
+      alltrue([for grant in [
+        databricks_grant.agent_turns_eval, databricks_grant.agent_mcp_calls_eval,
+        databricks_grant.agent_sessions_eval, databricks_grant.agent_mcp_call_stats_eval
+      ] : grant.principal == local.kit.eval_client_id && grant.privileges == toset(["SELECT"])])
+    )
+    error_message = "Transcript readers and cap-eval retain their SELECT grants when the views are empty."
+  }
+}
+
+run "trace_table_is_still_required" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-trace-table-missing.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "bare_unavailable_is_refused_even_with_a_quoted_value_elsewhere" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-trace-unavailable-bare.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "trace_unavailable_is_case_sensitive" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-trace-unavailable-case.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "trace_unavailable_is_not_trimmed" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-trace-unavailable-space.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "trace_unavailable_with_sql_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-trace-unavailable-sql.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
 run "trace_table_with_sql_is_refused" {
   command = plan
   variables {

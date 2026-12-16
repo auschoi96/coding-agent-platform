@@ -48,6 +48,8 @@
 # MAGIC - **catalog:** where the kit lives (default: the metastore's default catalog).
 # MAGIC - **env:** the environment's name (default `prod`).
 # MAGIC - **warehouse** and **trace_table:** typed for a first install, never guessed, then read from the environment's `kit.yaml`.
+# MAGIC   Type `unavailable` in **trace_table** to skip trace reads. Shared tracing stays unchanged. There are no trace sessions or
+# MAGIC   transcript-dependent features until a trace table is configured. For an installed kit, use an approved config change set.
 # MAGIC - **confirm:** the word a stop asks for, such as `accept 1a2b3c4d5e6f for prod`, naming what it accepts. A `yes`, or a word for
 # MAGIC   another release, accepts nothing.
 # MAGIC
@@ -201,6 +203,9 @@ KILL_SWITCH = b'{\n  "killed_model_services": []\n}\n'  # dev's file, empty: no 
 NAME = r"[A-Za-z0-9_]+"
 CATALOG = re.compile(NAME)
 TABLE = re.compile(rf"{NAME}\.{NAME}\.{NAME}")
+TRACE_UNAVAILABLE = "unavailable"
+TRACE_NOTICE = ('With trace_table set to "unavailable", the kit skips trace reads and leaves shared tracing unchanged. '
+                "There are no trace sessions or transcript-dependent features until a trace table is configured.")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 # docs/prerequisites.md's pre-flight block: its checks, and the lists it loops over (a test keeps these equal to the block's)
 CHECKS = tuple(range(1, 17))
@@ -1261,8 +1266,10 @@ def env_inputs(client, me, write: bool, catalog: str, env: str, record: dict, wi
          "trial": sps["cap-trial"]["application_id"], "admin": me.user_name, "developers": widgets["developers"] or me.user_name,
          "trace_table": trace}
     files, changes = render_inputs(kit, v)
-    detected, why = traced_table(client, workspace_id)
-    if trace:
+    detected, why = (None, "") if trace == TRACE_UNAVAILABLE else traced_table(client, workspace_id)
+    if trace == TRACE_UNAVAILABLE:
+        step(rows, "trace table", "INFO", TRACE_NOTICE)
+    elif trace:
         step(rows, "trace table", "OK", trace + ("" if trace == detected else f" (tracing writes to {detected or why})"))
     else:
         step(rows, "trace table", "FIX", "none typed, so kit.yaml leaves terraform.trace_table out"
@@ -1284,7 +1291,7 @@ def env_inputs(client, me, write: bool, catalog: str, env: str, record: dict, wi
             step(rows, "config changes", "OK", f"confirmed by `{word}`: {listed}")
         else:
             pending.insert(0, f"this environment's coding-agent config differs from dev's: {listed}. client.json keeps dev's pins (above)")
-    if trace and trace.split(".")[0] != catalog and "kit.yaml" not in stored and not waiting:
+    if trace and trace != TRACE_UNAVAILABLE and trace.split(".")[0] != catalog and "kit.yaml" not in stored and not waiting:
         said = (f"kit.yaml would name the trace table {trace}, which is outside the kit's catalog: the kit's views copy its prompts and "
                 "replies (this workspace's requests only) into kit views others read")
         if not write:
@@ -1306,7 +1313,8 @@ def env_inputs(client, me, write: bool, catalog: str, env: str, record: dict, wi
             else:
                 step(rows, f"input {name}", "KEPT", f"{path} isn't what this notebook renders: it was edited, or a widget "
                      "changed since it was written, and stays as it is",
-                     "To re-render it, delete it and run it again.")
+                     "Only an approved config change set changes trace_table on an installed kit."
+                     if name == "kit.yaml" and trace == TRACE_UNAVAILABLE else "To re-render it, delete it and run it again.")
         elif not write:
             step(rows, f"input {name}", "TODO", f"{path} doesn't exist yet", "Run with mode install (or upgrade): it renders it.")
         else:
@@ -1362,7 +1370,7 @@ WAREHOUSE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 def kit_widgets(text: str, catalog: str) -> tuple[dict[str, str], str]:
     """The warehouse and trace table a kit.yaml names, read by this notebook's own render rules (every string quoted, the trace table
     under terraform: and left out when none was typed) and only from a file for this catalog. Returns them and, when the file can't be
-    trusted, why: a catalog that isn't this one's, or a value that isn't a warehouse ID or a table name, gives nothing for it (the
+    trusted, why: a catalog that isn't this one's, or a value that isn't a warehouse ID, table name or explicit opt-out, gives nothing for it (the
     widget decides then, as before). Single-quoted or otherwise odd YAML is valid for Terraform and not read here."""
     named = re.search(r'^catalog: "([^"]*)"$', text, re.MULTILINE)
     if not named or named[1] != catalog:
@@ -1373,7 +1381,7 @@ def kit_widgets(text: str, catalog: str) -> tuple[dict[str, str], str]:
         found["warehouse"] = warehouse[1]
     block = re.search(r"^terraform:\n((?:  .*\n?)*)", text, re.MULTILINE)
     trace = re.search(r'^  trace_table: "([^"]*)"$', block[1], re.MULTILINE) if block else None
-    if trace and TABLE.fullmatch(trace[1]):
+    if trace and (trace[1] == TRACE_UNAVAILABLE or TABLE.fullmatch(trace[1])):
         found["trace_table"] = trace[1]
     return found, ""
 
@@ -1437,8 +1445,8 @@ def preflight(client, me, catalog: str, trace: str, ci_app: str | None, table: d
     quickstart step 1's fuller list."""
     found: dict[int, str] = {}
 
-    def row(n: int, outcome: str, detail: str) -> None:
-        explain = outcome != "OK" and found.get(n, "OK") == "OK"  # the doc's words once per check, on its first line that isn't good
+    def row(n: int, outcome: str, detail: str, *, show_fix: bool = True) -> None:
+        explain = show_fix and outcome != "OK" and found.get(n, "OK") == "OK"  # the doc's words once per check
         step(rows, f"pre-flight {n}", outcome, detail, f"{table[n][1]} (Good: {table[n][0]}.)" if explain else "")
         found[n] = max(found.get(n, "OK"), outcome, key=["OK", "INFO", "FIX"].index)
 
@@ -1507,7 +1515,7 @@ def preflight(client, me, catalog: str, trace: str, ci_app: str | None, table: d
                       if not (s.name in (SCHEMA, SECRETS) and s.owner == me.user_name) and not (s.name in installed and s.owner == ci_app))
     answer(3, "schemas besides information_schema, default and the bootstrap's own",
            lambda: [n for n in schemas() if n not in ("information_schema", "default")], lambda s: not s, note=note)
-    detected, _ = traced_table(client, str(client.get_workspace_id()))
+    detected = None if trace == TRACE_UNAVAILABLE else traced_table(client, str(client.get_workspace_id()))[0]
     spans = [t[: -len("spans")] for t in (detected, trace) if t and t.endswith("_otel_spans")]
 
     def default_tables():
@@ -1564,7 +1572,9 @@ def preflight(client, me, catalog: str, trace: str, ci_app: str | None, table: d
     answer(13, "SQL alerts", lambda: sum(1 for _ in client.alerts_v2.list_alerts()))
     answer(13, "Genie spaces", lambda: len(client.genie.list_spaces().spaces or []))
 
-    if not trace:
+    if trace == TRACE_UNAVAILABLE:
+        row(14, "INFO", TRACE_NOTICE, show_fix=False)
+    elif not trace:
         row(14, "FIX", "trace table: none typed in trace_table" + (f" (tracing writes to {detected})" if detected else ""))
     else:
         trace_catalog = trace.split(".")[0]
@@ -1603,7 +1613,7 @@ def confirm_word(anchor: str, env: str, catalog: str, trace: str) -> str:
     """The word confirm takes in prepare. It names what it accepts, so neither a yes nor a word left in the widget from an earlier run
     accepts what no stop showed: the release decides the render's changes, env where they go, and a trace table outside the kit's
     catalog is named, since cap-ci's grants on it copy its prompts and replies into kit views. Widgets only, so it holds across runs."""
-    return f"accept {anchor[:12]} for {env}" + (f" and {trace}" if trace and trace.split(".")[0] != catalog else "")
+    return f"accept {anchor[:12]} for {env}" + (f" and {trace}" if trace and trace != TRACE_UNAVAILABLE and trace.split(".")[0] != catalog else "")
 
 
 def step1_access(client, me, write: bool, catalog: str, ci_app: str, trace: str, confirm: str, word: str, rows: list) -> list[str]:
@@ -1618,7 +1628,7 @@ def step1_access(client, me, write: bool, catalog: str, ci_app: str, trace: str,
     Never system.ai (grant refuses it). Returns what still waits for confirm: intake stops on it with everything else confirm accepts,
     so a yes never covers a change no stop listed."""
     needs = [("cap-ci", ci_app, "schema", s, ["USE_SCHEMA", "SELECT"]) for s in SYSTEM_SCHEMAS]
-    if trace:
+    if trace and trace != TRACE_UNAVAILABLE:
         c, s = trace.split(".")[:2]
         needs += [("cap-ci", ci_app, "catalog", c, ["USE_CATALOG"]), ("cap-ci", ci_app, "schema", f"{c}.{s}", ["USE_SCHEMA"]),
                   ("cap-ci", ci_app, "table", trace, ["SELECT"])]
@@ -1675,12 +1685,16 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
         raise Stop(f"{k} typed as {widgets[k]!r}, and {source} has {v!r}: leave it blank for an upgrade, or change it with a config change set")
     widgets = {**widgets, **taken}
     trace = widgets["trace_table"]
-    if trace and not TABLE.fullmatch(trace):
+    if trace and trace != TRACE_UNAVAILABLE and not TABLE.fullmatch(trace):
         raise Stop(f"trace_table {trace!r}: it's <catalog>.<schema>.<table>, each a name of letters, digits and underscores, since the "
                    "kit's views name it in SQL")
     if trace and trace.split(".")[0].lower() == "system":
         raise Stop(f"trace_table {trace!r} is in the system catalog: it's the table the workspace's tracing writes to, in a catalog of yours "
                    "or your org's")
+    # Install keeps existing inputs and upgrade copies them. A widget alone cannot opt those inputs out of trace reads.
+    if trace == TRACE_UNAVAILABLE and stored.get("trace_table") != trace and (
+            upgrading or (widgets["mode"] == "install" and (volumes / catalog / SCHEMA / VOLUME / "config" / env / "kit.yaml").is_file())):
+        raise Stop(f'{source} does not specify trace_table: "unavailable". For an installed kit, use an approved config change set.')
     if not any(g.display == "admins" for g in me.groups or []):
         raise Stop(f"{me.user_name} isn't a workspace admin: a workspace admin runs this notebook")
     step(rows, "you", "OK", f"{me.user_name}, a workspace admin")
@@ -1737,6 +1751,13 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
         ci = read_record(inbox / "config" / env / "identities.json").get("service_principals", {}).get("cap-ci") or {}
         ci_app = ci.get("application_id")
         record_at = f"{kit_folder_of(inbox, env, ci_app).rstrip('/')}/{INSTALL_RECORD}" if ci_app else None
+        if widgets["mode"] in ("approve", "apply") and trace == TRACE_UNAVAILABLE and stored.get("trace_table") != trace:
+            # Only the selected draft can retire a live trace destination. Keep its verified pairs for the plan envelope.
+            record, why = install_of(client, record_at, env) if record_at else (None, "no cap-ci identity")
+            if record is None:
+                raise Stop(f"can't verify the trace_table change against the install record: {why}")
+            changes = module_from_zip(io.BytesIO(data), anchor, CHANGES_PY)
+            result["trace_opt_out"] = trace_opt_out_change(volumes, catalog, env, widgets["change"], record, anchor, checked["kit"], changes)
         preflight(client, me, catalog, trace, ci_app, preflight_table(checked["kit"]), rows, result, env, record_at)
         folder = inbox / anchor
         wheel = checked["wheel"]
@@ -2430,6 +2451,37 @@ def read_change(volumes: Path, catalog: str, env: str, change_id: str) -> dict:
     return body
 
 
+def trace_opt_out_change(volumes: Path, catalog: str, env: str, change_id: str, record: dict, anchor: str, kit: Path, changes) -> dict:
+    """Verify the proposed kit.yaml and the complete target digest with the same release code as cap-deploy."""
+    if not CHANGE_ID.fullmatch(change_id):
+        raise Stop("type the id of the trace_table config change set in change")
+    root = volumes / catalog / SCHEMA
+    path = f"config/{env}/kit.yaml"
+    try:
+        draft = changes.load_change(root / CHANGES_VOLUME / change_id, env)
+        if draft.id != change_id:
+            raise Stop(f"change.json doesn't name change {change_id}")
+        proposed = next((f.data.decode("utf-8") for f in draft.files if f.path == path and f.op == "modify"), "")
+        if changes.check_plain_yaml(proposed) or kit_widgets(proposed, catalog)[0].get("trace_table") != TRACE_UNAVAILABLE:
+            raise Stop(f'{change_id} must modify {path} to set terraform.trace_table to "unavailable" to skip trace readiness')
+        digest = record.get(INPUTS_DIGEST)
+        if digest is None:
+            applied = {f"config/{env}/{name}": ("100644", (root / VOLUME / "config" / env / name).read_bytes()) for name in INPUT_FILES}
+        else:
+            if not isinstance(digest, str) or not SHA256.fullmatch(digest) or digest != draft.base[1]:
+                raise Stop(f"{change_id} isn't based on the installed inputs")
+            folder = root / INPUTS_VOLUME / env / digest
+            listing = (folder / "INPUTS").read_bytes()
+            if sha256(listing) != digest:
+                raise Stop("the applied INPUTS manifest doesn't match the install record")
+            applied = changes.read_tree(folder, env, listing)
+        changes.apply_change(applied, record["release"], draft, anchor, changes.release_paths_of(kit), env=env)
+    except changes.ChangeError as error:
+        raise Stop(f"can't verify the trace_table change {change_id}: {error}") from None
+    return {"id": draft.id, "base": {"release": draft.base[0], "inputs": draft.base[1]},
+            "tree": {"release": draft.tree[0], "inputs": draft.tree[1]}}
+
+
 def release_module(inbox: Path, result: dict, path: str) -> types.ModuleType:
     """One of the checked release's own stdlib-only modules (ops/cap_kit_ops/envelope.py, PR-2b-2; approvals.py, PR-2b-1a), from its
     stored zip, by PR-4a-1's chain: the anchor vouches for MANIFEST, MANIFEST's line for the file vouches for its bytes, and the module
@@ -2437,9 +2489,13 @@ def release_module(inbox: Path, result: dict, path: str) -> types.ModuleType:
     zip_name = next((n for n in sorted(result["stored"]) if n.endswith(".zip")), None)
     if not zip_name:
         raise Stop("this release isn't stored: run install or upgrade with it first (or the recovery notebook's prepare)")
-    with zipfile.ZipFile(inbox / result["release"] / zip_name) as z:
+    return module_from_zip(inbox / result["release"] / zip_name, result["release"], path)
+
+
+def module_from_zip(archive: Path | io.BytesIO, anchor: str, path: str) -> types.ModuleType:
+    with zipfile.ZipFile(archive) as z:
         manifest = z.read(MANIFEST)
-        if sha256(manifest) != result["release"]:
+        if sha256(manifest) != anchor:
             raise Stop("the stored release's MANIFEST isn't the anchor you typed")
         source = anchored(z, manifest, path)
     name = "cap_release_" + path.rsplit("/", 1)[1].removesuffix(".py")
@@ -2482,9 +2538,9 @@ def idle(client, job_id: int, env: str) -> None:
         raise Stop(f"run {going[0]['run_id']} of cap-deploy-{env} is {run_state(going[0])[0]}: wait for it to end, then run again")
 
 
-def plan_envelope(client, job_id: int, run_id: int, change: dict, envelope, now: datetime) -> tuple[dict, list[dict]]:
-    """A plan run of a change, as approve reads it: this Job's, TERMINATED SUCCESS, mode plan for this change, ended no more than 24 h
-    ago; then its one envelope, which the release's own envelope.py must accept (well formed, its hash its content's, every stage,
+def plan_envelope(client, job_id: int, run_id: int, change: dict, envelope, now: datetime | None) -> tuple[dict, list[dict]]:
+    """A plan run of a change: this Job's, TERMINATED SUCCESS, mode plan for this change, ended no more than 24 h ago for approval
+    (apply checks approval expiry separately). Its one envelope must pass the release's own envelope.py (well formed, every stage,
     create-only on the approvals table), of this change's release, base and tree. Returns it and the run's steps."""
     run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": run_id}) or {}
     state, how = run_state(run)
@@ -2494,7 +2550,7 @@ def plan_envelope(client, job_id: int, run_id: int, change: dict, envelope, now:
         raise Stop(f"run {run_id} isn't a successful plan run of {change['id']} by this environment's cap-deploy Job: plan it again "
                    "(upgrade, or the recovery notebook's approve with no word)")
     ended = run.get("end_time")
-    if not ended or now.timestamp() * 1000 - ended > APPROVE_HOURS * 3600 * 1000:
+    if not ended or (now is not None and now.timestamp() * 1000 - ended > APPROVE_HOURS * 3600 * 1000):
         raise Stop(f"plan run {run_id} ended more than {APPROVE_HOURS} h ago: plan it again (upgrade, or the recovery notebook's approve with no word)")
     tasks = run.get("tasks") or []
     if len(tasks) != 1 or not tasks[0].get("run_id"):  # cap-deploy's approved_envelope reads the same way (the verifier)
@@ -2767,7 +2823,7 @@ def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, t
     on (verdict_id), checked to exist first."""
     inbox = volumes / catalog / SCHEMA / VOLUME
     gate(rows, result, "approve")
-    change = read_change(volumes, catalog, env, change_id)
+    change = result.get("trace_opt_out") or read_change(volumes, catalog, env, change_id)
     if change["tree"]["release"] != result["release"]:
         raise Stop(f"{change_id} moves to release {change['tree']['release'][:12]}: type that release's anchor in release (prepare stores "
                    "it first)")
@@ -2981,12 +3037,15 @@ def apply(client, me, catalog: str, env: str, volumes: Path, change_id: str, pla
     install record must name the change."""
     inbox = volumes / catalog / SCHEMA / VOLUME
     not_ready(rows, "apply")
-    change = read_change(volumes, catalog, env, change_id)
+    change = result.get("trace_opt_out") or read_change(volumes, catalog, env, change_id)
     if change["tree"]["release"] != result["release"]:
         raise Stop(f"{change_id} moves to release {change['tree']['release'][:12]}: type that release's anchor in release")
     if not RUN_ID.fullmatch(plan_run or ""):
         raise Stop("apply needs the approved plan run: type its ID in plan_run, as approve printed it")
     job_id = notebook_job(client, me, env)
+    if "trace_opt_out" in result:
+        # Bind the readiness exception to this plan before starting apply. cap-deploy checks the approval's own expiry.
+        plan_envelope(client, job_id, int(plan_run), change, release_envelope(inbox, result), None)
     idle(client, job_id, env)
     job_id = reset_job(client, me, catalog, env, rows, result)
     run_id = start_run(client, job_id, apply_run_params(change_id, plan_run), rows, f"apply of change {change_id}")
@@ -3153,7 +3212,7 @@ def make_widgets(dbutils, client, recovery: bool = False) -> None:
     dbutils.widgets.text("catalog", client.metastores.current().default_catalog_name or "", "Kit catalog")
     dbutils.widgets.text("env", "prod", "Environment name")
     dbutils.widgets.text("warehouse", "", "SQL warehouse ID (first install; read from kit.yaml after)")
-    dbutils.widgets.text("trace_table", "", "Trace table, catalog.schema.table (first install; read from kit.yaml after)")
+    dbutils.widgets.text("trace_table", "", "Trace table, catalog.schema.table or unavailable (skip kit trace reads)")
     dbutils.widgets.text("confirm", "", "The word a stop asks for, to accept what it lists")
     if recovery:
         dbutils.widgets.text("account", "", "Account ID (only if the notebook asks)")
@@ -3201,7 +3260,10 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
         me = client.current_user.me()
         make_widgets(dbutils, client, recovery)
         mine = MAIN_WIDGETS + (RECOVERY_WIDGETS if recovery else ())
-        widgets = {k: dbutils.widgets.get(k).strip() if k in mine else "" for k in MAIN_WIDGETS + RECOVERY_WIDGETS + ("developers",)}
+        raw = {k: dbutils.widgets.get(k) if k in mine else "" for k in MAIN_WIDGETS + RECOVERY_WIDGETS + ("developers",)}
+        widgets = {k: v.strip() for k, v in raw.items()}
+        if widgets["trace_table"] == TRACE_UNAVAILABLE:  # the opt-out must be literal, even where other values allow padding
+            widgets["trace_table"] = raw["trace_table"]
         mode = widgets["mode"]
         result.update(mode=mode, catalog=widgets["catalog"], release=widgets["release"] or None, env=widgets["env"])
         if mode != "check":

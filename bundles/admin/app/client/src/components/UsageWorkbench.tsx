@@ -1315,7 +1315,11 @@ export function UsageWorkbench() {
               loading={adoption30d.loading && adoption30d.data === null}
               warming={adoption30d.warming}
               error={plainUsageError('skills and tools usage', adoption30d.error)}
-              empty="No shipped skill or MCP calls recorded in human sessions over the last 30 days."
+              empty={
+                adoption30d.data?.some((r) => r.kind === 'total_30d' && (r.sessions_30d ?? 0) > 0)
+                  ? 'No shipped skill or MCP calls recorded in human sessions over the last 30 days.'
+                  : 'Skill and tool usage is unknown. No human session traces are available for the last 30 days.'
+              }
             >
               {(rows) => (
                 <div className="w-full overflow-x-auto">

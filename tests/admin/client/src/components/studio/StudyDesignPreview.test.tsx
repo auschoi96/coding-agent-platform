@@ -95,6 +95,7 @@ describe('StudyDesignPreview', () => {
 
   it('keeps each criterion with its failure case and independent check, plus defaults and evidence', () => {
     const html = render();
+    expect(html).toContain('includes published skills and MCP servers by default');
     expect(html).toMatch(
       /unique orders · Required.*Pass · Each order.*Fail · An order.*Proposed independent check · Compare IDs/
     );
@@ -106,6 +107,24 @@ describe('StudyDesignPreview', () => {
     expect(html).toContain('Out of scope · Monthly reports');
     expect(html).toContain('Results cover the tested work only.');
     expect(html).toContain('Task proof is still required');
+  });
+
+  it('shows the study-wide exclusion and names explicit candidate additions in the setup review', () => {
+    const html = render({
+      value_card: {
+        ...draft.value_card,
+        claims: draft.value_card.claims.map((claim) => ({ ...claim, pre_registered_claim: 'better' })),
+      },
+      arms_plan: {
+        job_key: 'cap_harbor_regression',
+        attempts: 5,
+        shipped_components: 'none',
+        arms: [{ name: 'with-genie', mcp_servers: 'demo_cat.cap_mcp.genie', skills: 'sql' }],
+      },
+    });
+    expect(html).toContain('All arms start without published skills or MCP servers. Policies still apply.');
+    expect(html).toMatch(/with-genie.*Skills · sql.*MCP servers · demo_cat.cap_mcp.genie/);
+    expect(html).not.toContain('includes published skills');
   });
 
   it('leaves comparison setup pending without inferring a current-only plan or harness', () => {

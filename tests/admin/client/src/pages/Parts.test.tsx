@@ -591,6 +591,43 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     mounted.unmount();
   });
 
+  it.each([true, false])('distinguishes explicit transcript unavailability (%s) from missing config', (unavailable) => {
+    const overview = makeFreshInstallOverview();
+    overview.harnesses.tracing = {
+      ...overview.harnesses.tracing,
+      traceTableConfigured: false,
+      ...(unavailable && { traceTableUnavailable: true }),
+    };
+    overview.skills.rows.push({
+      skillName: 'release-notes',
+      version: 'v1',
+      channel: 'stable',
+      fqn: 'cap_cat.cap_skills_stable.release-notes-v1',
+      inConfig: true,
+      inRepoOverlay: true,
+      livePresent: true,
+      finalizeTime: '2026-12-01T00:00:00Z',
+      owner: null,
+      description: null,
+      driftStatus: 'in_sync',
+    });
+    jsonFixtures.set('/api/cc/parts', { loading: false, error: null, data: overview });
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/catalog?tab=harnesses']}>
+        <PartsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    expect(dom.container.textContent).toContain(unavailable ? 'Trace table:Unavailable' : 'Trace table:Not configured');
+    expect(dom.container.textContent).toContain('Tracing: On');
+    expect(dom.container.textContent.includes('cannot read Unity Gateway transcripts')).toBe(unavailable);
+    if (unavailable) expect(dom.container.textContent).toContain('usage and cost');
+    clickEl(findButton(dom.container, 'Skills'));
+    const href = unavailable ? '/evals?view=studio' : '/benchmarks?part=skill%3Arelease-notes';
+    expect(findElements(dom.container, (el) => el.getAttribute?.('href') === href)).toHaveLength(1);
+    mounted.unmount();
+  });
+
   it('TR1: shows double-storage warning when Claude Code Unity Gateway tracing and the MLflow plugin tier are both on, and hides it when only Codex tracing is on', () => {
     const overview = makeFreshInstallOverview();
     jsonFixtures.set('/api/cc/parts', {
@@ -617,7 +654,7 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     clickEl(findButton(dom.container, 'Policy'));
     expect(byTestId(dom.container, 'mlflow-plugin-tier-status')?.textContent).toContain('On');
     const warn = byTestId(dom.container, 'tracing-double-storage-warning');
-    expect(warn?.textContent).toContain('Claude Code sessions are stored twice');
+    expect(warn?.textContent).toContain('Claude Code sessions may be stored twice');
     expect(warn?.textContent).toContain('separate table');
     mounted.unmount();
 

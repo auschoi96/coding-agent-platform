@@ -15,9 +15,11 @@ import {
   RESERVED_CLAUDE_DROPIN_NAMES,
   SHIPPED_REGISTRY_DATASET_SUITES,
   SHIPPED_SUITE_COUNTS,
+  buildCalibrationArmsPreset,
   buildJobParameters,
   buildParamsSummary,
   buildTrialOnlyModelNotes,
+  computeParamsSha256,
   lookupShippedSuiteTaskCount,
   queryDailySpendUsdObo,
   resolveSuiteTaskCount,
@@ -617,6 +619,9 @@ describe('App Actions Broker (launch_eval_run)', () => {
       expect(idx).toBeGreaterThan(-1);
       const nextIdx = jobsYmlText.indexOf('\n    cap_', idx + 10);
       const block = nextIdx === -1 ? jobsYmlText.slice(idx) : jobsYmlText.slice(idx, nextIdx);
+      expect(block).toMatch(/- name: shipped_components\s+default: config/);
+      expect(block).toMatch(/- --shipped-components\s+- "\{\{job\.parameters\.shipped_components\}\}"/);
+      expect(block).toMatch(/- --variant\s+- "\{\{job\.parameters\.variant\}\}"/);
       const pIdx = block.indexOf('      parameters:');
       const eIdx = block.indexOf('      environments:');
       const pBlock = block.slice(pIdx, eIdx);
@@ -629,6 +634,10 @@ describe('App Actions Broker (launch_eval_run)', () => {
 
     const regAllowed = extractJobParamNames('cap_harbor_regression');
     const codexAllowed = extractJobParamNames('cap_harbor_codex');
+    for (const allowed of [regAllowed, codexAllowed]) {
+      expect(allowed.has('shipped_components')).toBe(true);
+      expect(allowed.has('variant')).toBe(true);
+    }
 
     const regParams = buildJobParameters({
       job_key: 'cap_harbor_regression',
@@ -2973,6 +2982,41 @@ describe('App Actions Broker (launch_eval_run)', () => {
     ).toThrow(/anthropic\//i);
   });
 
+  it('forwards governed instructions on Claude known-bad and rejects them on aa-null and Codex', async () => {
+    const instructions_file = '/Volumes/test_cat/cap_evals/study_config/instructions/known-bad/CLAUDE.md';
+    const arms = buildCalibrationArmsPreset({ knownBad: { instructions_file } });
+    const body = validLaunchBody({ suite: 'suites/smoke.yaml', calibration_mode: true, arms });
+    const h = startHarness({ volumeDirs: { [path.posix.dirname(instructions_file)]: [{ name: 'CLAUDE.md' }] } });
+    const prep = await h.request('POST', '/api/cc/actions/prepare', body);
+    expect(prep.status).toBe(200);
+    const confirmed = await h.request('POST', '/api/cc/actions/confirm', { confirm_token: prep.body.confirm_token });
+    expect(confirmed.status).toBe(200);
+    const run = h.calls.spApi.find((call) => call.path === '/api/2.2/jobs/run-now');
+    const params = (run?.payload as { job_parameters: Record<string, string> }).job_parameters;
+    expect(JSON.parse(params.arms)).toEqual([
+      { name: 'aa-null', variant: 'cal:aa-null' },
+      { name: 'known-bad', variant: 'cal:known-bad', instructions_file },
+    ]);
+    expect(() =>
+      validatePrepareRequest({ ...body, params: { ...body.params, job_key: 'cap_harbor_codex' } }, 'test_cat', 'dev')
+    ).toThrow(/instructions_file/);
+    expect(() =>
+      validatePrepareRequest(
+        { ...body, params: { ...body.params, arms: [{ ...arms[0], instructions_file }, arms[1]] } },
+        'test_cat',
+        'dev'
+      )
+    ).toThrow(/aa-null arm must not override/);
+  });
+
+  it('includes the component policy in the confirmation digest independently of the server variant', () => {
+    const { params } = validatePrepareRequest(validLaunchBody({ study_id: 'study-1', shipped_components: 'none' }));
+    expect(params.variant).toBe('study:explicit-components');
+    expect(computeParamsSha256(params, null)).not.toBe(
+      computeParamsSha256({ ...params, shipped_components: undefined }, null)
+    );
+  });
+
   it('S2-3 pinned-sync: top-level skills/mcp variant guard and model provider prefixes match harbor_job.py and jobs.yml', () => {
     // 1. Pin the top-level (skills or mcp) -> variant requirement against evals/harbor/harbor_job.py.
     const harborJobPy = fs.readFileSync(path.join(REPO_ROOT, 'evals/harbor/harbor_job.py'), 'utf8');
@@ -3302,6 +3346,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
       'print(json.dumps({',
       '    "keys": sorted(arms.KEYS),',
       '    "arms": [{"name": a.name, "variant": a.variant, "subagents_dir": a.subagents_dir} for a in parsed],',
+      '    "mcp_servers": [a.mcp_servers for a in parsed],',
       '}))',
     ].join('\n');
 
@@ -3320,6 +3365,25 @@ describe('App Actions Broker (launch_eval_run)', () => {
       { name: 'f0-cc', variant: 'subagents:base-v1+arm:f0-cc', subagents_dir: subDir },
       { name: 'opus-sub', variant: 'subagents:base-v1+arm:opus-sub', subagents_dir: subDir },
     ]);
+
+    const controlled = validatePrepareRequest(
+      validLaunchBody({
+        study_id: 'test-mcp',
+        shipped_components: 'none',
+        arms: [{ name: 'with-mcp', mcp_servers: 'test_cat.tools.sql' }],
+      })
+    );
+    const parsedStudy = execFileSync(pyBin, ['-I', '-c', pyScript], {
+      input: JSON.stringify(buildJobParameters(controlled.params)),
+      encoding: 'utf8',
+    });
+    expect(JSON.parse(parsedStudy)).toMatchObject({
+      arms: [
+        { name: 'current', variant: 'study:explicit-components' },
+        { name: 'with-mcp', variant: 'study:explicit-components+arm:with-mcp' },
+      ],
+      mcp_servers: [[], ['test_cat.tools.sql']],
+    });
 
     // Pin jobs.yml: cap_harbor_regression declares subagents_dir; cap_harbor_codex does not.
     const jobsYml = fs.readFileSync(JOBS_YML, 'utf8');

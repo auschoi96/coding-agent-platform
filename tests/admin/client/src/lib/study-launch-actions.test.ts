@@ -316,6 +316,7 @@ describe('study-launch-actions', () => {
       study_run_kind: 'measurement',
     });
     expect(req.calibration_mode).toBeUndefined();
+    expect(req).not.toHaveProperty('shipped_components');
     expect(req.arms).toEqual([
       {
         name: 'candidate-skill',
@@ -324,6 +325,19 @@ describe('study-launch-actions', () => {
         model: VALID_CLAUDE_MODEL,
       },
     ]);
+  });
+
+  it('measures Claude with Genie only on the explicit candidate when published components are excluded', () => {
+    const study = makeCalibratedStudy();
+    const candidate = { name: 'with-genie', mcp_servers: 'demo_cat.cap_mcp.genie' };
+    study.arms_plan = { ...study.arms_plan!, shipped_components: 'none', arms: [{ name: 'current' }, candidate] };
+    const result = resolveStep9LaunchContext(study, [makeReceipt()], true);
+    if (!result.ok) throw new Error(result.reason);
+    const request = buildStep9MeasurementRequest(result.context);
+    expect(request.shipped_components).toBe('none');
+    expect(request.arms).toStrictEqual([candidate]);
+    expect(request).not.toHaveProperty('mcp_servers');
+    expect(request).not.toHaveProperty('variant');
   });
 
   it('round-trips BYO arm wheelhouse field command_pip_find_links through shared projectStudyArmsPlanToBrokerArms', () => {

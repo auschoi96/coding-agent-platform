@@ -8,12 +8,14 @@ import {
   prepareCalibrationForStudy,
   prepareKnownAnswerForStudy,
   resolveStudyTrustLaunchContext,
+  stagePlanOnlyControl,
 } from '@/lib/trust-check-actions';
 import type { StudySpecRevision } from '@app/shared/study-types';
 
 const DIGEST_CARD = 'a'.repeat(64);
 const DIGEST_LOCK = 'b'.repeat(64);
 const DIGEST_SUITE = 'c'.repeat(64);
+const CONTROL_FILE = '/Volumes/demo_cat/cap_evals/study_config/instructions/demo-study-1-abc123456789/CLAUDE.md';
 
 function makeSealedStudy(overrides: Partial<StudySpecRevision> = {}): StudySpecRevision {
   return {
@@ -135,6 +137,7 @@ describe('trust-check-actions', () => {
   it('builds non-circular study-bound calibration_mode payload with zero study candidate arms and zero overrides on aa-null', () => {
     const study = makeSealedStudy();
     const req = buildCalibrationPrepareRequest(study, {
+      knownBadInstructionsFile: CONTROL_FILE,
       knownBadModel: 'coding_fast',
       includeKnownGoodHint: true,
       studySuiteDigest: DIGEST_SUITE,
@@ -144,6 +147,7 @@ describe('trust-check-actions', () => {
     expect(req.params.job_key).toBe('cap_harbor_regression');
     expect(req.params.suite).toBe('envs/prod/suites/demo-suite.yaml');
     expect(req.params.calibration_mode).toBe(true);
+    expect(req.params).not.toHaveProperty('shipped_components');
     expect(req.params.study_run_kind).toBe('calibration');
     expect(req.params.study_id).toBe('demo-study-1');
     expect(req.params.study_revision).toBe(4);
@@ -161,7 +165,50 @@ describe('trust-check-actions', () => {
 
     // aa-null must carry zero overrides
     expect(req.params.arms[0]).toEqual({ name: 'aa-null', variant: 'cal:aa-null' });
-    expect(req.params.arms[1]).toEqual({ name: 'known-bad', variant: 'cal:known-bad', model: 'coding_fast' });
+    expect(req.params.arms[1]).toEqual({
+      name: 'known-bad',
+      variant: 'cal:known-bad',
+      model: 'coding_fast',
+      instructions_file: CONTROL_FILE,
+    });
+    expect(req.params.arms[2]).not.toHaveProperty('instructions_file');
+  });
+
+  it('refuses missing Claude instructions and refuses Claude-only instructions on Codex', () => {
+    const study = makeSealedStudy();
+    expect(() => buildCalibrationPrepareRequest(study)).toThrow(/stage/i);
+    expect(() => buildCalibrationPrepareRequest(study, { knownBadInstructionsFile: ' ' })).toThrow(/stage/i);
+    study.arms_plan!.job_key = 'cap_harbor_codex';
+    expect(() => buildCalibrationPrepareRequest(study, { knownBadInstructionsFile: CONTROL_FILE })).toThrow(/Claude/);
+  });
+
+  it('refuses invalid study IDs and too little space for a unique slug without writing', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    for (const id of ['../another', 'x'.repeat(64)]) {
+      await expect(stagePlanOnlyControl(id)).rejects.toThrow(/study ID/);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+    expect(() => buildCalibrationPrepareRequest(makeSealedStudy({ study_id: 'x'.repeat(51) }))).toThrow(/stage/i);
+  });
+
+  it('applies the sealed exclusion only to Layer B and keeps candidate MCP servers out of calibration', () => {
+    const study = makeSealedStudy();
+    study.arms_plan = {
+      ...study.arms_plan!,
+      shipped_components: 'none',
+      arms: [{ name: 'with-genie', mcp_servers: 'demo_cat.cap_mcp.genie' }],
+    };
+    expect(() => buildCalibrationPrepareRequest({ ...study, status: 'card_locked' })).toThrow(/not sealed/i);
+    expect(buildKnownAnswerPrepareRequest(study).params).not.toHaveProperty('shipped_components');
+    const { params } = buildCalibrationPrepareRequest(study, { knownBadInstructionsFile: CONTROL_FILE });
+    expect(params.shipped_components).toBe('none');
+    expect(params).not.toHaveProperty('variant');
+    expect(params).not.toHaveProperty('mcp_servers');
+    expect(params.arms).toStrictEqual([
+      { name: 'aa-null', variant: 'cal:aa-null' },
+      { name: 'known-bad', variant: 'cal:known-bad', instructions_file: CONTROL_FILE },
+    ]);
   });
 
   it('dispatches POST /api/cc/actions/prepare and POST /api/cc/actions/confirm with CSRF header', async () => {
@@ -208,13 +255,21 @@ describe('trust-check-actions', () => {
 
     const study = makeSealedStudy();
     await prepareKnownAnswerForStudy(study);
-    await prepareCalibrationForStudy(study);
+    await prepareCalibrationForStudy(study, { knownBadInstructionsFile: CONTROL_FILE });
     await confirmStudyTrustAction('tok-1', true);
 
     expect(calls).toHaveLength(3);
     expect(calls[0].url).toBe('/api/cc/actions/prepare');
     expect((calls[0].body as { action_name: string }).action_name).toBe('launch_known_answer');
     expect(calls[1].url).toBe('/api/cc/actions/prepare');
+    expect(calls[1].body).toMatchObject({
+      params: {
+        arms: [
+          { name: 'aa-null', variant: 'cal:aa-null' },
+          { name: 'known-bad', variant: 'cal:known-bad', instructions_file: CONTROL_FILE },
+        ],
+      },
+    });
     expect(
       (calls[1].body as { params: { calibration_mode: boolean; study_run_kind: string } }).params.calibration_mode
     ).toBe(true);

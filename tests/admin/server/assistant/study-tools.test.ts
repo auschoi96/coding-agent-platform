@@ -412,6 +412,7 @@ describe('study step proposal authority', () => {
     const plan = {
       job_key: 'cap_harbor_regression',
       attempts: 5,
+      shipped_components: 'none',
       arms: [
         { name: 'model', model: 'test-model' },
         { name: 'skill', skills: 'checker' },
@@ -433,7 +434,12 @@ describe('study step proposal authority', () => {
     expect((await propose('study-1', { ...plan, report_pair: { ...pair, candidate: 'model' } })).isError).toBe(true);
     expect((await propose('study-1', plan)).isError).toBeUndefined();
     expect(onStudyProposal).toHaveBeenCalledTimes(1);
-    expect(onStudyProposal.mock.calls[0][0].payload).toMatchObject({ report_pair: pair, arms: plan.arms });
+    expect(onStudyProposal.mock.calls[0][0].payload).toMatchObject({
+      report_pair: pair,
+      arms: plan.arms,
+      shipped_components: 'none',
+    });
+    expect((await propose('study-1', { ...plan, shipped_components: 'everything' })).isError).toBe(true);
     const stale = createAssistantTools(
       makeBaseDeps({
         studio: { studyId: 'study-1', revision: 2, step: 7 },
@@ -451,6 +457,8 @@ describe('study step proposal authority', () => {
       purpose_brief_json: JSON.stringify(brief),
       revision_num: '8',
       arms_plan_json: JSON.stringify({ current_model: 'private-other-step' }),
+      metrics_json: '[{"name":"private-metric"}]',
+      claims_matrix_json: '{"rows":[{"task_slug":"private-task"},{}]}',
     });
     const tools = createAssistantTools(
       makeBaseDeps({
@@ -465,6 +473,9 @@ describe('study step proposal authority', () => {
     expect(result).toContain('"revision_num": 8');
     expect(result).toContain(brief.summary);
     expect(result).not.toContain('private-other-step');
+    expect(result).toContain('"planned_task_count": 2');
+    expect(result).toContain('"saved_metric_count": 1');
+    expect(result).not.toMatch(/private-metric|private-task/);
     expect(result).not.toContain('alice@example.com');
     expect(await read(1)).toContain('ex-1');
     expect(await read(3)).toContain('"value": null');

@@ -57,6 +57,7 @@ export function Step7ArmsEditor({
   onProposeCanonicalByoArms,
 }: Step7ArmsEditorProps) {
   const editable = canEdit && !isStudyLocked && !busy;
+  const excludePublished = armsPlan.shipped_components === 'none';
   const nextRowKeyRef = useRef(armsPlan.arms.length);
   const [rowKeys, setRowKeys] = useState<string[]>(() => armsPlan.arms.map((_, i) => `arm-item-${i + 1}`));
   const [expandedEnvRows, setExpandedEnvRows] = useState<Record<string, boolean>>({});
@@ -210,10 +211,43 @@ export function Step7ArmsEditor({
         )}
       </div>
 
+      <div className="space-y-1 rounded-lg border border-border p-3">
+        <div className="flex items-center gap-2">
+          <input
+            id="step7-exclude-published"
+            data-testid="step7-exclude-published"
+            type="checkbox"
+            aria-describedby="step7-components-help"
+            disabled={!editable}
+            checked={excludePublished}
+            onChange={(event) => {
+              const next = { ...armsPlan };
+              if (event.target.checked) next.shipped_components = 'none';
+              else delete next.shipped_components;
+              onChange(next);
+            }}
+          />
+          <Label htmlFor="step7-exclude-published">Exclude published skills and MCP servers for this study</Label>
+        </div>
+        <p id="step7-components-help" className="text-sm text-muted-foreground">
+          {excludePublished
+            ? armsPlan.baseline_only
+              ? 'The current harness starts without published skills or MCP servers.'
+              : 'Current and all candidates start without published skills or MCP servers. Candidates keep the skills and MCP servers you specify below.'
+            : 'The job includes published skills and MCP servers by default.'}{' '}
+          Policies still apply.
+        </p>
+        {editable && !armsPlan.baseline_only && (
+          <p className="text-sm text-muted-foreground">
+            To compare {armsPlan.job_key === 'cap_harbor_codex' ? 'Codex' : 'Claude Code'} with and without Genie,{' '}
+            {!excludePublished && 'check this box and '}enter the Genie MCP server only on the candidate.
+          </p>
+        )}
+      </div>
+
       {armsPlan.baseline_only ? (
         <p className="rounded-lg bg-muted p-3 text-sm" data-testid="step7-baseline-only">
-          Current setup only. The job uses the published skills and MCP servers. This measurement does not change the
-          accepted baseline.
+          Current setup only. This measurement does not change the accepted baseline.
         </p>
       ) : (
         <div className="space-y-2">

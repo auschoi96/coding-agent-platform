@@ -72,8 +72,9 @@ function makeSealedStudy(
     job_key?: StudyArmsPlan['job_key'];
     attempts?: number;
     n_concurrent?: number;
-    current_model?: string;
+    current_model?: string | null;
     candidateModel?: string;
+    explicitComponents?: boolean;
     baselineOnly?: boolean;
     tamperStoredLockDigest?: string;
     tamperStoredCardDigest?: string;
@@ -106,16 +107,21 @@ function makeSealedStudy(
   const environment: StudyEnvironmentSpec = {
     mode: 'default_ubuntu',
   };
+  const currentModel = overrides.current_model === undefined ? DEFAULT_MODEL : overrides.current_model;
   const arms_plan: StudyArmsPlan = {
     job_key: overrides.job_key ?? 'cap_harbor_regression',
     attempts: overrides.attempts ?? 3,
     ...(overrides.n_concurrent !== undefined ? { n_concurrent: overrides.n_concurrent } : {}),
-    current_model: overrides.current_model ?? DEFAULT_MODEL,
+    ...(currentModel ? { current_model: currentModel } : {}),
     arms: [
-      { name: 'current', model: overrides.current_model ?? DEFAULT_MODEL },
+      ...(currentModel ? [{ name: 'current', model: currentModel }] : []),
       { name: 'cand-a', model: overrides.candidateModel ?? ALT_MODEL },
     ],
   };
+  if (overrides.explicitComponents) {
+    arms_plan.shipped_components = 'none';
+    arms_plan.arms = [{ name: 'with-mcp', mcp_servers: 'test_cat.tools.sql' }];
+  }
   if (overrides.baselineOnly) {
     value_card.claims[0].pre_registered_claim = 'baseline';
     delete value_card.claims[0].margin;
@@ -339,7 +345,7 @@ function createStudyHarness(
     return { status: statusCode, body: jsonBody };
   }
 
-  return { callRoute, runNowCalls, auditInserts, studySqlQueries, confirmStore };
+  return { callRoute, runNowCalls, auditInserts, studySqlQueries, confirmStore, oboRunSql, spApiCall };
 }
 
 describe('Next12 Head 1: Study run binding in broker.ts (G1–G5)', () => {
@@ -510,8 +516,62 @@ describe('Next12 Head 1: Study run binding in broker.ts (G1–G5)', () => {
     expect(String(rArms.body.error)).toMatch(/candidate arms do not match/i);
   });
 
-  it('binds a current-only study through prepare and confirm and rejects extra settings', async () => {
-    const study = makeSealedStudy({ baselineOnly: true });
+  it.each(['calibration', 'measurement'] as const)(
+    'keeps the Job default model implicit and rejects unsealed overrides before spend during %s',
+    async (study_run_kind) => {
+      const study = makeSealedStudy({ current_model: null });
+      const h = createStudyHarness({
+        getStudy: () => study,
+        getCalibration: () => ({
+          calibration_id: 'cal-default',
+          suite_digest: CAL_SUITE_DIGEST,
+          overall_trust_status: 'pass',
+        }),
+      });
+      const calibration = study_run_kind === 'calibration';
+      const prepare = (patch: Record<string, unknown> = {}) =>
+        h.callRoute('POST /api/cc/actions/prepare', {
+          action_name: 'launch_eval_run',
+          params: {
+            job_key: study.arms_plan.job_key,
+            suite: DEFAULT_SUITE,
+            study_id: study.study_id,
+            study_run_kind,
+            calibration_mode: calibration,
+            arms: calibration ? buildCalibrationArmsPreset({ knownBad: { model: ALT_MODEL } }) : study.arms_plan.arms,
+            attempts: calibration ? 1 : 3,
+            n_concurrent: 2,
+            ...patch,
+          },
+        });
+      for (const patch of [
+        { model: DEFAULT_MODEL },
+        { variant: 'other' },
+        { skills: '' },
+        { mcp_servers: '' },
+        { variant: 'other', subagents_dir: '/Volumes/test_cat/cap_evals/study_config/subagents/extra' },
+        { pre_registered_claim: 'safe' },
+      ]) {
+        expect((await prepare(patch)).status, JSON.stringify(patch)).toBe(409);
+      }
+      expect(h.spApiCall).not.toHaveBeenCalled();
+      expect(h.oboRunSql).not.toHaveBeenCalledWith(expect.stringMatching(/COALESCE\(SUM\(/i), expect.anything());
+      const prep = await prepare();
+      expect(prep.status).toBe(200);
+      expect(h.spApiCall).toHaveBeenCalledWith(
+        'GET',
+        '/api/2.1/unity-catalog/model-services/test_cat.cap_gateway.coding_default'
+      );
+      expect((prep.body.card as { estimated_cost_usd: number }).estimated_cost_usd).toBeGreaterThan(0);
+      const confirmed = await h.callRoute('POST /api/cc/actions/confirm', { confirm_token: prep.body.confirm_token });
+      expect(confirmed.status).toBe(200);
+      expect(h.runNowCalls).toHaveLength(1);
+      expect(h.runNowCalls[0].job_parameters).not.toHaveProperty('model');
+    }
+  );
+
+  it.each([false, true])('guards current-only studies (explicit=%s)', async (explicitComponents) => {
+    const study = makeSealedStudy({ baselineOnly: true, explicitComponents });
     const h = createStudyHarness({
       getStudy: () => study,
       getCalibration: () => ({
@@ -533,11 +593,12 @@ describe('Next12 Head 1: Study run binding in broker.ts (G1–G5)', () => {
           study_id: study.study_id,
           study_run_kind: 'measurement',
           reason: 'Measure current performance',
+          ...(explicitComponents ? { shipped_components: 'none' } : {}),
           ...patch,
         },
       });
     expect((await prepare({ arms: [{ name: 'extra', model: ALT_MODEL }] })).status).toBe(409);
-    expect((await prepare({ variant: 'other', skills: 'additional' })).status).toBe(409);
+    expect((await prepare({ variant: 'other', skills: 'additional' })).status).toBe(explicitComponents ? 400 : 409);
     const prep = await prepare();
     expect(prep.status).toBe(200);
     expect(h.runNowCalls).toHaveLength(0);
@@ -553,6 +614,143 @@ describe('Next12 Head 1: Study run binding in broker.ts (G1–G5)', () => {
     });
     expect(params).not.toHaveProperty('arms');
     expect(params).not.toHaveProperty('pre_registered_claim');
+    if (explicitComponents) {
+      expect(params).toMatchObject({ shipped_components: 'none', variant: 'study:explicit-components' });
+    } else {
+      expect(params).not.toHaveProperty('shipped_components');
+      expect(params).not.toHaveProperty('variant');
+    }
+  });
+
+  it.each(['cap_harbor_regression', 'cap_harbor_codex'] as const)(
+    'binds both Layer B and measurement to the sealed component choice on %s',
+    async (job_key) => {
+      const model = job_key === 'cap_harbor_codex' ? CODEX_MODEL : DEFAULT_MODEL;
+      const plan = (explicitComponents: boolean) =>
+        makeSealedStudy({ job_key, current_model: model, explicitComponents });
+      for (const study_run_kind of ['calibration', 'measurement'] as const) {
+        const calibration = study_run_kind === 'calibration';
+        let study = plan(true);
+        const h = createStudyHarness({
+          getStudy: () => study,
+          getCalibration: () =>
+            calibration
+              ? null
+              : {
+                  calibration_id: 'cal-pass',
+                  suite_digest: CAL_SUITE_DIGEST,
+                  overall_trust_status: 'pass',
+                },
+        });
+        const arms = calibration
+          ? buildCalibrationArmsPreset({ knownBad: { variant: 'cal:known-bad' } })
+          : study.arms_plan.arms;
+        const prepare = (patch: Record<string, unknown> = {}) =>
+          h.callRoute('POST /api/cc/actions/prepare', {
+            action_name: 'launch_eval_run',
+            params: {
+              job_key,
+              model,
+              study_run_kind,
+              arms,
+              suite: DEFAULT_SUITE,
+              study_id: study.study_id,
+              attempts: calibration ? 1 : 3,
+              n_concurrent: 2,
+              ...(calibration ? { calibration_mode: true } : {}),
+              shipped_components: 'none',
+              ...patch,
+            },
+          });
+        const confirm = (confirm_token: unknown) =>
+          h.callRoute('POST /api/cc/actions/confirm', {
+            confirm_token,
+            acknowledge_unknown_cost: true,
+          });
+        const missing = await prepare({ shipped_components: undefined });
+        expect(missing.status).toBe(409);
+        expect(missing.body.error).toMatch(/shipped_components/);
+        for (const override of [undefined, model.replace('coding_default', 'coding_alt')]) {
+          const drift = await prepare({ model: override });
+          expect(drift.status).toBe(409);
+          expect(drift.body.error).toMatch(/current model/i);
+        }
+        if (job_key === 'cap_harbor_codex') {
+          const effort = await prepare({ reasoning_effort: 'high' });
+          expect(effort.status).toBe(409);
+          expect(effort.body.error).toMatch(/reasoning_effort/);
+        }
+        const first = await prepare();
+        expect(first.status).toBe(200);
+        study = plan(false);
+        const unexpected = await prepare();
+        expect(unexpected.status).toBe(409);
+        expect(unexpected.body.error).toMatch(/shipped_components/);
+        const drift = await confirm(first.body.confirm_token);
+        expect(drift.status).toBe(409);
+        expect(drift.body.code).toBe('STUDY_PLAN_DRIFT');
+        expect(h.auditInserts).toHaveLength(0);
+        expect(h.runNowCalls).toHaveLength(0);
+
+        study = plan(true);
+        const prep = await prepare();
+        expect(prep.status).toBe(200);
+        const card = prep.body.card as Record<string, string>;
+        expect(card.params_summary).toContain('shipped_components=none');
+        expect(card.params_summary).toContain('variant=study:explicit-components');
+        expect(card.spend_counting_note).toContain('excludes published skills and MCP servers');
+        expect((await confirm(prep.body.confirm_token)).status).toBe(200);
+        expect(h.runNowCalls).toHaveLength(1);
+        expect(h.runNowCalls[0].job_id).toBe(job_key === 'cap_harbor_codex' ? 4002 : 4001);
+        const params = h.runNowCalls[0].job_parameters as Record<string, string>;
+        expect(params).toMatchObject({
+          model,
+          shipped_components: 'none',
+          variant: 'study:explicit-components',
+          study_lock_digest: study.study_lock_digest,
+          study_run_kind,
+        });
+        expect(params).not.toHaveProperty('skills');
+        expect(params).not.toHaveProperty('mcp_servers');
+        expect(params).not.toHaveProperty('reasoning_effort');
+        expect(JSON.parse(params.arms)).toEqual(arms);
+        expect(h.auditInserts[0].params_summary).toBe(card.params_summary);
+      }
+    }
+  );
+
+  it('refuses unbound component choices, overrides on current, and caller use of the reserved variant', async () => {
+    const study = makeSealedStudy({ explicitComponents: true });
+    const h = createStudyHarness({ getStudy: () => study });
+    for (const patch of [
+      { study_id: undefined },
+      { shipped_components: 'config' },
+      { shipped_components: null },
+      { shipped_components: 'none ' },
+      { variant: 'other' },
+      { variant: 'study:explicit-components' },
+      { variant: 'study:explicit-components', shipped_components: undefined, study_id: undefined },
+      { arms: [{ name: 'spoof', variant: 'study:explicit-components+arm:with-mcp' }], shipped_components: undefined },
+      { skills: 'skills/docs/v1' },
+      { mcp_servers: 'test_cat.tools.sql' },
+    ]) {
+      const res = await h.callRoute('POST /api/cc/actions/prepare', {
+        action_name: 'launch_eval_run',
+        params: {
+          job_key: study.arms_plan.job_key,
+          study_id: study.study_id,
+          suite: DEFAULT_SUITE,
+          arms: study.arms_plan.arms,
+          attempts: 3,
+          n_concurrent: 2,
+          shipped_components: 'none',
+          ...patch,
+        },
+      });
+      expect(res.status).toBe(400);
+    }
+    expect(h.studySqlQueries).toHaveLength(0);
+    expect(h.runNowCalls).toHaveLength(0);
   });
 
   it('G4: Step 9 measurement launch requires pass/warn study_calibration_v1 receipt and binds study_suite_digest', async () => {
@@ -654,6 +852,8 @@ describe('Next12 Head 1: Study run binding in broker.ts (G1–G5)', () => {
     expect(jobParams.study_lock_digest).toBe(spec.study_lock_digest);
     expect(jobParams.study_suite_digest).toBe(CAL_SUITE_DIGEST);
     expect(jobParams.study_run_kind).toBe('measurement');
+    expect(jobParams).not.toHaveProperty('shipped_components');
+    expect(jobParams).not.toHaveProperty('variant');
   });
 
   it('G5: TOCTOU drift between prepare and confirm returns 409 STUDY_PLAN_DRIFT with 0 jobs/run-now calls', async () => {
@@ -751,6 +951,7 @@ describe('Next12 Head 1: Study run binding in broker.ts (G1–G5)', () => {
         attempts: 1,
         n_concurrent: 2,
         calibration_mode: true,
+        model: DEFAULT_MODEL,
         reason: 'Step 8 calibration',
         study_id: spec.study_id,
       },
@@ -774,11 +975,13 @@ describe('Next12 Head 1: Study run binding in broker.ts (G1–G5)', () => {
     expect(jobParams.study_id).toBe(spec.study_id);
     expect(jobParams.study_revision).toBe(String(spec.revision_num));
     expect(jobParams.study_run_kind).toBe('calibration');
+    expect(jobParams).not.toHaveProperty('shipped_components');
+    expect(jobParams).not.toHaveProperty('variant');
     expect(jobParams.study_suite_digest).toBeUndefined();
   });
 
   it('launch_known_answer verifies optional study_id against study_specs_v1 at prepare and confirm', async () => {
-    let currentSpec = makeSealedStudy({ revision_num: 2 });
+    let currentSpec = makeSealedStudy({ revision_num: 2, explicitComponents: true });
     const h = createStudyHarness({ getStudy: () => currentSpec });
 
     const prep = await h.callRoute('POST /api/cc/actions/prepare', {

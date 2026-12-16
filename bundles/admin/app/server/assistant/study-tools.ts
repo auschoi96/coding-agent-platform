@@ -241,6 +241,29 @@ export async function readProposalSnapshot(
   return { latest, row: rows[0] };
 }
 
+// The active screen can be Step 1 on a copied study with a complete task plan.
+// Counts describe saved declarations only. They say nothing about proof or adoption.
+function savedDesignCounts(row: (string | null)[]) {
+  function count(column: 'metrics_json' | 'claims_matrix_json') {
+    const raw = row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf(column)];
+    if (raw === undefined) return null;
+    if (!raw) return 0;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      const items =
+        column === 'metrics_json'
+          ? parsed
+          : parsed && typeof parsed === 'object' && 'rows' in parsed
+            ? parsed.rows
+            : null;
+      return Array.isArray(items) ? items.length : null;
+    } catch {
+      return null;
+    }
+  }
+  return { saved_metric_count: count('metrics_json'), planned_task_count: count('claims_matrix_json') };
+}
+
 export function createStudyAssistantTools(deps: StudyToolDeps) {
   const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
   const proposalOnly = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
@@ -590,6 +613,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             revision_num: latest.revision_num,
             status: latest.status,
             step: args.step,
+            ...savedDesignCounts(row),
             field,
             value,
           });
@@ -646,6 +670,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           revision_num: Number(row[1] ?? 0) || 0,
           status: row[2] ?? 'draft',
           current_step: Number(row[3] ?? 1) || 1,
+          ...savedDesignCounts(row),
           value_card_digest: row[9] || null,
           study_lock_digest: row[16] || null,
           calibrations: calRows.map((c) => ({
@@ -776,6 +801,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           ],
           7: [
             'job_key',
+            'shipped_components',
             'attempts',
             'n_concurrent',
             'current_model',

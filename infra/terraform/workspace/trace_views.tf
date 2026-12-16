@@ -1,14 +1,17 @@
 # ---- Trace views (unified trace table) ---------------------------------------------------
-# The gateway logs every request to the workspace's unified trace table, prompts and replies included, for any harness. These views
+# When configured, the gateway logs requests to the workspace's unified trace table, prompts and replies included. These views
 # keep the coding-agent requests (joined to their usage rows for the session ID and harness, which the spans don't carry) and turn
 # each one into its new turn: the prompt or tool results it sends and the tool calls or reply it gets back. agent_turns holds the
 # text, so it lives in cap_traces with its own readers; agent_requests and agent_sessions keep only names, hashes and flags, so the
 # cap_obs readers (dashboards, alerts) get them. docs/evidence/m13-trace-table-evals.md
 
 locals {
+  # No UG destination: keep both views' projections and grants, but give every span scan
+  # a typed, empty input. This constant never reads a table or changes gateway tracing.
+  empty_trace_spans = "(SELECT CAST(NULL AS TIMESTAMP) AS time, CAST(NULL AS STRING) AS trace_id, CAST(NULL AS STRING) AS kind, CAST(NULL AS VARIANT) AS attributes WHERE FALSE)"
   trace_vars = {
     catalog     = local.kit.catalog
-    trace_table = local.kit.trace_table
+    trace_table = local.kit_trace_unavailable ? local.empty_trace_spans : local.kit.trace_table
     days        = local.kit.trace_view_days
     # The gateway cuts an attribute at 3 MiB; a request that long no longer parses.
     truncated_at = 3140000

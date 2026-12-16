@@ -61,7 +61,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
 });
 
 import { installTestDom, mountReact } from '../../lib/test-dom';
-import type { PrepareActionResponse } from '@app/shared/action-types';
+import type { LaunchEvalRunInput, PrepareActionResponse } from '@app/shared/action-types';
 import type { StudyCalibrationReceipt, StudySpecRevision } from '@app/shared/study-types';
 import type { TrustCheckLoadState } from '@/components/studio/TrustCheckPanel';
 import { TrustCheckController } from '@/components/studio/TrustCheckController';
@@ -223,22 +223,47 @@ function receipt(overrides: Partial<StudyCalibrationReceipt> = {}): StudyCalibra
   };
 }
 
+const stageUrl = '/api/cc/studies/trust-ctrl-study/byo-config-stage';
+
+function requestBody(init: RequestInit): unknown {
+  if (typeof init.body !== 'string') throw new Error('Expected JSON request body');
+  return JSON.parse(init.body);
+}
+
+function stageResponse(init: RequestInit) {
+  const { bundle_slug } = requestBody(init) as { bundle_slug: string };
+  const combined_slug = `trust-ctrl-study-${bundle_slug}`;
+  return {
+    study_id: 'trust-ctrl-study',
+    bundle_slug,
+    combined_slug,
+    instructions_file: `/Volumes/demo_cat/cap_evals/study_config/instructions/${combined_slug}/CLAUDE.md`,
+  };
+}
+
+function prepareParams(init: RequestInit) {
+  return (requestBody(init) as { params: LaunchEvalRunInput }).params;
+}
+
 function guidedCheck() {
   vi.useFakeTimers();
   const dom = installTestDom();
   const onRefresh = vi.fn();
   const onProceedStep9 = vi.fn();
   const broker = vi
-    .fn()
-    .mockResolvedValueOnce(
-      Response.json(
-        makePrepareResponse({
-          action_name: 'launch_eval_run',
-          job_key: 'cap_harbor_regression',
-          calibration_mode: true,
-          estimated_cost_usd: 4,
-          cost_basis_note: 'Estimate for calibration.',
-        })
+    .fn<(url: string, init: RequestInit) => Promise<Response>>()
+    .mockImplementationOnce((_url: string, init: RequestInit) =>
+      Promise.resolve(
+        Response.json(
+          makePrepareResponse({
+            action_name: 'launch_eval_run',
+            job_key: prepareParams(init).job_key,
+            arms: prepareParams(init).arms,
+            calibration_mode: true,
+            estimated_cost_usd: 4,
+            cost_basis_note: 'Estimate for calibration.',
+          })
+        )
       )
     )
     .mockResolvedValueOnce(
@@ -249,7 +274,8 @@ function guidedCheck() {
         run_id: '8881',
       })
     );
-  vi.stubGlobal('fetch', broker);
+  const stage = vi.fn((init: RequestInit) => Promise.resolve(Response.json({ staged: stageResponse(init) })));
+  vi.stubGlobal('fetch', (url: string, init: RequestInit) => (url === stageUrl ? stage(init) : broker(url, init)));
   const view = (
     loadState: TrustCheckLoadState,
     overrides: Partial<React.ComponentProps<typeof TrustCheckController>> = {}
@@ -287,13 +313,140 @@ function guidedCheck() {
     mounted.unmount();
     dom.cleanup();
   };
-  return { ...mounted, onRefresh, onProceedStep9, broker, view, get, confirm, cleanup };
+  return { ...mounted, onRefresh, onProceedStep9, broker, stage, view, get, confirm, cleanup };
 }
 
 describe('TrustCheckController', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it.each([true, false])(
+    'discloses and stages a fresh planning-only control only on review (guided=%s)',
+    async (guided) => {
+      const check = guidedCheck();
+      const { get, stage, broker } = check;
+      check.rerender(check.view({ kind: 'ready', calibrations: [] }, { guided }));
+      expect(stage).not.toHaveBeenCalled();
+      expect(broker).not.toHaveBeenCalled();
+      const notice = get('calibration-notice')?.textContent;
+      expect(notice).toContain('instructions/CLAUDE.md');
+      expect(notice).toContain('remains if you cancel');
+      await click(get('launch-calibration-btn'));
+      expect(stage).toHaveBeenCalledTimes(1);
+      const [init] = stage.mock.calls[0];
+      const staged = stageResponse(init);
+      expect(init.method).toBe('POST');
+      expect(staged.combined_slug).toMatch(/^trust-ctrl-study-[a-z0-9_-]{12,47}$/);
+      const content =
+        'Planning only. Explain the intended approach. Do not create or change any files. Do not perform the implementation. Do not access external tools or data.';
+      expect(notice).toContain(content);
+      expect(requestBody(init)).toStrictEqual({
+        bundle_slug: staged.bundle_slug,
+        files: [{ relPath: 'instructions/CLAUDE.md', content }],
+      });
+      expect(broker).toHaveBeenCalledTimes(1);
+      expect(broker.mock.calls[0][0]).toBe('/api/cc/actions/prepare');
+      expect(prepareParams(broker.mock.calls[0][1]).arms).toStrictEqual([
+        { name: 'aa-null', variant: 'cal:aa-null' },
+        { name: 'known-bad', variant: 'cal:known-bad', instructions_file: staged.instructions_file },
+      ]);
+      expect(get('calibration-review-notice')?.textContent).toContain(staged.instructions_file);
+      expect(get('trust-check-estimated-cost')?.textContent).toBe('$4.00');
+      await click(get('trust-check-cancel-btn'));
+      expect(broker).toHaveBeenCalledTimes(1);
+      broker.mockReset().mockResolvedValueOnce(Response.json(makePrepareResponse()));
+      await click(get('launch-calibration-btn'));
+      expect(stageResponse(stage.mock.calls[1][0]).bundle_slug).not.toBe(staged.bundle_slug);
+      expect(get('trust-check-launch-error')?.textContent).toContain('does not include the staged');
+      expect(get('trust-check-confirm-btn')).toBeUndefined();
+      check.cleanup();
+    }
+  );
+
+  it.each([true, false])('limits Codex to repeatability before and after prepare (guided=%s)', async (guided) => {
+    const check = guidedCheck();
+    const study = makeStudy();
+    study.arms_plan!.job_key = 'cap_harbor_codex';
+    check.rerender(check.view({ kind: 'ready', calibrations: [] }, { guided, study }));
+    expect(check.get('calibration-notice')?.textContent).toMatch(/Repeatability only.*unverified/);
+    await click(check.get('launch-calibration-btn'));
+    expect(check.stage).not.toHaveBeenCalled();
+    expect(check.broker).toHaveBeenCalledTimes(1);
+    expect(prepareParams(check.broker.mock.calls[0][1]).arms).toStrictEqual([
+      { name: 'aa-null', variant: 'cal:aa-null' },
+      { name: 'known-bad', variant: 'cal:known-bad' },
+    ]);
+    expect(check.get('calibration-review-notice')?.textContent).toMatch(/Repeatability only.*unverified/);
+    await click(check.get('trust-check-cancel-btn'));
+    check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }, { guided, study }));
+    expect(check.get('calibration-notice')?.textContent).toMatch(/Repeatability only.*unverified/);
+    expect(isDisabled(check.get('proceed-step9-btn'))).toBe(false);
+    check.cleanup();
+  });
+
+  it.each([true, false])('offers explicit repeatability for long Claude study IDs (guided=%s)', async (guided) => {
+    for (const length of [52, 64]) {
+      const check = guidedCheck();
+      const study = makeStudy({ study_id: 's'.repeat(length) });
+      check.rerender(check.view({ kind: 'ready', calibrations: [] }, { guided, study }));
+      expect(check.get('calibration-notice')?.textContent).toMatch(/study ID.*Repeatability only.*unverified/);
+      expect(check.get('launch-calibration-btn')?.textContent).toContain('Review repeatability only');
+      expect(check.broker).not.toHaveBeenCalled();
+      await click(check.get('launch-calibration-btn'));
+      expect(check.stage).not.toHaveBeenCalled();
+      expect(check.broker).toHaveBeenCalledTimes(1);
+      expect(check.broker.mock.calls[0][0]).toBe('/api/cc/actions/prepare');
+      const params = prepareParams(check.broker.mock.calls[0][1]);
+      expect(params.study_id).toBe(study.study_id);
+      expect(params.arms).toStrictEqual([
+        { name: 'aa-null', variant: 'cal:aa-null' },
+        { name: 'known-bad', variant: 'cal:known-bad' },
+      ]);
+      expect(check.get('calibration-review-notice')?.textContent).toMatch(/Repeatability only.*unverified/);
+      expect(check.get('trust-check-estimated-cost')?.textContent).toBe('$4.00');
+      await click(check.get('trust-check-confirm-btn'));
+      expect(check.broker.mock.calls.map(([url]) => url)).toEqual([
+        '/api/cc/actions/prepare',
+        '/api/cc/actions/confirm',
+      ]);
+      check.cleanup();
+    }
+  });
+
+  it.each(['denied', 'missing', 'mismatched'])('refuses preparation when staging is %s', async (failure) => {
+    const check = guidedCheck();
+    check.stage.mockImplementationOnce((init) => {
+      if (failure === 'denied') return Promise.resolve(Response.json({ error: 'Staging denied' }, { status: 403 }));
+      const staged = stageResponse(init);
+      staged.instructions_file =
+        failure === 'missing' ? '' : staged.instructions_file.replace(staged.combined_slug, 'other');
+      return Promise.resolve(Response.json({ staged }));
+    });
+    await click(check.get('launch-calibration-btn'));
+    expect(check.get('trust-check-launch-error')).toBeTruthy();
+    expect(check.get('trust-check-confirm-btn')).toBeUndefined();
+    expect(check.broker).not.toHaveBeenCalled();
+    check.cleanup();
+  });
+
+  it('does not prepare after cancellation during staging', async () => {
+    const check = guidedCheck();
+    let finish!: () => void;
+    check.stage.mockImplementationOnce(
+      (init) =>
+        new Promise<Response>((resolve) => {
+          finish = () => resolve(Response.json({ staged: stageResponse(init) }));
+        })
+    );
+    await click(check.get('launch-calibration-btn'));
+    expect(check.broker).not.toHaveBeenCalled();
+    await click(check.get('trust-check-cancel-btn'));
+    finish();
+    await flush();
+    expect(check.broker).not.toHaveBeenCalled();
+    check.cleanup();
   });
 
   it('only checks receipts after confirmation, skips loading and proceeds once for the eligible job', async () => {
@@ -429,6 +582,7 @@ describe('TrustCheckController', () => {
             makePrepareResponse({
               action_name: 'launch_eval_run',
               job_key: 'cap_harbor_regression',
+              arms: prepareParams(broker.mock.calls[0][1]).arms,
               calibration_mode: true,
               estimated_cost_usd: null,
               requires_unknown_cost_ack: true,
@@ -594,6 +748,7 @@ describe('TrustCheckController', () => {
       'fetch',
       vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === stageUrl) return Promise.resolve(Response.json({ staged: stageResponse(init!) }));
         const body: unknown = typeof init?.body === 'string' ? (JSON.parse(init.body) as unknown) : null;
         requests.push({ url, body });
         if (url === '/api/cc/actions/prepare') {
@@ -604,10 +759,7 @@ describe('TrustCheckController', () => {
                   action_name: 'launch_eval_run',
                   job_key: 'cap_harbor_regression',
                   target_resource: 'cap_harbor_regression:77',
-                  arms: [
-                    { name: 'aa-null', variant: 'cal:aa-null' },
-                    { name: 'known-bad', variant: 'cal:known-bad' },
-                  ],
+                  arms: prepareParams(init!).arms,
                   attempts: 3,
                   n_concurrent: 2,
                   estimated_cost_usd: null,

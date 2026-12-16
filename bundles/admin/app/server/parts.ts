@@ -1204,6 +1204,9 @@ export function registerPartsRoutes(
       const traceViewDaysRaw = tfSection.trace_view_days;
       const traceViewDays =
         typeof traceViewDaysRaw === 'number' && Number.isFinite(traceViewDaysRaw) ? traceViewDaysRaw : null;
+      // Missing or unreadable inputs give no evidence about gateway transcript availability.
+      const traceTable = strOrNull(tfSection.trace_table);
+      const traceTableUnavailable = traceTable === 'unavailable';
 
       const harnessesView: PartHarnessesView = {
         defaultAgent: defaultAgentName,
@@ -1219,7 +1222,8 @@ export function registerPartsRoutes(
           ugCommit: strOrNull(clientPinsObj.ug_commit ?? clientPinsObj.ugCommit),
         },
         tracing: {
-          traceTableConfigured: Boolean(strOrNull(tfSection.trace_table)),
+          traceTableConfigured: Boolean(traceTable) && !traceTableUnavailable,
+          ...(traceTableUnavailable && { traceTableUnavailable }),
           rowFilterConfigured: Boolean(strOrNull(tfSection.trace_row_filter_function)),
           traceViewDays,
           mlflowPluginTierEnabled,

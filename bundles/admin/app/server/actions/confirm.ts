@@ -341,6 +341,7 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
   if (!isPlainObject(raw.validated_params)) return null;
 
   const vp = raw.validated_params;
+  if (vp.shipped_components !== undefined && vp.shipped_components !== 'none') return null;
   const parsedArms = parseArmSpecs(vp.arms);
   if (
     typeof vp.job_key !== 'string' ||
@@ -445,6 +446,7 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
       ...(typeof vp.skills === 'string' ? { skills: vp.skills } : {}),
       ...(typeof vp.mcp_servers === 'string' ? { mcp_servers: vp.mcp_servers } : {}),
       ...(typeof vp.variant === 'string' ? { variant: vp.variant } : {}),
+      ...(vp.shipped_components === 'none' ? { shipped_components: 'none' as const } : {}),
       ...(typeof vp.subagents_dir === 'string' ? { subagents_dir: vp.subagents_dir } : {}),
       ...(typeof vp.reasoning_effort === 'string' ? { reasoning_effort: vp.reasoning_effort as ReasoningEffort } : {}),
       ...(typeof vp.calibration_mode === 'boolean' ? { calibration_mode: vp.calibration_mode } : {}),

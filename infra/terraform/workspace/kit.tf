@@ -128,7 +128,23 @@ locals {
     workspace_id = lookup(local.kit_top, "workspace_id", null) == null ? "" : try(tostring(local.kit_top.workspace_id), "")
     trace_table  = lookup(local.kit_tf, "trace_table", null) == null ? "" : try(tostring(local.kit_tf.trace_table), "")
   }
-  kit_sql_problems = [for key, pattern in local.kit_sql_patterns : "${key == "trace_table" ? "terraform.trace_table" : key} is ${jsonencode(local.kit_sql_raw[key])}, which isn't ${key == "trace_table" ? "<catalog>.<schema>.<table>, each part letters, digits and underscores or backticked" : key == "workspace_id" ? "a number" : "a name of letters, digits and underscores"}" if trimspace(local.kit_sql_raw[key]) != "" && !can(regex(pattern, local.kit_sql_raw[key]))]
+  # yamldecode loses quote style. Only for the exact opt-out, replace quoted markers with null
+  # and check the same path again so a matching line elsewhere cannot authorize a bare value.
+  kit_trace_unavailable = local.kit_sql_raw.trace_table == "unavailable" ? try(
+    yamldecode(replace(local.kit_text, "/(?m): +(?:\"unavailable\"|'unavailable') *(?:#.*)?\\r?$/", ": null")).terraform.trace_table == null,
+    false
+  ) : false
+  kit_sql_valid = {
+    for key, pattern in local.kit_sql_patterns :
+    key => can(regex(pattern, local.kit_sql_raw[key])) || (key == "trace_table" && local.kit_trace_unavailable)
+  }
+  kit_sql_problems = [
+    for key, valid in local.kit_sql_valid :
+    key == "trace_table" ?
+    "terraform.trace_table must be <catalog>.<schema>.<table> (each part letters, digits and underscores or backticked) or the exact quoted value \"unavailable\"" :
+    "${key} is ${jsonencode(local.kit_sql_raw[key])}, which isn't ${key == "workspace_id" ? "a number" : "a name of letters, digits and underscores"}"
+    if trimspace(local.kit_sql_raw[key]) != "" && !valid
+  ]
 
   # The typed view: same names, types and defaults as the variables it replaces.
   # A missing or invalid required value becomes a distinct placeholder ("missing-<key>"), so the rest of the module still plans and the
@@ -140,7 +156,7 @@ locals {
   kit_list = { for k in local.kit_tf_lists : k => try([for x in lookup(local.kit_tf, k, null) : tostring(x) if x != null], []) }
   kit = merge(local.kit_str, local.kit_list, {
     model_labels              = { for name, label in local.kit_labels_src : name => try(tostring(label), "") }
-    trace_table               = coalesce(try(tostring(lookup(local.kit_tf, "trace_table", null)), ""), "missing.trace.table")
+    trace_table               = local.kit_sql_valid.trace_table ? local.kit_sql_raw.trace_table : "missing.trace.table"
     trace_row_filter_function = try(tostring(lookup(local.kit_tf, "trace_row_filter_function", null)), null)
     admin_app_name            = try(tostring(lookup(local.kit_tf, "admin_app_name", null)), null)
     trace_view_days           = lookup(local.kit_tf, "trace_view_days", null) == null ? 30 : try(tonumber(local.kit_tf.trace_view_days), 30)

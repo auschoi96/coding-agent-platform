@@ -41,6 +41,7 @@ export interface ResolvedStep9LaunchContext {
   attempts: number;
   nConcurrent: number;
   currentModel?: string;
+  shippedComponents?: 'none';
   candidateArms: EvalArmSpec[];
 }
 
@@ -208,6 +209,7 @@ export function resolveStep9LaunchContext(
       attempts: armsPlan.attempts,
       nConcurrent,
       ...(currentModel ? { currentModel } : {}),
+      ...(armsPlan.shipped_components === 'none' ? { shippedComponents: 'none' } : {}),
       candidateArms,
     },
   };
@@ -279,6 +281,7 @@ export function buildStep9MeasurementRequest(ctx: ResolvedStep9LaunchContext): L
     n_concurrent: ctx.nConcurrent,
     arms: ctx.candidateArms,
     ...(ctx.currentModel ? { model: ctx.currentModel } : {}),
+    ...(ctx.shippedComponents === 'none' ? { shipped_components: 'none' } : {}),
     study_id: ctx.studyId,
     study_revision: ctx.studyRevision,
     value_card_digest: ctx.valueCardDigest,

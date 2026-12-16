@@ -10,7 +10,7 @@
 // `study_revision`, `value_card_digest`, and `study_lock_digest`.
 
 import { confirmAppAction, prepareAppAction } from '@/lib/actions';
-import { isStudyStatusSealed } from '@/lib/studies';
+import { isStudyStatusSealed, stageByoStudyConfig } from '@/lib/studies';
 import {
   ALLOWED_EVAL_JOB_KEYS,
   MAX_EVAL_ATTEMPTS,
@@ -22,10 +22,24 @@ import {
   type LaunchKnownAnswerInput,
   type PrepareActionResponse,
 } from '../../../shared/action-types';
-import type { StudySpecRevision } from '../../../shared/study-types';
+import { BYO_COMBINED_SLUG_RE, STUDY_ID_RE, type StudySpecRevision } from '../../../shared/study-types';
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const KNOWN_ANSWER_CHECK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export const PLAN_ONLY_INSTRUCTIONS =
+  'Planning only. Explain the intended approach. Do not create or change any files. Do not perform the implementation. Do not access external tools or data.';
+export const REPEATABILITY_NOTICE =
+  'Repeatability only. The known-bad arm repeats the current setup without a degraded control. Sensitivity to regressions remains unverified.';
+
+// The staging API overwrites files and caps <study_id>-<bundle_slug> at 64 characters.
+// Reserve at least 12 random hex digits for a fresh file on every review, including retries.
+const MIN_CONTROL_SLUG_LENGTH = 12;
+
+export function calibrationControl(study: StudySpecRevision) {
+  if (study.arms_plan?.job_key !== 'cap_harbor_regression') return 'repeatability';
+  return study.study_id.length + 1 + MIN_CONTROL_SLUG_LENGTH > 64 ? 'long-study-id' : 'plan-only';
+}
 
 export interface StudyTrustLaunchContext {
   studyId: string;
@@ -56,6 +70,7 @@ export interface CalibrationLaunchOptions {
   knownBadSkills?: string;
   knownBadMcpServers?: string;
   knownBadSubagentsDir?: string;
+  knownBadInstructionsFile?: string;
   includeKnownGoodHint?: boolean;
   knownGoodVariant?: string;
   knownGoodModel?: string;
@@ -138,6 +153,41 @@ export function canLaunchStudyCalibration(study: StudySpecRevision, canEdit: boo
   return readiness.ok && readiness.context.lockedJobKey !== null;
 }
 
+export async function stagePlanOnlyControl(studyId: string, catalog?: string): Promise<string> {
+  const bundleSlug = crypto
+    .randomUUID()
+    .replaceAll('-', '')
+    .slice(0, Math.max(0, 63 - studyId.length));
+  const combinedSlug = `${studyId}-${bundleSlug}`;
+  if (
+    !STUDY_ID_RE.test(studyId) ||
+    bundleSlug.length < MIN_CONTROL_SLUG_LENGTH ||
+    !BYO_COMBINED_SLUG_RE.test(combinedSlug)
+  ) {
+    throw new Error('Cannot stage a unique planning-only control for this study ID.');
+  }
+  const result = await stageByoStudyConfig(studyId, {
+    bundle_slug: bundleSlug,
+    files: [{ relPath: 'instructions/CLAUDE.md', content: PLAN_ONLY_INSTRUCTIONS }],
+  });
+  const staged = result?.staged;
+  const path = staged?.instructions_file;
+  const stagedCatalog = path?.match(/^\/Volumes\/([A-Za-z0-9_]+)\//)?.[1];
+  if (
+    staged?.study_id !== studyId ||
+    staged.bundle_slug !== bundleSlug ||
+    staged.combined_slug !== combinedSlug ||
+    !stagedCatalog ||
+    (catalog && stagedCatalog !== catalog) ||
+    path !== `/Volumes/${stagedCatalog}/cap_evals/study_config/instructions/${combinedSlug}/CLAUDE.md`
+  ) {
+    throw new Error(
+      'Could not verify the staged planning-only instructions for this study. Calibration was not prepared.'
+    );
+  }
+  return path;
+}
+
 /**
  * Builds the exact study-bound `launch_known_answer` request accepted by `broker.ts`.
  */
@@ -204,6 +254,13 @@ export function buildCalibrationPrepareRequest(
     throw new Error('Invalid study_suite_digest: must be 64 lowercase hex characters.');
   }
 
+  const instructionsFile = options.knownBadInstructionsFile?.trim();
+  if (calibrationControl(study) === 'plan-only' && !instructionsFile) {
+    throw new Error('Stage the planning-only Claude instructions before preparing calibration.');
+  }
+  if (ctx.lockedJobKey !== 'cap_harbor_regression' && instructionsFile) {
+    throw new Error('Only Claude calibration supports instructions_file.');
+  }
   const knownBadArm: EvalArmSpec = {
     name: 'known-bad',
     variant: options.knownBadVariant?.trim() || 'cal:known-bad',
@@ -211,6 +268,7 @@ export function buildCalibrationPrepareRequest(
     ...(options.knownBadSkills?.trim() ? { skills: options.knownBadSkills.trim() } : {}),
     ...(options.knownBadMcpServers?.trim() ? { mcp_servers: options.knownBadMcpServers.trim() } : {}),
     ...(options.knownBadSubagentsDir?.trim() ? { subagents_dir: options.knownBadSubagentsDir.trim() } : {}),
+    ...(instructionsFile ? { instructions_file: instructionsFile } : {}),
   };
 
   const arms: EvalArmSpec[] = [{ name: 'aa-null', variant: 'cal:aa-null' }, knownBadArm];
@@ -239,6 +297,7 @@ export function buildCalibrationPrepareRequest(
       attempts,
       n_concurrent: nConcurrent,
       ...(ctx.currentModel ? { model: ctx.currentModel } : {}),
+      ...(study.arms_plan?.shipped_components === 'none' ? { shipped_components: 'none' } : {}),
       calibration_mode: true,
       study_id: ctx.studyId,
       study_revision: ctx.studyRevision,

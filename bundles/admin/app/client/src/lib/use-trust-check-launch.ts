@@ -11,11 +11,13 @@ import { completedGraderCheck, useStudySubmission } from './study-submission';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { AppActionError } from '@/lib/actions';
 import {
+  calibrationControl,
   canLaunchStudyCalibration,
   canLaunchStudyKnownAnswer,
   confirmStudyTrustAction,
   prepareCalibrationForStudy,
   prepareKnownAnswerForStudy,
+  stagePlanOnlyControl,
   type CalibrationLaunchOptions,
   type KnownAnswerLaunchOptions,
 } from '@/lib/trust-check-actions';
@@ -56,6 +58,7 @@ export type TrustCheckLaunchState =
 
 export interface UseTrustCheckLaunchOptions {
   study: StudySpecRevision;
+  catalog?: string;
   canEdit: boolean;
   guided?: boolean;
   onLaunchSucceeded?: () => void;
@@ -96,6 +99,7 @@ const IDLE_STATE: TrustCheckLaunchState = { kind: 'idle' };
 
 export function useTrustCheckLaunch({
   study,
+  catalog,
   canEdit,
   guided = false,
   onLaunchSucceeded,
@@ -165,8 +169,17 @@ export function useTrustCheckLaunch({
       generationRef.current = gen;
       setScoped({ studyKey, state: { kind: 'preparing', launchKind: 'calibration' } });
       try {
-        const prepared = await prepareCalibrationForStudy(study, options);
+        const knownBadInstructionsFile =
+          calibrationControl(study) === 'plan-only' ? await stagePlanOnlyControl(study.study_id, catalog) : undefined;
         if (generationRef.current !== gen || activeKeyRef.current !== studyKey) return;
+        const prepared = await prepareCalibrationForStudy(study, { ...options, knownBadInstructionsFile });
+        if (generationRef.current !== gen || activeKeyRef.current !== studyKey) return;
+        if (
+          knownBadInstructionsFile &&
+          prepared.card.arms.find((arm) => arm.name === 'known-bad')?.instructions_file !== knownBadInstructionsFile
+        ) {
+          throw new Error('The calibration plan does not include the staged planning-only control. Launch refused.');
+        }
         setScoped({
           studyKey,
           state: { kind: 'reviewing', launchKind: 'calibration', prepared, ackUnknownCost: false },
@@ -177,7 +190,7 @@ export function useTrustCheckLaunch({
         setScoped({ studyKey, state: { kind: 'error', launchKind: 'calibration', ...parsed } });
       }
     },
-    [canCalibration, study, studyKey]
+    [canCalibration, catalog, study, studyKey]
   );
 
   const setAckUnknownCost = useCallback(

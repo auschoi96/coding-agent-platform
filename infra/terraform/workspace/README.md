@@ -31,7 +31,8 @@ Below, `terraform.<key>` is a key under `terraform:` in that file.
 The plan fails, naming the file and the key, when a required key is missing, a key is unknown (a typo), a value is unquoted or has the
 wrong type, or one of the rules on `trace_writers`, `trace_table`, `sensitive_tool_pattern`, `grant_policies`, `secret_recorders` and `pilot_model_service_users` breaks
 (the preconditions in `outputs.tf`). The values the views' SQL names must be plain: the catalog letters, digits and underscores, the
-workspace ID digits, `trace_table` three such parts (or a backticked part, such as `` `my-cat` ``), and `trace_view_days` 1 to 365.
+workspace ID digits, `trace_table` three such parts (or a backticked part, such as `` `my-cat` ``) or the quoted opt-out
+`"unavailable"` described below, and `trace_view_days` 1 to 365.
 `modules/bundle-vars` applies the same to the catalog and to the alert thresholds a bundle's SQL uses. The mock plans live in
 `tests/terraform/workspace` in the source repository. Follow `tests/README.md` in a disposable checkout to place the fixtures
 next to the modules before initialization. The config-check workflow also checks each `config/*/kit.yaml` that way.
@@ -83,9 +84,24 @@ gets its grants inside the catalog but not `USE_CATALOG`, so it can't reach them
 
 ## Trace views (`trace_views.tf`)
 
-The gateway logs every request to the workspace's unified trace table (`terraform.trace_table`, required; a metastore admin sets it up and
-`cap-ci` must read it). Three views over it (and `agent_session_costs`, from the usage rows), for the coding-agent requests only (joined to `cap_obs.gateway_requests` on the request ID
-for the session and harness, which the spans don't carry, gap 68), last `terraform.trace_view_days` days:
+`terraform.trace_table` is required. For a configured Unity Gateway trace destination, use the fully qualified table name.
+`cap-ci` needs read access. The views join spans to `cap_obs.gateway_requests` by request ID for the session and harness.
+
+If the workspace has no Unity Gateway trace destination, set the following in `kit.yaml`. The value must be quoted,
+lowercase and free of extra spaces inside the quotes.
+
+```yaml
+terraform:
+  trace_table: "unavailable"
+```
+
+This opts the kit out of reading gateway spans. A typed, zero-row input keeps the same view schemas and SELECT grants
+without creating a table or changing shared gateway tracing. `cap_traces.agent_turns`, `cap_traces.agent_mcp_calls`,
+`cap_obs.agent_requests`, `cap_obs.agent_sessions` and `cap_obs.agent_mcp_call_stats` return no observations.
+Empty results mean transcript evidence is unavailable. They say nothing about how many requests or tool calls occurred.
+Gateway usage and `cap_obs.agent_session_costs` continue to use the usage rows.
+
+The views cover the last `terraform.trace_view_days` days.
 
 | View | One row per | Readers |
 |---|---|---|

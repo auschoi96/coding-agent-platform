@@ -1743,6 +1743,25 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it('reports failed session reads without inferring permissions from missing evidence or probing config', async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce(sqlFailed('INTERNAL_ERROR', 'unavailable'))
+      .mockResolvedValueOnce(sqlFailed('PERMISSION_DENIED', 'denied'));
+    getExecutionContextMock.mockReturnValue({ client: { apiClient: { request } } });
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+    const res = await invoke('GET', '/api/cc/benchmarks/sessions');
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(res.json).toEqual({
+      sessions: [],
+      notes: [
+        'Could not load transcript turns from example_cat.cap_traces.agent_turns.',
+        'Access denied reading example_cat.cap_evals.session_review. Check session_reviewers membership.',
+      ],
+    });
+  });
+
   it('GET /api/cc/benchmarks/sessions queries session_review with $.harness and $.signals.models[0] coalesce', async () => {
     const seenStatements: string[] = [];
     const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
