@@ -1,8 +1,7 @@
 import { useState } from 'react';
 import { Button, Label } from '@databricks/appkit-ui/react';
-import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
-import { useCatalogParams } from '@/lib/kit';
-import { useSwrAnalyticsQuery } from '@/lib/swr-query';
+import { BenchmarkTaskUploadPanel, type DraftStages } from '@/components/BenchmarkTaskUploadPanel';
+import { useKit } from '@/lib/kit';
 import { BenchmarksPage } from '@/pages/Benchmarks';
 import type { StudyTaskFilesProposal } from '../../../../shared/assistant-types';
 import type { StudySpecRevision } from '../../../../shared/study-types';
@@ -93,12 +92,23 @@ export function StudioExamples({ ids, onChange, disabled, editing, required }: E
 interface DraftProps {
   draftTask?: StudyTaskFilesProposal;
   draftDisabled?: boolean;
+  onDraftStagesChange?: (stages: DraftStages) => void;
+  onSuiteApplied?: () => void;
 }
 
-function TaskFiles(props: DraftProps) {
-  const params = useCatalogParams();
-  const quarantine = useSwrAnalyticsQuery('task_quarantine', params);
-  return <BenchmarkTaskUploadPanel quarantinedTasks={quarantine.data ?? []} {...props} />;
+function TaskFiles({ study, ...props }: DraftProps & { study: StudySpecRevision }) {
+  const { target } = useKit();
+  const matrix = study.claims_matrix;
+  return (
+    <BenchmarkTaskUploadPanel
+      studio={{
+        target,
+        suitePath: matrix?.suite_name ?? '',
+        plannedSlugs: matrix?.rows.map((row) => row.task_slug) ?? [],
+      }}
+      {...props}
+    />
+  );
 }
 
 export function StudioTasks({
@@ -107,6 +117,8 @@ export function StudioTasks({
   guided = false,
   draftTask: proposal,
   draftDisabled,
+  onDraftStagesChange,
+  onSuiteApplied,
 }: DraftProps & {
   study: StudySpecRevision;
   onSelectStep: (step: number) => void;
@@ -133,16 +145,9 @@ export function StudioTasks({
   return (
     <section className="rounded-lg border border-border bg-card p-4 space-y-3 text-sm" data-testid="studio-tasks">
       {draftTask ? (
-        <>
-          <h2 className="font-semibold">
-            Review draft · {draftTask.taskSlug} · Revision {draftTask.expectedRevision}
-          </h2>
-          {study.claims_matrix?.suite_name && (
-            <p className="break-all">
-              After proof, check the suite placement against <code>{study.claims_matrix.suite_name}</code>.
-            </p>
-          )}
-        </>
+        <h2 className="font-semibold">
+          Review draft · {draftTask.taskSlug} · Revision {draftTask.expectedRevision}
+        </h2>
       ) : guided ? (
         <>
           <h2 className="font-semibold">{sessionTask ? 'Build tests from saved sessions' : 'Add task files'}</h2>
@@ -200,7 +205,14 @@ export function StudioTasks({
       )}
       {(showFiles !== null || draftTask) && (
         <div hidden={!showFiles && !draftTask}>
-          <TaskFiles draftTask={draftTask} draftDisabled={draftDisabled} />
+          <TaskFiles
+            key={study.study_id + ':' + study.revision_num}
+            study={study}
+            draftTask={draftTask}
+            draftDisabled={draftDisabled}
+            onDraftStagesChange={onDraftStagesChange}
+            onSuiteApplied={onSuiteApplied}
+          />
         </div>
       )}
       {(showBuilder || builderOpen !== null) && (

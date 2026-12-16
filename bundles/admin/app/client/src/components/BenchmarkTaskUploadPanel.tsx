@@ -31,11 +31,14 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
+import { StudioTaskAdoption } from './studio/StudioTaskAdoption';
+import { SuiteGatewayRun } from './SuiteGatewayRun';
 import { SuiteMetricLockBanner } from '@/components/SuiteMetricLockBanner';
 import { TaskAdvancedEditor } from '@/components/TaskAdvancedEditor';
 import { ExternalLink, Failed, Loading, Nothing, Panel, RunningNote, StatusBadge } from '@/components/ui';
 import { ProofLogSummary } from '@/components/ProofLogSummary';
 import { formatDiffValue, safeRelativeChangeUrl } from '@/lib/assistant';
+import { describeUploadedProof } from '@/lib/benchmark-run-status';
 import { AUTH_FAILURE_EVENT } from '@/lib/kit';
 import { getStudy, StudyApiError } from '@/lib/studies';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
@@ -43,7 +46,6 @@ import {
   ACTIVE_PROOF_STATES,
   buildWorkTypeOptions,
   dedupeStagedEntriesForDisplay,
-  describeProofRunStatus,
   findUnselectedProvenIds,
   formatDraftTargetSuiteHeading,
   isBatchPlacementReady,
@@ -87,10 +89,19 @@ interface ActiveProofRun {
   result: string | null;
   url: string | null;
   summary: ParsedGenerateSummary | null;
+  proofIssue?: BenchmarkRunStatusResponse['proofIssue'];
   error: string | null;
 }
 
-type RecentStagedEntry = StagedTaskEntry;
+type RecentStagedEntry = StagedTaskEntry & { draft?: StudyTaskFilesProposal };
+
+export type DraftStages = ReadonlyMap<StudyTaskFilesProposal, 'staged' | 'proven'>;
+
+interface StudioScope {
+  target: string;
+  suitePath: string;
+  plannedSlugs: string[];
+}
 
 type SuiteDestinationMode = 'general' | 'targeted' | 'standalone';
 
@@ -151,18 +162,25 @@ export function BenchmarkTaskUploadPanel({
   quarantinedTasks = [],
   draftTask,
   draftDisabled,
+  studio,
+  onDraftStagesChange,
+  onSuiteApplied,
 }: {
   quarantinedTasks?: readonly QuarantinedTaskRow[];
   draftTask?: StudyTaskFilesProposal;
   draftDisabled?: boolean;
+  studio?: StudioScope;
+  onDraftStagesChange?: (stages: DraftStages) => void;
+  onSuiteApplied?: () => void;
 } = {}) {
   const [suitesRes, setSuitesRes] = useState<BenchmarkSuitesResponse | null>(null);
   const [suitesLoading, setSuitesLoading] = useState(true);
   const [suitesError, setSuitesError] = useState<string | null>(null);
+  const [suiteSelection, setSuiteSelection] = useState<string | null>(null);
+  const [membershipTask, setMembershipTask] = useState<string | null>(null);
 
   const [stagingBusy, setStagingBusy] = useState(false);
   const [draftAttempt, setDraftAttempt] = useState<StudyTaskFilesProposal>();
-  const [stagedDraft, setStagedDraft] = useState<{ draft: StudyTaskFilesProposal; stagingId: string }>();
   const currentDraft = useRef<StudyTaskFilesProposal | undefined>(undefined);
   useEffect(() => {
     currentDraft.current = draftDisabled ? undefined : draftTask;
@@ -175,6 +193,7 @@ export function BenchmarkTaskUploadPanel({
   const activeStagingIdRef = useRef<string | null>(null);
   activeStagingIdRef.current = staged?.stagingId ?? null;
   const [recentStaged, setRecentStaged] = useState<RecentStagedEntry[]>([]);
+  const stagedDraft = draftTask && recentStaged.find((entry) => entry.draft === draftTask);
   const [volumeStaged, setVolumeStaged] = useState<StagedBenchmarkTaskListItem[]>([]);
   const [stagedLoading, setStagedLoading] = useState(false);
   const [stagedError, setStagedError] = useState<{ error: string; nextAction: string | null } | null>(null);
@@ -182,10 +201,10 @@ export function BenchmarkTaskUploadPanel({
   const [taskRepo, setTaskRepo] = useState('custom');
   const [taskSlug, setTaskSlug] = useState('');
   const [overwriteTask, setOverwriteTask] = useState(false);
-  const [destinationMode, setDestinationMode] = useState<SuiteDestinationMode>('general');
+  const [destinationMode, setDestinationMode] = useState<SuiteDestinationMode>(studio ? 'targeted' : 'general');
   const [batchPlacementChosen, setBatchPlacementChosen] = useState(false);
   const [generalSuiteName, setGeneralSuiteName] = useState('own-work');
-  const [targetedSuiteName, setTargetedSuiteName] = useState('');
+  const [customTargetedSuiteName, setTargetedSuiteName] = useState('');
   const [workType, setWorkType] = useState('general');
   const [batchWorkTypeByStagingId, setBatchWorkTypeByStagingId] = useState<Record<string, string>>({});
   const [customBatchWorkTypeIds, setCustomBatchWorkTypeIds] = useState<Record<string, boolean>>({});
@@ -211,7 +230,15 @@ export function BenchmarkTaskUploadPanel({
     taskCount: number;
   } | null>(null);
   const [launched, setLaunched] = useState<QuickConfirmResponse | null>(null);
+  const [studioDraftResult, setStudioDraftResult] = useState<'drafted' | 'mismatch' | null>(null);
   const [uploadDialogOpen, setUploadDialogOpen] = useState(false);
+  const [recoverOpen, setRecoverOpen] = useState(false);
+  const previewRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (uploadDialogOpen && (proposal || draftError)) {
+      previewRef.current?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [uploadDialogOpen, proposal, draftError]);
 
   const [provePending, setProvePending] = useState<PendingProveRequest | null>(null);
   const [proveBusyKey, setProveBusyKey] = useState<string | null>(null);
@@ -294,18 +321,20 @@ export function BenchmarkTaskUploadPanel({
     }
   }, []);
 
+  const inStudio = !!studio;
   useEffect(() => {
     void loadSuites();
+    if (inStudio) return;
     void loadProofRuns();
     void loadStagedTasks();
-  }, [loadSuites, loadProofRuns, loadStagedTasks]);
+  }, [inStudio, loadSuites, loadProofRuns, loadStagedTasks]);
 
   useEffect(() => {
     if (uploadDialogOpen) {
       void loadProofRuns();
-      void loadStagedTasks();
+      if (!inStudio) void loadStagedTasks();
     }
-  }, [uploadDialogOpen, loadProofRuns, loadStagedTasks]);
+  }, [inStudio, uploadDialogOpen, loadProofRuns, loadStagedTasks]);
 
   useEffect(() => {
     if (!proveRun || !ACTIVE_PROOF_STATES.has(proveRun.state)) return;
@@ -324,13 +353,23 @@ export function BenchmarkTaskUploadPanel({
           }
           setProofPollFailures(0);
           const done = !ACTIVE_PROOF_STATES.has(raw.state);
+          const summary = raw.generateSummary;
+          const mismatch =
+            summary?.proofPassed === true &&
+            (summary.genId !== proveRun.proofId ||
+              summary.taskSlug !== proveRun.taskSlug ||
+              summary.status !== 'passed' ||
+              Boolean(summary.proofErrors?.length));
+          const issue = mismatch ? 'summary_mismatch' : raw.proofIssue;
+          const cleanJob = raw.state === 'TERMINATED' && raw.result === 'SUCCESS' && !raw.error;
           const updatedRun: ActiveProofRun = {
             ...proveRun,
             state: raw.state,
             result: raw.result,
             url: raw.url ?? proveRun.url,
-            summary: raw.generateSummary ?? proveRun.summary,
-            error: raw.error ?? proveRun.error,
+            summary: issue || (summary?.proofPassed && !cleanJob) ? null : summary,
+            proofIssue: issue,
+            error: raw.error ?? null,
           };
           setProveRun((prev) => (prev && prev.runId === proveRun.runId ? updatedRun : prev));
           if (proveRun.stagingId) {
@@ -361,6 +400,23 @@ export function BenchmarkTaskUploadPanel({
     [suitesRes]
   );
 
+  const studySuite = studio && suitesRes?.suites.find((s) => s.suitePath === studio.suitePath);
+  const studySuiteName = studio && suiteNameFromEnvPath(studio.suitePath);
+  // The draft API takes only a basename in the current environment. Never
+  // redirect a shipped, unset or foreign suite to the active default.
+  const targetedSuiteName = !studio
+    ? customTargetedSuiteName
+    : studySuiteName &&
+        studio.suitePath === `envs/${studio.target}/suites/${studySuiteName}.yaml` &&
+        (!studySuite || studySuite.isEditable)
+      ? studySuiteName
+      : '';
+  const installedForStudy = studio
+    ? (suitesRes?.customTasks ?? []).filter(
+        (task) => studySuite?.tasks.includes(task.taskRelPath) && studio.plannedSlugs.includes(task.taskSlug)
+      )
+    : [];
+
   const effectiveSuiteName = useMemo(() => {
     if (destinationMode === 'general') return generalSuiteName.trim();
     if (destinationMode === 'targeted') return targetedSuiteName.trim();
@@ -369,17 +425,19 @@ export function BenchmarkTaskUploadPanel({
 
   const targetsActiveDefaultSuite = useMemo(() => {
     if (!suitesRes || !effectiveSuiteName) return false;
+    if (studio) return studio.suitePath === suitesRes.activeEvalSuite;
     return activeEnvSuiteName !== null && effectiveSuiteName === activeEnvSuiteName;
-  }, [suitesRes, activeEnvSuiteName, effectiveSuiteName]);
+  }, [suitesRes, activeEnvSuiteName, effectiveSuiteName, studio]);
 
   const targetSuiteWorkTypes = useMemo(() => {
+    if (studio) return studySuite?.profile?.work_types ?? undefined;
     if (!suitesRes) return undefined;
     const match =
       (effectiveSuiteName
         ? suitesRes.suites.find((s) => s.suiteName === effectiveSuiteName)
         : suitesRes.suites.find((s) => s.isActiveDefault)) ?? null;
     return match?.profile?.work_types ?? undefined;
-  }, [suitesRes, effectiveSuiteName]);
+  }, [studio, studySuite, suitesRes, effectiveSuiteName]);
 
   const trimmedManualProofId = manualProofId.trim();
   const proofIdError = useMemo(() => {
@@ -402,9 +460,9 @@ export function BenchmarkTaskUploadPanel({
   const parsedMargin = useMemo(() => parseStrictMargin(margin), [margin]);
 
   const resolvePassingProofForEntry = useCallback(
-    (sid: string): { proofId: string; startedAt: number } | null => {
+    (sid: string, allowManual = true): { proofId: string; startedAt: number } | null => {
       const savedManual = (manualProofIdByStagingId[sid] ?? '').trim();
-      if (savedManual && BENCHMARK_SAFE_ID_RE.test(savedManual)) {
+      if (allowManual && savedManual && BENCHMARK_SAFE_ID_RE.test(savedManual)) {
         return { proofId: savedManual, startedAt: Number.MAX_SAFE_INTEGER };
       }
       const sProof = proveRun?.stagingId === sid ? proveRun : (sessionProofsByStagingId[sid] ?? null);
@@ -467,7 +525,30 @@ export function BenchmarkTaskUploadPanel({
   const singleMarginError = destinationMode !== 'standalone' && hasValidProof ? parsedMargin.error : null;
   const singleMarginRationaleError = destinationMode !== 'standalone' && hasValidProof ? marginRationaleError : null;
 
-  const allStagedEntries = useMemo(() => mergeStagedEntries(recentStaged, volumeStaged), [recentStaged, volumeStaged]);
+  // Only files staged here or explicitly recovered belong in Studio's batch.
+  // The volume listing contains no study or revision identifier.
+  const allStagedEntries = useMemo(
+    () => mergeStagedEntries(recentStaged, studio ? [] : volumeStaged),
+    [recentStaged, studio, volumeStaged]
+  );
+  const recoverable =
+    studio && recoverOpen
+      ? mergeStagedEntries([], volumeStaged).filter(
+          (entry) =>
+            studio.plannedSlugs.includes(entry.taskSlug) &&
+            !recentStaged.some((current) => current.staged.stagingId === entry.staged.stagingId)
+        )
+      : [];
+
+  useEffect(() => {
+    if (!onDraftStagesChange) return;
+    const stages = new Map<StudyTaskFilesProposal, 'staged' | 'proven'>();
+    for (const { draft, staged } of recentStaged) {
+      if (draft) stages.set(draft, resolvePassingProofForEntry(staged.stagingId, false) ? 'proven' : 'staged');
+    }
+    onDraftStagesChange(stages);
+  }, [recentStaged, resolvePassingProofForEntry, onDraftStagesChange]);
+  useEffect(() => () => onDraftStagesChange?.(new Map()), [onDraftStagesChange]);
 
   const displayedStagedEntries = useMemo(
     () =>
@@ -514,6 +595,17 @@ export function BenchmarkTaskUploadPanel({
   const shippedSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'shipped'), [suitesRes]);
   const editableSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.isEditable), [suitesRes]);
 
+  function selectStaged(entry: RecentStagedEntry) {
+    setStaged(entry.staged);
+    setTaskRepo(entry.taskRepo);
+    setTaskSlug(entry.taskSlug);
+    setChangeId(defaultTaskChangeId('chg-task', entry.taskSlug));
+    setManualProofId(manualProofIdByStagingId[entry.staged.stagingId] ?? '');
+    setDraftError(null);
+    setProposal(null);
+    setProposalTargetSuite(null);
+  }
+
   const stagePayload = async (payload: Record<string, unknown>, draft?: StudyTaskFilesProposal) => {
     setStagingBusy(true);
     setDraftAttempt(draft);
@@ -552,21 +644,24 @@ export function BenchmarkTaskUploadPanel({
         return;
       }
       const s = raw.staged;
-      setDraftError(null);
-      setProposal(null);
-      setProposalTargetSuite(null);
-      setLaunched(null);
-      setStagedDraft(draft ? { draft, stagingId: s.stagingId } : undefined);
+      if (studio && (draft ? s.suggestedSlug !== draft.taskSlug : !studio.plannedSlugs.includes(s.suggestedSlug))) {
+        setStageError({
+          error: `The uploaded task “${s.suggestedSlug}” doesn't match the plan.`,
+          nextAction: 'Use a planned task name in task.toml and upload again.',
+        });
+        return;
+      }
+      const entry = { staged: s, taskRepo: s.suggestedRepo, taskSlug: s.suggestedSlug, draft };
+      selectStaged(entry);
+      if (!studio) setLaunched(null);
       if (draft && currentDraft.current === draft) setUploadDialogOpen(true);
-      setStaged(s);
-      setTaskRepo(s.suggestedRepo);
-      setTaskSlug(s.suggestedSlug);
-      setChangeId(defaultTaskChangeId('chg-task', s.suggestedSlug));
       setManualProofId('');
       setAdvancedProofOpen(false);
       setRecentStaged((prev) => [
-        { staged: s, taskRepo: s.suggestedRepo, taskSlug: s.suggestedSlug },
-        ...prev.filter((item) => item.staged.stagingId !== s.stagingId).slice(0, MAX_BATCH_IMPORT_TASKS - 1),
+        entry,
+        ...prev
+          .filter((item) => item.staged.stagingId !== s.stagingId)
+          .slice(0, studio ? undefined : MAX_BATCH_IMPORT_TASKS - 1),
       ]);
     } catch (e) {
       if (draft && e instanceof StudyApiError && (e.status === 401 || e.status === 403)) {
@@ -618,7 +713,7 @@ export function BenchmarkTaskUploadPanel({
     setDraftError(null);
     setProposal(null);
     setProposalTargetSuite(null);
-    setLaunched(null);
+    if (!studio) setLaunched(null);
     try {
       const r = await fetch('/api/cc/draft/quick-preview', {
         method: 'POST',
@@ -644,6 +739,7 @@ export function BenchmarkTaskUploadPanel({
 
   const handlePreviewUploadDraft = async () => {
     if (!staged) return;
+    if (studio && !effectiveSuiteName) return;
     if (effectiveSuiteName && hasValidProof && parsedMargin.value === null) return;
     const splitCsv = (raw: string) =>
       raw
@@ -829,6 +925,7 @@ export function BenchmarkTaskUploadPanel({
         setDraftError(extractApiError(raw, `Draft launch failed (HTTP ${r.status}).`));
         return;
       }
+      setStudioDraftResult(null);
       setLaunched(raw);
       setProposal(null);
       setProposalTargetSuite(null);
@@ -841,14 +938,23 @@ export function BenchmarkTaskUploadPanel({
   };
 
   const renderRecentProofRuns = (allowPick: boolean) => {
-    if (recentProofRuns.length === 0) return null;
-    return (
+    const runs = studio
+      ? recentProofRuns.filter((run) => {
+          if (!staged || run.stagingId !== staged.stagingId) return false;
+          const invalidated = invalidatedProofByStagingId[staged.stagingId];
+          return !invalidated || (!invalidated.runIds.includes(run.run) && (run.startedAt ?? 0) > invalidated.at);
+        })
+      : recentProofRuns;
+    if (runs.length === 0) return null;
+    const history = (
       <div
         className="rounded-md border border-border/80 bg-muted/15 p-3 space-y-2 text-xs"
         data-testid="recent-proof-runs"
       >
         <div className="flex items-center justify-between gap-2">
-          <div className="font-semibold text-foreground">Your recent proof runs (synced from Databricks Jobs)</div>
+          <div className="font-semibold text-foreground">
+            {studio ? 'Proof runs for this upload' : 'Your recent proof runs (synced from Databricks Jobs)'}
+          </div>
           <Button
             type="button"
             size="sm"
@@ -860,21 +966,16 @@ export function BenchmarkTaskUploadPanel({
             {proofRunsLoading ? 'Syncing…' : 'Sync runs'}
           </Button>
         </div>
-        <div className="space-y-1.5">
-          {recentProofRuns.map((r) => {
-            const isRunning = ACTIVE_PROOF_STATES.has(r.state);
-            const tone =
-              r.proofPassed === true ? 'good' : r.proofPassed === false ? 'bad' : isRunning ? 'info' : 'neutral';
-            const label =
-              r.proofPassed === true
-                ? 'Passed'
-                : r.proofPassed === false
-                  ? 'Failed'
-                  : isRunning
-                    ? r.state
-                    : r.result
-                      ? `${r.state} (${r.result})`
-                      : r.state;
+        <div
+          className={allowPick ? 'max-h-60 space-y-1.5 overflow-y-auto' : 'space-y-1.5'}
+          data-testid="proof-run-list"
+        >
+          {runs.map((r) => {
+            const status = describeUploadedProof({
+              ...r,
+              summary: { proofPassed: r.proofPassed, status: null },
+              error: null,
+            });
             return (
               <div
                 key={r.run}
@@ -884,8 +985,8 @@ export function BenchmarkTaskUploadPanel({
                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0">
                   <code className="font-mono font-medium text-foreground">{r.taskSlug}</code>
                   <code className="font-mono text-[11px] text-muted-foreground">{r.proofId}</code>
-                  <StatusBadge tone={tone} busy={isRunning}>
-                    {label}
+                  <StatusBadge tone={status.tone} busy={status.busy}>
+                    {status.label}
                   </StatusBadge>
                   {r.url && <ExternalLink href={r.url}>Open Databricks Job run</ExternalLink>}
                 </div>
@@ -909,6 +1010,13 @@ export function BenchmarkTaskUploadPanel({
           })}
         </div>
       </div>
+    );
+    if (!allowPick) return history;
+    return (
+      <details className="space-y-2 text-xs" data-testid="proof-run-history">
+        <summary className="cursor-pointer font-medium text-link">Recent proof runs ({runs.length})</summary>
+        {history}
+      </details>
     );
   };
 
@@ -945,7 +1053,9 @@ export function BenchmarkTaskUploadPanel({
             </Badge>
           </div>
           {(proposal.diffLines?.length ?? 0) > 0 && (
-            <div className="rounded border border-border/70 bg-background p-2.5 text-[11px] font-mono space-y-1">
+            <div
+              className={`rounded border border-border/70 bg-background p-2.5 text-[11px] font-mono space-y-1 ${uploadDialogOpen ? 'max-h-60 overflow-y-auto' : ''}`}
+            >
               {(proposal.diffLines ?? []).map((line) => (
                 <div key={`${line.file}:${line.path}:${line.op}`} className="break-all">
                   <span className="font-semibold">{line.op}</span> {line.file} ({line.path}):{' '}
@@ -961,7 +1071,7 @@ export function BenchmarkTaskUploadPanel({
               ))}
             </ul>
           )}
-          <div className="flex items-center justify-end gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <Button
               type="button"
               variant="outline"
@@ -974,7 +1084,13 @@ export function BenchmarkTaskUploadPanel({
               <ArrowLeft className="size-3.5 mr-1" />
               Cancel
             </Button>
-            <Button type="button" size="sm" disabled={confirmBusy} onClick={() => void handleConfirmProposal()}>
+            <Button
+              type="button"
+              size="sm"
+              data-testid="confirm-task-draft"
+              disabled={confirmBusy}
+              onClick={() => void handleConfirmProposal()}
+            >
               <CheckCircle2 className="size-3.5 mr-1.5" />
               {confirmBusy ? 'Starting cap-draft-change…' : 'Confirm & draft change set'}
             </Button>
@@ -982,7 +1098,7 @@ export function BenchmarkTaskUploadPanel({
         </div>
       )}
 
-      {launched && (
+      {!studio && launched && (
         <div className="space-y-2">
           <DraftRunWatch
             run={launched.runId}
@@ -1007,13 +1123,28 @@ export function BenchmarkTaskUploadPanel({
     </>
   );
 
-  return (
-    <div className="space-y-4" data-testid="benchmark-task-upload-section">
+  const suiteNotice = studio && (
+    <p className="break-all text-sm">
+      {effectiveSuiteName ? (
+        <>
+          Study suite · <code>{studio.suitePath}</code>
+        </>
+      ) : (
+        'Choose an editable suite in Step 5 before previewing a change set.'
+      )}
+    </p>
+  );
+  const editor = (
+    <>
       {draftTask && (
         <div className="space-y-3" data-testid="study-task-review">
           <p>
-            {draftTask.files.length} synthetic task files · Unproven. Check the instructions, fixtures, solutions and
-            tests against your criteria. Staging saves the files for a separate proof and change review.
+            {draftTask.files.length} synthetic task files ·{' '}
+            {stagedDraft
+              ? resolvePassingProofForEntry(stagedDraft.staged.stagingId, false)
+                ? 'Proof passed. Review the change set before adoption.'
+                : 'Staged. Review the files and proof before adoption.'
+              : 'Unproven. Check the instructions, fixtures, solutions and tests against your criteria. Staging saves the files for a separate proof and change review.'}
           </p>
           <div className="divide-y divide-border rounded-md border border-border">
             {draftTask.files.map(({ path, content }) => (
@@ -1030,8 +1161,16 @@ export function BenchmarkTaskUploadPanel({
               {stageError.error} {stageError.nextAction}
             </p>
           )}
-          {stagedDraft?.draft === draftTask && stagedDraft.stagingId === staged?.stagingId ? (
-            <Button type="button" variant="outline" onClick={() => setUploadDialogOpen(true)}>
+          {stagedDraft ? (
+            <Button
+              type="button"
+              variant="outline"
+              data-testid="review-staged-draft"
+              onClick={() => {
+                if (stagedDraft.staged.stagingId !== staged?.stagingId) selectStaged(stagedDraft);
+                setUploadDialogOpen(true);
+              }}
+            >
               Review staged task
             </Button>
           ) : (
@@ -1052,15 +1191,17 @@ export function BenchmarkTaskUploadPanel({
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <UploadCloud className="size-4 text-primary" />
-              Upload benchmark task (Bring Your Own Benchmark)
+              {studio ? 'Stage and prove planned tasks' : 'Upload benchmark task (Bring Your Own Benchmark)'}
             </DialogTitle>
             <DialogDescription>
-              Import a hand-built Harbor task through a governed change set — into the active default general suite for
-              holistic harness evaluation, or a separate opt-in targeted suite when testing a specific tool, skill, or
-              MCP server.
+              {studio
+                ? `Use the planned task name in task.toml. Planned tasks · ${studio.plannedSlugs.join(', ')}`
+                : 'Import a hand-built Harbor task through a governed change set — into the active default general suite for holistic harness evaluation, or a separate opt-in targeted suite when testing a specific tool, skill, or MCP server.'}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4">
+            {suiteNotice}
+            {studySuite?.metricLock?.locked && <p className="text-sm">Metrics are locked for this suite.</p>}
             <Alert data-testid="utf8-text-only-notice">
               <AlertTriangle className="size-4 text-warning-foreground" />
               <AlertTitle className="text-xs font-semibold">UTF-8 text-only tasks (no binary files)</AlertTitle>
@@ -1109,7 +1250,51 @@ export function BenchmarkTaskUploadPanel({
                 <UploadCloud className="size-4 mr-1.5" />
                 {stagingBusy ? 'Staging…' : 'Upload .zip archive'}
               </Button>
+              {studio && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  aria-expanded={recoverOpen}
+                  data-testid="studio-recover-uploads"
+                  onClick={() => {
+                    if (!recoverOpen) void loadStagedTasks();
+                    setRecoverOpen(!recoverOpen);
+                  }}
+                >
+                  {recoverOpen ? 'Hide previous uploads' : 'Find previous uploads'}
+                </Button>
+              )}
             </div>
+
+            {studio && recoverOpen && (
+              <div className="max-h-60 overflow-y-auto space-y-2 text-xs">
+                <p>
+                  These uploads match planned names and may come from another study. Check the files before using them.
+                </p>
+                {stagedLoading
+                  ? 'Checking previous uploads…'
+                  : !stagedError && !recoverable.length && 'No matching uploads.'}
+                {recoverable.map((entry) => (
+                  <div key={entry.staged.stagingId} className="flex flex-wrap items-center justify-between gap-2">
+                    <code>
+                      {entry.taskRepo}/{entry.taskSlug} · {entry.staged.stagingId} · {entry.staged.stagedAt}
+                    </code>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid={`recover-staged-${entry.staged.stagingId}`}
+                      onClick={() => {
+                        setRecentStaged((prev) => [entry, ...prev]);
+                        selectStaged(entry);
+                      }}
+                    >
+                      Open for review
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {stageError && !draftAttempt && (
               <div className="space-y-1">
@@ -1223,11 +1408,19 @@ export function BenchmarkTaskUploadPanel({
                           className="w-full rounded border border-border bg-background px-2 py-1 text-xs h-7"
                         >
                           <option value="">Choose suite placement…</option>
-                          <option value="general">
-                            Active default / general suite ({generalSuiteName.trim() || 'own-work'})
-                          </option>
-                          <option value="targeted">Separate opt-in targeted suite</option>
-                          <option value="standalone">Standalone task only (no suite)</option>
+                          {studio ? (
+                            <option value="targeted" disabled={!effectiveSuiteName}>
+                              {studio.suitePath || 'No suite chosen'}
+                            </option>
+                          ) : (
+                            <>
+                              <option value="general">
+                                Active default / general suite ({generalSuiteName.trim() || 'own-work'})
+                              </option>
+                              <option value="targeted">Separate opt-in targeted suite</option>
+                              <option value="standalone">Standalone task only (no suite)</option>
+                            </>
+                          )}
                         </select>
                       </div>
                       {batchPlacementChosen && destinationMode === 'general' && (
@@ -1247,7 +1440,7 @@ export function BenchmarkTaskUploadPanel({
                           />
                         </div>
                       )}
-                      {batchPlacementChosen && destinationMode === 'targeted' && (
+                      {!studio && batchPlacementChosen && destinationMode === 'targeted' && (
                         <div className="space-y-1">
                           <label
                             htmlFor="batch-targeted-suite-name"
@@ -1357,7 +1550,7 @@ export function BenchmarkTaskUploadPanel({
                     </Button>
                   </div>
                 )}
-                <div className="space-y-1.5">
+                <div className="max-h-60 overflow-y-auto space-y-1.5">
                   {displayedStagedEntries.map((item) => {
                     const entry = item.entry;
                     const sid = entry.staged.stagingId;
@@ -1381,15 +1574,17 @@ export function BenchmarkTaskUploadPanel({
                     });
                     const isCustomRowWorkType = Boolean(customBatchWorkTypeIds[sid]);
                     const statusLabel =
-                      passingProofId !== null
-                        ? 'Proof passed'
-                        : sProof && ACTIVE_PROOF_STATES.has(sProof.state)
-                          ? 'Proving…'
-                          : srvProof && ACTIVE_PROOF_STATES.has(srvProof.state)
+                      studio && isManualProof
+                        ? 'Manual proof ID'
+                        : passingProofId !== null
+                          ? 'Proof passed'
+                          : sProof && ACTIVE_PROOF_STATES.has(sProof.state)
                             ? 'Proving…'
-                            : sProof?.summary?.proofPassed === false || srvProof?.proofPassed === false
-                              ? 'Proof failed'
-                              : 'Not proven';
+                            : srvProof && ACTIVE_PROOF_STATES.has(srvProof.state)
+                              ? 'Proving…'
+                              : sProof?.summary?.proofPassed === false || srvProof?.proofPassed === false
+                                ? 'Proof failed'
+                                : 'Not proven';
                     const statusTone =
                       statusLabel === 'Proof passed'
                         ? 'good'
@@ -1500,16 +1695,7 @@ export function BenchmarkTaskUploadPanel({
                             size="sm"
                             variant="outline"
                             data-testid={`select-staged-${sid}`}
-                            onClick={() => {
-                              setStaged(entry.staged);
-                              setTaskRepo(entry.taskRepo);
-                              setTaskSlug(entry.taskSlug);
-                              setChangeId(defaultTaskChangeId('chg-task', entry.taskSlug));
-                              setManualProofId(manualProofIdByStagingId[sid] ?? '');
-                              setDraftError(null);
-                              setProposal(null);
-                              setProposalTargetSuite(null);
-                            }}
+                            onClick={() => selectStaged(entry)}
                           >
                             Select
                           </Button>
@@ -1581,6 +1767,7 @@ export function BenchmarkTaskUploadPanel({
                       <input
                         id="byob-task-slug"
                         type="text"
+                        readOnly={!!studio}
                         value={taskSlug}
                         onChange={(e) => setTaskSlug(e.target.value)}
                         className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
@@ -1612,91 +1799,95 @@ export function BenchmarkTaskUploadPanel({
                       (applies to every task in the batch: suite, margin, covers, note)
                     </span>
                   </div>
-                  <fieldset className="space-y-2 rounded-md border border-border/80 bg-background p-3">
-                    <legend className="px-1 text-xs font-semibold text-foreground">Suite placement</legend>
-                    <div className="space-y-2 text-xs">
-                      <label className="flex items-start gap-2 cursor-pointer">
-                        <input
-                          type="radio"
-                          name="suite-destination"
-                          checked={destinationMode === 'general'}
-                          onChange={() => {
-                            setDestinationMode('general');
-                            setBatchPlacementChosen(true);
-                          }}
-                          className="mt-0.5"
-                        />
-                        <span>
-                          <strong>Active default / general suite</strong> — holistic benchmark applicable to the harness
-                          as a whole.
-                        </span>
-                      </label>
-                      {destinationMode === 'general' && (
-                        <div className="pl-6 max-w-sm">
+                  {studio ? (
+                    suiteNotice
+                  ) : (
+                    <fieldset className="space-y-2 rounded-md border border-border/80 bg-background p-3">
+                      <legend className="px-1 text-xs font-semibold text-foreground">Suite placement</legend>
+                      <div className="space-y-2 text-xs">
+                        <label className="flex items-start gap-2 cursor-pointer">
                           <input
-                            type="text"
-                            aria-label="General suite name"
-                            value={generalSuiteName}
-                            onChange={(e) => {
-                              setGeneralSuiteName(e.target.value);
+                            type="radio"
+                            name="suite-destination"
+                            checked={destinationMode === 'general'}
+                            onChange={() => {
+                              setDestinationMode('general');
                               setBatchPlacementChosen(true);
                             }}
-                            placeholder="own-work"
-                            className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                            className="mt-0.5"
                           />
-                        </div>
-                      )}
+                          <span>
+                            <strong>Active default / general suite</strong> — holistic benchmark applicable to the
+                            harness as a whole.
+                          </span>
+                        </label>
+                        {destinationMode === 'general' && (
+                          <div className="pl-6 max-w-sm">
+                            <input
+                              type="text"
+                              aria-label="General suite name"
+                              value={generalSuiteName}
+                              onChange={(e) => {
+                                setGeneralSuiteName(e.target.value);
+                                setBatchPlacementChosen(true);
+                              }}
+                              placeholder="own-work"
+                              className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                            />
+                          </div>
+                        )}
 
-                      <label className="flex items-start gap-2 cursor-pointer">
-                        <input
-                          type="radio"
-                          name="suite-destination"
-                          checked={destinationMode === 'targeted'}
-                          onChange={() => {
-                            setDestinationMode('targeted');
-                            setBatchPlacementChosen(true);
-                          }}
-                          className="mt-0.5"
-                        />
-                        <span>
-                          <strong>Separate opt-in targeted suite</strong> — use ONLY when this benchmark specifically
-                          tests a particular tool, skill, or MCP server (keeps it separate from holistic default evals
-                          and easy to turn off).
-                        </span>
-                      </label>
-                      {destinationMode === 'targeted' && (
-                        <div className="pl-6 max-w-sm">
+                        <label className="flex items-start gap-2 cursor-pointer">
                           <input
-                            type="text"
-                            aria-label="Opt-in targeted suite name"
-                            value={targetedSuiteName}
-                            onChange={(e) => {
-                              setTargetedSuiteName(e.target.value);
+                            type="radio"
+                            name="suite-destination"
+                            checked={destinationMode === 'targeted'}
+                            onChange={() => {
+                              setDestinationMode('targeted');
                               setBatchPlacementChosen(true);
                             }}
-                            placeholder="e.g. sql-tool-checks"
-                            className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                            className="mt-0.5"
                           />
-                        </div>
-                      )}
+                          <span>
+                            <strong>Separate opt-in targeted suite</strong> — use ONLY when this benchmark specifically
+                            tests a particular tool, skill, or MCP server (keeps it separate from holistic default evals
+                            and easy to turn off).
+                          </span>
+                        </label>
+                        {destinationMode === 'targeted' && (
+                          <div className="pl-6 max-w-sm">
+                            <input
+                              type="text"
+                              aria-label="Opt-in targeted suite name"
+                              value={targetedSuiteName}
+                              onChange={(e) => {
+                                setTargetedSuiteName(e.target.value);
+                                setBatchPlacementChosen(true);
+                              }}
+                              placeholder="e.g. sql-tool-checks"
+                              className="w-full rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs h-8"
+                            />
+                          </div>
+                        )}
 
-                      <label className="flex items-start gap-2 cursor-pointer">
-                        <input
-                          type="radio"
-                          name="suite-destination"
-                          checked={destinationMode === 'standalone'}
-                          onChange={() => {
-                            setDestinationMode('standalone');
-                            setBatchPlacementChosen(true);
-                          }}
-                          className="mt-0.5"
-                        />
-                        <span>
-                          <strong>Standalone task only</strong> — import task files without attaching to a suite yet.
-                        </span>
-                      </label>
-                    </div>
-                  </fieldset>
+                        <label className="flex items-start gap-2 cursor-pointer">
+                          <input
+                            type="radio"
+                            name="suite-destination"
+                            checked={destinationMode === 'standalone'}
+                            onChange={() => {
+                              setDestinationMode('standalone');
+                              setBatchPlacementChosen(true);
+                            }}
+                            className="mt-0.5"
+                          />
+                          <span>
+                            <strong>Standalone task only</strong> — import task files without attaching to a suite yet.
+                          </span>
+                        </label>
+                      </div>
+                    </fieldset>
+                  )}
 
                   {targetsActiveDefaultSuite && (
                     <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="active-suite-baseline-warning">
@@ -1906,7 +2097,9 @@ export function BenchmarkTaskUploadPanel({
                     setStaged((prev) => (prev?.stagingId === updated.stagingId ? updated : prev));
                     setRecentStaged((prev) =>
                       prev.map((item) =>
-                        item.staged.stagingId === updated.stagingId ? { ...item, staged: updated } : item
+                        item.staged.stagingId === updated.stagingId
+                          ? { ...item, staged: updated, draft: proofInvalidated ? undefined : item.draft }
+                          : item
                       )
                     );
                     setVolumeStaged((prev) =>
@@ -2000,12 +2193,15 @@ export function BenchmarkTaskUploadPanel({
               </div>
             )}
 
-            {uploadDialogOpen && renderRecentProofRuns(true)}
+            {uploadDialogOpen && (proposal || draftError || (!studio && launched)) && (
+              <div ref={previewRef}>{renderProposalStatus()}</div>
+            )}
             {uploadDialogOpen && proveError && <Failed title="Prove refused" error={proveError} />}
             {uploadDialogOpen &&
               proveRun &&
+              (!studio || (staged && proveRun.stagingId === staged.stagingId)) &&
               (() => {
-                const status = describeProofRunStatus(proveRun);
+                const status = describeUploadedProof(proveRun);
                 return (
                   <div
                     data-testid="prove-uploaded-dialog-status"
@@ -2048,7 +2244,7 @@ export function BenchmarkTaskUploadPanel({
                   </div>
                 );
               })()}
-            {uploadDialogOpen && renderProposalStatus()}
+            {uploadDialogOpen && renderRecentProofRuns(true)}
           </div>
         </DialogContent>
       </Dialog>
@@ -2090,11 +2286,184 @@ export function BenchmarkTaskUploadPanel({
           </div>
         </DialogContent>
       </Dialog>
+    </>
+  );
 
+  if (studio) {
+    return (
+      <div className="space-y-3" data-testid="benchmark-task-upload-section">
+        {suiteNotice}
+        {editor}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="open-upload-task-dialog"
+            onClick={() => setUploadDialogOpen(true)}
+          >
+            Upload or recover files{recentStaged.length > 0 && ' · Review staged tasks and batches'}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={suitesLoading || stagedLoading || proofRunsLoading}
+            onClick={() => {
+              void loadSuites();
+              void loadProofRuns();
+              void loadStagedTasks();
+              setProofPollFailures(0);
+            }}
+          >
+            Refresh status
+          </Button>
+        </div>
+        {!uploadDialogOpen && renderProposalStatus()}
+        {/* Keep the watch and adoption here, independent of the dialog and selected proposal. */}
+        {launched && (
+          <div key={launched.runId} className="space-y-2" data-testid="studio-draft-status">
+            {studioDraftResult === 'drafted' ? (
+              <>
+                <p role="status" className="text-sm">
+                  Change set drafted · Run <ExternalLink href={launched.url}>{launched.runId}</ExternalLink>
+                </p>
+                <StudioTaskAdoption
+                  changeId={launched.changeId}
+                  onApplied={() => {
+                    void loadSuites();
+                    void loadStagedTasks();
+                    onSuiteApplied?.();
+                  }}
+                />
+              </>
+            ) : studioDraftResult === 'mismatch' ? (
+              <Failed error="The draft result did not match the requested change. Check the run before continuing." />
+            ) : (
+              <DraftRunWatch
+                run={launched.runId}
+                initialChangeId={launched.changeId}
+                initialUrl={launched.url}
+                onDone={(status) => {
+                  if (status.refusedReason || status.result !== 'SUCCESS') return;
+                  const matched =
+                    status.state === 'TERMINATED' &&
+                    status.run === launched.runId &&
+                    status.changeId === launched.changeId &&
+                    safeRelativeChangeUrl(status.changeUrl) === `/change-sets/${encodeURIComponent(launched.changeId)}`;
+                  setStudioDraftResult(matched ? 'drafted' : 'mismatch');
+                }}
+              />
+            )}
+          </div>
+        )}
+        {!uploadDialogOpen && proveError && <Failed title="Prove refused" error={proveError} />}
+        {!uploadDialogOpen &&
+          proveRun &&
+          (!draftTask || (stagedDraft && proveRun.stagingId === stagedDraft.staged.stagingId)) && (
+            <p role="status" className="text-xs">
+              {proveRun.taskSlug} · {describeUploadedProof(proveRun).label} · {proveRun.proofId}{' '}
+              {proveRun.url && <ExternalLink href={proveRun.url}>Open Databricks Job run</ExternalLink>}
+            </p>
+          )}
+        {suitesError && <Failed error={suitesError} />}
+        {installedForStudy.length > 0 && (
+          <details className="text-sm">
+            <summary className="cursor-pointer text-link">
+              Installed tasks in this plan ({installedForStudy.length})
+            </summary>
+            {installedForStudy.map((task) => (
+              <div key={task.taskRelPath} className="mt-2 flex flex-wrap items-center gap-2">
+                <code>{task.taskRelPath}</code>
+                {task.proofStatus === 'proven' ? (
+                  'Verified'
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid={`prove-task-${task.taskSlug}`}
+                    disabled={proveBusyKey !== null || previewBusy}
+                    onClick={() =>
+                      setProvePending({
+                        payload: { taskRepo: task.taskRepo, taskSlug: task.taskSlug },
+                        busyKey: `task:${task.taskRelPath}`,
+                        taskLabel: task.taskName ?? task.taskSlug,
+                      })
+                    }
+                  >
+                    Prove
+                  </Button>
+                )}
+              </div>
+            ))}
+          </details>
+        )}
+      </div>
+    );
+  }
+
+  // Use the exact suite and task paths. Different repositories can use the same
+  // slug, and a task may belong to several suites.
+  const suites = suitesRes?.suites ?? [];
+  const tasks = suitesRes?.customTasks ?? [];
+  const assignedPaths = new Set(suites.flatMap((suite) => suite.tasks));
+  const unassigned = tasks.filter((task) => !assignedPaths.has(task.taskRelPath));
+  const selectedSuite =
+    suiteSelection === 'unassigned'
+      ? undefined
+      : (suites.find((suite) => suite.suitePath === suiteSelection) ??
+        suites.find((suite) => suite.isActiveDefault) ??
+        suites[0]);
+  const selectedPaths = new Set(selectedSuite?.tasks);
+  const visibleTasks = selectedSuite ? tasks.filter((task) => selectedPaths.has(task.taskRelPath)) : unassigned;
+
+  function selectSuite(path: string) {
+    setSuiteSelection(path);
+    setMembershipTask(null);
+  }
+
+  function suiteGroup(title: string, group: BenchmarkSuiteSummary[]) {
+    return (
+      <section className="min-w-0 rounded-md border border-border p-3 space-y-2">
+        <h3 className="font-semibold text-foreground">{title}</h3>
+        {!group.length && <p className="text-muted-foreground">None</p>}
+        <div className="max-h-64 space-y-1.5 overflow-y-auto p-1">
+          {group.map((suite) => {
+            const selected = selectedSuite?.suitePath === suite.suitePath;
+            return (
+              <Button
+                key={suite.suitePath}
+                type="button"
+                variant={selected ? 'secondary' : 'ghost'}
+                aria-pressed={selected}
+                data-testid={`select-suite-${suite.suitePath}`}
+                onClick={() => selectSuite(suite.suitePath)}
+                className="h-auto w-full flex-wrap justify-between gap-1 whitespace-normal px-2 py-2 text-left text-xs aria-pressed:ring-1 aria-pressed:ring-primary"
+              >
+                <code className="min-w-0 break-all">{suite.suitePath}</code>
+                <span className="flex flex-wrap items-center gap-1">
+                  {suite.isActiveDefault && <Badge>Active</Badge>}
+                  {suite.metricLock?.locked && <Badge variant="outline">Metrics locked</Badge>}
+                  {suite.isEditable
+                    ? `${suite.tasks.length} ${suite.tasks.length === 1 ? 'task' : 'tasks'}`
+                    : 'Release'}
+                </span>
+              </Button>
+            );
+          })}
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <div className="space-y-4" data-testid="benchmark-task-upload-section">
+      {editor}
       {/* ---- Card 2: Suites & Custom Tasks (toggle targeted suites on/off, honest proof badge, remove, + Upload task) ---- */}
       <Panel
         title="Suites & custom tasks"
-        description="Review active default suites, opt-in targeted suites, and installed custom tasks. Toggle custom tasks in or out of editable suites, or upload/remove a custom task via a governed change set."
+        description="Select a suite to review its tasks. Use Manage membership to add or remove a task from editable suites through a governed change set."
         source="Installed INPUTS manifest + cap_evals.harbor_trials (oracle/nop proof status), read as you (OBO)"
         icon={<Layers />}
         iconTone="neutral"
@@ -2157,11 +2526,10 @@ export function BenchmarkTaskUploadPanel({
             </div>
           )}
           {!uploadDialogOpen && renderProposalStatus()}
-          {!uploadDialogOpen && renderRecentProofRuns(false)}
           {proveError && <Failed title="Prove refused" error={proveError} />}
           {proveRun &&
             (() => {
-              const status = describeProofRunStatus(proveRun);
+              const status = describeUploadedProof(proveRun);
               return (
                 <div
                   data-testid="prove-uploaded-status"
@@ -2233,61 +2601,36 @@ export function BenchmarkTaskUploadPanel({
                 </Alert>
               )}
 
-              {/* Suite groups summary */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-                <div className="rounded-md border border-border p-3 space-y-1.5">
-                  <div className="font-semibold text-foreground">Active default &amp; general suites</div>
-                  {generalSuites.length === 0 ? (
-                    <div className="text-muted-foreground">None</div>
-                  ) : (
-                    generalSuites.map((s) => (
-                      <div key={s.suitePath} className="flex items-center justify-between gap-2">
-                        <code className="break-all">{s.suitePath}</code>
-                        <Badge variant="default" className="text-[10px]">
-                          active
-                        </Badge>
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                <div className="rounded-md border border-border p-3 space-y-1.5">
-                  <div className="font-semibold text-foreground">Opt-in targeted suites</div>
-                  {targetedSuites.length === 0 ? (
-                    <div className="text-muted-foreground">No opt-in targeted suites yet.</div>
-                  ) : (
-                    targetedSuites.map((s) => (
-                      <div key={s.suitePath} className="flex items-center justify-between gap-2">
-                        <code className="break-all">{s.suitePath}</code>
-                        <Badge variant="secondary" className="text-[10px]">
-                          {s.tasks.length} {s.tasks.length === 1 ? 'task' : 'tasks'}
-                        </Badge>
-                      </div>
-                    ))
-                  )}
-                </div>
-
-                <div className="rounded-md border border-border p-3 space-y-1.5">
-                  <div className="font-semibold text-foreground">Shipped release suites</div>
-                  {shippedSuites.map((s) => (
-                    <div key={s.suitePath} className="flex items-center justify-between gap-2">
-                      <code className="break-all">{s.suitePath}</code>
-                      <Badge variant="outline" className="text-[10px]">
-                        release
-                      </Badge>
-                    </div>
-                  ))}
-                </div>
+                {suiteGroup('Active default & general suites', generalSuites)}
+                {suiteGroup('Opt-in targeted suites', targetedSuites)}
+                {suiteGroup('Shipped release suites', shippedSuites)}
               </div>
-
-              {suitesRes.suites.some((s) => s.metricLock?.locked) && (
-                <div className="space-y-2" data-testid="suite-metric-lock-list">
-                  {suitesRes.suites
-                    .filter((s) => s.metricLock?.locked)
-                    .map((s) => (
-                      <SuiteMetricLockBanner key={s.suitePath} suiteName={s.suiteName} metricLock={s.metricLock!} />
-                    ))}
-                </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="break-all text-sm font-semibold" aria-live="polite">
+                  {selectedSuite?.suitePath ?? 'Unassigned'} · {visibleTasks.length} custom{' '}
+                  {visibleTasks.length === 1 ? 'task' : 'tasks'}
+                </h3>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={selectedSuite ? 'outline' : 'secondary'}
+                  aria-pressed={!selectedSuite}
+                  data-testid="select-unassigned"
+                  onClick={() => selectSuite('unassigned')}
+                >
+                  Unassigned ({unassigned.length})
+                </Button>
+              </div>
+              {selectedSuite?.metricLock?.locked && (
+                <SuiteMetricLockBanner
+                  key={selectedSuite.suitePath}
+                  suiteName={selectedSuite.suiteName}
+                  metricLock={selectedSuite.metricLock}
+                />
+              )}
+              {selectedSuite && suitesRes.installInputsDigest && !suitesRes.problem && (
+                <SuiteGatewayRun key={selectedSuite.suitePath} suite={selectedSuite} />
               )}
 
               {quarantinedTasks.length > 0 && (
@@ -2321,9 +2664,10 @@ export function BenchmarkTaskUploadPanel({
                 </Alert>
               )}
 
-              {/* Installed custom tasks table */}
-              {suitesRes.customTasks.length === 0 ? (
-                <Nothing title="No custom benchmark tasks are installed yet." />
+              {visibleTasks.length === 0 ? (
+                <Nothing
+                  title={selectedSuite ? 'No custom tasks listed for this suite.' : 'No unassigned custom tasks.'}
+                />
               ) : (
                 <div className="w-full overflow-x-auto">
                   <Table>
@@ -2332,12 +2676,13 @@ export function BenchmarkTaskUploadPanel({
                         <TableHead>Task</TableHead>
                         <TableHead>Checksum</TableHead>
                         <TableHead>Proof status</TableHead>
-                        <TableHead>Suites (toggle on/off)</TableHead>
+                        <TableHead>Suites</TableHead>
                         <TableHead className="text-right">Actions</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {suitesRes.customTasks.map((task) => {
+                      {visibleTasks.map((task) => {
+                        const managing = membershipTask === task.taskRelPath;
                         const quarantinedEntry = quarantinedTasks.find(
                           (q) =>
                             (q.task_name === task.taskName ||
@@ -2387,6 +2732,19 @@ export function BenchmarkTaskUploadPanel({
                                 {editableSuites.length === 0 ? (
                                   <span className="text-muted-foreground">No editable env suites</span>
                                 ) : (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    aria-expanded={managing}
+                                    aria-label={`${managing ? 'Hide' : 'Manage'} membership for ${task.taskRepo}/${task.taskSlug}`}
+                                    data-testid={`manage-membership-${task.taskRelPath}`}
+                                    onClick={() => setMembershipTask(managing ? null : task.taskRelPath)}
+                                  >
+                                    {managing ? 'Hide membership' : 'Manage membership'}
+                                  </Button>
+                                )}
+                                {managing &&
                                   editableSuites.map((s) => {
                                     const included = s.tasks.includes(task.taskRelPath);
                                     const isLastInActive = included && s.isActiveDefault && s.tasks.length <= 1;
@@ -2410,8 +2768,7 @@ export function BenchmarkTaskUploadPanel({
                                         {included ? `Disable in ${s.suiteName}` : `Enable in ${s.suiteName}`}
                                       </Button>
                                     );
-                                  })
-                                )}
+                                  })}
                               </div>
                             </TableCell>
                             <TableCell className="pl-3 text-right whitespace-nowrap align-middle">
@@ -2441,10 +2798,11 @@ export function BenchmarkTaskUploadPanel({
                                   size="sm"
                                   variant="outline"
                                   disabled={previewBusy}
+                                  title="Preview removing the task files and detaching this task from all suites"
                                   onClick={() => void handleRemoveTask(task)}
                                 >
                                   <Trash2 className="size-3.5 mr-1" />
-                                  Remove task
+                                  Remove task everywhere
                                 </Button>
                               </div>
                             </TableCell>
@@ -2457,6 +2815,7 @@ export function BenchmarkTaskUploadPanel({
               )}
             </div>
           )}
+          {!uploadDialogOpen && renderRecentProofRuns(false)}
         </div>
       </Panel>
     </div>

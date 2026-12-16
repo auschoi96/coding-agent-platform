@@ -48,6 +48,7 @@ export type AppActionErrorCode =
   | 'DAILY_CAP_RACE'
   | 'ACTIVE_RUN_RACE'
   | 'ACTIVE_RUN_CHECK_FAILED'
+  | 'GATEWAY_CONFIG_DRIFT'
   | 'JOB_IDENTITY_MISMATCH'
   | 'PARTIAL_GROUP_LAUNCH'
   | 'STUDY_PLAN_DRIFT';
@@ -159,6 +160,8 @@ export interface SuiteLaunchSpec {
 export interface LaunchEvalRunInput {
   job_key: EvalJobKey;
   suite: string;
+  /** Reviewed coding-agent config snapshot (Parts history treeInputs). Broker only. */
+  gateway_config_inputs?: string;
   /** Only for calibration and measurement of a sealed study that excludes published components. */
   shipped_components?: 'none';
   /** E8-launch: 1..3 suites launched as one same-window measurement group (`launch_mode = measure_first`). */
@@ -207,6 +210,9 @@ export type PrepareActionRequest =
 
 export interface ActionConfirmCardData {
   action_name: AppActionName;
+  /** May differ after a per-part rollback into a new installed tree. */
+  gateway_config_inputs?: string;
+  installed_inputs_digest?: string;
   job_key: BrokerJobKey;
   target_resource: string;
   suite: string;

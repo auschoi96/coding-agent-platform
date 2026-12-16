@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { StudyTaskFilesProposal } from '../../shared/assistant-types';
 import { STUDY_ID_RE, studyTaskDraftMetrics, type StudySpecRevision } from '../../shared/study-types';
@@ -59,6 +60,10 @@ export function compileStudyTaskFiles(
 ): StudyTaskFilesProposal {
   const draft = z.strictObject(studyTaskDraftSchema).parse(raw);
   const { metrics } = taskPlanContext(study, taskSlug);
+  if (!STUDY_ID_RE.test(study.study_id)) throw new Error('Invalid saved study ID.');
+  // Mirrors PrepareTaskSuite. Bound the repo even for 64-character IDs and avoid
+  // staging's hyphen normalization. Readout matches the unmodified /taskSlug.
+  const repo = 'study-' + createHash('sha256').update(study.study_id).digest('hex').slice(0, 32);
   if (Buffer.byteLength(JSON.stringify(draft), 'utf8') > MAX_DRAFT_BYTES) throw new Error('Task draft is too large.');
   const byMetric: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
   for (const entry of draft.metricTests) {
@@ -82,7 +87,7 @@ export function compileStudyTaskFiles(
         'artifacts = ["/app"]',
         '',
         '[task]',
-        `name = ${JSON.stringify(`study/${taskSlug}`)}`,
+        `name = ${JSON.stringify(`${repo}/${taskSlug}`)}`,
         'version = "1.0.0"',
         'description = "Synthetic task drafted from a saved Study Studio plan."',
         'authors = []',
@@ -142,7 +147,8 @@ export function compileStudyTaskFiles(
   const normalized = normalizeUploadedTaskFiles(
     files.map(({ path, content }) => ({ path, bytes: Buffer.from(content) }))
   );
-  if (normalized.suggestedSlug !== taskSlug) throw new Error('The task identity differs from the saved plan.');
+  if (normalized.suggestedRepo !== repo || normalized.suggestedSlug !== taskSlug)
+    throw new Error('The task identity differs from the saved plan.');
   return {
     studyId: study.study_id,
     expectedRevision: study.revision_num,

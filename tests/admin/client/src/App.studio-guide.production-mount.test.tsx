@@ -984,7 +984,17 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
           if (mode === 'refused') expect(app.container.textContent).toContain('Draft saved');
           return;
         }
-        expect(writes()).toEqual(['/api/cc/assistant/chat', '/api/cc/studies', '/api/cc/studies/inventory/lock-card']);
+        const autoDraft = mode === 'missing' || mode === 'partial';
+        expect(writes()).toEqual([
+          '/api/cc/assistant/chat',
+          '/api/cc/studies',
+          '/api/cc/studies/inventory/lock-card',
+          ...(autoDraft ? ['/api/cc/assistant/chat'] : []),
+        ]);
+        if (autoDraft)
+          expect(server.calls.filter((c) => c.method === 'POST').at(-1)?.body?.studyTaskSlug).toBe(
+            mode === 'partial' ? 'other-task' : task.task_slug
+          );
         expect(server.studies[0].status).toBe('card_locked');
         expect(node('studio-guided-setup')).toBeTruthy();
         expect(Boolean(node('guided-draft-task'))).toBe(mode === 'missing' || mode === 'partial');
@@ -1004,7 +1014,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
                 (n) => n.tagName === 'BUTTON' && n.textContent?.includes('ex-101') === true
               )[0]
             );
-            expect(writes()).toHaveLength(3);
+            expect(writes()).toHaveLength(4);
             await clickNode(node('guided-save-examples'));
             await flush(8);
             expect(server.studies[0].subject.example_ids).toEqual(['ex-101']);
@@ -1026,7 +1036,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     }
   );
 
-  async function mountTaskPlan() {
+  async function mountTaskPlan(draftSelected = true, fundCases?: string[]) {
     const server = installGuideMockServer(await loadRealStudyServerValidators());
     const study = server.studies[1];
     study.status = 'card_locked';
@@ -1048,19 +1058,48 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     ];
     const row = { ...study.claims_matrix!.rows[0], proof_status: null };
     study.metrics.push(
-      { ...study.metrics[0], name: 'coverage', template_id: 'coverage', kind: 'side' },
-      { ...study.metrics[0], name: 'row_count', template_id: 'row_count', kind: 'side', range: [0, 100] }
+      {
+        ...study.metrics[0],
+        name: 'coverage',
+        template_id: 'coverage',
+        kind: 'side',
+      },
+      {
+        ...study.metrics[0],
+        name: 'row_count',
+        template_id: 'row_count',
+        kind: 'side',
+        range: [0, 100],
+      }
     );
     study.claims_matrix!.rows = [
       row,
       { ...row, task_slug: 'other-task', report_only_metrics: ['coverage'] },
-      { ...row, task_slug: 'unsupported-range', report_only_metrics: ['row_count'] },
+      {
+        ...row,
+        task_slug: 'unsupported-range',
+        report_only_metrics: ['row_count'],
+      },
     ];
+    if (fundCases) {
+      study.arms_plan = null;
+      study.subject.subject_ref = 'Compare Claude Code with and without Genie on fund performance reports.';
+      study.claims_matrix!.rows = fundCases.map((task_slug) => ({
+        ...row,
+        task_slug,
+        prompt_goal: 'Explain performance for ' + task_slug,
+      }));
+    }
     const files = [
       { path: 'instruction.md', content: 'Count café sales · 東京 🧪\n' },
       { path: 'tests/metrics.json', content: '{"name":"sql_pass_rate"}' },
     ];
-    const proposal = { studyId: study.study_id, expectedRevision: study.revision_num, taskSlug: 'other-task', files };
+    const proposal = {
+      studyId: study.study_id,
+      expectedRevision: study.revision_num,
+      taskSlug: 'other-task',
+      files,
+    };
     const event = { type: 'study_task_proposal', proposal };
     const done = {
       type: 'done',
@@ -1071,13 +1110,119 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     const app = await mountRealApp(dom, '/evals?view=studio&studioStudy=' + study.study_id);
     const node = (id: string) => byTestId(app.container, id);
     const writes = () => server.calls.filter((c) => c.method === 'POST');
-    await setVal(node('guided-plan-task'), proposal.taskSlug);
+    if (!fundCases) await setVal(node('guided-plan-task'), proposal.taskSlug);
     expect(writes()).toEqual([]);
-    server.replies.push([event, done]);
-    await clickNode(node('guided-draft-task'));
-    await flush();
+    if (draftSelected) {
+      server.replies.push([event, done]);
+      await clickNode(node('guided-draft-task'));
+      await flush();
+    }
     return { app, server, study, node, writes, event, done };
   }
+
+  it('prepares the five fund scenarios and real tool difference together before any staging or launch', async () => {
+    const cases = ['weights-only', 'picks-only', 'flat-but-offsetting', 'held-out-mixed-gain', 'totals-only'];
+    const { app, server, node, study, writes, event, done } = await mountTaskPlan(false, cases);
+    try {
+      const queue = cases.map((taskSlug) => [{ ...event, proposal: { ...event.proposal, taskSlug } }, done]);
+      const setup = {
+        type: 'study_step_proposal',
+        proposal: {
+          proposalKind: 'study_step_proposal',
+          step: 7,
+          field: 'arms_plan',
+          studyId: study.study_id,
+          expectedRevision: study.revision_num,
+          persisted: false,
+          before: null,
+          guardrailsChecked: [],
+          payload: {
+            job_key: 'cap_harbor_regression',
+            attempts: 5,
+            n_concurrent: 2,
+            shipped_components: 'none',
+            arms: [{ name: 'with-genie', mcp_servers: 'system.ai.genie_one_mcp' }],
+          },
+        },
+      };
+      server.replies.push(...queue, [setup, done]);
+      const serve = globalThis.fetch;
+      let active = 0;
+      let peak = 0;
+      vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (input !== '/api/cc/assistant/chat') return serve(input, init);
+        peak = Math.max(peak, ++active);
+        try {
+          await Promise.resolve();
+          if (active > 1) return jsonResponse({ error: 'Concurrent turn' }, 429);
+          return await serve(input, init);
+        } finally {
+          active--;
+        }
+      });
+      await clickNode(node('guided-draft-all'));
+      await flush(40);
+      expect(peak).toBe(1);
+      expect(writes().at(-1)?.body?.pageContext).toMatchObject({ studio: { step: 7 } });
+      expect(node('guided-draft-summary')?.textContent).toContain('5 of 5');
+      expect(node('proposed-setup')?.textContent).toContain('system.ai.genie_one_mcp');
+      expect(node('suite-prepare')?.textContent).toContain('all 5 tasks');
+      expect(writes()).toHaveLength(6);
+      expect(writes().every((r) => r.url === '/api/cc/assistant/chat')).toBe(true);
+      expect(
+        writes()
+          .map((r) => r.body?.studyTaskSlug)
+          .filter(Boolean)
+      ).toEqual(cases);
+      expect(node('stage-study-task')).toBeFalsy();
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('drafts every eligible scenario on request, preserving completed work and retrying only missing drafts', async () => {
+    const { app, server, study, node, writes, event, done } = await mountTaskPlan(false);
+    try {
+      const first = study.claims_matrix!.rows[0].task_slug;
+      const second = event.proposal.taskSlug;
+      const firstEvent = {
+        ...event,
+        proposal: { ...event.proposal, taskSlug: first },
+      };
+      expect(node('guided-draft-all')?.textContent).toContain('(2)');
+      server.replies.push([firstEvent, done], [{ type: 'error', status: 422, error: 'Check failed' }]);
+      await clickNode(node('guided-draft-all'));
+      await flush(12);
+      expect(writes().map((r) => (r.body as { studyTaskSlug: string }).studyTaskSlug)).toEqual([first, second]);
+      expect(node('guided-draft-summary')?.textContent).toContain('1 of 2');
+      expect(node('guided-draft-summary')?.textContent).toContain('Check failed');
+      expect(node('guided-draft-all')?.textContent).toContain('(1)');
+      server.replies.push([event, done]);
+      await clickNode(node('guided-draft-all'));
+      await flush(8);
+      expect(node('guided-draft-summary')?.textContent).toContain('2 of 2');
+      expect(node('guided-draft-summary')?.textContent).not.toContain('Check failed');
+      expect(node('guided-draft-all')).toBeFalsy();
+      expect(writes().map((r) => (r.body as { studyTaskSlug: string }).studyTaskSlug)).toEqual([first, second, second]);
+      expect(writes().every((r) => r.url === '/api/cc/assistant/chat')).toBe(true);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('pauses all drafting on a rate limit without queuing any paid launch or stage', async () => {
+    const { app, server, node, writes } = await mountTaskPlan(false);
+    try {
+      server.replies.push([{ type: 'error', status: 429, error: 'Try later' }]);
+      await clickNode(node('guided-draft-all'));
+      await flush(8);
+      expect(writes()).toHaveLength(1);
+      expect(node('guided-draft-summary')?.textContent).toContain('Try later');
+      expect(node('guided-draft-all')?.textContent).toContain('(2)');
+    } finally {
+      app.unmount();
+    }
+  });
 
   it('drafts one selected task, reviews UTF-8 files and stages only on click through the existing proof panel', async () => {
     const { app, node, study, writes, event } = await mountTaskPlan();
@@ -1794,11 +1939,13 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       await clickNode(findNodes(app.container, (n) => n.getAttribute?.('data-hub-tab') === 'studio')[0]);
       expect(routerHarness.lastRouter?.state.location.key).toBe(originalKey);
 
-      // 1b. Saving Step 7 from DEFAULT_ARMS_PLAN (which starts with bare {name:'current'} placeholder)
-      // strips ONLY the bare placeholder while keeping current_model, passing REAL server validateArmsPlan!
+      // Start without an identical candidate. A deliberate change passes the real server validator.
       await clickNode(byTestId(app.container, 'studio-step-btn-7'));
       await flush(6);
       await setVal(byTestId(app.container, 'step7-current-model'), 'anthropic/prod_cat.cap_gateway.claude-sonnet');
+      expect(byTestId(app.container, 'step7-arm-name-0')).toBeUndefined();
+      await clickNode(byTestId(app.container, 'step7-add-arm-btn'));
+      await setVal(byTestId(app.container, 'step7-arm-skills-0'), 'skills/sql-migration/v2');
       await clickNode(byTestId(app.container, 'save-arms-plan-btn'));
       await flush(10);
       expect(byTestId(app.container, 'study-server-error')).toBeUndefined();

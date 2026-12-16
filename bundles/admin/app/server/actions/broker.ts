@@ -100,6 +100,9 @@ import {
 import { errorMessage, isEvalLaunchAllowed, summarizeService, type AppActionsEnv, type KitEnv } from '../kit';
 import { parseSimpleSuiteTaskPaths, parseSuiteProfileYamlStrict } from '../tasks-staging';
 import { ActionConfirmStore, type SignedChildProfileMeta } from './confirm';
+import { verifyGatewayLaunch, verifyGatewayDeployment } from './gateway-config';
+import { ActionRefused } from './refusal';
+export { ActionRefused } from './refusal';
 import {
   MAX_DATASET_ARMS,
   SHIPPED_REGISTRY_DATASET_SUITES,
@@ -285,6 +288,7 @@ const FORBIDDEN_REQUEST_KEYS = new Set([
 const ALLOWED_PREPARE_KEYS = new Set(['action_name', 'params']);
 const ALLOWED_LAUNCH_PARAM_KEYS = new Set([
   'job_key',
+  'gateway_config_inputs',
   'shipped_components',
   'suite',
   'suites',
@@ -349,17 +353,6 @@ export function canonicalGroupRoles(suites: ReadonlyArray<Pick<SuiteLaunchSpec, 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
 const strOrNull = (v: unknown): string | null => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : null);
-
-export class ActionRefused extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly nextAction: string,
-    readonly code?: string
-  ) {
-    super(message);
-  }
-}
 
 export interface ParsedGuardrails {
   allowEvalLaunch: boolean;
@@ -1174,6 +1167,18 @@ function validateSuiteLaunchSpec(raw: unknown, idx: number): SuiteLaunchSpec {
   return spec;
 }
 
+// Closed independently of the general launch allowlist so new overrides cannot silently opt in.
+const GATEWAY_RUN_KEYS = new Set([
+  'job_key',
+  'suite',
+  'gateway_config_inputs',
+  'arms',
+  'attempts',
+  'n_concurrent',
+  'reason',
+  'target_part',
+]);
+
 export function validatePrepareRequest(
   body: unknown,
   catalog = '',
@@ -1226,6 +1231,20 @@ export function validatePrepareRequest(
         `Unknown parameter ${JSON.stringify(key)} for ${action_name}`,
         400,
         'Provide only allowlisted launch_eval_run fields.'
+      );
+    }
+  }
+
+  const reviewed = p.gateway_config_inputs;
+  if (reviewed !== undefined) {
+    if (typeof reviewed !== 'string' || !SAFE_DIGEST_RE.test(reviewed)) {
+      throw new ActionRefused('Invalid gateway_config_inputs digest.', 400, 'Choose a saved Gateway configuration.');
+    }
+    if (Object.keys(p).some((key) => !GATEWAY_RUN_KEYS.has(key)) || !Array.isArray(p.arms) || p.arms.length) {
+      throw new ActionRefused(
+        'A saved Gateway configuration requires a single current-only benchmark.',
+        400,
+        'Choose one suite, leave arms empty and omit all overrides and study fields.'
       );
     }
   }
@@ -1646,6 +1665,7 @@ export function validatePrepareRequest(
     params: {
       job_key,
       suite,
+      ...(reviewed !== undefined ? { gateway_config_inputs: reviewed } : {}),
       ...(suites ? { suites } : {}),
       ...(pre_registered_claim ? { pre_registered_claim } : {}),
       arms,
@@ -2586,6 +2606,7 @@ export function computeParamsSha256(params: LaunchEvalRunInput, estimatedCostUsd
   const canonical = JSON.stringify({
     job_key: params.job_key,
     suite: params.suite,
+    ...(params.gateway_config_inputs ? { gateway_config_inputs: params.gateway_config_inputs } : {}),
     ...(params.suites ? { suites: params.suites } : {}),
     ...(params.pre_registered_claim ? { pre_registered_claim: params.pre_registered_claim } : {}),
     arms: params.arms,
@@ -2624,6 +2645,7 @@ export function buildParamsSummary(
   const parts = [
     `job=${params.job_key}`,
     params.suites ? `suites=${params.suites.map((s) => `${s.role}:${s.suite}`).join(',')}` : `suite=${params.suite}`,
+    ...(params.gateway_config_inputs ? [`gateway_config_inputs=${params.gateway_config_inputs}`] : []),
     ...(params.pre_registered_claim ? [`claim=${params.pre_registered_claim}`] : []),
     `arms=${armsStr}`,
     ...(params.calibration_mode ? ['calibration=true'] : []),
@@ -4302,6 +4324,24 @@ export function createActionBroker(deps: ActionBrokerDeps) {
   const evalAppId = env.evalAppId ?? '';
   let confirmInFlight = false;
 
+  function gatewayChecks(params: LaunchEvalRunInput, sql: SqlRunner, obo: ApiCall) {
+    if (!params.gateway_config_inputs) return undefined;
+    const { suite } = params;
+    return {
+      env,
+      sql,
+      obo,
+      sp: spApiCall,
+      reviewed: params.gateway_config_inputs,
+      harness: HARNESS_AGENT_ID[params.job_key],
+      suite,
+      isShippedSuite: async () =>
+        suite.startsWith('suites/') &&
+        (await resolveSuiteTaskCount(suite, { repoRoot: effectiveRepoRoot, readSuiteBytes: deps.readSuiteBytes })) !==
+          null,
+    };
+  }
+
   async function getStatus(oboRunSql: SqlRunner): Promise<AppActionsStatusResponse> {
     await resolveCurrentUserObo(oboRunSql);
     const rawEnv = actionsEnv();
@@ -4469,6 +4509,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
     await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
 
+    const checks = gatewayChecks(rawParams, oboRunSql, effectiveOboApiCall);
+    const gateway = checks ? await verifyGatewayLaunch(checks) : undefined;
     let studyBinding: StudyLaunchBinding | undefined;
     let params: LaunchEvalRunInput = rawParams;
     if (rawParams.study_id) {
@@ -4622,6 +4664,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       estimated_cost_usd: estimatedCostUsd,
       ...(effectiveCapCostUsd !== undefined ? { effective_cap_cost_usd: effectiveCapCostUsd } : {}),
       ...(childMetadata ? { child_metadata: childMetadata } : {}),
+      ...(gateway ? { gateway_binding: gateway.binding } : {}),
       ...(studyBinding ? { study_binding: studyBinding } : {}),
       validated_params: params,
     });
@@ -4632,6 +4675,12 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       job_key: params.job_key,
       target_resource: targetResource,
       suite: params.suite,
+      ...(gateway
+        ? {
+            gateway_config_inputs: params.gateway_config_inputs,
+            installed_inputs_digest: gateway.binding.installed_inputs_digest,
+          }
+        : {}),
       ...(params.subagents_dir !== undefined ? { subagents_dir: params.subagents_dir } : {}),
       ...(groupSuites ? { suites: groupSuites } : {}),
       ...(params.pre_registered_claim ? { pre_registered_claim: params.pre_registered_claim } : {}),
@@ -4730,6 +4779,19 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       if (payload.action_name === 'launch_eval_run' && !evalParams) {
         throw new ActionRefused('Invalid eval-launch confirmation payload', 400, 'Prepare the action again.');
       }
+      const checks = evalParams && gatewayChecks(evalParams, oboRunSql, effectiveOboApiCall);
+      if (checks && evalParams) {
+        if (
+          !payload.gateway_binding ||
+          Object.keys(body).some((key) => key !== 'confirm_token' && key !== 'acknowledge_unknown_cost') ||
+          computeParamsSha256(evalParams, payload.estimated_cost_usd) !== payload.params_sha256 ||
+          buildParamsSummary(evalParams, payload.estimated_cost_usd).summary !== payload.params_summary
+        ) {
+          throw new ActionRefused('Invalid Gateway launch confirmation.', 400, 'Review the launch again.');
+        }
+        validatePrepareRequest({ action_name: payload.action_name, params: evalParams }, env.catalog, env.target);
+      }
+      const gateway = checks ? await verifyGatewayLaunch(checks, payload.gateway_binding) : undefined;
       // A component exclusion and its distinct baseline slot must travel together.
       if (evalParams?.variant === EXPLICIT_COMPONENTS.variant || evalParams?.shipped_components === 'none') {
         if (
@@ -4893,9 +4955,14 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           payload.job_key,
           groupSuites ? groupSuites.length : null
         );
+        if (checks && gateway) await verifyGatewayDeployment(checks, gateway.binding, gateway.configHash);
       } catch (e) {
         const errCode: AppActionErrorCode =
-          e instanceof ActionRefused && e.status === 409 ? 'ACTIVE_RUN_RACE' : 'ACTIVE_RUN_CHECK_FAILED';
+          e instanceof ActionRefused && e.code === 'GATEWAY_CONFIG_DRIFT'
+            ? 'GATEWAY_CONFIG_DRIFT'
+            : e instanceof ActionRefused && e.status === 409
+              ? 'ACTIVE_RUN_RACE'
+              : 'ACTIVE_RUN_CHECK_FAILED';
         await insertAuditRowObo(oboRunSql, table, {
           action_id: actionId,
           clicked_by: clickedBy,

@@ -1187,14 +1187,9 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       } else {
         await setVal(byId(app.container, 'step7-mde'), 'MDE 15pp at 4 attempts');
 
-        // Remove bare 'current' placeholder row ONLY when arm 0 is actually named 'current'
-        // (works both on 2473e7e5 and after the guide fix drops the bare 'current' row).
-        const arm0Name = reactPropsOf(byTestId(app.container, 'step7-arm-name-0')!)?.value;
-        const removeCurrentArmBtn = byTestId(app.container, 'step7-remove-arm-0');
-        if (arm0Name === 'current' && removeCurrentArmBtn) {
-          await clickNode(removeCurrentArmBtn);
-          await flush(4);
-        }
+        expect(byTestId(app.container, 'step7-arm-name-0')).toBeUndefined();
+        await clickNode(byTestId(app.container, 'step7-add-arm-btn'));
+        await flush(4);
 
         // Candidate harness arm (index 0)
         await setVal(byTestId(app.container, 'step7-arm-name-0'), 'candidate-skill');

@@ -483,7 +483,8 @@ export function StudioInterview({
             </label>
             {newProposal.design && (
               <p className="text-sm">
-                Locking fixes the success criteria. Tasks still need proof. Nothing runs until you confirm.
+                Locking fixes the success criteria. The agent will draft eligible tests and prepare the setup using
+                model calls that may cost money. You review before proof or evaluation.
               </p>
             )}
             <div className="flex flex-wrap items-center gap-2">
@@ -498,7 +499,7 @@ export function StudioInterview({
                   )
                 }
               >
-                {newProposal.design ? 'Save study and lock criteria' : 'Create study and draft goals'}
+                {newProposal.design ? 'Lock criteria and prepare tests' : 'Create study and draft goals'}
               </Button>
               {newProposal.design && (
                 <Button

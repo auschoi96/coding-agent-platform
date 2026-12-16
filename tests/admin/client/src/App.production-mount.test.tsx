@@ -1157,6 +1157,10 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
     // Step 7: Seal Study Lock (POST /lock-study)
     expect(findByTestId(app.container, 'study-step-7')).toBeTruthy();
+    expect(isButtonDisabled(findByTestId(app.container, 'seal-study-lock-btn')!)).toBe(true);
+    await clickNode(findByTestId(app.container, 'step7-add-arm-btn'));
+    await flushMicrotasks(4);
+    await setInputValue(findByTestId(app.container, 'step7-arm-skills-0'), 'skills/sql-migration/v2');
     const sealBtn = findByTestId(app.container, 'seal-study-lock-btn');
     expect(sealBtn).toBeTruthy();
     expect(isButtonDisabled(sealBtn!)).toBe(false);

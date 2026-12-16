@@ -39,6 +39,7 @@ import {
   type AsUser,
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
+import { readVolumeStreamBounded, VolumeReadError } from './volume-stream';
 import { readWatchTokenHeader, WATCH_TOKEN_REJECTED_CODE, WatchTokenStore } from './watch-token';
 import type {
   ApprovalView,
@@ -92,6 +93,7 @@ const SEGMENT_RE = /^[A-Za-z0-9._@+-]+$/;
 const FILE_MODES = new Set(['100644', '100755']);
 const FILE_OPS = new Set<ChangeFileOp>(['add', 'modify', 'delete']);
 const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true });
+const EMPTY_FILE_SHA256 = createHash('sha256').digest('hex');
 const SECRET_KEY_HINT_RE =
   /(?:secret|token|password|passwd|passphrase|api_key|apikey|access_key|private_key|signing_key|session_token|auth_key|authorization|authentication|cookie|credential|bearer|header|(?:^|_)(?:auth|pw|pwd|jwt)(?:$|_))/;
 const FREEFORM_SECRET_MAP_KEYS = new Set([
@@ -1044,6 +1046,39 @@ async function sql(warehouse: string, statement: string, params: Record<string, 
   return runSqlStatement(warehouse, statement, params, call);
 }
 
+interface ChangeFileRead {
+  sizeBytes: number;
+  bytes: Buffer | null;
+  resolvedMetaPath?: string;
+  sqlSha?: string;
+}
+
+async function readChangeFileObo(
+  warehouse: string,
+  volumePath: string,
+  spec: ManifestFileSpec
+): Promise<ChangeFileRead | null> {
+  // Spark file discovery can skip hidden paths and empty files. Fetch the exact validated
+  // path as the caller, even for the empty digest, so absence never counts as zero bytes.
+  if (spec.sha256 === EMPTY_FILE_SHA256 || /(^|\/)[._]/.test(spec.path)) {
+    const bytes = await readVolumeStreamBounded(volumePath, MAX_CHANGE_FILE_BYTES);
+    return { sizeBytes: bytes.byteLength, bytes: Buffer.from(bytes) };
+  }
+  const [row] = await sql(
+    warehouse,
+    `SELECT _metadata.file_path, CAST(length AS STRING), sha2(content, 256), ` +
+      `CASE WHEN length <= ${MAX_CHANGE_FILE_BYTES} THEN base64(content) ELSE NULL END ` +
+      `FROM read_files('${volumePath}', format => 'binaryFile') LIMIT 1`
+  );
+  if (!row) return null;
+  return {
+    resolvedMetaPath: String(row[0] ?? '').replace(/^dbfs:/i, ''),
+    sizeBytes: Number(row[1]),
+    sqlSha: String(row[2] ?? '').toLowerCase(),
+    bytes: row[3] == null ? null : Buffer.from(row[3], 'base64'),
+  };
+}
+
 function changeOf(
   id: string,
   rawText: string,
@@ -1908,16 +1943,11 @@ export function registerChanges(
           readCount += 1;
 
           const expectedSuffix = `${changesDir}/${id}/files/${spec.path}`;
-          let fileRows: string[][];
+          let file: ChangeFileRead | null;
           try {
-            fileRows = await sql(
-              env.warehouse,
-              `SELECT _metadata.file_path, CAST(length AS STRING), sha2(content, 256), ` +
-                `CASE WHEN length <= ${MAX_CHANGE_FILE_BYTES} THEN base64(content) ELSE NULL END ` +
-                `FROM read_files('${expectedSuffix}', format => 'binaryFile') LIMIT 1`
-            );
+            file = await readChangeFileObo(env.warehouse, expectedSuffix, spec);
           } catch (e) {
-            const kind = classifyDatabricksError(e);
+            const kind = e instanceof VolumeReadError ? e.kind : classifyDatabricksError(e);
             if (kind === 'permission_denied') {
               throw new Refused(
                 errorMessage(e),
@@ -1929,7 +1959,7 @@ export function registerChanges(
                 })
               );
             }
-            if (kind === 'not_found') {
+            if (kind === 'oversize') {
               outFiles.push({
                 path: spec.path,
                 op: spec.op,
@@ -1937,19 +1967,19 @@ export function registerChanges(
                 sizeBytes: null,
                 sha256: listedSha,
                 verified: false,
-                integrityMismatch: true,
+                integrityMismatch: false,
                 binary: false,
-                truncated: false,
-                refusedReason: 'File listed in change.json is missing from the change set volume.',
+                truncated: true,
+                refusedReason: 'File exceeds the 64 KiB per-file display limit. SHA-256 could not be verified.',
                 content: null,
               });
               continue;
             }
-            throw e;
+            if (kind !== 'not_found' && kind !== 'missing_file') throw e;
+            file = null;
           }
 
-          const [fRow] = fileRows;
-          if (!fRow) {
+          if (!file) {
             outFiles.push({
               path: spec.path,
               op: spec.op,
@@ -1966,7 +1996,7 @@ export function registerChanges(
             continue;
           }
 
-          const resolvedMetaPath = String(fRow[0] ?? '').replace(/^dbfs:/i, '');
+          const { resolvedMetaPath, sizeBytes, sqlSha, bytes: rawBuf } = file;
           if (resolvedMetaPath && resolvedMetaPath !== expectedSuffix) {
             outFiles.push({
               path: spec.path,
@@ -1983,10 +2013,6 @@ export function registerChanges(
             });
             continue;
           }
-
-          const sizeBytes = Number(fRow[1]);
-          const sqlSha = String(fRow[2] ?? '').toLowerCase();
-          const b64 = fRow[3];
 
           if (!Number.isInteger(sizeBytes) || sizeBytes < 0) {
             outFiles.push({
@@ -2038,7 +2064,7 @@ export function registerChanges(
             continue;
           }
 
-          if (b64 === null || b64 === undefined) {
+          if (rawBuf === null) {
             outFiles.push({
               path: spec.path,
               op: spec.op,
@@ -2055,9 +2081,8 @@ export function registerChanges(
             continue;
           }
 
-          const rawBuf = Buffer.from(String(b64), 'base64');
           const computedSha = createHash('sha256').update(rawBuf).digest('hex');
-          if (rawBuf.byteLength !== sizeBytes || computedSha !== listedSha || (sqlSha !== '' && sqlSha !== listedSha)) {
+          if (rawBuf.byteLength !== sizeBytes || computedSha !== listedSha || (sqlSha && sqlSha !== listedSha)) {
             outFiles.push({
               path: spec.path,
               op: spec.op,

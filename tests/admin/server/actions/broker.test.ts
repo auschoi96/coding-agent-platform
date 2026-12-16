@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -98,6 +99,7 @@ function validLaunchBody(overrides: Record<string, unknown> = {}) {
 }
 
 interface HarnessOptions {
+  gateway?: ReturnType<typeof gatewayFixture>;
   env?: KitEnv & { warehouse: string; workspaceId?: string };
   actionsEnv?: () => AppActionsEnv;
   oboUser?: string;
@@ -226,6 +228,14 @@ function startHarness(opts: HarnessOptions = {}) {
       }
       return Promise.resolve([['true']]);
     }
+    if (opts.gateway && params.tbl === 'test_cat.cap_obs.change_approvals_v1') {
+      const approved = params.env === 'dev' && opts.gateway.approved.has(params.digest);
+      return Promise.resolve(approved ? [['1']] : []);
+    }
+    if (opts.gateway && statement.includes('read_files(')) {
+      const path = statement.split("read_files('")[1]?.split("'")[0];
+      if (path && opts.gateway.files.has(path)) return Promise.resolve([[opts.gateway.files.get(path)!]]);
+    }
     if (/read_files\(/i.test(statement)) {
       if (statement.includes('prices.yaml')) {
         if (opts.pricesYaml === null) {
@@ -260,6 +270,7 @@ function startHarness(opts: HarnessOptions = {}) {
       return Promise.resolve([[String(spent)]]);
     }
     if (/INSERT\s+INTO\s+IDENTIFIER\(:tbl\)/i.test(statement)) {
+      if (params.status === 'started') opts.gateway?.afterStarted?.();
       insertCount += 1;
       if (insertCount === 1 && opts.insertError) return Promise.reject(opts.insertError);
       if (insertCount === 2 && opts.postLaunchInsertError) return Promise.reject(opts.postLaunchInsertError);
@@ -273,6 +284,7 @@ function startHarness(opts: HarnessOptions = {}) {
       return Promise.reject(new Error('OBO API call MUST run inside asUser'));
     }
     if (apiPath === '/api/2.0/workspace/export') {
+      if (opts.gateway) return Promise.resolve(encodeJsonB64(opts.gateway.record));
       if (opts.installRecordError) return Promise.reject(opts.installRecordError);
       return Promise.resolve(
         encodeJsonB64({
@@ -281,6 +293,10 @@ function startHarness(opts: HarnessOptions = {}) {
           inputs_digest: opts.inputsDigest === undefined ? 'b'.repeat(64) : opts.inputsDigest,
         })
       );
+    }
+    if (apiPath === '/api/ai-gateway/v2/coding-agent-configs' && opts.gateway) {
+      if (opts.gateway.error) return Promise.reject(opts.gateway.error);
+      return Promise.resolve({ coding_agent_configs: opts.gateway.live });
     }
     if (apiPath.startsWith('/api/2.0/fs/directories')) {
       const rawDir = decodeURIComponent(apiPath.slice('/api/2.0/fs/directories'.length));
@@ -308,6 +324,22 @@ function startHarness(opts: HarnessOptions = {}) {
     calls.spApi.push({ method, path: apiPath, query, payload, insideAsUser });
     if (insideAsUser) {
       throw new Error('SP API call MUST NOT run inside asUser');
+    }
+    if (opts.gateway) {
+      const settings = { name: 'cap-deploy-dev', tags: { cap_kit: 'bootstrap', cap_env: 'dev' } };
+      if (apiPath === '/api/2.2/jobs/list' && query?.name === settings.name) {
+        return { jobs: [{ job_id: 33333, settings }] };
+      }
+      if (query?.job_id === '33333') {
+        if (apiPath === '/api/2.2/jobs/get') {
+          const parameters = ['--release', opts.gateway.release, '--env', 'dev'];
+          return { job_id: 33333, settings: { ...settings, tasks: [{ python_wheel_task: { parameters } }] } };
+        }
+        if (apiPath === '/api/2.2/jobs/runs/list' && query.active_only === 'true') {
+          return opts.gateway.active;
+        }
+        throw new Error('Unexpected deploy operation');
+      }
     }
     if (apiPath.startsWith('/api/2.1/unity-catalog/model-services/')) {
       if (opts.modelDestination === null) {
@@ -385,6 +417,265 @@ function startHarness(opts: HarnessOptions = {}) {
 
   return { calls, request };
 }
+
+const OWN_SUITE = 'envs/dev/suites/my-work.yaml';
+const PRIVATE_SETTING = 'private-setting-must-stay-server-side';
+
+function gatewayFixture() {
+  const files = new Map<string, string>();
+  const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+  const config = {
+    default_agent: 'CODING_AGENT_CLAUDE_CODE',
+    enabled_agents: [
+      { agent: 'CODING_AGENT_CLAUDE_CODE', config: { http_headers: { internal: PRIVATE_SETTING } } },
+      { agent: 'CODING_AGENT_CODEX', config: {} },
+    ],
+    skills: { names: ['kit.tools.one-v1'] },
+  };
+  function tree(doc: unknown, suite = '') {
+    const inputs = new Map([['config/dev/coding-agent-config.json', JSON.stringify(doc)]]);
+    if (suite) inputs.set(`evals/harbor/${OWN_SUITE}`, suite);
+    const manifest = [...inputs].map(([path, text]) => `100644 ${hash(text)} ${path}\n`).join('');
+    const digest = hash(manifest);
+    inputs.set('INPUTS', manifest);
+    for (const [path, text] of inputs) files.set(`/Volumes/test_cat/cap_ops/inputs/dev/${digest}/${path}`, text);
+    return digest;
+  }
+  const current = tree(config, 'tasks:\n  - path: tasks/my-repo/my-task\n');
+  const historical = tree({
+    skills: config.skills,
+    enabled_agents: config.enabled_agents,
+    default_agent: config.default_agent,
+  });
+  const release = 'a'.repeat(64);
+  return {
+    config,
+    current,
+    historical,
+    tree,
+    files,
+    approved: new Set([historical]),
+    record: {
+      status: 'finished',
+      environment: 'dev',
+      release,
+      inputs_digest: current,
+      admin_code_at: 'done' as string | null,
+    },
+    release,
+    live: [{ ...config, name: 'singleton', retrieved_time: 'variable', spec_version: 4 }] as unknown[],
+    error: null as Error | null,
+    active: { runs: [] } as unknown,
+    afterStarted: undefined as (() => void) | undefined,
+  };
+}
+
+describe('Benchmark launches with a reviewed Gateway snapshot', () => {
+  const prepare = '/api/cc/actions/prepare';
+  const confirm = '/api/cc/actions/confirm';
+  const body = (digest: string, suite = OWN_SUITE) => validLaunchBody({ gateway_config_inputs: digest, suite });
+
+  it.each(['current', 'historical'] as const)(
+    'binds %s to the installed tree and sends only Job parameters',
+    async (which) => {
+      const gateway = gatewayFixture();
+      const h = startHarness({ gateway });
+      const reviewed = gateway[which];
+      const suite = which === 'current' ? 'suites/smoke.yaml' : OWN_SUITE;
+      const prep = await h.request('POST', prepare, body(reviewed, suite));
+      expect(prep.status, JSON.stringify(prep.body)).toBe(200);
+      expect(prep.body.card).toMatchObject({
+        gateway_config_inputs: reviewed,
+        installed_inputs_digest: gateway.current,
+      });
+      expect((prep.body.card as Record<string, unknown>).params_summary).toContain(`gateway_config_inputs=${reviewed}`);
+      const token = String(prep.body.confirm_token);
+      const signed = Buffer.from(token.split('.')[0], 'base64url').toString('utf8');
+      expect(JSON.parse(signed)).toMatchObject({
+        gateway_binding: { installed_inputs_digest: gateway.current, installed_release: gateway.release },
+        validated_params: { gateway_config_inputs: reviewed },
+      });
+      expect(signed).not.toContain(PRIVATE_SETTING);
+      expect(JSON.stringify(prep.body)).not.toContain(PRIVATE_SETTING);
+      const conf = await h.request('POST', confirm, { confirm_token: token });
+      expect(conf.status, JSON.stringify(conf.body)).toBe(200);
+      const audit = h.calls.oboSql.filter((c) => /INSERT INTO/.test(c.statement));
+      expect(audit.map((c) => c.params.status)).toEqual(['started', 'succeeded']);
+      for (const row of audit) expect(row.params.params_summary).toContain(`gateway_config_inputs=${reviewed}`);
+      const approvals = h.calls.oboSql.filter((c) => c.params.tbl?.endsWith('change_approvals_v1'));
+      expect(approvals).toHaveLength(which === 'historical' ? 2 : 0);
+      for (const query of approvals) {
+        expect(query.statement).toContain('env = :env AND (tree_inputs = :digest OR base_inputs = :digest)');
+        expect(query.params).toMatchObject({ env: 'dev', digest: reviewed });
+      }
+      expect(h.calls.spApi.filter((call) => call.method === 'POST').map((call) => call.payload)).toEqual([
+        { job_id: 11111, job_parameters: { suite, attempts: '3', n_concurrent: '2' } },
+      ]);
+      expect(JSON.stringify(h.calls)).not.toContain(PRIVATE_SETTING);
+    }
+  );
+
+  it('rejects malformed digests, overrides, groups and every study field before any workspace call', async () => {
+    const h = startHarness();
+    const digest = 'f'.repeat(64);
+    for (const params of [
+      ...[null, 1, '', '0'.repeat(63), digest.toUpperCase(), digest + ' '].map((gateway_config_inputs) => ({
+        gateway_config_inputs,
+      })),
+      { arms: [{ name: 'candidate' }] },
+      { suites: [{ suite: 'suites/smoke.yaml', role: 'value' }] },
+      ...[
+        'model',
+        'skills',
+        'mcp_servers',
+        'reasoning_effort',
+        'variant',
+        'subagents_dir',
+        'pre_registered_claim',
+        'calibration_mode',
+        'study_id',
+        'study_revision',
+        'study_lock_digest',
+        'study_suite_digest',
+        'value_card_digest',
+        'study_run_kind',
+        'installed_inputs_digest',
+        'shipped_components',
+      ].map((key) => ({ [key]: 'none' })),
+    ]) {
+      const result = await h.request('POST', prepare, validLaunchBody({ gateway_config_inputs: digest, ...params }));
+      expect(result.status).toBe(400);
+    }
+    expect(h.calls).toEqual({ oboSql: [], spApi: [] });
+    const validated = validatePrepareRequest(body(digest)).params;
+    expect(computeParamsSha256(validated, 1)).not.toBe(
+      computeParamsSha256({ ...validated, gateway_config_inputs: 'a'.repeat(64) }, 1)
+    );
+  });
+
+  const driftCases: [string, (g: ReturnType<typeof gatewayFixture>) => void][] = [
+    ['no approval in this environment', (g) => g.approved.clear()],
+    ['install incomplete', (g) => (g.record.status = 'started')],
+    ['pending app upgrade', (g) => (g.record.admin_code_at = null)],
+    ['wrong environment', (g) => (g.record.environment = 'prod')],
+    ['pending release', (g) => (g.release = 'b'.repeat(64))],
+    ['active deployment', (g) => (g.active = { runs: [{ run_id: 42 }] })],
+    ['unverifiable deploy state', (g) => (g.active = null)],
+    ['missing live config', (g) => (g.live = [])],
+    ['ambiguous live config', (g) => g.live.push(g.config)],
+    [
+      'changed nested setting',
+      (g) => (g.live = [{ ...g.config, enabled_agents: [{ agent: g.config.default_agent }] }]),
+    ],
+    ['new managed field', (g) => (g.live = [{ ...g.config, smart_defaults: { budget_id: 'different' } }])],
+    ['unreadable Gateway', (g) => (g.error = new Error(`PERMISSION_DENIED ${PRIVATE_SETTING}`))],
+    [
+      'missing suite',
+      (g) => g.files.delete(`/Volumes/test_cat/cap_ops/inputs/dev/${g.current}/evals/harbor/${OWN_SUITE}`),
+    ],
+    ['corrupt manifest', (g) => g.files.set(`/Volumes/test_cat/cap_ops/inputs/dev/${g.current}/INPUTS`, 'invalid')],
+    [
+      'changed historical file',
+      (g) =>
+        g.files.set(`/Volumes/test_cat/cap_ops/inputs/dev/${g.historical}/config/dev/coding-agent-config.json`, '{}'),
+    ],
+  ];
+  it.each(driftCases)('blocks %s both before review and on confirmation', async (_, mutate) => {
+    for (const atConfirm of [false, true]) {
+      const gateway = gatewayFixture();
+      const h = startHarness({ gateway });
+      const request = body(gateway.historical);
+      if (!atConfirm) mutate(gateway);
+      let result = await h.request('POST', prepare, request);
+      if (atConfirm) {
+        expect(result.status).toBe(200);
+        mutate(gateway);
+        result = await h.request('POST', confirm, { confirm_token: result.body.confirm_token });
+      }
+      expect(result.status).toBe(gateway.error ? 403 : 409);
+      expect(JSON.stringify(result.body)).not.toContain(PRIVATE_SETTING);
+      expect(h.calls.oboSql.some((c) => c.params.status === 'started')).toBe(false);
+      expect(h.calls.spApi.some((c) => c.method === 'POST')).toBe(false);
+    }
+  });
+
+  it('requires the reviewed content and installed suite, and pins even an otherwise equivalent replacement tree', async () => {
+    const gateway = gatewayFixture();
+    const h = startHarness({ gateway });
+    const different = gateway.tree({ ...gateway.config, skills: { names: ['another'] } });
+    gateway.approved.add(different);
+    expect((await h.request('POST', prepare, body(different))).status).toBe(409);
+    for (const suite of ['envs/prod/suites/my-work.yaml', 'envs/dev/suites/removed.yaml', 'suites/missing.yaml']) {
+      expect((await h.request('POST', prepare, body(gateway.current, suite))).status).toBe(409);
+    }
+    const prep = await h.request('POST', prepare, body(gateway.historical, 'suites/smoke.yaml'));
+    expect(prep.status).toBe(200);
+    gateway.record.inputs_digest = gateway.tree(gateway.config, 'tasks: []');
+    const result = await h.request('POST', confirm, { confirm_token: prep.body.confirm_token });
+    expect(result.status).toBe(409);
+    expect(result.body.code).toBe('GATEWAY_CONFIG_DRIFT');
+    expect(h.calls.spApi.some((c) => c.method === 'POST')).toBe(false);
+  });
+
+  it('requires a bound confirmation and refuses client edits even with a valid token', async () => {
+    const gateway = gatewayFixture();
+    const store = new ActionConfirmStore();
+    const h = startHarness({ gateway, confirmStore: store });
+    const prep = await h.request('POST', prepare, body(gateway.current));
+    const confirm_token = String(prep.body.confirm_token);
+    const altered = await h.request('POST', confirm, { confirm_token, gateway_config_inputs: gateway.historical });
+    expect(altered.status).toBe(400);
+    const params = validatePrepareRequest(body(gateway.current)).params;
+    const missingBinding = store.sign({
+      action_name: 'launch_eval_run',
+      job_key: params.job_key,
+      job_id: '11111',
+      target_resource: 'cap_harbor_regression:11111',
+      clicked_by: 'approver@example.com',
+      estimated_cost_usd: 1,
+      validated_params: params,
+      params_summary: buildParamsSummary(params, 1).summary,
+      params_sha256: computeParamsSha256(params, 1),
+    });
+    expect((await h.request('POST', confirm, { confirm_token: missingBinding.confirmToken })).status).toBe(400);
+    expect(h.calls.spApi.some((c) => c.method === 'POST')).toBe(false);
+  });
+
+  it('rechecks shipped suite bytes and refuses a changed release even with identical inputs', async () => {
+    for (const changeRelease of [true, false]) {
+      const gateway = gatewayFixture();
+      let bytes = fs.readFileSync(REAL_SMOKE_YAML, 'utf8');
+      const h = startHarness({ gateway, readSuiteBytes: () => bytes });
+      const prep = await h.request('POST', prepare, body(gateway.current, 'suites/smoke.yaml'));
+      expect(prep.status).toBe(200);
+      if (changeRelease) gateway.release = gateway.record.release = 'e'.repeat(64);
+      else bytes += '\n';
+      const result = await h.request('POST', confirm, { confirm_token: prep.body.confirm_token });
+      expect(result.status).toBe(409);
+      expect(h.calls.spApi.some((c) => c.method === 'POST')).toBe(false);
+    }
+  });
+
+  it('records a refused launch if a deploy starts after the audit insert', async () => {
+    const gateway = gatewayFixture();
+    const h = startHarness({ gateway });
+    const prep = await h.request(
+      'POST',
+      prepare,
+      validLaunchBody({ job_key: 'cap_harbor_codex', gateway_config_inputs: gateway.current })
+    );
+    expect(prep.status).toBe(200);
+    gateway.afterStarted = () => {
+      gateway.active = { runs: [{ run_id: 123 }] };
+    };
+    const result = await h.request('POST', confirm, { confirm_token: prep.body.confirm_token });
+    expect(result.status).toBe(409);
+    const audit = h.calls.oboSql.filter((c) => c.params.status).map((c) => c.params);
+    expect(audit.map((row) => row.status)).toEqual(['started', 'refused']);
+    expect(audit[1].error_code).toBe('GATEWAY_CONFIG_DRIFT');
+    expect(h.calls.spApi.some((c) => c.method === 'POST')).toBe(false);
+  });
+});
 
 describe('App Actions Broker (launch_eval_run)', () => {
   it('fresh install, no data: allow_eval_launch=false reports disabled cleanly and refuses launch with zero jobs/run-now calls', async () => {

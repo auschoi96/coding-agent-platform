@@ -410,7 +410,7 @@ describe('Study Studio task files via POST /api/cc/assistant/chat', () => {
       'solution/weak.sh': draft.weakSolution,
       'tests/hidden/checks/test_task.py': draft.tests,
     });
-    expect(files['task.toml']).toContain('name = "study/fix-totals"');
+    expect(files['task.toml']).toContain('name = "study-7f26104f77a7ce477546cd1ea99b6c99/fix-totals"');
     expect(files['task.toml']).toContain('environment_mode = "separate"');
     expect(files['tests/test.sh']).toContain('CAP_TESTS="checks.test_task"');
     expect(JSON.parse(files['tests/expected_tests.json'])).toEqual({ tests: [testId] });

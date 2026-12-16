@@ -103,7 +103,7 @@ export function Step7ArmsEditor({
     <div className="space-y-4" data-testid="step7-arms-editor">
       <div className="grid gap-3 md:grid-cols-3">
         <div className="space-y-1">
-          <Label htmlFor="step7-job-key">Harbor job</Label>
+          <Label htmlFor="step7-job-key">Coding agent to test</Label>
           <select
             id="step7-job-key"
             disabled={!editable}
@@ -116,9 +116,12 @@ export function Step7ArmsEditor({
               })
             }
           >
-            <option value="cap_harbor_regression">cap_harbor_regression</option>
-            <option value="cap_harbor_codex">cap_harbor_codex</option>
+            <option value="cap_harbor_regression">Claude Code</option>
+            <option value="cap_harbor_codex">Codex</option>
           </select>
+          <p className="text-xs text-muted-foreground">
+            Studio uses an existing evaluation runner. No new job is required.
+          </p>
         </div>
         <div className="space-y-1">
           <Label htmlFor="step7-attempts">Attempts per task (1–20)</Label>

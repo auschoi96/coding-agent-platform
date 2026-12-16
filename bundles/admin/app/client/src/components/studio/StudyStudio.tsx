@@ -174,7 +174,7 @@ const DEFAULT_ARMS_PLAN: StudyArmsPlan = {
   job_key: 'cap_harbor_regression',
   attempts: 5,
   n_concurrent: 2,
-  arms: [{ name: 'current' }, { name: 'candidate' }],
+  arms: [],
 };
 
 function initialPlan(study: StudySpecRevision | null): StudyArmsPlan {
@@ -334,6 +334,7 @@ function StudioContent({
     activeStudy?.environment ?? DEFAULT_ENVIRONMENT
   );
   const [draftArmsPlan, setDraftArmsPlan] = useState<StudyArmsPlan>(initialPlan(activeStudy));
+  const [prepareKey, setPrepareKey] = useState('');
   const [stageBundleSlug, setStageBundleSlug] = useState('factory-v1');
   const [stageDriverContent, setStageDriverContent] = useState('');
   const [stagedReceipt, setStagedReceipt] = useState<StudyByoConfigStageResult | null>(null);
@@ -546,6 +547,8 @@ function StudioContent({
           const locked = await lockStudyCard(saved.study_id, saved.value_card, saved.revision_num);
           replaceStudyInList(locked.study);
           setActiveStep(proposalReview.handleSaveSuccess(locked.study).step);
+          if (!locked.study.subject.byo_runtime)
+            setPrepareKey(`${locked.study.study_id}@r${locked.study.revision_num}`);
           return locked.study;
         } catch (err) {
           setServerError({ error: 'Draft saved. Could not confirm the criteria lock. ' + toServerError(err).error });
@@ -842,7 +845,7 @@ function StudioContent({
     }
   }
 
-  const handleSealStudy = async () => {
+  const handleSealStudy = async (reviewedPlan?: StudyArmsPlan) => {
     if (!activeStudy) return;
     setBusy(true);
     setServerError(null);
@@ -852,7 +855,7 @@ function StudioContent({
         metrics: draftMetrics,
         claims_matrix: draftMatrix,
         environment: draftEnvironment,
-        arms_plan: sanitizeArmsPlanForServer(draftArmsPlan),
+        arms_plan: sanitizeArmsPlanForServer(reviewedPlan ?? draftArmsPlan),
       });
       replaceStudyInList(res.study);
       setActiveStep(proposalReview.handleSaveSuccess(res.study).step);
@@ -1113,6 +1116,8 @@ function StudioContent({
             <GuidedSetup
               key={JSON.stringify([kit?.user, activeCalKey])}
               study={guidedSetup}
+              prepare={prepareKey === activeCalKey}
+              onPrepared={() => setPrepareKey('')}
               busy={busy}
               hasEdits={hasUnsavedEdits || Boolean(proposalReview.conflict)}
               onEdit={(step) => {
@@ -1137,7 +1142,7 @@ function StudioContent({
                   },
                 });
               }}
-              onSeal={() => void handleSealStudy()}
+              onSeal={(plan) => void handleSealStudy(plan)}
             />
           )}
           <details open={!guidedSetup && !guidedRun} className="group/interview">
@@ -2434,6 +2439,26 @@ function StudioContent({
               </Alert>
             )}
 
+            {!isStudyLocked &&
+              !activeStudy.arms_plan &&
+              !activeStudy.subject.byo_runtime &&
+              !hasUnsavedEdits &&
+              activeStudy.status === 'card_locked' &&
+              !!activeStudy.claims_matrix?.rows.length &&
+              !!activeStudy.metrics?.length && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  data-testid="step7-agent-setup"
+                  onClick={() => {
+                    setMode('chat');
+                    setPrepareKey(activeCalKey);
+                  }}
+                >
+                  Let the agent prepare my setup
+                </Button>
+              )}
             {!isStudyLocked && !step7Validation.ok && (
               <Alert variant="destructive" data-testid="step7-refusals">
                 <AlertTitle>Step 7 Study Lock blocked until all prerequisites pass</AlertTitle>

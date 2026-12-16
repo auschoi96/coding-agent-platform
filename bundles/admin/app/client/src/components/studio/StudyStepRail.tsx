@@ -85,7 +85,7 @@ export function StudyStepRail({ study, activeStep, busy, onSelectStep }: StudySt
             Back
           </Button>
         )}
-        {activeStep < 8 && (isStudyLocked || (activeStep === 3 && isCardLocked)) && (
+        {activeStep < 9 && (
           <Button
             type="button"
             size="sm"
@@ -93,7 +93,7 @@ export function StudyStepRail({ study, activeStep, busy, onSelectStep }: StudySt
             disabled={busy}
             onClick={() => onSelectStep(activeStep + 1)}
           >
-            Continue
+            {activeStep === 7 ? 'View trust checks' : activeStep === 8 ? 'View launch' : 'Next'}
           </Button>
         )}
         {activeStep === 9 && (
