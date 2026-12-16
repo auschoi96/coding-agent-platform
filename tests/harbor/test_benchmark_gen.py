@@ -2464,6 +2464,44 @@ def test_main_prove_uploaded_returns_none_cleanly_on_passed(tmp_path, monkeypatc
     assert "proof_id=proof-ok-1 task_slug=slug-up-ok status=passed proof_passed=True" in out
 
 
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("passed", [True, False])
+def test_uploaded_proof_summary_preserves_versioned_metrics(tmp_path, monkeypatch, capsys, version, passed):
+    vol = tmp_path / "benchmark_sessions"
+    staged = vol / "_tasks_staging" / "u1" / "stg-metrics"
+    staged.mkdir(parents=True)
+    report = _sample_report("passed" if passed else "failed_proof", id_key="proof_id",
+                            run_id="proof-metrics", task_slug="slug-metrics")
+    metric = {"description": "Signed gap agrees.", "tests": ["checks.test_gap"]}
+    if version == 2:
+        metric.update(kind="gating", source="tests", direction="higher_is_better", range=[0, 1])
+        report["metrics"] = {"schema_version": 2, "metrics": {"gap": metric}}
+    else:
+        report["metrics"] = {"gap": metric}
+    report["proof"].update({
+        "good": {"reward": 1 if passed else 0, "metric.gap": 1 if passed else 0},
+        "weak": None,
+        "nop": {"reward": 0, "metric.gap": 0},
+    })
+    monkeypatch.setattr(bg, "prove_uploaded_task", lambda **kwargs: report)
+    argv = [
+        "--mode", "prove_uploaded", "--code-dir", str(HARBOR_DIR), "--volume", str(vol),
+        "--proof-id", "proof-metrics", "--task-dir", str(staged), "--task-slug", "slug-metrics",
+        "--model", "anthropic/cat.cap_gateway.coding_sonnet_eval",
+        "--trial-secret", "s", "--trial-client-id", "c",
+    ]
+    if passed:
+        assert bg.main(argv) is None
+    else:
+        with pytest.raises(RuntimeError, match="proof failed"):
+            bg.main(argv)
+    line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("metrics_json="))
+    assert json.loads(line.removeprefix("metrics_json=")) == [{
+        "name": "gap", "description": metric["description"], "tests": metric["tests"],
+        "good": 1 if passed else 0, "weak": None, "nop": 0,
+    }]
+
+
 @pytest.mark.parametrize(
     "scenario,want_status",
     [

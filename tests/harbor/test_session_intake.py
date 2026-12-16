@@ -1206,8 +1206,8 @@ def test_s6a_benchmark_jobs_and_terraform_group_permissions_contract():
     jobs = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))["resources"]["jobs"]
     on_change = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "resources" / "on_change.yml").read_text(encoding="utf-8"))["resources"]["jobs"]
     expected_perms = [{"level": "CAN_MANAGE_RUN", "group_name": "cap-benchmark-runners-${var.environment}"}]
-    # Exact 5-job per-Job permission contract (Austin 2026-12-01 02:48Z reversed S6a strictly for cap_harbor_regression and
-    # cap_harbor_codex, gated by bundles.admin.allow_eval_launch + cap_obs.app_actions_v1 + spend ceilings). Every other Job
+    # The app can run six Jobs. The Studio broker gates the known-answer and Harbor launches with
+    # bundles.admin.allow_eval_launch, cap_obs.app_actions_v1 and spend ceilings. Every other Job
     # (cap_evals_on_change, retention jobs, anything new) MUST carry no per-Job permissions. cap-ci's CAN_MANAGE and cap-eval's
     # CAN_VIEW come from the bundle's top-level permissions, which every Job gets: a Job that repeated one would make
     # `bundle validate --strict` fail ("'jobs' already has permissions set for ...", release D's plan run).
@@ -1221,7 +1221,10 @@ def test_s6a_benchmark_jobs_and_terraform_group_permissions_contract():
         "cap_draft_change",
         "cap_harbor_regression",
         "cap_harbor_codex",
+        "cap_known_answer",
     )
+    assert jobs["cap_known_answer"]["run_as"] == {"service_principal_name": "${var.eval_application_id}"}
+    assert not {"schedule", "trigger", "continuous"}.intersection(jobs["cap_known_answer"])
     for key in allowed_runner_jobs:
         assert jobs[key].get("permissions") == expected_perms, key
         assert not principals(jobs[key]["permissions"]) & principals(top), f"{key} repeats a top-level permission's principal"
