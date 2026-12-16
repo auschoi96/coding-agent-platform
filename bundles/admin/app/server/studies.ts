@@ -46,6 +46,7 @@ import {
   validateByoRuntimeIntake,
   validateByoRuntimePin,
   validateStudyCardInput,
+  validRequiredMetrics,
   type StudyArmsPlan,
   type StudyByoConfigStageResult,
   type StudyByoExecutionBrief,
@@ -53,6 +54,7 @@ import {
   type StudyCalibrationReceipt,
   type StudyClaimsMatrix,
   type StudyEnvironmentSpec,
+  type StudyDesign,
   type StudyPurposeBrief,
   type StudySpecRevision,
   type StudyReadoutResponse,
@@ -301,7 +303,73 @@ export function validatePurposeBrief(raw: unknown): StudyPurposeBrief {
   };
 }
 
-export function validateClaimsMatrix(raw: unknown, requiredClaimIds?: ReadonlySet<string>): StudyClaimsMatrix {
+// The browser can edit any preview. Validate every section again before the
+// single draft append. A target path is a proposed destination, never evidence.
+function initialWorkflowDesign(raw: unknown, subject: StudySubjectInput, studyId: string, target: string): StudyDesign {
+  if (
+    !isPlainObject(raw) ||
+    subject.subject_kind !== 'workflow' ||
+    subject.byo_runtime ||
+    !subject.redaction_checked ||
+    !subject.subject_ref
+  )
+    throw new StudyRefused('Review the workflow and its examples before saving the design.', 400);
+  const brief = validatePurposeBrief(raw.purpose_brief);
+  const card = validateStudyCardInput(raw.value_card);
+  if (!card.ok) throw new StudyRefused(card.errors.join(' '), 400);
+  const metrics = validateMetricTemplates(raw.metrics);
+  if (!metrics.ok) throw new StudyRefused(metrics.errors.join(' '), 400);
+  if (!metrics.value.some((m) => m.kind === 'gating') || metrics.value.some((m) => m.source !== 'tests'))
+    throw new StudyRefused('Include a required test. Configure external checks in Manual setup.', 400);
+  const claimIds = new Set(card.value.claims.map((c) => c.claim_id));
+  const matrix = validateClaimsMatrix(raw.claims_matrix, claimIds, metrics.value);
+  if (
+    matrix.suite_name ||
+    matrix.rows.some(
+      (r) => r.proof_status || !claimIds.has(r.claim_id) || r.claims_covered.some((c) => !claimIds.has(c))
+    )
+  )
+    throw new StudyRefused('A new task list must use the proposed criteria without an existing suite or proof.', 400);
+  const environment = validateEnvironmentSpec(raw.environment);
+  const plan = raw.arms_plan === null ? null : validateArmsPlan(raw.arms_plan);
+  if (
+    brief.byo_execution_brief ||
+    environment.mode !== 'default_ubuntu' ||
+    environment.byo_runtime_pin ||
+    !!plan !== isBaselineCard(card.value) ||
+    (plan && (!plan.baseline_only || studyModeError(card.value, plan)))
+  )
+    throw new StudyRefused('Check the measurement type. Configure custom environments and candidates separately.', 400);
+  return {
+    purpose_brief: brief,
+    value_card: card.value,
+    metrics: metrics.value,
+    claims_matrix: { ...matrix, suite_name: `envs/${target}/suites/${studyId}.yaml` },
+    environment,
+    arms_plan: plan,
+  };
+}
+
+function requiredMetricRule(names: readonly string[], catalog: readonly MetricTemplateSpec[]): string {
+  return names
+    .map((name) => {
+      const metric = catalog.find((m) => m.name === name && m.kind === 'gating');
+      if (!metric) throw new StudyRefused('A required gating metric is missing from the catalog.', 400);
+      if (metric.source === 'tests') return `${name} == 1`;
+      if (!Number.isFinite(metric.gating_threshold)) {
+        throw new StudyRefused('A required collector needs a finite gating threshold.', 400);
+      }
+      const operator = metric.direction === 'higher_is_better' ? '>=' : '<=';
+      return `${name} ${operator} ${metric.gating_threshold}`;
+    })
+    .join(' && ');
+}
+
+export function validateClaimsMatrix(
+  raw: unknown,
+  requiredClaimIds?: ReadonlySet<string>,
+  catalog?: readonly MetricTemplateSpec[]
+): StudyClaimsMatrix {
   if (!isPlainObject(raw) || !Array.isArray(raw.rows) || raw.rows.length === 0) {
     throw new StudyRefused('claims_matrix.rows must include at least one task row.', 400);
   }
@@ -319,7 +387,6 @@ export function validateClaimsMatrix(raw: unknown, requiredClaimIds?: ReadonlySe
     const origin = typeof item.origin === 'string' ? item.origin.trim() : '';
     const workType = typeof item.work_type === 'string' ? item.work_type.trim() : '';
     const promptGoal = typeof item.prompt_goal === 'string' ? item.prompt_goal.trim() : '';
-    const gatingRule = typeof item.gating_reward_rule === 'string' ? item.gating_reward_rule.trim() : '';
     const claimsCovered = Array.isArray(item.claims_covered)
       ? item.claims_covered
           .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
@@ -330,6 +397,20 @@ export function validateClaimsMatrix(raw: unknown, requiredClaimIds?: ReadonlySe
           .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
           .map((v) => v.trim())
       : [];
+    const required = item.required_metrics;
+    if (required !== undefined && !validRequiredMetrics(required, reportOnly, catalog)) {
+      throw new StudyRefused(
+        `claims_matrix.rows[${i}].required_metrics must list distinct gating names. Include at least one and check for missing or misclassified metrics.`,
+        400
+      );
+    }
+    // A linked row's saved rule follows its current catalog, including threshold-only edits.
+    const gatingRule =
+      required !== undefined && catalog
+        ? requiredMetricRule(required, catalog)
+        : typeof item.gating_reward_rule === 'string'
+          ? item.gating_reward_rule.trim()
+          : '';
 
     if (!claimId) throw new StudyRefused(`claims_matrix.rows[${i}].claim_id is required.`, 400);
     if (!taskSlug || !STUDY_TASK_SLUG_RE.test(taskSlug)) {
@@ -358,6 +439,7 @@ export function validateClaimsMatrix(raw: unknown, requiredClaimIds?: ReadonlySe
       claims_covered: claimsCovered,
       prompt_goal: promptGoal,
       gating_reward_rule: gatingRule,
+      ...(required !== undefined ? { required_metrics: [...required] } : {}),
       report_only_metrics: reportOnly,
       ...(isPlainObject(item.proof_status)
         ? {
@@ -1414,6 +1496,12 @@ export function registerStudyRoutes(
           study_locked_by: null,
           created_at: nowIso(),
         };
+        if (body.design !== undefined) {
+          const design = initialWorkflowDesign(body.design, subject, studyId, env.target);
+          assertCleanG2AndG6(design, denylist);
+          Object.assign(rev1, design);
+          rev1.current_step = 3;
+        }
         // Reuse inputs only. The new study must establish its own locks and prove its own tasks.
         if (source) {
           const environment = source.environment ? validateEnvironmentSpec(source.environment) : null;
@@ -1425,7 +1513,9 @@ export function registerStudyRoutes(
           if (metrics && !metrics.ok) throw new StudyRefused(metrics.errors.join(' '), 400);
           const card = source.value_card ? validateStudyCardInput(source.value_card) : null;
           if (card && !card.ok) throw new StudyRefused(card.errors.join(' '), 400);
-          const matrix = source.claims_matrix ? validateClaimsMatrix(source.claims_matrix) : null;
+          const matrix = source.claims_matrix
+            ? validateClaimsMatrix(source.claims_matrix, undefined, metrics?.value ?? [])
+            : null;
           if (matrix) for (const row of matrix.rows) delete row.proof_status;
           const recipe = {
             purpose_brief: source.purpose_brief ? validatePurposeBrief(source.purpose_brief) : null,
@@ -1535,12 +1625,13 @@ export function registerStudyRoutes(
           if (!check.ok) throw new StudyRefused(check.errors.join(' '), 400);
           metrics = check.value;
         }
-        const claimsMatrix =
-          body.claims_matrix !== undefined
-            ? body.claims_matrix === null
-              ? null
-              : validateClaimsMatrix(body.claims_matrix)
-            : latest.claims_matrix;
+        let claimsMatrix = latest.claims_matrix;
+        if (body.claims_matrix !== undefined) {
+          claimsMatrix =
+            body.claims_matrix === null ? null : validateClaimsMatrix(body.claims_matrix, undefined, metrics ?? []);
+        } else if (body.metrics !== undefined && claimsMatrix?.rows.some((row) => row.required_metrics !== undefined)) {
+          claimsMatrix = validateClaimsMatrix(claimsMatrix, undefined, metrics ?? []);
+        }
         const armsPlan =
           body.arms_plan !== undefined
             ? body.arms_plan === null
@@ -1603,9 +1694,21 @@ export function registerStudyRoutes(
       const user = await resolveCurrentUserObo(oboRunSql);
       await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
 
+      const body = isPlainObject(req.body) ? req.body : {};
+      const expectedRevision = body.expected_revision;
+      if (
+        expectedRevision !== undefined &&
+        (typeof expectedRevision !== 'number' || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1)
+      ) {
+        throw new StudyRefused('expected_revision must be a positive integer.', 400);
+      }
+
       return withStudyWriteLock(studyId, async () => {
         const latest = await fetchLatestRevision(oboRunSql, studyId, true);
         if (!latest) throw new StudyRefused(`Study '${studyId}' was not found.`, 404);
+        if (expectedRevision !== undefined && latest.revision_num !== expectedRevision) {
+          throw new StudyRefused('Study has changed. Refresh before locking the Value Card.', 409);
+        }
         if (latest.status !== 'draft') {
           throw new StudyRefused(
             `Value Card is already locked at revision ${latest.revision_num} (${latest.value_card_digest?.slice(0, 12)}).`,
@@ -1614,7 +1717,6 @@ export function registerStudyRoutes(
           );
         }
 
-        const body = isPlainObject(req.body) ? req.body : {};
         const candidateCard = body.value_card !== undefined ? body.value_card : latest.value_card;
         const cardCheck = validateStudyCardInput(candidateCard);
         if (!cardCheck.ok) {
@@ -1671,6 +1773,8 @@ export function registerStudyRoutes(
         }
 
         const body = isPlainObject(req.body) ? req.body : {};
+        if (body.expected_revision !== undefined && body.expected_revision !== latest.revision_num)
+          throw new StudyRefused('Study changed. Refresh the design before locking it.', 409);
         const environment = validateEnvironmentSpec(
           body.environment !== undefined ? body.environment : latest.environment
         );
@@ -1683,7 +1787,8 @@ export function registerStudyRoutes(
         const lockedClaimIds = new Set(latest.value_card.claims.map((c) => c.claim_id));
         const claimsMatrix = validateClaimsMatrix(
           body.claims_matrix !== undefined ? body.claims_matrix : latest.claims_matrix,
-          lockedClaimIds
+          lockedClaimIds,
+          metricsCheck.value
         );
         const armsPlan = validateArmsPlan(body.arms_plan !== undefined ? body.arms_plan : latest.arms_plan);
         const modeError = studyModeError(latest.value_card, armsPlan);

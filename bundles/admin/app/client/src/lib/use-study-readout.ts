@@ -1,11 +1,12 @@
 // Client data hook and pure response mappers for GET /api/cc/studies/:id/readout.
 // Consumes shared StudyReadoutResponse / StudyReadoutRun directly without duplicating types.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { z } from 'zod';
 import { METRIC_NAME_RE } from '../../../shared/metric-spec-contract';
 import { studyPairSchema } from '../../../shared/study-pair';
 import { getStudyReadout, StudyApiError } from '@/lib/studies';
+import { createVisibilityAwareScheduler, nextMeasureWatchPollDelayMs } from '@/lib/poll-visibility';
 import { formatSettledCostUsd } from '@/lib/study-readout';
 import type { StudyReadoutLoadState } from '@/components/studio/StudyReadoutView';
 import type { StudyReadoutResponse, StudyReadoutRun, StudySpecRevision } from '../../../shared/study-types';
@@ -397,65 +398,89 @@ export function summarizePartialReadoutCosts(runs: ReadonlyArray<StudyReadoutRun
 interface ScopedReadoutState {
   key: string;
   loadState: StudyReadoutLoadState;
+  timedOut?: boolean;
 }
 
 export interface UseStudyReadoutResult {
   loadState: StudyReadoutLoadState;
   refresh: () => void;
+  timedOut: boolean;
+}
+
+const READOUT_WAIT_MS = 2 * 60 * 60 * 1000;
+
+export function hasStudyRun(state: StudyReadoutLoadState, runId: string) {
+  return state.kind === 'partial' && state.runs.some((run) => run.runId === runId);
 }
 
 export function useStudyReadout(
   studyId: string | null,
   revisionNum: number | null,
-  enabled: boolean
+  enabled: boolean,
+  waitingForRun?: string
 ): UseStudyReadoutResult {
   const [reloadNonce, setReloadNonce] = useState(0);
-  const requestKey = enabled && studyId ? `${studyId}@r${revisionNum ?? 'none'}#${reloadNonce}` : '';
+  const requestKey = enabled && studyId ? JSON.stringify([studyId, revisionNum, waitingForRun, reloadNonce]) : '';
   const [resolved, setResolved] = useState<ScopedReadoutState | null>(null);
-  const activeReqRef = useRef(0);
 
   useEffect(() => {
     if (!enabled || !studyId) return;
 
     const controller = new AbortController();
-    const reqId = activeReqRef.current + 1;
-    activeReqRef.current = reqId;
+    let lastReadout: StudyReadoutLoadState | undefined;
+    let checks = 0;
+    const scheduler = waitingForRun ? createVisibilityAwareScheduler(() => void read()) : undefined;
+    const deadline = waitingForRun
+      ? setTimeout(() => {
+          scheduler?.stop();
+          controller.abort();
+          setResolved({
+            key: requestKey,
+            loadState: lastReadout ?? { kind: 'query_failed', error: 'Study readout request timed out.' },
+            timedOut: true,
+          });
+        }, READOUT_WAIT_MS)
+      : undefined;
 
-    void getStudyReadout(studyId, controller.signal)
-      .then((raw) => {
-        if (controller.signal.aborted || activeReqRef.current !== reqId) return;
+    const read = async () => {
+      let loadState: StudyReadoutLoadState;
+      try {
+        const raw = await getStudyReadout(studyId, controller.signal);
+        if (controller.signal.aborted) return;
         const parsed = parseStudyReadoutResponse(raw, studyId);
         if (parsed.state === 'partial' && parsed.runs.some((r) => r.evidence && r.evidence.revision !== revisionNum))
           throw new Error('Study changed. Reload Studio before reviewing the evidence.');
-        setResolved({ key: requestKey, loadState: mapReadoutResponseToLoadState(parsed) });
-      })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted || activeReqRef.current !== reqId) return;
-        if (err instanceof Error && err.name === 'AbortError') return;
-        if (err instanceof StudyApiError) {
-          setResolved({
-            key: requestKey,
-            loadState: {
-              kind: 'query_failed',
-              error: err.message,
-              nextAction: err.nextAction,
-            },
-          });
-          return;
-        }
-        setResolved({
-          key: requestKey,
-          loadState: {
-            kind: 'query_failed',
-            error: err instanceof Error ? err.message : 'Unable to query study readout.',
-          },
-        });
-      });
+        loadState = mapReadoutResponseToLoadState(parsed);
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        loadState = {
+          kind: 'query_failed',
+          error: err instanceof Error ? err.message : 'Unable to query study readout.',
+          nextAction: err instanceof StudyApiError ? err.nextAction : undefined,
+        };
+      }
+      lastReadout = loadState;
+      setResolved({ key: requestKey, loadState });
+      // Keep the last successful read visible while the next GET is in flight.
+      if (
+        waitingForRun &&
+        (loadState.kind === 'confirmed_empty' || loadState.kind === 'partial') &&
+        !hasStudyRun(loadState, waitingForRun)
+      ) {
+        scheduler?.schedule(nextMeasureWatchPollDelayMs(++checks));
+      } else {
+        scheduler?.stop();
+        clearTimeout(deadline);
+      }
+    };
+    void read();
 
     return () => {
+      scheduler?.stop();
+      clearTimeout(deadline);
       controller.abort();
     };
-  }, [enabled, requestKey, studyId, revisionNum]);
+  }, [enabled, requestKey, studyId, revisionNum, waitingForRun]);
 
   const refresh = useCallback(() => {
     setReloadNonce((n) => n + 1);
@@ -468,5 +493,5 @@ export function useStudyReadout(
         ? resolved.loadState
         : { kind: 'loading' };
 
-  return { loadState, refresh };
+  return { loadState, refresh, timedOut: resolved?.key === requestKey && !!resolved.timedOut };
 }

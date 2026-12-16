@@ -127,6 +127,59 @@ describe('ClaimsMatrixView (lossless Step 5 editor)', () => {
     dom.cleanup();
   });
 
+  it('edits linked names without retaining a stale rule and refuses blank entries before save', async () => {
+    const initial: StudyClaimsMatrix = {
+      suite_name: 'envs/prod/suites/sql-migration.yaml',
+      rows: [
+        {
+          claim_id: 'C1',
+          claims_covered: ['C1', 'C2'],
+          task_slug: 'migrate',
+          origin: 'from_session',
+          work_type: 'migration',
+          prompt_goal: 'Migrate the query.',
+          required_metrics: ['old_check'],
+          gating_reward_rule: 'old_check == 1',
+          report_only_metrics: [],
+        },
+      ],
+    };
+    const onSave = vi.fn<(row: StudyClaimsMatrix['rows'][number]) => void>();
+    function Harness() {
+      const [matrix, setMatrix] = useState(initial);
+      return (
+        <ClaimsMatrixView
+          matrix={matrix}
+          valueCard={VALUE_CARD}
+          isStudyLocked={false}
+          canEdit
+          busy={false}
+          onChange={setMatrix}
+          onSave={() => onSave(matrix.rows[0])}
+        />
+      );
+    }
+    const container = dom.document.createElement('div');
+    const mounted = mountReact(<Harness />, container);
+    const required = byId(container, 'row-required-metrics-migrate');
+    const save = byTestId(container, 'save-matrix-btn')!;
+    expect(byId(container, 'row-rule-migrate')).toBeUndefined();
+    for (const invalid of ['', 'new_check,', 'new_check, ,other', 'new_check,new_check']) {
+      await setVal(required, invalid);
+      expect(reactPropsOf(save)?.disabled).toBe(true);
+    }
+    await setVal(required, 'new_check, other');
+    expect(reactPropsOf(save)?.disabled).toBe(false);
+    reactPropsOf(save)?.onClick?.({});
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        required_metrics: ['new_check', 'other'],
+        gating_reward_rule: '',
+      })
+    );
+    mounted.unmount();
+  });
+
   it('losslessly edits and round-trips every StudyClaimsMatrix field (suite_name, task_slug, claims_covered[], report_only_metrics[], proof_status) across save and reload', async () => {
     const initial: StudyClaimsMatrix = {
       suite_name: 'envs/prod/suites/sql-migration.yaml',
@@ -169,6 +222,7 @@ describe('ClaimsMatrixView (lossless Step 5 editor)', () => {
 
     // Initially C2 is uncovered -> Save disabled
     expect(reactPropsOf(byTestId(container, 'save-matrix-btn')!)?.disabled).toBe(true);
+    expect(reactPropsOf(byId(container, 'row-rule-sql-merge-1')!)?.disabled).toBe(false);
 
     // Edit suite_name, task_slug, multi-claim claims_covered[], report_only_metrics[], and full proof_status
     await setVal(byId(container, 'matrix-suite-name'), 'envs/prod/suites/sql-migration-v2.yaml');

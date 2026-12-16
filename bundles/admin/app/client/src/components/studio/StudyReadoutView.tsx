@@ -171,7 +171,7 @@ function ClaimCoverage({ study, run }: { study: StudySpecRevision; run: StudyRea
           const expected = [
             ...new Set([
               ...task.report_only_metrics,
-              ...(study.metrics ?? []).filter((m) => m.kind === 'gating').map((m) => m.name),
+              ...(task.required_metrics ?? (study.metrics ?? []).filter((m) => m.kind === 'gating').map((m) => m.name)),
             ]),
           ];
           const missing = expected.filter((key) => !single?.metrics.includes(key));

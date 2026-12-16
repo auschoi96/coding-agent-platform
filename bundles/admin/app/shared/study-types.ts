@@ -7,6 +7,7 @@
 // - /Volumes/<catalog>/cap_evals/study_config/scrub_denylist.txt (runtime-only G6 denylist)
 
 import type { EvalArmSpec } from './action-types';
+import { MAX_REQUESTED_METRICS, METRIC_NAME_RE } from './metric-spec-contract';
 import type {
   BenchmarkMetricDirection,
   BenchmarkMetricKind,
@@ -128,7 +129,18 @@ export interface StudySubjectInput {
   byo_runtime?: StudyByoRuntimeIntake | null;
 }
 
+/** A proposed study design contains no locks, proof receipts or launch authorization. */
+export interface StudyDesign {
+  purpose_brief: StudyPurposeBrief;
+  value_card: StudyValueCard;
+  metrics: StudyMetricTemplateSpec[];
+  claims_matrix: StudyClaimsMatrix;
+  environment: StudyEnvironmentSpec;
+  arms_plan: StudyArmsPlan | null;
+}
+
 export interface StudyIntakeProposal {
+  design?: StudyDesign;
   studyId: string;
   subject: StudySubjectInput;
   persisted: false;
@@ -232,6 +244,8 @@ export interface StudyClaimsMatrixRow {
   claims_covered: string[];
   prompt_goal: string;
   gating_reward_rule: string;
+  /** Legacy tasks omit this field and use every gating metric in the catalog. */
+  required_metrics?: string[];
   report_only_metrics: string[];
   proof_status?: StudyTaskProofStatus | null;
 }
@@ -239,6 +253,22 @@ export interface StudyClaimsMatrixRow {
 export interface StudyClaimsMatrix {
   suite_name?: string | null;
   rows: StudyClaimsMatrixRow[];
+}
+
+export function validRequiredMetrics(
+  required: unknown,
+  reportOnly: readonly string[],
+  catalog?: readonly StudyMetricTemplateSpec[]
+): required is string[] {
+  if (!Array.isArray(required) || !required.length || required.length > MAX_REQUESTED_METRICS) return false;
+  if (new Set(required).size !== required.length) return false;
+  for (const name of required) {
+    if (typeof name !== 'string' || !METRIC_NAME_RE.test(name) || reportOnly.includes(name)) return false;
+    if (catalog && !catalog.some((metric) => metric.name === name && metric.kind === 'gating')) return false;
+  }
+  return (
+    !catalog || reportOnly.every((name) => catalog.some((metric) => metric.name === name && metric.kind !== 'gating'))
+  );
 }
 
 export interface StudyByoWheelPin {
@@ -389,6 +419,8 @@ export type StudyStepProposal = {
     before: StudySpecRevision[ProposalFields[Step]];
     payload: NonNullable<StudySpecRevision[ProposalFields[Step]]>;
     guardrailsChecked: string[];
+    /** Only a first Step 4 draft can include a plan for the same locked claims. */
+    proposedTasks?: Step extends 4 ? StudyClaimsMatrix : never;
   };
 }[keyof ProposalFields];
 

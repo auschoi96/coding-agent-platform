@@ -254,10 +254,10 @@ describe('StudyStudio loading / empty / error states', () => {
     const html = renderToStaticMarkup(
       <StudyStudio initialState={{ kind: 'ready', studies: [], canEdit: true, activeStudyId: null }} />
     );
-    expect(html).toContain('data-testid="study-studio-empty"');
-    expect(html).toContain('Create your first study');
-    expect(html).toContain('Get started with Study Studio');
-    expect(html).not.toContain('new-study-id');
+    expect(html).toContain('data-testid="studio-interview"');
+    expect(html).toContain('What work should your agent do well?');
+    expect(html).not.toContain('Get started with Study Studio');
+    expect(html).toContain('studio-chat-mode');
     expect(html).not.toContain('benchmark task intake');
     const reader = renderToStaticMarkup(
       <StudyStudio initialState={{ kind: 'ready', studies: [], canEdit: false, activeStudyId: null }} />
@@ -1041,7 +1041,6 @@ describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => 
         container
       );
 
-      await clickBtn(byTestId(container, 'start-studio'));
       await clickBtn(byTestId(container, 'studio-manual-mode'));
       await changeVal(byId(container, 'new-study-id'), 'byo-study-1');
       await changeVal(byId(container, 'new-subject-kind'), 'byo_agent_runtime');

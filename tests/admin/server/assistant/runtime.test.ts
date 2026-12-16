@@ -1,6 +1,12 @@
 import { access } from 'node:fs/promises';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { AgentDefinition, ModelUsage, SDKMessage, SDKResultSuccess } from '@anthropic-ai/claude-agent-sdk';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  AgentDefinition,
+  ModelUsage,
+  SDKMessage,
+  SDKResultError,
+  SDKResultSuccess,
+} from '@anthropic-ai/claude-agent-sdk';
 import type { AssistantSseEvent } from '@app/shared/assistant-types';
 import type { PriceEntry } from '@app/shared/cost-preview';
 import { LoopbackBroker } from '@app/server/assistant/broker';
@@ -18,6 +24,7 @@ import {
   lookupPrice,
   runAssistantTurn,
   type QueryRunner,
+  type RunAssistantTurnParams,
 } from '@app/server/assistant/runtime';
 
 const READ_TOOLS = [
@@ -474,6 +481,21 @@ describe('runtime: Condition 6 — AssistantRateLimiter', () => {
   });
 });
 
+const parentUsage: SDKResultSuccess['usage'] = {
+  input_tokens: 100,
+  output_tokens: 20,
+  cache_creation_input_tokens: 0,
+  cache_read_input_tokens: 0,
+  cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 },
+  fallback_credit: null,
+  inference_geo: 'us',
+  iterations: [],
+  output_tokens_details: { thinking_tokens: 0 },
+  server_tool_use: { web_fetch_requests: 0, web_search_requests: 0 },
+  service_tier: 'standard',
+  speed: 'standard',
+};
+
 describe('runtime: runAssistantTurn end-to-end orchestration (0 live calls)', () => {
   it('wires broker, temp CLAUDE_CONFIG_DIR, canUseTool audit, modelUsage (with subagent), and tears down in finally', async () => {
     const broker = new LoopbackBroker({
@@ -524,20 +546,7 @@ describe('runtime: runAssistantTurn end-to-end orchestration (0 live calls)', ()
           result: 'Gate failed on task-x.',
           stop_reason: 'end_turn',
           total_cost_usd: 0,
-          usage: {
-            input_tokens: 100,
-            output_tokens: 20,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
-            cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 },
-            fallback_credit: null,
-            inference_geo: 'us',
-            iterations: [],
-            output_tokens_details: { thinking_tokens: 0 },
-            server_tool_use: { web_fetch_requests: 0, web_search_requests: 0 },
-            service_tier: 'standard',
-            speed: 'standard',
-          },
+          usage: parentUsage,
           modelUsage: {
             'prod_cat.cap_gateway.cap_assistant': makeModelUsage({
               inputTokens: 8000,
@@ -666,6 +675,166 @@ describe('runtime: runAssistantTurn end-to-end orchestration (0 live calls)', ()
       await broker.stop();
     }
   });
+});
+
+describe('runtime: Studio turn limit', () => {
+  const sdkError = 'Claude Code returned an error result: Reached maximum number of turns (6)';
+  const result: SDKResultError = {
+    type: 'result',
+    subtype: 'error_max_turns',
+    is_error: true,
+    num_turns: 6,
+    stop_reason: null,
+    duration_ms: 150,
+    duration_api_ms: 120,
+    total_cost_usd: 0,
+    permission_denials: [],
+    uuid: '00000000-0000-4000-8000-000000000004',
+    session_id: 'studio-session',
+    errors: ['Reached maximum number of turns (6)'],
+    usage: parentUsage,
+    modelUsage: { 'claude-sonnet-5-5': makeModelUsage({ inputTokens: 1234, outputTokens: 56 }) },
+  };
+  let broker: LoopbackBroker;
+
+  beforeEach(async () => {
+    broker = new LoopbackBroker({ upstreamFetch: vi.fn() });
+    await broker.start();
+  });
+
+  afterEach(async () => {
+    await broker.stop();
+  });
+
+  async function* stream(...items: (SDKMessage | Error)[]): AsyncGenerator<SDKMessage> {
+    for (const item of items) {
+      if (item instanceof Error) throw item;
+      yield Promise.resolve(item);
+    }
+  }
+
+  function startTurn(queryFn: QueryRunner, overrides: Partial<RunAssistantTurnParams> = {}) {
+    const events: AssistantSseEvent[] = [];
+    const rateLimiter = new AssistantRateLimiter();
+    const turn = runAssistantTurn({
+      userId: 'studio-user',
+      sessionId: 'studio-session',
+      userPrompt: 'Draft my checks.',
+      pageContext: { pathname: '/evals', studio: 'new' },
+      oboToken: 'test-only',
+      host: 'dbc-test.cloud.databricks.com',
+      model: 'prod_cat.cap_gateway.cap_assistant',
+      systemPrompt: 'Studio',
+      prices: APPLIED_PRICES,
+      allowedMcpTools: [],
+      broker,
+      rateLimiter,
+      queryFn,
+      onEvent: (event) => events.push(event),
+      ...overrides,
+    });
+    return { turn, events, rateLimiter };
+  }
+
+  it.each(['throw', 'result', 'result then throw'])(
+    'returns only usage and safe review text for a validated proposal on %s',
+    async (mode) => {
+      const close = vi.fn();
+      const pendingDraftsCollector = vi.fn(() => []);
+      let validated = false;
+      const hasValidatedStudyProposal = vi.fn(() => validated);
+      const query = vi.fn<QueryRunner>(({ options }) => {
+        expect(options.maxTurns).toBe(6);
+        validated = true;
+        const partial = {
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: 'Unfinished prose' }] },
+        } as SDKMessage;
+        const items: (SDKMessage | Error)[] = [partial];
+        if (mode !== 'throw') items.push(result);
+        if (mode !== 'result') items.push(new Error(sdkError));
+        return Object.assign(stream(...items), { close });
+      });
+      const { turn, events, rateLimiter } = startTurn(query, {
+        pageContext: { pathname: '/evals', studio: { studyId: 'example', revision: 2, step: 3 } },
+        hasValidatedStudyProposal,
+        pendingDraftsCollector,
+      });
+      const { message, usage, pendingDrafts } = await turn;
+      expect(message.text).toBe('Your proposal is ready to review. I stopped before finishing the explanation.');
+      expect(usage).toMatchObject(
+        mode === 'throw'
+          ? { inputTokens: 0, estimatedUsd: null, priceStatus: 'unknown' }
+          : { inputTokens: 1234, outputTokens: 56, priceStatus: 'fitted' }
+      );
+      expect(events).toEqual([
+        { type: 'usage', usage },
+        { type: 'done', message, usage, sessionId: 'studio-session' },
+      ]);
+      expect(hasValidatedStudyProposal).toHaveBeenCalledTimes(1);
+      expect(pendingDraftsCollector).not.toHaveBeenCalled();
+      expect(pendingDrafts).toEqual([]);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(broker.activeSessionCount()).toBe(0);
+      expect(rateLimiter.activeCount('studio-user')).toBe(0);
+    }
+  );
+
+  it.each(['throw', 'result'])('fails cleanly without a validated proposal on %s', async (mode) => {
+    const query: QueryRunner = () => stream(mode === 'throw' ? new Error(sdkError) : result);
+    const { turn, events, rateLimiter } = startTurn(query, {
+      hasValidatedStudyProposal: mode === 'throw' ? undefined : () => false,
+    });
+    await expect(turn).rejects.toThrow('I couldn’t finish the draft in one pass. Your saved study is unchanged.');
+    expect(events.map((event) => event.type)).toEqual(['usage']);
+    expect(broker.activeSessionCount()).toBe(0);
+    expect(rateLimiter.activeCount('studio-user')).toBe(0);
+  });
+
+  it.each([
+    ['outside Studio', sdkError],
+    ['aborted', sdkError],
+    ['additional error', `${sdkError}; permission denied`],
+    ['different limit', sdkError.replace('(6)', '(4)')],
+  ])('propagates the original exception for %s', async (mode, text) => {
+    const controller = new AbortController();
+    const hasValidatedStudyProposal = vi.fn(() => true);
+    const error = new Error(text);
+    const { turn, events } = startTurn(
+      () => {
+        if (mode === 'aborted') controller.abort();
+        throw error;
+      },
+      {
+        pageContext: { pathname: '/evals', studio: mode === 'outside Studio' ? undefined : 'new' },
+        signal: controller.signal,
+        hasValidatedStudyProposal,
+      }
+    );
+    await expect(turn).rejects.toBe(error);
+    expect(hasValidatedStudyProposal).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+  });
+
+  it.each(['outside Studio', 'aborted', 'other subtype'])(
+    'skips Studio recovery for streamed results %s',
+    async (mode) => {
+      const controller = new AbortController();
+      const hasValidatedStudyProposal = vi.fn(() => true);
+      const query: QueryRunner = () => {
+        if (mode === 'aborted') controller.abort();
+        return stream(mode === 'other subtype' ? { ...result, subtype: 'error_during_execution' } : result);
+      };
+      const { turn } = startTurn(query, {
+        pageContext: { pathname: '/evals', studio: mode === 'outside Studio' ? undefined : 'new' },
+        signal: controller.signal,
+        hasValidatedStudyProposal,
+      });
+      await turn;
+      expect(hasValidatedStudyProposal).not.toHaveBeenCalled();
+    }
+  );
 });
 
 describe('runtime: date-suffix normalization and observedModel cost resolution', () => {

@@ -948,7 +948,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     // Empty state check
     installFetchMock({ studies: [] });
     const emptyApp = await mountRealApp(dom);
-    const emptyStudio = findByTestId(emptyApp.container, 'study-studio-empty');
+    const emptyStudio = findByTestId(emptyApp.container, 'studio-interview');
     expect(emptyStudio).toBeTruthy();
     const emptyEnabledBtns = findNodes(emptyStudio!, (n) => n.tagName === 'BUTTON' && !isButtonDisabled(n));
     for (const btn of emptyEnabledBtns) {
@@ -1030,8 +1030,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     const app = await mountRealApp(dom);
 
     // Starts from empty state returned by GET /api/cc/studies -> []
-    expect(findByTestId(app.container, 'study-studio-empty')).toBeTruthy();
-    await clickNode(findByTestId(app.container, 'start-studio'));
+    expect(findByTestId(app.container, 'studio-interview')).toBeTruthy();
     await clickNode(findByTestId(app.container, 'studio-manual-mode'));
     expect(mock.calls.some((c) => c.method === 'GET' && c.url === '/api/cc/studies')).toBe(true);
 
@@ -1180,8 +1179,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
   it('Part 2 [Audit Row 2]: empty-state Step 1 intake allows creating a byo_agent_runtime study end-to-end from the UI', async () => {
     const mock = installFetchMock({ studies: [] });
     const app = await mountRealApp(dom);
-    expect(findByTestId(app.container, 'study-studio-empty')).toBeTruthy();
-    await clickNode(findByTestId(app.container, 'start-studio'));
+    expect(findByTestId(app.container, 'studio-interview')).toBeTruthy();
     await clickNode(findByTestId(app.container, 'studio-manual-mode'));
 
     await setInputValue(findById(app.container, 'new-study-id'), 'byo-walkthrough-study');
@@ -1216,8 +1214,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
   it('Part 2 [Audit Row 3a]: Step 2 Purpose Brief exposes inputs for citations and pillars so save-step2-btn can be enabled and submitted on a newly created study', async () => {
     const mock = installFetchMock({ studies: [] });
     const app = await mountRealApp(dom);
-    expect(findByTestId(app.container, 'study-studio-empty')).toBeTruthy();
-    await clickNode(findByTestId(app.container, 'start-studio'));
+    expect(findByTestId(app.container, 'studio-interview')).toBeTruthy();
     await clickNode(findByTestId(app.container, 'studio-manual-mode'));
 
     await setInputValue(findById(app.container, 'new-study-id'), 'new-step2-study');
@@ -1874,8 +1871,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     });
 
     const app = await mountRealApp(dom);
-    expect(findByTestId(app.container, 'study-studio-empty')).toBeTruthy();
-    await clickNode(findByTestId(app.container, 'start-studio'));
+    expect(findByTestId(app.container, 'studio-interview')).toBeTruthy();
     await clickNode(findByTestId(app.container, 'studio-manual-mode'));
 
     // Create a missing draft via existing Studio Step 1 create flow

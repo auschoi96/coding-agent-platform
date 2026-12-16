@@ -4,6 +4,7 @@ import { deflateRawSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 import { STUDY_SPECS_EXPLICIT_COLUMNS } from '@app/shared/study-types';
 import type { SqlRunner } from '@app/server/install-record';
+import type { StudyTemplateAsset } from '@app/server/assistant/study-templates';
 import {
   inspectWheelZipBounded,
   MAX_ZIP_ENTRY_DECOMPRESSED_BYTES,
@@ -187,13 +188,24 @@ describe('study step proposal authority', () => {
     parse: { mode: 'exit_code_binary' },
   };
 
-  function setup(opts: { rows?: string[][] | Error; member?: boolean; workspaceId?: string } = {}) {
+  function setup(
+    opts: {
+      rows?: string[][] | Error;
+      member?: boolean;
+      workspaceId?: string;
+      studio?: AssistantToolDeps['studio'];
+      denylist?: string[];
+    } = {}
+  ) {
     const calls: Array<{ statement: string; params: Record<string, string> }> = [];
+    const onStudyProposal = vi.fn<NonNullable<AssistantToolDeps['onStudyProposal']>>();
     const tools = createAssistantTools(
       makeBaseDeps({
         workspaceId: opts.workspaceId ?? '123456',
+        studio: opts.studio,
+        onStudyProposal,
         wrapOutput: (_source, raw) => JSON.stringify(raw),
-        readDenylistObo: () => Promise.resolve([]),
+        readDenylistObo: () => Promise.resolve(opts.denylist ?? []),
         runSql: (statement, params = {}) => {
           calls.push({ statement, params });
           if (statement.includes('is_account_group_member')) {
@@ -207,9 +219,63 @@ describe('study step proposal authority', () => {
     return {
       propose: tools.find((t) => t.name === 'propose_study_step')!,
       read: tools.find((t) => t.name === 'get_study_state')!,
+      template: tools.find((t) => t.name === 'get_study_template')!,
+      onStudyProposal,
       calls,
     };
   }
+
+  it('proposes a full workflow in one call and screens all sections before preview', async () => {
+    const onStudyIntake = vi.fn<NonNullable<AssistantToolDeps['onStudyIntake']>>();
+    const deps = makeBaseDeps({
+      studio: 'new',
+      onStudyIntake,
+      readDenylistObo: () => Promise.resolve(['restricted-example']),
+      runSql: (stmt) => {
+        expect(stmt.trim()).toMatch(/^SELECT/);
+        return Promise.resolve(stmt.includes('is_account_group_member') ? [['true']] : []);
+      },
+    });
+    const tool = createAssistantTools(deps).find((t) => t.name === 'propose_study_step')!;
+    const propose = (goal: string) =>
+      tool.handler(
+        {
+          step: 1,
+          studyId: 'inventory',
+          payloadJson: JSON.stringify({
+            subject_kind: 'workflow',
+            subject_ref: 'Build reusable inventory reports.',
+            example_ids: [],
+            design: {
+              mode: 'compare',
+              harness: 'claude-code',
+              evidence: 'From report requirements',
+              checks: [
+                {
+                  name: 'correct',
+                  description: 'The totals match.',
+                  required: true,
+                  verify: 'Use independently calculated totals',
+                  fail: 'Count is incorrect',
+                },
+              ],
+              tasks: [{ slug: 'first-report', work: 'inventory', goal, checks: ['correct'] }],
+            },
+          }),
+        },
+        {}
+      );
+    expect((await propose('restricted-example')).isError).toBe(true);
+    expect(onStudyIntake).not.toHaveBeenCalled();
+    expect((await propose('Generate a report for the second catalog.')).isError).toBeUndefined();
+    expect(onStudyIntake).toHaveBeenCalledTimes(1);
+    const proposal = onStudyIntake.mock.calls[0][0];
+    expect(proposal.design?.value_card.claims[0].pre_registered_claim).toBe('better');
+    expect(proposal.design?.arms_plan).toBeNull();
+    expect(proposal.design?.claims_matrix.rows[0].task_slug).toBe('first-report');
+    expect(proposal.design?.metrics[0].name).toBe('correct');
+    expect(proposal.persisted).toBe(false);
+  });
 
   it('requires a new Studio session, approver and unused ID before proposing intake', async () => {
     const payloadJson = JSON.stringify({ subject_kind: 'workflow', subject_ref: 'Workflow A', example_ids: [] });
@@ -494,7 +560,7 @@ describe('study step proposal authority', () => {
     }
   );
 
-  it('rejects unknown and cross-step payload fields, non-array metrics, and canonical no-ops', async () => {
+  it('rejects unknown and cross-step payload fields, malformed metrics, and canonical no-ops', async () => {
     const { propose } = setup({ rows: [studySnapshot({ purpose_brief_json: JSON.stringify(brief) })] });
     for (const payload of [
       { ...brief, metrics: [] },
@@ -522,6 +588,181 @@ describe('study step proposal authority', () => {
     const wrongShape = await propose.handler({ studyId: 'study-1', step: 4, payloadJson: '{}' }, {});
     expect(wrongShape.isError).toBe(true);
     expect(proposalText(wrongShape)).toMatch(/metrics array/);
+  });
+
+  describe('Step 4 checks', () => {
+    const check = {
+      name: 'correct_output',
+      description: 'Output matches independently computed totals.',
+      required: true,
+    };
+    const gate = {
+      schema_version: 1,
+      template_id: check.name,
+      name: check.name,
+      description: check.description,
+      kind: 'gating',
+      direction: 'higher_is_better',
+      range: [0, 1],
+      unit: null,
+      source: 'tests',
+    };
+    const request = (payload: unknown) => ({
+      studyId: 'study-1',
+      step: 4 as const,
+      payloadJson: JSON.stringify(payload),
+    });
+
+    it('adds tasks to a locked study in the same checks proposal without edits to the criteria', async () => {
+      const snapshot = studySnapshot({
+        status: 'card_locked',
+        current_step: '4',
+        value_card_json: JSON.stringify({ claims: [{ claim_id: 'C1' }] }),
+      });
+      const { propose, onStudyProposal } = setup({
+        studio: { studyId: 'study-1', revision: 1, step: 4 },
+        rows: [snapshot],
+      });
+      const payload = {
+        checks: [check],
+        tasks: [
+          {
+            slug: 'second-report',
+            work: 'inventory',
+            goal: 'Report totals on unseen tables.',
+            checks: [check.name],
+            claims: ['C1'],
+          },
+        ],
+      };
+      const result = await propose.handler(request(payload), {});
+      expect(result.isError).toBeUndefined();
+      expect(onStudyProposal.mock.calls[0][0]).toMatchObject({
+        step: 4,
+        payload: [gate],
+        proposedTasks: {
+          suite_name: 'envs/prod/suites/study-1.yaml',
+          rows: [{ claims_covered: ['C1'], task_slug: 'second-report' }],
+        },
+      });
+    });
+
+    it('expands checks into the same review-only proposal as the full metrics array', async () => {
+      const { propose, calls, onStudyProposal } = setup({
+        studio: { studyId: 'study-1', revision: 7, step: 4 },
+        rows: [studySnapshot({ revision_num: '7', status: 'card_locked', metrics_json: '[]' })],
+      });
+      const side = { name: 'all_regions', description: 'Every region is listed.', required: false };
+      const payload = [
+        gate,
+        { ...gate, name: side.name, template_id: side.name, description: side.description, kind: 'side' },
+      ];
+      const result = await propose.handler(request({ checks: [check, side] }), {});
+      expect(result.isError).toBeUndefined();
+      const proposal: unknown = JSON.parse(proposalText(result));
+      expect(proposal).toEqual({
+        proposalKind: 'study_step_proposal',
+        studyId: 'study-1',
+        expectedRevision: 7,
+        step: 4,
+        field: 'metrics',
+        persisted: false,
+        before: [],
+        payload,
+        guardrailsChecked: ['G1', 'G2', 'G3', 'G4', 'G6'],
+      });
+      expect(onStudyProposal).toHaveBeenCalledExactlyOnceWith(proposal);
+      const full = await propose.handler(request(payload), {});
+      expect(proposalText(full)).toEqual(proposalText(result));
+      expect(calls.every(({ statement }) => /^\s*SELECT\b/i.test(statement))).toBe(true);
+    });
+
+    it('advertises an accepted checks example and a valid collector array entry', async () => {
+      const { propose, template } = setup();
+      const example = request({ checks: [check] });
+      const asset = JSON.parse(
+        proposalText(await template.handler({ templateId: 'metric_template_v1' }, {}))
+      ) as StudyTemplateAsset;
+      expect(propose.description).toContain(example.payloadJson);
+      expect(asset.summary).toContain(example.payloadJson);
+      expect(asset.body.command).toMatchObject({
+        argv: ['ruff', 'check', '--config', 'pyproject.toml', '.'],
+        restore_pristine_paths: ['pyproject.toml'],
+      });
+      expect((await propose.handler(example, {})).isError).toBeUndefined();
+      expect((await propose.handler(request([asset.body]), {})).isError).toBeUndefined();
+    });
+
+    it('keeps existing collectors and task plans when offered a compact draft', async () => {
+      const input = { studio: { studyId: 'study-1', revision: 1, step: 4 } as const };
+      const catalog = setup({ ...input, rows: [studySnapshot({ metrics_json: JSON.stringify([metric]) })] });
+      const response = await catalog.propose.handler(request({ checks: [check] }), {});
+      expect(proposalText(response)).toContain('full metrics array');
+      expect(catalog.onStudyProposal).not.toHaveBeenCalled();
+      const tasks = setup({
+        ...input,
+        rows: [studySnapshot({ claims_matrix_json: JSON.stringify({ rows: [{ task_slug: 'existing' }] }) })],
+      });
+      const refused = await tasks.propose.handler(request({ checks: [check], tasks: [] }), {});
+      expect(proposalText(refused)).toContain('Keep previously saved tasks');
+      expect(tasks.onStudyProposal).not.toHaveBeenCalled();
+    });
+
+    it('accepts five checks and counts description characters by Unicode code point', async () => {
+      const { propose } = setup();
+      const checks = Array.from({ length: 5 }, (_, i) => ({
+        ...check,
+        name: `output_${i}`,
+        description: i === 0 ? '📊'.repeat(200) : 'X',
+      }));
+      const result = await propose.handler(request({ checks }), {});
+      expect(result.isError).toBeUndefined();
+      expect(JSON.parse(proposalText(result))).toMatchObject({ payload: checks.map(({ name }) => ({ name })) });
+    });
+
+    it.each([
+      { checks: check },
+      { checks: [] },
+      { checks: Array.from({ length: 6 }, (_, i) => ({ ...check, name: `check_${i}` })) },
+      { checks: [check], metrics: [] },
+      { checks: [{ ...check, command: metric.command }] },
+      { checks: [{ ...check, kind: 'side' }] },
+      { checks: [{ name: check.name, description: check.description }] },
+      { checks: [{ ...check, required: 'false' }] },
+      { checks: [{ ...check, name: 'Wrong-Name' }] },
+      { checks: [{ ...check, name: 'broken__name' }] },
+      { checks: [{ ...check, name: 'a'.repeat(65) }] },
+      { checks: [{ ...check, description: '   ' }] },
+      { checks: [{ ...check, description: 'x'.repeat(201) }] },
+      { checks: [{ ...check, description: 'a\nb' }] },
+      { checks: [check, check] },
+    ])('rejects malformed or duplicate checks (#%#) without emitting a proposal', async (payload) => {
+      const { propose, onStudyProposal } = setup();
+      const result = await propose.handler(request(payload), {});
+      expect(result.isError).toBe(true);
+      expect(onStudyProposal).not.toHaveBeenCalled();
+    });
+
+    it.each<{ error: RegExp; change?: Partial<typeof check>; saved?: Record<string, string> }>([
+      { error: /G2/, change: { description: 'Saves 5 hours.' } },
+      { error: /G4/, change: { name: 'llm_judge' } },
+      { error: /G6/, change: { description: 'restricted-example' } },
+      { error: /G6/, saved: { metrics_json: JSON.stringify([{ ...gate, description: 'restricted-example' }]) } },
+      { error: /does not change/, saved: { metrics_json: JSON.stringify([gate]) } },
+      { error: /revision changed/, saved: { revision_num: '2' } },
+      { error: /lock is sealed/, saved: { status: 'study_locked' } },
+    ])('preserves $error for compact proposals', async ({ change, saved, error }) => {
+      const { propose, onStudyProposal } = setup({
+        studio: { studyId: 'study-1', revision: 1, step: 4 },
+        rows: [studySnapshot(saved)],
+        denylist: ['restricted-example'],
+      });
+      const result = await propose.handler(request({ checks: [{ ...check, ...change }] }), {});
+      expect(result.isError).toBe(true);
+      expect(proposalText(result)).toMatch(error);
+      expect(proposalText(result)).not.toContain('restricted-example');
+      expect(onStudyProposal).not.toHaveBeenCalled();
+    });
   });
 
   it('derives collector executables from the saved environment, not the model', async () => {

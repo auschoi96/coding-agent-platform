@@ -954,8 +954,7 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       // =====================================================================
       // 1. CREATE STUDY (Step 1) + reload persistence
       // =====================================================================
-      expect(byTestId(app.container, 'study-studio-empty')).toBeTruthy();
-      await clickNode(byTestId(app.container, 'start-studio'));
+      expect(byTestId(app.container, 'studio-interview')).toBeTruthy();
       await clickNode(byTestId(app.container, 'studio-manual-mode'));
       await setVal(byId(app.container, 'new-study-id'), 'journey-sql-v1');
       await setVal(byId(app.container, 'new-subject-ref'), 'skills/sql-migration/v1');

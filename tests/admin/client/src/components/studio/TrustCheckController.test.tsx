@@ -62,7 +62,8 @@ vi.mock('@databricks/appkit-ui/react', () => {
 
 import { installTestDom, mountReact } from '../../lib/test-dom';
 import type { PrepareActionResponse } from '@app/shared/action-types';
-import type { StudySpecRevision } from '@app/shared/study-types';
+import type { StudyCalibrationReceipt, StudySpecRevision } from '@app/shared/study-types';
+import type { TrustCheckLoadState } from '@/components/studio/TrustCheckPanel';
 import { TrustCheckController } from '@/components/studio/TrustCheckController';
 
 const DIGEST_CARD = 'a'.repeat(64);
@@ -200,9 +201,292 @@ function makePrepareResponse(overrides: Partial<PrepareActionResponse['card']> =
   };
 }
 
+function receipt(overrides: Partial<StudyCalibrationReceipt> = {}): StudyCalibrationReceipt {
+  return {
+    study_id: 'trust-ctrl-study',
+    calibration_id: 'cal-job-8881-trust-ctrl-study',
+    value_card_digest: DIGEST_CARD,
+    study_lock_digest: DIGEST_LOCK,
+    suite_digest: 'c'.repeat(64),
+    gate_cal_run_id: 'job-8881',
+    overall_trust_status: 'pass',
+    known_answer_job_run_id: 123,
+    known_answer_fp_upper_bound: 0.04,
+    known_answer_reference_pass: 1,
+    known_answer_nop_pass: 0,
+    aa_verdict: 'no_detectable_change',
+    known_bad_verdict: 'worse',
+    known_good_verdict: null,
+    recorded_by: 'admin@example.com',
+    recorded_at: '2026-12-12T01:00:00Z',
+    ...overrides,
+  };
+}
+
+function guidedCheck() {
+  vi.useFakeTimers();
+  const dom = installTestDom();
+  const onRefresh = vi.fn();
+  const onProceedStep9 = vi.fn();
+  const broker = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json(
+        makePrepareResponse({
+          action_name: 'launch_eval_run',
+          job_key: 'cap_harbor_regression',
+          calibration_mode: true,
+          estimated_cost_usd: 4,
+          cost_basis_note: 'Estimate for calibration.',
+        })
+      )
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        action_id: 'act-cal-1',
+        action_name: 'launch_eval_run',
+        job_key: 'cap_harbor_regression',
+        run_id: '8881',
+      })
+    );
+  vi.stubGlobal('fetch', broker);
+  const view = (
+    loadState: TrustCheckLoadState,
+    overrides: Partial<React.ComponentProps<typeof TrustCheckController>> = {}
+  ) => (
+    <React.StrictMode>
+      <TrustCheckController
+        guided
+        canEdit
+        study={makeStudy()}
+        loadState={loadState}
+        onRefresh={() => {
+          onRefresh();
+        }}
+        onProceedStep9={() => {
+          onProceedStep9();
+        }}
+        {...overrides}
+      />
+    </React.StrictMode>
+  );
+  const mounted = mountReact(view({ kind: 'ready', calibrations: [] }), dom.container);
+  const get = (id: string) => findByTestId(dom.container, id);
+  const confirm = async () => {
+    await click(get('launch-calibration-btn'));
+    expect(get('trust-check-estimated-cost')?.textContent).toBe('$4.00');
+    expect(get('launch-calibration-btn')).toBeUndefined();
+    expect(get('launch-known-answer-btn')).toBeUndefined();
+    expect(broker).toHaveBeenCalledTimes(1);
+    expect(onRefresh).not.toHaveBeenCalled();
+    await click(get('trust-check-confirm-btn'));
+    expect(broker).toHaveBeenCalledTimes(2);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  };
+  const cleanup = () => {
+    mounted.unmount();
+    dom.cleanup();
+  };
+  return { ...mounted, onRefresh, onProceedStep9, broker, view, get, confirm, cleanup };
+}
+
 describe('TrustCheckController', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('only checks receipts after confirmation, skips loading and proceeds once for the eligible job', async () => {
+    const check = guidedCheck();
+    const { view, rerender, get, onRefresh, onProceedStep9, broker } = check;
+    const old = receipt({ gate_cal_run_id: 'job-8880', calibration_id: 'old', recorded_at: '2026-12-11T00:00:00Z' });
+    rerender(view({ kind: 'ready', calibrations: [old] }));
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(onProceedStep9).not.toHaveBeenCalled();
+    expect(broker).not.toHaveBeenCalled();
+    await check.confirm();
+    expect(get('trust-check-waiting')).toBeTruthy();
+    rerender(view({ kind: 'loading' }));
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    const latestRefresh = vi.fn();
+    rerender(
+      view(
+        { kind: 'ready', calibrations: [old, receipt({ study_lock_digest: 'd'.repeat(64) })] },
+        { onRefresh: latestRefresh }
+      )
+    );
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(latestRefresh).toHaveBeenCalledTimes(1);
+    expect(onProceedStep9).not.toHaveBeenCalled();
+    const ready: TrustCheckLoadState = {
+      kind: 'ready',
+      calibrations: [old, receipt({ overall_trust_status: 'warn' })],
+    };
+    rerender(view(ready, { busy: true }));
+    expect(onProceedStep9).not.toHaveBeenCalled();
+    rerender(view(ready));
+    rerender(view({ kind: 'ready', calibrations: [receipt()] }));
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(onProceedStep9).toHaveBeenCalledTimes(1);
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(broker).toHaveBeenCalledTimes(2);
+    check.cleanup();
+  });
+
+  it('fails closed on invalid, ambiguous, failed, superseded and ineligible results', async () => {
+    const check = guidedCheck();
+    await check.confirm();
+    for (const calibrations of [
+      [receipt({ overall_trust_status: 'fail' })],
+      [receipt({ suite_digest: '' })],
+      [receipt({ calibration_id: '' })],
+      [receipt({ recorded_at: 'invalid' })],
+      [receipt(), receipt({ calibration_id: 'tie' })],
+      [
+        receipt(),
+        receipt({ calibration_id: 'newer', gate_cal_run_id: 'job-8882', recorded_at: '2026-12-12T01:01:00Z' }),
+      ],
+    ])
+      check.rerender(check.view({ kind: 'ready', calibrations }));
+    check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }, { study: makeStudy({ arms_plan: null }) }));
+    expect(check.onProceedStep9).not.toHaveBeenCalled();
+    check.cleanup();
+  });
+
+  it('bounds reads without re-preparing, keeps manual refresh and accepts a late match', async () => {
+    const check = guidedCheck();
+    await check.confirm();
+    act(() => {
+      vi.advanceTimersByTime(16 * 60_000);
+    });
+    const reads = check.onRefresh.mock.calls.length;
+    expect(reads).toBeGreaterThan(1);
+    expect(reads).toBeLessThanOrEqual(61);
+    check.rerender(check.view({ kind: 'ready', calibrations: [] }));
+    act(() => {
+      vi.advanceTimersByTime(16 * 60_000);
+    });
+    expect(check.onRefresh).toHaveBeenCalledTimes(reads);
+    expect(check.get('trust-check-waiting')?.textContent).toContain('Refresh receipt');
+    check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }));
+    expect(check.onProceedStep9).toHaveBeenCalledTimes(1);
+    expect(check.broker).toHaveBeenCalledTimes(2);
+    check.cleanup();
+  });
+
+  it('stops checking when dismissed and never advances from a later receipt', async () => {
+    const check = guidedCheck();
+    await check.confirm();
+    await click(check.get('trust-check-dismiss-btn'));
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }));
+    expect(check.onRefresh).toHaveBeenCalledTimes(1);
+    expect(check.onProceedStep9).not.toHaveBeenCalled();
+    expect(check.get('proceed-step9-btn')).toBeTruthy();
+    check.cleanup();
+  });
+
+  it.each([true, false])(
+    'keeps the calibration card and its original follow-up across mode switches (guided=%s)',
+    async (guided) => {
+      const check = guidedCheck();
+      const { get, rerender, view, broker } = check;
+      const show = (mode: boolean, calibrations: StudyCalibrationReceipt[] = []) =>
+        rerender(view({ kind: 'ready', calibrations }, { guided: mode }));
+      let finishPrepare!: (response: Response) => void;
+      let finishConfirm!: (response: Response) => void;
+      broker
+        .mockReset()
+        .mockReturnValueOnce(
+          new Promise<Response>((resolve) => {
+            finishPrepare = resolve;
+          })
+        )
+        .mockReturnValueOnce(
+          new Promise<Response>((resolve) => {
+            finishConfirm = resolve;
+          })
+        );
+      show(guided);
+      await click(get('launch-calibration-btn'));
+      show(!guided);
+      expect(get('trust-check-preparing')).toBeTruthy();
+      await act(async () => {
+        finishPrepare(
+          Response.json(
+            makePrepareResponse({
+              action_name: 'launch_eval_run',
+              job_key: 'cap_harbor_regression',
+              calibration_mode: true,
+              estimated_cost_usd: null,
+              requires_unknown_cost_ack: true,
+            })
+          )
+        );
+        await Promise.resolve();
+      });
+      expect(isDisabled(get('trust-check-confirm-btn'))).toBe(true);
+      act(() => {
+        propsOf(get('trust-check-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } });
+      });
+      show(guided);
+      expect(isDisabled(get('trust-check-confirm-btn'))).toBe(false);
+      expect(broker).toHaveBeenCalledTimes(1);
+      const confirm = propsOf(get('trust-check-confirm-btn')!)!.onClick!;
+      act(() => {
+        confirm({});
+        confirm({});
+      });
+      show(!guided);
+      expect(isDisabled(get('trust-check-confirm-btn'))).toBe(true);
+      expect(broker).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        finishConfirm(
+          Response.json({ run_id: '8881', action_name: 'launch_eval_run', job_key: 'cap_harbor_regression' })
+        );
+        await Promise.resolve();
+      });
+      expect(get('trust-check-confirmed')?.textContent).toContain('8881');
+      show(guided);
+      show(!guided);
+      expect(check.onRefresh).toHaveBeenCalledTimes(1);
+      act(() => {
+        vi.advanceTimersByTime(15_000);
+      });
+      expect(check.onRefresh).toHaveBeenCalledTimes(guided ? 2 : 1);
+      show(!guided, [receipt()]);
+      show(guided, [receipt()]);
+      show(!guided, [receipt()]);
+      expect(check.onProceedStep9).toHaveBeenCalledTimes(guided ? 1 : 0);
+      expect(broker).toHaveBeenCalledTimes(2);
+      check.cleanup();
+    }
+  );
+
+  it('discards the watch after a revision change, even on return to the previous study', async () => {
+    const check = guidedCheck();
+    await check.confirm();
+    check.rerender(check.view({ kind: 'ready', calibrations: [] }, { study: makeStudy({ revision_num: 4 }) }));
+    check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }));
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(check.onRefresh).toHaveBeenCalledTimes(1);
+    expect(check.onProceedStep9).not.toHaveBeenCalled();
+    expect(check.get('trust-check-confirmed')).toBeUndefined();
+    check.cleanup();
   });
 
   it('keeps H4 disabled "Not connected in this release" state when study is unsealed or caller is read-only', () => {

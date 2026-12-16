@@ -1,4 +1,9 @@
-import { STUDY_ID_RE, STUDY_TASK_SLUG_RE, type StudySpecRevision } from '../../../shared/study-types';
+import {
+  STUDY_ID_RE,
+  STUDY_TASK_SLUG_RE,
+  validRequiredMetrics,
+  type StudySpecRevision,
+} from '../../../shared/study-types';
 import {
   createMetricDraftRow,
   metricDraftRowError,
@@ -77,8 +82,18 @@ export function prepareStudyTask(
     );
   const metrics: MetricDraftRow[] = [];
   const checksToCompile: string[] = [];
-  for (const metric of study.metrics ?? []) {
-    if (metric.kind !== 'gating' && !task.report_only_metrics.includes(metric.name)) continue;
+  const catalog = study.metrics ?? [];
+  const required = task.required_metrics;
+  if (required !== undefined && !validRequiredMetrics(required, task.report_only_metrics, catalog))
+    throw new Error(
+      'A required or report-only metric is missing or invalid. Review the task and its gating metrics in Studio.'
+    );
+  for (const metric of catalog) {
+    const linked =
+      metric.kind === 'gating'
+        ? required === undefined || required.includes(metric.name)
+        : task.report_only_metrics.includes(metric.name);
+    if (!linked) continue;
     // The session generator cannot preserve a pinned command, parser or parent-process provenance.
     if (metric.source === 'collector') {
       checksToCompile.push(metric.name);

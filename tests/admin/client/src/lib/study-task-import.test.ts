@@ -34,6 +34,47 @@ const study = {
 };
 
 describe('Saved plan to generation draft', () => {
+  const gate: StudyMetricTemplateSpec = { ...metric, name: 'schema', template_id: 'schema', kind: 'gating' };
+  const collector: StudyMetricTemplateSpec = {
+    ...gate,
+    name: 'lint',
+    template_id: 'lint',
+    source: 'collector',
+    provenance: 'parent-process',
+    gating_threshold: 1,
+  };
+  const catalog = [gate, collector, metric];
+  function importRow(task: StudyClaimsMatrixRow, metrics = catalog) {
+    return prepareStudyTask({ ...study, metrics, claims_matrix: { ...study.claims_matrix, rows: [task] } }, ref, 0);
+  }
+
+  it('retains all gates for legacy tasks without a required metric list', () => {
+    const result = importRow(row);
+    expect(result.metrics.map((m) => m.name)).toEqual(['schema', 'coverage']);
+    expect(result.checksToCompile).toEqual(['lint']);
+  });
+
+  it('selects only linked tests and collectors even when the free-text rule names another check', () => {
+    const tests = importRow({ ...row, required_metrics: ['schema'] });
+    expect(tests.metrics.map((m) => m.name)).toEqual(['schema', 'coverage']);
+    expect(tests.checksToCompile).toEqual([]);
+    const collectors = importRow({ ...row, required_metrics: ['lint'], report_only_metrics: [] });
+    expect(collectors.metrics).toEqual([]);
+    expect(collectors.checksToCompile).toEqual(['lint']);
+  });
+
+  it.each([
+    { required_metrics: [] },
+    { required_metrics: ['schema', 'schema'] },
+    { required_metrics: ['schema', 'missing'] },
+    { required_metrics: ['coverage'], report_only_metrics: [] },
+    { required_metrics: ['schema'], report_only_metrics: ['missing'] },
+    { required_metrics: ['schema'], report_only_metrics: ['lint'] },
+    { required_metrics: ['schema'], report_only_metrics: ['schema'] },
+  ])('refuses broken explicit links without falling back to all gates (#%#)', (links) => {
+    expect(() => importRow({ ...row, ...links })).toThrow(/missing or invalid/);
+  });
+
   it('prefills the selected task, exact acceptance rule and supported metrics', () => {
     const result = prepareStudyTask(study, ref, 0);
     expect(result).toMatchObject({

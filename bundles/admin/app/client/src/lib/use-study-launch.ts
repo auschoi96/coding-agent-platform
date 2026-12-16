@@ -3,7 +3,8 @@
 // study, revision, digests, or calibration changes (including A -> B -> A switches), and fails
 // closed on prepared `study_binding` verification.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { incompleteLaunch, useStudySubmission } from './study-submission';
 import { AppActionError } from '@/lib/actions';
 import {
   confirmStep9Measurement,
@@ -17,10 +18,11 @@ import type { StudyCalibrationReceipt, StudySpecRevision } from '../../../shared
 
 export type Step9LaunchState =
   | { kind: 'idle' }
+  | { kind: 'submitted' }
   | { kind: 'preparing' }
   | { kind: 'confirming_card'; prepared: PrepareActionResponse; ackUnknownCost: boolean }
   | { kind: 'submitting_confirm'; prepared: PrepareActionResponse; ackUnknownCost: boolean }
-  | { kind: 'confirmed'; result: ConfirmActionResponse }
+  | { kind: 'confirmed'; result: ConfirmActionResponse; guided: boolean }
   | { kind: 'error'; error: string; nextAction?: string; code?: string };
 
 export interface UseStudyLaunchOptions {
@@ -28,7 +30,8 @@ export interface UseStudyLaunchOptions {
   calibrations: ReadonlyArray<StudyCalibrationReceipt>;
   canEdit: boolean;
   catalog?: string;
-  onLaunchSucceeded?: () => void;
+  guided?: boolean;
+  onLaunchSucceeded?: (runId: string) => void;
 }
 
 export interface UseStudyLaunchResult {
@@ -59,6 +62,7 @@ export function useStudyLaunch({
   calibrations,
   canEdit,
   catalog,
+  guided = false,
   onLaunchSucceeded,
 }: UseStudyLaunchOptions): UseStudyLaunchResult {
   const contextResult = useMemo(
@@ -84,19 +88,42 @@ export function useStudyLaunch({
   });
   const reqIdRef = useRef(0);
   const scopeKeyRef = useRef(scopeKey);
+  const submittedCards = useRef(new WeakSet<PrepareActionResponse>());
+  const successRef = useRef({ guided, onLaunchSucceeded });
+  useLayoutEffect(() => {
+    successRef.current = { guided, onLaunchSucceeded };
+  }, [guided, onLaunchSucceeded]);
 
   // Invalidate any in-flight prepare/confirm request whenever scopeKey changes so a delayed
   // response from an earlier visit (including A -> B -> A) can never hijack the card.
-  useEffect(() => {
+  useLayoutEffect(() => {
     scopeKeyRef.current = scopeKey;
-    reqIdRef.current += 1;
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [scopeKey]);
 
-  const state = useMemo<Step9LaunchState>(
+  // Never revive a pending card after a scope change. The manual flow refreshes receipts
+  // after launch, so keep its success notice hidden until the same receipt is verified again.
+  if (scopedState.key !== scopeKey && (contextResult.ok || scopedState.state.kind !== 'confirmed')) {
+    setScopedState({ key: scopeKey, state: { kind: 'idle' } });
+  }
+  const tracker = useStudySubmission(study, 'measurement');
+  const receipt = canEdit ? tracker.submission : undefined;
+  const local = useMemo<Step9LaunchState>(
     () => (scopedState.key === scopeKey ? scopedState.state : { kind: 'idle' }),
     [scopedState, scopeKey]
   );
-  const busy = state.kind === 'preparing' || state.kind === 'submitting_confirm';
+  let state: Step9LaunchState = local;
+  if (receipt?.state === 'unknown')
+    state = {
+      kind: 'error',
+      error: 'The launch may have started. Check recent runs before preparing another measurement.',
+    };
+  else if (local.kind === 'idle' && receipt?.state === 'pending') state = { kind: 'submitted' };
+  else if (local.kind === 'idle' && receipt?.result)
+    state = { kind: 'confirmed', result: receipt.result, guided: receipt.guided };
+  const busy = state.kind === 'preparing' || state.kind === 'submitting_confirm' || state.kind === 'submitted';
 
   const canConfirm = useMemo(() => {
     if (state.kind !== 'confirming_card' || !contextResult.ok) return false;
@@ -112,7 +139,7 @@ export function useStudyLaunch({
   );
 
   const prepareLaunch = useCallback(async () => {
-    if (!contextResult.ok) return;
+    if (!contextResult.ok || receipt) return;
     const expectedContext = contextResult.context;
     const capturedScopeKey = scopeKey;
     const reqId = reqIdRef.current + 1;
@@ -136,7 +163,7 @@ export function useStudyLaunch({
       if (reqIdRef.current !== reqId || scopeKeyRef.current !== capturedScopeKey) return;
       setState({ kind: 'error', ...toLaunchError(err) });
     }
-  }, [contextResult, scopeKey, setState]);
+  }, [contextResult, scopeKey, setState, receipt]);
 
   const setAckUnknownCost = useCallback(
     (ack: boolean) => {
@@ -162,32 +189,45 @@ export function useStudyLaunch({
       });
       return;
     }
+    if (submittedCards.current.has(prepared)) return;
+    const finish = tracker.begin('measurement', guided);
+    if (!finish) return;
+    submittedCards.current.add(prepared);
     const capturedScopeKey = scopeKey;
     const reqId = reqIdRef.current + 1;
     reqIdRef.current = reqId;
     setState({ kind: 'submitting_confirm', prepared, ackUnknownCost });
+    let result: ConfirmActionResponse;
     try {
-      const result = await confirmStep9Measurement(
+      result = await confirmStep9Measurement(
         prepared.confirm_token,
         prepared.card.requires_unknown_cost_ack && ackUnknownCost
       );
-      if (reqIdRef.current !== reqId || scopeKeyRef.current !== capturedScopeKey) return;
-      setState({ kind: 'confirmed', result });
-      onLaunchSucceeded?.();
+      finish(result);
     } catch (err) {
+      finish(undefined, err instanceof AppActionError && err.status >= 400 && err.status < 500 && err.status !== 408);
       if (reqIdRef.current !== reqId || scopeKeyRef.current !== capturedScopeKey) return;
       setState({ kind: 'error', ...toLaunchError(err) });
+      return;
     }
-  }, [contextResult, onLaunchSucceeded, scopeKey, setState, state]);
+    if (reqIdRef.current !== reqId || scopeKeyRef.current !== capturedScopeKey) return;
+    setState({ kind: 'confirmed', result, guided });
+    const runId = String(result.run_id ?? '').trim();
+    // A view change can remove the guided results callback while the broker is responding.
+    // Use fresh callbacks within a mode, keeping the original handoff across mode changes.
+    const success = successRef.current.guided === guided ? successRef.current.onLaunchSucceeded : onLaunchSucceeded;
+    if (runId && !incompleteLaunch(result)) success?.(runId);
+  }, [contextResult, guided, onLaunchSucceeded, scopeKey, setState, state, tracker]);
 
   const dismiss = useCallback(() => {
+    if (!tracker.dismiss()) return;
     reqIdRef.current += 1;
     setState({ kind: 'idle' });
-  }, [setState]);
+  }, [setState, tracker]);
 
   return {
     contextResult,
-    canPrepare: contextResult.ok && !busy,
+    canPrepare: contextResult.ok && !busy && !receipt,
     canConfirm,
     state,
     busy,

@@ -368,7 +368,7 @@ export interface BenchmarksPageInitialState {
 
 type StudioMode =
   | { kind: 'example'; onSelect: (id: string) => void; onSelectMany?: (ids: string[]) => void }
-  | { kind: 'task'; studyId: string; revision: number };
+  | { kind: 'task'; studyId: string; revision: number; guided?: boolean; onAddExample?: () => void };
 
 export function BenchmarksPage({
   initialState,
@@ -385,6 +385,7 @@ export function BenchmarksPage({
   const allowMany = !embedded || Boolean(selectMany);
   const studyId = studio?.kind === 'task' ? studio.studyId : null;
   const revision = studio?.kind === 'task' ? studio.revision : null;
+  const guidedTask = studio?.kind === 'task' && studio.guided;
   const searchParams = useMemo(() => {
     if (!embedded) return routeParams;
     const params = new URLSearchParams({ tab: 'create' });
@@ -1493,6 +1494,10 @@ export function BenchmarksPage({
           {activeTab === 'create' && searchParams.get('study') && step <= 3 && (
             <StudyTaskImport
               embedded={embedded}
+              guided={guidedTask}
+              onAddExample={studio?.kind === 'task' ? studio.onAddExample : undefined}
+              examplesLoading={examplesRes.loading}
+              examplesError={examplesRes.error}
               key={JSON.stringify([kit.user, kit.catalog, searchParams.get('study'), searchParams.get('revision')])}
               studyId={searchParams.get('study')!}
               revision={searchParams.get('revision')}
@@ -1507,7 +1512,8 @@ export function BenchmarksPage({
                   notes ||
                   uploadFile ||
                   selectedSession ||
-                  manualSessionId
+                  manualSessionId ||
+                  (guidedTask && (genWorkType || genSuiteGoal || pairedIds.length || costConfirmed))
               )}
               onUse={(seed, example) => {
                 hydratedExamplesRef.current = true;
@@ -2411,7 +2417,7 @@ export function BenchmarksPage({
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
               <div className="lg:col-span-7 space-y-4">
                 <Panel
-                  title="3. Configure task generation"
+                  title={guidedTask ? 'Review test generation' : '3. Configure task generation'}
                   description="Builds a benchmark task and checks in isolated Sandboxes that a reference fix passes, a weak fix scores lower, and an empty attempt fails."
                   source="cap-benchmark-generate (runs under cap-eval; Sandboxes run as cap-trial)"
                   icon={<Sparkles />}

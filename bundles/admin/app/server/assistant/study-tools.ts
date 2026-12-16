@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import type { AssistantPageContext, PendingDraftProposal } from '../../shared/assistant-types';
+import { MAX_METRIC_DESCRIPTION_CHARS, MAX_REQUESTED_METRICS } from '../../shared/metric-spec-contract';
 import {
   canonicalJsonStringify,
   findProductivityClaimViolations,
@@ -25,6 +26,7 @@ import {
   validateByoRequirementsLock,
   studyModeError,
   type StudyIntakeProposal,
+  type StudyMetricTemplateSpec,
   type StudyStepProposal,
 } from '../../shared/study-types';
 import { verifyApproverObo } from '../actions/broker';
@@ -50,7 +52,8 @@ import {
 } from '../volume-stream';
 import { inspectWheelZipBounded, MAX_ZIP_ARCHIVE_BYTES } from './bounded-zip';
 import type { SignDraftProposalInput } from './draft-confirm';
-import { getStudyTemplateAsset, STUDY_TEMPLATE_IDS } from './study-templates';
+import { compileStudyDesign, compileRemainingDesign, STUDY_DESIGN_GUIDE } from './study-design';
+import { getStudyTemplateAsset, STEP_4_GUIDE, STUDY_TEMPLATE_IDS } from './study-templates';
 
 const MAX_WORKSPACE_FILE_BYTES = 64 * 1024;
 const MAX_TEXT_VOLUME_ARTIFACT_BYTES = 64 * 1024;
@@ -173,6 +176,37 @@ const INTERVIEW_FIELDS = [
   'environment',
   'arms_plan',
 ] as const;
+
+const binaryCheck = z.strictObject({
+  name: z.string().regex(/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/),
+  description: z.string().refine((text) => Array.from(text).length <= MAX_METRIC_DESCRIPTION_CHARS),
+  required: z.boolean(),
+});
+const step4Checks = z.strictObject({ checks: z.array(binaryCheck).min(1).max(MAX_REQUESTED_METRICS) });
+
+function expandStep4Checks(raw: unknown): StudyMetricTemplateSpec[] {
+  const result = step4Checks.safeParse(raw);
+  if (!result.success) {
+    const field = result.error.issues[0].path.join('.') || 'payload';
+    throw new Error(
+      `Invalid Step 4 ${field}. Send a full metrics array or {"checks":[...]} with 1–5 checks. ` +
+        'Each needs exactly name (lower_snake_case), description (1–200 characters) and required (true or false).'
+    );
+  }
+
+  // Test gates require every linked test to pass. Explicit gating_threshold is collector-only.
+  return result.data.checks.map(({ name, description, required }) => ({
+    schema_version: 1,
+    template_id: name,
+    name,
+    description,
+    kind: required ? 'gating' : 'side',
+    direction: 'higher_is_better',
+    range: [0, 1],
+    unit: null,
+    source: 'tests',
+  }));
+}
 
 async function readProposalSnapshot(deps: StudyToolDeps, studyId: string) {
   await verifyApproverObo(deps.runSql, deps.workspaceId, deps.target);
@@ -598,7 +632,12 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
 
   const proposeStudyStep = tool(
     'propose_study_step',
-    'Propose structured JSON for Value Study Studio Steps 1 (new Studio chat only, subject with example_ids, subject_kind and subject_ref), 2 (Purpose Brief), 3 (Value Card), 4 (Metric Catalog), 5 (Claims Matrix), 6 (Environment & BYO Runtime Pin), or 7 (Arms). Runs server-side G1/G2/G3/G6 & BYO validators and returns validated JSON only on success. Performs ZERO database writes and NEVER approves, applies, or launches.',
+    'Propose validated JSON for one Studio step. Steps are 1 (new chat only, subject with example_ids, subject_kind and subject_ref), 2 (Purpose Brief), 3 (Value Card), 4 (Metric Catalog), 5 (Claims Matrix), 6 (Environment & BYO Runtime Pin), 7 (Arms). ' +
+      ' For a new workflow include design inside the Step 1 payload. ' +
+      STUDY_DESIGN_GUIDE +
+      ' ' +
+      STEP_4_GUIDE +
+      ' Runs server-side G1/G2/G3/G4/G6 and BYO validation. Never writes, approves, applies or launches.',
     {
       studyId: z.string().min(1).max(64),
       step: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7)]),
@@ -621,7 +660,9 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             !raw ||
             typeof raw !== 'object' ||
             Array.isArray(raw) ||
-            Object.keys(raw).some((k) => !['example_ids', 'subject_kind', 'subject_ref', 'byo_runtime'].includes(k))
+            Object.keys(raw).some(
+              (k) => !['example_ids', 'subject_kind', 'subject_ref', 'byo_runtime', 'design'].includes(k)
+            )
           ) {
             throw new Error('Invalid Step 1 subject fields.');
           }
@@ -631,6 +672,11 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           if (subject.byo_runtime && subject.subject_kind !== 'byo_agent_runtime')
             throw new Error('Use the custom runtime type.');
           const proposal: StudyIntakeProposal = { studyId, subject, persisted: false };
+          if ('design' in raw) {
+            if (subject.subject_kind !== 'workflow' || subject.byo_runtime)
+              throw new Error('A combined design is only available for workflow studies.');
+            proposal.design = compileStudyDesign(raw.design, subject);
+          }
           const serialized = canonicalJsonStringify(proposal);
           if (
             findProductivityClaimViolations(serialized).length ||
@@ -644,7 +690,19 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           );
           if (existing.length) throw new Error('This study ID already exists. Choose another ID.');
           deps.onStudyIntake(proposal);
-          return ok(deps.wrap, 'propose_study_step', proposal);
+          // Only the client needs the full preview. Don't send a potentially truncated design back to the model.
+          return ok(
+            deps.wrap,
+            'propose_study_step',
+            proposal.design
+              ? {
+                  studyId,
+                  persisted: false,
+                  checkCount: proposal.design.metrics.length,
+                  taskCount: proposal.design.claims_matrix.rows.length,
+                }
+              : proposal
+          );
         }
         if (deps.studio === 'new' || (deps.studio && deps.studio.studyId !== studyId)) {
           throw new Error('Propose edits only for the open study.');
@@ -691,8 +749,23 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             'baseline_only',
           ],
         };
+        const compactChecks = args.step === 4 && !Array.isArray(parsed);
+        let taskDraft: unknown;
         if (args.step === 4) {
-          if (!Array.isArray(parsed)) throw new Error('Step 4 payload must be a metrics array.');
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'tasks' in parsed) {
+            if (
+              !deps.studio ||
+              deps.studio.step !== 4 ||
+              latest.metrics?.length ||
+              latest.claims_matrix?.rows.length ||
+              latest.subject.byo_runtime
+            )
+              throw new Error('Keep previously saved tasks and metrics. Propose an edit to just one section.');
+            const { tasks, ...checks } = parsed;
+            taskDraft = tasks;
+            parsed = checks;
+          }
+          if (!Array.isArray(parsed)) parsed = expandStep4Checks(parsed);
         } else {
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
             throw new Error(`Step ${args.step} payload must be a JSON object.`);
@@ -730,6 +803,12 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           });
           if (!check.ok) throw new Error(`G3/G4 validation failed: ${check.errors.join(' ')}`);
           proposal = { ...base, step: 4, field: 'metrics', before: latest.metrics, payload: check.value };
+          if (taskDraft !== undefined) {
+            proposal.proposedTasks = {
+              ...compileRemainingDesign(taskDraft, check.value, latest),
+              suite_name: `envs/${deps.target}/suites/${studyId}.yaml`,
+            };
+          }
         } else if (args.step === 5) {
           proposal = {
             ...base,
@@ -762,7 +841,9 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
         if (canonicalJsonStringify(proposal.before) === serialized) {
           throw new Error('Proposal does not change the saved study step.');
         }
-        const g2Hits = findProductivityClaimViolations(serialized);
+        const g2Hits = findProductivityClaimViolations(
+          proposal.proposedTasks ? canonicalJsonStringify([proposal.payload, proposal.proposedTasks]) : serialized
+        );
         if (g2Hits.length > 0) {
           throw new Error(`Blocked by G2 non-productivity guardrail: ${g2Hits[0].reason}`);
         }
@@ -775,6 +856,9 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           );
         }
 
+        if (compactChecks && latest.metrics?.length) {
+          throw new Error('A metric catalog already exists. Use the full metrics array and preserve unchanged checks.');
+        }
         const result = ok(deps.wrap, 'propose_study_step', proposal);
         deps.onStudyProposal?.(proposal);
         return result;

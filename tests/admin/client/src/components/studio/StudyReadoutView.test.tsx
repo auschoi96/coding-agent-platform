@@ -881,10 +881,10 @@ describe('Studio P5-1: StudyReadoutView UI states (server-backed 4-field partial
       high: 0.6,
       tasks: [{ name: 'repo/fix-parser-edge-case', checksum: 'a'.repeat(64), metrics: ['checks'] }],
     };
-    const render = (verdict = 'inconclusive') =>
+    const render = (verdict = 'inconclusive', study = makeStudy()) =>
       renderToStaticMarkup(
         <StudyReadoutView
-          study={makeStudy()}
+          study={study}
           loadState={{
             kind: 'partial',
             runs: [{ runId: 'job-1-new', comparison: 'job-1', verdict, costUsd: null, evidence }],
@@ -897,6 +897,25 @@ describe('Studio P5-1: StudyReadoutView UI states (server-backed 4-field partial
     expect(render()).toContain('/evals?run=job-1-new');
     expect(render()).toContain('Decision unresolved');
     expect(render('incomplete')).not.toContain('claim-coverage');
+    const perTask = makeStudy();
+    perTask.metrics = ['checks', 'other_required'].map((name) => ({
+      name,
+      schema_version: 1,
+      template_id: name,
+      description: name,
+      kind: 'gating',
+      range: [0, 1],
+      source: 'tests',
+      direction: 'higher_is_better',
+      unit: null,
+    }));
+    const task = perTask.claims_matrix!.rows[0];
+    task.report_only_metrics = [];
+    expect(render('inconclusive', perTask)).toContain('Missing · other_required');
+    task.required_metrics = ['checks'];
+    expect(render('inconclusive', perTask)).not.toContain('Missing metric evidence');
+    task.required_metrics = ['other_required'];
+    expect(render('inconclusive', perTask)).toContain('Missing · other_required');
     evidence.tasks.push({ ...evidence.tasks[0], checksum: 'c'.repeat(64) });
     expect(render()).toContain('0 of 1 planned tasks observed');
     expect(render()).toContain('Multiple task identities');

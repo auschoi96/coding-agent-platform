@@ -1,0 +1,173 @@
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import { StudyDesignPreview } from '@/components/studio/StudyDesignPreview';
+import type { StudyDesign, StudyMetricTemplateSpec } from '@app/shared/study-types';
+
+const required: StudyMetricTemplateSpec = {
+  schema_version: 1,
+  template_id: 'unique_orders',
+  name: 'unique_orders',
+  description: 'Each order appears once.',
+  kind: 'gating',
+  direction: 'higher_is_better',
+  range: [0, 1],
+  source: 'tests',
+  unit: null,
+};
+const optional: StudyMetricTemplateSpec = {
+  ...required,
+  name: 'sorted_dates',
+  template_id: 'sorted_dates',
+  description: 'Dates are in order.',
+  kind: 'side',
+};
+
+const draft: StudyDesign = {
+  purpose_brief: {
+    summary: 'Fix weekly exports.',
+    pillars: [],
+    citations: [{ source: 'Study intake', ref: 'The June export repeated orders.' }],
+    out_of_scope: ['Monthly reports'],
+  },
+  value_card: {
+    planned_attempts: 5,
+    non_productivity_caveat: 'Results cover the tested work only.',
+    claims: [
+      {
+        claim_id: 'C1',
+        sequence_order: 1,
+        claim_text: required.description,
+        falsifier_rule: 'An order is missing or repeated.',
+        ground_truth_ref: 'Compare IDs with a separate fixture.',
+        ground_truth_source: 'independent_test_suite',
+        estimand: 'fixed_suite',
+        pre_registered_claim: 'baseline',
+      },
+      {
+        claim_id: 'C2',
+        sequence_order: 2,
+        claim_text: optional.description,
+        falsifier_rule: 'A later date appears first.',
+        ground_truth_ref: 'Check adjacent timestamps.',
+        ground_truth_source: 'independent_test_suite',
+        estimand: 'fixed_suite',
+        pre_registered_claim: 'baseline',
+      },
+    ],
+  },
+  metrics: [required, optional],
+  claims_matrix: {
+    rows: [
+      {
+        task_slug: 'split_shipments',
+        claim_id: 'C1',
+        claims_covered: ['C2', 'C1'],
+        work_type: 'bug_fix',
+        prompt_goal: 'Handle orders with multiple shipments.',
+        origin: 'from_session',
+        gating_reward_rule: 'unique_orders == 1',
+        report_only_metrics: ['sorted_dates'],
+      },
+    ],
+  },
+  environment: { mode: 'default_ubuntu' },
+  arms_plan: { baseline_only: true, job_key: 'cap_harbor_codex', arms: [], attempts: 5, n_concurrent: 2 },
+};
+
+function render(changes: Partial<StudyDesign> = {}) {
+  return renderToStaticMarkup(<StudyDesignPreview design={{ ...draft, ...changes }} />);
+}
+
+describe('StudyDesignPreview', () => {
+  it('shows one goal, check roles and scope before a single closed disclosure', () => {
+    const html = render();
+    const [summary, review] = html.split('<details>');
+    expect(summary).toContain('Draft · Current setup only');
+    expect(html.match(/Fix weekly exports\./g)).toHaveLength(1);
+    expect(summary).toMatch(/Required checks.*unique orders.*Report-only.*sorted dates/);
+    expect(summary).toMatch(/1 task<.*1 type of work · These tasks only/);
+    expect(summary).not.toMatch(/shipments|fixture|June export/);
+    expect(html.match(/<details/g)).toHaveLength(1);
+    expect(review).toContain('Review criteria, tasks and setup');
+    expect(html).not.toMatch(/<button|<a |<input|<select|<textarea|<form|<pre|<code|locked|approved|launched/i);
+    expect(html).not.toMatch(/\w_\w|==|\bC[12]\b/);
+  });
+
+  it('keeps each criterion with its failure case and independent check, plus defaults and evidence', () => {
+    const html = render();
+    expect(html).toMatch(
+      /unique orders · Required.*Pass · Each order.*Fail · An order.*Proposed independent check · Compare IDs/
+    );
+    expect(html).toMatch(/sorted dates · Report-only.*Dates are in order.*A later date.*Check adjacent timestamps/);
+    expect(html).toContain('bug fix · Handle orders with multiple shipments.');
+    expect(html).toMatch(/Must pass · unique orders<.*Report-only · sorted dates/);
+    expect(html).toContain('Codex · Default Ubuntu · 5 attempts per task · Up to 2 at once');
+    expect(html).toContain('Study intake · The June export repeated orders.');
+    expect(html).toContain('Out of scope · Monthly reports');
+    expect(html).toContain('Results cover the tested work only.');
+    expect(html).toContain('Task proof is still required');
+  });
+
+  it('leaves comparison setup pending without inferring a current-only plan or harness', () => {
+    const html = render({
+      arms_plan: null,
+      value_card: {
+        ...draft.value_card,
+        claims: draft.value_card.claims.map((claim) => ({ ...claim, pre_registered_claim: 'better' })),
+      },
+    });
+    expect(html.split('<details>')[0]).toContain('Comparison · Setup still needed');
+    expect(html).toContain('Test for improvement');
+    expect(html).toContain('5 attempts per task');
+    expect(html).not.toMatch(/baseline|current setup only|Codex|Claude Code|at once/i);
+  });
+
+  it('keeps criteria separate from unmatched metrics and preserves coverage and cutoffs', () => {
+    const html = render({
+      metrics: [
+        {
+          ...required,
+          name: 'row_errors',
+          description: 'Count errors.',
+          source: 'collector',
+          direction: 'lower_is_better',
+          gating_threshold: 0,
+          unit: 'errors',
+        },
+      ],
+      claims_matrix: { rows: [{ ...draft.claims_matrix.rows[0], report_only_metrics: [] }] },
+    });
+    expect(html).toMatch(/Report-only.*\(0\).*None/);
+    expect(html).toContain('row errors · Required · at most 0 errors');
+    expect(html).toMatch(/Criterion 1.*Each order appears once.*Criterion 2.*Dates are in order/);
+    expect(html).toContain('Covers · Criterion 1, Criterion 2');
+    expect(html).not.toContain('Must pass · row errors');
+  });
+
+  it('counts tasks independently of checks and keeps untrusted text inert without displaying proof receipts', () => {
+    const row = draft.claims_matrix.rows[0];
+    const html = render({
+      purpose_brief: { ...draft.purpose_brief, summary: 'Long goal '.repeat(60) + 'end\u202e' },
+      metrics: [required, { ...optional, kind: 'continuous' }],
+      claims_matrix: {
+        rows: [
+          row,
+          {
+            ...row,
+            task_slug: 'returns',
+            claims_covered: ['C1'],
+            report_only_metrics: [],
+            prompt_goal: 'Check <returns>\u200b',
+            proof_status: { good: true, weak: true, nop: true, integrity: true, proof_id: 'private-receipt' },
+          },
+        ],
+      },
+    });
+    const [summary, review] = html.split('<details>');
+    expect(summary).toMatch(/line-clamp-2[^>]*>Long goal .*end&lt;U\+202E&gt;/);
+    expect(summary).toMatch(/Report-only.*sorted dates.*2 tasks<.*1 type of work/);
+    expect(review).toContain('Check &lt;returns&gt;&lt;U+200B&gt;');
+    expect(review.split('Check &lt;returns&gt;')[1]).not.toContain('sorted dates');
+    expect(html).not.toMatch(/private-receipt|<returns>|\u200b|\u202e/);
+  });
+});

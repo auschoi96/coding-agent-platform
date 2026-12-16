@@ -387,10 +387,18 @@ export function getNextUnansweredInterviewQuestion(study: StudySpecRevision | nu
     };
   }
   if (step <= 4 && !study.metrics?.length) {
-    return { topic: 'metrics', step: 4, question: 'Which check should decide whether the work passes?' };
+    return {
+      topic: 'metrics',
+      step: 4,
+      question: 'Ready to turn your criteria into tests?',
+    };
   }
   if (step <= 5 && !study.claims_matrix?.rows.length) {
-    return { topic: 'tasks_and_holdouts', step: 5, question: 'Which real task should we use to test that check?' };
+    return {
+      topic: 'tasks_and_holdouts',
+      step: 5,
+      question: 'Should I draft different tasks and failure cases for each requirement?',
+    };
   }
   if (step <= 6 && !study.environment) {
     return { topic: 'confounders', step: 6, question: 'What does the agent need to run this task?' };

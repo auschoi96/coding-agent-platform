@@ -323,6 +323,7 @@ type DomNode = {
 };
 
 type ReactPropsBag = {
+  placeholder?: string;
   onClick?: (e: unknown) => void;
   onSubmit?: (e: unknown) => void;
   onChange?: (e: unknown) => void;
@@ -534,6 +535,7 @@ function installGuideMockServer(realServer: RealStudyServerValidators, sessions:
   const intakes = new Map<number, string>();
   const replies: unknown[][] = [];
   const studies = makeInitialStudies();
+  const suiteData = { suites: [] as unknown[], customTasks: [] as unknown[], problem: null, proofQueryError: null };
   const detailOverrides = new Map<string, StudySpecRevision>();
   const calibrationsByStudy: Record<string, StudyCalibrationReceipt[]> = {
     'sdk-v2-release': [
@@ -642,6 +644,7 @@ function installGuideMockServer(realServer: RealStudyServerValidators, sessions:
       return Promise.resolve(jsonResponse({ available: true, reason: null }));
     if (url === '/api/cc/assistant/sessions') return Promise.resolve(jsonResponse({ sessions: [] }));
 
+    if (url === '/api/cc/benchmarks/suites') return Promise.resolve(jsonResponse(suiteData));
     if (url === '/api/cc/studies' && method === 'GET') {
       return Promise.resolve(jsonResponse({ studies: structuredClone(studies), canEdit: true }));
     }
@@ -724,6 +727,16 @@ function installGuideMockServer(realServer: RealStudyServerValidators, sessions:
         study_locked_by: null,
         study_locked_at: null,
       };
+      if (body?.design) {
+        const design = body.design as Pick<
+          StudySpecRevision,
+          'purpose_brief' | 'value_card' | 'metrics' | 'claims_matrix' | 'environment' | 'arms_plan'
+        >;
+        Object.assign(created, design, {
+          current_step: 3,
+          claims_matrix: { ...design.claims_matrix, suite_name: `envs/prod/suites/${newId}.yaml` },
+        });
+      }
       studies.unshift(created);
       return Promise.resolve(jsonResponse({ study: structuredClone(created) }, 201));
     }
@@ -735,8 +748,13 @@ function installGuideMockServer(realServer: RealStudyServerValidators, sessions:
       if (idx < 0) return Promise.resolve(jsonResponse({ error: 'Not found' }, 404));
       const cur = studies[idx];
       try {
+        const checkedMetrics = body?.metrics ? validateMetricTemplates(body.metrics) : null;
+        if (checkedMetrics && !checkedMetrics.ok)
+          return Promise.resolve(jsonResponse({ error: 'Invalid metrics' }, 400));
         const next: StudySpecRevision = {
           ...structuredClone(cur),
+          ...(checkedMetrics?.ok ? { metrics: checkedMetrics.value } : {}),
+          ...(body?.claims_matrix ? { claims_matrix: validateClaimsMatrix(body.claims_matrix) } : {}),
           revision_num: cur.revision_num + 1,
           current_step: typeof body?.current_step === 'number' ? body.current_step : cur.current_step,
           ...(body?.subject !== undefined ? { subject: validateStudySubject(body.subject) } : {}),
@@ -757,6 +775,21 @@ function installGuideMockServer(realServer: RealStudyServerValidators, sessions:
       }
     }
 
+    const lockCard = url.match(/^\/api\/cc\/studies\/([^/?#]+)\/lock-card$/);
+    if (lockCard && method === 'POST') {
+      const cur = studies.find((s) => s.study_id === lockCard[1]);
+      const card = validateStudyCardInput(body?.value_card);
+      if (!cur || !card.ok || cur.revision_num !== body?.expected_revision)
+        return Promise.resolve(jsonResponse({ error: 'Invalid lock' }, 409));
+      Object.assign(cur, {
+        revision_num: cur.revision_num + 1,
+        current_step: 4,
+        status: 'card_locked',
+        value_card: card.value,
+        value_card_digest: CARD_DIGEST,
+      });
+      return Promise.resolve(jsonResponse({ study: structuredClone(cur) }));
+    }
     const lockStudyMatch = url.match(/^\/api\/cc\/studies\/([^/?#]+)\/lock-study$/);
     if (lockStudyMatch && method === 'POST') {
       const id = decodeURIComponent(lockStudyMatch[1]);
@@ -814,7 +847,7 @@ function installGuideMockServer(realServer: RealStudyServerValidators, sessions:
   });
 
   vi.stubGlobal('fetch', fetchMock);
-  return { calls, studies, replies, detailOverrides };
+  return { calls, studies, replies, detailOverrides, suiteData };
 }
 
 async function mountRealApp(dom: ReturnType<typeof installTestDom>, route = '/evals?view=studio') {
@@ -842,6 +875,146 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     vi.restoreAllMocks();
     clearSwrCache();
   });
+
+  it.each(['save', 'lock', 'missing', 'unproven', 'refused', 'partial'])(
+    'combines the design into one review and stops at the next real decision (%s)',
+    async (mode) => {
+      const server = installGuideMockServer(await loadRealStudyServerValidators());
+      server.studies.length = 0;
+      const studyId = 'inventory';
+      const sample = makeInitialStudies()[1];
+      const task = { ...sample.claims_matrix!.rows[0], proof_status: undefined };
+      const design = {
+        purpose_brief: sample.purpose_brief,
+        value_card: {
+          ...sample.value_card,
+          claims: sample.value_card!.claims.map((c) => ({ ...c, pre_registered_claim: 'baseline' })),
+        },
+        metrics: [
+          {
+            schema_version: 1,
+            template_id: 'sql_pass_rate',
+            name: 'sql_pass_rate',
+            description: 'Matches expected rows.',
+            kind: 'gating',
+            source: 'tests',
+            range: [0, 1],
+            direction: 'higher_is_better',
+            unit: null,
+          },
+        ],
+        claims_matrix: {
+          rows: mode === 'partial' ? [task, { ...task, task_slug: 'other-task' }] : [task],
+          suite_name: null,
+        },
+        environment: { mode: 'default_ubuntu', allowed_cli_executables: [] },
+        arms_plan: { job_key: 'cap_harbor_regression', baseline_only: true, attempts: 5, n_concurrent: 2, arms: [] },
+      };
+      const path = 'tasks/custom/' + task.task_slug;
+      if (mode !== 'missing') {
+        server.suiteData.suites.push({
+          suitePath: 'envs/prod/suites/inventory.yaml',
+          isEditable: true,
+          tasks: [path],
+          unprovenTasks: mode === 'unproven' ? [path] : [],
+        });
+        server.suiteData.customTasks.push({
+          taskSlug: task.task_slug,
+          taskRelPath: path,
+          taskChecksum: 'a'.repeat(64),
+          oraclePassed: true,
+          nopFailed: true,
+          proofStatus: 'proven',
+        });
+      }
+      const app = await mountRealApp(dom);
+      const node = (id: string) => byTestId(app.container, id);
+      const writes = () => server.calls.filter((c) => c.method === 'POST').map((c) => c.url);
+      try {
+        expect(node('studio-message')).toBeTruthy();
+        expect(writes()).toEqual([]);
+        server.replies.push([
+          {
+            type: 'study_intake_proposal',
+            proposal: {
+              studyId,
+              subject: { subject_kind: 'workflow', subject_ref: 'Measure data quality.', example_ids: [] },
+              design,
+              persisted: false,
+            },
+          },
+          {
+            type: 'done',
+            sessionId: 'sess-review',
+            message: { role: 'assistant', text: 'I drafted a pilot.' },
+            usage: { inputTokens: 10, outputTokens: 5, priceStatus: 'unknown' },
+          },
+        ]);
+        await setVal(node('studio-message'), 'Test a migration.');
+        const form = findNodes(node('studio-interview')!, (n) => n.tagName === 'FORM')[0];
+        act(() => reactPropsOf(form)!.onSubmit!({ preventDefault: () => {} }));
+        await flush(8);
+        expect(node('study-design-preview')?.textContent).toContain('Required checks');
+        expect(writes()).toEqual(['/api/cc/assistant/chat']);
+        expect(reactPropsOf(node('studio-create-proposal')!)?.disabled).toBe(true);
+        act(() => reactPropsOf(node('studio-intake-check')!)!.onChange!({ target: { checked: true } }));
+        if (mode === 'refused') {
+          const realFetch = globalThis.fetch;
+          vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+            typeof input === 'string' && input.endsWith('/lock-card')
+              ? Promise.resolve(jsonResponse({ error: 'Revision changed' }, 409))
+              : realFetch(input, init)
+          );
+        }
+        await clickNode(node(mode === 'save' ? 'studio-save-only' : 'studio-create-proposal'));
+        await flush(14);
+        expect(server.studies).toHaveLength(1);
+        expect(server.studies[0].metrics).toHaveLength(1);
+        if (mode === 'save' || mode === 'refused') {
+          expect(server.studies[0].status).toBe('draft');
+          expect(writes()).toEqual(['/api/cc/assistant/chat', '/api/cc/studies']);
+          if (mode === 'refused') expect(app.container.textContent).toContain('Draft saved');
+          return;
+        }
+        expect(writes()).toEqual(['/api/cc/assistant/chat', '/api/cc/studies', '/api/cc/studies/inventory/lock-card']);
+        expect(server.studies[0].status).toBe('card_locked');
+        expect(node('studio-guided-setup')).toBeTruthy();
+        if (mode !== 'lock') {
+          expect(node('guided-seal')).toBeUndefined();
+          expect(node('studio-guided-setup')?.textContent).toContain(
+            mode === 'missing' ? 'working tests' : mode === 'partial' ? 'remaining tasks' : 'need proof'
+          );
+          if (mode === 'partial') expect(node('studio-tasks')).toBeTruthy();
+          if (mode === 'missing') {
+            await clickNode(node('guided-attach'));
+            await flush(8);
+            await clickNode(
+              findNodes(
+                node('studio-guided-setup')!,
+                (n) => n.tagName === 'BUTTON' && n.textContent?.includes('ex-101') === true
+              )[0]
+            );
+            expect(writes()).toHaveLength(3);
+            await clickNode(node('guided-save-examples'));
+            await flush(8);
+            expect(server.studies[0].subject.example_ids).toEqual(['ex-101']);
+            expect(server.studies[0].claims_matrix?.rows[0].origin).toBe('from_session');
+            expect(writes().at(-1)).toBe('/api/cc/studies/inventory/revisions');
+          }
+          return;
+        }
+        expect(node('guided-seal')).toBeTruthy();
+        await clickNode(node('guided-seal'));
+        await flush(8);
+        expect(writes().at(-1)).toBe('/api/cc/studies/inventory/lock-study');
+        expect(writes()).toHaveLength(4);
+        expect(node('trust-check-controller')).toBeTruthy();
+        expect(server.studies[0].status).toBe('study_locked');
+      } finally {
+        app.unmount();
+      }
+    }
+  );
 
   it('starts with chat, creates only after review, then stages and saves a grounded brief in the same conversation', async () => {
     const server = installGuideMockServer(await loadRealStudyServerValidators());
@@ -871,7 +1044,6 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     };
     const brief = makeInitialStudies()[1].purpose_brief;
     try {
-      await clickNode(node('start-studio'));
       expect(node('studio-chat-mode')?.getAttribute?.('aria-pressed')).toBe('true');
       expect(chatCalls()).toHaveLength(0);
       await setVal(node('studio-message'), 'Compare two changes together.');
@@ -928,19 +1100,6 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       act(() => {
         reactPropsOf(node('studio-intake-check')!)!.onChange!({ target: { checked: true } });
       });
-      await clickNode(node('studio-create-proposal'));
-      await flush(6);
-      expect(writes()).toHaveLength(1);
-      expect(writes()[0].body).toEqual({
-        study_id: 'workflow-1',
-        subject: { ...subject, redaction_checked: true },
-        assistant_session_id: sessionId,
-      });
-      expect(chatCalls()).toHaveLength(2);
-      expect(node('studio-revision-status')?.textContent).toContain('Saved revision 1.');
-      expect(node('studio-current-question')?.textContent).toBe('What would a good result look like on one real task?');
-      expect(node('studio-history')?.textContent).toContain('Review the proposed workflow.');
-      expect(node('studio-intake-proposal')).toBeUndefined();
       server.replies.push([
         {
           type: 'study_step_proposal',
@@ -958,8 +1117,19 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         },
         done('Review your purpose brief.'),
       ]);
-      await clickNode(node('studio-continue'));
-      await flush(8);
+      await clickNode(node('studio-create-proposal'));
+      await flush(6);
+      expect(writes()).toHaveLength(1);
+      expect(writes()[0].body).toEqual({
+        study_id: 'workflow-1',
+        subject: { ...subject, redaction_checked: true },
+        assistant_session_id: sessionId,
+      });
+      expect(chatCalls()).toHaveLength(3);
+      expect(node('study-step-proposal-card')?.textContent).toContain('Not saved');
+      expect(node('studio-accept-proposal')?.textContent).toContain('Save and draft criteria');
+      expect(node('studio-history')?.textContent).toContain('Review the proposed workflow.');
+      expect(node('studio-intake-proposal')).toBeUndefined();
       expect(chatCalls()[2].body).toMatchObject({
         sessionId,
         pageContext: { studio: { studyId: 'workflow-1', revision: 1, step: 2 } },
@@ -986,6 +1156,184 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       expect(node('value-card-editor')).toBeTruthy();
       expect(dom.windowTarget.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
       expect(chatCalls()).toHaveLength(3);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('offers a write-in or a single-click reply and drafts each next step once after an explicit decision', async () => {
+    const server = installGuideMockServer(await loadRealStudyServerValidators());
+    const fixture = makeInitialStudies()[1];
+    const studyId = 'test-work';
+    const initial = {
+      ...makeInitialStudies()[0],
+      study_id: studyId,
+      assistant_session_id: 'sess-123',
+      current_step: 2,
+      revision_num: 1,
+      subject: { ...fixture.subject, redaction_checked: true },
+    };
+    server.studies.splice(0, server.studies.length, initial);
+    const app = await mountRealApp(dom, '/evals?view=studio&studioStudy=' + studyId);
+    const node = (id: string) => byTestId(app.container, id);
+    const chats = () => server.calls.filter((c) => c.url === '/api/cc/assistant/chat');
+    const writes = () => server.calls.filter((c) => c.method === 'POST' && c.url.startsWith('/api/cc/studies'));
+    const done = (text: string) => ({
+      type: 'done',
+      sessionId: 'sess-123',
+      message: { role: 'assistant', text },
+      usage: {
+        inputTokens: 15,
+        outputTokens: 8,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        estimatedUsd: null,
+        priceStatus: 'unknown',
+      },
+    });
+    const propose = (step: number, field: string, payload: unknown) =>
+      server.replies.push([
+        {
+          type: 'study_step_proposal',
+          proposal: {
+            proposalKind: 'study_step_proposal',
+            studyId,
+            expectedRevision: step - 1,
+            step,
+            field,
+            persisted: false,
+            before: null,
+            payload,
+            guardrailsChecked: [],
+          },
+        },
+        done('Ready to review.'),
+      ]);
+    try {
+      expect(chats()).toHaveLength(0);
+      server.replies.push([
+        done(
+          'Should a report with missing rows pass?\n\n- Fail if any rows are missing. (Recommended)\n- Only require matching totals.'
+        ),
+      ]);
+      await clickNode(node('studio-continue'));
+      await flush(6);
+      expect(node('studio-choice-0')?.textContent).toContain('Recommended');
+      expect(node('studio-choice-1')?.textContent).toBe('Only require matching totals.');
+      expect(reactPropsOf(node('studio-message')!)?.placeholder).toContain('own answer');
+      await setVal(node('studio-message'), 'Use my rule');
+      expect(reactPropsOf(node('studio-choice-0')!)?.disabled).toBe(true);
+      await setVal(node('studio-message'), '');
+      propose(2, 'purpose_brief', fixture.purpose_brief);
+      await clickNode(node('studio-choice-0'));
+      await flush(8);
+      expect(chats()[1].body?.message).toBe('Fail if any rows are missing.');
+      expect(writes()).toHaveLength(0);
+      propose(3, 'value_card', fixture.value_card);
+      await clickNode(node('studio-accept-proposal'));
+      await flush(10);
+      expect(writes()).toHaveLength(1);
+      expect(writes()[0].body?.expected_revision).toBe(1);
+      expect(chats()[2].body).toMatchObject({ pageContext: { studio: { step: 3, revision: 2 } } });
+      expect(node('studio-accept-proposal')?.textContent).toContain('Lock criteria');
+      const metrics = [
+        {
+          schema_version: 1,
+          template_id: 'valid_rows',
+          name: 'valid_rows',
+          description: 'All rows match.',
+          kind: 'gating',
+          direction: 'higher_is_better',
+          range: [0, 1],
+          unit: null,
+          source: 'tests',
+        },
+      ];
+      propose(4, 'metrics', metrics);
+      await clickNode(node('studio-accept-proposal'));
+      await flush(10);
+      expect(writes()[1].url).toBe('/api/cc/studies/test-work/lock-card');
+      expect(writes()[1].body?.expected_revision).toBe(2);
+      expect(chats()[3].body).toMatchObject({ pageContext: { studio: { step: 4, revision: 3 } } });
+      expect(node('studio-interview')?.textContent).toContain('Required to pass');
+      expect(writes()).toHaveLength(2);
+      server.replies.push([done('Which suite should I use?')]);
+      await clickNode(node('studio-accept-proposal'));
+      await flush(10);
+      expect(writes()[2].body).toMatchObject({ expected_revision: 3, metrics });
+      expect(chats()[4].body).toMatchObject({ pageContext: { studio: { step: 5, revision: 4 } } });
+      expect(chats()).toHaveLength(5);
+      expect(writes()).toHaveLength(3);
+      expect(node('studio-chat-mode')?.getAttribute?.('aria-pressed')).toBe('true');
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('reopens empty checks at revision 3 without guessing and does not draft tasks when saving fails', async () => {
+    const server = installGuideMockServer(await loadRealStudyServerValidators());
+    const study = server.studies[1];
+    Object.assign(study, {
+      revision_num: 3,
+      status: 'card_locked',
+      current_step: 4,
+      metrics: null,
+      claims_matrix: null,
+      environment: null,
+      arms_plan: null,
+      study_lock_digest: null,
+    });
+    const app = await mountRealApp(dom, '/evals?view=studio&studioStudy=' + study.study_id);
+    const node = (id: string) => byTestId(app.container, id);
+    const chats = () => server.calls.filter((c) => c.url === '/api/cc/assistant/chat');
+    try {
+      expect(chats()).toHaveLength(0);
+      expect(node('studio-choice-0')?.textContent).toContain('Draft checks for me');
+      expect(node('studio-interview')?.textContent).toContain(study.value_card!.claims[0].falsifier_rule);
+      const metric = {
+        schema_version: 1,
+        template_id: 'correct_result',
+        name: 'correct_result',
+        description: 'Matches expected totals.',
+        kind: 'gating',
+        direction: 'higher_is_better',
+        range: [0, 1],
+        unit: null,
+        source: 'tests',
+      };
+      server.replies.push([
+        {
+          type: 'study_step_proposal',
+          proposal: {
+            proposalKind: 'study_step_proposal',
+            studyId: study.study_id,
+            expectedRevision: 3,
+            step: 4,
+            field: 'metrics',
+            before: null,
+            payload: [metric],
+            guardrailsChecked: [],
+            persisted: false,
+          },
+        },
+        {
+          type: 'done',
+          sessionId: 'sess-456',
+          message: { role: 'assistant', text: 'Check the totals.' },
+          usage: { inputTokens: 1, outputTokens: 2, estimatedUsd: null, priceStatus: 'unknown' },
+        },
+      ]);
+      await clickNode(node('studio-choice-0'));
+      await flush(8);
+      expect(node('studio-accept-proposal')).toBeTruthy();
+      vi.mocked(fetch).mockResolvedValueOnce(jsonResponse({ error: 'Unable to save these checks.' }, 503));
+      await clickNode(node('studio-accept-proposal'));
+      await flush(8);
+      expect(chats()).toHaveLength(1);
+      expect(study.revision_num).toBe(3);
+      expect(study.metrics).toBeNull();
+      expect(node('studio-accept-proposal')).toBeTruthy();
+      expect(app.container.textContent).toContain('Unable to save these checks.');
     } finally {
       app.unmount();
     }
@@ -1053,7 +1401,6 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     try {
       const field = (id: string) => findNodes(app.container, (n) => n.getAttribute?.('id') === id)[0];
       const tab = (view: string) => findNodes(app.container, (n) => n.getAttribute?.('data-hub-tab') === view)[0];
-      await clickNode(byTestId(app.container, 'start-studio'));
       await clickNode(byTestId(app.container, 'studio-manual-mode'));
       await setVal(field('new-study-id'), 'first-study');
       await clickNode(tab('evals'));
@@ -1089,7 +1436,6 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       const node = (id: string) => byTestId(app.container, id);
       const writes = () => server.calls.filter((c) => c.method !== 'GET' && c.url.startsWith('/api/cc/'));
       try {
-        await clickNode(node('start-studio'));
         if (mode === 'manual') await clickNode(node('studio-manual-mode'));
         const draft = () =>
           mode === 'chat'

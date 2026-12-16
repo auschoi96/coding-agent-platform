@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react';
+import { clearStudySubmissions, syncStudySubmissions } from '@/lib/study-submission';
 import { clearAllBenchmarkWizardStorage, syncBenchmarkWizardUser } from '@/lib/benchmark-resume';
 import { AUTH_FAILURE_EVENT, KitContext, useJson, type Fetched } from '@/lib/kit';
 import { clearWatchedMeasureRuns, syncWatchedMeasureUser } from '@/lib/measure-run-watch';
@@ -46,6 +47,7 @@ export function KitProvider({
     const onAuthFailure = (evt: Event) => {
       clearSwrCache();
       clearWatchedMeasureRuns();
+      clearStudySubmissions();
       clearAllBenchmarkWizardStorage();
       // Never reload on /api/cc/context's own 401/403 (would create an infinite reload storm).
       if (authFailureSourcePath(evt) === CONTEXT_PATH) {
@@ -88,10 +90,12 @@ export function KitProvider({
     if (state.error && isAuthFailure(state.error)) {
       clearSwrCache();
       clearWatchedMeasureRuns();
+      clearStudySubmissions();
       clearAllBenchmarkWizardStorage();
       return;
     }
     if (state.data) {
+      syncStudySubmissions(state.data);
       syncSwrUser(state.data.user);
       syncWatchedMeasureUser(state.data.user);
       syncBenchmarkWizardUser(state.data.user);

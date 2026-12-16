@@ -584,6 +584,8 @@ export interface RunAssistantTurnParams {
   draftTools?: readonly string[];
   subagentAllowedTools?: readonly string[];
   pendingDraftsCollector?: () => PendingDraftProposal[];
+  /** True only if the Studio tool validated a proposal during this turn. */
+  hasValidatedStudyProposal?: () => boolean;
   maxTurns?: number;
   turnTimeoutMs?: number;
   signal?: AbortSignal;
@@ -734,55 +736,68 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
           return q;
         });
 
-      activeQuery = runner({ prompt, options });
-
       let streamedText = '';
       let fallbackAssistantText = '';
       let finalResult: SDKResultMessage | null = null;
+      let maxTurnsError: Error | undefined;
 
-      for await (const msg of activeQuery) {
-        const delta = extractTextDelta(msg);
-        if (delta) {
-          streamedText += delta;
-          params.onEvent?.({ type: 'delta', text: delta });
-          continue;
-        }
+      try {
+        activeQuery = runner({ prompt, options });
+        for await (const msg of activeQuery) {
+          const delta = extractTextDelta(msg);
+          if (delta) {
+            streamedText += delta;
+            params.onEvent?.({ type: 'delta', text: delta });
+            continue;
+          }
 
-        if (msg.type === 'system' && msg.subtype === 'task_started') {
-          params.onEvent?.({
-            type: 'subagent',
-            subagentType: msg.subagent_type ?? 'subagent',
-            status: 'started',
-            description: msg.description,
-          });
-          continue;
-        }
+          if (msg.type === 'system' && msg.subtype === 'task_started') {
+            params.onEvent?.({
+              type: 'subagent',
+              subagentType: msg.subagent_type ?? 'subagent',
+              status: 'started',
+              description: msg.description,
+            });
+            continue;
+          }
 
-        if (msg.type === 'system' && msg.subtype === 'task_notification') {
-          const event: AssistantToolEvent = {
-            toolName: AGENT_BUILT_IN_NAME,
-            kind: classifyToolKind(AGENT_BUILT_IN_NAME),
-            subagentType: null,
-            ok: msg.status === 'completed',
-          };
-          toolEvents.push(event);
-          params.onEvent?.({
-            type: 'subagent',
-            subagentType: 'subagent',
-            status: 'completed',
-            description: msg.summary,
-          });
-          continue;
-        }
+          if (msg.type === 'system' && msg.subtype === 'task_notification') {
+            const event: AssistantToolEvent = {
+              toolName: AGENT_BUILT_IN_NAME,
+              kind: classifyToolKind(AGENT_BUILT_IN_NAME),
+              subagentType: null,
+              ok: msg.status === 'completed',
+            };
+            toolEvents.push(event);
+            params.onEvent?.({
+              type: 'subagent',
+              subagentType: 'subagent',
+              status: 'completed',
+              description: msg.summary,
+            });
+            continue;
+          }
 
-        const fallbackText = extractAssistantFallbackText(msg);
-        if (fallbackText) {
-          fallbackAssistantText = fallbackText;
-        }
+          const fallbackText = extractAssistantFallbackText(msg);
+          if (fallbackText) {
+            fallbackAssistantText = fallbackText;
+          }
 
-        if (msg.type === 'result') {
-          finalResult = msg;
+          if (msg.type === 'result') {
+            finalResult = msg;
+          }
         }
+      } catch (err) {
+        // The SDK can also throw after yielding the result. Keep its modelUsage if present.
+        if (
+          !params.pageContext?.studio ||
+          abortController.signal.aborted ||
+          !(err instanceof Error) ||
+          err.message !== `Claude Code returned an error result: Reached maximum number of turns (${options.maxTurns})`
+        ) {
+          throw err;
+        }
+        maxTurnsError = err;
       }
 
       const observedModel = params.broker.getObservedModel();
@@ -795,10 +810,21 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
       }
       params.onEvent?.({ type: 'usage', usage });
 
+      if (maxTurnsError && abortController.signal.aborted) throw maxTurnsError;
+      const studioTurnLimit =
+        params.pageContext?.studio &&
+        !abortController.signal.aborted &&
+        (maxTurnsError || finalResult?.subtype === 'error_max_turns');
+      if (studioTurnLimit && !params.hasValidatedStudyProposal?.()) {
+        throw new Error('I couldn’t finish the draft in one pass. Your saved study is unchanged.');
+      }
+
       const resultText =
         finalResult && finalResult.subtype === 'success' && finalResult.result ? finalResult.result : '';
-      const finalText = redactSecrets(streamedText || fallbackAssistantText || resultText);
-      const pendingDrafts = params.pendingDraftsCollector ? params.pendingDraftsCollector() : [];
+      const finalText = studioTurnLimit
+        ? 'Your proposal is ready to review. I stopped before finishing the explanation.'
+        : redactSecrets(streamedText || fallbackAssistantText || resultText);
+      const pendingDrafts = studioTurnLimit ? [] : (params.pendingDraftsCollector?.() ?? []);
       for (const proposal of pendingDrafts) {
         params.onEvent?.({ type: 'draft_proposal', proposal });
       }
