@@ -1,3 +1,5 @@
+import { clearStudySubmissions, syncStudySubmissions } from '@/lib/study-submission';
+import { KitContext } from '@/lib/kit';
 // @vitest-environment node
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -149,6 +151,50 @@ function makeReceipt(): StudyCalibrationReceipt {
   };
 }
 
+function prepareResponse() {
+  return new Response(
+    JSON.stringify({
+      confirm_token: 'tok-step9-1',
+      confirm_token_id: 'tid-9',
+      expires_at: '2026-12-12T02:00:00Z',
+      card: {
+        action_name: 'launch_eval_run',
+        job_key: 'cap_harbor_regression',
+        target_resource: 'cap_harbor_regression:77',
+        suite: 'envs/prod/suites/demo.yaml',
+        arms: [{ name: 'candidate' }],
+        attempts: 4,
+        n_concurrent: 2,
+        estimated_cost_usd: null,
+        cost_basis_note: 'Unpriced candidate model.',
+        spend_counting_note: 'Counts against cap.',
+        requires_unknown_cost_ack: true,
+        unknown_cost_warning: 'Cost is unknown; acknowledge cap.',
+        reason: 'Step 9 launch',
+        target_part: null,
+        params_sha256: SUITE_DIGEST,
+        params_summary: 'study=step9-ui-study',
+        clicked_by: 'admin@example.com',
+        audit_notice: 'Audited.',
+        daily_spent_usd: 0,
+        daily_cap_usd: 50,
+        max_launch_usd: 25,
+        has_invisible_unicode: false,
+        expires_at: '2026-12-12T02:00:00Z',
+        study_binding: {
+          study_id: 'step9-ui-study',
+          study_revision: 4,
+          value_card_digest: CARD_DIGEST,
+          study_lock_digest: LOCK_DIGEST,
+          study_suite_digest: SUITE_DIGEST,
+          study_run_kind: 'measurement',
+        },
+      },
+    }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } }
+  );
+}
+
 describe('Step9LaunchPanel', () => {
   let dom: ReturnType<typeof installTestDom>;
 
@@ -158,6 +204,7 @@ describe('Step9LaunchPanel', () => {
 
   afterEach(() => {
     dom.cleanup();
+    clearStudySubmissions();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -201,49 +248,7 @@ describe('Step9LaunchPanel', () => {
         const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
         calls.push({ url, body });
         if (url === '/api/cc/actions/prepare') {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                confirm_token: 'tok-step9-1',
-                confirm_token_id: 'tid-9',
-                expires_at: '2026-12-12T02:00:00Z',
-                card: {
-                  action_name: 'launch_eval_run',
-                  job_key: 'cap_harbor_regression',
-                  target_resource: 'cap_harbor_regression:77',
-                  suite: 'envs/prod/suites/demo.yaml',
-                  arms: [{ name: 'candidate' }],
-                  attempts: 4,
-                  n_concurrent: 2,
-                  estimated_cost_usd: null,
-                  cost_basis_note: 'Unpriced candidate model.',
-                  spend_counting_note: 'Counts against cap.',
-                  requires_unknown_cost_ack: true,
-                  unknown_cost_warning: 'Cost is unknown; acknowledge cap.',
-                  reason: 'Step 9 launch',
-                  target_part: null,
-                  params_sha256: SUITE_DIGEST,
-                  params_summary: 'study=step9-ui-study',
-                  clicked_by: 'admin@example.com',
-                  audit_notice: 'Audited.',
-                  daily_spent_usd: 0,
-                  daily_cap_usd: 50,
-                  max_launch_usd: 25,
-                  has_invisible_unicode: false,
-                  expires_at: '2026-12-12T02:00:00Z',
-                  study_binding: {
-                    study_id: 'step9-ui-study',
-                    study_revision: 4,
-                    value_card_digest: CARD_DIGEST,
-                    study_lock_digest: LOCK_DIGEST,
-                    study_suite_digest: SUITE_DIGEST,
-                    study_run_kind: 'measurement',
-                  },
-                },
-              }),
-              { status: 200, headers: { 'Content-Type': 'application/json' } }
-            )
-          );
+          return Promise.resolve(prepareResponse());
         }
         if (confirmMode === 'drift') {
           return Promise.resolve(
@@ -318,6 +323,12 @@ describe('Step9LaunchPanel', () => {
     expect(calls).toHaveLength(2);
     expect(calls[1].url).toBe('/api/cc/actions/confirm');
     expect(findByTestId(container, 'step9-confirmed')?.textContent).toContain('77701');
+    mounted.rerender(<Step9LaunchPanel study={makeStudy()} canEdit trustLoadState={{ kind: 'loading' }} />);
+    mounted.rerender(
+      <Step9LaunchPanel study={makeStudy()} canEdit trustLoadState={{ kind: 'ready', calibrations: [makeReceipt()] }} />
+    );
+    expect(findByTestId(container, 'step9-confirmed')?.textContent).toContain('77701');
+    expect(calls).toHaveLength(2);
 
     // Verify STUDY_PLAN_DRIFT 409 handling
     confirmMode = 'drift';
@@ -338,6 +349,287 @@ describe('Step9LaunchPanel', () => {
     expect(findByTestId(container, 'step9-launch-error')?.textContent).toContain('Study plan drift detected');
     mounted.unmount();
   });
+
+  it.each(['same', 'switch', 'unmount', 'refused', 'remount'] as const)(
+    'routes a confirmed guided measurement only for the current study (%s)',
+    async (scenario) => {
+      let resolveConfirm!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        resolveConfirm = resolve;
+      });
+      const broker = vi.fn().mockResolvedValueOnce(prepareResponse()).mockReturnValueOnce(pending);
+      vi.stubGlobal('fetch', broker);
+      const kit = {
+        user: 'tester',
+        catalog: 'test_cat',
+        target: 'prod',
+        workspaceUrl: 'https://example.invalid',
+        kitFolder: 'kit',
+        probeAppId: 'test',
+      };
+      const initial = vi.fn();
+      const current = vi.fn();
+      const refresh = vi.fn();
+      const view = (onMeasurementStarted: (runId: string) => void, revision_num = 4) => (
+        <React.StrictMode>
+          <KitContext.Provider value={{ ...kit }}>
+            <Step9LaunchPanel
+              guided
+              canEdit
+              study={makeStudy({ revision_num })}
+              trustLoadState={{ kind: 'ready', calibrations: [{ ...makeReceipt(), overall_trust_status: 'warn' }] }}
+              onMeasurementStarted={onMeasurementStarted}
+              onRefreshCalibrations={refresh}
+            />
+          </KitContext.Provider>
+        </React.StrictMode>
+      );
+      const container = dom.document.createElement('div');
+      let mounted = mountReact(view(initial), container);
+      const get = (id: string) => findByTestId(container, id);
+      expect(broker).not.toHaveBeenCalled();
+      expect(refresh).not.toHaveBeenCalled();
+      await act(async () => {
+        reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({});
+        await Promise.resolve();
+      });
+      mounted.rerender(view(initial));
+      expect(get('step9-estimated-cost')?.textContent).toBe('unknown');
+      expect(get('step9-calibration-warning')).toBeTruthy();
+      expect(get('step9-study-binding')).toBeTruthy();
+      expect(get('prepare-step9-launch-btn')).toBeUndefined();
+      expect(reactPropsOf(get('step9-confirm-btn')!)?.disabled).toBe(true);
+      expect(findNodes(container, (node) => node.tagName === 'DETAILS').length).toBeGreaterThan(0);
+      act(() => {
+        reactPropsOf(get('step9-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } });
+      });
+      expect(broker).toHaveBeenCalledTimes(1);
+      expect(initial).not.toHaveBeenCalled();
+      act(() => {
+        reactPropsOf(get('step9-confirm-btn')!)?.onClick?.({});
+      });
+      expect(broker).toHaveBeenCalledTimes(2);
+      if (scenario === 'switch') {
+        mounted.rerender(view(current, 5));
+        expect(get('step9-confirmed')).toBeUndefined();
+        expect(container.textContent).not.toContain('Measurement submitted');
+      }
+      if (scenario === 'remount') {
+        syncStudySubmissions({ ...kit });
+        mounted.rerender(view(current));
+        expect(reactPropsOf(get('step9-confirm-btn')!)?.disabled).toBe(true);
+        mounted.unmount();
+        mounted = mountReact(view(current), container);
+        expect(container.textContent).toContain('Measurement submitted');
+        expect(get('prepare-step9-launch-btn')).toBeUndefined();
+      } else if (scenario === 'unmount') mounted.unmount();
+      else mounted.rerender(view(current));
+      await act(async () => {
+        resolveConfirm(
+          scenario === 'refused'
+            ? Response.json({ error: 'Refused' }, { status: 409 })
+            : Response.json({
+                run_id: 77701,
+                action_id: 'act-step9-1',
+                action_name: 'launch_eval_run',
+                job_key: 'cap_harbor_regression',
+              })
+        );
+        await Promise.resolve();
+      });
+      expect(initial).not.toHaveBeenCalled();
+      if (scenario !== 'unmount') mounted.rerender(view(current));
+      if (scenario === 'remount' || scenario === 'switch') {
+        expect(current).not.toHaveBeenCalled();
+        expect(get('step9-confirmed')?.textContent).toContain('77701');
+        expect(get('prepare-step9-launch-btn')).toBeUndefined();
+        act(() => {
+          reactPropsOf(get('resume-measurement')!)?.onClick?.({});
+        });
+        expect(current).toHaveBeenCalledExactlyOnceWith('77701');
+        if (scenario === 'remount') {
+          mounted.unmount();
+          syncStudySubmissions({ ...kit });
+          mounted = mountReact(view(current), container);
+          expect(get('step9-confirmed')?.textContent).toContain('77701');
+          expect(get('prepare-step9-launch-btn')).toBeUndefined();
+          mounted.unmount();
+          syncStudySubmissions({ ...kit, user: 'different' });
+          syncStudySubmissions(kit);
+          mounted = mountReact(view(current), container);
+          expect(get('step9-confirmed')).toBeUndefined();
+          expect(get('prepare-step9-launch-btn')).toBeTruthy();
+        }
+      } else if (scenario === 'same') {
+        expect(current).toHaveBeenCalledExactlyOnceWith('77701');
+        expect(get('step9-confirmed')).toBeTruthy();
+        expect(get('prepare-step9-launch-btn')).toBeUndefined();
+      } else {
+        expect(current).not.toHaveBeenCalled();
+        expect(get('step9-confirmed')).toBeUndefined();
+      }
+      expect(broker).toHaveBeenCalledTimes(2);
+      if (scenario !== 'unmount') mounted.unmount();
+    }
+  );
+
+  it.each([true, false])(
+    'preserves measurement submission and routing across mode switches (guided=%s)',
+    async (guided) => {
+      let finishPrepare!: (response: Response) => void;
+      let finishConfirm!: (response: Response) => void;
+      const broker = vi
+        .fn()
+        .mockReturnValueOnce(
+          new Promise<Response>((resolve) => {
+            finishPrepare = resolve;
+          })
+        )
+        .mockReturnValueOnce(
+          new Promise<Response>((resolve) => {
+            finishConfirm = resolve;
+          })
+        );
+      vi.stubGlobal('fetch', broker);
+      const started = vi.fn();
+      const refresh = vi.fn();
+      const view = (mode: boolean) => (
+        <Step9LaunchPanel
+          guided={mode}
+          canEdit
+          study={makeStudy()}
+          trustLoadState={{ kind: 'ready', calibrations: [makeReceipt()] }}
+          onMeasurementStarted={mode || !guided ? started : undefined}
+          onRefreshCalibrations={refresh}
+        />
+      );
+      const mounted = mountReact(view(guided), dom.container);
+      const get = (id: string) => findByTestId(dom.container, id);
+      act(() => {
+        reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({});
+      });
+      mounted.rerender(view(!guided));
+      expect(reactPropsOf(get('prepare-step9-launch-btn')!)?.disabled).toBe(true);
+      await act(async () => {
+        finishPrepare(prepareResponse());
+        await Promise.resolve();
+      });
+      expect(reactPropsOf(get('step9-confirm-btn')!)?.disabled).toBe(true);
+      act(() => {
+        reactPropsOf(get('step9-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } });
+      });
+      mounted.rerender(view(guided));
+      expect(reactPropsOf(get('step9-confirm-btn')!)?.disabled).toBe(false);
+      expect(broker).toHaveBeenCalledTimes(1);
+      const confirm = reactPropsOf(get('step9-confirm-btn')!)!.onClick!;
+      act(() => {
+        confirm({});
+        confirm({});
+      });
+      mounted.rerender(view(!guided));
+      expect(reactPropsOf(get('step9-confirm-btn')!)?.disabled).toBe(true);
+      expect(broker).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        finishConfirm(
+          Response.json({ run_id: '77701', action_name: 'launch_eval_run', job_key: 'cap_harbor_regression' })
+        );
+        await Promise.resolve();
+      });
+      mounted.rerender(view(guided));
+      mounted.rerender(view(!guided));
+      expect(get('step9-confirmed')?.textContent).toContain('77701');
+      expect(started).toHaveBeenCalledTimes(guided ? 1 : 0);
+      expect(refresh).toHaveBeenCalledTimes(guided ? 0 : 1);
+      if (guided) {
+        expect(started).toHaveBeenCalledWith('77701');
+        expect(get('prepare-step9-launch-btn')).toBeUndefined();
+      }
+      expect(broker).toHaveBeenCalledTimes(2);
+      mounted.unmount();
+    }
+  );
+
+  it.each([true, false, undefined])(
+    'keeps incomplete groups visible without a repeat launch (partial_launch=%s)',
+    async (partial) => {
+      const broker = vi
+        .fn()
+        .mockResolvedValueOnce(prepareResponse())
+        .mockResolvedValueOnce(
+          Response.json({
+            action_id: 'act-partial',
+            action_name: 'launch_eval_run',
+            job_key: 'cap_harbor_regression',
+            run_id: '801',
+            measurement_group: 'group-1',
+            measurement_group_roles: 'value,guard',
+            partial_launch: partial,
+            child_runs: [
+              { role: 'value', suite: 'value.yaml', run_id: '801', result_ref: 'https://example.com/runs/801' },
+            ],
+            failed_children: [{ role: 'guard', suite: 'guard.yaml', error: 'Capacity exceeded' }],
+            cancel_results: [
+              { role: 'value', suite: 'value.yaml', run_id: '801', cancelled: false, error: 'Job still running' },
+            ],
+            audit_warning: 'Audit write failed',
+          })
+        );
+      vi.stubGlobal('fetch', broker);
+      const view = (guided: boolean) => (
+        <Step9LaunchPanel
+          guided={guided}
+          canEdit
+          study={makeStudy()}
+          trustLoadState={{ kind: 'ready', calibrations: [makeReceipt()] }}
+        />
+      );
+      const mounted = mountReact(view(false), dom.container);
+      const get = (id: string) => findByTestId(dom.container, id);
+      await act(async () => {
+        reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({});
+        await Promise.resolve();
+      });
+      act(() => {
+        reactPropsOf(get('step9-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } });
+      });
+      await act(async () => {
+        reactPropsOf(get('step9-confirm-btn')!)?.onClick?.({});
+        await Promise.resolve();
+      });
+      for (const mode of [false, true, false]) {
+        mounted.rerender(view(mode));
+        const warning = get('step9-partial-launch');
+        expect(warning?.getAttribute?.('variant')).toBe('destructive');
+        for (const message of [
+          'Partial launch',
+          'cannot be approved',
+          'duplicate paid work',
+          'group-1',
+          'value,guard',
+          'Started (1)',
+          'value.yaml',
+          'run 801',
+          'Failed to start (1)',
+          'guard.yaml',
+          'Capacity exceeded',
+          'Cancellation failed',
+          'Job still running',
+          'Audit write failed',
+        ]) {
+          expect(warning?.textContent).toContain(message);
+        }
+        expect(
+          findNodes(warning!, (node) => node.getAttribute?.('href') === 'https://example.com/runs/801')
+        ).toHaveLength(1);
+        expect(get('step9-confirmed')).toBeUndefined();
+        expect(get('step9-dismiss-btn')).toBeUndefined();
+        expect(get('prepare-step9-launch-btn')).toBeUndefined();
+        expect(get('step9-confirm-btn')).toBeUndefined();
+      }
+      expect(broker).toHaveBeenCalledTimes(2);
+      mounted.unmount();
+    }
+  );
 
   it('fails closed when prepare response omits study_binding or mismatches kind/identity (never enables Confirm)', async () => {
     const scenarios = [

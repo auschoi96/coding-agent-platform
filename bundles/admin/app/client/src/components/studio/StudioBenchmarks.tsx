@@ -98,21 +98,43 @@ function TaskFiles() {
 export function StudioTasks({
   study,
   onSelectStep,
+  guided = false,
 }: {
   study: StudySpecRevision;
   onSelectStep: (step: number) => void;
+  guided?: boolean;
 }) {
   const [showFiles, setShowFiles] = useState<boolean | null>(null);
-  const [showBuilder, setShowBuilder] = useState<boolean | null>(null);
-  const sessionTask = study.claims_matrix?.rows.some((row) => row.origin === 'from_session');
+  const [builderOpen, setShowBuilder] = useState<boolean | null>(null);
+  const rows = study.claims_matrix?.rows ?? [];
+  const sessionTask = rows.some((row) => row.origin === 'from_session');
+  const upload = rows.some((row) => row.origin === 'uploaded' || row.origin === 'from_pr');
+  const showBuilder = builderOpen ?? (guided && sessionTask && study.subject.example_ids.length > 0);
   return (
     <section className="rounded-lg border border-border bg-card p-4 space-y-3 text-sm" data-testid="studio-tasks">
-      <h2 className="font-semibold">Do you already have working tasks?</h2>
-      <p className="text-muted-foreground">
-        If the tasks in <code className="break-all">{study.claims_matrix?.suite_name}</code> are ready, continue to the
-        environment below. Otherwise, build or upload them here, check the proof and record it in Step 5 before locking
-        the study.
-      </p>
+      {guided ? (
+        <>
+          <h2 className="font-semibold">{sessionTask ? 'Build tests from saved sessions' : 'Add task files'}</h2>
+          {sessionTask && !study.subject.example_ids.length && (
+            <p>Save a session example in Step 1 to build tests for this plan.</p>
+          )}
+          {upload && (
+            <p>
+              Each planned upload needs a Harbor task folder or ZIP. Open the editor to upload it or check existing
+              files, then run Prove.
+            </p>
+          )}
+        </>
+      ) : (
+        <>
+          <h2 className="font-semibold">Do you already have working tasks?</h2>
+          <p className="text-muted-foreground">
+            If the tasks in <code className="break-all">{study.claims_matrix?.suite_name}</code> are ready, continue to
+            the environment below. Otherwise, build or upload them here, check the proof and record it in Step 5 before
+            locking the study.
+          </p>
+        </>
+      )}
       <div className="flex flex-wrap gap-2">
         {sessionTask &&
           (study.subject.example_ids.length ? (
@@ -137,10 +159,10 @@ export function StudioTasks({
           data-testid="studio-upload-task"
           onClick={() => setShowFiles(!showFiles)}
         >
-          {showFiles ? 'Hide task editor' : 'Stage and prove task files'}
+          {showFiles ? 'Hide task editor' : guided && upload ? 'Open task editor' : 'Stage and prove task files'}
         </Button>
         <Button type="button" variant="ghost" size="sm" onClick={() => onSelectStep(5)}>
-          Review proof in Step 5
+          {guided && !study.claims_matrix?.suite_name ? 'Choose a suite in Step 5' : 'Review proof in Step 5'}
         </Button>
       </div>
       {showFiles !== null && (
@@ -148,9 +170,17 @@ export function StudioTasks({
           <TaskFiles />
         </div>
       )}
-      {showBuilder !== null && (
+      {(showBuilder || builderOpen !== null) && (
         <div hidden={!showBuilder}>
-          <BenchmarksPage studio={{ kind: 'task', studyId: study.study_id, revision: study.revision_num }} />
+          <BenchmarksPage
+            studio={{
+              kind: 'task',
+              studyId: study.study_id,
+              revision: study.revision_num,
+              guided,
+              onAddExample: () => onSelectStep(1),
+            }}
+          />
         </div>
       )}
     </section>

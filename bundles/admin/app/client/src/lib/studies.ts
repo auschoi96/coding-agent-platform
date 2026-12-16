@@ -20,12 +20,14 @@ import {
   validateByoRuntimePin,
   validateG3CollectorArgv,
   validateStudyCardInput,
+  validRequiredMetrics,
   type StudyArmsPlan,
   type StudyByoConfigStageResult,
   type StudyByoStagedFileInput,
   type StudyCalibrationReceipt,
   type StudyClaimsMatrix,
   type StudyEnvironmentSpec,
+  type StudyDesign,
   type StudyMetricTemplateSpec,
   type StudyPurposeBrief,
   type StudyReadoutResponse,
@@ -123,6 +125,7 @@ export type CreateStudyPayload =
       study_id: string;
       subject: StudySubjectInput;
       assistant_session_id?: string | null;
+      design?: StudyDesign;
       reuse_from?: never;
     }
   | {
@@ -145,6 +148,7 @@ export function createStudy(payload: CreateStudyPayload): Promise<StudyMutationR
       : {
           study_id: payload.study_id,
           subject: payload.subject,
+          ...(payload.design ? { design: payload.design } : {}),
           ...(payload.assistant_session_id !== undefined ? { assistant_session_id: payload.assistant_session_id } : {}),
         };
   return studyFetchJson<StudyMutationResponse>('/api/cc/studies', {
@@ -212,16 +216,21 @@ export function saveStudyRevision(
   });
 }
 
-export function lockStudyCard(studyId: string, valueCard: StudyValueCard): Promise<StudyMutationResponse> {
+export function lockStudyCard(
+  studyId: string,
+  valueCard: StudyValueCard,
+  expectedRevision?: number
+): Promise<StudyMutationResponse> {
   return studyFetchJson<StudyMutationResponse>(`/api/cc/studies/${encodeURIComponent(studyId)}/lock-card`, {
     method: 'POST',
-    body: JSON.stringify({ value_card: valueCard }),
+    body: JSON.stringify({ value_card: valueCard, expected_revision: expectedRevision }),
   });
 }
 
 export function sealStudyLock(
   studyId: string,
   payload: {
+    expected_revision?: number;
     metrics: StudyMetricTemplateSpec[];
     claims_matrix: StudyClaimsMatrix;
     environment: StudyEnvironmentSpec;
@@ -550,7 +559,8 @@ export function validateStep4MetricsClient(
 
 export function validateStep5ClaimsMatrixClient(
   matrix: StudyClaimsMatrix | null,
-  valueCard: StudyValueCard | null
+  valueCard: StudyValueCard | null,
+  metrics?: readonly StudyMetricTemplateSpec[]
 ): StepValidationResult {
   if (!matrix || matrix.rows.length === 0) {
     return { ok: false, errors: ['Add at least one task row to the Claims-to-Tasks Matrix (G1).'] };
@@ -575,7 +585,13 @@ export function validateStep5ClaimsMatrixClient(
     if (!row.prompt_goal.trim()) {
       errors.push(`${label}: prompt_goal is required.`);
     }
-    if (!row.gating_reward_rule.trim()) {
+    if (row.required_metrics !== undefined) {
+      if (!validRequiredMetrics(row.required_metrics, row.report_only_metrics, metrics)) {
+        errors.push(
+          `${label}: Include at least one required check. Use distinct names from the gating metrics and leave out report-only checks.`
+        );
+      }
+    } else if (!row.gating_reward_rule.trim()) {
       errors.push(`${label}: gating_reward_rule is required (G1).`);
     }
     if (row.claim_id.trim()) coveredClaims.add(row.claim_id.trim());
@@ -638,7 +654,7 @@ export function validateStep7ArmsPlanClient(
   if (!metricCheck.ok) {
     errors.push(...metricCheck.errors.map((e) => `Step 4: ${e}`));
   }
-  const matrixCheck = validateStep5ClaimsMatrixClient(matrix, study.value_card);
+  const matrixCheck = validateStep5ClaimsMatrixClient(matrix, study.value_card, metrics ?? []);
   if (!matrixCheck.ok) {
     errors.push(...matrixCheck.errors.map((e) => `Step 5: ${e}`));
   }

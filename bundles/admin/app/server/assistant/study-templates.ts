@@ -21,6 +21,13 @@ export interface StudyTemplateAsset {
   body: Record<string, unknown>;
 }
 
+export const STEP_4_GUIDE =
+  'For an empty Step 4 catalog, send payloadJson as a JSON string like ' +
+  '{"checks":[{"name":"correct_output","description":"Output matches independently computed totals.","required":true}]}. ' +
+  'Use only these fields. Supply 1–5 binary checks with unique lower_snake_case names (start with a letter, max 64 characters) and observable pass conditions (1–200 characters). ' +
+  'The server drafts test metrics. required=true means all tests must pass (score 1), false means report-only. ' +
+  'For edits or collectors, send the full metrics array and preserve unchanged entries.';
+
 const TEMPLATES: Readonly<Record<StudyTemplateId, StudyTemplateAsset>> = {
   'from-session': {
     id: 'from-session',
@@ -48,15 +55,16 @@ const TEMPLATES: Readonly<Record<StudyTemplateId, StudyTemplateAsset>> = {
   },
   metric_template_v1: {
     id: 'metric_template_v1',
-    version: '1.0',
-    title: 'Deterministic Metric Template Schema (G3 Allowlisted)',
+    version: '1.1',
+    title: 'Step 4 checks and collector metrics',
     summary:
-      'Declarative collector template compiling to metrics.json v2. Requires closed executable allowlist (no shells; no -c/-e/-m on python3/node), Tier-1/2 provenance for gating collectors, and fail_closed parse handling.',
+      STEP_4_GUIDE +
+      ' The body is one example array entry for an allowlisted CLI collector. Only gating collectors use gating_threshold. They require parent-process provenance and fail_closed parsing. Restore repository configuration from the original checkout before scoring. This example requires pyproject.toml.',
     body: {
       schema_version: 1,
-      template_id: 'external_json_gate_fraction',
-      name: 'schema_gate_pass_fraction',
-      description: 'Fraction of external deterministic CLI checks passing',
+      template_id: 'lint_pass',
+      name: 'lint_pass',
+      description: 'Ruff reports no lint violations.',
       kind: 'gating',
       direction: 'higher_is_better',
       range: [0.0, 1.0],
@@ -65,17 +73,11 @@ const TEMPLATES: Readonly<Record<StudyTemplateId, StudyTemplateAsset>> = {
       source: 'collector',
       provenance: 'parent-process',
       command: {
-        argv: ['ruff', 'check', '--output-format', 'json', '.'],
-        cwd: '/app',
-        timeout_sec: 120,
+        argv: ['ruff', 'check', '--config', 'pyproject.toml', '.'],
         restore_pristine_paths: ['pyproject.toml'],
+        timeout_sec: 120,
       },
-      parse: {
-        mode: 'json_path_ratio',
-        passed_expr: '$.summary.passed',
-        total_expr: '$.summary.total',
-        on_parse_error: 'fail_closed',
-      },
+      parse: { mode: 'exit_code_binary', on_parse_error: 'fail_closed' },
     },
   },
   claims_matrix_v1: {

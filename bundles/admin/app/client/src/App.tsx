@@ -160,6 +160,7 @@ function Layout() {
   const { pathname, search } = useLocation();
   const navigate = useNavigate();
   const topBar = topBarInfoFor(pathname);
+  const inStudio = pathname === '/evals' && resolveEvalsHubView(new URLSearchParams(search)) === 'studio';
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [assistantPrefill, setAssistantPrefill] = useState<string | null>(null);
@@ -322,7 +323,9 @@ function Layout() {
             onNavigateToStudio={navigateToStudio}
             onOpenAssistantWithPrompt={openAssistantWithPrompt}
           >
-            <div className="flex-1 min-w-0 w-full max-w-[1160px] mx-auto px-4 py-6 md:px-8">
+            <div
+              className={`flex-1 min-w-0 w-full mx-auto px-4 py-6 md:px-8 ${inStudio ? 'max-w-[1344px]' : 'max-w-[1160px]'}`}
+            >
               <Outlet />
             </div>
 

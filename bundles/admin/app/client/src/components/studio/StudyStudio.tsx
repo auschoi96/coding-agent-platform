@@ -33,6 +33,9 @@ import {
   stageByoStudyConfig,
   validateStep1Client,
   validateStep2Client,
+  validateStep3ValueCardClient,
+  validateStep4MetricsClient,
+  validateStep5ClaimsMatrixClient,
   validateStep6EnvironmentClient,
   validateStep7ArmsPlanClient,
   type StudyReuseFrom,
@@ -67,6 +70,7 @@ import { useStudyProposalReview } from '@/lib/use-study-proposal-review';
 import {
   getNextUnansweredInterviewQuestion,
   isStepDraftDirty,
+  validateProposalAgainstOpenDraft,
   type StudyEditorDrafts,
 } from '@/lib/study-step-proposal';
 import { StudyGuide, type ReusedStudyNotice } from './StudyGuide';
@@ -77,6 +81,8 @@ import { Step7ArmsEditor } from './Step7ArmsEditor';
 import { Step9LaunchPanel } from './Step9LaunchPanel';
 import { StudyReadoutPanel } from './StudyReadoutPanel';
 import type { StudyReadoutLoadState } from './StudyReadoutView';
+import { useStudySubmission } from '@/lib/study-submission';
+import { GuidedSetup } from './GuidedSetup';
 import { StudioInterview } from './StudioInterview';
 import { useStudyProposalHandoff } from '@/lib/study-proposal-handoff';
 import { StudioExamples, StudioTasks } from './StudioBenchmarks';
@@ -269,7 +275,7 @@ function StudioContent({
   const [serverError, setServerError] = useState<StudyServerError | null>(
     initialState?.kind === 'ready' ? (initialState.serverError ?? null) : null
   );
-  const [busy, setBusy] = useState(false);
+  const [saving, setBusy] = useState(false);
   const [trustLoadEntry, setTrustLoadEntry] = useState<{ key: string; state: TrustCheckLoadState }>({
     key: '',
     state: {
@@ -285,9 +291,9 @@ function StudioContent({
   const realCatalog = kit?.catalog?.trim() || '';
   const [creatingNew, setCreatingNew] = useState(false);
   const [mode, setMode] = useState<'chat' | 'manual' | 'review' | null>(null);
+  const [measurement, setMeasurement] = useState<{ scope: string; runId: string } | null>(null);
   const [conversationKey, setConversationKey] = useState(0);
   const handoff = useStudyProposalHandoff();
-  const [started, setStarted] = useState(Boolean(startInterview));
   const [handledStart, setHandledStart] = useState(false);
   const [reusedNotice, setReusedNotice] = useState<ReusedStudyNotice | null>(null);
   const [newStudyId, setNewStudyId] = useState('');
@@ -299,6 +305,9 @@ function StudioContent({
   const [citationRowKeys, setCitationRowKeys] = useState<string[]>(['cit-0']);
 
   const activeStudy = studies.find((s) => s.study_id === activeStudyId) ?? studies[0] ?? null;
+  const trustSubmission = useStudySubmission(activeStudy, 'trust').submission;
+  const measurementSubmission = useStudySubmission(activeStudy, 'measurement').submission;
+  const busy = saving || trustSubmission?.state === 'pending' || measurementSubmission?.state === 'pending';
 
   useEffect(() => {
     if (loadKind === 'ready' && activeStudyId && !creatingNew) rememberStudy?.(activeStudyId);
@@ -478,7 +487,7 @@ function StudioContent({
     }
   };
 
-  const handleCreateStudy = async (proposal?: StudyIntakeProposal, sessionId?: string) => {
+  const handleCreateStudy = async (proposal?: StudyIntakeProposal, sessionId?: string, lockCriteria = false) => {
     if (busy || !canEdit) return;
     if (
       proposal &&
@@ -505,6 +514,7 @@ function StudioContent({
               study_id: proposal.studyId,
               subject: { ...proposal.subject, redaction_checked: true },
               assistant_session_id: sessionId,
+              ...(proposal.design ? { design: proposal.design } : {}),
             }
           : { study_id: newStudyId.trim(), subject }
       );
@@ -519,8 +529,32 @@ function StudioContent({
       setNewSubjectRef('');
       setNewExampleIds('');
       setNewByoRuntime({ ...DEFAULT_BYO_INTAKE });
+      if (proposal?.design && lockCriteria) {
+        // Creating the draft and locking it are separate governed writes. A lock
+        // refusal must leave the saved draft available without a second create.
+        const saved = res.study;
+        if (
+          !saved.value_card ||
+          canonicalJsonStringify(saved.value_card) !== canonicalJsonStringify(proposal.design.value_card)
+        ) {
+          setServerError({ error: 'The draft was saved. Review the saved criteria before locking.' });
+          return;
+        }
+        try {
+          const locked = await lockStudyCard(saved.study_id, saved.value_card, saved.revision_num);
+          replaceStudyInList(locked.study);
+          setActiveStep(proposalReview.handleSaveSuccess(locked.study).step);
+          return locked.study;
+        } catch (err) {
+          setServerError({ error: 'Draft saved. Could not confirm the criteria lock. ' + toServerError(err).error });
+          return;
+        }
+      }
+      if (proposal?.design) setMode('manual');
+      return res.study;
     } catch (e) {
       setServerError(toServerError(e));
+      return undefined;
     } finally {
       setBusy(false);
     }
@@ -632,7 +666,6 @@ function StudioContent({
   if (handledStart && !startInterview) setHandledStart(false);
   if (startInterview && !handledStart && loadKind === 'ready' && canEdit) {
     setHandledStart(true);
-    setStarted(true);
     if (activeStudy && !creatingNew && !hasUnsavedEdits && !busy) {
       setCreatingNew(true);
       setMode('chat');
@@ -690,34 +723,122 @@ function StudioContent({
       setActiveStep(next.step);
       // Keep the editor open for manual proof, review and lock actions.
       if (mode === 'review' && next.step !== activeStep && next.step !== 6) setMode('chat');
+      return canonical;
     } catch (e) {
       if (e instanceof StudyApiError && e.status === 409) {
         await proposalReview.handleSaveConflict(e, expectedRevision);
+        setMode('review');
       } else {
         setServerError(toServerError(e));
       }
+      return undefined;
     } finally {
       setBusy(false);
     }
   };
 
-  const handleLockCard = async () => {
+  const handleLockCard = async (card = draftCard) => {
     if (!activeStudy) return;
     setBusy(true);
     setServerError(null);
     try {
-      const res = await lockStudyCard(activeStudy.study_id, draftCard);
+      const res = await lockStudyCard(activeStudy.study_id, card, activeStudy.revision_num);
       const planEdited = isStepDraftDirty(7, activeStudy, currentDrafts, baselineDrafts);
       replaceStudyPreservingOtherDrafts(res.study, { value_card: res.study.value_card });
       if (!planEdited) setDraftArmsPlan(initialPlan(res.study));
       setActiveStep(proposalReview.handleSaveSuccess(res.study).step);
       if (mode === 'review') setMode('chat');
+      return res.study;
     } catch (e) {
-      setServerError(toServerError(e));
+      if (e instanceof StudyApiError && e.status === 409) {
+        await proposalReview.handleSaveConflict(e, activeStudy.revision_num);
+        setMode('review');
+      } else setServerError(toServerError(e));
+      return undefined;
     } finally {
       setBusy(false);
     }
   };
+
+  // Only first drafts can be saved directly from the interview. Replacements,
+  // manual edits, environment changes and launch plans use the full editor.
+  function canAcceptProposal(proposal: StudyStepProposal) {
+    if (
+      !activeStudy ||
+      busy ||
+      activeStep !== proposal.step ||
+      hasUnsavedEdits ||
+      proposalReview.conflict ||
+      proposalReview.reviewState.kind !== 'idle' ||
+      isStudyStatusSealed(activeStudy.status)
+    )
+      return false;
+    const verdict = validateProposalAgainstOpenDraft({ proposal, activeStudy, canEdit, isDirty: hasUnsavedEdits });
+    if (!verdict.ok || verdict.mode !== 'editable') return false;
+    switch (proposal.step) {
+      case 2:
+        return (
+          activeStudy.status === 'draft' &&
+          !activeStudy.purpose_brief &&
+          !proposal.payload.byo_execution_brief &&
+          validateStep2Client(proposal.payload).ok
+        );
+      case 3:
+        return (
+          !activeStudy.value_card &&
+          Boolean(activeStudy.purpose_brief) &&
+          !(activeStudy.subject.byo_runtime && isBaselineCard(proposal.payload)) &&
+          validateStep3ValueCardClient(proposal.payload).ok
+        );
+      case 4:
+        return (
+          activeStudy.status === 'card_locked' &&
+          !activeStudy.metrics?.length &&
+          (!proposal.proposedTasks ||
+            (!activeStudy.claims_matrix?.rows.length &&
+              validateStep5ClaimsMatrixClient(proposal.proposedTasks, activeStudy.value_card).ok)) &&
+          proposal.payload.every((m) => m.source === 'tests') &&
+          validateStep4MetricsClient(proposal.payload).ok
+        );
+      case 5:
+        return (
+          activeStudy.status === 'card_locked' &&
+          !activeStudy.claims_matrix?.rows.length &&
+          validateStep5ClaimsMatrixClient(proposal.payload, activeStudy.value_card).ok
+        );
+      default:
+        return false;
+    }
+  }
+
+  async function acceptProposal(proposal: StudyStepProposal) {
+    if (!canAcceptProposal(proposal)) return;
+    switch (proposal.step) {
+      case 2:
+        return handleSaveStep({ current_step: 3, purpose_brief: proposal.payload });
+      case 3:
+        return handleLockCard(proposal.payload);
+      case 4:
+      case 5: {
+        const metrics = proposal.step === 4 ? proposal.payload : undefined;
+        const tasks = proposal.step === 5 ? proposal.payload : proposal.proposedTasks;
+        if (!tasks) return handleSaveStep({ current_step: 5, metrics });
+        return handleSaveStep({
+          current_step: 6,
+          ...(metrics ? { metrics } : {}),
+          claims_matrix: tasks,
+          ...(!activeStudy?.environment && !activeStudy?.subject.byo_runtime
+            ? { environment: DEFAULT_ENVIRONMENT }
+            : {}),
+          ...(!activeStudy?.arms_plan && isBaselineCard(activeStudy?.value_card) && !activeStudy?.subject.byo_runtime
+            ? { arms_plan: initialPlan(activeStudy) }
+            : {}),
+        });
+      }
+      default:
+        return undefined;
+    }
+  }
 
   const handleSealStudy = async () => {
     if (!activeStudy) return;
@@ -725,6 +846,7 @@ function StudioContent({
     setServerError(null);
     try {
       const res = await sealStudyLock(activeStudy.study_id, {
+        expected_revision: activeStudy.revision_num,
         metrics: draftMetrics,
         claims_matrix: draftMatrix,
         environment: draftEnvironment,
@@ -847,7 +969,7 @@ function StudioContent({
     ...(newSubjectKind === 'byo_agent_runtime' ? { byo_runtime: newByoRuntime } : {}),
   });
 
-  if (!activeStudy && (!canEdit || !started)) {
+  if (!activeStudy && !canEdit) {
     return (
       <Empty className="mx-auto max-w-2xl rounded-xl border bg-card py-14" data-testid="study-studio-empty">
         <EmptyHeader>
@@ -856,13 +978,7 @@ function StudioContent({
             Measure how well your coding agent does your work today. You can compare changes when you’re ready.
           </EmptyDescription>
         </EmptyHeader>
-        {canEdit ? (
-          <Button type="button" data-testid="start-studio" onClick={() => setStarted(true)}>
-            Get started with Study Studio
-          </Button>
-        ) : (
-          <p className="text-sm text-muted-foreground">You have read-only access. Ask an editor to create a study.</p>
-        )}
+        <p className="text-sm text-muted-foreground">You have read-only access. Ask an editor to create a study.</p>
       </Empty>
     );
   }
@@ -870,13 +986,74 @@ function StudioContent({
   const current = creatingNew ? null : activeStudy;
   const savedQuestion = proposalReview.nextQuestion?.step === activeStep ? proposalReview.nextQuestion : null;
   const inChat = canEdit && (mode === 'chat' || (mode === null && !current));
+  const guidedRun = !!current && inChat && activeStep >= 8 && isStudyStatusSealed(current.status);
+  const guidedSetup =
+    current &&
+    inChat &&
+    current.status === 'card_locked' &&
+    activeStep >= 4 &&
+    activeStep <= 7 &&
+    current.claims_matrix?.rows.length &&
+    current.metrics?.length
+      ? current
+      : null;
+  const runPanels = current && (
+    <>
+      {activeStep === 8 && (
+        <TrustCheckController
+          guided={guidedRun}
+          study={current}
+          loadState={trustLoadState}
+          canEdit={canEdit}
+          busy={busy}
+          onRefresh={() => void refreshCalibrations(current.study_id, current.revision_num)}
+          onProceedStep9={() => setActiveStep(9)}
+        />
+      )}
+      {activeStep === 9 && (
+        <Step9LaunchPanel
+          guided={guidedRun}
+          study={current}
+          trustLoadState={trustLoadState}
+          canEdit={canEdit}
+          busy={busy}
+          onRefreshCalibrations={() => void refreshCalibrations(current.study_id, current.revision_num)}
+          onGoStep8={() => setActiveStep(8)}
+          onMeasurementStarted={(runId) => {
+            setMeasurement({ scope: activeCalKey, runId });
+            setActiveStep(10);
+          }}
+        />
+      )}
+      {activeStep === 10 && (
+        <StudyReadoutPanel
+          study={current}
+          overrideLoadState={readoutLoadState}
+          busy={busy}
+          waitingForRun={measurement?.scope === activeCalKey ? measurement.runId : undefined}
+        />
+      )}
+    </>
+  );
   // The interview stays mounted through creation and review. A different study
   // starts a fresh conversation and aborts any previous in-flight turn.
   function workspace(editor: ReactNode) {
-    if (!canEdit) return editor;
+    // Keep the editor at its original reading width while tables in chat can use the whole Studio page.
+    const manualSetup = (
+      <div hidden={inChat} className="mx-auto max-w-[1096px]">
+        {editor}
+      </div>
+    );
+    if (!canEdit)
+      return (
+        <>
+          {manualSetup}
+          {runPanels}
+        </>
+      );
     return (
       <div className="space-y-4">
-        <div className="mx-auto max-w-3xl flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div role="group" aria-label="Study setup mode" className="inline-flex gap-1 rounded-lg bg-muted p-1">
             <Button
               type="button"
@@ -923,27 +1100,67 @@ function StudioContent({
             Reloading will discard unsaved edits.
           </p>
         )}
-        <div hidden={!inChat} className="mx-auto max-w-3xl space-y-4">
+        <div hidden={!inChat} className="min-w-0 space-y-4">
           {inChat && serverError && (
             <p role="alert" className="text-sm text-destructive">
               {serverError.error} {serverError.nextAction}
             </p>
           )}
-          <StudioInterview
-            key={conversationKey}
-            study={current}
-            step={activeStep}
-            savedQuestion={savedQuestion}
-            busy={busy}
-            onCreate={(proposal, sessionId) => void handleCreateStudy(proposal, sessionId)}
-            onOpenEditor={() => setMode('review')}
-            onReview={(proposal) => {
-              handoff?.reviewProposalInStudio(proposal);
-              setMode('review');
-            }}
-          />
+          {guidedSetup && (
+            <GuidedSetup
+              key={activeCalKey}
+              study={guidedSetup}
+              busy={busy}
+              hasEdits={hasUnsavedEdits || Boolean(proposalReview.conflict)}
+              onEdit={(step) => {
+                setActiveStep(step);
+                setMode('manual');
+              }}
+              onAttach={(ids) => {
+                if (
+                  !guidedSetup.claims_matrix ||
+                  busy ||
+                  !ids.length ||
+                  hasUnsavedEdits ||
+                  guidedSetup.subject.example_ids.length
+                )
+                  return;
+                void handleSaveStep({
+                  current_step: 6,
+                  subject: { ...guidedSetup.subject, example_ids: ids },
+                  claims_matrix: {
+                    ...guidedSetup.claims_matrix,
+                    rows: guidedSetup.claims_matrix.rows.map((row) => ({ ...row, origin: 'from_session' })),
+                  },
+                });
+              }}
+              onSeal={() => void handleSealStudy()}
+            />
+          )}
+          <details open={!guidedSetup && !guidedRun} className="group/interview">
+            <summary hidden={!guidedSetup && !guidedRun} className="cursor-pointer text-sm text-link">
+              {activeStep === 10 ? 'Talk through my results' : 'Ask the study agent'}
+            </summary>
+            <StudioInterview
+              key={conversationKey}
+              study={current}
+              step={activeStep}
+              savedQuestion={savedQuestion}
+              busy={busy}
+              onCreate={handleCreateStudy}
+              canAccept={canAcceptProposal}
+              onAccept={acceptProposal}
+              onOpenEditor={() => setMode('review')}
+              onReview={(proposal) => {
+                handoff?.reviewProposalInStudio(proposal);
+                setMode('review');
+              }}
+            />
+          </details>
         </div>
-        <div hidden={inChat}>{editor}</div>
+        {manualSetup}
+        {/* Keep a single controller mounted across chat/manual switches, even during a confirmation. */}
+        {runPanels}
       </div>
     );
   }
@@ -2266,30 +2483,6 @@ function StudioContent({
           </CardContent>
         </Card>
       )}
-
-      {activeStep === 8 && (
-        <TrustCheckController
-          study={activeStudy}
-          loadState={trustLoadState}
-          canEdit={canEdit}
-          busy={busy}
-          onRefresh={() => void refreshCalibrations(activeStudy.study_id, activeStudy.revision_num)}
-          onProceedStep9={() => setActiveStep(9)}
-        />
-      )}
-
-      {activeStep === 9 && (
-        <Step9LaunchPanel
-          study={activeStudy}
-          trustLoadState={trustLoadState}
-          canEdit={canEdit}
-          busy={busy}
-          onRefreshCalibrations={() => void refreshCalibrations(activeStudy.study_id, activeStudy.revision_num)}
-          onGoStep8={() => setActiveStep(8)}
-        />
-      )}
-
-      {activeStep === 10 && <StudyReadoutPanel study={activeStudy} overrideLoadState={readoutLoadState} busy={busy} />}
     </div>
   );
 }

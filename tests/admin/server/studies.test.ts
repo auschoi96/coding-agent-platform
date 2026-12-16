@@ -1,3 +1,4 @@
+import { compileStudyDesign } from '@app/server/assistant/study-design';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs, { readFileSync } from 'node:fs';
@@ -34,6 +35,7 @@ import type { KitEnv } from '@app/server/kit';
 import {
   computeStudyLockDigest,
   validateArmsPlan,
+  validateClaimsMatrix,
   computeValueCardDigest,
   registerStudyRoutes,
   validateAndPrepareByoStudyConfigStage,
@@ -202,6 +204,57 @@ function makeValidArms(): StudyArmsPlan {
 }
 
 describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
+  it('round-trips explicit gates in order and preserves legacy rows without adding a field', () => {
+    const matrix = makeValidMatrix();
+    expect(validateClaimsMatrix(matrix)).toStrictEqual(matrix);
+    matrix.rows[0].required_metrics = ['schema_gates', '1_other'];
+    const saved = validateClaimsMatrix(matrix);
+    expect(validateClaimsMatrix(JSON.parse(JSON.stringify(saved)))).toStrictEqual(matrix);
+  });
+
+  it('derives linked rules in task order from the current catalog and preserves unlinked free text', () => {
+    const matrix = makeValidMatrix();
+    const collector = makeValidMetrics()[0];
+    const test: MetricTemplateSpec = {
+      schema_version: 1,
+      template_id: 'rows',
+      name: 'rows',
+      description: 'Every row appears.',
+      kind: 'gating',
+      direction: 'higher_is_better',
+      range: [0, 1],
+      source: 'tests',
+      unit: null,
+    };
+    const catalog = [collector, test];
+    expect(validateClaimsMatrix(matrix, undefined, catalog)).toStrictEqual(matrix);
+    const row = matrix.rows[0];
+    row.required_metrics = ['rows', 'schema_gates'];
+    const saved = validateClaimsMatrix(matrix, undefined, catalog);
+    expect(saved.rows[0].gating_reward_rule).toBe('rows == 1 && schema_gates >= 1');
+    saved.rows[0].required_metrics = ['rows'];
+    expect(validateClaimsMatrix(saved, undefined, catalog).rows[0].gating_reward_rule).toBe('rows == 1');
+    row.gating_reward_rule = '';
+    expect(validateClaimsMatrix(matrix, undefined, catalog).rows[0].gating_reward_rule).toBe(
+      'rows == 1 && schema_gates >= 1'
+    );
+  });
+
+  it.each([
+    { required_metrics: null },
+    { required_metrics: [] },
+    { required_metrics: 'schema_gates' },
+    { required_metrics: ['schema_gates', ''] },
+    { required_metrics: [42] },
+    { required_metrics: ['bad-name'] },
+    { required_metrics: ['a'.repeat(65)] },
+    { required_metrics: ['schema_gates', 'schema_gates'] },
+    { required_metrics: ['schema_gates'], report_only_metrics: ['schema_gates'] },
+  ])('rejects malformed required_metrics instead of discarding them (#%#)', (links) => {
+    const row = { ...makeValidMatrix().rows[0], ...links };
+    expect(() => validateClaimsMatrix({ rows: [row] })).toThrow(/required_metrics/);
+  });
+
   it('requires explicit current-only intent and keeps locks for comparison studies unchanged', () => {
     const plan = { ...makeValidArms(), arms: [] };
     expect(() => validateArmsPlan(plan)).toThrow(/candidate arms/);
@@ -363,6 +416,84 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect(canonicalJsonStringify({ b: 1, a: { d: 2, c: 3 } })).toBe('{"a":{"c":3,"d":2},"b":1}');
   });
 
+  it('saves one combined design in one draft revision without granting proof or locking anything', async () => {
+    const { app, dispatch } = createFakeApp();
+    const writes: string[] = [];
+    const oboRunSql: SqlRunner = (statement) => {
+      if (statement.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      if (statement.includes('is_account_group_member')) return Promise.resolve([['true']]);
+      if (statement.includes('INSERT INTO')) writes.push(statement);
+      return Promise.resolve([]);
+    };
+    registerStudyRoutes(app, async (_req, fn) => fn(), BASE_ENV, {
+      oboRunSql,
+      readDenylistObo: () => Promise.resolve(['restricted-example']),
+    });
+    const subject = {
+      subject_kind: 'workflow' as const,
+      example_ids: [],
+      subject_ref: 'Daily inventory',
+      redaction_checked: true,
+    };
+    const design = compileStudyDesign(
+      {
+        mode: 'current',
+        harness: 'codex',
+        evidence: 'Daily report request',
+        checks: [
+          {
+            name: 'check_rows',
+            description: 'All rows appear.',
+            required: true,
+            verify: 'Compare to independent fixture.',
+            fail: 'A row is missing.',
+          },
+        ],
+        tasks: [{ slug: 'check-totals', work: 'Inventory', goal: 'Report all rows', checks: ['check_rows'] }],
+      },
+      subject
+    );
+    const save = (data: unknown, checked = true) =>
+      dispatch('POST', '/api/cc/studies', {
+        headers: { 'content-type': 'application/json', 'x-cap-request': '1' },
+        body: { study_id: 'daily', subject: { ...subject, redaction_checked: checked }, design: data },
+      });
+    expect((await save(design, false)).status).toBe(400);
+    expect((await save({ ...design, metrics: [] })).status).toBe(400);
+    const missing = { ...design.claims_matrix.rows[0], required_metrics: ['unknown'] };
+    expect((await save({ ...design, claims_matrix: { rows: [missing] } })).status).toBe(400);
+    expect(
+      (
+        await save({
+          ...design,
+          claims_matrix: { rows: [{ ...design.claims_matrix.rows[0], proof_status: { good: true } }] },
+        })
+      ).status
+    ).toBe(400);
+    expect(
+      (await save({ ...design, purpose_brief: { ...design.purpose_brief, summary: 'restricted-example' } })).status
+    ).toBe(400);
+    expect(writes).toHaveLength(0);
+    const saved = await save(design);
+    expect(saved.status).toBe(201);
+    expect(saved.body).toMatchObject({
+      study: {
+        revision_num: 1,
+        current_step: 3,
+        status: 'draft',
+        value_card_digest: null,
+        study_lock_digest: null,
+        metrics: design.metrics,
+        purpose_brief: design.purpose_brief,
+        value_card: design.value_card,
+        claims_matrix: { suite_name: 'envs/prod/suites/daily.yaml', rows: design.claims_matrix.rows },
+        environment: design.environment,
+        arms_plan: design.arms_plan,
+      },
+    });
+    expect(writes).toHaveLength(1);
+  });
+
   it('runs strictly append-only OBO SQL (0 UPDATE/DELETE), enforces two-stage lock immutability, and blocks G6 runtime denylist', async () => {
     const executedSql: string[] = [];
     const storedRows: Array<Record<string, string | number | null>> = [];
@@ -522,9 +653,17 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
 
     // 4. Stage 1 Lock (Step 3) appends rev 2 with deterministic value_card_digest
     const validCard = makeValidCard();
+    for (const expected_revision of [null, 0, -1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
+      const invalid = await dispatch('POST', '/api/cc/studies/sdk-value-study/lock-card', {
+        headers: csrfHeaders,
+        body: { value_card: validCard, expected_revision },
+      });
+      expect(invalid.status).toBe(400);
+    }
+    expect(storedRows).toHaveLength(1);
     const lockedCardRes = await dispatch('POST', '/api/cc/studies/sdk-value-study/lock-card', {
       headers: csrfHeaders,
-      body: { value_card: validCard },
+      body: { value_card: validCard, expected_revision: 1 },
     });
     expect(lockedCardRes.status).toBe(200);
     expect(storedRows).toHaveLength(2);
@@ -545,6 +684,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     // 6. Stage 2 Seal (Step 7) appends rev 3 with study_lock_digest while preserving value_card_digest
     const metrics = makeValidMetrics();
     const matrix = makeValidMatrix();
+    matrix.rows[0].required_metrics = ['schema_gates'];
     matrix.rows[0].proof_status = { good: true, weak: true, nop: true, integrity: true, proof_id: 'proof-source' };
     const environment = makeValidEnv();
     const armsPlan = makeValidArms();
@@ -578,10 +718,12 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect(storedRows[2].revision_num).toBe(3);
     expect(storedRows[2].status).toBe('study_locked');
     expect(storedRows[2].value_card_digest).toBe(expectedCardDigest);
+    const canonicalMatrix = makeValidMatrix();
+    canonicalMatrix.rows[0] = { ...matrix.rows[0], gating_reward_rule: 'schema_gates >= 1' };
     const expectedStudyDigest = computeStudyLockDigest({
       value_card_digest: expectedCardDigest,
       metrics,
-      claims_matrix: matrix,
+      claims_matrix: canonicalMatrix,
       environment,
       arms_plan: armsPlan,
     });
@@ -632,6 +774,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     });
     expect(storedRows).toHaveLength(4);
     expect(storedRows[3].claims_matrix_json).not.toContain('proof_status');
+    expect(storedRows[3].claims_matrix_json).toContain('"required_metrics":["schema_gates"]');
     expect(storedRows[2].claims_matrix_json).toContain('proof_status');
     expect(JSON.stringify(storedRows[2])).toBe(original);
     expect((await reuse({ reuse_from: source })).status).toBe(409);
@@ -644,7 +787,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     }
   });
 
-  it('serializes competing creates and saves, refuses ambiguous revisions, and revalidates metrics after environment edits', async () => {
+  it('serializes competing creates, saves and card locks, refuses ambiguous revisions, and revalidates metrics after environment edits', async () => {
     const stored: Array<Record<string, string>> = [];
     let insertGate: { entered: () => void; wait: Promise<void> } | null = null;
     const oboRunSql: SqlRunner = async (statement, params = {}) => {
@@ -702,12 +845,16 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     const first = save('concurrent-study', { expected_revision: 1, current_step: 2 });
     await firstInsertStarted;
     const second = save('concurrent-study', { expected_revision: 1, current_step: 3 });
+    const pendingLock = dispatch('POST', '/api/cc/studies/concurrent-study/lock-card', {
+      headers,
+      body: { expected_revision: 1, value_card: makeValidCard() },
+    });
     await new Promise<void>((resolve) => setImmediate(resolve));
     const countWhileFirstPending = stored.length;
     release();
-    const results = await Promise.all([first, second]);
+    const results = await Promise.all([first, second, pendingLock]);
     expect(countWhileFirstPending).toBe(1);
-    expect(results.map((result) => result.status)).toEqual([200, 409]);
+    expect(results.map((result) => result.status)).toEqual([200, 409, 409]);
     expect(stored).toHaveLength(2);
     expect(stored[1]).toMatchObject({ revision_num: '2', current_step: '2' });
 
@@ -733,6 +880,33 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     const cleared = await save('environment-study', { expected_revision: 2, environment: null, metrics: null });
     expect(cleared.status).toBe(200);
     expect(cleared.body).toMatchObject({ study: { revision_num: 3, environment: null, metrics: null } });
+
+    const matrix = makeValidMatrix();
+    matrix.rows[0].required_metrics = ['schema_gates'];
+    const linked = await save('environment-study', {
+      expected_revision: 3,
+      metrics: makeValidMetrics(),
+      claims_matrix: matrix,
+    });
+    expect(linked.status).toBe(200);
+    expect(linked.body).toMatchObject({
+      study: { claims_matrix: { rows: [{ gating_reward_rule: 'schema_gates >= 1' }] } },
+    });
+    const changed = await save('environment-study', {
+      expected_revision: 4,
+      metrics: [{ ...makeValidMetrics()[0], direction: 'lower_is_better', gating_threshold: 0 }],
+    });
+    expect(changed.status).toBe(200);
+    expect(changed.body).toMatchObject({
+      study: { claims_matrix: { rows: [{ gating_reward_rule: 'schema_gates <= 0' }] } },
+    });
+    const beforeRemoval = stored.length;
+    const orphan = await save('environment-study', { expected_revision: 5, metrics: [] });
+    expect(orphan.status).toBe(400);
+    expect(orphan.body).toHaveProperty('error', expect.stringMatching(/required_metrics/));
+    expect(stored).toHaveLength(beforeRemoval);
+    const clearBoth = await save('environment-study', { expected_revision: 5, metrics: [], claims_matrix: null });
+    expect(clearBoth.status).toBe(200);
   });
 
   it('enforces CSRF, approver-only writes, G6 fail-closed on denylist read error, and zero UPDATE/DELETE in studies.ts source', async () => {

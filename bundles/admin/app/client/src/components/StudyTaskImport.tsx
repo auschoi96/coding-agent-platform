@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useEffectEvent, useMemo, useState, useRef } from 'react';
 import { Link } from 'react-router';
 import { getStudy } from '@/lib/studies';
 import { prepareStudyTask, studyReference, type TaskSeed } from '@/lib/study-task-import';
@@ -7,6 +7,10 @@ import { escapeInvisibleChars } from '@/lib/format';
 
 interface Props {
   embedded?: boolean;
+  guided?: boolean;
+  onAddExample?: () => void;
+  examplesLoading?: boolean;
+  examplesError?: string | null;
   studyId: string;
   target: string;
   revision: string | null;
@@ -19,21 +23,16 @@ interface Props {
 export function StudyTaskImport(props: Props) {
   const [study, setStudy] = useState<StudySpecRevision | null>(null);
   const [error, setError] = useState('');
-  const [index, setIndex] = useState(0);
-  const [example, setExample] = useState('');
+  const [selectedIndex, setIndex] = useState<number | null>(null);
+  const [example, setExample] = useState<string | null>(null);
   const [replace, setReplace] = useState(false);
   const [checking, setChecking] = useState(false);
-  const { studyId, revision } = props;
+  const { studyId, revision, guided, target } = props;
   const activeRequest = useRef(0);
-  useEffect(
-    () => () => {
-      activeRequest.current++;
-    },
-    [studyId, revision, props.busy, props.hasDraft]
-  );
+  const [prefilledExample, setPrefilledExample] = useState<string | null>(null);
+  const ref = useMemo(() => studyReference(studyId, revision), [studyId, revision]);
   useEffect(() => {
     let active = true;
-    const ref = studyReference(studyId, revision);
     if (!ref) {
       setError('Reopen the saved task plan from Studio.');
       return;
@@ -53,39 +52,67 @@ export function StudyTaskImport(props: Props) {
     return () => {
       active = false;
     };
-  }, [studyId, revision]);
-  const rows = study?.claims_matrix?.rows ?? [];
-  const row = rows[index];
-  const examples = props.exampleIds.filter((id) => study?.subject.example_ids.includes(id));
-  const ref = studyReference(studyId, revision);
-  let seed: TaskSeed | undefined;
-  let problem = '';
-  if (study && ref) {
-    try {
-      const planned = prepareStudyTask(study, ref, index);
-      if (study.claims_matrix?.suite_name !== `envs/${props.target}/suites/${planned.suiteName}.yaml`)
-        throw new Error('The target suite belongs to a different environment.');
-      seed = planned;
-    } catch (e) {
-      problem = e instanceof Error ? e.message : 'Review the saved task.';
-    }
-  }
-  const chosen = examples.includes(example) ? example : examples.length === 1 ? examples[0] : '';
-  const disabled = checking || props.busy;
+  }, [ref]);
+  const tasks = useMemo(() => {
+    if (!study || !ref) return [];
+    return (study.claims_matrix?.rows ?? [])
+      .map((row, index) => ({ row, index }))
+      .filter(({ row }) => !guided || row.origin === 'from_session')
+      .map(({ row, index }) => {
+        try {
+          const seed = prepareStudyTask(study, ref, index);
+          if (study.claims_matrix?.suite_name !== `envs/${target}/suites/${seed.suiteName}.yaml`)
+            throw new Error('The target suite belongs to a different environment.');
+          return { row, index, seed };
+        } catch (e) {
+          return { row, index, problem: e instanceof Error ? e.message : 'Review the saved task.' };
+        }
+      });
+  }, [study, ref, guided, target]);
+  const preferred = guided ? tasks.find((t) => t.seed && !t.seed.checksToCompile.length) : undefined;
+  const task = tasks.find((t) => t.index === selectedIndex) ?? preferred ?? tasks[0];
+  const { row, seed, problem, index } = task ?? {};
+  // The matrix has no task-to-example mapping. Keep the first active saved example
+  // as a suggestion across task changes, and let the user choose the pairing.
+  const examples = guided
+    ? (study?.subject.example_ids.filter((id) => props.exampleIds.includes(id)) ?? [])
+    : props.exampleIds.filter((id) => study?.subject.example_ids.includes(id));
+  const chosen =
+    example && examples.includes(example)
+      ? example
+      : examples.length === 1 || (guided && example === null)
+        ? (examples[0] ?? '')
+        : '';
+  const single = guided && tasks.length === 1 && examples.length === 1;
+  const unavailable = Boolean(guided && (props.examplesLoading || props.examplesError));
+  const disabled = checking || props.busy || unavailable;
+  useEffect(
+    () => () => {
+      activeRequest.current++;
+    },
+    [ref, target, chosen, single, props.busy, props.hasDraft, unavailable]
+  );
+  const review = useEffectEvent(() => void importTask());
+  const canPrefill = single && preferred && !disabled && !props.hasDraft && !prefilledExample && !error;
+  useEffect(() => {
+    if (canPrefill) review();
+  }, [canPrefill]);
   async function importTask() {
-    if (!seed || !chosen || !ref || disabled || (props.hasDraft && !replace)) return;
+    if (!seed || seed.checksToCompile.length || !chosen || !ref || disabled || (props.hasDraft && !replace)) return;
     const request = ++activeRequest.current;
     setChecking(true);
     try {
       const latest = await getStudy(ref.id);
+      if (request !== activeRequest.current) return;
       if (!latest.canEdit || !latest.study.subject.example_ids.includes(chosen)) throw new Error();
       const confirmed = prepareStudyTask(latest.study, ref, index);
       if (JSON.stringify(confirmed) !== JSON.stringify(seed)) throw new Error();
-      if (request !== activeRequest.current) return;
       props.onUse(confirmed, chosen);
+      if (single) setPrefilledExample(chosen);
       setReplace(false);
     } catch {
-      setError('The study or your access changed. Reopen Studio before importing.');
+      if (request === activeRequest.current)
+        setError('The study or your access changed. Reopen Studio before importing.');
     } finally {
       setChecking(false);
     }
@@ -93,7 +120,9 @@ export function StudyTaskImport(props: Props) {
   return (
     <section className="rounded-xl border border-border bg-card p-4 space-y-3 text-sm" data-testid="study-task-import">
       <div className="flex flex-wrap justify-between gap-2">
-        <h2 className="font-semibold">Build a Harbor task from {escapeInvisibleChars(studyId)}</h2>
+        <h2 className="font-semibold">
+          {guided ? 'Saved task plan' : <>Build a Harbor task from {escapeInvisibleChars(studyId)}</>}
+        </h2>
         {!props.embedded && (
           <Link className="text-link underline" to="/evals?view=studio">
             Return to Studio
@@ -104,8 +133,31 @@ export function StudyTaskImport(props: Props) {
         <p role="alert">{error}</p>
       ) : !study ? (
         <p role="status">Loading study…</p>
+      ) : guided && props.examplesLoading ? (
+        <p role="status">Checking saved examples…</p>
+      ) : guided && props.examplesError ? (
+        <p role="alert">Could not load registered examples. {props.examplesError}</p>
+      ) : guided && !examples.length ? (
+        <div className="space-y-2">
+          <p>No active example matches this plan.</p>
+          {props.onAddExample && (
+            <button type="button" className="text-link underline" onClick={props.onAddExample}>
+              Add a session in Step 1
+            </button>
+          )}
+        </div>
+      ) : single && prefilledExample === chosen && seed ? (
+        <p>
+          Revision {study.revision_num} · {escapeInvisibleChars(seed.taskSlug)} · {escapeInvisibleChars(chosen)}. Review
+          the draft and cost before starting generation.
+        </p>
+      ) : single && checking && seed && !props.hasDraft ? (
+        <p role="status">
+          Checking revision {study.revision_num} for {escapeInvisibleChars(seed.taskSlug)}…
+        </p>
       ) : (
         <>
+          {guided && !single && <p>Check which example fits this task before reviewing the cost.</p>}
           <div className="grid gap-3 sm:grid-cols-2">
             <label>
               Planned task
@@ -119,7 +171,7 @@ export function StudyTaskImport(props: Props) {
                   setReplace(false);
                 }}
               >
-                {rows.map((r, i) => (
+                {tasks.map(({ row: r, index: i }) => (
                   <option key={r.task_slug + '-' + r.claim_id} value={i}>
                     {escapeInvisibleChars(r.task_slug)}
                   </option>

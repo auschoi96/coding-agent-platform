@@ -64,6 +64,25 @@ gateway, identities, Sandboxes, evaluation package and result storage. A SQL que
   does not create a reviewed study. Keep the first valid measurement as a reference. A gain requires a
   [comparable result](how-evals-work.md), and accepting a baseline is a separate decision.
 
+### Start with a goal
+
+Open **Evals → Study Studio**. Describe the work or attach a guide or sessions. The agent can
+propose the goal, criteria, checks, task examples and initial setup together. It asks for a choice
+when an answer changes the design. Pick a suggested reply or write your own.
+
+Check the short summary. Expand **Review criteria, tasks and setup** for the pass rules, failure cases and evidence.
+Ask for changes in the same chat. Choose **Save as editable draft** to keep editing, or **Save study and lock
+criteria** to fix the success criteria. Neither action launches an evaluation.
+
+Studio checks which tasks are installed and have proof. A document describes tasks. To make them runnable,
+use a real session as a starting point for generation, or provide task files. Review the cost before
+generation. The tests still need proof and adoption. A small pilot can show what happened on those tasks.
+Broader claims require a representative sample and enough tasks to detect the change you care about.
+
+Review the run setup and lock the test plan. A comparison also needs an actual candidate configuration.
+Confirm calibration and measurement separately. Keep Studio open for automatic checks of calibration
+receipts and results. If a read fails, use Refresh to check again. You can switch to **Manual setup** for individual fields.
+
 ### Use multiple workspace sessions
 
 In Study Studio, open the session picker and choose **Pick from workspace**. Check the sessions you want,

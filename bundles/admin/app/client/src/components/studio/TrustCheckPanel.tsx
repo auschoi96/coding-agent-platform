@@ -30,6 +30,7 @@ export interface TrustCheckPanelProps {
   study: StudySpecRevision;
   loadState: TrustCheckLoadState;
   canEdit: boolean;
+  guided?: boolean;
   busy?: boolean;
   onRefresh?: () => void;
   onLaunchKnownAnswer?: () => void;
@@ -41,6 +42,7 @@ export function TrustCheckPanel({
   study,
   loadState,
   canEdit,
+  guided = false,
   busy = false,
   onRefresh,
   onLaunchKnownAnswer,
@@ -55,7 +57,11 @@ export function TrustCheckPanel({
       <Card data-testid="trust-check-loading">
         <CardHeader>
           <CardTitle className="text-base">Step 8 — Can You Trust This Eval?</CardTitle>
-          <CardDescription>Loading calibration receipts from cap_evals.study_calibration_v1…</CardDescription>
+          <CardDescription>
+            {guided
+              ? 'Checking for calibration results…'
+              : 'Loading calibration receipts from cap_evals.study_calibration_v1…'}
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
           <Skeleton className="h-12 w-full" />
@@ -96,7 +102,7 @@ export function TrustCheckPanel({
   const { latest, state } = resolveStudyCalibration(study, loadState.calibrations);
   const gate = evaluateStep9Gate(study, latest);
 
-  return (
+  const checks = (
     <Card data-testid="study-step-8">
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -224,7 +230,7 @@ export function TrustCheckPanel({
                 onClick={onLaunchKnownAnswer}
               >
                 <Play className="mr-1.5 size-3.5" aria-hidden="true" />
-                Run Known-Answer Check ($0.00)
+                {guided ? 'Review grader check ($0.00 model spend)' : 'Run Known-Answer Check ($0.00)'}
               </Button>
               {!onLaunchKnownAnswer && <p className="text-xs text-muted-foreground">Not connected in this release</p>}
             </div>
@@ -259,44 +265,97 @@ export function TrustCheckPanel({
               Runs <span className="font-mono">current</span>, <span className="font-mono">aa-null</span>, and{' '}
               <span className="font-mono">known-bad</span> in one window with zero study arms.
             </p>
-            <div className="pt-1">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                data-testid="launch-calibration-btn"
-                disabled={!onLaunchCalibration || !canEdit || !isStudyLocked || busy}
-                onClick={onLaunchCalibration}
-              >
-                <Play className="mr-1.5 size-3.5" aria-hidden="true" />
-                Run Single-Window Calibration
-              </Button>
-              {!onLaunchCalibration && <p className="text-xs text-muted-foreground">Not connected in this release</p>}
-            </div>
+            {(!guided || gate.allowed) && (
+              <div className="pt-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="launch-calibration-btn"
+                  disabled={!onLaunchCalibration || !canEdit || !isStudyLocked || busy}
+                  onClick={onLaunchCalibration}
+                >
+                  <Play className="mr-1.5 size-3.5" aria-hidden="true" />
+                  {guided ? 'Review another calibration' : 'Run Single-Window Calibration'}
+                </Button>
+                {!onLaunchCalibration && <p className="text-xs text-muted-foreground">Not connected in this release</p>}
+              </div>
+            )}
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
-          <div className="text-xs text-muted-foreground">
-            {!onProceedStep9
-              ? 'Not connected in this release'
-              : gate.allowed
-                ? gate.withWarning
-                  ? 'Step 9 unlocked with warnings — confirm caveats before launching study arms.'
-                  : 'Step 9 unlocked — sealed study digests match this verified trust receipt.'
-                : 'Step 9 blocked until Step 8 trust check passes on the current sealed study digests.'}
+        {!guided && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+            <div className="text-xs text-muted-foreground">
+              {!onProceedStep9
+                ? 'Not connected in this release'
+                : gate.allowed
+                  ? gate.withWarning
+                    ? 'Step 9 unlocked with warnings — confirm caveats before launching study arms.'
+                    : 'Step 9 unlocked — sealed study digests match this verified trust receipt.'
+                  : 'Step 9 blocked until Step 8 trust check passes on the current sealed study digests.'}
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              data-testid="proceed-step9-btn"
+              disabled={!onProceedStep9 || !canEdit || busy || !gate.allowed}
+              onClick={onProceedStep9}
+            >
+              <ShieldCheck className="mr-1.5 size-3.5" aria-hidden="true" />
+              Proceed to Step 9 Launch
+            </Button>
           </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+
+  if (!guided) return checks;
+  return (
+    <Card data-testid="guided-trust-check">
+      <CardHeader>
+        <CardTitle className="text-base">{gate.allowed ? 'Review your measurement' : 'Check the benchmark'}</CardTitle>
+        <CardDescription>
+          {gate.allowed || gate.reason === 'study_not_locked'
+            ? gate.message
+            : 'Calibration checks whether the benchmark catches a known regression and treats identical setups alike. It can incur model costs. No candidate runs yet.'}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        {!canEdit && <p>Only workspace approvers can launch checks or measurements.</p>}
+        {!gate.allowed && latest && gate.reason !== 'study_not_locked' && (
+          <p className="text-destructive">{gate.message}</p>
+        )}
+        {state === 'ambiguous' && <p>There is no unique latest receipt. Calibrate again.</p>}
+        {state === 'stale' && <p>The previous result doesn’t match this study lock.</p>}
+        {gate.allowed ? (
           <Button
             type="button"
             size="sm"
             data-testid="proceed-step9-btn"
-            disabled={!onProceedStep9 || !canEdit || busy || !gate.allowed}
+            disabled={!onProceedStep9 || !canEdit || busy}
             onClick={onProceedStep9}
           >
-            <ShieldCheck className="mr-1.5 size-3.5" aria-hidden="true" />
-            Proceed to Step 9 Launch
+            Review measurement
           </Button>
-        </div>
+        ) : (
+          <Button
+            type="button"
+            size="sm"
+            data-testid="launch-calibration-btn"
+            disabled={!onLaunchCalibration || !canEdit || !isStudyLocked || busy}
+            onClick={onLaunchCalibration}
+          >
+            Review calibration and cost
+          </Button>
+        )}
+        <details>
+          <summary className="cursor-pointer text-sm">
+            Grader check ($0.00 model spend) and calibration evidence
+          </summary>
+          {checks}
+        </details>
       </CardContent>
     </Card>
   );

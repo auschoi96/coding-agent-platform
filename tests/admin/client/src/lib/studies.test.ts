@@ -7,10 +7,12 @@ import {
   computeStudySetupStatus,
   createStudy,
   isBareCurrentArmPlaceholder,
+  lockStudyCard,
   sanitizeArmsPlanForServer,
   saveStudyRevision,
   sealStudyLock,
   validateReuseStudyIdClient,
+  validateStep5ClaimsMatrixClient,
   validateStep7ArmsPlanClient,
 } from '@/lib/studies';
 import { evaluateStep9Gate, selectLatestMatchingCalibrationReceipt } from '@/lib/trust-check';
@@ -61,6 +63,54 @@ describe('client/src/lib/studies — guided setup & reuse helpers', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it('validates explicit check names separately from legacy free-text rules', () => {
+    function validate(required_metrics: string[] | undefined, gating_reward_rule = '') {
+      return validateStep5ClaimsMatrixClient(
+        {
+          suite_name: 'envs/prod/suites/weekly.yaml',
+          rows: [
+            {
+              task_slug: 'totals',
+              claim_id: 'C1',
+              claims_covered: ['C1'],
+              origin: 'from_session',
+              work_type: 'fix',
+              prompt_goal: 'Fix totals.',
+              report_only_metrics: ['sorted'],
+              required_metrics,
+              gating_reward_rule,
+            },
+          ],
+        },
+        null
+      );
+    }
+    expect(validate(undefined).ok).toBe(false);
+    expect(validate(undefined, 'Manual gate').ok).toBe(true);
+    expect(validate(['total']).ok).toBe(true);
+    for (const names of [[], [''], ['total', ' '], ['total', 'total'], ['sorted']]) {
+      expect(validate(names, 'old_check == 1').ok).toBe(false);
+    }
+  });
+
+  it('lockStudyCard sends the expected revision only when supplied', async () => {
+    const fetchMock = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(() =>
+      Promise.resolve(Response.json({ study: makeStudy() }))
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const card = { claims: [], planned_attempts: 5 };
+
+    await lockStudyCard('sdk-v2-study', card, 4);
+    await lockStudyCard('sdk-v2-study', card);
+
+    const bodies = fetchMock.mock.calls.map(([url, init]) => {
+      expect(url).toBe('/api/cc/studies/sdk-v2-study/lock-card');
+      expect(init.method).toBe('POST');
+      return JSON.parse(typeof init.body === 'string' ? init.body : '') as unknown;
+    });
+    expect(bodies).toEqual([{ value_card: card, expected_revision: 4 }, { value_card: card }]);
   });
 
   it('createStudy sends reuse_from without a subject key', async () => {

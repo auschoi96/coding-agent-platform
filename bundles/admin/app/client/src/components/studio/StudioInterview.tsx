@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { ArrowUp, Paperclip, Sparkles, Square } from 'lucide-react';
 import {
@@ -14,6 +14,8 @@ import { AUTH_FAILURE_EVENT } from '@/lib/kit';
 import { AssistantMarkdown } from '@/components/AssistantMarkdown';
 import { getNextUnansweredInterviewQuestion, type StudyInterviewQuestion } from '@/lib/study-step-proposal';
 import { interviewQuestion } from '@/lib/interview-question';
+import { StudyDesignPreview } from './StudyDesignPreview';
+import { StudioProposalSummary } from './StudioProposalSummary';
 import { StudyDocumentPicker } from './StudyDocumentPicker';
 import { BenchmarksPage } from '@/pages/Benchmarks';
 import { StudyStepProposalCard } from '@/components/StudyStepProposalCard';
@@ -25,10 +27,30 @@ interface Props {
   step: number;
   busy: boolean;
   savedQuestion?: StudyInterviewQuestion | null;
-  onCreate: (proposal: StudyIntakeProposal, sessionId: string) => void;
+  onCreate: (
+    proposal: StudyIntakeProposal,
+    sessionId: string,
+    lockCriteria?: boolean
+  ) => Promise<StudySpecRevision | undefined>;
+  canAccept: (proposal: StudyStepProposal) => boolean;
+  onAccept: (proposal: StudyStepProposal) => Promise<StudySpecRevision | undefined>;
   onReview: (proposal: StudyStepProposal) => void;
   onOpenEditor: () => void;
 }
+
+const draftNext = new Map([
+  [2, 'Draft the goal and scope from our conversation and the evidence I provided.'],
+  [3, 'Draft success criteria and examples of failures using my saved goal.'],
+  [4, 'Draft required pass/fail tests and optional quality measures from my locked criteria.'],
+  [5, 'Draft a diverse set of tasks for my saved checks, including failure cases.'],
+]);
+
+const actionLabel: Partial<Record<StudyStepProposal['step'], string>> = {
+  2: 'Save and draft criteria',
+  3: 'Lock criteria and draft checks',
+  4: 'Save and draft tasks',
+  5: 'Save tasks and review setup',
+};
 
 const suggestions = [
   'How well does my coding agent do my work today?',
@@ -49,7 +71,17 @@ function Message({ turn }: { turn: Turn }) {
   return <AssistantMarkdown text={turn.text} />;
 }
 
-export function StudioInterview({ study, step, busy, savedQuestion, onCreate, onReview, onOpenEditor }: Props) {
+export function StudioInterview({
+  study,
+  step,
+  busy,
+  savedQuestion,
+  onCreate,
+  canAccept,
+  onAccept,
+  onReview,
+  onOpenEditor,
+}: Props) {
   const availability = useAssistantAvailability();
   const [input, setInput] = useState('');
   const [documentKey, setDocumentKey] = useState(0);
@@ -77,6 +109,8 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
   const [cost, setCost] = useState('');
   const [proposal, setProposal] = useState<Proposal | null>(null);
   const [checked, setChecked] = useState(false);
+  const saving = useRef(false);
+  const [continuation, setContinuation] = useState<{ scope: string; step: number } | null>(null);
   const request = useRef<AbortController | null>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
@@ -87,6 +121,7 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
     const reset = () => {
       request.current?.abort();
       setTurns([]);
+      setContinuation(null);
       setExamples('closed');
       setDocumentKey((k) => k + 1);
       setAttachment(null);
@@ -144,7 +179,7 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
     composer.current?.focus();
   }
 
-  async function send(raw: string) {
+  async function send(raw: string, automatic = false) {
     if (pendingReview) return;
     const message = raw.trim() || (canDraft ? 'Draft a benchmark from this document.' : '');
     if (!message || request.current || busy || !availability.available) return;
@@ -212,7 +247,7 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
               ? e.message
               : 'Could not reach the study agent.'
         );
-        setInput(message);
+        if (!automatic) setInput(message);
       }
     } finally {
       request.current = null;
@@ -220,6 +255,39 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
       setPartial('');
     }
   }
+
+  // Queue one draft only after the user explicitly chose to save and continue.
+  // A mount, a resumed chat or an unrelated revision must never trigger a request.
+  async function saveAndContinue(save: () => Promise<StudySpecRevision | undefined>, next: number) {
+    if (saving.current || request.current || busy || input.trim() || pendingReview) return;
+    saving.current = true;
+    try {
+      const saved = await save();
+      if (saved && draftNext.has(next))
+        setContinuation({ scope: `${saved.study_id}@${saved.revision_num}`, step: next });
+    } finally {
+      saving.current = false;
+    }
+  }
+
+  const continueOnce = useEffectEvent((target: NonNullable<typeof continuation>) => {
+    const message = draftNext.get(target.step);
+    if (
+      message &&
+      target.scope === scope &&
+      target.step === step &&
+      session &&
+      !input.trim() &&
+      !pendingReview &&
+      !composer.current?.closest?.('[hidden]')
+    )
+      void send(message, true);
+  });
+  useEffect(() => {
+    if (!continuation || busy) return;
+    setContinuation(null);
+    continueOnce(continuation);
+  }, [continuation, busy]);
 
   const hasDraft = Boolean(study);
   const newProposal = proposal && !('step' in proposal) && !hasDraft ? proposal : null;
@@ -263,6 +331,18 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
   const foldDetails =
     question && (question.details.length > 200 || question.details === last?.text || question.details.includes('?'));
   const disabled = working || busy || !availability.available;
+  const readyToContinue = !disabled && !pendingReview && !input.trim();
+  const suggestChecks = Boolean(start && study && step === 4 && study.value_card_digest && !study.metrics?.length);
+  const choices =
+    question?.choices ??
+    (suggestChecks
+      ? ['Draft checks for me', 'Show an example first']
+      : question && study && (step === 3 || step === 4)
+        ? ['Use your recommendation', 'Show an example first']
+        : undefined);
+  const direct = edit && actionLabel[edit.step] && canAccept(edit);
+  const guided = step <= 5 && design;
+
   return (
     <section
       className="overflow-hidden rounded-xl border border-border bg-card shadow-sm"
@@ -280,7 +360,7 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
             'New study'
           )}
         </div>
-        {study && (
+        {study && !edit && (
           <Button type="button" size="sm" variant="outline" onClick={onOpenEditor}>
             Open Step {step}
           </Button>
@@ -295,7 +375,9 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
         {start && !study && (
           <div className="space-y-2">
             <h2 className="text-xl font-semibold tracking-tight">{guidance.question}</h2>
-            <p className="text-muted-foreground">A sentence is enough. We’ll choose the metrics together.</p>
+            <p className="text-muted-foreground">
+              Share a goal, document or session. I’ll draft the checks, test cases and setup for your review.
+            </p>
             <details>
               <summary className="cursor-pointer text-sm text-link">See examples</summary>
               <div className="mt-2 flex flex-col items-start gap-2">
@@ -332,13 +414,20 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
             {session && turns.length > 0 && !last?.scope && ' Conversation resumed. Earlier drafts are in the history.'}
           </p>
         )}
-        {visible.map((turn) => (
-          <Message key={turn.id} turn={turn} />
-        ))}
+        {visible.map((turn) =>
+          guided && turn.role === 'assistant' && turn.text.length > 320 && (proposal || !turn.text.includes('?')) ? (
+            <details key={turn.id}>
+              <summary className="cursor-pointer text-sm text-link">Show explanation</summary>
+              <Message turn={turn} />
+            </details>
+          ) : (
+            <Message key={turn.id} turn={turn} />
+          )
+        )}
         {working && (
           <div role="status">
             {partial ? (
-              <div className={study ? undefined : 'line-clamp-3'}>
+              <div className={design ? 'line-clamp-3' : undefined}>
                 <AssistantMarkdown text={partial} />
               </div>
             ) : (
@@ -365,9 +454,15 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
             className="space-y-3 rounded-lg border border-border bg-muted/20 p-4"
             data-testid="studio-intake-proposal"
           >
-            <h3 className="font-semibold break-all">Proposed draft · {newProposal.studyId}</h3>
-            <p className="break-words whitespace-pre-wrap">{newProposal.subject.subject_ref}</p>
-            <p>Study type · {newProposal.subject.subject_kind?.replaceAll('_', ' ') || 'Workflow'}</p>
+            {newProposal.design ? (
+              <StudyDesignPreview design={newProposal.design} />
+            ) : (
+              <>
+                <h3 className="font-semibold break-all">Proposed draft · {newProposal.studyId}</h3>
+                <p className="break-words whitespace-pre-wrap">{newProposal.subject.subject_ref}</p>
+                <p>Study type · {newProposal.subject.subject_kind?.replaceAll('_', ' ') || 'Workflow'}</p>
+              </>
+            )}
             {!!newProposal.subject.example_ids.length && (
               <p className="break-all">Examples · {newProposal.subject.example_ids.join(', ')}</p>
             )}
@@ -386,20 +481,93 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
               />
               I’ve reviewed this draft for sensitive information.
             </label>
-            <Button
-              type="button"
-              disabled={!checked || busy || working}
-              data-testid="studio-create-proposal"
-              onClick={() => onCreate(newProposal, session)}
-            >
-              Create study draft
-            </Button>
+            {newProposal.design && (
+              <p className="text-sm">
+                Locking fixes the success criteria. Tasks still need proof. Nothing runs until you confirm.
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                disabled={!checked || !readyToContinue}
+                data-testid="studio-create-proposal"
+                onClick={() =>
+                  void saveAndContinue(
+                    () => onCreate(newProposal, session, Boolean(newProposal.design)),
+                    newProposal.design ? 0 : 2
+                  )
+                }
+              >
+                {newProposal.design ? 'Save study and lock criteria' : 'Create study and draft goals'}
+              </Button>
+              {newProposal.design && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={!checked || !readyToContinue}
+                  data-testid="studio-save-only"
+                  onClick={() => void saveAndContinue(() => onCreate(newProposal, session), 0)}
+                >
+                  Save as editable draft
+                </Button>
+              )}
+            </div>
           </div>
         )}
         {edit && (
           <StudyStepProposalCard
             proposal={edit}
             status="pending"
+            busy={busy}
+            summary={
+              edit.step <= 5 ? (
+                <>
+                  <StudioProposalSummary proposal={edit} />
+                  {edit.proposedTasks && (
+                    <details className="text-sm">
+                      <summary className="cursor-pointer text-link">
+                        {edit.proposedTasks.rows.length} proposed tasks · See coverage
+                      </summary>
+                      <ul className="list-disc pl-5">
+                        {edit.proposedTasks.rows.map((row) => (
+                          <li key={row.task_slug}>
+                            {row.prompt_goal} · {row.claims_covered.join(', ')}
+                          </li>
+                        ))}
+                      </ul>
+                      <p>Target suite · {edit.proposedTasks.suite_name}. Tasks still need proof.</p>
+                    </details>
+                  )}
+                  {direct && (edit.step === 5 || edit.proposedTasks) && !study?.subject.byo_runtime && (
+                    <p className="text-sm text-muted-foreground">
+                      {!study?.environment && 'This saves the default Ubuntu environment. '}
+                      {!study?.arms_plan &&
+                        study?.value_card?.claims.every((c) => c.pre_registered_claim === 'baseline') &&
+                        `Current setup only · ${study.value_card.planned_attempts ?? 5} attempts per task. `}
+                      No job starts when you save.
+                    </p>
+                  )}
+                  {direct && edit.step === 3 && (
+                    <p className="text-sm">
+                      Locking fixes these criteria for this study. You can still edit them before locking.
+                    </p>
+                  )}
+                </>
+              ) : undefined
+            }
+            primaryAction={
+              direct ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="studio-accept-proposal"
+                  disabled={!readyToContinue}
+                  onClick={() => void saveAndContinue(() => onAccept(edit), edit.proposedTasks ? 0 : edit.step + 1)}
+                >
+                  {edit.proposedTasks ? 'Save checks and tasks' : actionLabel[edit.step]}
+                </Button>
+              ) : undefined
+            }
             onReject={() => setProposal(null)}
             onReviewInStudio={(p) => {
               setProposal(null);
@@ -433,22 +601,29 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
                 Resume conversation
               </Button>
             )}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="studio-continue"
-              disabled={disabled || pendingReview || Boolean(input.trim())}
-              onClick={() =>
-                void send(
-                  step === 10
-                    ? 'Read my verified Step 10 results. Explain how my agent performed against my criteria, what the data cannot tell me, and what I should retest.'
-                    : 'Read the latest saved study and guide me through the next step. Draft it if you have enough information.'
-                )
-              }
-            >
-              {step === 10 ? 'Talk through my results' : 'Help me with the next step'}
-            </Button>
+            {!suggestChecks && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="studio-continue"
+                disabled={disabled || pendingReview || Boolean(input.trim())}
+                onClick={() =>
+                  void send(
+                    step === 10
+                      ? 'Read my verified Step 10 results. Explain how my agent performed against my criteria, what the data cannot tell me, and what I should retest.'
+                      : (draftNext.get(step) ??
+                          'Read the latest saved study and guide me through the next step. Draft it if you have enough information.')
+                  )
+                }
+              >
+                {step === 10
+                  ? 'Talk through my results'
+                  : step === 3 && !study.value_card
+                    ? 'Draft success criteria'
+                    : 'Help me with the next step'}
+              </Button>
+            )}
           </div>
         )}
         {examples !== 'closed' && (
@@ -475,6 +650,35 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
             <AssistantMarkdown text={prompt} />
           </div>
         )}
+        {suggestChecks && (
+          <p className="text-sm text-muted-foreground">
+            Required checks decide whether a task passes. Optional measures show where it could improve.
+            {study?.value_card?.claims[0]?.falsifier_rule && (
+              <span className="mt-1 block break-words">
+                Example failure · {study.value_card.claims[0].falsifier_rule}
+              </span>
+            )}
+          </p>
+        )}
+        {choices && (
+          <div role="group" aria-label="Suggested replies" className="flex flex-wrap gap-2">
+            {choices.map((answer, i) => (
+              <Button
+                key={answer}
+                type="button"
+                size="sm"
+                variant={i === 0 ? 'default' : 'outline'}
+                className="h-auto max-w-full whitespace-normal py-2 text-left [overflow-wrap:anywhere]"
+                disabled={!readyToContinue}
+                data-testid={`studio-choice-${i}`}
+                onClick={() => void send(suggestChecks && i === 0 ? (draftNext.get(4) ?? answer) : answer)}
+              >
+                {answer}
+                {i === 0 ? ' (Recommended)' : ''}
+              </Button>
+            ))}
+          </div>
+        )}
         <form
           className="space-y-2"
           onSubmit={(e) => {
@@ -490,7 +694,7 @@ export function StudioInterview({ study, step, busy, savedQuestion, onCreate, on
             data-testid="studio-message"
             disabled={working || busy}
             aria-describedby={prompt ? 'studio-current-question' : undefined}
-            placeholder={placeholder}
+            placeholder={choices ? 'Or write your own answer…' : edit || newProposal ? 'Ask for changes…' : placeholder}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {

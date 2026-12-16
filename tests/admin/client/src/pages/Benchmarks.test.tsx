@@ -173,7 +173,8 @@ vi.mock('@/lib/swr-query', () => ({
 vi.mock('@/lib/kit', () => ({
   useKit: () => ({ workspaceUrl: 'https://example.databricks.com', catalog: 'test_cat', target: 'dev' }),
   useCatalogParams: () => ({ catalog: 'test_cat' }),
-  useJson: (url: string) => {
+  useJson: (url: string | null) => {
+    if (!url) return { data: null, loading: false, error: null };
     if (url.startsWith('/api/cc/benchmarks/sessions')) {
       return (
         jsonState.get('sessions') ?? {
@@ -202,6 +203,8 @@ vi.mock('@/lib/kit', () => ({
 
 import { parseClusterFilterParams } from '@/lib/format';
 import { BenchmarksPage } from '@/pages/Benchmarks';
+import { StudioTasks } from '@/components/studio/StudioBenchmarks';
+import type { StudySpecRevision } from '@app/shared/study-types';
 import { COMMAND_PALETTE_DESTINATIONS } from '@/lib/navigation';
 import { GETTING_STARTED_ITEMS_META, PAGE_PLAIN_COPY, TOUR_STOPS } from '@app/shared/tour-content';
 
@@ -1325,6 +1328,132 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
     mounted.unmount();
     dom.cleanup();
     vi.unstubAllGlobals();
+  });
+});
+
+describe('Studio task builder', () => {
+  const study: StudySpecRevision = {
+    study_id: 'sdk',
+    revision_num: 2,
+    status: 'card_locked',
+    current_step: 6,
+    owner_user: 'tester',
+    assistant_session_id: null,
+    created_at: '2026-12-13T01:00:00Z',
+    purpose_brief: null,
+    value_card: null,
+    value_card_digest: 'a'.repeat(64),
+    card_locked_by: null,
+    card_locked_at: null,
+    study_lock_digest: null,
+    study_locked_at: null,
+    study_locked_by: null,
+    environment: null,
+    metrics: null,
+    arms_plan: null,
+    subject: { example_ids: ['missing', 'saved'] },
+    claims_matrix: {
+      suite_name: 'envs/dev/suites/sdk.yaml',
+      rows: [
+        {
+          task_slug: 'repair',
+          claim_id: 'C1',
+          claims_covered: ['C1'],
+          origin: 'from_session',
+          work_type: 'fix',
+          prompt_goal: 'Repair the parser',
+          gating_reward_rule: 'All inputs parse',
+          report_only_metrics: [],
+        },
+      ],
+    },
+  };
+
+  it('opens the single matching session at cost review, preserves edits and never submits', async () => {
+    const dom = installTestDom();
+    vi.useFakeTimers();
+    capturedButtons.length = 0;
+    const request = vi.fn((url: string, _init?: RequestInit) =>
+      Promise.resolve(
+        url === '/api/cc/studies/sdk'
+          ? Response.json({ canEdit: true, study })
+          : Response.json({ previewDigest: 'a'.repeat(64), preview: { tasks: 1, attempts: 1, display: 'unknown' } })
+      )
+    );
+    vi.stubGlobal('fetch', request);
+    jsonState.set('examples', {
+      data: {
+        examples: [{ exampleId: 'other' }, { exampleId: 'saved' }],
+        runs: [],
+      },
+    });
+    const mounted = mountReact(
+      <MemoryRouter>
+        <StudioTasks guided study={study} onSelectStep={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    onTestFinished(() => {
+      mounted.unmount();
+      dom.cleanup();
+      jsonState.clear();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(dom.container.textContent).toContain('Cost preview & confirmation');
+    expect(dom.container.textContent).toContain('I have reviewed this cost preview');
+    expect(dom.container.textContent).not.toContain('Replace the current generation draft');
+    const lastButton = (text: string) => capturedButtons.filter((button) => button.text.includes(text)).at(-1);
+    expect(lastButton('Start generation')?.disabled).toBe(true);
+    function inputs(node: typeof dom.container): (typeof dom.container)[] {
+      if (node.tagName === 'INPUT') return [node];
+      return node.childNodes.flatMap((child) => ('tagName' in child ? inputs(child as typeof dom.container) : []));
+    }
+    const fields = inputs(dom.container);
+    expect(fields.map((field) => field.value)).toEqual(
+      expect.arrayContaining(['repair', 'fix', 'Repair the parser\nAcceptance check — All inputs parse'])
+    );
+    const slug = fields.find((field) => field.value === 'repair')!;
+    const props = Object.entries(slug).find(([key]) => key.startsWith('__reactProps$'))![1] as {
+      onChange: (e: { target: { value: string } }) => void;
+    };
+    act(() => props.onChange({ target: { value: 'edited' } }));
+    act(() => {
+      lastButton('Hide task builder')!.onClick!();
+    });
+    act(() => {
+      lastButton('Build from a saved session')!.onClick!();
+    });
+    expect(inputs(dom.container).some((field) => field.value === 'edited')).toBe(true);
+    expect(request.mock.calls.map(([url]) => url)).toEqual([
+      '/api/cc/studies/sdk',
+      '/api/cc/studies/sdk',
+      expect.stringContaining('/api/cc/benchmarks/cost-preview?'),
+    ]);
+    expect(request.mock.calls.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(true);
+  });
+
+  it('leaves the manual builder closed and directs planned uploads to the editor without staging', () => {
+    const manual = renderToStaticMarkup(<StudioTasks study={study} onSelectStep={vi.fn()} />);
+    expect(manual).toContain('Build from a saved session');
+    expect(manual).not.toContain('study-task-import');
+    const upload = {
+      ...study,
+      claims_matrix: {
+        rows: [{ ...study.claims_matrix!.rows[0], origin: 'uploaded' as const }],
+      },
+    };
+    const guided = renderToStaticMarkup(<StudioTasks guided study={upload} onSelectStep={vi.fn()} />);
+    expect(guided).toContain('Harbor task folder or ZIP');
+    expect(guided).toContain('Open task editor');
+    expect(guided).not.toContain('study-task-import');
+    expect(guided).not.toContain('benchmark-task-upload-section');
   });
 });
 

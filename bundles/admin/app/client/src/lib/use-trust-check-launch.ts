@@ -7,7 +7,8 @@
 //   card; `/api/cc/actions/confirm` runs ONLY on explicit human confirmation.
 // - Study/revision/digest change immediately invalidates any pending confirmation token or in-flight request.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { completedGraderCheck, useStudySubmission } from './study-submission';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { AppActionError } from '@/lib/actions';
 import {
   canLaunchStudyCalibration,
@@ -25,6 +26,7 @@ export type TrustCheckLaunchKind = 'known_answer' | 'calibration';
 
 export type TrustCheckLaunchState =
   | { kind: 'idle' }
+  | { kind: 'submitted'; launchKind: TrustCheckLaunchKind }
   | { kind: 'preparing'; launchKind: TrustCheckLaunchKind }
   | {
       kind: 'reviewing';
@@ -40,6 +42,7 @@ export type TrustCheckLaunchState =
     }
   | {
       kind: 'confirmed';
+      guided: boolean;
       launchKind: TrustCheckLaunchKind;
       result: ConfirmActionResponse;
     }
@@ -54,6 +57,7 @@ export type TrustCheckLaunchState =
 export interface UseTrustCheckLaunchOptions {
   study: StudySpecRevision;
   canEdit: boolean;
+  guided?: boolean;
   onLaunchSucceeded?: () => void;
 }
 
@@ -93,24 +97,44 @@ const IDLE_STATE: TrustCheckLaunchState = { kind: 'idle' };
 export function useTrustCheckLaunch({
   study,
   canEdit,
+  guided = false,
   onLaunchSucceeded,
 }: UseTrustCheckLaunchOptions): UseTrustCheckLaunchResult {
   const studyKey = `${study.study_id}:${study.revision_num}:${study.study_lock_digest ?? ''}:${study.value_card_digest ?? ''}`;
   const [scoped, setScoped] = useState<ScopedLaunchState>({ studyKey, state: IDLE_STATE });
   const generationRef = useRef(0);
   const activeKeyRef = useRef(studyKey);
+  const submittedCards = useRef(new WeakSet<PrepareActionResponse>());
 
-  useEffect(() => {
-    if (activeKeyRef.current !== studyKey) {
-      activeKeyRef.current = studyKey;
+  const successRef = useRef(onLaunchSucceeded);
+  useLayoutEffect(() => {
+    successRef.current = onLaunchSucceeded;
+  }, [onLaunchSucceeded]);
+  useLayoutEffect(() => {
+    activeKeyRef.current = studyKey;
+    return () => {
       generationRef.current += 1;
-    }
+    };
   }, [studyKey]);
 
-  const state: TrustCheckLaunchState = scoped.studyKey === studyKey ? scoped.state : IDLE_STATE;
-  const canKnownAnswer = canLaunchStudyKnownAnswer(study, canEdit);
-  const canCalibration = canLaunchStudyCalibration(study, canEdit);
-  const busy = state.kind === 'preparing' || state.kind === 'confirming';
+  const tracker = useStudySubmission(study, 'trust');
+  const receipt = canEdit ? tracker.submission : undefined;
+  let state: TrustCheckLaunchState = scoped.studyKey === studyKey ? scoped.state : IDLE_STATE;
+  if (receipt && receipt.kind !== 'measurement') {
+    const launchKind = receipt.kind;
+    if (receipt.state === 'unknown')
+      state = {
+        kind: 'error',
+        launchKind,
+        error: 'The check may have started. Check recent runs before submitting again.',
+      };
+    else if (state.kind === 'idle' && receipt.state === 'pending') state = { kind: 'submitted', launchKind };
+    else if (state.kind === 'idle' && receipt.result)
+      state = { kind: 'confirmed', result: receipt.result, launchKind, guided: receipt.guided };
+  }
+  const canKnownAnswer = !receipt && canLaunchStudyKnownAnswer(study, canEdit);
+  const canCalibration = (!receipt || completedGraderCheck(receipt)) && canLaunchStudyCalibration(study, canEdit);
+  const busy = state.kind === 'preparing' || state.kind === 'confirming' || state.kind === 'submitted';
 
   const prepareKnownAnswer = useCallback(
     async (options: KnownAnswerLaunchOptions = {}) => {
@@ -173,25 +197,34 @@ export function useTrustCheckLaunch({
     if (prepared.card.requires_unknown_cost_ack && !ackUnknownCost) {
       return;
     }
+    // Latch synchronously, before React disables Confirm, including across a mode switch.
+    if (submittedCards.current.has(prepared)) return;
+    const finish = tracker.begin(launchKind, guided);
+    if (!finish) return;
+    submittedCards.current.add(prepared);
     const gen = generationRef.current + 1;
     generationRef.current = gen;
     setScoped({ studyKey, state: { kind: 'confirming', launchKind, prepared, ackUnknownCost } });
     try {
       const result = await confirmStudyTrustAction(prepared.confirm_token, ackUnknownCost);
+      finish(result);
       if (generationRef.current !== gen || activeKeyRef.current !== studyKey) return;
-      setScoped({ studyKey, state: { kind: 'confirmed', launchKind, result } });
-      onLaunchSucceeded?.();
+      setScoped({ studyKey, state: { kind: 'confirmed', launchKind, result, guided } });
     } catch (err) {
+      finish(undefined, err instanceof AppActionError && err.status >= 400 && err.status < 500 && err.status !== 408);
       if (generationRef.current !== gen || activeKeyRef.current !== studyKey) return;
       const parsed = toLaunchError(err, 'Failed to confirm Step 8 launch.');
       setScoped({ studyKey, state: { kind: 'error', launchKind, ...parsed } });
+      return;
     }
-  }, [onLaunchSucceeded, state, studyKey]);
+    if (!guided || launchKind === 'known_answer') successRef.current?.();
+  }, [guided, state, studyKey, tracker]);
 
   const dismiss = useCallback(() => {
+    if (!tracker.dismiss()) return;
     generationRef.current += 1;
     setScoped({ studyKey, state: IDLE_STATE });
-  }, [studyKey]);
+  }, [studyKey, tracker]);
 
   const onLaunchKnownAnswer = canKnownAnswer
     ? () => {

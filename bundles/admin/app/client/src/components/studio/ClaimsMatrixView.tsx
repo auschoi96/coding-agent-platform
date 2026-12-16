@@ -256,6 +256,26 @@ export function ClaimsMatrixView({
                     />
                   </div>
 
+                  {row.required_metrics && (
+                    <div className="space-y-1">
+                      <Label htmlFor={`row-required-metrics-${keySlug}`}>Required checks (comma-separated)</Label>
+                      <input
+                        id={`row-required-metrics-${keySlug}`}
+                        type="text"
+                        disabled={!editable}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                        value={row.required_metrics.join(',')}
+                        onChange={(e) =>
+                          updateRowAt(idx, {
+                            // Keep empty entries visible for validation while the user edits the list.
+                            required_metrics: e.target.value.split(',').map((name) => name.trim()),
+                            gating_reward_rule: '',
+                          })
+                        }
+                      />
+                    </div>
+                  )}
+
                   <div className="space-y-1">
                     <Label htmlFor={`row-report-metrics-${keySlug}`}>Report-only metrics (comma-separated)</Label>
                     <input
@@ -282,17 +302,25 @@ export function ClaimsMatrixView({
                     />
                   </div>
 
-                  <div className="space-y-1">
-                    <Label htmlFor={`row-rule-${keySlug}`}>Gating reward rule</Label>
-                    <input
-                      id={`row-rule-${keySlug}`}
-                      type="text"
-                      disabled={!editable}
-                      className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
-                      value={row.gating_reward_rule}
-                      onChange={(e) => updateRowAt(idx, { gating_reward_rule: e.target.value })}
-                    />
-                  </div>
+                  {row.required_metrics !== undefined ? (
+                    <p className="self-end text-xs text-muted-foreground">
+                      {editable
+                        ? 'All required checks must pass. Studio builds the rule from those checks when you save.'
+                        : row.gating_reward_rule}
+                    </p>
+                  ) : (
+                    <div className="space-y-1">
+                      <Label htmlFor={`row-rule-${keySlug}`}>Gating reward rule</Label>
+                      <input
+                        id={`row-rule-${keySlug}`}
+                        type="text"
+                        disabled={!editable}
+                        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
+                        value={row.gating_reward_rule}
+                        onChange={(e) => updateRowAt(idx, { gating_reward_rule: e.target.value })}
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <div

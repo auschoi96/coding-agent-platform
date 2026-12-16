@@ -1,6 +1,6 @@
 import { act } from 'react';
 import { MemoryRouter } from 'react-router';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { installTestDom, mountReact } from '../lib/test-dom';
 import { StudyTaskImport } from '@/components/StudyTaskImport';
 import { generationPayload, type TaskSeed } from '@/lib/study-task-import';
@@ -46,6 +46,112 @@ const plan = (revision_num: number) => ({
   },
 });
 describe('Study task import', () => {
+  async function guidedImport(detail = plan(2), ids = ['example'], hasDraft = false, latest = detail) {
+    const dom = installTestDom();
+    const onUse = vi.fn();
+    const onAddExample = vi.fn();
+    const request = vi.fn().mockResolvedValueOnce(Response.json(detail)).mockResolvedValueOnce(Response.json(latest));
+    vi.stubGlobal('fetch', request);
+    const mounted = mountReact(
+      <StudyTaskImport
+        embedded
+        guided
+        studyId="sdk"
+        revision="2"
+        target="prod"
+        exampleIds={ids}
+        busy={false}
+        hasDraft={hasDraft}
+        onUse={onUse}
+        onAddExample={onAddExample}
+      />,
+      dom.container
+    );
+    onTestFinished(() => {
+      mounted.unmount();
+      dom.cleanup();
+      vi.unstubAllGlobals();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    function control(
+      name: string,
+      node = dom.container
+    ):
+      | {
+          value?: string | number;
+          disabled?: boolean;
+          onClick?: () => void;
+          onChange?: (event: { target: { value: string } }) => void;
+        }
+      | undefined {
+      if (
+        node.getAttribute('aria-label') === name ||
+        node.getAttribute('data-testid') === name ||
+        node.tagName === name
+      )
+        return Object.entries(node).find(([key]) => key.startsWith('__reactProps$'))?.[1] as ReturnType<typeof control>;
+      for (const child of node.childNodes) {
+        if (!('tagName' in child)) continue;
+        const found = control(name, child as typeof dom.container);
+        if (found) return found;
+      }
+      return undefined;
+    }
+    return { onUse, onAddExample, request, control, container: dom.container };
+  }
+
+  it('suggests the first eligible task and first saved active example without pairing by position', async () => {
+    const detail = plan(2);
+    detail.study.subject.example_ids = ['inactive', 'second', 'first'];
+    const row = detail.study.claims_matrix.rows[0];
+    detail.study.claims_matrix.rows = [
+      { ...row, origin: 'uploaded', task_slug: 'upload' },
+      { ...row, task_slug: 'too-long', prompt_goal: 'x'.repeat(501) },
+      row,
+      { ...row, task_slug: 'other', prompt_goal: 'Check output' },
+    ];
+    const ui = await guidedImport(detail, ['first', 'second']);
+    expect(ui.control('Planned task')?.value).toBe(2);
+    expect(ui.control('Registered example')?.value).toBe('second');
+    act(() => ui.control('Planned task')!.onChange!({ target: { value: '3' } }));
+    expect(ui.container.textContent).toContain('Check output');
+    expect(ui.control('Registered example')?.value).toBe('second');
+    expect(ui.request).toHaveBeenCalledTimes(1);
+    expect(ui.onUse).not.toHaveBeenCalled();
+    await act(async () => {
+      ui.control('use-study-task')!.onClick!();
+      await Promise.resolve();
+    });
+    expect(ui.onUse).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ taskSlug: 'other' }), 'second');
+  });
+
+  it.each(['draft', 'collector', 'stale', 'inactive', 'multiple examples', 'multiple tasks', 'wrong target'])(
+    'does not auto-import with %s',
+    async (reason) => {
+      const detail = plan(2);
+      if (reason === 'collector') detail.study.metrics[0].source = 'collector';
+      if (reason === 'wrong target') detail.study.claims_matrix.suite_name = 'envs/dev/suites/sdk.yaml';
+      if (reason === 'multiple examples') detail.study.subject.example_ids.push('other');
+      if (reason === 'multiple tasks') {
+        const rows = detail.study.claims_matrix.rows;
+        rows.push({ ...rows[0], task_slug: 'other-task' });
+      }
+      const ids = reason === 'inactive' ? ['other'] : ['example', 'other'];
+      const ui = await guidedImport(detail, ids, reason === 'draft', reason === 'stale' ? plan(3) : detail);
+      expect(ui.onUse).not.toHaveBeenCalled();
+      expect(ui.request).toHaveBeenCalledTimes(reason === 'stale' ? 2 : 1);
+      if (reason === 'draft') expect(ui.control('use-study-task')?.disabled).toBe(true);
+      if (reason === 'stale') expect(ui.container.textContent).toContain('Reopen Studio');
+      if (reason === 'inactive') {
+        expect(ui.container.textContent).toContain('No active example');
+        act(() => ui.control('BUTTON')!.onClick!());
+        expect(ui.onAddExample).toHaveBeenCalledOnce();
+      }
+    }
+  );
+
   it.each([false, true])('rechecks the saved revision before prefilling, stale=%s', async (stale) => {
     const dom = installTestDom();
     const use = vi.fn<(seed: TaskSeed, exampleId: string) => void>();
