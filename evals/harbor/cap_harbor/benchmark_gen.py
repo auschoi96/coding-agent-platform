@@ -1781,6 +1781,9 @@ def _print_report_summary(report: dict[str, Any], *, id_key: str = "gen_id") -> 
           f"proof_passed={report['proof']['passed']} advisories={len(report['solvability_warnings'])}")
     if report.get("metrics"):
         proof = report.get("proof") or {}
+        metrics = report["metrics"]
+        if metrics.get("schema_version") == 2:
+            metrics = metrics["metrics"]
         summary = [
             {
                 "name": m_name,
@@ -1790,7 +1793,7 @@ def _print_report_summary(report: dict[str, Any], *, id_key: str = "gen_id") -> 
                 "weak": (proof.get("weak") or {}).get(f"metric.{m_name}") if proof.get("weak") is not None else None,
                 "nop": (proof.get("nop") or {}).get(f"metric.{m_name}"),
             }
-            for m_name, m_entry in report["metrics"].items()
+            for m_name, m_entry in metrics.items()
         ]
         print("metrics_json=" + json.dumps(summary, separators=(",", ":"), sort_keys=True))
     sys.stdout.flush()

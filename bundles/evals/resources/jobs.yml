@@ -1236,6 +1236,10 @@ resources:
     cap_known_answer:
       name: cap-known-answer
       email_notifications: *on_failure_email
+      # Studio's Step 8 broker dispatches this check as cap-admin after confirmation.
+      permissions:
+        - level: CAN_MANAGE_RUN
+          group_name: cap-benchmark-runners-${var.environment}
       description: >-
         Report only (Row 2 deterministic known-answer check): runs each non-canary task's grader in a suite against solutions whose
         label is known by construction (reference, nop, weak, and pre-run-filtered broken copies of reference: revert_file,

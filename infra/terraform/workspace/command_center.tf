@@ -46,10 +46,9 @@ data "databricks_service_principal" "admin_app" {
   application_id = local.admin_app_sp
 }
 
-# Holds cap-admin's SP only (empty when admin_app_name is null). bundles/evals grants CAN_MANAGE_RUN to this group on
-# exactly five Jobs: cap-benchmark-intake, cap-benchmark-generate, cap-draft-change, plus cap-harbor-regression and
-# cap-harbor-codex (Austin 2026-12-01 02:48Z decision reversing S6a for those two eval Jobs only, gated by
-# bundles.admin.allow_eval_launch + cap_obs.app_actions_v1 + spend ceilings) — never on cap-evals-on-change or retention jobs.
+# Holds cap-admin's SP only (empty when admin_app_name is null). bundles/evals grants this group CAN_MANAGE_RUN on
+# cap-benchmark-intake, cap-benchmark-generate, cap-draft-change, cap-known-answer, cap-harbor-regression and
+# cap-harbor-codex. Studio gates the last three with launch enablement, audit and spend controls.
 resource "databricks_group" "benchmark_runners" {
   display_name = "cap-benchmark-runners-${var.environment}"
 }
