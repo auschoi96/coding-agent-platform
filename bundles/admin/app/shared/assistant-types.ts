@@ -151,6 +151,13 @@ export interface AssistantToolEvent {
   truncated?: boolean;
 }
 
+export interface StudyTaskFilesProposal {
+  studyId: string;
+  expectedRevision: number;
+  taskSlug: string;
+  files: Array<{ path: string; content: string }>;
+}
+
 export interface AssistantMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -182,6 +189,7 @@ export type AssistantSseEvent =
   | { type: 'draft_proposal'; proposal: PendingDraftProposal }
   | { type: 'study_intake_proposal'; proposal: StudyIntakeProposal }
   | { type: 'study_step_proposal'; proposal: StudyStepProposal }
+  | { type: 'study_task_proposal'; proposal: StudyTaskFilesProposal }
   | { type: 'usage'; usage: AssistantUsageTotals }
   | { type: 'done'; sessionId: string; message: AssistantMessage; usage: AssistantUsageTotals }
   | { type: 'error'; error: string; status?: number; nextAction?: string };

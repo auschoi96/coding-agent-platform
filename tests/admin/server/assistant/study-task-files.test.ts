@@ -1,0 +1,284 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { compileStudyDesign } from '@app/server/assistant/study-design';
+import { compileStudyTaskFiles, taskPlanContext } from '@app/server/assistant/study-task-files';
+import { computeValueCardDigest } from '@app/server/studies';
+import { parseTaskNameFromToml } from '@app/server/tasks-staging';
+import type { StudyClaimsMatrixRow, StudySpecRevision } from '@app/shared/study-types';
+
+const slug = 'refund-summary_2';
+const subject = { subject_ref: 'Summarize synthetic transactions including refunds.', example_ids: [] };
+const total = {
+  name: 'net_total',
+  description: 'The total includes refunds as negative amounts.',
+  required: true,
+  verify: 'Independently sum the signed amounts in the fixture.',
+  fail: 'A refund increases the total.',
+};
+const count = {
+  name: 'row_count',
+  description: 'The count includes every transaction.',
+  required: true,
+  verify: 'Count every input row including refunds.',
+  fail: 'The count excludes a refund.',
+};
+const design = compileStudyDesign(
+  {
+    mode: 'current',
+    harness: 'codex',
+    evidence: 'Synthetic transactions include both sales and refunds.',
+    checks: [total, count],
+    tasks: [{ slug, work: 'report', goal: subject.subject_ref, checks: [total.name, count.name] }],
+  },
+  subject
+);
+const study: StudySpecRevision = {
+  ...design,
+  study_id: 'monthly-report',
+  revision_num: 2,
+  current_step: 5,
+  status: 'card_locked',
+  subject,
+  owner_user: 'owner',
+  assistant_session_id: null,
+  value_card_digest: computeValueCardDigest(design.value_card),
+  card_locked_at: '2026-01-01T00:00:00Z',
+  card_locked_by: 'owner',
+  study_lock_digest: null,
+  study_locked_at: null,
+  study_locked_by: null,
+  created_at: '2026-01-01T00:00:00Z',
+};
+
+function withTask(changes: Partial<StudyClaimsMatrixRow>): StudySpecRevision {
+  return { ...study, claims_matrix: { rows: [{ ...design.claims_matrix.rows[0], ...changes }] } };
+}
+
+// Inert file contents only. The oracle includes the refund and the weak solution drops it.
+const solution = `#!/bin/bash
+set -eu
+cat > report.py <<'PY'
+import json
+from pathlib import Path
+
+rows = json.loads(Path("data/amounts.json").read_text())
+Path("report.json").write_text(json.dumps({"total": sum(rows), "count": len(rows)}))
+PY
+python3 report.py
+`;
+const totalId = 'checks.test_task.Report.test_total';
+const countId = 'checks.test_task.Report.test_count';
+const draft = {
+  instruction:
+    'Read synthetic signed amounts from data/amounts.json. Write and run python3 report.py to produce report.json with integer fields total and count, including refunds.',
+  starterFiles: [{ path: 'data/amounts.json', content: '[8, -3, 2]\n' }],
+  solution,
+  weakSolution: solution.replace('sum(rows)', 'sum(x for x in rows if x > 0)'),
+  tests: `import json
+import unittest
+from pathlib import Path
+
+class Report(unittest.TestCase):
+    def test_total(self):
+        self.assertEqual(json.loads(Path("report.json").read_text())["total"], 8 - 3 + 2)
+
+    def test_count(self):
+        self.assertEqual(json.loads(Path("report.json").read_text())["count"], 3)
+`,
+  metricTests: [
+    { name: total.name, tests: [totalId] },
+    { name: count.name, tests: [countId] },
+  ],
+};
+
+describe('compileStudyTaskFiles', () => {
+  it('builds a review-only task from the saved revision with byte-identical Harbor verifier files', () => {
+    const before = structuredClone(study);
+    const proposal = compileStudyTaskFiles(study, slug, draft);
+    expect(study).toStrictEqual(before);
+    expect(proposal).toMatchObject({ studyId: 'monthly-report', expectedRevision: 2, taskSlug: slug });
+    const files = new Map(proposal.files.map(({ path, content }) => [path, content]));
+    const canonical = ['environment/Dockerfile', 'tests/run_tests.py', 'tests/verify.sh'];
+    for (const path of canonical) {
+      const source = new URL('../../../../evals/harbor/task-template/from-session/' + path, import.meta.url);
+      expect(Buffer.from(files.get(path) ?? '').equals(readFileSync(source)), path).toBe(true);
+    }
+    expect(parseTaskNameFromToml(files.get('task.toml') ?? '')).toBe('study/refund-summary_2');
+    expect(files.get('task.toml')).toContain('environment_mode = "separate"');
+    expect(files.get('tests/test.sh')).toContain('export CAP_TESTS="checks.test_task"');
+    expect(files.get('tests/test.sh')).toContain('exec bash "$(dirname "$0")/verify.sh"');
+    const payload = {
+      'instruction.md': draft.instruction,
+      'environment/base/data/amounts.json': draft.starterFiles[0].content,
+      'solution/solve.sh': draft.solution,
+      'solution/weak.sh': draft.weakSolution,
+      'tests/hidden/checks/__init__.py': '',
+      'tests/hidden/checks/test_task.py': draft.tests,
+    };
+    for (const [path, content] of Object.entries(payload)) expect(files.get(path), path).toBe(content);
+    expect(proposal.files.map((file) => file.path).sort()).toEqual(
+      [
+        ...canonical,
+        ...Object.keys(payload),
+        'task.toml',
+        'tests/test.sh',
+        'tests/expected_tests.json',
+        'tests/metrics.json',
+      ].sort()
+    );
+  });
+
+  it('keeps both required gates and maps them by name, independent of mapping order', () => {
+    const { files } = compileStudyTaskFiles(study, slug, draft);
+    const reversed = compileStudyTaskFiles(study, slug, { ...draft, metricTests: [...draft.metricTests].reverse() });
+    expect(reversed.files).toEqual(files);
+    const gate = { kind: 'gating', direction: 'higher_is_better', range: [0, 1], source: 'tests' };
+    const metrics = {
+      schema_version: 2,
+      metrics: {
+        net_total: { description: total.description, ...gate, tests: [totalId] },
+        row_count: { description: count.description, ...gate, tests: [countId] },
+      },
+    };
+    expect(files.find((f) => f.path === 'tests/metrics.json')?.content).toBe(JSON.stringify(metrics, null, 2) + '\n');
+    expect(files.find((f) => f.path === 'tests/expected_tests.json')?.content).toBe(
+      JSON.stringify({ tests: [countId, totalId] }, null, 2) + '\n'
+    );
+  });
+
+  it('uses the selected gates and defaults to all gates for legacy rows', () => {
+    expect(taskPlanContext(withTask({ required_metrics: [count.name] }), slug).metrics).toEqual([design.metrics[1]]);
+    expect(taskPlanContext(withTask({ required_metrics: undefined }), slug).metrics).toEqual(design.metrics);
+  });
+
+  it.each(['explicit', 'legacy'])('preserves linked side tests and ignores an unlinked collector (%s)', (mode) => {
+    const side = { ...design.metrics[1], kind: 'side' as const };
+    const linked: StudySpecRevision = {
+      ...withTask({
+        required_metrics: mode === 'explicit' ? [total.name] : undefined,
+        report_only_metrics: [count.name],
+        gating_reward_rule: 'net_total == 1',
+      }),
+      metrics: [design.metrics[0], side, { ...side, name: 'other', template_id: 'other', source: 'collector' }],
+    };
+    expect(taskPlanContext(linked, slug).metrics).toEqual([design.metrics[0], side]);
+    const { files } = compileStudyTaskFiles(linked, slug, draft);
+    const output = files.find((file) => file.path === 'tests/metrics.json');
+    const binary = { direction: 'higher_is_better', range: [0, 1], source: 'tests' };
+    expect(JSON.parse(output?.content ?? 'null')).toEqual({
+      schema_version: 2,
+      metrics: {
+        net_total: { ...binary, description: total.description, kind: 'gating', tests: [totalId] },
+        row_count: { ...binary, description: count.description, kind: 'side', tests: [countId] },
+      },
+    });
+    const missingSide = { ...draft, metricTests: [draft.metricTests[0]] };
+    expect(() => compileStudyTaskFiles(linked, slug, missingSide)).toThrow(/Map exactly/);
+  });
+
+  it('refuses a linked metric scored from 0 to 2', () => {
+    const nonbinary: StudySpecRevision = {
+      ...study,
+      metrics: [design.metrics[0], { ...design.metrics[1], range: [0, 2] }],
+    };
+    expect(() => compileStudyTaskFiles(nonbinary, slug, draft)).toThrow(/0 to 1/);
+  });
+
+  const [first, second] = draft.metricTests;
+  const extra = { ...second, name: 'other' };
+  it.each([
+    ['missing', [first]],
+    ['renamed', [first, extra]],
+    ['extra', [first, second, extra]],
+    ['duplicate', [first, second, first]],
+  ] as const)('rejects a %s metric mapping', (_, metricTests) => {
+    expect(() => compileStudyTaskFiles(study, slug, { ...draft, metricTests })).toThrow(/metric/i);
+  });
+
+  it('requires a nonempty list of full unittest IDs in the hidden checks package', () => {
+    for (const tests of [[], ['test_count'], ['tests.test_task.Report.test_count']]) {
+      expect(() =>
+        compileStudyTaskFiles(study, slug, { ...draft, metricTests: [first, { ...second, tests }] })
+      ).toThrow(/metricTests/);
+    }
+  });
+
+  it('stops on an invalid saved template even when both names match', () => {
+    const metrics = [{ ...design.metrics[0], template_id: '' }, design.metrics[1]];
+    expect(() => compileStudyTaskFiles({ ...study, metrics }, slug, draft)).toThrow(/could not be compiled/);
+  });
+
+  it.each([
+    '../outside.py',
+    'data/../../escape.json',
+    '/app/absolute.csv',
+    'data\\file.txt',
+    'data/./file.md',
+    'data//file.md',
+    'tests/test_task.py',
+    'src/Checks/test_task.py',
+    'solution/reference.py',
+    'data/.git/config.txt',
+    'sitecustomize.py',
+    'src/usercustomize.py',
+    'environment/Dockerfile',
+    'run.sh',
+  ])('refuses starter path %s', (path) => {
+    const starterFiles = [{ path, content: 'fixture' }];
+    expect(() => compileStudyTaskFiles(study, slug, { ...draft, starterFiles })).toThrow(/Starter files/);
+  });
+
+  it('refuses duplicate starter paths even when the contents differ', () => {
+    const starterFiles = [...draft.starterFiles, { path: draft.starterFiles[0].path, content: '[]' }];
+    expect(() => compileStudyTaskFiles(study, slug, { ...draft, starterFiles })).toThrow(/duplicate file path/i);
+  });
+
+  it.each([
+    ['instruction', 12000],
+    ['solution', 16000],
+    ['weakSolution', 16000],
+    ['tests', 24000],
+  ] as const)('rejects oversized %s instead of truncating the draft', (field, limit) => {
+    const oversized = { ...draft, [field]: 'x'.repeat(limit + 1) };
+    expect(() => compileStudyTaskFiles(study, slug, oversized)).toThrow(field);
+  });
+
+  it('enforces the aggregate 96 KiB draft limit in UTF-8 bytes even for individually valid files', () => {
+    const starterFiles = Array.from({ length: 3 }, (_, i) => ({ path: i + '.txt', content: '界'.repeat(12000) }));
+    const large = { ...draft, starterFiles };
+    expect(JSON.stringify(large).length).toBeLessThan(96 * 1024);
+    expect(() => compileStudyTaskFiles(study, slug, large)).toThrow(/too large/);
+  });
+
+  it.each(['draft', 'study_locked', 'calibrated', 'running', 'completed', 'archived'] as const)(
+    'refuses to compile when the saved status is %s',
+    (status) => {
+      expect(() => compileStudyTaskFiles({ ...study, status }, slug, draft)).toThrow(/locked/);
+    }
+  );
+
+  it('requires a saved, unproven uploaded task in the default environment', () => {
+    expect(() => taskPlanContext(study, '../report')).toThrow(/Invalid saved task/);
+    expect(() => taskPlanContext(study, 'another-report')).toThrow(/missing/);
+    expect(() => taskPlanContext({ ...study, environment: null }, slug)).toThrow(/Ubuntu/);
+    expect(() => taskPlanContext({ ...study, environment: { mode: 'custom_image' } }, slug)).toThrow(/Ubuntu/);
+    for (const origin of ['from_session', 'from_pr'] as const) {
+      expect(() => taskPlanContext(withTask({ origin }), slug)).toThrow(/unproven/);
+    }
+    const proof = { good: true, weak: true, nop: true, integrity: true };
+    expect(() => taskPlanContext(withTask({ proof_status: proof }), slug)).toThrow(/unproven/);
+  });
+
+  it('refuses an incomplete or non-test-backed catalog', () => {
+    expect(() => taskPlanContext({ ...study, metrics: null }, slug)).toThrow(/missing/);
+    expect(() => taskPlanContext({ ...study, metrics: [design.metrics[0]] }, slug)).toThrow(/test-backed/);
+    expect(() => taskPlanContext(withTask({ required_metrics: [] }), slug)).toThrow(/test-backed/);
+    const metrics = [design.metrics[0], { ...design.metrics[1], source: 'collector' as const }];
+    expect(() => taskPlanContext({ ...study, metrics }, slug)).toThrow(/test-backed/);
+  });
+
+  it('refuses a slug that staging would silently rename', () => {
+    const changed = 'refund--summary';
+    expect(() => compileStudyTaskFiles(withTask({ task_slug: changed }), changed, draft)).toThrow(/identity/);
+  });
+});

@@ -647,6 +647,22 @@ function extractAssistantFallbackText(msg: SDKMessage): string | null {
   return parts.length > 0 ? parts.join('') : null;
 }
 
+function studioPartialAnswer(text: string, tools: readonly AssistantToolEvent[]): string {
+  const guidance = redactSecrets(text).trim();
+  const limit = 'I reached the turn limit. No proposal was validated and I made no changes to your study.';
+  // Don't turn unfinished status claims into a study update, or cut a qualification off a long answer.
+  const status =
+    /\b(?:propos\w*|draft\w*|ready|sav\w*|creat\w*|updat\w*|applied|approved|submitted|published|launched)\b/i;
+  if (guidance && guidance.length <= 1200 && !status.test(guidance)) {
+    return `Partial answer — ${limit}\n\n${guidance}`;
+  }
+
+  // The hook records calls, not whether a lookup found data. Never replay raw tool output.
+  const reads = tools.filter((event) => event.kind === 'read').length;
+  const evidence = reads ? `I made ${reads} read-only tool ${reads === 1 ? 'call' : 'calls'}. ` : '';
+  return `${evidence}${limit} Try asking “What’s the next step here, and what evidence is missing?”`;
+}
+
 export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<RunAssistantTurnResult> {
   const slot = params.rateLimiter.acquire(params.userId);
   if (!slot.ok) {
@@ -740,14 +756,23 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
       let fallbackAssistantText = '';
       let finalResult: SDKResultMessage | null = null;
       let maxTurnsError: Error | undefined;
+      const studio = params.pageContext?.studio;
+      const limitMessage = `Reached maximum number of turns (${options.maxTurns})`;
+      let assistantError = false;
 
       try {
         activeQuery = runner({ prompt, options });
         for await (const msg of activeQuery) {
+          if (studio && (msg.type === 'assistant' || msg.type === 'stream_event') && msg.parent_tool_use_id) {
+            continue;
+          }
+          if (msg.type === 'assistant' && msg.error) assistantError = true;
           const delta = extractTextDelta(msg);
           if (delta) {
             streamedText += delta;
-            params.onEvent?.({ type: 'delta', text: delta });
+            // Studio can't retract claims or redact secrets split across deltas. Show tool activity
+            // immediately and deliver the checked text in done once we know how the turn ended.
+            if (!studio) params.onEvent?.({ type: 'delta', text: delta });
             continue;
           }
 
@@ -790,10 +815,10 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
       } catch (err) {
         // The SDK can also throw after yielding the result. Keep its modelUsage if present.
         if (
-          !params.pageContext?.studio ||
+          !studio ||
           abortController.signal.aborted ||
           !(err instanceof Error) ||
-          err.message !== `Claude Code returned an error result: Reached maximum number of turns (${options.maxTurns})`
+          err.message !== `Claude Code returned an error result: ${limitMessage}`
         ) {
           throw err;
         }
@@ -810,19 +835,30 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
       }
       params.onEvent?.({ type: 'usage', usage });
 
-      if (maxTurnsError && abortController.signal.aborted) throw maxTurnsError;
-      const studioTurnLimit =
-        params.pageContext?.studio &&
-        !abortController.signal.aborted &&
-        (maxTurnsError || finalResult?.subtype === 'error_max_turns');
-      if (studioTurnLimit && !params.hasValidatedStudyProposal?.()) {
-        throw new Error('I couldn’t finish the draft in one pass. Your saved study is unchanged.');
+      let studioTurnLimit = false;
+      if (studio) {
+        abortController.signal.throwIfAborted();
+        // A yielded SDK failure may never throw. Only a clean turn limit is recoverable,
+        // even if the iterator also throws the exact limit exception during teardown.
+        studioTurnLimit = finalResult
+          ? finalResult.subtype === 'error_max_turns' && finalResult.errors.every((error) => error === limitMessage)
+          : Boolean(maxTurnsError);
+        const success =
+          finalResult?.subtype === 'success' &&
+          !finalResult.is_error &&
+          !finalResult.api_error_status &&
+          !maxTurnsError;
+        if (assistantError || (!success && !studioTurnLimit)) {
+          throw new Error('The study assistant could not complete the model request. Please try again.');
+        }
       }
 
       const resultText =
         finalResult && finalResult.subtype === 'success' && finalResult.result ? finalResult.result : '';
       const finalText = studioTurnLimit
-        ? 'Your proposal is ready to review. I stopped before finishing the explanation.'
+        ? params.hasValidatedStudyProposal?.()
+          ? 'Your proposal is ready to review. I stopped before finishing the explanation.'
+          : studioPartialAnswer(streamedText || fallbackAssistantText, toolEvents)
         : redactSecrets(streamedText || fallbackAssistantText || resultText);
       const pendingDrafts = studioTurnLimit ? [] : (params.pendingDraftsCollector?.() ?? []);
       for (const proposal of pendingDrafts) {

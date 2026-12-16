@@ -1108,7 +1108,7 @@ function StudioContent({
           )}
           {guidedSetup && (
             <GuidedSetup
-              key={activeCalKey}
+              key={JSON.stringify([kit?.user, activeCalKey])}
               study={guidedSetup}
               busy={busy}
               hasEdits={hasUnsavedEdits || Boolean(proposalReview.conflict)}

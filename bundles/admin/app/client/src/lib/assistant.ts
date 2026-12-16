@@ -84,6 +84,7 @@ const VALID_SSE_TYPES = new Set<AssistantSseEvent['type']>([
   'draft_proposal',
   'study_intake_proposal',
   'study_step_proposal',
+  'study_task_proposal',
   'usage',
   'done',
   'error',
@@ -402,6 +403,7 @@ export async function confirmAssistantDraft(
 }
 
 export interface StreamChatParams {
+  studyTaskSlug?: string;
   studyDocument?: { name: string; text: string };
   sessionId?: string | null;
   message: string;
@@ -421,6 +423,7 @@ export async function streamAssistantChat(params: StreamChatParams): Promise<voi
     body: JSON.stringify({
       ...(params.sessionId ? { sessionId: params.sessionId } : {}),
       message: params.message,
+      ...(params.studyTaskSlug ? { studyTaskSlug: params.studyTaskSlug } : {}),
       ...(params.studyDocument ? { studyDocument: params.studyDocument } : {}),
       ...(params.pageContext ? { pageContext: params.pageContext } : {}),
     }),

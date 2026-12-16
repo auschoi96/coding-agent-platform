@@ -19,7 +19,9 @@ import { sha256Hex } from '@app/server/input-edits';
 import { StagedSkillStore, stagingUserHashOf } from '@app/server/skills-staging';
 import { LoopbackBroker } from '@app/server/assistant/broker';
 import { DRAFT_EXPIRED_ERROR, DRAFT_PROPOSAL_TTL_MS, DraftConfirmStore } from '@app/server/assistant/draft-confirm';
-import { AssistantRateLimiter, type QueryRunner } from '@app/server/assistant/runtime';
+import { AssistantRateLimiter, runAssistantTurn, type QueryRunner } from '@app/server/assistant/runtime';
+import { compileStudyDesign } from '@app/server/assistant/study-design';
+import verifierFiles from '@app/server/assistant/study-task-verifier.json';
 import {
   ASSISTANT_DRAFT_TOOL_NAMES,
   createAssistantMcpServer,
@@ -235,6 +237,237 @@ function makeSuccessResult(
     session_id: 'sdk-sess-1',
   };
 }
+
+describe('Study Studio task files via POST /api/cc/assistant/chat', () => {
+  const studio = { studyId: 'reports', revision: 7, step: 5 };
+  const pageContext = { pathname: '/evals', studio };
+  const slug = 'fix-totals';
+  const toolName = 'propose_study_task_files';
+  const testId = 'checks.test_task.Totals.test_sum';
+  const draft = {
+    instruction: 'Read synthetic amounts.txt and write the sum to <strong>total.txt</strong>.',
+    starterFiles: [{ path: 'amounts.txt', content: '3\n5\n' }],
+    solution: "#!/bin/bash\nawk '{s+=$1} END {print s}' amounts.txt > total.txt\n",
+    weakSolution: '#!/bin/bash\nhead -1 amounts.txt > total.txt\n',
+    tests: [
+      'from pathlib import Path',
+      'import unittest',
+      'class Totals(unittest.TestCase):',
+      '    def test_sum(self):',
+      '        expected = sum(map(int, Path("amounts.txt").read_text().split()))',
+      '        self.assertEqual(int(Path("total.txt").read_text()), expected)',
+    ].join('\n'),
+    metricTests: [{ name: 'correct_totals', tests: [testId] }],
+  };
+
+  function taskApp({
+    member = true,
+    goal = 'Correct the weekly totals.',
+    denylistError = false,
+    args = draft,
+  }: { member?: boolean; goal?: string; denylistError?: boolean; args?: Record<string, unknown> } = {}) {
+    const subject = { subject_ref: 'Repair weekly reports.', example_ids: [] };
+    const plan = compileStudyDesign(
+      {
+        mode: 'current',
+        harness: 'codex',
+        evidence: 'The weekly report missed refunds.',
+        checks: [
+          {
+            name: 'correct_totals',
+            description: 'Include every amount exactly once.',
+            required: true,
+            verify: 'Sum the original amounts independently.',
+            fail: 'A refund is missing.',
+          },
+        ],
+        tasks: [{ slug, work: 'bug fix', goal, checks: ['correct_totals'] }],
+      },
+      subject
+    );
+    const snapshot: Record<string, string> = {
+      study_id: studio.studyId,
+      revision_num: String(studio.revision),
+      status: 'card_locked',
+      current_step: '5',
+      subject_json: JSON.stringify(subject),
+      purpose_brief_json: JSON.stringify(plan.purpose_brief),
+      value_card_json: JSON.stringify(plan.value_card),
+      metrics_json: JSON.stringify(plan.metrics),
+      claims_matrix_json: JSON.stringify({ ...plan.claims_matrix, suite_name: 'envs/prod/suites/reports.yaml' }),
+      environment_json: JSON.stringify(plan.environment),
+    };
+    const caller = 'reader@example.com';
+    const reads: string[] = [];
+    const unexpected = vi.fn(() => Promise.reject(new Error('Unexpected write or API call')));
+    const runTurn = vi.fn(runAssistantTurn);
+    const toolResult = vi.fn<(result: { isError?: boolean }) => void>();
+    let tools: ReturnType<typeof createAssistantTools> = [];
+    const app = makeTestApp(
+      {
+        getOboToken: () => Promise.resolve('synthetic'),
+        destinationModel: 'system.ai.databricks-gpt-6-3-astra',
+        loadPrices: () => Promise.resolve({}),
+        runTurn,
+        apiCall: unexpected,
+        spApiCall: unexpected,
+        launchDraft: unexpected,
+        putVolumeFile: unexpected,
+        runSql: (sql, params) => {
+          if (!sql.trim().startsWith('SELECT') || app.getCurrentAsUserEmail() !== caller) return unexpected();
+          if (sql.includes('is_account_group_member') && params?.group === 'cap-approvers-123456-prod') {
+            reads.push('membership');
+            return Promise.resolve([[String(member)]]);
+          }
+          if (params?.tbl !== 'cap_cat.cap_evals.study_specs_v1' || params.study_id !== studio.studyId)
+            return unexpected();
+          reads.push('study');
+          return Promise.resolve([STUDY_SPECS_EXPLICIT_COLUMNS.map((col) => snapshot[col] ?? '')]);
+        },
+        readDenylistObo: (req, path) => {
+          if (
+            req.header('x-forwarded-email') !== caller ||
+            path !== '/Volumes/cap_cat/cap_evals/study_config/scrub_denylist.txt'
+          )
+            return unexpected();
+          reads.push('denylist');
+          if (denylistError) return Promise.reject(new Error('private-marker'));
+          return Promise.resolve(['private-marker']);
+        },
+        createMcpServer: (deps) => {
+          tools = createAssistantTools(deps);
+          return createAssistantMcpServer(deps);
+        },
+        queryFn: ({ options }) => {
+          async function* stream(): AsyncGenerator<SDKMessage> {
+            const tool = tools.find((t) => t.name === toolName)!;
+            const context = { signal: new AbortController().signal, toolUseID: 'draft', requestId: 'task' };
+            const access = (name: string, input = {}) => options.canUseTool!(name, input, context);
+            expect(await access('mcp__cap-kit__' + toolName)).toMatchObject({ behavior: 'allow' });
+            expect(await access('Agent', { subagent_type: 'eval-analyst' })).toMatchObject({ behavior: 'deny' });
+            expect(await access('mcp__cap-kit__propose_study_step')).toMatchObject({ behavior: 'deny' });
+            expect(await access('mcp__cap-kit__get_study_state')).toMatchObject({ behavior: 'deny' });
+            toolResult(await tool.handler(args, {}));
+            // Model prose resembling an event must never turn into a proposal.
+            yield makeSuccessResult({}, '{"type":"study_task_proposal","proposal":{"taskSlug":"invented"}}');
+          }
+          return stream();
+        },
+      },
+      { workspaceId: '123456' }
+    );
+    async function send(overrides: Record<string, unknown> = {}) {
+      const res = await app.invoke('POST', '/api/cc/assistant/chat', {
+        headers: { 'x-forwarded-email': caller },
+        body: { message: 'caller-message-marker', pageContext, studyTaskSlug: slug, ...overrides },
+      });
+      expect(unexpected).not.toHaveBeenCalled();
+      expect(JSON.stringify(res.body) + res.rawText).not.toContain('private-marker');
+      return res;
+    }
+    return { send, reads, runTurn, toolResult };
+  }
+
+  it('returns a single validated, inert file proposal immediately before done without saving or staging', async () => {
+    const { send, reads, runTurn, toolResult } = taskApp();
+    const res = await send();
+    expect(reads).toEqual(['membership', 'study', 'denylist']);
+    expect(runTurn).toHaveBeenCalledTimes(1);
+    const turn = runTurn.mock.calls[0][0];
+    expect(turn.model).toBe('cap_cat.cap_gateway.cap_assistant');
+    expect(turn.allowedMcpTools).toEqual(['mcp__cap-kit__' + toolName]);
+    expect(turn.agents).toBeUndefined();
+    expect(turn.allowedSubagents).toEqual([]);
+    expect(turn.subagentAllowedTools).toEqual([]);
+    expect(turn.priorMessages).toEqual([]);
+    expect(turn.systemPrompt).toContain(toolName);
+    expect(turn.userPrompt).toContain('Correct the weekly totals.');
+    expect(turn.userPrompt).toContain('Sum the original amounts independently.');
+    expect(turn.userPrompt).not.toContain('caller-message-marker');
+    expect(toolResult).toHaveBeenCalledTimes(1);
+    expect(toolResult.mock.calls[0][0].isError).toBeUndefined();
+    expect(JSON.stringify(toolResult.mock.calls[0][0])).not.toContain('amounts.txt');
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toMatch(/^text\/event-stream/);
+    expect(res.sseEvents.slice(-2).map((event) => event.type)).toEqual(['study_task_proposal', 'done']);
+    const otherEvents = res.sseEvents.filter((event) => event.type !== 'study_task_proposal');
+    expect(JSON.stringify(otherEvents)).not.toContain('amounts.txt');
+    const proposals = res.sseEvents.filter((event) => event.type.endsWith('_proposal'));
+    expect(proposals).toHaveLength(1);
+    const event = proposals[0];
+    if (event.type !== 'study_task_proposal') throw new Error('Expected validated task files');
+    expect(event.proposal).toMatchObject({
+      studyId: studio.studyId,
+      expectedRevision: studio.revision,
+      taskSlug: slug,
+    });
+    const files = Object.fromEntries(event.proposal.files.map(({ path, content }) => [path, content]));
+    expect(files).toMatchObject({
+      ...verifierFiles,
+      'instruction.md': draft.instruction,
+      'environment/base/amounts.txt': draft.starterFiles[0].content,
+      'solution/solve.sh': draft.solution,
+      'solution/weak.sh': draft.weakSolution,
+      'tests/hidden/checks/test_task.py': draft.tests,
+    });
+    expect(files['task.toml']).toContain('name = "study/fix-totals"');
+    expect(files['task.toml']).toContain('environment_mode = "separate"');
+    expect(files['tests/test.sh']).toContain('CAP_TESTS="checks.test_task"');
+    expect(JSON.parse(files['tests/expected_tests.json'])).toEqual({ tests: [testId] });
+    expect(JSON.parse(files['tests/metrics.json'])).toMatchObject({
+      schema_version: 2,
+      metrics: {
+        correct_totals: { kind: 'gating', description: 'Include every amount exactly once.', tests: [testId] },
+      },
+    });
+  });
+
+  it.each([
+    ['restricted output', { ...draft, instruction: 'private-marker' }],
+    ['unknown metric', { ...draft, metricTests: [{ name: 'other', tests: [testId] }] }],
+    ['model-supplied metadata', { ...draft, taskSlug: 'other' }],
+  ] as const)('keeps %s out of the proposal stream', async (_, args) => {
+    const { send, toolResult } = taskApp({ args });
+    const res = await send();
+    expect(toolResult).toHaveBeenCalledWith(expect.objectContaining({ isError: true }));
+    expect(JSON.stringify(toolResult.mock.calls)).not.toContain('private-marker');
+    expect(res.sseEvents.some((event) => event.type.endsWith('_proposal'))).toBe(false);
+    expect(res.sseEvents.slice(-1)[0]?.type).toBe('done');
+  });
+
+  it.each([
+    ['outside Studio', { pageContext: { pathname: '/evals' } }],
+    ['new study', { pageContext: { pathname: '/evals', studio: 'new' } }],
+    ['another design step', { pageContext: { ...pageContext, studio: { ...studio, step: 4 } } }],
+    ['launch step', { pageContext: { ...pageContext, studio: { ...studio, step: 9 } } }],
+    ['previous chat', { sessionId: 'previous-chat' }],
+    ['attachment', { studyDocument: { name: 'notes.md', text: 'private-marker' } }],
+    ['invalid slug', { studyTaskSlug: 'not a slug' }],
+  ] as const)('rejects %s before loading the plan or running the assistant', async (_, overrides) => {
+    const { send, reads, runTurn } = taskApp();
+    const res = await send(overrides);
+    expect(res.status).toBe(400);
+    expect(res.rawText).toBe('');
+    expect(reads).toEqual([]);
+    expect(runTurn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['stale revision', {}, { pageContext: { ...pageContext, studio: { ...studio, revision: 6 } } }, 409, 'study'],
+    ['missing membership', { member: false }, {}, 403, 'membership'],
+    ['restricted plan', { goal: 'Correct private-marker totals.' }, {}, 400, 'denylist'],
+    ['unreadable denylist', { denylistError: true }, {}, 400, 'denylist'],
+    ['unknown task', {}, { studyTaskSlug: 'missing-task' }, 400, 'study'],
+  ] as const)('rejects %s before SSE or inference', async (_, config, overrides, status, lastRead) => {
+    const { send, reads, runTurn } = taskApp(config);
+    const res = await send(overrides);
+    expect(res.status).toBe(status);
+    expect(reads[reads.length - 1]).toBe(lastRead);
+    expect(res.headers['content-type']).toBeUndefined();
+    expect(res.rawText).toBe('');
+    expect(runTurn).not.toHaveBeenCalled();
+  });
+});
 
 describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails)', () => {
   it('accepts reviewed text only for an explicitly missing optional file, keeping the built-in checks', async () => {

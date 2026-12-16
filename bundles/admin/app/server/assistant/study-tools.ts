@@ -9,7 +9,7 @@
 import { createHash } from 'node:crypto';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
-import type { AssistantPageContext, PendingDraftProposal } from '../../shared/assistant-types';
+import type { AssistantPageContext, PendingDraftProposal, StudyTaskFilesProposal } from '../../shared/assistant-types';
 import { MAX_METRIC_DESCRIPTION_CHARS, MAX_REQUESTED_METRICS } from '../../shared/metric-spec-contract';
 import {
   canonicalJsonStringify,
@@ -27,6 +27,7 @@ import {
   studyModeError,
   type StudyIntakeProposal,
   type StudyMetricTemplateSpec,
+  type StudySpecRevision,
   type StudyStepProposal,
 } from '../../shared/study-types';
 import { verifyApproverObo } from '../actions/broker';
@@ -54,6 +55,8 @@ import { inspectWheelZipBounded, MAX_ZIP_ARCHIVE_BYTES } from './bounded-zip';
 import type { SignDraftProposalInput } from './draft-confirm';
 import { compileStudyDesign, compileRemainingDesign, STUDY_DESIGN_GUIDE } from './study-design';
 import { getStudyTemplateAsset, STEP_4_GUIDE, STUDY_TEMPLATE_IDS } from './study-templates';
+import { compileStudyTaskFiles, studyTaskDraftSchema } from './study-task-files';
+import { redactSecrets } from './hooks';
 
 const MAX_WORKSPACE_FILE_BYTES = 64 * 1024;
 const MAX_TEXT_VOLUME_ARTIFACT_BYTES = 64 * 1024;
@@ -78,6 +81,8 @@ export interface StudyToolDeps {
   studio?: AssistantPageContext['studio'];
   onStudyIntake?: (proposal: StudyIntakeProposal) => void;
   onStudyProposal?: (proposal: StudyStepProposal) => void;
+  taskDraft?: { study: StudySpecRevision; slug: string; denylist: string[] };
+  onStudyTaskProposal?: (proposal: StudyTaskFilesProposal) => void;
   proposeDraft?: (
     input: Omit<SignDraftProposalInput, 'userId' | 'sessionId'>
   ) => Promise<PendingDraftProposal> | PendingDraftProposal;
@@ -208,7 +213,10 @@ function expandStep4Checks(raw: unknown): StudyMetricTemplateSpec[] {
   }));
 }
 
-async function readProposalSnapshot(deps: StudyToolDeps, studyId: string) {
+export async function readProposalSnapshot(
+  deps: Pick<StudyToolDeps, 'runSql' | 'workspaceId' | 'catalog' | 'target'>,
+  studyId: string
+) {
   await verifyApproverObo(deps.runSql, deps.workspaceId, deps.target);
   const rows = await deps.runSql(
     `SELECT ${STUDY_SPECS_EXPLICIT_COLUMNS.join(', ')}
@@ -236,6 +244,35 @@ async function readProposalSnapshot(deps: StudyToolDeps, studyId: string) {
 export function createStudyAssistantTools(deps: StudyToolDeps) {
   const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
   const proposalOnly = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+
+  const proposeStudyTaskFiles = tool(
+    'propose_study_task_files',
+    'Draft files for the one saved task in the current request. Never executes, stages, saves or proves files.',
+    studyTaskDraftSchema,
+    (args) => {
+      try {
+        const draft = deps.taskDraft;
+        if (!draft || !deps.onStudyTaskProposal) throw new Error('Open the task drafting action in Studio.');
+        const serialized = JSON.stringify(args);
+        if (redactSecrets(serialized) !== serialized || scanTextForSensitiveTerms(serialized, draft.denylist).length) {
+          throw new Error('Remove sensitive information and draft again using synthetic values.');
+        }
+        deps.onStudyTaskProposal(compileStudyTaskFiles(draft.study, draft.slug, args));
+        return Promise.resolve(ok(deps.wrap, 'propose_study_task_files', { taskSlug: draft.slug, staged: false }));
+      } catch {
+        return Promise.resolve({
+          content: [
+            {
+              type: 'text',
+              text: 'Task files did not pass validation. Use the exact saved metric names and allowed file layout, with synthetic details only.',
+            },
+          ],
+          isError: true,
+        });
+      }
+    },
+    { annotations: proposalOnly }
+  );
 
   const getStudyTemplate = tool(
     'get_study_template',
@@ -940,5 +977,6 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
     getStudyState,
     proposeStudyStep,
     proposeStageByoStudyConfig,
+    proposeStudyTaskFiles,
   ];
 }

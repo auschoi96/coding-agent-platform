@@ -3,6 +3,8 @@ import type { ReactNode } from 'react';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
+import { StudioTasks } from '@/components/studio/StudioBenchmarks';
+import { AUTH_FAILURE_EVENT } from '@/lib/kit';
 import { clearSwrCache } from '@/lib/swr-query';
 import { installTestDom, mountReact } from './lib/test-dom';
 import { validateMetricTemplates } from '@app/server/metric-template';
@@ -535,7 +537,13 @@ function installGuideMockServer(realServer: RealStudyServerValidators, sessions:
   const intakes = new Map<number, string>();
   const replies: unknown[][] = [];
   const studies = makeInitialStudies();
-  const suiteData = { suites: [] as unknown[], customTasks: [] as unknown[], problem: null, proofQueryError: null };
+  const suiteData = {
+    activeEvalSuite: 'envs/prod/suites/own-work.yaml',
+    suites: [] as unknown[],
+    customTasks: [] as unknown[],
+    problem: null,
+    proofQueryError: null,
+  };
   const detailOverrides = new Map<string, StudySpecRevision>();
   const calibrationsByStudy: Record<string, StudyCalibrationReceipt[]> = {
     'sdk-v2-release': [
@@ -979,6 +987,8 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         expect(writes()).toEqual(['/api/cc/assistant/chat', '/api/cc/studies', '/api/cc/studies/inventory/lock-card']);
         expect(server.studies[0].status).toBe('card_locked');
         expect(node('studio-guided-setup')).toBeTruthy();
+        expect(Boolean(node('guided-draft-task'))).toBe(mode === 'missing' || mode === 'partial');
+        if (mode === 'partial') expect(node('guided-plan-task')?.textContent).toBe('other-task');
         if (mode !== 'lock') {
           expect(node('guided-seal')).toBeUndefined();
           expect(node('studio-guided-setup')?.textContent).toContain(
@@ -1015,6 +1025,268 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       }
     }
   );
+
+  async function mountTaskPlan() {
+    const server = installGuideMockServer(await loadRealStudyServerValidators());
+    const study = server.studies[1];
+    study.status = 'card_locked';
+    study.current_step = 5;
+    study.study_lock_digest = null;
+    study.subject.example_ids = [];
+    study.metrics = [
+      {
+        schema_version: 1,
+        template_id: 'sql_pass_rate',
+        name: 'sql_pass_rate',
+        description: 'Matches expected rows.',
+        kind: 'gating',
+        source: 'tests',
+        range: [0, 1],
+        direction: 'higher_is_better',
+        unit: null,
+      },
+    ];
+    const row = { ...study.claims_matrix!.rows[0], proof_status: null };
+    study.metrics.push(
+      { ...study.metrics[0], name: 'coverage', template_id: 'coverage', kind: 'side' },
+      { ...study.metrics[0], name: 'row_count', template_id: 'row_count', kind: 'side', range: [0, 100] }
+    );
+    study.claims_matrix!.rows = [
+      row,
+      { ...row, task_slug: 'other-task', report_only_metrics: ['coverage'] },
+      { ...row, task_slug: 'unsupported-range', report_only_metrics: ['row_count'] },
+    ];
+    const files = [
+      { path: 'instruction.md', content: 'Count café sales · 東京 🧪\n' },
+      { path: 'tests/metrics.json', content: '{"name":"sql_pass_rate"}' },
+    ];
+    const proposal = { studyId: study.study_id, expectedRevision: study.revision_num, taskSlug: 'other-task', files };
+    const event = { type: 'study_task_proposal', proposal };
+    const done = {
+      type: 'done',
+      sessionId: 'draft-only',
+      message: { text: 'Ready for review.' },
+      usage: { inputTokens: 5, outputTokens: 10, priceStatus: 'unknown' },
+    };
+    const app = await mountRealApp(dom, '/evals?view=studio&studioStudy=' + study.study_id);
+    const node = (id: string) => byTestId(app.container, id);
+    const writes = () => server.calls.filter((c) => c.method === 'POST');
+    await setVal(node('guided-plan-task'), proposal.taskSlug);
+    expect(writes()).toEqual([]);
+    server.replies.push([event, done]);
+    await clickNode(node('guided-draft-task'));
+    await flush();
+    return { app, server, study, node, writes, event, done };
+  }
+
+  it('drafts one selected task, reviews UTF-8 files and stages only on click through the existing proof panel', async () => {
+    const { app, node, study, writes, event } = await mountTaskPlan();
+    try {
+      const { taskSlug, files } = event.proposal;
+      expect(node('guided-plan-task')?.textContent).not.toContain('unsupported-range');
+      const checks = findNodes(node('studio-guided-setup')!, (n) => n.tagName === 'P').map((n) => n.textContent);
+      expect(checks.includes('Required checks · sql_pass_rate')).toBe(true);
+      expect(checks.includes('Report-only checks · coverage')).toBe(true);
+      expect(writes()).toHaveLength(1);
+      expect(writes()[0]).toEqual({
+        method: 'POST',
+        url: '/api/cc/assistant/chat',
+        body: {
+          message: `Draft synthetic Harbor test files for the planned task ${taskSlug} using the locked criteria.`,
+          studyTaskSlug: taskSlug,
+          pageContext: {
+            pathname: '/evals',
+            studio: { studyId: study.study_id, revision: study.revision_num, step: 5 },
+          },
+        },
+      });
+      for (const file of files) {
+        expect(node('study-task-review')?.textContent).toContain(file.path);
+        expect(node('study-task-review')?.textContent).toContain(file.content);
+      }
+      const stage = vi.fn<(init: RequestInit) => void>();
+      const realFetch = globalThis.fetch;
+      const staged = {
+        stagingId: 'stage-1',
+        suggestedRepo: 'study',
+        suggestedSlug: taskSlug,
+        files: [],
+        taskName: 'study/' + taskSlug,
+      };
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+        if (input !== '/api/cc/benchmarks/stage-task') return realFetch(input, init);
+        stage(init!);
+        return Promise.resolve(
+          stage.mock.calls.length === 1 ? jsonResponse({ error: 'Staging unavailable' }, 503) : jsonResponse({ staged })
+        );
+      });
+      await clickNode(node('stage-study-task'));
+      expect(node('study-task-review')?.textContent).toContain('Staging unavailable');
+      expect(node('study-task-review')?.textContent).toContain(files[0].content);
+      expect(node('prove-staged-task-btn')).toBeUndefined();
+      await clickNode(node('stage-study-task'));
+      expect(stage).toHaveBeenCalledTimes(2);
+      for (const [init] of stage.mock.calls) {
+        expect(init.method).toBe('POST');
+        expect(new Headers(init.headers).get('X-CAP-Request')).toBe('1');
+        if (typeof init.body !== 'string') throw new Error('Expected a JSON request body.');
+        expect(JSON.parse(init.body)).toEqual({
+          files: files.map(({ path, content }) => ({ path, contentBase64: Buffer.from(content).toString('base64') })),
+        });
+      }
+      expect(node('prove-staged-task-btn')).toBeTruthy();
+      expect(writes()).toHaveLength(1);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('keeps the last complete draft on mismatch, interrupted turns and cancellation, and refuses stale staging', async () => {
+    const { app, node, server, study, writes, event, done } = await mountTaskPlan();
+    try {
+      const review = () => node('study-task-review')?.textContent;
+      const previous = review();
+      expect(previous).toContain('東京');
+      await setVal(node('guided-plan-task'), study.claims_matrix!.rows[0].task_slug);
+      expect(review()).toBeUndefined();
+      await setVal(node('guided-plan-task'), event.proposal.taskSlug);
+      expect(review()).toBe(previous);
+      expect(writes()).toHaveLength(1);
+      const replacement = { ...event.proposal, files: [{ path: 'instruction.md', content: 'replacement' }] };
+      for (const mismatch of [{ studyId: 'other' }, { expectedRevision: 99 }, { taskSlug: 'wrong' }]) {
+        server.replies.push([{ ...event, proposal: { ...replacement, ...mismatch } }, done]);
+        await clickNode(node('guided-draft-task'));
+        expect(review()).toBe(previous);
+        expect(node('studio-guided-setup')?.textContent).toContain('did not match');
+      }
+      server.replies.push([{ ...event, proposal: replacement }]);
+      await clickNode(node('guided-draft-task'));
+      expect(node('studio-guided-setup')?.textContent).toContain('ended early');
+      expect(review()).toBe(previous);
+      const realFetch = globalThis.fetch;
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+        if (input !== '/api/cc/assistant/chat') return realFetch(input, init);
+        return new Promise<Response>((_, reject) =>
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+        );
+      });
+      await clickNode(node('guided-draft-task'));
+      expect(reactPropsOf(node('stage-study-task')!)?.disabled).toBe(true);
+      await clickNode(node('guided-stop-draft'));
+      expect(node('guided-draft-task')).toBeTruthy();
+      expect(review()).toBe(previous);
+      server.detailOverrides.set(study.study_id, { ...study, revision_num: study.revision_num + 1 });
+      await clickNode(node('stage-study-task'));
+      expect(review()).toContain('saved study changed');
+      expect(review()).toContain('東京');
+      expect(writes().every((call) => call.url === '/api/cc/assistant/chat')).toBe(true);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('clears drafts and errors on auth failure and ignores delayed responses after abort', async () => {
+    const { app, node, server, event, done } = await mountTaskPlan();
+    try {
+      const reset = () =>
+        act(() => {
+          dom.windowTarget.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+        });
+      server.replies.push([{ type: 'error', error: 'Previous user error' }]);
+      await clickNode(node('guided-draft-task'));
+      expect(node('studio-guided-setup')?.textContent).toContain('Previous user error');
+      expect(node('study-task-review')?.textContent).toContain('東京');
+      reset();
+      await flush();
+      expect(node('studio-guided-setup')?.textContent).not.toContain('Previous user error');
+      expect(node('study-task-review')).toBeUndefined();
+      server.replies.push([event, done]);
+      await clickNode(node('guided-draft-task'));
+      expect(node('study-task-review')?.textContent).toContain('東京');
+      const realFetch = globalThis.fetch;
+      let signal: AbortSignal | null | undefined;
+      let finish!: (value: Response) => void;
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+        if (input !== '/api/cc/assistant/chat') return realFetch(input, init);
+        signal = init?.signal;
+        return new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+      });
+      await clickNode(node('guided-draft-task'));
+      reset();
+      expect(signal?.aborted).toBe(true);
+      expect(node('study-task-review')).toBeUndefined();
+      finish(new Response([event, done].map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('')));
+      await flush();
+      expect(node('study-task-review')).toBeUndefined();
+      expect(node('guided-draft-task')).toBeTruthy();
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it.each(['chat', 'stage', 'user'])('drops task files when access changes through %s', async (mode) => {
+    const { app, node, server } = await mountTaskPlan();
+    try {
+      expect(node('study-task-review')?.textContent).toContain('東京');
+      const realFetch = globalThis.fetch;
+      const context = vi.fn(() => jsonResponse({ catalog: 'prod_cat', target: 'prod', user: 'another@example.com' }));
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+        if (mode === 'user' && input === '/api/cc/context') return Promise.resolve(context());
+        if (
+          (mode === 'chat' && input === '/api/cc/assistant/chat') ||
+          (mode === 'stage' && input === '/api/cc/benchmarks/stage-task')
+        )
+          return Promise.resolve(jsonResponse({ error: 'Private access error' }, mode === 'chat' ? 401 : 403));
+        return realFetch(input, init);
+      });
+      if (mode === 'user') {
+        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 20000);
+        Object.defineProperty(dom.document, 'visibilityState', { value: 'visible' });
+        act(() => {
+          dom.document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await flush();
+        expect(context).toHaveBeenCalledOnce();
+      } else {
+        await clickNode(node(mode === 'stage' ? 'stage-study-task' : 'guided-draft-task'));
+      }
+      await flush();
+      expect(node('guided-draft-task')).toBeTruthy();
+      await setVal(node('guided-plan-task'), 'other-task');
+      expect(node('study-task-review')).toBeUndefined();
+      expect(app.container.textContent).not.toContain('Private access error');
+      expect(app.container.textContent).not.toContain('東京');
+      expect(server.calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('rejects a stale draft before rendering the editor', () => {
+    const study = makeInitialStudies()[1];
+    study.status = 'card_locked';
+    const row = study.claims_matrix!.rows[0];
+    row.proof_status = null;
+    const draftTask = {
+      studyId: study.study_id,
+      expectedRevision: study.revision_num - 1,
+      taskSlug: row.task_slug,
+      files: [{ path: 'instruction.md', content: 'Old revision' }],
+    };
+    const mounted = mountReact(
+      <StudioTasks study={study} draftTask={draftTask} onSelectStep={vi.fn()} guided />,
+      dom.container
+    );
+    try {
+      expect(byTestId(dom.container, 'studio-upload-task')).toBeTruthy();
+      expect(byTestId(dom.container, 'study-task-review')).toBeUndefined();
+      expect(dom.container.textContent).not.toContain('Old revision');
+    } finally {
+      mounted.unmount();
+    }
+  });
 
   it('starts with chat, creates only after review, then stages and saves a grounded brief in the same conversation', async () => {
     const server = installGuideMockServer(await loadRealStudyServerValidators());

@@ -36,6 +36,8 @@ import { TaskAdvancedEditor } from '@/components/TaskAdvancedEditor';
 import { ExternalLink, Failed, Loading, Nothing, Panel, RunningNote, StatusBadge } from '@/components/ui';
 import { ProofLogSummary } from '@/components/ProofLogSummary';
 import { formatDiffValue, safeRelativeChangeUrl } from '@/lib/assistant';
+import { AUTH_FAILURE_EVENT } from '@/lib/kit';
+import { getStudy, StudyApiError } from '@/lib/studies';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
 import {
   ACTIVE_PROOF_STATES,
@@ -50,7 +52,7 @@ import {
   parseStrictMargin,
   type StagedTaskEntry,
 } from '@/lib/staged-tasks';
-import type { PendingDraftProposal } from '../../../shared/assistant-types';
+import type { PendingDraftProposal, StudyTaskFilesProposal } from '../../../shared/assistant-types';
 import {
   BENCHMARK_SAFE_ID_RE,
   type BenchmarkRunStatusResponse,
@@ -147,14 +149,27 @@ export interface QuarantinedTaskRow {
 
 export function BenchmarkTaskUploadPanel({
   quarantinedTasks = [],
+  draftTask,
+  draftDisabled,
 }: {
   quarantinedTasks?: readonly QuarantinedTaskRow[];
+  draftTask?: StudyTaskFilesProposal;
+  draftDisabled?: boolean;
 } = {}) {
   const [suitesRes, setSuitesRes] = useState<BenchmarkSuitesResponse | null>(null);
   const [suitesLoading, setSuitesLoading] = useState(true);
   const [suitesError, setSuitesError] = useState<string | null>(null);
 
   const [stagingBusy, setStagingBusy] = useState(false);
+  const [draftAttempt, setDraftAttempt] = useState<StudyTaskFilesProposal>();
+  const [stagedDraft, setStagedDraft] = useState<{ draft: StudyTaskFilesProposal; stagingId: string }>();
+  const currentDraft = useRef<StudyTaskFilesProposal | undefined>(undefined);
+  useEffect(() => {
+    currentDraft.current = draftDisabled ? undefined : draftTask;
+    return () => {
+      currentDraft.current = undefined;
+    };
+  }, [draftTask, draftDisabled]);
   const [stageError, setStageError] = useState<{ error: string; nextAction: string | null } | null>(null);
   const [staged, setStaged] = useState<StagedBenchmarkTaskSummary | null>(null);
   const activeStagingIdRef = useRef<string | null>(null);
@@ -499,19 +514,34 @@ export function BenchmarkTaskUploadPanel({
   const shippedSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.group === 'shipped'), [suitesRes]);
   const editableSuites = useMemo(() => (suitesRes?.suites ?? []).filter((s) => s.isEditable), [suitesRes]);
 
-  const stagePayload = async (payload: Record<string, unknown>) => {
+  const stagePayload = async (payload: Record<string, unknown>, draft?: StudyTaskFilesProposal) => {
     setStagingBusy(true);
+    setDraftAttempt(draft);
     setStageError(null);
-    setDraftError(null);
-    setProposal(null);
-    setProposalTargetSuite(null);
-    setLaunched(null);
     try {
+      if (draft) {
+        // The ordinary upload endpoint accepts files only. Recheck the saved
+        // revision and edit access just before sending anything to staging.
+        const { study, canEdit } = await getStudy(draft.studyId);
+        if (currentDraft.current !== draft) return;
+        if (!canEdit) throw new StudyApiError(403, 'You no longer have access to edit this study.');
+        if (
+          study.study_id !== draft.studyId ||
+          study.revision_num !== draft.expectedRevision ||
+          study.status !== 'card_locked' ||
+          !study.claims_matrix?.rows.some((r) => r.task_slug === draft.taskSlug)
+        )
+          throw new Error('The saved study changed. Reload the study and draft tests from the current plan.');
+      }
       const r = await fetch('/api/cc/benchmarks/stage-task', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CAP-Request': '1' },
         body: JSON.stringify(payload),
       });
+      if (draft && (r.status === 401 || r.status === 403)) {
+        window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+        return;
+      }
       const raw = (await r.json().catch(() => null)) as {
         staged?: StagedBenchmarkTaskSummary;
         error?: string;
@@ -522,6 +552,12 @@ export function BenchmarkTaskUploadPanel({
         return;
       }
       const s = raw.staged;
+      setDraftError(null);
+      setProposal(null);
+      setProposalTargetSuite(null);
+      setLaunched(null);
+      setStagedDraft(draft ? { draft, stagingId: s.stagingId } : undefined);
+      if (draft && currentDraft.current === draft) setUploadDialogOpen(true);
       setStaged(s);
       setTaskRepo(s.suggestedRepo);
       setTaskSlug(s.suggestedSlug);
@@ -533,10 +569,24 @@ export function BenchmarkTaskUploadPanel({
         ...prev.filter((item) => item.staged.stagingId !== s.stagingId).slice(0, MAX_BATCH_IMPORT_TASKS - 1),
       ]);
     } catch (e) {
+      if (draft && e instanceof StudyApiError && (e.status === 401 || e.status === 403)) {
+        window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+        return;
+      }
       setStageError({ error: e instanceof Error ? e.message : String(e), nextAction: null });
     } finally {
       setStagingBusy(false);
     }
+  };
+
+  const stageTaskFiles = (draft: StudyTaskFilesProposal) => {
+    if (stagingBusy || currentDraft.current !== draft) return;
+    const encoder = new TextEncoder();
+    const files = draft.files.map(({ path, content }) => ({
+      path,
+      contentBase64: uint8ToBase64(encoder.encode(content)),
+    }));
+    void stagePayload({ files }, draft);
   };
 
   const handleZipChange = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -959,6 +1009,43 @@ export function BenchmarkTaskUploadPanel({
 
   return (
     <div className="space-y-4" data-testid="benchmark-task-upload-section">
+      {draftTask && (
+        <div className="space-y-3" data-testid="study-task-review">
+          <p>
+            {draftTask.files.length} synthetic task files · Unproven. Check the instructions, fixtures, solutions and
+            tests against your criteria. Staging saves the files for a separate proof and change review.
+          </p>
+          <div className="divide-y divide-border rounded-md border border-border">
+            {draftTask.files.map(({ path, content }) => (
+              <details key={path} className="p-2">
+                <summary className="cursor-pointer break-all font-mono text-xs text-link">{path}</summary>
+                <pre className="mt-2 max-h-72 overflow-auto whitespace-pre-wrap break-words bg-muted p-2 text-xs">
+                  {content}
+                </pre>
+              </details>
+            ))}
+          </div>
+          {stageError && draftAttempt === draftTask && (
+            <p role="alert" className="text-destructive">
+              {stageError.error} {stageError.nextAction}
+            </p>
+          )}
+          {stagedDraft?.draft === draftTask && stagedDraft.stagingId === staged?.stagingId ? (
+            <Button type="button" variant="outline" onClick={() => setUploadDialogOpen(true)}>
+              Review staged task
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              data-testid="stage-study-task"
+              disabled={draftDisabled || stagingBusy}
+              onClick={() => stageTaskFiles(draftTask)}
+            >
+              {stagingBusy ? 'Staging…' : 'Stage draft'}
+            </Button>
+          )}
+        </div>
+      )}
       {/* ---- Bring Your Own Benchmark upload dialog (opened via + Upload task) ---- */}
       <Dialog open={uploadDialogOpen} onOpenChange={setUploadDialogOpen}>
         <DialogContent className="sm:max-w-3xl max-h-[85vh] overflow-y-auto overflow-x-hidden">
@@ -1024,7 +1111,7 @@ export function BenchmarkTaskUploadPanel({
               </Button>
             </div>
 
-            {stageError && (
+            {stageError && !draftAttempt && (
               <div className="space-y-1">
                 <Failed error={stageError.error} />
                 {stageError.nextAction && <div className="text-xs text-muted-foreground">{stageError.nextAction}</div>}
