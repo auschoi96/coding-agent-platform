@@ -2,6 +2,14 @@
 @import './styles/command-center-theme.css';
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Two to eight text lines including vertical padding and the two borders. */
+.studio-composer {
+  field-sizing: content;
+  min-height: calc(2lh + 1rem + 2px);
+  max-height: min(calc(8lh + 1rem + 2px), 40dvh);
+  overflow-wrap: anywhere;
+}
+
 /* @databricks/appkit-ui AlertDescription applies Tailwind `grid`, which turns
  * inline <code>/<strong>/text nodes (e.g. BYOB UTF-8 notice, Value observed
  * banner) into separate stacked rows. Flow descriptions as block while keeping

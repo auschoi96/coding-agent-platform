@@ -472,7 +472,50 @@ export interface StudyRunEvidence {
   tasks: StudyTaskObservation[];
 }
 
+/** Descriptive trial telemetry. No field here establishes a pass, score or comparison. */
+export interface StudyObservedSetup {
+  /** Current is missing historical results only. Never set for integrity or coverage gaps. */
+  noPriorBaseline?: true;
+  trials: number;
+  harness: string | null;
+  harnessVersion: string | null;
+  modelService: string | null;
+  destinationModels: string[];
+  /** Distinct trials with a recorded Gateway destination for their own model service. This can lag the run. */
+  gatewayVerifiedTrials: number;
+  policyDigestPrefix: string | null;
+  /** Null means unknown. Empty lists mean the configuration recorded no entries. */
+  skills: string[] | null;
+  mcpServers: string[] | null;
+  /** Distinct trials, never invocation counts. Missing or incomplete tool lists are unknown. */
+  mcpUsage: {
+    knownTrials: number;
+    usedTrials: number;
+    services: Array<{
+      name: string;
+      trials: number;
+      tools: Array<{ name: string; trials: number }>;
+    }>;
+  } | null;
+}
+
+// Apply the same name policy before serving, displaying and exporting observed telemetry.
+const observedCredential =
+  /(?:^|[._-])(?:(?:dapi|dkea|dose)[\w-]{6,}|github_pat_|gh[pousr]_|sk-|xox[a-z]-|(?:AKIA|ASIA)[a-z0-9]{16})/i;
+export function isSafeObservedName(value: string): boolean {
+  return (
+    /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value) &&
+    !value.includes('..') &&
+    !/^(?:www\.|(?:\d{1,3}\.){3}\d{1,3}$)/i.test(value) &&
+    !/[a-f0-9]{32}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}/i.test(value) &&
+    !/(?:^|[._-])(?:token|password|passwd|secret|credential|api[_-]?key|bearer)(?:[._-]|$)/i.test(value) &&
+    !observedCredential.test(value) &&
+    scanTextForSensitiveTerms(value).length === 0
+  );
+}
+
 export interface StudyReadoutRun {
+  observedSetup?: StudyObservedSetup;
   originalReference?: true;
   /** An earlier matched run is unavailable or no longer eligible. */
   referenceAfterExclusion?: true;
