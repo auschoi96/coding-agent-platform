@@ -13,6 +13,7 @@ import type { AssistantPageContext, PendingDraftProposal, StudyTaskFilesProposal
 import { MAX_METRIC_DESCRIPTION_CHARS, MAX_REQUESTED_METRICS } from '../../shared/metric-spec-contract';
 import {
   canonicalJsonStringify,
+  isBaselineCard,
   findProductivityClaimViolations,
   MAX_STUDY_DENYLIST_BYTES,
   parseDenylistText,
@@ -299,7 +300,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
 
   const getStudyTemplate = tool(
     'get_study_template',
-    'Read a versioned, read-only Value Study Studio template asset by closed allowlist ID (from-session, from-pr, metric_template_v1, claims_matrix_v1, calibration_recipe_v1, worked_example_sdk_bundle, byo_agent_journey_v1).',
+    'Step 7 setup needs no template. Read a versioned, read-only Value Study Studio template asset by closed allowlist ID (from-session, from-pr, metric_template_v1, claims_matrix_v1, calibration_recipe_v1, worked_example_sdk_bundle, byo_agent_journey_v1).',
     {
       templateId: z.enum(STUDY_TEMPLATE_IDS),
     },
@@ -608,7 +609,18 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
               throw new Error('G6 blocked the saved study step. Review sensitive fields in Studio.');
             }
           }
+          // Return the setup constraints without copying another step's free text into the model context.
+          const card = latest.value_card;
+          const setupContext =
+            args.step === 7
+              ? {
+                  measurement: card?.claims?.length ? (isBaselineCard(card) ? 'baseline' : 'comparison') : null,
+                  planned_attempts: Number.isSafeInteger(card?.planned_attempts) ? card?.planned_attempts : null,
+                  custom_runtime: Boolean(latest.subject?.byo_runtime),
+                }
+              : null;
           const result = ok(deps.wrap, `study:${studyId}`, {
+            ...(setupContext ? { setup_context: setupContext } : {}),
             study_id: studyId,
             revision_num: latest.revision_num,
             status: latest.status,

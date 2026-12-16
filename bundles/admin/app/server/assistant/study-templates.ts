@@ -28,6 +28,20 @@ export const STEP_4_GUIDE =
   'The server drafts test metrics. required=true means all tests must pass (score 1), false means report-only. ' +
   'For edits or collectors, send the full metrics array and preserve unchanged entries.';
 
+// Keep the edit contract available with the current screen, without a sequence of template lookups.
+export const STEP_7_GUIDE =
+  'For a run setup request, call get_study_state once with step 7. Use setup_context and the saved plan. ' +
+  'Use propose_study_step next when the requested setup is specified. No template lookup or other step read is needed for this format. ' +
+  'Only look up missing service names, at most once per service list. A proposed name still requires access checks before launch. ' +
+  'Send step 7 with payloadJson containing a complete plan, never an arms_plan wrapper. ' +
+  'Use job_key cap_harbor_regression for Claude Code or cap_harbor_codex for Codex. Use planned_attempts for attempts and default n_concurrent to 2. ' +
+  'For a first measurement set baseline_only true and arms to []. For a comparison omit baseline_only. Current is implicit. ' +
+  'Example shape for raw Claude Code versus a candidate with one managed tool, with placeholder names to replace: ' +
+  '{"job_key":"cap_harbor_regression","attempts":5,"n_concurrent":2,"current_model":"anthropic/<catalog>.cap_gateway.<service>","shipped_components":"none","arms":[{"name":"with-tool","mcp_servers":"<catalog>.<schema>.<tool>"}]}. ' +
+  'Use a comma-separated string for mcp_servers. For Codex use the openai/ prefix. Never copy placeholders. ' +
+  'Omit current_model if no model was selected. A candidate inherits it when model is omitted. Omit variant and report_pair for a single change. ' +
+  'Keep published components unless the user wants an isolated setup. Do not change workspace defaults to make the comparison.';
+
 const TEMPLATES: Readonly<Record<StudyTemplateId, StudyTemplateAsset>> = {
   'from-session': {
     id: 'from-session',

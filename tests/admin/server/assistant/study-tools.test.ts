@@ -407,6 +407,41 @@ describe('study step proposal authority', () => {
     ).toBe(true);
   });
 
+  it('uses one Step 7 snapshot for the comparison format without disclosing earlier task or claim text', async () => {
+    const { read, propose, calls } = setup({
+      studio: { studyId: 'study-1', revision: 3, step: 7 },
+      rows: [
+        studySnapshot({
+          revision_num: '3',
+          status: 'card_locked',
+          value_card_json: JSON.stringify({
+            claims: [{ pre_registered_claim: 'better', claim_text: 'private claim' }],
+            planned_attempts: 5,
+          }),
+          claims_matrix_json: JSON.stringify({ rows: [{ prompt_goal: 'private task' }] }),
+        }),
+      ],
+    });
+    const text = proposalText(await read.handler({ studyId: 'study-1', step: 7 }, {}));
+    expect(text).not.toMatch(/private claim|private task/);
+    expect(JSON.parse(text)).toMatchObject({
+      value: null,
+      planned_task_count: 1,
+      setup_context: { measurement: 'comparison', planned_attempts: 5, custom_runtime: false },
+    });
+    const plan = {
+      job_key: 'cap_harbor_regression',
+      shipped_components: 'none',
+      attempts: 5,
+      n_concurrent: 2,
+      current_model: 'anthropic/test_cat.cap_gateway.coding_sonnet_eval',
+      arms: [{ name: 'with-tool', mcp_servers: 'system.ai.genie_one_mcp' }],
+    };
+    const result = await propose.handler({ studyId: 'study-1', step: 7, payloadJson: JSON.stringify(plan) }, {});
+    expect(JSON.parse(proposalText(result))).toMatchObject({ expectedRevision: 3, payload: plan, persisted: false });
+    expect(calls.every((c) => c.statement.trim().startsWith('SELECT'))).toBe(true);
+  });
+
   it('accepts combined changes and ordered comparisons only for the open revision', async () => {
     const pair = { reference: 'model', candidate: 'both' };
     const plan = {
