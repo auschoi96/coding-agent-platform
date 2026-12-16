@@ -26,6 +26,7 @@ import {
 import { AlertTriangle, Download, RefreshCw } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
 import { StudyPairReport } from './StudyPairReport';
+import { RunSetups } from './RunSetups';
 import { escapeInvisibleChars } from '@/lib/format';
 import { formatMetricDelta, formatMetricInterval, formatMetricValue } from '@/lib/metric-cis';
 import { shortDigest, verdictToTone } from '@/lib/study-readout';
@@ -409,6 +410,7 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
+          <RunSetups study={study} runs={loadState.runs} />
           <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-muted-foreground">
             <span>Runs matched: {loadState.runs.length}</span>
             <span>&middot;</span>

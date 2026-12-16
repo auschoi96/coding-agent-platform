@@ -29,14 +29,42 @@ describe('Step 10 evidence selection', () => {
       CREATE TABLE harbor_integrity(trial_id, scanned_at, verdict);
       CREATE TABLE study_calibration_v1(study_id, study_lock_digest, value_card_digest, suite_digest, overall_trust_status, recorded_at);
       CREATE TABLE harbor_gate_results(run_id, gated_at, suite_digest, verdict, labels, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, baseline_run_ids);
-      CREATE TABLE harbor_trial_usage(run_id, trial_id, suite_digest, labels, est_list_cost, task_name, task_checksum, reward_valid, reward, rewards, started_at, recorded_at);
+      CREATE TABLE harbor_trial_usage(run_id, trial_id, suite_digest, labels, est_list_cost, task_name, task_checksum, reward_valid, reward, rewards, started_at, recorded_at,
+        harness, harness_version, model, policy_digest, kit_commit, variant, reasoning_effort, skills, mcp_servers,
+        destination_models, own_service_destination_models);
     `);
+    db.function('sha2', (text, bits) =>
+      createHash('sha' + String(bits))
+        .update(String(text))
+        .digest('hex')
+    );
+    db.function('to_json', (text) => text);
+    db.function('regexp_like', (text, pattern) => Number(new RegExp(String(pattern)).test(String(text))));
+    db.function('array_sort', (text) =>
+      text == null ? null : JSON.stringify((JSON.parse(String(text)) as string[]).sort())
+    );
+    db.function('entry_names', (text, separator) =>
+      text == null
+        ? null
+        : JSON.stringify(
+            (JSON.parse(String(text)) as string[]).map((value) =>
+              value.indexOf(String(separator)) > 0 ? value.split(String(separator))[0] : null
+            )
+          )
+    );
+    db.function('mcp_names', (text) =>
+      JSON.stringify(
+        String(text)
+          .split(',')
+          .filter((s) => s.startsWith('mcp__'))
+      )
+    );
     receipt('pass', 1);
   });
   afterEach(() => db.close());
 
   // Execute the production joins, aggregation, ranking and predicates against fixtures.
-  // Translate only Databricks' bound table names and MAP access to SQLite equivalents.
+  // Translate Databricks' bound table names, MAP access and array functions to SQLite equivalents.
   const sql: SqlRunner = (statement, params = {}) => {
     const bindings = { ...params };
     const query = statement
@@ -44,6 +72,15 @@ describe('Step 10 evidence selection', () => {
       .replace(' END)) AS observed', ' END) AS observed')
       .replace('named_struct(', 'json_object(')
       .replace('array_sort(map_keys(t.rewards))', 'json(t.rewards)')
+      .replace('to_json(array(', 'to_json(json_array(')
+      .replace(
+        /transform\((array_sort\(t\.\w+\)), x -> CASE WHEN instr\(x,'(.)'\)>1 THEN split_part\(x,'\2',1\) END\)/g,
+        "entry_names($1,'$2')"
+      )
+      .replace(
+        "filter(split(t.labels['tools_used'],','), x -> startswith(x,'mcp__'))",
+        "mcp_names(t.labels['tools_used'])"
+      )
       .replace('size(c.baseline_run_ids)', 'json_array_length(c.baseline_run_ids)')
       .replace('try_element_at(c.baseline_run_ids,1)', "json_extract(c.baseline_run_ids,'$[0]')")
       .replace(/IDENTIFIER\(:(\w+)\)/g, (_, key: string) => {
@@ -91,7 +128,11 @@ describe('Step 10 evidence selection', () => {
     actual = suite,
     run = 'run-candidate'
   ) {
-    db.prepare('INSERT INTO harbor_trial_usage VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, 1, 1)').run(
+    db.prepare(
+      `INSERT INTO harbor_trial_usage
+      (run_id, trial_id, suite_digest, labels, est_list_cost, task_name, task_checksum, reward_valid, reward, rewards, started_at, recorded_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, 1, 1)`
+    ).run(
       run,
       id,
       actual,
@@ -103,6 +144,282 @@ describe('Step 10 evidence selection', () => {
     );
   }
   const read = () => readStudyEvidence(sql, 'test_cat', locked);
+  describe('observed setup', () => {
+    const policy = 'ab'.repeat(32);
+    const current = { arm: 'current', comparison: 'run-candidate' };
+    function setup() {
+      db.prepare(
+        `UPDATE harbor_trial_usage SET harness='example-agent', harness_version='2.1.0',
+        model='provider/catalog.gateway.service', policy_digest=?, skills=?, mcp_servers=?, own_service_destination_models=?`
+      ).run(
+        policy,
+        JSON.stringify(['refactor@digest-1']),
+        JSON.stringify(['data-store=https://private.invalid/path?key=hidden', 'catalog=private command']),
+        JSON.stringify(['model-v2'])
+      );
+    }
+
+    it('verifies only the trial model service when auxiliary Gateway calls share a measurement', async () => {
+      gate({ arm: 'current', verdict: 'incomplete', incomplete_kinds: 'no_baseline' }, 1, suite, 'no_baseline');
+      db.exec("UPDATE harbor_gate_results SET run_id='run'");
+      for (const id of ['both', 'aux-only', 'unknown']) trial(id, 1, { arm: 'current' }, suite, 'run');
+      setup();
+      db.exec(`UPDATE harbor_trial_usage SET destination_models='["aux-model","model-v2"]' WHERE trial_id='both';
+        UPDATE harbor_trial_usage SET destination_models='["aux-model"]',own_service_destination_models='[]' WHERE trial_id='aux-only';
+        UPDATE harbor_trial_usage SET destination_models='["unattributed"]',own_service_destination_models=NULL WHERE trial_id='unknown'`);
+      const result = await read();
+      expect(result).toMatchObject({
+        runs: [
+          {
+            verdict: 'incomplete',
+            observedSetup: {
+              trials: 3,
+              gatewayVerifiedTrials: 1,
+              destinationModels: ['model-v2'],
+              noPriorBaseline: true,
+            },
+          },
+        ],
+      });
+      expect(JSON.stringify(result)).not.toMatch(/aux-model|unattributed/);
+      db.exec(
+        "UPDATE harbor_gate_results SET labels=json_set(labels,'$.\"card.incomplete_kinds\"','no_baseline,trial_gap')"
+      );
+      const incomplete = await read();
+      if (incomplete.state !== 'partial') throw new Error('Expected readout');
+      expect(incomplete.runs[0].observedSetup?.noPriorBaseline).toBeUndefined();
+    });
+
+    it.each(['internal.credential.directory', 'www.internal.invalid', '192.0.2.3', 'tool.passwd.lookup'])(
+      'suppresses restricted identifiers server-side (%s)',
+      async (value) => {
+        gate({});
+        trial('one', 1);
+        setup();
+        db.prepare('UPDATE harbor_trial_usage SET harness=?,model=?').run(value, value);
+        expect(JSON.stringify(await read())).not.toContain(value);
+      }
+    );
+
+    it('counts distinct trials by installed service and tool without converting missing telemetry to disuse', async () => {
+      gate();
+      const tools = 'Shell,mcp__data_store__lookup,mcp__data-store__lookup,mcp__data-store__list,mcp__catalog__read';
+      trial('private-id-1', 1, { tools_used: tools });
+      trial('private-id-2', 1, { tools_used: tools });
+      trial('private-id-3', 1, { tools_used: 'mcp__catalog__read' });
+      trial('private-id-4', 1, { tools_used: 'Shell' });
+      trial('private-id-5', 1);
+      trial('private-id-6', 1, { tools_used: 'Shell,+3 more' });
+      setup();
+      db.exec(`UPDATE harbor_trial_usage SET own_service_destination_models=NULL WHERE trial_id='private-id-5';
+        UPDATE harbor_trial_usage SET own_service_destination_models='["model-v1","model-v2"]' WHERE trial_id='private-id-3'`);
+      const result = await read();
+      if (result.state !== 'partial') throw new Error('Expected readout');
+      expect(result.runs[0].observedSetup).toEqual({
+        trials: 6,
+        harness: 'example-agent',
+        harnessVersion: '2.1.0',
+        modelService: 'catalog.gateway.service',
+        policyDigestPrefix: policy.slice(0, 12),
+        skills: ['refactor'],
+        mcpServers: ['catalog', 'data-store'],
+        destinationModels: ['model-v1', 'model-v2'],
+        gatewayVerifiedTrials: 5,
+        mcpUsage: {
+          knownTrials: 4,
+          usedTrials: 3,
+          services: [
+            { name: 'catalog', trials: 3, tools: [{ name: 'read', trials: 3 }] },
+            {
+              name: 'data-store',
+              trials: 2,
+              tools: [
+                { name: 'list', trials: 2 },
+                { name: 'lookup', trials: 2 },
+              ],
+            },
+          ],
+        },
+      });
+      expect(JSON.stringify(result)).not.toMatch(/private|https:|digest-1|hidden|Shell|ababababababab/);
+      expect(result.runs[0].costUsd).toBe(6);
+    });
+
+    it('keeps current and candidate separate in one bounded query, including an unscored current arm', async () => {
+      gate({ arm: 'current', verdict: 'incomplete', incomplete_kinds: 'no_baseline' }, 1, suite, 'no_baseline');
+      db.exec("UPDATE harbor_gate_results SET run_id='run'");
+      trial('a', 1, { arm: 'current' }, suite, 'run');
+      gate({}, 2);
+      trial('b', 1, { tools_used: 'Shell' });
+      setup();
+      db.exec(
+        `UPDATE harbor_trial_usage SET harness='another-agent', skills='[]', mcp_servers='[]', own_service_destination_models=NULL WHERE run_id='run'`
+      );
+      let reads = 0;
+      const result = await readStudyEvidence(
+        async (query, params) => {
+          reads++;
+          const rows = await sql(query, params);
+          if (query.includes('AS mcp_tools')) {
+            expect(query).toMatch(/LIMIT 2001$/);
+            expect(JSON.stringify(rows)).not.toMatch(/private|https:|hidden|Shell/);
+          }
+          return rows;
+        },
+        'test_cat',
+        locked
+      );
+      expect(reads).toBe(3);
+      if (result.state !== 'partial') throw new Error('Expected readout');
+      const base = result.runs.find((r) => r.runId === 'run')!;
+      expect(base.observedSetup).toMatchObject({
+        harness: 'another-agent',
+        trials: 1,
+        skills: [],
+        mcpServers: [],
+        gatewayVerifiedTrials: 0,
+        destinationModels: [],
+        mcpUsage: null,
+      });
+      expect(base.verdict).toBe('incomplete');
+      expect(base.evidence).toBeUndefined();
+      expect(base.costUsd).toBeNull();
+      expect(result.runs.find((r) => r.runId === 'run-candidate')?.observedSetup).toMatchObject({
+        harness: 'example-agent',
+        trials: 1,
+        mcpUsage: { knownTrials: 1, usedTrials: 0, services: [] },
+      });
+    });
+
+    it('does not promote an incomplete result or alter eligibility for a first measurement', async () => {
+      const pins = { ...current, arm_config_digest: 'e'.repeat(64) };
+      gate({ ...pins, verdict: 'incomplete', incomplete_kinds: 'no_baseline' }, 1, suite, 'no_baseline');
+      trial('a', 1, pins);
+      setup();
+      const history = () => readStudyEvidence(sql, 'test_cat', { ...locked, baselineOnly: true });
+      expect(await history()).toMatchObject({
+        runs: [
+          {
+            observedSetup: { trials: 1 },
+            verdict: 'no_baseline',
+            originalReference: true,
+            evidence: { passRate: 0.75 },
+          },
+        ],
+      });
+      gate({ ...pins, verdict: 'incomplete', incomplete_kinds: 'no_baseline,trial_gap' }, 2, suite, 'no_baseline');
+      db.exec('UPDATE harbor_trial_usage SET reward_valid=0, reward=NULL');
+      const gap = await history();
+      if (gap.state !== 'partial') throw new Error('Expected readout');
+      expect(gap.runs[0]).toMatchObject({ observedSetup: { trials: 1 }, verdict: 'incomplete' });
+      expect(gap.runs[0].originalReference).toBeUndefined();
+      expect(gap.runs[0].evidence).toBeUndefined();
+    });
+
+    it.each([
+      "harness='other'",
+      'harness_version=NULL',
+      "model='another'",
+      "policy_digest='ababababababother'",
+      'skills=\'["refactor@digest-2"]\'',
+      'mcp_servers=\'["catalog=private command","data-store=another"]\'',
+      "variant='different'",
+      "kit_commit='new'",
+      "reasoning_effort='other'",
+    ])('withholds mixed configurations without changing evidence for %s', async (change) => {
+      gate();
+      trial('a', 1);
+      trial('b', 1);
+      setup();
+      db.exec(`UPDATE harbor_trial_usage SET ${change} WHERE trial_id='b'`);
+      const result = await read();
+      if (result.state !== 'partial') throw new Error('Expected readout');
+      expect(result.runs[0].observedSetup).toBeUndefined();
+      expect(result.runs[0].evidence?.passRate).toBe(0.75);
+    });
+
+    it.each([
+      '',
+      'Shell,,Read',
+      'mcp__data_store__lookup,+2 more',
+      'mcp__catalog__',
+      'mcp__catalog__sk-privateprivate',
+      'not a tool list',
+    ])('treats incomplete or unsafe tool telemetry as unknown (%s)', async (tools_used) => {
+      gate();
+      trial('a', 1, { tools_used });
+      setup();
+      expect(await read()).toMatchObject({ runs: [{ observedSetup: { trials: 1, mcpUsage: null } }] });
+    });
+
+    it('rejects unsafe identifiers and never repeats trajectory content or server endpoints', async () => {
+      gate();
+      trial('private-trial', 1, { tools_used: 'mcp__data-store__get?private=yes' });
+      setup();
+      db.exec(`UPDATE harbor_trial_usage SET skills='["../private@digest"]',mcp_servers='["https://private.invalid=x"]',
+        model='https://private.invalid', harness_version='sk-privateprivate', own_service_destination_models='["private value"]'`);
+      const result = await read();
+      expect(result).toMatchObject({
+        runs: [
+          {
+            observedSetup: {
+              harness: 'example-agent',
+              harnessVersion: null,
+              skills: null,
+              mcpServers: null,
+              modelService: null,
+              mcpUsage: null,
+              destinationModels: [],
+              gatewayVerifiedTrials: 0,
+            },
+          },
+        ],
+      });
+      expect(JSON.stringify(result)).not.toContain('private');
+    });
+
+    it.each([
+      'denied',
+      'truncated',
+      'oversize',
+      'malformed',
+      'repaired',
+      'hack',
+      'mismatch',
+      'duplicate',
+      'extra trial',
+    ])('keeps the main readout when telemetry is %s', async (mode) => {
+      gate();
+      trial('a', 1);
+      setup();
+      const result = await readStudyEvidence(
+        async (query, params) => {
+          if (!query.includes('AS mcp_tools')) return sql(query, params);
+          if (mode === 'denied') throw new Error('private details');
+          if (mode === 'repaired') gate({}, 2);
+          if (mode === 'hack') db.exec("INSERT INTO harbor_integrity VALUES ('a',5,'hack')");
+          if (mode === 'mismatch') trial('b', 1, { study_id: 'other' });
+          if (mode === 'duplicate') trial('a', 1);
+          if (mode === 'extra trial') {
+            trial('b', 1);
+            setup();
+          }
+          const rows = await sql(query, params);
+          if (mode === 'truncated') rows[0][14] = '2';
+          if (mode === 'oversize') return Array.from({ length: 2001 }, () => [...rows[0].slice(0, 14), '2001']);
+          if (mode === 'malformed') rows[0][11] = '{';
+          return rows;
+        },
+        'test_cat',
+        locked
+      );
+      if (result.state !== 'partial') throw new Error('Expected readout');
+      expect(result.runs[0].observedSetup).toBeUndefined();
+      expect(result.runs[0].evidence?.passRate).toBe(0.75);
+      expect(result.runs[0].costUsd).toBe(1);
+    });
+  });
+
   describe('ordinary current versus candidate metrics', () => {
     const spec: StudyMetricTemplateSpec = {
       schema_version: 1,

@@ -9,7 +9,13 @@ import { getStudyReadout, StudyApiError } from '@/lib/studies';
 import { createVisibilityAwareScheduler, nextMeasureWatchPollDelayMs } from '@/lib/poll-visibility';
 import { formatSettledCostUsd } from '@/lib/study-readout';
 import type { StudyReadoutLoadState } from '@/components/studio/StudyReadoutView';
-import type { StudyReadoutResponse, StudyReadoutRun, StudySpecRevision } from '../../../shared/study-types';
+import {
+  isSafeObservedName,
+  type StudyObservedSetup,
+  type StudyReadoutResponse,
+  type StudyReadoutRun,
+  type StudySpecRevision,
+} from '../../../shared/study-types';
 
 const VALID_READOUT_STATES = new Set(['unavailable', 'confirmed_empty', 'partial', 'query_failed']);
 
@@ -40,7 +46,67 @@ const comparisonMetrics = z
   .array(comparisonMetric)
   .refine((rows) => new Set(rows.map((m) => m.name)).size === rows.length);
 
-function isValidReadoutRun(raw: unknown): raw is StudyReadoutRun {
+const observedName = z.string().refine(isSafeObservedName);
+const observedNames = z
+  .array(observedName)
+  .max(64)
+  .refine((names) => new Set(names).size === names.length);
+const toolUsage = z.object({ name: observedName, trials: z.int().positive() });
+
+// Counts are distinct trials. One trial may use several services or tools, so their sum can exceed the union.
+function coversTrials(rows: Array<{ name: string; trials: number }>, total: number) {
+  return (
+    new Set(rows.map((row) => row.name)).size === rows.length &&
+    rows.every((row) => row.trials <= total) &&
+    rows.reduce((sum, row) => sum + row.trials, 0) >= total
+  );
+}
+
+const serviceUsage = toolUsage
+  .extend({ tools: z.array(toolUsage).max(50) })
+  .refine((service) => coversTrials(service.tools, service.trials));
+const mcpUsage = z
+  .object({
+    knownTrials: z.int().positive(),
+    usedTrials: z.int().nonnegative(),
+    services: z.array(serviceUsage).max(64),
+  })
+  .refine((usage) => usage.usedTrials <= usage.knownTrials && coversTrials(usage.services, usage.usedTrials));
+
+// z.object projects only the named fields at every level, including nested service and tool records.
+const observedSetupSchema: z.ZodType<StudyObservedSetup> = z
+  .object({
+    trials: z.int().positive(),
+    noPriorBaseline: z.literal(true).optional(),
+    harness: observedName.nullable(),
+    harnessVersion: observedName.nullable(),
+    modelService: observedName.nullable(),
+    destinationModels: observedNames,
+    gatewayVerifiedTrials: z.int().nonnegative(),
+    policyDigestPrefix: z
+      .string()
+      .regex(/^[a-f0-9]{12}$/)
+      .nullable(),
+    skills: observedNames.nullable(),
+    mcpServers: observedNames.nullable(),
+    mcpUsage: mcpUsage.nullable(),
+  })
+  .refine(
+    (setup) =>
+      setup.gatewayVerifiedTrials <= setup.trials &&
+      (setup.gatewayVerifiedTrials ? setup.destinationModels.length > 0 : setup.destinationModels.length === 0) &&
+      (!setup.mcpUsage || setup.mcpUsage.knownTrials <= setup.trials)
+  );
+
+function setupFields(raw: unknown): Pick<StudyReadoutRun, 'observedSetup'> {
+  if (raw === undefined) return {};
+  const result = observedSetupSchema.safeParse(raw);
+  return result.success ? { observedSetup: result.data } : {};
+}
+
+type GateRun = Omit<StudyReadoutRun, 'observedSetup'> & { observedSetup?: unknown };
+
+function isValidReadoutRun(raw: unknown): raw is GateRun {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   const obj = raw as Record<string, unknown>;
   if (typeof obj.runId !== 'string' || typeof obj.comparison !== 'string' || typeof obj.verdict !== 'string') {
@@ -141,7 +207,7 @@ function isValidReadoutRun(raw: unknown): raw is StudyReadoutRun {
 
 /**
  * Validates raw JSON from GET /api/cc/studies/:id/readout against StudyReadoutResponse.
- * Any malformed response or studyId mismatch becomes `query_failed` — never `confirmed_empty`.
+ * Invalid gate data or a studyId mismatch fails the read. Optional setup telemetry is isolated per run.
  */
 export function parseStudyReadoutResponse(raw: unknown, expectedStudyId: string): StudyReadoutResponse {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -190,7 +256,7 @@ export function parseStudyReadoutResponse(raw: unknown, expectedStudyId: string)
     return {
       state: 'partial',
       studyId: expectedStudyId,
-      runs: obj.runs,
+      runs: obj.runs.map(({ observedSetup, ...run }) => ({ ...run, ...setupFields(observedSetup) })),
     };
   }
   return {
@@ -293,6 +359,7 @@ export function studyResultsV1(study: StudySpecRevision, state: StudyReadoutLoad
         state.runs.some((r) => r.comparison === run.comparison && r.runId === p.referenceRun);
       return {
         runId: run.runId,
+        ...setupFields(run.observedSetup),
         currentRunId: runIds.has(run.comparison) ? run.comparison : null,
         verdict: exportVerdicts.has(run.verdict) ? run.verdict : null,
         costUsd: run.costUsd,

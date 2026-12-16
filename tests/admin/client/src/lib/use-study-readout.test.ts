@@ -7,11 +7,17 @@ import {
   formatReadoutRunCost,
   mapReadoutResponseToLoadState,
   parseStudyReadoutResponse,
+  studyResultsV1,
   summarizePartialReadoutCosts,
   useStudyReadout,
 } from '@/lib/use-study-readout';
 import type { StudyReadoutLoadState } from '@/components/studio/StudyReadoutView';
-import type { StudyReadoutResponse } from '@app/shared/study-types';
+import type {
+  StudyObservedSetup,
+  StudyReadoutResponse,
+  StudyReadoutRun,
+  StudySpecRevision,
+} from '@app/shared/study-types';
 
 type DomNode = {
   textContent?: string | null;
@@ -206,6 +212,176 @@ describe('use-study-readout pure helpers', () => {
     const allUnknown = summarizePartialReadoutCosts([{ runId: 'r2', comparison: 'b', verdict: 'safe', costUsd: null }]);
     expect(allUnknown.displayLabel).toBe(COST_UNAVAILABLE_LABEL);
     expect(allUnknown.displayLabel).not.toContain('$0');
+  });
+});
+
+describe('optional observed setup in the readout and JSON v1', () => {
+  const study = {
+    study_id: 's1',
+    revision_num: 1,
+    status: 'completed',
+    study_lock_digest: 'a'.repeat(64),
+    value_card_digest: 'b'.repeat(64),
+  } as StudySpecRevision;
+  const run = {
+    runId: 'job-new',
+    comparison: 'job',
+    verdict: 'safe',
+    costUsd: 0,
+    evidence: {
+      revision: 1,
+      suiteDigest: 'c'.repeat(64),
+      arm: 'new',
+      passRate: 0.75,
+      baselineRate: 0.5,
+      delta: 0.25,
+      low: null,
+      high: null,
+      tasks: [],
+    },
+  };
+  const tool = { name: 'ask_question', trials: 2 };
+  const service = { name: 'system.ai.genie_one_mcp', trials: 2, tools: [tool, { name: 'follow-up', trials: 1 }] };
+  const usage = {
+    knownTrials: 3,
+    usedTrials: 2,
+    services: [service, { name: 'lookup', trials: 1, tools: [{ name: 'read', trials: 1 }] }],
+  };
+  const setup: StudyObservedSetup = {
+    trials: 4,
+    harness: 'claude-code',
+    harnessVersion: '2.1.0',
+    modelService: 'catalog.gateway.coding_sonnet_eval',
+    destinationModels: ['model-1', 'model-2'],
+    gatewayVerifiedTrials: 1,
+    policyDigestPrefix: 'ab1234567890',
+    skills: ['review_changes'],
+    mcpServers: [service.name, 'lookup'],
+    mcpUsage: usage,
+  };
+  function parse(...runs: unknown[]) {
+    const result = parseStudyReadoutResponse({ state: 'partial', studyId: 's1', runs }, 's1');
+    if (result.state !== 'partial') throw new Error('Expected the scores to remain available');
+    return result.runs;
+  }
+  function download(...runs: StudyReadoutRun[]) {
+    const result = studyResultsV1(study, { kind: 'partial', runs });
+    expect(result?.version).toBe(1);
+    return result!.runs;
+  }
+
+  it('retains raw names and overlapping distinct trial counts, stripping unknown fields at every level', () => {
+    const enriched = {
+      ...run,
+      observedSetup: {
+        ...setup,
+        endpoint: 'https://private.invalid',
+        mcpUsage: {
+          ...usage,
+          headers: 'private',
+          services: [
+            { ...service, command: 'private', tools: [{ ...tool, args: { query: 'private' } }, service.tools[1]] },
+            usage.services[1],
+          ],
+        },
+      },
+    };
+    const rows = parse(enriched);
+    expect(rows[0].observedSetup).toStrictEqual(setup);
+    // Even a caller that bypasses the hook cannot export arbitrary telemetry.
+    for (const output of [download(...rows), download(enriched)]) {
+      expect(output[0].observedSetup).toStrictEqual(setup);
+      expect(JSON.stringify(output)).not.toContain('private');
+    }
+  });
+
+  it('leaves legacy rows unchanged and distinguishes unknown usage, recorded disuse and empty configuration', () => {
+    const unknown = {
+      ...setup,
+      harnessVersion: null,
+      modelService: null,
+      skills: null,
+      mcpServers: null,
+      mcpUsage: null,
+      destinationModels: [],
+      gatewayVerifiedTrials: 0,
+      policyDigestPrefix: null,
+    };
+    const unused = {
+      ...unknown,
+      skills: [],
+      mcpServers: [],
+      mcpUsage: { knownTrials: 1, usedTrials: 0, services: [] },
+    };
+    const rows = parse(
+      run,
+      { ...run, runId: 'job-b', observedSetup: unknown },
+      { ...run, runId: 'job-c', observedSetup: unused }
+    );
+    expect(rows[0]).toStrictEqual(run);
+    const output = download(...rows);
+    expect(output[0]).not.toHaveProperty('observedSetup');
+    expect(output[1].observedSetup).toStrictEqual(unknown);
+    expect(output[2].observedSetup).toStrictEqual(unused);
+  });
+
+  it('drops malformed or sensitive setup per run while keeping valid gate evidence and sibling telemetry', () => {
+    const other = { ...run, runId: 'job-other', observedSetup: setup };
+    const invalid: unknown[] = [
+      null,
+      [],
+      { trials: 4 },
+      { ...setup, trials: 0 },
+      { ...setup, trials: Number.MAX_SAFE_INTEGER + 1 },
+      { ...setup, harness: 'sk-privateprivate' },
+      { ...setup, harnessVersion: 'ghp_examplevalue' },
+      { ...setup, modelService: 'https://private.invalid' },
+      { ...setup, mcpServers: ['www.private.invalid'] },
+      { ...setup, mcpServers: ['192.0.2.1'] },
+      { ...setup, skills: ['review_github_pat_example'] },
+      { ...setup, harness: 'a'.repeat(129) },
+      { ...setup, policyDigestPrefix: 'a'.repeat(64) },
+      { ...setup, skills: ['../private'] },
+      { ...setup, mcpServers: ['name=private'] },
+      { ...setup, destinationModels: ['key.internal'] },
+      { ...setup, destinationModels: [] },
+      { ...setup, gatewayVerifiedTrials: 0 },
+      { ...setup, gatewayVerifiedTrials: 5 },
+      { ...setup, skills: ['a', 'a'] },
+      { ...setup, mcpServers: Array.from({ length: 65 }, (_, i) => 'svc' + i) },
+      ...[
+        { ...usage, knownTrials: 5 },
+        { knownTrials: 0, usedTrials: 0, services: [] },
+        { ...usage, usedTrials: 4 },
+        { ...usage, usedTrials: -1 },
+        { ...usage, services: [] },
+        { ...usage, services: [service, service] },
+        ...[
+          { ...service, name: 'private.api_key' },
+          { ...service, trials: 3 },
+          { ...service, tools: [tool, tool] },
+          { ...service, tools: [{ ...tool, name: 'read(query)' }] },
+          { ...service, tools: [{ ...tool, trials: 1 }] },
+          { ...service, tools: [{ ...tool, trials: 3 }] },
+          { ...service, tools: [{ ...tool, trials: 1.5 }] },
+        ].map((item) => ({ ...usage, services: [item] })),
+      ].map((mcpUsage) => ({ ...setup, mcpUsage })),
+    ];
+    for (const observedSetup of invalid) {
+      const raw = { ...run, observedSetup };
+      expect(parse(raw, other)).toStrictEqual([run, other]);
+      expect(download(raw as StudyReadoutRun)).toStrictEqual(download(run));
+    }
+  });
+
+  it('does not repair invalid gates or turn incomplete runs into scored results', () => {
+    const invalid = { ...run, observedSetup: setup, evidence: { ...run.evidence, passRate: '0.75' } };
+    expect(parseStudyReadoutResponse({ state: 'partial', studyId: 's1', runs: [invalid] }, 's1').state).toBe(
+      'query_failed'
+    );
+    const rows = parse({ ...run, verdict: 'incomplete', observedSetup: setup });
+    expect(download(...rows)[0]).toMatchObject({ observedSetup: setup, evidence: null, originalReference: false });
+    expect(studyResultsV1({ ...study, revision_num: 2 }, { kind: 'partial', runs: rows })).toBeNull();
   });
 });
 

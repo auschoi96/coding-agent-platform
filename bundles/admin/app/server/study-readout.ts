@@ -3,12 +3,15 @@ import { z } from 'zod';
 import { canonicalMetricSpecSha256 } from '../shared/metric-lock';
 import {
   STUDY_CALIBRATION_TABLE,
+  isSafeObservedName,
+  type StudyObservedSetup,
   type StudyMetricTemplateSpec,
   type StudyReadoutResponse,
   type StudyReadoutRun,
   type StudyTaskObservation,
 } from '../shared/study-types';
 import type { SqlRunner } from './install-record';
+import { redactSecrets } from './redact';
 import { studyPairSchema, type StudyPairResult } from '../shared/study-pair';
 import type { StudyArmsPlan } from '../shared/study-types';
 
@@ -65,7 +68,8 @@ SELECT g.gated_at, MIN(COALESCE(t.started_at, t.recorded_at)) AS started, g.run_
        MIN(COALESCE(t.labels['byo_wheelhouse_digest'],'')) AS wheelhouse_min, MAX(COALESCE(t.labels['byo_wheelhouse_digest'],'')) AS wheelhouse_max,
        CASE WHEN MAX(i.last_hack) > g.gated_at THEN NULL ELSE MAX(g.pair_result) END AS pair_result,
        MAX(g.incomplete_kinds) AS incomplete_kinds,
-       CASE WHEN MAX(i.last_hack) > g.gated_at THEN 1 ELSE 0 END AS needs_review
+       CASE WHEN MAX(i.last_hack) > g.gated_at THEN 1 ELSE 0 END AS needs_review,
+       COUNT(*) AS trial_count
 FROM eligible g JOIN IDENTIFIER(:usage) t ON g.run_id = t.run_id
 LEFT JOIN (
   SELECT trial_id, MAX(scanned_at) AS last_hack FROM IDENTIFIER(:integrity)
@@ -90,10 +94,42 @@ const RUNS_SQL = `${MATCHED_SQL}
 SELECT run_id, comparison_id, verdict, rung, better, broken_kinds, estimated_usd,
        arm, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, observed,
        COUNT(*) OVER () AS result_count, runtime_min, runtime_max, requirements_min, requirements_max,
-       pinning_min, pinning_max, config_min, config_max, wheelhouse_min, wheelhouse_max, pair_result, incomplete_kinds, started, needs_review, CAST(gated_at AS STRING) AS gate_time
+       pinning_min, pinning_max, config_min, config_max, wheelhouse_min, wheelhouse_max, pair_result, incomplete_kinds, started, needs_review, CAST(gated_at AS STRING) AS gate_time,
+       trial_count
 FROM matched
 ORDER BY started DESC, run_id
 LIMIT 201`;
+
+// One optional OBO read for the entire report. Reuse the all-trials binding and latest
+// gate checks. Group identical observations instead of collecting trajectories or
+// returning trial IDs. Compare the full installed entries (including skill versions
+// and server endpoints) by hash, but project only their names out of the warehouse.
+const SETUPS_SQL = `${MATCHED_SQL}, observations AS (
+  SELECT g.run_id, g.comparison_id, g.arm, CAST(g.gated_at AS STRING) AS gate_time,
+         t.trial_id, t.harness, t.harness_version, t.model, t.policy_digest,
+         sha2(to_json(array(t.harness,t.harness_version,t.model,t.policy_digest,
+              t.kit_commit,t.variant,t.reasoning_effort,t.labels['configured_primary_model'],
+              to_json(array_sort(t.skills)),to_json(array_sort(t.mcp_servers)))),256) AS settings_hash,
+         to_json(transform(array_sort(t.skills), x -> CASE WHEN instr(x,'@')>1 THEN split_part(x,'@',1) END)) AS skill_names,
+         to_json(transform(array_sort(t.mcp_servers), x -> CASE WHEN instr(x,'=')>1 THEN split_part(x,'=',1) END)) AS server_names,
+         -- Auxiliary requests contribute to cost but cannot verify the trial's model service.
+         to_json(t.own_service_destination_models) AS destinations,
+         CASE WHEN length(t.labels['tools_used']) BETWEEN 1 AND 2048
+                   AND regexp_like(t.labels['tools_used'], '^[A-Za-z0-9_.-]+(,[A-Za-z0-9_.-]+){0,49}$')
+              THEN to_json(filter(split(t.labels['tools_used'],','), x -> startswith(x,'mcp__')))
+         END AS mcp_tools
+  FROM matched g JOIN IDENTIFIER(:usage) t ON g.run_id=t.run_id
+  WHERE g.needs_review=0 AND g.runtime_min=g.runtime_max AND g.requirements_min=g.requirements_max
+    AND g.pinning_min=g.pinning_max AND g.config_min=g.config_max AND g.wheelhouse_min=g.wheelhouse_max
+), grouped AS (
+  SELECT run_id, comparison_id, arm, gate_time, harness, harness_version, model, policy_digest,
+         settings_hash, skill_names, server_names, destinations, mcp_tools, COUNT(DISTINCT trial_id) AS trials
+  FROM observations
+  GROUP BY run_id, comparison_id, arm, gate_time, harness, harness_version, model, policy_digest,
+           settings_hash, skill_names, server_names, destinations, mcp_tools
+)
+SELECT grouped.*, COUNT(*) OVER () AS result_count
+FROM grouped ORDER BY run_id LIMIT 2001`;
 
 // Optional, bounded OBO read. Count duplicates before filtering metric labels. Recheck
 // both latest gates and integrity here in case either changed since the run summary.
@@ -127,6 +163,164 @@ WHERE b.arm='current' AND b.comparison_id=b.run_id AND c.arm<>'current'
   AND c.n_tasks=c.cand_tasks AND c.n_tasks=b.cand_tasks AND c.baseline_trials=b.cand_trials
 ORDER BY c.run_id, c.metric_name
 LIMIT 2001`;
+
+// Treat names (including trajectory function names) as untrusted. Never pass
+// through paths, arguments, addresses, tokens, trial UUIDs or arbitrary text.
+function safeName(value: string): boolean {
+  return isSafeObservedName(value) && redactSecrets(value) === value;
+}
+
+const nameList = z.array(z.string().max(128).refine(safeName)).max(64);
+function observedNames(raw: string): string[] | null {
+  if (!raw || raw.length > 8192) return null;
+  const names = nameList.safeParse(JSON.parse(raw));
+  if (!names.success || new Set(names.data).size !== names.data.length) return null;
+  return names.data.sort();
+}
+
+// results.py records a distinct set of function names per trial, never call
+// multiplicity. SQL leaves missing, malformed and "+N more" lists unknown
+// before filtering out unrelated tools. Only a complete list can show disuse.
+const toolList = z.array(z.string().max(256)).max(50);
+function observedMcp(rows: string[][], servers: string[] | null): StudyObservedSetup['mcpUsage'] {
+  let knownTrials = 0;
+  let usedTrials = 0;
+  const services = new Map<string, { trials: number; tools: Map<string, number> }>();
+  for (const row of rows) {
+    const raw = row[12];
+    if (!raw || raw.length > 4096) continue;
+    const parsed = toolList.safeParse(JSON.parse(raw));
+    if (!parsed.success) continue;
+    const called = new Map<string, Set<string>>();
+    const complete = parsed.data.every((entry) => {
+      const [prefix, server, tool, extra] = entry.split('__');
+      if (prefix !== 'mcp' || extra !== undefined || !server || !tool || !safeName(server) || !safeName(tool))
+        return false;
+      // Match the gate's hyphen/underscore spelling, without guessing on collisions.
+      const matches = servers?.filter((name) => name === server || name.replace(/-/g, '_') === server) ?? [];
+      if (matches.length > 1) return false;
+      const name = matches[0] ?? server;
+      const tools = called.get(name) ?? new Set<string>();
+      tools.add(tool);
+      called.set(name, tools);
+      return true;
+    });
+    if (!complete) continue;
+    const count = Number(row[13]);
+    knownTrials += count;
+    if (called.size) usedTrials += count;
+    for (const [name, tools] of called) {
+      const service = services.get(name) ?? { trials: 0, tools: new Map<string, number>() };
+      service.trials += count;
+      for (const tool of tools) service.tools.set(tool, (service.tools.get(tool) ?? 0) + count);
+      services.set(name, service);
+      if (services.size > 64 || service.tools.size > 50) return null;
+    }
+  }
+  if (!knownTrials) return null;
+  return {
+    knownTrials,
+    usedTrials,
+    services: [...services.keys()].sort().map((name) => {
+      const { trials, tools } = services.get(name)!;
+      return {
+        name,
+        trials,
+        tools: [...tools.keys()].sort().map((tool) => ({ name: tool, trials: tools.get(tool)! })),
+      };
+    }),
+  };
+}
+
+function observedSetup(gate: string[], rows: string[][]): StudyObservedSetup | undefined {
+  const [id, comparison, arm, at, harness, version, model, policy, hash, skills, servers] = rows[0];
+  if (
+    !arm ||
+    !at ||
+    gate[28] !== '0' ||
+    gate[29] !== at ||
+    gate[7] !== arm ||
+    gate[1] !== comparison ||
+    id !== (arm === 'current' ? comparison : `${comparison}-${arm}`) ||
+    !/^[0-9a-f]{64}$/.test(hash) ||
+    rows.some((row) => row.slice(0, 11).some((field, i) => field !== rows[0][i]))
+  )
+    return;
+
+  let trials = 0;
+  let gatewayVerifiedTrials = 0;
+  const destinations = new Set<string>();
+  for (const row of rows) {
+    const count = Number(row[13]);
+    if (!Number.isSafeInteger(count) || count <= 0) return;
+    trials += count;
+    const names = observedNames(row[11]);
+    if (names?.length) {
+      gatewayVerifiedTrials += count;
+      for (const name of names) destinations.add(name);
+    }
+  }
+  if (trials !== Number(gate[30]) || destinations.size > 64) return;
+  const service = model?.replace(/^[A-Za-z0-9_-]+\//, '');
+  const mcpServers = observedNames(servers);
+  const setup = {
+    trials,
+    harness: harness && safeName(harness) ? harness : null,
+    harnessVersion: version && safeName(version) ? version : null,
+    modelService: service && safeName(service) ? service : null,
+    destinationModels: [...destinations].sort(),
+    gatewayVerifiedTrials,
+    policyDigestPrefix: policy && /^[a-f0-9]{64}$/.test(policy) ? policy.slice(0, 12) : null,
+    skills: observedNames(skills),
+    mcpServers,
+    mcpUsage: observedMcp(rows, mcpServers),
+  };
+  if (
+    setup.harness ||
+    setup.modelService ||
+    setup.policyDigestPrefix ||
+    setup.skills ||
+    mcpServers ||
+    setup.mcpUsage ||
+    destinations.size
+  )
+    return setup;
+  return undefined;
+}
+
+function addObservedSetups(gates: string[][], runs: StudyReadoutRun[], results: string[][]) {
+  if (results.length > 2000 || results.some((r) => r.length !== 15 || Number(r[14]) !== results.length)) return;
+  const byRun = new Map<string, string[][]>();
+  for (const row of results) {
+    const group = byRun.get(row[0]) ?? [];
+    group.push(row);
+    byRun.set(row[0], group);
+  }
+  for (const [i, run] of runs.entries()) {
+    const group = byRun.get(run.runId);
+    if (!group) continue;
+    try {
+      const setup = observedSetup(gates[i], group);
+      if (setup) {
+        const row = gates[i];
+        if (
+          run.runId === run.comparison &&
+          row[7] === 'current' &&
+          row[28] === '0' &&
+          row[2] === 'no_baseline' &&
+          row[3] === 'incomplete' &&
+          !row[5] &&
+          row[26] === 'no_baseline'
+        ) {
+          setup.noPriorBaseline = true;
+        }
+        run.observedSetup = setup;
+      }
+    } catch {
+      // Malformed optional telemetry cannot suppress another run or its gate evidence.
+    }
+  }
+}
 
 function observedTasks(raw: string | null): StudyTaskObservation[] {
   const parsed: unknown = JSON.parse(raw || '[]');
@@ -165,7 +359,7 @@ function runSummary(
 ): StudyReadoutRun {
   const [runId, comparison, legacy, rung, better, brokenKinds, rawCost] = row;
   if (
-    (row.length !== 7 && row.length !== 25 && row.length !== 27 && row.length !== 30) ||
+    ![7, 25, 27, 30, 31].includes(row.length) ||
     !runId?.trim() ||
     !comparison?.trim() ||
     !legacy?.trim() ||
@@ -596,6 +790,13 @@ export async function readStudyEvidence(
       ) {
         runs[i].pair = p;
       }
+    }
+  }
+  if (rows.some((row) => row[30] && row[28] === '0')) {
+    try {
+      addObservedSetups(rows, runs, await oboRunSql(SETUPS_SQL, scope));
+    } catch {
+      // Older usage views and callers without telemetry access retain the main report.
     }
   }
   return { state: 'partial', studyId, runs };

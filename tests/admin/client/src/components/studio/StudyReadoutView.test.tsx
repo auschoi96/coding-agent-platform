@@ -595,6 +595,69 @@ describe('StudyReadoutView customer metrics', () => {
   const render = (run: StudyReadoutRun, spec = study) =>
     renderToStaticMarkup(<StudyReadoutView study={spec} loadState={{ kind: 'partial', runs: [run] }} />);
 
+  it('labels the two measured configurations even when the standalone run has no prior baseline', () => {
+    const raw = {
+      trials: 25,
+      harness: 'claude-code',
+      harnessVersion: '2.1.312',
+      modelService: 'demo.cap_gateway.coding_sonnet_eval',
+      destinationModels: ['claude-sonnet-5-5'],
+      gatewayVerifiedTrials: 25,
+      policyDigestPrefix: 'b'.repeat(12),
+      skills: [],
+      mcpServers: [],
+      mcpUsage: { knownTrials: 25, usedTrials: 0, services: [] },
+    };
+    const current: StudyReadoutRun = {
+      runId: 'job-1',
+      comparison: 'job-1',
+      verdict: 'incomplete',
+      costUsd: 1.3,
+      observedSetup: { ...raw, noPriorBaseline: true },
+    };
+    const withTool: StudyReadoutRun = {
+      ...candidate,
+      runId: 'job-1-research',
+      costUsd: 3.67,
+      verdict: 'inconclusive',
+      evidence: { ...candidate.evidence, arm: 'research', passRate: 1, baselineRate: 1, delta: 0, low: 0, high: 0 },
+      observedSetup: {
+        ...raw,
+        mcpServers: ['system-ai-genie_one_mcp'],
+        policyDigestPrefix: 'a'.repeat(12),
+        mcpUsage: {
+          knownTrials: 25,
+          usedTrials: 25,
+          services: [{ name: 'system-ai-genie_one_mcp', trials: 25, tools: [{ name: 'genie_ask', trials: 25 }] }],
+        },
+      },
+    };
+    const output = (runs: StudyReadoutRun[]) =>
+      renderToStaticMarkup(<StudyReadoutView study={study} loadState={{ kind: 'partial', runs }} />);
+    const html = output([withTool, current]);
+    expect(html).toContain('Same measured pass rate');
+    expect(html).toContain('Claude Code without MCP tools or skills');
+    expect(html.indexOf('Claude Code without')).toBeLessThan(html.indexOf('Claude Code with Genie One'));
+    expect(html).toContain('Claude Code with Genie One');
+    expect(html).toContain('demo.cap_gateway.coding_sonnet_eval');
+    expect(html).toContain('claude-sonnet-5-5');
+    expect(html).toContain('0 of 25 observed trials');
+    expect(html).toContain('25 of 25 observed trials');
+    expect(html).toContain('incomplete standalone verdict');
+    expect(html).toContain('does not confirm a completed answer');
+    expect(output([{ ...withTool, verdict: 'broken' }, current])).not.toContain('observed-paired-rates');
+    expect(output([withTool, { ...current, observedSetup: raw }])).not.toContain('observed-paired-rates');
+    expect(output([{ ...withTool, runId: 'job-1-wrong' }, current])).not.toContain('observed-paired-rates');
+    expect(output([withTool, { ...current, observedSetup: undefined }])).not.toContain('observed-paired-rates');
+    expect(output([withTool])).not.toContain('observed-paired-rates');
+    expect(output([withTool, { ...current, runId: 'job-2', comparison: 'job-2' }])).not.toContain(
+      'observed-paired-rates'
+    );
+    expect(
+      output([{ ...withTool, observedSetup: { ...raw, mcpServers: null, skills: null, mcpUsage: null } }])
+    ).not.toContain('without MCP tools');
+  });
+
   it('offers the JSON download only for matched results from the verified revision', () => {
     expect(render(candidate)).toContain('Download results');
     expect(render(candidate, { ...study, study_lock_digest: null })).not.toContain('Download results');

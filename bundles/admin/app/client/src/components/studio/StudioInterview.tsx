@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { ArrowUp, Paperclip, Sparkles, Square } from 'lucide-react';
 import {
@@ -114,6 +114,32 @@ export function StudioInterview({
   const request = useRef<AbortController | null>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
+
+  // Native sizing follows typing, pasted text, wrapping, and clearing on send.
+  // For older browsers, measure the content after each edit or width change.
+  useLayoutEffect(() => {
+    const field = composer.current;
+    if (!field || typeof window === 'undefined' || window.CSS?.supports?.('field-sizing', 'content')) return;
+    if (!field.style || !window.getComputedStyle) return;
+    const fit = () => {
+      if (!field.clientWidth) return;
+      field.style.height = 'auto';
+      const style = window.getComputedStyle(field);
+      const borders = parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
+      field.style.height = `${field.scrollHeight + borders}px`;
+    };
+    fit();
+    if (typeof ResizeObserver === 'undefined') return;
+    let width = field.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (field.clientWidth !== width) {
+        width = field.clientWidth;
+        fit();
+      }
+    });
+    observer.observe(field);
+    return () => observer.disconnect();
+  }, [input]);
 
   useEffect(() => () => request.current?.abort(), [scope]);
 
@@ -690,7 +716,7 @@ export function StudioInterview({
           <textarea
             ref={composer}
             rows={2}
-            className="block w-full min-w-0 resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm"
+            className="studio-composer block w-full min-w-0 resize-none overflow-y-auto rounded-lg border border-border bg-background px-3 py-2 text-sm"
             aria-label="Message the study agent"
             data-testid="studio-message"
             disabled={working || busy}
