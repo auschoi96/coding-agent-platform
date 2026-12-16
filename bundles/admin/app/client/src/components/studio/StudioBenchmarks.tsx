@@ -4,6 +4,7 @@ import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel'
 import { useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import { BenchmarksPage } from '@/pages/Benchmarks';
+import type { StudyTaskFilesProposal } from '../../../../shared/assistant-types';
 import type { StudySpecRevision } from '../../../../shared/study-types';
 
 interface ExampleProps {
@@ -89,22 +90,41 @@ export function StudioExamples({ ids, onChange, disabled, editing, required }: E
   );
 }
 
-function TaskFiles() {
+interface DraftProps {
+  draftTask?: StudyTaskFilesProposal;
+  draftDisabled?: boolean;
+}
+
+function TaskFiles(props: DraftProps) {
   const params = useCatalogParams();
   const quarantine = useSwrAnalyticsQuery('task_quarantine', params);
-  return <BenchmarkTaskUploadPanel quarantinedTasks={quarantine.data ?? []} />;
+  return <BenchmarkTaskUploadPanel quarantinedTasks={quarantine.data ?? []} {...props} />;
 }
 
 export function StudioTasks({
   study,
   onSelectStep,
   guided = false,
-}: {
+  draftTask: proposal,
+  draftDisabled,
+}: DraftProps & {
   study: StudySpecRevision;
   onSelectStep: (step: number) => void;
   guided?: boolean;
 }) {
   const [showFiles, setShowFiles] = useState<boolean | null>(null);
+  const draftTask =
+    proposal &&
+    study.status === 'card_locked' &&
+    proposal.studyId === study.study_id &&
+    proposal.expectedRevision === study.revision_num &&
+    study.claims_matrix?.rows.some(
+      (row) => row.task_slug === proposal.taskSlug && row.origin === 'uploaded' && !row.proof_status
+    )
+      ? proposal
+      : undefined;
+  // Keep the editor and any in-flight proof mounted across task selections.
+  if (draftTask && showFiles === null) setShowFiles(false);
   const [builderOpen, setShowBuilder] = useState<boolean | null>(null);
   const rows = study.claims_matrix?.rows ?? [];
   const sessionTask = rows.some((row) => row.origin === 'from_session');
@@ -112,7 +132,18 @@ export function StudioTasks({
   const showBuilder = builderOpen ?? (guided && sessionTask && study.subject.example_ids.length > 0);
   return (
     <section className="rounded-lg border border-border bg-card p-4 space-y-3 text-sm" data-testid="studio-tasks">
-      {guided ? (
+      {draftTask ? (
+        <>
+          <h2 className="font-semibold">
+            Review draft · {draftTask.taskSlug} · Revision {draftTask.expectedRevision}
+          </h2>
+          {study.claims_matrix?.suite_name && (
+            <p className="break-all">
+              After proof, check the suite placement against <code>{study.claims_matrix.suite_name}</code>.
+            </p>
+          )}
+        </>
+      ) : guided ? (
         <>
           <h2 className="font-semibold">{sessionTask ? 'Build tests from saved sessions' : 'Add task files'}</h2>
           {sessionTask && !study.subject.example_ids.length && (
@@ -135,39 +166,41 @@ export function StudioTasks({
           </p>
         </>
       )}
-      <div className="flex flex-wrap gap-2">
-        {sessionTask &&
-          (study.subject.example_ids.length ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="studio-build-task"
-              onClick={() => setShowBuilder(!showBuilder)}
-            >
-              {showBuilder ? 'Hide task builder' : 'Build from a saved session'}
-            </Button>
-          ) : (
-            <Button type="button" variant="outline" size="sm" onClick={() => onSelectStep(1)}>
-              Add a session in Step 1
-            </Button>
-          ))}
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          data-testid="studio-upload-task"
-          onClick={() => setShowFiles(!showFiles)}
-        >
-          {showFiles ? 'Hide task editor' : guided && upload ? 'Open task editor' : 'Stage and prove task files'}
-        </Button>
-        <Button type="button" variant="ghost" size="sm" onClick={() => onSelectStep(5)}>
-          {guided && !study.claims_matrix?.suite_name ? 'Choose a suite in Step 5' : 'Review proof in Step 5'}
-        </Button>
-      </div>
-      {showFiles !== null && (
-        <div hidden={!showFiles}>
-          <TaskFiles />
+      {!draftTask && (
+        <div className="flex flex-wrap gap-2">
+          {sessionTask &&
+            (study.subject.example_ids.length ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="studio-build-task"
+                onClick={() => setShowBuilder(!showBuilder)}
+              >
+                {showBuilder ? 'Hide task builder' : 'Build from a saved session'}
+              </Button>
+            ) : (
+              <Button type="button" variant="outline" size="sm" onClick={() => onSelectStep(1)}>
+                Add a session in Step 1
+              </Button>
+            ))}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="studio-upload-task"
+            onClick={() => setShowFiles(!showFiles)}
+          >
+            {showFiles ? 'Hide task editor' : guided && upload ? 'Open task editor' : 'Stage and prove task files'}
+          </Button>
+          <Button type="button" variant="ghost" size="sm" onClick={() => onSelectStep(5)}>
+            {guided && !study.claims_matrix?.suite_name ? 'Choose a suite in Step 5' : 'Review proof in Step 5'}
+          </Button>
+        </div>
+      )}
+      {(showFiles !== null || draftTask) && (
+        <div hidden={!showFiles && !draftTask}>
+          <TaskFiles draftTask={draftTask} draftDisabled={draftDisabled} />
         </div>
       )}
       {(showBuilder || builderOpen !== null) && (

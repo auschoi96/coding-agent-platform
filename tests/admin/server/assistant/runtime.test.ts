@@ -781,16 +781,108 @@ describe('runtime: Studio turn limit', () => {
     }
   );
 
-  it.each(['throw', 'result'])('fails cleanly without a validated proposal on %s', async (mode) => {
-    const query: QueryRunner = () => stream(mode === 'throw' ? new Error(sdkError) : result);
-    const { turn, events, rateLimiter } = startTurn(query, {
-      hasValidatedStudyProposal: mode === 'throw' ? undefined : () => false,
+  function delta(text: string, parent: string | null = null): SDKMessage {
+    return {
+      type: 'stream_event',
+      event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
+      parent_tool_use_id: parent,
+      uuid: result.uuid,
+      session_id: result.session_id,
+    };
+  }
+
+  it.each(['throw', 'result', 'result then throw'])(
+    'keeps redacted partial guidance in the history message without a proposal on %s',
+    async (mode) => {
+      const query = vi.fn<QueryRunner>(({ options }) => {
+        expect(options.maxTurns).toBe(6);
+        const items: (SDKMessage | Error)[] = [
+          delta('Internal notes', 'child'),
+          delta('Compare each fund total to the reference. token='),
+          delta('test-only-value'),
+        ];
+        if (mode !== 'throw') items.push(result);
+        if (mode !== 'result') items.push(new Error(sdkError));
+        return stream(...items);
+      });
+      const pendingDraftsCollector = vi.fn(() => []);
+      const { turn, events, rateLimiter } = startTurn(query, {
+        hasValidatedStudyProposal: mode === 'throw' ? undefined : () => false,
+        pendingDraftsCollector,
+      });
+      const { message, usage, pendingDrafts } = await turn;
+      expect(message.text).toContain('Partial answer');
+      expect(message.text).toContain('Compare each fund total to the reference. token=[REDACTED]');
+      expect(message.text).toContain('No proposal was validated');
+      expect(message.text).not.toMatch(/ready|saved|Internal notes|test-only-value/);
+      expect(usage).toMatchObject(
+        mode === 'throw'
+          ? { inputTokens: 0, estimatedUsd: null, priceStatus: 'unknown' }
+          : { inputTokens: 1234, outputTokens: 56, priceStatus: 'fitted' }
+      );
+      expect(events).toEqual([
+        { type: 'usage', usage },
+        { type: 'done', message, usage, sessionId: 'studio-session' },
+      ]);
+      expect(pendingDraftsCollector).not.toHaveBeenCalled();
+      expect(pendingDrafts).toEqual([]);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(broker.activeSessionCount()).toBe(0);
+      expect(rateLimiter.activeCount('studio-user')).toBe(0);
+    }
+  );
+
+  it('summarizes a tool-only turn and preserves the audit event without exposing the study contents', async () => {
+    const tool = 'mcp__cap-kit__get_study_state';
+    const query = vi.fn<QueryRunner>(async function* ({ options }) {
+      await options.hooks?.PostToolUse?.[0].hooks[0](
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: result.session_id,
+          transcript_path: '',
+          cwd: options.cwd ?? '/tmp',
+          tool_name: tool,
+          tool_input: {},
+          tool_response: { detail: 'private study data' },
+          tool_use_id: 'read-1',
+          duration_ms: 35,
+        },
+        'read-1',
+        { signal: new AbortController().signal }
+      );
+      yield result;
     });
-    await expect(turn).rejects.toThrow('I couldn’t finish the draft in one pass. Your saved study is unchanged.');
-    expect(events.map((event) => event.type)).toEqual(['usage']);
-    expect(broker.activeSessionCount()).toBe(0);
-    expect(rateLimiter.activeCount('studio-user')).toBe(0);
+    const { turn, events } = startTurn(query, {
+      allowedMcpTools: [tool],
+      pageContext: { pathname: '/evals', studio: { studyId: 'example', revision: 2, step: 6 } },
+      hasValidatedStudyProposal: () => false,
+    });
+    const { message, toolEvents, usage } = await turn;
+    expect(message.text).toContain('1 read-only tool call');
+    expect(message.text).toContain('turn limit');
+    expect(message.text).toContain('what evidence is missing');
+    expect(message.text).not.toMatch(/ready|saved|private study data/);
+    expect(toolEvents).toEqual([expect.objectContaining({ toolName: tool, kind: 'read', durationMs: 35 })]);
+    expect(message.toolEvents).toEqual(toolEvents);
+    expect(usage).toMatchObject({ inputTokens: 1234, outputTokens: 56 });
+    expect(events).toEqual([
+      { type: 'tool', event: toolEvents[0] },
+      { type: 'usage', usage },
+      { type: 'done', message, usage, sessionId: 'studio-session' },
+    ]);
+    expect(query).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['Your proposal is ready.', 'I saved the study.', 'x'.repeat(1300)])(
+    'uses a short explanation instead of unverified or excessive prose (%#)',
+    async (text) => {
+      const { turn, events } = startTurn(() => stream(delta(text), result));
+      const { message } = await turn;
+      expect(message.text).toContain('I made no changes');
+      expect(message.text.length).toBeLessThan(300);
+      expect(JSON.stringify(events)).not.toContain(text);
+    }
+  );
 
   it.each([
     ['outside Studio', sdkError],
@@ -817,24 +909,69 @@ describe('runtime: Studio turn limit', () => {
     expect(events).toEqual([]);
   });
 
-  it.each(['outside Studio', 'aborted', 'other subtype'])(
-    'skips Studio recovery for streamed results %s',
-    async (mode) => {
-      const controller = new AbortController();
-      const hasValidatedStudyProposal = vi.fn(() => true);
-      const query: QueryRunner = () => {
-        if (mode === 'aborted') controller.abort();
-        return stream(mode === 'other subtype' ? { ...result, subtype: 'error_during_execution' } : result);
-      };
-      const { turn } = startTurn(query, {
-        pageContext: { pathname: '/evals', studio: mode === 'outside Studio' ? undefined : 'new' },
-        signal: controller.signal,
-        hasValidatedStudyProposal,
-      });
-      await turn;
-      expect(hasValidatedStudyProposal).not.toHaveBeenCalled();
-    }
-  );
+  it('preserves non-Studio streaming and returned text on a yielded limit', async () => {
+    const hasValidatedStudyProposal = vi.fn(() => true);
+    const { turn, events } = startTurn(() => stream(delta('Unfinished prose'), result), {
+      pageContext: { pathname: '/evals' },
+      hasValidatedStudyProposal,
+    });
+    const { message, usage } = await turn;
+    expect(message.text).toBe('Unfinished prose');
+    expect(usage.inputTokens).toBe(1234);
+    expect(events.map((event) => event.type)).toEqual(['delta', 'usage', 'done']);
+    expect(hasValidatedStudyProposal).not.toHaveBeenCalled();
+  });
+
+  it('never completes an aborted Studio turn on a yielded limit', async () => {
+    const controller = new AbortController();
+    const { turn, events } = startTurn(
+      () => {
+        controller.abort();
+        return stream(result);
+      },
+      { signal: controller.signal }
+    );
+    await expect(turn).rejects.toMatchObject({ name: 'AbortError' });
+    expect(events.map((event) => event.type)).toEqual(['usage']);
+  });
+
+  const success: SDKResultSuccess = { ...result, subtype: 'success', is_error: false, result: 'Final answer' };
+  it('returns the normal Studio answer without invoking turn-limit recovery', async () => {
+    const hasValidatedStudyProposal = vi.fn(() => false);
+    const { turn, events } = startTurn(() => stream(delta('Check each total.'), success), {
+      hasValidatedStudyProposal,
+    });
+    const { message, usage } = await turn;
+    expect(message.text).toBe('Check each total.');
+    expect(hasValidatedStudyProposal).not.toHaveBeenCalled();
+    expect(events[events.length - 1]).toEqual({ type: 'done', message, usage, sessionId: 'studio-session' });
+  });
+
+  const failure: SDKResultError = { ...result, subtype: 'error_during_execution', errors: ['Connection failed'] };
+  it.each<{ name: string; items: (SDKMessage | Error)[] }>([
+    { name: 'execution failure', items: [failure] },
+    { name: 'failure followed by limit throw', items: [failure, new Error(sdkError)] },
+    { name: 'mixed errors', items: [{ ...result, errors: [...result.errors, 'Connection failed'] }] },
+    { name: 'error marked success', items: [{ ...success, is_error: true, result: 'API Error' }] },
+    { name: 'gateway error', items: [{ ...success, api_error_status: 502 }] },
+    {
+      name: 'assistant API error before limit',
+      items: [
+        {
+          type: 'assistant',
+          error: 'server_error',
+          message: { content: [{ type: 'text', text: 'API Error' }] },
+        } as SDKMessage,
+        result,
+      ],
+    },
+  ])('meters but never emits done for a Studio $name', async ({ items }) => {
+    const hasValidatedStudyProposal = vi.fn(() => true);
+    const { turn, events } = startTurn(() => stream(delta('Partial'), ...items), { hasValidatedStudyProposal });
+    await expect(turn).rejects.toThrow('could not complete the model request');
+    expect(hasValidatedStudyProposal).not.toHaveBeenCalled();
+    expect(events).toMatchObject([{ type: 'usage', usage: { inputTokens: 1234 } }]);
+  });
 });
 
 describe('runtime: date-suffix normalization and observedModel cost resolution', () => {

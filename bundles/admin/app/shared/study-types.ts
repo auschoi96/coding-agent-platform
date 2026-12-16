@@ -271,6 +271,23 @@ export function validRequiredMetrics(
   );
 }
 
+export function studyTaskDraftMetrics(
+  task: StudyClaimsMatrixRow,
+  catalog: readonly StudyMetricTemplateSpec[] | null
+): StudyMetricTemplateSpec[] | null {
+  if (!catalog?.length) return null;
+  const required =
+    task.required_metrics ?? catalog.filter((metric) => metric.kind === 'gating').map((metric) => metric.name);
+  if (!validRequiredMetrics(required, task.report_only_metrics, catalog)) return null;
+  const linked = [...required, ...task.report_only_metrics];
+  if (new Set(linked).size !== linked.length || linked.length > MAX_REQUESTED_METRICS) return null;
+  const metrics = catalog.filter((metric) => linked.includes(metric.name));
+  return metrics.length === linked.length &&
+    metrics.every((metric) => metric.source === 'tests' && metric.range[0] === 0 && metric.range[1] === 1)
+    ? metrics
+    : null;
+}
+
 export interface StudyByoWheelPin {
   package_spec: string;
   volume_path: string;

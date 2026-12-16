@@ -264,6 +264,8 @@ export interface AssistantToolDeps {
   studio?: StudyToolDeps['studio'];
   onStudyIntake?: StudyToolDeps['onStudyIntake'];
   onStudyProposal?: StudyToolDeps['onStudyProposal'];
+  taskDraft?: StudyToolDeps['taskDraft'];
+  onStudyTaskProposal?: StudyToolDeps['onStudyTaskProposal'];
   proposeDraft: (input: ProposeDraftInput) => Promise<PendingDraftProposal> | PendingDraftProposal;
   wrapOutput?: (source: string, raw: unknown) => string;
 }
@@ -2955,6 +2957,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     getStudyState,
     proposeStudyStep,
     proposeStageByoStudyConfig,
+    proposeStudyTaskFiles,
   ] = createStudyAssistantTools({
     catalog: deps.catalog,
     target: deps.target,
@@ -2967,6 +2970,8 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     studio: deps.studio,
     onStudyIntake: deps.onStudyIntake,
     onStudyProposal: deps.onStudyProposal,
+    taskDraft: deps.taskDraft,
+    onStudyTaskProposal: deps.onStudyTaskProposal,
     proposeDraft: deps.proposeDraft,
     wrap,
   });
@@ -3017,6 +3022,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     proposeDraftRollbackPart,
     proposeStudyStep,
     proposeStageByoStudyConfig,
+    ...(deps.taskDraft ? [proposeStudyTaskFiles] : []),
   ];
 }
 

@@ -75,8 +75,10 @@ Ask for changes in the same chat. Choose **Save as editable draft** to keep edit
 criteria** to fix the success criteria. Neither action launches an evaluation.
 
 Studio checks which tasks are installed and have proof. A document describes tasks. To make them runnable,
-use a real session as a starting point for generation, or provide task files. Review the cost before
-generation. The tests still need proof and adoption. A small pilot can show what happened on those tasks.
+use **Draft tests from plan** to draft a synthetic task for locked, test-backed criteria on Default Ubuntu.
+Select a task, review its files, and stage them before proof. No past session is needed for this path.
+You can also use a real session as a starting point or provide task files. The tests still need proof
+and adoption. A small pilot can show what happened on those tasks.
 Broader claims require a representative sample and enough tasks to detect the change you care about.
 
 Review the run setup and lock the test plan. A comparison also needs an actual candidate configuration.
