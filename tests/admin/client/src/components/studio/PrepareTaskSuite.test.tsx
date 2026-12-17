@@ -943,7 +943,7 @@ it.each([true, false])(
           ...value,
           change: {
             ...detail,
-            note: 'Add proven tasks for study forecast-study revision 7',
+            note: 'by ' + kit.user + ': Add proven tasks for study forecast-study revision 7',
             files: matches ? detail.files : [...detail.files, 'evals/harbor/envs/prod/suites/other.yaml'],
           },
         };
