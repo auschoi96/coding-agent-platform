@@ -904,6 +904,16 @@ describe('StudyReadoutView customer metrics', () => {
     }
   }
 
+  it('limits tool counts to MCP calls in the guided summary and report', async () => {
+    const usage = { knownTrials: 3, usedTrials: 0, services: [] };
+    const runs = [{ ...candidate, observedSetup: { ...sdk, mcpUsage: usage } }, control];
+    const html = renderToStaticMarkup(<StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs }} />);
+    for (const output of [html, await downloadReport(runs)]) {
+      expect(output).toContain('MCP calls recorded in 0 of 3 trials with tool records');
+      expect(output).not.toMatch(/Tools called in|Tool calls observed in/);
+    }
+  });
+
   it('offers a readable report made from the same safe aggregate projection as JSON', async () => {
     const evidence = {
       ...candidate.evidence,
@@ -922,6 +932,7 @@ describe('StudyReadoutView customer metrics', () => {
     expect(report).toContain(runtimeImageDigest);
     expect(report).toContain('SDK absence check configured for example-sdk==1.2.3');
     expect(report).toContain('Unity Ontology calls recorded in 2 of 3 trials');
+    expect(report).toContain('MCP calls recorded in 2 of 3 trials with tool records');
     expect(report).toContain('do not confirm a Genie answer');
     expect(report).not.toMatch(/private|unpublished|step\s*\d/i);
   });
