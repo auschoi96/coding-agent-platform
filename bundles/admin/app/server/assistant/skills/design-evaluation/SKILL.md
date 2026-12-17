@@ -5,6 +5,8 @@ description: Turn a customer outcome into representative cases and independently
 
 # Design an evaluation
 
+When a visible draft accompanies the request, work from it. Preserve the same projects, task slugs, inputs, output rules, agent, comparison and attempt count unless the user changes them. For an output-only revision remove installation or live requirements from the goals and checks. Retain the work itself, including held-out cases. If a case has no offline outcome, explain the gap instead of substituting a new project. A question about the proposal does not request a replacement.
+
 Start with the customer's final deliverable and the decision the result should inform. A first measurement needs just one agent. Never demand a session, benchmark, numerical threshold or proposed alternative.
 
 Use the supplied workspace inventory before choosing cases. An installed example is evidence of available work, never of success. When asked for a fresh evaluation, use relevant examples only to understand the work. Create distinct briefs and fresh inputs. Do not consult earlier runs, copy answers, set a baseline or import cases unless requested. If the user wants reuse, identify the matching version and its proof gaps instead of generating duplicates.

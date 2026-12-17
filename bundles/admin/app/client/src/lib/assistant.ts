@@ -13,7 +13,8 @@ import {
   type AssistantSseEvent,
   type AssistantUsageTotals,
 } from '../../../shared/assistant-types';
-import type { StudyByoConfigStageResult } from '../../../shared/study-types';
+import type { StudyByoConfigStageResult, StudyDesign } from '../../../shared/study-types';
+import { studioExecution } from '../../../shared/studio-readiness';
 
 export { KIT_YAML_COMMENTS_DROP_NOTICE, OFFER_SYSTEM_AI_ACK_LABEL, OFFER_SYSTEM_AI_WARNINGS, PRICES_UNKNOWN_NOTE };
 
@@ -404,6 +405,8 @@ export async function confirmAssistantDraft(
 }
 
 export interface StreamChatParams {
+  visibleDesign?: StudyDesign;
+  requestOffline?: boolean;
   studyTaskSlug?: string;
   studyDocument?: { name: string; text: string };
   sessionId?: string | null;
@@ -415,6 +418,29 @@ export interface StreamChatParams {
 }
 
 export async function streamAssistantChat(params: StreamChatParams): Promise<void> {
+  // Only send the still-visible proposal's goal, checks and briefs. Never replay approvals,
+  // runtime files, command lines, inventory, citations or proof receipts.
+  const design = params.sessionId && params.pageContext?.studio === 'new' ? params.visibleDesign : undefined;
+  const studyDraft = design && {
+    ...(params.requestOffline ? { requestOffline: true } : {}),
+    goal: design.purpose_brief.summary,
+    mode: design.arms_plan?.baseline_only ? 'current' : 'compare',
+    execution: studioExecution(design),
+    attempts: design.value_card.planned_attempts ?? design.arms_plan?.attempts,
+    checks: design.metrics.map(({ name, description, kind }, i) => ({
+      name,
+      description,
+      required: kind === 'gating',
+      verify: design.value_card.claims[i]?.ground_truth_ref,
+      fail: design.value_card.claims[i]?.falsifier_rule,
+    })),
+    tasks: design.claims_matrix.rows.map((row) => ({
+      slug: row.task_slug,
+      work: row.work_type,
+      goal: row.prompt_goal,
+      checks: [...(row.required_metrics ?? []), ...row.report_only_metrics],
+    })),
+  };
   const res = await fetch('/api/cc/assistant/chat', {
     method: 'POST',
     headers: {
@@ -426,6 +452,7 @@ export async function streamAssistantChat(params: StreamChatParams): Promise<voi
       message: params.message,
       ...(params.studyTaskSlug ? { studyTaskSlug: params.studyTaskSlug } : {}),
       ...(params.studyDocument ? { studyDocument: params.studyDocument } : {}),
+      ...(studyDraft ? { studyDraft } : {}),
       ...(params.pageContext ? { pageContext: params.pageContext } : {}),
     }),
     signal: params.signal,

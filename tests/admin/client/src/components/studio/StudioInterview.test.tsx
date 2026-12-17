@@ -507,13 +507,37 @@ describe('Studio conversation', () => {
       })
     );
     await click('studio-narrow-proposal');
-    expect(requestBody(1)).toMatchObject({ sessionId: 'sess-one' });
+    expect(requestBody(0)).not.toHaveProperty('studyDraft');
+    const draft = {
+      goal: 'Find anomalies',
+      mode: 'compare',
+      execution: design.purpose_brief.execution,
+      checks: [
+        {
+          name: 'totals',
+          description: 'Totals match',
+          required: true,
+          verify: 'Compare totals',
+          fail: 'A total differs',
+        },
+      ],
+      tasks: [{ slug: 'report', work: 'review', goal: 'Review the totals', checks: [] }],
+    };
+    expect(requestBody(1)).toMatchObject({ sessionId: 'sess-one', studyDraft: { ...draft, requestOffline: true } });
+    expect(JSON.stringify(requestBody(1))).not.toContain('ground_truth_ref');
     expect(find('studio-create-proposal')).toBeDefined();
     expect(props.onCreate).not.toHaveBeenCalled();
+    chat.mockResolvedValueOnce(reply('That comparison would use a different agent.'));
+    await send('Which agent is selected?');
+    expect(requestBody(2)).toMatchObject({ studyDraft: { execution: { harness: 'codex' }, attempts: 3 } });
     await click('Restore previous proposal');
     expect(find('studio-create-proposal')).toBeUndefined();
     expect(find('studio-narrow-proposal')).toBeDefined();
-    expect(chat).toHaveBeenCalledTimes(2);
+    chat.mockResolvedValueOnce(reply('The original test needs a fresh machine.'));
+    await send('Which project would you test?');
+    expect(requestBody(3)).toMatchObject({ studyDraft: draft });
+    expect(requestBody(3)).not.toHaveProperty('studyDraft.requestOffline');
+    expect(chat).toHaveBeenCalledTimes(4);
   });
 
   it('keeps an infeasible comparison editable without a setup and never requests a lock', async () => {
