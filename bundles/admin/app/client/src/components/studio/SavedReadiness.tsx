@@ -17,7 +17,7 @@ export function SavedReadiness({
   children,
 }: {
   study: StudySpecRevision;
-  children?: (canPrepare: boolean) => ReactNode;
+  children?: (canPrepare: boolean, readiness?: StudioReadiness) => ReactNode;
 }) {
   const { data, loading, error, reload } = useJson<Snapshot>(
     `/api/cc/studies/${encodeURIComponent(study.study_id)}/readiness`
@@ -39,12 +39,16 @@ export function SavedReadiness({
               : 'I couldn’t check this design. Your saved work is unchanged.'}
         </p>
       )}
-      {!loading && !current?.canPrepare && (
-        <Button type="button" size="sm" variant="outline" onClick={reload}>
-          Recheck readiness
-        </Button>
-      )}
-      {children?.(current?.canPrepare === true)}
+      {!loading &&
+        (!current?.canPrepare ||
+          current.inventory.registry?.state === 'partial' ||
+          (current.execution.kind === 'sdk' && !current.suggestedPlan && !study.arms_plan) ||
+          current.inventory.ontology?.state === 'unavailable') && (
+          <Button type="button" size="sm" variant="outline" onClick={reload}>
+            Recheck readiness
+          </Button>
+        )}
+      {children?.(current?.canPrepare === true, current ?? undefined)}
     </div>
   );
 }

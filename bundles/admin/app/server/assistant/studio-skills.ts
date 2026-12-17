@@ -117,7 +117,7 @@ function instructions(skill: Skill) {
 export function studioInstructions(context: string, task = false) {
   if (task) return instructions('prepare-benchmark');
   const comparison =
-    /\b(?:sdk|factor(?:y|ies)|workflow|compare|comparison|versus|vs|agents?|skills?|tools?|mcp|without|switch|better|improve\w*)\b/i.test(
+    /\b(?:sdks?|kits?|ontology|factor(?:y|ies)|workflow|compare|comparison|versus|vs|agents?|skills?|tools?|mcp|without|switch|better|improve\w*)\b/i.test(
       context
     );
   return [instructions('design-evaluation'), ...(comparison ? [instructions('compare-workflows')] : [])].join('\n\n');
@@ -127,7 +127,12 @@ export function inventoryContext(inventory: StudioInventory, assessment?: Studio
   const facts = {
     ...inventory,
     ...(assessment
-      ? { canPrepare: assessment.canPrepare, blockers: assessment.blockers, nextAction: assessment.nextAction }
+      ? {
+          canPrepare: assessment.canPrepare,
+          blockers: assessment.blockers,
+          nextAction: assessment.nextAction,
+          suggestedPlan: assessment.suggestedPlan,
+        }
       : {}),
   };
   return (

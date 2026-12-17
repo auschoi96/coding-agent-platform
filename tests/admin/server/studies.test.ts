@@ -5,7 +5,7 @@ import fs, { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Application, Request, Response } from 'express';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildCanonicalByoStudyArmsPlan,
   canonicalJsonStringify,
@@ -31,7 +31,7 @@ import {
   validatePrepareRequest,
   validateSubagentsDirPath,
 } from '@app/server/actions/broker';
-import type { AsUser, SqlRunner } from '@app/server/install-record';
+import type { ApiCall, AsUser, SqlRunner } from '@app/server/install-record';
 import type { KitEnv } from '@app/server/kit';
 import {
   computeStudyLockDigest,
@@ -203,6 +203,152 @@ function makeValidArms(): StudyArmsPlan {
     arms: [{ name: 'with-skill', skills: 'skills/bundle-hygiene/v1' }],
   };
 }
+
+describe('Isolated candidate study plans', () => {
+  const artifact = 'test_cat.cap_images.sample-sdk';
+  const digest = 'sha256:' + 'a'.repeat(64);
+  const sdk = { name: 'with-sdk', runtime_image: artifact + '@' + digest, sdk_package: 'sample-sdk==0.12.0' };
+  const tools = {
+    name: 'with-ontology',
+    mcp_servers: 'system.ai.genie_one_mcp',
+    mcp_tools: 'ontology_get_asset_info,ontology_list_domains,ontology_search',
+  };
+  const plan = { ...makeValidArms(), shipped_components: 'none' as const, arms: [sdk] };
+
+  it('preserves the exact pins and refuses mixed or malformed input before projection', () => {
+    for (const arm of [sdk, tools]) {
+      const checked = validateArmsPlan({ ...plan, arms: [{ ...arm, kind: 'harness' }] }, BASE_ENV.catalog);
+      expect(projectStudyArmsPlanToBrokerArms(checked)).toStrictEqual([arm]);
+    }
+    const onControl = { ...sdk, name: 'current' };
+    expect(projectStudyArmsPlanToBrokerArms({ ...plan, arms: [onControl] })).toStrictEqual([onControl]);
+    for (const invalid of [
+      { ...plan, arms: [onControl] },
+      { ...plan, variant: 'other' },
+      { ...plan, shipped_components: undefined },
+      { ...plan, arms: [tools, sdk] },
+      { ...makeValidArms(), sdk_package: sdk.sdk_package },
+    ])
+      expect(() => validateArmsPlan(invalid)).toThrow();
+    const check = (arm: unknown) => validateArmsPlan({ ...plan, arms: [arm] }, BASE_ENV.catalog);
+    for (const arm of [
+      { ...sdk, kind: 'command' },
+      { ...sdk, agent: '' },
+      { ...sdk, model: 'other' },
+      { ...sdk, variant: '' },
+      { ...sdk, skills: null },
+      { ...sdk, command_argv_json: [] },
+      { ...sdk, instructions_file: ' ' },
+      { ...sdk, unknown: true },
+      { ...sdk, mcp_tools: null },
+      { ...tools, mcp_tools: '' },
+      { ...tools, mcp_servers: ' ' + tools.mcp_servers },
+      { ...tools, mcp_tools: tools.mcp_tools + ',other' },
+      { ...tools, runtime_image: null },
+      { ...tools, sdk_package: sdk.sdk_package },
+      { name: 'unpaired', sdk_package: sdk.sdk_package },
+      { name: 'unpaired', runtime_image: sdk.runtime_image },
+    ])
+      expect(() => check(arm), JSON.stringify(arm)).toThrow();
+    for (const sdk_package of [
+      null,
+      false,
+      'SDK==1.0',
+      'a_b==1.0',
+      'a--b==1.0',
+      'a==1',
+      'a==1.2.3.4.5',
+      'a>=1.0',
+      'a==1.2rc1',
+      sdk.sdk_package + ' ',
+    ])
+      expect(() => check({ ...sdk, sdk_package })).toThrow();
+    for (const runtime_image of [
+      null,
+      'other.cap_images.sample-sdk@' + digest,
+      artifact + ':latest',
+      artifact + '@' + digest.slice(1),
+      artifact + '@' + digest.slice(0, -1),
+      sdk.runtime_image + ' ',
+      sdk.runtime_image.replace('cap_images', 'other'),
+      sdk.runtime_image.replace(/a$/, 'A'),
+    ])
+      expect(() => check({ ...sdk, runtime_image })).toThrow();
+  });
+
+  it('seals only after OBO checks and a separate SP lookup of the exact accelerated image', async () => {
+    const card = makeValidCard();
+    const row: Record<string, string> = {
+      study_id: 'sample',
+      status: 'card_locked',
+      revision_num: '2',
+      value_card_json: JSON.stringify(card),
+      value_card_digest: computeValueCardDigest(card),
+      subject_json: JSON.stringify({ example_ids: [] }),
+      purpose_brief_json: JSON.stringify({
+        execution: { kind: 'sdk', target: 'sample-sdk', harness: 'claude-code', verification: 'offline' },
+      }),
+    };
+    let obo = false;
+    let approver = false;
+    const asUser: AsUser = async (_req, fn) => {
+      obo = true;
+      try {
+        return await fn();
+      } finally {
+        obo = false;
+      }
+    };
+    const writes: Record<string, string>[] = [];
+    const oboRunSql: SqlRunner = (statement, params = {}) => {
+      expect(obo).toBe(true);
+      if (statement.includes('current_user()')) return Promise.resolve([['tester@example.com']]);
+      if (statement.includes('is_account_group_member')) return Promise.resolve([[String(approver)]]);
+      if (statement.includes('INSERT INTO')) {
+        writes.push(params);
+        return Promise.resolve([]);
+      }
+      return Promise.resolve([STUDY_SPECS_EXPLICIT_COLUMNS.map((key) => row[key] ?? '')]);
+    };
+    const registry = vi
+      .fn<ApiCall>()
+      .mockRejectedValueOnce(new Error('unavailable'))
+      .mockImplementation(() => {
+        expect(obo).toBe(false);
+        return Promise.resolve({
+          name: 'software-artifacts/' + artifact + '/versions/' + digest,
+          digest,
+          image_acceleration_details: { status: 'SUCCESS' },
+        });
+      });
+    const seal = (registryApiCall?: ApiCall, environment = makeValidEnv()) => {
+      const { app, dispatch } = createFakeApp();
+      registerStudyRoutes(app, asUser, BASE_ENV, {
+        oboRunSql,
+        registryApiCall,
+        readDenylistObo: () => Promise.resolve([]),
+      });
+      return dispatch('POST', '/api/cc/studies/sample/lock-study', {
+        headers: { 'content-type': 'application/json', 'x-cap-request': '1' },
+        body: { metrics: makeValidMetrics(), claims_matrix: makeValidMatrix(), environment, arms_plan: plan },
+      });
+    };
+    expect((await seal(registry)).status).toBe(403);
+    approver = true;
+    expect((await seal(registry, { mode: 'custom_image', image_slug: 'other' })).status).toBe(400);
+    expect(registry).not.toHaveBeenCalled();
+    expect((await seal()).status).toBe(503);
+    expect((await seal(registry)).status).toBe(409);
+    expect(writes).toHaveLength(0);
+    expect((await seal(registry)).status).toBe(200);
+    expect(registry).toHaveBeenCalledWith(
+      'GET',
+      '/api/2.1/unity-catalog/software-artifacts/' + artifact + '/versions/' + digest
+    );
+    expect(writes).toHaveLength(1);
+    expect(JSON.parse(writes[0].arms_plan_json)).toStrictEqual(plan);
+  });
+});
 
 describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
   it('round-trips explicit gates in order and preserves legacy rows without adding a field', () => {

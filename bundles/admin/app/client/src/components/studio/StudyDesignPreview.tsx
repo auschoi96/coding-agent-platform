@@ -1,6 +1,7 @@
 import { escapeInvisibleChars } from '@/lib/assistant';
 import type { StudioReadiness, StudyScope } from '../../../../shared/studio-readiness';
 import { isBaselineCard } from '../../../../shared/study-types';
+import { setupDescription } from '../../../../shared/studio-provision';
 import type { StudyClaimSpec, StudyDesign, StudyMetricTemplateSpec } from '../../../../shared/study-types';
 
 function label(name: string) {
@@ -93,13 +94,15 @@ export function StudyDesignPreview({ design, readiness }: { design: StudyDesign;
   const required = metrics.filter((metric) => metric.kind === 'gating');
   const workTypes = new Set(tasks.map((task) => label(task.work_type)));
   const scopes = new Set(card.claims.map(scope));
-  const mode = !plan
-    ? isBaselineCard(card)
-      ? 'Current setup only · Setup still needed'
-      : 'Comparison · Setup still needed'
-    : plan.baseline_only
-      ? 'Current setup only'
-      : 'Comparison';
+  const mode = readiness?.suggestedPlan
+    ? 'Comparison · Setup proposed'
+    : !plan
+      ? isBaselineCard(card)
+        ? 'Current setup only · Setup still needed'
+        : 'Comparison · Setup still needed'
+      : plan.baseline_only
+        ? 'Current setup only'
+        : 'Comparison';
   // Pair the intake compiler's matching criteria and metrics only while their definitions agree.
   const paired =
     card.claims.length === metrics.length &&
@@ -215,7 +218,8 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
   const { execution, inventory, coverage, blockers, nextAction, canPrepare, taskCount, setups, attempts, trials } =
     readiness;
   const { suites, published, runtime } = inventory;
-  const plan = study.arms_plan;
+  const plan = study.arms_plan ?? readiness.suggestedPlan;
+  const description = setupDescription(plan);
   const heading = canPrepare ? 'Eligible for test preparation' : blockers[0] || 'Preparation is blocked.';
   const action = heading === nextAction ? 'Ask the agent how to adapt these cases or edit the design.' : nextAction;
   return (
@@ -224,6 +228,7 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
       data-testid="studio-readiness"
     >
       <p className="font-semibold">{escapeInvisibleChars(heading)}</p>
+      {description && <p>{escapeInvisibleChars(description)}</p>}
       <p>{escapeInvisibleChars(action)}</p>
       <details>
         <summary className="cursor-pointer text-link">Review evidence and planned work</summary>
@@ -240,6 +245,39 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
             </p>
           ))}
           <p>Planned coverage · {escapeInvisibleChars(coverage)}</p>
+          {execution.kind === 'sdk' && inventory.registry && (
+            <div>
+              <strong>Artifact Registry · {inventory.registry.state}</strong>
+              {inventory.registry.state === 'checked' &&
+                inventory.registry.matches.length === 0 &&
+                ' · No matching images.'}
+              {inventory.registry.matches.map((image) => (
+                <p key={image.name + image.digest + image.tag}>
+                  {escapeInvisibleChars(image.name + ':' + image.tag)} ·{' '}
+                  {image.accelerated ? 'Image ready to start' : 'Awaiting image acceleration'} ·{' '}
+                  {image.digest.slice(0, 19)}
+                </p>
+              ))}
+              <p>Registry metadata alone cannot verify the installed package or customer installation.</p>
+            </div>
+          )}
+          {inventory.ontology && (
+            <p>
+              Unity Ontology ·{' '}
+              {inventory.ontology.state === 'checked'
+                ? inventory.ontology.permitsReads
+                  ? 'Service configuration includes all three read tools.'
+                  : 'A required read tool is excluded.'
+                : 'Service configuration unavailable.'}{' '}
+              Trial access is checked separately.
+            </p>
+          )}
+          {execution.kind === 'skill' && inventory.installedSkills && (
+            <p>
+              Installed skills · {inventory.installedSkills.state} ·{' '}
+              {inventory.installedSkills.paths.map(escapeInvisibleChars).join(', ') || 'No verified match'}
+            </p>
+          )}
           <p>
             <strong>Verification planned</strong> · {verification[execution.verification]}
             {execution.target && ' · ' + escapeInvisibleChars(execution.target)}

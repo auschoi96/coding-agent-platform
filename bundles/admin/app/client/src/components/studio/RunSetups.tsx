@@ -1,5 +1,12 @@
 import { escapeInvisibleChars } from '@/lib/format';
-import { comparisonEvidence, formatReadoutRunCost, readoutPercent as percent } from '@/lib/use-study-readout';
+import {
+  comparisonEvidence,
+  formatReadoutRunCost,
+  isGenieService,
+  ontologyUsage,
+  projectReadoutRun,
+  readoutPercent as percent,
+} from '@/lib/use-study-readout';
 import {
   isSafeObservedName,
   type StudyObservedSetup,
@@ -8,9 +15,7 @@ import {
   type StudySpecRevision,
 } from '../../../../shared/study-types';
 
-const genie = (name: string) =>
-  ['system-ai-genie_one_mcp', 'system_ai_genie_one_mcp', 'system.ai.genie_one_mcp'].includes(name);
-const displayService = (name: string) => (genie(name) ? 'Genie One' : escapeInvisibleChars(name));
+const displayService = (name: string) => (isGenieService(name) ? 'Genie One' : escapeInvisibleChars(name));
 const list = (names: string[] | null) =>
   names === null ? 'Unknown' : names.length ? names.map(escapeInvisibleChars).join(', ') : 'None';
 
@@ -28,6 +33,9 @@ function agent(setup: StudyObservedSetup) {
 function label(run: StudyReadoutRun) {
   const s = run.observedSetup;
   if (!s) return run.runId === run.comparison ? 'Current setup' : 'Comparison setup';
+  if (s.sdkPackage) return `${agent(s)} with ${s.sdkPackage} configured`;
+  if (s.absentSdkPackage) return `${agent(s)} control · absence check for ${s.absentSdkPackage}`;
+  if (s.ontologyReadOnly) return `${agent(s)} with Unity Ontology read-only access configured`;
   if (s.mcpServers?.length === 0 && s.skills?.length === 0) return agent(s) + ' without MCP tools or skills';
   if (s.mcpServers?.length === 1 && !s.skills?.length) return agent(s) + ' with ' + displayService(s.mcpServers[0]);
   return agent(s);
@@ -54,10 +62,22 @@ function Details({ run }: { run: StudyReadoutRun }) {
         </dd>
         <dt>Model service</dt>
         <dd className="font-mono text-xs">{s.modelService ? escapeInvisibleChars(s.modelService) : 'Unknown'}</dd>
+        {s.runtimeImageDigest && (
+          <>
+            <dt>Image digest</dt>
+            <dd className="font-mono text-xs">{s.runtimeImageDigest}</dd>
+          </>
+        )}
         <dt>Skills</dt>
         <dd>{list(s.skills)}</dd>
         <dt>MCP servers</dt>
-        <dd>{s.mcpServers?.length ? s.mcpServers.map(displayService).join(', ') : list(s.mcpServers)}</dd>
+        <dd>
+          {s.ontologyReadOnly
+            ? 'Unity Ontology via Genie One MCP · Search, list domains and look up asset details'
+            : s.mcpServers?.length
+              ? s.mcpServers.map(displayService).join(', ')
+              : list(s.mcpServers)}
+        </dd>
         <dt>MCP use</dt>
         <dd>
           {calls ? (
@@ -190,13 +210,14 @@ function MatchedExamples({
 
 export function RunSetups({
   study,
-  runs,
+  runs: rawRuns,
   guided = false,
 }: {
   study: StudySpecRevision;
   runs: StudyReadoutRun[];
   guided?: boolean;
 }) {
+  const runs = rawRuns.map(projectReadoutRun);
   if (!runs.some((r) => r.observedSetup)) return guided ? <p>Recorded setup details are unavailable.</p> : null;
   const groups = new Map<string, StudyReadoutRun[]>();
   for (const run of runs) {
@@ -208,7 +229,10 @@ export function RunSetups({
     <div className="space-y-4" data-testid="observed-setups">
       {[...groups].map(([id, group], index) => {
         const { current, others, comparison, paired } = comparisonEvidence(study, id, group);
-        const hasGenie = group.some((r) => r.observedSetup?.mcpServers?.some(genie));
+        const currentTitle = comparison?.observedSetup?.ontologyReadOnly ? 'Current · control' : 'Current';
+        const hasGenie = group.some(
+          (r) => !r.observedSetup?.ontologyReadOnly && r.observedSetup?.mcpServers?.some(isGenieService)
+        );
         const ordered = current ? [current, ...others] : others;
         const content = (
           <>
@@ -228,7 +252,7 @@ export function RunSetups({
             <div className="grid gap-3 lg:grid-cols-2">
               {ordered.map((r) => {
                 const title =
-                  r === current ? 'Current' : r.evidence?.arm ? escapeInvisibleChars(r.evidence.arm) : 'Candidate';
+                  r === current ? currentTitle : r.evidence?.arm ? escapeInvisibleChars(r.evidence.arm) : 'Candidate';
                 const score = paired ? (r === current ? paired.baselineRate : paired.passRate) : null;
                 return (
                   <section
@@ -247,6 +271,11 @@ export function RunSetups({
                         </div>
                       )}
                     </div>
+                    {r.observedSetup?.ontologyReadOnly && (
+                      <p className="text-sm">
+                        {ontologyUsage(r.observedSetup)} These records do not confirm a Genie answer.
+                      </p>
+                    )}
                     {guided && r.observedSetup ? (
                       <>
                         <p className="text-sm">
@@ -255,7 +284,7 @@ export function RunSetups({
                             ? r.observedSetup.destinationModels.map(escapeInvisibleChars).join(', ')
                             : 'Model unverified'}
                         </p>
-                        {r.observedSetup.mcpUsage && (
+                        {!r.observedSetup.ontologyReadOnly && r.observedSetup.mcpUsage && (
                           <p className="text-sm">
                             Tools called in {r.observedSetup.mcpUsage.usedTrials} of{' '}
                             {r.observedSetup.mcpUsage.knownTrials} trials with tool records.
@@ -273,6 +302,11 @@ export function RunSetups({
                 );
               })}
             </div>
+            {group.some((r) => r.observedSetup?.sdkPackage || r.observedSetup?.absentSdkPackage) && (
+              <p className="text-xs text-muted-foreground">
+                These settings do not verify package presence, absence or use, or explain score differences.
+              </p>
+            )}
             {hasGenie && (
               <p className="text-xs text-muted-foreground">
                 A Genie One call does not confirm a completed answer or identify which industry agent or data provider

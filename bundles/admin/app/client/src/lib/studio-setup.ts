@@ -26,6 +26,7 @@ export function unchangedSetup(plan: StudyArmsPlan, config?: Pick<ConfigView, 's
       (!a.agent || a.agent === base) &&
       a.kind !== 'command' &&
       (!model(a.model) || model(a.model) === model(plan.current_model)) &&
+      !a.runtime_image &&
       sameTools(a.skills, config?.skills) &&
       sameTools(a.mcp_servers, config?.mcpServers) &&
       ![a.variant, a.subagents_dir, a.instructions_file, a.claude_dropins_dir, a.command_argv_json].some((v) =>

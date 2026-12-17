@@ -1,9 +1,17 @@
 import { studyTaskDraftMetrics, validateByoRuntimeIntake, validateByoRuntimePin } from './study-types';
 import { MAX_EVAL_ATTEMPTS } from './action-types';
+import { nativeSetupError, ontologyRequested, requestedSkill, suggestInstalledSetup } from './studio-provision';
+import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from './studio-arm-pins';
 import type { StudySpecRevision, StudyDesign, StudyArmsPlan, StudyArmDraft } from './study-types';
 
 export type DiscoveryState = 'checked' | 'unavailable' | 'partial';
 export interface StudioInventory {
+  registry?: {
+    state: DiscoveryState;
+    matches: Array<{ name: string; tag: string; digest: string; accelerated: boolean }>;
+  };
+  installedSkills?: { state: DiscoveryState; paths: string[] };
+  ontology?: { state: DiscoveryState; permitsReads: boolean };
   suites: {
     state: DiscoveryState;
     matches: Array<{
@@ -27,13 +35,14 @@ export interface StudioInventory {
 }
 
 export interface StudioExecution {
-  kind: 'offline' | 'sdk' | 'factory' | 'tool' | 'workspace';
+  kind: 'offline' | 'sdk' | 'factory' | 'tool' | 'skill' | 'workspace';
   target?: string;
   verification: 'offline' | 'clean_install' | 'live_workspace';
   harness: 'claude-code' | 'codex';
 }
 
 export interface StudioReadiness {
+  suggestedPlan?: StudyArmsPlan;
   execution: StudioExecution;
   inventory: StudioInventory;
   canPrepare: boolean;
@@ -53,7 +62,12 @@ export function parseStudioExecution(raw: unknown): StudioExecution {
   const { kind, target, verification, harness } = data;
   if (
     Object.keys(data).some((k) => !['kind', 'target', 'verification', 'harness'].includes(k)) ||
-    (kind !== 'offline' && kind !== 'sdk' && kind !== 'factory' && kind !== 'tool' && kind !== 'workspace') ||
+    (kind !== 'offline' &&
+      kind !== 'sdk' &&
+      kind !== 'factory' &&
+      kind !== 'tool' &&
+      kind !== 'skill' &&
+      kind !== 'workspace') ||
     (verification !== 'offline' && verification !== 'clean_install' && verification !== 'live_workspace') ||
     (harness !== 'claude-code' && harness !== 'codex')
   )
@@ -149,7 +163,9 @@ export function assessStudioReadiness(
   const rows = study.claims_matrix?.rows ?? [];
   const taskCount = rows.length;
   const attempts = study.value_card?.planned_attempts ?? study.arms_plan?.attempts ?? null;
-  const setups = study.arms_plan ? 1 + study.arms_plan.arms.length : null;
+  const suggestedPlan = suggestInstalledSetup(study, inventory);
+  const planned = study.arms_plan ?? suggestedPlan;
+  const setups = planned ? 1 + planned.arms.length : null;
   const total = attempts && setups && taskCount ? taskCount * attempts * setups : null;
   const blocker = offlineBlocker(study);
   const reasons: string[] = [];
@@ -174,7 +190,7 @@ export function assessStudioReadiness(
   const hasRuntime = execution.kind === 'sdk' || execution.kind === 'factory';
   const target = execution.target || (execution.kind === 'factory' ? 'the factory' : 'the SDK');
   const setupError = study.arms_plan && studioSetupError(study, study.arms_plan);
-  const needsRuntime = hasRuntime && (!study.arms_plan || !!setupError);
+  const needsRuntime = hasRuntime && (!planned || !!setupError);
   if (setupError) reasons.push(setupError);
   if (needsRuntime) {
     reasons.push(
@@ -185,10 +201,19 @@ export function assessStudioReadiness(
           : 'I couldn’t verify access to a runnable version of ' + target + '.'
     );
   }
-  if (!study.arms_plan) reasons.push('The setups to compare have not been verified.');
+  if (!planned) reasons.push('The setups to compare have not been verified.');
   if (study.arms_plan && !study.arms_plan.baseline_only && hasRuntime && !needsRuntime)
     reasons.push('A runtime is specified. Version, execution and access still need verification.');
-  if (execution.kind === 'tool' && execution.target && !inventory.published.tools.includes(execution.target))
+  if (ontologyRequested(study) && !suggestedPlan && !study.arms_plan)
+    reasons.push(
+      'I couldn’t confirm the three Unity Ontology read tools. Enabling all of Genie One would change this test.'
+    );
+  else if (
+    execution.kind === 'tool' &&
+    execution.target &&
+    !ontologyRequested(study) &&
+    !inventory.published.tools.includes(execution.target)
+  )
     reasons.push('Access to the requested tool is unverified. A related tool is not interchangeable.');
   if (study.arms_plan && attempts !== study.arms_plan.attempts)
     reasons.push('The setup and the success criteria specify different attempt counts.');
@@ -199,12 +224,31 @@ export function assessStudioReadiness(
     reasons.push('I couldn’t find the proposed agent in the published settings.');
   const suite = inventory.suites.matches.find((s) => study.claims_matrix?.suite_name?.endsWith('/' + s.name + '.yaml'));
   if (suite && suite.proofCount !== suite.taskCount) reasons.push('The installed benchmark still needs verification.');
-  const nextAction = blocker
-    ? 'Keep this goal and supply a compatible test environment, or ask me for a narrower offline check. I’ll only change the goal if you choose to.'
-    : (setupError ??
-      (needsRuntime
-        ? 'Ask your team for the approved package location, version and how to start ' + target + '.'
-        : (reasons[0] ?? 'Review the design before preparing tests. Running them requires separate approval.')));
+  function describeNextAction() {
+    if (blocker) {
+      if (suggestedPlan?.arms[0]?.runtime_image && execution.verification === 'clean_install')
+        return 'I found a build image. Testing the customer’s installation still needs a separate clean environment. I can keep that goal or draft an output-only check.';
+      return 'Keep this goal and supply a compatible test environment, or ask me for a narrower offline check. I’ll only change the goal if you choose to.';
+    }
+    if (setupError) return setupError;
+    if (suggestedPlan)
+      return 'I found a setup for this comparison. You can review it before locking. No evaluation has started.';
+    if (!planned && ontologyRequested(study))
+      return 'I need to confirm read-only Unity Ontology access before I can prepare this comparison.';
+    if (!planned && execution.kind === 'skill') return 'Which installed skill name and version should I use?';
+    if (needsRuntime && execution.kind === 'sdk') {
+      if (inventory.registry?.state === 'partial')
+        return 'I could only check part of the image registry. I’ll need a complete version match before selecting an image.';
+      if (inventory.registry?.matches.length)
+        return 'I found possible images but couldn’t select a single ready version. Tell me the exact SDK name and version.';
+      if (inventory.registry?.state === 'unavailable')
+        return 'I couldn’t check the image registry. Check access to image metadata or provide an approved package location.';
+    }
+    if (needsRuntime)
+      return 'Ask your team for the approved package location, version and how to start ' + target + '.';
+    return reasons[0] ?? 'Review the design before preparing tests. Running them requires separate approval.';
+  }
+  const nextAction = describeNextAction();
   const workTypes = new Set(rows.map((t) => t.work_type.toLowerCase().trim())).size;
   const coverage =
     taskCount +
@@ -216,6 +260,7 @@ export function assessStudioReadiness(
     (workTypes === 1 ? 'type' : 'types') +
     ' of work. Repeating a case measures consistency, not broader coverage.';
   return {
+    ...(suggestedPlan && { suggestedPlan }),
     execution,
     inventory,
     canPrepare,
@@ -314,6 +359,8 @@ function matchesSdk(study: StudyScope, target: string | undefined, arm: StudyArm
 export function studioSetupError(study: StudyScope, plan: StudyArmsPlan): string | null {
   const declared = study.purpose_brief?.execution;
   const intent = studioExecution(study);
+  const nativeError = nativeSetupError(study, plan);
+  if (nativeError) return nativeError;
   const expected = declared?.harness === 'codex' ? 'cap_harbor_codex' : 'cap_harbor_regression';
   if (declared && plan.job_key !== expected) return 'Use the agent selected for this study.';
   if (plan.attempts > MAX_EVAL_ATTEMPTS)
@@ -324,6 +371,26 @@ export function studioSetupError(study: StudyScope, plan: StudyArmsPlan): string
   const distinct = (matches: (a: StudyArmDraft) => boolean) =>
     pair ? compared.length === 2 && compared.filter(matches).length === 1 : compared.some(matches);
   const target = intent.target;
+  if (ontologyRequested(study)) {
+    return plan.shipped_components === 'none' &&
+      plan.arms.length === 1 &&
+      plan.arms[0].mcp_servers === STUDIO_MCP_SERVER &&
+      plan.arms[0].mcp_tools === STUDIO_MCP_TOOLS
+      ? null
+      : 'Select only the Unity Ontology read tools on the second setup. The full Genie One service would also allow Genie answers.';
+  }
+  if (intent.kind === 'skill') {
+    const arm = plan.arms[0];
+    return plan.shipped_components === 'none' &&
+      plan.arms.length === 1 &&
+      Object.keys(arm).every((key) => ['name', 'skills', 'agent', 'model', 'kind'].includes(key)) &&
+      (!arm.agent || arm.agent === intent.harness) &&
+      (!arm.model || arm.model === plan.current_model) &&
+      arm.kind !== 'command' &&
+      requestedSkill(target, arm.skills)
+      ? null
+      : 'Use the requested versioned skill in one setup and exclude it from the control.';
+  }
   if (declared?.kind === 'tool' && !target) return 'Enter the full tool service name before locking this comparison.';
   if (intent.kind === 'tool' && target) {
     const explicit = plan.shipped_components === 'none';
@@ -338,7 +405,7 @@ export function studioSetupError(study: StudyScope, plan: StudyArmsPlan): string
   }
   if (intent.kind === 'sdk' || intent.kind === 'factory') {
     const sdk = requiresSdk(study, intent);
-    if (sdk && !distinct((arm) => matchesSdk(study, target, arm)))
+    if (sdk && !distinct((arm) => !!arm.runtime_image || matchesSdk(study, target, arm)))
       return (
         'This comparison needs an executable setup for ' +
         (target ?? 'the requested SDK') +
@@ -371,6 +438,7 @@ export function publishedToolComparison(
   )
     return null;
   const name = intent.target;
+  if (ontologyRequested(study)) return null;
   if (!toolName.test(name) || tools.filter((t) => t === name).length !== 1) return null;
   return {
     job_key: intent.harness === 'codex' ? 'cap_harbor_codex' : 'cap_harbor_regression',

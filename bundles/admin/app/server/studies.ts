@@ -13,6 +13,8 @@ import { createHash } from 'node:crypto';
 import { getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
 import type { SkillOverlayFilePreview } from '../shared/assistant-types';
+import { defaultStudioEnvironment, hasStudioArmPins, studioArmPinError } from '../shared/studio-arm-pins';
+import { assertRegistryImage } from './assistant/studio-registry';
 import { parseStudioExecution, studioSetupError } from '../shared/studio-readiness';
 import {
   BYO_BUNDLE_SLUG_RE,
@@ -65,7 +67,12 @@ import {
   type StudySubjectKind,
   type StudyValueCard,
 } from '../shared/study-types';
-import { MAX_EVAL_ATTEMPTS, MAX_EVAL_CANDIDATE_ARMS, MAX_EVAL_CONCURRENT } from '../shared/action-types';
+import {
+  ALLOWED_ARM_SPEC_KEYS,
+  MAX_EVAL_ATTEMPTS,
+  MAX_EVAL_CANDIDATE_ARMS,
+  MAX_EVAL_CONCURRENT,
+} from '../shared/action-types';
 import { ActionRefused, resolveCurrentUserObo, validatePrepareRequest, verifyApproverObo } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
 import { putVolumeFileAsUser } from './benchmarks';
@@ -75,6 +82,7 @@ import {
   nextActionForPermission,
   PLAIN_CATALOG_RE,
   runSqlStatement,
+  type ApiCall,
   type AsUser,
   type SqlRunner,
 } from './install-record';
@@ -103,6 +111,8 @@ export class StudyRefused extends Error {
 export type ReadDenylistObo = (req: Request, volumePath: string) => Promise<string[]>;
 
 export interface StudyRoutesDeps {
+  /** App SP metadata reader. Never fall back to caller OBO for Artifact Registry. */
+  registryApiCall?: ApiCall;
   oboRunSql?: SqlRunner;
   readDenylistObo?: ReadDenylistObo;
   putVolumeFile?: typeof putVolumeFileAsUser;
@@ -510,6 +520,7 @@ export function validateEnvironmentSpec(raw: unknown): StudyEnvironmentSpec {
   if (!isPlainObject(raw)) {
     throw new StudyRefused('environment must be a JSON object.', 400);
   }
+  if (hasStudioArmPins(raw)) throw new StudyRefused('Set study pins on the candidate arm only.', 400);
   const mode = raw.mode === 'custom_image' ? 'custom_image' : raw.mode === 'default_ubuntu' ? 'default_ubuntu' : null;
   if (!mode) {
     throw new StudyRefused("environment.mode must be 'default_ubuntu' or 'custom_image'.", 400);
@@ -564,7 +575,7 @@ export function validateEnvironmentSpec(raw: unknown): StudyEnvironmentSpec {
   };
 }
 
-export function validateArmsPlan(raw: unknown): StudyArmsPlan {
+export function validateArmsPlan(raw: unknown, catalog?: string): StudyArmsPlan {
   if (!isPlainObject(raw)) {
     throw new StudyRefused('arms_plan must be a JSON object.', 400);
   }
@@ -606,6 +617,8 @@ export function validateArmsPlan(raw: unknown): StudyArmsPlan {
     throw new StudyRefused(`arms_plan.arms must include 1..${MAX_EVAL_CANDIDATE_ARMS} candidate arms.`, 400);
   }
   const seen = new Set<string>();
+  const pinError = studioArmPinError({ ...raw, arms: raw.arms }, catalog);
+  if (pinError) throw new StudyRefused(pinError, 400);
   const arms: StudyArmsPlan['arms'] = [];
   for (let i = 0; i < raw.arms.length; i += 1) {
     const a: unknown = raw.arms[i];
@@ -615,6 +628,8 @@ export function validateArmsPlan(raw: unknown): StudyArmsPlan {
     if ('allow_apt_venv' in a || 'command_allow_apt_venv' in a) {
       throw new StudyRefused(`arms_plan.arms[${i}] cannot set allow_apt_venv / command_allow_apt_venv.`, 400);
     }
+    if (Object.keys(a).some((key) => key !== 'kind' && !ALLOWED_ARM_SPEC_KEYS.has(key)))
+      throw new StudyRefused(`Unknown field in arms_plan.arms[${i}].`, 400);
     const name = typeof a.name === 'string' ? a.name.trim() : '';
     if (!name || !SAFE_ARM_NAME_RE.test(name) || name === 'current') {
       throw new StudyRefused(`arms_plan.arms[${i}].name is invalid or reserved ('current').`, 400);
@@ -713,6 +728,9 @@ export function validateArmsPlan(raw: unknown): StudyArmsPlan {
       ...(typeof a.model === 'string' && a.model.trim() ? { model: a.model.trim() } : {}),
       ...(typeof a.skills === 'string' && a.skills.trim() ? { skills: a.skills.trim() } : {}),
       ...(mcpServers ? { mcp_servers: mcpServers } : {}),
+      ...(typeof a.runtime_image === 'string' ? { runtime_image: a.runtime_image } : {}),
+      ...(typeof a.sdk_package === 'string' ? { sdk_package: a.sdk_package } : {}),
+      ...(typeof a.mcp_tools === 'string' ? { mcp_tools: a.mcp_tools } : {}),
       ...(typeof a.variant === 'string' && a.variant.trim() ? { variant: a.variant.trim() } : {}),
       ...(subagentsDir ? { subagents_dir: subagentsDir } : {}),
       ...(instructionsFile ? { instructions_file: instructionsFile } : {}),
@@ -1331,6 +1349,14 @@ export function registerStudyRoutes(
   }
 
   async function appendRevision(oboRunSql: SqlRunner, rev: StudySpecRevision): Promise<StudySpecRevision> {
+    if (
+      rev.arms_plan?.arms.some(hasStudioArmPins) &&
+      (rev.subject.byo_runtime || (rev.environment && !defaultStudioEnvironment(rev.environment)))
+    )
+      throw new StudyRefused(
+        'Isolated candidates require the default Ubuntu task environment without a BYO runtime.',
+        400
+      );
     await oboRunSql(INSERT_REVISION_SQL, {
       table: specsTable,
       study_id: rev.study_id,
@@ -1566,7 +1592,7 @@ export function registerStudyRoutes(
             metrics: metrics?.value ?? null,
             claims_matrix: matrix,
             environment,
-            arms_plan: source.arms_plan ? validateArmsPlan(source.arms_plan) : null,
+            arms_plan: source.arms_plan ? validateArmsPlan(source.arms_plan, env.catalog) : null,
           };
           assertCleanG2AndG6(recipe, denylist);
           Object.assign(rev1, recipe);
@@ -1679,7 +1705,7 @@ export function registerStudyRoutes(
           body.arms_plan !== undefined
             ? body.arms_plan === null
               ? null
-              : validateArmsPlan(body.arms_plan)
+              : validateArmsPlan(body.arms_plan, env.catalog)
             : latest.arms_plan;
 
         const currentStep =
@@ -1834,7 +1860,10 @@ export function registerStudyRoutes(
           lockedClaimIds,
           metricsCheck.value
         );
-        const armsPlan = validateArmsPlan(body.arms_plan !== undefined ? body.arms_plan : latest.arms_plan);
+        const armsPlan = validateArmsPlan(
+          body.arms_plan !== undefined ? body.arms_plan : latest.arms_plan,
+          env.catalog
+        );
         assertStudyPlan(latest.value_card, armsPlan, latest.purpose_brief);
         const unsupported = studioSetupError(
           { ...latest, environment, claims_matrix: claimsMatrix, metrics: metricsCheck.value, arms_plan: armsPlan },
@@ -1874,6 +1903,19 @@ export function registerStudyRoutes(
           env.target
         );
 
+        const image = armsPlan.arms[0]?.runtime_image;
+        if (image) {
+          // Run outside asUser, after OBO approver, study and scrub checks.
+          if (!deps.registryApiCall) throw new StudyRefused('Image verification is unavailable.', 503);
+          try {
+            await assertRegistryImage(deps.registryApiCall, env.catalog, image);
+          } catch {
+            throw new StudyRefused(
+              'The runtime image could not be verified. Check the digest and acceleration status.',
+              409
+            );
+          }
+        }
         const studyDigest = computeStudyLockDigest({
           value_card_digest: latest.value_card_digest,
           metrics: metricsCheck.value,

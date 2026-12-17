@@ -5,6 +5,7 @@ All tests are strictly local / print-only / mock Spark — ZERO rows written to 
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from datetime import datetime, timedelta, timezone
@@ -15,7 +16,7 @@ import pytest
 import yaml
 
 import gate
-from cap_harbor import study_receipts as sr
+from cap_harbor import arms, study_receipts as sr
 from test_gate import fake_gate_env, usage_row
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +25,10 @@ DAY = datetime(2026, 12, 12, tzinfo=timezone.utc)
 CARD_DIGEST = "1" * 64
 LOCK_DIGEST = "2" * 64
 WRONG_DIGEST = "9" * 64
+_SDK = {"runtime_image": "kit.cap_images.sdk@sha256:" + "a" * 64, "sdk_package": "example-sdk==1.2"}
+_SKILL = {"skills": "skills/release-notes/v2"}
+_TOOLS = {"mcp_servers": arms.ONTOLOGY_SERVER, "mcp_tools": arms.ONTOLOGY_TOOLS}
+_SERVER = f"{arms.ONTOLOGY_SERVER.replace('.', '-')}=https://ws.example/ai-gateway/mcp-services/{arms.ONTOLOGY_SERVER}"
 
 
 def test_study_calibration_schema_16_columns_and_zero_update_delete():
@@ -212,7 +217,8 @@ def test_gate_main_digest_mismatch_warning_and_calibration_receipt_append(monkey
         {"study_id": "study-cal", "revision_num": 2, "status": "study_locked", "value_card_digest": CARD_DIGEST, "study_lock_digest": LOCK_DIGEST},
     ]
 
-    def _run_case(*, lock_digest: str, print_only: bool, with_cal_arms: bool, repeat_reward: float | None = None):
+    def _run_case(*, lock_digest: str, print_only: bool, with_cal_arms: bool, repeat_reward: float | None = None,
+                  native_plan: bool = False):
         usage, trials = [], []
         for i in range(6):
             task = f"task-{i:02d}"
@@ -343,6 +349,12 @@ def test_gate_main_digest_mismatch_warning_and_calibration_receipt_append(monkey
             "--code-dir", str(tmp_path),
             "--wait-minutes", "0",
         ]
+        if native_plan:
+            spec_rows[-1]["arms_plan_json"] = json.dumps({
+                "job_key": "cap_harbor_regression", "shipped_components": "none", "attempts": 3,
+                "arms": [{"name": "candidate", **_SDK}],
+            })
+            argv.extend(["--study-run-kind", "calibration"])
         if print_only:
             argv.append("--print-only")
         monkeypatch.setattr(sys, "argv", argv)
@@ -382,6 +394,11 @@ def test_gate_main_digest_mismatch_warning_and_calibration_receipt_append(monkey
         assert len(receipts) == 1
         assert receipts[0]["known_bad_verdict"] == "unverified"
         assert receipts[0]["overall_trust_status"] == "warn"
+
+    # Calibration uses its own sensitivity arms even when the measurement locks an SDK.
+    rows, receipts, _ = _run_case(lock_digest=LOCK_DIGEST, print_only=False, with_cal_arms=True, native_plan=True)
+    assert all(r["labels"]["card.study_evidence_status"] == "eligible" for r in rows)
+    assert receipts[0]["overall_trust_status"] == "warn"
 
 
 @pytest.mark.parametrize("digest,aa,reference,expected", [
@@ -926,8 +943,6 @@ def test_g7_measurement_run_never_writes_calibration_receipt_and_propagates_stud
 def test_g7_metric_results_receive_bare_study_labels_and_mismatch_marks_ineligible(monkeypatch, tmp_path: Path):
     """Verifier pin: harbor_gate_metric_results.labels receives bare study_* + study_evidence_* keys,
     and a digest mismatch marks BOTH gate & metric rows study_evidence_status='ineligible' with a named reason."""
-    import json
-
     code_dir = tmp_path / "code"
     for name in ("t1", "t2", "t3"):
         tdir = code_dir / "tasks" / name / "tests"
@@ -1053,4 +1068,114 @@ def test_g7_metric_results_receive_bare_study_labels_and_mismatch_marks_ineligib
     assert "suite_digest" in cand_g_bad["labels"].get("card.study_evidence_reason", "")
     assert cand_m_bad["labels"]["study_evidence_status"] == "ineligible"
     assert "suite_digest" in cand_m_bad["labels"].get("study_evidence_reason", "")
+
+
+@pytest.mark.parametrize("sealed, launched, change, reason", [
+    (_SKILL, _SKILL, {}, None),
+    (_SKILL, {"skills": "skills/release-notes/v1"}, {}, "candidate.skills"),
+    (_SKILL, {}, {}, "candidate.skills"),
+    (_SKILL, _TOOLS, {}, "candidate.skills"),
+    (_SKILL, _SKILL, {"skills": []}, "candidate.skills"),
+    (_SKILL, _SKILL, {"skills": ["release-notes@sha256:" + "a" * 64]}, "candidate.skills"),
+    (_SKILL, _SKILL, {"study_skill_path": None}, "candidate.skills"),
+    (_SKILL, _SKILL, {"study_skill_digest": None}, "candidate.skills"),
+    (_SDK, _SDK, {}, None),
+    (_TOOLS, _TOOLS, {}, None),
+    (_SDK, _TOOLS, {}, "sdk_package"),
+    (_TOOLS, _SDK, {}, "mcp_tools"),
+    (_SDK, {}, {}, "runtime_image"),
+    ({}, _SDK, {}, "unexpected sdk_package"),
+    ({}, _TOOLS, {}, "unexpected mcp_tools"),
+    (_SDK, _SDK, {"runtime_image": _SDK["runtime_image"][:-1] + "b"}, "runtime_image"),
+    (_SDK, _SDK, {"sdk_package": "example-sdk==1.3"}, "sdk_package"),
+    (_SDK, _SDK, {"absent_sdk_package": None}, "current.absent_sdk_package"),
+    (_SDK, _SDK, {"absent_sdk_package": "other==1.2"}, "current.absent_sdk_package"),
+    (_SDK, _SDK, {"mcp_tools": arms.ONTOLOGY_TOOLS}, "candidate.mcp_tools"),
+    (_TOOLS, _TOOLS, {"mcp_tools": None}, "candidate.mcp_tools"),
+    (_TOOLS, _TOOLS, {"mcp_tools": "other"}, "candidate.mcp_tools"),
+    (_TOOLS, _TOOLS, {"mcp_servers": []}, "candidate.mcp_servers"),
+    (_TOOLS, _TOOLS, {"mcp_servers": [_SERVER, "other"]}, "candidate.mcp_servers"),
+    (_TOOLS, _TOOLS, {"mcp_servers": [_SERVER + "-other"]}, "candidate.mcp_servers"),
+    (_SDK, _SDK, {"arm_config_digest": "f" * 64}, "inconsistent"),
+    (_SDK, _SDK, {"arm": "current"}, "candidate.arm"),
+    (_SDK, _SDK, {"comparison": "job-2"}, "candidate.comparison"),
+    (_SDK, _SDK, {"study_revision": "2"}, "candidate.study_revision"),
+    (_SDK, _SDK, {"harness": "codex"}, "candidate.harness"),
+    (_SDK, _SDK, {"variant": "arm:candidate"}, "candidate.variant"),
+    (_SDK, _SDK, {"model": "other"}, "model"),
+    (_SDK, _SDK, {"configured_primary_model": "other"}, "configured_primary_model"),
+    (_SDK, _SDK, {"policy_digest": "changed"}, "policy_digest"),
+    (_TOOLS, _TOOLS, {"policy_digest": "changed"}, None),
+    (_SDK, _SDK, {"current_model": "anthropic/model"}, None),
+    (_SDK, _SDK, {"current_model": "anthropic/other"}, "model"),
+    (_SDK, _SDK, {"skills": ["extra"]}, "skills"),
+    (None, None, {}, None),
+    (None, None, {"mcp_tools": arms.ONTOLOGY_TOOLS}, "unexpected mcp_tools"),
+    (_SDK, None, {}, "missing runner arm"),
+])
+def test_measurement_runner_binding(monkeypatch, tmp_path, sealed, launched, change, reason):
+    """Direct Job params can repeat the sealed digests and arm name with different runner settings."""
+    harness = "codex" if sealed == _TOOLS else "claude-code"
+    plan = {
+        "job_key": "cap_harbor_codex" if harness == "codex" else "cap_harbor_regression",
+        "attempts": 1, "shipped_components": "none",
+        "arms": [{"name": "candidate", **sealed}] if sealed is not None else [],
+    }
+    if sealed is None:
+        plan["baseline_only"] = True
+    if "current_model" in change:
+        plan["current_model"] = change["current_model"]
+        change = {}
+    spec = {"study_id": "demo", "revision_num": 1, "status": "study_locked", "value_card_digest": CARD_DIGEST,
+            "study_lock_digest": LOCK_DIGEST, "arms_plan_json": json.dumps(plan)}
+    study = {"study_id": "demo", "study_revision": "1", "study_run_kind": "measurement",
+             "study_suite_digest": "d" * 64, "value_card_digest": CARD_DIGEST, "study_lock_digest": LOCK_DIGEST}
+    parsed = arms.parse(
+        json.dumps([{"name": "candidate", **launched}]) if launched is not None else "",
+        run_id="job-1", model="model", skills=[], mcp_servers=[], agent=harness,
+        variant="study:explicit-components", n_concurrent=1, variant_pattern=re.compile(".+"),
+    )
+    usage, trials = [], []
+    for arm in parsed:
+        for i in range(3):
+            row = usage_row(arm.run_id, f"t{i}__0", f"t{i}", 1.0)
+            row.update(suite_digest=study["study_suite_digest"], harness=harness, model=arm.model,
+                       rewards={"metric.score": 1.0}, variant=arm.variant, mcp_servers=[_SERVER] if arm.mcp_tools else [])
+            labels = {**study, "arm_config_digest": arms.digest(arm.native_settings()),
+                      **{k: v for k, v in arm.native_settings().items() if k != "ontology_control"}}
+            if arm.skills:
+                labels.update(study_skill_path=arm.skills[0], study_skill_digest="sha256:" + "b" * 64)
+                row["skills"] = ["release-notes@" + labels["study_skill_digest"]]
+            if launched is not None:  # Older standalone current has neither arm nor comparison.
+                labels.update(arm=arm.name, comparison="job-1")
+            if arm == (parsed[0] if "absent_sdk_package" in change else parsed[-1]):
+                for key, value in change.items():
+                    if key in ("model", "variant", "harness", "skills", "mcp_servers", "policy_digest"):
+                        row[key] = value
+                    elif i == 2:  # Only the last trial disagrees.
+                        if value is None:
+                            labels.pop(key)
+                        else:
+                            labels[key] = value
+            usage.append(row)
+            trials.append({**row, "labels": labels})
+
+    gates, metrics = [], []
+    fake_gate_env(monkeypatch, {"v": usage, "t": trials, "i": [], "q": [], "r": [], "specs": [spec]},
+                  logged_runs=[arm.run_id for arm in parsed], captured_rows=gates)
+    monkeypatch.setattr(gate, "write_metric_ci_rows", lambda spark, table, rows: (metrics.extend(rows), len(rows))[1])
+    monkeypatch.setattr(sys, "argv", [
+        "gate.py", "--run-id", "job-1", "--trials-table", "t", "--usage-view", "v", "--results-table", "r",
+        "--metric-results-table", "m", "--experiment", "e", "--integrity-table", "i", "--review-dataset", "q",
+        "--study-specs-table", "specs", "--attempts", "1", "--code-dir", str(tmp_path), "--wait-minutes", "0",
+        *[arg for key, value in study.items() for arg in ("--" + key.replace("_", "-"), value)],
+    ])
+    gate.main()
+    for rows, prefix in ((gates, "card."), (metrics, "")):
+        assert {row["run_id"] for row in rows} == {arm.run_id for arm in parsed}
+        for row in rows:
+            labels = row["labels"]
+            assert labels[prefix + "study_evidence_status"] == ("ineligible" if reason else "eligible")
+            if reason:
+                assert reason in labels[prefix + "study_evidence_reason"]
 

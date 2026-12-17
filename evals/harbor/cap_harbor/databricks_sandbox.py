@@ -38,6 +38,7 @@ from databricks.sdk.core import Config
 from databricks.sdk.errors import DatabricksError
 from databricks.sdk.service import sandbox as sb
 from google.protobuf.duration_pb2 import Duration
+from pydantic import model_validator
 
 from harbor.environments.base import BaseEnvironment, ExecResult, HealthcheckError, SandboxBuildFailedError
 from harbor.environments.capabilities import EnvironmentCapabilities
@@ -52,6 +53,8 @@ from harbor.environments.tar_transfer import (
     tar_pack_succeeded,
 )
 from harbor.models.environment_type import EnvironmentType
+
+from cap_harbor import arms
 
 # Linux caps one argv string at 128 KiB; exec-sync returns at most 512 KiB of stdout.
 _ARG_CHUNK = 96 * 1024
@@ -420,6 +423,31 @@ def validate_claude_dropins_dir(dropins_dir: Path) -> list[Path]:
     return validated
 
 
+def _replay_plan(environment_dir: Path):
+    # Harbor rejects comments before FROM. COPY steps still read the original context.
+    with tempfile.TemporaryDirectory(prefix="harbor-dbx-") as tmp:
+        context = Path(tmp) / "env"
+        shutil.copytree(environment_dir, context)
+        dockerfile = context / "Dockerfile"
+        lines = dockerfile.read_text().splitlines()
+        dockerfile.write_text("\n".join(line for line in lines if not line.lstrip().startswith("#")) + "\n")
+        return plan_from_dockerfile(dockerfile)
+
+
+def native_replay_plan(environment_dir: Path, config):
+    """The sealed task supplies the starter setup. Neither arm may substitute its own task."""
+    if (config.docker_image or config.mcp_servers or config.env or config.skills_dir or config.healthcheck
+            or any(task_mcp_replay_metadata(environment_dir)) or environment_dir.name != "environment"
+            or not (environment_dir / "Dockerfile").is_file() or (environment_dir / "docker-compose.yaml").exists()
+            or environment_dir.is_symlink() or any(p.is_symlink() for p in environment_dir.rglob("*"))):
+        raise ValueError("native studies require a default local task without image, MCP or environment overrides")
+    plan = _replay_plan(environment_dir)
+    if ((plan.base_image or "").lower() not in _DEFAULT_SANDBOX_IMAGES or plan.env or plan.entrypoint or plan.user
+            or any(isinstance(s, CopyStep) and s.is_add for s in plan.steps)):
+        raise ValueError("native studies replay only Ubuntu 24.04 starter setup")
+    return plan
+
+
 class DatabricksSandboxOptions(EnvironmentOptions):
     """The provider's kwargs (Harbor's --ek). Harbor checks a job's kwargs against them before any trial, so a misspelt name fails the job
     instead of being ignored."""
@@ -450,6 +478,36 @@ class DatabricksSandboxOptions(EnvironmentOptions):
     # Per-trial AI Gateway request_tags attribution (P3-0): arm run_id + arm name.
     trial_run_id: str | None = None
     trial_arm: str | None = None
+    runtime_image: str = ""
+    sdk_package: str = ""
+    absent_sdk_package: str = ""
+    mcp_tools: str = ""
+    ontology_control: bool = False
+
+    @model_validator(mode="after")
+    def validate_native(self):
+        choices = [bool(self.runtime_image or self.sdk_package), bool(self.absent_sdk_package),
+                   bool(self.mcp_tools), self.ontology_control]
+        if not any(choices):
+            return self
+        control = bool(self.absent_sdk_package or self.ontology_control)
+        if (sum(choices) != 1 or not self.trial_arm or control != (self.trial_arm == arms.CURRENT)
+                or self.profile or self.claude_subagents_dir or self.claude_dropins_dir or self.claude_instructions_file
+                or bool(self.claude_settings_dirs) == bool(self.codex_managed_config)
+                or (self.codex_managed_config and not self.codex_requirements)):
+            raise ValueError("invalid native Sandbox arm or policy")
+        if self.runtime_image or self.sdk_package:
+            if arms.image_schema(self.runtime_image) != self.image_schema:
+                raise ValueError("runtime_image is outside image_schema")
+            arms.validate_package(self.sdk_package)
+        if self.absent_sdk_package:
+            arms.validate_package(self.absent_sdk_package)
+        if self.mcp_tools:
+            if self.mcp_tools != arms.ONTOLOGY_TOOLS or len(self.mcp_servers) != 1:
+                raise ValueError("invalid ontology scope")
+        elif self.mcp_servers:
+            raise ValueError("unexpected MCP servers")
+        return self
 
 
 class DatabricksSandboxEnvironment(BaseEnvironment):
@@ -464,6 +522,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
 
     _trial_run_id: str | None = None
     _trial_arm: str | None = None
+    _native: DatabricksSandboxOptions | None = None
 
     def __init__(
         self,
@@ -490,6 +549,11 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         mcp_cassettes_dir: str | None = None,
         trial_run_id: str | None = None,
         trial_arm: str | None = None,
+        runtime_image: str = "",
+        sdk_package: str = "",
+        absent_sdk_package: str = "",
+        mcp_tools: str = "",
+        ontology_control: bool = False,
         **kwargs,
     ):
         # Set before BaseEnvironment's __init__, which then keeps it: the job's kwargs were checked against the model already.
@@ -503,7 +567,13 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             "codex_managed_config": codex_managed_config, "codex_requirements": codex_requirements,
             "codex_model_catalog": codex_model_catalog, "mcp_servers": mcp_servers or [],
             "mcp_cassettes_dir": mcp_cassettes_dir, "trial_run_id": trial_run_id, "trial_arm": trial_arm,
+            "runtime_image": runtime_image, "sdk_package": sdk_package, "absent_sdk_package": absent_sdk_package,
+            "mcp_tools": mcp_tools, "ontology_control": ontology_control,
         })
+        if o.runtime_image or o.absent_sdk_package or o.mcp_tools or o.ontology_control:
+            if not os.environ.get("CAP_TRIAL_CLIENT_ID"):
+                raise ValueError("native trials require the Job's trial identity")
+            self._native = o
         self._client = trial_client(o.profile)
         self._mcp_servers = list(o.mcp_servers)
         self._mcp_cassettes_dir = Path(o.mcp_cassettes_dir) if o.mcp_cassettes_dir else None
@@ -584,11 +654,26 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         # Sandbox IDs follow AIP-122: lowercase letters, digits and hyphens, starting with a letter.
         slug = re.sub(r"[^a-z0-9]+", "-", self.session_id.lower()).strip("-")[:40].rstrip("-")
         sandbox_id = f"harbor-{slug}-{uuid.uuid4().hex[:6]}"
-        image_uri = self._image_uri(force_build)
-        boot_uri: str | None = image_uri
+        boot_uri = None
         try:
-            plan = None if image_uri else self._plan()
-            base_uri = None if image_uri else self._base_image_uri(plan, force_build)
+            native = self._native
+            if native:
+                # Studio suites force a fresh build. Both modes replay the
+                # starter from scratch. The SDK image is only a base for that
+                # replay, never a prebuilt task or a verifier image.
+                # Harbor v0.26.0 trial.py uses the same kwargs for both environments.
+                # Only the agent has /logs/agent. A verifier session id may be truncated.
+                agent = self.session_id == f"{self._trial_name()}__env"
+                targets = self._mount_targets()
+                if agent != ("/logs/agent" in targets) or "/logs/verifier" not in targets:
+                    raise SandboxBuildFailedError("unrecognized native study environment role")
+                plan = native_replay_plan(self.environment_dir, self.task_env_config)
+                image_uri = None
+                base_uri = (native.runtime_image or None) if agent else None
+            else:
+                image_uri = self._image_uri(force_build)
+                plan = None if image_uri else self._plan()
+                base_uri = None if image_uri else self._base_image_uri(plan, force_build)
             boot_uri = image_uri or base_uri
             self._from_image = boot_uri is not None
             spec = sb.SandboxSpec(
@@ -601,7 +686,11 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 sandbox_id=sandbox_id,
             )
             self._sandbox_name = created.name
-            await self._wait_running()
+            running = await self._wait_running()
+            if native:
+                environment = getattr(running.spec, "environment", None)
+                if (getattr(environment, "image_uri", None) or None) != boot_uri:
+                    raise SandboxBuildFailedError("running Sandbox image digest could not be verified")
             await self._raw(f"mkdir -p {_SCRATCH}")
             if image_uri:
                 self.logger.info(f"Started {self._sandbox_name} from {image_uri}")
@@ -610,25 +699,32 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 self._workdir = pwd.strip() if pwd.strip() not in ("", "/") else None
             else:
                 base_workdir = None
-                if base_uri:
+                if base_uri and not native:
                     self.logger.info(f"Started {self._sandbox_name} from base {base_uri}; replaying Dockerfile")
                     _, pwd, _ = await self._raw("pwd")
                     base_workdir = pwd.strip() if pwd.strip() not in ("", "/") else None
                 elif (plan.base_image or "").strip().lower() not in _DEFAULT_SANDBOX_IMAGES:
                     self.logger.warning(f"Replaying a {plan.base_image} Dockerfile onto the sandbox's {_SANDBOX_IMAGE}; results may differ")
                 await self._replay(plan)
+                if native and not self._workdir:
+                    self._workdir = "/"
                 if self._workdir is None and base_workdir:
                     self._workdir = base_workdir
             if workdir := (self.task_env_config.workdir or self._workdir):
                 await self.exec(f"mkdir -p {shlex.quote(workdir)}", user="root")
             await self.ensure_dirs(self._mount_targets(writable_only=True))
             await self._upload_environment_dir_after_start()
-            await self._install_mcp_replay()
+            if native and not agent:
+                return
+            if not native:
+                await self._install_mcp_replay()
             await self._install_claude_settings()
             await self._install_claude_subagents()
             await self._install_claude_instructions()
             await self._install_managed_mcp()
             await self._install_codex_settings()
+            if native:
+                await self._verify_native(native)
         except Exception as exc:
             await self.stop(delete=True)
             if isinstance(exc, SandboxBuildFailedError):
@@ -638,6 +734,46 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             # recorded as DeadlineExceeded.
             img = f" (image {boot_uri})" if boot_uri else ""
             raise SandboxBuildFailedError(f"Sandbox {sandbox_id}{img} did not get ready: {type(exc).__name__}: {exc}") from exc
+
+    async def _verify_native(self, native: DatabricksSandboxOptions) -> None:
+        """Record only validated observations on the driver outside agent-writable artifacts."""
+        from cap_harbor import native_probe
+
+        probe = shlex.quote(Path(native_probe.__file__).read_text())
+        evidence = {"arm": self._trial_arm, "trial": self._trial_name()}
+        if package := native.sdk_package or native.absent_sdk_package:
+            # exec uses _wrap, including the image's own PATH (often a venv). Avoid
+            # login shells, hard-coded system Python, and imports from the starter repo.
+            mode = "present" if native.sdk_package else "absent"
+            script = (
+                'found=0\nfor py in python3 python; do\n'
+                '  command -v "$py" >/dev/null || continue\n'
+                f'  "$py" -E -c {probe} {mode} {shlex.quote(package)} || exit 1\n'
+                '  found=1\ndone\ntest "$found" = 1'
+            )
+            result = await self.exec(script, cwd="/", timeout_sec=30)
+            if (result.return_code != 0 or result.stderr
+                    or result.stdout not in ("verified\n", "verified\nverified\n")):
+                raise SandboxBuildFailedError(f"SDK metadata could not be verified ({mode})")
+            evidence.update(runtime_image=native.runtime_image or "default", sdk_package=package, sdk_status=mode)
+        elif native.mcp_tools:
+            host = self._client.config.host.rstrip("/")
+            path = f"/ai-gateway/mcp-services/{arms.ONTOLOGY_SERVER}"
+            if (not re.fullmatch(r"https://[A-Za-z0-9.-]+", host)
+                    or self._mcp_servers != [{"name": arms.ONTOLOGY_SERVER.replace(".", "-"), "url": host + path}]):
+                raise SandboxBuildFailedError("ontology endpoint does not match the trial workspace")
+            # Only the existing Sandbox identity crosses this pipe, entirely inside
+            # the Sandbox. No auth value in argv, environment, files, or probe output.
+            args = shlex.join([host.removeprefix("https://"), path, native.mcp_tools])
+            script = f"set -o pipefail\n{SANDBOX_TOKEN_COMMAND} | /usr/bin/python3 -I -S -c {probe} ontology {args}"
+            result = await self.exec(script, cwd="/", timeout_sec=35)
+            if result.return_code != 0 or result.stderr or result.stdout != "verified\n":
+                raise SandboxBuildFailedError("required ontology tools could not be verified by tools/list")
+            evidence.update(mcp_servers=[arms.ONTOLOGY_SERVER], mcp_tools=native.mcp_tools, tools_list_verified=True)
+        else:
+            evidence.update(mcp_servers=[])
+        receipt = self.trial_paths.trial_dir / "runtime-evidence.json"
+        receipt.write_text(json.dumps(evidence, sort_keys=True) + "\n")
 
     async def _install_mcp_replay(self) -> None:
         """If the task's task.toml names `mcp_cassette_sha256`, verify and upload the cassette + stdlib replay server."""
@@ -806,7 +942,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         self.logger.info(f"Installed Claude Code instructions file: {result.stdout.strip()}")
 
     async def _install_managed_mcp(self) -> None:
-        if not self._mcp_servers or self._codex_managed_config is not None:
+        if (not self._mcp_servers and not self._native) or self._codex_managed_config is not None:
             return
         with tempfile.TemporaryDirectory(prefix="harbor-dbx-") as tmp:
             f = Path(tmp) / "managed-mcp.json"
@@ -864,23 +1000,15 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         self.logger.info(f"Installed Codex managed settings: {result.stdout.strip()}")
 
     def _plan(self):
-        # Harbor's replay rejects comments before FROM (Terminal-Bench puts a canary line there), so plan
-        # from a comment-free copy of the build context; COPY steps still read the original environment_dir.
-        with tempfile.TemporaryDirectory(prefix="harbor-dbx-") as tmp:
-            context = Path(tmp) / "env"
-            shutil.copytree(self.environment_dir, context)
-            dockerfile = context / "Dockerfile"
-            lines = dockerfile.read_text().splitlines()
-            dockerfile.write_text("\n".join(line for line in lines if not line.lstrip().startswith("#")) + "\n")
-            return plan_from_dockerfile(dockerfile)
+        return _replay_plan(self.environment_dir)
 
-    async def _wait_running(self, timeout_s: int = 600) -> None:
+    async def _wait_running(self, timeout_s: int = 600) -> sb.Sandbox:
         deadline = time.monotonic() + timeout_s
         while True:
             s = await asyncio.to_thread(self._client.sandbox.get_sandbox, self._sandbox_name)
             state = str(s.status.state if s.status else "")
             if state.endswith("RUNNING"):
-                return
+                return s
             if "FAIL" in state or "ERROR" in state or time.monotonic() > deadline:
                 raise SandboxBuildFailedError(f"Sandbox {self._sandbox_name} did not start: {state}")
             await asyncio.sleep(3)

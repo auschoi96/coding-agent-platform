@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { getStudyTemplateAsset } from '@app/server/assistant/study-templates';
 import { compileStudyDesign } from '@app/server/assistant/study-design';
 import { validateStudySubject } from '@app/server/studies';
+import { readOntologyService } from '@app/server/assistant/studio-ontology';
+import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
+import { unchangedSetup } from '@/lib/studio-setup';
+import { setupAlternatives, setupDescription } from '@app/shared/studio-provision';
 import {
   assessStudioReadiness,
   offlineBlocker,
@@ -34,6 +38,142 @@ function fixture(id = 'first_measurement_v1'): StudySpecRevision {
     created_at: '2026-01-01',
   };
 }
+describe('Studio prepares isolated configurations', () => {
+  const image = {
+    name: 'kit.cap_images.local-mason-sdk-base',
+    digest: 'sha256:' + 'a'.repeat(64),
+    tag: '0.12.0-sandbox',
+    accelerated: true,
+  };
+  function pilot() {
+    const study = fixture();
+    study.arms_plan = null;
+    study.value_card!.claims[0].pre_registered_claim = 'better';
+    study.purpose_brief!.execution = {
+      kind: 'sdk',
+      target: 'Mason SDK',
+      harness: 'claude-code',
+      verification: 'offline',
+    };
+    const inventory = unavailableStudioInventory();
+    inventory.registry = { state: 'checked', matches: [image] };
+    inventory.published = {
+      state: 'checked',
+      agents: [{ harness: 'claude-code', model: 'kit.gateway.standard' }],
+      skills: [],
+      tools: [STUDIO_MCP_SERVER],
+    };
+    return { study, inventory, intent: study.purpose_brief!.execution };
+  }
+  it('prepares a pinned native SDK setup without asking for a factory driver or mutating the draft', () => {
+    const { study, inventory, intent } = pilot();
+    const readiness = assessStudioReadiness(study, inventory);
+    expect(readiness.canPrepare).toBe(true);
+    expect(readiness.trials).toEqual(readiness.taskCount * readiness.attempts! * 2);
+    const plan = readiness.suggestedPlan!;
+    expect(plan).toMatchObject({
+      shipped_components: 'none',
+      arms: [
+        {
+          name: 'with-sdk',
+          sdk_package: 'mason-sdk==0.12.0',
+          runtime_image: image.name + '@' + image.digest,
+        },
+      ],
+    });
+    expect(unchangedSetup(plan)).toBeUndefined();
+    expect(studioSetupError(study, plan)).toBeNull();
+    expect(study.arms_plan).toBeNull();
+    expect(setupDescription(plan)).toContain('absence');
+    intent.verification = 'clean_install';
+    expect(assessStudioReadiness(study, inventory)).toMatchObject({ canPrepare: false, suggestedPlan: plan });
+    intent.kind = 'factory';
+    expect(studioSetupError(study, plan)).toBeTruthy();
+    expect(assessStudioReadiness(study, inventory).suggestedPlan).toBeUndefined();
+  });
+  it('refuses ambiguous versions, partial inventory, unrelated packages, invalid image digests and cold images', () => {
+    const { study, inventory, intent } = pilot();
+    const plan = assessStudioReadiness(study, inventory).suggestedPlan!;
+    for (const change of [
+      { name: 'kit.cap_images.masonry-sdk' },
+      { tag: 'latest' },
+      { digest: 'sha256:zzz' },
+      { accelerated: false },
+    ]) {
+      inventory.registry!.matches = [{ ...image, ...change }];
+      expect(assessStudioReadiness(study, inventory).suggestedPlan).toBeUndefined();
+    }
+    inventory.registry!.matches = [image, { ...image, digest: 'sha256:' + '3'.repeat(64), tag: '0.13.0-sandbox' }];
+    expect(assessStudioReadiness(study, inventory).suggestedPlan).toBeUndefined();
+    expect(setupAlternatives(study, inventory).map((p) => p.arms[0].sdk_package)).toEqual([
+      'mason-sdk==0.12.0',
+      'mason-sdk==0.13.0',
+    ]);
+    intent.target = 'Mason SDK v0.12.0';
+    expect(assessStudioReadiness(study, inventory).suggestedPlan).toEqual(plan);
+    inventory.registry!.state = 'partial';
+    expect(setupAlternatives(study, inventory)).toEqual([]);
+    expect(assessStudioReadiness(study, inventory).suggestedPlan).toBeUndefined();
+    intent.target = 'Mason SDK 0.13.0';
+    expect(studioSetupError(study, plan)).toBeTruthy();
+    intent.target = 'Mason SDK';
+    for (const change of [
+      { runtime_image: 'kit.cap_images.other@' + image.digest },
+      { sdk_package: 'other==0.12.0' },
+      { sdk_package: undefined },
+      { skills: 'foo' },
+    ])
+      expect(studioSetupError(study, { ...plan, arms: [{ ...plan.arms[0], ...change }] })).toBeTruthy();
+  });
+  it('keeps an installed skill separate from the SDK even if both match the request', () => {
+    const { study, inventory, intent } = pilot();
+    inventory.installedSkills = { state: 'checked', paths: ['skills/mason-sdk/v2'] };
+    intent.kind = 'skill';
+    const plan = assessStudioReadiness(study, inventory).suggestedPlan!;
+    expect(plan.arms).toEqual([{ name: 'with-skill', skills: 'skills/mason-sdk/v2' }]);
+    expect(studioSetupError(study, plan)).toBeNull();
+    expect(
+      studioSetupError(study, { ...plan, arms: [{ ...plan.arms[0], mcp_servers: STUDIO_MCP_SERVER }] })
+    ).toBeTruthy();
+    inventory.installedSkills.paths.push('skills/mason-sdk/v3');
+    expect(assessStudioReadiness(study, inventory).suggestedPlan).toBeUndefined();
+    intent.target = 'mason-sdk-v2';
+    expect(assessStudioReadiness(study, inventory).suggestedPlan).toEqual(plan);
+    intent.kind = 'sdk';
+    expect(studioSetupError(study, plan)).toBeTruthy();
+  });
+  it('requires an exact service and the three read tools, never the whole Genie One service', async () => {
+    const { study, inventory, intent } = pilot();
+    intent.kind = 'tool';
+    intent.target = 'Unity Ontology';
+    const name = 'mcp-services/' + STUDIO_MCP_SERVER;
+    const selectors = (tools: unknown) =>
+      readOntologyService((path) => {
+        expect(path).toBe('/api/2.1/unity-catalog/' + name);
+        return Promise.resolve({ name, config: { include_tool_selectors: tools } });
+      });
+    expect(publishedToolComparison(study, inventory.published.tools)).toBeNull();
+    expect(assessStudioReadiness(study, inventory).suggestedPlan).toBeUndefined();
+    inventory.ontology = await selectors(['ontology_search']);
+    expect(assessStudioReadiness(study, inventory).suggestedPlan).toBeUndefined();
+    for (const list of [['*'], ['ontology_*'], STUDIO_MCP_TOOLS.split(',')]) {
+      inventory.ontology = await selectors(list);
+      const plan = assessStudioReadiness(study, inventory).suggestedPlan!;
+      expect(plan.arms).toEqual([
+        { name: 'with-ontology', mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS },
+      ]);
+      expect(studioSetupError(study, plan)).toBeNull();
+      expect(studioSetupError(study, { ...plan, arms: [{ name: 'all', mcp_servers: STUDIO_MCP_SERVER }] })).toContain(
+        'Unity Ontology'
+      );
+    }
+    expect((await selectors([true])).state).toBe('unavailable');
+    expect((await readOntologyService(() => Promise.reject(new Error('private')))).state).toBe('unavailable');
+    inventory.published.tools = [];
+    expect(assessStudioReadiness(study, inventory).suggestedPlan).toBeUndefined();
+  });
+});
+
 describe('Execution and evidence in a fresh evaluation', () => {
   it('limits offline preparation to eligible cases after locking and keeps full coverage counts', () => {
     const study = fixture();

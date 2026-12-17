@@ -191,7 +191,14 @@ createApp({
       const spReadMetaFile = createSpVolumeMetaFileReader({ workspaceUrl: env.workspaceUrl, orgId: env.workspaceId });
       registerReviewRoutes(app, asUser, { ...env, warehouse }, { spReadMetaFile }); // Release Y + S1-1: Blind human review flow (/review, OBO SQL + SP Files API item-meta only)
       registerPrStagingRoutes(app, asUser, { ...env, warehouse }); // Value Study Studio (Phase 2, P2-1: OBO PR bundle staging & Git Folder extractor)
-      registerStudyRoutes(app, asUser, { ...env, warehouse }); // Value Study Studio (Phase 1, P1-1: OBO append-only store & G1/G2/G3/G6 validators)
+      registerStudyRoutes(
+        app,
+        asUser,
+        { ...env, warehouse },
+        {
+          registryApiCall: (_method, path, query) => get(path, query),
+        }
+      );
     });
   },
 }).catch(console.error);

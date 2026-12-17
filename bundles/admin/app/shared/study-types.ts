@@ -6,6 +6,7 @@
 // - <catalog>.cap_evals.study_calibration_v1  (append-only Step 8 trust receipts)
 // - /Volumes/<catalog>/cap_evals/study_config/scrub_denylist.txt (runtime-only G6 denylist)
 
+import { hasStudioArmPins } from './studio-arm-pins';
 import type { EvalArmSpec } from './action-types';
 import type { StudioExecution, StudioReadiness } from './studio-readiness';
 import { MAX_REQUESTED_METRICS, METRIC_NAME_RE } from './metric-spec-contract';
@@ -335,6 +336,10 @@ export interface StudyArmDraft {
   model?: string;
   skills?: string;
   mcp_servers?: string;
+  /** Isolated study candidates only. The SDK and image travel together, separately from MCP tools. */
+  runtime_image?: string;
+  sdk_package?: string;
+  mcp_tools?: string;
   variant?: string;
   subagents_dir?: string;
   instructions_file?: string;
@@ -506,6 +511,11 @@ export interface StudyRunEvidence {
 
 /** Descriptive trial telemetry. No field here establishes a pass, score or comparison. */
 export interface StudyObservedSetup {
+  /** Uniform runtime settings reported by Harbor, never proof of use. */
+  sdkPackage?: string;
+  absentSdkPackage?: string;
+  runtimeImageDigest?: string;
+  ontologyReadOnly?: true;
   /** Current is missing historical results only. Never set for integrity or coverage gaps. */
   noPriorBaseline?: true;
   trials: number;
@@ -1721,7 +1731,7 @@ export function buildCanonicalByoStudyArmsPlan(input: CanonicalByoArmsInput): St
 }
 
 /**
- * Projects a single Studio `StudyArmDraft` onto the closed 14-key broker `EvalArmSpec` shape,
+ * Projects a single Studio `StudyArmDraft` onto the closed broker `EvalArmSpec` shape,
  * stripping UI-only fields such as `kind` that `broker.ts` (`ALLOWED_ARM_SPEC_KEYS`) and
  * `cap_harbor.arms.parse` (`arms.KEYS`) refuse.
  */
@@ -1732,6 +1742,9 @@ export function projectStudyArmToBrokerSpec(arm: StudyArmDraft): EvalArmSpec {
     ...(arm.model ? { model: arm.model } : {}),
     ...(arm.skills ? { skills: arm.skills } : {}),
     ...(arm.mcp_servers ? { mcp_servers: arm.mcp_servers } : {}),
+    ...(arm.runtime_image !== undefined ? { runtime_image: arm.runtime_image } : {}),
+    ...(arm.sdk_package !== undefined ? { sdk_package: arm.sdk_package } : {}),
+    ...(arm.mcp_tools !== undefined ? { mcp_tools: arm.mcp_tools } : {}),
     ...(arm.variant ? { variant: arm.variant } : {}),
     ...(arm.subagents_dir ? { subagents_dir: arm.subagents_dir } : {}),
     ...(arm.instructions_file ? { instructions_file: arm.instructions_file } : {}),
@@ -1751,5 +1764,9 @@ export function projectStudyArmToBrokerSpec(arm: StudyArmDraft): EvalArmSpec {
  * implicit `current` display placeholder) suitable for `POST /api/cc/actions/prepare` and `arms.parse`.
  */
 export function projectStudyArmsPlanToBrokerArms(armsPlan: StudyArmsPlan): EvalArmSpec[] {
-  return armsPlan.arms.filter((arm) => arm.name.trim() !== 'current').map(projectStudyArmToBrokerSpec);
+  // Never discard a configured pin as a display placeholder. The broker
+  // must see and reject a pin submitted on the reserved control name.
+  return armsPlan.arms
+    .filter((arm) => arm.name.trim() !== 'current' || hasStudioArmPins(arm))
+    .map(projectStudyArmToBrokerSpec);
 }

@@ -97,6 +97,30 @@ export function formatUnknownCostWarning(
   return `${prefix}: counted as ${formatUsdCompact(maxLaunchUsd)}. With the daily cap that allows ${launches} ${unit} per 24 hours; a launch that fails to start still counts (refusals before the 'started' row are free); the real cost can be higher.`;
 }
 
+// Keep the component policy and its separate Harbor baseline slot together.
+export const EXPLICIT_COMPONENTS = { shipped_components: 'none', variant: 'study:explicit-components' } as const;
+
+// Exact mirror of evals/harbor/cap_harbor/arms.py KEYS (allow_apt_venv / command_allow_apt_venv strictly excluded).
+export const ALLOWED_ARM_SPEC_KEYS: ReadonlySet<string> = new Set<keyof EvalArmSpec>([
+  'name',
+  'agent',
+  'model',
+  'skills',
+  'mcp_servers',
+  'runtime_image',
+  'sdk_package',
+  'mcp_tools',
+  'variant',
+  'subagents_dir',
+  'instructions_file',
+  'claude_dropins_dir',
+  'command_argv_json',
+  'command_setup_requirements',
+  'command_pip_find_links',
+  'command_config_dir',
+  'command_env_allowlist',
+]);
+
 export interface EvalArmSpec {
   name: string;
   /** Optional per-arm agent override (`claude-code` | `codex` | `command`; matches `cap_harbor/arms.py`). */
@@ -104,6 +128,10 @@ export interface EvalArmSpec {
   model?: string;
   skills?: string;
   mcp_servers?: string;
+  /** Isolated study candidates only. The SDK and image travel together, separately from MCP tools. */
+  runtime_image?: string;
+  sdk_package?: string;
+  mcp_tools?: string;
   variant?: string;
   /** Governed Claude Code subagents directory mounted 0444 under $CLAUDE_CONFIG_DIR/agents/ (Claude Code only). */
   subagents_dir?: string;

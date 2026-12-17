@@ -1,0 +1,99 @@
+// Pure validation shared by draft, seal, prepare and signed-confirmation paths.
+// Inspect submitted keys before any CSV normalization or optional-field projection.
+export const STUDIO_MCP_SERVER = 'system.ai.genie_one_mcp';
+export const STUDIO_MCP_TOOLS = 'ontology_get_asset_info,ontology_list_domains,ontology_search';
+export const STUDIO_RUNTIME_IMAGE_RE =
+  /^([a-z0-9_]{1,255})\.cap_images\.(?![a-z0-9_-]*(?:___|_-|-_))[a-z0-9](?:[a-z0-9_-]{0,122}[a-z0-9])?@sha256:[0-9a-f]{64}$/;
+export const STUDIO_SDK_PACKAGE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*==[0-9]+(?:\.[0-9]+){1,3}$/;
+
+export function hasStudioArmPins(arm: unknown): boolean {
+  return !!arm && typeof arm === 'object' && ('runtime_image' in arm || 'sdk_package' in arm || 'mcp_tools' in arm);
+}
+
+const PLAN_KEYS = new Set([
+  'job_key',
+  'current_model',
+  'arms',
+  'attempts',
+  'n_concurrent',
+  'shipped_components',
+  'estimated_cost_usd',
+  'mde_note',
+]);
+const ARM_KEYS = new Set([
+  'name',
+  'kind',
+  'agent',
+  'model',
+  'runtime_image',
+  'sdk_package',
+  'mcp_servers',
+  'mcp_tools',
+]);
+
+// Preview callers can validate syntax without a catalog. The server passes the
+// installed catalog (including an empty value, which must never match an image).
+export function studioArmPinError(
+  plan: {
+    arms: readonly unknown[];
+    job_key?: unknown;
+    current_model?: unknown;
+    shipped_components?: unknown;
+  },
+  catalog?: string
+): string | null {
+  if (hasStudioArmPins(plan)) return 'Set runtime_image, sdk_package or mcp_tools on a candidate arm only.';
+  if (!Array.isArray(plan.arms)) return 'Provide the study arms as an array.';
+  if (!plan.arms.some(hasStudioArmPins)) return null;
+  if (plan.arms.length !== 1 || plan.shipped_components !== 'none')
+    return "Use one isolated candidate with shipped_components set to 'none'.";
+  const arm = plan.arms[0] as Record<string, unknown>;
+  if (typeof arm.name !== 'string' || arm.name === 'current' || !/^[a-z][a-z0-9-]{0,39}$/.test(arm.name))
+    return 'Give the isolated candidate a valid name other than current.';
+  if (Object.keys(plan).some((key) => !PLAN_KEYS.has(key)) || Object.keys(arm).some((key) => !ARM_KEYS.has(key)))
+    return 'An isolated candidate cannot include other setup changes, variants, drivers or overlays.';
+  const harness =
+    plan.job_key === 'cap_harbor_codex' ? 'codex' : plan.job_key === 'cap_harbor_regression' ? 'claude-code' : null;
+  if (
+    !harness ||
+    ('kind' in arm && arm.kind !== 'harness') ||
+    ('agent' in arm && arm.agent !== harness) ||
+    (plan.current_model != null && typeof plan.current_model !== 'string') ||
+    ('model' in arm && (typeof arm.model !== 'string' || !arm.model.trim() || arm.model !== plan.current_model))
+  )
+    return 'Use the same native harness and model as current for the isolated candidate.';
+
+  if ('mcp_tools' in arm) {
+    if (
+      'runtime_image' in arm ||
+      'sdk_package' in arm ||
+      arm.mcp_servers !== STUDIO_MCP_SERVER ||
+      arm.mcp_tools !== STUDIO_MCP_TOOLS
+    )
+      return 'Use only the exact reviewed mcp_tools and mcp_servers together, without an SDK.';
+  } else {
+    const image = typeof arm.runtime_image === 'string' && STUDIO_RUNTIME_IMAGE_RE.exec(arm.runtime_image);
+    if (!image || (catalog !== undefined && image[1] !== catalog) || 'mcp_servers' in arm)
+      return 'Use a digest-pinned runtime_image in the kit catalog under cap_images, without MCP servers.';
+    if (
+      typeof arm.sdk_package !== 'string' ||
+      arm.sdk_package.length > 255 ||
+      !STUDIO_SDK_PACKAGE_RE.test(arm.sdk_package)
+    )
+      return 'Pair runtime_image with a lowercase sdk_package and exact dotted numeric version.';
+  }
+  return null;
+}
+
+export function defaultStudioEnvironment(environment: unknown): boolean {
+  if (!environment || typeof environment !== 'object') return false;
+  const env = environment as Record<string, unknown>;
+  return (
+    env.mode === 'default_ubuntu' &&
+    (env.base_image == null || env.base_image === 'ubuntu:24.04') &&
+    env.image_slug == null &&
+    env.change_id == null &&
+    env.artifact_registry_uri == null &&
+    env.byo_runtime_pin == null
+  );
+}

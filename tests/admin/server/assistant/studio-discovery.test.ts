@@ -8,6 +8,8 @@ const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 const suiteRoot = 'evals/harbor/envs/prod/suites/';
 const taskRoot = 'evals/harbor/tasks/examples/';
 const configRoot = '/api/2.0/fs/directories/Volumes/kit/cap_evals/study_config';
+const registryRoot = '/api/2.1/unity-catalog/software-artifacts';
+const skill = (name: string, version = 'v1') => `skills/${name}/${version}/${name}/SKILL.md`;
 const example = 'mason-sdk-create-client';
 const directory = (name: string) => ({ name, is_directory: true });
 const yaml = (slug: string) => 'tasks:\n- path: tasks/examples/' + slug + '\n';
@@ -93,6 +95,8 @@ describe('current Studio inventory', () => {
     const { deps, root, proof } = fixture();
     const result = await discoverStudioAssets(deps);
     expect(result).toEqual({
+      registry: { state: 'unavailable', matches: [] },
+      installedSkills: { state: 'checked', paths: [] },
       suites: {
         state: 'checked',
         matches: [{ name: 'clients', taskCount: 2, examples: [example, 'handle-timeouts'], proofCount: 1 }],
@@ -119,6 +123,105 @@ describe('current Studio inventory', () => {
     expect(deps.runSql).not.toHaveBeenCalled();
     expect(deps.apiCall.mock.calls.every(([method]) => method === 'GET')).toBe(true);
     expect(deps.apiCall).toHaveBeenCalledTimes(5);
+  });
+
+  it('uses only the dedicated reader for registry metadata and filters names and actual tags before returning them', async () => {
+    const { deps } = fixture();
+    deps.query = 'Try an offline pilot with the Mason SDK in a clean Python project.';
+    const name = 'kit.cap_images.mason-kit';
+    const digest = 'sha256:' + hash('image');
+    const registryApiCall = vi.fn<ApiCall>((_, path) =>
+      Promise.resolve(
+        path === registryRoot
+          ? {
+              software_artifacts: [
+                'other-python-sdk',
+                'masonry-sdk',
+                'pilot-kit',
+                'mason-credentials',
+                'mason-withheld',
+                'mason_dapi' + 'b'.repeat(24),
+                'mason-kit',
+                'mason-kit',
+              ].map((leaf) => ({ name: 'software-artifacts/kit.cap_images.' + leaf })),
+            }
+          : {
+              software_artifact_versions: [
+                {
+                  name: `software-artifacts/${name}/versions/${digest}`,
+                  digest,
+                  tags: ['withheld', 'api_key', 'v1.0-sandbox', 'dapi' + 'a'.repeat(24)],
+                  image_acceleration_details: { status: 'SUCCESS' },
+                  created_by: 'private body',
+                },
+              ],
+            }
+      )
+    );
+    const result = await discoverStudioAssets({ ...deps, registryApiCall });
+    expect(result.registry).toEqual({
+      state: 'checked',
+      matches: [{ name, digest, tag: 'v1.0-sandbox', accelerated: true }],
+    });
+    expect(registryApiCall.mock.calls).toEqual([
+      ['GET', registryRoot, { parent: 'schemas/kit.cap_images', page_size: '50' }],
+      ['GET', registryRoot + '/' + name + '/versions', { page_size: '50' }],
+    ]);
+    expect(deps.apiCall.mock.calls.some(([, path]) => path.includes('unity-catalog'))).toBe(false);
+    expect(deps.runSql).not.toHaveBeenCalled();
+  });
+
+  it('isolates a denied registry and skips metadata calls for generic and out-of-scope requests', async () => {
+    const { deps } = fixture();
+    const registryApiCall = vi.fn<ApiCall>().mockRejectedValue(new Error('private body'));
+    const result = await discoverStudioAssets({ ...deps, registryApiCall });
+    expect(result.registry).toEqual({ state: 'unavailable', matches: [] });
+    expect([result.suites.state, result.published.state, result.runtime.state]).toEqual([
+      'checked',
+      'checked',
+      'checked',
+    ]);
+    expect(deps.apiCall).toHaveBeenCalledTimes(5);
+    await discoverStudioAssets({ ...deps, registryApiCall, query: 'install SDK kit' });
+    await discoverStudioAssets({ ...deps, registryApiCall, target: '../dev' });
+    expect(registryApiCall).toHaveBeenCalledTimes(1);
+  });
+
+  it('maps only matching safe installed skill identities without reading their bodies or assuming publication', async () => {
+    const { deps } = fixture({
+      [skill('mason-kit')]: 'private body',
+      [skill('mason-kit', 'v12')]: 'private body',
+      [skill('mason-withheld')]: 'private body',
+      [skill('mason-credentials')]: 'private body',
+      [skill('refund-kit')]: 'private body',
+      [skill('masonry-sdk')]: 'private body',
+      'skills/mason-kit/v1/mason-kit/extras.md': 'private body',
+    });
+    deps.query = 'Use the Mason kit for refund checks';
+    const result = await discoverStudioAssets(deps);
+    expect(result.installedSkills).toEqual({
+      state: 'checked',
+      paths: ['skills/mason-kit/v1', 'skills/mason-kit/v12'],
+    });
+    expect(result.published.skills).toEqual(['kit.skills.review-v1']);
+    expect(deps.apiCall).toHaveBeenCalledTimes(5);
+    expect(deps.readVolumeFileBytesObo.mock.calls.some(([path]) => path.includes('/skills/'))).toBe(false);
+    expect(deps.readVolumeFileBytesObo.mock.calls.filter(([path]) => path.endsWith('/INPUTS'))).toHaveLength(1);
+  });
+
+  it('withholds all choices when a relevant skill path is ambiguous, malformed or beyond the result bound', async () => {
+    for (const extra of [
+      { 'skills/mason-sdk/v2/other/SKILL.md': 'private body' },
+      { 'skills/mason-sdk/v2/mason-sdk/extras.md': 'private body' },
+      { [skill('mason-sdk', 'v01')]: 'private body' },
+      { [skill('mason-sdk', 'other-v2')]: 'private body' },
+      Object.fromEntries(Array.from({ length: 12 }, (_, i) => [skill('mason-' + i), 'private body'])),
+    ]) {
+      const { deps } = fixture({ [skill('mason-sdk')]: 'private body', ...extra });
+      const result = await discoverStudioAssets(deps);
+      expect(result.installedSkills).toEqual({ state: 'partial', paths: [] });
+      expect(result.suites.state).toBe('checked');
+    }
   });
 
   it('filters denied and credential names, unsafe paths and unrelated SDKs across sources', async () => {
@@ -218,19 +321,23 @@ describe('current Studio inventory', () => {
   });
 
   it('rejects manifest tampering, a changed install, and a different environment', async () => {
-    const { deps, tree, install } = fixture();
+    const { deps, tree, install } = fixture({ [skill('mason-sdk')]: 'private body' });
     tree.set('INPUTS', tree.get('INPUTS')! + 'x');
-    expect((await discoverStudioAssets(deps)).suites.state).toBe('unavailable');
+    const tampered = await discoverStudioAssets(deps);
+    expect(tampered.suites.state).toBe('unavailable');
+    expect(tampered.installedSkills).toEqual({ state: 'unavailable', paths: [] });
     expect(deps.readVolumeFileBytesObo).toHaveBeenCalledTimes(1);
     install.environment = 'dev';
     expect((await discoverStudioAssets(deps)).suites.state).toBe('unavailable');
     expect(deps.readVolumeFileBytesObo).toHaveBeenCalledTimes(1);
-    const drift = fixture();
+    const drift = fixture({ [skill('mason-sdk')]: 'private body' });
     drift.deps.readVolumeFileBytesObo.mockImplementationOnce(() => {
       drift.install.inputs_digest = hash('changed');
       return Promise.resolve(Buffer.from(drift.tree.get('INPUTS')!));
     });
-    expect((await discoverStudioAssets(drift.deps)).suites).toEqual({ state: 'unavailable', matches: [] });
+    const changed = await discoverStudioAssets(drift.deps);
+    expect(changed.suites).toEqual({ state: 'unavailable', matches: [] });
+    expect(changed.installedSkills).toEqual({ state: 'unavailable', paths: [] });
   });
 
   it('never counts a stale or unreadable proof and drops a corrupt suite', async () => {

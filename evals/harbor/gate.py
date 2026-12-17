@@ -4228,6 +4228,9 @@ def _maybe_record_study_calibration(a, spark, F, current: dict, arms: list[dict]
                 verdict_by_arm[arm_name] = effective_arm_verdict(arm)
 
     obs_run_kind = str(digest_check.get("observed_run_kind") or "").strip().lower() or None
+    # A name-only recheck must never clear a measurement's runner mismatch.
+    if obs_run_kind == "measurement" and not digest_check.get("plan_match"):
+        return None
     cur_study_labels = current.get("study_labels") if isinstance(current.get("study_labels"), dict) else {}
     cross_arm_diffs = check_cross_arm_study_labels(arms, cur_study_labels) if cur_study_labels else []
 
@@ -5219,7 +5222,7 @@ def judge(a, spark, mlflow, F) -> dict:
         if v is not None and str(v).strip()
     }
     if resolved_study_id:
-        from cap_harbor.study_receipts import annotate_plan_check, load_latest_study_spec, verify_study_digests
+        from cap_harbor.study_receipts import annotate_plan_check, load_latest_study_spec, measurement_runner_diffs, verify_study_digests
 
         study_latest_spec = load_latest_study_spec(
             spark,
@@ -5227,6 +5230,10 @@ def judge(a, spark, mlflow, F) -> dict:
             str(getattr(a, "study_specs_table", "") or ""),
             resolved_study_id,
         )
+        # Both tables are append-only. Check every arm before writing even the first control row.
+        runner_diffs = measurement_runner_diffs(
+            spark, F, a.trials_table, comparison_scope_runs, study_latest_spec, resolved_study_labels,
+        ) if (obs_run_kind or "").lower() == "measurement" else None
         study_digest_check = verify_study_digests(
             study_id=resolved_study_id,
             observed_value_card_digest=obs_card_digest,
@@ -5237,6 +5244,7 @@ def judge(a, spark, mlflow, F) -> dict:
             actual_suite_digest=str(suite_digest or "") or None,
             observed_run_kind=obs_run_kind,
             observed_attempts=getattr(a, "attempts", ""),
+            cross_arm_disagreements=runner_diffs,
         )
         card_labels["card.plan_check"] = annotate_plan_check(card_labels.get("card.plan_check"), study_digest_check)
         # Fail closed for study evidence on any digest/plan mismatch (binary reward + safety gates remain verdict authority).

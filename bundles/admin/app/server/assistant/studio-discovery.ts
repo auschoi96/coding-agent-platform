@@ -9,6 +9,7 @@ import {
   parseJsonStrict,
   parsePlainKitYaml,
   SHA256_RE,
+  SKILL_ID_RE,
   SUITE_NAME_RE,
 } from '../input-edits';
 import { installRecordPath, PLAIN_CATALOG_RE, type ApiCall, type SqlRunner } from '../install-record';
@@ -22,12 +23,14 @@ import {
   TASK_SAFE_ID_RE,
   validateTaskRelPath,
 } from '../tasks-staging';
+import { discoverRegistryImages } from './studio-registry';
 
 interface DiscoveryInput {
   catalog: string;
   target: string;
   kitFolder: string;
   apiCall: ApiCall;
+  registryApiCall?: ApiCall;
   runSql: SqlRunner;
   readVolumeFileBytesObo: (path: string, limit: number) => Promise<Uint8Array>;
   query: string;
@@ -58,19 +61,20 @@ function filters({ query, denylist }: DiscoveryInput) {
   const terms = new Set(words);
   // A product named in the request anchors matching, even if a follow-up
   // also says "pilot", "offline" or "output only".
-  const products = new Set(
-    words.flatMap((word, i) => {
-      const prior = words[i - 1];
-      return (word === 'sdk' || word === 'sdks') && prior && !generic.has(prior) && !runtimeTerms.has(prior)
-        ? [prior]
-        : [];
-    })
-  );
+  function namedProducts(categories: string[]) {
+    return new Set(
+      words.flatMap((word, i) => {
+        const prior = words[i - 1];
+        return categories.includes(word) && prior && !generic.has(prior) && !runtimeTerms.has(prior) ? [prior] : [];
+      })
+    );
+  }
+  const products = namedProducts(['sdk', 'sdks']);
   const scoped = [...(products.size ? products : terms)].filter((t) => !generic.has(t));
-  function score(name: string, runtimeOnly = false) {
+  function score(name: string, runtimeOnly = false, scope = scoped) {
     const parts = new Set(tokens(name));
     // A shared category such as "SDK" does not identify the requested product.
-    if (!scoped.some((t) => parts.has(t) && !(runtimeOnly && runtimeTerms.has(t)))) return 0;
+    if (!scope.some((t) => parts.has(t) && !(runtimeOnly && runtimeTerms.has(t)))) return 0;
     return [...terms].filter((t) => parts.has(t)).length;
   }
   function safe(name: string) {
@@ -84,7 +88,13 @@ function filters({ query, denylist }: DiscoveryInput) {
       !scanTextForSensitiveTerms([name, words, dashed].join('\n'), denylist).length
     );
   }
-  return { score, safe };
+  // Only the product-bearing leaf can earn a match. A catalog or category like "kit" is not a product.
+  const assetProducts = namedProducts(['sdk', 'sdks', 'kit', 'kits']);
+  const assetTerms = (assetProducts.size ? [...assetProducts] : scoped).filter(
+    (t) => !runtimeTerms.has(t) && !['kit', 'kits', 'skill', 'skills', 'image', 'images', 'registry'].includes(t)
+  );
+  const assetScore = assetTerms.length ? (name: string) => score(name, true, assetTerms) : null;
+  return { score, safe, assetScore };
 }
 type Filters = ReturnType<typeof filters>;
 
@@ -201,9 +211,36 @@ async function proofCount({ index, read }: Snapshot, env: string, tasks: string[
   return new Set(ids).size === ids.length ? ids.length : null;
 }
 
-async function suites(input: DiscoveryInput, { score, safe }: Filters): Promise<StudioInventory['suites']> {
-  const first = await installed(input);
-  const snap = await snapshot(input, first.inputs);
+function installedSkills(
+  { index }: Snapshot,
+  { assetScore, safe }: Filters
+): NonNullable<StudioInventory['installedSkills']> {
+  const paths = new Set<string>();
+  if (!assetScore) return { state: 'checked', paths: [] };
+  for (const path of index.keys()) {
+    if (!path.startsWith('skills/')) continue;
+    const [, name, version, nested] = path.split('/', 4);
+    if (!nested || !assetScore(name) || !safe(name)) continue;
+    const root = `skills/${name}/${version}`;
+    // An incomplete version could otherwise make a different version appear to be the only choice.
+    if (
+      nested !== name ||
+      SKILL_ID_RE.exec(name + '-' + version)?.[1] !== name ||
+      !safe(version) ||
+      !index.has(`${root}/${name}/SKILL.md`)
+    )
+      return { state: 'partial', paths: [] };
+    paths.add(root);
+    if (paths.size > 8) return { state: 'partial', paths: [] };
+  }
+  return { state: 'checked', paths: [...paths] };
+}
+
+async function suites(
+  input: DiscoveryInput,
+  snap: Snapshot,
+  { score, safe }: Filters
+): Promise<StudioInventory['suites']> {
   const env = `evals/harbor/envs/${input.target}/`;
   const prefix = env + 'suites/';
   const names = [...snap.index.keys()]
@@ -247,9 +284,17 @@ async function suites(input: DiscoveryInput, { score, safe }: Filters): Promise<
     if (count === null) partial = true;
     matches.push({ name, examples, taskCount: tasks.length, proofCount: count });
   }
+  return { state: partial ? 'partial' : 'checked', matches };
+}
+
+async function installedAssets(input: DiscoveryInput, filter: Filters) {
+  const first = await installed(input);
+  const snap = await snapshot(input, first.inputs);
+  const skills = installedSkills(snap, filter);
+  const suiteInventory = await suites(input, snap, filter);
   const last = await installed(input);
   if (last.inputs !== first.inputs || last.release !== first.release) throw new Error();
-  return { state: partial ? 'partial' : 'checked', matches };
+  return { suites: suiteInventory, installedSkills: skills };
 }
 
 // List one page at the root and one at each known category. Never follow a returned path.
@@ -347,9 +392,13 @@ async function published({ apiCall }: DiscoveryInput, { safe }: Filters): Promis
   return result;
 }
 
-// Invoked inside the caller's OBO approver check. No SQL or historical evidence is needed.
+// Invoked after the caller's OBO approver check. Only registry metadata uses the dedicated reader.
 export async function discoverStudioAssets(input: DiscoveryInput): Promise<StudioInventory> {
-  const result = unavailableStudioInventory();
+  const result: StudioInventory = {
+    ...unavailableStudioInventory(),
+    registry: { state: 'unavailable', matches: [] },
+    installedSkills: { state: 'unavailable', paths: [] },
+  };
   if (
     !PLAIN_CATALOG_RE.test(input.catalog) ||
     !ENV_NAME_RE.test(input.target) ||
@@ -357,10 +406,11 @@ export async function discoverStudioAssets(input: DiscoveryInput): Promise<Studi
   )
     return result;
   const filter = filters(input);
-  const [suiteInventory, runtimeInventory, configuration] = await Promise.all([
-    suites(input, filter).catch(() => result.suites),
+  const [assets, runtimeInventory, configuration, registry] = await Promise.all([
+    installedAssets(input, filter).catch(() => ({ suites: result.suites, installedSkills: result.installedSkills })),
     runtime(input, filter).catch(() => result.runtime),
     published(input, filter).catch(() => result.published),
+    discoverRegistryImages(input.registryApiCall, input.catalog, filter).catch(() => result.registry),
   ]);
-  return { suites: suiteInventory, runtime: runtimeInventory, published: configuration };
+  return { ...assets, runtime: runtimeInventory, published: configuration, registry };
 }

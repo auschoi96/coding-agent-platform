@@ -75,6 +75,33 @@ Studio checks the installed examples, agent settings and matching setup files it
 and what is missing. For a fresh test, ask Studio to draw on example work without using past results.
 A matching filename alone cannot establish that an SDK or factory will run.
 
+### Compare an agent with an SDK, skill or Unity Ontology
+
+Describe the work and the change you want to test. For example, “Can the same coding agent produce
+more accurate monthly revenue reports if it can look up our business definitions in Unity Ontology?”
+Supply the same source data to both setups. Keep the finance team's expected answers separate for grading.
+Check totals, period cutoffs and treatment of refunds, including a case with missing evidence.
+
+Studio looks for a matching setup during chat and checks again when you reopen the study. Review the
+proposed difference in the conversation. The control excludes published skills and MCP servers for this
+study. The workspace configuration stays in place. You still review the exact setup before locking it
+and confirm spending before a run.
+
+| Requested change | How Studio prepares the second setup | What the result can establish |
+|---|---|---|
+| A Python SDK or kit | Finds a matching accelerated [Artifact Registry image](https://docs.databricks.com/aws/en/compute/serverless/sandbox-custom-image) in the kit's `cap_images` schema. Pins its digest and exact package version. Harbor checks the installed package in the second setup and its absence in the control before the agent starts. | The measured difference between the two environments. Other tools in the image may also differ. A package check alone cannot show the agent used it. |
+| A skill | Finds the named installed `skills/<name>/v<N>` directory and supplies it only to the second setup. Specify the version when several match. | Performance with that version available. |
+| [Unity Ontology](https://docs.databricks.com/aws/en/agents/mcp-tools/unity-ontology) | Checks the published Genie One service and restricts the second agent to domain listing, search and asset lookup. Harbor checks tool discovery as the trial identity. | Whether the delivered work met the same checks. A listed tool cannot prove access to a particular page. A recorded call cannot prove the answer used it. |
+
+For an SDK image, use the distribution name, such as `example-sdk`, with an optional version.
+Studio recognizes image names like `local-example-sdk-base` and tags like `1.2.3-sandbox`.
+The app reads only image metadata. New images go through the organization's reviewed build and publish
+process. For a factory with its own entry point, supply the approved driver and configuration separately.
+The automatic image comparison supports a standard Ubuntu starter and separate grading. Keep the
+deliverable independent of the build image. Treat installation on a customer's machine as a separate check.
+
+### Prepare and run a study
+
 The automatic test builder uses offline Python and local fixtures. If you need a clean installation or a
 live workspace check, keep the original goal and provide a compatible test environment. You can also
 choose **Draft an offline pilot** to measure a narrower outcome. An offline output check cannot tell you
