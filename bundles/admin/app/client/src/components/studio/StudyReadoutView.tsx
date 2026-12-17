@@ -284,7 +284,7 @@ function textReport(
         );
       if (setup.mcpUsage)
         lines.push(
-          `Tool calls observed in ${setup.mcpUsage.usedTrials} of ${setup.mcpUsage.knownTrials} trials with tool records.`
+          `MCP calls recorded in ${setup.mcpUsage.usedTrials} of ${setup.mcpUsage.knownTrials} trials with tool records.`
         );
     }
     if (run.originalReference) lines.push('Original reference. The accepted baseline is separate.');

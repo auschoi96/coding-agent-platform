@@ -209,13 +209,13 @@ export function RunSetups({ comparisons, guided = false }: { comparisons: Compar
                     key={r.runId}
                     className="min-w-0 space-y-3 rounded-lg border border-border p-4 [overflow-wrap:anywhere]"
                   >
-                    <div className="flex justify-between gap-3">
-                      <div>
+                    <div className="flex flex-col gap-2 sm:flex-row sm:justify-between sm:gap-3">
+                      <div className="min-w-0">
                         <p className="text-xs text-muted-foreground">{title}</p>
                         <h4 className="font-semibold">{label(r)}</h4>
                       </div>
                       {score !== null && (
-                        <div className="text-right">
+                        <div className="flex shrink-0 items-baseline gap-2 whitespace-nowrap sm:block sm:text-right">
                           <p className="text-xs text-muted-foreground">Pass rate</p>
                           <p className="text-lg font-semibold tabular-nums">{percent(score)}</p>
                         </div>
@@ -236,7 +236,7 @@ export function RunSetups({ comparisons, guided = false }: { comparisons: Compar
                         </p>
                         {!r.observedSetup.ontologyReadOnly && r.observedSetup.mcpUsage && (
                           <p className="text-sm">
-                            Tools called in {r.observedSetup.mcpUsage.usedTrials} of{' '}
+                            MCP calls recorded in {r.observedSetup.mcpUsage.usedTrials} of{' '}
                             {r.observedSetup.mcpUsage.knownTrials} trials with tool records.
                           </p>
                         )}
