@@ -698,6 +698,7 @@ export function registerAssistantRoutes(
         destinationModel: deps.destinationModel,
         resolveDestinationModel,
         systemPrompt: [
+          'Use propose_study_task_files as your first and only tool. The saved brief below contains the scope and checks. Do not look up tools, ask a follow-up, or send an outline. Where the brief allows synthetic data, choose a small fixture and explicitly label invented values or dates as synthetic.',
           STUDY_TASK_DRAFT_GUIDE,
           studioInstructions('', true),
           ...(repairSource === 'layout'
@@ -724,18 +725,24 @@ export function registerAssistantRoutes(
       }).catch((error: unknown) => {
         signal.throwIfAborted();
         if (isObj(error) && [401, 403, 429].includes(Number(error.status))) throw error;
+        console.warn(JSON.stringify({ event: 'studio_task_draft_stopped', cause: 'request_failed' }));
         throw Object.assign(new Error('Could not confirm the drafting response.'), { uncertainDraft: true });
       });
       signal.throwIfAborted();
+      if (
+        proposal &&
+        (proposal.studyId !== studyId || proposal.expectedRevision !== revision || proposal.taskSlug !== slug)
+      )
+        throw new StudyRefused('The task draft did not match the saved case.', 409);
       if (!repair && !proposal && !result.timedOut && correction && !hardRefusal)
         repairInputs.set(signal, { req, userId, studyId, revision, slug, draft: correction });
-      if (
-        result.timedOut ||
-        !proposal ||
-        proposal.studyId !== studyId ||
-        proposal.expectedRevision !== revision ||
-        proposal.taskSlug !== slug
-      )
+      if (!proposal && !result.timedOut && !correction && !hardRefusal) {
+        console.warn(JSON.stringify({ event: 'studio_task_draft_stopped', cause: 'no_proposal' }));
+        // The returned turn was proposal-only. No files could have been
+        // staged, so the batch can try untouched cases without retrying this one.
+        throw Object.assign(new Error('The task draft ended without a complete proposal.'), { noTaskProposal: true });
+      }
+      if (result.timedOut || !proposal)
         throw Object.assign(new Error('No validated task proposal.'), {
           repairableDraft: !proposal && !result.timedOut && Boolean(correction) && !hardRefusal,
           validationRejected: Boolean(hardRefusal) && !result.timedOut && !proposal,

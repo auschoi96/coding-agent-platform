@@ -95,6 +95,7 @@ async function draftWhenAvailable(
       if (status === 401 || status === 403 || error.message === 'Sign in to continue.')
         return { category: 'authorization' };
       if (status === 409) return { category: 'identity' };
+      if ('noTaskProposal' in error && error.noTaskProposal === true) return { category: 'generation' };
       if (status === 429) {
         if (
           !('beforeStudioTurn' in error) ||

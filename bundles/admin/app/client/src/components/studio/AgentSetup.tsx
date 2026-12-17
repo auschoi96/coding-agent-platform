@@ -290,8 +290,20 @@ function Preparation({
   const [posting, setPosting] = useState(false);
   const [notice, setNotice] = useState('');
   const [expired, setExpired] = useState(false);
-  const running = data?.operations?.find((op) => op.status === 'running');
-  const working = !!(posting || running || starting);
+  const [accepted, setAccepted] = useState<StudioOperation | null>(null);
+  // A stale journal read must not re-arm Resume after we received a receipt,
+  // including a terminal replay. Wait for the journal to catch up.
+  const pendingReceipt =
+    accepted &&
+    !data?.operations?.some((op) => op.operationId === accepted.operationId && op.version >= accepted.version)
+      ? accepted
+      : null;
+  const running = pendingReceipt
+    ? pendingReceipt.status === 'running'
+      ? pendingReceipt
+      : undefined
+    : data?.operations?.find((op) => op.status === 'running');
+  const working = !!(posting || running || starting || pendingReceipt);
   const guard = useRef(false);
   useEffect(() => {
     const reset = () => setExpired(true);
@@ -331,9 +343,12 @@ function Preparation({
   const pending = names.filter((name) => !prepared.has(name));
   const previous = data.operations.find((op) => op.command === 'prepare');
   const failures = new Map<string, StudioFailureCategory>();
+  const stoppedDrafts = new Map<string, number>();
   for (const op of data.operations) {
     if (op.command !== 'prepare') continue;
     for (const { taskSlug, category } of op.failures ?? []) {
+      if (pending.includes(taskSlug) && (category === 'draft_interrupted' || category === 'generation'))
+        stoppedDrafts.set(taskSlug, (stoppedDrafts.get(taskSlug) ?? 0) + 1);
       // An older repair checkpoint still blocks a refusal carried forward by a previous version.
       if (
         (pending.includes(taskSlug) || (refreshNames && !canResumeStudioDraft(category))) &&
@@ -342,9 +357,10 @@ function Preparation({
         failures.set(taskSlug, category);
     }
   }
+  const repeatFailures = new Set([...stoppedDrafts].filter(([, count]) => count >= 2).map(([name]) => name));
   const remaining = pending.filter((name) => {
     const reason = failures.get(name);
-    return !reason || canResumeStudioDraft(reason);
+    return !repeatFailures.has(name) && (!reason || canResumeStudioDraft(reason));
   });
   const resume =
     previous &&
@@ -354,22 +370,28 @@ function Preparation({
       : undefined;
   const canResume =
     canPrepare &&
-    (refreshNames ? !!resume && [...failures.values()].every(canResumeStudioDraft) : remaining.length > 0);
+    (refreshNames
+      ? !!resume && !repeatFailures.size && [...failures.values()].every(canResumeStudioDraft)
+      : remaining.length > 0);
   async function command(cancel?: StudioOperation) {
     if (guard.current || disabled || (!cancel && !canResume)) return;
     guard.current = true;
     setNotice('');
     setPosting(true);
     try {
-      if (cancel) await cancelOperation(study, cancel);
-      else
-        await startOperation(
+      if (cancel) {
+        await cancelOperation(study, cancel);
+        setAccepted(null);
+      } else {
+        const operation = await startOperation(
           study,
           refreshNames
             ? { kind: 'prepare', taskSlugs: names, refreshTaskNames: true }
             : { kind: 'prepare', taskSlugs: remaining },
           resume
         );
+        setAccepted(operation);
+      }
     } catch {
       setNotice('I couldn’t confirm the request. Check the latest activity before continuing.');
     } finally {
@@ -378,7 +400,7 @@ function Preparation({
       reload();
     }
   }
-  if (!pending.length && !running && !refreshNames) {
+  if (!pending.length && !working && !refreshNames) {
     const entries = names.map((n) => prepared.get(n)!);
     return (
       <ReviewedTests
@@ -396,11 +418,13 @@ function Preparation({
       <p role="status" data-testid="guided-draft-summary">
         {running?.command === 'prove'
           ? 'Requesting verification'
-          : working
-            ? 'Preparing tests'
-            : resume
-              ? 'Preparation paused'
-              : 'Success criteria locked'}{' '}
+          : pendingReceipt && !running
+            ? 'Checking saved work'
+            : working
+              ? 'Preparing tests'
+              : resume || repeatFailures.size
+                ? 'Preparation paused'
+                : 'Success criteria locked'}{' '}
         · {names.length - pending.length} of {names.length} cases saved
       </p>
       {notice && <p role="alert">{notice}</p>}
@@ -412,7 +436,10 @@ function Preparation({
       {!working &&
         [...failures].map(([name, reason]) => (
           <p key={name}>
-            {name} · {failureAdvice[reason]}
+            {name} ·{' '}
+            {repeatFailures.has(name)
+              ? 'Drafting stopped more than once before saving this case. Review it before trying again.'
+              : failureAdvice[reason]}
           </p>
         ))}
       {!working && failures.size > 0 && onReviewCases && (
@@ -451,9 +478,11 @@ function Preparation({
               ? remaining.length
                 ? 'Update names and resume'
                 : 'Update test names'
-              : resume
-                ? 'Resume preparation'
-                : 'Prepare tests'}
+              : repeatFailures.size
+                ? 'Continue with other cases'
+                : resume
+                  ? 'Resume preparation'
+                  : 'Prepare tests'}
           </Button>
         )
       )}

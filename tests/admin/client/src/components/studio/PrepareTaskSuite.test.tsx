@@ -3,6 +3,7 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { PrepareTaskSuite } from '@/components/studio/PrepareTaskSuite';
 import { AgentSetup } from '@/components/studio/AgentSetup';
+import type { StudioOperation } from '@app/shared/studio-operations';
 import type { StudySpecRevision } from '@app/shared/study-types';
 import { installTestDom, mountReact } from '../../lib/test-dom';
 
@@ -327,7 +328,288 @@ beforeEach(async () => {
 afterEach(() => {
   app.unmount();
   dom.cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+function pausedCases(count = 12) {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-12-17T01:01:00Z'));
+  const names = Array.from({ length: count }, (_, i) => `case-${i + 1}`);
+  const pausedStudy: StudySpecRevision = {
+    ...study,
+    claims_matrix: {
+      suite_name: suitePath,
+      rows: names.map((task_slug) => ({ ...study.claims_matrix!.rows[0], task_slug, prompt_goal: task_slug })),
+    },
+  };
+  const previous: StudioOperation = {
+    studyId: pausedStudy.study_id,
+    revision: pausedStudy.revision_num,
+    operationId: digest,
+    command: 'prepare',
+    status: 'reconcile',
+    version: 14,
+    leaseExpiresAt: null,
+    startedAt: '2026-12-17T01:00:00Z',
+    updatedAt: '2026-12-17T01:00:40Z',
+    tasks: names.slice(0, 5).map((taskSlug, i) => ({
+      taskSlug,
+      stagingId: `stg-${String(i + 1).repeat(24)}`,
+      taskChecksum: digest,
+    })),
+    failures: [{ taskSlug: names[5], category: 'draft_interrupted' }],
+    pendingRuns: [],
+    latestEvent: {
+      operationId: digest,
+      version: 14,
+      at: '2026-12-17T01:00:40Z',
+      phase: 'reconcile',
+    },
+  };
+  const accepted: StudioOperation = {
+    ...previous,
+    operationId: 'd'.repeat(64),
+    status: 'running',
+    version: 1,
+    tasks: [],
+    failures: [],
+    startedAt: '2026-12-17T01:01:00Z',
+    updatedAt: '2026-12-17T01:01:00Z',
+    leaseExpiresAt: '2026-12-17T01:03:00Z',
+    latestEvent: {
+      operationId: 'd'.repeat(64),
+      version: 1,
+      at: '2026-12-17T01:01:00Z',
+      phase: 'accepted',
+    },
+  };
+  const interrupted: StudioOperation = {
+    ...accepted,
+    status: 'reconcile',
+    version: 4,
+    updatedAt: '2026-12-17T01:01:31.500Z',
+    leaseExpiresAt: null,
+    failures: [{ taskSlug: names[5], category: 'draft_interrupted' }],
+    latestEvent: { ...accepted.latestEvent, version: 4, at: '2026-12-17T01:01:31.500Z', phase: 'reconcile' },
+  };
+  const snapshot = (...operations: StudioOperation[]) => ({ study: pausedStudy, operations, pendingRuns: [] });
+  const open = async (onReviewCases?: () => void) => {
+    await act(async () => {
+      app.rerender(
+        <MemoryRouter>
+          <AgentSetup study={pausedStudy} disabled={false} onSeal={vi.fn()} onReviewCases={onReviewCases} />
+        </MemoryRouter>
+      );
+      await Promise.resolve();
+    });
+    expect(find('guided-draft-summary')?.textContent).toContain('Preparation paused');
+    expect(find('guided-draft-summary')?.textContent).toContain(`5 of ${count} cases saved`);
+    expect(writes()).toEqual([]);
+  };
+  return { names, previous, accepted, interrupted, snapshot, open };
+}
+
+async function advance(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+it('polls an accepted 12-case resume until the sixth case is interrupted, without automatically retrying', async () => {
+  const { names, previous, accepted, interrupted, snapshot, open } = pausedCases();
+  let current = previous;
+  let finishReload!: (response: Response) => void;
+  let holdReload = false;
+  respond = (path, value) => {
+    if (path === experience)
+      return holdReload
+        ? new Promise<Response>((resolve) => {
+            finishReload = resolve;
+          })
+        : snapshot(...(current === previous ? [previous] : [current, previous]));
+    if (path === operations) {
+      current = accepted;
+      return Response.json({ operation: accepted, replayed: false }, { status: 202 });
+    }
+    return value;
+  };
+  await open();
+  holdReload = true;
+  await click('guided-draft-all', true);
+  expect(writes()).toEqual([operations]);
+  expect(posts[0].headers.get('Prefer')).toBe('respond-async');
+  expect(posts[0].body).toMatchObject({
+    revision: study.revision_num,
+    command: { kind: 'prepare', taskSlugs: names.slice(5) },
+    resumeFrom: previous.operationId,
+  });
+  expect(find('guided-draft-summary')?.textContent).toContain('Preparing tests');
+  expect(find('guided-draft-all')).toBeUndefined();
+  const loadingReads = calls.filter((path) => path === experience).length;
+  await advance(3500);
+  expect(calls.filter((path) => path === experience)).toHaveLength(loadingReads);
+  holdReload = false;
+  await act(async () => {
+    finishReload(Response.json(snapshot(accepted, previous)));
+    await Promise.resolve();
+  });
+  expect(find('guided-draft-summary')?.textContent).toContain('Preparing tests');
+  expect(find('guided-draft-all')).toBeUndefined();
+  for (let i = 0; i < 7; i++) {
+    await advance(3500);
+    expect(writes()).toEqual([operations]);
+    expect(find('guided-draft-summary')?.textContent).toContain('Preparing tests');
+  }
+  current = interrupted;
+  await advance(3500);
+  expect(find('guided-draft-summary')?.textContent).toContain('Preparation paused');
+  expect(find('guided-draft-summary')?.textContent).toContain('5 of 12 cases saved');
+  expect(dom.container.textContent).toMatch(/case-6.*Drafting stopped more than once/);
+  expect(find('guided-draft-all')?.textContent).toBe('Continue with other cases');
+  expect(button('guided-draft-all').disabled).toBe(false);
+  const reads = calls.filter((path) => path === experience).length;
+  await advance(60000);
+  expect(calls.filter((path) => path === experience)).toHaveLength(reads);
+  expect(writes()).toEqual([operations]);
+});
+
+it.each([false, true])(
+  'renders an immediately terminal resume result without POST retries (replayed=%s)',
+  async (replayed) => {
+    const { previous, interrupted, snapshot, open } = pausedCases();
+    let current = previous;
+    respond = (path, value) => {
+      if (path === experience) return snapshot(...(current === previous ? [previous] : [current, previous]));
+      if (path === operations) {
+        current = interrupted;
+        return { operation: interrupted, replayed };
+      }
+      return value;
+    };
+    await open();
+    await click('guided-draft-all', true);
+    expect(writes()).toEqual([operations]);
+    expect(find('guided-draft-summary')?.textContent).toContain('Preparation paused');
+    expect(find('guided-draft-summary')?.textContent).toContain('5 of 12 cases saved');
+    expect(dom.container.textContent).toMatch(/case-6.*Drafting stopped more than once/);
+    expect(find('guided-draft-all')?.textContent).toBe('Continue with other cases');
+    expect(button('guided-draft-all').disabled).toBe(false);
+    expect(find('suite-confirm')).toBeUndefined();
+    await advance(60000);
+    expect(writes()).toEqual([operations]);
+  }
+);
+
+it.each([false, true])(
+  'waits for the terminal resume receipt to appear in activity without POST retries (replayed=%s)',
+  async (replayed) => {
+    const { previous, accepted, interrupted, snapshot, open } = pausedCases();
+    let visible = previous;
+    respond = (path, value) => {
+      if (path === experience) return snapshot(...(visible === previous ? [previous] : [visible, previous]));
+      if (path === operations) return { operation: interrupted, replayed };
+      return value;
+    };
+    await open();
+    const before = calls.filter((path) => path === experience).length;
+    await click('guided-draft-all', true);
+    expect(writes()).toEqual([operations]);
+    expect(calls.filter((path) => path === experience)).toHaveLength(before + 1);
+    expect(find('guided-draft-summary')?.textContent).toContain('Checking saved work');
+    expect(find('guided-draft-all')).toBeUndefined();
+
+    visible = accepted;
+    await advance(3500);
+    expect(calls.filter((path) => path === experience)).toHaveLength(before + 2);
+    expect(find('guided-draft-summary')?.textContent).toContain('Checking saved work');
+    expect(find('guided-draft-all')).toBeUndefined();
+    expect(dom.container.textContent).not.toContain('Stop after current work');
+    expect(writes()).toEqual([operations]);
+
+    visible = interrupted;
+    await advance(3500);
+    expect(calls.filter((path) => path === experience)).toHaveLength(before + 3);
+    expect(find('guided-draft-summary')?.textContent).toContain('Preparation paused');
+    expect(find('guided-draft-summary')?.textContent).toContain('5 of 12 cases saved');
+    expect(find('guided-draft-all')?.textContent).toBe('Continue with other cases');
+    expect(button('guided-draft-all').disabled).toBe(false);
+    await advance(60000);
+    expect(calls.filter((path) => path === experience)).toHaveLength(before + 3);
+    expect(writes()).toEqual([operations]);
+  }
+);
+
+it('keeps polling an accepted resume through a stale activity read until the journal sees the outcome', async () => {
+  const { previous, accepted, interrupted, snapshot, open } = pausedCases();
+  let visible = previous;
+  respond = (path, value) => {
+    if (path === experience) return snapshot(...(visible === previous ? [previous] : [visible, previous]));
+    if (path === operations) return Response.json({ operation: accepted, replayed: false }, { status: 202 });
+    return value;
+  };
+  await open();
+  await click('guided-draft-all');
+  expect(writes()).toEqual([operations]);
+  expect(find('guided-draft-summary')?.textContent).toContain('Preparing tests');
+  expect(find('guided-draft-all')).toBeUndefined();
+  const reads = calls.filter((path) => path === experience).length;
+
+  visible = accepted;
+  await advance(3500);
+  expect(calls.filter((path) => path === experience)).toHaveLength(reads + 1);
+  expect(find('guided-draft-summary')?.textContent).toContain('Preparing tests');
+
+  visible = interrupted;
+  await advance(3500);
+  expect(calls.filter((path) => path === experience)).toHaveLength(reads + 2);
+  expect(find('guided-draft-summary')?.textContent).toContain('Preparation paused');
+  expect(find('guided-draft-summary')?.textContent).toContain('5 of 12 cases saved');
+  expect(find('guided-draft-all')?.textContent).toBe('Continue with other cases');
+  await advance(60000);
+  expect(calls.filter((path) => path === experience)).toHaveLength(reads + 2);
+  expect(writes()).toEqual([operations]);
+});
+
+it.each([
+  { count: 12, category: 'draft_interrupted' },
+  { count: 12, category: 'generation' },
+  { count: 6, category: 'draft_interrupted' },
+  { count: 6, category: 'generation' },
+] as const)('sets aside the repeated sixth-case $category across $count cases', async ({ count, category }) => {
+  const { names, previous, accepted, interrupted, snapshot, open } = pausedCases(count);
+  const earlier: StudioOperation = { ...previous, failures: [{ taskSlug: names[5], category }] };
+  const latest: StudioOperation = { ...interrupted, failures: [{ taskSlug: names[5], category }] };
+  const continuationId = 'e'.repeat(64);
+  const continuation: StudioOperation = {
+    ...accepted,
+    operationId: continuationId,
+    latestEvent: { ...accepted.latestEvent, operationId: continuationId },
+  };
+  respond = (path, value) => {
+    if (path === experience) return snapshot(...(posts.length ? [continuation, latest, earlier] : [latest, earlier]));
+    if (path === operations) return Response.json({ operation: continuation, replayed: false }, { status: 202 });
+    return value;
+  };
+  const review = vi.fn();
+  await open(review);
+  expect(dom.container.textContent).toMatch(/case-6.*Drafting stopped more than once/);
+  await click('review-failed-cases');
+  expect(review).toHaveBeenCalledOnce();
+  await advance(60000);
+  expect(writes()).toEqual([]);
+  if (count === 6) {
+    expect(find('guided-draft-all')).toBeUndefined();
+  } else {
+    expect(find('guided-draft-all')?.textContent).toBe('Continue with other cases');
+    await click('guided-draft-all', true);
+    expect(posts[0].body).toMatchObject({
+      command: { kind: 'prepare', taskSlugs: names.slice(6) },
+      resumeFrom: latest.operationId,
+    });
+    await advance(7000);
+    expect(writes()).toEqual([operations]);
+  }
 });
 
 it('reviews all files before one explicit click, verifies each run and previews one targeted batch before a separate confirmation', async () => {

@@ -305,8 +305,8 @@ export function buildAssistantQueryOptions(params: BuildAssistantQueryOptionsPar
     systemPrompt: params.systemPrompt,
     // Condition 1: allowedTools NEVER contains 'Agent' or 'Task' (kept empty so every tool goes through canUseTool).
     allowedTools: [],
-    // Condition 2: tools enables ONLY 'Agent' built-in; disallowedTools blocks every other built-in.
-    tools: [AGENT_BUILT_IN_NAME],
+    // Expose Agent only when a team is allowed. A single-task draft has no built-ins.
+    tools: allowedSubagentSet.size ? [AGENT_BUILT_IN_NAME] : [],
     disallowedTools: [...BLOCKED_BUILTIN_TOOLS],
     // Condition 3: default permission mode, zero filesystem settings, no disk session persistence, stripped env.
     permissionMode: 'default',
