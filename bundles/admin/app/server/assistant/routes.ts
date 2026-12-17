@@ -84,7 +84,7 @@ import { DRAFT_EXPIRED_ERROR, DraftConfirmStore, type VerifiedDraftProposal } fr
 import { redactSecrets } from './hooks';
 import { parseStudyDocument, buildStudyDocumentPrompt } from './study-document';
 import { discoverStudioAssets } from './studio-discovery';
-import { inventoryContext, studioInstructions } from './studio-skills';
+import { inventoryContext, studioInstructions, visibleDraftContext } from './studio-skills';
 import { assessStudioReadiness, unavailableStudioInventory, type StudioInventory } from '../../shared/studio-readiness';
 import { STEP_7_GUIDE } from './study-templates';
 import { STUDY_TASK_DRAFT_GUIDE, taskPlanContext, type StudioTaskDraft } from './study-task-files';
@@ -138,6 +138,7 @@ export interface ConfirmDraftResponse {
 }
 
 export interface ValidatedChatRequest {
+  studyDraft?: unknown;
   studyDocument?: ReturnType<typeof parseStudyDocument>;
   studyTaskSlug?: string;
   sessionId: string | null;
@@ -311,6 +312,9 @@ export function validateChatRequest(
   }
 
   let studyDocument: ValidatedChatRequest['studyDocument'];
+  if (raw.studyDraft !== undefined && (pageCtx.value?.studio !== 'new' || !sessionId)) {
+    return { ok: false, error: 'Only a follow-up on a new study can include an unsaved draft.' };
+  }
   if (raw.studyDocument !== undefined) {
     const studio = pageCtx.value?.studio;
     if (!studio || (studio !== 'new' && studio.step > 7)) {
@@ -344,6 +348,7 @@ export function validateChatRequest(
       sessionId,
       message,
       ...(studyDocument ? { studyDocument } : {}),
+      ...(raw.studyDraft !== undefined ? { studyDraft: raw.studyDraft } : {}),
       ...(studyTaskSlug ? { studyTaskSlug } : {}),
       pageContext: pageCtx.value,
     },
@@ -1018,8 +1023,9 @@ export function registerAssistantRoutes(
           return;
         }
       }
-      if (validated.value.studyDocument) {
-        let terms: string[];
+      let terms: string[] | undefined;
+      let draftContext: ReturnType<typeof visibleDraftContext> | undefined;
+      if (validated.value.studyDocument || validated.value.studyDraft !== undefined) {
         try {
           terms = await readStudyDenylist(req, `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`);
         } catch (err) {
@@ -1042,11 +1048,19 @@ export function registerAssistantRoutes(
           return;
         }
         try {
-          userPrompt += '\n\n' + buildStudyDocumentPrompt(validated.value.studyDocument, terms);
+          if (validated.value.studyDocument)
+            userPrompt += '\n\n' + buildStudyDocumentPrompt(validated.value.studyDocument, terms);
+          if (validated.value.studyDraft !== undefined) {
+            draftContext = visibleDraftContext(validated.value.studyDraft, terms);
+            userPrompt += draftContext.prompt;
+          }
         } catch {
-          res
-            .status(400)
-            .json({ error: 'Remove sensitive information from the filename and document before sending.' });
+          res.status(400).json({
+            error:
+              validated.value.studyDraft !== undefined
+                ? 'Could not check the draft. Review its size and remove sensitive information before sending.'
+                : 'Remove sensitive information from the filename and document before sending.',
+          });
           return;
         }
       }
@@ -1072,7 +1086,7 @@ export function registerAssistantRoutes(
       let inventory = unavailableStudioInventory();
       if (discover) {
         if (studio === 'new') {
-          inventory = await inventoryFor(req, question);
+          inventory = await inventoryFor(req, question, terms);
           userPrompt += inventoryContext(inventory);
         } else {
           try {
@@ -1132,6 +1146,7 @@ export function registerAssistantRoutes(
           taskProposal = proposal;
         },
         onStudyIntake: (proposal) => {
+          draftContext?.checkRevision(proposal.design);
           intake = proposal.design
             ? { ...proposal, readiness: assessStudioReadiness(proposal.design, inventory) }
             : proposal;

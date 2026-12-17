@@ -95,6 +95,8 @@ function agentText(text: string) {
 function chatError(error: unknown) {
   if (error instanceof AssistantApiError) {
     if (error.status === 401) return 'Sign in again to continue this conversation.';
+    if (/could not check the draft/i.test(error.message))
+      return 'I couldn’t check this proposal. Review it for sensitive text or shorten it before trying again.';
     if (error.status === 403) {
       return /document/i.test(error.message)
         ? 'I can’t check this document. Remove it to continue or ask your administrator for access.'
@@ -273,7 +275,7 @@ export function StudioInterview({
     composer.current?.focus();
   }
 
-  async function send(raw: string, automatic = false) {
+  async function send(raw: string, source: 'message' | 'automatic' | 'offline' = 'message') {
     if (pendingReview || resuming || signedOut) return;
     const message = raw.trim() || (canDraft ? 'Draft a benchmark from this document.' : '');
     if (!message || request.current || saving.current || busy || !availability.available) return;
@@ -295,6 +297,8 @@ export function StudioInterview({
       await streamAssistantChat({
         sessionId: session,
         message,
+        visibleDesign: newProposal?.design,
+        requestOffline: source === 'offline',
         ...(reviewed ? { studyDocument: reviewed } : {}),
         pageContext: {
           pathname: '/evals',
@@ -343,7 +347,7 @@ export function StudioInterview({
       if (request.current === controller) {
         if (!done) {
           setTurns((prev) => prev.filter((turn) => turn.id !== 'question-' + id));
-          if (!automatic) setInput(raw);
+          if (source !== 'automatic') setInput(raw);
         }
         request.current = null;
         setWorking(false);
@@ -382,7 +386,7 @@ export function StudioInterview({
       !pendingReview &&
       !composer.current?.closest?.('[hidden]')
     )
-      void send(message, true);
+      void send(message, 'automatic');
   });
   useEffect(() => {
     if (!continuation || busy) return;
@@ -722,10 +726,11 @@ export function StudioInterview({
                         data-testid="studio-narrow-proposal"
                         onClick={() =>
                           void send(
-                            'Please draft an offline pilot using only synthetic files. Keep the same ' +
+                            'Please draft an offline pilot using only synthetic files. Keep the same projects, inputs, outputs, ' +
                               (newProposal.design?.arms_plan?.baseline_only ? 'agent' : 'comparison') +
                               (readiness.attempts ? ' and ' + readiness.attempts + ' attempts per case' : '') +
-                              '. Check the results, and leave installation and live deployment untested.'
+                              '. Check the results, and leave installation and live deployment untested.',
+                            'offline'
                           )
                         }
                       >
