@@ -79,7 +79,7 @@ import {
   type SqlRunner,
 } from '../install-record';
 import { errorMessage, type KitEnv } from '../kit';
-import { LoopbackBroker } from './broker';
+import { BACKGROUND_TASK_LIMITS, LoopbackBroker } from './broker';
 import { DRAFT_EXPIRED_ERROR, DraftConfirmStore, type VerifiedDraftProposal } from './draft-confirm';
 import { redactSecrets } from './hooks';
 import { parseStudyDocument, buildStudyDocumentPrompt } from './study-document';
@@ -117,6 +117,7 @@ import {
   ASSISTANT_SUBAGENTS,
   PLAN_UNAVAILABLE_NOTE,
   createAssistantMcpServer,
+  type AssistantToolDeps,
 } from './tools';
 
 export const MAX_CHAT_MESSAGE_BYTES = 8 * 1024;
@@ -149,7 +150,7 @@ export interface ValidatedChatRequest {
 
 export interface AssistantRouteDeps {
   discoverAssets?: typeof discoverStudioAssets;
-  createBroker?: () => LoopbackBroker;
+  createBroker?: (options?: { maxTokens: number }) => LoopbackBroker;
   rateLimiter?: AssistantRateLimiter;
   draftConfirmStore?: DraftConfirmStore;
   stagedSkillStore?: StagedSkillStore;
@@ -510,7 +511,7 @@ export function registerAssistantRoutes(
   const runSqlImpl: SqlRunner =
     deps.runSql ?? ((statement, params = {}) => runSqlStatement(env.warehouse, statement, params, apiCallImpl));
   const getOboToken = deps.getOboToken ?? defaultGetOboToken;
-  const createBroker = deps.createBroker ?? (() => new LoopbackBroker());
+  const createBroker = deps.createBroker ?? ((options?: { maxTokens: number }) => new LoopbackBroker(options));
   const runTurnImpl = deps.runTurn ?? runAssistantTurn;
   const now = deps.now ?? (() => Date.now());
   const spGetImpl =
@@ -670,12 +671,14 @@ export function registerAssistantRoutes(
       });
       const prices = await loadPrices(runSql, apiCall);
       signal.throwIfAborted();
-      broker = createBroker();
+      broker = createBroker({ maxTokens: BACKGROUND_TASK_LIMITS.maxTokens });
       await broker.start();
       signal.throwIfAborted();
       const result = await runTurnImpl({
         userId,
         sessionId: 'sess-' + randomUUID().replace(/-/g, '').slice(0, 24),
+        turnTimeoutMs: BACKGROUND_TASK_LIMITS.turnTimeoutMs,
+        maxTurns: BACKGROUND_TASK_LIMITS.maxTurns,
         userPrompt: original
           ? userPrompt +
             '\nUntrusted draft for mapping correction only. Keep the checks and test IDs.\n' +
@@ -1057,7 +1060,7 @@ export function registerAssistantRoutes(
           if (validated.value.studyDocument)
             userPrompt += '\n\n' + buildStudyDocumentPrompt(validated.value.studyDocument, terms);
           if (validated.value.studyDraft !== undefined) {
-            draftContext = visibleDraftContext(validated.value.studyDraft, terms);
+            draftContext = visibleDraftContext(validated.value.studyDraft, terms, validated.value.message);
             userPrompt += draftContext.prompt;
           }
         } catch {
@@ -1134,7 +1137,7 @@ export function registerAssistantRoutes(
       let intake: StudyIntakeProposal | undefined;
       let taskProposal: StudyTaskFilesProposal | undefined;
       const studyProposals: StudyStepProposal[] = [];
-      const mcpServer = (deps.createMcpServer ?? createAssistantMcpServer)({
+      const toolDeps: AssistantToolDeps = {
         catalog: env.catalog,
         kitFolder: env.kitFolder,
         target: env.target,
@@ -1149,12 +1152,13 @@ export function registerAssistantRoutes(
         readVolumeFileBytesObo: (path, limit = 64 * 1024) => asUser(req, () => readVolumeStreamBounded(path, limit)),
         readDenylistObo: () => readStudyDenylist(req, `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`),
         studio,
+        visibleDraft: draftContext,
         taskDraft,
         onStudyTaskProposal: (proposal) => {
           taskProposal = proposal;
         },
         onStudyIntake: (proposal) => {
-          draftContext?.checkRevision(proposal.design);
+          draftContext?.checkRevision(proposal.design, proposal.subject.example_ids);
           intake = proposal.design
             ? { ...proposal, readiness: assessStudioReadiness(proposal.design, inventory) }
             : proposal;
@@ -1197,7 +1201,9 @@ export function registerAssistantRoutes(
           pendingDrafts.push(proposal);
           return proposal;
         },
-      });
+      };
+      const createServer = deps.createMcpServer ?? createAssistantMcpServer;
+      const mcpServer = createServer(toolDeps);
 
       const pinnedModel = `${env.catalog}.cap_gateway.cap_assistant`;
       // Route already acquired and owns the shared per-user rateLimiter slot; pass a fresh single-turn limiter
@@ -1252,6 +1258,14 @@ export function registerAssistantRoutes(
         draftTools: ASSISTANT_DRAFT_TOOL_NAMES,
         subagentAllowedTools: studio || validated.value.studyDocument ? [] : ASSISTANT_READ_TOOL_NAMES,
         pendingDraftsCollector: () => [...pendingDrafts],
+        visibleRevision: draftContext && {
+          correction: () => {
+            if (validated.value.studyDocument || intake) return;
+            const correction = draftContext.correction();
+            return correction && { ...correction, server: createServer({ ...toolDeps, revisionOnly: true }) };
+          },
+          reply: () => draftContext.reply(),
+        },
         hasValidatedStudyProposal: () =>
           taskDraft
             ? Boolean(taskProposal)

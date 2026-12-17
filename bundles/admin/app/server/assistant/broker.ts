@@ -5,7 +5,7 @@
 // - Per-turn random 256-bit hex brokerKey mapped in memory to { oboToken, host, model, expiresAt }; wiped in finally.
 // - Constant-time authentication using crypto.timingSafeEqual over Authorization: Bearer or x-api-key.
 // - Accepts ONLY POST /ai-gateway/anthropic/v1/messages and POST /ai-gateway/anthropic/v1/messages/count_tokens (all else 404).
-// - Force-overwrites body.model = session.model (preventing model switching) and caps max_tokens <= 4096.
+// - Force-overwrites body.model = session.model. Only the server can choose a different per-call token cap.
 // - Attaches the real oboToken ONLY on the outbound HTTPS hop to Databricks Unity Gateway. Zero tokens ever logged.
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -13,6 +13,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { redactSecrets } from './hooks';
 
 export const BROKER_MAX_TOKENS = 4096;
+// A full case includes starter files, two solutions, all tests and their metric mapping.
+// Two calls keep the total output ceiling equal to a six-call chat turn.
+export const BACKGROUND_TASK_LIMITS = { maxTokens: 12_288, maxTurns: 2, turnTimeoutMs: 480_000 } as const;
 export const BROKER_MAX_BODY_BYTES = 10 * 1024 * 1024;
 export const BROKER_DEFAULT_TTL_MS = 180_000;
 

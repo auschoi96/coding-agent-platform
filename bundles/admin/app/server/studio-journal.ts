@@ -114,9 +114,24 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
       // Keep the original cause in the event log, including for older snapshots.
       // Once repair was checkpointed, even a refusal cannot start another draft.
       const { taskSlug, category = 'uncertain' } = change;
+      // A recorded failure while awaiting a read-only draft precedes file
+      // staging. Older workers recorded a model timeout as "uncertain".
+      // Only an explicit continuation may retry this case. A lost checkpoint,
+      // failed repair, possible upload or proof dispatch is still ambiguous.
+      const interrupted =
+        pendingDraft === taskSlug &&
+        change.category === 'uncertain' &&
+        !repaired.has(taskSlug) &&
+        latest.change.phase === 'reconcile' &&
+        log[log.length - 2]?.change === change &&
+        !tasks.some((task) => task.taskSlug === taskSlug);
       failures.push({
         taskSlug,
-        category: repaired.has(taskSlug) && canResumeStudioDraft(category) ? 'repair_exhausted' : category,
+        category: interrupted
+          ? 'draft_interrupted'
+          : repaired.has(taskSlug) && canResumeStudioDraft(category)
+            ? 'repair_exhausted'
+            : category,
       });
       pendingDraft = undefined;
     } else if (change.phase === 'ready') {

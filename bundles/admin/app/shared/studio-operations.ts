@@ -25,6 +25,7 @@ export interface StudioOperationRequest {
 
 export const studioFailureCategories = [
   'generation',
+  'draft_interrupted',
   'validation',
   'repair_exhausted',
   'uncertain',
@@ -36,7 +37,12 @@ export const studioFailureCategories = [
 export type StudioFailureCategory = (typeof studioFailureCategories)[number];
 
 export function canResumeStudioDraft(category: StudioFailureCategory) {
-  return category === 'generation' || category === 'authorization' || category === 'rate_limit';
+  return (
+    category === 'generation' ||
+    category === 'draft_interrupted' ||
+    category === 'authorization' ||
+    category === 'rate_limit'
+  );
 }
 
 export type StudioOperationProgress =

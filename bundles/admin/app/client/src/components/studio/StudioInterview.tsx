@@ -433,7 +433,8 @@ export function StudioInterview({
   const choosingAttachment = pendingReview || examples === 'open';
   const showInterview = !activity && !signedOut && !choosingAttachment;
   const reviewing = showInterview && Boolean(newProposal || edit);
-  const deferQuestion = !showInterview || reviewing || last?.proposed;
+  const showDraftChoices = newProposal?.design && clarification?.choices?.length && !edit;
+  const deferQuestion = !showInterview || (reviewing && !showDraftChoices) || last?.proposed;
   const question = deferQuestion || step >= 8 ? null : clarification;
   const latestUserIndex = turns.map((turn) => turn.role).lastIndexOf('user');
   const split = currentTurn ? Math.max(0, latestUserIndex) : turns.length;

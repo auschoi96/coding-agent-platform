@@ -587,6 +587,11 @@ export interface RunAssistantTurnParams {
   pendingDraftsCollector?: () => PendingDraftProposal[];
   /** True only if the Studio tool validated a proposal during this turn. */
   hasValidatedStudyProposal?: () => boolean;
+  /** Request-local only. Only the visible draft validator can request a correction. */
+  visibleRevision?: {
+    correction: () => { prompt: string; systemPrompt: string; server: McpServerConfig } | undefined;
+    reply: () => string | undefined;
+  };
   maxTurns?: number;
   turnTimeoutMs?: number;
   signal?: AbortSignal;
@@ -677,6 +682,19 @@ function studioRefusalStatus(result: SDKResultMessage | null, error?: SDKAssista
   return undefined;
 }
 
+function combinedUsage(a: AssistantUsageTotals, b: AssistantUsageTotals): AssistantUsageTotals {
+  const estimatedUsd =
+    a.estimatedUsd === null || b.estimatedUsd === null ? null : roundUsd(a.estimatedUsd + b.estimatedUsd);
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    cacheCreationTokens: a.cacheCreationTokens + b.cacheCreationTokens,
+    cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    estimatedUsd,
+    priceStatus: estimatedUsd === null ? 'unknown' : 'fitted',
+  };
+}
+
 export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<RunAssistantTurnResult> {
   const slot = params.rateLimiter.acquire(params.userId);
   if (!slot.ok) {
@@ -702,12 +720,16 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
     abortController.abort();
   }, timeoutMs);
 
-  let tempConfigDir: string | null = null;
-  let activeQuery: (AsyncIterable<SDKMessage> & { close?: () => void }) | null = null;
   const toolEvents: AssistantToolEvent[] = [];
+  const gateAuditLog: ToolGateAuditEntry[] = [];
+  let usage: AssistantUsageTotals | undefined;
+  let correctionUsagePending = false;
 
-  try {
-    tempConfigDir = await mkdtemp(join(tmpdir(), 'cap-assistant-'));
+  const revision = params.pageContext?.studio === 'new' ? params.visibleRevision : undefined;
+  // Both passes share the deadline and rate limit slot. Each gets a fresh SDK
+  // session and broker registration so observed-model pricing stays per query.
+  async function queryOnce(params: RunAssistantTurnParams, correcting = false) {
+    let activeQuery: ReturnType<QueryRunner> | undefined;
     const allowedSubagents = params.allowedSubagents ?? ALLOWED_SUBAGENT_TYPES;
 
     const gate = createCanUseToolGate(params.allowedMcpTools, allowedSubagents, {
@@ -736,7 +758,10 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
       signal: abortController.signal,
     });
 
+    let tempConfigDir: string | undefined;
     try {
+      tempConfigDir = await mkdtemp(join(tmpdir(), 'cap-assistant-'));
+      abortController.signal.throwIfAborted();
       const options = buildAssistantQueryOptions({
         model: params.model,
         configDir: tempConfigDir,
@@ -757,6 +782,7 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
           params.onEvent?.({ type: 'tool', event });
         },
       });
+      if (correcting) options.tools = [];
 
       const prompt = buildContextualPrompt(params.userPrompt, params.pageContext, params.priorMessages);
       const runner: QueryRunner =
@@ -773,10 +799,25 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
       const studio = params.pageContext?.studio;
       const limitMessage = `Reached maximum number of turns (${options.maxTurns})`;
       let assistantError: SDKAssistantMessageError | undefined;
+      let interrupted = false;
+      let correctionError: Error | undefined;
 
       try {
         activeQuery = runner({ prompt, options });
         for await (const msg of activeQuery) {
+          if (
+            revision &&
+            ((msg.type === 'system' &&
+              ['api_retry', 'permission_denied', 'model_refusal_fallback', 'model_refusal_no_fallback'].includes(
+                msg.subtype
+              )) ||
+              (msg.type === 'assistant' && (msg.aborted || msg.message.stop_reason === 'refusal')) ||
+              (msg.type === 'stream_event' &&
+                msg.event.type === 'message_delta' &&
+                msg.event.delta.stop_reason === 'refusal') ||
+              (msg.type === 'result' && finalResult))
+          )
+            interrupted = true;
           if (studio && (msg.type === 'assistant' || msg.type === 'stream_event') && msg.parent_tool_use_id) {
             continue;
           }
@@ -830,18 +871,26 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
         // The SDK can also throw after yielding the result. Keep its modelUsage if present.
         if (!studio || abortController.signal.aborted || !(err instanceof Error)) throw err;
         if (err.message === `Claude Code returned an error result: ${limitMessage}`) maxTurnsError = err;
-        else if (!studioRefusalStatus(finalResult, assistantError)) throw err;
+        else if (!studioRefusalStatus(finalResult, assistantError)) {
+          if (!correcting) throw err;
+          // Keep any usage yielded before teardown. Without a final result
+          // the second price is unknown, even if the first was fitted.
+          correctionError = err;
+        }
       }
 
       const observedModel = params.broker.getObservedModel();
-      let usage = computeUsageTotals(finalResult?.modelUsage, params.prices, params.destinationModel, observedModel);
-      if (usage.priceStatus === 'unknown' && params.destinationModel === undefined && params.resolveDestinationModel) {
+      let cost = computeUsageTotals(finalResult?.modelUsage, params.prices, params.destinationModel, observedModel);
+      if (cost.priceStatus === 'unknown' && params.destinationModel === undefined && params.resolveDestinationModel) {
         const resolvedDestination = await params.resolveDestinationModel();
         if (resolvedDestination) {
-          usage = computeUsageTotals(finalResult?.modelUsage, params.prices, resolvedDestination, observedModel);
+          cost = computeUsageTotals(finalResult?.modelUsage, params.prices, resolvedDestination, observedModel);
         }
       }
-      params.onEvent?.({ type: 'usage', usage });
+      usage = usage ? combinedUsage(usage, cost) : cost;
+      if (correcting) correctionUsagePending = false;
+      if (correctionError)
+        throw new Error('The study assistant could not complete the model request. Please try again.');
 
       let studioTurnLimit = false;
       if (studio) {
@@ -870,40 +919,94 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
           ? 'Your proposal is ready to review. I stopped before finishing the explanation.'
           : studioPartialAnswer(streamedText || fallbackAssistantText, toolEvents)
         : redactSecrets(streamedText || fallbackAssistantText || resultText);
-      const pendingDrafts = studioTurnLimit ? [] : (params.pendingDraftsCollector?.() ?? []);
-      for (const proposal of pendingDrafts) {
-        params.onEvent?.({ type: 'draft_proposal', proposal });
-      }
-
-      const message: AssistantMessage = {
-        id: randomUUID(),
-        role: 'assistant',
-        text: finalText,
-        createdAt: new Date().toISOString(),
-        toolEvents: toolEvents.length > 0 ? toolEvents : undefined,
-        pendingDrafts: pendingDrafts.length > 0 ? pendingDrafts : undefined,
-      };
-
-      params.onEvent?.({ type: 'done', sessionId: params.sessionId, message, usage });
-
-      return {
-        message,
-        usage,
-        toolEvents,
-        gateAuditLog: gate.auditLog,
-        pendingDrafts,
-        timedOut,
-      };
+      const cleanEnd =
+        !!revision &&
+        !interrupted &&
+        !studioTurnLimit &&
+        finalResult?.subtype === 'success' &&
+        finalResult.stop_reason === 'end_turn' &&
+        finalResult.api_error_status == null &&
+        finalResult.num_turns > 0 &&
+        finalResult.num_turns < (options.maxTurns ?? DEFAULT_MAX_TURNS) &&
+        (!finalResult.terminal_reason || finalResult.terminal_reason === 'completed') &&
+        finalResult.permission_denials?.length === 0 &&
+        !finalResult.deferred_tool_use &&
+        gate.auditLog.every(
+          (entry) =>
+            entry.decision === 'allow' &&
+            ['mcp__cap-kit__get_study_template', 'mcp__cap-kit__propose_study_step'].includes(entry.toolName)
+        );
+      return { finalText, studioTurnLimit, cleanEnd };
     } finally {
-      activeQuery?.close?.();
+      gateAuditLog.push(...gate.auditLog);
       brokerHandle.revoke();
+      try {
+        activeQuery?.close?.();
+      } finally {
+        if (tempConfigDir) await rm(tempConfigDir, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
+  }
+
+  try {
+    let answer;
+    try {
+      answer = await queryOnce(params);
+      if (revision && answer.cleanEnd && !params.hasValidatedStudyProposal?.()) {
+        abortController.signal.throwIfAborted();
+        const correction = revision.correction();
+        if (correction) {
+          correctionUsagePending = true;
+          answer = await queryOnce(
+            {
+              ...params,
+              userPrompt: correction.prompt,
+              priorMessages: undefined,
+              systemPrompt: correction.systemPrompt,
+              mcpServers: { 'cap-kit': correction.server },
+              allowedMcpTools: ['mcp__cap-kit__propose_study_step'],
+              agents: undefined,
+              allowedSubagents: [],
+              maxTurns: 1,
+            },
+            true
+          );
+        }
+      }
+    } finally {
+      if (usage && correctionUsagePending) usage = { ...usage, priceStatus: 'unknown', estimatedUsd: null };
+      if (usage) params.onEvent?.({ type: 'usage', usage });
+    }
+    if (!usage) throw new Error('Missing assistant usage.');
+    if (params.pageContext?.studio) abortController.signal.throwIfAborted();
+    const finalText = revision?.reply() ?? answer.finalText;
+    const pendingDrafts = answer.studioTurnLimit ? [] : (params.pendingDraftsCollector?.() ?? []);
+    for (const proposal of pendingDrafts) {
+      params.onEvent?.({ type: 'draft_proposal', proposal });
+    }
+
+    const message: AssistantMessage = {
+      id: randomUUID(),
+      role: 'assistant',
+      text: finalText,
+      createdAt: new Date().toISOString(),
+      toolEvents: toolEvents.length > 0 ? toolEvents : undefined,
+      pendingDrafts: pendingDrafts.length > 0 ? pendingDrafts : undefined,
+    };
+
+    params.onEvent?.({ type: 'done', sessionId: params.sessionId, message, usage });
+
+    return {
+      message,
+      usage,
+      toolEvents,
+      gateAuditLog,
+      pendingDrafts,
+      timedOut,
+    };
   } finally {
     clearTimeout(timer);
     params.signal?.removeEventListener('abort', onCallerAbort);
-    if (tempConfigDir) {
-      await rm(tempConfigDir, { recursive: true, force: true }).catch(() => undefined);
-    }
     slot.release();
   }
 }

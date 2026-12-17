@@ -112,7 +112,9 @@ Review the proposed outcome, checks, evidence and cases together. Ask for change
 save an editable draft. **Approve design and prepare tests** locks the success criteria and starts
 preparing eligible cases on the default Ubuntu environment. Drafting uses model credits. You can leave
 the page once the workspace has accepted preparation. Open **Activity** to check progress. Studio can retry a rejected test mapping once and keep cases that succeeded. If preparation
-stops, review the affected cases and resume eligible work from the saved study. A new sign-in can be necessary after interruption.
+stops before saving a draft, choose **Resume preparation** to retry unfinished cases. The new drafting turn
+uses model credits. Studio keeps completed cases and checks for earlier operations before starting more work.
+If a file upload or verification is still unconfirmed, check **Activity** before retrying. A new sign-in can be necessary after interruption.
 
 **Verify tests** uses compute to check the examples and grading rules. A failed check blocks installation.
 Review the proposed additions and choose **Prepare installation plan**. After reviewing the exact plan,

@@ -261,6 +261,8 @@ function Configuration({ study, disabled, onSeal, suggestedPlan, inventory }: Pr
 }
 
 const failureAdvice: Record<StudioFailureCategory, string> = {
+  draft_interrupted:
+    'Drafting stopped before any files were saved for this case. Resume to draft it again. Model charges may apply.',
   generation: 'The agent couldn’t draft this test. Review the case before trying again.',
   validation: 'The test failed validation. Revise the case or supply a verified test.',
   repair_exhausted: 'The one repair attempt is used up. Revise the case or supply a verified test.',
