@@ -21,6 +21,22 @@ function requestedPackage(target?: string) {
   return { name: match[1].toLowerCase().replace(/[ ._-]+/g, '-'), version: match[2] };
 }
 
+// One public brief goes to both setups. Never put a registry path, build
+// identifier, arbitrary user text or a guessed import name into that brief.
+export function optionalBuildPackage(study: StudyScope): string | undefined {
+  const intent = study.purpose_brief?.execution;
+  if (
+    intent?.kind !== 'sdk' ||
+    intent.verification !== 'offline' ||
+    !intent.target ||
+    !study.value_card?.claims.some((c) => c.pre_registered_claim !== 'baseline') ||
+    !defaultStudioEnvironment(study.environment) ||
+    ('subject' in study && study.subject.byo_runtime)
+  )
+    return;
+  return requestedPackage(intent.target)?.name;
+}
+
 // Only the kit's published base-image convention can supply a native SDK.
 // Names help select a candidate. The runner checks the actual distribution
 // inside both sandboxes before handing the task to either agent.
@@ -148,7 +164,8 @@ export function setupDescription(plan?: StudyArmsPlan | null): string | null {
     return (
       'Only the second setup gets the image for ' +
       arm.sdk_package.replace('==', ' ') +
-      '. Before each attempt, the runner will check the package version there and its absence from the control. Other image contents may differ.'
+      '. The runner checks its version and its absence from the control. Other image contents may differ. ' +
+      'Both setups get the same task. The SDK is optional. This tests whether access helps, even if the agent never uses it.'
     );
   if (arm?.mcp_tools)
     return 'Only the second setup gets Unity Ontology search, domain listing and asset lookup. Genie answers and writes are excluded. Access to relevant business definitions still needs verification.';

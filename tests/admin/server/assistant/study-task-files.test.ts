@@ -1,7 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { compileStudyDesign } from '@app/server/assistant/study-design';
-import { compileStudyTaskFiles, TaskLayoutError, taskPlanContext } from '@app/server/assistant/study-task-files';
+import {
+  compileStudyTaskFiles,
+  TaskLayoutError,
+  TaskScreeningError,
+  taskPlanContext,
+} from '@app/server/assistant/study-task-files';
+import { studioInstructions } from '@app/server/assistant/studio-skills';
 import { computeValueCardDigest } from '@app/server/studies';
 import { normalizeUploadedTaskFiles, parseTaskNameFromToml } from '@app/server/tasks-staging';
 import type { StudyClaimsMatrixRow, StudySpecRevision } from '@app/shared/study-types';
@@ -92,6 +98,75 @@ class Report(unittest.TestCase):
 };
 
 describe('compileStudyTaskFiles', () => {
+  function sdkStudy() {
+    const fixture = structuredClone(study);
+    fixture.purpose_brief!.execution = {
+      kind: 'sdk',
+      verification: 'offline',
+      target: 'Example SDK v1.2.3',
+      harness: 'codex',
+    };
+    fixture.value_card!.claims[0].pre_registered_claim = 'better';
+    return fixture;
+  }
+
+  it('gives both setups the same conditional local package notice without changing any answers or checks', () => {
+    const pilot = sdkStudy();
+    const original = structuredClone(draft);
+    const ordinary = compileStudyTaskFiles(study, slug, draft);
+    expect(taskPlanContext(pilot, slug).optionalBuildPackage).toBe('example-sdk');
+    const proposal = compileStudyTaskFiles(pilot, slug, draft);
+    expect(proposal.files.filter((f) => f.path !== 'instruction.md')).toEqual(
+      ordinary.files.filter((f) => f.path !== 'instruction.md')
+    );
+    const instructions = proposal.files.filter((f) => f.path === 'instruction.md');
+    expect(instructions).toHaveLength(1);
+    const text = instructions[0].content;
+    expect(text.startsWith(draft.instruction)).toBe(true);
+    expect(text).toContain('Python distribution `example-sdk`');
+    expect(text).toContain('If it is absent, continue without it');
+    expect(text).toContain('Do not install or download packages');
+    expect(text).not.toMatch(/v1\.2\.3|with-sdk|import example|cap_images/);
+    expect(compileStudyTaskFiles(pilot, slug, draft)).toEqual(proposal);
+    expect(draft).toEqual(original);
+  });
+
+  it('applies size limits and restricted terms to the final brief including normalized package names', () => {
+    const fixture = sdkStudy();
+    expect(() => compileStudyTaskFiles(fixture, slug, draft, ['example-sdk'])).toThrow(TaskScreeningError);
+    expect(() =>
+      compileStudyTaskFiles(fixture, slug, {
+        ...draft,
+        instruction: 'a'.repeat(12000),
+      })
+    ).toThrow();
+  });
+
+  it('keeps optional build aids out of baselines, other kinds of work and unparseable targets', () => {
+    const pilot = sdkStudy();
+    const instruction = (fixture: StudySpecRevision) =>
+      compileStudyTaskFiles(fixture, slug, draft).files.find((f) => f.path === 'instruction.md')!.content;
+    const before = instruction(study);
+    pilot.value_card = study.value_card;
+    expect(instruction(pilot)).toBe(before);
+    pilot.value_card = sdkStudy().value_card;
+    const intent = pilot.purpose_brief!.execution!;
+    intent.target = 'Example+SDK';
+    expect(taskPlanContext(pilot, slug).optionalBuildPackage).toBeUndefined();
+    intent.kind = 'offline';
+    intent.target = 'Example SDK';
+    expect(instruction(pilot)).toBe(before);
+  });
+
+  it('loads the handoff checks in the drafting skill and uses the comparison guidance during intake', () => {
+    const design = studioInstructions('Does this SDK help recipients?');
+    expect(design).toContain('one valid alternative presentation');
+    expect(design).toContain('Invocation needs separate evidence');
+    const guidance = studioInstructions('', true);
+    expect(guidance).toContain('second correct solution');
+    expect(guidance).toContain('Compare its values to independent expectations');
+  });
+
   it('builds a review-only task from the saved revision with byte-identical Harbor verifier files', () => {
     const before = structuredClone(study);
     const proposal = compileStudyTaskFiles(study, slug, draft);

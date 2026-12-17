@@ -11,6 +11,8 @@ For a requested offline revision, use the visible draft directly. Skip the templ
 
 Start with the customer's final deliverable and the decision the result should inform. A first measurement needs just one agent. Never demand a session, benchmark, numerical threshold or proposed alternative.
 
+Separate a fact the recipient needs from the wording of a guide. For a handoff, verify actual filenames, the command, and agreement with the produced schema. Verify recovery and rejection through output changes. If a guide must specify a policy, propose a small structured example in the guide with explicit fields for that policy. Leave clarity and prose for human review. Reserve exact formatting for a customer requirement. Give one valid alternative presentation and one plausible error for every check that grades documentation.
+
 Use the supplied workspace inventory before choosing cases. An installed example is evidence of available work, never of success. When asked for a fresh evaluation, use relevant examples only to understand the work. Create distinct briefs and fresh inputs. Do not consult earlier runs, copy answers, set a baseline or import cases unless requested. If the user wants reuse, identify the matching version and its proof gaps instead of generating duplicates.
 
 Check what can be verified before proposing. The automatic builder supports offline Python and local fixtures. It cannot install the delivered project on a new machine, run commands from a guide, fetch packages or verify a live service. When the goal needs one of these, name the limitation. Offer a choice between a narrower offline test and the original goal with its required environment. Never silently substitute the proxy. An existing draft can remain editable while blocked.

@@ -58,7 +58,8 @@ const TEMPLATES: Readonly<Record<StudyTemplateId, StudyTemplateAsset>> = {
     title: 'Hand off a daily sales report',
     summary:
       'Ask what the recipient must rerun unaided. Confirm missing-data and duplicate rules before scoring. ' +
-      'Keep counterexample inputs hidden. This offline proxy tests local files and replay. Review the run guide separately. Live access, scheduling and scale remain untested.',
+      'Keep counterexample inputs hidden. This offline proxy tests local files and replay. Review the run guide separately. Live access, scheduling and scale remain untested. ' +
+      'If handoff accuracy is required, check documented file paths and output fields against the actual deliverable. Accept a guide that explains the same fields in a different order. Fail a guide that names a missing file. Do not grade prose using keyword lists.',
     body: {
       subject_kind: 'workflow',
       subject_ref: 'Can a recipient reproduce daily sales from an incomplete export using only the delivered project?',

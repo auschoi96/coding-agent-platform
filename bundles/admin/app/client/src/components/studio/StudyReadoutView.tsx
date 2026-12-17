@@ -34,9 +34,12 @@ import { shortDigest, verdictToTone } from '@/lib/study-readout';
 import {
   COST_UNAVAILABLE_LABEL,
   formatReadoutRunCost,
+  isZeroWidthTie,
   measurementSummary,
   ontologyUsage,
   readoutPercent,
+  SDK_EVIDENCE_NOTE,
+  setupComparisons,
   studyResultsV1,
   summarizePartialReadoutCosts,
 } from '@/lib/use-study-readout';
@@ -57,6 +60,8 @@ export interface StudyReadoutViewProps {
   guided?: boolean;
   focusRun?: string;
 }
+
+const TIE_INTERVAL_NOTE = 'These results cannot support a reliable interval';
 
 function CustomerMetrics({ study, run }: { study: StudySpecRevision; run: StudyReadoutRun }) {
   if (!study.metrics?.length || study.arms_plan?.baseline_only || study.arms_plan?.report_pair) return null;
@@ -104,7 +109,9 @@ function CustomerMetrics({ study, run }: { study: StudySpecRevision; run: StudyR
                     </td>
                     <td className="whitespace-nowrap px-2 py-2">{formatMetricDelta(score.delta, min, max, unit)}</td>
                     <td className="whitespace-nowrap px-2 py-2">
-                      {formatMetricInterval(score.low, score.high, min, max, unit) ?? 'Unavailable'}
+                      {isZeroWidthTie(score)
+                        ? 'Too narrow to interpret'
+                        : (formatMetricInterval(score.low, score.high, min, max, unit) ?? 'Unavailable')}
                     </td>
                     <td className="px-2 py-2">{score.tasks}</td>
                   </>
@@ -164,7 +171,7 @@ function ClaimCoverage({ study, run }: { study: StudySpecRevision; run: StudyRea
           {ev.low !== null && ev.high !== null && ev.arm !== 'current' && (
             <>
               {' '}
-              · 95% interval {points(ev.low)} to {points(ev.high)} points
+              · {isZeroWidthTie(ev) ? TIE_INTERVAL_NOTE : `95% interval ${points(ev.low)} to ${points(ev.high)} points`}
             </>
           )}
         </p>
@@ -238,7 +245,11 @@ function ClaimCoverage({ study, run }: { study: StudySpecRevision; run: StudyRea
   );
 }
 
-function textReport(summary: string, results: NonNullable<ReturnType<typeof studyResultsV1>>) {
+function textReport(
+  summary: string,
+  results: NonNullable<ReturnType<typeof studyResultsV1>>,
+  comparisons: ReturnType<typeof setupComparisons>
+) {
   const lines = [
     `Study results · Revision ${results.revision}`,
     '',
@@ -265,8 +276,7 @@ function textReport(summary: string, results: NonNullable<ReturnType<typeof stud
       if (setup.sdkPackage)
         lines.push(`SDK configured · ${setup.sdkPackage}`, `Runtime image digest · ${setup.runtimeImageDigest}`);
       if (setup.absentSdkPackage) lines.push(`Control · SDK absence check configured for ${setup.absentSdkPackage}`);
-      if (setup.sdkPackage || setup.absentSdkPackage)
-        lines.push('These settings do not verify package presence, absence or use, or explain score differences.');
+      if (setup.sdkPackage || setup.absentSdkPackage) lines.push(SDK_EVIDENCE_NOTE);
       if (setup.ontologyReadOnly)
         lines.push(
           'Unity Ontology read-only access configured via Genie One MCP. These records do not confirm a Genie answer.',
@@ -288,11 +298,17 @@ function textReport(summary: string, results: NonNullable<ReturnType<typeof stud
       if (baselineRate !== null && delta !== null && run.currentRunId) {
         const interval =
           low === null || high === null
-            ? 'unavailable'
-            : `${(low * 100).toFixed(1)} to ${(high * 100).toFixed(1)} points`;
+            ? '95% interval unavailable'
+            : isZeroWidthTie(run.evidence)
+              ? TIE_INTERVAL_NOTE
+              : `95% interval ${(low * 100).toFixed(1)} to ${(high * 100).toFixed(1)} points`;
         lines.push(
-          `Against ${run.currentRunId} (${readoutPercent(baselineRate)}) · Change ${(100 * delta).toFixed(1)} percentage points · 95% interval ${interval}.`
+          `Against ${run.currentRunId} (${readoutPercent(baselineRate)}) · Change ${(100 * delta).toFixed(1)} percentage points · ${interval}.`
         );
+        const tieNote = comparisons.find(
+          (c) => c.id === run.currentRunId && c.comparison?.runId === run.runId
+        )?.tieNote;
+        if (tieNote) lines.push(tieNote);
       }
     } else lines.push('No verified score available.');
     if (run.pair)
@@ -302,7 +318,12 @@ function textReport(summary: string, results: NonNullable<ReturnType<typeof stud
     for (const m of run.referenceMetrics ?? [])
       lines.push(`${m.name} · ${show(m.mean)} (${show(m.observed)} of ${show(m.eligible)} eligible trials).`);
     for (const m of run.comparisonMetrics ?? run.pair?.metrics ?? []) {
-      const interval = m.low === null || m.high === null ? 'unavailable' : `${m.low} to ${m.high}`;
+      const interval =
+        m.low === null || m.high === null
+          ? 'unavailable'
+          : isZeroWidthTie(m)
+            ? 'too narrow to interpret'
+            : `${m.low} to ${m.high}`;
       lines.push(
         `${m.name} · ${show(m.baselineMean)} to ${show(m.candidateMean)} · Difference ${show(m.delta)} · 95% interval ${interval} · Shared tasks ${show(m.tasks)}.`
       );
@@ -460,10 +481,11 @@ export function StudyReadoutView({
     guided && focusRun
       ? [...loadState.runs].sort((a, b) => Number(b.comparison === focusRun) - Number(a.comparison === focusRun))
       : loadState.runs;
+  const comparisons = setupComparisons(study, ordered);
   const downloadResults = (asText = false) => {
     if (!results) return;
     const url = URL.createObjectURL(
-      new Blob([asText ? textReport(summary, results) : JSON.stringify(results, null, 2)], {
+      new Blob([asText ? textReport(summary, results, comparisons) : JSON.stringify(results, null, 2)], {
         type: asText ? 'text/plain;charset=utf-8' : 'application/json',
       })
     );
@@ -559,7 +581,7 @@ export function StudyReadoutView({
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          <RunSetups study={study} runs={ordered} guided={guided} />
+          <RunSetups comparisons={comparisons} guided={guided} />
           {!guided && (
             <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-muted-foreground">
               <span>Runs matched: {loadState.runs.length}</span>

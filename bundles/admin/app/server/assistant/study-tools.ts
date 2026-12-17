@@ -307,7 +307,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
         const corrected = draft.original
           ? correctMapping(draft.original, args, draft.study.metrics?.map((m) => m.name) ?? [])
           : args;
-        deps.onStudyTaskProposal(compileStudyTaskFiles(draft.study, draft.slug, corrected));
+        deps.onStudyTaskProposal(compileStudyTaskFiles(draft.study, draft.slug, corrected, draft.denylist));
         return Promise.resolve(ok(deps.wrap, 'propose_study_task_files', { taskSlug: draft.slug, staged: false }));
       } catch (error) {
         if (screened && error instanceof TaskMappingError) deps.onTaskRejected?.(args);
