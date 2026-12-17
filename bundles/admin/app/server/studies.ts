@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
 import type { SkillOverlayFilePreview } from '../shared/assistant-types';
+import { parseStudioExecution, studioSetupError } from '../shared/studio-readiness';
 import {
   BYO_BUNDLE_SLUG_RE,
   BYO_CLAUDE_DROPIN_NAME_RE,
@@ -26,6 +27,7 @@ import {
   MAX_STUDY_DENYLIST_BYTES,
   parseDenylistText,
   projectStudyArmsPlanToBrokerArms,
+  studyAttemptTextError,
   studyModeError,
   scanFileContentLineByLineForSensitiveTerms,
   scanTextForSensitiveTerms,
@@ -248,6 +250,15 @@ export function validatePurposeBrief(raw: unknown): StudyPurposeBrief {
         .map((v) => v.trim())
     : undefined;
 
+  let execution: StudyPurposeBrief['execution'];
+  if (raw.execution !== undefined) {
+    try {
+      execution = parseStudioExecution(raw.execution);
+    } catch (error) {
+      throw new StudyRefused(`Invalid purpose_brief.execution. ${errorMessage(error)}`, 400);
+    }
+  }
+
   let byoExecutionBrief: StudyByoExecutionBrief | undefined;
   if (raw.byo_execution_brief !== undefined && raw.byo_execution_brief !== null) {
     if (!isPlainObject(raw.byo_execution_brief)) {
@@ -298,9 +309,33 @@ export function validatePurposeBrief(raw: unknown): StudyPurposeBrief {
     citations,
     pillars,
     out_of_scope: outOfScope,
+    ...(execution ? { execution } : {}),
     ...(discoveredGraders ? { discovered_graders: discoveredGraders } : {}),
     ...(byoExecutionBrief ? { byo_execution_brief: byoExecutionBrief } : {}),
   };
+}
+
+export function assertStudyAttemptText(attempts: number, brief: StudyPurposeBrief | null): void {
+  const intake = brief?.citations?.filter((c) => c.source === 'Study intake').map((c) => c.ref) ?? [];
+  for (const text of [brief?.summary, ...intake]) {
+    if (!text) continue;
+    const error = studyAttemptTextError(attempts, text);
+    if (error) throw new StudyRefused(error, 400);
+  }
+}
+
+function assertStudyPlan(card: StudyValueCard, plan: StudyArmsPlan | null, brief: StudyPurposeBrief | null): void {
+  if (plan) {
+    const modeError = studyModeError(card, plan);
+    if (modeError) throw new StudyRefused(modeError, 400);
+    const harness = plan.job_key === 'cap_harbor_codex' ? 'codex' : 'claude-code';
+    if (brief?.execution && brief.execution.harness !== harness)
+      throw new StudyRefused('Match the requested execution harness to the agent in the study plan.', 400);
+  }
+  const attempts = card.planned_attempts ?? plan?.attempts;
+  if (attempts != null && attempts > MAX_EVAL_ATTEMPTS)
+    throw new StudyRefused(`Choose at most ${MAX_EVAL_ATTEMPTS} attempts per case for this runner.`, 400);
+  if (attempts != null) assertStudyAttemptText(attempts, brief);
 }
 
 // The browser can edit any preview. Validate every section again before the
@@ -337,9 +372,10 @@ function initialWorkflowDesign(raw: unknown, subject: StudySubjectInput, studyId
     environment.mode !== 'default_ubuntu' ||
     environment.byo_runtime_pin ||
     !!plan !== isBaselineCard(card.value) ||
-    (plan && (!plan.baseline_only || studyModeError(card.value, plan)))
+    (plan && !plan.baseline_only)
   )
     throw new StudyRefused('Check the measurement type. Configure custom environments and candidates separately.', 400);
+  assertStudyPlan(card.value, plan, brief);
   return {
     purpose_brief: brief,
     value_card: card.value,
@@ -593,6 +629,8 @@ export function validateArmsPlan(raw: unknown): StudyArmsPlan {
         400
       );
     }
+    if ((a.kind === 'command' && rawAgent === baseAgent) || (a.kind === 'harness' && rawAgent === 'command'))
+      throw new StudyRefused(`arms_plan.arms[${i}] has conflicting agent and kind fields.`, 400);
     const effectiveAgent: 'claude-code' | 'codex' | 'command' =
       rawAgent === 'command' || a.kind === 'command' ? 'command' : baseAgent;
 
@@ -1737,6 +1775,7 @@ export function registerStudyRoutes(
           throw new StudyRefused('A custom runtime requires a named candidate against the published harness.', 400);
         assertCleanG2AndG6(cardCheck.value, denylist);
 
+        assertStudyPlan(cardCheck.value, null, latest.purpose_brief);
         const digest = computeValueCardDigest(cardCheck.value);
         const ts = nowIso();
         const lockedRev: StudySpecRevision = {
@@ -1796,8 +1835,12 @@ export function registerStudyRoutes(
           metricsCheck.value
         );
         const armsPlan = validateArmsPlan(body.arms_plan !== undefined ? body.arms_plan : latest.arms_plan);
-        const modeError = studyModeError(latest.value_card, armsPlan);
-        if (modeError) throw new StudyRefused(modeError, 400);
+        assertStudyPlan(latest.value_card, armsPlan, latest.purpose_brief);
+        const unsupported = studioSetupError(
+          { ...latest, environment, claims_matrix: claimsMatrix, metrics: metricsCheck.value, arms_plan: armsPlan },
+          armsPlan
+        );
+        if (unsupported) throw new StudyRefused(unsupported, 400);
         if (armsPlan.baseline_only && (latest.subject.byo_runtime || environment.byo_runtime_pin))
           throw new StudyRefused(
             'A current-only measurement uses the published harness. A custom runtime requires a named candidate.',

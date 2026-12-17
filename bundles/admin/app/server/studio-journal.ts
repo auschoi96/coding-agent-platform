@@ -2,7 +2,9 @@
 // authorization, task contents, proof results, or evidence that a Job finished.
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { canResumeStudioDraft, studioFailureCategories } from '../shared/studio-operations';
 import type {
+  StudioFailureCategory,
   StudioOperation,
   StudioOperationCommand,
   StudioOperationEvent,
@@ -34,7 +36,8 @@ export const operationRequest = z.strictObject({
   resumeFrom: id.optional(),
 });
 const progress = z.union([
-  z.strictObject({ phase: z.enum(['preparing', 'proving', 'failed']), taskSlug: slug }),
+  z.strictObject({ phase: z.enum(['preparing', 'repairing', 'proving']), taskSlug: slug }),
+  z.strictObject({ phase: z.literal('failed'), taskSlug: slug, category: z.enum(studioFailureCategories).optional() }),
   task.extend({ phase: z.literal('ready') }),
   task.extend({
     phase: z.literal('submitted'),
@@ -96,12 +99,28 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
   const { log } = entry;
   const latest = log[log.length - 1];
   const tasks: StudioOperation['tasks'] = [];
+  const failures: NonNullable<StudioOperation['failures']> = [];
+  const repaired = new Set<string>();
+  let pendingDraft: string | undefined;
   const pendingRuns: number[] = [];
   let status: StudioOperation['status'] = 'running';
   for (const { change } of log) {
     if (!('taskSlug' in change)) {
       if (change.phase !== 'accepted') status = change.phase;
+    } else if (change.phase === 'preparing' || change.phase === 'repairing') {
+      pendingDraft = change.taskSlug;
+      if (change.phase === 'repairing') repaired.add(change.taskSlug);
+    } else if (change.phase === 'failed' && entry.command.kind === 'prepare') {
+      // Keep the original cause in the event log, including for older snapshots.
+      // Once repair was checkpointed, even a refusal cannot start another draft.
+      const { taskSlug, category = 'uncertain' } = change;
+      failures.push({
+        taskSlug,
+        category: repaired.has(taskSlug) && canResumeStudioDraft(category) ? 'repair_exhausted' : category,
+      });
+      pendingDraft = undefined;
     } else if (change.phase === 'ready') {
+      pendingDraft = undefined;
       tasks.push(taskRef(change));
     } else if (change.phase === 'submitted') {
       tasks.push({ ...taskRef(change), run: change.run, proofId: change.proofId });
@@ -109,6 +128,7 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
     }
   }
   if (status === 'running' && expired(entry, now)) status = 'reconcile';
+  if (pendingDraft && status !== 'running') failures.push({ taskSlug: pendingDraft, category: 'uncertain' });
   return {
     operationId: entry.operationId,
     studyId: study.study_id,
@@ -120,6 +140,7 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
     startedAt: log[0].at,
     updatedAt: latest.at,
     tasks,
+    ...(failures.length ? { failures } : {}),
     pendingRuns,
     latestEvent: { operationId: entry.operationId, version: log.length, at: latest.at, ...latest.change },
   };
@@ -170,6 +191,7 @@ export class StudioJournal {
     const saved = snapshot.parse(JSON.parse(bytes.toString('utf8')));
     if (saved.scope !== this.scope || count(saved.records) !== n) throw unavailable();
     const seen = new Set<string>();
+    const repaired = new Set<string>();
     for (const entry of saved.records) {
       if (
         seen.has(entry.operationId) ||
@@ -185,8 +207,19 @@ export class StudioJournal {
         names.some((s) => !this.study.claims_matrix?.rows.some((r) => r.task_slug === s))
       )
         throw unavailable();
-      for (const { change } of entry.log) {
+      for (const [index, { change }] of entry.log.entries()) {
         if ('taskSlug' in change && !names.includes(change.taskSlug)) throw unavailable();
+        if (change.phase === 'repairing') {
+          const prior = entry.log[index - 1]?.change;
+          if (
+            entry.command.kind !== 'prepare' ||
+            prior?.phase !== 'preparing' ||
+            prior.taskSlug !== change.taskSlug ||
+            repaired.has(change.taskSlug)
+          )
+            throw unavailable();
+          repaired.add(change.taskSlug);
+        }
         if (change.phase === 'submitted' && 'taskSlug' in change) {
           if (
             entry.command.kind !== 'prove' ||
@@ -225,6 +258,24 @@ export class StudioJournal {
     return Array.from(ready.values());
   }
 
+  blockedDrafts() {
+    const blocked = new Map<string, StudioFailureCategory>();
+    for (const entry of this.records) {
+      if (entry.command.kind !== 'prepare') continue;
+      for (const { taskSlug, category } of summarize(entry, this.study, this.now()).failures ?? []) {
+        if (
+          category === 'uncertain' ||
+          category === 'staging' ||
+          category === 'validation' ||
+          category === 'repair_exhausted' ||
+          entry.log.some(({ change }) => change.phase === 'repairing' && change.taskSlug === taskSlug)
+        )
+          blocked.set(taskSlug, category);
+      }
+    }
+    return blocked;
+  }
+
   async claim(command: StudioOperationCommand, resumeFrom?: string) {
     const operationId = this.key(command, resumeFrom);
     if (this.records.some((r) => r.operationId === operationId)) return false;
@@ -247,8 +298,9 @@ export class StudioJournal {
       if (command.kind === 'prove' && requested.some((s) => attemptedProofs(entry).has(s)))
         throw new JournalError(409, 'A verification may already be running. Check its result before continuing.');
     }
-    // Reserve room to checkpoint each dispatch and receipt and a final outcome.
-    if (count(this.records) + requested.length * 2 + 3 > MAX_EVENTS)
+    // Reserve a repair checkpoint per draft as well as dispatch, receipt and outcome.
+    const perTask = command.kind === 'prepare' ? 3 : 2;
+    if (count(this.records) + requested.length * perTask + 3 > MAX_EVENTS)
       throw new JournalError(409, 'Activity history is full for this version. Review the saved work.');
     const entry: Entry = {
       operationId,
@@ -289,17 +341,40 @@ export class StudioJournal {
     const { command, log } = this.entry(operationId);
     if (!slugsOf(command).includes(change.taskSlug)) throw unavailable();
     const last = log[log.length - 1].change;
-    const isDispatch = change.phase === 'preparing' || change.phase === 'proving';
+    const isDispatch = change.phase === 'preparing' || change.phase === 'repairing' || change.phase === 'proving';
     const start = command.kind === 'prepare' ? 'preparing' : 'proving';
-    if (isDispatch) {
+    if (change.phase === 'repairing') {
       if (
-        change.phase !== start ||
+        command.kind !== 'prepare' ||
+        last.phase !== 'preparing' ||
+        last.taskSlug !== change.taskSlug ||
+        this.records.some((r) =>
+          r.log.some((e) => e.change.phase === 'repairing' && e.change.taskSlug === change.taskSlug)
+        )
+      )
+        throw unavailable();
+    } else if (
+      isDispatch ||
+      (command.kind === 'prepare' &&
+        change.phase === 'failed' &&
+        change.category !== undefined &&
+        this.blockedDrafts().get(change.taskSlug) === change.category)
+    ) {
+      // A continuation can carry an existing failure forward without a dispatch.
+      if (
+        (isDispatch && change.phase !== start) ||
         last.phase === start ||
+        last.phase === 'repairing' ||
         log.some((e) => 'taskSlug' in e.change && e.change.taskSlug === change.taskSlug)
       )
         throw unavailable();
     } else {
-      if (last.phase !== start || !('taskSlug' in last) || last.taskSlug !== change.taskSlug) throw unavailable();
+      if (
+        (last.phase !== start && last.phase !== 'repairing') ||
+        !('taskSlug' in last) ||
+        last.taskSlug !== change.taskSlug
+      )
+        throw unavailable();
       if (change.phase === 'ready' && command.kind !== 'prepare') throw unavailable();
       if (
         change.phase === 'submitted' &&
@@ -313,12 +388,17 @@ export class StudioJournal {
       )
         throw unavailable();
     }
-    if (isDispatch && this.operation(operationId).status !== 'running') throw unavailable();
+    if (
+      (isDispatch || (command.kind === 'prepare' && change.phase === 'failed')) &&
+      this.operation(operationId).status !== 'running'
+    )
+      throw unavailable();
     if (await this.append(operationId, change)) return;
     // Cancellation can win while a Job is being submitted. Preserve the
     // returned receipt but never issue the next dispatch.
     if (
       !isDispatch &&
+      (command.kind === 'prove' || change.phase === 'ready') &&
       this.operation(operationId).status === 'cancelled' &&
       !this.operation(operationId).tasks.some((t) => t.taskSlug === change.taskSlug)
     )

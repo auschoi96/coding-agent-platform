@@ -1,3 +1,4 @@
+import { MAX_EVAL_ATTEMPTS } from '../../../../shared/action-types';
 import { useRef, useState } from 'react';
 import { Badge, Button, Label } from '@databricks/appkit-ui/react';
 import { Plus, Trash2 } from 'lucide-react';
@@ -124,12 +125,12 @@ export function Step7ArmsEditor({
           </p>
         </div>
         <div className="space-y-1">
-          <Label htmlFor="step7-attempts">Attempts per task (1–20)</Label>
+          <Label htmlFor="step7-attempts">Attempts per task (1–{MAX_EVAL_ATTEMPTS})</Label>
           <input
             id="step7-attempts"
             type="number"
             min={1}
-            max={20}
+            max={MAX_EVAL_ATTEMPTS}
             disabled={!editable}
             className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
             value={armsPlan.attempts}

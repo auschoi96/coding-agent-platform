@@ -83,6 +83,8 @@ import { StudyReadoutPanel } from './StudyReadoutPanel';
 import type { StudyReadoutLoadState } from './StudyReadoutView';
 import { useStudySubmission } from '@/lib/study-submission';
 import { GuidedSetup } from './GuidedSetup';
+import { SavedReadiness } from './SavedReadiness';
+import { assessStudioReadiness } from '../../../../shared/studio-readiness';
 import { AgentSetup } from './AgentSetup';
 import { SuiteLibrary, SelectedSuite } from './SuiteLibrary';
 import type { ReviewedSuite } from '../../../../shared/studio-suites';
@@ -201,9 +203,13 @@ function initialPlan(study: StudySpecRevision | null): StudyArmsPlan {
       arms: [],
     };
   }
-  return saved?.baseline_only
-    ? { ...DEFAULT_ARMS_PLAN, ...components, job_key: saved.job_key, current_model: saved.current_model }
-    : (saved ?? DEFAULT_ARMS_PLAN);
+  if (saved && !saved.baseline_only) return saved;
+  return {
+    ...DEFAULT_ARMS_PLAN,
+    ...components,
+    attempts: study?.value_card?.planned_attempts ?? DEFAULT_ARMS_PLAN.attempts,
+    ...(saved && { job_key: saved.job_key, current_model: saved.current_model }),
+  };
 }
 
 const DEFAULT_ENVIRONMENT: StudyEnvironmentSpec = {
@@ -544,7 +550,12 @@ function StudioContent({
       setNewSubjectRef('');
       setNewExampleIds('');
       setNewByoRuntime({ ...DEFAULT_BYO_INTAKE });
-      if (proposal?.design && lockCriteria) {
+      if (
+        proposal?.design &&
+        lockCriteria &&
+        proposal.readiness?.canPrepare !== false &&
+        assessStudioReadiness(res.study).canPrepare
+      ) {
         // Creating the draft and locking it are separate governed writes. A lock
         // refusal must leave the saved draft available without a second create.
         const saved = res.study;
@@ -581,6 +592,7 @@ function StudioContent({
 
   function beginTests(study: StudySpecRevision) {
     if (
+      !assessStudioReadiness(study).canPrepare ||
       study.status !== 'card_locked' ||
       !study.value_card_digest ||
       study.environment?.mode !== 'default_ubuntu' ||
@@ -1131,47 +1143,99 @@ function StudioContent({
       function show(panel: NonNullable<typeof sidebar>) {
         setSidebar((s) => (s === panel ? null : panel));
       }
-      const activity =
-        !current && selectedSuite ? (
-          <SelectedSuite selected={selectedSuite} onClear={() => setSelectedSuite(undefined)} />
-        ) : guidedRun ? (
-          runPanels
-        ) : guidedSetup ? (
-          <AgentSetup
-            key={JSON.stringify([kit?.user, activeCalKey])}
-            study={guidedSetup}
-            starting={starting === activeCalKey}
-            unconfirmed={preparationError === activeCalKey}
-            disabled={busy || hasUnsavedEdits || !!proposalReview.conflict}
-            onSeal={(plan) => void handleSealStudy(plan)}
-          />
-        ) : current?.status === 'draft' &&
-          current.value_card &&
-          current.claims_matrix?.rows.length &&
-          !current.value_card_digest ? (
+      const checkScope =
+        current?.subject.subject_kind === 'workflow' &&
+        current.value_card?.claims.length &&
+        (current.status === 'draft' || current.status === 'card_locked')
+          ? current
+          : null;
+      const readinessKey = JSON.stringify([kit?.user, activeCalKey]);
+      const draft =
+        current?.status === 'draft' &&
+        current.value_card &&
+        current.claims_matrix?.rows.length &&
+        !current.value_card_digest
+          ? current
+          : null;
+      function savedActions(canPrepare: boolean) {
+        if (guidedSetup)
+          return (
+            <AgentSetup
+              key={readinessKey}
+              study={guidedSetup}
+              canPrepare={canPrepare}
+              onReviewCases={() => {
+                setSidebar(null);
+                setActiveStep(5);
+                setMode('manual');
+              }}
+              starting={starting === activeCalKey}
+              unconfirmed={preparationError === activeCalKey}
+              disabled={busy || hasUnsavedEdits || !!proposalReview.conflict}
+              onSeal={(plan) => void handleSealStudy(plan)}
+            />
+          );
+        if (!draft?.value_card) return null;
+        const card = draft.value_card;
+        return (
           <div className="space-y-2 text-sm">
             <h3 className="font-semibold">Review the saved design</h3>
-            {current.value_card.claims.map((c) => (
+            {card.claims.map((c) => (
               <p key={c.claim_id}>
                 {c.claim_text} · {c.falsifier_rule}
               </p>
             ))}
             <p>
-              {current.claims_matrix.rows.length} cases · {current.metrics?.length} checks. Approval locks the criteria
-              and saves generated tests in your workspace. Model calls may cost money.
+              {draft.claims_matrix?.rows.length} cases · {draft.metrics?.length ?? 0} checks.
             </p>
-            <Button
-              disabled={busy || hasUnsavedEdits}
-              onClick={() =>
-                void handleLockCard(current.value_card!).then((s) => {
-                  if (s) beginTests(s);
-                })
-              }
-            >
-              Approve design and prepare tests
-            </Button>
+            {!canPrepare && assessStudioReadiness(draft).execution.verification !== 'offline' && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() =>
+                  newChat(
+                    'Help me design a separate offline pilot for output correctness. Keep the original goal untested. Use new synthetic examples, no past runs. The full goal was: ' +
+                      (draft.purpose_brief?.summary ?? draft.subject.subject_ref ?? '')
+                  )
+                }
+              >
+                Start a separate offline draft
+              </Button>
+            )}
+            {canPrepare && (
+              <>
+                <p>
+                  Approval locks the criteria and saves generated tests in your workspace. Model calls may cost money.
+                </p>
+                <Button
+                  disabled={busy || hasUnsavedEdits || !!proposalReview.conflict}
+                  onClick={() =>
+                    void handleLockCard(card).then((s) => {
+                      if (s) beginTests(s);
+                    })
+                  }
+                >
+                  Approve design and prepare tests
+                </Button>
+              </>
+            )}
           </div>
-        ) : null;
+        );
+      }
+      const activity =
+        !current && selectedSuite ? (
+          <SelectedSuite selected={selectedSuite} onClear={() => setSelectedSuite(undefined)} />
+        ) : guidedRun ? (
+          runPanels
+        ) : checkScope && (guidedSetup || draft) ? (
+          <SavedReadiness key={readinessKey} study={checkScope}>
+            {savedActions}
+          </SavedReadiness>
+        ) : (
+          savedActions(true)
+        );
       return (
         <div className="mx-auto min-w-0 max-w-[1200px] space-y-4">
           <header className="flex flex-wrap items-center justify-between gap-2">
@@ -1310,6 +1374,7 @@ function StudioContent({
                   {studioText([serverError.error, serverError.nextAction].filter(Boolean).join(' '))}
                 </p>
               )}
+              {checkScope && !activity && inChat && <SavedReadiness key={readinessKey} study={checkScope} />}
               <StudioInterview
                 key={conversationKey}
                 initialMessage={prefill}
@@ -2040,6 +2105,29 @@ function StudioContent({
               />
             </div>
 
+            {draftBrief.execution && ['sdk', 'tool', 'factory'].includes(draftBrief.execution.kind) && (
+              <div className="space-y-1">
+                <Label htmlFor="step2-execution-target">
+                  {draftBrief.execution.kind === 'tool' ? 'Full tool service name' : 'SDK distribution or factory name'}
+                </Label>
+                <input
+                  id="step2-execution-target"
+                  value={draftBrief.execution.target ?? ''}
+                  maxLength={80}
+                  disabled={!canEdit || isStudyLocked || busy}
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  onChange={(e) => {
+                    const target = e.currentTarget.value;
+                    setDraftBrief((prev) =>
+                      prev.execution ? { ...prev, execution: { ...prev.execution, target: target || undefined } } : prev
+                    );
+                  }}
+                />
+                <p className="text-xs text-muted-foreground">
+                  Name the component to compare. Studio checks its configuration before locking the setup.
+                </p>
+              </div>
+            )}
             <div className="space-y-2 rounded-md border border-border bg-muted/10 p-3" data-testid="step2-citations">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-xs font-medium text-foreground">

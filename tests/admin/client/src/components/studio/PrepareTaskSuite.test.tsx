@@ -614,6 +614,79 @@ it.each(['auth', 'unmount', 'identity', 'new files'])('ignores delayed writes on
   expect(find('suite-confirm')).toBeUndefined();
 });
 
+it.each([false, true])('only offers eligible unfinished cases when preparation is allowed (%s)', async (canPrepare) => {
+  const review = vi.fn();
+  const previous = {
+    ...saved,
+    tasks: [],
+    status: 'failed',
+    failures: [
+      { taskSlug: 'north', category: 'validation' },
+      { taskSlug: 'south', category: 'rate_limit' },
+    ],
+  };
+  respond = (path, value) =>
+    path === experience ? { study, operations: [previous] } : path === operations ? { operation: previous } : value;
+  await act(async () => {
+    app.rerender(
+      <MemoryRouter>
+        <AgentSetup study={study} onReviewCases={review} canPrepare={canPrepare} disabled={false} onSeal={vi.fn()} />
+      </MemoryRouter>
+    );
+    await Promise.resolve();
+  });
+  expect(dom.container.textContent).toMatch(/north.*failed validation.*south.*Wait a moment/);
+  expect(writes()).toEqual([]);
+  await click('review-failed-cases');
+  expect(review).toHaveBeenCalledOnce();
+  expect(writes()).toEqual([]);
+  if (!canPrepare) expect(find('guided-draft-all')).toBeUndefined();
+  else {
+    await click('guided-draft-all');
+    expect(posts[0].body).toMatchObject({ command: { kind: 'prepare', taskSlugs: ['south'] }, resumeFrom: digest });
+  }
+});
+
+it.each(['authorization', 'repair_exhausted'])('checks Resume after reopening a %s failure', async (category) => {
+  const previous = {
+    ...saved,
+    tasks: [],
+    status: 'failed',
+    failures: [
+      { taskSlug: 'north', category: 'rate_limit' },
+      { taskSlug: 'south', category },
+    ],
+  };
+  const repaired = {
+    ...previous,
+    operationId: 'd'.repeat(64),
+    failures: [{ taskSlug: 'north', category: 'repair_exhausted' }],
+  };
+  respond = (path, value) =>
+    path === experience
+      ? { study, operations: [previous, repaired] }
+      : path === operations
+        ? { operation: previous }
+        : value;
+  await act(async () => {
+    app.rerender(
+      <MemoryRouter>
+        <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
+      </MemoryRouter>
+    );
+    await Promise.resolve();
+  });
+  expect(writes()).toEqual([]);
+  expect(dom.container.textContent).toContain('one repair attempt');
+  expect(dom.container.textContent).not.toContain('Wait a moment');
+  if (category === 'repair_exhausted') expect(find('guided-draft-all')).toBeUndefined();
+  else {
+    expect(find('guided-draft-all')?.textContent).toBe('Resume preparation');
+    await click('guided-draft-all');
+    expect(posts[0].body).toMatchObject({ command: { kind: 'prepare', taskSlugs: ['south'] }, resumeFrom: digest });
+  }
+});
+
 it('uses the saved AgentSetup files and scoped runs after reopening, then plans only on explicit confirmation', async () => {
   respond = (path, value) => (path === experience ? { study, operations: [submitted, saved] } : value);
   await act(async () => {

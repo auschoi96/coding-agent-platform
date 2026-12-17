@@ -24,6 +24,7 @@ import {
   type Options,
   type PermissionResult,
   type Query,
+  type SDKAssistantMessageError,
   type SDKMessage,
   type SDKResultMessage,
 } from '@anthropic-ai/claude-agent-sdk';
@@ -663,6 +664,19 @@ function studioPartialAnswer(text: string, tools: readonly AssistantToolEvent[])
   return `${evidence}${limit} Try asking “What’s the next step here, and what evidence is missing?”`;
 }
 
+// Only a terminal refusal can authorize a fresh Studio draft. Intermediate
+// api_retry events and the text of a failed response are not evidence.
+function studioRefusalStatus(result: SDKResultMessage | null, error?: SDKAssistantMessageError) {
+  if (result?.subtype !== 'success') return;
+  const status = result.api_error_status;
+  if (status === 401 || status === 403 || status === 429) return status;
+  if (status != null || !result.is_error) return;
+  if (error === 'authentication_failed') return 401;
+  if (error === 'oauth_org_not_allowed') return 403;
+  if (error === 'rate_limit') return 429;
+  return undefined;
+}
+
 export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<RunAssistantTurnResult> {
   const slot = params.rateLimiter.acquire(params.userId);
   if (!slot.ok) {
@@ -758,7 +772,7 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
       let maxTurnsError: Error | undefined;
       const studio = params.pageContext?.studio;
       const limitMessage = `Reached maximum number of turns (${options.maxTurns})`;
-      let assistantError = false;
+      let assistantError: SDKAssistantMessageError | undefined;
 
       try {
         activeQuery = runner({ prompt, options });
@@ -766,7 +780,7 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
           if (studio && (msg.type === 'assistant' || msg.type === 'stream_event') && msg.parent_tool_use_id) {
             continue;
           }
-          if (msg.type === 'assistant' && msg.error) assistantError = true;
+          if (msg.type === 'assistant' && msg.error) assistantError = msg.error;
           const delta = extractTextDelta(msg);
           if (delta) {
             streamedText += delta;
@@ -814,15 +828,9 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
         }
       } catch (err) {
         // The SDK can also throw after yielding the result. Keep its modelUsage if present.
-        if (
-          !studio ||
-          abortController.signal.aborted ||
-          !(err instanceof Error) ||
-          err.message !== `Claude Code returned an error result: ${limitMessage}`
-        ) {
-          throw err;
-        }
-        maxTurnsError = err;
+        if (!studio || abortController.signal.aborted || !(err instanceof Error)) throw err;
+        if (err.message === `Claude Code returned an error result: ${limitMessage}`) maxTurnsError = err;
+        else if (!studioRefusalStatus(finalResult, assistantError)) throw err;
       }
 
       const observedModel = params.broker.getObservedModel();
@@ -849,7 +857,9 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
           !finalResult.api_error_status &&
           !maxTurnsError;
         if (assistantError || (!success && !studioTurnLimit)) {
-          throw new Error('The study assistant could not complete the model request. Please try again.');
+          const error = new Error('The study assistant could not complete the model request. Please try again.');
+          const status = studioRefusalStatus(finalResult, assistantError);
+          throw status ? Object.assign(error, { status }) : error;
         }
       }
 

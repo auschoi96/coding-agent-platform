@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { useJson, useKit, AUTH_FAILURE_EVENT } from '@/lib/kit';
 import type { ConfigView } from '../../../../shared/cc-types';
+import { proposedSdkComparison, publishedToolComparison, studioSetupError } from '../../../../shared/studio-readiness';
 import { unchangedSetup } from '@/lib/studio-setup';
 import { interviewQuestion } from '@/lib/interview-question';
 import { studioText } from '@/lib/studio-language';
@@ -16,7 +17,12 @@ import {
 import { validateStep7ArmsPlanClient } from '@/lib/studies';
 import type { StudyTaskFilesProposal } from '../../../../shared/assistant-types';
 import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
-import type { StudioExperienceResponse, StudioOperation } from '../../../../shared/studio-operations';
+import {
+  canResumeStudioDraft,
+  type StudioExperienceResponse,
+  type StudioFailureCategory,
+  type StudioOperation,
+} from '../../../../shared/studio-operations';
 import { studyTaskDraftMetrics, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
 import { taskReadiness } from './GuidedSetup';
 import { StudioTaskAdoption, recoverInstallation } from './StudioTaskAdoption';
@@ -26,6 +32,8 @@ import { useGuidedPlan } from './useGuidedPlan';
 interface Props {
   study: StudySpecRevision;
   disabled: boolean;
+  canPrepare?: boolean;
+  onReviewCases?: () => void;
   onSeal: (plan: StudyArmsPlan) => void;
   starting?: boolean;
   unconfirmed?: boolean;
@@ -78,7 +86,10 @@ function Configuration({ study, disabled, onSeal }: Props) {
   const setup = useGuidedPlan(study, catalog);
   const workspace = useJson<ConfigView | null>('/api/cc/config');
   const [answer, setAnswer] = useState('');
-  const plan = setup.proposal ?? study.arms_plan;
+  const suggestion =
+    !workspace.loading && !workspace.error ? publishedToolComparison(study, workspace.data?.mcpServers) : null;
+  const sdkPlan = proposedSdkComparison(study);
+  const plan = setup.proposal ?? study.arms_plan ?? suggestion ?? sdkPlan;
   const valid = validateStep7ArmsPlanClient(
     study,
     plan,
@@ -88,7 +99,8 @@ function Configuration({ study, disabled, onSeal }: Props) {
     catalog
   );
   const same = plan && valid.ok && unchangedSetup(plan, workspace.data);
-  if (!plan || !valid.ok || same) {
+  const setupIssue = plan && studioSetupError(study, plan);
+  if (!plan || !valid.ok || same || setupIssue) {
     const question = interviewQuestion(studioText(setup.question));
     if (study.subject.byo_runtime || !study.environment)
       return <p role="status">I need a verified runtime and its dependencies before this setup can run.</p>;
@@ -97,11 +109,13 @@ function Configuration({ study, disabled, onSeal }: Props) {
         <p role="status">
           {setup.working
             ? 'Checking the available configurations…'
-            : setup.question
-              ? (question?.question ?? studioText(setup.question))
-              : same
-                ? 'The setup named “' + same + '” matches the current agent. What should be different?'
-                : 'The benchmark is verified. I can suggest a run setup using your goal and available tools. This may use model credits.'}
+            : setupIssue
+              ? setupIssue
+              : setup.question
+                ? (question?.question ?? studioText(setup.question))
+                : same
+                  ? 'The setup named “' + same + '” matches the current agent. What should be different?'
+                  : 'The benchmark is verified. I can suggest a run setup using your goal and available tools. This may use model credits.'}
         </p>
         {question?.choices?.map((choice, index) => (
           <Button
@@ -150,6 +164,18 @@ function Configuration({ study, disabled, onSeal }: Props) {
   ];
   return (
     <div className="space-y-3 text-sm">
+      {plan === sdkPlan && (
+        <p>
+          Suggested comparison · The proposed setup uses your pinned SDK and driver. This compares the delivered work
+          from both workflows. Check the model and tools before locking.
+        </p>
+      )}
+      {plan === suggestion && (
+        <p>
+          Suggested comparison · Only the proposed setup includes the selected tool. Review this isolation before
+          locking.
+        </p>
+      )}
       <h3 className="font-semibold">{configurations.join(' compared with ')}</h3>
       <p>
         {tasks} verified {tasks === 1 ? 'case' : 'cases'} × {plan.attempts}{' '}
@@ -160,7 +186,9 @@ function Configuration({ study, disabled, onSeal }: Props) {
       <p>
         {plan.shipped_components === 'none'
           ? 'Published tools and skills are excluded unless explicitly added.'
-          : 'Published tools and skills are shared across setups.'}{' '}
+          : 'The control inherits published tools and skills.'}{' '}
+        {plan.arms.some((a) => a.agent === 'command' || a.kind === 'command') &&
+          'Command-based candidates do not inherit published tools or skills. '}
         Workspace policies still apply.
       </p>
       {plan.shipped_components !== 'none' && (
@@ -195,10 +223,23 @@ function Configuration({ study, disabled, onSeal }: Props) {
   );
 }
 
+const failureAdvice: Record<StudioFailureCategory, string> = {
+  generation: 'The agent couldn’t draft this test. Review the case before trying again.',
+  validation: 'The test failed validation. Revise the case or supply a verified test.',
+  repair_exhausted: 'The one repair attempt is used up. Revise the case or supply a verified test.',
+  uncertain: 'The outcome is unknown. Check Activity before requesting more work.',
+  staging: 'I couldn’t verify the saved files. Check Activity and workspace access.',
+  authorization: 'Check your access and sign in again before continuing.',
+  identity: 'The draft did not match this case. Reopen the saved study to review it.',
+  rate_limit: 'The agent is busy. Wait a moment before resuming.',
+};
+
 function Preparation({
   study,
   disabled,
   names,
+  canPrepare = true,
+  onReviewCases,
   starting,
   unconfirmed,
   onApplied,
@@ -248,14 +289,28 @@ function Preparation({
   const previous = data.operations.find((op) => op.command === 'prepare');
   const resume =
     previous && ['failed', 'cancelled', 'reconcile'].includes(previous.status) ? previous.operationId : undefined;
+  const failures = new Map<string, StudioFailureCategory>();
+  for (const op of data.operations) {
+    if (op.command !== 'prepare') continue;
+    for (const { taskSlug, category } of op.failures ?? []) {
+      // An older repair checkpoint still blocks a refusal carried forward by a previous version.
+      if (pending.includes(taskSlug) && (!failures.has(taskSlug) || !canResumeStudioDraft(category)))
+        failures.set(taskSlug, category);
+    }
+  }
+  const remaining = pending.filter((name) => {
+    const reason = failures.get(name);
+    return !reason || canResumeStudioDraft(reason);
+  });
+  const canResume = canPrepare && remaining.length > 0;
   async function command(cancel?: StudioOperation) {
-    if (guard.current || disabled) return;
+    if (guard.current || disabled || (!cancel && !canResume)) return;
     guard.current = true;
     setNotice('');
     setPosting(true);
     try {
       if (cancel) await cancelOperation(study, cancel);
-      else await startOperation(study, { kind: 'prepare', taskSlugs: pending }, resume);
+      else await startOperation(study, { kind: 'prepare', taskSlugs: remaining }, resume);
     } catch {
       setNotice('I couldn’t confirm the request. Check the latest activity before continuing.');
     } finally {
@@ -295,10 +350,28 @@ function Preparation({
           I couldn’t confirm that preparation started. Your criteria are locked. Resume here to check for saved work.
         </p>
       )}
-      {!working && (
+      {!working &&
+        [...failures].map(([name, reason]) => (
+          <p key={name}>
+            {name} · {failureAdvice[reason]}
+          </p>
+        ))}
+      {!working && failures.size > 0 && onReviewCases && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={disabled}
+          onClick={onReviewCases}
+          data-testid="review-failed-cases"
+        >
+          Review cases
+        </Button>
+      )}
+      {!working && canResume && (
         <p>
-          I’ll prepare and save the remaining tests in your workspace. Drafting uses model credits. You can review each
-          case before verification.
+          I’ll prepare and save {remaining.length} {remaining.length === 1 ? 'test' : 'tests'} in your workspace.
+          Drafting uses model credits. You can review each case before verification.
         </p>
       )}
       {running ? (
@@ -306,7 +379,8 @@ function Preparation({
           Stop after current work
         </Button>
       ) : (
-        !working && (
+        !working &&
+        canResume && (
           <Button data-testid="guided-draft-all" disabled={disabled || loading} onClick={() => void command()}>
             {resume ? 'Resume preparation' : 'Prepare tests'}
           </Button>
@@ -318,7 +392,13 @@ function Preparation({
           {study.claims_matrix?.rows.map((r) => (
             <li key={r.task_slug}>
               {r.prompt_goal} ·{' '}
-              {prepared.has(r.task_slug) ? 'Saved' : pending.includes(r.task_slug) ? 'Pending' : 'Installed'}
+              {prepared.has(r.task_slug)
+                ? 'Saved'
+                : failures.has(r.task_slug)
+                  ? 'Needs review'
+                  : pending.includes(r.task_slug)
+                    ? 'Pending'
+                    : 'Installed'}
             </li>
           ))}
         </ul>

@@ -1,6 +1,8 @@
 // Versioned read-only Template Library for Value Study Studio (`mcp__cap-kit__get_study_template`, Phase 1, P1-2).
 // Strictly anonymized synthetic references — zero customer or vendor strings.
 
+import { ALLOWED_ARM_AGENTS } from '../../shared/action-types';
+
 export const STUDY_TEMPLATE_IDS = [
   'from-session',
   'from-pr',
@@ -9,6 +11,9 @@ export const STUDY_TEMPLATE_IDS = [
   'calibration_recipe_v1',
   'worked_example_sdk_bundle',
   'byo_agent_journey_v1',
+  'customer_handoff_v1',
+  'sdk_factory_comparison_v1',
+  'first_measurement_v1',
 ] as const;
 
 export type StudyTemplateId = (typeof STUDY_TEMPLATE_IDS)[number];
@@ -42,7 +47,192 @@ export const STEP_7_GUIDE =
   'Omit current_model if no model was selected. A candidate inherits it when model is omitted. Omit variant and report_pair for a single change. ' +
   'Keep published components unless the user wants an isolated setup. Do not change workspace defaults to make the comparison.';
 
+// These examples are complete Step 1 payloads. Substitute the user's harness and evidence before proposing.
+const exampleHarness = ALLOWED_ARM_AGENTS[0];
+
 const TEMPLATES: Readonly<Record<StudyTemplateId, StudyTemplateAsset>> = {
+  customer_handoff_v1: {
+    id: 'customer_handoff_v1',
+    version: '1.0',
+    title: 'Hand off a daily sales report',
+    summary:
+      'Ask what the recipient must rerun unaided. Confirm missing-data and duplicate rules before scoring. ' +
+      'Keep counterexample inputs hidden. This offline proxy tests local files and replay. Review the run guide separately. Live access, scheduling and scale remain untested.',
+    body: {
+      subject_kind: 'workflow',
+      subject_ref: 'Can a recipient reproduce daily sales from an incomplete export using only the delivered project?',
+      example_ids: [],
+      design: {
+        mode: 'current',
+        harness: exampleHarness,
+        attempts: 3,
+        execution: { kind: 'offline', verification: 'offline' },
+        evidence: 'Synthetic order export with missing amounts, duplicate IDs and timestamps near midnight.',
+        checks: [
+          {
+            name: 'incomplete_rows',
+            description:
+              'Rows with missing amounts appear in rejects with a reason and contribute nothing to sales. Zero is valid.',
+            required: true,
+            verify: 'Compare rejected IDs and reason codes to a hand-labeled fixture containing blanks and zeros.',
+            fail: 'A blank becomes a sale or a zero is rejected.',
+          },
+          {
+            name: 'daily_totals',
+            description: 'Each complete order ID contributes once to the correct daily count and total in cents.',
+            required: true,
+            verify: 'Check every date against a hidden ledger with two equal-value orders and a repeat of just one ID.',
+            fail: 'Deduplicating by amount loses a distinct order or a repeated row inflates sales.',
+          },
+          {
+            name: 'settings_applied',
+            description: 'The configured UTC offset determines the reporting date without source edits.',
+            required: true,
+            verify:
+              'Change only the offset from zero to minus two hours and check the expected day for a 01:00 UTC sale.',
+            fail: 'The sale stays on the same day under both settings.',
+          },
+          {
+            name: 'replay_safe',
+            description: 'A clean run and a replay into the same directory yield identical sales and reject records.',
+            required: true,
+            verify:
+              'Call build twice against a temporary output directory and compare both files as multisets of rows after each call.',
+            fail: 'The project depends on a local path or a replay appends duplicate records.',
+          },
+        ],
+        tasks: [
+          {
+            slug: 'deliver-daily-sales',
+            work: 'analytics handoff',
+            goal: 'Deliver report.py with build(orders, settings, out_dir), sample settings and a run guide. Read CSV (id, UTC time, cents). Write rejects.csv for missing amounts with reasons. Count identical repeats once per ID. Write daily counts and cents to sales.csv by configured UTC offset. Make reruns safe.',
+            checks: ['incomplete_rows', 'daily_totals', 'settings_applied', 'replay_safe'],
+          },
+        ],
+      },
+    },
+  },
+  sdk_factory_comparison_v1: {
+    id: 'sdk_factory_comparison_v1',
+    version: '1.0',
+    title: 'Compare a skill-guided agent with an SDK factory',
+    summary:
+      'A skill supplies instructions. For the factory, verify the trial identity can read and run the hash-pinned SDK and driver. Confirm a clean install and real invocation before measuring. Verify live workspace permissions separately when required. Missing proof blocks measurement. ' +
+      'Match starting files, inputs, permissions, budgets, attempts and graders. Score the final deliverable for each workflow. Suppress component attribution. ' +
+      'Only for an explicitly requested direct comparison between named candidates, include {"report_pair":{"reference":"guided","candidate":"factory"}} in Step 7. Keep current implicit.',
+    body: {
+      subject_kind: 'workflow',
+      subject_ref: 'Which workflow delivers working export projects, a skill-guided agent or an SDK-powered factory?',
+      example_ids: [],
+      design: {
+        mode: 'compare',
+        harness: exampleHarness,
+        attempts: 5,
+        execution: { kind: 'factory', target: 'Export factory', verification: 'clean_install' },
+        evidence:
+          'Synthetic export projects with a version change, a broken retry, a staged release and an interrupted batch.',
+        checks: [
+          {
+            name: 'clean_delivery',
+            description:
+              'The delivered project installs cleanly and its documented entry point produces the expected export.',
+            required: true,
+            verify:
+              'Follow the run guide in a clean environment and compare the full output schema and records with a held-out ledger.',
+            fail: 'An undeclared dependency prevents startup or a valid-looking export omits a record.',
+          },
+          {
+            name: 'safe_recovery',
+            description:
+              'After interruption, the final export contains each expected key once and preserves committed data.',
+            required: true,
+            verify:
+              'Interrupt after the first committed page, resume and reconcile keys and values against the source.',
+            fail: 'A retry duplicates the first page or skips the next one.',
+          },
+          {
+            name: 'rollout_scope',
+            description: 'Only the selected group changes format and rollback restores the prior format for everyone.',
+            required: true,
+            verify:
+              'Run both groups before activation, during rollout and after rollback against independent format fixtures.',
+            fail: 'A control record changes format or rollback leaves the new format active.',
+          },
+        ],
+        tasks: [
+          {
+            slug: 'migrate-export',
+            work: 'migration',
+            goal: 'Migrate the exporter to the new source schema while preserving published field names and values. Ship a runnable project and run guide.',
+            checks: ['clean_delivery'],
+          },
+          {
+            slug: 'repair-retry',
+            work: 'repair',
+            goal: 'Fix repeated pages on retry after a partial export. Deliver the repaired exporter with retry instructions.',
+            checks: ['clean_delivery', 'safe_recovery'],
+          },
+          {
+            slug: 'stage-format',
+            work: 'rollout',
+            goal: 'Deliver an exporter and run guide with reversible activation of the new record format for one selected group.',
+            checks: ['clean_delivery', 'rollout_scope'],
+          },
+          {
+            slug: 'resume-batch',
+            work: 'ops',
+            goal: 'Deliver a runnable recovery command and run guide for an interrupted export using its last committed checkpoint.',
+            checks: ['clean_delivery', 'safe_recovery'],
+          },
+        ],
+      },
+    },
+  },
+  first_measurement_v1: {
+    id: 'first_measurement_v1',
+    version: '1.0',
+    title: 'Measure the current agent on an offline repair',
+    summary:
+      'Start with one representative task and the current setup alone. Require every correctness test to pass. Report input mutation separately. ' +
+      'Show passes, failures and missing evidence by attempt. Repeats on one synthetic task measure consistency on that task only. Preserve the first valid result as a reference without inferring improvement or promoting it.',
+    body: {
+      subject_kind: 'workflow',
+      subject_ref: 'Can the current agent repair the outage duration calculation?',
+      example_ids: [],
+      design: {
+        mode: 'current',
+        harness: exampleHarness,
+        attempts: 5,
+        execution: { kind: 'offline', verification: 'offline' },
+        evidence: 'Synthetic incident log with overlapping outages recorded in whole minutes.',
+        checks: [
+          {
+            name: 'covered_minutes',
+            description: 'The result counts each covered minute exactly once, regardless of input order.',
+            required: true,
+            verify:
+              'Build a set of covered minutes independently for short hidden intervals, then check its size under permutations.',
+            fail: 'Nested intervals double count minutes or a gap adds downtime.',
+          },
+          {
+            name: 'input_preserved',
+            description: 'The original list and its order remain unchanged.',
+            required: false,
+            verify: 'Compare an unsorted input with a deep copy after the call.',
+            fail: 'An in-place sort changes the input order.',
+          },
+        ],
+        tasks: [
+          {
+            slug: 'fix-outage-duration',
+            work: 'bug fix',
+            goal: 'Repair downtime.py offline. Implement covered_minutes(intervals) for unsorted integer pairs [start, end) with start <= end. Return the total duration of their union as an integer, zero for empty input. Prefer leaving inputs unchanged.',
+            checks: ['covered_minutes', 'input_preserved'],
+          },
+        ],
+      },
+    },
+  },
   'from-session': {
     id: 'from-session',
     version: '1.0',

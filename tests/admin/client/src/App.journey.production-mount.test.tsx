@@ -1052,6 +1052,7 @@ describe('Release next12 end-to-end Value Study Studio journey (real <App />, fe
       await setVal(byId(app.container, 'claim-gt-ref-C2'), 'pytest tests/test_rollback.py');
       await setVal(byId(app.container, 'claim-falsifier-C2'), 'Any regression beyond 5pp margin.');
 
+      await setVal(byId(app.container, 'value-card-attempts'), '4');
       await clickNode(byTestId(app.container, 'lock-value-card-btn'));
       await flush(10);
 

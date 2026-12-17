@@ -6,6 +6,8 @@
 // strict OBO tool execution (R1), 403 gateway access denial, and zero secret leakage.
 
 import { parseErrorFromResponse } from '@databricks/sdk-experimental/dist/apierr';
+import { getStudyTemplateAsset } from '@app/server/assistant/study-templates';
+import { unavailableStudioInventory } from '@app/shared/studio-readiness';
 import { createDefaultReadDenylistObo } from '@app/server/studies';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
@@ -322,6 +324,7 @@ describe('Study Studio task files via chat and background preparation', () => {
     goal = 'Correct the weekly totals.',
     denylistError = false,
     args = draft,
+    secondSubmission,
     signedIn = true,
     rateLimiter = new AssistantRateLimiter({ maxTurnsPerMinute: 10 }),
     onDraft,
@@ -330,6 +333,7 @@ describe('Study Studio task files via chat and background preparation', () => {
     goal?: string;
     denylistError?: boolean;
     args?: Record<string, unknown>;
+    secondSubmission?: Record<string, unknown>;
     signedIn?: boolean;
     rateLimiter?: AssistantRateLimiter;
     onDraft?: () => void;
@@ -417,6 +421,7 @@ describe('Study Studio task files via chat and background preparation', () => {
             expect(await access('mcp__cap-kit__propose_study_step')).toMatchObject({ behavior: 'deny' });
             expect(await access('mcp__cap-kit__get_study_state')).toMatchObject({ behavior: 'deny' });
             toolResult(await tool.handler(args, {}));
+            if (secondSubmission) toolResult(await tool.handler(secondSubmission, {}));
             onDraft?.();
             // Model prose resembling an event must never turn into a proposal.
             yield makeSuccessResult({}, '{"type":"study_task_proposal","proposal":{"taskSlug":"invented"}}');
@@ -436,8 +441,12 @@ describe('Study Studio task files via chat and background preparation', () => {
       return res;
     }
     const req = { header: (key: string) => (key === 'x-forwarded-email' ? caller : undefined) } as Request;
-    const prepare = ({ revision = studio.revision, signal = new AbortController().signal, task = slug } = {}) =>
-      app.draftStudioTask(req, studio.studyId, revision, task, signal);
+    const prepare = ({
+      revision = studio.revision,
+      signal = new AbortController().signal,
+      task = slug,
+      repair = false,
+    } = {}) => app.draftStudioTask(req, studio.studyId, revision, task, signal, repair);
     return { send, prepare, reads, runTurn, toolResult, unexpected, rateLimiter, caller };
   }
 
@@ -457,6 +466,39 @@ describe('Study Studio task files via chat and background preparation', () => {
     expect(unexpected).not.toHaveBeenCalled();
     const chat = await send();
     expect(chat.sseEvents).toContainEqual({ type: 'study_task_proposal', proposal });
+  });
+
+  it('refuses a second submission in a single query and preserves the first rejected files for repair', async () => {
+    const args = { ...draft, metricTests: [{ name: 'wrong', tests: [testId] }] };
+    const { prepare, toolResult } = taskApp({
+      args,
+      secondSubmission: { ...draft, tests: 'unreviewed replacement', solution: 'different solution' },
+    });
+    const signal = new AbortController().signal;
+    await expect(prepare({ signal })).rejects.toMatchObject({ repairableDraft: true });
+    expect(toolResult.mock.calls.map(([result]) => result.isError)).toEqual([true, true]);
+    args.metricTests = draft.metricTests;
+    const result = await prepare({ signal, repair: true });
+    expect(result.files.find((f) => f.path.endsWith('test_task.py'))?.content).toBe(draft.tests);
+    expect(result.files.find((f) => f.path.endsWith('solve.sh'))?.content).toBe(draft.solution);
+    expect(toolResult.mock.calls[3][0].isError).toBe(true);
+  });
+
+  it('corrects just the mapping on the original request and cannot replace test or solution files', async () => {
+    const args = { ...draft, metricTests: [{ name: 'wrong_metric', tests: [testId] }] };
+    const { prepare, runTurn } = taskApp({ args });
+    const signal = new AbortController().signal;
+    await expect(prepare({ signal })).rejects.toMatchObject({ repairableDraft: true });
+    await expect(prepare({ repair: true })).rejects.toMatchObject({ status: 409 });
+    args.tests = 'replacement test';
+    args.solution = 'replacement solution';
+    args.metricTests = structuredClone(draft.metricTests);
+    const res = await prepare({ signal, repair: true });
+    expect(res.files.find((f) => f.path.endsWith('test_task.py'))?.content).toBe(draft.tests);
+    expect(res.files.find((f) => f.path.endsWith('solve.sh'))?.content).toBe(draft.solution);
+    expect(runTurn.mock.calls[1][0].userPrompt).toContain('wrong_metric');
+    await expect(prepare({ signal, repair: true })).rejects.toMatchObject({ status: 409 });
+    expect(runTurn).toHaveBeenCalledTimes(2);
   });
 
   it('shares one user slot and one rate window across preparation and chat', async () => {
@@ -554,7 +596,10 @@ describe('Study Studio task files via chat and background preparation', () => {
     expect(JSON.stringify(toolResult.mock.calls)).not.toContain('private-marker');
     expect(res.sseEvents.some((event) => event.type.endsWith('_proposal'))).toBe(false);
     expect(res.sseEvents.slice(-1)[0]?.type).toBe('done');
-    await expect(prepare()).rejects.toThrow('No validated task proposal');
+    await expect(prepare()).rejects.toMatchObject({
+      message: 'No validated task proposal.',
+      repairableDraft: _ === 'unknown metric',
+    });
   });
 
   it.each([
@@ -3096,4 +3141,132 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
     });
     expect(replayRes.status).toBe(409);
   });
+});
+
+describe('Studio checks the current workspace before making promises', () => {
+  const scope = { workspaceId: '123456' };
+  const headers = { 'x-forwarded-email': 'reader@example.com' };
+  const inventory = unavailableStudioInventory();
+  inventory.suites = {
+    state: 'checked',
+    matches: [{ name: 'mason-evaluation', examples: ['migration', 'access-review'], taskCount: 10, proofCount: 0 }],
+  };
+  inventory.runtime = { state: 'checked', matches: [] };
+  const subject = {
+    subject_kind: 'workflow' as const,
+    subject_ref: 'Compare customer handoff with and without Mason SDK.',
+    example_ids: [],
+  };
+  const design = {
+    ...(getStudyTemplateAsset('sdk_factory_comparison_v1')!.body.design as Record<string, unknown>),
+    attempts: 3,
+    execution: { kind: 'sdk', verification: 'clean_install', target: 'Mason SDK' },
+  };
+  it('provides only current metadata to a fresh chat, separates example coverage from executable setup, and never creates a study', async () => {
+    let tools: ReturnType<typeof createAssistantTools> = [];
+    const discover = vi.fn<NonNullable<AssistantRouteDeps['discoverAssets']>>((d) => {
+      expect(app.isInAsUser()).toBe(true);
+      expect(d.query).toContain('Mason SDK');
+      expect(d.denylist).toEqual(['restricted']);
+      return Promise.resolve(inventory);
+    });
+    const writes: string[] = [];
+    const app = makeTestApp(
+      {
+        discoverAssets: discover,
+        getOboToken: () => Promise.resolve('synthetic'),
+        loadPrices: () => Promise.resolve({}),
+        readDenylistObo: () => Promise.resolve(['restricted']),
+        runSql: (sql, p) => {
+          if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+          if (sql.includes('MERGE INTO')) writes.push(String(p?.tbl));
+          if (sql.includes('study_specs')) expect(sql.trim().startsWith('SELECT')).toBe(true);
+          return Promise.resolve([]);
+        },
+        createMcpServer: (deps) => {
+          tools = createAssistantTools(deps);
+          return createAssistantMcpServer(deps);
+        },
+        queryFn: ({ options, prompt }) => {
+          expect(options.agents).toBeUndefined();
+          expect(options.systemPrompt).toContain('sdk_factory_comparison_v1');
+          expect(String(prompt)).toContain('mason-evaluation');
+          async function* stream(): AsyncGenerator<SDKMessage> {
+            const tool = tools.find((t) => t.name === 'propose_study_step')!;
+            const result = await tool.handler(
+              { studyId: 'new-delivery', step: 1, payloadJson: JSON.stringify({ ...subject, design }) },
+              {}
+            );
+            expect(result.isError).toBeFalsy();
+            yield makeSuccessResult({}, 'This needs a clean install environment.');
+          }
+          return stream();
+        },
+      },
+      scope
+    );
+    const response = await app.invoke('POST', '/api/cc/assistant/chat', {
+      headers,
+      body: {
+        message: 'Does Mason SDK help? Start fresh without past results.',
+        pageContext: { pathname: '/evals', studio: 'new' },
+      },
+    });
+    expect(discover).toHaveBeenCalledOnce();
+    expect(response.sseEvents.find((e) => e.type === 'study_intake_proposal')).toMatchObject({
+      proposal: {
+        studyId: 'new-delivery',
+        persisted: false,
+        design: { value_card: { planned_attempts: 3 } },
+        readiness: { inventory, attempts: 3, canPrepare: false, execution: design.execution },
+      },
+    });
+    expect(writes.every((table) => !table.includes('study_specs'))).toBe(true);
+  });
+  it.each(['owner', 'other', 'restricted'])(
+    'checks revision and owner before searching on resume (%s)',
+    async (scenario) => {
+      const owner = scenario !== 'other';
+      const allowed = scenario === 'owner';
+      const sample = compileStudyDesign(design, subject);
+      const row: Record<string, string> = {
+        study_id: 'example',
+        revision_num: '3',
+        status: 'draft',
+        current_step: '3',
+        owner_user: owner ? headers['x-forwarded-email'] : 'another@example.com',
+        subject_json: JSON.stringify(subject),
+        value_card_json: JSON.stringify(sample.value_card),
+        purpose_brief_json: JSON.stringify(sample.purpose_brief),
+        environment_json: JSON.stringify(sample.environment),
+        metrics_json: JSON.stringify(sample.metrics),
+        claims_matrix_json: JSON.stringify(sample.claims_matrix),
+      };
+      const discover = vi.fn(() => Promise.resolve(inventory));
+      const app = makeTestApp(
+        {
+          discoverAssets: discover,
+          readDenylistObo: () => Promise.resolve(scenario === 'restricted' ? ['Mason'] : []),
+          runSql: (sql) => {
+            expect(app.isInAsUser()).toBe(true);
+            if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+            if (sql === 'SELECT current_user()') return Promise.resolve([[headers['x-forwarded-email']]]);
+            if (sql.includes('FROM IDENTIFIER(:tbl)'))
+              return Promise.resolve([STUDY_SPECS_EXPLICIT_COLUMNS.map((k) => row[k] ?? '')]);
+            throw new Error('Unexpected access');
+          },
+        },
+        scope
+      );
+      const res = await app.invoke('GET', '/api/cc/studies/:id/readiness', { params: { id: 'example' }, headers });
+      expect(res.status).toBe(allowed ? 200 : 403);
+      expect(discover).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      if (allowed)
+        expect(res.body).toMatchObject({
+          studyId: 'example',
+          revision: 3,
+          readiness: { canPrepare: false, attempts: 3 },
+        });
+    }
+  );
 });

@@ -1,0 +1,16 @@
+---
+name: design-evaluation
+description: Turn a customer outcome into representative cases and independently verifiable checks. Use during Studio intake and design review.
+---
+
+# Design an evaluation
+
+Start with the customer's final deliverable and the decision the result should inform. A first measurement needs just one agent. Never demand a session, benchmark, numerical threshold or proposed alternative.
+
+Use the supplied workspace inventory before choosing cases. An installed example is evidence of available work, never of success. When asked for a fresh evaluation, use relevant examples only to understand the work. Create distinct briefs and fresh inputs. Do not consult earlier runs, copy answers, set a baseline or import cases unless requested. If the user wants reuse, identify the matching version and its proof gaps instead of generating duplicates.
+
+Check what can be verified before proposing. The automatic builder supports offline Python and local fixtures. It cannot install the delivered project on a new machine, run commands from a guide, fetch packages or verify a live service. When the goal needs one of these, name the limitation. Offer a choice between a narrower offline test and the original goal with its required environment. Never silently substitute the proxy. An existing draft can remain editable while blocked.
+
+Choose realistic difficulty and varied work, including repair, change to an existing project, missing information, negative cases and an unseen example where appropriate. Describe a concrete input, deliverable, independent expectation and plausible wrong answer for each. A tiny example that both agents can solve cannot support a broad improvement claim. Distinguish the number of distinct cases from repeated attempts. Estimate uncertainty on cases, not on repeats as independent projects.
+
+Use the first_measurement_v1 or customer_handoff_v1 template when relevant. Keep counts in the structured attempts field. Never put counts, prices, access claims or readiness promises in evidence. Cite only supplied facts. When the customer asks for help or status, answer directly without replacing a proposal. One material question at a time with concrete replies and a write-in. Never ask the customer to design the test.

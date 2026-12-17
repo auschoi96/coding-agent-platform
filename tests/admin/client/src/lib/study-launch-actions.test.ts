@@ -340,9 +340,17 @@ describe('study-launch-actions', () => {
     expect(request).not.toHaveProperty('variant');
   });
 
+  it('withholds confirmation when a previously sealed launch disagrees with its locked attempt count', () => {
+    const legacy = makeCalibratedStudy();
+    legacy.arms_plan = { ...legacy.arms_plan!, attempts: 3 };
+    const result = resolveStep9LaunchContext(legacy, [makeReceipt()], true, 'demo_cat');
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toMatch(/attempts/);
+  });
   it('round-trips BYO arm wheelhouse field command_pip_find_links through shared projectStudyArmsPlanToBrokerArms', () => {
     const wheelhouseDir = '/Volumes/demo_cat/cap_evals/study_config/byo/s1/wheelhouse';
     const byoStudy = makeCalibratedStudy({
+      value_card: { ...makeCalibratedStudy().value_card!, planned_attempts: 3 },
       arms_plan: {
         job_key: 'cap_harbor_regression',
         attempts: 3,

@@ -60,6 +60,74 @@ describe('compileStudyDesign', () => {
     });
     expect(design.claims_matrix.rows[0].origin).toBe('uploaded');
     expect(design.value_card.claims[0].pre_registered_claim).toBe('baseline');
+    expect(design.purpose_brief.execution).toEqual({
+      kind: 'offline',
+      verification: 'offline',
+      harness: 'claude-code',
+    });
+  });
+
+  it.each([1, 3, 5])('uses %i attempts throughout the draft and defers comparison setup', (attempts) => {
+    const raw = { ...input, attempts, evidence: `User requested ${attempts} attempts per task.` };
+    const design = compileStudyDesign(raw, subject);
+    expect(design.value_card.planned_attempts).toBe(attempts);
+    expect(design.arms_plan?.attempts).toBe(attempts);
+    expect(design.purpose_brief).not.toHaveProperty('execution');
+    const comparison = compileStudyDesign({ ...raw, mode: 'compare' }, subject);
+    expect(comparison.value_card.planned_attempts).toBe(attempts);
+    expect(comparison.arms_plan).toBeNull();
+  });
+
+  it.each([0, 6, 20, 21, 2.5, '3', null, true])('refuses invalid attempts %j', (attempts) => {
+    expect(() => compileStudyDesign({ ...input, attempts }, subject)).toThrow(/attempts.*integer.*1 and 5/);
+  });
+
+  it.each([
+    'Run 2 attempts per task.',
+    'Two fresh builds per brief per setup.',
+    'Plan for 2 attempts.',
+    'Use 2 independent attempts for each case.',
+    'Planned attempts: 2',
+    'Plan: 2 attempts.',
+    'Two attempts per task.',
+    '5 attempts each. Updated plan: 2 attempts/task.',
+  ])('explains how to repair an explicit count in %s', (evidence) => {
+    expect(() => compileStudyDesign({ ...input, evidence }, subject)).toThrow(/2 attempts.*5.*Set attempts/);
+  });
+
+  it('checks the plan summary without treating retry behavior, ranges, totals or task instructions as a plan', () => {
+    expect(() => compileStudyDesign(input, { ...subject, subject_ref: 'Test with 2 attempts per task.' })).toThrow(
+      /Set attempts/
+    );
+    const design = compileStudyDesign(
+      {
+        ...input,
+        evidence:
+          '2 cases, 10 attempts total. Login attempts: 3. Allow 1–3 attempts per task or at least 2 attempts per task.',
+        tasks: [{ ...task, goal: 'Allow 2 attempts per task in the retry scheduler.' }],
+      },
+      subject
+    );
+    expect(design.arms_plan?.attempts).toBe(5);
+  });
+
+  it('records only requested capabilities with the selected harness, without changing the environment or proof', () => {
+    const execution = { kind: 'sdk', target: ' Example SDK ', verification: 'clean_install' };
+    const design = compileStudyDesign({ ...input, execution }, subject);
+    expect(design.purpose_brief.execution).toEqual({ ...execution, target: 'Example SDK', harness: 'codex' });
+    expect(design.environment).toEqual({ mode: 'default_ubuntu', allowed_cli_executables: [] });
+    expect(design.claims_matrix.rows[0]).not.toHaveProperty('proof_status');
+  });
+
+  it.each([
+    { kind: 'offline', verification: 'offline', harness: 'codex' },
+    { kind: 'workspace', verification: 'live_workspace', verified: true },
+    { kind: 'other', verification: 'offline' },
+    { kind: 'tool', verification: 'verified' },
+    { kind: 'sdk', verification: 'clean_install', target: '/some/path' },
+    null,
+  ])('refuses malformed execution requests (#%#)', (execution) => {
+    expect(() => compileStudyDesign({ ...input, execution }, subject)).toThrow(/execution/);
   });
 
   it('grounds a repeatable draft in the intake and gates each task only on its own required checks', () => {

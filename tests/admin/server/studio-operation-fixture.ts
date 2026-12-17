@@ -72,6 +72,7 @@ export function fixture() {
     revision: 4,
     ambiguous: false,
     slugs: ['one', 'two'],
+    goal: 'Calculate the account total.',
     lose: 0,
     badDigest: false,
   };
@@ -126,7 +127,7 @@ export function fixture() {
           tasks: state.slugs.map((slug) => ({
             slug,
             work: 'report',
-            goal: 'Calculate the account total.',
+            goal: state.goal,
             checks: ['passes'],
           })),
         },

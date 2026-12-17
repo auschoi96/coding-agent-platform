@@ -1,3 +1,4 @@
+import { MAX_EVAL_ATTEMPTS } from '../../shared/action-types';
 import { z } from 'zod';
 import { MAX_METRIC_DESCRIPTION_CHARS, MAX_REQUESTED_METRICS } from '../../shared/metric-spec-contract';
 import {
@@ -11,12 +12,20 @@ import {
   type StudySubjectInput,
 } from '../../shared/study-types';
 import { validateMetricTemplates } from '../metric-template';
-import { validateArmsPlan, validateClaimsMatrix, validateEnvironmentSpec, validatePurposeBrief } from '../studies';
+import {
+  assertStudyAttemptText,
+  validateArmsPlan,
+  validateClaimsMatrix,
+  validateEnvironmentSpec,
+  validatePurposeBrief,
+} from '../studies';
 
 export const STUDY_DESIGN_GUIDE =
   'Include a nonempty subject_ref describing the work. For the design use exactly this JSON shape\n' +
-  '{"mode":"current","harness":"claude-code","evidence":"User reported duplicate rows in weekly exports.","checks":[{"name":"unique_rows","description":"Each order appears exactly once.","required":true,"verify":"Compare exported IDs to a separate fixture of expected orders.","fail":"An order is missing or repeated."}],"tasks":[{"slug":"deduplicate-orders","work":"bug fix","goal":"Fix weekly exports when an order has two shipments.","checks":["unique_rows"]}]}\n' +
+  '{"mode":"current","harness":"claude-code","attempts":5,"execution":{"kind":"offline","verification":"offline"},"evidence":"User reported duplicate rows in weekly exports.","checks":[{"name":"unique_rows","description":"Each order appears exactly once.","required":true,"verify":"Compare exported IDs to a separate fixture of expected orders.","fail":"An order is missing or repeated."}],"tasks":[{"slug":"deduplicate-orders","work":"bug fix","goal":"Fix weekly exports when an order has two shipments.","checks":["unique_rows"]}]}\n' +
   'Use current for a first measurement or compare for a requested comparison. Choose claude-code or codex. ' +
+  'Set attempts to the requested integer per task per setup (1–5, default 5). Keep plan and evidence consistent with it. ' +
+  'Optional execution describes requested capabilities only. Choose kind offline, sdk, factory, tool or workspace and verification offline, clean_install or live_workspace. Use target for a short product or tool name when known. Specify harness only at the top level. Never infer availability or proof from a request. ' +
   'Cite the user’s input or authorized examples in evidence. Give 1–5 binary checks with unique lower_snake_case names (letter first, max 64 characters), an observable pass condition (1–200 characters), an independent test and a concrete failure case. ' +
   'Use unique task slugs (lowercase letters, digits, underscores or hyphens, alphanumeric first, max 64 characters). List applicable check names once per task. Cover every check. Each task needs at least one required check. All required checks must pass. Others are report-only. ' +
   'Use a short work type (letters, digits, spaces, underscores or hyphens, alphanumeric first, max 64 characters). Keep the goal and generated acceptance check together within 500 characters. ' +
@@ -48,21 +57,27 @@ const remainingTasks = z
 const designSpec = z.strictObject({
   mode: z.enum(['current', 'compare']),
   harness: z.enum(['claude-code', 'codex']),
+  attempts: z.number().int().min(1).max(MAX_EVAL_ATTEMPTS).default(5),
+  execution: z.strictObject({ kind: nonempty, target: nonempty.optional(), verification: nonempty }).optional(),
   evidence: nonempty,
   checks: z.array(checkSpec).min(1).max(MAX_REQUESTED_METRICS),
   tasks: z.array(taskSpec).min(1),
 });
-
-const ATTEMPTS = 5;
 
 /** Compile a reviewable draft only. The caller checks the full intake against G2 and G6. */
 export function compileStudyDesign(raw: unknown, subject: StudySubjectInput): StudyDesign {
   const parsed = designSpec.safeParse(raw);
   if (!parsed.success) {
     const field = parsed.error.issues[0].path.join('.') || 'design';
+    if (field === 'attempts')
+      throw new Error(`Invalid study design at attempts. Use an integer between 1 and ${MAX_EVAL_ATTEMPTS}.`);
+    if (field === 'execution')
+      throw new Error(
+        'Invalid study design at execution. Use kind, verification and optional target. Keep harness at the top level.'
+      );
     throw new Error(`Invalid study design at ${field}. Use the exact compact design fields and nonempty values.`);
   }
-  const { mode, harness, evidence, checks, tasks } = parsed.data;
+  const { mode, harness, attempts, execution, evidence, checks, tasks } = parsed.data;
   const current = mode === 'current';
   if (!subject.subject_ref?.trim()) throw new Error('A study design requires subject_ref describing the work.');
   if (current && subject.byo_runtime) throw new Error('A BYO runtime requires a comparison study.');
@@ -85,10 +100,12 @@ export function compileStudyDesign(raw: unknown, subject: StudySubjectInput): St
 
   const purpose = validatePurposeBrief({
     summary: subject.subject_ref,
+    ...(execution && { execution: { ...execution, harness } }),
     citations: [{ source: 'Study intake', ref: evidence }],
     pillars: checks.map(({ name, description }, i) => ({ id: `P${i + 1}`, title: name, description })),
     out_of_scope: [],
   });
+  assertStudyAttemptText(attempts, purpose);
   const card = validateStudyCardInput({
     claims: checks.map(({ description, verify, fail }, i) => ({
       claim_id: `C${i + 1}`,
@@ -100,7 +117,7 @@ export function compileStudyDesign(raw: unknown, subject: StudySubjectInput): St
       falsifier_rule: fail,
       sequence_order: i + 1,
     })),
-    planned_attempts: ATTEMPTS,
+    planned_attempts: attempts,
     non_productivity_caveat: 'Results cover the tested work and recorded checks only.',
   });
   if (!card.ok) throw new Error(card.errors.join(' '));
@@ -120,7 +137,7 @@ export function compileStudyDesign(raw: unknown, subject: StudySubjectInput): St
       ? validateArmsPlan({
           baseline_only: true,
           job_key: harness === 'codex' ? 'cap_harbor_codex' : 'cap_harbor_regression',
-          attempts: ATTEMPTS,
+          attempts,
           n_concurrent: 2,
           arms: [],
         })
