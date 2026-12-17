@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { StudyTaskFilesProposal } from '../shared/assistant-types';
+import type { StudioFailureCategory, StudioTaskReference } from '../shared/studio-operations';
 import type { DraftStudioTask } from './assistant/routes';
 import { taskPlanContext } from './assistant/study-task-files';
 import { makeDefaultOboVolumeReader, type TaskVolumeReader } from './benchmarks';
@@ -25,32 +26,64 @@ interface Dependencies {
   put?: ReturnType<typeof makeDefaultTaskVolumePutter>;
 }
 
-// Only our local limiter can signal that a turn has not been sent. Do not
-// retry model errors, ambiguous dispatches, proof Jobs or a changed revision.
-async function draftWhenAvailable(deps: Dependencies, context: StudioOperationContext, taskSlug: string) {
+// Only the local limiter can signal that a turn has not been sent. Share
+// its wait budget across the original draft and the one possible repair.
+async function draftWhenAvailable(
+  deps: Dependencies,
+  context: StudioOperationContext,
+  taskSlug: string
+): Promise<{ draft: StudyTaskFilesProposal } | { category: StudioFailureCategory }> {
   const { req, study, signal } = context;
   let remainingSeconds = 65;
+  let repair = false;
   while (true) {
     signal.throwIfAborted();
     try {
-      return await deps.draftStudioTask(req, study.study_id, study.revision_num, taskSlug, signal);
+      const draft = await deps.draftStudioTask(req, study.study_id, study.revision_num, taskSlug, signal, repair);
+      return { draft };
     } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof Error)) return { category: 'uncertain' };
+      const status = 'status' in error ? error.status : undefined;
+      if (status === 401 || status === 403 || error.message === 'Sign in to continue.')
+        return { category: 'authorization' };
+      if (status === 409) return { category: 'identity' };
+      if (status === 429) {
+        if (
+          !('beforeStudioTurn' in error) ||
+          error.beforeStudioTurn !== true ||
+          !('retryAfterSec' in error) ||
+          typeof error.retryAfterSec !== 'number' ||
+          !Number.isSafeInteger(error.retryAfterSec) ||
+          error.retryAfterSec < 1 ||
+          error.retryAfterSec > remainingSeconds
+        )
+          return { category: 'rate_limit' };
+        remainingSeconds -= error.retryAfterSec;
+        await delay(error.retryAfterSec * 1000, undefined, { signal });
+        await context.checkCurrent?.();
+        continue;
+      }
+      const rejected = 'validationRejected' in error && error.validationRejected === true;
+      const repairable = 'repairableDraft' in error && error.repairableDraft === true;
       if (
-        !(error instanceof Error) ||
-        !('beforeStudioTurn' in error) ||
-        error.beforeStudioTurn !== true ||
-        !('status' in error) ||
-        error.status !== 429 ||
-        !('retryAfterSec' in error) ||
-        typeof error.retryAfterSec !== 'number' ||
-        !Number.isSafeInteger(error.retryAfterSec) ||
-        error.retryAfterSec < 1 ||
-        error.retryAfterSec > remainingSeconds
+        (typeof status === 'number' && (status === 408 || status >= 500)) ||
+        ('uncertainDraft' in error && error.uncertainDraft === true) ||
+        error.name === 'AbortError' ||
+        error.name === 'TimeoutError' ||
+        error instanceof TypeError ||
+        'code' in error ||
+        ('timedOut' in error && error.timedOut) ||
+        (!repairable && !rejected && error.message === 'No validated task proposal.')
       )
-        throw error;
-      remainingSeconds -= error.retryAfterSec;
-      await delay(error.retryAfterSec * 1000, undefined, { signal });
-      await context.checkCurrent?.();
+        return { category: 'uncertain' };
+      if (rejected) return { category: 'validation' };
+      if (!repairable) return { category: 'generation' };
+      if (repair) return { category: 'validation' };
+      // This transition must win before sending a second turn. Never catch
+      // a cancellation, a changed study or an ambiguous journal write here.
+      await context.emit({ phase: 'repairing', taskSlug });
+      repair = true;
     }
   }
 }
@@ -111,6 +144,7 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
         return { status: 'submitted' };
       }
 
+      let failed = false;
       for (const taskSlug of command.taskSlugs ?? []) {
         signal.throwIfAborted();
         const saved = previousTasks.find((t) => t.taskSlug === taskSlug);
@@ -118,10 +152,28 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
           await review({ ...context, reference: saved });
           continue;
         }
+        const blocked = context.blockedDrafts?.get(taskSlug);
+        if (blocked) {
+          await emit({ phase: 'failed', taskSlug, category: blocked });
+          failed = true;
+          continue;
+        }
         await emit({ phase: 'preparing', taskSlug });
+        const result = await draftWhenAvailable(deps, context, taskSlug);
+        signal.throwIfAborted();
+        if ('category' in result) {
+          const { category } = result;
+          await emit({ phase: 'failed', taskSlug, category });
+          if (category === 'uncertain') return { status: 'reconcile' };
+          if (category !== 'generation' && category !== 'validation') return { status: 'failed' };
+          failed = true;
+          continue;
+        }
+        await context.checkCurrent?.();
+        const { draft } = result;
+        let reference: StudioTaskReference;
+        let category: StudioFailureCategory = 'identity';
         try {
-          const draft = await draftWhenAvailable(deps, context, taskSlug);
-          await context.checkCurrent?.();
           const normalized = normalizeUploadedTaskFiles(
             draft.files.map(({ path, content }) => ({ path, bytes: Buffer.from(content) }))
           );
@@ -133,6 +185,7 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
             normalized.suggestedRepo !== 'study-' + sha256Hex(study.study_id).slice(0, 32)
           )
             throw new Error('Draft identity changed.');
+          category = 'staging';
           const stagingId = generateTaskStagingId();
           const owner = stagingUserHashOf(actor);
           await asUser(req, async () => {
@@ -143,16 +196,16 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
               });
             }
           });
-          const reference = { taskSlug, stagingId, taskChecksum: normalized.taskChecksum };
+          reference = { taskSlug, stagingId, taskChecksum: normalized.taskChecksum };
           await review({ ...context, reference });
-          await emit({ phase: 'ready', ...reference });
         } catch {
           signal.throwIfAborted();
-          await emit({ phase: 'failed', taskSlug });
+          await emit({ phase: 'failed', taskSlug, category });
           return { status: 'failed' };
         }
+        await emit({ phase: 'ready', ...reference });
       }
-      return { status: 'ready' };
+      return { status: failed ? 'failed' : 'ready' };
     },
   };
 }

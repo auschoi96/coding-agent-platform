@@ -6,6 +6,7 @@
 // - get_study_state              (read-only, OBO SQL study_specs_v1 / study_specs_locked_v1 + study_calibration_v1)
 // - propose_study_step           (proposal-only JSON validated via G1/G2/G3/G6; zero DB writes; never approves/applies)
 
+import { studioSetupError } from '../../shared/studio-readiness';
 import { createHash } from 'node:crypto';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
@@ -56,7 +57,13 @@ import { inspectWheelZipBounded, MAX_ZIP_ARCHIVE_BYTES } from './bounded-zip';
 import type { SignDraftProposalInput } from './draft-confirm';
 import { compileStudyDesign, compileRemainingDesign, STUDY_DESIGN_GUIDE } from './study-design';
 import { getStudyTemplateAsset, STEP_4_GUIDE, STUDY_TEMPLATE_IDS } from './study-templates';
-import { compileStudyTaskFiles, studyTaskDraftSchema } from './study-task-files';
+import {
+  compileStudyTaskFiles,
+  studyTaskDraftSchema,
+  correctMapping,
+  type StudioTaskDraft,
+  TaskMappingError,
+} from './study-task-files';
 import { redactSecrets } from './hooks';
 
 const MAX_WORKSPACE_FILE_BYTES = 64 * 1024;
@@ -82,7 +89,8 @@ export interface StudyToolDeps {
   studio?: AssistantPageContext['studio'];
   onStudyIntake?: (proposal: StudyIntakeProposal) => void;
   onStudyProposal?: (proposal: StudyStepProposal) => void;
-  taskDraft?: { study: StudySpecRevision; slug: string; denylist: string[] };
+  taskDraft?: { study: StudySpecRevision; slug: string; denylist: string[]; original?: StudioTaskDraft };
+  onTaskRejected?: (draft?: StudioTaskDraft) => void;
   onStudyTaskProposal?: (proposal: StudyTaskFilesProposal) => void;
   proposeDraft?: (
     input: Omit<SignDraftProposalInput, 'userId' | 'sessionId'>
@@ -269,11 +277,20 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
   const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
   const proposalOnly = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 
+  // This tool instance belongs to one SDK query. Only the coordinator
+  // may issue a second query after checkpointing a mapping repair.
+  let filesSubmitted = false;
   const proposeStudyTaskFiles = tool(
     'propose_study_task_files',
     'Draft files for the one saved task in the current request. Never executes, stages, saves or proves files.',
     studyTaskDraftSchema,
     (args) => {
+      if (filesSubmitted)
+        return Promise.resolve({
+          isError: true,
+          content: [{ type: 'text', text: 'This request already received test files. Stop here.' }],
+        });
+      filesSubmitted = true;
       try {
         const draft = deps.taskDraft;
         if (!draft || !deps.onStudyTaskProposal) throw new Error('Open the task drafting action in Studio.');
@@ -281,9 +298,13 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
         if (redactSecrets(serialized) !== serialized || scanTextForSensitiveTerms(serialized, draft.denylist).length) {
           throw new Error('Remove sensitive information and draft again using synthetic values.');
         }
-        deps.onStudyTaskProposal(compileStudyTaskFiles(draft.study, draft.slug, args));
+        const corrected = draft.original
+          ? correctMapping(draft.original, args, draft.study.metrics?.map((m) => m.name) ?? [])
+          : args;
+        deps.onStudyTaskProposal(compileStudyTaskFiles(draft.study, draft.slug, corrected));
         return Promise.resolve(ok(deps.wrap, 'propose_study_task_files', { taskSlug: draft.slug, staged: false }));
-      } catch {
+      } catch (error) {
+        deps.onTaskRejected?.(error instanceof TaskMappingError ? args : undefined);
         return Promise.resolve({
           content: [
             {
@@ -300,7 +321,8 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
 
   const getStudyTemplate = tool(
     'get_study_template',
-    'Step 7 setup needs no template. Read a versioned, read-only Value Study Studio template asset by closed allowlist ID (from-session, from-pr, metric_template_v1, claims_matrix_v1, calibration_recipe_v1, worked_example_sdk_bundle, byo_agent_journey_v1).',
+    'Read a versioned Studio example. Use its structure, never its sample facts or access assumptions. Available templates: ' +
+      STUDY_TEMPLATE_IDS.join(', '),
     {
       templateId: z.enum(STUDY_TEMPLATE_IDS),
     },
@@ -617,8 +639,17 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
                   measurement: card?.claims?.length ? (isBaselineCard(card) ? 'baseline' : 'comparison') : null,
                   planned_attempts: Number.isSafeInteger(card?.planned_attempts) ? card?.planned_attempts : null,
                   custom_runtime: Boolean(latest.subject?.byo_runtime),
+                  ...(latest.purpose_brief?.execution ? { requested: latest.purpose_brief.execution } : {}),
                 }
               : null;
+          if (
+            setupContext?.requested &&
+            scanTextForSensitiveTerms(
+              canonicalJsonStringify(setupContext.requested),
+              await readDenylistForStudyTools(deps)
+            ).length
+          )
+            throw new Error('Review restricted setup fields before continuing.');
           const result = ok(deps.wrap, `study:${studyId}`, {
             ...(setupContext ? { setup_context: setupContext } : {}),
             study_id: studyId,
@@ -799,7 +830,15 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
         }
 
         const allowedKeys: Record<Exclude<StudyStepProposal['step'], 4>, readonly string[]> = {
-          2: ['summary', 'citations', 'pillars', 'out_of_scope', 'discovered_graders', 'byo_execution_brief'],
+          2: [
+            'summary',
+            'citations',
+            'pillars',
+            'out_of_scope',
+            'discovered_graders',
+            'byo_execution_brief',
+            'execution',
+          ],
           3: ['claims', 'non_productivity_caveat', 'planned_attempts'],
           5: ['suite_name', 'rows'],
           6: [
@@ -908,7 +947,8 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             before: latest.arms_plan,
             payload: validateArmsPlan(parsed),
           };
-          const modeError = studyModeError(latest.value_card, proposal.payload);
+          const modeError =
+            studyModeError(latest.value_card, proposal.payload) ?? studioSetupError(latest, proposal.payload);
           if (modeError) throw new Error(modeError);
         }
 

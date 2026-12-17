@@ -70,11 +70,22 @@ Open **Evals → Study Studio**. Chat opens for new and returning studies. Descr
 an example. A goal and an existing agent are enough for a first measurement. When a choice changes the
 design, pick a suggested reply or write your own. Open **Manual setup** to edit the same study by field.
 
+Studio checks the installed examples, agent settings and matching setup files it can read. Open
+**Review evidence and planned work** to see which cases have proof, how many attempts are planned
+and what is missing. For a fresh test, ask Studio to draw on example work without using past results.
+A matching filename alone cannot establish that an SDK or factory will run.
+
+The automatic test builder uses offline Python and local fixtures. If you need a clean installation or a
+live workspace check, keep the original goal and provide a compatible test environment. You can also
+choose **Draft an offline pilot** to measure a narrower outcome. An offline output check cannot tell you
+whether customers can install the project. Review each setup and any missing package or access evidence
+before committing to a comparison.
+
 Review the proposed outcome, checks, evidence and cases together. Ask for changes, edit the proposal or
 save an editable draft. **Approve design and prepare tests** locks the success criteria and starts
 preparing eligible cases on the default Ubuntu environment. Drafting uses model credits. You can leave
-the page once the workspace has accepted preparation. Open **Activity** to check progress. If preparation
-stops, resume the missing cases from the saved study. A new sign-in can be necessary after interruption.
+the page once the workspace has accepted preparation. Open **Activity** to check progress. Studio can retry a rejected test mapping once and keep cases that succeeded. If preparation
+stops, review the affected cases and resume eligible work from the saved study. A new sign-in can be necessary after interruption.
 
 **Verify tests** uses compute to check the examples and grading rules. A failed check blocks installation.
 Review the proposed additions and choose **Prepare installation plan**. After reviewing the exact plan,

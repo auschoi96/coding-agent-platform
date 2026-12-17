@@ -1,0 +1,423 @@
+import { studyTaskDraftMetrics, validateByoRuntimeIntake, validateByoRuntimePin } from './study-types';
+import { MAX_EVAL_ATTEMPTS } from './action-types';
+import type { StudySpecRevision, StudyDesign, StudyArmsPlan, StudyArmDraft } from './study-types';
+
+export type DiscoveryState = 'checked' | 'unavailable' | 'partial';
+export interface StudioInventory {
+  suites: {
+    state: DiscoveryState;
+    matches: Array<{
+      name: string;
+      taskCount: number;
+      examples: string[];
+      proofCount: number | null;
+    }>;
+  };
+  runtime: {
+    state: DiscoveryState;
+    // Matching names are leads only. Never treat these as executable packages.
+    matches: Array<{ kind: string; name: string }>;
+  };
+  published: {
+    state: DiscoveryState;
+    agents: Array<{ harness: 'claude-code' | 'codex'; model: string | null }>;
+    skills: string[];
+    tools: string[];
+  };
+}
+
+export interface StudioExecution {
+  kind: 'offline' | 'sdk' | 'factory' | 'tool' | 'workspace';
+  target?: string;
+  verification: 'offline' | 'clean_install' | 'live_workspace';
+  harness: 'claude-code' | 'codex';
+}
+
+export interface StudioReadiness {
+  execution: StudioExecution;
+  inventory: StudioInventory;
+  canPrepare: boolean;
+  blockers: string[];
+  nextAction: string;
+  taskCount: number;
+  attempts: number | null;
+  setups: number | null;
+  trials: number | null;
+  coverage: string;
+}
+
+export function parseStudioExecution(raw: unknown): StudioExecution {
+  const invalid = () => new Error('Specify the workflow, how to test it and which agent to use.');
+  if (typeof raw !== 'object' || !raw || Array.isArray(raw)) throw invalid();
+  const data = raw as Record<string, unknown>;
+  const { kind, target, verification, harness } = data;
+  if (
+    Object.keys(data).some((k) => !['kind', 'target', 'verification', 'harness'].includes(k)) ||
+    (kind !== 'offline' && kind !== 'sdk' && kind !== 'factory' && kind !== 'tool' && kind !== 'workspace') ||
+    (verification !== 'offline' && verification !== 'clean_install' && verification !== 'live_workspace') ||
+    (harness !== 'claude-code' && harness !== 'codex')
+  )
+    throw invalid();
+  if (
+    target !== undefined &&
+    (typeof target !== 'string' || !/^[\p{L}\p{N}][\p{L}\p{N} ._+-]{0,79}$/u.test(target.trim()))
+  )
+    throw new Error('Use a short product or tool name, without a URL or a file path.');
+  return { kind, verification, harness, ...(typeof target === 'string' ? { target: target.trim() } : {}) };
+}
+
+export type StudyScope = StudySpecRevision | StudyDesign;
+
+export function unavailableStudioInventory(): StudioInventory {
+  return {
+    suites: { state: 'unavailable', matches: [] },
+    runtime: { state: 'unavailable', matches: [] },
+    published: { state: 'unavailable', agents: [], skills: [], tools: [] },
+  };
+}
+
+// Old saved designs have no execution declaration. Prefer explicit requirements,
+// but never allow an "offline" declaration to erase a conflicting acceptance test.
+export function studioExecution(study: StudyScope): StudioExecution {
+  return executionFor(study, false);
+}
+
+function executionFor(study: StudyScope, preparing: boolean): StudioExecution {
+  const declared = study.purpose_brief?.execution;
+  const rows = study.claims_matrix?.rows ?? [];
+  const remaining =
+    preparing && 'status' in study && study.status === 'card_locked'
+      ? rows.filter((r) => r.origin === 'uploaded' && !r.proof_status)
+      : rows;
+  const subset = remaining.length > 0 && remaining.length < rows.length;
+  let claims = study.value_card?.claims ?? [];
+  let metrics = study.metrics ?? [];
+  if (subset) {
+    const covered = new Set(remaining.flatMap((r) => [r.claim_id, ...r.claims_covered]));
+    const linked = new Set(remaining.flatMap((r) => studyTaskDraftMetrics(r, metrics) ?? []));
+    claims = claims.filter((c) => covered.has(c.claim_id));
+    metrics = metrics.filter((m) => linked.has(m));
+  }
+  const acceptance = [
+    ...claims.flatMap((c) => [c.claim_text, c.ground_truth_ref]),
+    ...metrics.map((m) => m.description),
+    ...remaining.map((row) => row.prompt_goal),
+  ].join('\n');
+  const goal = [study.purpose_brief?.summary, 'subject' in study ? study.subject.subject_ref : ''].join(' ');
+  const clean =
+    /\b(?:clean|fresh|empty|isolated) (?:customer )?(?:install(?:ation)?|machine|environment|workspace|container)\b|\b(?:install|download|fetch) (?:all |its |the |project )?(?:dependencies|packages|wheels|libraries)\b|\b(?:pip|npm|pnpm) install\b|\b(?:execute|run) (?:the )?(?:documented |provided )?(?:shell |setup |installation )?commands?\b/i;
+  const live =
+    /\b(?:deploy(?:s|ed|ing)? (?:the |a |an )?(?:app|bundle|project|job|pipeline|to)|live (?:databricks|workspace|cluster|warehouse|api|service)|(?:use|query|call|access) (?:the |a )?(?:external api|sql warehouse|production database)|connect to (?:the |a )?(?:workspace|database)|(?:run|execute) (?:on|in) (?:a |the )?(?:databricks )?(?:cluster|workspace))\b/i;
+  const verification =
+    declared?.verification === 'live_workspace' || live.test(acceptance)
+      ? 'live_workspace'
+      : declared?.verification === 'clean_install' || clean.test(acceptance)
+        ? 'clean_install'
+        : 'offline';
+  const inferred = /\bfactor(?:y|ies)\b/i.test(goal)
+    ? 'factory'
+    : /\bsdk\b/i.test(goal)
+      ? 'sdk'
+      : /\b(?:mcp|skill|tool)\b/i.test(goal)
+        ? 'tool'
+        : 'offline';
+  const kind = declared?.kind && declared.kind !== 'offline' ? declared.kind : inferred;
+  const harness = study.arms_plan
+    ? study.arms_plan.job_key === 'cap_harbor_codex'
+      ? 'codex'
+      : 'claude-code'
+    : (declared?.harness ?? (/\bcodex\b/i.test(goal) ? 'codex' : 'claude-code'));
+  return { kind, verification, harness, ...(declared?.target ? { target: declared.target } : {}) };
+}
+
+// This is eligibility for the fixed Python task generator, never permission
+// to launch a run or a restriction on manual benchmarks.
+export function offlineBlocker(study: StudyScope): string | null {
+  const { verification } = executionFor(study, true);
+  if (verification === 'clean_install')
+    return 'The offline tests cannot install dependencies or follow customer setup commands on a clean machine.';
+  if (verification === 'live_workspace')
+    return 'The offline tests cannot verify a deployment or call a live workspace.';
+  return null;
+}
+
+export function assessStudioReadiness(
+  study: StudyScope,
+  inventory: StudioInventory = unavailableStudioInventory()
+): StudioReadiness {
+  const execution = studioExecution(study);
+  const rows = study.claims_matrix?.rows ?? [];
+  const taskCount = rows.length;
+  const attempts = study.value_card?.planned_attempts ?? study.arms_plan?.attempts ?? null;
+  const setups = study.arms_plan ? 1 + study.arms_plan.arms.length : null;
+  const total = attempts && setups && taskCount ? taskCount * attempts * setups : null;
+  const blocker = offlineBlocker(study);
+  const reasons: string[] = [];
+  if (blocker) reasons.push(blocker);
+  if (!taskCount) reasons.push('There are no cases to verify yet.');
+  // Only the installed suite listing can identify the exact remaining batch.
+  // AgentSetup and prepareMissingTests check every missing row and the batch limit.
+  const locked = 'status' in study && study.status === 'card_locked';
+  if (!locked && taskCount > 25) reasons.push('Automatic preparation supports up to 25 cases per batch.');
+  if (study.environment?.mode !== 'default_ubuntu' || ('subject' in study && study.subject.byo_runtime))
+    reasons.push('This environment needs its own verified tests.');
+  const eligible = rows.filter(
+    (r) => r.origin === 'uploaded' && !r.proof_status && studyTaskDraftMetrics(r, study.metrics)
+  );
+  if (taskCount && (locked ? !eligible.length : eligible.length !== taskCount))
+    reasons.push('Some cases need existing files or a different verification method.');
+  if (attempts && attempts > MAX_EVAL_ATTEMPTS)
+    reasons.push(
+      'The current runner supports at most ' + MAX_EVAL_ATTEMPTS + ' attempts per case. Choose a smaller count.'
+    );
+  const canPrepare = !reasons.length;
+  const hasRuntime = execution.kind === 'sdk' || execution.kind === 'factory';
+  const target = execution.target || (execution.kind === 'factory' ? 'the factory' : 'the SDK');
+  const setupError = study.arms_plan && studioSetupError(study, study.arms_plan);
+  const needsRuntime = hasRuntime && (!study.arms_plan || !!setupError);
+  if (setupError) reasons.push(setupError);
+  if (needsRuntime) {
+    reasons.push(
+      inventory.runtime.matches.length
+        ? 'I found possible setup files, but haven’t verified a runnable version of ' + target + '.'
+        : inventory.runtime.state === 'checked'
+          ? 'I couldn’t find a verified setup for ' + target + ' in the study files.'
+          : 'I couldn’t verify access to a runnable version of ' + target + '.'
+    );
+  }
+  if (!study.arms_plan) reasons.push('The setups to compare have not been verified.');
+  if (study.arms_plan && !study.arms_plan.baseline_only && hasRuntime && !needsRuntime)
+    reasons.push('A runtime is specified. Version, execution and access still need verification.');
+  if (execution.kind === 'tool' && execution.target && !inventory.published.tools.includes(execution.target))
+    reasons.push('Access to the requested tool is unverified. A related tool is not interchangeable.');
+  if (study.arms_plan && attempts !== study.arms_plan.attempts)
+    reasons.push('The setup and the success criteria specify different attempt counts.');
+  if (
+    inventory.published.state === 'checked' &&
+    !inventory.published.agents.some((a) => a.harness === execution.harness)
+  )
+    reasons.push('I couldn’t find the proposed agent in the published settings.');
+  const suite = inventory.suites.matches.find((s) => study.claims_matrix?.suite_name?.endsWith('/' + s.name + '.yaml'));
+  if (suite && suite.proofCount !== suite.taskCount) reasons.push('The installed benchmark still needs verification.');
+  const nextAction = blocker
+    ? 'Keep this goal and supply a compatible test environment, or ask me for a narrower offline check. I’ll only change the goal if you choose to.'
+    : (setupError ??
+      (needsRuntime
+        ? 'Ask your team for the approved package location, version and how to start ' + target + '.'
+        : (reasons[0] ?? 'Review the design before preparing tests. Running them requires separate approval.')));
+  const workTypes = new Set(rows.map((t) => t.work_type.toLowerCase().trim())).size;
+  const coverage =
+    taskCount +
+    ' distinct ' +
+    (taskCount === 1 ? 'case' : 'cases') +
+    ' across ' +
+    workTypes +
+    ' ' +
+    (workTypes === 1 ? 'type' : 'types') +
+    ' of work. Repeating a case measures consistency, not broader coverage.';
+  return {
+    execution,
+    inventory,
+    canPrepare,
+    blockers: reasons,
+    nextAction,
+    taskCount,
+    attempts,
+    setups,
+    trials: total,
+    coverage,
+  };
+}
+
+const toolName = /^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+){2}$/;
+const packageName = (name: string) => name.toLowerCase().replace(/[ ._-]+/g, '-');
+
+// Compare complete package identities. A comment, hash on another dependency,
+// conflicting pin or a similar distribution name cannot establish a binding.
+function lockedSdk(lock: string, name: string) {
+  const entries = lock
+    .replace(/\\[ \t]*\r?\n/g, ' ')
+    .split(/\r?\n/)
+    .map((line) => line.split('#')[0].trim().split(/\s+/))
+    .filter(([spec]) => packageName(spec.split('==')[0]) === name);
+  if (entries.length !== 1) return null;
+  const [spec, hash, ...extra] = entries[0];
+  if (extra.length || !/^--hash=sha256:[0-9a-f]{64}$/i.test(hash ?? '')) return null;
+  return { version: spec.split('==')[1], sha: hash.slice('--hash=sha256:'.length).toLowerCase() };
+}
+
+function requiresSdk(study: StudyScope, intent: StudioExecution): boolean {
+  if (intent.kind !== 'factory') return intent.kind === 'sdk';
+  if ('subject' in study && study.subject.byo_runtime?.runtime_kind === 'python_sdk') return true;
+  const descriptions = [
+    intent.target,
+    study.purpose_brief?.summary,
+    'subject' in study && study.subject.subject_ref,
+    ...(study.purpose_brief?.citations?.filter((c) => c.source === 'Study intake').map((c) => c.ref) ?? []),
+  ];
+  return descriptions.some((text) => text && /(?:^|[^a-z0-9])sdk(?:$|[^a-z0-9])/i.test(text));
+}
+
+function matchesSdk(study: StudyScope, target: string | undefined, arm: StudyArmDraft): boolean {
+  if (arm.agent !== 'command' || !('subject' in study) || !study.environment) return false;
+  const intake = validateByoRuntimeIntake(study.subject.byo_runtime);
+  const { byo_runtime_pin, mode, base_image } = study.environment;
+  const checked = validateByoRuntimePin(byo_runtime_pin, mode, base_image);
+  if (!intake.ok || !checked.ok) return false;
+  const runtime = intake.value;
+  const pin = checked.value;
+  if (
+    !pin.config_dir ||
+    arm.command_config_dir !== pin.config_dir ||
+    (runtime.agent_dir_ref.startsWith('/Volumes/') && runtime.agent_dir_ref !== pin.config_dir) ||
+    arm.command_setup_requirements !== pin.setup_requirements_path ||
+    arm.command_pip_find_links !== pin.pip_find_links_dir ||
+    arm.command_argv_json?.trim() !== runtime.driver_argv_json ||
+    JSON.stringify(arm.command_env_allowlist ?? []) !== JSON.stringify(runtime.env_allowlist ?? [])
+  )
+    return false;
+
+  // Older BYO studies predate execution.target. Only a validated, unambiguous
+  // intake pin can supply the missing distribution name.
+  if (!target && !study.purpose_brief?.execution) {
+    const locked = (runtime.setup_requirements_lock ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.split('#')[0].trim())
+      .filter((line) => line.includes('=='));
+    target = runtime.sdk_package?.split('==')[0] ?? (locked.length === 1 ? locked[0].split('==')[0] : undefined);
+  }
+  if (!target) return false;
+  const requested = target.replace(/(?:[- ]powered)?\s+factory$/i, '');
+  const version = requested.match(/\s+v?(\d[\w.+-]*)$/i);
+  const name = packageName(requested.slice(0, version?.index));
+  const [pkg, release] = runtime.sdk_package?.split('==') ?? [];
+  const intakePin = lockedSdk(runtime.setup_requirements_lock ?? '', name);
+  const approved = pkg ? { version: release, sha: runtime.sdk_wheel_sha256 } : intakePin;
+  if (!approved || (pkg && packageName(pkg) !== name) || (version && version[1] !== approved.version)) return false;
+  if (runtime.setup_requirements_lock && (intakePin?.version !== approved.version || intakePin?.sha !== approved.sha))
+    return false;
+  if (pin.setup_requirements_path) {
+    const actual = lockedSdk(pin.setup_requirements_lock ?? '', name);
+    if (!actual || actual.version !== approved.version || actual.sha !== approved.sha) return false;
+  }
+  const wheels = pin.sdk_pins?.filter((p) => packageName(p.package_spec.split('==')[0]) === name) ?? [];
+  return (
+    (pin.strategy !== 'custom_image' && !wheels.length) ||
+    (wheels.length === 1 &&
+      wheels[0].package_spec.split('==')[1] === approved.version &&
+      wheels[0].sha256 === approved.sha)
+  );
+}
+
+// A proposed setup is a review aid. It cannot grant access, substitute a skill
+// for an executable, or waive the broker's deployment and spend checks.
+export function studioSetupError(study: StudyScope, plan: StudyArmsPlan): string | null {
+  const declared = study.purpose_brief?.execution;
+  const intent = studioExecution(study);
+  const expected = declared?.harness === 'codex' ? 'cap_harbor_codex' : 'cap_harbor_regression';
+  if (declared && plan.job_key !== expected) return 'Use the agent selected for this study.';
+  if (plan.attempts > MAX_EVAL_ATTEMPTS)
+    return 'The current runner allows up to ' + MAX_EVAL_ATTEMPTS + ' attempts per case.';
+  if (plan.baseline_only) return null;
+  const pair = plan.report_pair;
+  const compared = pair ? plan.arms.filter((a) => a.name === pair.reference || a.name === pair.candidate) : plan.arms;
+  const distinct = (matches: (a: StudyArmDraft) => boolean) =>
+    pair ? compared.length === 2 && compared.filter(matches).length === 1 : compared.some(matches);
+  const target = intent.target;
+  if (declared?.kind === 'tool' && !target) return 'Enter the full tool service name before locking this comparison.';
+  if (intent.kind === 'tool' && target) {
+    const explicit = plan.shipped_components === 'none';
+    if (
+      !toolName.test(target) ||
+      !explicit ||
+      !distinct((a) => a.agent !== 'command' && !!a.mcp_servers?.split(',').some((s) => s.trim() === target))
+    )
+      return (
+        'Use the exact reviewed tool name for ' + target + ' in one setup and explicitly exclude it from the other.'
+      );
+  }
+  if (intent.kind === 'sdk' || intent.kind === 'factory') {
+    const sdk = requiresSdk(study, intent);
+    if (sdk && !distinct((arm) => matchesSdk(study, target, arm)))
+      return (
+        'This comparison needs an executable setup for ' +
+        (target ?? 'the requested SDK') +
+        '. Match the SDK package, version and hash to the reviewed driver, configuration and runtime pins.'
+      );
+    if (!sdk && !distinct((a) => a.agent !== 'command' && !!a.subagents_dir?.trim()))
+      return 'This factory comparison needs a distinct native subagent setup.';
+  }
+  return null;
+}
+
+// Suggest the isolated comparison only for an exact, unique service identity.
+// Name fragments and a general service matching a specialized provider never qualify.
+export function publishedToolComparison(
+  study: StudySpecRevision,
+  tools: readonly string[] | undefined
+): StudyArmsPlan | null {
+  const intent = study.purpose_brief?.execution;
+  const attempts = study.value_card?.planned_attempts;
+  if (
+    !intent ||
+    intent.kind !== 'tool' ||
+    !intent.target ||
+    !attempts ||
+    attempts > MAX_EVAL_ATTEMPTS ||
+    study.arms_plan ||
+    study.subject.byo_runtime ||
+    study.value_card?.claims.every((c) => c.pre_registered_claim === 'baseline') ||
+    !Array.isArray(tools)
+  )
+    return null;
+  const name = intent.target;
+  if (!toolName.test(name) || tools.filter((t) => t === name).length !== 1) return null;
+  return {
+    job_key: intent.harness === 'codex' ? 'cap_harbor_codex' : 'cap_harbor_regression',
+    attempts,
+    n_concurrent: 2,
+    shipped_components: 'none',
+    arms: [{ name: 'with-tool', mcp_servers: name }],
+  };
+}
+
+// Only a reviewed intake and the same pinned driver may populate an SDK setup.
+// Discovery names or model-generated commands alone never supply this plan.
+export function proposedSdkComparison(study: StudySpecRevision): StudyArmsPlan | null {
+  const intent = study.purpose_brief?.execution;
+  const runtime = study.subject.byo_runtime;
+  const pin = study.environment?.byo_runtime_pin;
+  const attempts = study.value_card?.planned_attempts;
+  if (
+    !intent ||
+    intent.kind !== 'sdk' ||
+    !intent.target ||
+    !runtime ||
+    !pin?.config_dir ||
+    study.arms_plan ||
+    study.status !== 'card_locked' ||
+    !attempts ||
+    attempts > MAX_EVAL_ATTEMPTS ||
+    !study.value_card?.claims.some((c) => c.pre_registered_claim !== 'baseline')
+  )
+    return null;
+  const candidate: StudyArmDraft = {
+    name: 'with-sdk',
+    kind: 'command',
+    agent: 'command',
+    command_argv_json: runtime.driver_argv_json,
+    command_config_dir: pin.config_dir,
+    ...(pin.setup_requirements_path ? { command_setup_requirements: pin.setup_requirements_path } : {}),
+    ...(pin.pip_find_links_dir ? { command_pip_find_links: pin.pip_find_links_dir } : {}),
+    ...(pin.claude_dropins_dir ? { claude_dropins_dir: pin.claude_dropins_dir } : {}),
+    ...(runtime.env_allowlist?.length ? { command_env_allowlist: [...runtime.env_allowlist] } : {}),
+  };
+  const plan: StudyArmsPlan = {
+    job_key: intent.harness === 'codex' ? 'cap_harbor_codex' : 'cap_harbor_regression',
+    shipped_components: 'none',
+    attempts,
+    n_concurrent: 2,
+    arms: [candidate],
+  };
+  return studioSetupError(study, plan) ? null : plan;
+}

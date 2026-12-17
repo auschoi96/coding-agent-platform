@@ -7,6 +7,7 @@
 // - /Volumes/<catalog>/cap_evals/study_config/scrub_denylist.txt (runtime-only G6 denylist)
 
 import type { EvalArmSpec } from './action-types';
+import type { StudioExecution, StudioReadiness } from './studio-readiness';
 import { MAX_REQUESTED_METRICS, METRIC_NAME_RE } from './metric-spec-contract';
 import type {
   BenchmarkMetricDirection,
@@ -49,6 +50,7 @@ export const STUDY_CLAIM_ID_RE = /^[A-Za-z][A-Za-z0-9_-]{0,15}$/;
 export const STUDY_TASK_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const MAX_STUDY_CLAIM_TEXT_CHARS = 280;
 export const MAX_STUDY_CLAIMS = 10;
+export const MAX_STUDY_ATTEMPTS = 20;
 export const MAX_STUDY_DENYLIST_BYTES = 64 * 1024;
 export const MAX_STUDY_DENYLIST_TERMS = 500;
 
@@ -141,6 +143,7 @@ export interface StudyDesign {
 
 export interface StudyIntakeProposal {
   design?: StudyDesign;
+  readiness?: StudioReadiness;
   studyId: string;
   subject: StudySubjectInput;
   persisted: false;
@@ -169,6 +172,8 @@ export interface StudyPillar {
 
 export interface StudyPurposeBrief {
   summary: string;
+  /** Requested capabilities only. Availability and proof are checked separately. */
+  execution?: StudioExecution;
   citations: StudyCitation[];
   pillars: StudyPillar[];
   out_of_scope: string[];
@@ -387,12 +392,37 @@ export interface StudyArmsPlan {
   mde_note?: string | null;
 }
 
+// Recognize explicit counts only in study planning text. Task prompts and checks
+// may legitimately describe independent retry limits.
+const ATTEMPT_WORDS =
+  'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty'.split(
+    ' '
+  );
+const ATTEMPT_STATEMENTS = [
+  /(?<![\w./–—-]|at least |at most |up to |\d to )(\d+|[a-z]+)\s+(?:(?:independent|fresh)\s+)?(?:attempts?|runs?|builds?)\b(?:\s+each\b|\s*(?:\/|per\s+|for each\s+)(?:task|case|scenario|prompt|brief|project)\b)/gi,
+  /(?:\bplanned[_ ]attempts|\battempts per task|(?:^|[.;,\n]\s*)attempts)\s*[:=]\s*(\d+)\b(?![-–—])/gi,
+  /(?:^|\b(?:plan for|plan:|planned|requested|run|use)\s+)(\d+|[a-z]+)\s+attempts?(?=$|[.,;!])/gi,
+];
+
+export function studyAttemptTextError(attempts: number, text: string): string | null {
+  for (const pattern of ATTEMPT_STATEMENTS) {
+    for (const [, count] of text.matchAll(pattern)) {
+      const value = /^\d+$/.test(count) ? Number(count) : ATTEMPT_WORDS.indexOf(count.toLowerCase());
+      if (value >= 0 && value !== attempts)
+        return `The plan or evidence specifies ${value} attempts but the design uses ${attempts}. Set attempts to the requested count and remove or correct the conflicting count in the text.`;
+    }
+  }
+  return null;
+}
+
 export function studyModeError(card: StudyValueCard | null, plan: StudyArmsPlan): string | null {
   if (isBaselineCard(card) !== (plan.baseline_only === true))
     return 'Match the measurement type to the locked Value Card. Reuse the setup in a new study to change the goal.';
   if (plan.baseline_only && (plan.arms.length || plan.report_pair))
     return 'Measure the current setup alone without candidates or a direct comparison.';
-  return null;
+  if (card?.planned_attempts != null && card.planned_attempts !== plan.attempts)
+    return `Set arms_plan.attempts to ${card.planned_attempts} to match the Value Card (planned_attempts). Reuse the setup in a new study to change a locked count.`;
+  return plan.mde_note ? studyAttemptTextError(plan.attempts, plan.mde_note) : null;
 }
 
 export interface StudySpecRevision {
@@ -903,9 +933,9 @@ export function validateStudyCardInput(raw: unknown): ValidationOutcome<StudyVal
       typeof raw.planned_attempts !== 'number' ||
       !Number.isInteger(raw.planned_attempts) ||
       raw.planned_attempts < 1 ||
-      raw.planned_attempts > 20
+      raw.planned_attempts > MAX_STUDY_ATTEMPTS
     ) {
-      errors.push('value_card.planned_attempts must be an integer between 1 and 20.');
+      errors.push(`value_card.planned_attempts must be an integer between 1 and ${MAX_STUDY_ATTEMPTS}.`);
     } else {
       plannedAttempts = raw.planned_attempts;
     }

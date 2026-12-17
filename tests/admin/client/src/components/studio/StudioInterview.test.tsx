@@ -1,5 +1,7 @@
 import { act, type ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SavedReadiness } from '@/components/studio/SavedReadiness';
+import { assessStudioReadiness } from '@app/shared/studio-readiness';
 import { StudioInterview } from '@/components/studio/StudioInterview';
 import { AUTH_FAILURE_EVENT } from '@/lib/kit';
 import type { StudySpecRevision } from '@app/shared/study-types';
@@ -449,36 +451,157 @@ describe('Studio conversation', () => {
     expect(chat).toHaveBeenCalledTimes(3);
   });
 
-  it('requires fresh consent after a design edit and saves the exact reviewed proposal', async () => {
+  const reportDesign = {
+    purpose_brief: { ...goal.payload, pillars: [{ id: 'P1', title: 'totals', description: 'Totals match' }] },
+    value_card: {
+      claims: [
+        {
+          claim_id: 'C1',
+          claim_text: 'Totals match',
+          pre_registered_claim: 'baseline',
+          estimand: 'fixed_suite',
+          falsifier_rule: 'A total differs',
+          ground_truth_ref: 'Compare totals',
+        },
+      ],
+    },
+    metrics: [{ name: 'totals', description: 'Totals match', kind: 'gating', source: 'tests', range: [0, 1] }],
+    claims_matrix: {
+      rows: [
+        {
+          task_slug: 'report',
+          origin: 'uploaded',
+          work_type: 'review',
+          claims_covered: ['C1'],
+          prompt_goal: 'Review the totals',
+          report_only_metrics: [],
+        },
+      ],
+    },
+    environment: { mode: 'default_ubuntu' },
+    arms_plan: { baseline_only: true, job_key: 'cap_harbor_codex', attempts: 3, arms: [] },
+  };
+
+  it('makes the narrower scope an explicit choice and preserves the original handoff until the user agrees', async () => {
     const design = {
-      purpose_brief: { ...goal.payload, pillars: [{ id: 'P1', title: 'totals', description: 'Totals match' }] },
+      ...reportDesign,
+      arms_plan: null,
+      purpose_brief: {
+        ...reportDesign.purpose_brief,
+        execution: { kind: 'sdk', target: 'Mason SDK', harness: 'claude-code', verification: 'clean_install' },
+      },
+    };
+    const proposal = { studyId: 'handoff', subject: study.subject, design, persisted: false };
+    await mount();
+    chat.mockResolvedValueOnce(
+      reply('The offline verifier cannot test installation.', { type: 'study_intake_proposal', proposal })
+    );
+    await send('Will the project install on a clean machine?');
+    expect(find('studio-create-proposal')).toBeUndefined();
+    expect(find('studio-narrow-proposal')).toBeDefined();
+    expect(chat).toHaveBeenCalledTimes(1);
+    chat.mockResolvedValueOnce(
+      reply('This only checks output.', {
+        type: 'study_intake_proposal',
+        proposal: { ...proposal, design: reportDesign },
+      })
+    );
+    await click('studio-narrow-proposal');
+    expect(requestBody(1)).toMatchObject({ sessionId: 'sess-one' });
+    expect(find('studio-create-proposal')).toBeDefined();
+    expect(props.onCreate).not.toHaveBeenCalled();
+    await click('Restore previous proposal');
+    expect(find('studio-create-proposal')).toBeUndefined();
+    expect(find('studio-narrow-proposal')).toBeDefined();
+    expect(chat).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps an infeasible comparison editable without a setup and never requests a lock', async () => {
+    const design = {
+      ...reportDesign,
+      arms_plan: null,
       value_card: {
+        planned_attempts: 4,
         claims: [
           {
-            claim_id: 'C1',
-            claim_text: 'Totals match',
-            pre_registered_claim: 'baseline',
-            estimand: 'fixed_suite',
-            falsifier_rule: 'A total differs',
-            ground_truth_ref: 'Compare totals',
+            ...reportDesign.value_card.claims[0],
+            pre_registered_claim: 'better',
+            ground_truth_ref: 'Verify on a clean machine',
           },
         ],
       },
-      metrics: [{ name: 'totals', description: 'Totals match', kind: 'gating' }],
-      claims_matrix: {
-        rows: [
-          {
-            task_slug: 'report',
-            work_type: 'review',
-            claims_covered: ['C1'],
-            prompt_goal: 'Review the totals',
-            report_only_metrics: [],
-          },
-        ],
-      },
-      environment: { mode: 'default_ubuntu' },
-      arms_plan: { baseline_only: true, job_key: 'cap_harbor_codex', attempts: 3, arms: [] },
     };
+    const readiness = assessStudioReadiness(study);
+    readiness.inventory.suites = {
+      state: 'partial',
+      matches: [{ name: 'exports', taskCount: 8, proofCount: 3, examples: ['Check totals'] }],
+    };
+    readiness.blockers = ['This check needs an installation.'];
+    readiness.nextAction = 'Supply a compatible environment.';
+    const proposal = { studyId: 'report', subject: study.subject, design, readiness, persisted: false };
+    await mount();
+    chat.mockResolvedValueOnce(reply('Review this comparison.', { type: 'study_intake_proposal', proposal }));
+    await send('Compare report generators');
+    expect(find('studio-readiness')?.textContent).toMatch(
+      /needs an installation.*Supply a compatible environment.*exports.*8 tasks.*3 proven.*Check totals/
+    );
+    expect(find('studio-create-proposal')).toBeUndefined();
+    await click('studio-edit-design');
+    const choices = nodes(find('studio-inline-editor')).filter((n) => n.tagName === 'SELECT');
+    expect(choices).toHaveLength(1);
+    change(choices[0], '3');
+    await click('Review edits');
+    expect(find('studio-readiness')?.textContent).toContain('1 task × setup count unknown × 3 attempts');
+    expect(find('studio-readiness')?.textContent).toContain('Evaluation cost is unknown');
+    expect(find('studio-create-proposal')).toBeUndefined();
+    change('studio-intake-check', '');
+    await click('studio-save-only');
+    expect(props.onCreate).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ design: { ...design, value_card: { ...design.value_card, planned_attempts: 3 } } }),
+      'sess-one'
+    );
+  });
+
+  it('counts each planned trial once and keeps missing proof distinct from zero', async () => {
+    const design = {
+      ...reportDesign,
+      arms_plan: { job_key: 'cap_harbor_codex', attempts: 3, arms: [{ name: 'proposed' }] },
+    };
+    const proposal = { studyId: 'report', subject: study.subject, design, persisted: false };
+    await mount();
+    chat.mockResolvedValueOnce(reply('Review the comparison.', { type: 'study_intake_proposal', proposal }));
+    await send('Compare agents');
+    expect(find('studio-readiness')?.textContent).toContain('1 task × 2 setups × 3 attempts · 6 trials');
+    expect(find('studio-readiness')?.textContent).toContain('Matching benchmarks · unavailable');
+    expect(find('study-design-preview')?.textContent).not.toMatch(/0 proven|planned evaluation attempts/);
+  });
+
+  it('withholds approval for a stale saved revision and preserves input through a recheck', async () => {
+    const snapshot = {
+      studyId: study.study_id,
+      revision: study.revision_num,
+      readiness: {
+        ...assessStudioReadiness(study),
+        canPrepare: true,
+        blockers: [],
+        nextAction: 'Review this benchmark.',
+      },
+    };
+    chat.mockResolvedValueOnce(Response.json({ ...snapshot, revision: 1 }));
+    const activity = <SavedReadiness study={study}>{(allowed) => allowed && <button>Approve</button>}</SavedReadiness>;
+    await mount({ study: { ...study, assistant_session_id: null }, activity });
+    expect(chat).toHaveBeenCalledExactlyOnceWith('/api/cc/studies/review/readiness');
+    expect(find('Approve')).toBeUndefined();
+    expect(find('studio-readiness')).toBeUndefined();
+    change('studio-message', 'Keep my draft');
+    chat.mockResolvedValueOnce(Response.json(snapshot));
+    await click('Recheck readiness');
+    expect(find('Approve')).toBeDefined();
+    expect(handlers('studio-message').value).toBe('Keep my draft');
+  });
+
+  it('requires fresh consent after a design edit and saves the exact reviewed proposal', async () => {
+    const design = reportDesign;
     const intake = { studyId: 'anomalies', subject: study.subject, design, persisted: false };
     await mount();
     chat.mockResolvedValueOnce(reply('Review this proposal.', { type: 'study_intake_proposal', proposal: intake }));

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import type { ReactNode } from 'react';
+import { assessStudioReadiness } from '@app/shared/studio-readiness';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
@@ -666,10 +667,18 @@ function installGuideMockServer(
     if (url === '/api/cc/assistant/sessions') return Promise.resolve(jsonResponse({ sessions: [] }));
 
     if (url === '/api/cc/benchmarks/suites') return Promise.resolve(jsonResponse(suiteData));
-    const stateRead = url.match(/^\/api\/cc\/studies\/([^/]+)\/(launch-history|experience)$/);
+    const stateRead = url.match(/^\/api\/cc\/studies\/([^/]+)\/(launch-history|experience|readiness)$/);
     if (stateRead && method === 'GET') {
       const study = studies.find((s) => s.study_id === decodeURIComponent(stateRead[1]));
       if (!study) return Promise.resolve(jsonResponse({ error: 'Study not found' }, 404));
+      if (stateRead[2] === 'readiness')
+        return Promise.resolve(
+          jsonResponse({
+            studyId: study.study_id,
+            revision: study.revision_num,
+            readiness: assessStudioReadiness(study),
+          })
+        );
       return Promise.resolve(
         jsonResponse(
           stateRead[2] === 'experience'

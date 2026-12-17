@@ -1,0 +1,366 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import { unavailableStudioInventory, type StudioInventory } from '../../shared/studio-readiness';
+import { scanTextForSensitiveTerms } from '../../shared/study-types';
+import { isSecretKeyName, mapWithConcurrency } from '../changes';
+import {
+  ENV_NAME_RE,
+  MAX_SUITE_TASKS,
+  parseJsonStrict,
+  parsePlainKitYaml,
+  SHA256_RE,
+  SUITE_NAME_RE,
+} from '../input-edits';
+import { installRecordPath, PLAIN_CATALOG_RE, type ApiCall, type SqlRunner } from '../install-record';
+import { redactSecrets } from '../redact';
+import {
+  computeHarborTaskChecksum,
+  MAX_TASK_FILES,
+  parseInputsManifestEntries,
+  parseProofReceiptJson,
+  parseTaskNameFromToml,
+  TASK_SAFE_ID_RE,
+  validateTaskRelPath,
+} from '../tasks-staging';
+
+interface DiscoveryInput {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  readVolumeFileBytesObo: (path: string, limit: number) => Promise<Uint8Array>;
+  query: string;
+  denylist: string[];
+}
+
+const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const tokens = (value: string) =>
+  value
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .match(/[a-z0-9]{2,}/g) ?? [];
+const generic = new Set(
+  (
+    'sdk sdks factory factories agent agents coding benchmark suite eval test tests the for with and how good can use ' +
+    'using our this that from does my to an in it is of on as at or do we are what which have has want please ' +
+    'only pilot current control comparison new try start fresh offline run runs task tasks example examples ' +
+    'data project projects customer customers team checks work settings build builds results output outputs files ' +
+    'draft separate attempts each case per same setup version install installing package testing'
+  ).split(' ')
+);
+const runtimeTerms = new Set(
+  'install installed setup package project build clean python examples available tools'.split(' ')
+);
+
+function filters({ query, denylist }: DiscoveryInput) {
+  const words = tokens(query.slice(0, 1024));
+  const terms = new Set(words);
+  // A product named in the request anchors matching, even if a follow-up
+  // also says "pilot", "offline" or "output only".
+  const products = new Set(
+    words.flatMap((word, i) => {
+      const prior = words[i - 1];
+      return (word === 'sdk' || word === 'sdks') && prior && !generic.has(prior) && !runtimeTerms.has(prior)
+        ? [prior]
+        : [];
+    })
+  );
+  const scoped = [...(products.size ? products : terms)].filter((t) => !generic.has(t));
+  function score(name: string, runtimeOnly = false) {
+    const parts = new Set(tokens(name));
+    // A shared category such as "SDK" does not identify the requested product.
+    if (!scoped.some((t) => parts.has(t) && !(runtimeOnly && runtimeTerms.has(t)))) return 0;
+    return [...terms].filter((t) => parts.has(t)).length;
+  }
+  function safe(name: string) {
+    const words = name.replace(/[._+-]+/g, ' ');
+    const dashed = name.replace(/_/g, '-');
+    return (
+      !isSecretKeyName(words) &&
+      !/(?:^| )(?:oauth|id rsa|id ed25519|databrickscfg|env|pem|key|p12|pfx|scrub denylist)(?: |$)/i.test(words) &&
+      redactSecrets(name) === name &&
+      redactSecrets(dashed) === dashed &&
+      !scanTextForSensitiveTerms([name, words, dashed].join('\n'), denylist).length
+    );
+  }
+  return { score, safe };
+}
+type Filters = ReturnType<typeof filters>;
+
+async function installed({ apiCall, kitFolder, target, catalog }: DiscoveryInput) {
+  const response = await apiCall('GET', '/api/2.0/workspace/export', {
+    path: installRecordPath(kitFolder),
+    format: 'SOURCE',
+  });
+  if (!object(response) || typeof response.content !== 'string' || response.content.length > 128 * 1024)
+    throw new Error();
+  const record = parseJsonStrict(Buffer.from(response.content, 'base64').toString('utf8'), 'install');
+  if (
+    !object(record) ||
+    record.status !== 'finished' ||
+    record.environment !== target ||
+    ('catalog' in record && record.catalog !== catalog) ||
+    ('admin_code_at' in record && (typeof record.admin_code_at !== 'string' || !record.admin_code_at.trim())) ||
+    typeof record.release !== 'string' ||
+    !SHA256_RE.test(record.release) ||
+    typeof record.inputs_digest !== 'string' ||
+    !SHA256_RE.test(record.inputs_digest)
+  )
+    throw new Error();
+  return { release: record.release, inputs: record.inputs_digest };
+}
+
+async function snapshot({ catalog, target, readVolumeFileBytesObo }: DiscoveryInput, inputs: string) {
+  const root = `/Volumes/${catalog}/cap_ops/inputs/${target}/${inputs}/`;
+  async function checked(path: string, hash: string, limit: number) {
+    const bytes = await readVolumeFileBytesObo(root + path, limit);
+    if (bytes.byteLength > limit || createHash('sha256').update(bytes).digest('hex') !== hash) throw new Error();
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  }
+  const raw = await checked('INPUTS', inputs, 4 * 1024 * 1024);
+  const entries = parseInputsManifestEntries(raw);
+  if (
+    !entries.length ||
+    entries.length > 32000 ||
+    entries.map((e) => `${e.mode} ${e.sha256} ${e.path}\n`).join('') !== raw
+  )
+    throw new Error();
+  const index = new Map<string, string>();
+  let previous = '';
+  for (const { mode, path, sha256 } of entries) {
+    if (
+      !['100644', '100755'].includes(mode) ||
+      Buffer.compare(Buffer.from(previous), Buffer.from(path)) >= 0 ||
+      path.includes('\\') ||
+      path.split('/').some((p) => !p || p === '.' || p === '..')
+    )
+      throw new Error();
+    index.set(path, sha256);
+    previous = path;
+  }
+  async function read(path: string, limit: number) {
+    const hash = index.get(path);
+    if (!hash) throw new Error();
+    return checked(path, hash, limit);
+  }
+  return { index, read };
+}
+type Snapshot = Awaited<ReturnType<typeof snapshot>>;
+
+const suiteSchema = z.strictObject({
+  environment: z.strictObject({ force_build: z.boolean() }).optional(),
+  tasks: z
+    .array(z.strictObject({ path: z.string().regex(/^tasks\/[a-z0-9_-]+\/[a-z0-9_-]+$/) }))
+    .min(1)
+    .max(MAX_SUITE_TASKS),
+});
+
+// Receipts describe the installed tree only. Never load trials, instructions, graders or solutions.
+async function proofCount({ index, read }: Snapshot, env: string, tasks: string[]) {
+  const withReceipt = tasks.filter((t) => index.has(env + 'proofs/' + t + '.json'));
+  if (withReceipt.length > 12) return null;
+  async function proofId(task: string) {
+    const [taskRepo, taskSlug] = task.split('/');
+    const prefix = 'evals/harbor/tasks/' + task + '/';
+    const tree = new Map<string, string>();
+    for (const [path, sha] of index) {
+      if (!path.startsWith(prefix)) continue;
+      if (tree.size >= MAX_TASK_FILES) throw new Error();
+      tree.set(validateTaskRelPath(path.slice(prefix.length)), sha);
+    }
+    if (
+      !['task.toml', 'instruction.md', 'environment/Dockerfile', 'tests/test.sh', 'solution/solve.sh'].every((f) =>
+        tree.has(f)
+      )
+    )
+      return null;
+    const raw = await read(env + 'proofs/' + task + '.json', 4096);
+    const doc = parseJsonStrict(raw, 'proof');
+    const receipt = parseProofReceiptJson(raw, { taskRepo, taskSlug });
+    if (
+      !receipt ||
+      !object(doc) ||
+      doc.task_checksum !== computeHarborTaskChecksum(tree) ||
+      !z.iso.datetime().safeParse(receipt.provenAt).success ||
+      Date.parse(receipt.provenAt) > Date.now()
+    )
+      return null;
+    const toml = await read(prefix + 'task.toml', 64 * 1024);
+    const metadata = toml.split(/^[ \t]*\[metadata\][ \t]*(?:#.*)?$/m);
+    if (parseTaskNameFromToml(toml) !== task || metadata.length !== 2) return null;
+    const stamps = metadata[1]
+      .split(/^[ \t]*\[/m, 1)[0]
+      .split(/\r?\n/)
+      .filter((l) => /^\s*proof_status\s*=/.test(l));
+    return stamps.length === 1 && stamps[0].trim() === 'proof_status = "proven"' ? receipt.proofId : null;
+  }
+  const proofs = await mapWithConcurrency(withReceipt, 4, (task) => proofId(task).catch(() => undefined));
+  if (proofs.includes(undefined)) return null;
+  const ids = proofs.filter((id) => typeof id === 'string');
+  return new Set(ids).size === ids.length ? ids.length : null;
+}
+
+async function suites(input: DiscoveryInput, { score, safe }: Filters): Promise<StudioInventory['suites']> {
+  const first = await installed(input);
+  const snap = await snapshot(input, first.inputs);
+  const env = `evals/harbor/envs/${input.target}/`;
+  const prefix = env + 'suites/';
+  const names = [...snap.index.keys()]
+    .filter((p) => p.startsWith(prefix) && p.endsWith('.yaml'))
+    .map((p) => p.slice(prefix.length, -5))
+    .filter((n) => SUITE_NAME_RE.test(n));
+  const ranked = names.map((name) => ({ name, rank: score(name) })).sort((a, b) => b.rank - a.rank);
+  let partial = ranked.length > 24;
+  const found = await mapWithConcurrency(ranked.slice(0, 24), 4, async ({ name }) => {
+    try {
+      if (!safe(name)) throw new Error();
+      const raw = await snap.read(prefix + name + '.yaml', 64 * 1024);
+      const suite = suiteSchema.parse(parsePlainKitYaml(raw));
+      const tasks = suite.tasks.map(({ path }) => path.slice('tasks/'.length));
+      if (
+        new Set(tasks).size !== tasks.length ||
+        tasks.some((t) => !t.split('/').every((p) => TASK_SAFE_ID_RE.test(p)))
+      )
+        throw new Error();
+      const rank = score([name, ...tasks].join(' '));
+      if (!rank) return null;
+      if (!safe(tasks.join(' ').replace(/\//g, ' '))) throw new Error();
+      const examples = tasks
+        .map((t) => t.split('/')[1])
+        .map((slug) => ({ slug, rank: score(slug) }))
+        .sort((a, b) => b.rank - a.rank)
+        .slice(0, 4)
+        .map((e) => e.slug);
+      return { name, rank, tasks, examples };
+    } catch {
+      partial = true;
+      return null;
+    }
+  });
+  const matches: StudioInventory['suites']['matches'] = [];
+  for (const { name, tasks, examples } of found
+    .filter((f) => f !== null)
+    .sort((a, b) => b.rank - a.rank)
+    .slice(0, 3)) {
+    const count = await proofCount(snap, env, tasks).catch(() => null);
+    if (count === null) partial = true;
+    matches.push({ name, examples, taskCount: tasks.length, proofCount: count });
+  }
+  const last = await installed(input);
+  if (last.inputs !== first.inputs || last.release !== first.release) throw new Error();
+  return { state: partial ? 'partial' : 'checked', matches };
+}
+
+// List one page at the root and one at each known category. Never follow a returned path.
+const categories = [
+  'byo',
+  'wheelhouse',
+  'wheels',
+  'command_configs',
+  'requirements',
+  'subagents',
+  'instructions',
+  'dropins',
+  'claude_dropins',
+];
+async function runtime(
+  { catalog, apiCall }: DiscoveryInput,
+  { score, safe }: Filters
+): Promise<StudioInventory['runtime']> {
+  const root = `/Volumes/${catalog}/cap_evals/study_config`;
+  let partial = false;
+  async function list(category: string) {
+    const dir = category ? root + '/' + category : root;
+    const response = await apiCall('GET', '/api/2.0/fs/directories' + dir, { page_size: '100' });
+    if (!object(response) || !Array.isArray(response.contents)) throw new Error();
+    if (response.next_page_token || response.contents.length > 100) partial = true;
+    const entries: Array<{ kind: string; name: string }> = [];
+    for (const item of response.contents.slice(0, 100)) {
+      if (!object(item)) continue;
+      const name =
+        item.name ?? (typeof item.path === 'string' ? item.path.replace(/\/$/, '').split('/').pop() : undefined);
+      if (
+        typeof name !== 'string' ||
+        !/^[a-z0-9][a-z0-9_.+-]{0,127}$/i.test(name) ||
+        name.includes('..') ||
+        (item.path !== undefined && item.path !== dir + '/' + name && item.path !== dir + '/' + name + '/')
+      )
+        continue;
+      if (item.is_directory === true) entries.push({ kind: category || 'directory', name });
+      else if (item.is_directory === false && /\.(whl|zip|lock|txt|md|py)$/i.test(name))
+        entries.push({ kind: name.split('.').pop()!.toLowerCase(), name });
+    }
+    return entries;
+  }
+  const top = await list('');
+  const dirs = categories.filter((c) => top.some((e) => e.kind === 'directory' && e.name === c));
+  const groups = await mapWithConcurrency(dirs, 3, async (c) => {
+    try {
+      return await list(c);
+    } catch {
+      partial = true;
+      return [];
+    }
+  });
+  const matches = [...top, ...groups.flat()]
+    .filter((e) => score(e.name, true) > 0 && safe(e.name))
+    .sort((a, b) => score(b.name) - score(a.name));
+  return { state: partial || matches.length > 8 ? 'partial' : 'checked', matches: matches.slice(0, 8) };
+}
+
+async function published({ apiCall }: DiscoveryInput, { safe }: Filters): Promise<StudioInventory['published']> {
+  const response = await apiCall('GET', '/api/ai-gateway/v2/coding-agent-configs');
+  if (!object(response) || !Array.isArray(response.coding_agent_configs)) throw new Error();
+  const result: StudioInventory['published'] = { state: 'checked', agents: [], skills: [], tools: [] };
+  const configs: unknown[] = response.coding_agent_configs;
+  if (!configs.length) return result;
+  const cfg = configs[0];
+  if (configs.length !== 1 || !object(cfg) || !Array.isArray(cfg.enabled_agents)) throw new Error();
+  const valid = (v: unknown): v is string =>
+    typeof v === 'string' && v.length <= 192 && /^[\w-]+(?:\.[\w-]+){2}$/.test(v) && safe(v);
+  function names(selector: unknown) {
+    if (selector === undefined) return [];
+    const values: unknown = object(selector) ? selector.names : selector;
+    if (!Array.isArray(values)) {
+      result.state = 'partial';
+      return [];
+    }
+    const clean = values.slice(0, 24).filter(valid);
+    if (clean.length !== values.length) result.state = 'partial';
+    return clean;
+  }
+  result.skills = names(cfg.skills);
+  result.tools = names(cfg.mcp_servers);
+  if (cfg.enabled_agents.length > 32) result.state = 'partial';
+  for (const item of cfg.enabled_agents.slice(0, 32)) {
+    if (!object(item)) continue;
+    const harness =
+      item.agent === 'CODING_AGENT_CLAUDE_CODE' ? 'claude-code' : item.agent === 'CODING_AGENT_CODEX' ? 'codex' : null;
+    if (!harness) continue;
+    const defaults = object(item.config) ? item.config.default_models : null;
+    const model = object(defaults) ? defaults.default_model : null;
+    const defaultModel = valid(model) ? model : null;
+    if (!defaultModel) result.state = 'partial';
+    result.agents.push({ harness, model: defaultModel });
+  }
+  return result;
+}
+
+// Invoked inside the caller's OBO approver check. No SQL or historical evidence is needed.
+export async function discoverStudioAssets(input: DiscoveryInput): Promise<StudioInventory> {
+  const result = unavailableStudioInventory();
+  if (
+    !PLAIN_CATALOG_RE.test(input.catalog) ||
+    !ENV_NAME_RE.test(input.target) ||
+    !/^\/(?:[a-zA-Z0-9_@+-][a-zA-Z0-9_.@+ -]*\/)*[a-zA-Z0-9_@+-][a-zA-Z0-9_.@+ -]*\/?$/.test(input.kitFolder)
+  )
+    return result;
+  const filter = filters(input);
+  const [suiteInventory, runtimeInventory, configuration] = await Promise.all([
+    suites(input, filter).catch(() => result.suites),
+    runtime(input, filter).catch(() => result.runtime),
+    published(input, filter).catch(() => result.published),
+  ]);
+  return { suites: suiteInventory, runtime: runtimeInventory, published: configuration };
+}

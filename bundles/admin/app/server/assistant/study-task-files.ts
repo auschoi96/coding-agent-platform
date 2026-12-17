@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { offlineBlocker } from '../../shared/studio-readiness';
 import type { StudyTaskFilesProposal } from '../../shared/assistant-types';
 import { STUDY_ID_RE, studyTaskDraftMetrics, type StudySpecRevision } from '../../shared/study-types';
 import { compileMetricTemplatesToTaskArtifacts } from '../metric-template';
@@ -22,6 +23,30 @@ export const studyTaskDraftSchema = {
     .min(1)
     .max(5),
 };
+
+export type StudioTaskDraft = z.infer<z.ZodObject<typeof studyTaskDraftSchema>>;
+
+export function correctMapping(
+  original: StudioTaskDraft,
+  revised: StudioTaskDraft,
+  requiredNames: string[]
+): StudioTaskDraft {
+  const ids = (draft: StudioTaskDraft) => new Set(draft.metricTests.flatMap((m) => m.tests));
+  const before = ids(original);
+  const after = ids(revised);
+  if (before.size !== after.size || [...before].some((id) => !after.has(id)))
+    throw new Error('Correction changed test IDs.');
+  for (const entry of original.metricTests) {
+    if (!requiredNames.includes(entry.name)) continue;
+    const next = revised.metricTests.find((m) => m.name === entry.name);
+    if (!next || entry.tests.some((id) => !next.tests.includes(id)))
+      throw new Error('Correction removed a mapped check.');
+  }
+  return { ...original, metricTests: revised.metricTests };
+}
+
+export class TaskMappingError extends Error {}
+
 export const STUDY_TASK_DRAFT_GUIDE = [
   'Draft one self-contained offline Python/unittest Harbor task, not a session.',
   'Use the saved task and metric definitions unchanged. Synthetic fixture values are allowed when explicitly labelled synthetic.',
@@ -44,6 +69,8 @@ export function taskPlanContext(study: StudySpecRevision, taskSlug: string) {
     throw new Error('Plan-only task drafting currently supports the default Ubuntu runtime.');
   if (task.origin !== 'uploaded' || task.proof_status)
     throw new Error('Choose an unproven task that does not require session-based generation.');
+  const blocker = offlineBlocker(study);
+  if (blocker) throw new Error(blocker);
   const metrics = studyTaskDraftMetrics(task, study.metrics);
   if (!metrics) {
     throw new Error(
@@ -67,14 +94,15 @@ export function compileStudyTaskFiles(
   if (Buffer.byteLength(JSON.stringify(draft), 'utf8') > MAX_DRAFT_BYTES) throw new Error('Task draft is too large.');
   const byMetric: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
   for (const entry of draft.metricTests) {
-    if (Object.prototype.hasOwnProperty.call(byMetric, entry.name)) throw new Error('Duplicate metric test mapping.');
+    if (Object.prototype.hasOwnProperty.call(byMetric, entry.name))
+      throw new TaskMappingError('Duplicate metric test mapping.');
     byMetric[entry.name] = entry.tests;
   }
   if (
     Object.keys(byMetric).length !== metrics.length ||
     metrics.some((metric) => !Object.prototype.hasOwnProperty.call(byMetric, metric.name))
   ) {
-    throw new Error('Map exactly the saved metrics for this task to independent tests.');
+    throw new TaskMappingError('Map exactly the saved metrics for this task to independent tests.');
   }
   const expected = [...new Set(Object.values(byMetric).flat())].sort();
   const compiled = compileMetricTemplatesToTaskArtifacts(metrics, { testIdsByMetric: byMetric });

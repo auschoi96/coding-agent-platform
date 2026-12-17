@@ -4,7 +4,11 @@ import { stagingUserHashOf } from '@app/server/skills-staging';
 import { compileStudyTaskFiles } from '@app/server/assistant/study-task-files';
 import type { DraftStudioTask } from '@app/server/assistant/routes';
 import type { ProveForStudio } from '@app/server/studio-proof';
-import type { StudioExperienceResponse, StudioTaskReference } from '@app/shared/studio-operations';
+import type {
+  StudioExperienceResponse,
+  StudioOperationEventsResponse,
+  StudioTaskReference,
+} from '@app/shared/studio-operations';
 import type { StudyTaskFilesProposal } from '@app/shared/assistant-types';
 import { env, fixture, id, latch, prepare, proofId, user } from './studio-operation-fixture';
 
@@ -182,4 +186,177 @@ it('waits for a locally refused slot, but never retries an upstream rate error o
   expect(result.body.operation.status).toBe('failed');
   expect(result.body.operation.tasks.map((t) => t.taskSlug)).toEqual(['one']);
   expect(draftStudioTask.mock.calls.map((c) => c[3])).toEqual(['one', 'one', 'two']);
+});
+
+const invalidDraft = () => Object.assign(new Error(hidden), { repairableDraft: true });
+
+it('repairs only a confirmed validation failure and checkpoints the repair before dispatch', async () => {
+  const { dispatch, draftStudioTask, staged, files, draft, proveForStudio } = await setup();
+  draftStudioTask.mockRejectedValueOnce(invalidDraft()).mockImplementationOnce(() => {
+    expect(staged.size).toBe(0);
+    expect([...files.values()][files.size - 1].toString()).toContain('"phase":"repairing"');
+    return Promise.resolve(draft('one'));
+  });
+  const { operation } = (await dispatch(submit, prepare)).body;
+  expect(operation.status).toBe('ready');
+  expect(draftStudioTask.mock.calls.map((args) => [args[3], args[5]])).toEqual([
+    ['one', false],
+    ['one', true],
+    ['two', false],
+  ]);
+  expect(operation.tasks).toHaveLength(2);
+  expect(proveForStudio).not.toHaveBeenCalled();
+});
+
+it('retains independent tasks, redacts validation failures and never resets the repair budget on resume', async () => {
+  const { dispatch, boot, draftStudioTask, files, staged, draft } = await setup();
+  draftStudioTask.mockRejectedValueOnce(invalidDraft()).mockRejectedValueOnce(invalidDraft());
+  const { operation } = (await dispatch(submit, prepare)).body;
+  const failures = [{ taskSlug: 'one', category: 'validation' }];
+  expect(operation).toMatchObject({ status: 'failed', tasks: [{ taskSlug: 'two' }], failures });
+  const read = boot();
+  const page = await read<StudioOperationEventsResponse>('operations/:op/events', undefined, {
+    op: operation.operationId,
+  });
+  expect(page.body.events.filter((e) => e.category)).toMatchObject(failures);
+  const next = (await read(submit, { ...prepare, resumeFrom: operation.operationId })).body;
+  expect(next.operation).toMatchObject({ status: 'failed', failures, tasks: [] });
+  expect(draftStudioTask).toHaveBeenCalledTimes(3);
+  expect(staged.size).toBe(draft('two').files.length);
+  for (const bytes of files.values()) expect(bytes.toString()).not.toContain(hidden);
+});
+
+it('continues after a rejected draft without treating error text as permission to repair', async () => {
+  const { dispatch, draftStudioTask } = await setup();
+  draftStudioTask.mockRejectedValueOnce(new Error('repairableDraft: true'));
+  const { operation } = (await dispatch(submit, prepare)).body;
+  expect(operation).toMatchObject({
+    status: 'failed',
+    failures: [{ taskSlug: 'one', category: 'generation' }],
+    tasks: [{ taskSlug: 'two' }],
+  });
+  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two']);
+});
+
+it('continues independent work after a confirmed file validation refusal without retrying the rejected case', async () => {
+  const { dispatch, draftStudioTask } = await setup();
+  draftStudioTask.mockRejectedValueOnce(
+    Object.assign(new Error('No validated task proposal.'), { validationRejected: true })
+  );
+  const { operation } = (await dispatch(submit, prepare)).body;
+  expect(operation).toMatchObject({
+    status: 'failed',
+    tasks: [{ taskSlug: 'two' }],
+    failures: [{ taskSlug: 'one', category: 'validation' }],
+  });
+  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two']);
+});
+
+it('does not dispatch on an ambiguous repair write, even after restart', async () => {
+  const { dispatch, boot, state, draftStudioTask } = await setup();
+  state.lose = 3;
+  draftStudioTask.mockRejectedValueOnce(invalidDraft());
+  const { operation } = (await dispatch(submit, prepare)).body;
+  expect(operation).toMatchObject({ status: 'reconcile', failures: [{ taskSlug: 'one', category: 'uncertain' }] });
+  expect(draftStudioTask).toHaveBeenCalledTimes(1);
+  const next = await boot()(submit, { ...prepare, resumeFrom: operation.operationId });
+  expect(next.body.operation).toMatchObject({ status: 'failed', tasks: [{ taskSlug: 'two' }] });
+  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two']);
+});
+
+it.each([
+  [401, 'authorization'],
+  [403, 'authorization'],
+  [429, 'rate_limit'],
+  [504, 'uncertain'],
+] as const)('stops on status %i even if a repair marker is present', async (status, category) => {
+  const { dispatch, draftStudioTask, staged } = await setup();
+  draftStudioTask.mockRejectedValueOnce(Object.assign(invalidDraft(), { status }));
+  const { operation } = (await dispatch(submit, prepare)).body;
+  expect(operation.failures).toEqual([{ taskSlug: 'one', category }]);
+  expect(draftStudioTask).toHaveBeenCalledTimes(1);
+  expect(staged.size).toBe(0);
+});
+
+it.each([401, 403, 429])('allows explicit continuation after a confirmed %i refusal', async (status) => {
+  const { dispatch, boot, draftStudioTask } = await setup();
+  draftStudioTask.mockRejectedValueOnce(Object.assign(new Error(hidden), { status }));
+  const { operation } = (await dispatch(submit, prepare)).body;
+  const read = boot();
+  expect((await read(submit, prepare)).body.replayed).toBe(true);
+  expect(draftStudioTask).toHaveBeenCalledTimes(1);
+  const next = await read(submit, { ...prepare, resumeFrom: operation.operationId });
+  expect(next.body.operation.status).toBe('ready');
+  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'one', 'two']);
+});
+
+it.each([401, 403, 429, undefined])('keeps a failed repair blocked after restart (%s)', async (status) => {
+  const { dispatch, boot, draftStudioTask } = await setup();
+  draftStudioTask
+    .mockRejectedValueOnce(invalidDraft())
+    .mockRejectedValueOnce(Object.assign(new Error(hidden), { status }));
+  const { operation } = (await dispatch(submit, prepare)).body;
+  const failures = [{ taskSlug: 'one', category: 'repair_exhausted' }];
+  expect(operation.failures).toEqual(failures);
+  const read = boot();
+  expect((await read<StudioExperienceResponse>('experience')).body.operations[0].failures).toEqual(failures);
+  const next = await read(submit, { ...prepare, resumeFrom: operation.operationId });
+  expect(next.body.operation.failures).toEqual(failures);
+  expect(draftStudioTask.mock.calls.map((args) => [args[3], args[5]])).toEqual([
+    ['one', false],
+    ['one', true],
+    ['two', false],
+  ]);
+});
+
+it('rechecks authorization before a repair and stops if it has been withdrawn', async () => {
+  const { dispatch, state, draftStudioTask, staged } = await setup();
+  draftStudioTask.mockImplementationOnce(() => {
+    state.allowed = false;
+    return Promise.reject(invalidDraft());
+  });
+  expect((await dispatch(submit, prepare)).body.operation.status).toBe('reconcile');
+  expect(draftStudioTask).toHaveBeenCalledTimes(1);
+  expect(staged.size).toBe(0);
+});
+
+it('shares the local wait budget across the first draft and repair without falling back to a new turn', async () => {
+  const { dispatch, draftStudioTask, staged } = await setup();
+  const local = (retryAfterSec: number) =>
+    Object.assign(new Error(hidden), { status: 429, beforeStudioTurn: true, retryAfterSec });
+  draftStudioTask
+    .mockRejectedValueOnce(local(1))
+    .mockRejectedValueOnce(invalidDraft())
+    .mockRejectedValueOnce(local(65));
+  const { operation } = (await dispatch(submit, prepare)).body;
+  expect(operation.failures).toEqual([{ taskSlug: 'one', category: 'repair_exhausted' }]);
+  expect(draftStudioTask.mock.calls.map((args) => args[5])).toEqual([false, false, true]);
+  expect(staged.size).toBe(0);
+});
+
+it('honors cancellation during repair and resumes only untouched tasks on another process', async () => {
+  const { dispatch, boot, draftStudioTask, draft, staged } = await setup();
+  const start = latch();
+  const resume = latch();
+  draftStudioTask.mockRejectedValueOnce(invalidDraft()).mockImplementationOnce(async () => {
+    start.release();
+    await resume.wait;
+    return draft('one');
+  });
+  const pending = dispatch(submit, prepare);
+  await start.wait;
+  const other = boot();
+  const [op] = (await other<StudioExperienceResponse>('experience')).body.operations;
+  expect(op.latestEvent.phase).toBe('repairing');
+  await other('operations/:op/cancel', { revision: 4, version: op.version }, { op: op.operationId });
+  resume.release();
+  expect((await pending).body.operation.status).toBe('cancelled');
+  expect(staged.size).toBe(0);
+  const next = await other(submit, { ...prepare, resumeFrom: op.operationId });
+  expect(next.body.operation).toMatchObject({
+    status: 'failed',
+    failures: [{ taskSlug: 'one', category: 'uncertain' }],
+    tasks: [{ taskSlug: 'two' }],
+  });
+  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'one', 'two']);
 });

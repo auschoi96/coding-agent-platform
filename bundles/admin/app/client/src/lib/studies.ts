@@ -4,7 +4,7 @@
 // Client-side validators mirror server G1/G2/G3/G6 rules so step-gate buttons stay disabled
 // until every required guardrail passes, while server refusals (400/403/409/502) remain authoritative.
 
-import { MAX_SUITE_PATH_CHARS, type EvalJobKey } from '../../../shared/action-types';
+import { MAX_EVAL_ATTEMPTS, MAX_SUITE_PATH_CHARS, type EvalJobKey } from '../../../shared/action-types';
 import { GATING_COLLECTOR_PROVENANCES, MAX_REQUESTED_METRICS } from '../../../shared/metric-spec-contract';
 import { calibrationIssue, selectLatestMatchingCalibrationReceipt } from '../../../shared/study-calibration';
 import {
@@ -481,6 +481,8 @@ export function validateStep3ValueCardClient(valueCard: StudyValueCard | null): 
     return { ok: false, errors: ['Value Card is required with at least one falsifiable claim (G1).'] };
   }
   const errors: string[] = [];
+  if (valueCard.planned_attempts != null && valueCard.planned_attempts > MAX_EVAL_ATTEMPTS)
+    errors.push(`Choose at most ${MAX_EVAL_ATTEMPTS} attempts per task for this runner.`);
   const base = validateStudyCardInput(valueCard);
   if (!base.ok) {
     errors.push(...base.errors);
@@ -665,8 +667,8 @@ export function validateStep7ArmsPlanClient(
   if (!armsPlan) {
     errors.push('Configure the Step 7 Arms Plan before sealing Study Lock.');
   } else {
-    if (!Number.isInteger(armsPlan.attempts) || armsPlan.attempts < 1 || armsPlan.attempts > 20) {
-      errors.push('arms_plan.attempts must be an integer between 1 and 20.');
+    if (!Number.isInteger(armsPlan.attempts) || armsPlan.attempts < 1 || armsPlan.attempts > MAX_EVAL_ATTEMPTS) {
+      errors.push(`arms_plan.attempts must be an integer between 1 and ${MAX_EVAL_ATTEMPTS}.`);
     }
     if (armsPlan.current_model?.trim()) {
       const modelErr = validateGatewayModelFqnClient(armsPlan.current_model, {

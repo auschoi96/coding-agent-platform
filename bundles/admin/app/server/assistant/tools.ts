@@ -265,6 +265,7 @@ export interface AssistantToolDeps {
   onStudyIntake?: StudyToolDeps['onStudyIntake'];
   onStudyProposal?: StudyToolDeps['onStudyProposal'];
   taskDraft?: StudyToolDeps['taskDraft'];
+  onTaskRejected?: StudyToolDeps['onTaskRejected'];
   onStudyTaskProposal?: StudyToolDeps['onStudyTaskProposal'];
   proposeDraft: (input: ProposeDraftInput) => Promise<PendingDraftProposal> | PendingDraftProposal;
   wrapOutput?: (source: string, raw: unknown) => string;
@@ -2972,6 +2973,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     onStudyProposal: deps.onStudyProposal,
     taskDraft: deps.taskDraft,
     onStudyTaskProposal: deps.onStudyTaskProposal,
+    onTaskRejected: deps.onTaskRejected,
     proposeDraft: deps.proposeDraft,
     wrap,
   });

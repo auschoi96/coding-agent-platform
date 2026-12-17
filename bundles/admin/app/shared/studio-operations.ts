@@ -23,8 +23,25 @@ export interface StudioOperationRequest {
   resumeFrom?: string;
 }
 
+export const studioFailureCategories = [
+  'generation',
+  'validation',
+  'repair_exhausted',
+  'uncertain',
+  'rate_limit',
+  'authorization',
+  'identity',
+  'staging',
+] as const;
+export type StudioFailureCategory = (typeof studioFailureCategories)[number];
+
+export function canResumeStudioDraft(category: StudioFailureCategory) {
+  return category === 'generation' || category === 'authorization' || category === 'rate_limit';
+}
+
 export type StudioOperationProgress =
-  | { phase: 'preparing' | 'proving' | 'failed'; taskSlug: string }
+  | { phase: 'preparing' | 'repairing' | 'proving'; taskSlug: string }
+  | { phase: 'failed'; taskSlug: string; category?: StudioFailureCategory }
   | ({ phase: 'ready' } & StudioTaskReference)
   | ({ phase: 'submitted' } & StudioProofReference);
 
@@ -42,6 +59,7 @@ export interface StudioOperationEvent {
   at: string;
   phase: StudioOperationProgress['phase'] | 'accepted' | 'cancelled' | 'reconcile';
   taskSlug?: string;
+  category?: StudioFailureCategory;
   stagingId?: string;
   taskChecksum?: string;
   run?: number;
@@ -60,6 +78,8 @@ export interface StudioOperation {
   startedAt: string;
   updatedAt: string;
   tasks: Array<StudioTaskReference | StudioProofReference>;
+  /** Fixed categories only. Never include model output or upstream errors. */
+  failures?: Array<{ taskSlug: string; category: StudioFailureCategory }>;
   pendingRuns: number[];
   latestEvent: StudioOperationEvent;
 }

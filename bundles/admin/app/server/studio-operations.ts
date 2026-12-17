@@ -2,8 +2,10 @@ import { getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
 import { z } from 'zod';
 import type { StudyTaskFilesProposal } from '../shared/assistant-types';
+import { offlineBlocker } from '../shared/studio-readiness';
 import type {
   StudioExperienceResponse,
+  StudioFailureCategory,
   StudioOperationCommand,
   StudioOperationEventsResponse,
   StudioOperationProgress,
@@ -35,10 +37,12 @@ export interface StudioOperationContext extends AuthorizedStudy {
   signal: AbortSignal;
   /** References only. Re-read and compare with current caller-owned files before reuse. */
   previousTasks: StudioTaskReference[];
+  /** Interrupted dispatches and spent repair budgets survive explicit continuation. */
+  blockedDrafts?: ReadonlyMap<string, StudioFailureCategory>;
   /** Recheck the owner, revision and cancellation before writing after a long draft. */
   checkCurrent?: () => Promise<void>;
-  /** Await preparing/proving immediately before dispatch, then emit the receipt.
-   * Use a failed task event ONLY if submission definitely did not occur. */
+  /** Await preparing/repairing/proving immediately before dispatch, then emit the receipt.
+   * For proofs, emit failure ONLY if submission definitely did not occur. */
   emit: (progress: StudioOperationProgress) => Promise<void>;
 }
 
@@ -66,6 +70,10 @@ function normalize(study: StudySpecRevision, input: StudioOperationCommand): Stu
     !study.claims_matrix?.rows.length
   )
     throw stale();
+  if (input.kind === 'prepare') {
+    const reason = offlineBlocker(study);
+    if (reason) throw new JournalError(409, reason);
+  }
   const command: StudioOperationCommand =
     input.kind === 'prove'
       ? { kind: 'prove', tasks: [...input.tasks].sort((a, b) => a.taskSlug.localeCompare(b.taskSlug)) }
@@ -301,6 +309,7 @@ export function registerStudioOperations(
             operationId,
             command,
             previousTasks,
+            blockedDrafts: journal.blockedDrafts(),
             signal: controller.signal,
             checkCurrent: async () => {
               controller.signal.throwIfAborted();
@@ -311,9 +320,10 @@ export function registerStudioOperations(
               if (current.version !== previous || current.status !== 'running') throw conflict();
             },
             emit: async (progress) => {
-              if (progress.phase === 'preparing' || progress.phase === 'proving') {
+              if (progress.phase === 'preparing' || progress.phase === 'repairing' || progress.phase === 'proving') {
                 controller.signal.throwIfAborted();
                 await checkCurrent();
+                controller.signal.throwIfAborted();
               }
               await journal.progress(operationId, progress);
             },

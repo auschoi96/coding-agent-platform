@@ -1,5 +1,6 @@
-import { escapeInvisibleChars } from '@/lib/assistant';
 import { MAX_EVAL_ATTEMPTS } from '../../../../shared/action-types';
+import { escapeInvisibleChars } from '@/lib/assistant';
+
 import {
   isBaselineCard,
   type StudyArmsPlan,
@@ -234,6 +235,30 @@ function cases(matrix: StudyClaimsMatrix, change: (matrix: StudyClaimsMatrix) =>
   ));
 }
 
+function attemptSelector(attempts: number | null | undefined, change: (value: number) => void) {
+  return (
+    <label className="flex flex-wrap items-center gap-2">
+      Attempts per task
+      <select
+        className="rounded-md border border-border bg-background px-2 py-1"
+        value={attempts ?? ''}
+        onChange={(e) => change(Number(e.currentTarget.value))}
+      >
+        {attempts == null && (
+          <option value="" disabled>
+            Choose attempts
+          </option>
+        )}
+        {Array.from({ length: MAX_EVAL_ATTEMPTS }, (_, i) => (
+          <option value={i + 1} key={i}>
+            {i + 1}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
 function setup(plan: StudyArmsPlan, change: (plan: StudyArmsPlan) => void) {
   // Only a plain current-only draft can switch agents without invalidating
   // model choices, comparison settings or other agent-specific configuration.
@@ -260,20 +285,7 @@ function setup(plan: StudyArmsPlan, change: (plan: StudyArmsPlan) => void) {
           </select>
         </label>
       )}
-      <label className="flex flex-wrap items-center gap-2">
-        Attempts per task
-        <select
-          className="rounded-md border border-border bg-background px-2 py-1"
-          value={plan.attempts}
-          onChange={(e) => update({ attempts: Number(e.currentTarget.value) })}
-        >
-          {Array.from({ length: MAX_EVAL_ATTEMPTS }, (_, i) => (
-            <option value={i + 1} key={i}>
-              {i + 1}
-            </option>
-          ))}
-        </select>
-      </label>
+      {attemptSelector(plan.attempts, (attempts) => update({ attempts }))}
     </>
   );
 }
@@ -301,6 +313,24 @@ export function ProposalEditor({
     return (
       <>
         {goal}
+        {purpose_brief.citations.map((citation, i) =>
+          citation.source === 'Study intake' ? (
+            <div key={citation.source}>
+              {field('Evidence and assumptions', citation.ref, (ref) =>
+                onChange({
+                  ...proposal,
+                  design: {
+                    ...design,
+                    purpose_brief: {
+                      ...purpose_brief,
+                      citations: purpose_brief.citations.map((c, n) => (i === n ? { ...c, ref } : c)),
+                    },
+                  },
+                })
+              )}
+            </div>
+          ) : null
+        )}
         {criteria(value_card.claims, (claims) => {
           // The intake compiler mirrors each claim into a check and a focus
           // area. Only update those mirrors when the original values agree.
@@ -329,17 +359,32 @@ export function ProposalEditor({
         {cases(design.claims_matrix, (claims_matrix) =>
           onChange({ ...proposal, design: { ...design, claims_matrix } })
         )}
-        {arms_plan &&
-          setup(arms_plan, (updated) =>
-            onChange({
-              ...proposal,
-              design: {
-                ...design,
-                arms_plan: updated,
-                value_card: { ...value_card, planned_attempts: updated.attempts },
-              },
-            })
-          )}
+        {arms_plan
+          ? setup(arms_plan, (updated) =>
+              onChange({
+                ...proposal,
+                design: {
+                  ...design,
+                  arms_plan: updated,
+                  ...(purpose_brief.execution && {
+                    purpose_brief: {
+                      ...purpose_brief,
+                      execution: {
+                        ...purpose_brief.execution,
+                        harness: updated.job_key === 'cap_harbor_codex' ? 'codex' : 'claude-code',
+                      },
+                    },
+                  }),
+                  value_card: { ...value_card, planned_attempts: updated.attempts },
+                },
+              })
+            )
+          : attemptSelector(value_card.planned_attempts, (planned_attempts) =>
+              onChange({
+                ...proposal,
+                design: { ...design, value_card: { ...value_card, planned_attempts } },
+              })
+            )}
       </>
     );
   }

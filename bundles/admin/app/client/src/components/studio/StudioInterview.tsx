@@ -24,6 +24,8 @@ import { AUTH_FAILURE_EVENT } from '@/lib/kit';
 import { AssistantMarkdown } from '@/components/AssistantMarkdown';
 import { getNextUnansweredInterviewQuestion, type StudyInterviewQuestion } from '@/lib/study-step-proposal';
 import { interviewQuestion } from '@/lib/interview-question';
+import { studyAttemptTextError } from '../../../../shared/study-types';
+import { assessStudioReadiness } from '../../../../shared/studio-readiness';
 import { StudyDesignPreview } from './StudyDesignPreview';
 import { ProposalEditor, StudioProposalSummary } from './StudioProposalSummary';
 import { studioText } from '@/lib/studio-language';
@@ -389,6 +391,10 @@ export function StudioInterview({
   }, [continuation, busy]);
 
   const newProposal = proposal && !('step' in proposal) && !study ? proposal : null;
+  const readiness = newProposal?.design
+    ? (newProposal.readiness ?? assessStudioReadiness(newProposal.design))
+    : undefined;
+  const blocked = readiness?.canPrepare === false;
   const edit =
     proposal &&
     'step' in proposal &&
@@ -473,19 +479,45 @@ export function StudioInterview({
   }
 
   function editControls(current: Proposal) {
+    const design = 'step' in current ? undefined : current.design;
+    const count = design?.value_card.planned_attempts;
+    const note = design?.purpose_brief;
+    const inconsistent =
+      note &&
+      count &&
+      [note.summary, ...note.citations.filter((c) => c.source === 'Study intake').map((c) => c.ref)].some((text) =>
+        studyAttemptTextError(count, text)
+      );
     return (
       <fieldset disabled={working || busy} className="space-y-3" data-testid="studio-inline-editor">
         <ProposalEditor
           proposal={current}
           onChange={(next) => {
-            setProposal(next);
+            if (!('step' in next) && next.design) {
+              // Editing the examples or goal invalidates earlier search matches.
+              const sameScope =
+                newProposal?.design?.purpose_brief.summary === next.design.purpose_brief.summary &&
+                newProposal.design.claims_matrix === next.design.claims_matrix &&
+                newProposal.design.value_card.claims === next.design.value_card.claims;
+              setProposal({
+                ...next,
+                readiness: assessStudioReadiness(next.design, sameScope ? next.readiness?.inventory : undefined),
+              });
+            } else setProposal(next);
             setChecked(false);
           }}
         />
+        {inconsistent && (
+          <p role="alert">
+            The goal or assumptions mention a different attempt count. Update the text or choose the same number of
+            attempts.
+          </p>
+        )}
         <Button
           type="button"
           variant="outline"
           size="sm"
+          disabled={Boolean(inconsistent)}
           data-testid="studio-review-edits"
           onClick={() => setEditing(null)}
         >
@@ -648,7 +680,7 @@ export function StudioInterview({
               {editing ? (
                 editControls(newProposal)
               ) : newProposal.design ? (
-                <StudyDesignPreview design={newProposal.design} />
+                <StudyDesignPreview design={newProposal.design} readiness={readiness} />
               ) : (
                 <>
                   <h3 className="font-semibold break-all">
@@ -680,6 +712,40 @@ export function StudioInterview({
               )}
               {!editing && (
                 <>
+                  {blocked && readiness.execution.verification !== 'offline' && (
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={!readyToContinue}
+                        data-testid="studio-narrow-proposal"
+                        onClick={() =>
+                          void send(
+                            'Please draft an offline pilot using only synthetic files. Keep the same ' +
+                              (newProposal.design?.arms_plan?.baseline_only ? 'agent' : 'comparison') +
+                              (readiness.attempts ? ' and ' + readiness.attempts + ' attempts per case' : '') +
+                              '. Check the results, and leave installation and live deployment untested.'
+                          )
+                        }
+                      >
+                        Draft an offline pilot
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={!readyToContinue}
+                        onClick={() =>
+                          void send(
+                            'Keep my original goal. What is the one thing I should ask my team for before we can test it? Do not change the draft.'
+                          )
+                        }
+                      >
+                        Keep the full test
+                      </Button>
+                    </div>
+                  )}
                   <label className="flex gap-2 items-start">
                     <input
                       type="checkbox"
@@ -690,30 +756,32 @@ export function StudioInterview({
                     />
                     I’ve reviewed this draft for sensitive information.
                   </label>
-                  {newProposal.design && (
+                  {newProposal.design && !blocked && (
                     <p className="text-sm">
                       Approval locks the success criteria and lets the agent prepare eligible tests. Model calls may
                       cost money. You’ll review the tests before verification or evaluation.
                     </p>
                   )}
                   <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      type="button"
-                      disabled={!checked || !readyToContinue}
-                      data-testid="studio-create-proposal"
-                      onClick={() =>
-                        void saveAndContinue(
-                          () => onCreate(newProposal, session, Boolean(newProposal.design)),
-                          newProposal.design ? 0 : 2
-                        )
-                      }
-                    >
-                      {newProposal.design ? 'Approve design and prepare tests' : 'Create study and draft goals'}
-                    </Button>
+                    {!blocked && (
+                      <Button
+                        type="button"
+                        disabled={!checked || !readyToContinue}
+                        data-testid="studio-create-proposal"
+                        onClick={() =>
+                          void saveAndContinue(
+                            () => onCreate(newProposal, session, Boolean(newProposal.design)),
+                            newProposal.design ? 0 : 2
+                          )
+                        }
+                      >
+                        {newProposal.design ? 'Approve design and prepare tests' : 'Create study and draft goals'}
+                      </Button>
+                    )}
                     {newProposal.design && (
                       <Button
                         type="button"
-                        variant="ghost"
+                        variant={blocked ? 'default' : 'ghost'}
                         disabled={!checked || !readyToContinue}
                         data-testid="studio-save-only"
                         onClick={() => void saveAndContinue(() => onCreate(newProposal, session), 0)}

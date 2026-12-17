@@ -677,6 +677,62 @@ describe('runtime: runAssistantTurn end-to-end orchestration (0 live calls)', ()
   });
 });
 
+it.each([
+  [401, undefined, 401],
+  [403, undefined, 403],
+  [429, undefined, 429],
+  [undefined, 'authentication_failed', 401],
+  [undefined, 'oauth_org_not_allowed', 403],
+  [undefined, 'rate_limit', 429],
+  [408, 'rate_limit', undefined],
+  [504, undefined, undefined],
+  [null, 'unknown', undefined],
+] as const)('Studio refusal status with HTTP %s and SDK %s', async (status, sdkError, expected) => {
+  const broker = new LoopbackBroker({ upstreamFetch: vi.fn() });
+  vi.spyOn(broker, 'registerTurn').mockReturnValue({
+    baseUrl: 'http://127.0.0.1:1234',
+    brokerKey: 'a'.repeat(64),
+    revoke: vi.fn(),
+  });
+  const events: AssistantSseEvent[] = [];
+  const turn = runAssistantTurn({
+    userId: 'studio-user',
+    sessionId: 'studio-session',
+    userPrompt: 'Draft a case.',
+    pageContext: { pathname: '/evals', studio: 'new' },
+    oboToken: 'test-only',
+    host: 'example.invalid',
+    model: 'kit.cap_gateway.cap_assistant',
+    systemPrompt: 'Studio',
+    prices: {},
+    allowedMcpTools: [],
+    rateLimiter: new AssistantRateLimiter(),
+    broker,
+    onEvent: (event) => events.push(event),
+    queryFn: async function* () {
+      if (sdkError)
+        yield {
+          type: 'assistant',
+          error: sdkError,
+          message: { content: [{ type: 'text', text: 'Request refused' }] },
+        } as SDKMessage;
+      yield Promise.resolve({
+        type: 'result',
+        subtype: 'success',
+        is_error: true,
+        api_error_status: status,
+        result: 'Private text mentions 403 and 429',
+        modelUsage: {},
+      } as SDKResultSuccess);
+      if (status === 429) throw new Error('Claude Code returned an error result: private text');
+    },
+  });
+  await expect(turn).rejects.toThrow('could not complete the model request');
+  if (expected) await expect(turn).rejects.toMatchObject({ status: expected });
+  else await expect(turn).rejects.not.toHaveProperty('status');
+  expect(events.map((event) => event.type)).toEqual(['usage']);
+});
+
 describe('runtime: Studio turn limit', () => {
   const sdkError = 'Claude Code returned an error result: Reached maximum number of turns (6)';
   const result: SDKResultError = {

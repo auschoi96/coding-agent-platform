@@ -7,6 +7,17 @@ const events = 'operations/:op/events';
 const cancel = 'operations/:op/cancel';
 const review = 'operations/:op/tasks/:taskSlug';
 
+it.each(['Test a clean install.', 'Connect to a live workspace.'])(
+  'blocks unsupported offline generation before a claim or dispatch for %s',
+  async (goal) => {
+    const { dispatch, state, files, calls } = fixture();
+    state.goal = goal;
+    expect((await dispatch(submit, prepare)).code).toBe(409);
+    expect(files.size).toBe(0);
+    expect(calls).toEqual([]);
+  }
+);
+
 it('survives disconnect and restart, returns ordered progress, and never writes on a read', async () => {
   const { register, dispatch, files, calls, inspect, directories } = fixture();
   expect((await dispatch<StudioExperienceResponse>('experience')).body.operations).toEqual([]);

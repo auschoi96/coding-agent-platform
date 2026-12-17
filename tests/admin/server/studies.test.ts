@@ -12,6 +12,7 @@ import {
   findProductivityClaimViolations,
   projectStudyArmsPlanToBrokerArms,
   scanTextForSensitiveTerms,
+  studyModeError,
   STUDY_CALIBRATION_TABLE,
   STUDY_CONFIG_VOLUME_SUBPATH,
   STUDY_SPECS_EXPLICIT_COLUMNS,
@@ -439,6 +440,14 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect(canonicalJsonStringify({ b: 1, a: { d: 2, c: 3 } })).toBe('{"a":{"c":3,"d":2},"b":1}');
   });
 
+  it('checks typed plan attempts against explicit card counts while accepting legacy cards', () => {
+    const plan = makeValidArms();
+    expect(studyModeError(makeValidCard({ planned_attempts: 2 }), plan)).toMatch(/arms_plan.attempts to 2/);
+    expect(studyModeError(makeValidCard({ planned_attempts: null }), plan)).toBeNull();
+    expect(studyModeError(makeValidCard(), { ...plan, mde_note: '2 attempts each.' })).toMatch(/Set attempts/);
+    expect(studyModeError({ claims: makeValidCard().claims }, plan)).toBeNull();
+  });
+
   it('saves one combined design in one draft revision without granting proof or locking anything', async () => {
     const { app, dispatch } = createFakeApp();
     const writes: string[] = [];
@@ -462,6 +471,8 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       {
         mode: 'current',
         harness: 'codex',
+        attempts: 4,
+        execution: { kind: 'tool', target: 'Inventory API', verification: 'live_workspace' },
         evidence: 'Daily report request',
         checks: [
           {
@@ -482,6 +493,17 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
         body: { study_id: 'daily', subject: { ...subject, redaction_checked: checked }, design: data },
       });
     expect((await save(design, false)).status).toBe(400);
+    const mismatch = await save({ ...design, arms_plan: { ...design.arms_plan, attempts: 2 } });
+    expect(mismatch.status).toBe(400);
+    expect((mismatch.body as { error: string }).error).toMatch(/arms_plan.attempts to 4/);
+    const brief = design.purpose_brief;
+    for (const change of [
+      { execution: { ...brief.execution, proof: true } },
+      { execution: { ...brief.execution, harness: 'claude-code' } },
+      { citations: [{ source: 'Study intake', ref: 'Run 2 attempts per task.' }] },
+    ]) {
+      expect((await save({ ...design, purpose_brief: { ...brief, ...change } })).status).toBe(400);
+    }
     expect((await save({ ...design, metrics: [] })).status).toBe(400);
     expect((await save({ ...design, arms_plan: { ...design.arms_plan, shipped_components: 'config' } })).status).toBe(
       400
@@ -717,6 +739,8 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     const armsPlan: StudyArmsPlan = { ...makeValidArms(), shipped_components: 'none' };
     for (const [suite, plan, reason] of [
       [undefined, armsPlan, /suite/i],
+      [matrix.suite_name, { ...armsPlan, attempts: 3 }, /arms_plan.attempts to 4/],
+      [matrix.suite_name, { ...armsPlan, mde_note: 'Run 2 attempts per task.' }, /Set attempts/],
       [matrix.suite_name, { ...armsPlan, shipped_components: null }, /shipped_components/i],
       [matrix.suite_name, { ...armsPlan, arms: [{ name: 'long', variant: 'v'.repeat(80) }] }, /variant/i],
       [matrix.suite_name, { ...armsPlan, arms: [], baseline_only: true }, /measurement type/i],
@@ -1061,7 +1085,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect(detailRes.status).toBe(403);
   });
 
-  it('P3-4: validates BYO Studio Steps 1/2/6/7, blocks unpinned SDKs/shells/inline secrets/allow_apt_venv, stages study_config strictly OBO (403 for non-approver, zero SP fallback), and seals canonical 4-arm study_lock_digest', async () => {
+  it.each([false, true])('stages and seals a pinned SDK as the caller (declared target %s)', async (declared) => {
     const validSha = 'a'.repeat(64);
     const validLock = `custom-agent-sdk==1.2.3 --hash=sha256:${validSha}\n`;
     const driverContent = 'import json\nprint(json.dumps({"ok": True}))\n';
@@ -1129,7 +1153,11 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       readDenylistObo: () => Promise.resolve(['SecretCustomer']),
       getAuthenticate: () => () => undefined,
       putVolumeFile: (opts) => {
-        putCalls.push({ volumePath: opts.volumePath, bytes: opts.body.byteLength, principalKind: opts.principalKind });
+        putCalls.push({
+          volumePath: opts.volumePath,
+          bytes: opts.body.byteLength,
+          principalKind: opts.principalKind,
+        });
         return Promise.resolve();
       },
     });
@@ -1147,7 +1175,11 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       readDenylistObo: () => Promise.resolve(['SecretCustomer']),
       getAuthenticate: () => () => undefined,
       putVolumeFile: (opts) => {
-        putCalls.push({ volumePath: opts.volumePath, bytes: opts.body.byteLength, principalKind: opts.principalKind });
+        putCalls.push({
+          volumePath: opts.volumePath,
+          bytes: opts.body.byteLength,
+          principalKind: opts.principalKind,
+        });
         return Promise.resolve();
       },
       nowIso: () => '2026-12-12T22:55:00.000Z',
@@ -1344,6 +1376,16 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
         current_step: 2,
         purpose_brief: {
           summary: 'Evaluate customer BYO runtime against Claude Code native subagents and base harness.',
+          ...(declared
+            ? {
+                execution: {
+                  kind: 'factory',
+                  target: 'Custom Agent SDK',
+                  harness: 'claude-code',
+                  verification: 'offline',
+                },
+              }
+            : {}),
           citations: [{ source: 'benchmark_examples', ref: 'ex-byo-1' }],
           pillars: [{ id: 'P1', title: 'Task completion', description: 'Deterministic verifier pass rate.' }],
           out_of_scope: ['Live network access'],
@@ -1395,57 +1437,70 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     });
     expect(canonicalArms.arms.map((a) => a.name)).toEqual(['u-knowledge', 'generic-factory', 'byo-factory']);
 
-    const sealRes = await app.dispatch('POST', '/api/cc/studies/byo-study-1/lock-study', {
-      headers: csrfHeaders,
-      body: {
-        metrics: [
+    const sealBody = {
+      metrics: [
+        {
+          schema_version: 1,
+          template_id: 'pytest_gate',
+          name: 'pytest_pass_rate',
+          description: 'Independent pytest pass rate',
+          kind: 'gating',
+          direction: 'higher_is_better',
+          range: [0, 1],
+          unit: null,
+          gating_threshold: 1,
+          source: 'collector',
+          provenance: 'parent-process',
+          command: { argv: ['pytest', '-q', '/tests/test_outputs.py'], cwd: '/app', timeout_sec: 120 },
+          parse: { mode: 'exit_code_binary', on_parse_error: 'fail_closed' },
+        },
+      ],
+      claims_matrix: {
+        suite_name: 'envs/prod/suites/byo-study-1.yaml',
+        rows: [
           {
-            schema_version: 1,
-            template_id: 'pytest_gate',
-            name: 'pytest_pass_rate',
-            description: 'Independent pytest pass rate',
-            kind: 'gating',
-            direction: 'higher_is_better',
-            range: [0, 1],
-            unit: null,
-            gating_threshold: 1,
-            source: 'collector',
-            provenance: 'parent-process',
-            command: { argv: ['pytest', '-q', '/tests/test_outputs.py'], cwd: '/app', timeout_sec: 120 },
-            parse: { mode: 'exit_code_binary', on_parse_error: 'fail_closed' },
+            claim_id: 'C1',
+            task_slug: 'task-byo-1',
+            origin: 'from_pr',
+            work_type: 'bug-fix',
+            claims_covered: ['C1'],
+            prompt_goal: 'Fix the failing module tests.',
+            gating_reward_rule: 'pytest_pass_rate >= 1.0',
+            report_only_metrics: [],
           },
         ],
-        claims_matrix: {
-          suite_name: 'envs/prod/suites/byo-study-1.yaml',
-          rows: [
-            {
-              claim_id: 'C1',
-              task_slug: 'task-byo-1',
-              origin: 'from_pr',
-              work_type: 'bug-fix',
-              claims_covered: ['C1'],
-              prompt_goal: 'Fix the failing module tests.',
-              gating_reward_rule: 'pytest_pass_rate >= 1.0',
-              report_only_metrics: [],
-            },
-          ],
-        },
-        environment: {
-          mode: 'default_ubuntu',
-          allowed_cli_executables: [],
-          byo_runtime_pin: {
-            strategy: 'hash_pinned_requirements',
-            setup_requirements_path: String(staged.command_setup_requirements),
-            setup_requirements_lock: validLock,
-            config_dir: String(staged.command_config_dir),
-            claude_dropins_dir: String(staged.claude_dropins_dir),
-            subagents_dir: String(staged.subagents_dir),
-            instructions_file: String(staged.instructions_file),
-          },
-        },
-        arms_plan: canonicalArms,
       },
-    });
+      environment: {
+        mode: 'default_ubuntu',
+        allowed_cli_executables: [],
+        byo_runtime_pin: {
+          strategy: 'hash_pinned_requirements',
+          setup_requirements_path: String(staged.command_setup_requirements),
+          setup_requirements_lock: validLock,
+          config_dir: String(staged.command_config_dir),
+          claude_dropins_dir: String(staged.claude_dropins_dir),
+          subagents_dir: String(staged.subagents_dir),
+          instructions_file: String(staged.instructions_file),
+        },
+      },
+      arms_plan: canonicalArms,
+    };
+    const seal = (arms_plan: StudyArmsPlan) =>
+      app.dispatch('POST', '/api/cc/studies/byo-study-1/lock-study', {
+        headers: csrfHeaders,
+        body: { ...sealBody, arms_plan },
+      });
+    for (const arms of [
+      canonicalArms.arms.slice(0, 2),
+      [{ ...canonicalArms.arms[2], command_argv_json: '["/opt/other/driver"]' }],
+      [{ ...canonicalArms.arms[2], command_config_dir: String(staged.command_config_dir) + '-other' }],
+    ]) {
+      const refused = await seal({ ...canonicalArms, arms });
+      expect(refused.status).toBe(400);
+      expect((refused.body as { error: string }).error).toContain(declared ? 'Custom Agent SDK' : 'the requested SDK');
+      expect(store.get('byo-study-1')).toHaveLength(3);
+    }
+    const sealRes = await seal(canonicalArms);
     expect(sealRes.status).toBe(200);
     const sealedStudy = (sealRes.body as { study: { status: string; study_lock_digest: string } }).study;
     expect(sealedStudy.status).toBe('study_locked');

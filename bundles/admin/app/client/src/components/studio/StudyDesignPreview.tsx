@@ -1,4 +1,5 @@
 import { escapeInvisibleChars } from '@/lib/assistant';
+import type { StudioReadiness, StudyScope } from '../../../../shared/studio-readiness';
 import { isBaselineCard } from '../../../../shared/study-types';
 import type { StudyClaimSpec, StudyDesign, StudyMetricTemplateSpec } from '../../../../shared/study-types';
 
@@ -85,7 +86,7 @@ function Defaults({ design }: { design: StudyDesign }) {
   );
 }
 
-export function StudyDesignPreview({ design }: { design: StudyDesign }) {
+export function StudyDesignPreview({ design, readiness }: { design: StudyDesign; readiness?: StudioReadiness }) {
   const { purpose_brief: brief, value_card: card, claims_matrix: matrix, metrics, arms_plan: plan } = design;
   const goal = escapeInvisibleChars(brief.summary);
   const tasks = matrix.rows;
@@ -134,16 +135,19 @@ export function StudyDesignPreview({ design }: { design: StudyDesign }) {
           {plan.arms.length > 0 && ` compared with ${plan.arms.map((arm) => label(arm.name)).join(', ')}`}
           {' · '}
           {plan.attempts} {plan.attempts === 1 ? 'attempt' : 'attempts'} per task per setup
-          {' · '}
-          {tasks.length * (1 + plan.arms.length) * plan.attempts} planned evaluation attempts
+          {!readiness && ' · ' + tasks.length * (1 + plan.arms.length) * plan.attempts + ' planned evaluation attempts'}
         </p>
       )}
       {!plan && card.planned_attempts != null && <p>{card.planned_attempts} planned attempts per task per setup</p>}
-      <p className="text-muted-foreground">
-        {plan?.estimated_cost_usd == null
-          ? 'Evaluation cost is unknown.'
-          : 'Estimated evaluation cost · $' + plan.estimated_cost_usd}
-      </p>
+      {readiness ? (
+        <StudioReadinessPanel study={design} readiness={readiness} />
+      ) : (
+        <p className="text-muted-foreground">
+          {plan?.estimated_cost_usd == null
+            ? 'Evaluation cost is unknown.'
+            : 'Estimated evaluation cost · $' + plan.estimated_cost_usd}
+        </p>
+      )}
       {brief.out_of_scope.length > 0 && <p>Out of scope · {brief.out_of_scope.map(escapeInvisibleChars).join(', ')}</p>}
       <details>
         <summary className="cursor-pointer font-medium text-link">Review criteria, tasks and setup</summary>
@@ -195,5 +199,94 @@ export function StudyDesignPreview({ design }: { design: StudyDesign }) {
         </div>
       </details>
     </div>
+  );
+}
+
+const verification = {
+  offline: 'Offline tests',
+  clean_install: 'Install in a clean environment',
+  live_workspace: 'Check against a live workspace',
+};
+const agentName = (name: string) => (name === 'codex' ? 'Codex' : 'Claude Code');
+const count = (n: number | null, name: string) =>
+  n == null ? name + ' count unknown' : n + ' ' + name + (n === 1 ? '' : 's');
+
+export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; readiness: StudioReadiness }) {
+  const { execution, inventory, coverage, blockers, nextAction, canPrepare, taskCount, setups, attempts, trials } =
+    readiness;
+  const { suites, published, runtime } = inventory;
+  const plan = study.arms_plan;
+  const heading = canPrepare ? 'Eligible for test preparation' : blockers[0] || 'Preparation is blocked.';
+  const action = heading === nextAction ? 'Ask the agent how to adapt these cases or edit the design.' : nextAction;
+  return (
+    <section
+      className="space-y-1 rounded-lg border border-border p-3 text-sm [overflow-wrap:anywhere]"
+      data-testid="studio-readiness"
+    >
+      <p className="font-semibold">{escapeInvisibleChars(heading)}</p>
+      <p>{escapeInvisibleChars(action)}</p>
+      <details>
+        <summary className="cursor-pointer text-link">Review evidence and planned work</summary>
+        <div className="mt-2 space-y-2">
+          <p>
+            <strong>Matching benchmarks · {suites.state}</strong>
+            {suites.state === 'checked' && !suites.matches.length && ' · No matches found.'}
+          </p>
+          {suites.matches.map((suite) => (
+            <p key={suite.name}>
+              {escapeInvisibleChars(suite.name)} · {count(suite.taskCount, 'task')} ·{' '}
+              {suite.proofCount == null ? 'Proof unavailable' : suite.proofCount + ' proven'}
+              {suite.examples.length > 0 && ' · Examples · ' + suite.examples.map(escapeInvisibleChars).join(', ')}
+            </p>
+          ))}
+          <p>Planned coverage · {escapeInvisibleChars(coverage)}</p>
+          <p>
+            <strong>Verification planned</strong> · {verification[execution.verification]}
+            {execution.target && ' · ' + escapeInvisibleChars(execution.target)}
+          </p>
+          <p>
+            Runtime search · {runtime.state}
+            {runtime.matches.length > 0 &&
+              ' · Name matches only · ' +
+                runtime.matches
+                  .map((m) => escapeInvisibleChars(m.name) + ' (' + escapeInvisibleChars(m.kind) + ')')
+                  .join(', ')}
+          </p>
+          <p>
+            <strong>Planned agent</strong> · {agentName(execution.harness)}
+            {plan?.current_model && ' · ' + escapeInvisibleChars(plan.current_model)}
+            {!plan
+              ? ' · Control setup pending'
+              : plan.shipped_components === 'none'
+                ? ' · Control excludes published skills and tools'
+                : ' · Control inherits published skills and tools'}
+            {plan &&
+              plan.arms.length > 0 &&
+              ' · Compare with ' + plan.arms.map((a) => escapeInvisibleChars(a.name)).join(', ')}
+          </p>
+          <p>
+            Published configuration · {published.state}
+            {published.agents.map(
+              (a) => ' · ' + agentName(a.harness) + (a.model ? ' / ' + escapeInvisibleChars(a.model) : '')
+            )}
+            {published.skills.length > 0 && ' · Skills · ' + published.skills.map(escapeInvisibleChars).join(', ')}
+            {published.tools.length > 0 && ' · Tools · ' + published.tools.map(escapeInvisibleChars).join(', ')}
+          </p>
+          <p>
+            <strong>Planned</strong> · {count(taskCount, 'task')} × {count(setups, 'setup')} ×{' '}
+            {count(attempts, 'attempt')} · {trials == null ? 'Total unknown' : count(trials, 'trial')}
+            {' · '}
+            {plan?.estimated_cost_usd == null
+              ? 'Evaluation cost is unknown.'
+              : 'Estimated evaluation cost · $' + plan.estimated_cost_usd}
+          </p>
+          {blockers
+            .filter((gap) => gap !== heading && gap !== action)
+            .map((gap) => (
+              <p key={gap}>Gap · {escapeInvisibleChars(gap)}</p>
+            ))}
+        </div>
+      </details>
+    </section>
   );
 }
