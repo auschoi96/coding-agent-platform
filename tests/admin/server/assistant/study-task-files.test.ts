@@ -103,9 +103,7 @@ describe('compileStudyTaskFiles', () => {
       const source = new URL('../../../../evals/harbor/task-template/from-session/' + path, import.meta.url);
       expect(Buffer.from(files.get(path) ?? '').equals(readFileSync(source)), path).toBe(true);
     }
-    expect(parseTaskNameFromToml(files.get('task.toml') ?? '')).toBe(
-      'study-53dadc1e32dc6485a501f79421a602ff/refund-summary_2'
-    );
+    expect(parseTaskNameFromToml(files.get('task.toml') ?? '')).toBe('studio-monthly-report/refund-summary_2');
     expect(files.get('task.toml')).toContain('environment_mode = "separate"');
     expect(files.get('tests/test.sh')).toContain('export CAP_TESTS="checks.test_task"');
     expect(files.get('tests/test.sh')).toContain('exec bash "$(dirname "$0")/verify.sh"');
@@ -141,7 +139,7 @@ describe('compileStudyTaskFiles', () => {
       return normalizeUploadedTaskFiles(proposal.files.map((f) => ({ path: f.path, bytes: Buffer.from(f.content) })));
     };
     const first = compile('forecast-study', 1);
-    expect(first.suggestedRepo).toBe('study-198a8a6f47103e1bbc4b07f5accc2849');
+    expect(first.suggestedRepo).toBe('studio-forecast-study');
     expect(first.suggestedSlug).toBe(taskSlug);
     expect(first.taskName).toBe(first.suggestedRepo + '/' + taskSlug);
     expect(compile('forecast-study', 2).taskName).toBe(first.taskName);

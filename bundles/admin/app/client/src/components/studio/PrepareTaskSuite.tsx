@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react';
+import { legacyStudioTaskRepo, studioTaskRepo } from '../../../../shared/studio-task-repo';
 import { Button } from '@databricks/appkit-ui/react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { escapeInvisibleChars, safeRelativeChangeUrl } from '@/lib/assistant';
@@ -515,7 +516,17 @@ function Suite({
     try {
       await recheck();
       // Independently derive the server compiler's repo from the saved ID, never from a folder name.
-      const repo = 'study-' + (await sha256(study.study_id)).slice(0, 32);
+      const studyHash = await sha256(study.study_id);
+      const oldRepo = legacyStudioTaskRepo(studyHash);
+      const legacy =
+        drafts.length > 0 &&
+        drafts.every((draft) =>
+          draft.files
+            .find((file) => file.path === 'task.toml')
+            ?.content.split(/\r?\n/)
+            .includes('name = "' + oldRepo + '/' + draft.taskSlug + '"')
+        );
+      const repo = legacy ? oldRepo : studioTaskRepo(study.study_id, studyHash);
       if (!confirm) {
         await installed(repo);
         if (prepared && remaining) {

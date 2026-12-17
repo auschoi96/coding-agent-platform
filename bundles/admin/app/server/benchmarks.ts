@@ -11,6 +11,7 @@
 //   cap-benchmark-runners-<env>, S6a), strictly scoped to those two Job names only.
 
 import { randomBytes } from 'node:crypto';
+import { isStudioTaskRepo } from '../shared/studio-task-repo';
 import type { Readable } from 'node:stream';
 import { getCallerContext, getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
@@ -1464,7 +1465,7 @@ export function registerBenchmarks(
       rec.suggestedSlug !== task.taskSlug ||
       rec.taskChecksum !== task.taskChecksum ||
       rec.taskName !== rec.suggestedRepo + '/' + task.taskSlug ||
-      !/^study-[a-f0-9]{32}$/.test(rec.suggestedRepo)
+      !isStudioTaskRepo(rec.suggestedRepo)
     )
       throw new Refused('The saved test no longer matches the reviewed files. Review it again.', 409);
     return rec;

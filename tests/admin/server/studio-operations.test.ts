@@ -28,6 +28,12 @@ it('survives disconnect and restart, returns ordered progress, and never writes 
   expect(directories.size).toBe(1);
   const view = await resume<StudioExperienceResponse>('experience');
   expect(view.body.operations).toMatchObject([{ status: 'ready', tasks: [ref('one'), ref('two')], version: 6 }]);
+  expect(view.body.refreshTaskNames).toBeUndefined();
+  expect(inspect.mock.calls.map(([arg]) => [arg.reference.taskSlug, arg.metadataOnly])).toEqual([
+    ['one', true],
+    ['two', true],
+  ]);
+  inspect.mockClear();
   const op = view.body.operations[0].operationId;
   const page = await resume<StudioOperationEventsResponse>(events, undefined, { op, after: '2' });
   expect(page.body.events.map((e) => e.phase)).toEqual(['ready', 'preparing', 'ready', 'ready']);
@@ -92,6 +98,9 @@ it('prevents cross-user access, CSRF, stale approvals, malformed input and ambig
     { kind: 'prepare', actor: user },
     { kind: 'prepare', taskSlugs: ['one', 'one'] },
     { kind: 'prepare', taskSlugs: ['../'] },
+    { kind: 'prepare', refreshTaskNames: false },
+    { kind: 'prepare', refreshTaskNames: 'true' },
+    { ...prove.command, refreshTaskNames: true },
     { kind: 'prove', tasks: [{ ...ref('one'), run: 80 }] },
   ])
     expect((await dispatch(submit, { command, revision: 4 })).code).toBe(400);
@@ -111,6 +120,18 @@ it('prevents cross-user access, CSRF, stale approvals, malformed input and ambig
   expect((await dispatch(submit, prepare)).code).toBe(503);
   expect(calls).toEqual([]);
   expect(files.size).toBe(0);
+});
+
+it('requires a distinct, explicit continuation for a name refresh and refuses it on current tasks', async () => {
+  const { dispatch, files, calls } = fixture();
+  const command = { kind: 'prepare', taskSlugs: ['one', 'two'], refreshTaskNames: true };
+  const first = (await dispatch(submit, prepare)).body.operation;
+  const size = files.size;
+  for (const resumeFrom of [undefined, '0'.repeat(64), first.operationId]) {
+    expect((await dispatch(submit, { revision: 4, command, resumeFrom })).code).toBe(409);
+  }
+  expect(files.size).toBe(size);
+  expect(calls).toEqual([first.operationId]);
 });
 
 it('stops on a changed revision between tasks', async () => {

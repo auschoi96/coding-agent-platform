@@ -27,7 +27,11 @@ const slug = z.string().regex(STUDY_TASK_SLUG_RE);
 const task = z.strictObject({ taskSlug: slug, stagingId: z.string().regex(STAGING_ID_RE), taskChecksum: id });
 const selection = z.array(slug).min(1).max(MAX_STAGED_TASKS_PER_USER);
 const commands = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('prepare'), taskSlugs: selection.optional() }),
+  z.strictObject({
+    kind: z.literal('prepare'),
+    taskSlugs: selection.optional(),
+    refreshTaskNames: z.literal(true).optional(),
+  }),
   z.strictObject({ kind: z.literal('prove'), tasks: z.array(task).min(1).max(MAX_STAGED_TASKS_PER_USER) }),
 ]);
 export const operationRequest = z.strictObject({
@@ -168,7 +172,8 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
 function attemptedProofs(entry: Entry) {
   const attempts = new Set<string>();
   for (const { change } of entry.log) {
-    if (change.phase === 'proving') attempts.add(change.taskSlug);
+    if (change.phase === 'proving' || (change.phase === 'submitted' && 'taskSlug' in change))
+      attempts.add(change.taskSlug);
     if (change.phase === 'failed' && 'taskSlug' in change) attempts.delete(change.taskSlug);
   }
   return attempts;
@@ -224,8 +229,14 @@ export class StudioJournal {
         names.some((s) => !this.study.claims_matrix?.rows.some((r) => r.task_slug === s))
       )
         throw unavailable();
+      const receipts = new Set<string>();
       for (const [index, { change }] of entry.log.entries()) {
         if ('taskSlug' in change && !names.includes(change.taskSlug)) throw unavailable();
+        if (change.phase === 'proving' && entry.command.kind !== 'prove') throw unavailable();
+        if (change.phase === 'ready' && 'taskSlug' in change) {
+          if (entry.command.kind !== 'prepare' || receipts.has(change.taskSlug)) throw unavailable();
+          receipts.add(change.taskSlug);
+        }
         if (change.phase === 'repairing') {
           const prior = entry.log[index - 1]?.change;
           if (
@@ -294,7 +305,7 @@ export class StudioJournal {
     return blocked;
   }
 
-  async claim(command: StudioOperationCommand, resumeFrom?: string) {
+  async claim(command: StudioOperationCommand, resumeFrom: string | undefined, checkNames: () => Promise<void>) {
     const operationId = this.key(command, resumeFrom);
     if (this.records.some((r) => r.operationId === operationId)) return false;
     const operations = this.operations();
@@ -302,14 +313,31 @@ export class StudioJournal {
       throw new JournalError(409, 'This study is already busy. Check its activity.');
     const previous = operations.find((op) => op.command === command.kind);
     const requested = slugsOf(command);
+    const refresh = command.kind === 'prepare' && command.refreshTaskNames;
+    if (refresh && (!resumeFrom || operations.some((op) => op.command === 'prove')))
+      throw new JournalError(409, 'Only unsubmitted tests can be renamed. Review the saved activity.');
     if (resumeFrom) {
       if (!previous || previous.operationId !== resumeFrom)
         throw new JournalError(409, 'The work changed. Refresh before continuing.');
       const interrupted = ['failed', 'cancelled', 'reconcile'].includes(previous.status);
       if (!interrupted && !(command.kind === 'prepare' && previous.status === 'ready'))
         throw new JournalError(409, 'The work changed. Refresh before continuing.');
-      const eligible = new Set(interrupted ? slugsOf(this.entry(resumeFrom).command) : []);
-      if (command.kind === 'prepare') {
+      const prior = this.entry(resumeFrom).command;
+      const eligible = new Set(interrupted ? slugsOf(prior) : []);
+      if (command.kind === 'prove' && prior.kind === 'prove') {
+        for (const task of command.tasks) {
+          const original = prior.tasks.find((t) => t.taskSlug === task.taskSlug);
+          if (!original || original.stagingId !== task.stagingId || original.taskChecksum !== task.taskChecksum)
+            throw new JournalError(409, 'The proof inputs changed. Review the saved tests again.');
+        }
+      }
+      if (refresh) {
+        // Cover the whole previously requested set, including earlier subsets
+        // and any already refreshed cases. Never expand it to unrelated rows.
+        for (const entry of this.records) for (const slug of slugsOf(entry.command)) eligible.add(slug);
+        if (eligible.size !== requested.length || this.blockedDrafts().size)
+          throw new JournalError(409, 'Review the saved tests and resolve uncertain work before continuing.');
+      } else if (command.kind === 'prepare') {
         // A later partial preparation can save other cases while an earlier
         // draft is still missing. The latest operation is the concurrency
         // check, not the complete list of failures on this revision.
@@ -336,6 +364,7 @@ export class StudioJournal {
     const perTask = command.kind === 'prepare' ? 3 : 2;
     if (count(this.records) + requested.length * perTask + 3 > MAX_EVENTS)
       throw new JournalError(409, 'Activity history is full for this version. Review the saved work.');
+    await checkNames();
     const entry: Entry = {
       operationId,
       command,

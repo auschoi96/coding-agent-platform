@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { legacyStudioTaskRepo, studioTaskRepo } from '../../../../shared/studio-task-repo';
 import { Button } from '@databricks/appkit-ui/react';
 import { extractActionError } from '@/lib/actions';
 import { extractEvalRunIdFromNote, short, shouldKeepRunVisible } from '@/lib/changes';
@@ -250,14 +251,15 @@ export async function recoverInstallation(options: {
   const data = await readDetail(changeId, target, signal);
   signal.throwIfAborted();
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(studyId));
-  const repo =
-    'study-' +
-    Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0'))
-      .join('')
-      .slice(0, 32);
+  const studyHash = Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
   const prefix = 'evals/harbor/';
   const suite = prefix + suitePath;
   const files = new Set(data.change.files);
+  const oldRepo = legacyStudioTaskRepo(studyHash);
+  const repo =
+    slugs.length && slugs.every((slug) => files.has(prefix + 'tasks/' + oldRepo + '/' + slug + '/task.toml'))
+      ? oldRepo
+      : studioTaskRepo(studyId, studyHash);
   if (
     data.user !== user ||
     data.change.note !== 'Add proven tasks for study ' + studyId + ' revision ' + revision ||

@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { StudyTaskFilesProposal } from '../shared/assistant-types';
 import type { StudioFailureCategory, StudioTaskReference } from '../shared/studio-operations';
+import { legacyStudioTaskRepo, studioTaskRepo } from '../shared/studio-task-repo';
 import type { DraftStudioTask } from './assistant/routes';
 import { taskPlanContext } from './assistant/study-task-files';
 import { makeDefaultOboVolumeReader, type TaskVolumeReader } from './benchmarks';
@@ -17,6 +18,52 @@ import {
   rehydrateStagedTaskFromVolume,
   taskStagingVolumePath,
 } from './tasks-staging';
+
+// Frozen output of the original Studio compiler. A matching parsed name
+// alone would also accept custom settings, comments or a second name.
+function studioMetadata(repo: string, taskSlug: string) {
+  return `schema_version = "1.4"
+artifacts = ["/app"]
+
+[task]
+name = "${repo}/${taskSlug}"
+version = "1.0.0"
+description = "Synthetic task drafted from a saved Study Studio plan."
+authors = []
+
+[metadata]
+kind = "feature"
+difficulty = "medium"
+category = "programming"
+tags = ["study-plan", "synthetic"]
+source_kind = "study-plan"
+license = "MIT"
+
+[verifier]
+timeout_sec = 300.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+`;
+}
+
+export function isLegacyStudioTask(proposal: StudyTaskFilesProposal, studyId: string, taskSlug: string) {
+  const toml = proposal.files.find((file) => file.path === 'task.toml');
+  return (
+    proposal.studyId === studyId &&
+    proposal.taskSlug === taskSlug &&
+    toml?.content === studioMetadata(legacyStudioTaskRepo(sha256Hex(studyId)), taskSlug)
+  );
+}
 
 interface Dependencies {
   draftStudioTask: DraftStudioTask;
@@ -94,10 +141,26 @@ async function draftWhenAvailable(
 export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencies): StudioOperationsDeps {
   const reader = deps.reader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
   const put = deps.put ?? makeDefaultTaskVolumePutter(env.workspaceUrl, env.catalog);
-  const review: NonNullable<StudioOperationsDeps['review']> = async ({ req, study, actor, reference }) => {
+  const review: NonNullable<StudioOperationsDeps['review']> = async ({
+    req,
+    study,
+    actor,
+    reference,
+    metadataOnly,
+  }) => {
     const { taskSlug, stagingId, taskChecksum } = reference;
     taskPlanContext(study, taskSlug);
+    const hash = sha256Hex(study.study_id);
+    const repo = studioTaskRepo(study.study_id, hash);
     const files: StudyTaskFilesProposal['files'] = [];
+    const proposal = { studyId: study.study_id, expectedRevision: study.revision_num, taskSlug, files };
+    if (metadataOnly) {
+      // A bounded prefilter for polling only. Never used to authorize writes.
+      const path = taskStagingVolumePath(env.catalog, stagingUserHashOf(actor), stagingId, 'task.toml');
+      const bytes = await asUser(req, () => reader.getFile(path, { maxBytes: 4096 }));
+      if (bytes) files.push({ path: 'task.toml', content: bytes.toString('utf8') });
+      return proposal;
+    }
     const record = await asUser(req, () =>
       rehydrateStagedTaskFromVolume({
         catalog: env.catalog,
@@ -110,17 +173,17 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
         },
       })
     );
-    const repo = 'study-' + sha256Hex(study.study_id).slice(0, 32);
+    const legacy = record?.suggestedRepo === legacyStudioTaskRepo(hash);
     if (
       !record ||
       record.taskChecksum !== taskChecksum ||
-      record.suggestedRepo !== repo ||
+      (legacy ? !isLegacyStudioTask(proposal, study.study_id, taskSlug) : record.suggestedRepo !== repo) ||
       record.suggestedSlug !== taskSlug ||
-      record.taskName !== repo + '/' + taskSlug ||
+      record.taskName !== record.suggestedRepo + '/' + taskSlug ||
       !files.length
     )
       throw new Error('Tests have changed. Review the saved files again.');
-    return { studyId: study.study_id, expectedRevision: study.revision_num, taskSlug, files };
+    return proposal;
   };
   return {
     review,
@@ -134,7 +197,9 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
           const known = previousTasks.find((t) => t.taskSlug === reference.taskSlug);
           if (!known || known.stagingId !== reference.stagingId || known.taskChecksum !== reference.taskChecksum)
             return { status: 'failed' };
-          await review({ ...context, reference });
+          const proposal = await review({ ...context, reference });
+          if (isLegacyStudioTask(proposal, study.study_id, reference.taskSlug) !== !!context.resumeLegacyProof)
+            return { status: 'failed' };
         }
         for (const reference of command.tasks) {
           signal.throwIfAborted();
@@ -148,12 +213,22 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
       }
 
       let failed = false;
+      const hash = sha256Hex(study.study_id);
+      const repo = studioTaskRepo(study.study_id, hash);
       for (const taskSlug of command.taskSlugs ?? []) {
         signal.throwIfAborted();
         const saved = previousTasks.find((t) => t.taskSlug === taskSlug);
+        let replacement: StudyTaskFilesProposal | undefined;
         if (saved) {
-          await review({ ...context, reference: saved });
-          continue;
+          const original = await review({ ...context, reference: saved });
+          if (!isLegacyStudioTask(original, study.study_id, taskSlug)) continue;
+          if (!command.refreshTaskNames) return { status: 'failed' };
+          replacement = {
+            ...original,
+            files: original.files.map((file) =>
+              file.path === 'task.toml' ? { ...file, content: studioMetadata(repo, taskSlug) } : file
+            ),
+          };
         }
         const blocked = context.blockedDrafts?.get(taskSlug);
         if (blocked) {
@@ -162,7 +237,7 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
           continue;
         }
         await emit({ phase: 'preparing', taskSlug });
-        const result = await draftWhenAvailable(deps, context, taskSlug);
+        const result = replacement ? { draft: replacement } : await draftWhenAvailable(deps, context, taskSlug);
         signal.throwIfAborted();
         if ('category' in result) {
           const { category } = result;
@@ -185,7 +260,8 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
             draft.expectedRevision !== study.revision_num ||
             draft.taskSlug !== taskSlug ||
             normalized.suggestedSlug !== taskSlug ||
-            normalized.suggestedRepo !== 'study-' + sha256Hex(study.study_id).slice(0, 32)
+            normalized.suggestedRepo !== repo ||
+            normalized.taskName !== repo + '/' + taskSlug
           )
             throw new Error('Draft identity changed.');
           category = 'staging';

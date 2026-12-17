@@ -19,10 +19,12 @@ import { checkCsrfAndJson } from './actions/routes';
 import { taskPlanContext } from './assistant/study-task-files';
 import { readProposalSnapshot } from './assistant/study-tools';
 import { makeDefaultOboVolumeReader, Refused, type TaskVolumeReader } from './benchmarks';
+import { mapWithConcurrency } from './changes';
 import { PLAIN_CATALOG_RE, runSqlStatement, type AsUser, type SqlRunner } from './install-record';
 import type { KitEnv } from './kit';
 import { computeValueCardDigest } from './studies';
 import { digest, eventsOf, JournalError, operationRequest, slugsOf, StudioJournal } from './studio-journal';
+import { isLegacyStudioTask } from './studio-preparation';
 import { makeDefaultTaskVolumePutter, MAX_STAGED_TASKS_PER_USER } from './tasks-staging';
 
 interface AuthorizedStudy {
@@ -37,6 +39,8 @@ export interface StudioOperationContext extends AuthorizedStudy {
   signal: AbortSignal;
   /** References only. Re-read and compare with current caller-owned files before reuse. */
   previousTasks: StudioTaskReference[];
+  /** Only a verified continuation of the same unsubmitted proof inputs. */
+  resumeLegacyProof?: boolean;
   /** Interrupted dispatches and spent repair budgets survive explicit continuation. */
   blockedDrafts?: ReadonlyMap<string, StudioFailureCategory>;
   /** Recheck the owner, revision and cancellation before writing after a long draft. */
@@ -49,7 +53,12 @@ export interface StudioOperationContext extends AuthorizedStudy {
 export interface StudioOperationsDeps {
   findStudioProof?: import('./studio-proof').FindStudioProof;
   execute: (context: StudioOperationContext) => Promise<StudioOperationResult>;
-  review?: (context: AuthorizedStudy & { reference: StudioTaskReference }) => Promise<StudyTaskFilesProposal>;
+  review?: (
+    context: AuthorizedStudy & {
+      reference: StudioTaskReference;
+      metadataOnly?: boolean;
+    }
+  ) => Promise<StudyTaskFilesProposal>;
   oboRunSql?: SqlRunner;
   taskVolumeReader?: TaskVolumeReader;
   createDirectory?: (root: string) => Promise<unknown>;
@@ -79,6 +88,7 @@ function normalize(study: StudySpecRevision, input: StudioOperationCommand): Stu
       ? { kind: 'prove', tasks: [...input.tasks].sort((a, b) => a.taskSlug.localeCompare(b.taskSlug)) }
       : {
           kind: 'prepare',
+          ...(input.refreshTaskNames && { refreshTaskNames: true }),
           taskSlugs: [
             ...(input.taskSlugs ??
               study.claims_matrix.rows
@@ -117,6 +127,37 @@ export function registerStudioOperations(
   // Only a live cancellation hint. The conditional transition in the journal
   // still fences the next dispatch on a different app process.
   const active = new Map<string, AbortController>();
+
+  // Use the newest receipt per slug. A GET is only a hint. A fresh claim
+  // must independently check every saved package before mixing in new work.
+  async function legacyTasks(context: AuthorizedJournal, hint = false) {
+    const { journal, study, req, actor } = context;
+    const previous = journal.previousTasks();
+    const matches = async (reference: StudioTaskReference, metadataOnly: boolean) => {
+      try {
+        if (!deps.review) throw conflict();
+        const proposal = await deps.review({ req, actor, study, reference, metadataOnly });
+        if (
+          proposal.expectedRevision !== study.revision_num ||
+          proposal.studyId !== study.study_id ||
+          proposal.taskSlug !== reference.taskSlug
+        )
+          throw conflict();
+        return isLegacyStudioTask(proposal, study.study_id, reference.taskSlug);
+      } catch {
+        if (!hint) throw conflict();
+        return false;
+      }
+    };
+    const candidates = await mapWithConcurrency(previous, 4, (ref) => matches(ref, hint));
+    const legacy = new Set<string>();
+    for (const [index, ref] of previous.entries()) {
+      if (!candidates[index] || (hint && !(await matches(ref, false)))) continue;
+      legacy.add(ref.taskSlug);
+      if (hint) break;
+    }
+    return legacy;
+  }
 
   async function authorize(req: Request, revision?: number): Promise<AuthorizedJournal> {
     const id = String(req.params.id);
@@ -189,7 +230,8 @@ export function registerStudioOperations(
 
   app.get('/api/cc/studies/:id/experience', (req, res) =>
     respond(res, async (): Promise<StudioExperienceResponse> => {
-      const { study, journal } = await authorize(req);
+      const context = await authorize(req);
+      const { study, journal } = context;
       const operations = journal.operations();
       // An expired lease or a lost response is not permission to submit a
       // second Job. Resolve only the original, caller-bound dispatch. The
@@ -222,7 +264,16 @@ export function registerStudioOperations(
         if (op.status === 'reconcile')
           op.status = op.tasks.length === entry.command.tasks.length ? 'submitted' : 'failed';
       }
-      return { study, operations, pendingRuns: [...new Set(operations.flatMap((op) => op.pendingRuns))] };
+      const refreshTaskNames =
+        study.status === 'card_locked' &&
+        !operations.some((op) => op.command === 'prove') &&
+        (await legacyTasks(context, true)).size > 0;
+      return {
+        study,
+        operations,
+        pendingRuns: [...new Set(operations.flatMap((op) => op.pendingRuns))],
+        ...(refreshTaskNames && { refreshTaskNames: true }),
+      };
     })
   );
 
@@ -284,12 +335,38 @@ export function registerStudioOperations(
       const input = operationRequest.safeParse(req.body);
       if (!input.success)
         throw new JournalError(400, 'Specify the current study revision and the tasks to prepare or verify.');
-      const { actor, study, journal, checkCurrent } = await authorize(req, input.data.revision);
+      const context = await authorize(req, input.data.revision);
+      const { actor, study, journal, checkCurrent } = context;
       const command = normalize(study, input.data.command);
       const { resumeFrom } = input.data;
       const operationId = journal.key(command, resumeFrom);
       const previousTasks = journal.previousTasks();
-      if (!(await journal.claim(command, resumeFrom))) {
+      let legacy = new Set<string>();
+      const checkNames = async () => {
+        // A stale tab must not consume the proof slot for a newer receipt.
+        if (command.kind === 'prove') {
+          for (const task of command.tasks) {
+            const latest = previousTasks.find((t) => t.taskSlug === task.taskSlug);
+            if (latest && (latest.stagingId !== task.stagingId || latest.taskChecksum !== task.taskChecksum))
+              throw conflict();
+          }
+        }
+        legacy = await legacyTasks(context);
+        // claim() checks the exact prior proof inputs and excludes every
+        // submitted or possibly dispatched task, even across older attempts.
+        if (
+          command.kind === 'prove' &&
+          resumeFrom &&
+          legacy.size &&
+          legacy.size === previousTasks.length &&
+          command.tasks.every((t) => legacy.has(t.taskSlug))
+        )
+          return;
+        const refresh = command.kind === 'prepare' && command.refreshTaskNames === true;
+        const needsRefresh = legacy.size > 0;
+        if (refresh !== needsRefresh) throw new JournalError(409, 'Review the current task names before continuing.');
+      };
+      if (!(await journal.claim(command, resumeFrom, checkNames))) {
         const operation = journal.operations().find((o) => o.operationId === operationId);
         if (!operation) throw conflict();
         return { operation, replayed: true };
@@ -309,6 +386,7 @@ export function registerStudioOperations(
             operationId,
             command,
             previousTasks,
+            resumeLegacyProof: command.kind === 'prove' && legacy.size > 0,
             blockedDrafts: journal.blockedDrafts(),
             signal: controller.signal,
             checkCurrent: async () => {
@@ -329,7 +407,8 @@ export function registerStudioOperations(
             },
           });
           const completed = new Set(journal.operation(operationId).tasks.map((t) => t.taskSlug));
-          if (command.kind === 'prepare') for (const task of previousTasks) completed.add(task.taskSlug);
+          if (command.kind === 'prepare')
+            for (const task of previousTasks) if (!legacy.has(task.taskSlug)) completed.add(task.taskSlug);
           if (result.status === 'failed' || result.status === 'reconcile') outcome = result.status;
           else if (
             result.status === (command.kind === 'prepare' ? 'ready' : 'submitted') &&

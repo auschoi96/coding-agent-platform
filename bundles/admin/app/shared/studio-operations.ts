@@ -12,7 +12,7 @@ export interface StudioProofReference extends StudioTaskReference {
 }
 
 export type StudioOperationCommand =
-  | { kind: 'prepare'; taskSlugs?: string[] }
+  | { kind: 'prepare'; taskSlugs?: string[]; refreshTaskNames?: true }
   | { kind: 'prove'; tasks: StudioTaskReference[] };
 
 /** POST /api/cc/studies/:id/operations. The study ID comes only from the path. */
@@ -94,6 +94,7 @@ export interface StudioOperation {
 }
 
 export interface StudioExperienceResponse {
+  refreshTaskNames?: true;
   study: StudySpecRevision;
   operations: StudioOperation[];
   pendingRuns: number[];

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { studioTaskRepo } from '../../shared/studio-task-repo';
 import { isAlias, isMap, isScalar, parseDocument, visit, type Node } from 'yaml';
 import { z } from 'zod';
 import { offlineBlocker } from '../../shared/studio-readiness';
@@ -154,7 +155,7 @@ export function compileStudyTaskFiles(
   if (!STUDY_ID_RE.test(study.study_id)) throw new Error('Invalid saved study ID.');
   // Mirrors PrepareTaskSuite. Bound the repo even for 64-character IDs and avoid
   // staging's hyphen normalization. Readout matches the unmodified /taskSlug.
-  const repo = 'study-' + createHash('sha256').update(study.study_id).digest('hex').slice(0, 32);
+  const repo = studioTaskRepo(study.study_id, createHash('sha256').update(study.study_id).digest('hex'));
   const serialized = JSON.stringify(draft);
   if (Buffer.byteLength(serialized, 'utf8') > MAX_DRAFT_BYTES) throw new Error('Task draft is too large.');
   // The tool also checks the runtime denylist. Scan raw fields here before classifying

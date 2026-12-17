@@ -118,6 +118,11 @@ stops before saving a draft, choose **Resume preparation** to retry unfinished c
 uses model credits. Studio keeps completed cases and checks for earlier operations before starting more work.
 If a file upload or verification is still unconfirmed, check **Activity** before retrying. A new sign-in can be necessary after interruption.
 
+Studio gives each test a name based on the study and case. If you reopen an older unverified batch,
+**Update test names** creates new copies of the packages. Only the generated name in `task.toml` changes.
+The original files remain available and the new checksums need fresh verification. **Update names and
+resume** also drafts any missing cases. An existing proof run stays bound to the original files.
+
 **Verify tests** uses compute to check the examples and grading rules. A failed check blocks installation.
 Review the proposed additions and choose **Prepare installation plan**. After reviewing the exact plan,
 **Approve and apply** records your approval and applies that plan. Check the installed cases before locking
