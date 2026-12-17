@@ -3,6 +3,7 @@ import { studioTaskRepo } from '../../shared/studio-task-repo';
 import { isAlias, isMap, isScalar, parseDocument, visit, type Node } from 'yaml';
 import { z } from 'zod';
 import { offlineBlocker } from '../../shared/studio-readiness';
+import { optionalBuildPackage } from '../../shared/studio-provision';
 import type { StudyTaskFilesProposal } from '../../shared/assistant-types';
 import {
   scanTextForSensitiveTerms,
@@ -116,6 +117,7 @@ export const STUDY_TASK_DRAFT_GUIDE = [
   'Use the saved task and metric definitions unchanged. Synthetic fixture values are allowed when explicitly labelled synthetic.',
   'Return instruction, starterFiles [{path,content}] relative to /app, solution and weakSolution (bash scripts), tests (Python unittest module checks.test_task), and metricTests [{name,tests}] with complete unittest IDs.',
   'The instruction must specify the deliverable, how to run it and output format, without giving expected answers.',
+  'When optionalBuildPackage is present, Studio adds the same optional package notice to both briefs. Keep the work achievable without that package. Do not add package directions or assume a specific setup.',
   'The tests must independently compute/check correct outputs from fixtures, not compare prose or trust the reference implementation. Use relative paths from /app. Do not fetch data or use network, credentials, pip or external libraries.',
   `Use small local starters only (${starterFormats}). Bundle YAML must be plain, with no Compose files. Other formats can be outputs.`,
   'Use python3 and the standard library offline. Both bash scripts run from /app and must write all requested outputs themselves. The reference must be correct and weakSolution plausibly wrong. Hidden tests grade the existing outputs independently.',
@@ -142,16 +144,36 @@ export function taskPlanContext(study: StudySpecRevision, taskSlug: string) {
       'Plan-only task drafting requires test-backed metrics scored from 0 to 1, including report-only checks.'
     );
   }
-  return { task, metrics, criteria: study.value_card, goal: study.purpose_brief };
+  const pkg = optionalBuildPackage(study);
+  return {
+    task,
+    metrics,
+    criteria: study.value_card,
+    goal: study.purpose_brief,
+    ...(pkg && { optionalBuildPackage: pkg }),
+  };
 }
 
 export function compileStudyTaskFiles(
   study: StudySpecRevision,
   taskSlug: string,
-  raw: unknown
+  raw: unknown,
+  denylist: readonly string[] = []
 ): StudyTaskFilesProposal {
   const draft = z.strictObject(studyTaskDraftSchema).parse(raw);
-  const { metrics } = taskPlanContext(study, taskSlug);
+  const { metrics, optionalBuildPackage: pkg } = taskPlanContext(study, taskSlug);
+  if (pkg) {
+    // Draft and review this once, before proof. Never change an installed task
+    // or alter the instructions for one arm at launch.
+    const notice =
+      'Check whether the Python distribution `' +
+      pkg +
+      '` is already available locally. You may use it as a build aid if useful. ' +
+      'If it is absent, continue without it. Do not install or download packages. Keep the deliverable independent of this SDK.';
+    draft.instruction = studyTaskDraftSchema.instruction.parse(draft.instruction + '\n\n' + notice);
+    if (scanTextForSensitiveTerms(draft.instruction, denylist).length)
+      throw new TaskScreeningError('Use synthetic details in the task draft.');
+  }
   if (!STUDY_ID_RE.test(study.study_id)) throw new Error('Invalid saved study ID.');
   // Mirrors PrepareTaskSuite. Bound the repo even for 64-character IDs and avoid
   // staging's hyphen normalization. Readout matches the unmodified /taskSlug.

@@ -643,7 +643,7 @@ describe('StudyReadoutView customer metrics', () => {
     expect(html).toContain('Claude Code control · absence check for example-sdk==1.2.3');
     expect(html).toContain('Claude Code with example-sdk==1.2.3 configured');
     expect(html).toContain(runtimeImageDigest);
-    expect(html).toContain('do not verify package presence, absence or use');
+    expect(html).toContain('Package presence or absence and actual SDK use remain unverified');
     expect(html).not.toContain('observed-paired-rates');
     expect(
       render({
@@ -720,7 +720,9 @@ describe('StudyReadoutView customer metrics', () => {
       <StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs: [withTool, current] }} />
     );
     expect(conversation).toContain('Both setups averaged 100.0%');
-    expect(conversation).toContain('These tasks showed no difference in pass rate.');
+    expect(conversation).toContain('The comparison is inconclusive.');
+    expect(conversation).toContain('Individual task results could still differ.');
+    expect(conversation).not.toContain('Pass rates matched on');
     expect(conversation).not.toContain('passed 25/25');
     const tasks = Array.from({ length: 5 }, (_, i) => ({
       name: `case-${i}`,
@@ -882,17 +884,8 @@ describe('StudyReadoutView customer metrics', () => {
     }
   });
 
-  it('offers a readable report made from the same safe aggregate projection as JSON', async () => {
+  async function downloadReport(runs: StudyReadoutRun[]) {
     captureReport.mockClear();
-    const evidence = {
-      ...candidate.evidence,
-      tasks: [{ name: '/private/example', checksum: 'unpublished', metrics: ['private_score'] }],
-    };
-    const runs = [
-      { ...candidate, evidence, observedSetup: sdk },
-      control,
-      { ...candidate, runId: 'job-2-candidate', comparison: 'job-2', observedSetup: scoped },
-    ];
     renderToStaticMarkup(<StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs }} />);
     const link = { click: vi.fn(), download: '', href: '' };
     const createObjectURL = vi.fn<(blob: Blob) => string>().mockReturnValue('blob:report');
@@ -904,20 +897,117 @@ describe('StudyReadoutView customer metrics', () => {
       captureReport.mock.calls[0][0]();
       const report = await createObjectURL.mock.calls[0][0].text();
       expect(link.download).toBe('study-results-r6-v1.txt');
-      expect(report).toContain('No baseline was changed');
-      expect(report).toContain('Estimated cost unavailable');
-      expect(report).toContain('1 observed task · Mean task pass rate 90.0%');
-      expect(report).toContain('SDK configured · example-sdk==1.2.3');
-      expect(report).toContain(runtimeImageDigest);
-      expect(report).toContain('SDK absence check configured for example-sdk==1.2.3');
-      expect(report).toContain('Unity Ontology calls recorded in 2 of 3 trials');
-      expect(report).toContain('do not confirm a Genie answer');
-      expect(report).not.toMatch(/private|unpublished|step\s*\d/i);
       expect(revokeObjectURL).toHaveBeenCalledWith('blob:report');
+      return report;
     } finally {
       vi.unstubAllGlobals();
     }
+  }
+
+  it('offers a readable report made from the same safe aggregate projection as JSON', async () => {
+    const evidence = {
+      ...candidate.evidence,
+      tasks: [{ name: '/private/example', checksum: 'unpublished', metrics: ['private_score'] }],
+    };
+    const runs = [
+      { ...candidate, evidence, observedSetup: sdk },
+      control,
+      { ...candidate, runId: 'job-2-candidate', comparison: 'job-2', observedSetup: scoped },
+    ];
+    const report = await downloadReport(runs);
+    expect(report).toContain('No baseline was changed');
+    expect(report).toContain('Estimated cost unavailable');
+    expect(report).toContain('1 observed task · Mean task pass rate 90.0%');
+    expect(report).toContain('SDK configured · example-sdk==1.2.3');
+    expect(report).toContain(runtimeImageDigest);
+    expect(report).toContain('SDK absence check configured for example-sdk==1.2.3');
+    expect(report).toContain('Unity Ontology calls recorded in 2 of 3 trials');
+    expect(report).toContain('do not confirm a Genie answer');
+    expect(report).not.toMatch(/private|unpublished|step\s*\d/i);
   });
+
+  const pilot = (offset = false) => {
+    const tasks = Array.from({ length: 8 }, (_, i) => ({
+      name: `pilot-case-${i}`,
+      checksum: String(i).repeat(64),
+      metrics: [],
+      pairedOutcome: {
+        currentTrials: 2,
+        trials: 2,
+        currentPassed: i < 6 ? 2 : 1,
+        passed: offset ? (i === 6 ? 0 : 2) : i < 6 ? 2 : 1,
+      },
+    }));
+    const evidence = { ...candidate.evidence, tasks, passRate: 0.875, baselineRate: 0.875, delta: 0, low: 0, high: 0 };
+    return [
+      { ...control, observedSetup: { ...control.observedSetup, trials: 16, noPriorBaseline: true as const } },
+      { ...candidate, observedSetup: { ...sdk, trials: 16 }, verdict: 'inconclusive', evidence },
+    ] as const;
+  };
+
+  it('explains the SDK pilot tie in both views and the report while preserving the measured zeros in JSON', async () => {
+    const [base, arm] = pilot();
+    const tiedMetric = { ...orders, candidateMean: orders.baselineMean, delta: 0, low: 0, high: 0 };
+    const runs = [base, { ...arm, comparisonMetrics: [tiedMetric] }];
+    const state = { kind: 'partial' as const, runs };
+    const views = [true, false].map((guided) =>
+      renderToStaticMarkup(<StudyReadoutView guided={guided} study={study} loadState={state} />)
+    );
+    for (const output of [...views, await downloadReport(runs)]) {
+      expect(output).toContain('Pass rates matched on all 8 shared tasks');
+      expect(output).toContain('Current passed 14/16 trials and the candidate passed 14/16');
+      expect(output).toContain('cannot tell us which setup is better');
+      expect(output).toContain('Retest both setups');
+      expect(output).toContain('These results cannot support a reliable interval');
+      expect(output).toMatch(/too narrow to interpret/i);
+      expect(output).toContain('SDK availability');
+      expect(output).toContain('actual SDK use remain unverified');
+      expect(output).toContain('example-sdk==1.2.3');
+      expect(output).toContain('absence check');
+      expect(output).not.toMatch(/95% interval 0(?:\.0)? to 0/);
+    }
+    expect(views[0]).toContain('87.5% vs 87.5% · Inconclusive');
+    const result = studyResultsV1(study, state)?.runs[1];
+    expect(result?.evidence).toMatchObject({ delta: 0, low: 0, high: 0 });
+    expect(result?.comparisonMetrics?.[0]).toMatchObject({ delta: 0, low: 0, high: 0 });
+  });
+
+  it('never infers equal task rates from a tie, even when the interval is zero', async () => {
+    const [base, arm] = pilot(true);
+    const runs = [base, arm];
+    const show = () =>
+      renderToStaticMarkup(<StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs }} />);
+    for (const output of [show(), await downloadReport(runs)]) {
+      expect(output).toContain('Gains on some tasks offset losses on others');
+      expect(output).not.toContain('Pass rates matched on');
+    }
+    arm.evidence.tasks[6].pairedOutcome.trials = 3;
+    expect(show()).toContain('Individual task results could still differ.');
+    expect(show()).not.toMatch(/Gains on some tasks|Pass rates matched on/);
+  });
+
+  it.each([
+    { delta: 0, low: -0.25, high: 0.25, ui: '-25.0 to +25.0', report: '-25.0 to 25.0' },
+    { delta: 0.125, low: 0.125, high: 0.125, ui: '+12.5 to +12.5', report: '12.5 to 12.5' },
+    { delta: 0.125, low: 0, high: 0, ui: '0.0 to 0.0', report: '0.0 to 0.0' },
+  ])(
+    'preserves interval formatting for delta $delta and bounds $low to $high',
+    async ({ delta, low, high, ui, report }) => {
+      const [base, arm] = pilot(true);
+      const evidence = { ...arm.evidence, tasks: [], passRate: 0.875 + delta, delta, low, high };
+      const runs = [base, { ...arm, evidence }];
+      const html = renderToStaticMarkup(
+        <StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs }} />
+      );
+      const text = await downloadReport(runs);
+      expect(html).toContain(`95% interval ${ui} points`);
+      expect(text).toContain(`95% interval ${report} points`);
+      for (const output of [html, text]) {
+        if (delta) expect(output).toContain('12.5 percentage points higher');
+        expect(output).not.toMatch(/This tie|Pass rates matched on|Gains on some tasks/);
+      }
+    }
+  );
 
   it('projects only aggregate evidence with zeroes and withheld scores distinct in JSON v1', () => {
     const evidence = {

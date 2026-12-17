@@ -11,6 +11,12 @@ Write each bash script to work independently from the original files. Use `pytho
 
 In hidden unittest checks, read the existing deliverables from relative paths. Never regenerate them, execute shell commands, import the solution or depend on another test. Check for missing files inside test methods so a missing output fails its check without blocking discovery.
 
+Test the handoff facts that the recipient needs. Check literal file and field identifiers against the contract and the delivered files. Never score prose by matching a list of accepted words. "Replay" and "replaying" describe the same action. Do not compare every word on a line to a set of column names. Accept explanations, formatting and reordered lists wherever the contract allows.
+
+When the guide must carry verifiable rules, specify a small JSON example inside the guide. Describe the keys, types and allowed values in the brief without giving the answer. Parse just that block. Compare its values to independent expectations. For example, check the declared output columns against the published schema and a recovery policy against expected behavior. Keep behavioral tests independent. A false statement, a missing field and a duplicated required key must each fail. Only require exact prose or layout when the saved brief explicitly requires it.
+
+Before returning tests, walk through a second correct solution with different phrasing and a plausible wrong one. The two correct solutions must pass the same checks. Fix accidental wording constraints before proposing. Never claim a walk-through is an executed test.
+
 For a Databricks bundle, require the actual `databricks.yml` and referenced local files. Use plain YAML mappings, simple lists, spaces and unique text keys. Quote ambiguous strings such as dates and "on". Avoid Compose filenames, directives, document markers, tags, anchors, aliases and merges. State the exact subset the offline verifier can parse and give a valid example such as
 
 ```yaml

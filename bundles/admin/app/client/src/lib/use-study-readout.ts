@@ -16,6 +16,7 @@ import {
   type StudyObservedSetup,
   type StudyReadoutResponse,
   type StudyReadoutRun,
+  type StudyRunEvidence,
   type StudySpecRevision,
 } from '../../../shared/study-types';
 
@@ -24,6 +25,63 @@ const VALID_READOUT_STATES = new Set(['unavailable', 'confirmed_empty', 'partial
 export const COST_UNAVAILABLE_LABEL = 'Cost unavailable or suppressed';
 
 export const readoutPercent = (rate: number) => (100 * rate).toFixed(1) + '%';
+
+export const SDK_EVIDENCE_NOTE =
+  'These settings describe intended SDK availability. Package presence or absence and actual SDK use remain unverified.';
+
+export function isZeroWidthTie({ delta, low, high }: Pick<StudyRunEvidence, 'delta' | 'low' | 'high'>) {
+  return delta === 0 && low === 0 && high === 0;
+}
+
+function matchedTasks(paired: StudyRunEvidence, current: StudyReadoutRun, candidate: StudyReadoutRun) {
+  const tasks = paired.tasks;
+  const currentVersions = new Map(current.evidence?.tasks.map((task) => [task.name, task.checksum]));
+  const safeTasks = tasks.filter(
+    ({ name, checksum }) => name.split('/').every(isSafeObservedName) && /^[a-f0-9]{64}$/.test(checksum)
+  );
+  const examples = safeTasks.flatMap(({ name, checksum, pairedOutcome: result }) => {
+    if (!result) return [];
+    const { currentPassed, currentTrials, passed, trials } = result;
+    if (
+      ![currentPassed, currentTrials, passed, trials].every(Number.isSafeInteger) ||
+      currentTrials < 1 ||
+      trials < 1 ||
+      currentPassed < 0 ||
+      passed < 0 ||
+      currentPassed > currentTrials ||
+      passed > trials
+    )
+      return [];
+    if (current.evidence && currentVersions.get(name) !== checksum) return [];
+    return [{ name, checksum, currentPassed, currentTrials, passed, trials }];
+  });
+  const sum = (get: (row: (typeof examples)[number]) => number) => examples.reduce((total, row) => total + get(row), 0);
+  const currentTrials = sum((r) => r.currentTrials);
+  const trials = sum((r) => r.trials);
+  const verified =
+    examples.length > 0 &&
+    examples.length === tasks.length &&
+    new Set(examples.map((row) => row.name)).size === examples.length &&
+    currentTrials === current.observedSetup?.trials &&
+    trials === candidate.observedSetup?.trials &&
+    Math.abs(sum((row) => row.currentPassed / row.currentTrials) / examples.length - paired.baselineRate!) < 1e-12 &&
+    Math.abs(sum((row) => row.passed / row.trials) / examples.length - paired.passRate!) < 1e-12;
+  if (!verified) return { shared: safeTasks.filter((task) => currentVersions.get(task.name) === task.checksum) };
+  return { examples, currentTrials, trials, currentPassed: sum((r) => r.currentPassed), passed: sum((r) => r.passed) };
+}
+
+function explainTie(matched: ReturnType<typeof matchedTasks>) {
+  const { examples } = matched;
+  let observation = 'The averages tied. Individual task results could still differ.';
+  if (examples) {
+    const same = examples.every((r) => r.currentPassed / r.currentTrials === r.passed / r.trials);
+    const scope = examples.length === 1 ? 'the only shared task' : `all ${examples.length} shared tasks`;
+    observation = same
+      ? `Pass rates matched on ${scope}. Current passed ${matched.currentPassed}/${matched.currentTrials} trials and the candidate passed ${matched.passed}/${matched.trials}.`
+      : 'Gains on some tasks offset losses on others.';
+  }
+  return `${observation} This tie cannot tell us which setup is better or prove they are equivalent. Retest both setups on more representative tasks where you expect a difference.`;
+}
 
 export function comparisonEvidence(study: StudySpecRevision, id: string, group: StudyReadoutRun[]) {
   const baseline = study.arms_plan?.baseline_only;
@@ -60,6 +118,23 @@ export function comparisonEvidence(study: StudySpecRevision, id: string, group: 
       ? ev
       : undefined;
   return { current, others, comparison, paired };
+}
+
+export function setupComparisons(study: StudySpecRevision, runs: StudyReadoutRun[]) {
+  const groups = new Map<string, StudyReadoutRun[]>();
+  for (const run of runs.map(projectReadoutRun)) {
+    if (!groups.has(run.comparison)) groups.set(run.comparison, []);
+    groups.get(run.comparison)!.push(run);
+  }
+  return [...groups].map(([id, group]) => {
+    const { current, others, comparison, paired } = comparisonEvidence(study, id, group);
+    const matched = paired && current && comparison ? matchedTasks(paired, current, comparison) : undefined;
+    const tieNote =
+      paired && isZeroWidthTie(paired) && comparison?.verdict === 'inconclusive' && matched
+        ? explainTie(matched)
+        : undefined;
+    return { id, group, current, others, comparison, paired, matched, tieNote };
+  });
 }
 
 // Only summarize one measurement at a time. A result for another run must
@@ -100,10 +175,9 @@ export function measurementSummary(study: StudySpecRevision, runs: StudyReadoutR
   }
   if (!paired || !comparison || !current)
     return 'Review each measured setup. There is no single verified comparison to summarize.';
-  if (paired.delta === 0)
-    return `Both setups averaged ${readoutPercent(paired.passRate!)}. These tasks showed no difference in pass rate.`;
-  const direction = paired.delta! > 0 ? 'higher' : 'lower';
   const uncertainty = comparison.verdict === 'inconclusive' ? ' The comparison is inconclusive.' : '';
+  if (paired.delta === 0) return `Both setups averaged ${readoutPercent(paired.passRate!)}.${uncertainty}`;
+  const direction = paired.delta! > 0 ? 'higher' : 'lower';
   return `${escapeInvisibleChars(paired.arm)} averaged ${readoutPercent(paired.passRate!)}, ${(100 * Math.abs(paired.delta!)).toFixed(1)} percentage points ${direction} than the current setup (${readoutPercent(paired.baselineRate!)}).${uncertainty}`;
 }
 

@@ -1,19 +1,13 @@
 import { escapeInvisibleChars } from '@/lib/format';
 import {
-  comparisonEvidence,
+  SDK_EVIDENCE_NOTE,
   formatReadoutRunCost,
   isGenieService,
   ontologyUsage,
-  projectReadoutRun,
+  type setupComparisons,
   readoutPercent as percent,
 } from '@/lib/use-study-readout';
-import {
-  isSafeObservedName,
-  type StudyObservedSetup,
-  type StudyReadoutRun,
-  type StudyRunEvidence,
-  type StudySpecRevision,
-} from '../../../../shared/study-types';
+import type { StudyObservedSetup, StudyReadoutRun, StudyRunEvidence } from '../../../../shared/study-types';
 
 const displayService = (name: string) => (isGenieService(name) ? 'Genie One' : escapeInvisibleChars(name));
 const list = (names: string[] | null) =>
@@ -122,47 +116,17 @@ function Details({ run }: { run: StudyReadoutRun }) {
   );
 }
 
+type Comparison = ReturnType<typeof setupComparisons>[number];
+
 function MatchedExamples({
+  matched,
   paired,
-  current,
-  candidate,
 }: {
+  matched: NonNullable<Comparison['matched']>;
   paired: StudyRunEvidence;
-  current: StudyReadoutRun;
-  candidate: StudyReadoutRun;
 }) {
-  const tasks = paired.tasks;
-  const currentVersions = new Map(current.evidence?.tasks.map((task) => [task.name, task.checksum]));
-  const safeTasks = tasks.filter(
-    ({ name, checksum }) => name.split('/').every(isSafeObservedName) && /^[a-f0-9]{64}$/.test(checksum)
-  );
-  const examples = safeTasks.flatMap(({ name, checksum, pairedOutcome: result }) => {
-    if (!result) return [];
-    const { currentPassed, currentTrials, passed, trials } = result;
-    if (
-      ![currentPassed, currentTrials, passed, trials].every(Number.isSafeInteger) ||
-      currentTrials < 1 ||
-      trials < 1 ||
-      currentPassed < 0 ||
-      passed < 0 ||
-      currentPassed > currentTrials ||
-      passed > trials
-    )
-      return [];
-    if (current.evidence && currentVersions.get(name) !== checksum) return [];
-    return [{ name, checksum, currentPassed, currentTrials, passed, trials }];
-  });
-  const sum = (get: (row: (typeof examples)[number]) => number) => examples.reduce((total, row) => total + get(row), 0);
-  const verified =
-    examples.length > 0 &&
-    examples.length === tasks.length &&
-    new Set(examples.map((row) => row.name)).size === examples.length &&
-    sum((row) => row.currentTrials) === current.observedSetup?.trials &&
-    sum((row) => row.trials) === candidate.observedSetup?.trials &&
-    Math.abs(sum((row) => row.currentPassed / row.currentTrials) / examples.length - paired.baselineRate!) < 1e-12 &&
-    Math.abs(sum((row) => row.passed / row.trials) / examples.length - paired.passRate!) < 1e-12;
-  if (!verified) {
-    const shared = safeTasks.filter((task) => currentVersions.get(task.name) === task.checksum);
+  const { examples, shared } = matched;
+  if (!examples) {
     if (!shared.length)
       return <p className="text-xs text-muted-foreground">Verified per-task outcomes are unavailable.</p>;
     return (
@@ -185,9 +149,9 @@ function MatchedExamples({
         Matched examples · {examples.length} shared {examples.length === 1 ? 'task' : 'tasks'}
       </summary>
       <p>
-        Across all shared tasks, current passed {sum((r) => r.currentPassed)}/{current.observedSetup?.trials} trials and{' '}
-        {escapeInvisibleChars(paired.arm)} passed {sum((r) => r.passed)}/{candidate.observedSetup?.trials}. The overall
-        pass rate weights each task equally.
+        Across all shared tasks, current passed {matched.currentPassed}/{matched.currentTrials} trials and{' '}
+        {escapeInvisibleChars(paired.arm)} passed {matched.passed}/{matched.trials}. The overall pass rate weights each
+        task equally.
       </p>
       <ul className="space-y-2 [overflow-wrap:anywhere]">
         {examples.slice(0, 3).map((row) => (
@@ -208,27 +172,12 @@ function MatchedExamples({
   );
 }
 
-export function RunSetups({
-  study,
-  runs: rawRuns,
-  guided = false,
-}: {
-  study: StudySpecRevision;
-  runs: StudyReadoutRun[];
-  guided?: boolean;
-}) {
-  const runs = rawRuns.map(projectReadoutRun);
-  if (!runs.some((r) => r.observedSetup)) return guided ? <p>Recorded setup details are unavailable.</p> : null;
-  const groups = new Map<string, StudyReadoutRun[]>();
-  for (const run of runs) {
-    const key = run.comparison;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key)!.push(run);
-  }
+export function RunSetups({ comparisons, guided = false }: { comparisons: Comparison[]; guided?: boolean }) {
+  if (!comparisons.some(({ group }) => group.some((r) => r.observedSetup)))
+    return guided ? <p>Recorded setup details are unavailable.</p> : null;
   return (
     <div className="space-y-4" data-testid="observed-setups">
-      {[...groups].map(([id, group], index) => {
-        const { current, others, comparison, paired } = comparisonEvidence(study, id, group);
+      {comparisons.map(({ id, group, current, others, comparison, paired, matched, tieNote }, index) => {
         const currentTitle = comparison?.observedSetup?.ontologyReadOnly ? 'Current · control' : 'Current';
         const hasGenie = group.some(
           (r) => !r.observedSetup?.ontologyReadOnly && r.observedSetup?.mcpServers?.some(isGenieService)
@@ -249,6 +198,7 @@ export function RunSetups({
                 {comparison?.verdict === 'inconclusive' ? ' · Inconclusive' : ''}
               </p>
             )}
+            {tieNote && <p className="text-sm">{tieNote}</p>}
             <div className="grid gap-3 lg:grid-cols-2">
               {ordered.map((r) => {
                 const title =
@@ -303,9 +253,7 @@ export function RunSetups({
               })}
             </div>
             {group.some((r) => r.observedSetup?.sdkPackage || r.observedSetup?.absentSdkPackage) && (
-              <p className="text-xs text-muted-foreground">
-                These settings do not verify package presence, absence or use, or explain score differences.
-              </p>
+              <p className="text-xs text-muted-foreground">{SDK_EVIDENCE_NOTE}</p>
             )}
             {hasGenie && (
               <p className="text-xs text-muted-foreground">
@@ -313,9 +261,7 @@ export function RunSetups({
                 responded.
               </p>
             )}
-            {paired && current && comparison && (
-              <MatchedExamples paired={paired} current={current} candidate={comparison} />
-            )}
+            {paired && matched && <MatchedExamples matched={matched} paired={paired} />}
             {paired && current?.verdict === 'incomplete' && (
               <p className="text-xs text-muted-foreground">
                 The rates come from the matched comparison. The current run has an incomplete standalone verdict because
