@@ -546,6 +546,26 @@ it('resumes the interrupted pre-staging task only on explicit continuation', asy
   expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'one', 'two']);
 });
 
+it('preserves saved cases and finishes untouched cases after an incomplete read-only draft', async () => {
+  const slugs = Array.from({ length: 12 }, (_, i) => `case-${String(i + 1).padStart(2, '0')}`);
+  const { dispatch, boot, draft, draftStudioTask, proveForStudio } = await setup(slugs);
+  draftStudioTask.mockImplementation((_req, _id, _rev, slug) =>
+    slug !== slugs[5]
+      ? Promise.resolve(draft(slug))
+      : Promise.reject(Object.assign(new Error('A draft was not proposed.'), { noTaskProposal: true }))
+  );
+  const { operation } = (await dispatch(submit, prepare)).body;
+  expect(operation).toMatchObject({
+    status: 'failed',
+    failures: [{ taskSlug: slugs[5], category: 'generation' }],
+  });
+  expect(operation.tasks.map((t: StudioTaskReference) => t.taskSlug)).toEqual(slugs.filter((s) => s !== slugs[5]));
+  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(slugs);
+  expect((await boot()(submit, prepare)).body.replayed).toBe(true);
+  expect(draftStudioTask).toHaveBeenCalledTimes(12);
+  expect(proveForStudio).not.toHaveBeenCalled();
+});
+
 it.each([401, 403, 429])('allows explicit continuation after a confirmed %i refusal', async (status) => {
   const { dispatch, boot, draftStudioTask } = await setup();
   draftStudioTask.mockRejectedValueOnce(Object.assign(new Error(hidden), { status }));

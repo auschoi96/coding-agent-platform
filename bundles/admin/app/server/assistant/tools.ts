@@ -2982,6 +2982,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
   });
 
   if (deps.revisionOnly) return [proposeStudyStep];
+  if (deps.taskDraft) return [proposeStudyTaskFiles];
   return [
     getInstallStatus,
     getReleaseStatus,
@@ -3028,7 +3029,6 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     proposeDraftRollbackPart,
     proposeStudyStep,
     proposeStageByoStudyConfig,
-    ...(deps.taskDraft ? [proposeStudyTaskFiles] : []),
   ];
 }
 

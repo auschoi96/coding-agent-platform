@@ -329,6 +329,7 @@ describe('Study Studio task files via chat and background preparation', () => {
     signedIn = true,
     rateLimiter = new AssistantRateLimiter({ maxTurnsPerMinute: 10 }),
     onDraft,
+    noProposal,
   }: {
     member?: boolean;
     goal?: string;
@@ -338,6 +339,7 @@ describe('Study Studio task files via chat and background preparation', () => {
     signedIn?: boolean;
     rateLimiter?: AssistantRateLimiter;
     onDraft?: () => void;
+    noProposal?: 'turn_limit' | 'completed';
   } = {}) {
     const subject = { subject_ref: 'Repair weekly reports.', example_ids: [] };
     const plan = compileStudyDesign(
@@ -414,6 +416,22 @@ describe('Study Studio task files via chat and background preparation', () => {
         },
         queryFn: ({ options }) => {
           async function* stream(): AsyncGenerator<SDKMessage> {
+            expect(tools.map((tool) => tool.name)).toEqual([toolName]);
+            expect(options.tools).toEqual([]);
+            if (noProposal === 'turn_limit') {
+              yield {
+                ...makeSuccessResult({}),
+                subtype: 'error_max_turns' as const,
+                is_error: true,
+                stop_reason: null,
+                errors: ['Reached maximum number of turns (2)'],
+              };
+              return;
+            }
+            if (noProposal === 'completed') {
+              yield makeSuccessResult({}, 'No task files proposed.');
+              return;
+            }
             const tool = tools.find((t) => t.name === toolName)!;
             const context = { signal: new AbortController().signal, toolUseID: 'draft', requestId: 'task' };
             const access = (name: string, input = {}) => options.canUseTool!(name, input, context);
@@ -470,6 +488,23 @@ describe('Study Studio task files via chat and background preparation', () => {
     const chat = await send();
     expect(chat.sseEvents).toContainEqual({ type: 'study_task_proposal', proposal });
   });
+
+  it.each(['turn_limit', 'completed'] as const)(
+    'reports a %s draft without a proposal as distinct from an uncertain request',
+    async (noProposal) => {
+      const log = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      try {
+        const { prepare, runTurn, toolResult, unexpected } = taskApp({ noProposal });
+        await expect(prepare()).rejects.toMatchObject({ noTaskProposal: true });
+        expect(runTurn).toHaveBeenCalledOnce();
+        expect(toolResult).not.toHaveBeenCalled();
+        expect(unexpected).not.toHaveBeenCalled();
+        expect(log).toHaveBeenCalledWith(JSON.stringify({ event: 'studio_task_draft_stopped', cause: 'no_proposal' }));
+      } finally {
+        log.mockRestore();
+      }
+    }
+  );
 
   it('refuses a second submission in a single query and preserves the first rejected files for repair', async () => {
     const args = { ...draft, metricTests: [{ name: 'wrong', tests: [testId] }] };
