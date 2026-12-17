@@ -457,6 +457,8 @@ describe('Study Studio task files via chat and background preparation', () => {
     expect(reads).toEqual(['membership', 'study', 'denylist']);
     expect(runTurn).toHaveBeenCalledTimes(1);
     const [turn] = runTurn.mock.calls[0];
+    expect(turn.maxTurns).toBe(2);
+    expect(turn.turnTimeoutMs).toBe(480_000);
     expect(turn.userId).toBe(caller);
     expect(turn.priorMessages ?? []).toEqual([]);
     expect(turn.model).toBe('cap_cat.cap_gateway.cap_assistant');
@@ -967,6 +969,376 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
     );
     expect(() => button.checkRevision(design({}))).toThrow(/attempt count/);
     expect(() => button.checkRevision(design({ attempts: 5 }))).not.toThrow();
+  });
+
+  describe('visible offline revision through chat, the SDK runtime and the real proposal handler', () => {
+    const message =
+      "Let's keep all five projects and make this an offline evaluation, two attempts per project for each setup. " +
+      'I want to know whether the finished project works and is clean enough to give to a customer, including its Databricks bundle files. We can defer installing and deploying it. ' +
+      'Keep the comparison with and without the SDK. Please update the draft.';
+    const resultCheck = {
+      name: 'results',
+      required: true,
+      description: 'The output matches the reference.',
+      verify: 'Compare all rows against independent fixtures.',
+      fail: 'An expected row is missing.',
+    };
+    const install = {
+      name: 'handoff',
+      required: true,
+      description: 'The project works in a fresh customer environment.',
+      verify: 'Run the documented commands.',
+      fail: 'The guide omits a dependency.',
+    };
+    const bundle = {
+      name: 'bundle_files',
+      required: true,
+      description: 'The bundle points at the delivered entry file.',
+      verify: 'Parse the bundle YAML and resolve script paths locally.',
+      fail: 'An entry file is missing.',
+    };
+    const guide = {
+      ...install,
+      description: 'The guide names the actual inputs, output and entry point.',
+      verify: 'Compare the documented paths against the delivered files and fixture contract.',
+      fail: 'The guide points to a missing file.',
+    };
+    const tasks = ['aggregate', 'schema', 'replay', 'reject', 'held-out'].map((slug) => ({
+      slug,
+      work: slug,
+      goal: 'Deliver the ' + slug + ' project and guide.',
+      checks: ['results', 'handoff'],
+    }));
+    const studyDraft = {
+      goal: 'Compare completed projects.',
+      mode: 'compare',
+      attempts: 5,
+      execution: { kind: 'sdk', target: 'example-sdk', verification: 'clean_install', harness: 'claude-code' },
+      checks: [resultCheck, install],
+      tasks,
+    };
+    const localDraft = {
+      ...studyDraft,
+      execution: { ...studyDraft.execution, verification: 'offline' },
+      attempts: 2,
+      checks: [resultCheck, guide, bundle],
+      tasks: tasks.map((t) => ({ ...t, checks: [...t.checks, 'bundle_files'] })),
+    };
+    const extraProjects = [
+      ['upgrade', 'Change an existing job without breaking its published output.'],
+      ['backfill', 'Repair overlapping history without changing later records.'],
+      ['migration', 'Reconcile old and new input schemas and preserve all keys.'],
+    ].map(([slug, goal]) => ({ ...localDraft.tasks[0], slug, goal }));
+    const usage = {
+      inputTokens: 1000,
+      outputTokens: 200,
+      cacheReadInputTokens: 30,
+      cacheCreationInputTokens: 40,
+      webSearchRequests: 0,
+      costUSD: 0,
+      contextWindow: 200000,
+      maxOutputTokens: 4096,
+    };
+    async function revise(mode: string, request = message) {
+      const saved: Record<string, string>[] = [];
+      let tools: ReturnType<typeof createAssistantTools> = [];
+      let calls = 0;
+      let abort: () => void;
+      let controller: AbortController | undefined;
+      const app = makeTestApp(
+        {
+          getOboToken: () => Promise.resolve('synthetic'),
+          loadPrices: () => Promise.resolve(FITTED_PRICES),
+          destinationModel: null,
+          readDenylistObo: () => Promise.resolve([]),
+          discoverAssets: () => Promise.resolve(unavailableStudioInventory()),
+          runSql: (stmt, params) => {
+            if (stmt.includes('is_account_group_member')) return Promise.resolve([['true']]);
+            if (stmt.includes('MERGE INTO') && params) saved.push(params);
+            else expect(stmt.trim()).toMatch(/^SELECT/);
+            return Promise.resolve([]);
+          },
+          createMcpServer: (deps) => {
+            tools = createAssistantTools(deps);
+            return createAssistantMcpServer(deps);
+          },
+          queryFn: async function* ({ prompt, options }): AsyncGenerator<SDKMessage> {
+            const first = ++calls === 1;
+            const gate = (tool: string) =>
+              options.canUseTool?.(
+                'mcp__cap-kit__' + tool,
+                {},
+                {
+                  signal: options.abortController!.signal,
+                  toolUseID: 'call',
+                  requestId: 'request',
+                }
+              );
+            if (first) {
+              controller = options.abortController;
+              expect((await gate('get_study_template'))?.behavior).toBe('allow');
+              const template = tools.find((t) => t.name === 'get_study_template')!;
+              expect((await template.handler({ templateId: 'customer_handoff_v1' }, {})).isError).toBeFalsy();
+            } else {
+              expect(options.abortController).toBe(controller);
+              expect(options.maxTurns).toBe(1);
+              expect(options.tools).toEqual([]);
+              expect(options.agents).toBeUndefined();
+              expect(tools.map((t) => t.name)).toEqual(['propose_study_step']);
+              expect(prompt).toContain(request);
+              expect(prompt).toContain('visible_study_draft');
+              expect(prompt).not.toContain('studio-inventory');
+              expect(options.systemPrompt).toContain('still requires installation or live access');
+            }
+            const invalid = (first && mode !== 'metadata' && mode !== 'expand') || mode === 'blocked';
+            const check = {
+              ...resultCheck,
+              required: mode !== 'weaken' || first,
+              description: 'Every output row agrees with the independent reference.',
+              verify: 'Match the complete output to the expected fixture rows.',
+              fail: 'One row from the reference is absent.',
+            };
+            const payloadJson = JSON.stringify({
+              subject_kind: 'workflow',
+              subject_ref: 'Compare local project results with and without the SDK.',
+              example_ids: [],
+              design:
+                mode === 'expand'
+                  ? {
+                      mode: localDraft.mode,
+                      harness: 'claude-code',
+                      attempts: 2,
+                      evidence: 'Three additional projects requested.',
+                      execution: { kind: 'sdk', verification: 'offline', target: localDraft.execution.target },
+                      checks: localDraft.checks,
+                      tasks: [...localDraft.tasks, ...extraProjects],
+                    }
+                  : {
+                      mode: 'compare',
+                      harness: 'claude-code',
+                      attempts: 5,
+                      evidence: 'Use the supplied project briefs.',
+                      execution: { kind: 'sdk', verification: 'offline', ...(first ? {} : { target: 'Example SDK' }) },
+                      checks: [check, invalid ? install : guide, bundle],
+                      tasks: tasks.map((t) => ({ ...t, checks: [...t.checks, 'bundle_files'] })),
+                    },
+            });
+            const proposal = tools.find((t) => t.name === 'propose_study_step')!;
+            const studyId = !first && mode === 'other' ? 'different' : 'project-pilot';
+            if (mode !== 'prose') {
+              expect((await gate('propose_study_step'))?.behavior).toBe('allow');
+              const response = await proposal.handler({ studyId, step: 1, payloadJson }, {});
+              expect(!!response.isError).toBe(invalid || mode === 'other' || mode === 'weaken');
+              if (mode === 'already tried') await proposal.handler({ studyId, step: 1, payloadJson }, {});
+            }
+            if (mode === 'gate') expect((await gate('propose_draft_adopt'))?.behavior).toBe('deny');
+            if (mode === 'abort' && !first) abort();
+            if (mode === 'timeout' && !first) {
+              options.abortController?.abort();
+              throw new Error('Interrupted before receiving correction usage');
+            }
+            if (mode === 'interrupted' && !first) throw new Error('Connection interrupted');
+            if (mode === 'retry') yield { type: 'system', subtype: 'api_retry' } as SDKMessage;
+            const model = !first && mode === 'unpriced' ? 'unpriced' : 'claude-sonnet-5-5';
+            const result = makeSuccessResult(
+              { [model]: usage },
+              mode === 'expand' ? 'Review all eight projects.' : 'Studio rejected the offline revision.'
+            );
+            if (mode === 'refusal') result.stop_reason = 'refusal';
+            if (mode === 'ambiguous') result.stop_reason = null;
+            if (mode === 'denied') result.permission_denials = [{} as SDKResultSuccess['permission_denials'][number]];
+            if (mode === 'network') result.api_error_status = 502;
+            if (!first && mode === 'corrected') {
+              yield {
+                ...result,
+                subtype: 'error_max_turns' as const,
+                is_error: true,
+                stop_reason: null,
+                errors: ['Reached maximum number of turns (1)'],
+              };
+            } else yield result;
+          },
+        },
+        { workspaceId: '123456' }
+      );
+      const res = await app.invoke('POST', '/api/cc/assistant/chat', {
+        headers: { 'x-forwarded-email': 'reader@example.com' },
+        body: {
+          sessionId: 'sess-pilot',
+          message: request,
+          pageContext: { pathname: '/evals', studio: 'new' },
+          studyDraft: mode === 'expand' ? localDraft : studyDraft,
+        },
+        onResCreated: (_, req) => {
+          abort = () => req.emit('aborted');
+        },
+      });
+      return { calls, saved, events: res.sseEvents, text: res.rawText };
+    }
+
+    it('allows adding three harder projects to an already offline draft with the same checks and two attempts', async () => {
+      const { calls, events } = await revise(
+        'expand',
+        "These five look useful. Add three more projects at the harder end of the same customer work so we have eight in total. Include a project that has to change an existing job without breaking the customer's output. Keep the same two attempts per setup, the SDK comparison, and the same offline checks. Make sure the bundle test can actually run in the available Python environment."
+      );
+      expect(calls).toBe(1);
+      expect(events.find((e) => e.type === 'study_intake_proposal')?.proposal.design).toMatchObject({
+        purpose_brief: { execution: localDraft.execution },
+        value_card: { planned_attempts: 2 },
+        arms_plan: null,
+        claims_matrix: {
+          rows: [...localDraft.tasks, ...extraProjects].map((t) => ({
+            task_slug: t.slug,
+            prompt_goal: t.goal,
+            required_metrics: t.checks,
+          })),
+        },
+      });
+      expect(events.find((e) => e.type === 'done')?.message.text).toBe('Review all eight projects.');
+    });
+
+    it.each(['corrected', 'unpriced', 'metadata'])(
+      'delivers one checked proposal and one metered answer (%s)',
+      async (mode) => {
+        const { calls, saved, events, text } = await revise(mode);
+        expect(calls).toBe(mode === 'metadata' ? 1 : 2);
+        expect(events.map((e) => e.type)).toEqual(['session', 'usage', 'study_intake_proposal', 'done']);
+        const card = events.find((e) => e.type === 'study_intake_proposal')!;
+        expect(card.proposal).toMatchObject({
+          studyId: 'project-pilot',
+          persisted: false,
+          design: {
+            purpose_brief: { execution: { ...studyDraft.execution, verification: 'offline' } },
+            value_card: { planned_attempts: 2 },
+            arms_plan: null,
+            claims_matrix: {
+              rows: tasks.map((t) => ({ task_slug: t.slug, required_metrics: [...t.checks, 'bundle_files'] })),
+            },
+          },
+        });
+        const done = events.find((e) => e.type === 'done')!;
+        expect(done.usage).toEqual({
+          inputTokens: 1000 * calls,
+          outputTokens: 200 * calls,
+          cacheReadTokens: 30 * calls,
+          cacheCreationTokens: 40 * calls,
+          priceStatus: mode === 'unpriced' ? 'unknown' : 'fitted',
+          estimatedUsd: mode === 'unpriced' ? null : 0.006645 * calls,
+        });
+        expect(events[1]).toEqual({ type: 'usage', usage: done.usage });
+        expect(saved).toHaveLength(1);
+        expect(saved[0]).toMatchObject({
+          in_tok: String(1000 * calls),
+          out_tok: String(200 * calls),
+          cache_tok: String(30 * calls),
+        });
+        expect(saved[0].messages_json).not.toMatch(/held-out|visible_study_draft|customer environment/);
+        expect(text).not.toContain('Studio rejected');
+        expect(done.message.text).toContain('2 attempts');
+        expect(saved[0].messages_json).toContain(done.message.text);
+      }
+    );
+
+    it.each(['blocked', 'other', 'weaken'])(
+      'leaves the draft visible and offers concrete choices after %s',
+      async (mode) => {
+        const { calls, events, saved } = await revise(mode);
+        expect(calls).toBe(2);
+        expect(events.map((e) => e.type)).toEqual(['session', 'usage', 'done']);
+        const done = events.find((e) => e.type === 'done')!;
+        expect(done.message.text).toMatch(/unchanged\.\n\n[^.\n]+\?\n\n- .+ \(Recommended\)\n- .+$/);
+        if (mode === 'blocked')
+          expect(done.message.text).toContain('bundle YAML and entry paths offline with 2 attempts');
+        expect(saved[0].messages_json).not.toContain('Studio rejected');
+      }
+    );
+
+    it.each(['refusal', 'ambiguous', 'denied', 'gate', 'network', 'retry', 'prose', 'question', 'already tried'])(
+      'never retries %s',
+      async (mode) => {
+        const { calls, events } = await revise(
+          mode,
+          mode === 'question' ? 'What would an offline draft check?' : message
+        );
+        expect(calls).toBe(1);
+        expect(events.some((event) => event.type === 'study_intake_proposal')).toBe(false);
+        expect(events[events.length - 1]?.type).toBe(mode === 'network' ? 'error' : 'done');
+      }
+    );
+
+    it('does not emit or store the corrected proposal after disconnect', async () => {
+      const { calls, events, saved } = await revise('abort');
+      expect(calls).toBe(2);
+      expect(events.some((e) => e.type === 'study_intake_proposal' || e.type === 'done')).toBe(false);
+      expect(saved).toEqual([]);
+    });
+
+    it.each(['interrupted', 'timeout'])('leaves price unknown on correction %s', async (failure) => {
+      const { calls, events, saved } = await revise(failure);
+      expect(calls).toBe(2);
+      expect(events.map((e) => e.type)).toEqual(['session', 'usage', 'error']);
+      expect(events[1]).toMatchObject({ usage: { inputTokens: 1000, priceStatus: 'unknown', estimatedUsd: null } });
+      expect(saved).toEqual([]);
+    });
+
+    it.each([
+      'Keep clean install as a required check and use offline checks for the bundle files.',
+      'Use offline checks for the bundle files only. Keep the other checks unchanged.',
+      'Use offline checks for the bundle files.',
+    ])('keeps a required installation when only the bundle check should be offline (%s)', (request) => {
+      const context = visibleDraftContext(studyDraft, [], request);
+      context.begin('project-pilot', 1);
+      const revised = { ...studyDraft, execution: localDraft.execution, attempts: 2 };
+      expect(context.prepare(revised)).toEqual(revised);
+      expect(context.correction()).toBeUndefined();
+    });
+    it.each(['Run each setup twice per project.', 'Two attempts per setup.'])(
+      'understands an explicit count after a sentence boundary (%s)',
+      async (suffix) => {
+        const { events } = await revise('metadata', 'Make this offline. ' + suffix);
+        expect(events.find((e) => e.type === 'study_intake_proposal')).toMatchObject({
+          proposal: { design: { value_card: { planned_attempts: 2 } } },
+        });
+      }
+    );
+    it.each([
+      'Yes, please fix the draft for me. Only check the files and results locally using synthetic data. Keep the same five projects, two attempts per setup and the same SDK comparison. Leave anything needing a running service or a new machine outside the checks.',
+      'Check results, bundle YAML and entry paths offline with 2 attempts per project.',
+      'Check results, the guide and file paths offline with 2 attempts per project.',
+      'Use two attempts per project for the offline draft.',
+    ])('accepts a direct local-only reply without asking again (%s)', async (request) => {
+      const { events } = await revise('metadata', request);
+      expect(events.find((e) => e.type === 'study_intake_proposal')).toMatchObject({
+        proposal: { design: { value_card: { planned_attempts: 2 } } },
+      });
+    });
+    it.each(['weaken', 'other', 'blocked'])(
+      'keeps the requested trial budget when replaying the actual %s clarification',
+      async (mode) => {
+        const first = await revise(mode);
+        const answer = first.events
+          .find((e) => e.type === 'done')!
+          .message.text.split('\n')
+          .find((line) => line.endsWith('(Recommended)'))!
+          .slice(2, -' (Recommended)'.length);
+        expect(answer.length).toBeLessThanOrEqual(100);
+        expect(answer).toContain('2 attempts');
+        const second = await revise('metadata', answer);
+        expect(second.events.find((e) => e.type === 'study_intake_proposal')).toMatchObject({
+          proposal: { design: { value_card: { planned_attempts: 2 } } },
+        });
+      }
+    );
+    it.each(['two or three', '1 - 3', '1 – 3', '1 to 3', 'between one and three'])(
+      'asks for one count instead of guessing a range (%s)',
+      async (range) => {
+        const { calls, events } = await revise('range', 'Make this offline with ' + range + ' attempts per project.');
+        expect(calls).toBe(1);
+        expect(events.map((e) => e.type)).toEqual(['session', 'usage', 'done']);
+        const done = events.find((e) => e.type === 'done')!;
+        expect(done.message.text).toContain('How many attempts');
+      }
+    );
   });
 
   it('guides a new workflow and streams only the validated intake, with no study writes or stored cards', async () => {

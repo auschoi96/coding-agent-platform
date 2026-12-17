@@ -268,7 +268,7 @@ it.each([
   [401, 'authorization'],
   [403, 'authorization'],
   [429, 'rate_limit'],
-  [504, 'uncertain'],
+  [504, 'draft_interrupted'],
 ] as const)('stops on status %i even if a repair marker is present', async (status, category) => {
   const { dispatch, draftStudioTask, staged } = await setup();
   draftStudioTask.mockRejectedValueOnce(Object.assign(invalidDraft(), { status }));
@@ -276,6 +276,25 @@ it.each([
   expect(operation.failures).toEqual([{ taskSlug: 'one', category }]);
   expect(draftStudioTask).toHaveBeenCalledTimes(1);
   expect(staged.size).toBe(0);
+});
+
+it('resumes the interrupted pre-staging task only on explicit continuation', async () => {
+  const { dispatch, boot, draftStudioTask, staged } = await setup();
+  draftStudioTask.mockRejectedValueOnce(Object.assign(new Error('No validated task proposal.'), { timedOut: true }));
+  const { operation } = (await dispatch(submit, prepare)).body;
+  expect(operation).toMatchObject({
+    status: 'reconcile',
+    tasks: [],
+    failures: [{ taskSlug: 'one', category: 'draft_interrupted' }],
+  });
+  expect(staged.size).toBe(0);
+  const read = boot();
+  expect((await read(submit, prepare)).body.replayed).toBe(true);
+  expect(draftStudioTask).toHaveBeenCalledTimes(1);
+  const resume = { ...prepare, resumeFrom: operation.operationId };
+  expect((await read(submit, resume)).body.operation.status).toBe('ready');
+  expect((await read(submit, resume)).body.replayed).toBe(true);
+  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'one', 'two']);
 });
 
 it.each([401, 403, 429])('allows explicit continuation after a confirmed %i refusal', async (status) => {

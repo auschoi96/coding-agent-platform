@@ -65,6 +65,7 @@ import {
   TaskMappingError,
 } from './study-task-files';
 import { redactSecrets } from './hooks';
+import type { visibleDraftContext } from './studio-skills';
 
 const MAX_WORKSPACE_FILE_BYTES = 64 * 1024;
 const MAX_TEXT_VOLUME_ARTIFACT_BYTES = 64 * 1024;
@@ -87,6 +88,7 @@ export interface StudyToolDeps {
   requestRawVolume?: RawVolumeRequester;
   readDenylistObo?: () => Promise<string[]>;
   studio?: AssistantPageContext['studio'];
+  visibleDraft?: ReturnType<typeof visibleDraftContext>;
   onStudyIntake?: (proposal: StudyIntakeProposal) => void;
   onStudyProposal?: (proposal: StudyStepProposal) => void;
   taskDraft?: { study: StudySpecRevision; slug: string; denylist: string[]; original?: StudioTaskDraft };
@@ -751,6 +753,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
     async (args) => {
       try {
         assertValidCatalog(deps.catalog);
+        deps.visibleDraft?.begin(args.studyId.trim(), args.step);
         const studyId = validateStudyId(args.studyId);
         if (args.step === 1) {
           if (deps.studio !== 'new' || !deps.onStudyIntake) throw new Error('Start a new study in Studio first.');
@@ -780,7 +783,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           if ('design' in raw) {
             if (subject.subject_kind !== 'workflow' || subject.byo_runtime)
               throw new Error('A combined design is only available for workflow studies.');
-            proposal.design = compileStudyDesign(raw.design, subject);
+            proposal.design = compileStudyDesign(deps.visibleDraft?.prepare(raw.design) ?? raw.design, subject);
           }
           const serialized = canonicalJsonStringify(proposal);
           if (

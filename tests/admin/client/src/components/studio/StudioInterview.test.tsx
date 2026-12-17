@@ -482,6 +482,37 @@ describe('Studio conversation', () => {
     arms_plan: { baseline_only: true, job_key: 'cap_harbor_codex', attempts: 3, arms: [] },
   };
 
+  it('shows correction choices without losing the visible draft or saving it', async () => {
+    const design = {
+      ...reportDesign,
+      arms_plan: null,
+      purpose_brief: {
+        ...reportDesign.purpose_brief,
+        execution: { kind: 'sdk', target: 'Example SDK', harness: 'claude-code', verification: 'clean_install' },
+      },
+    };
+    const proposal = { studyId: 'handoff', subject: study.subject, design, persisted: false };
+    await mount();
+    chat.mockResolvedValueOnce(reply('Review.', { type: 'study_intake_proposal', proposal }));
+    await send('Check customer installation.');
+    const choice = 'Check results, bundle YAML and entry paths offline with 2 attempts per project.';
+    chat.mockResolvedValueOnce(
+      reply(
+        'Which evidence should count for the handoff?\n\n- ' + choice + ' (Recommended)\n- Keep the original checks.'
+      )
+    );
+    await send('Make this offline.');
+    expect(find('studio-narrow-proposal')).toBeDefined();
+    expect(find('studio-choice-0')?.textContent).toContain(choice);
+    chat.mockResolvedValueOnce(reply('Draft still in review.'));
+    await click('studio-choice-0');
+    expect(requestBody(2)).toMatchObject({
+      message: choice,
+      studyDraft: { execution: design.purpose_brief.execution },
+    });
+    expect(props.onCreate).not.toHaveBeenCalled();
+  });
+
   it('makes the narrower scope an explicit choice and preserves the original handoff until the user agrees', async () => {
     const design = {
       ...reportDesign,

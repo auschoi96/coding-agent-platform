@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  BACKGROUND_TASK_LIMITS,
   BROKER_MAX_TOKENS,
   LoopbackBroker,
   normalizeGatewayOrigin,
@@ -32,6 +33,31 @@ describe('LoopbackBroker', () => {
 
   afterEach(async () => {
     await broker.stop();
+  });
+
+  it('fits a complete task in one proposal within the ordinary total output budget', async () => {
+    expect(BACKGROUND_TASK_LIMITS.maxTokens * BACKGROUND_TASK_LIMITS.maxTurns).toBe(6 * BROKER_MAX_TOKENS);
+    await broker.stop();
+    broker = new LoopbackBroker({ upstreamFetch: mockFetch, maxTokens: BACKGROUND_TASK_LIMITS.maxTokens });
+    await broker.start();
+    const turn = broker.registerTurn({
+      oboToken: 'synthetic',
+      host: 'workspace.example.com',
+      model: 'kit.cap_gateway.cap_assistant',
+    });
+    const response = await fetch(turn.baseUrl + '/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': turn.brokerKey },
+      body: JSON.stringify({ model: 'other', max_tokens: 32000, messages: [] }),
+    });
+    expect(response.status).toBe(200);
+    const body = capturedCalls[0].init.body;
+    if (typeof body !== 'string') throw new Error('Expected a JSON request');
+    expect(JSON.parse(body)).toMatchObject({
+      model: 'kit.cap_gateway.cap_assistant',
+      max_tokens: 12288,
+    });
+    turn.revoke();
   });
 
   it('rejects missing or wrong broker key with 401 and never calls upstream', async () => {
