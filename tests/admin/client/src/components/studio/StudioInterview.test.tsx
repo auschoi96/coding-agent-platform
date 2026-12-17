@@ -1,0 +1,550 @@
+import { act, type ComponentProps } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { StudioInterview } from '@/components/studio/StudioInterview';
+import { AUTH_FAILURE_EVENT } from '@/lib/kit';
+import type { StudySpecRevision } from '@app/shared/study-types';
+import { installTestDom, mountReact } from '../../lib/test-dom';
+
+vi.mock('@/lib/assistant-availability', () => ({
+  useAssistantAvailability: () => ({ available: true, status: 'available' }),
+}));
+vi.mock('@/pages/Benchmarks', () => ({ BenchmarksPage: () => null }));
+vi.mock('@databricks/appkit-ui/react', () => ({
+  Button: 'button',
+  Badge: 'span',
+}));
+
+const study: StudySpecRevision = {
+  study_id: 'review',
+  revision_num: 2,
+  current_step: 2,
+  status: 'draft',
+  owner_user: 'owner@example.com',
+  assistant_session_id: 'sess-one',
+  subject: {
+    example_ids: [],
+    subject_kind: 'workflow',
+    subject_ref: 'Weekly report',
+  },
+  purpose_brief: null,
+  value_card: null,
+  value_card_digest: null,
+  card_locked_at: null,
+  card_locked_by: null,
+  metrics: null,
+  claims_matrix: null,
+  environment: null,
+  arms_plan: null,
+  study_lock_digest: null,
+  study_locked_at: null,
+  study_locked_by: null,
+  created_at: '2026-01-12',
+};
+const goal = {
+  proposalKind: 'study_step_proposal',
+  studyId: study.study_id,
+  expectedRevision: 2,
+  persisted: false,
+  step: 2,
+  field: 'purpose_brief',
+  before: null,
+  guardrailsChecked: [],
+  payload: {
+    summary: 'Find anomalies',
+    citations: [],
+    pillars: [],
+    out_of_scope: [],
+  },
+};
+const chat = vi.fn<typeof fetch>();
+function requestBody(index: number): unknown {
+  const body = chat.mock.calls[index][1]?.body;
+  if (typeof body !== 'string') throw new Error('Missing chat request body');
+  return JSON.parse(body) as unknown;
+}
+const props = {
+  busy: false,
+  step: 1,
+  study: null,
+  onCreate: vi.fn(),
+  onAccept: vi.fn(),
+  canAccept: () => true,
+  onDirtyChange: vi.fn(),
+} satisfies ComponentProps<typeof StudioInterview>;
+
+function reply(text: string, ...events: object[]) {
+  const done = {
+    type: 'done',
+    sessionId: 'sess-one',
+    message: { role: 'assistant', text },
+    usage: {
+      priceStatus: 'unknown',
+      estimatedUsd: null,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheCreationTokens: 0,
+      cacheReadTokens: 0,
+    },
+  };
+  return new Response([...events, done].map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join(''));
+}
+
+let dom: ReturnType<typeof installTestDom>;
+let app: ReturnType<typeof mountReact>;
+type Node = {
+  tagName?: string;
+  childNodes?: object[];
+  getAttribute?: (name: string) => string | null;
+  textContent?: string;
+};
+type Handlers = {
+  value?: string;
+  placeholder?: string;
+  disabled?: boolean;
+  checked?: boolean;
+  onClick?: () => void;
+  onSubmit?: (event: { preventDefault: () => void }) => void;
+  onChange?: (event: { target: { value: string; checked: boolean }; currentTarget: { value: string } }) => void;
+};
+function nodes(current: Node = dom.container): Node[] {
+  return [current, ...(current.childNodes ?? []).flatMap((child: Node) => nodes(child))];
+}
+function find(id: string) {
+  return nodes().find(
+    (node) => node.getAttribute?.('data-testid') === id || (node.tagName === 'BUTTON' && node.textContent === id)
+  );
+}
+function handlers(node: Node | string) {
+  const target = typeof node === 'string' ? find(node) : node;
+  if (!target) throw Error(typeof node === 'string' ? 'Missing control ' + node : 'Missing control');
+  const key = Object.keys(target).find((key) => key.startsWith('__reactProps$'));
+  if (!key) throw Error('Missing props');
+  return Reflect.get(target, key) as Handlers;
+}
+function change(node: Node | string, value: string) {
+  act(() =>
+    handlers(node).onChange!({
+      target: { value, checked: true },
+      currentTarget: { value },
+    })
+  );
+}
+async function click(id: string) {
+  expect(handlers(id).disabled).not.toBe(true);
+  await act(async () => {
+    handlers(id).onClick!();
+    await Promise.resolve();
+  });
+}
+async function send(text: string) {
+  change('studio-message', text);
+  await act(async () => {
+    handlers('studio-composer').onSubmit!({ preventDefault: vi.fn() });
+    await Promise.resolve();
+  });
+}
+async function mount(extra: Partial<ComponentProps<typeof StudioInterview>> = {}) {
+  app = mountReact(<StudioInterview {...props} {...extra} />, dom.container);
+  await act(async () => {
+    await Promise.resolve();
+  });
+}
+
+beforeEach(() => {
+  dom = installTestDom();
+  vi.stubGlobal('fetch', chat);
+});
+afterEach(() => {
+  app?.unmount();
+  dom.cleanup();
+  vi.unstubAllGlobals();
+  vi.resetAllMocks();
+});
+
+describe('Studio conversation', () => {
+  it('loads only the linked transcript, skips old decisions and keeps activity above an available composer', async () => {
+    chat.mockResolvedValueOnce(
+      Response.json({
+        sessionId: 'sess-one',
+        messages: [
+          { id: 'u', role: 'user', text: 'My step 27 stays verbatim.' },
+          {
+            id: 'a',
+            role: 'assistant',
+            text: 'Review Step 2?',
+            studyProposals: [goal],
+          },
+        ],
+      })
+    );
+    await mount({ study, step: 2, activity: <p>Two cases verified</p> });
+    expect(chat).toHaveBeenCalledExactlyOnceWith('/api/cc/assistant/sessions/sess-one');
+    expect(find('studio-history')?.textContent).toContain('My step 27 stays verbatim.');
+    expect(dom.container.textContent).not.toMatch(/Step 2\b|Open Step|Manual setup|What would a good result/);
+    expect(find('study-step-proposal-card')).toBeUndefined();
+    expect(find('studio-continue')).toBeUndefined();
+    expect(find('studio-current-question')).toBeUndefined();
+    expect(find('studio-activity')?.textContent).toBe('Two cases verified');
+    expect(handlers('studio-message').disabled).toBe(false);
+    change('studio-message', 'What is missing?');
+    app.rerender(
+      <StudioInterview
+        {...props}
+        study={{ ...study, revision_num: 3 }}
+        step={5}
+        activity={<p>Three cases verified</p>}
+      />
+    );
+    expect(handlers('studio-message').value).toBe('What is missing?');
+    expect(chat).toHaveBeenCalledTimes(1);
+    chat.mockResolvedValueOnce(reply('Step 5 still needs evidence.'));
+    await send('What is missing?');
+    expect(dom.container.textContent).not.toContain('Step 5');
+    expect(requestBody(1)).toMatchObject({
+      sessionId: 'sess-one',
+      pageContext: {
+        studio: { revision: 3, studyId: study.study_id, step: 5 },
+      },
+    });
+    expect(props.onAccept).not.toHaveBeenCalled();
+    expect(props.onCreate).not.toHaveBeenCalled();
+  });
+
+  it('rejects mismatched history, retries on request, and preserves an unsent message', async () => {
+    chat.mockResolvedValueOnce(
+      Response.json({
+        sessionId: 'wrong',
+        messages: [{ id: 'x', role: 'user', text: 'Other study' }],
+      })
+    );
+    await mount({ study, step: 2 });
+    expect(dom.container.textContent).not.toContain('Other study');
+    change('studio-message', 'Keep my question.');
+    chat.mockResolvedValueOnce(
+      Response.json({
+        sessionId: 'sess-one',
+        messages: [{ id: 'a', role: 'assistant', text: 'My history' }],
+      })
+    );
+    await click('studio-resume-chat');
+    expect(find('studio-history')?.textContent).toBeTruthy();
+    expect(handlers('studio-message').value).toBe('Keep my question.');
+    expect(chat).toHaveBeenCalledTimes(2);
+    act(() => {
+      dom.windowTarget.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+    });
+    expect(dom.container.textContent).not.toContain('My history');
+    expect(handlers('studio-message').value).toBe('');
+    expect(chat).toHaveBeenCalledTimes(2);
+  });
+
+  it('prefills once, asks one question, and keeps a failed write-in for retry', async () => {
+    await mount({ initialMessage: 'Use saved suite' });
+    expect(chat).not.toHaveBeenCalled();
+    expect(props.onDirtyChange).toHaveBeenLastCalledWith(true);
+    change('studio-message', 'My version');
+    app.rerender(<StudioInterview {...props} initialMessage="Do not replace" />);
+    expect(handlers('studio-message').value).toBe('My version');
+    chat.mockResolvedValueOnce(reply('Which example matters?\n\n- A late filing (Recommended)\n- A duplicate record'));
+    await send('My version');
+    expect(find('studio-current-question')?.textContent).toBe('Which example matters?');
+    expect(find('studio-choice-0')?.textContent).toContain('A late filing');
+    expect(find('studio-choice-1')?.textContent).toBe('A duplicate record');
+    expect(handlers('studio-message').placeholder).toContain('own answer');
+    await click('studio-write-in');
+    expect(dom.document.activeElement).toBe(find('studio-message'));
+    expect(chat).toHaveBeenCalledTimes(1);
+    change('studio-message', 'Another case');
+    expect(handlers('studio-choice-0').disabled).toBe(true);
+    chat.mockResolvedValueOnce(new Response(''));
+    await send('Another case');
+    expect(handlers('studio-message').value).toBe('Another case');
+    expect(dom.container.textContent).toContain('response ended early');
+    expect(find('studio-current-question')?.textContent).toBe('Which example matters?');
+    expect(handlers('studio-choice-1').disabled).toBe(true);
+    chat.mockResolvedValueOnce(reply('I’ll use that case.'));
+    await send('Another case');
+    expect(requestBody(2)).toMatchObject({ message: 'Another case' });
+    expect(find('studio-current-question')).toBeUndefined();
+    expect(find('studio-choice-0')).toBeUndefined();
+    expect(props.onDirtyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it('keeps the returning conversation, inline edits and unsent message across manual setup and back', async () => {
+    chat.mockResolvedValueOnce(
+      Response.json({
+        sessionId: 'sess-one',
+        messages: [{ id: 'old', role: 'user', text: 'Review the weekly report' }],
+      })
+    );
+    const view = (manual: boolean) => (
+      <div hidden={manual}>
+        <StudioInterview {...props} study={study} step={manual ? 1 : 2} />
+      </div>
+    );
+    app = mountReact(view(false), dom.container);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    chat.mockResolvedValueOnce(reply('Check this goal.', { type: 'study_step_proposal', proposal: goal }));
+    await send('Draft the goal.');
+    await click('study-proposal-review-btn');
+    const editor = () => nodes(find('studio-inline-editor')).find((n) => n.tagName === 'TEXTAREA')!;
+    change(editor(), 'Catch missing totals');
+    change('studio-message', 'Can we also check regions?');
+    app.rerender(view(true));
+    app.rerender(view(false));
+    expect(find('studio-history')?.textContent).toContain('Review the weekly report');
+    expect(handlers(editor()).value).toBe('Catch missing totals');
+    expect(handlers('studio-message').value).toBe('Can we also check regions?');
+    expect(props.onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(props.onAccept).not.toHaveBeenCalled();
+    expect(props.onCreate).not.toHaveBeenCalled();
+  });
+
+  it('gives the saved decision priority over a local proposal or clarification while keeping chat usable', async () => {
+    const current = { ...study, assistant_session_id: null };
+    await mount({ study: current, step: 2 });
+    chat.mockResolvedValueOnce(
+      reply('Use this goal?\n\n- Yes (Recommended)\n- No', {
+        type: 'study_step_proposal',
+        proposal: goal,
+      })
+    );
+    await send('Draft a goal.');
+    expect(find('study-step-proposal-card')).toBeTruthy();
+    expect(find('studio-choice-0')).toBeUndefined();
+    const activity = <button type="button">Review tests</button>;
+    app.rerender(<StudioInterview {...props} study={current} step={2} activity={activity} />);
+    expect(find('studio-activity')?.getAttribute?.('hidden')).toBeNull();
+    expect(find('study-step-proposal-card')).toBeUndefined();
+    expect(find('studio-continue')).toBeUndefined();
+    expect(handlers('studio-message').placeholder).toBe('Ask about your study…');
+    chat.mockResolvedValueOnce(reply('How should the report look?\n\n- By day (Recommended)\n- By month'));
+    await send('What else matters?');
+    expect(find('studio-current-question')).toBeUndefined();
+    expect(find('studio-choice-0')).toBeUndefined();
+    expect(find('Review tests')).toBeTruthy();
+    app.rerender(<StudioInterview {...props} study={current} step={2} />);
+    expect(find('studio-proposal-summary')?.textContent).toContain('Find anomalies');
+    expect(find('studio-current-question')).toBeUndefined();
+    expect(chat).toHaveBeenCalledTimes(2);
+    expect(props.onAccept).not.toHaveBeenCalled();
+  });
+
+  it('sends only the chosen alternative, leaving the recommendation and any approval out of the message', async () => {
+    await mount();
+    expect(handlers('studio-message').placeholder).toBe('Describe a goal or a task…');
+    chat.mockResolvedValueOnce(
+      reply('Which period matters?\n\n- This week (Recommended)\n- Last week\n- Last quarter')
+    );
+    await send('Review a report');
+    chat.mockResolvedValueOnce(reply('What would success look like?'));
+    await click('studio-choice-2');
+    expect(requestBody(1)).toMatchObject({ message: 'Last quarter' });
+    expect(handlers('studio-message').placeholder).toBe('Describe what a good result looks like…');
+    expect(find('studio-choice-0')).toBeUndefined();
+    expect(props.onCreate).not.toHaveBeenCalled();
+    expect(props.onAccept).not.toHaveBeenCalled();
+  });
+
+  it('pauses a clarification while picking an example and restores the write-in when closed', async () => {
+    await mount();
+    chat.mockResolvedValueOnce(reply('Which task matters?\n\n- Weekly totals (Recommended)\n- Weekly changes'));
+    await send('Review a report');
+    change('studio-message', 'A third option');
+    await click('chat-add-example');
+    expect(find('studio-current-question')).toBeUndefined();
+    expect(find('studio-choice-0')).toBeUndefined();
+    await click('chat-add-example');
+    expect(find('studio-current-question')?.textContent).toBe('Which task matters?');
+    expect(handlers('studio-message').value).toBe('A third option');
+    expect(handlers('studio-choice-0').disabled).toBe(true);
+    expect(chat).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a refused save available for review without starting a follow-up', async () => {
+    await mount({ study: { ...study, assistant_session_id: null }, step: 2 });
+    chat.mockResolvedValueOnce(reply('Check this goal.', { type: 'study_step_proposal', proposal: goal }));
+    await send('Plan the review.');
+    props.onAccept.mockRejectedValueOnce(new Error('Open Step 3 in Manual setup'));
+    await click('studio-accept-proposal');
+    expect(find('studio-proposal-summary')?.textContent).toContain('Find anomalies');
+    expect(dom.container.textContent).toContain('couldn’t confirm the save');
+    expect(dom.container.textContent).not.toMatch(/Step 3|Manual setup/);
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(props.onAccept).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers a safe default for drafting checks without asking for another decision or saving anything', async () => {
+    await mount({
+      study: { ...study, assistant_session_id: null, current_step: 4, value_card_digest: 'locked' },
+      step: 4,
+    });
+    expect(find('studio-choice-2')?.textContent).toBe('I don’t know');
+    expect(find('studio-continue')).toBeUndefined();
+    chat.mockResolvedValueOnce(reply('I can use the failure cases.'));
+    await click('studio-choice-2');
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(props.onAccept).not.toHaveBeenCalled();
+  });
+
+  it('keeps technical directions and error details out of the conversation, including streamed failures', async () => {
+    await mount();
+    const internal = 'Open Step 7. Switch to Manual setup. Use the Job picker. Review in Studio.';
+    chat.mockResolvedValueOnce(reply(internal));
+    await send('Look at my setup.');
+    chat.mockResolvedValueOnce(
+      reply('', { type: 'error', status: 403, error: internal, nextAction: 'cap-approvers-<workspace_id>-<env>' })
+    );
+    await send('Can I use this setup?');
+    expect(dom.container.textContent).toContain('check your access');
+    expect(handlers('studio-message').value).toBe('Can I use this setup?');
+    chat.mockResolvedValueOnce(Response.json({ error: internal }, { status: 429, headers: { 'retry-after': '12' } }));
+    await send('Can I use this setup?');
+    expect(dom.container.textContent).toContain('Try again in 12 seconds');
+    expect(dom.container.textContent).not.toMatch(
+      /Step 7|Manual setup|Job picker|Review in Studio|cap-approvers|workspace_id/i
+    );
+    expect(chat).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not ask the same question after resuming a thread that already answered it', async () => {
+    chat.mockResolvedValueOnce(
+      Response.json({
+        sessionId: 'sess-one',
+        messages: [
+          { id: 'a', role: 'assistant', text: 'What would a good result look like on one real task?' },
+          { id: 'u', role: 'user', text: 'Every row must match.' },
+        ],
+      })
+    );
+    await mount({ study, step: 2 });
+    expect(find('studio-history')?.textContent).toContain('Every row must match.');
+    expect(find('studio-current-question')).toBeUndefined();
+    expect(chat).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores an interrupted message and the proposal it was discussing without an automatic retry', async () => {
+    await mount({ study: { ...study, assistant_session_id: null }, step: 2 });
+    chat.mockResolvedValueOnce(reply('Review the goal.', { type: 'study_step_proposal', proposal: goal }));
+    await send('Draft a goal');
+    const next = { ...goal, payload: { ...goal.payload, summary: 'Review changes' } };
+    chat.mockResolvedValueOnce(reply('Review a different goal.', { type: 'study_step_proposal', proposal: next }));
+    await send('Show another option');
+    expect(find('studio-proposal-summary')?.textContent).toContain('Review changes');
+    await click('Restore previous proposal');
+    chat.mockImplementationOnce(
+      (_, init) =>
+        new Promise<Response>((_, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('Stopped')));
+        })
+    );
+    await send('Why this metric?');
+    await click('studio-stop');
+    expect(handlers('studio-message').value).toBe('Why this metric?');
+    expect(find('studio-proposal-summary')?.textContent).toContain('Find anomalies');
+    expect(props.onAccept).not.toHaveBeenCalled();
+    expect(chat).toHaveBeenCalledTimes(3);
+  });
+
+  it('requires fresh consent after a design edit and saves the exact reviewed proposal', async () => {
+    const design = {
+      purpose_brief: { ...goal.payload, pillars: [{ id: 'P1', title: 'totals', description: 'Totals match' }] },
+      value_card: {
+        claims: [
+          {
+            claim_id: 'C1',
+            claim_text: 'Totals match',
+            pre_registered_claim: 'baseline',
+            estimand: 'fixed_suite',
+            falsifier_rule: 'A total differs',
+            ground_truth_ref: 'Compare totals',
+          },
+        ],
+      },
+      metrics: [{ name: 'totals', description: 'Totals match', kind: 'gating' }],
+      claims_matrix: {
+        rows: [
+          {
+            task_slug: 'report',
+            work_type: 'review',
+            claims_covered: ['C1'],
+            prompt_goal: 'Review the totals',
+            report_only_metrics: [],
+          },
+        ],
+      },
+      environment: { mode: 'default_ubuntu' },
+      arms_plan: { baseline_only: true, job_key: 'cap_harbor_codex', attempts: 3, arms: [] },
+    };
+    const intake = { studyId: 'anomalies', subject: study.subject, design, persisted: false };
+    await mount();
+    chat.mockResolvedValueOnce(reply('Review this proposal.', { type: 'study_intake_proposal', proposal: intake }));
+    await send('Evaluate the report.');
+    change('studio-intake-check', '');
+    expect(handlers('studio-create-proposal').disabled).toBe(false);
+    await click('studio-edit-design');
+    const fields = nodes(find('studio-inline-editor'));
+    const [summary, criterion] = fields.filter((n) => n.tagName === 'TEXTAREA');
+    change(summary, 'Review export totals');
+    change(criterion, 'Every total matches to the cent.');
+    const [agent, attempts] = fields.filter((n) => n.tagName === 'SELECT');
+    change(agent, 'claude-code');
+    change(attempts, '2');
+    await click('Review edits');
+    expect(handlers('studio-create-proposal').disabled).toBe(true);
+    expect(props.onCreate).not.toHaveBeenCalled();
+    expect(dom.container.textContent).toContain('Every total matches to the cent.');
+    expect(find('study-design-preview')?.textContent).toContain('Claude Code · 2 attempts per task');
+    change('studio-intake-check', '');
+    await click('studio-save-only');
+    expect(props.onCreate).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        subject: { ...study.subject, subject_ref: 'Review export totals' },
+        design: {
+          ...design,
+          purpose_brief: {
+            ...design.purpose_brief,
+            summary: 'Review export totals',
+            pillars: [{ ...design.purpose_brief.pillars[0], description: 'Every total matches to the cent.' }],
+          },
+          value_card: {
+            claims: [{ ...design.value_card.claims[0], claim_text: 'Every total matches to the cent.' }],
+            planned_attempts: 2,
+          },
+          metrics: [{ ...design.metrics[0], description: 'Every total matches to the cent.' }],
+          arms_plan: { ...design.arms_plan, job_key: 'cap_harbor_regression', attempts: 2 },
+        },
+      }),
+      'sess-one'
+    );
+    expect(chat).toHaveBeenCalledTimes(1);
+  });
+
+  it('edits a proposed goal inline, keeps failed saves and saves only on explicit approval', async () => {
+    await mount({ study: { ...study, assistant_session_id: null }, step: 2 });
+    chat.mockResolvedValueOnce(reply('Review Step 2.', { type: 'study_step_proposal', proposal: goal }));
+    await send('Draft my goal');
+    expect(dom.container.textContent).not.toMatch(/Step 2|Review in Studio/);
+    await click('study-proposal-review-btn');
+    const editor = nodes(find('studio-inline-editor')).find((node) => node.tagName === 'TEXTAREA')!;
+    change(editor, 'Reconcile the return gap');
+    await click('Review edits');
+    expect(props.onAccept).not.toHaveBeenCalled();
+    expect(dom.container.textContent).toContain('Reconcile the return gap');
+    await click('studio-save-proposal');
+    expect(props.onAccept).toHaveBeenCalledWith({
+      ...goal,
+      payload: { ...goal.payload, summary: 'Reconcile the return gap' },
+    });
+    expect(find('study-step-proposal-card')).toBeTruthy();
+    expect(chat).toHaveBeenCalledTimes(1);
+    props.onAccept.mockResolvedValueOnce({ ...study, revision_num: 3 });
+    await click('studio-save-proposal');
+    expect(find('study-step-proposal-card')).toBeUndefined();
+    expect(props.onDirtyChange).toHaveBeenLastCalledWith(false);
+    expect(chat).toHaveBeenCalledTimes(1);
+  });
+});

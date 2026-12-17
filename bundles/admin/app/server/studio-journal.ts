@@ -1,0 +1,328 @@
+// The inbox is writable by workspace approvers. These are restart hints, never
+// authorization, task contents, proof results, or evidence that a Job finished.
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+import type {
+  StudioOperation,
+  StudioOperationCommand,
+  StudioOperationEvent,
+  StudioOperationProgress,
+  StudioTaskReference,
+} from '../shared/studio-operations';
+import { canonicalJsonStringify, STUDY_TASK_SLUG_RE, type StudySpecRevision } from '../shared/study-types';
+import type { TaskVolumeReader } from './benchmarks';
+import { SHA256_RE, STAGING_ID_RE } from './input-edits';
+import { MAX_STAGED_TASKS_PER_USER } from './tasks-staging';
+
+// One create-only file per transition, numbered across *all* commands on one
+// revision so even different subsets cannot acquire the same idle slot.
+// A bounded snapshot includes older events to make polling one LIST + one GET.
+const MAX_EVENTS = 256;
+const MAX_BYTES = 192 * 1024;
+const LEASE_MS = 15 * 60 * 1000;
+const id = z.string().regex(SHA256_RE);
+const slug = z.string().regex(STUDY_TASK_SLUG_RE);
+const task = z.strictObject({ taskSlug: slug, stagingId: z.string().regex(STAGING_ID_RE), taskChecksum: id });
+const selection = z.array(slug).min(1).max(MAX_STAGED_TASKS_PER_USER);
+const commands = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('prepare'), taskSlugs: selection.optional() }),
+  z.strictObject({ kind: z.literal('prove'), tasks: z.array(task).min(1).max(MAX_STAGED_TASKS_PER_USER) }),
+]);
+export const operationRequest = z.strictObject({
+  revision: z.int().positive(),
+  command: commands,
+  resumeFrom: id.optional(),
+});
+const progress = z.union([
+  z.strictObject({ phase: z.enum(['preparing', 'proving', 'failed']), taskSlug: slug }),
+  task.extend({ phase: z.literal('ready') }),
+  task.extend({
+    phase: z.literal('submitted'),
+    run: z.int().positive(),
+    proofId: z.string().regex(/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/),
+  }),
+]);
+const transition = z.union([
+  progress,
+  z.strictObject({ phase: z.enum(['accepted', 'ready', 'submitted', 'failed', 'cancelled', 'reconcile']) }),
+]);
+const record = z.strictObject({
+  operationId: id,
+  command: commands,
+  resumeFrom: id.optional(),
+  log: z
+    .array(z.strictObject({ at: z.iso.datetime(), change: transition }))
+    .min(1)
+    .max(MAX_EVENTS),
+});
+const snapshot = z.strictObject({ scope: id, records: z.array(record).max(MAX_EVENTS) });
+type Entry = z.infer<typeof record>;
+type Change = z.infer<typeof transition>;
+export type JournalStore = Pick<TaskVolumeReader, 'listDir' | 'getFile'> & {
+  create: (path: string, bytes: Buffer) => Promise<void>;
+};
+export class JournalError extends Error {
+  constructor(
+    readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+export const digest = (value: unknown) => createHash('sha256').update(canonicalJsonStringify(value)).digest('hex');
+export const slugsOf = (command: StudioOperationCommand) =>
+  command.kind === 'prepare' ? (command.taskSlugs ?? []) : command.tasks.map((t) => t.taskSlug);
+const count = (records: Entry[]) => records.reduce((n, r) => n + r.log.length, 0);
+const filename = (n: number) => String(n).padStart(4, '0') + '.json';
+const unavailable = () =>
+  new JournalError(503, 'Could not verify saved study activity. Check the existing work before continuing.');
+const expired = (entry: Entry, now: number) => Date.parse(entry.log[entry.log.length - 1].at) + LEASE_MS <= now;
+
+function taskRef({ taskSlug, stagingId, taskChecksum }: StudioTaskReference): StudioTaskReference {
+  return { taskSlug, stagingId, taskChecksum };
+}
+
+export function eventsOf(entry: Entry): StudioOperationEvent[] {
+  return entry.log.map(({ at, change }, index) => ({
+    operationId: entry.operationId,
+    version: index + 1,
+    at,
+    ...change,
+  }));
+}
+
+function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioOperation {
+  const { log } = entry;
+  const latest = log[log.length - 1];
+  const tasks: StudioOperation['tasks'] = [];
+  const pendingRuns: number[] = [];
+  let status: StudioOperation['status'] = 'running';
+  for (const { change } of log) {
+    if (!('taskSlug' in change)) {
+      if (change.phase !== 'accepted') status = change.phase;
+    } else if (change.phase === 'ready') {
+      tasks.push(taskRef(change));
+    } else if (change.phase === 'submitted') {
+      tasks.push({ ...taskRef(change), run: change.run, proofId: change.proofId });
+      pendingRuns.push(change.run);
+    }
+  }
+  if (status === 'running' && expired(entry, now)) status = 'reconcile';
+  return {
+    operationId: entry.operationId,
+    studyId: study.study_id,
+    revision: study.revision_num,
+    command: entry.command.kind,
+    status,
+    version: log.length,
+    leaseExpiresAt: status === 'running' ? new Date(Date.parse(latest.at) + LEASE_MS).toISOString() : null,
+    startedAt: log[0].at,
+    updatedAt: latest.at,
+    tasks,
+    pendingRuns,
+    latestEvent: { operationId: entry.operationId, version: log.length, at: latest.at, ...latest.change },
+  };
+}
+
+// A proof in the dispatch window may already exist. A missing response or
+// expired lease does not make it safe to submit again under a different key.
+function attemptedProofs(entry: Entry) {
+  const attempts = new Set<string>();
+  for (const { change } of entry.log) {
+    if (change.phase === 'proving') attempts.add(change.taskSlug);
+    if (change.phase === 'failed' && 'taskSlug' in change) attempts.delete(change.taskSlug);
+  }
+  return attempts;
+}
+
+export class StudioJournal {
+  private records: Entry[] = [];
+  constructor(
+    private readonly files: JournalStore,
+    private readonly root: string,
+    private readonly scope: string,
+    private readonly study: StudySpecRevision,
+    private readonly now: () => number
+  ) {}
+
+  key(command: StudioOperationCommand, resumeFrom?: string) {
+    return digest({ scope: this.scope, command, resumeFrom });
+  }
+
+  async load() {
+    const entries = (await this.files.listDir(this.root)) ?? [];
+    const n = entries.length;
+    if (!n) {
+      this.records = [];
+      return;
+    }
+    if (n > MAX_EVENTS) throw unavailable();
+    const names = new Set(entries.map((e) => e.name));
+    if (
+      entries.some(
+        (e, i) => e.isDirectory || e.isSymlink || e.path !== this.root + '/' + e.name || !names.has(filename(i + 1))
+      )
+    )
+      throw unavailable();
+    const bytes = await this.files.getFile(this.root + '/' + filename(n), { maxBytes: MAX_BYTES });
+    if (!bytes || bytes.byteLength > MAX_BYTES) throw unavailable();
+    const saved = snapshot.parse(JSON.parse(bytes.toString('utf8')));
+    if (saved.scope !== this.scope || count(saved.records) !== n) throw unavailable();
+    const seen = new Set<string>();
+    for (const entry of saved.records) {
+      if (
+        seen.has(entry.operationId) ||
+        entry.operationId !== this.key(entry.command, entry.resumeFrom) ||
+        entry.log[0].change.phase !== 'accepted'
+      )
+        throw unavailable();
+      seen.add(entry.operationId);
+      const names = slugsOf(entry.command);
+      if (
+        !names.length ||
+        new Set(names).size !== names.length ||
+        names.some((s) => !this.study.claims_matrix?.rows.some((r) => r.task_slug === s))
+      )
+        throw unavailable();
+      for (const { change } of entry.log) {
+        if ('taskSlug' in change && !names.includes(change.taskSlug)) throw unavailable();
+        if (change.phase === 'submitted' && 'taskSlug' in change) {
+          if (
+            entry.command.kind !== 'prove' ||
+            !entry.command.tasks.some(
+              (t) =>
+                t.taskSlug === change.taskSlug &&
+                t.stagingId === change.stagingId &&
+                t.taskChecksum === change.taskChecksum
+            )
+          )
+            throw unavailable();
+        }
+      }
+    }
+    this.records = saved.records;
+  }
+  operations() {
+    return this.records.map((r) => summarize(r, this.study, this.now())).reverse();
+  }
+  entry(operationId: string) {
+    const entry = this.records.find((r) => r.operationId === operationId);
+    if (!entry) throw new JournalError(404, 'Could not find this activity on the current study.');
+    return entry;
+  }
+  operation(operationId: string) {
+    return summarize(this.entry(operationId), this.study, this.now());
+  }
+  previousTasks(): StudioTaskReference[] {
+    const ready = new Map<string, StudioTaskReference>();
+    for (const op of this.operations()) {
+      if (op.command === 'prepare')
+        for (const task of op.tasks) {
+          if (!ready.has(task.taskSlug)) ready.set(task.taskSlug, taskRef(task));
+        }
+    }
+    return Array.from(ready.values());
+  }
+
+  async claim(command: StudioOperationCommand, resumeFrom?: string) {
+    const operationId = this.key(command, resumeFrom);
+    if (this.records.some((r) => r.operationId === operationId)) return false;
+    const operations = this.operations();
+    if (operations.some((op) => op.status === 'running'))
+      throw new JournalError(409, 'This study is already busy. Check its activity.');
+    const previous = operations.find((op) => op.command === command.kind);
+    if (
+      resumeFrom &&
+      (previous?.operationId !== resumeFrom || !['failed', 'cancelled', 'reconcile'].includes(previous.status))
+    )
+      throw new JournalError(409, 'The work changed. Refresh before continuing.');
+    const requested = slugsOf(command);
+    if (resumeFrom && requested.some((s) => !slugsOf(this.entry(resumeFrom).command).includes(s)))
+      throw new JournalError(409, 'The selection changed. Review it again.');
+    for (const entry of this.records) {
+      if (entry.command.kind !== command.kind) continue;
+      if (!resumeFrom && slugsOf(entry.command).some((s) => requested.includes(s)))
+        throw new JournalError(409, 'Some selected work was already requested. Check its activity before continuing.');
+      if (command.kind === 'prove' && requested.some((s) => attemptedProofs(entry).has(s)))
+        throw new JournalError(409, 'A verification may already be running. Check its result before continuing.');
+    }
+    // Reserve room to checkpoint each dispatch and receipt and a final outcome.
+    if (count(this.records) + requested.length * 2 + 3 > MAX_EVENTS)
+      throw new JournalError(409, 'Activity history is full for this version. Review the saved work.');
+    const entry: Entry = {
+      operationId,
+      command,
+      resumeFrom,
+      log: [{ at: new Date(this.now()).toISOString(), change: { phase: 'accepted' } }],
+    };
+    return this.write([...this.records, entry]);
+  }
+
+  // Any PUT error (including an ambiguous success or a concurrent cancel)
+  // loses the claim. A read-back can report what won, never grant execution.
+  private async write(records: Entry[]) {
+    const n = count(records);
+    const bytes = Buffer.from(JSON.stringify({ scope: this.scope, records }));
+    if (n > MAX_EVENTS || bytes.byteLength > MAX_BYTES) throw unavailable();
+    try {
+      await this.files.create(this.root + '/' + filename(n), bytes);
+    } catch (error) {
+      await this.load();
+      if (count(this.records) < n) throw error;
+      return false;
+    }
+    this.records = records;
+    return true;
+  }
+
+  async append(operationId: string, change: Change) {
+    const entry = this.entry(operationId);
+    const records = this.records.map((r) =>
+      r === entry ? { ...r, log: [...r.log, { at: new Date(this.now()).toISOString(), change }] } : r
+    );
+    return this.write(records);
+  }
+
+  async progress(operationId: string, raw: StudioOperationProgress) {
+    const change = progress.parse(raw);
+    const { command, log } = this.entry(operationId);
+    if (!slugsOf(command).includes(change.taskSlug)) throw unavailable();
+    const last = log[log.length - 1].change;
+    const isDispatch = change.phase === 'preparing' || change.phase === 'proving';
+    const start = command.kind === 'prepare' ? 'preparing' : 'proving';
+    if (isDispatch) {
+      if (
+        change.phase !== start ||
+        last.phase === start ||
+        log.some((e) => 'taskSlug' in e.change && e.change.taskSlug === change.taskSlug)
+      )
+        throw unavailable();
+    } else {
+      if (last.phase !== start || !('taskSlug' in last) || last.taskSlug !== change.taskSlug) throw unavailable();
+      if (change.phase === 'ready' && command.kind !== 'prepare') throw unavailable();
+      if (
+        change.phase === 'submitted' &&
+        (command.kind !== 'prove' ||
+          !command.tasks.some(
+            (t) =>
+              t.taskSlug === change.taskSlug &&
+              t.stagingId === change.stagingId &&
+              t.taskChecksum === change.taskChecksum
+          ))
+      )
+        throw unavailable();
+    }
+    if (isDispatch && this.operation(operationId).status !== 'running') throw unavailable();
+    if (await this.append(operationId, change)) return;
+    // Cancellation can win while a Job is being submitted. Preserve the
+    // returned receipt but never issue the next dispatch.
+    if (
+      !isDispatch &&
+      this.operation(operationId).status === 'cancelled' &&
+      !this.operation(operationId).tasks.some((t) => t.taskSlug === change.taskSlug)
+    )
+      await this.append(operationId, change);
+    throw unavailable();
+  }
+}

@@ -280,8 +280,45 @@ describe('Gateway snapshot references', () => {
 });
 
 describe('Gateway cost review', () => {
+  it('shows the required runner model through guided review without requesting a model override', async () => {
+    reply(history());
+    await act(async () => {
+      mounted = mountReact(
+        <KitContext.Provider value={kit}>
+          <SuiteGatewayRun suite={suite} reviewedInputsDigest={current} />
+        </KitContext.Provider>,
+        dom.container
+      );
+      await Promise.resolve();
+    });
+    expect(dom.container.textContent).toContain('anthropic/kit.cap_gateway.coding_default');
+    await choose('cap_harbor_codex', 'Coding agent');
+    expect(dom.container.textContent).not.toContain('coding_default');
+    expect(dom.container.textContent).toContain('openai/kit.cap_gateway.coding_codex');
+    expect(posts()).toEqual([]);
+    reply({ error: 'The selected agent’s default model does not match the required runner model.' }, 409);
+    await click(verify);
+    expect(dom.container.textContent).toContain('default model does not match');
+    expect(dom.container.textContent).not.toContain('Confirm and start');
+    reply(
+      prepared({
+        job_key: 'cap_harbor_codex',
+        gateway_config_inputs: current,
+        studio_suite_key: 'a'.repeat(64),
+        previous_suite_run_id: null,
+      })
+    );
+    await click(verify);
+    expect(posts()).toHaveLength(2);
+    expect(posts()[1].body).toMatchObject({ studio_suite: true, params: { job_key: 'cap_harbor_codex' } });
+    expect(posts()[1].body).not.toHaveProperty('params.model');
+    expect(dom.container.textContent).toContain('openai/kit.cap_gateway.coding_codex');
+    expect(button('Confirm and start').disabled).toBe(true);
+  });
+
   it('prepares only the selected suite and full digest, with no launch or cost acknowledgement on selection', async () => {
     await open();
+    expect(dom.container.textContent).not.toContain('Required runner model');
     await choose(older);
     await choose('cap_harbor_codex', 'Coding agent');
     await choose('3', 'Attempts per task');

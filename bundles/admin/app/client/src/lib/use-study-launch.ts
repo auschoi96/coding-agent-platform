@@ -4,7 +4,8 @@
 // closed on prepared `study_binding` verification.
 
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { incompleteLaunch, useStudySubmission } from './study-submission';
+import { incompleteLaunch, useStudySubmission, useStudyIdentity, withLaunchLock } from './study-submission';
+import { canonicalJsonStringify } from '../../../shared/study-types';
 import { AppActionError } from '@/lib/actions';
 import {
   confirmStep9Measurement,
@@ -31,6 +32,8 @@ export interface UseStudyLaunchOptions {
   canEdit: boolean;
   catalog?: string;
   guided?: boolean;
+  studioOnce: boolean;
+  beforeConfirm: () => Promise<boolean>;
   onLaunchSucceeded?: (runId: string) => void;
 }
 
@@ -63,14 +66,18 @@ export function useStudyLaunch({
   canEdit,
   catalog,
   guided = false,
+  studioOnce,
   onLaunchSucceeded,
+  beforeConfirm,
 }: UseStudyLaunchOptions): UseStudyLaunchResult {
   const contextResult = useMemo(
     () => resolveStep9LaunchContext(study, calibrations, canEdit, catalog),
     [study, calibrations, canEdit, catalog]
   );
 
+  const user = useStudyIdentity();
   const scopeKey = [
+    user,
     study.study_id,
     study.revision_num,
     study.status,
@@ -146,7 +153,7 @@ export function useStudyLaunch({
     reqIdRef.current = reqId;
     setState({ kind: 'preparing' });
     try {
-      const prepared = await prepareStep9Measurement(expectedContext);
+      const prepared = await prepareStep9Measurement(expectedContext, studioOnce);
       if (reqIdRef.current !== reqId || scopeKeyRef.current !== capturedScopeKey) return;
       const bindingCheck = validatePreparedStudyBinding(prepared, expectedContext);
       if (!bindingCheck.ok) {
@@ -158,12 +165,40 @@ export function useStudyLaunch({
         });
         return;
       }
+      if (
+        studioOnce &&
+        (prepared.card.studio_once !== true ||
+          prepared.card.action_name !== 'launch_eval_run' ||
+          !prepared.confirm_token ||
+          prepared.card.suite !== expectedContext.suite ||
+          prepared.card.job_key !== expectedContext.jobKey ||
+          prepared.card.calibration_mode ||
+          prepared.card.attempts !== expectedContext.attempts ||
+          prepared.card.n_concurrent !== expectedContext.nConcurrent ||
+          prepared.card.has_invisible_unicode ||
+          (prepared.card.estimated_cost_usd === null && !prepared.card.requires_unknown_cost_ack) ||
+          canonicalJsonStringify(prepared.card.arms) !==
+            canonicalJsonStringify(
+              expectedContext.candidateArms.map((arm) =>
+                arm.command_env_allowlist?.length
+                  ? {
+                      ...arm,
+                      command_env_allowlist: arm.command_env_allowlist
+                        .map((entry) => entry.split('=')[0].trim())
+                        .filter(Boolean),
+                    }
+                  : arm
+              )
+            ))
+      ) {
+        throw new Error('The review no longer matches this measurement. Check the saved setup.');
+      }
       setState({ kind: 'confirming_card', prepared, ackUnknownCost: false });
     } catch (err) {
       if (reqIdRef.current !== reqId || scopeKeyRef.current !== capturedScopeKey) return;
       setState({ kind: 'error', ...toLaunchError(err) });
     }
-  }, [contextResult, scopeKey, setState, receipt]);
+  }, [contextResult, scopeKey, setState, receipt, studioOnce]);
 
   const setAckUnknownCost = useCallback(
     (ack: boolean) => {
@@ -190,34 +225,67 @@ export function useStudyLaunch({
       return;
     }
     if (submittedCards.current.has(prepared)) return;
-    const finish = tracker.begin('measurement', guided);
-    if (!finish) return;
+    if (scopeKeyRef.current !== scopeKey) return;
     submittedCards.current.add(prepared);
     const capturedScopeKey = scopeKey;
     const reqId = reqIdRef.current + 1;
     reqIdRef.current = reqId;
     setState({ kind: 'submitting_confirm', prepared, ackUnknownCost });
-    let result: ConfirmActionResponse;
-    try {
-      result = await confirmStep9Measurement(
-        prepared.confirm_token,
-        prepared.card.requires_unknown_cost_ack && ackUnknownCost
-      );
-      finish(result);
-    } catch (err) {
-      finish(undefined, err instanceof AppActionError && err.status >= 400 && err.status < 500 && err.status !== 408);
+    const launched = await withLaunchLock(contextResult.context.studyLockDigest, async () => {
       if (reqIdRef.current !== reqId || scopeKeyRef.current !== capturedScopeKey) return;
-      setState({ kind: 'error', ...toLaunchError(err) });
-      return;
+      if (studioOnce) {
+        const verified = await beforeConfirm();
+        if (reqIdRef.current !== reqId || scopeKeyRef.current !== capturedScopeKey) return;
+        if (!verified) {
+          setState({
+            kind: 'error',
+            error: 'Recent activity changed. Check the saved results before measuring again.',
+          });
+          return;
+        }
+      }
+      const finish = tracker.begin('measurement', guided);
+      if (!finish) {
+        setState({ kind: 'idle' });
+        return;
+      }
+      let result: ConfirmActionResponse;
+      try {
+        result = await confirmStep9Measurement(
+          prepared.confirm_token,
+          prepared.card.requires_unknown_cost_ack && ackUnknownCost,
+          studioOnce
+        );
+        if (
+          studioOnce &&
+          (!result ||
+            result.action_name !== 'launch_eval_run' ||
+            result.job_key !== prepared.card.job_key ||
+            (!incompleteLaunch(result) && !/^[1-9]\d*$/.test(String(result.run_id))))
+        )
+          throw new Error('The measurement may have started. Checking activity.');
+        finish(result);
+      } catch (err) {
+        finish(undefined, err instanceof AppActionError && err.status >= 400 && err.status < 500 && err.status !== 408);
+        if (reqIdRef.current !== reqId || scopeKeyRef.current !== capturedScopeKey) return;
+        setState({ kind: 'error', ...toLaunchError(err) });
+        return;
+      }
+      if (reqIdRef.current !== reqId || scopeKeyRef.current !== capturedScopeKey) return;
+      setState({ kind: 'confirmed', result, guided });
+      const runId = String(result.run_id ?? '').trim();
+      // A view change can remove the guided results callback while the broker is responding.
+      // Use fresh callbacks within a mode, keeping the original handoff across mode changes.
+      const success = successRef.current.guided === guided ? successRef.current.onLaunchSucceeded : onLaunchSucceeded;
+      if (runId && !incompleteLaunch(result)) success?.(runId);
+    }).catch(() => false);
+    if (!launched && reqIdRef.current === reqId && scopeKeyRef.current === capturedScopeKey) {
+      setState({
+        kind: 'error',
+        error: 'Another tab may be submitting this study. Check recent activity before continuing.',
+      });
     }
-    if (reqIdRef.current !== reqId || scopeKeyRef.current !== capturedScopeKey) return;
-    setState({ kind: 'confirmed', result, guided });
-    const runId = String(result.run_id ?? '').trim();
-    // A view change can remove the guided results callback while the broker is responding.
-    // Use fresh callbacks within a mode, keeping the original handoff across mode changes.
-    const success = successRef.current.guided === guided ? successRef.current.onLaunchSucceeded : onLaunchSucceeded;
-    if (runId && !incompleteLaunch(result)) success?.(runId);
-  }, [contextResult, guided, onLaunchSucceeded, scopeKey, setState, state, tracker]);
+  }, [contextResult, guided, studioOnce, onLaunchSucceeded, scopeKey, setState, state, tracker, beforeConfirm]);
 
   const dismiss = useCallback(() => {
     if (!tracker.dismiss()) return;

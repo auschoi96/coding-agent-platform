@@ -3,6 +3,8 @@ import { Button } from '@databricks/appkit-ui/react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { escapeInvisibleChars, safeRelativeChangeUrl } from '@/lib/assistant';
 import { AUTH_FAILURE_EVENT, useKit } from '@/lib/kit';
+import { proveBatch, studioApi, taskReceipts, suiteChangeId } from '@/lib/studio-operations';
+import { studioText } from '@/lib/studio-language';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
 import { ACTIVE_PROOF_STATES } from '@/lib/staged-tasks';
 import { getStudy, StudyApiError } from '@/lib/studies';
@@ -16,23 +18,37 @@ import {
   type UploadedProofRunsResponse,
 } from '../../../../shared/benchmark-types';
 import { studyTaskDraftMetrics, type StudySpecRevision } from '../../../../shared/study-types';
-import { StudioTaskAdoption } from './StudioTaskAdoption';
+import type { DraftRunStatusResponse } from '../../../../shared/draft-types';
+import type {
+  StudioExperienceResponse,
+  StudioProofReference,
+  StudioTaskReference,
+} from '../../../../shared/studio-operations';
+import { planPreparedSuite, StudioTaskAdoption } from './StudioTaskAdoption';
 
-interface Props {
+export type PreparedTask = StudioTaskReference;
+export type RecoveredProof = StudioProofReference;
+
+export interface PrepareTaskSuiteProps {
   study: StudySpecRevision;
   drafts: readonly StudyTaskFilesProposal[];
+  prepared?: readonly PreparedTask[];
+  recovered?: readonly RecoveredProof[];
   disabled: boolean;
   onApplied: () => void;
   onWorkingChange?: (busy: boolean) => void;
 }
+type Props = PrepareTaskSuiteProps;
 
 type Proof = { run: number; proofId: string; taskSlug: string };
 type Launch = { runId: number; changeId: string; url: string | null };
 type Progress = {
-  staged?: StagedBenchmarkTaskSummary;
+  staged?: Pick<StagedBenchmarkTaskSummary, 'stagingId' | 'taskChecksum'>;
   submitted?: boolean;
   proof?: Proof;
   passed?: boolean;
+  failed?: string;
+  unresolved?: string;
 };
 
 const sha = /^[0-9a-f]{64}$/;
@@ -182,12 +198,59 @@ async function verifyFiles(draft: StudyTaskFilesProposal, staged: StagedBenchmar
   }
 }
 
-async function watchProof(signal: AbortSignal, proof: Proof, stagingId: string) {
+function waitForRun(signal: AbortSignal) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve) => {
+    const abort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, 3500);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
+class FailedProof extends Error {}
+
+async function watchProof(signal: AbortSignal, proof: Proof, stagingId: string, taskChecksum?: string) {
+  const scope = taskChecksum
+    ? '?' +
+      new URLSearchParams({ stagingId, taskChecksum, taskSlug: proof.taskSlug, proofId: proof.proofId }).toString()
+    : '';
   while (true) {
-    const status = await request<BenchmarkRunStatusResponse>(signal, api + 'runs/' + proof.run);
+    const status = await request<BenchmarkRunStatusResponse & { studioVerified?: boolean }>(
+      signal,
+      api + 'runs/' + proof.run + scope
+    );
     if (status.run !== proof.run || status.job !== 'generate') throw new Error('The proof run identity changed.');
     if (!ACTIVE_PROOF_STATES.has(status.state)) {
       const summary = status.generateSummary;
+      if (scope) {
+        if (status.proofIssue === 'passed_summary_only')
+          throw new Error(
+            'The checks reported a pass, but reporting did not finish cleanly. Reconcile this run before continuing.'
+          );
+        if (status.proofIssue || summary?.genId !== proof.proofId || summary.taskSlug !== proof.taskSlug)
+          throw new Error('I couldn’t match the result to this case. Check the existing run again.');
+        if (
+          status.state === 'TERMINATED' &&
+          summary.proofPassed === false &&
+          ['failed_proof', 'failed_lint'].includes(summary.status)
+        ) {
+          const points = summary.proofPoints;
+          const reasons = [
+            summary.status === 'failed_lint' && 'The files failed validation.',
+            points?.good?.status === 'fail' && 'The reference answer failed its check.',
+            points?.weak?.status === 'fail' && 'The weak answer failed its check.',
+            points?.nop?.status === 'fail' && 'The empty answer failed its check.',
+            points?.integrity === 'fail' && 'An integrity check failed.',
+          ].filter(Boolean);
+          throw new FailedProof(reasons.join(' ') || 'The test failed verification.');
+        }
+      }
       if (
         status.state !== 'TERMINATED' ||
         status.result !== 'SUCCESS' ||
@@ -196,24 +259,19 @@ async function watchProof(signal: AbortSignal, proof: Proof, stagingId: string) 
         summary.proofPassed !== true ||
         summary.genId !== proof.proofId ||
         summary.taskSlug !== proof.taskSlug ||
-        summary.proofErrors?.length
+        summary.proofErrors?.length ||
+        status.proofIssue ||
+        (scope && status.studioVerified !== true)
       )
         throw new Error(
-          'Proof did not show a clean pass. Check run ' + proof.run + ' and the task files in the editor.'
+          scope
+            ? 'I couldn’t confirm a clean result. Check this run again before continuing.'
+            : 'Proof did not show a clean pass. Check run ' + proof.run + ' and the task files in the editor.'
         );
+      if (scope) return;
       break;
     }
-    await new Promise<void>((resolve) => {
-      const abort = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      const timer = setTimeout(() => {
-        signal.removeEventListener('abort', abort);
-        resolve();
-      }, 3500);
-      signal.addEventListener('abort', abort, { once: true });
-    });
+    await waitForRun(signal);
   }
   // The run log lacks a staging ID. Cross-check the caller-scoped Job parameters too.
   const list = await request<UploadedProofRunsResponse>(signal, api + 'proof-runs');
@@ -231,6 +289,30 @@ async function watchProof(signal: AbortSignal, proof: Proof, stagingId: string) 
     receipt.proofPassed !== true
   )
     throw new Error('Could not match the passing proof to these staged files. Check the existing run again.');
+}
+
+function checkProofs(tasks: readonly PreparedTask[], proofs: readonly RecoveredProof[]) {
+  const runs = new Set<number>();
+  const ids = new Set<string>();
+  const bySlug = new Map<string, RecoveredProof>();
+  for (const proof of proofs) {
+    const task = tasks.find((t) => t.taskSlug === proof.taskSlug);
+    if (
+      !task ||
+      task.stagingId !== proof.stagingId ||
+      task.taskChecksum !== proof.taskChecksum ||
+      !validRun(proof.run) ||
+      !/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/.test(proof.proofId) ||
+      runs.has(proof.run) ||
+      ids.has(proof.proofId) ||
+      bySlug.has(proof.taskSlug)
+    )
+      throw new Error('The saved verification records do not match these tests. Review the saved activity.');
+    runs.add(proof.run);
+    ids.add(proof.proofId);
+    bySlug.set(proof.taskSlug, proof);
+  }
+  return bySlug;
 }
 
 function checkPreview(
@@ -293,14 +375,32 @@ export function PrepareTaskSuite(props: Props) {
   const { study, drafts } = props;
   const kit = useKit();
   // The parent may rebuild the array on every progress update. Reset only when its contents change.
-  const snapshot = JSON.stringify([kit.user, kit.target, kit.catalog, kit.workspaceId, planKey(study), drafts]);
+  const snapshot = JSON.stringify([
+    kit.user,
+    kit.target,
+    kit.catalog,
+    kit.workspaceId,
+    planKey(study),
+    drafts,
+    props.prepared,
+    props.recovered,
+  ]);
   const [scope, setScope] = useState({ snapshot, epoch: 0 });
   if (snapshot !== scope.snapshot) setScope({ snapshot, epoch: scope.epoch + 1 });
   if (!kit.user || !drafts.length) return null;
   return <Suite key={scope.epoch} {...props} kit={kit} />;
 }
 
-function Suite({ study, drafts, disabled, onApplied, onWorkingChange, kit }: Props & { kit: ContextView }) {
+function Suite({
+  study,
+  drafts,
+  disabled,
+  onApplied,
+  onWorkingChange,
+  kit,
+  prepared,
+  recovered,
+}: Props & { kit: ContextView }) {
   const [progress, setProgress] = useState<Map<string, Progress>>(new Map());
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -309,6 +409,8 @@ function Suite({ study, drafts, disabled, onApplied, onWorkingChange, kit }: Pro
   const [preview, setPreview] = useState<PendingDraftProposal>();
   const [launch, setLaunch] = useState<Launch>();
   const [drafted, setDrafted] = useState(false);
+  const [preparedPlan, setPreparedPlan] = useState<Awaited<ReturnType<typeof planPreparedSuite>>>();
+  const [checking, setChecking] = useState(false);
   const current = useRef<AbortController | null>(null);
   const notify = useRef(onWorkingChange);
   useLayoutEffect(() => {
@@ -336,8 +438,15 @@ function Suite({ study, drafts, disabled, onApplied, onWorkingChange, kit }: Pro
   const suiteName = suite?.[2] ?? '';
   const rows = study.claims_matrix?.rows ?? [];
   const slugs = drafts.map((d) => d.taskSlug);
+  const savedProofs = recovered?.filter((p) => slugs.includes(p.taskSlug)) ?? [];
+  const remaining = prepared?.filter(
+    (t) => !progress.get(t.taskSlug)?.proof && !savedProofs.some((p) => p.taskSlug === t.taskSlug)
+  );
+  const failed = slugs.filter((s) => progress.get(s)?.failed);
+  const passed = slugs.filter((s) => progress.get(s)?.passed).length;
   if (expired) return <p role="alert">{changed}</p>;
   if (
+    (recovered !== undefined && !prepared) ||
     suite?.[1] !== kit.target ||
     !BENCHMARK_SAFE_ID_RE.test(study.study_id) ||
     !BENCHMARK_SAFE_ID_RE.test(suiteName) ||
@@ -409,68 +518,140 @@ function Suite({ study, drafts, disabled, onApplied, onWorkingChange, kit }: Pro
       const repo = 'study-' + (await sha256(study.study_id)).slice(0, 32);
       if (!confirm) {
         await installed(repo);
-        for (const [index, draft] of drafts.entries()) {
-          slug = draft.taskSlug;
-          let item = next.get(slug) ?? {};
-          if (item.passed) continue;
-          const position = index + 1 + ' of ' + drafts.length + ' · ' + slug;
-          if (!item.staged) {
-            setBusy('Staging ' + position);
-            await recheck();
-            uncertain = 'Staging may have completed. Check the task editor before submitting again.';
-            const { staged } = await request<{ staged: StagedBenchmarkTaskSummary }>(signal, api + 'stage-task', {
-              files: encodeFiles(draft),
-            });
-            await verifyFiles(draft, staged, repo);
-            signal.throwIfAborted();
-            if ([...next.values()].some((x) => x.staged?.stagingId === staged.stagingId))
-              throw new Error('The staging ID was reused.');
-            item = { staged };
-            save(item);
-            uncertain = '';
+        if (prepared && remaining) {
+          if (
+            prepared.length !== slugs.length ||
+            new Set(prepared.map((t) => t.stagingId)).size !== slugs.length ||
+            prepared.some((t) => !/^stg-[0-9a-f]{24}$/.test(t.stagingId) || !sha.test(t.taskChecksum)) ||
+            slugs.some((s) => !prepared.some((t) => t.taskSlug === s))
+          )
+            throw new Error(changed);
+          const known = checkProofs(prepared, savedProofs);
+          for (const item of next.values()) {
+            if (item.proof && item.staged) known.set(item.proof.taskSlug, { ...item.staged, ...item.proof });
           }
-          const stagingId = item.staged!.stagingId;
-          setBusy('Proving ' + position);
-          if (!item.proof) {
-            await recheck();
-            let proof: Proof;
-            if (item.submitted) {
-              // A lost POST reply is ambiguous. Only reconnect to a unique run for this fresh upload.
-              const list = await request<UploadedProofRunsResponse>(signal, api + 'proof-runs');
-              const matches = list.runs.filter((r) => r.stagingId === stagingId);
-              if (list.problem || matches.length !== 1)
-                throw new Error('Could not identify one proof run for this upload. No duplicate request was sent.');
-              proof = matches[0];
+          let receipts = [...known.values()];
+          if (remaining.length) {
+            if (checking) {
+              // An interrupted POST can have committed some or all receipts. A status check never dispatches.
+              setBusy('Checking saved verification requests…');
+              const data = await request<StudioExperienceResponse>(signal, studioApi(study) + '/experience');
+              const { submitted } = taskReceipts(study, data);
+              for (const task of remaining) {
+                const proof = submitted.get(task.taskSlug);
+                if (proof) receipts.push(proof);
+              }
+              const previous = data.operations.find((op) => op.command === 'prove');
+              if (previous && ['failed', 'cancelled'].includes(previous.status)) setChecking(false);
             } else {
-              save({ ...item, submitted: true });
-              proof = await request<Proof>(
-                signal,
-                api + 'prove-uploaded',
-                { stagingId, taskSlug: slug },
-                'prove-uploaded'
-              );
+              setBusy('Requesting verification…');
+              setChecking(true);
+              receipts = receipts.concat(await proveBatch(study, remaining, signal));
             }
-            if (
-              !validRun(proof.run) ||
-              proof.taskSlug !== slug ||
-              !proof.proofId ||
-              !BENCHMARK_SAFE_ID_RE.test(proof.proofId) ||
-              [...next.values()].some(
-                (x) => x.proof && (x.proof.run === proof.run || x.proof.proofId === proof.proofId)
-              )
-            )
-              throw new Error('Could not verify the proof submission. Check its status before continuing.');
-            item = { ...item, proof };
-            save(item);
           }
-          await watchProof(signal, item.proof!, stagingId);
-          signal.throwIfAborted();
-          save({ ...item, passed: true });
+          const proofs = checkProofs(prepared, receipts);
+          for (const [name, proof] of proofs) {
+            if (!next.has(name)) next.set(name, { staged: proof, proof, submitted: true });
+          }
+          setProgress(new Map(next));
+          // The coordinator has already dispatched these runs. A failure must not hide later results.
+          for (const task of prepared) {
+            slug = task.taskSlug;
+            const item = next.get(slug);
+            if (!item?.proof || item.passed || item.failed) continue;
+            setBusy(
+              'Checking ' +
+                slug +
+                ' · ' +
+                [...next.values()].filter((t) => t.passed).length +
+                ' of ' +
+                prepared.length +
+                ' verified'
+            );
+            try {
+              await watchProof(signal, item.proof, task.stagingId, task.taskChecksum);
+              signal.throwIfAborted();
+              save({ ...item, passed: true, unresolved: undefined });
+            } catch (error) {
+              if (signal.aborted || error instanceof StudyApiError) throw error;
+              if (error instanceof FailedProof) save({ ...item, failed: error.message, unresolved: undefined });
+              else
+                save({ ...item, unresolved: error instanceof Error ? error.message : 'Verification is unresolved.' });
+            }
+          }
+          slug = '';
+          if (proofs.size !== prepared.length) {
+            const missing = slugs.filter((name) => !proofs.has(name));
+            throw new Error(
+              'No confirmed verification request for ' + missing.join(', ') + '. Check Activity before continuing.'
+            );
+          }
+          if ([...next.values()].some((t) => !t.passed)) return;
+        } else {
+          for (const [index, draft] of drafts.entries()) {
+            slug = draft.taskSlug;
+            let item = next.get(slug) ?? {};
+            if (item.passed) continue;
+            const position = index + 1 + ' of ' + drafts.length + ' · ' + slug;
+            if (!item.staged) {
+              setBusy('Staging ' + position);
+              await recheck();
+              uncertain = 'Staging may have completed. Check the task editor before submitting again.';
+              const { staged } = await request<{ staged: StagedBenchmarkTaskSummary }>(signal, api + 'stage-task', {
+                files: encodeFiles(draft),
+              });
+              await verifyFiles(draft, staged, repo);
+              signal.throwIfAborted();
+              if ([...next.values()].some((x) => x.staged?.stagingId === staged.stagingId))
+                throw new Error('The staging ID was reused.');
+              item = { staged };
+              save(item);
+              uncertain = '';
+            }
+            const stagingId = item.staged!.stagingId;
+            setBusy('Verifying ' + position);
+            if (!item.proof) {
+              await recheck();
+              let proof: Proof;
+              if (item.submitted) {
+                // A lost POST reply is ambiguous. Only reconnect to a unique run for this fresh upload.
+                const list = await request<UploadedProofRunsResponse>(signal, api + 'proof-runs');
+                const matches = list.runs.filter((r) => r.stagingId === stagingId);
+                if (list.problem || matches.length !== 1)
+                  throw new Error('Could not identify one proof run for this upload. No duplicate request was sent.');
+                proof = matches[0];
+              } else {
+                save({ ...item, submitted: true });
+                proof = await request<Proof>(
+                  signal,
+                  api + 'prove-uploaded',
+                  { stagingId, taskSlug: slug },
+                  'prove-uploaded'
+                );
+              }
+              if (
+                !validRun(proof.run) ||
+                proof.taskSlug !== slug ||
+                !proof.proofId ||
+                !BENCHMARK_SAFE_ID_RE.test(proof.proofId) ||
+                [...next.values()].some(
+                  (x) => x.proof && (x.proof.run === proof.run || x.proof.proofId === proof.proofId)
+                )
+              )
+                throw new Error('Could not verify the proof submission. Check its status before continuing.');
+              item = { ...item, proof };
+              save(item);
+            }
+            await watchProof(signal, item.proof!, stagingId);
+            signal.throwIfAborted();
+            save({ ...item, passed: true });
+          }
         }
       }
       slug = '';
       setBusy(confirm ? 'Checking the proposed change…' : 'Checking the proven files…');
       const tasks = [];
+      const reviewedProofs = [];
       for (const taskSlug of slugs) {
         const item = next.get(taskSlug);
         if (!item?.passed || !item.staged || !item.proof) throw new Error('Every task needs a verified proof.');
@@ -481,6 +662,7 @@ function Suite({ study, drafts, disabled, onApplied, onWorkingChange, kit }: Pro
         );
         if (files.stagingId !== stagingId || files.taskChecksum !== taskChecksum)
           throw new Error('Staged files changed. Review and prove the current files.');
+        reviewedProofs.push({ taskSlug, stagingId, taskChecksum, proofId: item.proof.proofId });
         tasks.push({
           stagingId,
           taskSlug,
@@ -495,7 +677,7 @@ function Suite({ study, drafts, disabled, onApplied, onWorkingChange, kit }: Pro
       await recheck();
       if (!confirm) {
         setBusy('Preparing one change preview…');
-        const changeId = 'chg-batch-' + crypto.randomUUID();
+        const changeId = prepared ? await suiteChangeId(study, reviewedProofs) : 'chg-batch-' + crypto.randomUUID();
         const proposal = await request<PendingDraftProposal>(
           signal,
           '/api/cc/draft/quick-preview',
@@ -508,6 +690,7 @@ function Suite({ study, drafts, disabled, onApplied, onWorkingChange, kit }: Pro
           'draft-quick-preview'
         );
         checkPreview(proposal, changeId, path, repo, slugs, digest);
+        if (prepared && !sha.test(proposal.baseRelease ?? '')) throw new Error(changed);
         setPreview(proposal);
       } else {
         checkPreview(confirm, confirm.changeId, path, repo, slugs, digest);
@@ -525,6 +708,46 @@ function Suite({ study, drafts, disabled, onApplied, onWorkingChange, kit }: Pro
           throw new Error('Could not verify the draft run.');
         setLaunch(result);
         setPreview(undefined);
+        if (prepared) {
+          uncertain = 'Check the existing draft ' + result.changeId + ' before continuing.';
+          setBusy('Preparing the reviewed tests for installation…');
+          // Only this explicit confirmation can continue to a plan. A watcher remount must never start one.
+          while (true) {
+            const status = await request<DraftRunStatusResponse>(signal, '/api/cc/draft/runs/' + result.runId);
+            if (status.run !== result.runId || status.refusedReason) throw new Error('I couldn’t confirm the draft.');
+            if (!ACTIVE_PROOF_STATES.has(status.state)) {
+              if (
+                status.state !== 'TERMINATED' ||
+                status.result !== 'SUCCESS' ||
+                status.changeId !== result.changeId ||
+                safeRelativeChangeUrl(status.changeUrl) !== '/change-sets/' + result.changeId
+              )
+                throw new Error('The draft run did not match this installation.');
+              break;
+            }
+            await waitForRun(signal);
+          }
+          await recheck();
+          if ((await installed(repo)) !== digest || !digest || !kit.user || !confirm.baseRelease)
+            throw new Error(changed);
+          uncertain = 'Check the planning status of ' + result.changeId + '. No retry was sent.';
+          setBusy('Requesting an installation plan…');
+          const plan = await planPreparedSuite({
+            changeId: result.changeId,
+            target: kit.target,
+            user: kit.user,
+            suite: suiteName,
+            repo,
+            slugs,
+            installedDigest: digest,
+            baseRelease: confirm.baseRelease,
+            signal,
+            taskFiles: drafts.flatMap((d) => d.files.map((f) => d.taskSlug + '/' + f.path)),
+          });
+          signal.throwIfAborted();
+          setPreparedPlan(plan);
+          setDrafted(true);
+        }
       }
     } catch (e) {
       if (signal.aborted) return;
@@ -548,29 +771,42 @@ function Suite({ study, drafts, disabled, onApplied, onWorkingChange, kit }: Pro
 
   return (
     <section className="space-y-3 rounded-lg border border-border bg-card p-4 text-sm" data-testid="prepare-task-suite">
-      <h3 className="font-semibold">Review all {drafts.length} tasks</h3>
+      <h3 className="font-semibold">
+        {prepared
+          ? progress.size
+            ? passed + ' of ' + drafts.length + ' tests verified'
+            : 'Review the tests'
+          : 'Review all ' + drafts.length + ' tasks'}
+      </h3>
       <p>
-        Check the fixtures, reference solutions and independent checks before staging. Each Sandbox tests the reference,
-        weak and empty solutions. Proof uses compute and makes no model calls.
+        {prepared
+          ? 'Check the examples, expected answers and grading rules. Verification uses compute to test correct, weak and empty answers. It makes no model calls.'
+          : 'Check the fixtures, reference solutions and independent checks before staging. Each Sandbox tests the reference, weak and empty solutions. Proof uses compute and makes no model calls.'}
       </p>
-      <p className="break-all">
-        Target suite · {path} · Revision {study.revision_num}
-      </p>
+      {!prepared && (
+        <p className="break-all">
+          Target suite · {path} · Revision {study.revision_num}
+        </p>
+      )}
       {drafts.map(({ taskSlug, files }) => {
         const item = progress.get(taskSlug);
         return (
           <details key={taskSlug} className="rounded border p-2">
             <summary className="cursor-pointer break-words">
               {taskSlug} · {rows.find((r) => r.task_slug === taskSlug)?.work_type} ·{' '}
-              {item?.passed
-                ? 'Proof passed'
-                : item?.proof
-                  ? 'Proof submitted'
-                  : item?.submitted
-                    ? 'Checking submission'
-                    : item?.staged
-                      ? 'Staged'
-                      : 'Ready for review'}
+              {item?.failed
+                ? 'Verification failed'
+                : item?.unresolved
+                  ? 'Result unconfirmed'
+                  : item?.passed
+                    ? 'Proof passed'
+                    : item?.proof || recovered?.some((t) => t.taskSlug === taskSlug)
+                      ? 'Verification requested'
+                      : item?.submitted
+                        ? 'Checking submission'
+                        : item?.staged
+                          ? 'Staged'
+                          : 'Ready for review'}
             </summary>
             {item?.staged && (
               <p className="break-all text-xs">
@@ -590,47 +826,96 @@ function Suite({ study, drafts, disabled, onApplied, onWorkingChange, kit }: Pro
           </details>
         );
       })}
+      {slugs.map((name) => {
+        const item = progress.get(name);
+        const issue = item?.failed || item?.unresolved;
+        return (
+          issue && (
+            <p role="alert" key={name}>
+              {name} · {studioText(issue)}
+            </p>
+          )
+        );
+      })}
+      {!!failed.length && (
+        <div className="space-y-1">
+          <p>
+            Installation is paused. Keep the verified cases and correct only {failed.join(', ')}. Each correction needs
+            fresh verification.
+          </p>
+          <details>
+            <summary className="cursor-pointer">How to recover the tests</summary>
+            <p>
+              In Manual setup, open Environment and the task editor. Choose “Upload or recover files”, then “Find
+              previous uploads”. Match the IDs shown under each test. Review the files and use Prove only for the
+              corrected cases. Keep the original success criteria and work types. Finish the batch review there. This
+              conversation still refers to the original files.
+            </p>
+          </details>
+        </div>
+      )}
       {busy && <p role="status">{busy}</p>}
       {error && (
         <p role="alert" className="break-words text-destructive">
-          {error}
+          {prepared ? studioText(error) : error}
         </p>
       )}
       {preview && (
         <div className="space-y-2">
-          <h4 className="font-semibold">{preview.summary}</h4>
-          <p>
-            {preview.changeId} · Review the proposed additions. Existing suite settings and kit defaults apply. Plan,
-            approval and apply are separate steps.
-          </p>
-          <ul className="max-h-64 overflow-auto text-xs">
-            {preview.diffLines?.map((line) => (
-              <li key={line.file + String(line.newValue)} className="break-all">
-                {line.op} · {line.file} · {String(line.newValue)}
-              </li>
-            ))}
-          </ul>
-          {[...(preview.warnings ?? []), ...(preview.caveats ?? []), ...(preview.gateWeakeningWarnings ?? [])].map(
-            (text) => (
-              <p key={text}>{text}</p>
-            )
+          {prepared && (
+            <p>
+              These tests will be added to {suiteName}. You’ll review the workspace impact before approving
+              installation. The default suite stays unchanged.
+            </p>
           )}
+          <details open={!prepared}>
+            <summary className="cursor-pointer">Inspect changes</summary>
+            <h4 className="font-semibold">{preview.summary}</h4>
+            <p>
+              {preview.changeId} · Review the proposed additions. Existing suite settings and kit defaults apply. Plan,
+              approval and apply are separate steps.
+            </p>
+            <ul className="max-h-64 overflow-auto text-xs">
+              {preview.diffLines?.map((line) => (
+                <li key={line.file + String(line.newValue)} className="break-all">
+                  {line.op} · {line.file} · {String(line.newValue)}
+                </li>
+              ))}
+            </ul>
+            {preview.caveats?.map((text) => (
+              <p key={text}>{text}</p>
+            ))}
+          </details>
+          {[...(preview.warnings ?? []), ...(preview.gateWeakeningWarnings ?? [])].map((text) => (
+            <p key={text}>{text}</p>
+          ))}
           <Button
             type="button"
             disabled={disabled || !!busy}
             data-testid="suite-confirm"
             onClick={() => void run(preview)}
           >
-            Confirm and draft change set
+            {prepared ? 'Prepare installation plan' : 'Confirm and draft change set'}
           </Button>
         </div>
       )}
-      {!preview && !blocked && !launch && (
-        <Button type="button" disabled={disabled || !!busy} data-testid="suite-prepare" onClick={() => void run()}>
-          {progress.size ? 'Resume and verify tasks' : 'Stage and prove all ' + drafts.length + ' tasks'}
-        </Button>
-      )}
-      {launch && !drafted && (
+      {!preview &&
+        !blocked &&
+        !launch &&
+        (!failed.length || remaining?.length || [...progress.values()].some((t) => t.unresolved)) && (
+          <Button type="button" disabled={disabled || !!busy} data-testid="suite-prepare" onClick={() => void run()}>
+            {prepared
+              ? checking || !remaining?.length
+                ? 'Check verification'
+                : remaining.length < prepared.length
+                  ? 'Verify remaining tests'
+                  : 'Verify tests'
+              : progress.size
+                ? 'Resume and verify tasks'
+                : 'Stage and prove all ' + drafts.length + ' tasks'}
+          </Button>
+        )}
+      {launch && !drafted && !prepared && (
         <DraftRunWatch
           run={launch.runId}
           initialUrl={launch.url}
@@ -650,7 +935,14 @@ function Suite({ study, drafts, disabled, onApplied, onWorkingChange, kit }: Pro
           }}
         />
       )}
-      {launch && drafted && <StudioTaskAdoption changeId={launch.changeId} onApplied={onApplied} />}
+      {launch && drafted && (
+        <StudioTaskAdoption
+          changeId={launch.changeId}
+          preparedPlan={preparedPlan}
+          onApplied={onApplied}
+          disabled={disabled}
+        />
+      )}
     </section>
   );
 }

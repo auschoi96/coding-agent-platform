@@ -1,10 +1,10 @@
 import { act } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { StudioTaskAdoption } from '@/components/studio/StudioTaskAdoption';
+import { planPreparedSuite, StudioTaskAdoption } from '@/components/studio/StudioTaskAdoption';
 import type { ChangeDetail, RunResult } from '@/lib/types';
 import { installTestDom, mountReact } from '../../lib/test-dom';
 
-vi.mock('@/lib/kit', () => ({ useKit: () => ({ target: 'prod' }) }));
+vi.mock('@/lib/kit', () => ({ useKit: () => ({ target: 'prod', user }) }));
 vi.mock('@databricks/appkit-ui/react', () => ({ Button: 'button', Badge: 'span' }));
 
 const id = 'chg-batch-demo';
@@ -176,6 +176,56 @@ afterEach(() => {
   dom.cleanup();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+async function preparePlan() {
+  current = detail('drafted');
+  return planPreparedSuite({
+    changeId: id,
+    target: 'prod',
+    user,
+    suite: 'reports',
+    repo: 'demo',
+    slugs: ['gap'],
+    taskFiles: ['gap/task.toml'],
+    installedDigest: current.change.base.inputs,
+    baseRelease: release,
+    signal: new AbortController().signal,
+  });
+}
+
+it('watches the prepared plan on mount and requires review and a separate human click for adoption', async () => {
+  const plan = await preparePlan();
+  const view = (disabled: boolean) => (
+    <StudioTaskAdoption changeId={id} preparedPlan={plan} disabled={disabled} onApplied={applied} />
+  );
+  await act(async () => {
+    app = mountReact(view(true), dom.container);
+    await Promise.resolve();
+  });
+  expect(posts.map((p) => p.action)).toEqual(['plan']);
+  expect(calls).toEqual(['detail', 'plan', 'runs/11', 'detail']);
+  expect(control('review').disabled).toBe(true);
+  app.rerender(view(false));
+  expect(control('adopt').disabled).toBe(true);
+  check();
+  await click('adopt', true);
+  expect(posts.map((p) => p.action)).toEqual(['plan', 'approve', 'apply']);
+  expect(applied).toHaveBeenCalledOnce();
+});
+
+it.each(['files', 'user', 'tree'])('withholds prepared approval when the %s changed during planning', async (field) => {
+  const plan = await preparePlan();
+  if (field === 'user') current.user = 'other';
+  if (field === 'files') current.change.files!.pop();
+  if (field === 'tree') current.change.tree.inputs = 'e'.repeat(64);
+  await act(async () => {
+    app = mountReact(<StudioTaskAdoption changeId={id} preparedPlan={plan} onApplied={applied} />, dom.container);
+    await Promise.resolve();
+  });
+  expect(find('adopt')).toBeUndefined();
+  expect(dom.container.textContent).toContain('changed');
+  expect(posts.map((p) => p.action)).toEqual(['plan']);
 });
 
 it('plans only on request, shows the bound diff, then verifies approval and watches a separate apply exactly once', async () => {

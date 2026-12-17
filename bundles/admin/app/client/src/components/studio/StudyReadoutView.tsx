@@ -27,12 +27,15 @@ import { AlertTriangle, Download, RefreshCw } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
 import { StudyPairReport } from './StudyPairReport';
 import { RunSetups } from './RunSetups';
+import { studioText } from '@/lib/studio-language';
 import { escapeInvisibleChars } from '@/lib/format';
 import { formatMetricDelta, formatMetricInterval, formatMetricValue } from '@/lib/metric-cis';
 import { shortDigest, verdictToTone } from '@/lib/study-readout';
 import {
   COST_UNAVAILABLE_LABEL,
   formatReadoutRunCost,
+  measurementSummary,
+  readoutPercent,
   studyResultsV1,
   summarizePartialReadoutCosts,
 } from '@/lib/use-study-readout';
@@ -50,6 +53,8 @@ export interface StudyReadoutViewProps {
   loadState: StudyReadoutLoadState;
   busy?: boolean;
   onRefresh?: () => void;
+  guided?: boolean;
+  focusRun?: string;
 }
 
 function CustomerMetrics({ study, run }: { study: StudySpecRevision; run: StudyReadoutRun }) {
@@ -232,7 +237,102 @@ function ClaimCoverage({ study, run }: { study: StudySpecRevision; run: StudyRea
   );
 }
 
-export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: StudyReadoutViewProps) {
+function textReport(summary: string, results: NonNullable<ReturnType<typeof studyResultsV1>>) {
+  const lines = [
+    `Study results · Revision ${results.revision}`,
+    '',
+    summary,
+    '',
+    'This report covers recorded measurement runs for this revision. Costs are estimated list prices in USD.',
+    'A tool call alone cannot establish a completed response or its provider. No baseline was changed by this report.',
+  ];
+  const show = (n: number | null) => (n === null ? 'unavailable' : String(n));
+  for (const run of results.runs) {
+    lines.push(
+      '',
+      `${run.runId} · ${run.verdict?.replaceAll('_', ' ') ?? 'verdict unavailable'} · Estimated cost ${show(run.costUsd)}`
+    );
+    const setup = run.observedSetup;
+    if (setup) {
+      lines.push(
+        `${setup.harness ?? 'Agent unknown'} · ${setup.trials} trials · Observed models · ${setup.destinationModels.join(', ') || 'unverified'}`,
+        `The gateway verified model routing in ${setup.gatewayVerifiedTrials} of ${setup.trials} trials.`
+      );
+      lines.push(
+        `Configured tool services · ${setup.mcpServers === null ? 'unknown' : setup.mcpServers.join(', ') || 'none'}`
+      );
+      if (setup.mcpUsage)
+        lines.push(
+          `Tool calls observed in ${setup.mcpUsage.usedTrials} of ${setup.mcpUsage.knownTrials} trials with tool records.`
+        );
+    }
+    if (run.originalReference) lines.push('Original reference. The accepted baseline is separate.');
+    if (run.referenceAfterExclusion)
+      lines.push('Earliest eligible result. Earlier evidence is unavailable or ineligible.');
+    if (run.evidence) {
+      const { observedTasks, passRate, baselineRate, delta, low, high } = run.evidence;
+      lines.push(
+        `${observedTasks} observed ${observedTasks === 1 ? 'task' : 'tasks'} · Mean task pass rate ${passRate === null ? 'unavailable' : readoutPercent(passRate)}.`
+      );
+      if (baselineRate !== null && delta !== null && run.currentRunId) {
+        const interval =
+          low === null || high === null
+            ? 'unavailable'
+            : `${(low * 100).toFixed(1)} to ${(high * 100).toFixed(1)} points`;
+        lines.push(
+          `Against ${run.currentRunId} (${readoutPercent(baselineRate)}) · Change ${(100 * delta).toFixed(1)} percentage points · 95% interval ${interval}.`
+        );
+      }
+    } else lines.push('No verified score available.');
+    if (run.pair)
+      lines.push(
+        `Direct comparison of ${run.pair.referenceRun} and ${run.pair.candidateRun} · ${run.pair.verdict} across ${run.pair.tasks} matched tasks.`
+      );
+    for (const m of run.referenceMetrics ?? [])
+      lines.push(`${m.name} · ${show(m.mean)} (${show(m.observed)} of ${show(m.eligible)} eligible trials).`);
+    for (const m of run.comparisonMetrics ?? run.pair?.metrics ?? []) {
+      const interval = m.low === null || m.high === null ? 'unavailable' : `${m.low} to ${m.high}`;
+      lines.push(
+        `${m.name} · ${show(m.baselineMean)} to ${show(m.candidateMean)} · Difference ${show(m.delta)} · 95% interval ${interval} · Shared tasks ${show(m.tasks)}.`
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
+export function StudyReadoutView({
+  study,
+  loadState,
+  busy = false,
+  onRefresh,
+  guided = false,
+  focusRun,
+}: StudyReadoutViewProps) {
+  if (guided && loadState.kind !== 'partial') {
+    const failed = loadState.kind === 'query_failed';
+    const message =
+      loadState.kind === 'loading'
+        ? 'Checking scores and setup details…'
+        : loadState.kind === 'confirmed_empty'
+          ? 'No results match this version yet.'
+          : failed
+            ? 'I couldn’t load the results. ' + studioText(loadState.error)
+            : studioText(loadState.reason ?? 'I can’t access results for this study.');
+    return (
+      <section className="space-y-2 text-sm" data-readout-state={loadState.kind}>
+        <p role={failed ? 'alert' : 'status'}>{escapeInvisibleChars(message)}</p>
+        {loadState.kind === 'loading' ? (
+          <Skeleton className="h-12 w-full" />
+        ) : (
+          onRefresh && (
+            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={onRefresh}>
+              Check again
+            </Button>
+          )
+        )}
+      </section>
+    );
+  }
   if (loadState.kind === 'loading') {
     return (
       <Card data-testid="study-readout-loading" data-readout-state="loading">
@@ -344,13 +444,22 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
 
   const costSummary = summarizePartialReadoutCosts(loadState.runs);
   const results = studyResultsV1(study, loadState);
-  const downloadResults = () => {
+  const summary = guided ? measurementSummary(study, loadState.runs, focusRun) : '';
+  const ordered =
+    guided && focusRun
+      ? [...loadState.runs].sort((a, b) => Number(b.comparison === focusRun) - Number(a.comparison === focusRun))
+      : loadState.runs;
+  const downloadResults = (asText = false) => {
     if (!results) return;
-    const url = URL.createObjectURL(new Blob([JSON.stringify(results, null, 2)], { type: 'application/json' }));
+    const url = URL.createObjectURL(
+      new Blob([asText ? textReport(summary, results) : JSON.stringify(results, null, 2)], {
+        type: asText ? 'text/plain;charset=utf-8' : 'application/json',
+      })
+    );
     try {
       const link = document.createElement('a');
       link.href = url;
-      link.download = `study-results-r${results.revision}-v1.json`;
+      link.download = `study-results-r${results.revision}-v1.${asText ? 'txt' : 'json'}`;
       link.click();
     } finally {
       window.setTimeout(() => URL.revokeObjectURL(url), 0);
@@ -376,28 +485,57 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-2">
                 <CardTitle className="text-base">
-                  Step 10 — Study Readout ({escapeInvisibleChars(study.study_id)} &middot; rev {study.revision_num})
+                  {guided ? (
+                    summary
+                  ) : (
+                    <>
+                      Step 10 — Study Readout ({escapeInvisibleChars(study.study_id)} &middot; rev {study.revision_num})
+                    </>
+                  )}
                 </CardTitle>
                 <Badge variant="outline" className="text-xs font-mono" data-testid="readout-decision-status">
-                  {baselineOnly ? 'Current performance' : 'Decision unresolved (partial run summary)'}
+                  {baselineOnly
+                    ? 'Current performance'
+                    : guided
+                      ? 'For your review'
+                      : 'Decision unresolved (partial run summary)'}
                 </Badge>
               </div>
               <CardDescription className="text-xs">
-                Results for this study’s verified benchmark and scoring plan, with estimated list costs where available.
+                {guided ? (
+                  <>
+                    Based on recorded results for version {study.revision_num}. Review the checks and coverage before
+                    drawing a conclusion.
+                  </>
+                ) : (
+                  'Results for this study’s verified benchmark and scoring plan, with estimated list costs where available.'
+                )}
               </CardDescription>
             </div>
             <div className="flex flex-wrap gap-2">
+              {guided && results && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="download-study-report"
+                  onClick={() => downloadResults(true)}
+                  disabled={busy}
+                >
+                  Download report
+                </Button>
+              )}
               {results && (
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
                   data-testid="download-study-results"
-                  onClick={downloadResults}
+                  onClick={() => downloadResults()}
                   disabled={busy}
                 >
                   <Download className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-                  Download results
+                  {guided ? 'Download JSON' : 'Download results'}
                 </Button>
               )}
               {onRefresh && (
@@ -410,16 +548,18 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          <RunSetups study={study} runs={loadState.runs} />
-          <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-muted-foreground">
-            <span>Runs matched: {loadState.runs.length}</span>
-            <span>&middot;</span>
-            <span>Value card: {shortDigest(study.value_card_digest)}</span>
-            <span>&middot;</span>
-            <span>Study lock: {shortDigest(study.study_lock_digest)}</span>
-            <span>&middot;</span>
-            <span data-testid="partial-readout-total-cost">Estimated list cost: {costSummary.displayLabel}</span>
-          </div>
+          <RunSetups study={study} runs={ordered} guided={guided} />
+          {!guided && (
+            <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-muted-foreground">
+              <span>Runs matched: {loadState.runs.length}</span>
+              <span>&middot;</span>
+              <span>Value card: {shortDigest(study.value_card_digest)}</span>
+              <span>&middot;</span>
+              <span>Study lock: {shortDigest(study.study_lock_digest)}</span>
+              <span>&middot;</span>
+              <span data-testid="partial-readout-total-cost">Estimated list cost: {costSummary.displayLabel}</span>
+            </div>
+          )}
 
           {baselineOnly && (
             <section data-testid="baseline-summary" className="space-y-2 rounded-lg border border-border p-4">
@@ -502,68 +642,73 @@ export function StudyReadoutView({ study, loadState, busy = false, onRefresh }: 
             </Alert>
           )}
 
-          <Table data-testid="partial-readout-runs-table">
-            <TableHeader>
-              <TableRow>
-                <TableHead className="text-xs">Run ID</TableHead>
-                <TableHead className="text-xs">{baselineOnly ? 'Mean task pass rate' : 'Comparison'}</TableHead>
-                <TableHead className="text-xs">{baselineOnly ? 'Run status' : 'Verdict'}</TableHead>
-                <TableHead className="text-right text-xs">Estimated List Cost</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {loadState.runs.map((run) => {
-                const cost = formatReadoutRunCost(run.costUsd);
-                return (
-                  <TableRow key={`${run.runId}:${run.comparison}`} data-testid="partial-readout-run-row">
-                    <TableCell className="font-mono text-xs">{escapeInvisibleChars(run.runId)}</TableCell>
-                    <TableCell className="text-xs">
-                      {baselineOnly
-                        ? run.evidence?.passRate != null
-                          ? `${(run.evidence.passRate * 100).toFixed(1)}%`
-                          : 'Unavailable'
-                        : escapeInvisibleChars(run.comparison)}
-                    </TableCell>
-                    <TableCell className="text-xs">
-                      {baselineOnly && run.evidence?.passRate != null ? (
-                        <a className="text-link underline" href={`/evals?run=${encodeURIComponent(run.runId)}`}>
-                          {run.originalReference ? 'Original reference' : 'Review results'}
-                        </a>
-                      ) : (
-                        <>
-                          <StatusBadge tone={verdictToTone(run.verdict)}>
-                            {escapeInvisibleChars(run.verdict)}
-                          </StatusBadge>
-                          {!baselineOnly &&
-                            !study.arms_plan?.report_pair &&
-                            Boolean(study.metrics?.length) &&
-                            !run.evidence && <div className="text-muted-foreground">Metric evidence unavailable</div>}
-                        </>
-                      )}
-                    </TableCell>
-                    <TableCell
-                      className="text-right font-mono text-xs"
-                      data-testid="partial-readout-run-cost"
-                      data-cost-unknown={cost.isUnknown ? 'true' : 'false'}
-                    >
-                      {cost.isUnknown ? (
-                        <Badge variant="outline" className="font-mono text-[10px]">
-                          {COST_UNAVAILABLE_LABEL}
-                        </Badge>
-                      ) : (
-                        cost.label
-                      )}
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
+          <details open={!guided} className="space-y-3">
+            <summary className={guided ? 'cursor-pointer text-sm' : 'hidden'}>
+              Run history and estimated costs · {costSummary.displayLabel}
+            </summary>
+            <Table data-testid="partial-readout-runs-table">
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="text-xs">Run ID</TableHead>
+                  <TableHead className="text-xs">{baselineOnly ? 'Mean task pass rate' : 'Comparison'}</TableHead>
+                  <TableHead className="text-xs">{baselineOnly ? 'Run status' : 'Verdict'}</TableHead>
+                  <TableHead className="text-right text-xs">Estimated List Cost</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {loadState.runs.map((run) => {
+                  const cost = formatReadoutRunCost(run.costUsd);
+                  return (
+                    <TableRow key={`${run.runId}:${run.comparison}`} data-testid="partial-readout-run-row">
+                      <TableCell className="font-mono text-xs">{escapeInvisibleChars(run.runId)}</TableCell>
+                      <TableCell className="text-xs">
+                        {baselineOnly
+                          ? run.evidence?.passRate != null
+                            ? `${(run.evidence.passRate * 100).toFixed(1)}%`
+                            : 'Unavailable'
+                          : escapeInvisibleChars(run.comparison)}
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        {baselineOnly && run.evidence?.passRate != null ? (
+                          <a className="text-link underline" href={`/evals?run=${encodeURIComponent(run.runId)}`}>
+                            {run.originalReference ? 'Original reference' : 'Review results'}
+                          </a>
+                        ) : (
+                          <>
+                            <StatusBadge tone={verdictToTone(run.verdict)}>
+                              {escapeInvisibleChars(run.verdict)}
+                            </StatusBadge>
+                            {!baselineOnly &&
+                              !study.arms_plan?.report_pair &&
+                              Boolean(study.metrics?.length) &&
+                              !run.evidence && <div className="text-muted-foreground">Metric evidence unavailable</div>}
+                          </>
+                        )}
+                      </TableCell>
+                      <TableCell
+                        className="text-right font-mono text-xs"
+                        data-testid="partial-readout-run-cost"
+                        data-cost-unknown={cost.isUnknown ? 'true' : 'false'}
+                      >
+                        {cost.isUnknown ? (
+                          <Badge variant="outline" className="font-mono text-[10px]">
+                            {COST_UNAVAILABLE_LABEL}
+                          </Badge>
+                        ) : (
+                          cost.label
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </details>
 
           {study.purpose_brief?.summary && (
             <h2 className="text-base font-medium">Study goal · {escapeInvisibleChars(study.purpose_brief.summary)}</h2>
           )}
-          {loadState.runs.map((run) => (
+          {ordered.map((run) => (
             <ClaimCoverage key={JSON.stringify([run.runId, run.comparison])} study={study} run={run} />
           ))}
           <div className="space-y-1 text-xs text-muted-foreground" data-testid="partial-readout-caveats">

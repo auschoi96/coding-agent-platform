@@ -2,7 +2,9 @@ import { useContext, useEffect, useEffectEvent, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { TrustCheckLaunchCard } from '@/components/studio/TrustCheckLaunchCard';
 import { TrustCheckPanel, type TrustCheckLoadState } from '@/components/studio/TrustCheckPanel';
-import { incompleteLaunch } from '@/lib/study-submission';
+import { incompleteLaunch, useStudyActivity, useStudyIdentity, useStudioOnce } from '@/lib/study-submission';
+import { studioText } from '@/lib/studio-language';
+import { ActivityNotice } from './StudioLaunchResult';
 import { KitContext } from '@/lib/kit';
 import { isStudyStatusLaunchable } from '@/lib/studies';
 import { resolveStep9LaunchContext } from '@/lib/study-launch-actions';
@@ -18,6 +20,7 @@ export interface TrustCheckControllerProps {
   busy?: boolean;
   onRefresh?: () => void;
   onProceedStep9?: () => void;
+  onMeasurementStarted?: (runId: string) => void;
 }
 
 export function TrustCheckController(props: TrustCheckControllerProps) {
@@ -25,6 +28,7 @@ export function TrustCheckController(props: TrustCheckControllerProps) {
   const catalog = useContext(KitContext)?.catalog?.trim() || undefined;
   // Scope the card, receipt watch and handoff together, including a return to a previous study.
   const key = JSON.stringify([
+    useStudyIdentity(),
     study.study_id,
     study.revision_num,
     study.study_lock_digest,
@@ -44,40 +48,99 @@ function ScopedTrustCheck({
   busy = false,
   onRefresh,
   onProceedStep9,
+  onMeasurementStarted,
   catalog,
 }: TrustCheckControllerProps & { catalog?: string }) {
+  const studioOnce = useStudioOnce(guided);
+  const activity = useStudyActivity(study, studioOnce && canEdit && isStudyStatusLaunchable(study.status), 'trust');
+  const knownAnswerCompleted = activity.known?.status === 'succeeded';
   const launch = useTrustCheckLaunch({
     study,
     catalog,
     guided,
-    canEdit: canEdit && (!guided || isStudyStatusLaunchable(study.status)),
+    studioOnce,
+    canEdit: canEdit && (!studioOnce || isStudyStatusLaunchable(study.status)),
     onLaunchSucceeded: onRefresh,
+    beforeConfirm: activity.verify,
+    knownAnswerCompleted,
   });
   const { state } = launch;
-  const followGuidedRun = state.kind === 'confirmed' && state.guided && state.launchKind === 'calibration';
+  const [stopped, setStopped] = useState(false);
+  const followGuidedRun =
+    state.kind === 'confirmed' && state.guided && state.launchKind === 'calibration' && !incompleteLaunch(state.result);
+  const recovered = activity.calibration?.status === 'succeeded' ? activity.calibration.runId : undefined;
+  const manualCalibration = state.kind === 'confirmed' && !state.guided && state.launchKind === 'calibration';
+  const runId = manualCalibration
+    ? undefined
+    : (recovered ?? (followGuidedRun ? String(state.result.run_id ?? '').trim() : undefined));
+  const measured = activity.measurement;
+  const measurementId =
+    measured && (measured.status === 'running' || measured.status === 'succeeded') ? measured.runId : null;
+  const routed = useRef<string | null>(null);
+  useEffect(() => {
+    if (!guided || !measurementId || !onMeasurementStarted || busy || routed.current === measurementId) return;
+    routed.current = measurementId;
+    onMeasurementStarted(measurementId);
+  }, [guided, measurementId, onMeasurementStarted, busy]);
+  if (measurementId && !guided)
+    return (
+      <Button disabled={busy || !onMeasurementStarted} onClick={() => onMeasurementStarted?.(measurementId)}>
+        View measurement
+      </Button>
+    );
+  if (measurementId) return <p role="status">Opening your measurement…</p>;
+  // A response from the confirmation call is a dispatch receipt only. Never
+  // advance to a paid check while activity is unknown or a run is pending.
+  const incomplete = state.kind === 'confirmed' && incompleteLaunch(state.result);
+  if (
+    activity.problem &&
+    !incomplete &&
+    (!followGuidedRun || stopped) &&
+    state.kind !== 'preparing' &&
+    state.kind !== 'confirming'
+  ) {
+    return <ActivityNotice message={activity.problem} refresh={activity.refresh} />;
+  }
+  const expectedRun = guided ? (stopped ? runId : undefined) : recovered;
+  if (expectedRun && loadState.kind === 'ready') {
+    const latest = selectLatestMatchingCalibrationReceipt(study, loadState.calibrations);
+    if (latest?.gate_cal_run_id?.replace(/^job-/, '') !== expectedRun.replace(/^job-/, '')) {
+      return (
+        <ActivityNotice
+          message="The matching check result hasn’t arrived yet. An earlier result cannot clear this run."
+          refresh={() => {
+            activity.refresh();
+            onRefresh?.();
+          }}
+        />
+      );
+    }
+  }
   const panel = (
     <TrustCheckPanel
       guided={guided}
+      knownAnswerCompleted={knownAnswerCompleted}
       study={study}
       loadState={loadState}
       canEdit={canEdit}
       busy={busy || launch.busy || state.kind === 'reviewing'}
       onRefresh={onRefresh}
       onLaunchKnownAnswer={launch.onLaunchKnownAnswer}
-      onLaunchCalibration={launch.onLaunchCalibration}
+      onLaunchCalibration={recovered ? undefined : launch.onLaunchCalibration}
       onProceedStep9={onProceedStep9}
     />
   );
 
   return (
     <div className="space-y-3" data-testid="trust-check-controller">
-      {followGuidedRun && !incompleteLaunch(state.result) ? (
+      {runId && !stopped && (guided || followGuidedRun) ? (
         <CalibrationFollowUp
-          runId={String(state.result.run_id ?? '').trim()}
+          runId={runId}
           study={study}
           loadState={loadState}
           canEdit={canEdit}
-          busy={busy}
+          busy={busy || !!activity.problem}
+          waiting={activity.problem && <ActivityNotice message={activity.problem} refresh={activity.refresh} />}
           catalog={catalog}
           onRefresh={onRefresh}
           onProceedStep9={
@@ -85,7 +148,7 @@ function ScopedTrustCheck({
               ? () => {
                   // A matching receipt has been consumed. A later visit to review
                   // calibration must not push the user straight back to launch.
-                  launch.dismiss();
+                  setStopped(true);
                   onProceedStep9();
                 }
               : undefined
@@ -93,15 +156,33 @@ function ScopedTrustCheck({
         >
           {panel}
         </CalibrationFollowUp>
-      ) : !guided || state.kind === 'idle' || state.kind === 'confirmed' ? (
+      ) : !guided || state.kind === 'idle' || (state.kind === 'confirmed' && !incomplete) ? (
         panel
       ) : null}
-      <TrustCheckLaunchCard launch={launch} guided={guided || followGuidedRun} busy={guided && busy} />
+      {!(guided && state.kind === 'confirmed' && !incomplete && !manualCalibration) && (
+        <TrustCheckLaunchCard
+          launch={launch}
+          study={study}
+          guided={guided || followGuidedRun}
+          busy={studioOnce && busy}
+        />
+      )}
+      {guided && runId && !stopped && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          data-testid="trust-check-dismiss-btn"
+          onClick={() => setStopped(true)}
+        >
+          Stop checking for results
+        </Button>
+      )}
     </div>
   );
 }
 
-// Only mounted for an explicitly confirmed guided calibration. The parent owns receipt reads
+// Only mounted for a confirmed or recovered calibration. The parent owns receipt reads
 // and switches to loading during each request. Never prepare another action from this watch.
 function CalibrationFollowUp({
   runId,
@@ -113,7 +194,13 @@ function CalibrationFollowUp({
   onRefresh,
   onProceedStep9,
   children,
-}: TrustCheckControllerProps & { runId: string; catalog?: string; children: React.ReactNode }) {
+  waiting,
+}: TrustCheckControllerProps & {
+  runId: string;
+  catalog?: string;
+  children: React.ReactNode;
+  waiting?: React.ReactNode;
+}) {
   const receipts = loadState.kind === 'ready' ? loadState.calibrations : [];
   const latest = selectLatestMatchingCalibrationReceipt(study, receipts);
   // Jobs returns the raw run id. The gate writes job-{{job.run_id}} in bundles/evals/resources/jobs.yml.
@@ -139,7 +226,7 @@ function CalibrationFollowUp({
   // A later manual refresh may temporarily hide the receipt. Never restart the timer budget.
   if (matched && !finished) setFinished(true);
   useEffect(() => {
-    if (finished || !jobId) return;
+    if (finished || !jobId || waiting) return;
     if (!started.current) {
       started.current = true;
       refresh();
@@ -153,19 +240,20 @@ function CalibrationFollowUp({
       clearInterval(timer);
       clearTimeout(end);
     };
-  }, [finished, jobId]);
+  }, [finished, jobId, waiting]);
 
+  if (waiting) return waiting;
   if (matched || (finished && loadState.kind === 'loading')) return children;
   return (
     <div className="space-y-2 text-sm" data-testid="trust-check-waiting">
       <p role="status">
         {watching
-          ? 'Waiting for the calibration result. We’ll check for up to 15 minutes and open measurement review if it passes.'
-          : 'No matching calibration result yet. Check the job and refresh the receipt when it finishes.'}
+          ? 'Waiting for the consistency result. I’ll check for up to 15 minutes and open measurement review if it passes.'
+          : 'The matching result hasn’t arrived yet. Check again when the run finishes.'}
       </p>
       {loadState.kind === 'error' && (
         <p className="text-destructive">
-          {loadState.error} {loadState.nextAction}
+          {studioText(loadState.error)} {loadState.nextAction && studioText(loadState.nextAction)}
         </p>
       )}
       {onRefresh && (
@@ -176,7 +264,7 @@ function CalibrationFollowUp({
           disabled={busy || loadState.kind === 'loading'}
           onClick={onRefresh}
         >
-          Refresh receipt
+          Check for results
         </Button>
       )}
     </div>

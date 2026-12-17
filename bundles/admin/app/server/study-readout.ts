@@ -32,6 +32,7 @@ interface LockedIdentity {
 const MATCHED_SQL = `
 WITH ranked AS (
   SELECT run_id, gated_at, suite_digest, verdict, labels, baseline_run_ids, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high,
+         tasks, valid_trials, excluded_trials, fallback_trials,
          RANK() OVER (PARTITION BY run_id ORDER BY gated_at DESC) AS recency,
          COUNT(*) OVER (PARTITION BY run_id, gated_at) AS copies
   FROM IDENTIFIER(:gates)
@@ -42,7 +43,9 @@ WITH ranked AS (
   SELECT run_id, gated_at, verdict, baseline_run_ids, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, labels['card.comparison'] AS comparison_id,
          labels['card.arm'] AS arm, labels['card.verdict'] AS rung,
          labels['card.study_pair'] AS pair_result, labels['card.incomplete_kinds'] AS incomplete_kinds,
-         labels['card.better'] AS better, labels['card.broken_kinds'] AS broken_kinds
+         labels['card.better'] AS better, labels['card.broken_kinds'] AS broken_kinds,
+         tasks, valid_trials, excluded_trials, fallback_trials,
+         labels['card.hack_class'] AS hack_class, labels['card.task_movement'] AS movement
   FROM ranked
   WHERE recency = 1 AND copies = 1
     AND TRIM(run_id) <> '' AND TRIM(labels['card.comparison']) <> ''
@@ -90,13 +93,36 @@ HAVING COUNT(DISTINCT t.trial_id) = COUNT(*)
                 THEN 1 ELSE 0 END) = 1
 )`;
 
-const RUNS_SQL = `${MATCHED_SQL}
+// Reconstruct counts only when every trial was graded and counted. The gate can
+// exclude retries, fallback models and quarantines, or count an ungraded crash as
+// a failure. Never guess which attempts survived those decisions.
+const RUNS_SQL = `${MATCHED_SQL}, linked AS (
+  SELECT g.run_id, b.run_id AS current_id
+  FROM eligible g JOIN eligible b ON b.run_id=g.comparison_id AND b.arm='current'
+    AND b.comparison_id=b.run_id AND b.gated_at<=g.gated_at
+  WHERE g.hack_class IS NULL AND b.hack_class IS NULL
+    AND (g.arm='current' OR (size(g.baseline_run_ids)=1 AND try_element_at(g.baseline_run_ids,1)=b.run_id))
+), task_counts AS (
+  SELECT t.run_id, t.task_name, t.task_checksum, COUNT(*) AS attempts,
+         SUM(CASE WHEN t.reward >= 1 THEN 1 ELSE 0 END) AS passed
+  FROM IDENTIFIER(:usage) t JOIN eligible g ON g.run_id=t.run_id
+  WHERE t.reward_valid AND t.reward BETWEEN 0 AND 1
+    AND g.excluded_trials=0 AND g.fallback_trials=0 AND g.hack_class IS NULL
+  GROUP BY t.run_id, t.task_name, t.task_checksum
+), outcomes AS (
+  SELECT g.run_id, MAX(g.movement) AS movement,
+         to_json(collect_list(named_struct('name',c.task_name,'checksum',c.task_checksum,
+                   'passed',c.passed,'trials',c.attempts))) AS counts
+  FROM task_counts c JOIN eligible g ON c.run_id=g.run_id
+  GROUP BY g.run_id
+  HAVING COUNT(*)=MAX(g.tasks) AND SUM(c.attempts)=MAX(g.valid_trials)
+)
 SELECT run_id, comparison_id, verdict, rung, better, broken_kinds, estimated_usd,
        arm, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, observed,
        COUNT(*) OVER () AS result_count, runtime_min, runtime_max, requirements_min, requirements_max,
        pinning_min, pinning_max, config_min, config_max, wheelhouse_min, wheelhouse_max, pair_result, incomplete_kinds, started, needs_review, CAST(gated_at AS STRING) AS gate_time,
-       trial_count
-FROM matched
+       trial_count, counts, movement, current_id
+FROM matched LEFT JOIN outcomes USING (run_id) LEFT JOIN linked USING (run_id)
 ORDER BY started DESC, run_id
 LIMIT 201`;
 
@@ -359,7 +385,7 @@ function runSummary(
 ): StudyReadoutRun {
   const [runId, comparison, legacy, rung, better, brokenKinds, rawCost] = row;
   if (
-    ![7, 25, 27, 30, 31].includes(row.length) ||
+    ![7, 25, 27, 30, 31, 33, 34].includes(row.length) ||
     !runId?.trim() ||
     !comparison?.trim() ||
     !legacy?.trim() ||
@@ -441,6 +467,73 @@ function runSummary(
     verdict,
     costUsd: !suppressed && amount !== null && Number.isFinite(amount) && amount >= 0 ? amount : null,
   };
+}
+
+const taskCounts = z
+  .array(
+    z.object({
+      name: z
+        .string()
+        .max(256)
+        .refine((name) => name.split('/').every(safeName)),
+      checksum: z.string().regex(/^[a-f0-9]{64}$/),
+      passed: z.int().nonnegative(),
+      trials: z.int().positive(),
+    })
+  )
+  .min(1);
+
+function verifiedCounts({ row, run, evidence }: ComparisonSide) {
+  if (!row[31] || !run.observedSetup || evidence.passRate === null) return;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(row[31]);
+  } catch {
+    return;
+  }
+  const parsed = taskCounts.safeParse(raw);
+  if (!parsed.success) return;
+  const tasks = parsed.data;
+  const byName = new Map(tasks.map((task) => [task.name, task]));
+  if (
+    byName.size !== tasks.length ||
+    tasks.some((task) => task.passed > task.trials) ||
+    tasks.reduce((sum, task) => sum + task.trials, 0) !== run.observedSetup.trials ||
+    Math.abs(tasks.reduce((sum, task) => sum + task.passed / task.trials, 0) / tasks.length - evidence.passRate) > 1e-12
+  )
+    return;
+  return byName;
+}
+
+function addPairedOutcomes(comparisons: VerifiedComparisons) {
+  for (const { current: base, candidate: arm } of comparisons.values()) {
+    const ev = arm.evidence;
+    const current = verifiedCounts(base);
+    const candidate = verifiedCounts(arm);
+    if (!current || !candidate || current.size !== ev.tasks.length || candidate.size !== current.size) continue;
+    const outcomes = ev.tasks.map(({ name, checksum }) => {
+      const left = current.get(name);
+      const right = candidate.get(name);
+      if (!left || !right || left.checksum !== checksum || right.checksum !== checksum) return;
+      return { currentPassed: left.passed, currentTrials: left.trials, passed: right.passed, trials: right.trials };
+    });
+    // gate.py's task_movement counts shared non-canary tasks only. Reconcile
+    // all three buckets, including ties, before exposing any example.
+    let up = 0,
+      same = 0,
+      down = 0;
+    for (const outcome of outcomes) {
+      if (!outcome) continue;
+      const delta = outcome.passed / outcome.trials - outcome.currentPassed / outcome.currentTrials;
+      if (delta > 1e-12) up++;
+      else if (delta < -1e-12) down++;
+      else same++;
+    }
+    if (up + same + down !== ev.tasks.length || arm.row[32] !== `+${up}/=${same}/-${down}`) continue;
+    ev.tasks.forEach((task, index) => {
+      task.pairedOutcome = outcomes[index];
+    });
+  }
 }
 
 // Use the gate's per-run coverage, never a paired mean from an unrelated historical baseline.
@@ -553,22 +646,25 @@ function coveredTasks(
   return task_ids.every((id) => seen.has(id)) ? ids : undefined;
 }
 
-function addComparisonMetrics(
-  rows: string[][],
-  runs: StudyReadoutRun[],
-  results: string[][],
-  specs: StudyMetricTemplateSpec[],
-  revision: number,
-  suite: string
-) {
-  if (results.length > 2000 || results.some((r) => r.length !== 24 || Number(r[23]) !== results.length)) return;
-  const sides = new Map<string, { run: StudyReadoutRun; time: string; tasks: StudyTaskObservation[] }>();
+interface ComparisonSide {
+  run: StudyReadoutRun;
+  row: string[];
+  evidence: NonNullable<StudyReadoutRun['evidence']>;
+}
+type VerifiedComparison = { current: ComparisonSide; candidate: ComparisonSide };
+type VerifiedComparisons = Map<string, VerifiedComparison>;
+
+// The SQL link proves the explicit baseline and gate order. Both runs must
+// also survive all-trial matching and the post-gate integrity check.
+function verifiedComparisons(rows: string[][], runs: StudyReadoutRun[], revision: number, suite: string) {
+  const sides = new Map<string, ComparisonSide>();
   for (const [i, run] of runs.entries()) {
     const row = rows[i];
     const current = row[7] === 'current';
     if (
       row[28] !== '0' ||
       !row[29] ||
+      row[33] !== run.comparison ||
       row[5]?.trim() ||
       run.runId !== (current ? run.comparison : `${run.comparison}-${row[7]}`)
     )
@@ -577,7 +673,15 @@ function addComparisonMetrics(
     // Reuse that eligibility rule without changing its published verdict.
     const side = current ? runSummary(row, revision, suite, true) : run;
     const evidence = side.evidence;
-    if (!evidence?.runtimeDigest || evidence.unpinned || !evidence.tasks.length) continue;
+    if (
+      !evidence?.runtimeDigest ||
+      evidence.unpinned ||
+      !evidence.tasks.length ||
+      evidence.passRate === null ||
+      evidence.passRate < 0 ||
+      evidence.passRate > 1
+    )
+      continue;
     if (
       current
         ? !['measured', 'no_baseline'].includes(side.verdict)
@@ -585,8 +689,39 @@ function addComparisonMetrics(
     )
       continue;
     if (row[26]?.trim() && side.verdict !== 'no_baseline') continue;
-    sides.set(run.runId, { run, time: row[29], tasks: evidence.tasks });
+    sides.set(run.runId, { run, row, evidence });
   }
+  const comparisons: VerifiedComparisons = new Map();
+  for (const candidate of sides.values()) {
+    const { run, evidence } = candidate;
+    const current = sides.get(run.comparison);
+    if (!current || current.evidence.arm !== 'current' || candidate === current) continue;
+    const { passRate, baselineRate, delta, tasks } = evidence;
+    if (
+      passRate === null ||
+      baselineRate === null ||
+      baselineRate < 0 ||
+      baselineRate > 1 ||
+      current.evidence.passRate === null ||
+      Math.abs(current.evidence.passRate - baselineRate) > 1e-12 ||
+      delta === null ||
+      Math.abs(passRate - baselineRate - delta) > 1e-12
+    )
+      continue;
+    const versions = new Map(current.evidence.tasks.map((task) => [task.name, task.checksum]));
+    if (
+      versions.size !== current.evidence.tasks.length ||
+      versions.size !== tasks.length ||
+      tasks.some((task) => versions.get(task.name) !== task.checksum)
+    )
+      continue;
+    comparisons.set(run.runId, { candidate, current });
+  }
+  return comparisons;
+}
+
+function addComparisonMetrics(comparisons: VerifiedComparisons, results: string[][], specs: StudyMetricTemplateSpec[]) {
+  if (results.length > 2000 || results.some((r) => r.length !== 24 || Number(r[23]) !== results.length)) return;
   for (const row of results) {
     const [
       id,
@@ -613,16 +748,14 @@ function addComparisonMetrics(
       candidateCoverage,
       currentCoverage,
     ] = row;
-    const candidate = sides.get(id),
-      current = sides.get(baseId);
+    const pair = comparisons.get(id);
+    if (!pair) continue;
+    const { candidate, current } = pair;
     if (
-      !candidate ||
-      !current ||
-      candidate.time !== at ||
-      current.time !== baseAt ||
-      current.run.comparison !== baseId ||
-      candidate.run.comparison !== baseId ||
-      candidate.run.evidence?.arm !== arm
+      candidate.row[29] !== at ||
+      current.row[29] !== baseAt ||
+      current.run.runId !== baseId ||
+      candidate.evidence.arm !== arm
     )
       continue;
     const spec = specs.find((s) => s.name === name);
@@ -656,8 +789,15 @@ function addComparisonMetrics(
       Math.abs(candidateMean - baselineMean - delta) > 1e-12
     )
       continue;
-    const right = coveredTasks(candidateCoverage, candidate.tasks, name, tasks, candidateTrials, candidateMean);
-    const left = coveredTasks(currentCoverage, current.tasks, name, tasks, baselineTrials, baselineMean);
+    const right = coveredTasks(
+      candidateCoverage,
+      candidate.evidence.tasks,
+      name,
+      tasks,
+      candidateTrials,
+      candidateMean
+    );
+    const left = coveredTasks(currentCoverage, current.evidence.tasks, name, tasks, baselineTrials, baselineMean);
     if (!right || !left || [...right].some((task) => !left.has(task))) continue;
     const low = lo?.trim() ? Number(lo) : null,
       high = hi?.trim() ? Number(hi) : null;
@@ -728,13 +868,29 @@ export async function readStudyEvidence(
     throw new Error('Incomplete readout response.');
   // A gate verdict alone cannot resolve the study's individual claims.
   const runs = rows.map((row) => runSummary(row, revision, suite, baselineOnly));
-  if (!baselineOnly && !reportPair && metrics?.length && runs.some((run) => run.runId !== run.comparison)) {
+  const comparisons =
+    baselineOnly || reportPair
+      ? new Map<string, VerifiedComparison>()
+      : verifiedComparisons(rows, runs, revision, suite);
+  // Never publish a historical current verdict or an unverified comparison
+  // through a headline, the run table or a download. Keep standalone scores.
+  for (const run of runs) {
+    if (baselineOnly || comparisons.has(run.runId)) continue;
+    const ev = run.evidence;
+    if (ev) {
+      ev.baselineRate = ev.delta = ev.low = ev.high = null;
+      run.verdict = ev.passRate !== null && ev.passRate >= 0 && ev.passRate <= 1 ? 'measured' : 'incomplete';
+    } else if (['safe', 'better', 'worse', 'no_breakage'].includes(run.verdict)) {
+      run.verdict = 'incomplete';
+    }
+  }
+  if (comparisons.size && metrics?.length) {
     // Optional metric access cannot invalidate the independent suite evidence.
     const results = await oboRunSql(COMPARISONS_SQL, {
       ...scope,
       metrics: `${catalog}.cap_evals.harbor_gate_metric_results`,
     }).catch(() => []);
-    if (results.length) addComparisonMetrics(rows, runs, results, metrics, revision, suite);
+    if (results.length) addComparisonMetrics(comparisons, results, metrics);
   }
   if (baselineOnly) {
     // Chronology is based on the trials, so rejudging cannot reorder the series.
@@ -799,6 +955,7 @@ export async function readStudyEvidence(
       // Older usage views and callers without telemetry access retain the main report.
     }
   }
+  addPairedOutcomes(comparisons);
   return { state: 'partial', studyId, runs };
 }
 

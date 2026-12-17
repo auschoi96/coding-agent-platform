@@ -1,6 +1,8 @@
 // Keep a submitted broker action across route changes in this app visit. Never
 // retain a confirmation token, replay a POST or attach results to a new lock.
-import { useContext, useSyncExternalStore } from 'react';
+import { studioLaunchHistory, type StudioLaunchRecord as LaunchRecord } from '../../../shared/studio-launch-history';
+import { createVisibilityAwareScheduler, nextMeasureWatchPollDelayMs } from './poll-visibility';
+import { useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { KitContext } from './kit';
 import type { ContextView } from './types';
 import type { ConfirmActionResponse } from '../../../shared/action-types';
@@ -62,12 +64,20 @@ export function useStudySubmission(study: StudySpecRevision | null, phase: 'trus
     () => (user ? entries.get(key) : undefined),
     () => undefined
   );
-  function begin(kind: Kind, guided: boolean) {
+  function begin(kind: Kind, guided: boolean, verifiedKnownAnswer = false) {
     if (!user) return () => {};
     if (owner !== null && user !== owner) return null;
     owner = user;
     const prior = entries.get(key);
-    if (prior && !(kind === 'calibration' && completedGraderCheck(prior))) return null;
+    if (
+      prior &&
+      !(
+        kind === 'calibration' &&
+        prior.kind === 'known_answer' &&
+        (verifiedKnownAnswer || (!guided && !kit?.studioConversation && completedGraderCheck(prior)))
+      )
+    )
+      return null;
     const entry: Submission = { kind, guided, state: 'pending' };
     update(key, entry);
     return (result?: ConfirmActionResponse, refused = false) => {
@@ -77,6 +87,7 @@ export function useStudySubmission(study: StudySpecRevision | null, phase: 'trus
     };
   }
   function dismiss() {
+    if (kit?.studioConversation && submission?.state === 'unknown') return false;
     if (
       submission?.state === 'unknown' &&
       !window.confirm(
@@ -87,7 +98,7 @@ export function useStudySubmission(study: StudySpecRevision | null, phase: 'trus
     if (submission && submission.state !== 'pending' && entries.get(key) === submission) update(key);
     return true;
   }
-  return { submission, begin, dismiss };
+  return { submission, begin, dismiss, key };
 }
 
 export function completedGraderCheck(prior: Submission) {
@@ -96,4 +107,147 @@ export function completedGraderCheck(prior: Submission) {
 
 export function incompleteLaunch(result: ConfirmActionResponse) {
   return Boolean(result.partial_launch || result.failed_children?.length);
+}
+
+// Reject simultaneous clicks across tabs instead of queueing a second POST.
+// The workspace audit remains authoritative after a tab closes or on another device.
+export async function withLaunchLock(digest: string, work: () => Promise<void>): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !navigator.locks) {
+    await work();
+    return true;
+  }
+  return navigator.locks.request('study-launch:' + digest, { ifAvailable: true }, async (lock) => {
+    if (!lock) return false;
+    await work();
+    return true;
+  });
+}
+
+export function useStudyIdentity() {
+  const kit = useContext(KitContext);
+  return kit ? identity(kit) : '';
+}
+
+// On conversation-enabled installations a view switch must never change the
+// broker reservation, history preflight or receipt validation policy.
+export function useStudioOnce(guided: boolean) {
+  const kit = useContext(KitContext);
+  return guided || kit?.studioConversation === true;
+}
+
+async function readActivity(
+  study: Pick<StudySpecRevision, 'study_id' | 'revision_num' | 'study_lock_digest' | 'value_card_digest'>,
+  signal: AbortSignal
+) {
+  const res = await fetch(`/api/cc/studies/${encodeURIComponent(study.study_id)}/launch-history`, {
+    headers: { 'X-CAP-Request': '1', 'X-Requested-With': 'fetch' },
+    cache: 'no-store',
+    signal,
+  });
+  if (!res.ok) throw new Error('Unable to check recent activity.');
+  const data = studioLaunchHistory.parse(await res.json());
+  if (
+    data.studyId !== study.study_id ||
+    data.revision !== study.revision_num ||
+    data.studyLockDigest !== study.study_lock_digest ||
+    data.valueCardDigest !== study.value_card_digest
+  )
+    throw new Error('Study changed.');
+  return data.launches;
+}
+
+// Only the workspace can resolve an uncertain submit. A successful POST is a tracking
+// handle, never a completed check. Do not persist tokens or reissue either POST.
+export function useStudyActivity(study: StudySpecRevision, enabled: boolean, phase: 'trust' | 'measurement') {
+  const { key, submission } = useStudySubmission(study, phase);
+  const [reload, setReload] = useState(0);
+  const run = String(submission?.result?.run_id ?? '').replace(/^job-/, '');
+  const requested = submission?.kind;
+  const scope = JSON.stringify([key, enabled, reload, requested, submission?.state, run]);
+  const [snapshot, setSnapshot] = useState<{ scope: string; records?: LaunchRecord[]; error?: boolean }>();
+  const active = useRef<AbortController | null>(null);
+  const { study_id, revision_num, study_lock_digest, value_card_digest } = study;
+  useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
+    active.current = controller;
+    const { signal } = controller;
+    let reads = 0;
+    const scheduler = createVisibilityAwareScheduler(() => void check());
+    const deadline = setTimeout(
+      () => {
+        controller.abort();
+        scheduler.stop();
+        setSnapshot({ scope, error: true });
+      },
+      2 * 60 * 60 * 1000
+    );
+    async function check() {
+      try {
+        const records = await readActivity({ study_id, revision_num, study_lock_digest, value_card_digest }, signal);
+        if (signal.aborted) return;
+        const expected = records.find((r) => r.kind === requested);
+        const waiting = requested && (!expected || (run && run !== expected.runId));
+        if (waiting && expected?.runId) throw new Error('Another request was recorded.');
+        setSnapshot({ scope, records });
+        if (waiting || records.some((r) => ['unknown', 'pending', 'running'].includes(r.status))) {
+          scheduler.schedule(nextMeasureWatchPollDelayMs(++reads));
+        } else clearTimeout(deadline);
+      } catch {
+        clearTimeout(deadline);
+        if (!signal.aborted) setSnapshot({ scope, error: true });
+      }
+    }
+    scheduler.runNow();
+    return () => {
+      controller.abort();
+      scheduler.stop();
+      clearTimeout(deadline);
+    };
+  }, [scope, enabled, requested, run, study_id, revision_num, study_lock_digest, value_card_digest]);
+
+  const current = enabled && snapshot?.scope === scope ? snapshot : undefined;
+  const records = current?.records;
+  const known = records?.find((r) => r.kind === 'known_answer');
+  const calibration = records?.find((r) => r.kind === 'calibration');
+  const measurement = records?.find((r) => r.kind === 'measurement');
+  const awaiting = requested && !records?.some((r) => r.kind === requested);
+  const pending =
+    records?.find((r) => ['partial', 'failed', 'unknown'].includes(r.status)) ??
+    records?.find((r) => r.status !== 'succeeded');
+  const problem = !enabled
+    ? null
+    : current?.error
+      ? 'I couldn’t verify recent activity. Starting another run could duplicate work.'
+      : !records
+        ? 'Checking recent activity…'
+        : (submission?.result && incompleteLaunch(submission.result)) || pending?.status === 'partial'
+          ? 'Only part of the work started. The result is incomplete. Starting again could duplicate paid work.'
+          : pending?.status === 'failed'
+            ? 'A previous check or measurement failed. Review the failure before starting again.'
+            : pending?.status === 'unknown' || (awaiting && submission?.state === 'unknown')
+              ? 'The request may have started. I’m checking its status before offering another run.'
+              : awaiting || pending
+                ? (pending?.kind ?? requested) === 'known_answer'
+                  ? 'Checking known answers…'
+                  : (pending?.kind ?? requested) === 'measurement'
+                    ? 'Measurement submitted. Checking progress…'
+                    : 'Checking consistency across repeated attempts…'
+                : null;
+
+  async function verify() {
+    const signal = active.current?.signal;
+    if (!enabled) return true;
+    if (!signal || signal.aborted || !records || problem || measurement) return false;
+    try {
+      const latest = await readActivity(study, signal);
+      if (signal.aborted) return false;
+      if (JSON.stringify(latest) === JSON.stringify(records)) return true;
+    } catch {
+      // Pause on a failed or stale preflight. A fresh read cannot authorize a write.
+    }
+    if (!signal.aborted) setReload((n) => n + 1);
+    return false;
+  }
+  return { known, calibration, measurement, problem, verify, refresh: () => setReload((n) => n + 1) };
 }

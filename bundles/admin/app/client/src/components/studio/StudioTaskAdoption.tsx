@@ -7,7 +7,14 @@ import type { ChangeDetail, PlanView, RunResult } from '@/lib/types';
 import { ActionError, postChangeAction, renderWithVisibleUnicode, RunWatch } from '@/pages/ChangeSet';
 import { summarizePlanCard } from '../../../../shared/plain-card';
 
-type Props = { changeId: string; onApplied: () => void };
+type Props = {
+  changeId: string;
+  onApplied: () => void;
+  preparedPlan?: PreparedPlan;
+  recoveredDraft?: string;
+  disabled?: boolean;
+};
+type PreparedPlan = { run: number; user: string; suite: string; count: number; draft: string };
 type Job = { mode: 'plan' | 'apply'; run: number };
 const sha = /^[a-f0-9]{64}$/;
 const validRun = (n: number | undefined): n is number => Number.isSafeInteger(n) && Number(n) > 0;
@@ -174,26 +181,138 @@ function blocked(d: ChangeDetail): string | null {
   return null;
 }
 
-function binding(d: ChangeDetail) {
+function draftBinding(d: ChangeDetail) {
   const { base, tree, files, note, verdictId } = d.change;
-  return JSON.stringify([d.user, base, tree, files, note, verdictId, d.plan]);
+  return JSON.stringify([d.user, base, tree, files, note, verdictId]);
+}
+
+function binding(d: ChangeDetail) {
+  return JSON.stringify([draftBinding(d), d.plan]);
+}
+
+// Continuation of the user's explicit draft-and-plan action. Never called on mount.
+export async function planPreparedSuite(options: {
+  changeId: string;
+  target: string;
+  user: string;
+  suite: string;
+  repo: string;
+  slugs: string[];
+  installedDigest: string;
+  baseRelease: string;
+  signal: AbortSignal;
+  taskFiles: string[];
+}): Promise<PreparedPlan> {
+  const { changeId, target, user, suite, repo, slugs, installedDigest, baseRelease, signal } = options;
+  const d = await readDetail(changeId, target, signal);
+  signal.throwIfAborted();
+  const { change } = d;
+  const suiteFile = 'evals/harbor/envs/' + target + '/suites/' + suite;
+  const required = new Set([suiteFile + '.yaml']);
+  for (const path of options.taskFiles) required.add('evals/harbor/tasks/' + repo + '/' + path);
+  for (const slug of slugs) {
+    const receipt = 'evals/harbor/envs/' + target + '/proofs/' + repo + '/' + slug + '.json';
+    required.add(receipt);
+    required.add('evals/harbor/tasks/' + repo + '/' + slug + '/task.toml');
+  }
+  if (
+    d.user !== user ||
+    change.status !== 'drafted' ||
+    change.base.inputs !== installedDigest ||
+    change.base.release !== baseRelease ||
+    d.active.length ||
+    d.plan ||
+    d.lastApply ||
+    d.approvals.length ||
+    d.can.plan !== null ||
+    [...required].some((path) => !change.files?.includes(path)) ||
+    change.files?.some((path) => !required.has(path) && path !== suiteFile + '.profile.yaml')
+  )
+    throw new Error('The saved changes do not match the tests you reviewed. Planning stopped.');
+  const { run } = await postChangeAction(changeId, 'plan', {});
+  if (!validRun(run)) throw new Error('I could not confirm whether planning started.');
+  return { run, draft: draftBinding(d), user, suite, count: slugs.length };
+}
+
+// Only recover a change with the expected task namespace, complete matching
+// proof set and exact target suite. A fresh read and human review are still required.
+export async function recoverInstallation(options: {
+  changeId: string;
+  target: string;
+  user: string;
+  studyId: string;
+  revision: number;
+  suitePath: string;
+  slugs: string[];
+  signal: AbortSignal;
+}) {
+  const { changeId, target, user, studyId, revision, suitePath, slugs, signal } = options;
+  const data = await readDetail(changeId, target, signal);
+  signal.throwIfAborted();
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(studyId));
+  const repo =
+    'study-' +
+    Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0'))
+      .join('')
+      .slice(0, 32);
+  const prefix = 'evals/harbor/';
+  const suite = prefix + suitePath;
+  const files = new Set(data.change.files);
+  if (
+    data.user !== user ||
+    data.change.note !== 'Add proven tasks for study ' + studyId + ' revision ' + revision ||
+    !suite.startsWith(prefix + 'envs/' + target + '/suites/') ||
+    !files.has(suite) ||
+    !slugs.length ||
+    new Set(slugs).size !== slugs.length
+  )
+    throw new Error('Cannot verify this installation.');
+  files.delete(suite);
+  files.delete(suite.replace(/\.yaml$/, '.profile.yaml'));
+  for (const slug of slugs) {
+    if (
+      !files.delete(prefix + 'envs/' + target + '/proofs/' + repo + '/' + slug + '.json') ||
+      !files.has(prefix + 'tasks/' + repo + '/' + slug + '/task.toml')
+    )
+      throw new Error('Missing task or proof.');
+    for (const path of files) if (path.startsWith(prefix + 'tasks/' + repo + '/' + slug + '/')) files.delete(path);
+  }
+  if (files.size) throw new Error('Unexpected files.');
+  return draftBinding(data);
 }
 
 export function StudioTaskAdoption(props: Props) {
-  const { target } = useKit();
-  return <Adoption key={target + '/' + props.changeId} {...props} target={target} />;
+  const { target, user } = useKit();
+  if (props.preparedPlan && user !== props.preparedPlan.user)
+    return <p role="alert">The signed-in account changed. Review the tests again.</p>;
+  return (
+    <Adoption
+      key={JSON.stringify([user, target, props.changeId, props.preparedPlan?.run])}
+      {...props}
+      target={target}
+    />
+  );
 }
 
-function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
+function Adoption({
+  changeId,
+  onApplied,
+  target,
+  preparedPlan,
+  recoveredDraft,
+  disabled = false,
+}: Props & { target: string }) {
   const [detail, setDetail] = useState<ChangeDetail | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
-  const [job, setJob] = useState<Job | null>(null);
+  const [job, setJob] = useState<Job | null>(preparedPlan ? { mode: 'plan', run: preparedPlan.run } : null);
   const [reviewed, setReviewed] = useState(false);
   const [hackWarning, setHackWarning] = useState('');
   const [ack, setAck] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const pendingSync = useRef<Job | null>(null);
+  const expectedDraft = preparedPlan?.draft ?? recoveredDraft;
+  const expectedPlan = useRef(preparedPlan?.run);
   const uncertain = useRef<'plan' | 'approve' | 'apply' | null>(null);
   const controller = useRef<AbortController | null>(null);
   const locked = useRef(false);
@@ -202,6 +321,7 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
   callback.current = onApplied;
 
   useEffect(() => {
+    if (job) return;
     const request = new AbortController();
     controller.current = request;
     const { signal } = request;
@@ -210,6 +330,8 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
       try {
         const next = await readDetail(changeId, target, signal);
         if (signal.aborted) return;
+        if (expectedDraft && draftBinding(next) !== expectedDraft)
+          throw new Error('The saved changes or signed-in account changed. Review the tests again.');
         if (uncertain.current && next.change.status !== 'applied') {
           if (uncertain.current !== 'approve' || next.change.status !== 'approved' || blocked(next)) {
             throw new Error(
@@ -237,6 +359,8 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
           timer = setTimeout(() => void load(attempt + 1), 1500);
           return;
         }
+        if (preparedPlan && next.plan?.run !== expectedPlan.current)
+          throw new Error('The installation plan changed. Review the new plan before continuing.');
         pendingSync.current = null;
         setDetail(next);
         setError('');
@@ -258,7 +382,7 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
       request.abort();
       clearTimeout(timer);
     };
-  }, [changeId, target, refresh]);
+  }, [changeId, target, refresh, job, expectedDraft, preparedPlan]);
 
   const plan = detail?.plan;
   const approved = detail?.change.status === 'approved';
@@ -274,7 +398,7 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
 
   async function submit(action: 'plan' | 'adopt') {
     const signal = controller.current?.signal;
-    if (!signal || signal.aborted || !detail || locked.current || detail.active.length) return;
+    if (disabled || !signal || signal.aborted || !detail || locked.current || detail.active.length) return;
     if (action === 'plan' ? detail.can.plan !== null : !reviewed || blocked(detail) || (hackWarning && !ack)) return;
     locked.current = true;
     setBusy('Checking the change…');
@@ -340,6 +464,7 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
       if (signal.aborted) return;
       if (!validRun(run) || run === plan?.run || run === detail.lastApply?.run)
         throw new Error('Missing or reused run ID.');
+      if (writing === 'plan') expectedPlan.current = run;
       resetReview();
       setBusy('');
       setJob({ mode: writing, run });
@@ -396,13 +521,27 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
       className="space-y-3 rounded-lg border border-border bg-card p-4 text-sm"
       data-testid="studio-task-adoption"
     >
-      <h3 className="font-semibold">Adopt benchmark tasks · {changeId}</h3>
+      <h3 className="font-semibold">
+        {preparedPlan
+          ? preparedPlan.suite + ' · ' + preparedPlan.count + ' verified tests'
+          : 'Adopt benchmark tasks · ' + changeId}
+      </h3>
       {error && (
         <p role="alert" className="text-destructive">
           {error}
         </p>
       )}
-      {job && <RunWatch key={job.run} id={changeId} run={job.run} onEnd={ended} />}
+      {job && (
+        <>
+          {preparedPlan && !error && (
+            <p role="status">{job.mode === 'plan' ? 'Checking workspace impact…' : 'Installing the reviewed tests…'}</p>
+          )}
+          <details open={!preparedPlan || !!error}>
+            <summary className="cursor-pointer">Activity</summary>
+            <RunWatch key={job.run} id={changeId} run={job.run} onEnd={ended} />
+          </details>
+        </>
+      )}
       {busy && <p role="status">{busy}</p>}
       {!detail && !job && !error && <p role="status">Checking change status…</p>}
       {detail?.change.status === 'applied' ? (
@@ -410,17 +549,23 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
       ) : (
         detail && (
           <>
-            <p>{detail.change.detail}</p>
-            <p className="font-mono text-xs">
-              Release {short(detail.change.tree.release)} · Inputs {short(detail.change.base.inputs)} →{' '}
-              {short(detail.change.tree.inputs)}
-            </p>
+            <details open={!preparedPlan} className="space-y-2">
+              <summary className="cursor-pointer">Review change details</summary>
+              <p>{detail.change.detail}</p>
+              <p className="font-mono text-xs">
+                Release {short(detail.change.tree.release)} · Inputs {short(detail.change.base.inputs)} →{' '}
+                {short(detail.change.tree.inputs)}
+              </p>
+            </details>
             {plan && (
               <>
-                <h4 className="font-semibold">
-                  Plan {plan.run} · {plan.result ?? plan.state}
-                </h4>
-                <p className="break-all font-mono text-xs">Envelope SHA-256 {plan.envelopeSha ?? 'unavailable'}</p>
+                <details open={!preparedPlan}>
+                  <summary className="cursor-pointer">Plan identity</summary>
+                  <h4 className="font-semibold">
+                    Plan {plan.run} · {plan.result ?? plan.state}
+                  </h4>
+                  <p className="break-all font-mono text-xs">Envelope SHA-256 {plan.envelopeSha ?? 'unavailable'}</p>
+                </details>
                 <h4 className="font-medium">Workspace impact</h4>
                 {summary && (
                   <div className={summary.expandRawByDefault ? 'text-destructive' : ''}>
@@ -429,22 +574,27 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
                     {summary.remoteDriftWarnings.map((line) => (
                       <p key={line}>{renderWithVisibleUnicode(line)}</p>
                     ))}
-                    {Object.entries(plan.envelopeStages ?? {}).map(([stage, entries]) =>
-                      entries.map((entry) => (
-                        <p key={stage + entry}>
-                          {stage} · {renderWithVisibleUnicode(entry)}
-                        </p>
-                      ))
-                    )}
+                    <details open={!preparedPlan}>
+                      <summary className="cursor-pointer">Workspace changes</summary>
+                      {Object.entries(plan.envelopeStages ?? {}).map(([stage, entries]) =>
+                        entries.map((entry) => (
+                          <p key={stage + entry}>
+                            {stage} · {renderWithVisibleUnicode(entry)}
+                          </p>
+                        ))
+                      )}
+                    </details>
                   </div>
                 )}
-                <p>Applying installs these inputs for future evaluations. It does not launch trials.</p>
-                <h4 className="font-medium">Input changes ({plan.flags.length})</h4>
-                <ul className="max-h-64 overflow-auto rounded border bg-muted/30 p-2 font-mono text-xs break-all">
-                  {plan.flags.map((line) => (
-                    <li key={line}>{renderWithVisibleUnicode(line)}</li>
-                  ))}
-                </ul>
+                <p>Applying saves these tests for future evaluations. No evaluation will start.</p>
+                <details open={!preparedPlan}>
+                  <summary className="font-medium cursor-pointer">Input changes ({plan.flags.length})</summary>
+                  <ul className="max-h-64 overflow-auto rounded border bg-muted/30 p-2 font-mono text-xs break-all">
+                    {plan.flags.map((line) => (
+                      <li key={line}>{renderWithVisibleUnicode(line)}</li>
+                    ))}
+                  </ul>
+                </details>
                 {plan.approvers?.length === 1 && plan.approvers[0] === detail.user && (
                   <p>You are the only listed approver. There is no second reviewer.</p>
                 )}
@@ -462,7 +612,7 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
                       <input
                         type="checkbox"
                         data-testid="studio-review"
-                        disabled={!!busy}
+                        disabled={disabled || !!busy}
                         checked={reviewed}
                         onChange={(e) => setReviewed(e.target.checked)}
                       />
@@ -473,7 +623,7 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
                         <input
                           type="checkbox"
                           data-testid="studio-ack"
-                          disabled={!!busy}
+                          disabled={disabled || !!busy}
                           checked={ack}
                           onChange={(e) => setAck(e.target.checked)}
                         />
@@ -483,7 +633,7 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
                     <Button
                       type="button"
                       data-testid="studio-adopt"
-                      disabled={!!busy || !reviewed || (!!hackWarning && !ack)}
+                      disabled={disabled || !!busy || !reviewed || (!!hackWarning && !ack)}
                       onClick={() => void submit('adopt')}
                     >
                       {approved ? 'Apply approved plan' : 'Approve and apply'}
@@ -495,20 +645,22 @@ function Adoption({ changeId, onApplied, target }: Props & { target: string }) {
             {!plan && (
               <p>Plan to review the proposed changes to {detail.change.files?.length} files before adoption.</p>
             )}
-            <Button
-              type="button"
-              variant="outline"
-              disabled={!!busy || !!detail.active.length || detail.can.plan !== null}
-              data-testid="studio-plan"
-              onClick={() => void submit('plan')}
-            >
-              {plan ? 'Re-plan' : 'Plan'}
-            </Button>
-            {detail.can.plan && <p>{detail.can.plan}</p>}
+            {(!preparedPlan || !!reason) && (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={disabled || !!busy || !!detail.active.length || detail.can.plan !== null}
+                data-testid="studio-plan"
+                onClick={() => void submit('plan')}
+              >
+                {plan ? 'Re-plan' : 'Plan'}
+              </Button>
+            )}
+            {detail.can.plan && (!preparedPlan || !!reason) && <p>{detail.can.plan}</p>}
           </>
         )
       )}
-      {!busy && !job && (error || (detail && detail.change.status !== 'applied')) && (
+      {!busy && !job && (error || (detail && detail.change.status !== 'applied' && (!preparedPlan || reason))) && (
         <Button
           type="button"
           variant="outline"

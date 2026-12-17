@@ -28,7 +28,8 @@ describe('Step 10 evidence selection', () => {
         baseline_run_ids, arm_mean, baseline_mean, delta, ci_low, ci_high, n_tasks, baseline_trials);
       CREATE TABLE harbor_integrity(trial_id, scanned_at, verdict);
       CREATE TABLE study_calibration_v1(study_id, study_lock_digest, value_card_digest, suite_digest, overall_trust_status, recorded_at);
-      CREATE TABLE harbor_gate_results(run_id, gated_at, suite_digest, verdict, labels, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, baseline_run_ids);
+      CREATE TABLE harbor_gate_results(run_id, gated_at, suite_digest, verdict, labels, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, baseline_run_ids,
+        tasks, valid_trials, excluded_trials, fallback_trials);
       CREATE TABLE harbor_trial_usage(run_id, trial_id, suite_digest, labels, est_list_cost, task_name, task_checksum, reward_valid, reward, rewards, started_at, recorded_at,
         harness, harness_version, model, policy_digest, kit_commit, variant, reasoning_effort, skills, mcp_servers,
         destination_models, own_service_destination_models);
@@ -70,7 +71,10 @@ describe('Step 10 evidence selection', () => {
     const query = statement
       .replace('to_json(collect_set(', 'json_group_array(DISTINCT ')
       .replace(' END)) AS observed', ' END) AS observed')
-      .replace('named_struct(', 'json_object(')
+      .replace('collect_list(', 'json_group_array(')
+      .replace(/named_struct\(/g, 'json_object(')
+      .replace('size(g.baseline_run_ids)', 'json_array_length(g.baseline_run_ids)')
+      .replace('try_element_at(g.baseline_run_ids,1)', "json_extract(g.baseline_run_ids,'$[0]')")
       .replace('array_sort(map_keys(t.rewards))', 'json(t.rewards)')
       .replace('to_json(array(', 'to_json(json_array(')
       .replace(
@@ -112,7 +116,7 @@ describe('Step 10 evidence selection', () => {
   function gate(overrides: Record<string, string> = {}, at = 1, actual = suite, verdict = 'improvement') {
     const card = { ...labels, study_evidence_status: 'eligible', verdict: 'safe', better: 'true', ...overrides };
     const prefixed = Object.fromEntries(Object.entries(card).map(([key, value]) => [`card.${key}`, value]));
-    db.prepare('INSERT INTO harbor_gate_results VALUES (?, ?, ?, ?, ?,0.75,0.5,0.25,-0.1,0.6,?)').run(
+    db.prepare('INSERT INTO harbor_gate_results VALUES (?, ?, ?, ?, ?,0.75,0.5,0.25,-0.1,0.6,?,NULL,NULL,0,0)').run(
       'run-candidate',
       at,
       actual,
@@ -460,7 +464,7 @@ describe('Step 10 evidence selection', () => {
             suite,
             'no_baseline'
           );
-          db.exec("UPDATE harbor_gate_results SET run_id='run'");
+          db.exec("UPDATE harbor_gate_results SET run_id='run',pass_at_1=0.5");
         } else gate(pins, at);
         for (const suffix of ['a', 'b']) {
           const trialId = arm + suffix;
@@ -497,12 +501,105 @@ describe('Step 10 evidence selection', () => {
         );
       }
     });
+    async function candidateResult() {
+      const result = await readStudyEvidence(sql, 'test_cat', plan);
+      if (result.state !== 'partial') throw new Error('Expected study evidence');
+      return result.runs.find((r) => r.runId === 'run-candidate')!;
+    }
+    it('reports a comparison against a clean first current run without requiring task examples', async () => {
+      expect(await candidateResult()).toMatchObject({
+        verdict: 'better',
+        evidence: { passRate: 0.75, baselineRate: 0.5, delta: 0.25, low: -0.1, high: 0.6 },
+        comparisonMetrics: [expected],
+      });
+    });
+    it.each([
+      `UPDATE harbor_gate_results SET baseline_run_ids='["other"]' WHERE run_id='run-candidate';
+       UPDATE harbor_gate_metric_results SET baseline_run_ids='["other"]' WHERE run_id='run-candidate'`,
+      `UPDATE harbor_gate_results SET baseline_run_ids='["run","other"]' WHERE run_id='run-candidate'`,
+      "INSERT INTO harbor_integrity VALUES ('currenta',3,'hack')",
+      "UPDATE harbor_gate_results SET gated_at=3 WHERE run_id='run'",
+      "INSERT INTO harbor_gate_results SELECT * FROM harbor_gate_results WHERE run_id='run'",
+      "DELETE FROM harbor_gate_results WHERE run_id='run'",
+      "UPDATE harbor_gate_results SET pass_at_1=0.75 WHERE run_id='run'",
+      "UPDATE harbor_trial_usage SET task_checksum='different' WHERE trial_id='currenta'",
+      `UPDATE harbor_gate_results SET labels=json_set(labels,'$."card.hack_class"','behavior') WHERE run_id='run'`,
+      `UPDATE harbor_gate_results SET labels=json_set(labels,'$."card.incomplete_kinds"','no_baseline,trial_gap') WHERE run_id='run'`,
+      "UPDATE harbor_gate_results SET delta=0.5 WHERE run_id='run-candidate'",
+    ])('retains only standalone candidate evidence after %s', async (change) => {
+      db.exec(change);
+      const candidate = await candidateResult();
+      expect(candidate).toMatchObject({
+        verdict: 'measured',
+        costUsd: 2,
+        evidence: { passRate: 0.75, baselineRate: null, delta: null, low: null, high: null },
+      });
+      expect(candidate.comparisonMetrics).toBeUndefined();
+      expect(candidate.evidence?.tasks.some((t) => t.pairedOutcome)).toBe(false);
+    });
     async function comparison(reader = sql) {
       const result = await readStudyEvidence(reader, 'test_cat', plan);
       if (result.state !== 'partial') throw new Error('Expected independent suite evidence');
       expect(result.runs.find((r) => r.runId === 'run')?.comparisonMetrics).toBeUndefined();
       return result.runs.find((r) => r.runId === 'run-candidate')?.comparisonMetrics;
     }
+    describe('verified task outcomes', () => {
+      beforeEach(() => {
+        trial('repeat', 1, { arm_config_digest: '2'.repeat(64) });
+        db.exec(`
+          UPDATE harbor_trial_usage SET harness='codex', task_name='repo/a' WHERE trial_id='repeat';
+          UPDATE harbor_trial_usage SET harness='codex',
+            task_checksum=CASE task_name WHEN 'repo/a' THEN '${'a'.repeat(64)}' ELSE '${'b'.repeat(64)}' END,
+            reward=CASE trial_id WHEN 'currenta' THEN 0 WHEN 'repeat' THEN 0 ELSE 1 END;
+          UPDATE harbor_gate_results SET tasks=2,valid_trials=2,pass_at_1=0.5 WHERE run_id='run';
+          UPDATE harbor_gate_results SET tasks=2,valid_trials=3,
+            labels=json_set(labels,'$."card.task_movement"','+1/=1/-0') WHERE run_id='run-candidate';
+        `);
+      });
+      async function outcomes() {
+        const result = await read();
+        if (result.state !== 'partial') throw new Error('Expected matched study');
+        expect(result.runs.find((r) => r.runId === 'run')?.evidence).toBeUndefined();
+        return result.runs.find((r) => r.runId === 'run-candidate')?.evidence?.tasks.map((t) => t.pairedOutcome);
+      }
+      it('matches exact versions with unequal repeats and a clean first current run', async () => {
+        expect(await outcomes()).toEqual([
+          { currentPassed: 0, currentTrials: 1, passed: 1, trials: 2 },
+          { currentPassed: 1, currentTrials: 1, passed: 1, trials: 1 },
+        ]);
+      });
+      it('keeps matched examples when current has a separate historical comparison', async () => {
+        const first = await outcomes();
+        db.exec(`UPDATE harbor_gate_results SET verdict='improvement',baseline_run_ids='["past"]',
+          labels=json_remove(json_set(labels,'$."card.verdict"','safe','$."card.better"','true'),'$."card.incomplete_kinds"')
+          WHERE run_id='run'`);
+        const result = await read();
+        if (result.state !== 'partial') throw new Error('Expected matched study');
+        expect(result.runs.find((r) => r.runId === 'run')).toMatchObject({
+          verdict: 'measured',
+          evidence: { passRate: 0.5, baselineRate: null, delta: null, low: null, high: null },
+        });
+        const candidate = result.runs.find((r) => r.runId === 'run-candidate');
+        expect(candidate?.evidence?.tasks.map((t) => t.pairedOutcome)).toEqual(first);
+      });
+      it.each([
+        "UPDATE harbor_trial_usage SET reward_valid=0 WHERE trial_id='repeat'",
+        `UPDATE harbor_trial_usage SET task_checksum='${'d'.repeat(64)}' WHERE trial_id='currenta'`,
+        "UPDATE harbor_trial_usage SET task_name='https://example.invalid' WHERE task_name='repo/a'",
+        "UPDATE harbor_gate_results SET baseline_run_ids='[\"other\"]' WHERE run_id='run-candidate'",
+        "UPDATE harbor_gate_results SET gated_at=3 WHERE run_id='run'",
+        "UPDATE harbor_gate_results SET valid_trials=2 WHERE run_id='run-candidate'",
+        "UPDATE harbor_gate_results SET pass_at_1=1 WHERE run_id='run'",
+        "UPDATE harbor_gate_results SET fallback_trials=1 WHERE run_id='run'",
+        `UPDATE harbor_gate_results SET labels=json_set(labels,'$."card.hack_class"','behavior')`,
+        `UPDATE harbor_gate_results SET labels=json_set(labels,'$."card.task_movement"','+1/=0/-0')`,
+        "INSERT INTO harbor_integrity VALUES ('currenta',3,'hack')",
+      ])('withholds examples on conflicting evidence · %s', async (mutation) => {
+        db.exec(mutation);
+        expect(await outcomes()).toEqual([undefined, undefined]);
+      });
+    });
+
     it('uses the paired gate scores even when current has no history and keeps the raw delta direction', async () => {
       expect(await comparison()).toEqual([expected]);
       db.exec(
@@ -732,7 +829,9 @@ describe('Step 10 evidence selection', () => {
           { verdict: 'measured', evidence: { passRate: 0.75, baselineRate: null, delta: null, low: null, high: null } },
         ],
       });
-      expect(await read()).toMatchObject({ runs: [{ verdict: rung === 'safe' ? 'better' : rung }] });
+      expect(await read()).toMatchObject({
+        runs: [{ verdict: 'measured', evidence: { baselineRate: null, delta: null, low: null, high: null } }],
+      });
     }
   );
 
@@ -809,17 +908,17 @@ describe('Step 10 evidence selection', () => {
         {
           runId: 'run-candidate',
           comparison: 'run',
-          verdict: 'better',
+          verdict: 'measured',
           costUsd: 1.25,
           evidence: {
             revision: 7,
             suiteDigest: suite,
             arm: 'candidate',
             passRate: 0.75,
-            baselineRate: 0.5,
-            delta: 0.25,
-            low: -0.1,
-            high: 0.6,
+            baselineRate: null,
+            delta: null,
+            low: null,
+            high: null,
             tasks: [{ name: 'repo/task', checksum: 'checksum-a', metrics: ['checks'] }],
           },
         },

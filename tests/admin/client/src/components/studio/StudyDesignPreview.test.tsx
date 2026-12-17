@@ -86,6 +86,8 @@ describe('StudyDesignPreview', () => {
     expect(html.match(/Fix weekly exports\./g)).toHaveLength(1);
     expect(summary).toMatch(/Required checks.*unique orders.*Report-only.*sorted dates/);
     expect(summary).toMatch(/1 task<.*1 type of work · These tasks only/);
+    expect(summary).toContain('Codex · 5 attempts per task per setup');
+    expect(summary).toContain('Out of scope · Monthly reports');
     expect(summary).not.toMatch(/shipments|fixture|June export/);
     expect(html.match(/<details/g)).toHaveLength(1);
     expect(review).toContain('Review criteria, tasks and setup');
@@ -95,7 +97,7 @@ describe('StudyDesignPreview', () => {
 
   it('keeps each criterion with its failure case and independent check, plus defaults and evidence', () => {
     const html = render();
-    expect(html).toContain('includes published skills and MCP servers by default');
+    expect(html).toContain('includes published skills and tools by default');
     expect(html).toMatch(
       /unique orders · Required.*Pass · Each order.*Fail · An order.*Proposed independent check · Compare IDs/
     );
@@ -106,7 +108,7 @@ describe('StudyDesignPreview', () => {
     expect(html).toContain('Study intake · The June export repeated orders.');
     expect(html).toContain('Out of scope · Monthly reports');
     expect(html).toContain('Results cover the tested work only.');
-    expect(html).toContain('Task proof is still required');
+    expect(html).toContain('Each task still needs verification');
   });
 
   it('shows the study-wide exclusion and names explicit candidate additions in the setup review', () => {
@@ -122,9 +124,50 @@ describe('StudyDesignPreview', () => {
         arms: [{ name: 'with-genie', mcp_servers: 'demo_cat.cap_mcp.genie', skills: 'sql' }],
       },
     });
-    expect(html).toContain('All arms start without published skills or MCP servers. Policies still apply.');
-    expect(html).toMatch(/with-genie.*Skills · sql.*MCP servers · demo_cat.cap_mcp.genie/);
+    expect(html).toContain('All setups start without published skills or tools. Workspace policies still apply.');
+    expect(html).toMatch(/with-genie.*Skills · sql.*Tools · demo_cat.cap_mcp.genie/);
+    expect(html).not.toMatch(/step\s*\d+|\b(arms|job|MCP)\b/i);
     expect(html).not.toContain('includes published skills');
+  });
+
+  it('shows the exact required checks for each task even when it covers multiple goals', () => {
+    const html = render({
+      metrics: [required, { ...optional, kind: 'gating' }],
+      claims_matrix: {
+        rows: [
+          {
+            ...draft.claims_matrix.rows[0],
+            required_metrics: ['sorted_dates'],
+            report_only_metrics: [],
+          },
+        ],
+      },
+    });
+    expect(html).toContain('Must pass · sorted dates');
+    expect(html).not.toContain('Must pass · unique orders');
+  });
+
+  it('uses all required checks for legacy tasks and explicit checks even when the claims differ', () => {
+    const row = { ...draft.claims_matrix.rows[0], claims_covered: ['C1'], report_only_metrics: [] };
+    const metrics: StudyMetricTemplateSpec[] = [required, { ...optional, kind: 'gating' }];
+    const legacy = render({ metrics, claims_matrix: { rows: [row] } });
+    expect(legacy).toContain('Must pass · unique orders, sorted dates');
+    const linked = render({
+      metrics: [{ ...required, description: 'A different rule.' }, metrics[1]],
+      claims_matrix: { rows: [{ ...row, required_metrics: ['sorted_dates'] }] },
+    });
+    expect(linked).toContain('Covers · Criterion 1');
+    expect(linked).toContain('Must pass · sorted dates');
+    expect(linked).not.toContain('Must pass · unique orders');
+  });
+
+  it('counts planned attempts across setups and never assumes a free evaluation', () => {
+    const plan = { job_key: 'cap_harbor_codex' as const, attempts: 3, arms: [{ name: 'alternative' }] };
+    const summary = render({ arms_plan: plan }).split('<details>')[0];
+    expect(summary).toContain('6 planned evaluation attempts');
+    expect(summary).toContain('Evaluation cost is unknown');
+    expect(summary).not.toContain('$0');
+    expect(render({ arms_plan: { ...plan, estimated_cost_usd: 2.5 } })).toContain('Estimated evaluation cost · $2.5');
   });
 
   it('leaves comparison setup pending without inferring a current-only plan or harness', () => {

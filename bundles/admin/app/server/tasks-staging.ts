@@ -876,6 +876,8 @@ function confineEntryToPrefix(entry: VolumeDirectoryEntry, expectedPrefix: strin
  * every upload bound (128 files, 1 MiB/file, 3 MiB total, UTF-8 text-only, no symlinks).
  */
 export async function rehydrateStagedTaskFromVolume(opts: {
+  // Only for the signed-in author's inline review. Do not retain solutions in the cache.
+  onValidatedFiles?: (files: NormalizedUploadedTask['files']) => void;
   catalog: string;
   target: string;
   callerUserId: string;
@@ -998,6 +1000,7 @@ export async function rehydrateStagedTaskFromVolume(opts: {
   }
 
   const normalized = normalizeUploadedTaskFiles(rawFiles);
+  opts.onValidatedFiles?.(normalized.files);
   const editableContents: Record<string, string> = {};
   for (const f of normalized.files) {
     if (isEditableTaskFilePath(f.relPath)) {

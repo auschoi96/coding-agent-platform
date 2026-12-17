@@ -83,6 +83,12 @@ import { StudyReadoutPanel } from './StudyReadoutPanel';
 import type { StudyReadoutLoadState } from './StudyReadoutView';
 import { useStudySubmission } from '@/lib/study-submission';
 import { GuidedSetup } from './GuidedSetup';
+import { AgentSetup } from './AgentSetup';
+import { SuiteLibrary, SelectedSuite } from './SuiteLibrary';
+import type { ReviewedSuite } from '../../../../shared/studio-suites';
+import { StudioActivity } from './StudioActivity';
+import { studioText } from '@/lib/studio-language';
+import { prepareMissingTests } from '@/lib/studio-operations';
 import { StudioInterview } from './StudioInterview';
 import { useStudyProposalHandoff } from '@/lib/study-proposal-handoff';
 import { StudioExamples, StudioTasks } from './StudioBenchmarks';
@@ -295,6 +301,13 @@ function StudioContent({
   const [mode, setMode] = useState<'chat' | 'manual' | 'review' | null>(null);
   const [measurement, setMeasurement] = useState<{ scope: string; runId: string } | null>(null);
   const [conversationKey, setConversationKey] = useState(0);
+  const conversational = kit?.studioConversation === true;
+  const [sidebar, setSidebar] = useState<'saved' | 'suites' | 'activity' | null>(null);
+  const [chatDirty, setChatDirty] = useState(false);
+  const [prefill, setPrefill] = useState('');
+  const [selectedSuite, setSelectedSuite] = useState<ReviewedSuite>();
+  const [starting, setStarting] = useState('');
+  const [preparationError, setPreparationError] = useState('');
   const handoff = useStudyProposalHandoff();
   const [handledStart, setHandledStart] = useState(false);
   const [reusedNotice, setReusedNotice] = useState<ReusedStudyNotice | null>(null);
@@ -369,8 +382,7 @@ function StudioContent({
         if (initialStudyId && !requested) {
           setServerError({ error: 'That study is unavailable. Check the selected study before editing.' });
         }
-        // Show the resume choice on a direct link. Only the user's click
-        // may fetch a transcript, even if the study already has a session.
+        // Resume linked history read-only. Opening a study never submits a turn.
         if (requested?.assistant_session_id && resp.canEdit) setMode('chat');
         setActiveStudyId(chosen.study_id);
         setActiveStep(resumeStep(chosen));
@@ -547,15 +559,17 @@ function StudioContent({
           const locked = await lockStudyCard(saved.study_id, saved.value_card, saved.revision_num);
           replaceStudyInList(locked.study);
           setActiveStep(proposalReview.handleSaveSuccess(locked.study).step);
-          if (!locked.study.subject.byo_runtime)
-            setPrepareKey(`${locked.study.study_id}@r${locked.study.revision_num}`);
+          if (!locked.study.subject.byo_runtime) {
+            if (conversational) beginTests(locked.study);
+            else setPrepareKey(`${locked.study.study_id}@r${locked.study.revision_num}`);
+          }
           return locked.study;
         } catch (err) {
           setServerError({ error: 'Draft saved. Could not confirm the criteria lock. ' + toServerError(err).error });
           return;
         }
       }
-      if (proposal?.design) setMode('manual');
+      if (proposal?.design && !conversational) setMode('manual');
       return res.study;
     } catch (e) {
       setServerError(toServerError(e));
@@ -565,6 +579,26 @@ function StudioContent({
     }
   };
 
+  function beginTests(study: StudySpecRevision) {
+    if (
+      study.status !== 'card_locked' ||
+      !study.value_card_digest ||
+      study.environment?.mode !== 'default_ubuntu' ||
+      !study.claims_matrix?.rows.length ||
+      study.subject.byo_runtime
+    )
+      return;
+    const key = study.study_id + '@r' + study.revision_num;
+    setStarting(key);
+    setPreparationError('');
+    // Bound to the explicit approve-and-prepare click. Navigation and retries only read history.
+    void prepareMissingTests(study)
+      .catch(() => setPreparationError(key))
+      .finally(() => {
+        setStarting((previous) => (previous === key ? '' : previous));
+      });
+  }
+
   const handleResumeStudy = (target: StudySpecRevision) => {
     setServerError(null);
     const sameActiveStudy = Boolean(activeStudy && !creatingNew && target.study_id === activeStudy.study_id);
@@ -573,6 +607,9 @@ function StudioContent({
     setActiveStep(resumeStep(target));
     // Preserve unsaved editor buffers when resuming the already-open study.
     if (!sameActiveStudy) {
+      setSelectedSuite(undefined);
+      setPrefill('');
+      setChatDirty(false);
       proposalReview.dismissReview();
       proposalReview.dismissConflict();
       setMode(null);
@@ -582,7 +619,8 @@ function StudioContent({
   };
 
   const handleReuseStudy = async (reuseStudyId: string, source: StudyReuseFrom): Promise<boolean> => {
-    if (hasUnsavedEdits && !window.confirm('Discard unsaved changes and reuse the saved revision?')) return false;
+    if ((hasUnsavedEdits || chatDirty) && !window.confirm('Discard unsaved changes and reuse the saved revision?'))
+      return false;
     setBusy(true);
     setServerError(null);
     try {
@@ -655,7 +693,7 @@ function StudioContent({
       newSubjectKind !== 'workflow' ||
       canonicalJsonStringify(newByoRuntime) !== canonicalJsonStringify(DEFAULT_BYO_INTAKE)
   );
-  const warnOnReload = canEdit && (busy || hasUnsavedEdits || hasNewInput);
+  const warnOnReload = canEdit && (busy || hasUnsavedEdits || hasNewInput || chatDirty);
   useEffect(() => {
     if (!warnOnReload) return;
     const warn = (event: BeforeUnloadEvent) => {
@@ -671,8 +709,11 @@ function StudioContent({
   if (handledStart && !startInterview) setHandledStart(false);
   if (startInterview && !handledStart && loadKind === 'ready' && canEdit) {
     setHandledStart(true);
-    if (activeStudy && !creatingNew && !hasUnsavedEdits && !busy) {
+    if (activeStudy && !creatingNew && !hasUnsavedEdits && !chatDirty && !busy) {
       setCreatingNew(true);
+      setPrefill('');
+      setSelectedSuite(undefined);
+      setSidebar(null);
       setMode('chat');
       setConversationKey((key) => key + 1);
     }
@@ -991,21 +1032,26 @@ function StudioContent({
 
   const current = creatingNew ? null : activeStudy;
   const savedQuestion = proposalReview.nextQuestion?.step === activeStep ? proposalReview.nextQuestion : null;
-  const inChat = canEdit && (mode === 'chat' || (mode === null && !current));
-  const guidedRun = !!current && inChat && activeStep >= 8 && isStudyStatusSealed(current.status);
+  const inChat = canEdit && (mode === 'chat' || (mode === null && (conversational || !current)));
+  const runStep =
+    current && isStudyStatusSealed(current.status) && inChat && conversational && activeStep < 8
+      ? current.status === 'completed'
+        ? 10
+        : 8
+      : activeStep;
+  const guidedRun = !!current && inChat && runStep >= 8 && isStudyStatusSealed(current.status);
   const guidedSetup =
     current &&
-    inChat &&
+    (inChat || conversational) &&
     current.status === 'card_locked' &&
-    activeStep >= 4 &&
-    activeStep <= 7 &&
+    (conversational || (activeStep >= 4 && activeStep <= 7)) &&
     current.claims_matrix?.rows.length &&
     current.metrics?.length
       ? current
       : null;
   const runPanels = current && (
     <>
-      {activeStep === 8 && (
+      {runStep === 8 && (
         <TrustCheckController
           guided={guidedRun}
           study={current}
@@ -1014,9 +1060,13 @@ function StudioContent({
           busy={busy}
           onRefresh={() => void refreshCalibrations(current.study_id, current.revision_num)}
           onProceedStep9={() => setActiveStep(9)}
+          onMeasurementStarted={(runId) => {
+            setMeasurement({ scope: activeCalKey, runId });
+            setActiveStep(10);
+          }}
         />
       )}
-      {activeStep === 9 && (
+      {runStep === 9 && (
         <Step9LaunchPanel
           guided={guidedRun}
           study={current}
@@ -1031,8 +1081,9 @@ function StudioContent({
           }}
         />
       )}
-      {activeStep === 10 && (
+      {runStep === 10 && (
         <StudyReadoutPanel
+          guided={guidedRun}
           study={current}
           overrideLoadState={readoutLoadState}
           busy={busy}
@@ -1057,6 +1108,232 @@ function StudioContent({
           {runPanels}
         </>
       );
+    if (conversational) {
+      const dirty = hasUnsavedEdits || hasNewInput || chatDirty;
+      const canLeave = () => !busy && (!dirty || window.confirm('Discard unsaved edits and change studies?'));
+      function newChat(message = '', suite?: ReviewedSuite) {
+        if (!canLeave()) return;
+        if (activeStudy) syncDraftsFromStudy(activeStudy);
+        setNewStudyId('');
+        setNewSubjectRef('');
+        setNewExampleIds('');
+        setNewSubjectKind('workflow');
+        setNewByoRuntime({ ...DEFAULT_BYO_INTAKE });
+        setServerError(null);
+        setCreatingNew(true);
+        setChatDirty(false);
+        setPrefill(message);
+        setSelectedSuite(suite);
+        setSidebar(null);
+        setConversationKey((k) => k + 1);
+        setMode('chat');
+      }
+      function show(panel: NonNullable<typeof sidebar>) {
+        setSidebar((s) => (s === panel ? null : panel));
+      }
+      const activity =
+        !current && selectedSuite ? (
+          <SelectedSuite selected={selectedSuite} onClear={() => setSelectedSuite(undefined)} />
+        ) : guidedRun ? (
+          runPanels
+        ) : guidedSetup ? (
+          <AgentSetup
+            key={JSON.stringify([kit?.user, activeCalKey])}
+            study={guidedSetup}
+            starting={starting === activeCalKey}
+            unconfirmed={preparationError === activeCalKey}
+            disabled={busy || hasUnsavedEdits || !!proposalReview.conflict}
+            onSeal={(plan) => void handleSealStudy(plan)}
+          />
+        ) : current?.status === 'draft' &&
+          current.value_card &&
+          current.claims_matrix?.rows.length &&
+          !current.value_card_digest ? (
+          <div className="space-y-2 text-sm">
+            <h3 className="font-semibold">Review the saved design</h3>
+            {current.value_card.claims.map((c) => (
+              <p key={c.claim_id}>
+                {c.claim_text} · {c.falsifier_rule}
+              </p>
+            ))}
+            <p>
+              {current.claims_matrix.rows.length} cases · {current.metrics?.length} checks. Approval locks the criteria
+              and saves generated tests in your workspace. Model calls may cost money.
+            </p>
+            <Button
+              disabled={busy || hasUnsavedEdits}
+              onClick={() =>
+                void handleLockCard(current.value_card!).then((s) => {
+                  if (s) beginTests(s);
+                })
+              }
+            >
+              Approve design and prepare tests
+            </Button>
+          </div>
+        ) : null;
+      return (
+        <div className="mx-auto min-w-0 max-w-[1200px] space-y-4">
+          <header className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
+              <h1 className="break-words text-lg font-semibold">
+                {current?.study_id.replace(/[-_]/g, ' ') || 'Study Studio'}
+              </h1>
+              <p role="status" className="text-xs text-muted-foreground">
+                {saving
+                  ? 'Saving…'
+                  : dirty
+                    ? 'Unsaved edits'
+                    : current
+                      ? 'Saved revision ' + current.revision_num
+                      : 'New conversation'}
+              </p>
+            </div>
+            <div role="group" aria-label="Study controls" className="flex flex-wrap gap-1">
+              {inChat && (
+                <>
+                  {current && (
+                    <Button size="sm" variant="ghost" disabled={busy} onClick={() => newChat()}>
+                      New study
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    data-testid="studio-saved"
+                    aria-expanded={sidebar === 'saved'}
+                    onClick={() => show('saved')}
+                  >
+                    Saved studies
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    data-testid="studio-suites"
+                    aria-expanded={sidebar === 'suites'}
+                    onClick={() => show('suites')}
+                  >
+                    {current ? 'Suites' : 'Use a saved suite'}
+                  </Button>
+                  {current && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      aria-expanded={sidebar === 'activity'}
+                      onClick={() => show('activity')}
+                    >
+                      Activity
+                    </Button>
+                  )}
+                </>
+              )}
+              <Button
+                size="sm"
+                variant="outline"
+                data-testid={inChat ? 'studio-manual-mode' : 'studio-chat-mode'}
+                disabled={busy}
+                onClick={() => {
+                  setSidebar(null);
+                  setMode(inChat ? 'manual' : 'chat');
+                }}
+              >
+                {inChat ? 'Manual setup' : 'Chat with agent'}
+              </Button>
+            </div>
+          </header>
+          <div
+            className={
+              inChat && sidebar ? 'grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(20rem,34%)]' : 'min-w-0'
+            }
+          >
+            {inChat && sidebar && (
+              <aside
+                className="min-w-0 space-y-3 rounded-xl border bg-card p-4 lg:col-start-2 lg:row-start-1 lg:max-h-[75vh] lg:overflow-auto"
+                aria-label="Study details"
+              >
+                {sidebar !== 'suites' && (
+                  <Button size="sm" variant="ghost" onClick={() => setSidebar(null)}>
+                    Close
+                  </Button>
+                )}
+                {sidebar === 'activity' && current && <StudioActivity key={activeCalKey} study={current} />}
+                {sidebar === 'saved' && (
+                  <div className="space-y-2">
+                    <h2 className="font-semibold">Saved studies</h2>
+                    {!studies.length && (
+                      <p className="text-sm">Your studies will appear here when you save a design.</p>
+                    )}
+                    {studies.map((s) => (
+                      <button
+                        type="button"
+                        key={s.study_id}
+                        className="block w-full rounded-lg border p-3 text-left text-sm hover:bg-muted"
+                        disabled={busy}
+                        onClick={() => {
+                          if (current?.study_id !== s.study_id) {
+                            if (!canLeave()) return;
+                            setPrefill('');
+                            setSelectedSuite(undefined);
+                            setChatDirty(false);
+                            handleResumeStudy(s);
+                          }
+                          setSidebar(null);
+                        }}
+                      >
+                        <span className="block break-words font-medium">{s.study_id}</span>Revision {s.revision_num} ·{' '}
+                        {s.status.replace(/_/g, ' ')}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {sidebar === 'suites' && (
+                  <SuiteLibrary
+                    onClose={() => setSidebar(null)}
+                    onChoose={(s) =>
+                      newChat(
+                        'Use the installed ' +
+                          s.suiteName +
+                          ' benchmark with its ' +
+                          s.taskVersions.length +
+                          (s.taskVersions.length === 1 ? ' existing case' : ' existing cases') +
+                          ' and checks. Help me choose a setup. Don’t generate new tests.',
+                        s
+                      )
+                    }
+                  />
+                )}
+              </aside>
+            )}
+            <div key="thread" hidden={!inChat} className="min-w-0 space-y-3 lg:col-start-1 lg:row-start-1">
+              {inChat && serverError && (
+                <p role="alert" className="text-sm text-destructive">
+                  {studioText([serverError.error, serverError.nextAction].filter(Boolean).join(' '))}
+                </p>
+              )}
+              <StudioInterview
+                key={conversationKey}
+                initialMessage={prefill}
+                onDirtyChange={setChatDirty}
+                study={current}
+                step={runStep}
+                savedQuestion={savedQuestion}
+                busy={busy}
+                onCreate={handleCreateStudy}
+                canAccept={canAcceptProposal}
+                onAccept={acceptProposal}
+                activity={inChat || guidedSetup || (!current && selectedSuite) ? activity : null}
+              />
+            </div>
+          </div>
+          {!inChat && (
+            <>
+              {manualSetup}
+              {runPanels}
+            </>
+          )}
+        </div>
+      );
+    }
     return (
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1458,9 +1735,15 @@ function StudioContent({
               data-testid="new-study-btn"
               disabled={busy}
               onClick={() => {
-                if (hasUnsavedEdits && !window.confirm('Starting another study can discard unsaved changes. Continue?'))
+                if (
+                  (hasUnsavedEdits || chatDirty) &&
+                  !window.confirm('Starting another study can discard unsaved changes. Continue?')
+                )
                   return;
                 setServerError(null);
+                setPrefill('');
+                setSelectedSuite(undefined);
+                setChatDirty(false);
                 setCreatingNew(true);
                 setConversationKey((k) => k + 1);
                 setMode('chat');
@@ -1499,7 +1782,7 @@ function StudioContent({
         activeStudy={activeStudy}
         activeStep={activeStep}
         calibrations={trustLoadState.kind === 'ready' ? trustLoadState.calibrations : null}
-        hasUnsavedEdits={hasUnsavedEdits}
+        hasUnsavedEdits={hasUnsavedEdits || chatDirty}
         canEdit={canEdit}
         busy={busy}
         reusedNotice={reusedNotice && reusedNotice.studyId === activeStudy.study_id ? reusedNotice : null}

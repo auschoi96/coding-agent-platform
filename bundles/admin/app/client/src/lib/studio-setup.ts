@@ -1,0 +1,35 @@
+import type { ConfigView } from '../../../shared/cc-types';
+import type { StudyArmsPlan } from '../../../shared/study-types';
+
+// The broker checks the resolved Job arguments. Catch a plain rename or a
+// tool already published to both setups earlier, before locking the study.
+export function unchangedSetup(plan: StudyArmsPlan, config?: Pick<ConfigView, 'skills' | 'mcpServers'> | null) {
+  const base = plan.job_key === 'cap_harbor_codex' ? 'codex' : 'claude-code';
+  const model = (name?: string | null) => name?.trim().replace(/^(anthropic|openai)\//, '');
+  function sameTools(changes: string | undefined, published?: string[]) {
+    const names =
+      changes
+        ?.split(',')
+        .map((s) => s.trim())
+        .filter(Boolean) ?? [];
+    return (
+      !names.length ||
+      (plan.shipped_components !== 'none' &&
+        Array.isArray(published) &&
+        names.length === published.length &&
+        new Set(names).size === names.length &&
+        names.every((n) => published.includes(n)))
+    );
+  }
+  return plan.arms.find(
+    (a) =>
+      (!a.agent || a.agent === base) &&
+      a.kind !== 'command' &&
+      (!model(a.model) || model(a.model) === model(plan.current_model)) &&
+      sameTools(a.skills, config?.skills) &&
+      sameTools(a.mcp_servers, config?.mcpServers) &&
+      ![a.variant, a.subagents_dir, a.instructions_file, a.claude_dropins_dir, a.command_argv_json].some((v) =>
+        v?.trim()
+      )
+  )?.name;
+}

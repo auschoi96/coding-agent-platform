@@ -32,6 +32,10 @@ import { computeClientBuildId, registerBuildGuard } from './build-guard';
 import { registerPrStagingRoutes } from './pr-staging';
 import { StagedSkillStore, registerSkillStagingRoutes } from './skills-staging';
 import { registerStudyRoutes } from './studies';
+import { registerStudioLaunchHistory } from './studio-launch-history';
+import { registerStudioOperations } from './studio-operations';
+import { studioPreparation } from './studio-preparation';
+import { registerStudioSuites } from './studio-suites';
 import { MAX_TASK_JSON_BODY, StagedTaskStore, registerTaskStagingRoutes } from './tasks-staging';
 
 const env = kitEnv();
@@ -115,7 +119,11 @@ createApp({
     appkit.server.extend((app) => {
       registerBuildGuard(app, clientBuildId);
       app.get('/api/cc/context', (req, res) => {
-        res.json({ ...env, user: req.header('x-forwarded-email') ?? null });
+        res.json({
+          ...env,
+          user: req.header('x-forwarded-email') ?? null,
+          studioConversation: process.env.CAP_STUDIO_CONVERSATION !== 'false',
+        });
       });
       app.get('/api/cc/config', (req, res) =>
         send(res, () => asUser(req, async () => trimConfig(await get('/api/ai-gateway/v2/coding-agent-configs'))))
@@ -137,7 +145,12 @@ createApp({
       const stagedTaskStore = new StagedTaskStore();
       registerChanges(app, asUser, { ...env, warehouse }); // M7: plan, approve, apply
       registerWorkspaceStatus(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Clean Room 4a: workspace-mode deploy visibility
-      registerBenchmarks(app, asUser, { ...env, warehouse }, { stagedTaskStore }); // S6b + prove_uploaded: benchmark wizard & uploaded-task prover
+      const { proveForStudio, findStudioProof } = registerBenchmarks(
+        app,
+        asUser,
+        { ...env, warehouse },
+        { stagedTaskStore }
+      );
       registerSkillStagingRoutes(app, asUser, { ...env, warehouse }, { stagedSkillStore }); // Family C: OBO skill overlay staging
       registerTaskStagingRoutes(app, asUser, { ...env, warehouse }, { stagedTaskStore }); // Governed bring-your-own-benchmark task staging + suites list
       registerDraftRoutes(
@@ -147,7 +160,20 @@ createApp({
         { draftConfirmStore, stagedSkillStore, stagedTaskStore, spApiCall: (_m, path, query) => get(path, query) }
       ); // Option A + L1c: cap-draft-change
       registerViewerReadiness(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Ext 3: read-only viewer readiness check
-      registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, stagedSkillStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
+      const { draftStudioTask } = registerAssistantRoutes(
+        app,
+        asUser,
+        { ...env, warehouse },
+        { draftConfirmStore, stagedSkillStore, spGet: get }
+      );
+      registerStudioOperations(
+        app,
+        asUser,
+        { ...env, warehouse },
+        studioPreparation(asUser, env, { draftStudioTask, proveForStudio, findStudioProof })
+      );
+      registerStudioLaunchHistory(app, asUser, { ...env, warehouse });
+      registerStudioSuites(app, asUser, { ...env, warehouse });
       registerGettingStarted(app, asUser, { ...env, warehouse }); // M2: First-Time Experience checklist
       registerWarmup(app, asUser, { warehouse }); // II-3: lightweight SELECT 1 warehouse warm-up on app open
       registerActionRoutes(

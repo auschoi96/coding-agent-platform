@@ -453,6 +453,8 @@ export interface StudyTaskObservation {
   name: string;
   checksum: string;
   metrics: string[];
+  /** Valid graded attempts for this exact task version in an ordinary matched comparison. */
+  pairedOutcome?: { currentPassed: number; currentTrials: number; passed: number; trials: number };
 }
 
 export interface StudyRunEvidence {

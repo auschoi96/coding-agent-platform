@@ -1,0 +1,426 @@
+import { useEffect, useRef, useState } from 'react';
+import { Button } from '@databricks/appkit-ui/react';
+import { useJson, useKit, AUTH_FAILURE_EVENT } from '@/lib/kit';
+import type { ConfigView } from '../../../../shared/cc-types';
+import { unchangedSetup } from '@/lib/studio-setup';
+import { interviewQuestion } from '@/lib/interview-question';
+import { studioText } from '@/lib/studio-language';
+import {
+  cancelOperation,
+  reviewTask,
+  startOperation,
+  studioApi,
+  taskReceipts,
+  suiteChangeId,
+} from '@/lib/studio-operations';
+import { validateStep7ArmsPlanClient } from '@/lib/studies';
+import type { StudyTaskFilesProposal } from '../../../../shared/assistant-types';
+import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
+import type { StudioExperienceResponse, StudioOperation } from '../../../../shared/studio-operations';
+import { studyTaskDraftMetrics, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
+import { taskReadiness } from './GuidedSetup';
+import { StudioTaskAdoption, recoverInstallation } from './StudioTaskAdoption';
+import { PrepareTaskSuite } from './PrepareTaskSuite';
+import { useGuidedPlan } from './useGuidedPlan';
+
+interface Props {
+  study: StudySpecRevision;
+  disabled: boolean;
+  onSeal: (plan: StudyArmsPlan) => void;
+  starting?: boolean;
+  unconfirmed?: boolean;
+}
+
+export function AgentSetup(props: Props) {
+  const { study, disabled } = props;
+  const listing = useJson<BenchmarkSuitesResponse>('/api/cc/benchmarks/suites');
+  const state = taskReadiness(study, listing.data);
+  const matrix = study.claims_matrix!;
+  if (listing.loading && !listing.data) return <p role="status">Checking the saved benchmark…</p>;
+  if (!listing.error && listing.data && state === 'ready')
+    return <Configuration {...props} disabled={disabled || listing.loading} />;
+  if (!listing.error && listing.data && (state === 'partial' || state === 'missing')) {
+    const suite = listing.data.suites.find((s) => s.suitePath === matrix.suite_name);
+    const installed = new Set(
+      listing.data.customTasks.filter((t) => suite?.tasks.includes(t.taskRelPath)).map((t) => t.taskSlug)
+    );
+    const missing = matrix.rows.filter((r) => !installed.has(r.task_slug));
+    if (
+      study.environment?.mode === 'default_ubuntu' &&
+      !study.subject.byo_runtime &&
+      missing.length <= 25 &&
+      missing.every((r) => r.origin === 'uploaded' && !r.proof_status && studyTaskDraftMetrics(r, study.metrics))
+    )
+      return <Preparation {...props} names={missing.map((r) => r.task_slug)} onApplied={listing.reload} />;
+  }
+  return (
+    <div className="space-y-2 text-sm">
+      <p role="status">
+        {listing.error || state === 'unavailable'
+          ? 'I couldn’t verify the installed benchmark. No tests will start until I can check it.'
+          : state === 'different'
+            ? 'The saved benchmark covers different cases. Choose the original version or start a new study to change its scope.'
+            : state === 'unproven'
+              ? 'Some installed cases are missing verification. I can’t use them for a measurement yet.'
+              : study.subject.byo_runtime
+                ? 'I need a verified runtime, its pinned packages and proof that the workflow can run before testing this setup.'
+                : 'These cases need an existing verified benchmark or a compatible environment. I can help you review what’s missing.'}
+      </p>
+      <Button size="sm" variant="outline" disabled={listing.loading} onClick={listing.reload}>
+        Check again
+      </Button>
+    </div>
+  );
+}
+
+function Configuration({ study, disabled, onSeal }: Props) {
+  const { catalog } = useKit();
+  const setup = useGuidedPlan(study, catalog);
+  const workspace = useJson<ConfigView | null>('/api/cc/config');
+  const [answer, setAnswer] = useState('');
+  const plan = setup.proposal ?? study.arms_plan;
+  const valid = validateStep7ArmsPlanClient(
+    study,
+    plan,
+    study.metrics,
+    study.claims_matrix,
+    study.environment,
+    catalog
+  );
+  const same = plan && valid.ok && unchangedSetup(plan, workspace.data);
+  if (!plan || !valid.ok || same) {
+    const question = interviewQuestion(studioText(setup.question));
+    if (study.subject.byo_runtime || !study.environment)
+      return <p role="status">I need a verified runtime and its dependencies before this setup can run.</p>;
+    return (
+      <div className="space-y-3 text-sm">
+        <p role="status">
+          {setup.working
+            ? 'Checking the available configurations…'
+            : setup.question
+              ? (question?.question ?? studioText(setup.question))
+              : same
+                ? 'The setup named “' + same + '” matches the current agent. What should be different?'
+                : 'The benchmark is verified. I can suggest a run setup using your goal and available tools. This may use model credits.'}
+        </p>
+        {question?.choices?.map((choice, index) => (
+          <Button
+            key={choice}
+            size="sm"
+            variant={index ? 'outline' : 'default'}
+            disabled={disabled || setup.working}
+            onClick={() => void setup.propose(choice)}
+          >
+            {choice}
+            {index === 0 ? ' (Recommended)' : ''}
+          </Button>
+        ))}
+        {same && !setup.question && (
+          <Button
+            size="sm"
+            disabled={disabled || setup.working}
+            onClick={() =>
+              void setup.propose(
+                'Compare only the requested tool. Exclude published components from both setups and add the verified tool only to the proposed setup. If unclear, ask me which tool.'
+              )
+            }
+          >
+            Test a tool on one setup only
+          </Button>
+        )}
+        {(setup.question || same) && (
+          <input
+            aria-label="Clarify the comparison"
+            placeholder="Write your own answer…"
+            className="w-full rounded border bg-background p-2"
+            value={answer}
+            onChange={(e) => setAnswer(e.target.value)}
+          />
+        )}
+        <Button disabled={disabled || setup.working} onClick={() => void setup.propose(answer)}>
+          {answer.trim() ? 'Use my answer' : 'Suggest a setup'}
+        </Button>
+      </div>
+    );
+  }
+  const tasks = study.claims_matrix!.rows.length;
+  const configurations = [
+    plan.job_key === 'cap_harbor_codex' ? 'Codex' : 'Claude Code',
+    ...plan.arms.map((a) => a.name),
+  ];
+  return (
+    <div className="space-y-3 text-sm">
+      <h3 className="font-semibold">{configurations.join(' compared with ')}</h3>
+      <p>
+        {tasks} verified {tasks === 1 ? 'case' : 'cases'} × {plan.attempts}{' '}
+        {plan.attempts === 1 ? 'attempt' : 'attempts'} × {configurations.length}{' '}
+        {configurations.length === 1 ? 'setup' : 'setups'} · {tasks * plan.attempts * configurations.length} planned
+        trials before calibration.
+      </p>
+      <p>
+        {plan.shipped_components === 'none'
+          ? 'Published tools and skills are excluded unless explicitly added.'
+          : 'Published tools and skills are shared across setups.'}{' '}
+        Workspace policies still apply.
+      </p>
+      {plan.shipped_components !== 'none' && (
+        <p>
+          {workspace.loading
+            ? 'Checking published tools…'
+            : Array.isArray(workspace.data?.mcpServers)
+              ? 'Published tools · ' + (workspace.data.mcpServers.join(', ') || 'None')
+              : 'I couldn’t verify the published tools.'}
+        </p>
+      )}
+      {plan.arms.map((a) => (
+        <p key={a.name} className="break-words">
+          {[a.name, a.model, a.skills, a.mcp_servers].filter(Boolean).join(' · ')}
+        </p>
+      ))}
+      {plan.arms.some((a) => a.mcp_servers) && (
+        <p>
+          Configured access does not confirm that the agent can retrieve data. The results will identify observed use
+          where available.
+        </p>
+      )}
+      <details>
+        <summary className="cursor-pointer">Inspect configuration</summary>
+        <pre className="max-h-64 overflow-auto text-xs">{JSON.stringify(plan, null, 2)}</pre>
+      </details>
+      <p>Locking this setup preserves the comparison. You’ll review costs before a paid run.</p>
+      <Button data-testid="guided-seal" disabled={disabled || workspace.loading} onClick={() => onSeal(plan)}>
+        Lock this setup
+      </Button>
+    </div>
+  );
+}
+
+function Preparation({
+  study,
+  disabled,
+  names,
+  starting,
+  unconfirmed,
+  onApplied,
+}: Props & { names: string[]; onApplied: () => void }) {
+  const { data, error, loading, reload } = useJson<StudioExperienceResponse>(studioApi(study) + '/experience');
+  const [posting, setPosting] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [expired, setExpired] = useState(false);
+  const running = data?.operations?.find((op) => op.status === 'running');
+  const working = !!(posting || running || starting);
+  const guard = useRef(false);
+  useEffect(() => {
+    const reset = () => setExpired(true);
+    window.addEventListener(AUTH_FAILURE_EVENT, reset);
+    return () => window.removeEventListener(AUTH_FAILURE_EVENT, reset);
+  }, []);
+  useEffect(() => {
+    if (!working || expired || loading) return;
+    const timer = setTimeout(reload, 3500);
+    return () => clearTimeout(timer);
+  }, [working, expired, loading, reload]);
+  const wasStarting = useRef(starting);
+  useEffect(() => {
+    if (wasStarting.current && !starting) reload();
+    wasStarting.current = starting;
+  }, [starting, reload]);
+  if (expired) return <p role="alert">Sign in again to recover the saved tests.</p>;
+  let receipts;
+  try {
+    if (data) receipts = taskReceipts(study, data);
+  } catch {
+    /* Reject stale and incomplete snapshots. */
+  }
+  if (!receipts || !data) {
+    if (loading) return <p role="status">Checking saved work…</p>;
+    return (
+      <div role="alert">
+        {error ? 'I couldn’t check saved activity.' : 'This study changed. Reopen it to continue.'}{' '}
+        <Button variant="outline" size="sm" onClick={reload}>
+          Refresh
+        </Button>
+      </div>
+    );
+  }
+  const { prepared, submitted } = receipts;
+  const pending = names.filter((name) => !prepared.has(name));
+  const previous = data.operations.find((op) => op.command === 'prepare');
+  const resume =
+    previous && ['failed', 'cancelled', 'reconcile'].includes(previous.status) ? previous.operationId : undefined;
+  async function command(cancel?: StudioOperation) {
+    if (guard.current || disabled) return;
+    guard.current = true;
+    setNotice('');
+    setPosting(true);
+    try {
+      if (cancel) await cancelOperation(study, cancel);
+      else await startOperation(study, { kind: 'prepare', taskSlugs: pending }, resume);
+    } catch {
+      setNotice('I couldn’t confirm the request. Check the latest activity before continuing.');
+    } finally {
+      guard.current = false;
+      setPosting(false);
+      reload();
+    }
+  }
+  if (!pending.length && !running) {
+    const entries = names.map((n) => prepared.get(n)!);
+    return (
+      <ReviewedTests
+        key={entries.map((e) => e.ref.taskChecksum).join('-')}
+        entries={entries}
+        submitted={submitted}
+        study={study}
+        disabled={disabled || loading}
+        onApplied={onApplied}
+      />
+    );
+  }
+  return (
+    <section className="space-y-3 text-sm" data-testid="studio-guided-setup">
+      <p role="status" data-testid="guided-draft-summary">
+        {running?.command === 'prove'
+          ? 'Requesting verification'
+          : working
+            ? 'Preparing tests'
+            : resume
+              ? 'Preparation paused'
+              : 'Success criteria locked'}{' '}
+        · {names.length - pending.length} of {names.length} cases saved
+      </p>
+      {notice && <p role="alert">{notice}</p>}
+      {unconfirmed && !previous && !working && !notice && (
+        <p role="alert">
+          I couldn’t confirm that preparation started. Your criteria are locked. Resume here to check for saved work.
+        </p>
+      )}
+      {!working && (
+        <p>
+          I’ll prepare and save the remaining tests in your workspace. Drafting uses model credits. You can review each
+          case before verification.
+        </p>
+      )}
+      {running ? (
+        <Button variant="outline" size="sm" disabled={disabled || loading} onClick={() => void command(running)}>
+          Stop after current work
+        </Button>
+      ) : (
+        !working && (
+          <Button data-testid="guided-draft-all" disabled={disabled || loading} onClick={() => void command()}>
+            {resume ? 'Resume preparation' : 'Prepare tests'}
+          </Button>
+        )
+      )}
+      <details>
+        <summary className="cursor-pointer">View cases</summary>
+        <ul className="mt-2 space-y-1">
+          {study.claims_matrix?.rows.map((r) => (
+            <li key={r.task_slug}>
+              {r.prompt_goal} ·{' '}
+              {prepared.has(r.task_slug) ? 'Saved' : pending.includes(r.task_slug) ? 'Pending' : 'Installed'}
+            </li>
+          ))}
+        </ul>
+      </details>
+    </section>
+  );
+}
+
+type Receipts = ReturnType<typeof taskReceipts>;
+function ReviewedTests({
+  entries,
+  submitted,
+  study,
+  disabled,
+  onApplied,
+}: {
+  entries: Array<{ op: StudioOperation; ref: StudioOperation['tasks'][number] }>;
+  submitted: Receipts['submitted'];
+  study: StudySpecRevision;
+  disabled: boolean;
+  onApplied: () => void;
+}) {
+  const [drafts, setDrafts] = useState<StudyTaskFilesProposal[]>();
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const { user, target } = useKit();
+  const [installation, setInstallation] = useState<{ changeId: string; binding: string }>();
+  const initial = useRef({ entries, study, submitted });
+  useEffect(() => {
+    const controller = new AbortController();
+    const saved = initial.current;
+    async function load() {
+      const results = [];
+      for (const { op, ref } of saved.entries) results.push(await reviewTask(saved.study, op, ref, controller.signal));
+      if (!controller.signal.aborted) setDrafts(results);
+    }
+    void load().catch(async () => {
+      if (controller.signal.aborted) return;
+      // Draft completion removes the upload. Reattach to the exact change
+      // instead of resubmitting the proof, draft, plan or approval.
+      try {
+        const path = saved.study.claims_matrix?.suite_name;
+        if (!user || !path) throw new Error();
+        const references = saved.entries.map(({ ref }) => {
+          const proof = saved.submitted.get(ref.taskSlug);
+          if (proof && (proof.stagingId !== ref.stagingId || proof.taskChecksum !== ref.taskChecksum))
+            throw new Error();
+          return ref;
+        });
+        const changeId = await suiteChangeId(saved.study, references);
+        if (controller.signal.aborted) return;
+        const binding = await recoverInstallation({
+          changeId,
+          target,
+          user,
+          studyId: saved.study.study_id,
+          revision: saved.study.revision_num,
+          suitePath: path,
+          slugs: references.map((p) => p.taskSlug),
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted) setInstallation({ changeId, binding });
+      } catch {
+        if (!controller.signal.aborted) setFailed(true);
+      }
+    });
+    return () => controller.abort();
+  }, [retry, target, user]);
+  if (installation)
+    return (
+      <StudioTaskAdoption
+        changeId={installation.changeId}
+        recoveredDraft={installation.binding}
+        disabled={disabled}
+        onApplied={onApplied}
+      />
+    );
+  if (failed)
+    return (
+      <div role="alert">
+        I couldn’t verify the saved files or installation. Check Activity for earlier runs. No new verification was
+        requested.{' '}
+        <Button
+          variant="outline"
+          onClick={() => {
+            setFailed(false);
+            setRetry((n) => n + 1);
+          }}
+        >
+          Check again
+        </Button>
+      </div>
+    );
+  if (!drafts) return <p role="status">Checking the saved tests against this design…</p>;
+  return (
+    <PrepareTaskSuite
+      study={study}
+      drafts={drafts}
+      prepared={entries.map((e) => e.ref)}
+      recovered={[...submitted.values()]}
+      disabled={disabled}
+      onApplied={onApplied}
+    />
+  );
+}

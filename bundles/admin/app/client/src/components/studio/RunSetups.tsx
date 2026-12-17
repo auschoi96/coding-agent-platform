@@ -1,13 +1,18 @@
 import { escapeInvisibleChars } from '@/lib/format';
-import { formatReadoutRunCost } from '@/lib/use-study-readout';
-import type { StudyObservedSetup, StudyReadoutRun, StudySpecRevision } from '../../../../shared/study-types';
+import { comparisonEvidence, formatReadoutRunCost, readoutPercent as percent } from '@/lib/use-study-readout';
+import {
+  isSafeObservedName,
+  type StudyObservedSetup,
+  type StudyReadoutRun,
+  type StudyRunEvidence,
+  type StudySpecRevision,
+} from '../../../../shared/study-types';
 
 const genie = (name: string) =>
   ['system-ai-genie_one_mcp', 'system_ai_genie_one_mcp', 'system.ai.genie_one_mcp'].includes(name);
 const displayService = (name: string) => (genie(name) ? 'Genie One' : escapeInvisibleChars(name));
 const list = (names: string[] | null) =>
   names === null ? 'Unknown' : names.length ? names.map(escapeInvisibleChars).join(', ') : 'None';
-const percent = (rate: number) => (100 * rate).toFixed(1) + '%';
 
 function agent(setup: StudyObservedSetup) {
   switch (setup.harness) {
@@ -97,10 +102,102 @@ function Details({ run }: { run: StudyReadoutRun }) {
   );
 }
 
-export function RunSetups({ study, runs }: { study: StudySpecRevision; runs: StudyReadoutRun[] }) {
-  const baseline = study.arms_plan?.baseline_only;
-  const pair = study.arms_plan?.report_pair;
-  if (!runs.some((r) => r.observedSetup)) return null;
+function MatchedExamples({
+  paired,
+  current,
+  candidate,
+}: {
+  paired: StudyRunEvidence;
+  current: StudyReadoutRun;
+  candidate: StudyReadoutRun;
+}) {
+  const tasks = paired.tasks;
+  const currentVersions = new Map(current.evidence?.tasks.map((task) => [task.name, task.checksum]));
+  const safeTasks = tasks.filter(
+    ({ name, checksum }) => name.split('/').every(isSafeObservedName) && /^[a-f0-9]{64}$/.test(checksum)
+  );
+  const examples = safeTasks.flatMap(({ name, checksum, pairedOutcome: result }) => {
+    if (!result) return [];
+    const { currentPassed, currentTrials, passed, trials } = result;
+    if (
+      ![currentPassed, currentTrials, passed, trials].every(Number.isSafeInteger) ||
+      currentTrials < 1 ||
+      trials < 1 ||
+      currentPassed < 0 ||
+      passed < 0 ||
+      currentPassed > currentTrials ||
+      passed > trials
+    )
+      return [];
+    if (current.evidence && currentVersions.get(name) !== checksum) return [];
+    return [{ name, checksum, currentPassed, currentTrials, passed, trials }];
+  });
+  const sum = (get: (row: (typeof examples)[number]) => number) => examples.reduce((total, row) => total + get(row), 0);
+  const verified =
+    examples.length > 0 &&
+    examples.length === tasks.length &&
+    new Set(examples.map((row) => row.name)).size === examples.length &&
+    sum((row) => row.currentTrials) === current.observedSetup?.trials &&
+    sum((row) => row.trials) === candidate.observedSetup?.trials &&
+    Math.abs(sum((row) => row.currentPassed / row.currentTrials) / examples.length - paired.baselineRate!) < 1e-12 &&
+    Math.abs(sum((row) => row.passed / row.trials) / examples.length - paired.passRate!) < 1e-12;
+  if (!verified) {
+    const shared = safeTasks.filter((task) => currentVersions.get(task.name) === task.checksum);
+    if (!shared.length)
+      return <p className="text-xs text-muted-foreground">Verified per-task outcomes are unavailable.</p>;
+    return (
+      <details className="space-y-2 text-sm">
+        <summary className="cursor-pointer">Shared task versions · {shared.length}</summary>
+        <p>These records show coverage only. Verified per-task outcomes and deliverables are unavailable.</p>
+        <ul className="space-y-1 [overflow-wrap:anywhere]">
+          {shared.slice(0, 3).map((task) => (
+            <li key={task.name + task.checksum}>
+              {escapeInvisibleChars(task.name)} · {task.checksum.slice(0, 12)}
+            </li>
+          ))}
+        </ul>
+      </details>
+    );
+  }
+  return (
+    <details className="space-y-2 text-sm">
+      <summary className="cursor-pointer">
+        Matched examples · {examples.length} shared {examples.length === 1 ? 'task' : 'tasks'}
+      </summary>
+      <p>
+        Across all shared tasks, current passed {sum((r) => r.currentPassed)}/{current.observedSetup?.trials} trials and{' '}
+        {escapeInvisibleChars(paired.arm)} passed {sum((r) => r.passed)}/{candidate.observedSetup?.trials}. The overall
+        pass rate weights each task equally.
+      </p>
+      <ul className="space-y-2 [overflow-wrap:anywhere]">
+        {examples.slice(0, 3).map((row) => (
+          <li key={row.name}>
+            <strong>{escapeInvisibleChars(row.name)}</strong> · {row.checksum.slice(0, 12)}
+            <p>
+              Current passed {row.currentPassed}/{row.currentTrials} · {escapeInvisibleChars(paired.arm)} passed{' '}
+              {row.passed}/{row.trials}
+            </p>
+          </li>
+        ))}
+      </ul>
+      <p className="text-xs text-muted-foreground">
+        Counts show graded attempts on the same task version. Final deliverables and completed tool responses are
+        unavailable here.
+      </p>
+    </details>
+  );
+}
+
+export function RunSetups({
+  study,
+  runs,
+  guided = false,
+}: {
+  study: StudySpecRevision;
+  runs: StudyReadoutRun[];
+  guided?: boolean;
+}) {
+  if (!runs.some((r) => r.observedSetup)) return guided ? <p>Recorded setup details are unavailable.</p> : null;
   const groups = new Map<string, StudyReadoutRun[]>();
   for (const run of runs) {
     const key = run.comparison;
@@ -110,32 +207,7 @@ export function RunSetups({ study, runs }: { study: StudySpecRevision; runs: Stu
   return (
     <div className="space-y-4" data-testid="observed-setups">
       {[...groups].map(([id, group], index) => {
-        const current = group.find((r) => r.runId === id);
-        const others = group.filter((r) => r !== current);
-        const comparison = !baseline && !pair && current && others.length === 1 ? others[0] : undefined;
-        const ev = comparison?.evidence;
-        const paired =
-          ev &&
-          current &&
-          ev.arm !== 'current' &&
-          ev.revision === study.revision_num &&
-          comparison.runId === `${current.runId}-${ev.arm}` &&
-          ['safe', 'better', 'worse', 'no_breakage', 'inconclusive'].includes(comparison.verdict) &&
-          ((current.verdict === 'incomplete' && current.observedSetup?.noPriorBaseline && !current.evidence) ||
-            (['safe', 'better', 'worse', 'no_breakage', 'inconclusive', 'measured', 'no_baseline'].includes(
-              current.verdict
-            ) &&
-              current.evidence?.arm === 'current' &&
-              current.evidence.suiteDigest === ev.suiteDigest &&
-              current.evidence.revision === ev.revision)) &&
-          current.observedSetup &&
-          comparison.observedSetup &&
-          group.length === 2 &&
-          ev.baselineRate !== null &&
-          ev.passRate !== null &&
-          ev.delta !== null
-            ? ev
-            : undefined;
+        const { current, others, comparison, paired } = comparisonEvidence(study, id, group);
         const hasGenie = group.some((r) => r.observedSetup?.mcpServers?.some(genie));
         const ordered = current ? [current, ...others] : others;
         const content = (
@@ -175,7 +247,28 @@ export function RunSetups({ study, runs }: { study: StudySpecRevision; runs: Stu
                         </div>
                       )}
                     </div>
-                    <Details run={r} />
+                    {guided && r.observedSetup ? (
+                      <>
+                        <p className="text-sm">
+                          {r.observedSetup.trials} recorded trials ·{' '}
+                          {r.observedSetup.destinationModels.length
+                            ? r.observedSetup.destinationModels.map(escapeInvisibleChars).join(', ')
+                            : 'Model unverified'}
+                        </p>
+                        {r.observedSetup.mcpUsage && (
+                          <p className="text-sm">
+                            Tools called in {r.observedSetup.mcpUsage.usedTrials} of{' '}
+                            {r.observedSetup.mcpUsage.knownTrials} trials with tool records.
+                          </p>
+                        )}
+                        <details className="space-y-2 text-sm">
+                          <summary className="cursor-pointer">Model, tools and cost</summary>
+                          <Details run={r} />
+                        </details>
+                      </>
+                    ) : (
+                      <Details run={r} />
+                    )}
                   </section>
                 );
               })}
@@ -185,6 +278,9 @@ export function RunSetups({ study, runs }: { study: StudySpecRevision; runs: Stu
                 A Genie One call does not confirm a completed answer or identify which industry agent or data provider
                 responded.
               </p>
+            )}
+            {paired && current && comparison && (
+              <MatchedExamples paired={paired} current={current} candidate={comparison} />
             )}
             {paired && current?.verdict === 'incomplete' && (
               <p className="text-xs text-muted-foreground">

@@ -2,11 +2,16 @@ import { act } from 'react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { PrepareTaskSuite } from '@/components/studio/PrepareTaskSuite';
+import { AgentSetup } from '@/components/studio/AgentSetup';
 import type { StudySpecRevision } from '@app/shared/study-types';
 import { installTestDom, mountReact } from '../../lib/test-dom';
 
 const kit = { user: 'one@example.invalid', target: 'prod', catalog: 'kit' };
-vi.mock('@/lib/kit', () => ({ useKit: () => ({ ...kit }), AUTH_FAILURE_EVENT: 'auth-failure' }));
+vi.mock('@/lib/kit', async (load) => ({
+  ...(await load<typeof import('@/lib/kit')>()),
+  useKit: () => ({ ...kit }),
+  AUTH_FAILURE_EVENT: 'auth-failure',
+}));
 vi.mock('@databricks/appkit-ui/react', () => ({
   Button: ({ asChild, ...props }: React.ComponentProps<'button'> & { asChild?: boolean }) =>
     asChild ? props.children : <button {...props} />,
@@ -15,7 +20,8 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   AlertDescription: 'div',
   Badge: 'span',
 }));
-vi.mock('@/components/studio/StudioTaskAdoption', () => ({
+vi.mock('@/components/studio/StudioTaskAdoption', async (load) => ({
+  ...(await load<typeof import('@/components/studio/StudioTaskAdoption')>()),
   StudioTaskAdoption: ({ changeId, onApplied }: { changeId: string; onApplied: () => void }) => (
     <button data-testid="adopt" onClick={onApplied}>
       {changeId}
@@ -81,6 +87,7 @@ const drafts = slugs.map((taskSlug) => ({
     { path: 'solution/solve.sh', content: 'reference' },
     { path: 'solution/weak.sh', content: 'weak' },
     { path: 'tests/hidden/checks/test_task.py', content: 'independent' },
+    { path: 'task.toml', content: repo + '/' + taskSlug },
   ],
 }));
 const api = '/api/cc/benchmarks/';
@@ -98,6 +105,25 @@ const proofs = slugs.map((taskSlug, i) => ({
   state: 'TERMINATED',
   result: 'SUCCESS',
 }));
+const studyApi = '/api/cc/studies/' + study.study_id;
+const operations = studyApi + '/operations';
+const experience = studyApi + '/experience';
+const prepared = proofs.map(({ taskSlug, stagingId }) => ({ taskSlug, stagingId, taskChecksum: digest }));
+const recovered = prepared.map((task, i) => ({
+  ...task,
+  run: i + 1,
+  proofId: 'proof-' + 'a'.repeat(20) + '-' + String(i + 1).repeat(32),
+}));
+const saved = {
+  studyId: study.study_id,
+  revision: study.revision_num,
+  operationId: digest,
+  command: 'prepare',
+  status: 'ready',
+  tasks: prepared,
+};
+const submitted = { ...saved, operationId: 'c'.repeat(64), command: 'prove', status: 'submitted', tasks: recovered };
+const release = 'f'.repeat(64);
 const applied = vi.fn();
 const working = vi.fn();
 let dom: ReturnType<typeof installTestDom>;
@@ -108,7 +134,7 @@ const posts: Array<{ path: string; body: Record<string, unknown>; headers: Heade
 const calls: string[] = [];
 const writes = () => posts.map((p) => p.path);
 
-function view(items = drafts, saved = study, disabled = false) {
+function view(items = drafts, saved = study, disabled = false, receipts?: typeof recovered) {
   return (
     <MemoryRouter>
       <PrepareTaskSuite
@@ -117,6 +143,8 @@ function view(items = drafts, saved = study, disabled = false) {
         onApplied={applied}
         onWorkingChange={working}
         disabled={disabled}
+        prepared={receipts ? prepared : undefined}
+        recovered={receipts}
       />
     </MemoryRouter>
   );
@@ -188,6 +216,10 @@ beforeEach(async () => {
         : Response.json(result);
     }
     if (path === '/api/cc/context') return reply({ ...kit });
+    if (path === experience) return reply({ study, operations: [saved] });
+    if (path === operations) return reply({ operation: submitted });
+    if (path.startsWith(operations + '/' + digest + '/tasks/'))
+      return reply({ ...drafts.find((d) => path.endsWith('/' + d.taskSlug)) });
     if (path === '/api/cc/studies/' + study.study_id) return reply({ study, canEdit: true });
     if (path === api + 'suites')
       return reply({
@@ -205,13 +237,17 @@ beforeEach(async () => {
     }
     if (path === prove) return reply({ ...proofs.find((p) => p.stagingId === body.stagingId) });
     if (path.startsWith(api + 'runs/')) {
-      const p = proofs[Number(path.split('/').pop()) - 1];
+      const [url, query] = path.split('?');
+      const index = Number(url.split('/').pop()) - 1;
+      const p = proofs[index];
+      const proofId = query ? recovered[index].proofId : p.proofId;
       return reply({
         run: p.run,
         job: 'generate',
         state: p.state,
         result: p.result,
-        generateSummary: { genId: p.proofId, taskSlug: p.taskSlug, status: 'passed', proofPassed: true },
+        studioVerified: !!query,
+        generateSummary: { genId: proofId, taskSlug: p.taskSlug, status: 'passed', proofPassed: true },
       });
     }
     if (path === api + 'proof-runs')
@@ -226,6 +262,7 @@ beforeEach(async () => {
         proposalToken: 'reviewed',
         touchesAccess: false,
         installedDigest: digest,
+        baseRelease: release,
         summary: 'Add the tasks',
         expiresAt: new Date(Date.now() + 60000).toISOString(),
         params: { mode: 'import_task', suiteName: 'forecast', batchTaskCount: body.tasks.length },
@@ -249,6 +286,30 @@ beforeEach(async () => {
       });
     }
     if (path === confirm) return reply({ changeId, runId: 72, url: null });
+    if (path === '/api/cc/change-sets/' + changeId + '/plan') return reply({ run: 73 });
+    if (path === '/api/cc/change-sets/' + changeId)
+      return reply({
+        user: kit.user,
+        jobRelease: release,
+        record: { release, status: 'finished', inputsDigest: digest },
+        change: {
+          id: changeId,
+          status: 'drafted',
+          upgrade: false,
+          base: { release, inputs: digest },
+          tree: { release, inputs: 'e'.repeat(64) },
+          files: [
+            'evals/harbor/' + suitePath,
+            ...drafts.flatMap((d) => [
+              'evals/harbor/envs/prod/proofs/' + repo + '/' + d.taskSlug + '.json',
+              ...d.files.map((f) => 'evals/harbor/tasks/' + repo + '/' + d.taskSlug + '/' + f.path),
+            ]),
+          ],
+        },
+        active: [],
+        approvals: [],
+        can: { plan: null },
+      });
     if (path === '/api/cc/draft/runs/72')
       return reply({
         run: 72,
@@ -552,3 +613,230 @@ it.each(['auth', 'unmount', 'identity', 'new files'])('ignores delayed writes on
   expect(writes()).toEqual([stage]);
   expect(find('suite-confirm')).toBeUndefined();
 });
+
+it('uses the saved AgentSetup files and scoped runs after reopening, then plans only on explicit confirmation', async () => {
+  respond = (path, value) => (path === experience ? { study, operations: [submitted, saved] } : value);
+  await act(async () => {
+    app.rerender(
+      <MemoryRouter>
+        <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
+      </MemoryRouter>
+    );
+    await Promise.resolve();
+  });
+  expect(writes()).toEqual([]);
+  expect(find('suite-prepare')?.textContent, dom.container.textContent).toBe('Check verification');
+  await act(async () => {
+    const control = button('suite-prepare');
+    control.onClick();
+    control.onClick();
+    await vi.waitFor(() => expect(writes()).toEqual([preview]), { interval: 5 });
+  });
+  for (const { run, ...reference } of recovered) {
+    const path = calls.find((p) => p.startsWith(api + 'runs/' + run + '?'));
+    expect(Object.fromEntries(new URLSearchParams(path?.split('?')[1]))).toEqual(reference);
+  }
+  expect(calls.includes(api + 'proof-runs')).toBe(false);
+  expect(find('suite-confirm')?.textContent).toBe('Prepare installation plan');
+  await act(async () => {
+    const control = button('suite-confirm');
+    control.onClick();
+    control.onClick();
+    await vi.waitFor(() => expect(writes()).toEqual([preview, confirm, '/api/cc/change-sets/' + changeId + '/plan']), {
+      interval: 5,
+    });
+  });
+  expect(posts.at(-1)?.headers.get('X-CC-Action')).toBe('plan');
+  expect(find('adopt')?.textContent).toBe(changeId);
+  expect(applied).not.toHaveBeenCalled();
+});
+
+it('submits only the remaining saved case through the coordinator after interruption', async () => {
+  const previous = { ...submitted, status: 'failed', tasks: recovered.slice(0, 1) };
+  respond = (path, value) => {
+    if (path === experience) return { study, operations: [previous, saved] };
+    if (path === operations) return { operation: { ...submitted, tasks: recovered.slice(1) } };
+    return value;
+  };
+  app.rerender(view(drafts, study, false, previous.tasks));
+  expect(find('suite-prepare')?.textContent).toBe('Verify remaining tests');
+  await click('suite-prepare', true);
+  expect(writes()).toEqual([operations, preview]);
+  expect(posts[0].body).toEqual({
+    revision: 7,
+    command: { kind: 'prove', tasks: prepared.slice(1) },
+    resumeFrom: previous.operationId,
+  });
+  expect(posts[0].headers.get('X-CAP-Request')).toBe('1');
+  expect(posts[1].body.tasks).toMatchObject(recovered.map(({ proofId }) => ({ proofId })));
+});
+
+it('reconciles a lost response without another dispatch even when the journal initially lags', async () => {
+  app.rerender(view(drafts, study, false, []));
+  respond = (path, value) => {
+    if (path === operations) throw new Error('lost');
+    return value;
+  };
+  await click('suite-prepare', true);
+  expect(find('suite-prepare')?.textContent).toBe('Check verification');
+  await click();
+  expect(writes()).toEqual([operations]);
+  respond = (path, value) => (path === experience ? { study, operations: [submitted, saved] } : value);
+  await click();
+  expect(writes()).toEqual([operations, preview]);
+});
+
+it('preserves the submitted receipt while a second dispatch is uncertain', async () => {
+  const partial = { ...submitted, status: 'reconcile', tasks: recovered.slice(0, 1) };
+  app.rerender(view(drafts, study, false, []));
+  respond = (path, value) => {
+    if (path === operations) return { operation: partial };
+    if (path === experience && writes().includes(operations)) return { study, operations: [partial, saved] };
+    return value;
+  };
+  await click();
+  await click();
+  expect(dom.container.textContent).toContain('1 of 2 tests verified');
+  expect(dom.container.textContent).toContain('No confirmed verification request for south');
+  await click();
+  expect(writes()).toEqual([operations]);
+  expect(calls.filter((p) => p.startsWith(api + 'runs/1?'))).toHaveLength(1);
+  expect(find('suite-confirm')).toBeUndefined();
+});
+
+it('retains a later pass when the first case failed and explains manual recovery without resubmitting', async () => {
+  app.rerender(view(drafts, study, false, []));
+  respond = (path, value) =>
+    path.startsWith(api + 'runs/1?')
+      ? {
+          ...value,
+          studioVerified: false,
+          result: 'FAILED',
+          generateSummary: {
+            ...(value.generateSummary as object),
+            status: 'failed_proof',
+            proofPassed: false,
+            proofPoints: { weak: { status: 'fail' } },
+          },
+        }
+      : value;
+  await click();
+  expect(writes()).toEqual([operations]);
+  expect(dom.container.textContent).toContain('1 of 2 tests verified');
+  expect(dom.container.textContent).toContain('north · The weak answer failed');
+  expect(dom.container.textContent).toContain('Find previous uploads');
+  expect(dom.container.textContent).toContain('Proof passed');
+  expect(find('suite-prepare')).toBeUndefined();
+  expect(find('suite-confirm')).toBeUndefined();
+});
+
+it.each(['passed_summary_only', 'summary_mismatch', 'unverified'])(
+  'rechecks only unresolved results for %s',
+  async (issue) => {
+    app.rerender(view(drafts, study, false, recovered));
+    respond = (path, value) =>
+      path.startsWith(api + 'runs/1?')
+        ? {
+            ...value,
+            studioVerified: false,
+            proofIssue: issue === 'unverified' ? undefined : issue,
+          }
+        : value;
+    await click();
+    expect(dom.container.textContent).toContain('Result unconfirmed');
+    if (issue === 'passed_summary_only') expect(dom.container.textContent).toContain('reporting did not finish');
+    expect(dom.container.textContent).not.toContain('Find previous uploads');
+    expect(writes()).toEqual([]);
+    respond = (_path, value) => value;
+    await click();
+    expect(writes()).toEqual([preview]);
+    expect(calls.filter((p) => p.startsWith(api + 'runs/2?'))).toHaveLength(1);
+  }
+);
+
+it.each([
+  { taskChecksum: release },
+  { stagingId: prepared[1].stagingId },
+  { proofId: recovered[1].proofId },
+  { run: 2 },
+])('rejects mismatched or duplicated saved proof %j', async (patch) => {
+  app.rerender(view(drafts, study, false, [{ ...recovered[0], ...patch }, recovered[1]]));
+  await click();
+  expect(writes()).toEqual([]);
+  expect(calls.some((p) => p.startsWith(api + 'runs/'))).toBe(false);
+  expect(find('suite-confirm')).toBeUndefined();
+});
+
+it.each(['draft', 'changed files', 'lost plan'])(
+  'stops the prepared handoff on %s without another write',
+  async (mode) => {
+    app.rerender(view(drafts, study, false, recovered));
+    await click();
+    respond = (path, value) => {
+      if (mode === 'draft' && path === '/api/cc/draft/runs/72') return { ...value, changeId: 'different' };
+      if (mode === 'changed files' && path === '/api/cc/change-sets/' + changeId) {
+        const change = value.change as { files: string[] };
+        return { ...value, change: { ...change, files: change.files.filter((p) => !p.endsWith('weak.sh')) } };
+      }
+      if (mode === 'lost plan' && path.endsWith('/plan')) throw new Error('lost');
+      return value;
+    };
+    await click('suite-confirm', true);
+    expect(writes()).toEqual([
+      preview,
+      confirm,
+      ...(mode === 'lost plan' ? ['/api/cc/change-sets/' + changeId + '/plan'] : []),
+    ]);
+    expect(find('suite-confirm')).toBeUndefined();
+    expect(find('suite-prepare')).toBeUndefined();
+    expect(find('adopt')).toBeUndefined();
+  }
+);
+
+it.each([true, false])(
+  'reopens only the exact draft after uploads have been consumed (matches %s)',
+  async (matches) => {
+    const { suiteChangeId } = await import('@/lib/studio-operations');
+    changeId = await suiteChangeId(study, [...recovered].reverse());
+    respond = (path, value) => {
+      // A lost response was recovered only in memory before the draft consumed the uploads.
+      if (path === experience) return { study, operations: [{ ...submitted, status: 'reconcile', tasks: [] }, saved] };
+      if (path.startsWith(operations + '/')) return Response.json({}, { status: 404 });
+      if (path === '/api/cc/change-sets/' + changeId) {
+        const detail = value.change as { files: string[] };
+        return {
+          ...value,
+          change: {
+            ...detail,
+            note: 'Add proven tasks for study forecast-study revision 7',
+            files: matches ? detail.files : [...detail.files, 'evals/harbor/envs/prod/suites/other.yaml'],
+          },
+        };
+      }
+      return value;
+    };
+    await act(async () => {
+      app.rerender(
+        <MemoryRouter>
+          <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
+        </MemoryRouter>
+      );
+      await Promise.resolve();
+    });
+    await vi.waitFor(
+      async () => {
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(
+          matches
+            ? find('adopt')?.textContent === changeId
+            : dom.container.textContent?.includes('No new verification was requested')
+        ).toBe(true);
+      },
+      { interval: 10 }
+    );
+    expect(calls.includes('/api/cc/change-sets/' + changeId)).toBe(true);
+    expect(writes()).toEqual([]);
+  }
+);

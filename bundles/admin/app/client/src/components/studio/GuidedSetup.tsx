@@ -14,7 +14,7 @@ import { useTaskDraft } from './useTaskDraft';
 
 // Check the applied suite, not self-reported proof checkboxes. The broker
 // independently verifies the sealed design and its calibration before launch.
-function taskReadiness(study: StudySpecRevision, data: BenchmarkSuitesResponse | null) {
+export function taskReadiness(study: StudySpecRevision, data: BenchmarkSuitesResponse | null) {
   const matrix = study.claims_matrix;
   if (!data || data.problem || data.proofQueryError || !Array.isArray(data.suites) || !Array.isArray(data.customTasks))
     return 'unavailable';

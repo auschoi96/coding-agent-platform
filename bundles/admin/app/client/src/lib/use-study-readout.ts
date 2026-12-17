@@ -8,6 +8,7 @@ import { studyPairSchema } from '../../../shared/study-pair';
 import { getStudyReadout, StudyApiError } from '@/lib/studies';
 import { createVisibilityAwareScheduler, nextMeasureWatchPollDelayMs } from '@/lib/poll-visibility';
 import { formatSettledCostUsd } from '@/lib/study-readout';
+import { escapeInvisibleChars } from '@/lib/format';
 import type { StudyReadoutLoadState } from '@/components/studio/StudyReadoutView';
 import {
   isSafeObservedName,
@@ -20,6 +21,90 @@ import {
 const VALID_READOUT_STATES = new Set(['unavailable', 'confirmed_empty', 'partial', 'query_failed']);
 
 export const COST_UNAVAILABLE_LABEL = 'Cost unavailable or suppressed';
+
+export const readoutPercent = (rate: number) => (100 * rate).toFixed(1) + '%';
+
+export function comparisonEvidence(study: StudySpecRevision, id: string, group: StudyReadoutRun[]) {
+  const baseline = study.arms_plan?.baseline_only;
+  const pair = study.arms_plan?.report_pair;
+  const current = group.find((r) => r.runId === id);
+  const others = group.filter((r) => r !== current);
+  const comparison = !baseline && !pair && current && others.length === 1 ? others[0] : undefined;
+  const ev = comparison?.evidence;
+  const paired =
+    ev &&
+    current &&
+    ev.arm !== 'current' &&
+    ev.revision === study.revision_num &&
+    comparison.runId === `${current.runId}-${ev.arm}` &&
+    ['safe', 'better', 'worse', 'no_breakage', 'inconclusive'].includes(comparison.verdict) &&
+    ((current.verdict === 'incomplete' && current.observedSetup?.noPriorBaseline && !current.evidence) ||
+      (['safe', 'better', 'worse', 'no_breakage', 'inconclusive', 'measured', 'no_baseline'].includes(
+        current.verdict
+      ) &&
+        current.evidence?.arm === 'current' &&
+        current.evidence.suiteDigest === ev.suiteDigest &&
+        current.evidence.revision === ev.revision)) &&
+    current.observedSetup &&
+    comparison.observedSetup &&
+    group.length === 2 &&
+    ev.baselineRate !== null &&
+    ev.passRate !== null &&
+    ev.delta !== null &&
+    ev.passRate >= 0 &&
+    ev.passRate <= 1 &&
+    ev.baselineRate >= 0 &&
+    ev.baselineRate <= 1 &&
+    Math.abs(ev.passRate - ev.baselineRate - ev.delta) < 1e-8
+      ? ev
+      : undefined;
+  return { current, others, comparison, paired };
+}
+
+// Only summarize one measurement at a time. A result for another run must
+// never become the headline for a run whose results are still pending.
+export function measurementSummary(study: StudySpecRevision, runs: StudyReadoutRun[], focusRun?: string) {
+  const id = focusRun ?? runs[0]?.comparison;
+  const group = runs.filter((r) => r.comparison === id);
+  if (!id || !group.length) return 'No matching measurement is available yet.';
+  const { current, comparison, paired } = comparisonEvidence(study, id, group);
+  if (study.arms_plan?.baseline_only) {
+    const ev = current?.evidence;
+    if (
+      current &&
+      ['measured', 'no_baseline'].includes(current.verdict) &&
+      ev?.revision === study.revision_num &&
+      ev.arm === 'current' &&
+      ev.passRate !== null &&
+      ev.passRate >= 0 &&
+      ev.passRate <= 1 &&
+      ev.tasks.length
+    ) {
+      return `Your current setup averaged a ${readoutPercent(ev.passRate)} pass rate across ${ev.tasks.length} observed ${ev.tasks.length === 1 ? 'task' : 'tasks'}.`;
+    }
+    return 'This run has no verified starting score. Check the coverage and run status.';
+  }
+  if (study.arms_plan?.report_pair) {
+    const plan = study.arms_plan.report_pair;
+    const result = group.find((r) => r.pair?.candidateRun === r.runId)?.pair;
+    if (
+      result &&
+      result.reference === plan.reference &&
+      result.candidate === plan.candidate &&
+      group.some((r) => r.runId === result.referenceRun)
+    ) {
+      return `${escapeInvisibleChars(plan.reference)} vs. ${escapeInvisibleChars(plan.candidate)} · ${result.verdict.replaceAll('_', ' ')} across ${result.tasks} matched tasks.`;
+    }
+    return 'The requested direct comparison is unavailable. A comparison against the current setup answers a different question.';
+  }
+  if (!paired || !comparison || !current)
+    return 'Review each measured setup. There is no single verified comparison to summarize.';
+  if (paired.delta === 0)
+    return `Both setups averaged ${readoutPercent(paired.passRate!)}. These tasks showed no difference in pass rate.`;
+  const direction = paired.delta! > 0 ? 'higher' : 'lower';
+  const uncertainty = comparison.verdict === 'inconclusive' ? ' The comparison is inconclusive.' : '';
+  return `${escapeInvisibleChars(paired.arm)} averaged ${readoutPercent(paired.passRate!)}, ${(100 * Math.abs(paired.delta!)).toFixed(1)} percentage points ${direction} than the current setup (${readoutPercent(paired.baselineRate!)}).${uncertainty}`;
+}
 
 const mean = z.number().min(0).max(1);
 const change = z.number().min(-1).max(1);
@@ -484,10 +569,12 @@ export function useStudyReadout(
   studyId: string | null,
   revisionNum: number | null,
   enabled: boolean,
-  waitingForRun?: string
+  waitingForRun?: string,
+  scope?: string
 ): UseStudyReadoutResult {
   const [reloadNonce, setReloadNonce] = useState(0);
-  const requestKey = enabled && studyId ? JSON.stringify([studyId, revisionNum, waitingForRun, reloadNonce]) : '';
+  const requestKey =
+    enabled && studyId ? JSON.stringify([scope, studyId, revisionNum, waitingForRun, reloadNonce]) : '';
   const [resolved, setResolved] = useState<ScopedReadoutState | null>(null);
 
   useEffect(() => {

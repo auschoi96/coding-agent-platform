@@ -312,24 +312,34 @@ export function buildCalibrationPrepareRequest(
 
 export function prepareKnownAnswerForStudy(
   study: StudySpecRevision,
-  options: KnownAnswerLaunchOptions = {}
+  options: KnownAnswerLaunchOptions = {},
+  guided = false
 ): Promise<PrepareActionResponse> {
-  return prepareAppAction(buildKnownAnswerPrepareRequest(study, options));
+  return prepareAppAction({
+    ...buildKnownAnswerPrepareRequest(study, options),
+    ...(guided ? { studio_once: true } : {}),
+  });
 }
 
 export function prepareCalibrationForStudy(
   study: StudySpecRevision,
-  options: CalibrationLaunchOptions = {}
+  options: CalibrationLaunchOptions = {},
+  guided = false
 ): Promise<PrepareActionResponse> {
-  return prepareAppAction(buildCalibrationPrepareRequest(study, options));
+  return prepareAppAction({
+    ...buildCalibrationPrepareRequest(study, options),
+    ...(guided ? { studio_once: true } : {}),
+  });
 }
 
 export function confirmStudyTrustAction(
   confirmToken: string,
-  acknowledgeUnknownCost = false
+  acknowledgeUnknownCost = false,
+  guided = false
 ): Promise<ConfirmActionResponse> {
   return confirmAppAction({
     confirm_token: confirmToken,
+    ...(guided ? { studio_once: true } : {}),
     ...(acknowledgeUnknownCost ? { acknowledge_unknown_cost: true } : {}),
   });
 }

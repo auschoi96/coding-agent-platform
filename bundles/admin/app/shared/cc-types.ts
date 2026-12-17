@@ -66,6 +66,7 @@ export interface ServicesResponse {
 
 export interface ContextView extends KitEnv {
   user: string | null;
+  studioConversation?: boolean;
 }
 
 export type ViewerReadinessCheckStatus = 'granted' | 'missing' | 'unverified';

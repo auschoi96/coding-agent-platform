@@ -16,6 +16,7 @@ import {
   Skeleton,
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, CheckCircle2, Play, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { studioText } from '@/lib/studio-language';
 import { isStudyStatusSealed } from '@/lib/studies';
 import { KNOWN_ANSWER_HONESTY_CAVEAT, evaluateStep9Gate, formatTrustPct } from '@/lib/trust-check';
 import { calibrationControl, PLAN_ONLY_INSTRUCTIONS, REPEATABILITY_NOTICE } from '@/lib/trust-check-actions';
@@ -32,6 +33,7 @@ export interface TrustCheckPanelProps {
   loadState: TrustCheckLoadState;
   canEdit: boolean;
   guided?: boolean;
+  knownAnswerCompleted?: boolean;
   busy?: boolean;
   onRefresh?: () => void;
   onLaunchKnownAnswer?: () => void;
@@ -44,6 +46,7 @@ export function TrustCheckPanel({
   loadState,
   canEdit,
   guided = false,
+  knownAnswerCompleted = false,
   busy = false,
   onRefresh,
   onLaunchKnownAnswer,
@@ -52,6 +55,93 @@ export function TrustCheckPanel({
 }: TrustCheckPanelProps) {
   const isStudyLocked =
     isStudyStatusSealed(study.status) && Boolean(study.study_lock_digest) && Boolean(study.value_card_digest);
+
+  if (guided) {
+    if (loadState.kind === 'loading') return <p role="status">Checking saved results…</p>;
+    if (loadState.kind === 'error')
+      return (
+        <div role="alert">
+          <p>{studioText(loadState.error)}</p>
+          {onRefresh && (
+            <Button type="button" disabled={busy} onClick={onRefresh}>
+              Check again
+            </Button>
+          )}
+        </div>
+      );
+    const { latest, state } = resolveStudyCalibration(study, loadState.calibrations);
+    const gate = evaluateStep9Gate(study, latest);
+    const reuse = gate.allowed && Boolean(latest?.calibration_id?.trim());
+    const control = calibrationControl(study);
+    const action = reuse ? onProceedStep9 : knownAnswerCompleted ? onLaunchCalibration : onLaunchKnownAnswer;
+    if (!canEdit) return <p>Only workspace approvers can start these checks.</p>;
+    if (!isStudyLocked || gate.reason === 'study_not_locked')
+      return <p>Confirm the benchmark and setups before running checks.</p>;
+    return (
+      <section className="space-y-2 text-sm" data-testid="guided-trust-check">
+        {reuse ? (
+          <p>
+            The saved checks still match this benchmark and setup.{' '}
+            {gate.withWarning ? 'Review the warnings before measuring.' : 'You can reuse them.'}
+          </p>
+        ) : (
+          <>
+            {state === 'ambiguous' && (
+              <p role="alert">I couldn’t identify a single latest result. The checks need to be repeated.</p>
+            )}
+            {state === 'stale' && <p>The previous checks covered a different version.</p>}
+            {latest && <p role="alert">The previous checks did not clear this version for measurement.</p>}
+            {knownAnswerCompleted ? (
+              <div data-testid="calibration-notice" className="space-y-2">
+                <p>
+                  The known answers check finished. I’ll compare repeated attempts by the current setup before
+                  measuring. This can incur model costs.
+                </p>
+                {control === 'plan-only' ? (
+                  <details>
+                    <summary className="cursor-pointer">How I’ll test whether scoring detects weaker work</summary>
+                    <p>
+                      Reviewing the cost saves a separate copy of these instructions. It remains if you cancel. Only the
+                      weaker setup gets them.
+                    </p>
+                    <blockquote className="border-l-2 pl-2">{PLAN_ONLY_INSTRUCTIONS}</blockquote>
+                  </details>
+                ) : (
+                  <p>
+                    {control === 'long-study-id' && 'This study ID is too long to stage a distinct control. '}
+                    Repeatability only. Whether the checks detect weaker work remains unverified.
+                  </p>
+                )}
+              </div>
+            ) : (
+              <p>First, check that correct answers pass and empty submissions fail. This uses no paid model calls.</p>
+            )}
+          </>
+        )}
+        {action ? (
+          <Button
+            type="button"
+            size="sm"
+            disabled={busy}
+            onClick={action}
+            data-testid={
+              reuse ? 'proceed-step9-btn' : knownAnswerCompleted ? 'launch-calibration-btn' : 'launch-known-answer-btn'
+            }
+          >
+            {reuse
+              ? 'Review measurement'
+              : knownAnswerCompleted
+                ? control === 'plan-only'
+                  ? 'Review check and cost'
+                  : 'Review repeatability only and cost'
+                : 'Review known answers check'}
+          </Button>
+        ) : (
+          <p role="status">Review the saved setup and check results before continuing.</p>
+        )}
+      </section>
+    );
+  }
 
   if (loadState.kind === 'loading') {
     return (
@@ -340,53 +430,5 @@ export function TrustCheckPanel({
     </Card>
   );
 
-  if (!guided) return checks;
-  return (
-    <Card data-testid="guided-trust-check">
-      <CardHeader>
-        <CardTitle className="text-base">{gate.allowed ? 'Review your measurement' : 'Check the benchmark'}</CardTitle>
-        <CardDescription>
-          {gate.allowed || gate.reason === 'study_not_locked'
-            ? gate.message
-            : 'Calibration checks whether identical setups score alike. It can incur model costs. No study candidates run.'}
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-3 text-sm">
-        {!canEdit && <p>Only workspace approvers can launch checks or measurements.</p>}
-        {!gate.allowed && latest && gate.reason !== 'study_not_locked' && (
-          <p className="text-destructive">{gate.message}</p>
-        )}
-        {state === 'ambiguous' && <p>There is no unique latest receipt. Calibrate again.</p>}
-        {state === 'stale' && <p>The previous result doesn’t match this study lock.</p>}
-        {calibrationNotice}
-        {gate.allowed ? (
-          <Button
-            type="button"
-            size="sm"
-            data-testid="proceed-step9-btn"
-            disabled={!onProceedStep9 || !canEdit || busy}
-            onClick={onProceedStep9}
-          >
-            Review measurement
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            size="sm"
-            data-testid="launch-calibration-btn"
-            disabled={!onLaunchCalibration || !canEdit || !isStudyLocked || busy}
-            onClick={onLaunchCalibration}
-          >
-            {reviewLabel}
-          </Button>
-        )}
-        <details>
-          <summary className="cursor-pointer text-sm">
-            Grader check ($0.00 model spend) and calibration evidence
-          </summary>
-          {checks}
-        </details>
-      </CardContent>
-    </Card>
-  );
+  return checks;
 }
