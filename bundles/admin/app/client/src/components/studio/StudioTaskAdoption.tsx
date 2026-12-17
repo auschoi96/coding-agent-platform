@@ -260,9 +260,11 @@ export async function recoverInstallation(options: {
     slugs.length && slugs.every((slug) => files.has(prefix + 'tasks/' + oldRepo + '/' + slug + '/task.toml'))
       ? oldRepo
       : studioTaskRepo(studyId, studyHash);
+  const note = 'Add proven tasks for study ' + studyId + ' revision ' + revision;
+  // The draft job prefixes the authenticated author. Legacy drafts kept the literal note.
   if (
     data.user !== user ||
-    data.change.note !== 'Add proven tasks for study ' + studyId + ' revision ' + revision ||
+    (data.change.note !== note && data.change.note !== 'by ' + user + ': ' + note) ||
     !suite.startsWith(prefix + 'envs/' + target + '/suites/') ||
     !files.has(suite) ||
     !slugs.length ||

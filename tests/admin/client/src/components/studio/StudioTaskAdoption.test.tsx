@@ -1,6 +1,6 @@
 import { act } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { planPreparedSuite, StudioTaskAdoption } from '@/components/studio/StudioTaskAdoption';
+import { planPreparedSuite, recoverInstallation, StudioTaskAdoption } from '@/components/studio/StudioTaskAdoption';
 import type { ChangeDetail, RunResult } from '@/lib/types';
 import { installTestDom, mountReact } from '../../lib/test-dom';
 
@@ -176,6 +176,50 @@ afterEach(() => {
   dom.cleanup();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+const studyNote = 'Add proven tasks for study reports revision 7';
+const authoredNote = 'by ' + user + ': ' + studyNote;
+
+function recoverDraft(note: string, signedIn = user) {
+  current = detail('drafted');
+  current.user = signedIn;
+  current.change.note = note;
+  current.change.files = files.map((path) => path.replace('/demo/', '/studio-reports/'));
+  return recoverInstallation({
+    changeId: id,
+    target: 'prod',
+    user,
+    studyId: 'reports',
+    revision: 7,
+    suitePath: 'envs/prod/suites/reports.yaml',
+    slugs: ['gap'],
+    signal: new AbortController().signal,
+  });
+}
+
+it.each([studyNote, authoredNote])('recovers the exact note read-only and binds it unchanged: %s', async (note) => {
+  const binding = await recoverDraft(note);
+  expect(binding).toContain(JSON.stringify(note));
+  expect(calls).toEqual(['detail']);
+  expect(posts).toEqual([]);
+});
+
+it.each([
+  'by other@example.invalid: ' + studyNote,
+  'by other@example.invalid: ' + authoredNote,
+  authoredNote + '\n',
+  authoredNote.replace('reports', 'other'),
+  authoredNote + '0',
+  studyNote + ' (verified)',
+])('rejects a mismatched or spoofed installation note: %s', async (note) => {
+  await expect(recoverDraft(note)).rejects.toThrow('Cannot verify this installation.');
+  expect(posts).toEqual([]);
+});
+
+it('rejects a matching author when the signed-in account changed', async () => {
+  await expect(recoverDraft(authoredNote, 'other@example.invalid')).rejects.toThrow('Cannot verify this installation.');
+  expect(posts).toEqual([]);
 });
 
 async function preparePlan() {
