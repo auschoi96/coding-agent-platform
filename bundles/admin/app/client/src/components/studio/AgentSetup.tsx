@@ -3,6 +3,8 @@ import { Button } from '@databricks/appkit-ui/react';
 import { useJson, useKit, AUTH_FAILURE_EVENT } from '@/lib/kit';
 import type { ConfigView } from '../../../../shared/cc-types';
 import { proposedSdkComparison, publishedToolComparison, studioSetupError } from '../../../../shared/studio-readiness';
+import { setupAlternatives, setupDescription } from '../../../../shared/studio-provision';
+import type { StudioInventory } from '../../../../shared/studio-readiness';
 import { unchangedSetup } from '@/lib/studio-setup';
 import { interviewQuestion } from '@/lib/interview-question';
 import { studioText } from '@/lib/studio-language';
@@ -33,6 +35,8 @@ interface Props {
   study: StudySpecRevision;
   disabled: boolean;
   canPrepare?: boolean;
+  suggestedPlan?: StudyArmsPlan;
+  inventory?: StudioInventory;
   onReviewCases?: () => void;
   onSeal: (plan: StudyArmsPlan) => void;
   starting?: boolean;
@@ -81,15 +85,19 @@ export function AgentSetup(props: Props) {
   );
 }
 
-function Configuration({ study, disabled, onSeal }: Props) {
+function Configuration({ study, disabled, onSeal, suggestedPlan, inventory }: Props) {
   const { catalog } = useKit();
   const setup = useGuidedPlan(study, catalog);
   const workspace = useJson<ConfigView | null>('/api/cc/config');
   const [answer, setAnswer] = useState('');
+  const [choice, setChoice] = useState('');
+  const alternatives = inventory && !suggestedPlan ? setupAlternatives(study, inventory) : [];
+  const choiceKey = (item: StudyArmsPlan) => JSON.stringify(item.arms[0]);
+  const selected = alternatives.find((item) => choiceKey(item) === choice);
   const suggestion =
     !workspace.loading && !workspace.error ? publishedToolComparison(study, workspace.data?.mcpServers) : null;
   const sdkPlan = proposedSdkComparison(study);
-  const plan = setup.proposal ?? study.arms_plan ?? suggestion ?? sdkPlan;
+  const plan = setup.proposal ?? study.arms_plan ?? suggestedPlan ?? selected ?? suggestion ?? sdkPlan;
   const valid = validateStep7ArmsPlanClient(
     study,
     plan,
@@ -100,6 +108,27 @@ function Configuration({ study, disabled, onSeal }: Props) {
   );
   const same = plan && valid.ok && unchangedSetup(plan, workspace.data);
   const setupIssue = plan && studioSetupError(study, plan);
+  if (!plan && alternatives.length && !setup.question)
+    return (
+      <div className="space-y-2 text-sm">
+        <p>Which installed version should I use? You can also describe another version in chat.</p>
+        {alternatives.map((item) => {
+          const arm = item.arms[0];
+          return (
+            <Button
+              key={choiceKey(item)}
+              size="sm"
+              variant="outline"
+              disabled={disabled}
+              onClick={() => setChoice(choiceKey(item))}
+            >
+              {arm.skills ?? arm.sdk_package?.replace('==', ' ')}
+              {arm.runtime_image && ' · ' + arm.runtime_image.split('@sha256:')[1].slice(0, 12)}
+            </Button>
+          );
+        })}
+      </div>
+    );
   if (!plan || !valid.ok || same || setupIssue) {
     const question = interviewQuestion(studioText(setup.question));
     if (study.subject.byo_runtime || !study.environment)
@@ -164,6 +193,7 @@ function Configuration({ study, disabled, onSeal }: Props) {
   ];
   return (
     <div className="space-y-3 text-sm">
+      {setupDescription(plan) && <p>{setupDescription(plan)}</p>}
       {plan === sdkPlan && (
         <p>
           Suggested comparison · The proposed setup uses your pinned SDK and driver. This compares the delivered work
@@ -202,7 +232,9 @@ function Configuration({ study, disabled, onSeal }: Props) {
       )}
       {plan.arms.map((a) => (
         <p key={a.name} className="break-words">
-          {[a.name, a.model, a.skills, a.mcp_servers].filter(Boolean).join(' · ')}
+          {[a.name, a.model, a.skills, a.sdk_package, a.mcp_tools ? 'Unity Ontology (read only)' : a.mcp_servers]
+            .filter(Boolean)
+            .join(' · ')}
         </p>
       ))}
       {plan.arms.some((a) => a.mcp_servers) && (
@@ -219,6 +251,11 @@ function Configuration({ study, disabled, onSeal }: Props) {
       <Button data-testid="guided-seal" disabled={disabled || workspace.loading} onClick={() => onSeal(plan)}>
         Lock this setup
       </Button>
+      {selected && (
+        <Button variant="outline" disabled={disabled} onClick={() => setChoice('')}>
+          Change version
+        </Button>
+      )}
     </div>
   );
 }

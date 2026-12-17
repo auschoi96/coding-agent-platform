@@ -1,0 +1,170 @@
+"""Preflight and evidence checks for isolated native harness measurements."""
+
+import hashlib
+import json
+import re
+import tomllib
+from pathlib import Path
+
+from cap_harbor import arms, plain_yaml
+
+
+def validate_context(a, candidate, kind: str) -> None:
+    if kind != "measurement" or a.shipped_components != "none" or a.variant != "study:explicit-components":
+        raise ValueError("native candidates require a sealed study measurement with shipped_components=none")
+    if not a.suite or a.dataset or a.task_path or a.include:
+        raise ValueError("native candidates require a local study suite")
+    if not a.policy_tier or a.claude_settings or a.command_allow_apt_venv:
+        raise ValueError("native candidates require the policy tier without driver overlays")
+    if candidate.runtime_image and arms.image_schema(candidate.runtime_image) != a.image_schema:
+        raise ValueError("runtime_image is outside the Job's trusted image_schema")
+    if a.agent == "claude-code":
+        if a.agent_kwarg or a.codex_config or a.codex_model_catalog:
+            raise ValueError("unexpected Claude Code driver overrides")
+        claude_tools(a.policy_tier_kwarg, candidate.mcp_tools)
+    elif a.agent == "codex":
+        if (a.policy_tier_kwarg or a.developer_settings or len(a.agent_kwarg) > 1
+                or any(not re.fullmatch(r"reasoning_effort=(minimal|low|medium|high|xhigh|none)", v) for v in a.agent_kwarg)):
+            raise ValueError("unexpected Codex driver overrides")
+    else:
+        raise ValueError("unsupported native harness")
+
+
+def claude_tools(kwargs: list[str], tools: str) -> list[str]:
+    """The tier must default-deny everything outside its built-ins and the named MCP tools."""
+    allowed = [v for v in kwargs if v.startswith("allowed_tools=")]
+    builtins = {"Bash", "Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit", "TodoWrite", "Agent", "WebFetch", "Skill"}
+    if (len(kwargs) != 2 or "permission_mode=dontAsk" not in kwargs or len(allowed) != 1
+            or not set(allowed[0].removeprefix("allowed_tools=").split(",")) <= builtins):
+        raise ValueError("native Claude Code requires dontAsk and one built-in allowed_tools list")
+    if not tools:
+        return kwargs
+    if tools != arms.ONTOLOGY_TOOLS:
+        raise ValueError("unexpected mcp_tools")
+    server = arms.ONTOLOGY_SERVER.replace(".", "-")
+    suffix = "".join(f",mcp__{server}__{tool}" for tool in tools.split(","))
+    return [v + suffix if v == allowed[0] else v for v in kwargs]
+
+
+def validate_settings(agent: str, dirs: list[str]) -> None:
+    """Reject additional permissions from published settings that could widen the trial."""
+    if agent == "codex":
+        for folder in dirs:
+            path = Path(folder) / "config.toml"
+            if path.is_file() and tomllib.loads(path.read_text()).get("mcp_servers"):
+                raise ValueError("Codex config.toml adds MCP servers to the study")
+        return
+    managed_only = False
+    for folder in dirs:
+        for path in sorted(Path(folder).glob("*.json")):
+            doc = json.loads(path.read_text())
+            if ((doc.get("permissions") or {}).get("allow") or doc.get("managedMcpServers")
+                    or doc.get("allowManagedPermissionRulesOnly") is not None):
+                raise ValueError("additional Claude Code permissions are unsupported for native studies")
+            if "allowManagedMcpServersOnly" in doc:
+                managed_only = doc["allowManagedMcpServersOnly"] is True
+    if not managed_only:
+        raise ValueError("native Claude Code requires allowManagedMcpServersOnly")
+
+
+def write_claude_permissions(out: Path, kwargs: list[str]) -> None:
+    # With managed-only rules, Claude ignores project/user grants AND --allowedTools.
+    # Mirror the exact tier + scoped list here (docs/evidence/m2-claude-tiers.md).
+    allowed = next(v.removeprefix("allowed_tools=") for v in kwargs if v.startswith("allowed_tools="))
+    policy = {"allowManagedPermissionRulesOnly": True, "permissions": {"allow": allowed.split(",")}}
+    with (out / "59-native-permissions.json").open("x") as f:
+        json.dump(policy, f, indent=2)
+
+
+def check_matching_settings(control, candidate) -> None:
+    """A concurrent change to the published client files must not become another delta."""
+    def common(plan):
+        files = {}
+        for directory in plan.settings_dirs:
+            for path in Path(directory).iterdir():
+                if not path.is_file():
+                    continue
+                key = path.relative_to(plan.local_out)
+                if candidate.arm.mcp_tools:
+                    if path.name in ("57-trial-mcp.json", "59-native-permissions.json"):
+                        continue  # Generated solely from the validated server and tool lists.
+                    if path.name in ("requirements.toml", "managed_config.toml"):
+                        doc = tomllib.loads(path.read_text())
+                        doc.pop("mcp_servers", None)
+                        files[key] = doc
+                        continue
+                files[key] = path.read_bytes()
+        return files
+
+    if common(control) != common(candidate):
+        raise ValueError("published settings changed between native study arms")
+
+
+def check_evidence(root: Path, arm: arms.Arm) -> None:
+    """A missing setup receipt must never reach the results table as a valid reward."""
+    from harbor.models.trial.result import TrialResult
+
+    for path in root.glob("*/*/result.json"):
+        result = TrialResult.model_validate_json(path.read_text())
+        if not result.reward_valid:
+            continue
+        expected = {"arm": arm.name, "trial": result.trial_name}
+        if package := arm.sdk_package or arm.absent_sdk_package:
+            expected.update(runtime_image=arm.runtime_image or "default", sdk_package=package,
+                            sdk_status="present" if arm.sdk_package else "absent")
+        elif arm.mcp_tools:
+            expected.update(mcp_servers=list(arm.mcp_servers), mcp_tools=arm.mcp_tools, tools_list_verified=True)
+        else:
+            expected.update(mcp_servers=[])
+        receipt = path.with_name("runtime-evidence.json")
+        kwargs = result.config.environment.kwargs
+        if (not receipt.is_file() or receipt.is_symlink() or json.loads(receipt.read_text()) != expected
+                or any(kwargs.get(k) != v for k, v in arm.native_settings().items())):
+            raise ValueError("missing or mismatched native study setup evidence")
+
+
+def validate_suite(code_dir: Path, suite: str, expected_digest: str, is_canary) -> None:
+    """Use Harbor's exact task checksums and the non-canary digest used by results.trial_rows."""
+    import yaml
+    from harbor.models.task.task import Task
+
+    from cap_harbor.databricks_sandbox import native_replay_plan
+
+    raw = (code_dir / suite).read_text()
+    if plain_yaml.problems(raw):
+        raise ValueError("native study suite must be plain YAML")
+    doc = yaml.safe_load(raw)
+    if (not isinstance(doc, dict) or set(doc) - {"tasks", "environment"}
+            or not isinstance(doc.get("tasks"), list) or not doc["tasks"]):
+        raise ValueError("native study suite must contain only local tasks")
+    # adopt_benchmark._update_suite_files requests a fresh starter replay.
+    # No other suite-level overrides may cross the sealed environment boundary.
+    if "environment" in doc:
+        env = doc["environment"]
+        if not isinstance(env, dict) or set(env) != {"force_build"} or not isinstance(env["force_build"], bool):
+            raise ValueError("only a boolean environment.force_build is supported")
+    checksums = set()
+    names = set()
+    for entry in doc["tasks"]:
+        if not isinstance(entry, dict) or set(entry) != {"path"} or not isinstance(entry["path"], str):
+            raise ValueError("native study requires local path-only task entries")
+        rel = entry["path"]
+        if not re.fullmatch(r"(?:\.\./kit-tests/)?tasks/[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*", rel) or (
+            any(part in (".", "..") for part in rel.split("tasks/", 1)[1].split("/"))
+        ):
+            raise ValueError("native study task must be under a kit task root")
+        path = code_dir / rel
+        if any(p.is_symlink() for p in (path, *path.parents)) or not path.is_dir():
+            raise ValueError("missing or linked native study task")
+        task = Task(path)
+        cfg = task.config
+        if (task.name in names or task.has_steps or cfg.verifier.environment is not None
+                or cfg.verifier.environment_mode != "separate" or cfg.agent.user is not None
+                or (path / "tests/Dockerfile").exists() or (path / "tests/docker-compose.yaml").exists()):
+            raise ValueError("native studies need distinct single-step tasks with the standard separate verifier")
+        names.add(task.name)
+        native_replay_plan(task.paths.environment_dir, cfg.environment)
+        if not is_canary(path):
+            checksums.add(task.checksum)
+    if not checksums or hashlib.sha256("\n".join(sorted(checksums)).encode()).hexdigest() != expected_digest:
+        raise ValueError("local tasks do not match the sealed study_suite_digest")

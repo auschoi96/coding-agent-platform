@@ -7,6 +7,7 @@
 import { MAX_EVAL_ATTEMPTS, MAX_SUITE_PATH_CHARS, type EvalJobKey } from '../../../shared/action-types';
 import { GATING_COLLECTOR_PROVENANCES, MAX_REQUESTED_METRICS } from '../../../shared/metric-spec-contract';
 import { calibrationIssue, selectLatestMatchingCalibrationReceipt } from '../../../shared/study-calibration';
+import { studioArmPinError } from '../../../shared/studio-arm-pins';
 import {
   STUDY_ID_RE,
   studyModeError,
@@ -170,6 +171,7 @@ export function isBareCurrentArmPlaceholder(arm: StudyArmsPlan['arms'][number]):
     Boolean(arm.model?.trim()) ||
     Boolean(arm.skills?.trim()) ||
     Boolean(arm.mcp_servers?.trim()) ||
+    Boolean(arm.mcp_tools || arm.runtime_image || arm.sdk_package) ||
     Boolean(arm.variant?.trim()) ||
     Boolean(arm.subagents_dir?.trim()) ||
     Boolean(arm.instructions_file?.trim()) ||
@@ -682,6 +684,8 @@ export function validateStep7ArmsPlanClient(
       ? armsPlan.arms.filter((arm) => !isBareCurrentArmPlaceholder(arm))
       : [];
     const modeError = studyModeError(study.value_card, armsPlan);
+    const pinError = studioArmPinError(armsPlan, catalog);
+    if (pinError) errors.push(pinError);
     if (modeError) errors.push(modeError);
     if (armsPlan.baseline_only && (study.subject.byo_runtime || effectiveEnv.byo_runtime_pin))
       errors.push(

@@ -84,6 +84,7 @@ import { DRAFT_EXPIRED_ERROR, DraftConfirmStore, type VerifiedDraftProposal } fr
 import { redactSecrets } from './hooks';
 import { parseStudyDocument, buildStudyDocumentPrompt } from './study-document';
 import { discoverStudioAssets } from './studio-discovery';
+import { readOntologyService } from './studio-ontology';
 import { inventoryContext, studioInstructions, visibleDraftContext } from './studio-skills';
 import { assessStudioReadiness, unavailableStudioInventory, type StudioInventory } from '../../shared/studio-readiness';
 import { STEP_7_GUIDE } from './study-templates';
@@ -860,19 +861,24 @@ export function registerAssistantRoutes(
     try {
       const terms =
         checkedTerms ?? (await readStudyDenylist(req, `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`));
-      return await asUser(req, async () => {
-        await verifyApproverObo(runSqlImpl, env.workspaceId, env.target);
-        return (deps.discoverAssets ?? discoverStudioAssets)({
-          catalog: env.catalog,
-          target: env.target,
-          kitFolder: env.kitFolder,
-          runSql: runSqlImpl,
-          apiCall: apiCallImpl,
-          readVolumeFileBytesObo: (path, limit) => readVolumeStreamBounded(path, limit),
-          query,
-          denylist: terms,
-        });
+      await asUser(req, () => verifyApproverObo(runSqlImpl, env.workspaceId, env.target));
+      // Deliberately leave asUser before the two fixed app metadata lookups.
+      // The signed-in user still owns every session, file, SQL and config read.
+      const inventory = await (deps.discoverAssets ?? discoverStudioAssets)({
+        catalog: env.catalog,
+        target: env.target,
+        kitFolder: env.kitFolder,
+        runSql: (sql, params) => asUser(req, () => runSqlImpl(sql, params)),
+        apiCall: (method, path, params, body) => asUser(req, () => apiCallImpl(method, path, params, body)),
+        registryApiCall: (_method, path, params) => spGetImpl(path, params),
+        readVolumeFileBytesObo: (path, limit) => asUser(req, () => readVolumeStreamBounded(path, limit)),
+        query,
+        denylist: terms,
       });
+      if (/\bontology\b/i.test(query)) {
+        return { ...inventory, ontology: await readOntologyService(spGetImpl) };
+      }
+      return inventory;
     } catch {
       return unavailableStudioInventory();
     }
@@ -1082,7 +1088,9 @@ export function registerAssistantRoutes(
         !validated.value.studyDocument &&
         (studio === 'new' ||
           studio.step === 7 ||
-          /\b(?:sdk|factory|factories|installed|available|setup|ready|access|examples|benchmark)\b/i.test(question));
+          /\b(?:sdks?|kits?|skills?|ontology|mcp|factory|factories|installed|available|setup|ready|access|examples|benchmark)\b/i.test(
+            question
+          ));
       let inventory = unavailableStudioInventory();
       if (discover) {
         if (studio === 'new') {

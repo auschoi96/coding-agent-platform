@@ -11,12 +11,14 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   ALLOWED_APP_ACTIONS,
+  ALLOWED_ARM_SPEC_KEYS,
   ALLOWED_EVAL_JOB_KEYS,
   ALLOWED_EVAL_SUITE_ROLES,
   ALLOWED_KNOWN_ANSWER_JOB_KEYS,
   ALLOWED_PRE_REGISTERED_CLAIMS,
   ALLOWED_REASONING_EFFORTS,
   ALLOWED_STUDY_RUN_KINDS,
+  EXPLICIT_COMPONENTS,
   MAX_EVAL_CANDIDATE_ARMS,
   MAX_MEASUREMENT_GROUP_SUITES,
   type AppActionName,
@@ -33,6 +35,7 @@ import {
   type StudyRunKind,
   type SuiteLaunchSpec,
 } from '../../shared/action-types';
+import { hasStudioArmPins, studioArmPinError } from '../../shared/studio-arm-pins';
 
 export const ACTION_CONFIRM_TTL_MS = 10 * 60 * 1000;
 export const ACTION_CONFIRM_EXPIRED_ERROR = 'Action confirmation expired — prepare the action again';
@@ -58,21 +61,19 @@ const STUDY_BINDING_KEYS = new Set([
   'study_suite_digest',
   'study_run_kind',
 ]);
-const ARM_KEYS = new Set([
-  'name',
-  'agent',
+const ISOLATED_PARAM_KEYS = new Set([
+  ...STUDY_BINDING_KEYS,
+  'job_key',
+  'suite',
+  'arms',
+  'attempts',
+  'n_concurrent',
   'model',
-  'skills',
-  'mcp_servers',
   'variant',
-  'subagents_dir',
-  'instructions_file',
-  'claude_dropins_dir',
-  'command_argv_json',
-  'command_setup_requirements',
-  'command_pip_find_links',
-  'command_config_dir',
-  'command_env_allowlist',
+  'shipped_components',
+  'calibration_mode',
+  'reason',
+  'target_part',
 ]);
 const VALID_ARM_AGENTS: ReadonlySet<string> = new Set(['claude-code', 'codex', 'command']);
 const SUITE_SPEC_KEYS = new Set([
@@ -165,7 +166,7 @@ function parseArmSpecs(rawArms: unknown): EvalArmSpec[] | null {
     if (seen.has(item.name)) return null;
     seen.add(item.name);
     for (const k of Object.keys(item)) {
-      if (!ARM_KEYS.has(k)) return null;
+      if (!ALLOWED_ARM_SPEC_KEYS.has(k)) return null;
       if (k === 'command_env_allowlist') {
         if (!Array.isArray(item[k]) || !(item[k] as unknown[]).every((v) => typeof v === 'string')) return null;
       } else if (typeof item[k] !== 'string') {
@@ -180,6 +181,9 @@ function parseArmSpecs(rawArms: unknown): EvalArmSpec[] | null {
     if (typeof item.model === 'string') spec.model = item.model;
     if (typeof item.skills === 'string') spec.skills = item.skills;
     if (typeof item.mcp_servers === 'string') spec.mcp_servers = item.mcp_servers;
+    if (typeof item.runtime_image === 'string') spec.runtime_image = item.runtime_image;
+    if (typeof item.sdk_package === 'string') spec.sdk_package = item.sdk_package;
+    if (typeof item.mcp_tools === 'string') spec.mcp_tools = item.mcp_tools;
     if (typeof item.variant === 'string') spec.variant = item.variant;
     if (typeof item.subagents_dir === 'string') spec.subagents_dir = item.subagents_dir;
     if (typeof item.instructions_file === 'string') spec.instructions_file = item.instructions_file;
@@ -298,6 +302,7 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     if (typeof raw.job_key !== 'string' || !VALID_KNOWN_ANSWER_JOB_KEYS.has(raw.job_key)) return null;
     if (!isPlainObject(raw.validated_known_answer_params)) return null;
     const ka = raw.validated_known_answer_params;
+    if (hasStudioArmPins(ka) || 'arms' in ka) return null;
     if (typeof ka.job_key !== 'string' || ka.job_key !== raw.job_key || typeof ka.suite !== 'string' || !ka.suite) {
       return null;
     }
@@ -390,6 +395,32 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     typeof vp.n_concurrent !== 'number'
   ) {
     return null;
+  }
+  if (hasStudioArmPins(vp)) return null;
+  if (parsedArms.some(hasStudioArmPins)) {
+    if (
+      !parsedStudyBinding ||
+      parsedStudyBinding.study_run_kind !== 'measurement' ||
+      !parsedStudyBinding.study_suite_digest ||
+      Object.entries(parsedStudyBinding).some(([key, value]) => vp[key] !== value) ||
+      raw.job_key !== vp.job_key ||
+      raw.target_resource !== `${vp.job_key}:${raw.job_id}` ||
+      !/^[1-9][0-9]*$/.test(raw.job_id) ||
+      !Number.isSafeInteger(Number(raw.job_id)) ||
+      vp.calibration_mode ||
+      ('model' in vp && typeof vp.model !== 'string') ||
+      Object.keys(vp).some((key) => !ISOLATED_PARAM_KEYS.has(key)) ||
+      raw.child_metadata !== undefined ||
+      raw.effective_cap_cost_usd !== undefined ||
+      vp.variant !== EXPLICIT_COMPONENTS.variant ||
+      studioArmPinError({
+        arms: parsedArms,
+        job_key: vp.job_key,
+        current_model: vp.model,
+        shipped_components: vp.shipped_components,
+      })
+    )
+      return null;
   }
   if (vp.calibration_mode !== undefined && typeof vp.calibration_mode !== 'boolean') {
     return null;

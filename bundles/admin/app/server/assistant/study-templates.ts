@@ -41,6 +41,7 @@ export const STEP_7_GUIDE =
   'Send step 7 with payloadJson containing a complete plan, never an arms_plan wrapper. ' +
   'Use job_key cap_harbor_regression for Claude Code or cap_harbor_codex for Codex. Use planned_attempts for attempts and default n_concurrent to 2. ' +
   'For a first measurement set baseline_only true and arms to []. For a comparison omit baseline_only. Current is implicit. ' +
+  'If Studio supplied a suggestedPlan for an SDK, skill or Unity Ontology, preserve the exact candidate settings. Never invent image identifiers, select an ambiguous version, or expand a scoped tool list to a full MCP server. ' +
   'Example shape for raw Claude Code versus a candidate with one managed tool, with placeholder names to replace: ' +
   '{"job_key":"cap_harbor_regression","attempts":5,"n_concurrent":2,"current_model":"anthropic/<catalog>.cap_gateway.<service>","shipped_components":"none","arms":[{"name":"with-tool","mcp_servers":"<catalog>.<schema>.<tool>"}]}. ' +
   'Use a comma-separated string for mcp_servers. For Codex use the openai/ prefix. Never copy placeholders. ' +

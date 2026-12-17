@@ -896,6 +896,22 @@ run "app_actions_v1_and_zero_extra_pilot_grants_on_minimal" {
   }
 }
 
+run "admin_app_discovers_only_image_metadata" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      length(databricks_grant.admin_app_images) == 1 &&
+      databricks_grant.admin_app_images[0].schema == "cat.cap_images" &&
+      databricks_grant.admin_app_images[0].principal == local.admin_app_sp &&
+      databricks_grant.admin_app_images[0].privileges == toset(["USE_SCHEMA", "READ_METADATA"])
+    )
+    error_message = "The app may discover kit image metadata only."
+  }
+}
+
 run "admin_app_skills_grants_stay_read_only_and_never_touch_cap_obs" {
   command = plan
   variables {

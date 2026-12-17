@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { ReactNode } from 'react';
-import { assessStudioReadiness } from '@app/shared/studio-readiness';
+import { assessStudioReadiness, unavailableStudioInventory } from '@app/shared/studio-readiness';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
@@ -544,6 +544,7 @@ function installGuideMockServer(
   const replies: unknown[][] = [];
   const studies = makeInitialStudies();
   const operations: StudioOperation[] = [];
+  const inventory = unavailableStudioInventory();
   const suiteData = {
     installInputsDigest: 'd'.repeat(64),
     activeEvalSuite: 'envs/prod/suites/own-work.yaml',
@@ -676,7 +677,7 @@ function installGuideMockServer(
           jsonResponse({
             studyId: study.study_id,
             revision: study.revision_num,
-            readiness: assessStudioReadiness(study),
+            readiness: assessStudioReadiness(study, inventory),
           })
         );
       return Promise.resolve(
@@ -924,7 +925,7 @@ function installGuideMockServer(
   });
 
   vi.stubGlobal('fetch', fetchMock);
-  return { calls, studies, replies, detailOverrides, suiteData, operations };
+  return { calls, studies, replies, detailOverrides, suiteData, operations, inventory };
 }
 
 async function mountRealApp(dom: ReturnType<typeof installTestDom>, route = '/evals?view=studio') {
@@ -1010,6 +1011,96 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       app.unmount();
     }
   });
+
+  it.each(['sdk', 'tool', 'skill'] as const)(
+    'prepares the %s comparison on resume and sends only the reviewed settings',
+    async (kind) => {
+      const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
+      const s = server.studies[1];
+      const target = { sdk: 'Mason SDK', tool: 'Unity Ontology', skill: 'sql-migration-v2' }[kind];
+      const digest = 'sha256:' + '7'.repeat(64);
+      const name = 'prod_cat.cap_images.local-mason-sdk-base';
+      server.inventory.registry = {
+        state: 'checked',
+        matches: [{ name, digest, tag: '0.12.0-sandbox', accelerated: true }],
+      };
+      server.inventory.installedSkills = { state: 'checked', paths: ['skills/sql-migration/v2'] };
+      server.inventory.ontology = { state: 'checked', permitsReads: true };
+      server.inventory.published = {
+        state: 'checked',
+        agents: [{ harness: 'claude-code', model: 'prod_cat.cap_gateway.standard' }],
+        skills: [],
+        tools: ['system.ai.genie_one_mcp'],
+      };
+      s.subject = {
+        example_ids: [],
+        subject_kind: 'workflow',
+        subject_ref: 'Compare quality with and without ' + target,
+        redaction_checked: true,
+      };
+      s.purpose_brief!.execution = { kind, target, verification: 'offline', harness: 'claude-code' };
+      s.status = 'card_locked';
+      s.current_step = 7;
+      s.study_lock_digest = null;
+      s.arms_plan = null;
+      s.metrics = [
+        {
+          schema_version: 1,
+          template_id: 'sql_pass_rate',
+          name: 'sql_pass_rate',
+          description: 'Matches expected rows.',
+          kind: 'gating',
+          source: 'tests',
+          range: [0, 1],
+          direction: 'higher_is_better',
+          unit: null,
+        },
+      ];
+      server.studies.splice(0, 1);
+      const path = 'tasks/sdk/sql-merge-safe';
+      server.suiteData.suites.push({
+        suitePath: s.claims_matrix!.suite_name,
+        isEditable: true,
+        tasks: [path],
+        unprovenTasks: [],
+      });
+      server.suiteData.customTasks.push({
+        taskSlug: 'sql-merge-safe',
+        taskRelPath: path,
+        taskChecksum: 'a'.repeat(64),
+        oraclePassed: true,
+        nopFailed: true,
+        proofStatus: 'proven',
+      });
+      const app = await mountRealApp(dom);
+      try {
+        await flush(8);
+        const seal = byTestId(app.container, 'guided-seal');
+        expect(seal, app.container.textContent).toBeTruthy();
+        expect(app.container.textContent).toContain(
+          { sdk: 'mason-sdk 0.12.0', tool: 'Unity Ontology search', skill: 'skills/sql-migration/v2' }[kind]
+        );
+        expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
+        await clickNode(seal);
+        await flush(8);
+        const writes = server.calls.filter((c) => c.method !== 'GET');
+        expect(writes.map((c) => c.url)).toEqual(['/api/cc/studies/sdk-v2-release/lock-study']);
+        const expected = {
+          sdk: { name: 'with-sdk', sdk_package: 'mason-sdk==0.12.0', runtime_image: name + '@' + digest },
+          tool: {
+            name: 'with-ontology',
+            mcp_servers: 'system.ai.genie_one_mcp',
+            mcp_tools: 'ontology_get_asset_info,ontology_list_domains,ontology_search',
+          },
+          skill: { name: 'with-skill', skills: 'skills/sql-migration/v2' },
+        }[kind];
+        expect(writes[0].body?.arms_plan).toMatchObject({ shipped_components: 'none', arms: [expected] });
+        expect(server.studies[0].arms_plan?.arms).toEqual([expected]);
+      } finally {
+        app.unmount();
+      }
+    }
+  );
 
   it('retains an unfinished setup clarification in Manual setup and protects the message on New Study', async () => {
     const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);

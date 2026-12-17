@@ -35,6 +35,7 @@ import {
   COST_UNAVAILABLE_LABEL,
   formatReadoutRunCost,
   measurementSummary,
+  ontologyUsage,
   readoutPercent,
   studyResultsV1,
   summarizePartialReadoutCosts,
@@ -261,6 +262,16 @@ function textReport(summary: string, results: NonNullable<ReturnType<typeof stud
       lines.push(
         `Configured tool services · ${setup.mcpServers === null ? 'unknown' : setup.mcpServers.join(', ') || 'none'}`
       );
+      if (setup.sdkPackage)
+        lines.push(`SDK configured · ${setup.sdkPackage}`, `Runtime image digest · ${setup.runtimeImageDigest}`);
+      if (setup.absentSdkPackage) lines.push(`Control · SDK absence check configured for ${setup.absentSdkPackage}`);
+      if (setup.sdkPackage || setup.absentSdkPackage)
+        lines.push('These settings do not verify package presence, absence or use, or explain score differences.');
+      if (setup.ontologyReadOnly)
+        lines.push(
+          'Unity Ontology read-only access configured via Genie One MCP. These records do not confirm a Genie answer.',
+          ontologyUsage(setup)
+        );
       if (setup.mcpUsage)
         lines.push(
           `Tool calls observed in ${setup.mcpUsage.usedTrials} of ${setup.mcpUsage.knownTrials} trials with tool records.`

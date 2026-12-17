@@ -11,7 +11,14 @@ import type {
   StudyValueCard,
 } from '@app/shared/study-types';
 import { computeStudyLockDigest, computeValueCardDigest } from '@app/server/studies';
-import { buildCalibrationArmsPreset, buildJobParameters, buildParamsSummary } from '@app/server/actions/broker';
+import {
+  buildCalibrationArmsPreset,
+  buildJobParameters,
+  buildParamsSummary,
+  validatePrepareRequest,
+  validateCalibrationArms,
+  computeParamsSha256,
+} from '@app/server/actions/broker';
 import { ActionConfirmStore } from '@app/server/actions/confirm';
 import { registerActionRoutes, type ActionRoutesDeps } from '@app/server/actions/routes';
 
@@ -171,6 +178,7 @@ function createStudyHarness(
     dailySpend?: number[];
     activeRuns?: boolean[];
     loseResponse?: boolean;
+    registry?: ApiCall;
     confirmStore?: ActionConfirmStore;
     now?: () => number;
   } = {}
@@ -274,6 +282,8 @@ function createStudyHarness(
 
   const spApiCall: ApiCall = vi.fn(
     (method: string, apiPath: string, query?: Record<string, string>, body?: unknown) => {
+      if (method === 'GET' && opts.registry && apiPath.includes('/software-artifacts/'))
+        return opts.registry(method, apiPath, query, body);
       if (method === 'GET' && apiPath === '/api/2.0/workspace/export') {
         return Promise.resolve({
           content: Buffer.from(
@@ -316,7 +326,10 @@ function createStudyHarness(
   registerActionRoutes(app, asUser, TEST_ENV, {
     putStudioClaim: opts.putStudioClaim,
     spApiCall,
-    oboApiCall: spApiCall,
+    oboApiCall: (method, path, query, body) => {
+      if (path.includes('/software-artifacts/')) throw new Error('Registry metadata is unavailable OBO');
+      return spApiCall(method, path, query, body);
+    },
     oboRunSql,
     confirmStore,
     actionsEnv: ENABLED_ACTIONS_ENV,
@@ -353,6 +366,189 @@ function createStudyHarness(
 
   return { callRoute, runNowCalls, auditInserts, studySqlQueries, confirmStore, oboRunSql, spApiCall };
 }
+
+describe('Isolated study measurements', () => {
+  const digest = 'sha256:' + 'f'.repeat(64);
+  const artifact = 'test_cat.cap_images.sample-sdk';
+  const sdk = { name: 'sdk', runtime_image: artifact + '@' + digest, sdk_package: 'sample-sdk==0.12.0' };
+  const tools = {
+    name: 'ontology',
+    mcp_servers: 'system.ai.genie_one_mcp',
+    mcp_tools: 'ontology_get_asset_info,ontology_list_domains,ontology_search',
+  };
+  const version = {
+    name: 'software-artifacts/' + artifact + '/versions/' + digest,
+    digest,
+    image_acceleration_details: { status: 'SUCCESS' },
+  };
+  const getCalibration = () => ({
+    calibration_id: 'cal-pass',
+    suite_digest: CAL_SUITE_DIGEST,
+    overall_trust_status: 'pass',
+  });
+  const prepare = 'POST /api/cc/actions/prepare';
+  const confirm = 'POST /api/cc/actions/confirm';
+  function fixture(arm: StudyArmsPlan['arms'][number], job_key: StudyArmsPlan['job_key'] = 'cap_harbor_regression') {
+    const model = job_key === 'cap_harbor_codex' ? CODEX_MODEL : DEFAULT_MODEL;
+    const study = makeSealedStudy({ explicitComponents: true, current_model: model, job_key });
+    study.arms_plan.arms = [arm];
+    study.study_lock_digest = computeStudyLockDigest(study);
+    const params = {
+      job_key,
+      model,
+      study_id: study.study_id,
+      suite: DEFAULT_SUITE,
+      attempts: 3,
+      n_concurrent: 2,
+      arms: [arm],
+      shipped_components: 'none' as const,
+    };
+    const request = (patch: Record<string, unknown> = {}) => ({
+      action_name: 'launch_eval_run',
+      params: { ...params, ...patch },
+    });
+    return { study, request };
+  }
+
+  it.each(['cap_harbor_regression', 'cap_harbor_codex'] as const)(
+    'binds review, signer and dispatch on %s',
+    async (job) => {
+      for (const arm of [sdk, tools]) {
+        const registry = vi.fn<ApiCall>().mockResolvedValue(version);
+        const { study, request } = fixture(arm, job);
+        const h = createStudyHarness({ getStudy: () => study, getCalibration, registry });
+        const prep = await h.callRoute(prepare, request());
+        expect(prep.status).toBe(200);
+        expect(prep.body.card).toMatchObject({ arms: [arm] });
+        const body = { confirm_token: prep.body.confirm_token, acknowledge_unknown_cost: true };
+        expect((await h.callRoute(confirm, body)).status).toBe(200);
+        expect((await h.callRoute(confirm, body)).status).toBe(409);
+        expect(h.runNowCalls).toHaveLength(1);
+        const params = h.runNowCalls[0].job_parameters as Record<string, string>;
+        expect(params).toMatchObject({
+          study_lock_digest: study.study_lock_digest,
+          study_run_kind: 'measurement',
+          shipped_components: 'none',
+          variant: 'study:explicit-components',
+        });
+        expect(JSON.parse(params.arms)).toStrictEqual([arm]);
+        for (const field of Object.values(arm)) expect(h.auditInserts[0].params_summary).toContain(field);
+        expect(registry).toHaveBeenCalledTimes(arm === sdk ? 2 : 0);
+        if (arm === sdk)
+          expect(registry).toHaveBeenCalledWith('GET', '/api/2.1/unity-catalog/' + version.name, undefined, undefined);
+      }
+    }
+  );
+
+  it('rejects mismatched signed study identity, alternate jobs and confirmation overrides', async () => {
+    const { study, request } = fixture(tools);
+    const h = createStudyHarness({ getStudy: () => study, getCalibration });
+    const prep = await h.callRoute(prepare, request());
+    expect(prep.status).toBe(200);
+    const confirm_token = prep.body.confirm_token;
+    expect((await h.callRoute(confirm, { confirm_token, arms: [sdk] })).status).toBe(400);
+    const signed = h.confirmStore.consume(confirm_token, 'approver@example.com');
+    if (!signed.ok || !signed.payload.validated_params) throw new Error('Missing signed parameters');
+    const payload = signed.payload;
+    const params = signed.payload.validated_params;
+    for (const patch of [
+      { study_binding: undefined },
+      { job_key: 'cap_harbor_codex' as const },
+      { validated_params: { ...params, study_revision: study.revision_num + 1 } },
+      { validated_params: { ...params, arms: [{ ...tools, mcp_tools: 'ontology_search' }] } },
+      { validated_params: { ...params, calibration_mode: true } },
+      { validated_params: { ...params, command_argv_json: '[]' } },
+    ]) {
+      const card = h.confirmStore.sign({ ...payload, ...patch });
+      expect((await h.callRoute(confirm, { confirm_token: card.confirmToken })).status).toBe(400);
+    }
+    const wrongJob = h.confirmStore.sign({ ...payload, job_id: '999', target_resource: payload.job_key + ':999' });
+    expect((await h.callRoute(confirm, { confirm_token: wrongJob.confirmToken })).status).toBe(409);
+    expect(h.runNowCalls).toHaveLength(0);
+    expect(h.auditInserts).toHaveLength(0);
+  });
+
+  it('checks lock and receipt before registry, rechecks SP metadata before any reservation and refuses drift', async () => {
+    const { study, request } = fixture(sdk);
+    const registry = vi
+      .fn<ApiCall>()
+      .mockResolvedValueOnce(version)
+      .mockResolvedValue({ ...version, digest: ALT_SUITE_DIGEST });
+    let calibrated = false;
+    const h = createStudyHarness({
+      getStudy: () => study,
+      getCalibration: () => (calibrated ? getCalibration() : null),
+      registry,
+    });
+    expect((await h.callRoute(prepare, request())).status).toBe(409);
+    calibrated = true;
+    for (const arm of [
+      { ...sdk, sdk_package: 'sample-sdk==0.12.1' },
+      { ...sdk, runtime_image: sdk.runtime_image.replace(/f$/, '0') },
+    ])
+      expect((await h.callRoute(prepare, request({ arms: [arm] }))).status).toBe(409);
+    study.environment = { mode: 'custom_image', image_slug: 'other' };
+    study.study_lock_digest = computeStudyLockDigest(study);
+    expect((await h.callRoute(prepare, request())).status).toBe(409);
+    expect(registry).not.toHaveBeenCalled();
+    study.environment = { mode: 'default_ubuntu' };
+    study.study_lock_digest = computeStudyLockDigest(study);
+    const prep = await h.callRoute(prepare, request());
+    expect(prep.status).toBe(200);
+    const refused = await h.callRoute(confirm, { confirm_token: prep.body.confirm_token });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toMatch(/image/);
+    expect((await h.callRoute(prepare, request())).status).toBe(409);
+    expect(h.auditInserts).toHaveLength(0);
+    expect(h.runNowCalls).toHaveLength(0);
+  });
+
+  it('rejects unbound, mixed, malformed or noncanonical setups before lookup', () => {
+    const { request } = fixture(sdk);
+    const validate = (patch: Record<string, unknown>) => validatePrepareRequest(request(patch), TEST_ENV.catalog);
+    const { params } = validate({});
+    expect(computeParamsSha256(params, null)).not.toBe(
+      computeParamsSha256({ ...params, arms: [{ ...sdk, sdk_package: 'sample-sdk==1.0' }] }, null)
+    );
+    expect(() => validatePrepareRequest(request())).toThrow();
+    for (const patch of [
+      { study_id: undefined },
+      { shipped_components: undefined },
+      { calibration_mode: true },
+      { job_id: 123 },
+      { variant: 'other' },
+      { runtime_image: sdk.runtime_image },
+      { arms: [sdk, tools] },
+      { arms: [{ ...sdk, agent: 'command' }] },
+      { arms: [{ ...tools, agent: 'codex' }] },
+      { arms: [{ ...tools, model: ALT_MODEL }] },
+      { arms: [{ ...tools, variant: 'extra' }] },
+      { arms: [{ ...tools, skills: '' }] },
+      { arms: [{ ...sdk, instructions_file: '' }] },
+      { arms: [{ ...sdk, mcp_servers: '' }] },
+      { arms: [{ ...sdk, ...tools }] },
+      { arms: [{ ...tools, mcp_servers: tools.mcp_servers + ',' }] },
+      { arms: [{ ...tools, mcp_tools: tools.mcp_tools.split(',').reverse().join(',') }] },
+      { arms: [{ ...tools, mcp_servers: 'test_cat.tools.other' }] },
+      { arms: [{ ...sdk, runtime_image: sdk.runtime_image.replace('test_cat', 'other') }] },
+      { arms: [{ ...sdk, sdk_package: null }] },
+      { arms: [{ ...sdk, runtime_image: undefined }] },
+    ])
+      expect(() => validate(patch), JSON.stringify(patch)).toThrow();
+  });
+
+  it('keeps the isolated setup out of calibration on the same sealed plan', async () => {
+    const { study, request } = fixture(sdk);
+    const h = createStudyHarness({ getStudy: () => study });
+    const arms = buildCalibrationArmsPreset({ knownBad: {} });
+    expect(() => buildCalibrationArmsPreset({ knownBad: tools })).toThrow(/calibration/i);
+    expect(() => validateCalibrationArms([arms[0], { ...sdk, name: 'known-bad' }])).toThrow(/calibration/i);
+    const prep = await h.callRoute(prepare, request({ arms, calibration_mode: true, attempts: 1 }));
+    expect(prep.status).toBe(200);
+    expect((await h.callRoute(confirm, { confirm_token: prep.body.confirm_token })).status).toBe(200);
+    expect(JSON.parse((h.runNowCalls[0].job_parameters as Record<string, string>).arms)).toStrictEqual(arms);
+  });
+});
 
 describe('Once-only Studio launches', () => {
   const study = makeSealedStudy();

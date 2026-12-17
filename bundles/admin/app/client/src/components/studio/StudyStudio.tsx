@@ -84,7 +84,7 @@ import type { StudyReadoutLoadState } from './StudyReadoutView';
 import { useStudySubmission } from '@/lib/study-submission';
 import { GuidedSetup } from './GuidedSetup';
 import { SavedReadiness } from './SavedReadiness';
-import { assessStudioReadiness } from '../../../../shared/studio-readiness';
+import { assessStudioReadiness, type StudioReadiness } from '../../../../shared/studio-readiness';
 import { AgentSetup } from './AgentSetup';
 import { SuiteLibrary, SelectedSuite } from './SuiteLibrary';
 import type { ReviewedSuite } from '../../../../shared/studio-suites';
@@ -1157,12 +1157,14 @@ function StudioContent({
         !current.value_card_digest
           ? current
           : null;
-      function savedActions(canPrepare: boolean) {
+      function savedActions(canPrepare: boolean, readiness?: StudioReadiness) {
         if (guidedSetup)
           return (
             <AgentSetup
               key={readinessKey}
               study={guidedSetup}
+              suggestedPlan={readiness?.suggestedPlan}
+              inventory={readiness?.inventory}
               canPrepare={canPrepare}
               onReviewCases={() => {
                 setSidebar(null);
@@ -2105,10 +2107,14 @@ function StudioContent({
               />
             </div>
 
-            {draftBrief.execution && ['sdk', 'tool', 'factory'].includes(draftBrief.execution.kind) && (
+            {draftBrief.execution && ['sdk', 'tool', 'factory', 'skill'].includes(draftBrief.execution.kind) && (
               <div className="space-y-1">
                 <Label htmlFor="step2-execution-target">
-                  {draftBrief.execution.kind === 'tool' ? 'Full tool service name' : 'SDK distribution or factory name'}
+                  {draftBrief.execution.kind === 'tool'
+                    ? 'Full tool service name or Unity Ontology'
+                    : draftBrief.execution.kind === 'skill'
+                      ? 'Skill name and version'
+                      : 'SDK distribution or factory name'}
                 </Label>
                 <input
                   id="step2-execution-target"

@@ -479,11 +479,16 @@ CAP_CODEX_AGENT_PATH = "cap_harbor.codex_agent:CapCodexAgent"
 CAP_COMMAND_AGENT_PATH = "cap_harbor.command_agent:CapCommandAgent"
 
 
-def codex_managed_config(host: str, token_command: str, mcp_servers: list[dict[str, Any]]) -> str:
+def codex_managed_config(host: str, token_command: str, mcp_servers: list[dict[str, Any]], *, mcp_tools: str = "") -> str:
     """Render trial /etc/codex/managed_config.toml: call-time Sandbox token auth for cap_gateway and Streamable HTTP or
     offline stdio replay MCP servers, analytics off, and zero static tokens (docs/evidence/m16-codex-restore.md)."""
     if not token_command.strip():
         raise ValueError("token_command is empty")
+    if mcp_tools:
+        from cap_harbor.arms import ONTOLOGY_SERVER, ONTOLOGY_TOOLS
+
+        if mcp_tools != ONTOLOGY_TOOLS or mcp_servers != trial_mcp(host, [ONTOLOGY_SERVER]):
+            raise ValueError("unsupported Codex MCP tool scope")
     lines = [
         'model_provider = "cap_gateway"',
         'model_catalog_json = "/etc/codex/model-catalog.json"',
@@ -523,8 +528,14 @@ def codex_managed_config(host: str, token_command: str, mcp_servers: list[dict[s
                 f"[mcp_servers.{name}]",
                 f"url = {json.dumps(url)}",
                 f"http_headers_helper = {json.dumps(mcp_helper)}",
-                'default_tools_approval_mode = "approve"',
             ]
+            if mcp_tools:
+                tools = mcp_tools.split(",")
+                lines += [f"enabled_tools = {json.dumps(tools)}", 'default_tools_approval_mode = "prompt"']
+                for tool in tools:
+                    lines += ["", f"[mcp_servers.{name}.tools.{tool}]", 'approval_mode = "approve"']
+            else:
+                lines.append('default_tools_approval_mode = "approve"')
     rendered = "\n".join(lines) + "\n"
     tomllib.loads(rendered)
     return rendered
@@ -634,6 +645,8 @@ def write_codex_trial_settings(
     model_catalog: Path,
     mcp_servers: list[dict[str, str]],
     codex_config: Path | None = None,
+    *,
+    mcp_tools: str = "",
 ) -> Path:
     """Write Codex's trial managed_config.toml, snapshot model-catalog.json, and (when published) snapshot sanitized config.toml once for the run."""
     if not model_catalog.is_file():
@@ -643,7 +656,8 @@ def write_codex_trial_settings(
     if not isinstance(catalog_obj, dict) or not isinstance(catalog_obj.get("models"), list):
         raise ValueError(f"{model_catalog} is not a Codex model catalog JSON object with a 'models' list")
     out.mkdir(parents=True, exist_ok=True)
-    (out / "managed_config.toml").write_text(codex_managed_config(host, token_command, mcp_servers), encoding="utf-8")
+    managed = codex_managed_config(host, token_command, mcp_servers, mcp_tools=mcp_tools)
+    (out / "managed_config.toml").write_text(managed, encoding="utf-8")
     (out / "model-catalog.json").write_bytes(catalog_bytes)
     cfg_src = codex_config if codex_config is not None else (model_catalog.parent / "config.toml")
     if cfg_src.is_file():
@@ -1085,6 +1099,15 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
     # Policy-tier agent kwargs (e.g. Claude Code permission_mode=dontAsk / allowed_tools=...) apply to claude-code, not BYO command.
     agent_kwargs = [*a.agent_kwarg, *(a.policy_tier_kwarg if (with_tier and arm_agent != "command") else [])]
     extra_eks: list[str] = []
+    native = arm.native_settings() if hasattr(arm, "native_settings") else {}
+    if native:
+        from cap_harbor import native_study
+
+        if not with_tier or n_arms != 2 or mcp != list(arm.mcp_servers) or skill_dirs:
+            raise ValueError("unexpected native study components or policy tier")
+        if arm_agent == "claude-code":
+            agent_kwargs = native_study.claude_tools(agent_kwargs, arm.mcp_tools)
+        extra_eks += [f"{k}={json.dumps(v)}" for k, v in native.items()]
     if arm_agent == "codex":
         trial_servers = trial_mcp(host, mcp)
         codex_cfg_arg = Path(a.codex_config) if getattr(a, "codex_config", None) else None
@@ -1095,6 +1118,7 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
             Path(a.codex_model_catalog),
             trial_servers,
             codex_config=codex_cfg_arg,
+            mcp_tools=native.get("mcp_tools", ""),
         )
         settings_dirs.append(str(codex_out))
         extra_eks += [
@@ -1126,6 +1150,10 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
             for src in validated_dropins:
                 shutil.copy2(src, dropins_out / src.name)
             extra_eks.append(f"claude_dropins_dir={dropins_out}")
+    if native:
+        native_study.validate_settings(arm_agent, settings_dirs)
+        if arm_agent == "claude-code":
+            native_study.write_claude_permissions(settings_out, agent_kwargs)
     wh_snap: Path | None = None
     try:
         if arm_agent == "command":
@@ -1235,7 +1263,7 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
         component_args = [arg for d in skill_dirs for arg in ("--skill", str(d))]
         if mcp:
             component_args += ["--ek", f"mcp_servers={json.dumps(trial_mcp(host, mcp))}"]
-            if arm_agent == "claude-code":
+            if arm_agent == "claude-code" and not native:
                 # The standard tier's dontAsk mode runs only the tools it lists; trial-settings/57-trial-mcp.json allows the servers themselves.
                 extra = ",".join(f"mcp__{mcp_name(f)}" for f in mcp)
                 agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
@@ -1339,6 +1367,7 @@ def arm_config(a, plan: ArmPlan, digest) -> dict:
         "skills": digest(plan.skill_dirs),
         "mcp_servers": plan.mcp,
         "settings": digest([Path(d) for d in plan.settings_dirs]),
+        **(plan.arm.native_settings() if hasattr(plan.arm, "native_settings") else {}),
     }
     subagents_snap = plan.local_out / "claude-subagents"
     if subagents_snap.is_dir():
@@ -1407,6 +1436,24 @@ def build_arm_provenance_labels(a, plan: ArmPlan, digest) -> dict[str, str]:
     """Zero-schema-change artifact provenance labels written to every arm's `harbor_trials.labels`."""
     cfg = arm_config(a, plan, digest)
     out: dict[str, str] = {"arm_config_digest": arm_runtime_config_digest(cfg)}
+    for key in ("runtime_image", "sdk_package", "absent_sdk_package", "mcp_tools"):
+        if key in cfg:
+            out[key] = cfg[key]
+    if (getattr(a, "study_run_kind", "") == "measurement" and a.shipped_components == "none"
+            and len(plan.skill_dirs) == 1 and len(plan.arm.skills) == 1):
+        from cap_harbor.study_receipts import VERSIONED_SKILL
+
+        requested = plan.arm.skills[0]
+        if match := VERSIONED_SKILL.fullmatch(requested):
+            from harbor.skills import compute_skill_digest
+
+            root = Path(a.skills_root) / requested
+            source = root / match[1]
+            if (root != plan.skill_dirs[0] or not (source / "SKILL.md").is_file()
+                    or source.resolve() != Path(a.skills_root).resolve() / requested / match[1]
+                    or any(p.is_symlink() for p in source.rglob("*"))):
+                raise ValueError("cannot bind the selected study skill to its installed version")
+            out.update(study_skill_path=requested, study_skill_digest=compute_skill_digest(source))
     if cfg.get("agent") == "command":
         if "byo_requirements" in cfg:
             out["byo_requirements_digest"] = str(cfg["byo_requirements"])
@@ -1748,6 +1795,10 @@ def finalize_arm(plan: ArmPlan, a, secrets: tuple[str, ...], model_mismatches, *
         print(plan.prefix + " ".join(str(p) for p in parts))
 
     say(f"removed the run's credentials from {scrub(plan.local_out, *secrets)} output files")
+    if hasattr(plan.arm, "native_settings") and plan.arm.native_settings():
+        from cap_harbor.native_study import check_evidence
+
+        check_evidence(plan.local_out, plan.arm)
     if plan.log is not None and plan.log.is_file():
         for line in plan.log.read_text(errors="replace").splitlines()[-40:]:
             say("|", line)
@@ -1889,6 +1940,9 @@ def validate_study_args(a, arms=()) -> dict[str, str]:
     study_lock_digest = str(getattr(a, "study_lock_digest", "") or "").strip().lower()
     study_suite_digest = str(getattr(a, "study_suite_digest", "") or "").strip().lower()
     study_run_kind = str(getattr(a, "study_run_kind", "") or "").strip().lower()
+    native = [arm for arm in arms if getattr(arm, "runtime_image", "") or getattr(arm, "mcp_tools", "")]
+    if native and (not study_id or study_run_kind != "measurement"):
+        raise ValueError("native candidates require a sealed study measurement")
 
     if not study_id:
         orphan = [
@@ -1922,6 +1976,13 @@ def validate_study_args(a, arms=()) -> dict[str, str]:
         raise ValueError("--study-suite-digest must be a 64-hex SHA-256 when provided")
     if study_run_kind == "measurement" and not study_suite_digest:
         raise ValueError("--study-suite-digest is required when --study-run-kind=measurement")
+    if (study_run_kind == "measurement" and getattr(a, "shipped_components", "") == "none"
+            and getattr(a, "variant", "") != "study:explicit-components"):
+        raise ValueError("a study without shipped components requires the isolated control variant")
+    if native:
+        from cap_harbor.native_study import validate_context
+
+        validate_context(a, native[0], study_run_kind)
 
     if study_run_kind == "calibration":
         allowed_cal = frozenset({CAL_ARM_AA, CAL_ARM_KNOWN_BAD, CAL_ARM_KNOWN_GOOD})
@@ -2165,6 +2226,12 @@ def main(argv: list[str] | None = None) -> int:
         p.error(f"--arms: {e}")
     try:
         study_labels = validate_study_args(a, arms)
+        if arms[0].native_settings():
+            from cap_harbor.native_study import validate_suite
+            from gate import canaries_of
+
+            validate_suite(Path(a.code_dir), a.suite, study_labels["study_suite_digest"],
+                           lambda path: _is_canary_task(path, loaded_profile, canaries_of)[0])
     except ValueError as e:
         p.error(str(e))
     multi = len(arms) > 1
@@ -2266,6 +2333,10 @@ def main(argv: list[str] | None = None) -> int:
                     suite_override=staged_suite, task_path_override=staged_task_path,
                 )
             )
+        if arms[0].native_settings():
+            from cap_harbor.native_study import check_matching_settings
+
+            check_matching_settings(*plans)
         secret_dir, secret_file = write_secret_file(trial_secret)
         scrub_values = (token, trial_secret, *canary_secrets.values())
         try:

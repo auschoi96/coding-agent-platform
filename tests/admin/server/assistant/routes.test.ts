@@ -3284,8 +3284,9 @@ describe('Studio checks the current workspace before making promises', () => {
   };
   it('provides only current metadata to a fresh chat, separates example coverage from executable setup, and never creates a study', async () => {
     let tools: ReturnType<typeof createAssistantTools> = [];
-    const discover = vi.fn<NonNullable<AssistantRouteDeps['discoverAssets']>>((d) => {
-      expect(app.isInAsUser()).toBe(true);
+    const discover = vi.fn<NonNullable<AssistantRouteDeps['discoverAssets']>>(async (d) => {
+      await d.apiCall('GET', '/api/ai-gateway/v2/coding-agent-configs');
+      await d.registryApiCall!('GET', '/api/2.1/unity-catalog/software-artifacts');
       expect(d.query).toContain('Mason SDK');
       expect(d.denylist).toEqual(['restricted']);
       return Promise.resolve(inventory);
@@ -3294,6 +3295,16 @@ describe('Studio checks the current workspace before making promises', () => {
     const app = makeTestApp(
       {
         discoverAssets: discover,
+        apiCall: (_method, path) => {
+          expect(app.isInAsUser()).toBe(true);
+          expect(path).toBe('/api/ai-gateway/v2/coding-agent-configs');
+          return Promise.resolve({});
+        },
+        spGet: (path) => {
+          expect(app.isInAsUser()).toBe(false);
+          expect(path).toBe('/api/2.1/unity-catalog/software-artifacts');
+          return Promise.resolve({});
+        },
         getOboToken: () => Promise.resolve('synthetic'),
         loadPrices: () => Promise.resolve({}),
         readDenylistObo: () => Promise.resolve(['restricted']),

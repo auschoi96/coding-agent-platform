@@ -40,6 +40,9 @@ describe('Step 10 evidence selection', () => {
         .digest('hex')
     );
     db.function('to_json', (text) => text);
+    db.function('split_part', (text, delimiter, index) =>
+      text == null ? null : String(text).split(String(delimiter))[Number(index) - 1]
+    );
     db.function('regexp_like', (text, pattern) => Number(new RegExp(String(pattern)).test(String(text))));
     db.function('array_sort', (text) =>
       text == null ? null : JSON.stringify((JSON.parse(String(text)) as string[]).sort())
@@ -162,6 +165,118 @@ describe('Step 10 evidence selection', () => {
         JSON.stringify(['model-v2'])
       );
     }
+
+    const digest = 'sha256:' + 'd'.repeat(64);
+    const sdk = { sdk_package: 'example-sdk==1.2.3', runtime_image: 'test_cat.cap_images.build@' + digest };
+    const ontology = { mcp_tools: 'ontology_get_asset_info,ontology_list_domains,ontology_search' };
+    function native(servers: string[] = []) {
+      db.prepare("UPDATE harbor_trial_usage SET harness='codex', skills='[]', mcp_servers=?").run(
+        JSON.stringify(servers)
+      );
+    }
+
+    it('keeps a configured SDK separate from the control absence check and returns only the digest from SQL', async () => {
+      gate({ arm: 'current', verdict: 'incomplete', incomplete_kinds: 'no_baseline' }, 1, suite, 'no_baseline');
+      db.exec("UPDATE harbor_gate_results SET run_id='run'");
+      trial('a', 1, { arm: 'current', absent_sdk_package: sdk.sdk_package }, suite, 'run');
+      gate({}, 2);
+      trial('b', 1, sdk);
+      trial('c', 1, { ...sdk, tools_used: 'Shell' });
+      native();
+      let projected = '';
+      const result = await readStudyEvidence(
+        async (statement, params) => {
+          const rows = await sql(statement, params);
+          if (statement.includes('AS mcp_tools')) projected = JSON.stringify(rows);
+          return rows;
+        },
+        'test_cat',
+        locked
+      );
+      expect(projected).toContain(digest);
+      expect(projected + JSON.stringify(result)).not.toContain('cap_images');
+      if (result.state !== 'partial') throw new Error('Expected readout');
+      const control = result.runs.find((r) => r.runId === 'run')?.observedSetup;
+      const candidate = result.runs.find((r) => r.runId === 'run-candidate')?.observedSetup;
+      expect(control).toMatchObject({ absentSdkPackage: sdk.sdk_package, noPriorBaseline: true });
+      expect(control).not.toHaveProperty('sdkPackage');
+      expect(control).not.toHaveProperty('runtimeImageDigest');
+      expect(candidate).toMatchObject({ trials: 2, sdkPackage: sdk.sdk_package, runtimeImageDigest: digest });
+      expect(candidate).not.toHaveProperty('absentSdkPackage');
+    });
+
+    it('recognizes only the reviewed ontology scope and counts distinct trials on that service', async () => {
+      gate();
+      trial('a', 1, {
+        ...ontology,
+        tools_used: 'mcp__system_ai_genie_one_mcp__ontology_search,mcp__system-ai-genie_one_mcp__ontology_list_domains',
+      });
+      trial('b', 1, { ...ontology, tools_used: 'Shell' });
+      trial('c', 1, ontology);
+      native(['system-ai-genie_one_mcp=https://private.invalid']);
+      expect(await read()).toMatchObject({
+        runs: [
+          {
+            observedSetup: {
+              ontologyReadOnly: true,
+              trials: 3,
+              mcpUsage: {
+                knownTrials: 2,
+                usedTrials: 1,
+                services: [
+                  {
+                    name: 'system-ai-genie_one_mcp',
+                    trials: 1,
+                    tools: [
+                      { name: 'ontology_list_domains', trials: 1 },
+                      { name: 'ontology_search', trials: 1 },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      });
+      native(['other=private']);
+      expect(JSON.stringify(await read())).not.toContain('ontologyReadOnly');
+      native(['system-ai-genie_one_mcp=private']);
+      db.exec("UPDATE harbor_trial_usage SET labels=json_remove(labels,'$.mcp_tools') WHERE trial_id='b'");
+      expect(JSON.stringify(await read())).not.toContain('observedSetup');
+    });
+
+    it.each([
+      {},
+      { ...sdk, runtime_image: 'test_cat.cap_images.other@' + digest },
+      { ...sdk, sdk_package: 'example-sdk==2.0' },
+    ])('withholds mixed runtime settings even for identical digests (%j)', async (other) => {
+      gate();
+      trial('a', 1, sdk);
+      trial('b', 1, other);
+      native();
+      expect(JSON.stringify(await read())).not.toContain('observedSetup');
+    });
+
+    const invalidPins: Record<string, string>[] = [
+      { sdk_package: sdk.sdk_package },
+      { runtime_image: sdk.runtime_image },
+      { ...sdk, sdk_package: 'api-key==1.2' },
+      { ...sdk, sdk_package: 'sdk==1.2@private' },
+      { ...sdk, runtime_image: 'other.cap_images.build@' + digest },
+      { ...sdk, runtime_image: sdk.runtime_image + '0' },
+      { ...sdk, absent_sdk_package: sdk.sdk_package },
+      { absent_sdk_package: sdk.sdk_package },
+      { ...sdk, ...ontology },
+      { mcp_tools: ontology.mcp_tools + ',genie_ask' },
+    ];
+    it.each(invalidPins)('drops invalid isolated setup evidence without changing gate evidence (%j)', async (pins) => {
+      gate();
+      trial('a', 1, pins);
+      native('mcp_tools' in pins ? ['system-ai-genie_one_mcp=private'] : []);
+      const result = await read();
+      expect(JSON.stringify(result)).not.toMatch(/observedSetup|private|cap_images|api-key/);
+      expect(result).toMatchObject({ runs: [{ evidence: { passRate: 0.75 }, costUsd: 1 }] });
+    });
 
     it('verifies only the trial model service when auxiliary Gateway calls share a measurement', async () => {
       gate({ arm: 'current', verdict: 'incomplete', incomplete_kinds: 'no_baseline' }, 1, suite, 'no_baseline');
@@ -409,8 +524,8 @@ describe('Step 10 evidence selection', () => {
             setup();
           }
           const rows = await sql(query, params);
-          if (mode === 'truncated') rows[0][14] = '2';
-          if (mode === 'oversize') return Array.from({ length: 2001 }, () => [...rows[0].slice(0, 14), '2001']);
+          if (mode === 'truncated') rows[0][rows[0].length - 1] = '2';
+          if (mode === 'oversize') return Array.from({ length: 2001 }, () => [...rows[0].slice(0, -1), '2001']);
           if (mode === 'malformed') rows[0][11] = '{';
           return rows;
         },

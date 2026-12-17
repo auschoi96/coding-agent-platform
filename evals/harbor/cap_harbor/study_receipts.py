@@ -16,6 +16,8 @@ from typing import Any
 STUDY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 DIGEST_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 STUDY_RUN_KINDS: frozenset[str] = frozenset({"calibration", "measurement"})
+RUNNER_PINS = ("runtime_image", "sdk_package", "absent_sdk_package", "mcp_tools")
+VERSIONED_SKILL = re.compile(r"skills/([a-z0-9][a-z0-9-]{0,62})/v[1-9][0-9]{0,2}")
 STUDY_LABEL_KEYS: tuple[str, ...] = (
     "study_id",
     "study_revision",
@@ -135,6 +137,18 @@ def load_latest_study_spec(spark, F, specs_table: str, study_id: str) -> dict[st
                     "current_model": str(ap.get("current_model") or "").strip() or None,
                     "candidate_arm_names": sorted(cand_names),
                 }
+                # This summary goes into the gate report. Keep command settings out.
+                native = [s for s in raw_arms if isinstance(s, dict) and any(k in s for k in RUNNER_PINS)]
+                # A single versioned skill on an otherwise unchanged harness is
+                # also an isolated setup. Keep multi-component workflows separate.
+                if (not native and ap.get("shipped_components") == "none" and len(raw_arms) == 1
+                        and isinstance(raw_arms[0], dict) and VERSIONED_SKILL.fullmatch(str(raw_arms[0].get("skills")))
+                        and set(raw_arms[0]) <= {"name", "kind", "agent", "model", "skills"}):
+                    native = raw_arms
+                if native:
+                    keys = ("name", "agent", "model", "variant", "mcp_servers", "skills", *RUNNER_PINS)
+                    arms_plan["native_arms"] = [{k: s[k] for k in keys if k in s} for s in native]
+                    arms_plan["shipped_components"] = ap.get("shipped_components")
                 pair = ap.get("report_pair")
                 if isinstance(pair, dict) and all(isinstance(pair.get(k), str) for k in ("reference", "candidate")):
                     arms_plan["report_pair"] = {k: pair[k] for k in ("reference", "candidate")}
@@ -178,6 +192,107 @@ def check_cross_arm_study_labels(
             elif not want and got:
                 disagreements.append(f"{run_id}.{key}(unexpected={_short(got)})")
     return disagreements
+
+
+def measurement_runner_diffs(spark, F, trials_table: str, run_ids: list[str], latest_spec: dict | None,
+                             study_labels: dict[str, str]) -> list[str]:
+    """Compare every distinct trial setup with the sealed plan before any results are appended."""
+    from cap_harbor import arms
+
+    plan = (latest_spec or {}).get("arms_plan") or {}
+    native = plan.get("native_arms")
+    trials = spark.table(trials_table).where(F.col("run_id").isin(run_ids))
+
+    def label(key):
+        return F.col("labels").getItem(key).alias(key)
+
+    if not native:
+        # Legacy studies (including unlabelled standalone controls) have no native setup contract.
+        pins = trials.select(*(label(k) for k in RUNNER_PINS)).distinct().collect()
+        return [f"unexpected {k}" for k in RUNNER_PINS if any(_field(row, k) is not None for row in pins)]
+
+    spec = native[0]
+    candidate = spec.get("name")
+    harness = {"cap_harbor_regression": "claude-code", "cap_harbor_codex": "codex"}.get(plan.get("job_key"))
+    model = plan.get("current_model")
+    if (len(native) != 1 or plan["candidate_arm_names"] != [candidate] or not harness
+            or plan.get("shipped_components") != "none" or spec.get("agent", harness) != harness
+            or spec.get("model", model) != model or "variant" in spec or "absent_sdk_package" in spec):
+        return ["invalid sealed native arm"]
+    control = {}
+    if "skills" in spec:
+        if not VERSIONED_SKILL.fullmatch(str(spec["skills"])) or "mcp_servers" in spec or any(k in spec for k in RUNNER_PINS):
+            return ["invalid sealed skill"]
+    elif "mcp_tools" in spec:
+        if (spec["mcp_tools"] != arms.ONTOLOGY_TOOLS or spec.get("mcp_servers") != arms.ONTOLOGY_SERVER
+                or "runtime_image" in spec or "sdk_package" in spec):
+            return ["invalid sealed mcp_tools"]
+    else:
+        if "mcp_servers" in spec:
+            return ["unexpected sealed mcp_servers"]
+        try:
+            arms.image_schema(spec.get("runtime_image"))
+            arms.validate_package(spec.get("sdk_package"))
+        except ValueError as exc:
+            return [str(exc)]
+        control["absent_sdk_package"] = spec["sdk_package"]
+
+    comparison = run_ids[0]
+    variant = "study:explicit-components"
+    expected = {
+        comparison: ("current", control, variant),
+        f"{comparison}-{candidate}": (candidate, spec, f"{variant}+arm:{candidate}"),
+    }
+    routing = ("configured_primary_model", "configured_fallback_models", "configured_routing")
+    keys = ("arm", "comparison", "arm_config_digest", "study_skill_path", "study_skill_digest",
+            *routing, *STUDY_LABEL_KEYS, *RUNNER_PINS)
+    shared = ("model", "harness_version", "reasoning_effort")
+    rows = trials.select("run_id", "harness", "variant", "skills", "mcp_servers", "policy_digest", *shared,
+                         *(label(k) for k in keys)).distinct().collect()
+    diffs = set()
+    seen = set()
+    for row in rows:
+        if row.run_id not in expected:
+            diffs.add("unexpected runner arm")
+            continue
+        name, settings, want_variant = expected[row.run_id]
+        if row.run_id in seen:
+            diffs.add(f"{name}.inconsistent runner settings")
+        seen.add(row.run_id)
+        want = {**study_labels, "comparison": comparison, "arm": name, "harness": harness, "variant": want_variant,
+                **{k: settings.get(k) for k in RUNNER_PINS}}
+        for key, value in want.items():
+            if _field(row, key) != value:
+                diffs.add(f"{name}.{key}")
+        if skill := settings.get("skills"):
+            # Harbor records the installed content in lock.json. A name alone
+            # cannot identify the selected version, nor prove it was installed.
+            skill_name = skill.split("/")[1]
+            reported = _field(row, "study_skill_digest")
+            if (_field(row, "study_skill_path") != skill or not re.fullmatch(r"sha256:[0-9a-f]{64}", reported or "")
+                    or row.skills != [f"{skill_name}@{reported}"]):
+                diffs.add(f"{name}.skills")
+        elif row.skills or _field(row, "study_skill_path") or _field(row, "study_skill_digest"):
+            diffs.add(f"{name}.skills")
+        servers = row.mcp_servers or []
+        if server := settings.get("mcp_servers"):
+            pattern = rf"{re.escape(server.replace('.', '-'))}=https://[\w.-]+/ai-gateway/mcp-services/{re.escape(server)}"
+            if len(servers) != 1 or not re.fullmatch(pattern, servers[0] or ""):
+                diffs.add(f"{name}.mcp_servers")
+        elif servers:
+            diffs.add(f"{name}.mcp_servers")
+    if seen != set(expected):
+        diffs.add("missing runner arm")
+    # Only a tool candidate changes the managed MCP settings.
+    if "mcp_tools" not in spec:
+        shared += ("policy_digest",)
+    for key in (*shared, *routing):
+        if len({_field(row, key) for row in rows}) > 1:
+            diffs.add(f"arms differ in {key}")
+    # Harbor may record the model ID without the provider prefix from the Job parameter.
+    if any(not row.model or (model and row.model not in (model, model.split("/", 1)[-1])) for row in rows):
+        diffs.add("model")
+    return sorted(diffs)
 
 
 def verify_study_digests(

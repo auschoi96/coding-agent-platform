@@ -270,6 +270,54 @@ describe('optional observed setup in the readout and JSON v1', () => {
     return result!.runs;
   }
 
+  const isolated = { ...setup, skills: [], mcpServers: [], mcpUsage: null };
+  const sdkPackage = 'example-sdk==1.2.3';
+  const runtimeImageDigest = 'sha256:' + 'c'.repeat(64);
+  const sdk = { ...isolated, sdkPackage, runtimeImageDigest };
+  const control = { ...isolated, absentSdkPackage: sdkPackage };
+  const ontology = { ...isolated, ontologyReadOnly: true as const, mcpServers: [service.name] };
+  const current = { ...run, runId: run.comparison, evidence: undefined };
+
+  it('projects isolated pins for the correct side without passing through image names or raw tool scopes', () => {
+    for (const [side, observedSetup] of [
+      [current, control],
+      [run, sdk],
+      [run, ontology],
+    ] as const) {
+      const input = {
+        ...side,
+        observedSetup: { ...observedSetup, runtimeImage: 'private.cap_images.build', mcpTools: 'private' },
+      };
+      expect(parse(input)[0].observedSetup).toStrictEqual(observedSetup);
+      expect(download(input)[0].observedSetup).toStrictEqual(observedSetup);
+    }
+  });
+
+  it('withholds invalid pins on ingress and direct download without dropping verified scores', () => {
+    for (const observedSetup of [
+      control,
+      { ...isolated, sdkPackage },
+      { ...isolated, runtimeImageDigest },
+      { ...sdk, absentSdkPackage: sdkPackage },
+      { ...sdk, sdkPackage: 'secret-value==1.0' },
+      { ...sdk, sdkPackage: 'example-sdk>=1.0' },
+      { ...sdk, runtimeImageDigest: 'private.cap_images.build@' + runtimeImageDigest },
+      { ...sdk, runtimeImageDigest: runtimeImageDigest.toUpperCase() },
+      { ...sdk, runtimeImageDigest: runtimeImageDigest.slice(1) },
+      { ...sdk, ontologyReadOnly: true },
+      { ...ontology, ontologyReadOnly: 'true' },
+      { ...ontology, mcpServers: ['other'] },
+      { ...ontology, mcpServers: [service.name, 'other'] },
+    ]) {
+      const input = { ...run, observedSetup };
+      expect(parse(input)).toStrictEqual([run]);
+      expect(download(input as StudyReadoutRun)).toStrictEqual(download(run));
+    }
+    for (const observedSetup of [sdk, ontology, { ...control, absentSdkPackage: 'api-key==1.2' }]) {
+      expect(parse({ ...current, observedSetup })).toStrictEqual([current]);
+    }
+  });
+
   it('retains raw names and overlapping distinct trial counts, stripping unknown fields at every level', () => {
     const enriched = {
       ...run,

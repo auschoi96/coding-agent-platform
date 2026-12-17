@@ -3844,40 +3844,27 @@ describe('App Actions Broker (launch_eval_run)', () => {
       `sys.path.insert(0, ${JSON.stringify(path.join(REPO_ROOT, 'evals/harbor'))})`,
       'import harbor_job',
       'from cap_harbor import arms',
-      'payload = json.loads(sys.stdin.read())',
-      'parsed = arms.parse(',
-      '    payload["arms"],',
-      '    run_id="job-303",',
-      '    model="anthropic/test_cat.cap_gateway.coding_default",',
-      '    skills=[],',
-      '    mcp_servers=[],',
-      '    variant=payload.get("variant", ""),',
-      '    n_concurrent=2,',
-      '    variant_pattern=harbor_job.VARIANT,',
-      '    subagents_dir=payload.get("subagents_dir", ""),',
-      ')',
-      'print(json.dumps({',
-      '    "keys": sorted(arms.KEYS),',
-      '    "arms": [{"name": a.name, "variant": a.variant, "subagents_dir": a.subagents_dir} for a in parsed],',
-      '    "mcp_servers": [a.mcp_servers for a in parsed],',
-      '}))',
+      'def parse(payload):',
+      '    parsed = arms.parse(',
+      '        payload["arms"],',
+      '        run_id="job-303",',
+      '        model="anthropic/test_cat.cap_gateway.coding_default",',
+      '        skills=[],',
+      '        mcp_servers=[],',
+      '        variant=payload.get("variant", ""),',
+      '        agent="claude-code",',
+      '        n_concurrent=2,',
+      '        variant_pattern=harbor_job.VARIANT,',
+      '        subagents_dir=payload.get("subagents_dir", ""),',
+      '    )',
+      '    return {',
+      '        "keys": sorted(arms.KEYS),',
+      '        "arms": [{"name": a.name, "variant": a.variant, "subagents_dir": a.subagents_dir} for a in parsed],',
+      '        "mcp_servers": [a.mcp_servers for a in parsed],',
+      '        "pins": [{k: getattr(a,k) for k in ("runtime_image","sdk_package","mcp_tools") if getattr(a,k)} for a in parsed],',
+      '    }',
+      'print(json.dumps([parse(p) for p in json.load(sys.stdin)]))',
     ].join('\n');
-
-    const pyOut = execFileSync(pyBin, ['-I', '-c', pyScript], {
-      input: JSON.stringify(jobParams),
-      encoding: 'utf8',
-    });
-    const parsedPy = JSON.parse(pyOut) as {
-      keys: string[];
-      arms: Array<{ name: string; variant: string; subagents_dir: string }>;
-    };
-
-    expect(Array.from(ALLOWED_ARM_SPEC_KEYS).sort()).toEqual(parsedPy.keys);
-    expect(parsedPy.arms).toEqual([
-      { name: 'current', variant: 'subagents:base-v1', subagents_dir: topSubDir },
-      { name: 'f0-cc', variant: 'subagents:base-v1+arm:f0-cc', subagents_dir: subDir },
-      { name: 'opus-sub', variant: 'subagents:base-v1+arm:opus-sub', subagents_dir: subDir },
-    ]);
 
     const controlled = validatePrepareRequest(
       validLaunchBody({
@@ -3886,17 +3873,48 @@ describe('App Actions Broker (launch_eval_run)', () => {
         arms: [{ name: 'with-mcp', mcp_servers: 'test_cat.tools.sql' }],
       })
     );
-    const parsedStudy = execFileSync(pyBin, ['-I', '-c', pyScript], {
-      input: JSON.stringify(buildJobParameters(controlled.params)),
+    const setups = [
+      { runtime_image: 'test_cat.cap_images.sample-sdk@sha256:' + 'a'.repeat(64), sdk_package: 'sample-sdk==1.2.3' },
+      { mcp_tools: 'ontology_get_asset_info,ontology_list_domains,ontology_search' },
+    ];
+    const isolated = setups.map((pins) => {
+      const servers = pins.mcp_tools ? { mcp_servers: 'system.ai.genie_one_mcp' } : {};
+      const { params } = validatePrepareRequest(
+        validLaunchBody({
+          study_id: 'test-native',
+          shipped_components: 'none',
+          arms: [{ name: 'isolated', ...servers, ...pins }],
+        }),
+        'test_cat'
+      );
+      return buildJobParameters(params);
+    });
+    const pyOut = execFileSync(pyBin, ['-I', '-c', pyScript], {
+      input: JSON.stringify([jobParams, buildJobParameters(controlled.params), ...isolated]),
       encoding: 'utf8',
     });
-    expect(JSON.parse(parsedStudy)).toMatchObject({
+    const [parsedPy, parsedStudy, ...parsedIsolated] = JSON.parse(pyOut) as Array<{ keys: string[]; arms: unknown[] }>;
+    expect(Array.from(ALLOWED_ARM_SPEC_KEYS).sort()).toEqual(parsedPy.keys);
+    expect(parsedPy.arms).toEqual([
+      { name: 'current', variant: 'subagents:base-v1', subagents_dir: topSubDir },
+      { name: 'f0-cc', variant: 'subagents:base-v1+arm:f0-cc', subagents_dir: subDir },
+      { name: 'opus-sub', variant: 'subagents:base-v1+arm:opus-sub', subagents_dir: subDir },
+    ]);
+
+    expect(parsedStudy).toMatchObject({
       arms: [
         { name: 'current', variant: 'study:explicit-components' },
         { name: 'with-mcp', variant: 'study:explicit-components+arm:with-mcp' },
       ],
       mcp_servers: [[], ['test_cat.tools.sql']],
     });
+
+    for (const [index, pins] of setups.entries()) {
+      expect(parsedIsolated[index]).toMatchObject({
+        pins: [{}, pins],
+        mcp_servers: [[], pins.mcp_tools ? ['system.ai.genie_one_mcp'] : []],
+      });
+    }
 
     // Pin jobs.yml: cap_harbor_regression declares subagents_dir; cap_harbor_codex does not.
     const jobsYml = fs.readFileSync(JOBS_YML, 'utf8');
@@ -4395,7 +4413,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
       arms: Array<Record<string, unknown>>;
     };
 
-    // 1. Exact 14-key parity: ALLOWED_ARM_SPEC_KEYS == sorted(arms.KEYS) (allow_apt_venv excluded).
+    // 1. Exact arm key parity: ALLOWED_ARM_SPEC_KEYS == sorted(arms.KEYS) (allow_apt_venv excluded).
     expect(Array.from(ALLOWED_ARM_SPEC_KEYS).sort()).toEqual(py.keys);
     expect(py.keys).not.toContain('allow_apt_venv');
     expect(py.keys).not.toContain('command_allow_apt_venv');

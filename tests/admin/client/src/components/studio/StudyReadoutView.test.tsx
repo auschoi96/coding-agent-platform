@@ -597,6 +597,85 @@ describe('StudyReadoutView customer metrics', () => {
   const render = (run: StudyReadoutRun, spec = study) =>
     renderToStaticMarkup(<StudyReadoutView study={spec} loadState={{ kind: 'partial', runs: [run] }} />);
 
+  const isolated = {
+    trials: 4,
+    harness: 'claude-code',
+    harnessVersion: null,
+    modelService: null,
+    destinationModels: [],
+    gatewayVerifiedTrials: 0,
+    policyDigestPrefix: null,
+    skills: [],
+    mcpServers: [],
+    mcpUsage: null,
+  };
+  const sdkPackage = 'example-sdk==1.2.3';
+  const runtimeImageDigest = 'sha256:' + 'd'.repeat(64);
+  const sdk = { ...isolated, sdkPackage, runtimeImageDigest };
+  const control = {
+    runId: candidate.comparison,
+    comparison: candidate.comparison,
+    verdict: 'incomplete',
+    costUsd: null,
+    observedSetup: { ...isolated, absentSdkPackage: sdkPackage },
+  };
+  const service = {
+    name: 'system-ai-genie_one_mcp',
+    trials: 2,
+    tools: [
+      { name: 'ontology_search', trials: 2 },
+      { name: 'ontology_get_asset_info', trials: 1 },
+    ],
+  };
+  const scoped = {
+    ...isolated,
+    harness: 'codex',
+    ontologyReadOnly: true as const,
+    mcpServers: [service.name],
+    mcpUsage: { knownTrials: 3, usedTrials: 2, services: [service] },
+  };
+
+  it.each([true, false])('separates SDK setup from the control check without implying use (guided %s)', (guided) => {
+    const runs = [{ ...candidate, observedSetup: sdk }, control];
+    const html = renderToStaticMarkup(
+      <StudyReadoutView guided={guided} study={study} loadState={{ kind: 'partial', runs }} />
+    );
+    expect(html).toContain('Claude Code control · absence check for example-sdk==1.2.3');
+    expect(html).toContain('Claude Code with example-sdk==1.2.3 configured');
+    expect(html).toContain(runtimeImageDigest);
+    expect(html).toContain('do not verify package presence, absence or use');
+    expect(html).not.toContain('observed-paired-rates');
+    expect(
+      render({
+        ...candidate,
+        observedSetup: { ...sdk, runtimeImageDigest: 'private.cap_images.build@' + runtimeImageDigest },
+      })
+    ).not.toMatch(/cap_images|example-sdk/);
+  });
+
+  it('counts ontology trials once, separating missing records, unrelated calls and Genie answers', () => {
+    const html = render({ ...candidate, observedSetup: scoped });
+    expect(html).toContain('Codex with Unity Ontology read-only access configured');
+    expect(html).toContain('Unity Ontology calls recorded in 2 of 3 trials with tool records');
+    expect(html).toContain('do not confirm a Genie answer');
+    expect(html).not.toContain('Codex with Genie One');
+    expect(render({ ...candidate, observedSetup: { ...scoped, mcpUsage: null } })).toContain(
+      'Unity Ontology calls unknown'
+    );
+    const genie = { name: 'genie_ask', trials: 2 };
+    const calls = (tools: typeof service.tools) =>
+      render({
+        ...candidate,
+        observedSetup: {
+          ...scoped,
+          mcpUsage: { ...scoped.mcpUsage, services: [{ ...service, tools }] },
+        },
+      });
+    expect(calls([genie])).toContain('Unity Ontology calls recorded in 0 of 3');
+    expect(calls([genie, service.tools[1]])).toContain('ontology_get_asset_info in 1 trial');
+    expect(calls([genie, service.tools[1]])).not.toContain('Unity Ontology calls recorded in 2');
+  });
+
   it('labels the two measured configurations even when the standalone run has no prior baseline', () => {
     const raw = {
       trials: 25,
@@ -809,9 +888,12 @@ describe('StudyReadoutView customer metrics', () => {
       ...candidate.evidence,
       tasks: [{ name: '/private/example', checksum: 'unpublished', metrics: ['private_score'] }],
     };
-    renderToStaticMarkup(
-      <StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs: [{ ...candidate, evidence }] }} />
-    );
+    const runs = [
+      { ...candidate, evidence, observedSetup: sdk },
+      control,
+      { ...candidate, runId: 'job-2-candidate', comparison: 'job-2', observedSetup: scoped },
+    ];
+    renderToStaticMarkup(<StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs }} />);
     const link = { click: vi.fn(), download: '', href: '' };
     const createObjectURL = vi.fn<(blob: Blob) => string>().mockReturnValue('blob:report');
     const revokeObjectURL = vi.fn();
@@ -825,6 +907,11 @@ describe('StudyReadoutView customer metrics', () => {
       expect(report).toContain('No baseline was changed');
       expect(report).toContain('Estimated cost unavailable');
       expect(report).toContain('1 observed task · Mean task pass rate 90.0%');
+      expect(report).toContain('SDK configured · example-sdk==1.2.3');
+      expect(report).toContain(runtimeImageDigest);
+      expect(report).toContain('SDK absence check configured for example-sdk==1.2.3');
+      expect(report).toContain('Unity Ontology calls recorded in 2 of 3 trials');
+      expect(report).toContain('do not confirm a Genie answer');
       expect(report).not.toMatch(/private|unpublished|step\s*\d/i);
       expect(revokeObjectURL).toHaveBeenCalledWith('blob:report');
     } finally {

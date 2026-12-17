@@ -945,7 +945,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             step: 7,
             field: 'arms_plan',
             before: latest.arms_plan,
-            payload: validateArmsPlan(parsed),
+            payload: validateArmsPlan(parsed, deps.catalog),
           };
           const modeError =
             studyModeError(latest.value_card, proposal.payload) ?? studioSetupError(latest, proposal.payload);

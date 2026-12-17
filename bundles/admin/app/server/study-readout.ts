@@ -2,6 +2,12 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalMetricSpecSha256 } from '../shared/metric-lock';
 import {
+  STUDIO_MCP_SERVER,
+  STUDIO_MCP_TOOLS,
+  STUDIO_RUNTIME_IMAGE_RE,
+  STUDIO_SDK_PACKAGE_RE,
+} from '../shared/studio-arm-pins';
+import {
   STUDY_CALIBRATION_TABLE,
   isSafeObservedName,
   type StudyObservedSetup,
@@ -129,12 +135,14 @@ LIMIT 201`;
 // One optional OBO read for the entire report. Reuse the all-trials binding and latest
 // gate checks. Group identical observations instead of collecting trajectories or
 // returning trial IDs. Compare the full installed entries (including skill versions
-// and server endpoints) by hash, but project only their names out of the warehouse.
+// and server endpoints) and raw pins by hash. Never project a runtime image name.
+// Keep malformed pins distinct from missing labels so a conflict can't look valid.
 const SETUPS_SQL = `${MATCHED_SQL}, observations AS (
   SELECT g.run_id, g.comparison_id, g.arm, CAST(g.gated_at AS STRING) AS gate_time,
          t.trial_id, t.harness, t.harness_version, t.model, t.policy_digest,
          sha2(to_json(array(t.harness,t.harness_version,t.model,t.policy_digest,
               t.kit_commit,t.variant,t.reasoning_effort,t.labels['configured_primary_model'],
+              t.labels['runtime_image'],t.labels['sdk_package'],t.labels['absent_sdk_package'],t.labels['mcp_tools'],
               to_json(array_sort(t.skills)),to_json(array_sort(t.mcp_servers)))),256) AS settings_hash,
          to_json(transform(array_sort(t.skills), x -> CASE WHEN instr(x,'@')>1 THEN split_part(x,'@',1) END)) AS skill_names,
          to_json(transform(array_sort(t.mcp_servers), x -> CASE WHEN instr(x,'=')>1 THEN split_part(x,'=',1) END)) AS server_names,
@@ -143,16 +151,26 @@ const SETUPS_SQL = `${MATCHED_SQL}, observations AS (
          CASE WHEN length(t.labels['tools_used']) BETWEEN 1 AND 2048
                    AND regexp_like(t.labels['tools_used'], '^[A-Za-z0-9_.-]+(,[A-Za-z0-9_.-]+){0,49}$')
               THEN to_json(filter(split(t.labels['tools_used'],','), x -> startswith(x,'mcp__')))
-         END AS mcp_tools
+         END AS mcp_tools,
+         CASE WHEN length(t.labels['sdk_package']) <= 255 AND regexp_like(t.labels['sdk_package'], :package_pattern)
+              THEN t.labels['sdk_package'] WHEN t.labels['sdk_package'] IS NOT NULL THEN 'invalid' END AS sdk_pin,
+         CASE WHEN length(t.labels['absent_sdk_package']) <= 255 AND regexp_like(t.labels['absent_sdk_package'], :package_pattern)
+              THEN t.labels['absent_sdk_package'] WHEN t.labels['absent_sdk_package'] IS NOT NULL THEN 'invalid' END AS absent_pin,
+         CASE WHEN regexp_like(t.labels['runtime_image'], :image_pattern)
+                   AND split_part(t.labels['runtime_image'],'.',1) = :image_catalog
+              THEN substr(t.labels['runtime_image'],-71) WHEN t.labels['runtime_image'] IS NOT NULL THEN 'invalid' END AS image_digest,
+         CASE WHEN t.labels['mcp_tools'] = :ontology_tools THEN 'ontology'
+              WHEN t.labels['mcp_tools'] IS NOT NULL THEN 'invalid' END AS tool_scope
   FROM matched g JOIN IDENTIFIER(:usage) t ON g.run_id=t.run_id
   WHERE g.needs_review=0 AND g.runtime_min=g.runtime_max AND g.requirements_min=g.requirements_max
     AND g.pinning_min=g.pinning_max AND g.config_min=g.config_max AND g.wheelhouse_min=g.wheelhouse_max
 ), grouped AS (
   SELECT run_id, comparison_id, arm, gate_time, harness, harness_version, model, policy_digest,
-         settings_hash, skill_names, server_names, destinations, mcp_tools, COUNT(DISTINCT trial_id) AS trials
+         settings_hash, skill_names, server_names, destinations, mcp_tools, COUNT(DISTINCT trial_id) AS trials,
+         sdk_pin, absent_pin, image_digest, tool_scope
   FROM observations
   GROUP BY run_id, comparison_id, arm, gate_time, harness, harness_version, model, policy_digest,
-           settings_hash, skill_names, server_names, destinations, mcp_tools
+           settings_hash, skill_names, server_names, destinations, mcp_tools, sdk_pin, absent_pin, image_digest, tool_scope
 )
 SELECT grouped.*, COUNT(*) OVER () AS result_count
 FROM grouped ORDER BY run_id LIMIT 2001`;
@@ -258,6 +276,12 @@ function observedMcp(rows: string[][], servers: string[] | null): StudyObservedS
   };
 }
 
+function safePackage(pin: string) {
+  return (
+    !!pin && pin.length <= 255 && STUDIO_SDK_PACKAGE_RE.test(pin) && safeName(pin.split('==')[0]) && !/\d{32}/.test(pin)
+  );
+}
+
 function observedSetup(gate: string[], rows: string[][]): StudyObservedSetup | undefined {
   const [id, comparison, arm, at, harness, version, model, policy, hash, skills, servers] = rows[0];
   if (
@@ -269,7 +293,7 @@ function observedSetup(gate: string[], rows: string[][]): StudyObservedSetup | u
     gate[1] !== comparison ||
     id !== (arm === 'current' ? comparison : `${comparison}-${arm}`) ||
     !/^[0-9a-f]{64}$/.test(hash) ||
-    rows.some((row) => row.slice(0, 11).some((field, i) => field !== rows[0][i]))
+    rows.some((row) => row.some((field, i) => (i < 11 || i >= 14) && field !== rows[0][i]))
   )
     return;
 
@@ -289,7 +313,7 @@ function observedSetup(gate: string[], rows: string[][]): StudyObservedSetup | u
   if (trials !== Number(gate[30]) || destinations.size > 64) return;
   const service = model?.replace(/^[A-Za-z0-9_-]+\//, '');
   const mcpServers = observedNames(servers);
-  const setup = {
+  const setup: StudyObservedSetup = {
     trials,
     harness: harness && safeName(harness) ? harness : null,
     harnessVersion: version && safeName(version) ? version : null,
@@ -301,6 +325,33 @@ function observedSetup(gate: string[], rows: string[][]): StudyObservedSetup | u
     mcpServers,
     mcpUsage: observedMcp(rows, mcpServers),
   };
+  const [sdk, absent, image, scope] = rows[0].slice(14, 18);
+  if (sdk || absent || image || scope) {
+    if (setup.skills?.length !== 0) return;
+    if (scope) {
+      if (
+        scope !== 'ontology' ||
+        arm === 'current' ||
+        sdk ||
+        absent ||
+        image ||
+        mcpServers?.length !== 1 ||
+        ![STUDIO_MCP_SERVER, STUDIO_MCP_SERVER.split('.').join('-'), STUDIO_MCP_SERVER.split('.').join('_')].includes(
+          mcpServers[0]
+        )
+      )
+        return;
+      setup.ontologyReadOnly = true;
+    } else if (absent) {
+      if (arm !== 'current' || sdk || image || mcpServers?.length !== 0 || !safePackage(absent)) return;
+      setup.absentSdkPackage = absent;
+    } else {
+      if (arm === 'current' || mcpServers?.length !== 0 || !safePackage(sdk) || !/^sha256:[0-9a-f]{64}$/.test(image))
+        return;
+      setup.sdkPackage = sdk;
+      setup.runtimeImageDigest = image;
+    }
+  }
   if (
     setup.harness ||
     setup.modelService ||
@@ -315,7 +366,7 @@ function observedSetup(gate: string[], rows: string[][]): StudyObservedSetup | u
 }
 
 function addObservedSetups(gates: string[][], runs: StudyReadoutRun[], results: string[][]) {
-  if (results.length > 2000 || results.some((r) => r.length !== 15 || Number(r[14]) !== results.length)) return;
+  if (results.length > 2000 || results.some((r) => r.length !== 19 || Number(r[18]) !== results.length)) return;
   const byRun = new Map<string, string[][]>();
   for (const row of results) {
     const group = byRun.get(row[0]) ?? [];
@@ -950,7 +1001,17 @@ export async function readStudyEvidence(
   }
   if (rows.some((row) => row[30] && row[28] === '0')) {
     try {
-      addObservedSetups(rows, runs, await oboRunSql(SETUPS_SQL, scope));
+      addObservedSetups(
+        rows,
+        runs,
+        await oboRunSql(SETUPS_SQL, {
+          ...scope,
+          package_pattern: STUDIO_SDK_PACKAGE_RE.source,
+          image_pattern: STUDIO_RUNTIME_IMAGE_RE.source,
+          image_catalog: catalog,
+          ontology_tools: STUDIO_MCP_TOOLS,
+        })
+      );
     } catch {
       // Older usage views and callers without telemetry access retain the main report.
     }

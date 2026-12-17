@@ -1,0 +1,160 @@
+import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS, defaultStudioEnvironment, studioArmPinError } from './studio-arm-pins';
+import type { StudioExecution, StudioInventory, StudyScope } from './studio-readiness';
+import type { StudyArmDraft, StudyArmsPlan } from './study-types';
+import { MAX_EVAL_ATTEMPTS } from './action-types';
+
+export function ontologyRequested(study: StudyScope) {
+  const intent = study.purpose_brief?.execution;
+  if (intent?.kind !== 'tool') return false;
+  return (
+    /^(?:unity[ ._-])?ontology(?: mcp(?: tools)?)?$/i.test(intent.target ?? '') ||
+    (intent.target === STUDIO_MCP_SERVER &&
+      /\b(?:unity ontology|ontology_(?:search|list_domains|get_asset_info))\b/i.test(
+        study.purpose_brief?.summary ?? ''
+      ))
+  );
+}
+
+function requestedPackage(target?: string) {
+  const match = target?.trim().match(/^([a-z0-9]+(?:[ _.-]+[a-z0-9]+)*?)(?: v?(\d+(?:\.\d+){1,3}))?$/i);
+  if (!match) return null;
+  return { name: match[1].toLowerCase().replace(/[ ._-]+/g, '-'), version: match[2] };
+}
+
+// Only the kit's published base-image convention can supply a native SDK.
+// Names help select a candidate. The runner checks the actual distribution
+// inside both sandboxes before handing the task to either agent.
+function matchesImage(leaf: string, pkg: string) {
+  return [pkg, pkg + '-base', 'local-' + pkg, 'local-' + pkg + '-base'].includes(leaf);
+}
+
+export function requestedSkill(target: string | undefined, path: string | undefined) {
+  const parsed = /^skills\/([a-z0-9][a-z0-9-]{0,62})\/(v[1-9][0-9]{0,2})$/.exec(path ?? '');
+  if (!parsed || !target) return false;
+  const name = target.trim().toLowerCase().replace(/ +/g, '-');
+  return name === parsed[1] || name === parsed[1] + '-' + parsed[2];
+}
+
+export function nativeSetupError(study: StudyScope, plan: StudyArmsPlan) {
+  const intent = study.purpose_brief?.execution;
+  const invalid = studioArmPinError(plan);
+  if (invalid) return invalid;
+  const candidate = plan.arms[0];
+  if (!candidate || (!candidate.runtime_image && !candidate.mcp_tools)) return null;
+  if (!defaultStudioEnvironment(study.environment) || ('subject' in study && study.subject.byo_runtime))
+    return 'Use the standard task environment for this comparison. A custom workflow needs its own setup.';
+  if (candidate.mcp_tools) return ontologyRequested(study) ? null : 'The requested tool must match Unity Ontology.';
+  const spec = requestedPackage(intent?.target);
+  const [pkg, version] = candidate.sdk_package?.split('==') ?? [];
+  const leaf = candidate.runtime_image?.split('@')[0].split('.')[2] ?? '';
+  if (
+    intent?.kind !== 'sdk' ||
+    !spec ||
+    pkg !== spec.name ||
+    !matchesImage(leaf, pkg) ||
+    (spec.version && spec.version !== version)
+  )
+    return 'The requested SDK, version and registry image must match.';
+  return null;
+}
+
+// Stateless, deterministic resolution. A partial search or two possible
+// versions must never silently choose what runs. The returned plan is a
+// suggestion until reviewed and bound to the current study revision.
+export function suggestInstalledSetup(study: StudyScope, inventory: StudioInventory): StudyArmsPlan | undefined {
+  const intent = study.purpose_brief?.execution;
+  const attempts = study.value_card?.planned_attempts;
+  if (
+    !intent ||
+    !intent.target ||
+    study.arms_plan ||
+    !attempts ||
+    attempts > MAX_EVAL_ATTEMPTS ||
+    !study.value_card?.claims.some((c) => c.pre_registered_claim !== 'baseline') ||
+    !defaultStudioEnvironment(study.environment) ||
+    ('subject' in study && study.subject.byo_runtime) ||
+    !inventory.published.agents.some((a) => a.harness === intent.harness)
+  )
+    return;
+  const candidate = installedCandidate(study, intent, inventory);
+  if (!candidate) return;
+  const plan: StudyArmsPlan = {
+    job_key: intent.harness === 'codex' ? 'cap_harbor_codex' : 'cap_harbor_regression',
+    attempts,
+    n_concurrent: 2,
+    shipped_components: 'none',
+    arms: [candidate],
+  };
+  return nativeSetupError(study, plan) ? undefined : plan;
+}
+
+function installedCandidate(
+  study: StudyScope,
+  intent: StudioExecution,
+  inventory: StudioInventory
+): StudyArmDraft | undefined {
+  if (ontologyRequested(study)) {
+    if (
+      inventory.ontology?.state !== 'checked' ||
+      !inventory.ontology.permitsReads ||
+      inventory.published.tools.filter((t) => t === STUDIO_MCP_SERVER).length !== 1
+    )
+      return;
+    return { name: 'with-ontology', mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS };
+  }
+  if (intent.kind === 'skill' && inventory.installedSkills?.state === 'checked') {
+    const paths = inventory.installedSkills.paths.filter((p) => requestedSkill(intent.target, p));
+    if (paths.length === 1) return { name: 'with-skill', skills: paths[0] };
+  }
+  if (intent.kind !== 'sdk' || inventory.registry?.state !== 'checked') return;
+  const spec = requestedPackage(intent.target);
+  if (!spec) return;
+  const candidates = inventory.registry.matches.flatMap((image) => {
+    const version = /^v?(\d+(?:\.\d+){1,3})-sandbox$/.exec(image.tag)?.[1];
+    if (
+      !version ||
+      (spec.version && spec.version !== version) ||
+      !matchesImage(image.name.split('.')[2] ?? '', spec.name)
+    )
+      return [];
+    return [{ image, version }];
+  });
+  if (candidates.length !== 1 || !candidates[0].image.accelerated) return;
+  const { image, version } = candidates[0];
+  return { name: 'with-sdk', runtime_image: image.name + '@' + image.digest, sdk_package: spec.name + '==' + version };
+}
+
+// Return explicit alternatives only from a complete search. Preserve the
+// requested version and all the same checks as single-match resolution.
+export function setupAlternatives(study: StudyScope, inventory: StudioInventory): StudyArmsPlan[] {
+  const kind = study.purpose_brief?.execution?.kind;
+  const choices: StudioInventory[] = [];
+  if (kind === 'skill' && inventory.installedSkills?.state === 'checked') {
+    for (const path of inventory.installedSkills.paths)
+      choices.push({ ...inventory, installedSkills: { state: 'checked', paths: [path] } });
+  }
+  if (kind === 'sdk' && inventory.registry?.state === 'checked') {
+    for (const match of inventory.registry.matches)
+      choices.push({ ...inventory, registry: { state: 'checked', matches: [match] } });
+  }
+  if (choices.length < 2) return [];
+  const valid = choices.flatMap((choice) => suggestInstalledSetup(study, choice) ?? []);
+  return valid.length > 1 ? valid : [];
+}
+
+export function setupDescription(plan?: StudyArmsPlan | null): string | null {
+  const arm = plan?.arms[0];
+  if (arm?.runtime_image && arm.sdk_package)
+    return (
+      'Only the second setup gets the image for ' +
+      arm.sdk_package.replace('==', ' ') +
+      '. Before each attempt, the runner will check the package version there and its absence from the control. Other image contents may differ.'
+    );
+  if (arm?.mcp_tools)
+    return 'Only the second setup gets Unity Ontology search, domain listing and asset lookup. Genie answers and writes are excluded. Access to relevant business definitions still needs verification.';
+  if (arm?.name === 'with-skill' && arm.skills && plan?.shipped_components === 'none')
+    return (
+      'Only the second setup gets the installed skill ' + arm.skills + '. The runner will load it for this evaluation.'
+    );
+  return null;
+}

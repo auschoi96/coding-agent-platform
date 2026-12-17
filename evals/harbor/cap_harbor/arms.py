@@ -10,7 +10,7 @@ judges `current` only."""
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Sequence
 
@@ -27,6 +27,9 @@ KEYS = frozenset({
     "model",
     "skills",
     "mcp_servers",
+    "mcp_tools",
+    "runtime_image",
+    "sdk_package",
     "variant",
     "subagents_dir",
     "instructions_file",
@@ -69,6 +72,70 @@ class Arm:
     command_pip_find_links: str = ""
     command_config_dir: str = ""
     command_env_allowlist: tuple[str, ...] = ()
+    runtime_image: str = ""
+    sdk_package: str = ""
+    mcp_tools: str = ""
+    # Derived for current only. Neither is accepted from the Job parameter.
+    absent_sdk_package: str = ""
+    ontology_control: bool = False
+
+    def native_settings(self) -> dict:
+        return {k: getattr(self, k) for k in (
+            "runtime_image", "sdk_package", "absent_sdk_package", "mcp_tools", "ontology_control"
+        ) if getattr(self, k)}
+
+
+ONTOLOGY_SERVER = "system.ai.genie_one_mcp"
+ONTOLOGY_TOOLS = "ontology_get_asset_info,ontology_list_domains,ontology_search"
+# Keep in step with shared/studio-arm-pins.ts in the app.
+_IMAGE = re.compile(
+    r"([a-z0-9_]{1,255}\.cap_images)\.(?![a-z0-9_-]*(?:___|_-|-_))"
+    r"[a-z0-9](?:[a-z0-9_-]{0,122}[a-z0-9])?@sha256:[0-9a-f]{64}"
+)
+_PACKAGE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*==[0-9]+(?:\.[0-9]+){1,3}")
+
+
+def validate_package(package: str) -> None:
+    if not isinstance(package, str) or len(package) > 255 or not _PACKAGE.fullmatch(package):
+        raise ValueError("sdk_package requires a normalized name and exact 2–4 part numeric version")
+
+
+def image_schema(image: str) -> str:
+    match = isinstance(image, str) and _IMAGE.fullmatch(image)
+    if not match:
+        raise ValueError("runtime_image requires <catalog>.cap_images.<artifact>@sha256:<64 lowercase hex>")
+    return match[1]
+
+
+def _native_candidate(spec: dict, current: Arm, count: int) -> dict:
+    if not {"runtime_image", "sdk_package", "mcp_tools"}.intersection(spec):
+        return {}
+    if count != 1 or current.agent not in ("claude-code", "codex"):
+        raise ValueError("native studies require one candidate against Claude Code or Codex current")
+    if (spec.get("model", current.model) != current.model or spec.get("agent", current.agent) != current.agent
+            or current.skills or current.mcp_servers or current.subagents_dir or current.instructions_file
+            or current.claude_dropins_dir or any(getattr(current, k) for k in _COMMAND_ONLY_KEYS)
+            or current.variant != "study:explicit-components"):
+        raise ValueError("native studies require the same harness and model without other components or overlays")
+    if set(spec) - {"name", "agent", "model", "mcp_servers", "runtime_image", "sdk_package", "mcp_tools"}:
+        raise ValueError("native studies refuse other arm overrides")
+    if "mcp_tools" in spec:
+        if (spec.get("mcp_servers") != ONTOLOGY_SERVER or spec["mcp_tools"] != ONTOLOGY_TOOLS
+                or "runtime_image" in spec or "sdk_package" in spec):
+            raise ValueError("mcp_tools requires exactly the three ontology read tools and their server alone")
+        return {"mcp_tools": ONTOLOGY_TOOLS}
+    if not {"runtime_image", "sdk_package"} <= spec.keys() or "mcp_servers" in spec:
+        raise ValueError("runtime_image and sdk_package must be provided together without MCP")
+    image_schema(spec["runtime_image"])
+    validate_package(spec["sdk_package"])
+    return {"runtime_image": spec["runtime_image"], "sdk_package": spec["sdk_package"]}
+
+
+def _arm_object(pairs: list[tuple]) -> dict:
+    spec = dict(pairs)
+    if len(spec) != len(pairs) and {"runtime_image", "sdk_package", "mcp_tools"}.intersection(spec):
+        raise ValueError("duplicate native arm fields")
+    return spec
 
 
 def _names(value, arm: str, key: str) -> tuple[str, ...]:
@@ -140,7 +207,7 @@ def parse(
     if not text.strip():
         return [current]
     try:
-        listed = json.loads(text)
+        listed = json.loads(text, object_pairs_hook=_arm_object)
     except json.JSONDecodeError as e:
         raise ValueError(f"arms is not JSON: {e.msg} (character {e.pos})") from None
     if not isinstance(listed, list) or not listed or not all(isinstance(spec, dict) for spec in listed):
@@ -158,6 +225,9 @@ def parse(
             raise ValueError(f"arm {name!r}: listed twice")
         if unknown := sorted(set(spec) - KEYS):
             raise ValueError(f"arm {name!r}: unknown keys {', '.join(unknown)} (allowed: {', '.join(sorted(KEYS))})")
+        native = _native_candidate(spec, current, len(listed))
+        if native:
+            arms[0] = replace(current, absent_sdk_package=native.get("sdk_package", ""), ontology_control="mcp_tools" in native)
         own = spec.get("variant", f"arm:{name}")
         if not isinstance(own, str) or not own:
             raise ValueError(f"arm {name!r}: variant must be a non-empty string")
@@ -222,6 +292,7 @@ def parse(
                 command_pip_find_links=arm_cmd_links,
                 command_config_dir=arm_cmd_cfg,
                 command_env_allowlist=arm_cmd_env,
+                **native,
             )
         )
     slots: dict[tuple[str, str], str] = {}
@@ -252,6 +323,7 @@ def write_manifest(volume: Path, comparison: str, arms: list[Arm], digests: dict
                 {
                     "name": a.name, "run_id": a.run_id, "model": a.model, "variant": a.variant, "skills": list(a.skills),
                     "mcp_servers": list(a.mcp_servers), "digest": digests[a.name],
+                    **a.native_settings(),
                     **({"agent": a.agent} if a.agent else {}),
                     **({"subagents_dir": a.subagents_dir} if a.subagents_dir else {}),
                     **({"instructions_file": a.instructions_file} if a.instructions_file else {}),

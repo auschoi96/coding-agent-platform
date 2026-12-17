@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { z } from 'zod';
 import { METRIC_NAME_RE } from '../../../shared/metric-spec-contract';
 import { studyPairSchema } from '../../../shared/study-pair';
+import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS, STUDIO_SDK_PACKAGE_RE } from '../../../shared/studio-arm-pins';
 import { getStudyReadout, StudyApiError } from '@/lib/studies';
 import { createVisibilityAwareScheduler, nextMeasureWatchPollDelayMs } from '@/lib/poll-visibility';
 import { formatSettledCostUsd } from '@/lib/study-readout';
@@ -158,9 +159,24 @@ const mcpUsage = z
   })
   .refine((usage) => usage.usedTrials <= usage.knownTrials && coversTrials(usage.services, usage.usedTrials));
 
+const sdkPin = z
+  .string()
+  .max(255)
+  .regex(STUDIO_SDK_PACKAGE_RE)
+  .refine((pin) => isSafeObservedName(pin.split('==')[0]) && !/\d{32}/.test(pin));
+export const isGenieService = (name: string) =>
+  [STUDIO_MCP_SERVER, STUDIO_MCP_SERVER.replaceAll('.', '-'), STUDIO_MCP_SERVER.replaceAll('.', '_')].includes(name);
+
 // z.object projects only the named fields at every level, including nested service and tool records.
 const observedSetupSchema: z.ZodType<StudyObservedSetup> = z
   .object({
+    sdkPackage: sdkPin.optional(),
+    absentSdkPackage: sdkPin.optional(),
+    runtimeImageDigest: z
+      .string()
+      .regex(/^sha256:[0-9a-f]{64}$/)
+      .optional(),
+    ontologyReadOnly: z.literal(true).optional(),
     trials: z.int().positive(),
     noPriorBaseline: z.literal(true).optional(),
     harness: observedName.nullable(),
@@ -183,13 +199,61 @@ const observedSetupSchema: z.ZodType<StudyObservedSetup> = z
       (!setup.mcpUsage || setup.mcpUsage.knownTrials <= setup.trials)
   );
 
-function setupFields(raw: unknown): Pick<StudyReadoutRun, 'observedSetup'> {
-  if (raw === undefined) return {};
-  const result = observedSetupSchema.safeParse(raw);
-  return result.success ? { observedSetup: result.data } : {};
+type GateRun = Omit<StudyReadoutRun, 'observedSetup'> & { observedSetup?: unknown };
+
+function setupFields({ observedSetup, runId, comparison, evidence }: GateRun): Pick<StudyReadoutRun, 'observedSetup'> {
+  if (observedSetup === undefined) return {};
+  const result = observedSetupSchema.safeParse(observedSetup);
+  if (!result.success) return {};
+  const s = result.data;
+  if (s.sdkPackage || s.absentSdkPackage || s.runtimeImageDigest || s.ontologyReadOnly) {
+    const current = runId === comparison;
+    if (s.skills?.length !== 0 || (evidence && (evidence.arm === 'current') !== current)) return {};
+    if (s.ontologyReadOnly) {
+      if (
+        current ||
+        s.sdkPackage ||
+        s.absentSdkPackage ||
+        s.runtimeImageDigest ||
+        s.mcpServers?.length !== 1 ||
+        !isGenieService(s.mcpServers[0])
+      )
+        return {};
+    } else if (
+      s.mcpServers?.length !== 0 ||
+      (current
+        ? !s.absentSdkPackage || s.sdkPackage || s.runtimeImageDigest
+        : s.absentSdkPackage || !s.sdkPackage || !s.runtimeImageDigest)
+    )
+      return {};
+  }
+  return { observedSetup: s };
 }
 
-type GateRun = Omit<StudyReadoutRun, 'observedSetup'> & { observedSetup?: unknown };
+export function projectReadoutRun(raw: GateRun): StudyReadoutRun {
+  const { observedSetup, ...run } = raw;
+  return observedSetup === undefined ? run : { ...run, ...setupFields(raw) };
+}
+
+const ontologyTools = new Set(STUDIO_MCP_TOOLS.split(','));
+
+// A tool list records distinct names per trial. Only a service containing exclusively
+// ontology tools gives a deduplicated trial count across those tools.
+export function ontologyUsage(setup: StudyObservedSetup) {
+  const usage = setup.mcpUsage;
+  if (!usage) return 'Unity Ontology calls unknown. No complete tool records.';
+  const services = usage.services.filter((s) => isGenieService(s.name));
+  const tools = services.flatMap((s) => s.tools.filter((t) => ontologyTools.has(t.name)));
+  if (tools.length && (services.length > 1 || tools.length !== services[0].tools.length)) {
+    return (
+      'Unity Ontology calls by tool · ' +
+      tools.map((t) => `${t.name} in ${t.trials} ${t.trials === 1 ? 'trial' : 'trials'}`).join(', ') +
+      '. Trial counts can overlap.'
+    );
+  }
+  const trials = tools.length ? services[0].trials : 0;
+  return `Unity Ontology calls recorded in ${trials} of ${usage.knownTrials} trials with tool records.`;
+}
 
 function isValidReadoutRun(raw: unknown): raw is GateRun {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
@@ -341,7 +405,7 @@ export function parseStudyReadoutResponse(raw: unknown, expectedStudyId: string)
     return {
       state: 'partial',
       studyId: expectedStudyId,
-      runs: obj.runs.map(({ observedSetup, ...run }) => ({ ...run, ...setupFields(observedSetup) })),
+      runs: obj.runs.map(projectReadoutRun),
     };
   }
   return {
@@ -444,7 +508,7 @@ export function studyResultsV1(study: StudySpecRevision, state: StudyReadoutLoad
         state.runs.some((r) => r.comparison === run.comparison && r.runId === p.referenceRun);
       return {
         runId: run.runId,
-        ...setupFields(run.observedSetup),
+        ...setupFields(run),
         currentRunId: runIds.has(run.comparison) ? run.comparison : null,
         verdict: exportVerdicts.has(run.verdict) ? run.verdict : null,
         costUsd: run.costUsd,

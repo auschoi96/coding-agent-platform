@@ -27,6 +27,15 @@ resource "databricks_grant" "admin_app_gateway" {
   privileges = ["USE_SCHEMA", "READ_METADATA"]
 }
 
+# Registry discovery uses only metadata. The trial principal still pulls the
+# image, and only the existing publisher can add new versions.
+resource "databricks_grant" "admin_app_images" {
+  count      = local.admin_app_sp == null ? 0 : 1
+  schema     = "${local.kit.catalog}.cap_images"
+  principal  = local.admin_app_sp
+  privileges = ["USE_SCHEMA", "READ_METADATA"]
+}
+
 resource "databricks_grant" "admin_app_skills_beta" {
   count      = local.admin_app_sp == null ? 0 : 1
   schema     = "${local.kit.catalog}.cap_skills_beta"

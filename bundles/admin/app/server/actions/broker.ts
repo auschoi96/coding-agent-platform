@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ALLOWED_APP_ACTIONS,
   ALLOWED_ARM_AGENTS,
+  ALLOWED_ARM_SPEC_KEYS,
   ALLOWED_CALIBRATION_ARM_NAMES,
   ALLOWED_EVAL_JOB_KEYS,
   ALLOWED_EVAL_SUITE_ROLES,
@@ -28,6 +29,7 @@ import {
   ALLOWED_REASONING_EFFORTS,
   ALLOWED_STUDY_RUN_KINDS,
   APP_ACTIONS_AUDIT_NOTICE,
+  EXPLICIT_COMPONENTS,
   MAX_ARM_NAME_CHARS,
   MAX_BYO_ARGV_ITEMS,
   MAX_BYO_ARGV_JSON_CHARS,
@@ -88,6 +90,8 @@ import {
   type StudyMetricTemplateSpec,
   type StudyValueCard,
 } from '../../shared/study-types';
+import { defaultStudioEnvironment, hasStudioArmPins, studioArmPinError } from '../../shared/studio-arm-pins';
+import { assertRegistryImage } from '../assistant/studio-registry';
 import { lookupPrice } from '../assistant/runtime';
 import { loadPricesAsUser } from '../benchmarks';
 import {
@@ -117,6 +121,7 @@ import {
 } from './shipped-suites';
 
 export {
+  ALLOWED_ARM_SPEC_KEYS,
   MAX_DATASET_ARMS,
   SHIPPED_REGISTRY_DATASET_SUITES,
   SHIPPED_SUITE_COUNTS,
@@ -140,8 +145,6 @@ const MODEL_FQN_RE = /^(anthropic|openai)\/([A-Za-z0-9_]+)\.cap_gateway\.([a-z0-
 const SUITE_CHARS_RE = /^[A-Za-z0-9._/-]+$/;
 const PLAIN_DECIMAL_RE = /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/;
 const HARBOR_CONTROL_VARIANT = 'no-policy-tier';
-// Keep the component policy and its separate Harbor baseline slot together.
-const EXPLICIT_COMPONENTS = { shipped_components: 'none', variant: 'study:explicit-components' } as const;
 const SUBAGENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 // Mirrors evals/harbor/cap_harbor/databricks_sandbox.py _SUBAGENT_FILENAME_RE
 const SUBAGENT_FILENAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}\.md$/;
@@ -311,23 +314,6 @@ const ALLOWED_LAUNCH_PARAM_KEYS = new Set([
   'study_run_kind',
   'reason',
   'target_part',
-]);
-// Exact mirror of evals/harbor/cap_harbor/arms.py KEYS (allow_apt_venv / command_allow_apt_venv strictly excluded).
-export const ALLOWED_ARM_SPEC_KEYS = new Set([
-  'name',
-  'agent',
-  'model',
-  'skills',
-  'mcp_servers',
-  'variant',
-  'subagents_dir',
-  'instructions_file',
-  'claude_dropins_dir',
-  'command_argv_json',
-  'command_setup_requirements',
-  'command_pip_find_links',
-  'command_config_dir',
-  'command_env_allowlist',
 ]);
 const ALLOWED_SUITE_SPEC_KEYS = new Set([
   'suite',
@@ -1028,6 +1014,9 @@ function validateArmSpec(raw: unknown, catalog: string, target = ''): EvalArmSpe
   if (raw.mcp_servers !== undefined) {
     spec.mcp_servers = validateMcpServersCsv(raw.mcp_servers, `arm ${name} mcp_servers`);
   }
+  if (typeof raw.runtime_image === 'string') spec.runtime_image = raw.runtime_image;
+  if (typeof raw.sdk_package === 'string') spec.sdk_package = raw.sdk_package;
+  if (typeof raw.mcp_tools === 'string') spec.mcp_tools = raw.mcp_tools;
   if (raw.variant !== undefined) {
     spec.variant = validateVariant(raw.variant, `arm ${name} variant`);
   }
@@ -1319,6 +1308,29 @@ export function validatePrepareRequest(
       `Provide [] or 1 to ${MAX_EVAL_CANDIDATE_ARMS} candidate arm objects.`
     );
   }
+  if (p.arms.some(hasStudioArmPins)) {
+    const error = studioArmPinError(
+      {
+        job_key,
+        current_model: p.model,
+        arms: p.arms,
+        shipped_components: p.shipped_components,
+      },
+      catalog
+    );
+    if (
+      error ||
+      !p.study_id ||
+      p.calibration_mode ||
+      p.reasoning_effort !== undefined ||
+      p.pre_registered_claim !== undefined
+    )
+      throw new ActionRefused(
+        error ?? 'Isolated candidates require a locked study measurement without other overrides.',
+        400,
+        'Use the exact candidate and current setup locked in Step 7.'
+      );
+  }
   const arms: EvalArmSpec[] = p.arms.map((a) => validateArmSpec(a, catalog, target));
   const totalArms = 1 + arms.length;
   if (totalArms > MAX_DATASET_ARMS) {
@@ -1533,6 +1545,7 @@ export function validatePrepareRequest(
       );
 
       if (
+        !hasStudioArmPins(a) &&
         !agentChanged &&
         !modelChanged &&
         !skillsChanged &&
@@ -1558,6 +1571,9 @@ export function validatePrepareRequest(
         effModel,
         effSkills,
         effMcps,
+        a.runtime_image,
+        a.sdk_package,
+        a.mcp_tools,
         effVariant,
         effSubagents,
         armInstructions ?? '',
@@ -1830,6 +1846,9 @@ function canonicalizeArmForStudyCompare(arm: EvalArmSpec | StudyArmDraft): Recor
   if (skills) out.skills = skills;
   const mcp = normCsv(arm.mcp_servers);
   if (mcp) out.mcp_servers = mcp;
+  if (arm.runtime_image !== undefined) out.runtime_image = arm.runtime_image;
+  if (arm.sdk_package !== undefined) out.sdk_package = arm.sdk_package;
+  if (arm.mcp_tools !== undefined) out.mcp_tools = arm.mcp_tools;
   const variant = normStr(arm.variant);
   if (variant) out.variant = variant;
   const subagents = normStr(arm.subagents_dir);
@@ -2055,6 +2074,18 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
     );
   }
 
+  // Revalidate the stored JSON as well as the submission. A digest alone
+  // cannot establish that a plan is executable in this kit or environment.
+  if (Array.isArray(armsPlan?.arms)) {
+    const pinError = studioArmPinError(armsPlan, opts.catalog);
+    if (pinError || (armsPlan.arms.some(hasStudioArmPins) && !defaultStudioEnvironment(environment)))
+      throw new ActionRefused(
+        pinError ?? 'Isolated candidates require the default Ubuntu task environment.',
+        409,
+        'Review and seal the study setup again.',
+        driftCode
+      );
+  }
   let resolvedSuiteDigest: string | undefined = opts.study_suite_digest;
 
   if (opts.mode === 'eval' && opts.evalParams) {
@@ -2268,6 +2299,8 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
  *   (stays byte-identical to `current` aside from its non-baseline `variant`, e.g. `cal:aa-null`).
  */
 export function validateCalibrationArms(arms: ReadonlyArray<EvalArmSpec>): void {
+  if (arms.some(hasStudioArmPins))
+    throw new ActionRefused('Calibration cannot include study setup pins.', 400, 'Use only the calibration controls.');
   if (arms.length < 2 || arms.length > MAX_EVAL_CANDIDATE_ARMS) {
     throw new ActionRefused(
       'Calibration launch requires aa-null and known-bad (plus optional known-good-oracle-hint)',
@@ -2333,6 +2366,8 @@ export interface CalibrationArmsPresetInput {
  * and optional `known-good-oracle-hint`, strictly zero study arms) compatible with `cap_harbor.arms.parse`.
  */
 export function buildCalibrationArmsPreset(input: CalibrationArmsPresetInput): EvalArmSpec[] {
+  if (hasStudioArmPins(input.knownBad) || hasStudioArmPins(input.knownGoodOracleHint))
+    throw new ActionRefused('Calibration cannot include study setup pins.', 400, 'Use only the calibration controls.');
   const knownBadArm: EvalArmSpec = {
     name: 'known-bad',
     variant: input.knownBad.variant ?? 'cal:known-bad',
@@ -2673,6 +2708,9 @@ export function buildParamsSummary(
     if (a.variant) parts.push(`arm_variant=${a.variant}`);
     if (a.skills) parts.push(`arm_skills=${a.skills}`);
     if (a.mcp_servers) parts.push(`arm_mcp=${a.mcp_servers}`);
+    if (a.runtime_image) parts.push(`arm_runtime_image=${a.runtime_image}`);
+    if (a.sdk_package) parts.push(`arm_sdk_package=${a.sdk_package}`);
+    if (a.mcp_tools) parts.push(`arm_mcp_tools=${a.mcp_tools}`);
     if (a.subagents_dir) parts.push(`arm_subagents_dir=${a.subagents_dir}`);
     if (a.instructions_file) parts.push(`arm_instructions_file=${a.instructions_file}`);
     if (a.claude_dropins_dir) parts.push(`arm_claude_dropins_dir=${a.claude_dropins_dir}`);
@@ -4324,6 +4362,21 @@ export function createActionBroker(deps: ActionBrokerDeps) {
   const evalAppId = env.evalAppId ?? '';
   let confirmInFlight = false;
 
+  // UC metadata is read by the app SP only after the caller's OBO study checks.
+  async function verifyStudyImage(params: LaunchEvalRunInput) {
+    const image = params.arms[0]?.runtime_image;
+    if (!image) return;
+    try {
+      await assertRegistryImage(spApiCall, env.catalog, image);
+    } catch {
+      throw new ActionRefused(
+        'The locked runtime image could not be verified.',
+        409,
+        'Check the exact image digest and acceleration status.'
+      );
+    }
+  }
+
   // Review tokens and cost estimates can differ across tabs. The installed
   // tree and release pin the suite and setup. Only a resolved audit receipt
   // advances the request, never a timeout, clock boundary or browser refresh.
@@ -4642,6 +4695,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         study_run_kind: rawParams.study_run_kind ?? (rawParams.calibration_mode ? 'calibration' : 'measurement'),
         evalParams: rawParams,
       });
+      await verifyStudyImage(rawParams);
       params = {
         ...rawParams,
         study_id: studyBinding.study_id,
@@ -4869,6 +4923,12 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       throw new ActionRefused('Request body must be a JSON object', 400, 'Submit a valid confirmation payload.');
     }
     rejectForbiddenKeys(body, 'confirm');
+    if (
+      hasStudioArmPins(body) ||
+      'params' in body ||
+      Object.keys(body).some((key) => ALLOWED_LAUNCH_PARAM_KEYS.has(key))
+    )
+      throw new ActionRefused('Confirmation cannot override the reviewed inputs.', 400, 'Review the action again.');
 
     const effectiveOboApiCall = requireOboApiCall(oboApiCall);
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
@@ -4969,6 +5029,20 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           );
         }
       }
+      if (evalParams?.arms.some(hasStudioArmPins)) {
+        // Only the broker may add the explicit-components slot. Validate all
+        // other signed inputs again against the live kit before replay.
+        const { variant, ...submitted } = evalParams;
+        if (
+          variant !== EXPLICIT_COMPONENTS.variant ||
+          !payload.study_binding ||
+          payload.study_binding.study_run_kind !== 'measurement' ||
+          evalParams.job_key !== payload.job_key ||
+          buildParamsSummary(evalParams, payload.estimated_cost_usd).summary !== payload.params_summary
+        )
+          throw new ActionRefused('Invalid isolated study confirmation.', 409, 'Review the sealed study again.');
+        validatePrepareRequest({ action_name: payload.action_name, params: submitted }, env.catalog, env.target);
+      }
       // G5: Re-resolve locked study revision (+ calibration receipt for measurement runs) at confirm
       // BEFORE spend check, 'started' audit insert, or jobs/run-now to block TOCTOU plan drift.
       if (payload.study_binding) {
@@ -5001,6 +5075,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
             evalParams,
             expectedBinding: payload.study_binding,
           });
+          await verifyStudyImage(evalParams);
         }
       }
       const groupSuites = evalParams && evalParams.suites && evalParams.suites.length > 0 ? evalParams.suites : null;
@@ -5059,7 +5134,13 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         payload.effective_cap_cost_usd
       );
 
-      await verifyJobByIdSp(spApiCall, payload.job_key, payload.job_id, evalAppId);
+      if (evalParams?.arms.some(hasStudioArmPins)) {
+        const installedJob = await lookupAndVerifyEvalJobSp(spApiCall, evalParams.job_key, evalAppId);
+        if (installedJob !== payload.job_id)
+          throw new ActionRefused('The installed study job has changed.', 409, 'Review the sealed study again.');
+      } else {
+        await verifyJobByIdSp(spApiCall, payload.job_key, payload.job_id, evalAppId);
+      }
       await ensureActiveRunCapacitySp(
         spApiCall,
         payload.job_id,
