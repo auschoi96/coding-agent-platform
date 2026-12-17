@@ -62,6 +62,8 @@ import {
   studyTaskDraftSchema,
   correctMapping,
   type StudioTaskDraft,
+  TaskLayoutError,
+  TaskScreeningError,
   TaskMappingError,
 } from './study-task-files';
 import { redactSecrets } from './hooks';
@@ -92,7 +94,7 @@ export interface StudyToolDeps {
   onStudyIntake?: (proposal: StudyIntakeProposal) => void;
   onStudyProposal?: (proposal: StudyStepProposal) => void;
   taskDraft?: { study: StudySpecRevision; slug: string; denylist: string[]; original?: StudioTaskDraft };
-  onTaskRejected?: (draft?: StudioTaskDraft) => void;
+  onTaskRejected?: (draft?: StudioTaskDraft, reason?: 'layout' | 'screening' | 'invalid') => void;
   onStudyTaskProposal?: (proposal: StudyTaskFilesProposal) => void;
   proposeDraft?: (
     input: Omit<SignDraftProposalInput, 'userId' | 'sessionId'>
@@ -293,6 +295,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           content: [{ type: 'text', text: 'This request already received test files. Stop here.' }],
         });
       filesSubmitted = true;
+      let screened = false;
       try {
         const draft = deps.taskDraft;
         if (!draft || !deps.onStudyTaskProposal) throw new Error('Open the task drafting action in Studio.');
@@ -300,13 +303,23 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
         if (redactSecrets(serialized) !== serialized || scanTextForSensitiveTerms(serialized, draft.denylist).length) {
           throw new Error('Remove sensitive information and draft again using synthetic values.');
         }
+        screened = true;
         const corrected = draft.original
           ? correctMapping(draft.original, args, draft.study.metrics?.map((m) => m.name) ?? [])
           : args;
         deps.onStudyTaskProposal(compileStudyTaskFiles(draft.study, draft.slug, corrected));
         return Promise.resolve(ok(deps.wrap, 'propose_study_task_files', { taskSlug: draft.slug, staged: false }));
       } catch (error) {
-        deps.onTaskRejected?.(error instanceof TaskMappingError ? args : undefined);
+        if (screened && error instanceof TaskMappingError) deps.onTaskRejected?.(args);
+        else
+          deps.onTaskRejected?.(
+            undefined,
+            !screened || error instanceof TaskScreeningError
+              ? 'screening'
+              : error instanceof TaskLayoutError
+                ? 'layout'
+                : 'invalid'
+          );
         return Promise.resolve({
           content: [
             {

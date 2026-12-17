@@ -487,6 +487,38 @@ describe('Study Studio task files via chat and background preparation', () => {
     expect(toolResult.mock.calls[3][0].isError).toBe(true);
   });
 
+  it('rebuilds an unsupported layout once from the locked brief without reusing the rejected content', async () => {
+    const args = { ...draft, starterFiles: [{ path: 'template.toml', content: 'untrusted_rejected_body' }] };
+    const { prepare, runTurn } = taskApp({ args });
+    const signal = new AbortController().signal;
+    await expect(prepare({ signal })).rejects.toMatchObject({ repairableDraft: true, validationRejected: false });
+    args.starterFiles = draft.starterFiles;
+    const proposal = await prepare({ signal, repair: true });
+    expect(proposal.taskSlug).toBe(slug);
+    const [turn] = runTurn.mock.calls[1];
+    expect(turn.systemPrompt).toContain('starter layout was rejected');
+    expect(turn.userPrompt).toContain('Correct the weekly totals');
+    expect(turn.userPrompt).not.toContain('untrusted_rejected_body');
+    await expect(prepare({ signal, repair: true })).rejects.toMatchObject({ status: 409 });
+    expect(runTurn).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['screening', 'input.txt', 'private-marker'],
+    ['screening', 'input.txt', 'first line\npassword: synthetic'],
+    ['invalid', '../doc.txt', 'not a starter'],
+  ])('does not authorize automatic generation after %s refusal', async (kind, path, content) => {
+    const { prepare, runTurn } = taskApp({ args: { ...draft, starterFiles: [{ path, content }] } });
+    const signal = new AbortController().signal;
+    await expect(prepare({ signal })).rejects.toMatchObject({
+      validationRejected: true,
+      repairableDraft: false,
+      refusalKind: kind,
+    });
+    await expect(prepare({ signal, repair: true })).rejects.toMatchObject({ status: 409 });
+    expect(runTurn).toHaveBeenCalledOnce();
+  });
+
   it('corrects just the mapping on the original request and cannot replace test or solution files', async () => {
     const args = { ...draft, metricTests: [{ name: 'wrong_metric', tests: [testId] }] };
     const { prepare, runTurn } = taskApp({ args });

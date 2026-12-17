@@ -261,6 +261,9 @@ function Configuration({ study, disabled, onSeal, suggestedPlan, inventory }: Pr
 }
 
 const failureAdvice: Record<StudioFailureCategory, string> = {
+  draft_invalid:
+    'The generated files did not pass validation. Nothing was uploaded for this case. Resume to draft it again from the saved brief.',
+  screening: 'The generated files failed the sensitive data check. Review the case and supply only synthetic inputs.',
   draft_interrupted:
     'Drafting stopped before any files were saved for this case. Resume to draft it again. Model charges may apply.',
   generation: 'The agent couldn’t draft this test. Review the case before trying again.',
@@ -326,8 +329,6 @@ function Preparation({
   const { prepared, submitted } = receipts;
   const pending = names.filter((name) => !prepared.has(name));
   const previous = data.operations.find((op) => op.command === 'prepare');
-  const resume =
-    previous && ['failed', 'cancelled', 'reconcile'].includes(previous.status) ? previous.operationId : undefined;
   const failures = new Map<string, StudioFailureCategory>();
   for (const op of data.operations) {
     if (op.command !== 'prepare') continue;
@@ -341,6 +342,12 @@ function Preparation({
     const reason = failures.get(name);
     return !reason || canResumeStudioDraft(reason);
   });
+  const resume =
+    previous &&
+    (['failed', 'cancelled', 'reconcile'].includes(previous.status) ||
+      (previous.status === 'ready' && remaining.some((name) => failures.has(name))))
+      ? previous.operationId
+      : undefined;
   const canResume = canPrepare && remaining.length > 0;
   async function command(cancel?: StudioOperation) {
     if (guard.current || disabled || (!cancel && !canResume)) return;
