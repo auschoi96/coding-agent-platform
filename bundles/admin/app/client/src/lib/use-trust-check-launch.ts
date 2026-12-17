@@ -7,7 +7,7 @@
 //   card; `/api/cc/actions/confirm` runs ONLY on explicit human confirmation.
 // - Study/revision/digest change immediately invalidates any pending confirmation token or in-flight request.
 
-import { completedGraderCheck, useStudySubmission } from './study-submission';
+import { completedGraderCheck, useStudySubmission, useStudyIdentity, withLaunchLock } from './study-submission';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { AppActionError } from '@/lib/actions';
 import {
@@ -62,6 +62,9 @@ export interface UseTrustCheckLaunchOptions {
   canEdit: boolean;
   guided?: boolean;
   onLaunchSucceeded?: () => void;
+  studioOnce: boolean;
+  beforeConfirm: () => Promise<boolean>;
+  knownAnswerCompleted?: boolean;
 }
 
 export interface UseTrustCheckLaunchResult {
@@ -95,6 +98,38 @@ interface ScopedLaunchState {
   state: TrustCheckLaunchState;
 }
 
+function verifyCheck(study: StudySpecRevision, prepared: PrepareActionResponse, kind: TrustCheckLaunchKind) {
+  const card = prepared?.card;
+  const binding = card?.study_binding;
+  const known = kind === 'known_answer';
+  if (
+    !prepared?.confirm_token ||
+    card?.studio_once !== true ||
+    !binding ||
+    binding.study_id !== study.study_id ||
+    binding.study_revision !== study.revision_num ||
+    binding.study_run_kind !== 'calibration' ||
+    binding.value_card_digest !== study.value_card_digest ||
+    binding.study_lock_digest !== study.study_lock_digest ||
+    card.suite !== study.claims_matrix?.suite_name ||
+    card.has_invisible_unicode ||
+    (card.estimated_cost_usd === null && !card.requires_unknown_cost_ack) ||
+    (known
+      ? card.action_name !== 'launch_known_answer' ||
+        card.job_key !== 'cap_known_answer' ||
+        card.dry_run ||
+        card.estimated_cost_usd !== 0 ||
+        card.arms.length !== 0
+      : card.action_name !== 'launch_eval_run' ||
+        !card.calibration_mode ||
+        card.job_key !== study.arms_plan?.job_key ||
+        card.arms.map((a) => a.name).join(',') !== 'aa-null,known-bad' ||
+        card.attempts !== study.arms_plan?.attempts)
+  ) {
+    throw new Error('The check does not match this benchmark. Review the saved setup again.');
+  }
+}
+
 const IDLE_STATE: TrustCheckLaunchState = { kind: 'idle' };
 
 export function useTrustCheckLaunch({
@@ -102,9 +137,19 @@ export function useTrustCheckLaunch({
   catalog,
   canEdit,
   guided = false,
+  studioOnce,
   onLaunchSucceeded,
+  beforeConfirm,
+  knownAnswerCompleted = false,
 }: UseTrustCheckLaunchOptions): UseTrustCheckLaunchResult {
-  const studyKey = `${study.study_id}:${study.revision_num}:${study.study_lock_digest ?? ''}:${study.value_card_digest ?? ''}`;
+  const user = useStudyIdentity();
+  const studyKey = JSON.stringify([
+    user,
+    canEdit,
+    catalog,
+    study.status,
+    `${study.study_id}:${study.revision_num}:${study.study_lock_digest ?? ''}:${study.value_card_digest ?? ''}`,
+  ]);
   const [scoped, setScoped] = useState<ScopedLaunchState>({ studyKey, state: IDLE_STATE });
   const generationRef = useRef(0);
   const activeKeyRef = useRef(studyKey);
@@ -122,8 +167,18 @@ export function useTrustCheckLaunch({
   }, [studyKey]);
 
   const tracker = useStudySubmission(study, 'trust');
-  const receipt = canEdit ? tracker.submission : undefined;
+  const receipt =
+    canEdit && !(studioOnce && knownAnswerCompleted && tracker.submission?.kind === 'known_answer')
+      ? tracker.submission
+      : undefined;
   let state: TrustCheckLaunchState = scoped.studyKey === studyKey ? scoped.state : IDLE_STATE;
+  if (
+    studioOnce &&
+    knownAnswerCompleted &&
+    (state.kind === 'confirmed' || state.kind === 'error') &&
+    state.launchKind === 'known_answer'
+  )
+    state = IDLE_STATE;
   if (receipt && receipt.kind !== 'measurement') {
     const launchKind = receipt.kind;
     if (receipt.state === 'unknown')
@@ -136,8 +191,10 @@ export function useTrustCheckLaunch({
     else if (state.kind === 'idle' && receipt.result)
       state = { kind: 'confirmed', result: receipt.result, launchKind, guided: receipt.guided };
   }
-  const canKnownAnswer = !receipt && canLaunchStudyKnownAnswer(study, canEdit);
-  const canCalibration = (!receipt || completedGraderCheck(receipt)) && canLaunchStudyCalibration(study, canEdit);
+  const canKnownAnswer = !receipt && !(studioOnce && knownAnswerCompleted) && canLaunchStudyKnownAnswer(study, canEdit);
+  const canCalibration =
+    (studioOnce ? knownAnswerCompleted && !receipt : !receipt || completedGraderCheck(receipt)) &&
+    canLaunchStudyCalibration(study, canEdit);
   const busy = state.kind === 'preparing' || state.kind === 'confirming' || state.kind === 'submitted';
 
   const prepareKnownAnswer = useCallback(
@@ -147,8 +204,9 @@ export function useTrustCheckLaunch({
       generationRef.current = gen;
       setScoped({ studyKey, state: { kind: 'preparing', launchKind: 'known_answer' } });
       try {
-        const prepared = await prepareKnownAnswerForStudy(study, options);
+        const prepared = await prepareKnownAnswerForStudy(study, options, studioOnce);
         if (generationRef.current !== gen || activeKeyRef.current !== studyKey) return;
+        if (studioOnce) verifyCheck(study, prepared, 'known_answer');
         setScoped({
           studyKey,
           state: { kind: 'reviewing', launchKind: 'known_answer', prepared, ackUnknownCost: false },
@@ -159,7 +217,7 @@ export function useTrustCheckLaunch({
         setScoped({ studyKey, state: { kind: 'error', launchKind: 'known_answer', ...parsed } });
       }
     },
-    [canKnownAnswer, study, studyKey]
+    [canKnownAnswer, study, studyKey, studioOnce]
   );
 
   const prepareCalibration = useCallback(
@@ -172,7 +230,7 @@ export function useTrustCheckLaunch({
         const knownBadInstructionsFile =
           calibrationControl(study) === 'plan-only' ? await stagePlanOnlyControl(study.study_id, catalog) : undefined;
         if (generationRef.current !== gen || activeKeyRef.current !== studyKey) return;
-        const prepared = await prepareCalibrationForStudy(study, { ...options, knownBadInstructionsFile });
+        const prepared = await prepareCalibrationForStudy(study, { ...options, knownBadInstructionsFile }, studioOnce);
         if (generationRef.current !== gen || activeKeyRef.current !== studyKey) return;
         if (
           knownBadInstructionsFile &&
@@ -180,6 +238,7 @@ export function useTrustCheckLaunch({
         ) {
           throw new Error('The calibration plan does not include the staged planning-only control. Launch refused.');
         }
+        if (studioOnce) verifyCheck(study, prepared, 'calibration');
         setScoped({
           studyKey,
           state: { kind: 'reviewing', launchKind: 'calibration', prepared, ackUnknownCost: false },
@@ -190,7 +249,7 @@ export function useTrustCheckLaunch({
         setScoped({ studyKey, state: { kind: 'error', launchKind: 'calibration', ...parsed } });
       }
     },
-    [canCalibration, catalog, study, studyKey]
+    [canCalibration, catalog, study, studyKey, studioOnce]
   );
 
   const setAckUnknownCost = useCallback(
@@ -212,26 +271,62 @@ export function useTrustCheckLaunch({
     }
     // Latch synchronously, before React disables Confirm, including across a mode switch.
     if (submittedCards.current.has(prepared)) return;
-    const finish = tracker.begin(launchKind, guided);
-    if (!finish) return;
+    if (activeKeyRef.current !== studyKey || !canEdit) return;
     submittedCards.current.add(prepared);
     const gen = generationRef.current + 1;
     generationRef.current = gen;
     setScoped({ studyKey, state: { kind: 'confirming', launchKind, prepared, ackUnknownCost } });
-    try {
-      const result = await confirmStudyTrustAction(prepared.confirm_token, ackUnknownCost);
-      finish(result);
+    const launched = await withLaunchLock(study.study_lock_digest ?? study.study_id, async () => {
       if (generationRef.current !== gen || activeKeyRef.current !== studyKey) return;
-      setScoped({ studyKey, state: { kind: 'confirmed', launchKind, result, guided } });
-    } catch (err) {
-      finish(undefined, err instanceof AppActionError && err.status >= 400 && err.status < 500 && err.status !== 408);
-      if (generationRef.current !== gen || activeKeyRef.current !== studyKey) return;
-      const parsed = toLaunchError(err, 'Failed to confirm Step 8 launch.');
-      setScoped({ studyKey, state: { kind: 'error', launchKind, ...parsed } });
-      return;
+      if (studioOnce) {
+        const verified = await beforeConfirm();
+        if (generationRef.current !== gen || activeKeyRef.current !== studyKey) return;
+        if (!verified) {
+          setScoped({
+            studyKey,
+            state: { kind: 'error', launchKind, error: 'Recent activity changed. Review the check again.' },
+          });
+          return;
+        }
+      }
+      const finish = tracker.begin(launchKind, guided, knownAnswerCompleted);
+      if (!finish) {
+        setScoped({ studyKey, state: IDLE_STATE });
+        return;
+      }
+      try {
+        const result = await confirmStudyTrustAction(prepared.confirm_token, ackUnknownCost, studioOnce);
+        if (
+          studioOnce &&
+          (!result ||
+            result.action_name !== prepared.card.action_name ||
+            result.job_key !== prepared.card.job_key ||
+            (!result.partial_launch && !/^[1-9]\d*$/.test(String(result.run_id))))
+        )
+          throw new Error('The check may have started. Checking activity.');
+        finish(result);
+        if (generationRef.current !== gen || activeKeyRef.current !== studyKey) return;
+        setScoped({ studyKey, state: { kind: 'confirmed', launchKind, result, guided } });
+      } catch (err) {
+        finish(undefined, err instanceof AppActionError && err.status >= 400 && err.status < 500 && err.status !== 408);
+        if (generationRef.current !== gen || activeKeyRef.current !== studyKey) return;
+        const parsed = toLaunchError(err, 'Failed to confirm Step 8 launch.');
+        setScoped({ studyKey, state: { kind: 'error', launchKind, ...parsed } });
+        return;
+      }
+      if (!guided || launchKind === 'known_answer') successRef.current?.();
+    }).catch(() => false);
+    if (!launched && generationRef.current === gen && activeKeyRef.current === studyKey) {
+      setScoped({
+        studyKey,
+        state: {
+          kind: 'error',
+          launchKind,
+          error: 'Another tab may be submitting this study. Check recent activity before continuing.',
+        },
+      });
     }
-    if (!guided || launchKind === 'known_answer') successRef.current?.();
-  }, [guided, state, studyKey, tracker]);
+  }, [guided, studioOnce, state, studyKey, tracker, canEdit, beforeConfirm, knownAnswerCompleted, study]);
 
   const dismiss = useCallback(() => {
     if (!tracker.dismiss()) return;

@@ -13,7 +13,7 @@ import type {
 import { computeStudyLockDigest, computeValueCardDigest } from '@app/server/studies';
 import { buildCalibrationArmsPreset, buildJobParameters, buildParamsSummary } from '@app/server/actions/broker';
 import { ActionConfirmStore } from '@app/server/actions/confirm';
-import { registerActionRoutes } from '@app/server/actions/routes';
+import { registerActionRoutes, type ActionRoutesDeps } from '@app/server/actions/routes';
 
 const REPO_ROOT = path.resolve(process.cwd(), '../../..');
 const EVAL_APP_ID = '11111111-2222-3333-4444-555555555555';
@@ -167,6 +167,10 @@ function createStudyHarness(
     getStudyRows?: () => SealedFixture[];
     getCalibration?: () => CalReceiptFixture | null;
     getCalibrations?: () => CalReceiptFixture[];
+    putStudioClaim?: ActionRoutesDeps['putStudioClaim'];
+    dailySpend?: number[];
+    activeRuns?: boolean[];
+    loseResponse?: boolean;
     confirmStore?: ActionConfirmStore;
     now?: () => number;
   } = {}
@@ -259,7 +263,7 @@ function createStudyHarness(
       );
     }
     if (/COALESCE\(SUM\(/i.test(statement)) {
-      return Promise.resolve([['0']]);
+      return Promise.resolve([[String(opts.dailySpend?.shift() ?? 0)]]);
     }
     if (/INSERT INTO/i.test(statement)) {
       auditInserts.push(params);
@@ -295,10 +299,11 @@ function createStudyHarness(
         });
       }
       if (method === 'GET' && apiPath === '/api/2.2/jobs/runs/list') {
-        return Promise.resolve({ runs: [] });
+        return Promise.resolve({ runs: opts.activeRuns?.shift() ? [{ run_id: 777 }] : [] });
       }
       if (method === 'POST' && apiPath === '/api/2.2/jobs/run-now') {
         runNowCalls.push(body as Record<string, unknown>);
+        if (opts.loseResponse) throw new Error('Simulated response loss');
         return Promise.resolve({ run_id: 888001 });
       }
       return Promise.reject(new Error(`Unexpected SP API call: ${method} ${apiPath}`));
@@ -309,6 +314,7 @@ function createStudyHarness(
   const confirmStore = opts.confirmStore ?? new ActionConfirmStore({ now: opts.now });
 
   registerActionRoutes(app, asUser, TEST_ENV, {
+    putStudioClaim: opts.putStudioClaim,
     spApiCall,
     oboApiCall: spApiCall,
     oboRunSql,
@@ -347,6 +353,158 @@ function createStudyHarness(
 
   return { callRoute, runNowCalls, auditInserts, studySqlQueries, confirmStore, oboRunSql, spApiCall };
 }
+
+describe('Once-only Studio launches', () => {
+  const study = makeSealedStudy();
+  const getStudy = () => study;
+  const getCalibration = () => ({
+    calibration_id: 'cal-pass',
+    suite_digest: CAL_SUITE_DIGEST,
+    overall_trust_status: 'pass',
+  });
+  const prepare = 'POST /api/cc/actions/prepare';
+  const confirm = 'POST /api/cc/actions/confirm';
+  const measurement = {
+    action_name: 'launch_eval_run',
+    studio_once: true,
+    params: {
+      study_id: study.study_id,
+      job_key: 'cap_harbor_regression',
+      suite: DEFAULT_SUITE,
+      arms: [{ name: 'cand-a', model: ALT_MODEL }],
+      attempts: 3,
+      n_concurrent: 2,
+      model: DEFAULT_MODEL,
+    },
+  };
+  const check = {
+    action_name: 'launch_known_answer',
+    studio_once: true,
+    params: { job_key: 'cap_known_answer', suite: DEFAULT_SUITE, study_id: study.study_id },
+  };
+  const calibration = {
+    ...measurement,
+    params: {
+      ...measurement.params,
+      calibration_mode: true,
+      arms: buildCalibrationArmsPreset({ knownBad: { variant: 'cal:known-bad' } }),
+    },
+  };
+  function storage() {
+    const saved = new Map<string, Buffer>();
+    const putStudioClaim = vi.fn<NonNullable<ActionRoutesDeps['putStudioClaim']>>((path, content, options) => {
+      expect(options).toStrictEqual({ overwrite: false });
+      expect(path).toMatch(/^\/Volumes\/test_cat\/cap_evals\/upload_inbox\/_studio_launch-[a-f0-9]{64}\.json$/);
+      if (saved.has(path)) throw new Error('Already reserved');
+      saved.set(path, content);
+      return Promise.resolve();
+    });
+    return { putStudioClaim, saved };
+  }
+  it.each([check, calibration, measurement])(
+    'protects independently prepared $action_name confirmations across app processes and mode switches',
+    async (request) => {
+      const { putStudioClaim, saved } = storage();
+      const brokers = [1, 2].map(() => createStudyHarness({ getStudy, getCalibration, putStudioClaim }));
+      const cards = await Promise.all(brokers.map((h) => h.callRoute(prepare, request)));
+      for (const card of cards) {
+        expect(card.status).toBe(200);
+        expect(card.body.card).toMatchObject({ studio_once: true });
+      }
+      expect(saved.size).toBe(0);
+      // Neither confirmation repeats the flag. The signed card must preserve it.
+      const outcomes = await Promise.all(
+        brokers.map((h, index) => h.callRoute(confirm, { confirm_token: cards[index].body.confirm_token }))
+      );
+      expect(outcomes.map((o) => o.status).sort()).toEqual([200, 503]);
+      const calls = brokers.flatMap((h) => h.runNowCalls);
+      expect(calls).toHaveLength(1);
+      expect(calls[0].idempotency_token).toMatch(/^[a-f0-9]{64}$/);
+      expect(calls[0].job_parameters).not.toHaveProperty('studio_once');
+      for (const h of brokers) {
+        expect(h.auditInserts.map((row) => row.status)).toEqual([
+          'started',
+          h.runNowCalls.length ? 'succeeded' : 'refused',
+        ]);
+        expect(h.auditInserts[1].action_id).toBe(h.auditInserts[0].action_id);
+      }
+      expect(saved.size).toBe(1);
+      const record = JSON.parse([...saved.values()][0].toString()) as Record<string, unknown>;
+      expect(Object.keys(record).sort()).toEqual(['actionId', 'paramsDigest']);
+    }
+  );
+  it.each([
+    { reason: 'daily cap', dailySpend: [0, 0, 101], status: 403 },
+    { reason: 'unreadable spend', dailySpend: [0, 0, -1], status: 502 },
+    { reason: 'active run', activeRuns: [false, false, true], status: 409 },
+  ])('leaves the locked measurement available for fresh review after a final $reason refusal', async (race) => {
+    const { putStudioClaim } = storage();
+    const h = createStudyHarness({ getStudy, getCalibration, putStudioClaim, ...race });
+    const first = await h.callRoute(prepare, measurement);
+    const consent = { confirm_token: first.body.confirm_token };
+    expect((await h.callRoute(confirm, consent)).status).toBe(race.status);
+    expect(putStudioClaim).not.toHaveBeenCalled();
+    expect(h.auditInserts.map((row) => row.status)).toEqual(['started', 'refused']);
+    expect((await h.callRoute(confirm, consent)).status).not.toBe(200);
+    expect(h.runNowCalls).toHaveLength(0);
+    const next = await h.callRoute(prepare, measurement);
+    expect((await h.callRoute(confirm, { confirm_token: next.body.confirm_token })).status).toBe(200);
+    expect(putStudioClaim).toHaveBeenCalledTimes(1);
+    expect(h.runNowCalls).toHaveLength(1);
+  });
+  it('separates the three decisions, preserves manual repeats and never forwards a client-selected idempotency token', async () => {
+    const { putStudioClaim, saved } = storage();
+    const h = createStudyHarness({ getStudy, getCalibration, putStudioClaim });
+    for (const request of [check, calibration, measurement]) {
+      const card = await h.callRoute(prepare, request);
+      const receipt = await h.callRoute(confirm, {
+        confirm_token: card.body.confirm_token,
+        studio_once: true,
+        idempotency_token: 'ignore-this',
+      });
+      expect(receipt.status).toBe(200);
+    }
+    expect(saved.size).toBe(3);
+    expect(new Set(h.runNowCalls.map((call) => call.idempotency_token)).size).toBe(3);
+    expect(h.runNowCalls.every((call) => call.idempotency_token !== 'ignore-this')).toBe(true);
+    const manual = await h.callRoute(prepare, { action_name: measurement.action_name, params: measurement.params });
+    expect(manual.body.card).not.toHaveProperty('studio_once');
+    expect((await h.callRoute(confirm, { confirm_token: manual.body.confirm_token })).status).toBe(200);
+    expect(h.runNowCalls[3]).not.toHaveProperty('idempotency_token');
+    expect(putStudioClaim).toHaveBeenCalledTimes(3);
+  });
+  it('keeps an ambiguous submission reserved after restart and blocks a second dispatch from chat', async () => {
+    const { putStudioClaim } = storage();
+    const first = createStudyHarness({ getStudy, getCalibration, putStudioClaim, loseResponse: true });
+    const second = createStudyHarness({ getStudy, getCalibration, putStudioClaim });
+    const card = await first.callRoute(prepare, measurement);
+    expect((await first.callRoute(confirm, { confirm_token: card.body.confirm_token })).status).toBe(502);
+    expect(first.runNowCalls).toHaveLength(1);
+    const retry = await second.callRoute(prepare, { action_name: measurement.action_name, params: measurement.params });
+    const failed = await second.callRoute(confirm, { confirm_token: retry.body.confirm_token, studio_once: true });
+    expect(failed.status).toBe(503);
+    expect(second.runNowCalls).toHaveLength(0);
+    expect(second.auditInserts.map((row) => row.status)).toEqual(['started', 'refused']);
+  });
+  it('fails closed before dispatch on an invalid reservation or unavailable storage', async () => {
+    const h = createStudyHarness({
+      getStudy,
+      getCalibration,
+      putStudioClaim: () => Promise.reject(new Error('unavailable')),
+    });
+    for (const invalid of [
+      { ...measurement, studio_once: 'true' },
+      { ...measurement, params: { ...measurement.params, study_id: undefined } },
+      { ...check, params: { ...check.params, dry_run: true } },
+    ]) {
+      expect((await h.callRoute(prepare, invalid)).status).toBe(400);
+    }
+    const card = await h.callRoute(prepare, measurement);
+    expect((await h.callRoute(confirm, { confirm_token: card.body.confirm_token })).status).toBe(503);
+    expect(h.runNowCalls).toHaveLength(0);
+    expect(h.auditInserts.map((row) => row.status)).toEqual(['started', 'refused']);
+  });
+});
 
 describe('Next12 Head 1: Study run binding in broker.ts (G1–G5)', () => {
   it('G1: refuses orphan study provenance fields without study_id', async () => {

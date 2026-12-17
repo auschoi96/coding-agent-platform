@@ -99,6 +99,8 @@ function validLaunchBody(overrides: Record<string, unknown> = {}) {
 }
 
 interface HarnessOptions {
+  putStudioClaim?: (path: string, bytes: Buffer, opts?: { overwrite?: boolean }) => Promise<void>;
+  suiteReceipts?: string[][];
   gateway?: ReturnType<typeof gatewayFixture>;
   env?: KitEnv & { warehouse: string; workspaceId?: string };
   actionsEnv?: () => AppActionsEnv;
@@ -258,6 +260,12 @@ function startHarness(opts: HarnessOptions = {}) {
       }
       return Promise.reject(Object.assign(new Error('PATH_NOT_FOUND'), { errorCode: 'PATH_NOT_FOUND' }));
     }
+    if (params.marker?.startsWith('studio_suite=')) {
+      expect(statement).toContain('clicked_by = current_user()');
+      expect(statement).toContain("array_contains(split(params_summary, ' '), :marker)");
+      const receipts = opts.suiteReceipts ?? [];
+      return Promise.resolve(receipts.map((row) => [...row, String(receipts.length)]));
+    }
     if (/FROM\s+IDENTIFIER\(:tbl\)/i.test(statement)) {
       if (opts.selectError) return Promise.reject(opts.selectError);
       if ('dailySpentRawCell' in opts) {
@@ -372,6 +380,16 @@ function startHarness(opts: HarnessOptions = {}) {
         job_id: id,
         settings: {
           name: nameOverride ?? defaultName,
+          parameters: [
+            {
+              name: 'model',
+              default:
+                id === 22222
+                  ? 'openai/test_cat.cap_gateway.coding_codex'
+                  : 'anthropic/test_cat.cap_gateway.coding_default',
+            },
+          ],
+          tasks: [{ task_key: 'harbor', python_wheel_task: { parameters: ['--model', '{{job.parameters.model}}'] } }],
           run_as: {
             service_principal_name: spOverride ?? EVAL_APP_ID,
           },
@@ -398,6 +416,7 @@ function startHarness(opts: HarnessOptions = {}) {
   };
 
   registerActionRoutes(app, asUser, opts.env ?? TEST_ENV, {
+    putStudioClaim: opts.putStudioClaim,
     actionsEnv: opts.actionsEnv ?? ENABLED_ACTIONS_ENV,
     oboRunSql,
     oboApiCall,
@@ -427,8 +446,20 @@ function gatewayFixture() {
   const config = {
     default_agent: 'CODING_AGENT_CLAUDE_CODE',
     enabled_agents: [
-      { agent: 'CODING_AGENT_CLAUDE_CODE', config: { http_headers: { internal: PRIVATE_SETTING } } },
-      { agent: 'CODING_AGENT_CODEX', config: {} },
+      {
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        config: {
+          models: { model_services: ['test_cat.cap_gateway.coding_default'] },
+          http_headers: { internal: PRIVATE_SETTING },
+        },
+      },
+      {
+        agent: 'CODING_AGENT_CODEX',
+        config: {
+          models: { model_services: ['test_cat.cap_gateway.coding_codex'] },
+          default_models: { default_model: 'test_cat.cap_gateway.coding_codex' },
+        },
+      },
     ],
     skills: { names: ['kit.tools.one-v1'] },
   };
@@ -474,6 +505,197 @@ describe('Benchmark launches with a reviewed Gateway snapshot', () => {
   const prepare = '/api/cc/actions/prepare';
   const confirm = '/api/cc/actions/confirm';
   const body = (digest: string, suite = OWN_SUITE) => validLaunchBody({ gateway_config_inputs: digest, suite });
+
+  function guided(gateway: ReturnType<typeof gatewayFixture>, attempts = 1) {
+    return {
+      action_name: 'launch_eval_run',
+      studio_suite: true,
+      params: {
+        job_key: 'cap_harbor_regression',
+        suite: OWN_SUITE,
+        arms: [],
+        attempts,
+        n_concurrent: 2,
+        gateway_config_inputs: gateway.current,
+      },
+    };
+  }
+
+  it('reserves one paid launch across two tabs with independent signers and a shared create-only claim', async () => {
+    const gateway = gatewayFixture();
+    const claims = new Set<string>();
+    const putStudioClaim = vi.fn((path: string) => {
+      if (claims.has(path)) return Promise.reject(new Error('Already reserved'));
+      claims.add(path);
+      return Promise.resolve();
+    });
+    const tabs = [startHarness({ gateway, putStudioClaim }), startHarness({ gateway, putStudioClaim })];
+    const cards = await Promise.all(tabs.map((tab) => tab.request('POST', prepare, guided(gateway))));
+    const key = (cards[0].body.card as Record<string, unknown>).studio_suite_key;
+    expect(key).toMatch(/^[a-f0-9]{64}$/);
+    expect(cards[1].body.card).toMatchObject({ studio_suite_key: key, previous_suite_run_id: null });
+    expect(cards[1].body.confirm_token).not.toBe(cards[0].body.confirm_token);
+    const results = await Promise.all(
+      tabs.map((tab, i) =>
+        tab.request('POST', confirm, {
+          confirm_token: cards[i].body.confirm_token,
+          acknowledge_unknown_cost: true,
+        })
+      )
+    );
+    expect(results.map((r) => r.status).sort()).toEqual([200, 503]);
+    expect(putStudioClaim).toHaveBeenCalledTimes(2);
+    expect(putStudioClaim).toHaveBeenCalledWith(
+      '/Volumes/test_cat/cap_evals/upload_inbox/_studio_launch-' + String(key) + '.json',
+      expect.any(Buffer),
+      { overwrite: false }
+    );
+    const launches = tabs.flatMap((tab) => tab.calls.spApi.filter((call) => call.method === 'POST'));
+    expect(launches.map((call) => call.payload)).toEqual([
+      {
+        job_id: 11111,
+        idempotency_token: key,
+        job_parameters: { suite: OWN_SUITE, attempts: '1', n_concurrent: '2' },
+      },
+    ]);
+    const audits = tabs.map((tab) => tab.calls.oboSql.filter((c) => c.params.status).map((c) => c.params));
+    const [start, success] = audits[results.findIndex((r) => r.status === 200)];
+    const [other, refused] = audits[results.findIndex((r) => r.status === 503)];
+    expect(start.status).toBe('started');
+    expect(success).toMatchObject({ action_id: start.action_id, status: 'succeeded' });
+    expect(other.status).toBe('started');
+    expect(refused).toMatchObject({ action_id: other.action_id, status: 'refused', result_run_id: '' });
+    expect(refused.params_summary).toBe(start.params_summary);
+
+    // The losing tab can finish last. Its refusal cannot clear the winning tab's pending launch.
+    const suiteReceipts = [refused, other, start].map((row) => [row.action_id, row.status, row.result_run_id]);
+    const next = startHarness({ gateway, putStudioClaim, suiteReceipts });
+    const review = () => next.request('POST', prepare, guided(gateway));
+    expect((await review()).status).toBe(409);
+    suiteReceipts.splice(1, 0, [success.action_id, success.status, success.result_run_id]);
+    const reviewed = await review();
+    expect(reviewed.body.card).toMatchObject({ previous_suite_run_id: success.result_run_id });
+    expect((reviewed.body.card as { studio_suite_key: string }).studio_suite_key).not.toBe(key);
+    expect(putStudioClaim).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves the guided suite unclaimed when the Gateway changes after the audit insert', async () => {
+    const gateway = gatewayFixture();
+    const putStudioClaim = vi.fn(async () => {});
+    const h = startHarness({ gateway, putStudioClaim });
+    const card = await h.request('POST', prepare, guided(gateway));
+    gateway.afterStarted = () => {
+      gateway.active = { runs: [{ run_id: 123 }] };
+    };
+    const result = await h.request('POST', confirm, {
+      confirm_token: card.body.confirm_token,
+      acknowledge_unknown_cost: true,
+    });
+    expect(result.status).toBe(409);
+    expect(putStudioClaim).not.toHaveBeenCalled();
+    expect(h.calls.spApi.some((c) => c.method === 'POST')).toBe(false);
+  });
+
+  it('holds ambiguous submissions across fresh reviews and rotates only after a resolved receipt', async () => {
+    const gateway = gatewayFixture();
+    const suiteReceipts: string[][] = [];
+    const putStudioClaim = vi.fn(async () => {});
+    const h = startHarness({ gateway, putStudioClaim, suiteReceipts, runNowError: new Error('timeout') });
+    const review = () => h.request('POST', prepare, guided(gateway));
+    const first = await review();
+    const stale = await review();
+    const lost = await h.request('POST', confirm, {
+      confirm_token: first.body.confirm_token,
+      acknowledge_unknown_cost: true,
+    });
+    expect(lost.body.error).toContain('outcome is unknown');
+    const started = h.calls.oboSql.find((c) => c.params.status === 'started')!.params;
+    const id = started.action_id;
+    expect(started.params_summary).toContain('studio_suite=');
+    suiteReceipts.push([id, 'started', '']);
+    expect((await review()).status).toBe(409);
+    suiteReceipts.unshift([id, 'failed', '']);
+    expect((await review()).status).toBe(409);
+    suiteReceipts[0] = [id, 'succeeded', '12345'];
+    const retry = await review();
+    expect(retry.body.card).toMatchObject({
+      previous_suite_run_id: '12345',
+      studio_suite_key: expect.not.stringMatching(
+        (first.body.card as { studio_suite_key: string }).studio_suite_key
+      ) as unknown,
+    });
+    expect(
+      (await h.request('POST', confirm, { confirm_token: stale.body.confirm_token, acknowledge_unknown_cost: true }))
+        .status
+    ).toBe(409);
+    expect(putStudioClaim).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires a signed guided review and cost consent before reserving an intentional rerun', async () => {
+    const gateway = gatewayFixture();
+    const putStudioClaim = vi.fn(async () => {});
+    const suiteReceipts = [
+      ['old', 'succeeded', '9876'],
+      ['old', 'started', ''],
+    ];
+    const h = startHarness({ gateway, putStudioClaim, suiteReceipts, pricesYaml: null });
+    const review = () => h.request('POST', prepare, guided(gateway));
+    const first = await review();
+    expect(first.body.card).toMatchObject({ requires_unknown_cost_ack: true, previous_suite_run_id: '9876' });
+    expect((await h.request('POST', confirm, { confirm_token: first.body.confirm_token })).status).toBe(400);
+    const next = await review();
+    const altered = await h.request('POST', confirm, {
+      confirm_token: next.body.confirm_token,
+      acknowledge_unknown_cost: true,
+      studio_suite_key: 'a'.repeat(64),
+    });
+    expect(altered.status).toBe(400);
+    expect(putStudioClaim).not.toHaveBeenCalled();
+    const approved = await review();
+    const result = await h.request('POST', confirm, {
+      confirm_token: approved.body.confirm_token,
+      acknowledge_unknown_cost: true,
+    });
+    expect(result.status).toBe(200);
+    expect(putStudioClaim).toHaveBeenCalledTimes(1);
+    expect(h.calls.spApi.find((call) => call.method === 'POST')?.payload).toMatchObject({
+      idempotency_token: (first.body.card as { studio_suite_key: string }).studio_suite_key,
+    });
+  });
+
+  it('keeps guided reservations exclusive to current Gateway suite reviews', async () => {
+    const gateway = gatewayFixture();
+    const h = startHarness({ gateway });
+    const request = guided(gateway);
+    for (const invalid of [
+      { ...request, studio_suite: 'true' },
+      { ...request, studio_once: true },
+      { ...request, params: { ...request.params, gateway_config_inputs: undefined } },
+      { ...request, params: { ...request.params, gateway_config_inputs: gateway.historical } },
+      { ...request, params: { ...request.params, suite: 'suites/smoke.yaml' } },
+    ])
+      expect((await h.request('POST', prepare, invalid)).status).toBe(400);
+    expect(h.calls.spApi.some((call) => call.method === 'POST')).toBe(false);
+  });
+
+  it('scopes guided keys to the caller, workload, setup and installed release', async () => {
+    const gateway = gatewayFixture();
+    async function key(opts: HarnessOptions = {}, request = guided(gateway)) {
+      const h = startHarness({ gateway, ...opts });
+      const response = await h.request('POST', prepare, request);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      return (response.body.card as { studio_suite_key: string }).studio_suite_key;
+    }
+    const first = await key();
+    expect(await key()).toBe(first);
+    expect(await key({ oboUser: 'other@example.com' })).not.toBe(first);
+    expect(await key({}, guided(gateway, 2))).not.toBe(first);
+    const codex = guided(gateway);
+    codex.params.job_key = 'cap_harbor_codex';
+    expect(await key({}, codex)).not.toBe(first);
+    gateway.release = gateway.record.release = 'b'.repeat(64);
+    expect(await key()).not.toBe(first);
+  });
 
   it.each(['current', 'historical'] as const)(
     'binds %s to the installed tree and sends only Job parameters',

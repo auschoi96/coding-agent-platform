@@ -4,7 +4,7 @@ import { KitContext, useJson } from '@/lib/kit';
 import { prepareAppAction } from '@/lib/actions';
 import type { BenchmarkSuiteSummary } from '../../../shared/benchmark-types';
 import type { PartsHistoryResponse } from '../../../shared/parts-types';
-import { MAX_EVAL_ATTEMPTS, type PrepareActionResponse } from '../../../shared/action-types';
+import { MAX_EVAL_ATTEMPTS, studioRunnerModel, type PrepareActionResponse } from '../../../shared/action-types';
 import { ActionConfirmCard } from './ActionConfirmCard';
 import { RollbackPartDialog, type RollbackTarget } from './RollbackPartDialog';
 
@@ -30,21 +30,40 @@ export function readSnapshot(text: string, scope: string) {
   return digest;
 }
 
-export function SuiteGatewayRun({ suite }: { suite: BenchmarkSuiteSummary }) {
+interface SuiteRunProps {
+  suite: BenchmarkSuiteSummary;
+  /** Studio has already shown the suite version. Stay on this installation. */
+  reviewedInputsDigest?: string;
+}
+export function SuiteGatewayRun({ suite, reviewedInputsDigest }: SuiteRunProps) {
   const kit = useContext(KitContext);
   const [open, setOpen] = useState(false);
   if (!kit) return null;
   const scope = JSON.stringify([kit.workspaceUrl, kit.catalog, kit.target]);
-  if (!open)
+  if (!open && reviewedInputsDigest === undefined)
     return (
       <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
         Test this suite
       </Button>
     );
-  return <GatewayReview key={JSON.stringify([scope, kit.user, suite.suitePath])} suite={suite} scope={scope} />;
+  return (
+    <GatewayReview
+      key={JSON.stringify([scope, kit.user, suite.suitePath, reviewedInputsDigest])}
+      suite={suite}
+      scope={scope}
+      catalog={kit.catalog}
+      reviewedInputsDigest={reviewedInputsDigest}
+    />
+  );
 }
 
-function GatewayReview({ suite, scope }: { suite: BenchmarkSuiteSummary; scope: string }) {
+function GatewayReview({
+  suite,
+  scope,
+  catalog,
+  reviewedInputsDigest,
+}: SuiteRunProps & { scope: string; catalog: string }) {
+  const guided = reviewedInputsDigest !== undefined;
   const history = useJson<PartsHistoryResponse>('/api/cc/parts/history?partKind=coding_agent_config');
   const [selected, setSelected] = useState('');
   const [job, setJob] = useState<'cap_harbor_regression' | 'cap_harbor_codex'>('cap_harbor_regression');
@@ -53,6 +72,7 @@ function GatewayReview({ suite, scope }: { suite: BenchmarkSuiteSummary; scope: 
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [prepared, setPrepared] = useState<PrepareActionResponse | null>(null);
+  const [rerun, setRerun] = useState(false);
   const pending = useRef(false);
   const current = history.data?.currentDigest;
   const snapshot = selected || current || '';
@@ -69,7 +89,15 @@ function GatewayReview({ suite, scope }: { suite: BenchmarkSuiteSummary; scope: 
   if (selected && !saved.has(selected)) saved.set(selected, 'Saved reference');
   const disabled = busy || !!prepared;
   const historical = !!snapshot && snapshot !== current;
-  const allowed = !!current && hash.test(current) && hash.test(snapshot) && !history.error && !history.loading;
+  const changed = guided && current !== reviewedInputsDigest;
+  const allowed =
+    !changed && !!current && hash.test(current) && hash.test(snapshot) && !history.error && !history.loading;
+  if (guided && changed && !history.loading && !history.error)
+    return (
+      <p role="alert">
+        The installed settings changed or are unavailable. Reopen the suite to verify its current version.
+      </p>
+    );
   async function review() {
     if (!allowed || pending.current || prepared) return;
     pending.current = true;
@@ -78,6 +106,7 @@ function GatewayReview({ suite, scope }: { suite: BenchmarkSuiteSummary; scope: 
     try {
       const result = await prepareAppAction({
         action_name: 'launch_eval_run',
+        ...(guided ? { studio_suite: true } : {}),
         params: {
           job_key: job,
           suite: suite.suitePath,
@@ -95,10 +124,20 @@ function GatewayReview({ suite, scope }: { suite: BenchmarkSuiteSummary; scope: 
         c.action_name !== 'launch_eval_run' ||
         c.suites !== undefined ||
         c.job_key !== job ||
+        (guided &&
+          (typeof c.studio_suite_key !== 'string' ||
+            !hash.test(c.studio_suite_key) ||
+            (c.previous_suite_run_id !== null &&
+              (typeof c.previous_suite_run_id !== 'string' || !/^[1-9]\d*$/.test(c.previous_suite_run_id))) ||
+            c.n_concurrent !== 2 ||
+            snapshot !== reviewedInputsDigest ||
+            c.requires_unknown_cost_ack !== (c.estimated_cost_usd === null) ||
+            (c.estimated_cost_usd !== null && (!Number.isFinite(c.estimated_cost_usd) || c.estimated_cost_usd < 0)))) ||
         c.attempts !== attempts ||
         c.arms.length !== 0
       )
         throw new Error('The deployed settings or review changed. Refresh before trying again.');
+      setRerun(false);
       setPrepared(result);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unable to verify the selected configuration.');
@@ -108,34 +147,48 @@ function GatewayReview({ suite, scope }: { suite: BenchmarkSuiteSummary; scope: 
     }
   }
   return (
-    <section className="space-y-3 rounded-lg border p-4 text-sm" aria-label="Test suite with Unity Gateway">
-      <h3 className="font-semibold">Test {suite.suiteName} with Unity Gateway</h3>
+    <section
+      className="space-y-3 rounded-lg border p-4 text-sm"
+      aria-label={guided ? 'Review this evaluation' : 'Test suite with Unity Gateway'}
+    >
+      <h3 className="font-semibold">
+        {guided ? 'Evaluate with the current settings' : `Test ${suite.suiteName} with Unity Gateway`}
+      </h3>
       <p>
-        {suite.tasks.length} tasks · {suite.tasks.length * attempts} planned trials. All tasks run with the deployed
-        tools and skills and the runner’s configured model.
+        {guided
+          ? `${suite.tasks.length} ${suite.tasks.length === 1 ? 'task' : 'tasks'} × ${attempts} ${attempts === 1 ? 'attempt' : 'attempts'} = ${suite.tasks.length * attempts} ${suite.tasks.length * attempts === 1 ? 'trial' : 'trials'} with the installed tools and skills.`
+          : `${suite.tasks.length} tasks · ${suite.tasks.length * attempts} planned trials. All tasks run with the deployed tools and skills and the runner’s configured model.`}
       </p>
+      {guided && (
+        <p>
+          Required runner model <code className="break-all">{studioRunnerModel(job, catalog)}</code>. The selected
+          agent’s default must match before the evaluation can start.
+        </p>
+      )}
       {history.loading && <p role="status">Checking saved configurations…</p>}
       {history.error && <p role="alert">Couldn’t load the configuration history.</p>}
       {!history.loading && !history.error && !current && <p role="alert">No installed configuration is available.</p>}
-      <fieldset disabled={disabled} className="grid gap-3 md:grid-cols-3">
-        <label className="grid gap-1">
-          Gateway configuration
-          <select
-            className="min-w-0 rounded border p-2"
-            value={selected}
-            onChange={(e) => {
-              setSelected(e.target.value);
-              setError('');
-            }}
-          >
-            <option value="">Current · {current?.slice(0, 12)}</option>
-            {[...saved].map(([id, name]) => (
-              <option value={id} key={id}>
-                {name} · {id.slice(0, 12)}
-              </option>
-            ))}
-          </select>
-        </label>
+      <fieldset disabled={disabled} className={guided ? 'grid gap-3 sm:grid-cols-2' : 'grid gap-3 md:grid-cols-3'}>
+        {!guided && (
+          <label className="grid gap-1">
+            Gateway configuration
+            <select
+              className="min-w-0 rounded border p-2"
+              value={selected}
+              onChange={(e) => {
+                setSelected(e.target.value);
+                setError('');
+              }}
+            >
+              <option value="">Current · {current?.slice(0, 12)}</option>
+              {[...saved].map(([id, name]) => (
+                <option value={id} key={id}>
+                  {name} · {id.slice(0, 12)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <label className="grid gap-1">
           Coding agent
           <select
@@ -161,49 +214,51 @@ function GatewayReview({ suite, scope }: { suite: BenchmarkSuiteSummary; scope: 
           </select>
         </label>
       </fieldset>
-      <details>
-        <summary className="cursor-pointer">Save or open a configuration reference</summary>
-        <p className="my-2 text-muted-foreground">
-          The YAML points to a snapshot in this workspace. Access is checked again on review. Model service routing and
-          client policies are managed separately.
-        </p>
-        {allowed && (
-          <a
-            className="text-link underline"
-            download={'gateway-' + snapshot.slice(0, 12) + '.yaml'}
-            href={'data:application/yaml;charset=utf-8,' + encodeURIComponent(snapshotYaml(scope, snapshot))}
-          >
-            Save YAML reference
-          </a>
-        )}
-        <input
-          type="file"
-          aria-label="Open YAML reference"
-          accept=".yaml,.yml"
-          className="mt-2 block"
-          disabled={disabled}
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            e.target.value = '';
-            if (!file || pending.current) return;
-            pending.current = true;
-            setBusy(true);
-            setError('');
-            void (async () => {
-              try {
-                if (file.size > 4096) throw new Error('Choose a saved Gateway reference up to 4 KB.');
-                const digest = readSnapshot(await file.text(), scope);
-                setSelected(digest);
-              } catch (err) {
-                setError(err instanceof Error ? err.message : 'Could not load the saved configuration.');
-              } finally {
-                pending.current = false;
-                setBusy(false);
-              }
-            })();
-          }}
-        />
-      </details>
+      {!guided && (
+        <details>
+          <summary className="cursor-pointer">Save or open a configuration reference</summary>
+          <p className="my-2 text-muted-foreground">
+            The YAML points to a snapshot in this workspace. Access is checked again on review. Model service routing
+            and client policies are managed separately.
+          </p>
+          {allowed && (
+            <a
+              className="text-link underline"
+              download={'gateway-' + snapshot.slice(0, 12) + '.yaml'}
+              href={'data:application/yaml;charset=utf-8,' + encodeURIComponent(snapshotYaml(scope, snapshot))}
+            >
+              Save YAML reference
+            </a>
+          )}
+          <input
+            type="file"
+            aria-label="Open YAML reference"
+            accept=".yaml,.yml"
+            className="mt-2 block"
+            disabled={disabled}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (!file || pending.current) return;
+              pending.current = true;
+              setBusy(true);
+              setError('');
+              void (async () => {
+                try {
+                  if (file.size > 4096) throw new Error('Choose a saved Gateway reference up to 4 KB.');
+                  const digest = readSnapshot(await file.text(), scope);
+                  setSelected(digest);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : 'Could not load the saved configuration.');
+                } finally {
+                  pending.current = false;
+                  setBusy(false);
+                }
+              })();
+            }}
+          />
+        </details>
+      )}
       {historical && (
         <div className="space-y-2 rounded border p-3">
           <p>
@@ -244,10 +299,21 @@ function GatewayReview({ suite, scope }: { suite: BenchmarkSuiteSummary; scope: 
           {error}
         </p>
       )}
-      {prepared ? (
-        <ActionConfirmCard prepared={prepared} onCancel={() => setPrepared(null)} />
+      {guided && prepared?.card.previous_suite_run_id && !rerun ? (
+        <div className="space-y-2">
+          <p role="status">
+            You already started run {prepared.card.previous_suite_run_id} with these settings. Another run may incur
+            additional charges.
+          </p>
+          <Button onClick={() => setRerun(true)}>Review a new run</Button>
+          <Button variant="outline" onClick={() => setPrepared(null)}>
+            Cancel
+          </Button>
+        </div>
+      ) : prepared ? (
+        <ActionConfirmCard prepared={prepared} guidedSuite={guided} onCancel={() => setPrepared(null)} />
       ) : (
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Button
             disabled={!allowed || busy || !suite.tasks.length || suite.unprovenTasks.length > 0}
             onClick={() => void review()}

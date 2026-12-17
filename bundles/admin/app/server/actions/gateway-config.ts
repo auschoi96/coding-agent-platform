@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { studioRunnerModel } from '../../shared/action-types';
 import { canonicalJsonStringify } from '../../shared/study-types';
 import { CODING_AGENT_UPDATE_MASK_KEYS, ENV_NAME_RE, parseJsonStrict, SHA256_RE } from '../input-edits';
 import {
@@ -130,9 +131,62 @@ interface GatewayChecks {
   sql: SqlRunner;
   sp: ApiCall;
   harness: string;
+  /** Only for a guided suite. Use the broker's resolved (on confirm, signed) Job ID. */
+  studioJobId?: string;
   reviewed: string;
   suite: string;
   isShippedSuite: () => Promise<boolean>;
+}
+
+// The live config has already matched the reviewed, content-addressed snapshot.
+// A matching snapshot alone says nothing about the model used when the runner
+// receives no model override. Check the actual Job and its Harbor argument too.
+async function verifyStudioRunner(checks: GatewayChecks, jobId: string, doc: unknown) {
+  const { harness, env, sp } = checks;
+  const claude = harness === 'CODING_AGENT_CLAUDE_CODE';
+  if ((!claude && harness !== 'CODING_AGENT_CODEX') || !/^[1-9]\d*$/.test(jobId)) {
+    refuse('Cannot verify the selected evaluation runner.');
+  }
+  const model = studioRunnerModel(claude ? 'cap_harbor_regression' : 'cap_harbor_codex', env.catalog);
+  const service = model.slice(model.indexOf('/') + 1);
+  const agents: unknown[] = isObj(doc) && Array.isArray(doc.enabled_agents) ? doc.enabled_agents : [];
+  const agent = agents.find((item) => isObj(item) && item.agent === harness);
+  const config = isObj(agent) && isObj(agent.config) ? agent.config : {};
+  const offered = isObj(config.models) ? config.models.model_services : undefined;
+  const defaults = config.default_models;
+  if (!Array.isArray(offered) || !offered.includes(service) || (defaults !== undefined && !isObj(defaults))) {
+    refuse('The selected agent must offer the required runner model. Check its installed model list.');
+  }
+  // Only Claude's managed settings fall back to the first offered model
+  // (infra/terraform/workspace/modules/client-files/main.tf).
+  const effective: unknown =
+    defaults && 'default_model' in defaults ? defaults.default_model : claude ? offered[0] : undefined;
+  if (effective !== service) {
+    refuse(
+      'The selected agent’s default model does not match the required runner model. Review its settings or choose another agent.'
+    );
+  }
+
+  const job = await sp('GET', '/api/2.2/jobs/get', { job_id: jobId });
+  if (!isObj(job) || String(job.job_id) !== jobId || job.next_page_token || !isObj(job.settings)) {
+    refuse('Cannot verify the evaluation runner’s model settings.');
+  }
+  const { parameters, tasks } = job.settings;
+  const models: unknown[] = Array.isArray(parameters) ? parameters.filter((p) => isObj(p) && p.name === 'model') : [];
+  const harbor: unknown[] = Array.isArray(tasks) ? tasks.filter((t) => isObj(t) && t.task_key === 'harbor') : [];
+  const task = harbor.length === 1 && isObj(harbor[0]) ? harbor[0].python_wheel_task : null;
+  const args = isObj(task) ? task.parameters : null;
+  if (
+    models.length !== 1 ||
+    !isObj(models[0]) ||
+    models[0].default !== model ||
+    !Array.isArray(args) ||
+    args.filter((arg) => typeof arg === 'string' && (arg === '--model' || arg.startsWith('--model='))).length !== 1 ||
+    !args.includes('--model') ||
+    args[args.indexOf('--model') + 1] !== '{{job.parameters.model}}'
+  ) {
+    refuse('The evaluation runner cannot be verified to use the required model. Check the deployed runner settings.');
+  }
 }
 
 async function installation({ env, obo }: GatewayChecks, expected?: Binding): Promise<Binding> {
@@ -184,6 +238,9 @@ export async function verifyGatewayDeployment(checks: GatewayChecks, expected: B
       managedHash(live.coding_agent_configs[0], checks.harness) !== configHash
     ) {
       refuse('The live Gateway configuration does not match the reviewed snapshot.');
+    }
+    if (checks.studioJobId !== undefined) {
+      await verifyStudioRunner(checks, checks.studioJobId, live.coding_agent_configs[0]);
     }
     await installation(checks, expected);
     await checkDeployJob(checks.sp, checks.env.target, expected.installed_release);

@@ -66,21 +66,26 @@ gateway, identities, Sandboxes, evaluation package and result storage. A SQL que
 
 ### Start with a goal
 
-Open **Evals → Study Studio**. Describe the work or attach a guide or sessions. The agent can
-propose the goal, criteria, checks, task examples and initial setup together. It asks for a choice
-when an answer changes the design. Pick a suggested reply or write your own.
+Open **Evals → Study Studio**. Chat opens for new and returning studies. Describe the work or attach
+an example. A goal and an existing agent are enough for a first measurement. When a choice changes the
+design, pick a suggested reply or write your own. Open **Manual setup** to edit the same study by field.
 
-Check the short summary. Expand **Review criteria, tasks and setup** for the pass rules, failure cases and evidence.
-Ask for changes in the same chat. Choose **Save as editable draft** to keep editing, or **Lock criteria
-and prepare tests** to fix the success criteria. The agent checks installed tasks and drafts missing
-eligible tests from your plan on Default Ubuntu. It can also propose the comparison settings. Drafting
-can incur model costs. Neither action launches an evaluation.
+Review the proposed outcome, checks, evidence and cases together. Ask for changes, edit the proposal or
+save an editable draft. **Approve design and prepare tests** locks the success criteria and starts
+preparing eligible cases on the default Ubuntu environment. Drafting uses model credits. You can leave
+the page once the workspace has accepted preparation. Open **Activity** to check progress. If preparation
+stops, resume the missing cases from the saved study. A new sign-in can be necessary after interruption.
 
-Review the scenarios together. If drafting stops, resume the remaining tasks without recreating finished drafts.
-You can also use a real session or provide task files. Stage and prove the drafts before closing the page.
-For a complete set, review the combined change and plan in Studio. **Approve and apply** records the approval,
-checks it against the plan and submits that change. Wait for installation before locking the run setup.
-An existing runner is available for each supported agent. No new job is required.
+**Verify tests** uses compute to check the examples and grading rules. A failed check blocks installation.
+Review the proposed additions and choose **Prepare installation plan**. After reviewing the exact plan,
+**Approve and apply** records your approval and applies that plan. Check the installed cases before locking
+the run setup. Studio uses the existing evaluation runner.
+
+Open **Suites** or **Use a saved suite** to search installed custom benchmarks. Review the case count,
+checks and version. **Use in chat** keeps the selected version with the conversation. **Review run options**
+checks that the version is still installed and lets you evaluate it without generating tests again.
+An older approved snapshot may never have been installed. A change in the scoring rules or cases can
+make comparisons invalid.
 
 To reuse a benchmark, open **Benchmarks**, select a suite and choose **Test this suite**. The YAML reference
 identifies an approved coding-agent configuration in this workspace. It contains no credentials or service
@@ -99,8 +104,9 @@ Add the tool to the candidate and keep the model, tasks, attempts and policy tie
 applies to calibration. The run uses a separate variant so it cannot stand in for the published setup.
 Check the run evidence for tool use before attributing a result to the tool.
 
-Confirm calibration and measurement separately. Keep Studio open for automatic checks of calibration
-receipts and results. If a read fails, use Refresh to check again. You can switch to **Manual setup** for individual fields.
+Confirm calibration and measurement separately. If a launch response is missing, check activity before
+retrying. In the report, compare the observed settings and matched cases. A configured tool or a tool call
+alone cannot establish which provider answered. Download the report or JSON to keep the evidence.
 
 ### Use multiple workspace sessions
 

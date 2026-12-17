@@ -1,7 +1,6 @@
 import { escapeInvisibleChars } from '@/lib/assistant';
 import { isBaselineCard } from '../../../../shared/study-types';
 import type { StudyClaimSpec, StudyDesign, StudyMetricTemplateSpec } from '../../../../shared/study-types';
-import { Step7ComponentsReview } from './Step7ComponentsReview';
 
 function label(name: string) {
   return escapeInvisibleChars(name.replaceAll('_', ' '));
@@ -57,16 +56,31 @@ function Defaults({ design }: { design: StudyDesign }) {
         {plan?.n_concurrent != null && ` · Up to ${plan.n_concurrent} at once`}
       </p>
       {plan && plan.arms.length > 0 && <p>Compare with · {plan.arms.map((arm) => label(arm.name)).join(', ')}</p>}
-      {plan && <Step7ComponentsReview plan={plan} />}
+      {plan && (
+        <p>
+          {plan.shipped_components === 'none'
+            ? 'All setups start without published skills or tools. Workspace policies still apply.'
+            : 'Each setup includes published skills and tools by default.'}
+        </p>
+      )}
+      {plan?.arms.map((arm) =>
+        arm.skills || arm.mcp_servers || arm.model ? (
+          <p key={arm.name}>
+            {escapeInvisibleChars(arm.name)}
+            {arm.model && ` · Model · ${escapeInvisibleChars(arm.model)}`}
+            {arm.skills && ` · Skills · ${escapeInvisibleChars(arm.skills)}`}
+            {arm.mcp_servers && ` · Tools · ${escapeInvisibleChars(arm.mcp_servers)}`}
+          </p>
+        ) : null
+      )}
       {brief.citations.map(({ source, ref, note }) => (
         <p key={source + ref}>
           {escapeInvisibleChars(source)} · {escapeInvisibleChars(ref)}
           {note && ` — ${escapeInvisibleChars(note)}`}
         </p>
       ))}
-      {brief.out_of_scope.length > 0 && <p>Out of scope · {brief.out_of_scope.map(escapeInvisibleChars).join(', ')}</p>}
       {card.non_productivity_caveat && <p>{escapeInvisibleChars(card.non_productivity_caveat)}</p>}
-      <p className="text-muted-foreground">Task proof is still required before launch.</p>
+      <p className="text-muted-foreground">Each task still needs verification before the evaluation can start.</p>
     </div>
   );
 }
@@ -75,6 +89,7 @@ export function StudyDesignPreview({ design }: { design: StudyDesign }) {
   const { purpose_brief: brief, value_card: card, claims_matrix: matrix, metrics, arms_plan: plan } = design;
   const goal = escapeInvisibleChars(brief.summary);
   const tasks = matrix.rows;
+  const required = metrics.filter((metric) => metric.kind === 'gating');
   const workTypes = new Set(tasks.map((task) => label(task.work_type)));
   const scopes = new Set(card.claims.map(scope));
   const mode = !plan
@@ -100,7 +115,7 @@ export function StudyDesignPreview({ design }: { design: StudyDesign }) {
         <p className="line-clamp-2 font-semibold group-has-[details[open]]/design:line-clamp-none">{goal}</p>
       </div>
       <dl className="grid gap-2 sm:grid-cols-2">
-        <CheckSummary title="Required checks" checks={metrics.filter((metric) => metric.kind === 'gating')} />
+        <CheckSummary title="Required checks" checks={required} />
         <CheckSummary title="Report-only" checks={metrics.filter((metric) => metric.kind !== 'gating')} />
       </dl>
       <p>
@@ -112,6 +127,24 @@ export function StudyDesignPreview({ design }: { design: StudyDesign }) {
         {' · '}
         {scopes.size === 1 ? scope(card.claims[0]) : 'Scope varies by check'}
       </p>
+      {plan && (
+        <p>
+          {plan.job_key === 'cap_harbor_codex' ? 'Codex' : 'Claude Code'}
+          {plan.current_model && ` · ${escapeInvisibleChars(plan.current_model)}`}
+          {plan.arms.length > 0 && ` compared with ${plan.arms.map((arm) => label(arm.name)).join(', ')}`}
+          {' · '}
+          {plan.attempts} {plan.attempts === 1 ? 'attempt' : 'attempts'} per task per setup
+          {' · '}
+          {tasks.length * (1 + plan.arms.length) * plan.attempts} planned evaluation attempts
+        </p>
+      )}
+      {!plan && card.planned_attempts != null && <p>{card.planned_attempts} planned attempts per task per setup</p>}
+      <p className="text-muted-foreground">
+        {plan?.estimated_cost_usd == null
+          ? 'Evaluation cost is unknown.'
+          : 'Estimated evaluation cost · $' + plan.estimated_cost_usd}
+      </p>
+      {brief.out_of_scope.length > 0 && <p>Out of scope · {brief.out_of_scope.map(escapeInvisibleChars).join(', ')}</p>}
       <details>
         <summary className="cursor-pointer font-medium text-link">Review criteria, tasks and setup</summary>
         <div className="mt-3 space-y-4 border-t border-border pt-3">
@@ -140,18 +173,17 @@ export function StudyDesignPreview({ design }: { design: StudyDesign }) {
           <div className="space-y-2">
             <h4 className="font-semibold">Tasks</h4>
             {tasks.map((task) => {
-              const covered = checks.filter(
-                ({ claim, metric }) =>
-                  (!metric || metric.kind === 'gating') && task.claims_covered.includes(claim.claim_id)
-              );
+              // Legacy tasks without an explicit list use every required
+              // metric. Claim coverage alone never determines what must pass.
+              const mustPass = task.required_metrics ?? (paired ? required.map((metric) => metric.name) : null);
+              const covered = checks.filter(({ claim }) => task.claims_covered.includes(claim.claim_id));
               return (
                 <div key={task.task_slug} className="border-l-2 border-border pl-3">
                   <p className="font-medium">
                     {label(task.work_type)} · {escapeInvisibleChars(task.prompt_goal)}
                   </p>
-                  <p>
-                    {paired ? 'Must pass' : 'Covers'} · {covered.map(({ name }) => name).join(', ')}
-                  </p>
+                  {!paired && <p>Covers · {covered.map(({ name }) => name).join(', ')}</p>}
+                  {mustPass ? <p>Must pass · {mustPass.map(label).join(', ')}</p> : <p>All required checks apply.</p>}
                   {task.report_only_metrics.length > 0 && (
                     <p>Report-only · {task.report_only_metrics.map(label).join(', ')}</p>
                   )}

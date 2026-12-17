@@ -15,6 +15,9 @@ import {
   Label,
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, Play, ShieldCheck, X } from 'lucide-react';
+import { studioText } from '@/lib/studio-language';
+import { escapeInvisibleChars } from '@/lib/format';
+import type { StudySpecRevision } from '../../../../shared/study-types';
 import { StudioLaunchResult } from './StudioLaunchResult';
 import { REPEATABILITY_NOTICE } from '@/lib/trust-check-actions';
 import type { TrustCheckLaunchKind, UseTrustCheckLaunchResult } from '@/lib/use-trust-check-launch';
@@ -32,19 +35,25 @@ function formatBrokerCost(costUsd: number | null): string {
 export interface TrustCheckLaunchCardProps {
   launch: UseTrustCheckLaunchResult;
   guided?: boolean;
+  study?: StudySpecRevision;
   busy?: boolean;
 }
 
-export function TrustCheckLaunchCard({ launch, guided = false, busy = false }: TrustCheckLaunchCardProps) {
+export function TrustCheckLaunchCard({ launch, study, guided = false, busy = false }: TrustCheckLaunchCardProps) {
   const { state, setAckUnknownCost, confirmPending, dismiss } = launch;
 
   if (state.kind === 'idle') return null;
-  if (state.kind === 'submitted') return <p role="status">Check submitted. Waiting for the workspace run ID…</p>;
+  if (state.kind === 'submitted')
+    return (
+      <p role="status">
+        {guided ? 'Checking whether the request started…' : 'Check submitted. Waiting for the workspace run ID…'}
+      </p>
+    );
 
   const title = guided
     ? state.launchKind === 'calibration'
-      ? 'Calibration'
-      : 'Grader check'
+      ? 'Repeatability check'
+      : 'Known answers check'
     : launchKindTitle(state.launchKind);
 
   if (state.kind === 'preparing') {
@@ -75,15 +84,17 @@ export function TrustCheckLaunchCard({ launch, guided = false, busy = false }: T
         <AlertTriangle className="size-4" aria-hidden="true" />
         <AlertTitle className="flex items-center justify-between gap-2">
           <span>
-            {title} — {isPlanDrift ? 'Study plan drift detected' : 'Launch refused'}
+            {title} — {guided ? 'Unable to start' : isPlanDrift ? 'Study plan drift detected' : 'Launch refused'}
           </span>
           <Button type="button" variant="ghost" size="sm" onClick={dismiss} data-testid="trust-check-dismiss-btn">
             Dismiss
           </Button>
         </AlertTitle>
         <AlertDescription className="space-y-1 text-xs">
-          <div>{state.error}</div>
-          {state.nextAction && <div className="text-muted-foreground">{state.nextAction}</div>}
+          <div>{guided ? studioText(state.error) : state.error}</div>
+          {state.nextAction && (
+            <div className="text-muted-foreground">{guided ? studioText(state.nextAction) : state.nextAction}</div>
+          )}
         </AlertDescription>
       </Alert>
     );
@@ -92,6 +103,7 @@ export function TrustCheckLaunchCard({ launch, guided = false, busy = false }: T
   if (state.kind === 'confirmed') {
     return (
       <StudioLaunchResult
+        guided={guided}
         result={state.result}
         prefix="trust-check"
         title={title}
@@ -119,8 +131,8 @@ export function TrustCheckLaunchCard({ launch, guided = false, busy = false }: T
             <CardDescription className="text-xs">
               {guided
                 ? state.launchKind === 'calibration'
-                  ? 'Run calibration only. This won’t launch the measurement.'
-                  : 'Test the grader against known answers. This won’t start calibration.'
+                  ? 'This checks consistency. You’ll review measurement separately.'
+                  : 'Test the scoring rules with known answers. This uses no paid model calls.'
                 : 'Review the study-bound broker parameters below. No Databricks Job starts until you click Confirm & Launch.'}
             </CardDescription>
           </div>
@@ -132,7 +144,7 @@ export function TrustCheckLaunchCard({ launch, guided = false, busy = false }: T
         </div>
       </CardHeader>
       <CardContent className="space-y-3 text-xs">
-        {state.launchKind === 'calibration' && (
+        {!guided && state.launchKind === 'calibration' && (
           <div className="[overflow-wrap:anywhere]" data-testid="calibration-review-notice">
             <p>The current setup and its identical copy (aa-null) run without study candidates.</p>
             {controlFile ? (
@@ -145,7 +157,7 @@ export function TrustCheckLaunchCard({ launch, guided = false, busy = false }: T
             )}
           </div>
         )}
-        <StudyLaunchPlan card={card} guided={guided} />
+        <StudyLaunchPlan study={study} card={card} guided={guided} />
 
         {card.requires_unknown_cost_ack && (
           <div className="flex items-start gap-2 rounded-md border border-border bg-muted/40 p-2.5">
@@ -157,8 +169,12 @@ export function TrustCheckLaunchCard({ launch, guided = false, busy = false }: T
               onCheckedChange={(checked) => setAckUnknownCost(checked === true)}
             />
             <Label htmlFor="trust-check-ack-unknown-cost" className="cursor-pointer text-xs leading-snug">
-              {card.unknown_cost_warning ??
-                'Estimated cost is unknown. I acknowledge this launch counts against the per-launch maximum cap.'}
+              {guided ? (
+                <UnknownCost card={card} />
+              ) : (
+                (card.unknown_cost_warning ??
+                'Estimated cost is unknown. I acknowledge this launch counts against the per-launch maximum cap.')
+              )}
             </Label>
           </div>
         )}
@@ -182,7 +198,7 @@ export function TrustCheckLaunchCard({ launch, guided = false, busy = false }: T
             data-testid="trust-check-confirm-btn"
           >
             <Play className="mr-1.5 size-3.5" aria-hidden="true" />
-            {isConfirming ? 'Launching…' : 'Confirm & Launch'}
+            {isConfirming ? 'Launching…' : guided ? 'Confirm and run check' : 'Confirm & Launch'}
           </Button>
         </div>
       </CardContent>
@@ -195,10 +211,12 @@ export function StudyLaunchPlan({
   card,
   guided,
   measurement = false,
+  study,
 }: {
   card: ActionConfirmCardData;
   guided: boolean;
   measurement?: boolean;
+  study?: StudySpecRevision;
 }) {
   const costs = (
     <>
@@ -217,6 +235,95 @@ export function StudyLaunchPlan({
       </div>
     </>
   );
+  if (guided) {
+    const checking = card.action_name === 'launch_known_answer';
+    const count = new Set(study?.claims_matrix?.rows.map((row) => row.task_slug)).size;
+    const configurations = card.arms.length + 1;
+    const tasks = card.cost_basis_note.match(/(\d+) (?:own-work )?tasks × (\d+) attempts × (\d+) arm/);
+    const exact =
+      tasks && Number(tasks[2]) === card.attempts && Number(tasks[3]) === configurations ? Number(tasks[1]) : 0;
+    const cases = exact || count;
+    const current = study?.arms_plan?.current_model?.split('.').at(-1);
+    const agent = card.job_key === 'cap_harbor_codex' ? 'Codex' : 'Claude Code';
+    const control = card.arms.some((a) => a.name === 'known-bad' && a.instructions_file);
+    return (
+      <section className="space-y-2 text-sm [overflow-wrap:anywhere]">
+        <div data-testid={measurement ? 'step9-study-binding' : 'trust-check-study-binding'}>
+          <strong>
+            {escapeInvisibleChars(
+              card.suite
+                .split('/')
+                .at(-1)
+                ?.replace(/\.yaml$/, '') || 'Your benchmark'
+            )}
+          </strong>
+          {checking ? (
+            <p>{cases ? cases + ' planned cases' : 'Case count unavailable'} · no model calls</p>
+          ) : (
+            <>
+              <p>
+                {exact ? '' : 'Planned scope · '}
+                {cases ? cases + ' cases' : 'Case count unknown'} × {card.attempts} attempts × {configurations} setups
+                {cases ? ' = ' + cases * card.attempts * configurations + ' trials' : ''}
+              </p>
+              <p>
+                Current · {agent}
+                {current && ' · ' + escapeInvisibleChars(current)}
+              </p>
+              {measurement ? (
+                card.arms.map((a) => (
+                  <p key={a.name}>
+                    {escapeInvisibleChars(a.name)} ·{' '}
+                    {a.agent === 'command'
+                      ? 'Custom workflow'
+                      : a.agent === 'codex'
+                        ? 'Codex'
+                        : a.agent === 'claude-code'
+                          ? 'Claude Code'
+                          : agent}
+                    {a.model && ' · ' + escapeInvisibleChars(a.model.split('.').at(-1))}
+                    {a.mcp_servers &&
+                      ' · ' + (a.mcp_servers === 'system.ai.genie_one_mcp' ? 'Genie One' : 'Selected tools')}
+                    {a.skills && ' · Selected skills'}
+                  </p>
+                ))
+              ) : (
+                <p data-testid="calibration-review-notice">
+                  {control
+                    ? 'Includes an identical copy and a weaker copy instructed to plan only. Verify that it skipped implementation before interpreting the result.'
+                    : 'Repeatability only. The ability to detect weaker work remains unverified.'}
+                </p>
+              )}
+              {study?.arms_plan?.shipped_components === 'none' && (
+                <p>Published skills and tools are excluded. Only explicitly selected additions apply.</p>
+              )}
+            </>
+          )}
+        </div>
+        <dl className="grid gap-2 sm:grid-cols-2">{costs}</dl>
+        {card.has_invisible_unicode && (
+          <p role="alert">This plan contains hidden characters. Review the original setup before continuing.</p>
+        )}
+        {card.trial_only_model_notes?.map((note) => (
+          <p key={note}>{studioText(note)}</p>
+        ))}
+        <details className="text-xs text-muted-foreground">
+          <summary className="cursor-pointer">Cost and approval details</summary>
+          <p>
+            {checking
+              ? 'No model spend. Computing resources may still have a cost.'
+              : card.estimated_cost_usd === null
+                ? 'The price or trial estimate is unavailable.'
+                : 'Estimated from configured prices and expected model usage. Actual cost can vary.'}
+          </p>
+          <p>
+            Each started request counts toward daily spending, even if it fails. Your approval is recorded under your
+            name and visible to authorized reviewers.
+          </p>
+        </details>
+      </section>
+    );
+  }
   const plan = (
     <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
       <div>
@@ -251,34 +358,19 @@ export function StudyLaunchPlan({
   );
   return (
     <>
-      {guided ? (
-        <>
-          <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">{costs}</dl>
-          <p>{card.spend_counting_note}</p>
-          {card.trial_only_model_notes?.map((note) => (
-            <p key={note}>{note}</p>
-          ))}
-          {card.has_invisible_unicode && (
-            <p className="text-destructive">
-              The plan contains invisible characters. Review the parameters before launching.
-            </p>
-          )}
-          <details className="space-y-2 [overflow-wrap:anywhere]">
-            <summary className="cursor-pointer">Launch details and study lock</summary>
-            {plan}
-            <p className="font-mono">
-              {card.action_name} · {card.params_summary}
-            </p>
-          </details>
-        </>
-      ) : (
-        <>
-          {plan}
-          <p>{card.spend_counting_note}</p>
-        </>
-      )}
+      {plan}
+      <p>{card.spend_counting_note}</p>
       <p className="text-muted-foreground">{card.cost_basis_note}</p>
       <p className="text-muted-foreground">{card.audit_notice}</p>
+    </>
+  );
+}
+
+export function UnknownCost({ card }: { card: ActionConfirmCardData }) {
+  return (
+    <>
+      I accept that the cost is unknown. This counts as {formatBrokerCost(card.max_launch_usd)} toward the daily limit
+      even if it fails after starting. Actual charges could be higher.
     </>
   );
 }

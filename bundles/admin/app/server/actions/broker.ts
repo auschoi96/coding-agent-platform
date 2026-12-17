@@ -4324,7 +4324,78 @@ export function createActionBroker(deps: ActionBrokerDeps) {
   const evalAppId = env.evalAppId ?? '';
   let confirmInFlight = false;
 
-  function gatewayChecks(params: LaunchEvalRunInput, sql: SqlRunner, obo: ApiCall) {
+  // Review tokens and cost estimates can differ across tabs. The installed
+  // tree and release pin the suite and setup. Only a resolved audit receipt
+  // advances the request, never a timeout, clock boundary or browser refresh.
+  async function suiteReservation(
+    sql: SqlRunner,
+    caller: string,
+    target: string,
+    params: LaunchEvalRunInput,
+    binding: { installed_inputs_digest: string; installed_release: string }
+  ) {
+    if (
+      params.gateway_config_inputs !== binding.installed_inputs_digest ||
+      !params.suite.startsWith(`envs/${env.target}/suites/`) ||
+      params.n_concurrent !== 2
+    )
+      throw new ActionRefused('Invalid guided suite request.', 400, 'Review the current installed suite.');
+    const digest = (v: unknown) => createHash('sha256').update(canonicalJsonStringify(v)).digest('hex');
+    const scope = digest([
+      'studio-suite-v1',
+      env.workspaceId,
+      env.catalog,
+      env.target,
+      caller,
+      target,
+      binding,
+      buildJobParameters(params),
+    ]);
+    const marker = 'studio_suite=' + scope;
+    let rows: string[][];
+    try {
+      rows = await sql(
+        `SELECT action_id, status, result_run_id, COUNT(*) OVER () AS total FROM IDENTIFIER(:tbl)
+       WHERE clicked_by = current_user() AND clicked_by = :caller AND target_resource = :target
+         AND action_name = 'launch_eval_run' AND array_contains(split(params_summary, ' '), :marker)
+       ORDER BY clicked_at DESC, action_id DESC, CASE WHEN status = 'started' THEN 1 ELSE 0 END`,
+        { tbl: tableName(env.catalog), caller, target, marker }
+      );
+    } catch (e) {
+      throw classifyActionsSqlError(e, 'read');
+    }
+    // Concurrent confirmations interleave. Pair each outcome with its own start.
+    // A refused tab cannot advance the key or hide another tab's unresolved dispatch.
+    const unresolved = () =>
+      new ActionRefused(
+        'An earlier launch may already be in progress.',
+        409,
+        'Check the earlier evaluation before continuing. No additional run was submitted.'
+      );
+    const actions = new Map<string, string[][]>();
+    for (const row of rows) {
+      const [id, , , total] = row;
+      if (!id || Number(total) !== rows.length) throw unresolved();
+      const pair = actions.get(id);
+      if (pair) pair.push(row);
+      else actions.set(id, [row]);
+    }
+    let latest: string[] | undefined;
+    for (const pair of actions.values()) {
+      const [outcome, start] = pair;
+      if (pair.length !== 2 || start[1] !== 'started' || start[2]) throw unresolved();
+      if (outcome[1] === 'refused' && !outcome[2]) continue;
+      if (outcome[1] !== 'succeeded' || !/^[1-9]\d*$/.test(outcome[2])) throw unresolved();
+      latest ??= outcome;
+    }
+    return {
+      marker,
+      key: digest([scope, latest?.[0] ?? null]),
+      previousRun: latest?.[2] ?? null,
+    };
+  }
+
+  function gatewayChecks(params: LaunchEvalRunInput, sql: SqlRunner, obo: ApiCall, studioJobId?: string) {
     if (!params.gateway_config_inputs) return undefined;
     const { suite } = params;
     return {
@@ -4332,6 +4403,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       sql,
       obo,
       sp: spApiCall,
+      studioJobId,
       reviewed: params.gateway_config_inputs,
       harness: HARNESS_AGENT_ID[params.job_key],
       suite,
@@ -4402,7 +4474,11 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     return resolved;
   }
 
-  async function prepareKnownAnswer(oboRunSql: SqlRunner, body: unknown): Promise<PrepareActionResponse> {
+  async function prepareKnownAnswer(
+    oboRunSql: SqlRunner,
+    body: unknown,
+    studioOnce: boolean
+  ): Promise<PrepareActionResponse> {
     const { action_name, params: rawParams } = validateKnownAnswerPrepareRequest(body);
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
@@ -4455,6 +4531,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       estimated_cost_usd: estimatedCostUsd,
       ...(studyBinding ? { study_binding: studyBinding } : {}),
       validated_known_answer_params: params,
+      ...(studioOnce ? { studio_once: true } : {}),
     });
 
     const card: ActionConfirmCardData = {
@@ -4464,6 +4541,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       suite: params.suite,
       arms: [],
       attempts: 1,
+      ...(studioOnce ? { studio_once: true } : {}),
       n_concurrent: 1,
       estimated_cost_usd: estimatedCostUsd,
       cost_basis_note: 'Deterministic known-answer check (zero LLM calls; $0.00 model spend)',
@@ -4500,8 +4578,42 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     body: unknown,
     oboApiCall?: ApiCall
   ): Promise<PrepareActionResponse> {
+    const studioSuite = isObj(body) && body.studio_suite !== undefined;
+    if (studioSuite && isObj(body)) {
+      const { studio_suite, ...request } = body;
+      if (
+        studio_suite !== true ||
+        request.action_name !== 'launch_eval_run' ||
+        request.studio_once !== undefined ||
+        !isObj(request.params) ||
+        !request.params.gateway_config_inputs
+      )
+        throw new ActionRefused('Invalid guided suite request.', 400, 'Review the current installed suite.');
+      body = request;
+    }
+    // Studio can request stricter duplicate protection only for a single sealed
+    // study action. Never pass the flag through to job parameters.
+    const studioOnce = isObj(body) && body.studio_once !== undefined;
+    if (studioOnce && isObj(body)) {
+      const { studio_once, ...request } = body;
+      const p = request.params;
+      if (
+        studio_once !== true ||
+        !isObj(p) ||
+        !p.study_id ||
+        p.suites !== undefined ||
+        p.dry_run ||
+        p.gateway_config_inputs !== undefined
+      )
+        throw new ActionRefused(
+          'This action cannot be reserved for a study.',
+          400,
+          'Review one saved study configuration.'
+        );
+      body = request;
+    }
     if (isObj(body) && body.action_name === 'launch_known_answer') {
-      return prepareKnownAnswer(oboRunSql, body);
+      return prepareKnownAnswer(oboRunSql, body, studioOnce);
     }
     const effectiveOboApiCall = requireOboApiCall(oboApiCall);
     const { action_name, params: rawParams } = validatePrepareRequest(body, env.catalog, env.target);
@@ -4509,7 +4621,10 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
     await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
 
-    const checks = gatewayChecks(rawParams, oboRunSql, effectiveOboApiCall);
+    const reviewedJob = studioSuite
+      ? await lookupAndVerifyEvalJobSp(spApiCall, rawParams.job_key, evalAppId)
+      : undefined;
+    const checks = gatewayChecks(rawParams, oboRunSql, effectiveOboApiCall, reviewedJob);
     const gateway = checks ? await verifyGatewayLaunch(checks) : undefined;
     let studyBinding: StudyLaunchBinding | undefined;
     let params: LaunchEvalRunInput = rawParams;
@@ -4646,12 +4761,20 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       childBreakdowns
     );
 
-    const jobId = await lookupAndVerifyEvalJobSp(spApiCall, params.job_key, evalAppId);
+    const jobId = reviewedJob ?? (await lookupAndVerifyEvalJobSp(spApiCall, params.job_key, evalAppId));
     await ensureActiveRunCapacitySp(spApiCall, jobId, params.job_key, groupSuites ? groupSuites.length : null);
 
     const targetResource = `${params.job_key}:${jobId}`;
     const paramsSha256 = computeParamsSha256(params, estimatedCostUsd);
-    const { summary, hasInvisibleUnicode: hasInvisible } = buildParamsSummary(params, estimatedCostUsd);
+    if (studioSuite && !gateway) {
+      throw new ActionRefused('Missing guided suite settings.', 400, 'Review the current installed suite.');
+    }
+    const reservation =
+      studioSuite && gateway
+        ? await suiteReservation(oboRunSql, clickedBy, targetResource, params, gateway.binding)
+        : undefined;
+    const { summary: baseSummary, hasInvisibleUnicode: hasInvisible } = buildParamsSummary(params, estimatedCostUsd);
+    const summary = reservation ? baseSummary + ' ' + reservation.marker : baseSummary;
 
     const { confirmToken, confirmTokenId, expiresAt } = confirmStore.sign({
       clicked_by: clickedBy,
@@ -4665,16 +4788,20 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       ...(effectiveCapCostUsd !== undefined ? { effective_cap_cost_usd: effectiveCapCostUsd } : {}),
       ...(childMetadata ? { child_metadata: childMetadata } : {}),
       ...(gateway ? { gateway_binding: gateway.binding } : {}),
+      ...(reservation ? { studio_suite_key: reservation.key } : {}),
       ...(studyBinding ? { study_binding: studyBinding } : {}),
       validated_params: params,
+      ...(studioOnce ? { studio_once: true } : {}),
     });
 
     const measurementGroupRoles = groupSuites ? canonicalGroupRoles(groupSuites) : undefined;
     const card: ActionConfirmCardData = {
       action_name,
+      ...(studioOnce ? { studio_once: true } : {}),
       job_key: params.job_key,
       target_resource: targetResource,
       suite: params.suite,
+      ...(reservation ? { studio_suite_key: reservation.key, previous_suite_run_id: reservation.previousRun } : {}),
       ...(gateway
         ? {
             gateway_config_inputs: params.gateway_config_inputs,
@@ -4735,7 +4862,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
   async function confirmLaunchEval(
     oboRunSql: SqlRunner,
     body: unknown,
-    oboApiCall?: ApiCall
+    oboApiCall?: ApiCall,
+    createStudioClaim?: (path: string, bytes: Buffer) => Promise<void>
   ): Promise<ConfirmActionResponse> {
     if (!isObj(body)) {
       throw new ActionRefused('Request body must be a JSON object', 400, 'Submit a valid confirmation payload.');
@@ -4752,6 +4880,19 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       throw new ActionRefused(verified.error, verified.status, 'Prepare the action again from the UI.');
     }
     const payload = verified.payload;
+    // A switch to the manual editor cannot lower a restriction signed at review.
+    // A switch to chat can add the same restriction to a manually prepared study.
+    const studioOnce = payload.studio_once || body.studio_once === true;
+    if (
+      (body.studio_once !== undefined && body.studio_once !== true) ||
+      (studioOnce &&
+        (!payload.study_binding ||
+          payload.validated_known_answer_params?.dry_run ||
+          payload.validated_params?.suites ||
+          payload.gateway_binding))
+    ) {
+      throw new ActionRefused('Invalid once-only study confirmation.', 400, 'Review the saved study again.');
+    }
 
     if (payload.estimated_cost_usd === null && body.acknowledge_unknown_cost !== true) {
       throw new ActionRefused(
@@ -4779,17 +4920,37 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       if (payload.action_name === 'launch_eval_run' && !evalParams) {
         throw new ActionRefused('Invalid eval-launch confirmation payload', 400, 'Prepare the action again.');
       }
-      const checks = evalParams && gatewayChecks(evalParams, oboRunSql, effectiveOboApiCall);
+      const checks =
+        evalParams &&
+        gatewayChecks(
+          evalParams,
+          oboRunSql,
+          effectiveOboApiCall,
+          payload.studio_suite_key ? payload.job_id : undefined
+        );
       if (checks && evalParams) {
         if (
           !payload.gateway_binding ||
           Object.keys(body).some((key) => key !== 'confirm_token' && key !== 'acknowledge_unknown_cost') ||
-          computeParamsSha256(evalParams, payload.estimated_cost_usd) !== payload.params_sha256 ||
-          buildParamsSummary(evalParams, payload.estimated_cost_usd).summary !== payload.params_summary
+          computeParamsSha256(evalParams, payload.estimated_cost_usd) !== payload.params_sha256
         ) {
           throw new ActionRefused('Invalid Gateway launch confirmation.', 400, 'Review the launch again.');
         }
         validatePrepareRequest({ action_name: payload.action_name, params: evalParams }, env.catalog, env.target);
+        const reservation = payload.studio_suite_key
+          ? await suiteReservation(oboRunSql, clickedBy, payload.target_resource, evalParams, payload.gateway_binding)
+          : undefined;
+        const { summary } = buildParamsSummary(evalParams, payload.estimated_cost_usd);
+        if (reservation?.key !== payload.studio_suite_key) {
+          throw new ActionRefused(
+            'The launch review changed.',
+            409,
+            'Check for an earlier run before reviewing again.'
+          );
+        }
+        if ((reservation ? summary + ' ' + reservation.marker : summary) !== payload.params_summary) {
+          throw new ActionRefused('Invalid Gateway launch confirmation.', 400, 'Review the launch again.');
+        }
       }
       const gateway = checks ? await verifyGatewayLaunch(checks, payload.gateway_binding) : undefined;
       // A component exclusion and its distinct baseline slot must travel together.
@@ -4907,40 +5068,34 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       );
 
       const actionId = randomUUID();
+      const audit = {
+        action_id: actionId,
+        clicked_by: clickedBy,
+        action_name: payload.action_name,
+        target_resource: payload.target_resource,
+        params_sha256: payload.params_sha256,
+        params_summary: payload.params_summary,
+        confirm_token_id: payload.confirm_token_id,
+        estimated_cost_usd: payload.estimated_cost_usd,
+      };
+      const recordRefusal = (error_code?: AppActionErrorCode) =>
+        insertAuditRowObo(oboRunSql, table, { ...audit, status: 'refused', error_code }).catch(() => undefined);
 
-      // CRITICAL INVARIANT: Insert 'started' via OBO SQL BEFORE calling jobs/run-now.
-      // If this insert fails for any reason, refuse immediately — NEVER call jobs/run-now unaudited.
+      // The audit reserves spend before the final checks. A failed insert must stop dispatch.
       try {
-        await insertAuditRowObo(oboRunSql, table, {
-          action_id: actionId,
-          clicked_by: clickedBy,
-          action_name: payload.action_name,
-          target_resource: payload.target_resource,
-          params_sha256: payload.params_sha256,
-          params_summary: payload.params_summary,
-          confirm_token_id: payload.confirm_token_id,
-          estimated_cost_usd: payload.estimated_cost_usd,
-          status: 'started',
-        });
+        await insertAuditRowObo(oboRunSql, table, { ...audit, status: 'started' });
       } catch (e) {
         throw classifyActionsSqlError(e, 'write');
       }
 
-      // Post-'started' TOCTOU re-check (covers multi-instance races before calling jobs/run-now):
-      const postInsertDailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd);
+      const postInsertDailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd).catch(
+        async (e: unknown) => {
+          await recordRefusal();
+          throw e;
+        }
+      );
       if (postInsertDailySpentUsd > guardrails.dailyUsdCap) {
-        await insertAuditRowObo(oboRunSql, table, {
-          action_id: actionId,
-          clicked_by: clickedBy,
-          action_name: payload.action_name,
-          target_resource: payload.target_resource,
-          params_sha256: payload.params_sha256,
-          params_summary: payload.params_summary,
-          confirm_token_id: payload.confirm_token_id,
-          estimated_cost_usd: payload.estimated_cost_usd,
-          status: 'refused',
-          error_code: 'DAILY_CAP_RACE',
-        }).catch(() => undefined);
+        await recordRefusal('DAILY_CAP_RACE');
         throw new ActionRefused(
           `24h eval spend limit exceeded after audit reservation ($${postInsertDailySpentUsd.toFixed(2)} > $${guardrails.dailyUsdCap.toFixed(2)})`,
           403,
@@ -4963,18 +5118,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
             : e instanceof ActionRefused && e.status === 409
               ? 'ACTIVE_RUN_RACE'
               : 'ACTIVE_RUN_CHECK_FAILED';
-        await insertAuditRowObo(oboRunSql, table, {
-          action_id: actionId,
-          clicked_by: clickedBy,
-          action_name: payload.action_name,
-          target_resource: payload.target_resource,
-          params_sha256: payload.params_sha256,
-          params_summary: payload.params_summary,
-          confirm_token_id: payload.confirm_token_id,
-          estimated_cost_usd: payload.estimated_cost_usd,
-          status: 'refused',
-          error_code: errCode,
-        }).catch(() => undefined);
+        await recordRefusal(errCode);
         throw e;
       }
 
@@ -5164,12 +5308,54 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           ? buildKnownAnswerJobParameters(kaParams)
           : buildJobParameters(evalParams!);
 
+      // Claim the reviewed decision only after all preflight checks. Never release
+      // a create-only claim, even if the Jobs response is lost or the app restarts.
+      let dispatchKey = payload.studio_suite_key;
+      let slot = dispatchKey;
+      if (studioOnce && payload.study_binding) {
+        const binding = payload.study_binding;
+        const digest = (v: unknown) => createHash('sha256').update(canonicalJsonStringify(v)).digest('hex');
+        slot = digest([
+          'studio-v1',
+          env.workspaceId,
+          env.catalog,
+          env.target,
+          binding.study_id,
+          binding.study_revision,
+          binding.study_lock_digest,
+          payload.action_name,
+          binding.study_run_kind,
+        ]);
+        // The Jobs key also binds the exact reviewed inputs and caller. Never
+        // accept a different caller's run or an earlier set of control files.
+        dispatchKey = digest([slot, clickedBy, payload.target_resource, payload.params_sha256]);
+      }
+      if (slot) {
+        try {
+          if (!createStudioClaim || !PLAIN_CATALOG_RE.test(env.catalog)) throw new Error('No reservation store');
+          await createStudioClaim(
+            '/Volumes/' + env.catalog + '/cap_evals/upload_inbox/_studio_launch-' + slot + '.json',
+            Buffer.from(JSON.stringify({ actionId, paramsDigest: payload.params_sha256 }))
+          );
+        } catch {
+          await recordRefusal();
+          throw new ActionRefused(
+            'I couldn’t reserve a unique launch. An earlier request may already be in progress.',
+            503,
+            payload.studio_suite_key
+              ? 'Check for an earlier evaluation before continuing. No additional run was submitted.'
+              : 'Check the saved study activity before continuing. No additional run was submitted.'
+          );
+        }
+      }
+
       let runId = '';
       let runNowErrorCode: AppActionErrorCode = 'RUN_NOW_FAILED';
       try {
         const launched = (await spApiCall('POST', '/api/2.2/jobs/run-now', undefined, {
           job_id: Number(payload.job_id) || payload.job_id,
           job_parameters: jobParams,
+          ...(dispatchKey ? { idempotency_token: dispatchKey } : {}),
         })) as Json;
         runId = isObj(launched) ? (strOrNull(launched.run_id) ?? '') : '';
         if (!runId) {
@@ -5191,9 +5377,13 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           error_code: runNowErrorCode,
         }).catch(() => undefined);
         throw new ActionRefused(
-          `Failed to launch ${payload.job_key}: ${errMsg}`,
+          payload.studio_suite_key
+            ? 'The launch outcome is unknown.'
+            : `Failed to launch ${payload.job_key}: ${errMsg}`,
           502,
-          'Check the job permissions and retry.'
+          payload.studio_suite_key
+            ? 'Check for an existing evaluation before continuing.'
+            : 'Check the job permissions and retry.'
         );
       }
 

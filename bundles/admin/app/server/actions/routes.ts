@@ -20,6 +20,7 @@ import {
 } from '../install-record';
 import { appActionsEnv, errorMessage, type AppActionsEnv, type KitEnv } from '../kit';
 import { WatchTokenStore } from '../watch-token';
+import { makeDefaultTaskVolumePutter } from '../tasks-staging';
 import { ActionRefused, createActionBroker, type SubagentsDirEntry } from './broker';
 import { ActionConfirmStore } from './confirm';
 import { createGateResultsFreshHandler, RateLimitRefused, type UncachedGateResultsQuery } from './gate-results-fresh';
@@ -28,6 +29,7 @@ import { createRejudgeHandler } from './rejudge';
 export const ACTIONS_CSRF_HEADER = 'x-cap-request';
 
 export interface ActionRoutesDeps {
+  putStudioClaim?: ReturnType<typeof makeDefaultTaskVolumePutter>;
   confirmStore?: ActionConfirmStore;
   watchTokens?: WatchTokenStore;
   spApiCall?: ApiCall;
@@ -173,7 +175,12 @@ export function registerActionRoutes(
   app.post('/api/cc/actions/confirm', (req, res) =>
     send(res, 200, async () => {
       checkCsrfAndJson(req);
-      return broker.confirmLaunchEval(oboSqlFor(req), req.body, oboApiFor(req));
+      return broker.confirmLaunchEval(oboSqlFor(req), req.body, oboApiFor(req), (path, bytes) =>
+        asUser(req, () => {
+          const put = deps.putStudioClaim ?? makeDefaultTaskVolumePutter(env.workspaceUrl, env.catalog);
+          return put(path, bytes, { overwrite: false });
+        })
+      );
     })
   );
 

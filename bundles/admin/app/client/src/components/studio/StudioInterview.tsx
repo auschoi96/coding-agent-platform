@@ -1,10 +1,20 @@
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { Button } from '@databricks/appkit-ui/react';
-import { ArrowUp, Paperclip, Sparkles, Square } from 'lucide-react';
+import { ArrowUp, Paperclip, Square } from 'lucide-react';
 import {
   AssistantApiError,
   MAX_CHAT_MESSAGE_BYTES,
   TRACE_TRANSPARENCY_NOTE,
+  escapeInvisibleChars,
   formatUsageFooter,
   getAssistantSession,
   streamAssistantChat,
@@ -15,7 +25,8 @@ import { AssistantMarkdown } from '@/components/AssistantMarkdown';
 import { getNextUnansweredInterviewQuestion, type StudyInterviewQuestion } from '@/lib/study-step-proposal';
 import { interviewQuestion } from '@/lib/interview-question';
 import { StudyDesignPreview } from './StudyDesignPreview';
-import { StudioProposalSummary } from './StudioProposalSummary';
+import { ProposalEditor, StudioProposalSummary } from './StudioProposalSummary';
+import { studioText } from '@/lib/studio-language';
 import { StudyDocumentPicker } from './StudyDocumentPicker';
 import { BenchmarksPage } from '@/pages/Benchmarks';
 import { StudyStepProposalCard } from '@/components/StudyStepProposalCard';
@@ -34,8 +45,11 @@ interface Props {
   ) => Promise<StudySpecRevision | undefined>;
   canAccept: (proposal: StudyStepProposal) => boolean;
   onAccept: (proposal: StudyStepProposal) => Promise<StudySpecRevision | undefined>;
-  onReview: (proposal: StudyStepProposal) => void;
-  onOpenEditor: () => void;
+  activity?: ReactNode;
+  initialMessage?: string;
+  onDirtyChange?: (dirty: boolean) => void;
+  onReview?: (proposal: StudyStepProposal) => void;
+  onOpenEditor?: () => void;
 }
 
 const draftNext = new Map([
@@ -50,6 +64,8 @@ const actionLabel: Partial<Record<StudyStepProposal['step'], string>> = {
   3: 'Lock criteria and draft checks',
   4: 'Save and draft tasks',
   5: 'Save tasks and review setup',
+  6: 'Save environment',
+  7: 'Save setup',
 };
 
 const suggestions = [
@@ -58,8 +74,44 @@ const suggestions = [
   'I want to compare two setups.',
 ];
 
-type Turn = Pick<AssistantMessage, 'id' | 'role' | 'text'> & { scope?: string };
+type Turn = Pick<AssistantMessage, 'id' | 'role' | 'text'> & { scope?: string; proposed?: boolean };
 type Proposal = StudyIntakeProposal | StudyStepProposal;
+
+// Older assistant turns can refer to controls that don't exist in chat.
+// Apply this only to agent prose, never to user input or proposal data.
+function agentText(text: string) {
+  const guidance = text.replace(/\b(?:open|go to|return to|switch to)\s+(?=step\s*#?\d)/gi, 'Review ');
+  return studioText(guidance)
+    .replace(
+      /\b(?:open|switch to|go to|return to|use) (?:the )?(?:manual setup|job picker|assistant drawer|(?:study )?studio)\b/gi,
+      'Continue here'
+    )
+    .replace(/\b(?:review|save|edit) in (?:study )?studio\b/gi, (action) => action.split(' ')[0] + ' here')
+    .replace(/\b(?:manual setup|job picker|assistant drawer)\b/gi, 'this conversation');
+}
+
+function chatError(error: unknown) {
+  if (error instanceof AssistantApiError) {
+    if (error.status === 401) return 'Sign in again to continue this conversation.';
+    if (error.status === 403) {
+      return /document/i.test(error.message)
+        ? 'I can’t check this document. Remove it to continue or ask your administrator for access.'
+        : 'I couldn’t access the study agent. Ask your administrator to check your access.';
+    }
+    if (error.status === 429) {
+      return error.retryAfterSec
+        ? 'The agent is busy. Try again in ' + error.retryAfterSec + ' seconds.'
+        : 'The agent is busy. Wait a moment and try again.';
+    }
+    if (error.status === 409) return 'The saved study changed. Check the latest version before trying again.';
+    if (error.status === 413) return 'Shorten your message or attach a smaller document and try again.';
+    if (/sensitive information/i.test(error.message))
+      return 'Remove sensitive information from the filename and document before sending.';
+    if (/document|filename/i.test(error.message))
+      return 'I couldn’t use this document. Review the file or remove it to continue.';
+  }
+  return 'I couldn’t finish the reply. Check your connection and send your message again.';
+}
 
 function Message({ turn }: { turn: Turn }) {
   if (turn.role === 'user')
@@ -68,7 +120,7 @@ function Message({ turn }: { turn: Turn }) {
         {turn.text}
       </p>
     );
-  return <AssistantMarkdown text={turn.text} />;
+  return <AssistantMarkdown text={agentText(turn.text)} />;
 }
 
 export function StudioInterview({
@@ -79,11 +131,12 @@ export function StudioInterview({
   onCreate,
   canAccept,
   onAccept,
-  onReview,
-  onOpenEditor,
+  activity,
+  initialMessage,
+  onDirtyChange,
 }: Props) {
   const availability = useAssistantAvailability();
-  const [input, setInput] = useState('');
+  const [input, setInput] = useState(initialMessage ?? '');
   const [documentKey, setDocumentKey] = useState(0);
   const [attachment, setAttachment] = useState<{ name: string; text: string } | null>(null);
   const [documentSent, setDocumentSent] = useState(false);
@@ -103,11 +156,15 @@ export function StudioInterview({
   const nextId = useRef(0);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [session, setSession] = useState<string | null>(null);
+  const [resumeFailed, setResumeFailed] = useState(false);
+  const [signedOut, setSignedOut] = useState(false);
   const [partial, setPartial] = useState('');
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
   const [cost, setCost] = useState('');
   const [proposal, setProposal] = useState<Proposal | null>(null);
+  const [editing, setEditing] = useState<Proposal | null>(null);
+  const [previousDraft, setPreviousDraft] = useState<Proposal | null>(null);
   const [checked, setChecked] = useState(false);
   const saving = useRef(false);
   const [continuation, setContinuation] = useState<{ scope: string; step: number } | null>(null);
@@ -146,6 +203,10 @@ export function StudioInterview({
   useEffect(() => {
     const reset = () => {
       request.current?.abort();
+      request.current = null;
+      setWorking(false);
+      setSignedOut(true);
+      setResumeFailed(false);
       setTurns([]);
       setContinuation(null);
       setExamples('closed');
@@ -156,6 +217,9 @@ export function StudioInterview({
       setInput('');
       setPartial('');
       setProposal(null);
+      setEditing(null);
+      setPreviousDraft(null);
+      setChecked(false);
       setCost('');
       setError('');
     };
@@ -171,28 +235,30 @@ export function StudioInterview({
     if (list) list.scrollTop = list.scrollHeight;
   }, [turns, partial, proposal]);
 
-  async function resume(id: string) {
-    if (request.current) return;
+  // Load messages only. A stored proposal must never become an actionable decision.
+  const linkedSession = study?.assistant_session_id;
+  const resuming = Boolean(linkedSession && !session && !signedOut && availability.available && !resumeFailed);
+  useEffect(() => {
+    if (!resuming || !linkedSession) return;
     const controller = new AbortController();
-    request.current = controller;
-    setWorking(true);
-    setError('');
-    try {
-      const detail = await getAssistantSession(id);
-      if (controller.signal.aborted) return;
-      // A saved transcript is context only. Never replay proposal cards from history.
-      setTurns(detail.messages.map(({ id, role, text }) => ({ id, role, text })));
-      setSession(id);
-      setProposal(null);
-      setChecked(false);
-    } catch {
-      if (!controller.signal.aborted)
-        setError('This conversation is unavailable. Start a new one from the saved study.');
-    } finally {
-      request.current = null;
-      setWorking(false);
-    }
-  }
+    void getAssistantSession(linkedSession)
+      .then((detail) => {
+        if (controller.signal.aborted) return;
+        if (
+          detail.sessionId !== linkedSession ||
+          !detail.messages.every(
+            ({ role, text }) => (role === 'user' || role === 'assistant') && typeof text === 'string'
+          )
+        )
+          throw new Error('Conversation changed.');
+        setTurns(detail.messages.map(({ id, role, text }) => ({ id, role, text })));
+        setSession(linkedSession);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setResumeFailed(true);
+      });
+    return () => controller.abort();
+  }, [linkedSession, resuming]);
 
   function attachExamples(ids: string[]) {
     setInput((prev) => {
@@ -206,9 +272,9 @@ export function StudioInterview({
   }
 
   async function send(raw: string, automatic = false) {
-    if (pendingReview) return;
+    if (pendingReview || resuming || signedOut) return;
     const message = raw.trim() || (canDraft ? 'Draft a benchmark from this document.' : '');
-    if (!message || request.current || busy || !availability.available) return;
+    if (!message || request.current || saving.current || busy || !availability.available) return;
     if (new TextEncoder().encode(message).byteLength > MAX_CHAT_MESSAGE_BYTES) {
       setError('Please shorten your message and send it in parts.');
       return;
@@ -218,8 +284,6 @@ export function StudioInterview({
     setWorking(true);
     setError('');
     setInput('');
-    setProposal(null);
-    setChecked(false);
     const id = ++nextId.current;
     setTurns((prev) => [...prev, { id: 'question-' + id, role: 'user', text: message, scope }]);
     let pending: Proposal | null = null;
@@ -237,7 +301,7 @@ export function StudioInterview({
         signal: controller.signal,
         onEvent(event) {
           if (controller.signal.aborted || done) return;
-          if (event.type === 'error') throw new Error([event.error, event.nextAction].filter(Boolean).join(' '));
+          if (event.type === 'error') throw new AssistantApiError(event.error, event.status ?? 502);
           if (event.type === 'delta') {
             response += event.text;
             setPartial(response);
@@ -254,31 +318,35 @@ export function StudioInterview({
             done = true;
             setSession(event.sessionId);
             if (reviewed) setDocumentSent(true);
+            const proposed = Boolean(pending);
             setTurns((prev) => [
               ...prev,
-              { id: 'response-' + id, role: 'assistant', text: event.message.text || response, scope },
+              { id: 'response-' + id, role: 'assistant', text: event.message.text || response, scope, proposed },
             ]);
             setCost(formatUsageFooter(event.usage).costLabel);
-            setProposal(pending);
+            // A follow-up question must not throw away a proposal under review.
+            if (pending) {
+              setPreviousDraft(edit ?? newProposal);
+              setProposal(pending);
+              setEditing(null);
+              setChecked(false);
+            }
           }
         },
       });
-      if (!done) throw new Error('The response ended early. Send your message again.');
+      if (!done && !controller.signal.aborted) setError('The response ended early. Send your message again.');
     } catch (e) {
-      if (!controller.signal.aborted) {
-        setError(
-          e instanceof AssistantApiError
-            ? [e.message, e.nextAction].filter(Boolean).join(' ')
-            : e instanceof Error
-              ? e.message
-              : 'Could not reach the study agent.'
-        );
-        if (!automatic) setInput(message);
-      }
+      if (!controller.signal.aborted && !done) setError(chatError(e));
     } finally {
-      request.current = null;
-      setWorking(false);
-      setPartial('');
+      if (request.current === controller) {
+        if (!done) {
+          setTurns((prev) => prev.filter((turn) => turn.id !== 'question-' + id));
+          if (!automatic) setInput(raw);
+        }
+        request.current = null;
+        setWorking(false);
+        setPartial('');
+      }
     }
   }
 
@@ -287,10 +355,14 @@ export function StudioInterview({
   async function saveAndContinue(save: () => Promise<StudySpecRevision | undefined>, next: number) {
     if (saving.current || request.current || busy || input.trim() || pendingReview) return;
     saving.current = true;
+    setError('');
     try {
       const saved = await save();
+      if (saved) discardProposal();
       if (saved && draftNext.has(next))
         setContinuation({ scope: `${saved.study_id}@${saved.revision_num}`, step: next });
+    } catch {
+      setError('I couldn’t confirm the save. Check your saved study before trying again.');
     } finally {
       saving.current = false;
     }
@@ -303,6 +375,7 @@ export function StudioInterview({
       target.scope === scope &&
       target.step === step &&
       session &&
+      !activity &&
       !input.trim() &&
       !pendingReview &&
       !composer.current?.closest?.('[hidden]')
@@ -315,8 +388,7 @@ export function StudioInterview({
     continueOnce(continuation);
   }, [continuation, busy]);
 
-  const hasDraft = Boolean(study);
-  const newProposal = proposal && !('step' in proposal) && !hasDraft ? proposal : null;
+  const newProposal = proposal && !('step' in proposal) && !study ? proposal : null;
   const edit =
     proposal &&
     'step' in proposal &&
@@ -325,6 +397,9 @@ export function StudioInterview({
       ? proposal
       : null;
   const unsaved = Boolean(canDraft || pendingReview || input.trim() || newProposal || edit || working);
+  useEffect(() => {
+    onDirtyChange?.(unsaved);
+  }, [onDirtyChange, unsaved]);
   useEffect(() => {
     if (!unsaved) return;
     const warn = (event: BeforeUnloadEvent) => {
@@ -339,35 +414,98 @@ export function StudioInterview({
   // instructions to act on a draft that has already been saved.
   const last = turns.at(-1);
   const currentTurn = last?.scope === scope;
-  const question = useMemo(() => {
-    if (!currentTurn || last?.role !== 'assistant' || working || proposal || step >= 8 || error) return null;
-    return interviewQuestion(last.text, !study);
-  }, [currentTurn, last, working, proposal, step, error, study]);
+  const clarification = useMemo(() => {
+    if (!currentTurn || last?.role !== 'assistant' || working) return null;
+    return interviewQuestion(agentText(last.text), !study);
+  }, [currentTurn, last, working, study]);
+  // The saved operation owns the decision while it needs attention. Keep
+  // local edits in state, without mounting competing approval controls.
+  const choosingAttachment = pendingReview || examples === 'open';
+  const showInterview = !activity && !signedOut && !choosingAttachment;
+  const reviewing = showInterview && Boolean(newProposal || edit);
+  const deferQuestion = !showInterview || reviewing || last?.proposed;
+  const question = deferQuestion || step >= 8 ? null : clarification;
   const latestUserIndex = turns.map((turn) => turn.role).lastIndexOf('user');
   const split = currentTurn ? Math.max(0, latestUserIndex) : turns.length;
   const history = turns.slice(0, split);
   const visible = turns.slice(split, question ? -1 : undefined);
-  const start = !currentTurn && !working;
+  const start = showInterview && !currentTurn && !working && !resuming && !reviewing;
   const guidance = savedQuestion ?? getNextUnansweredInterviewQuestion(study);
-  const prompt = question?.question ?? (start && study && guidance.step === step ? guidance.question : null);
-  const placeholder =
-    canDraft && !input && !question
-      ? 'What should the benchmark focus on? (optional)'
-      : (question?.placeholder ?? (start && !study ? 'Describe a goal or a task…' : 'Write your reply…'));
+  // The saved revision knows which fields are missing, but an earlier reply
+  // may already contain the answer. Do not ask for that answer again.
+  const nextQuestion = start && study && guidance.step === step ? agentText(guidance.question) : null;
+  const answered = useMemo(
+    () =>
+      nextQuestion &&
+      turns.some(
+        (turn, i) =>
+          turn.role === 'assistant' && turns[i + 1]?.role === 'user' && studioText(turn.text).includes(nextQuestion)
+      ),
+    [turns, nextQuestion]
+  );
+  const prompt = question?.question ?? (answered ? null : nextQuestion);
   const foldDetails =
     question && (question.details.length > 200 || question.details === last?.text || question.details.includes('?'));
-  const disabled = working || busy || !availability.available;
-  const readyToContinue = !disabled && !pendingReview && !input.trim();
-  const suggestChecks = Boolean(start && study && step === 4 && study.value_card_digest && !study.metrics?.length);
+  const disabled = working || resuming || signedOut || busy || !availability.available;
+  const readyToContinue = !disabled && !pendingReview && !canDraft && !input.trim();
+  const suggestChecks = Boolean(
+    prompt && !question && study && step === 4 && study.value_card_digest && !study.metrics?.length
+  );
   const choices =
-    question?.choices ??
-    (suggestChecks
-      ? ['Draft checks for me', 'Show an example first']
-      : question && study && (step === 3 || step === 4)
-        ? ['Use your recommendation', 'Show an example first']
-        : undefined);
-  const direct = edit && actionLabel[edit.step] && canAccept(edit);
-  const guided = step <= 5 && design;
+    question?.choices ?? (suggestChecks ? ['Draft checks for me', 'Show an example first', 'I don’t know'] : undefined);
+  function placeholder() {
+    if (signedOut) return 'Sign in to continue…';
+    if (pendingReview) return 'Review or remove the document before sending…';
+    if (canDraft) return 'What should the benchmark focus on? (optional)';
+    if (choices) return 'Or write your own answer…';
+    if (reviewing) return 'Ask about this proposal or suggest changes…';
+    if (activity || step >= 8) return step === 10 ? 'Ask about your results…' : 'Ask about your study…';
+    if (prompt) return question?.placeholder ?? interviewQuestion(prompt)?.placeholder ?? 'Write your reply…';
+    return start && !study ? 'Describe a goal or a task…' : 'Write your reply…';
+  }
+  const direct = reviewing && edit && canAccept(edit);
+  const proposedTasks = edit?.step === 5 ? edit.payload : edit?.proposedTasks;
+  function discardProposal() {
+    setProposal(null);
+    setEditing(null);
+    setPreviousDraft(null);
+    setChecked(false);
+  }
+
+  function editControls(current: Proposal) {
+    return (
+      <fieldset disabled={working || busy} className="space-y-3" data-testid="studio-inline-editor">
+        <ProposalEditor
+          proposal={current}
+          onChange={(next) => {
+            setProposal(next);
+            setChecked(false);
+          }}
+        />
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          data-testid="studio-review-edits"
+          onClick={() => setEditing(null)}
+        >
+          Review edits
+        </Button>{' '}
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => {
+            setProposal(editing);
+            setEditing(null);
+            setChecked(false);
+          }}
+        >
+          Undo edits
+        </Button>
+      </fieldset>
+    );
+  }
 
   return (
     <section
@@ -375,31 +513,18 @@ export function StudioInterview({
       data-testid="studio-interview"
       aria-label="Study interview"
     >
-      <div className="border-b border-border px-5 py-4 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-sm font-semibold">
-          <Sparkles className="size-4 text-brand" aria-hidden="true" />
-          {study ? (
-            <span className="break-all">
-              {study.study_id} · Revision {study.revision_num}
-            </span>
-          ) : (
-            'New study'
-          )}
-        </div>
-        {study && !edit && (
-          <Button type="button" size="sm" variant="outline" onClick={onOpenEditor}>
-            Open Step {step}
-          </Button>
-        )}
-      </div>
       <div
         ref={transcript}
-        className="space-y-4 overflow-y-auto max-h-[50vh] px-5 py-6 text-sm"
+        className="space-y-4 overflow-y-auto max-h-[55vh] px-4 sm:px-6 text-sm empty:hidden py-4"
         role="log"
         aria-label="Conversation"
       >
-        {start && !study && (
+        {start && !study && initialMessage && (
+          <p className="font-medium">Review your saved suite request before sending.</p>
+        )}
+        {start && !study && !initialMessage && (
           <div className="space-y-2">
+            <p className="text-xs font-medium text-muted-foreground">New study</p>
             <h2 className="text-xl font-semibold tracking-tight">{guidance.question}</h2>
             <p className="text-muted-foreground">
               Share a goal, document or session. I’ll draft the checks, test cases and setup for your review.
@@ -424,8 +549,24 @@ export function StudioInterview({
             </details>
           </div>
         )}
+        {resuming && <p role="status">Loading your conversation…</p>}
+        {resumeFailed && !session && (
+          <div role="status" className="flex flex-wrap items-center gap-2">
+            <p>I couldn’t load earlier messages. You can still ask about the saved study.</p>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={disabled}
+              data-testid="studio-resume-chat"
+              onClick={() => setResumeFailed(false)}
+            >
+              Retry history
+            </Button>
+          </div>
+        )}
         {history.length > 0 && (
-          <details key={history.at(-1)?.id} data-testid="studio-history">
+          <details data-testid="studio-history">
             <summary className="cursor-pointer text-sm text-link">Earlier messages ({history.length})</summary>
             <div className="mt-3 space-y-4">
               {history.map((turn) => (
@@ -434,14 +575,14 @@ export function StudioInterview({
             </div>
           </details>
         )}
-        {start && study && (
-          <p role="status" className="font-medium" data-testid="studio-revision-status">
+        {!currentTurn && !working && !resuming && study && session && (
+          <p role="status" className="text-xs text-muted-foreground" data-testid="studio-revision-status">
             {savedQuestion ? `Saved revision ${study.revision_num}.` : `Using saved revision ${study.revision_num}.`}
             {session && turns.length > 0 && !last?.scope && ' Conversation resumed. Earlier drafts are in the history.'}
           </p>
         )}
         {visible.map((turn) =>
-          guided && turn.role === 'assistant' && turn.text.length > 320 && (proposal || !turn.text.includes('?')) ? (
+          turn.role === 'assistant' && ((clarification && deferQuestion) || (turn.text.length > 320 && reviewing)) ? (
             <details key={turn.id}>
               <summary className="cursor-pointer text-sm text-link">Show explanation</summary>
               <Message turn={turn} />
@@ -454,7 +595,7 @@ export function StudioInterview({
           <div role="status">
             {partial ? (
               <div className={design ? 'line-clamp-3' : undefined}>
-                <AssistantMarkdown text={partial} />
+                <AssistantMarkdown text={agentText(partial)} />
               </div>
             ) : (
               'Working on your study…'
@@ -475,94 +616,158 @@ export function StudioInterview({
           ) : (
             <AssistantMarkdown text={question.details} />
           ))}
-        {newProposal && session && (
-          <div
-            className="space-y-3 rounded-lg border border-border bg-muted/20 p-4"
-            data-testid="studio-intake-proposal"
-          >
-            {newProposal.design ? (
-              <StudyDesignPreview design={newProposal.design} />
-            ) : (
-              <>
-                <h3 className="font-semibold break-all">Proposed draft · {newProposal.studyId}</h3>
-                <p className="break-words whitespace-pre-wrap">{newProposal.subject.subject_ref}</p>
-                <p>Study type · {newProposal.subject.subject_kind?.replaceAll('_', ' ') || 'Workflow'}</p>
-              </>
-            )}
-            {!!newProposal.subject.example_ids.length && (
-              <p className="break-all">Examples · {newProposal.subject.example_ids.join(', ')}</p>
-            )}
-            {newProposal.subject.byo_runtime && (
-              <pre className="whitespace-pre-wrap break-all text-xs">
-                {JSON.stringify(newProposal.subject.byo_runtime, null, 2)}
-              </pre>
-            )}
-            <label className="flex gap-2 items-start">
-              <input
-                type="checkbox"
-                className="mt-1"
-                checked={checked}
-                onChange={(e) => setChecked(e.target.checked)}
-                data-testid="studio-intake-check"
-              />
-              I’ve reviewed this draft for sensitive information.
-            </label>
-            {newProposal.design && (
-              <p className="text-sm">
-                Locking fixes the success criteria. The agent will draft eligible tests and prepare the setup using
-                model calls that may cost money. You review before proof or evaluation.
-              </p>
-            )}
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                disabled={!checked || !readyToContinue}
-                data-testid="studio-create-proposal"
-                onClick={() =>
-                  void saveAndContinue(
-                    () => onCreate(newProposal, session, Boolean(newProposal.design)),
-                    newProposal.design ? 0 : 2
-                  )
-                }
-              >
-                {newProposal.design ? 'Lock criteria and prepare tests' : 'Create study and draft goals'}
-              </Button>
-              {newProposal.design && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  disabled={!checked || !readyToContinue}
-                  data-testid="studio-save-only"
-                  onClick={() => void saveAndContinue(() => onCreate(newProposal, session), 0)}
-                >
-                  Save as editable draft
-                </Button>
+      </div>
+      {!signedOut && activity && (
+        <div data-testid="studio-activity" hidden={choosingAttachment} className="min-w-0 p-4 sm:px-6 text-sm">
+          {activity}
+        </div>
+      )}
+      {reviewing && (
+        <div className="space-y-4 text-sm p-4 sm:px-6">
+          {previousDraft && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={working || busy}
+              onClick={() => {
+                setProposal(previousDraft);
+                setPreviousDraft(null);
+                setEditing(null);
+                setChecked(false);
+              }}
+            >
+              Restore previous proposal
+            </Button>
+          )}
+          {newProposal && session && (
+            <div
+              className="space-y-3 rounded-lg border border-border bg-muted/20 p-4"
+              data-testid="studio-intake-proposal"
+            >
+              {editing ? (
+                editControls(newProposal)
+              ) : newProposal.design ? (
+                <StudyDesignPreview design={newProposal.design} />
+              ) : (
+                <>
+                  <h3 className="font-semibold break-all">
+                    Proposed draft · {escapeInvisibleChars(newProposal.studyId)}
+                  </h3>
+                  <p className="break-words whitespace-pre-wrap">
+                    {escapeInvisibleChars(newProposal.subject.subject_ref ?? '')}
+                  </p>
+                  <p>
+                    Study type ·{' '}
+                    {newProposal.subject.byo_runtime
+                      ? 'Custom agent'
+                      : newProposal.subject.subject_kind?.replaceAll('_', ' ') || 'Workflow'}
+                  </p>
+                </>
+              )}
+              {!!newProposal.subject.example_ids.length && (
+                <p className="break-all">
+                  Examples · {newProposal.subject.example_ids.map(escapeInvisibleChars).join(', ')}
+                </p>
+              )}
+              {newProposal.subject.byo_runtime && (
+                <details>
+                  <summary className="cursor-pointer text-link">Inspect custom agent settings</summary>
+                  <pre className="whitespace-pre-wrap break-all text-xs">
+                    {JSON.stringify(newProposal.subject.byo_runtime, null, 2)}
+                  </pre>
+                </details>
+              )}
+              {!editing && (
+                <>
+                  <label className="flex gap-2 items-start">
+                    <input
+                      type="checkbox"
+                      className="mt-1"
+                      checked={checked}
+                      onChange={(e) => setChecked(e.target.checked)}
+                      data-testid="studio-intake-check"
+                    />
+                    I’ve reviewed this draft for sensitive information.
+                  </label>
+                  {newProposal.design && (
+                    <p className="text-sm">
+                      Approval locks the success criteria and lets the agent prepare eligible tests. Model calls may
+                      cost money. You’ll review the tests before verification or evaluation.
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      disabled={!checked || !readyToContinue}
+                      data-testid="studio-create-proposal"
+                      onClick={() =>
+                        void saveAndContinue(
+                          () => onCreate(newProposal, session, Boolean(newProposal.design)),
+                          newProposal.design ? 0 : 2
+                        )
+                      }
+                    >
+                      {newProposal.design ? 'Approve design and prepare tests' : 'Create study and draft goals'}
+                    </Button>
+                    {newProposal.design && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        disabled={!checked || !readyToContinue}
+                        data-testid="studio-save-only"
+                        onClick={() => void saveAndContinue(() => onCreate(newProposal, session), 0)}
+                      >
+                        Save as editable draft
+                      </Button>
+                    )}
+                    {(newProposal.design || newProposal.subject.subject_kind === 'workflow') && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={busy || working}
+                        onClick={() => setEditing(newProposal)}
+                        data-testid="studio-edit-design"
+                      >
+                        Edit proposal
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy || working}
+                      onClick={discardProposal}
+                    >
+                      Dismiss
+                    </Button>
+                  </div>
+                </>
               )}
             </div>
-          </div>
-        )}
-        {edit && (
-          <StudyStepProposalCard
-            proposal={edit}
-            status="pending"
-            busy={busy}
-            summary={
-              edit.step <= 5 ? (
+          )}
+          {edit && editing && editControls(edit)}
+          {edit && !editing && (
+            <StudyStepProposalCard
+              proposal={edit}
+              status="pending"
+              busy={busy || working}
+              summary={
                 <>
                   <StudioProposalSummary proposal={edit} />
-                  {edit.proposedTasks && (
+                  {proposedTasks && (
                     <details className="text-sm">
-                      <summary className="cursor-pointer text-link">
-                        {edit.proposedTasks.rows.length} proposed tasks · See coverage
-                      </summary>
+                      <summary className="cursor-pointer text-link">Review tasks and coverage</summary>
                       <ul className="list-disc pl-5">
-                        {edit.proposedTasks.rows.map((row) => (
+                        {proposedTasks.rows.map((row) => (
                           <li key={row.task_slug}>
-                            {row.prompt_goal} · {row.claims_covered.join(', ')}
+                            {escapeInvisibleChars(row.prompt_goal)} ·{' '}
+                            {row.claims_covered.map(escapeInvisibleChars).join(', ')}
                           </li>
                         ))}
                       </ul>
-                      <p>Target suite · {edit.proposedTasks.suite_name}. Tasks still need proof.</p>
+                      <p>These tasks still need verification before evaluation.</p>
                     </details>
                   )}
                   {direct && (edit.step === 5 || edit.proposedTasks) && !study?.subject.byo_runtime && (
@@ -571,7 +776,7 @@ export function StudioInterview({
                       {!study?.arms_plan &&
                         study?.value_card?.claims.every((c) => c.pre_registered_claim === 'baseline') &&
                         `Current setup only · ${study.value_card.planned_attempts ?? 5} attempts per task. `}
-                      No job starts when you save.
+                      Saving won’t start an evaluation.
                     </p>
                   )}
                   {direct && edit.step === 3 && (
@@ -579,78 +784,85 @@ export function StudioInterview({
                       Locking fixes these criteria for this study. You can still edit them before locking.
                     </p>
                   )}
+                  {!direct && !busy && (
+                    <p role="status" className="text-sm">
+                      I can’t apply this proposal to the current study. Ask for a revision or dismiss it to return to
+                      your saved work.
+                    </p>
+                  )}
                 </>
-              ) : undefined
-            }
-            primaryAction={
-              direct ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  data-testid="studio-accept-proposal"
-                  disabled={!readyToContinue}
-                  onClick={() => void saveAndContinue(() => onAccept(edit), edit.proposedTasks ? 0 : edit.step + 1)}
-                >
-                  {edit.proposedTasks ? 'Save checks and tasks' : actionLabel[edit.step]}
-                </Button>
-              ) : undefined
-            }
-            onReject={() => setProposal(null)}
-            onReviewInStudio={(p) => {
-              setProposal(null);
-              onReview(p);
-            }}
-          />
-        )}
-      </div>
+              }
+              primaryAction={
+                direct ? (
+                  <>
+                    {(edit.step === 2 || (edit.step === 4 && !edit.proposedTasks)) && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        data-testid="studio-save-proposal"
+                        disabled={!readyToContinue}
+                        onClick={() => void saveAndContinue(() => onAccept(edit), 0)}
+                      >
+                        Save only
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-testid="studio-accept-proposal"
+                      disabled={!readyToContinue}
+                      onClick={() => void saveAndContinue(() => onAccept(edit), edit.proposedTasks ? 0 : edit.step + 1)}
+                    >
+                      {edit.proposedTasks ? 'Save checks and tasks' : actionLabel[edit.step]}
+                    </Button>
+                  </>
+                ) : undefined
+              }
+              onReject={discardProposal}
+              onReviewInStudio={(p) => setEditing(p)}
+            />
+          )}
+        </div>
+      )}
       <div className="border-t border-border space-y-3 px-5 py-4">
         {error && (
           <p role="alert" className="text-sm text-destructive">
             {error}
           </p>
         )}
-        {availability.status === 'unavailable' && (
-          <p role="status" className="text-sm">
-            The study agent is unavailable. You can continue in Manual setup.
-          </p>
+        {signedOut ? (
+          <p role="alert">Sign in again to reload your conversation.</p>
+        ) : (
+          availability.status === 'unavailable' && (
+            <p role="status" className="text-sm">
+              The study agent is unavailable. Your draft stays here while you reconnect.
+            </p>
+          )
         )}
-        {study && !working && !edit && !question && (
+        {study && start && !question && !suggestChecks && (
           <div className="flex flex-wrap gap-2">
-            {!session && study.assistant_session_id && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={disabled}
-                data-testid="studio-resume-chat"
-                onClick={() => void resume(study.assistant_session_id!)}
-              >
-                Resume conversation
-              </Button>
-            )}
-            {!suggestChecks && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                data-testid="studio-continue"
-                disabled={disabled || pendingReview || Boolean(input.trim())}
-                onClick={() =>
-                  void send(
-                    step === 10
-                      ? 'Read my verified Step 10 results. Explain how my agent performed against my criteria, what the data cannot tell me, and what I should retest.'
-                      : (draftNext.get(step) ??
-                          'Read the latest saved study and guide me through the next step. Draft it if you have enough information.')
-                  )
-                }
-              >
-                {step === 10
-                  ? 'Talk through my results'
-                  : step === 3 && !study.value_card
-                    ? 'Draft success criteria'
-                    : 'Help me with the next step'}
-              </Button>
-            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="studio-continue"
+              disabled={!readyToContinue}
+              onClick={() =>
+                void send(
+                  step === 10
+                    ? 'Read my verified results. Explain how my agent performed against my criteria, what the data cannot tell me, and what I should retest.'
+                    : (draftNext.get(step) ??
+                        'Read my saved study and recommend what to do next. Draft a proposal if you have enough information.')
+                )
+              }
+            >
+              {step === 10
+                ? 'Talk through my results'
+                : step === 3 && !study.value_card
+                  ? 'Draft success criteria'
+                  : 'Suggest what to do next'}
+            </Button>
           </div>
         )}
         {examples !== 'closed' && (
@@ -682,7 +894,7 @@ export function StudioInterview({
             Required checks decide whether a task passes. Optional measures show where it could improve.
             {study?.value_card?.claims[0]?.falsifier_rule && (
               <span className="mt-1 block break-words">
-                Example failure · {study.value_card.claims[0].falsifier_rule}
+                Example failure · {escapeInvisibleChars(study.value_card.claims[0].falsifier_rule)}
               </span>
             )}
           </p>
@@ -704,9 +916,19 @@ export function StudioInterview({
                 {i === 0 ? ' (Recommended)' : ''}
               </Button>
             ))}
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              data-testid="studio-write-in"
+              onClick={() => composer.current?.focus()}
+            >
+              Write my own answer
+            </Button>
           </div>
         )}
         <form
+          data-testid="studio-composer"
           className="space-y-2"
           onSubmit={(e) => {
             e.preventDefault();
@@ -719,9 +941,9 @@ export function StudioInterview({
             className="studio-composer block w-full min-w-0 resize-none overflow-y-auto rounded-lg border border-border bg-background px-3 py-2 text-sm"
             aria-label="Message the study agent"
             data-testid="studio-message"
-            disabled={working || busy}
+            disabled={working || busy || signedOut}
             aria-describedby={prompt ? 'studio-current-question' : undefined}
-            placeholder={choices ? 'Or write your own answer…' : edit || newProposal ? 'Ask for changes…' : placeholder}
+            placeholder={placeholder()}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -740,7 +962,7 @@ export function StudioInterview({
               variant="ghost"
               size="sm"
               data-testid="chat-add-example"
-              disabled={disabled}
+              disabled={examples !== 'open' && (disabled || pendingReview)}
               aria-expanded={examples === 'open'}
               onClick={() => setExamples(examples === 'open' ? 'hidden' : 'open')}
             >
@@ -749,7 +971,13 @@ export function StudioInterview({
             </Button>
             <div className="ml-auto">
               {working ? (
-                <Button type="button" size="icon" aria-label="Stop response" onClick={() => request.current?.abort()}>
+                <Button
+                  type="button"
+                  size="icon"
+                  aria-label="Stop response"
+                  data-testid="studio-stop"
+                  onClick={() => request.current?.abort()}
+                >
                   <Square className="size-4" />
                 </Button>
               ) : (
@@ -769,7 +997,8 @@ export function StudioInterview({
         </form>
         <p className="text-xs text-muted-foreground">
           {unsaved && 'Reloading loses unsent messages and unsaved proposals. '}
-          {TRACE_TRANSPARENCY_NOTE}. Keep secrets out of chat. {cost && 'Last turn · ' + cost}
+          AI-generated suggestions need review. {TRACE_TRANSPARENCY_NOTE}. Keep secrets out of chat.{' '}
+          {cost && 'Last turn · ' + cost}
         </p>
       </div>
     </section>

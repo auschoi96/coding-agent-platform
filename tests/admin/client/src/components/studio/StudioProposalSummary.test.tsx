@@ -169,7 +169,46 @@ describe('StudioProposalSummary', () => {
     expect(html).not.toContain(row.prompt_goal);
   });
 
-  it('leaves later steps to their existing review flow', () => {
-    expect(render({ ...draft, step: 6, field: 'environment', payload: { mode: 'default_ubuntu' } })).toBe('');
+  it('names the environment and proposed setups without a workflow number or runner ID', () => {
+    const environment = render({
+      ...draft,
+      step: 6,
+      field: 'environment',
+      payload: { mode: 'default_ubuntu' },
+    });
+    const setup = render({
+      ...draft,
+      step: 7,
+      field: 'arms_plan',
+      payload: {
+        job_key: 'cap_harbor_codex',
+        attempts: 1,
+        arms: [{ name: 'alternative' }],
+      },
+    });
+    expect(environment).toContain('Default Ubuntu');
+    expect(setup).toMatch(/Codex.*Compare with.*alternative.*1 attempt per task/);
+    expect(environment + setup).not.toMatch(/step\s*\d+|cap_harbor|arms_plan/i);
+  });
+
+  it('explains the proposed comparison and exclusions without implying an estimate', () => {
+    const html = render({
+      ...draft,
+      step: 7,
+      field: 'arms_plan',
+      payload: {
+        job_key: 'cap_harbor_regression',
+        current_model: 'model-a',
+        attempts: 3,
+        arms: [{ name: 'first' }, { name: 'second' }],
+        report_pair: { reference: 'first', candidate: 'second' },
+        shipped_components: 'none',
+      },
+    });
+    expect(html).toContain('Claude Code · model-a');
+    expect(html).toContain('first vs second');
+    expect(html).toContain('without published skills or tools');
+    expect(html).toContain('Evaluation cost is unknown');
+    expect(html).not.toMatch(/\$0|cap_harbor|report_pair|shipped_components/);
   });
 });

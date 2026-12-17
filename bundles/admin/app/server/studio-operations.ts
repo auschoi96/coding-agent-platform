@@ -1,0 +1,354 @@
+import { getExecutionContext } from '@databricks/appkit';
+import type { Application, Request, Response } from 'express';
+import { z } from 'zod';
+import type { StudyTaskFilesProposal } from '../shared/assistant-types';
+import type {
+  StudioExperienceResponse,
+  StudioOperationCommand,
+  StudioOperationEventsResponse,
+  StudioOperationProgress,
+  StudioOperationResponse,
+  StudioOperationResult,
+  StudioTaskReference,
+} from '../shared/studio-operations';
+import { STUDY_ID_RE, STUDY_TASK_SLUG_RE, studyTaskDraftMetrics, type StudySpecRevision } from '../shared/study-types';
+import { ActionRefused, resolveCurrentUserObo } from './actions/broker';
+import { checkCsrfAndJson } from './actions/routes';
+import { taskPlanContext } from './assistant/study-task-files';
+import { readProposalSnapshot } from './assistant/study-tools';
+import { makeDefaultOboVolumeReader, Refused, type TaskVolumeReader } from './benchmarks';
+import { PLAIN_CATALOG_RE, runSqlStatement, type AsUser, type SqlRunner } from './install-record';
+import type { KitEnv } from './kit';
+import { computeValueCardDigest } from './studies';
+import { digest, eventsOf, JournalError, operationRequest, slugsOf, StudioJournal } from './studio-journal';
+import { makeDefaultTaskVolumePutter, MAX_STAGED_TASKS_PER_USER } from './tasks-staging';
+
+interface AuthorizedStudy {
+  req: Request;
+  study: StudySpecRevision;
+  actor: string;
+}
+
+export interface StudioOperationContext extends AuthorizedStudy {
+  operationId: string;
+  command: StudioOperationCommand;
+  signal: AbortSignal;
+  /** References only. Re-read and compare with current caller-owned files before reuse. */
+  previousTasks: StudioTaskReference[];
+  /** Recheck the owner, revision and cancellation before writing after a long draft. */
+  checkCurrent?: () => Promise<void>;
+  /** Await preparing/proving immediately before dispatch, then emit the receipt.
+   * Use a failed task event ONLY if submission definitely did not occur. */
+  emit: (progress: StudioOperationProgress) => Promise<void>;
+}
+
+export interface StudioOperationsDeps {
+  findStudioProof?: import('./studio-proof').FindStudioProof;
+  execute: (context: StudioOperationContext) => Promise<StudioOperationResult>;
+  review?: (context: AuthorizedStudy & { reference: StudioTaskReference }) => Promise<StudyTaskFilesProposal>;
+  oboRunSql?: SqlRunner;
+  taskVolumeReader?: TaskVolumeReader;
+  createDirectory?: (root: string) => Promise<unknown>;
+  putVolumeFile?: ReturnType<typeof makeDefaultTaskVolumePutter>;
+  now?: () => number;
+}
+
+const cancelRequest = z.strictObject({ revision: z.int().positive(), version: z.int().positive() });
+const stale = () => new JournalError(409, 'The study changed. Refresh and review the current version.');
+const conflict = () => new JournalError(409, 'The activity changed. Check its progress before continuing.');
+
+function normalize(study: StudySpecRevision, input: StudioOperationCommand): StudioOperationCommand {
+  if (
+    study.status !== 'card_locked' ||
+    !study.value_card ||
+    !study.value_card_digest ||
+    study.value_card_digest !== computeValueCardDigest(study.value_card) ||
+    !study.claims_matrix?.rows.length
+  )
+    throw stale();
+  const command: StudioOperationCommand =
+    input.kind === 'prove'
+      ? { kind: 'prove', tasks: [...input.tasks].sort((a, b) => a.taskSlug.localeCompare(b.taskSlug)) }
+      : {
+          kind: 'prepare',
+          taskSlugs: [
+            ...(input.taskSlugs ??
+              study.claims_matrix.rows
+                .filter((r) => r.origin === 'uploaded' && !r.proof_status && studyTaskDraftMetrics(r, study.metrics))
+                .map((r) => r.task_slug)),
+          ].sort(),
+        };
+  const names = slugsOf(command);
+  if (!names.length || names.length > MAX_STAGED_TASKS_PER_USER || new Set(names).size !== names.length)
+    throw new JournalError(400, 'Choose distinct tasks from this study.');
+  try {
+    for (const name of names) taskPlanContext(study, name);
+  } catch {
+    throw new JournalError(409, 'Review the saved tasks and checks before continuing.');
+  }
+  return command;
+}
+
+interface AuthorizedJournal extends AuthorizedStudy {
+  journal: StudioJournal;
+  checkCurrent: () => Promise<void>;
+}
+
+export function registerStudioOperations(
+  app: Application,
+  asUser: AsUser,
+  env: KitEnv & { warehouse: string },
+  deps: StudioOperationsDeps
+) {
+  const reader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
+  const put = deps.putVolumeFile ?? makeDefaultTaskVolumePutter(env.workspaceUrl, env.catalog);
+  const mkdir =
+    deps.createDirectory ??
+    ((root: string) => getExecutionContext().client.files.createDirectory({ directory_path: root }));
+  const sql: SqlRunner = deps.oboRunSql ?? ((statement, params) => runSqlStatement(env.warehouse, statement, params));
+  // Only a live cancellation hint. The conditional transition in the journal
+  // still fences the next dispatch on a different app process.
+  const active = new Map<string, AbortController>();
+
+  async function authorize(req: Request, revision?: number): Promise<AuthorizedJournal> {
+    const id = String(req.params.id);
+    if (!STUDY_ID_RE.test(id)) throw new JournalError(400, 'Invalid study.');
+    if (!PLAIN_CATALOG_RE.test(env.catalog) || !env.warehouse)
+      throw new JournalError(503, 'Study storage is unavailable.');
+    const snapshot = () =>
+      asUser(req, async () => {
+        const actor = await resolveCurrentUserObo(sql);
+        const { latest: study } = await readProposalSnapshot({ ...env, runSql: sql }, id);
+        if (study.owner_user !== actor) throw new JournalError(403, 'Only the study owner can access this activity.');
+        if (revision !== undefined && study.revision_num !== revision) throw stale();
+        return { actor, study };
+      });
+    const { actor, study } = await snapshot();
+    const owner = digest([env.workspaceId, env.target, env.catalog, actor]);
+    const root =
+      '/Volumes/' +
+      env.catalog +
+      '/cap_evals/upload_inbox/_studio_operations/' +
+      owner +
+      '/' +
+      digest(id) +
+      '/' +
+      study.revision_num;
+    const scope = digest({ owner, study });
+    const journal = new StudioJournal(
+      {
+        listDir: (path) => asUser(req, () => reader.listDir(path)),
+        getFile: (path, opts) => asUser(req, () => reader.getFile(path, opts)),
+        create: (path, bytes) =>
+          asUser(req, async () => {
+            // The Files API promises recursive, idempotent creation for directories.
+            // Only a POST reaching the first write may create this path.
+            if (path === root + '/0001.json') await mkdir(root);
+            await put(path, bytes, { overwrite: false });
+          }),
+      },
+      root,
+      scope,
+      study,
+      deps.now ?? Date.now
+    );
+    await journal.load();
+    async function checkCurrent() {
+      const current = await snapshot();
+      if (current.actor !== actor || digest({ owner, study: current.study }) !== scope) throw stale();
+    }
+    return { req, study, actor, journal, checkCurrent };
+  }
+
+  async function respond(res: Response, fn: () => Promise<unknown>) {
+    res.setHeader('Cache-Control', 'private, no-store');
+    try {
+      const result = await fn();
+      if (!res.destroyed) res.json(result);
+    } catch (error) {
+      if (res.destroyed) return;
+      const status =
+        error instanceof JournalError || error instanceof ActionRefused || error instanceof Refused
+          ? error.status
+          : 503;
+      const message =
+        error instanceof JournalError
+          ? error.message
+          : 'Could not verify study activity. Check the current study before continuing.';
+      res.status(status).json({ error: message });
+    }
+  }
+
+  app.get('/api/cc/studies/:id/experience', (req, res) =>
+    respond(res, async (): Promise<StudioExperienceResponse> => {
+      const { study, journal } = await authorize(req);
+      const operations = journal.operations();
+      // An expired lease or a lost response is not permission to submit a
+      // second Job. Resolve only the original, caller-bound dispatch. The
+      // normal proof watcher will separately verify completion and scoring.
+      for (const op of operations) {
+        if (op.command !== 'prove' || !['reconcile', 'cancelled'].includes(op.status) || !deps.findStudioProof)
+          continue;
+        const entry = journal.entry(op.operationId);
+        if (entry.command.kind !== 'prove') continue;
+        const missing = entry.command.tasks.filter((t) => !op.tasks.some((ref) => ref.taskSlug === t.taskSlug));
+        const attempted = missing.filter((t) =>
+          entry.log.some((e) => e.change.phase === 'proving' && e.change.taskSlug === t.taskSlug)
+        );
+        if (attempted.length > 1) continue;
+        if (attempted.length) {
+          const task = attempted[0];
+          const receipt = await deps.findStudioProof(req, { ...task, operationId: op.operationId }).catch(() => null);
+          if (
+            !receipt ||
+            receipt.taskSlug !== task.taskSlug ||
+            !Number.isSafeInteger(receipt.run) ||
+            receipt.run <= 0 ||
+            !/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/.test(receipt.proofId)
+          )
+            continue;
+          op.tasks.push({ ...task, ...receipt });
+          op.pendingRuns.push(receipt.run);
+        }
+        // An explicitly resumed remainder must contain only untouched cases.
+        if (op.status === 'reconcile')
+          op.status = op.tasks.length === entry.command.tasks.length ? 'submitted' : 'failed';
+      }
+      return { study, operations, pendingRuns: [...new Set(operations.flatMap((op) => op.pendingRuns))] };
+    })
+  );
+
+  app.get('/api/cc/studies/:id/operations/:op/events', (req, res) =>
+    respond(res, async (): Promise<StudioOperationEventsResponse> => {
+      const raw = req.query.after ?? '0';
+      if (typeof raw !== 'string' || !/^([0-9]|[1-9][0-9]{1,5})$/.test(raw))
+        throw new JournalError(400, 'Invalid activity cursor.');
+      const { journal } = await authorize(req);
+      const operation = journal.operation(String(req.params.op));
+      const after = Number(raw);
+      if (after > operation.version) throw conflict();
+      const events = eventsOf(journal.entry(operation.operationId)).slice(after, after + 32);
+      const nextCursor = after + events.length;
+      return { operation, events, nextCursor, hasMore: nextCursor < operation.version };
+    })
+  );
+
+  app.get('/api/cc/studies/:id/operations/:op/tasks/:taskSlug', (req, res) =>
+    respond(res, async () => {
+      const { actor, study, journal } = await authorize(req);
+      const op = journal.operation(String(req.params.op));
+      const taskSlug = String(req.params.taskSlug);
+      const reference = op.tasks.find((t) => t.taskSlug === taskSlug);
+      if (!deps.review || !STUDY_TASK_SLUG_RE.test(taskSlug) || !reference)
+        throw new JournalError(404, 'This task is unavailable.');
+      const proposal = await deps.review({ req, actor, study, reference });
+      if (
+        proposal.studyId !== study.study_id ||
+        proposal.expectedRevision !== study.revision_num ||
+        proposal.taskSlug !== taskSlug
+      )
+        throw stale();
+      return proposal;
+    })
+  );
+
+  app.post('/api/cc/studies/:id/operations/:op/cancel', (req, res) =>
+    respond(res, async (): Promise<StudioOperationResponse> => {
+      checkCsrfAndJson(req);
+      const input = cancelRequest.safeParse(req.body);
+      if (!input.success) throw new JournalError(400, 'Specify the current study revision and activity version.');
+      const { journal } = await authorize(req, input.data.revision);
+      const id = String(req.params.op);
+      const op = journal.operation(id);
+      if (op.status === 'cancelled') return { operation: op, replayed: true };
+      if (op.version !== input.data.version || op.status !== 'running') throw conflict();
+      const won = await journal.append(id, { phase: 'cancelled' });
+      const operation = journal.operation(id);
+      if (operation.status !== 'cancelled') throw conflict();
+      active.get(id)?.abort();
+      return { operation, replayed: !won };
+    })
+  );
+
+  app.post('/api/cc/studies/:id/operations', (req, res) =>
+    respond(res, async (): Promise<StudioOperationResponse> => {
+      checkCsrfAndJson(req);
+      const input = operationRequest.safeParse(req.body);
+      if (!input.success)
+        throw new JournalError(400, 'Specify the current study revision and the tasks to prepare or verify.');
+      const { actor, study, journal, checkCurrent } = await authorize(req, input.data.revision);
+      const command = normalize(study, input.data.command);
+      const { resumeFrom } = input.data;
+      const operationId = journal.key(command, resumeFrom);
+      const previousTasks = journal.previousTasks();
+      if (!(await journal.claim(command, resumeFrom))) {
+        const operation = journal.operations().find((o) => o.operationId === operationId);
+        if (!operation) throw conflict();
+        return { operation, replayed: true };
+      }
+      // Acknowledge only after the create-only claim has succeeded. Never persist a
+      // caller credential. An expired caller or an interrupted process leaves the
+      // last verified task available for explicit continuation on a fresh request.
+      const executeClaim = async (): Promise<StudioOperationResponse> => {
+        const controller = new AbortController();
+        active.set(operationId, controller);
+        let outcome: 'ready' | 'submitted' | 'failed' | 'reconcile' = 'reconcile';
+        try {
+          const result = await deps.execute({
+            req,
+            actor,
+            study,
+            operationId,
+            command,
+            previousTasks,
+            signal: controller.signal,
+            checkCurrent: async () => {
+              controller.signal.throwIfAborted();
+              await checkCurrent();
+              const previous = journal.operation(operationId).version;
+              await journal.load();
+              const current = journal.operation(operationId);
+              if (current.version !== previous || current.status !== 'running') throw conflict();
+            },
+            emit: async (progress) => {
+              if (progress.phase === 'preparing' || progress.phase === 'proving') {
+                controller.signal.throwIfAborted();
+                await checkCurrent();
+              }
+              await journal.progress(operationId, progress);
+            },
+          });
+          const completed = new Set(journal.operation(operationId).tasks.map((t) => t.taskSlug));
+          if (command.kind === 'prepare') for (const task of previousTasks) completed.add(task.taskSlug);
+          if (result.status === 'failed' || result.status === 'reconcile') outcome = result.status;
+          else if (
+            result.status === (command.kind === 'prepare' ? 'ready' : 'submitted') &&
+            slugsOf(command).every((s) => completed.has(s))
+          )
+            outcome = result.status;
+        } catch {
+          // The outcome of a dispatched action is unknown, even on disconnect.
+          // Never copy an upstream response, caller input or credentials to the journal.
+        } finally {
+          active.delete(operationId);
+        }
+        const last = journal.operation(operationId);
+        if (last.status === 'running') {
+          if (last.latestEvent.phase === 'proving') outcome = 'reconcile';
+          await journal.append(operationId, { phase: outcome });
+        }
+        return { operation: journal.operation(operationId), replayed: false };
+      };
+      if (command.kind === 'prepare' && req.header('Prefer') === 'respond-async') {
+        const accepted = journal.operation(operationId);
+        void executeClaim().catch(() => {
+          // No upstream exception text or user content in operational logs.
+          console.error(JSON.stringify({ event: 'studio_checkpoint_unconfirmed', operationId }));
+        });
+        res.status(202);
+        return { operation: accepted, replayed: false };
+      }
+      return executeClaim();
+    })
+  );
+}

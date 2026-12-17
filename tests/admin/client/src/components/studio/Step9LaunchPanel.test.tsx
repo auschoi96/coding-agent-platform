@@ -64,6 +64,25 @@ import { Step9LaunchPanel } from '@/components/studio/Step9LaunchPanel';
 const CARD_DIGEST = 'a'.repeat(64);
 const LOCK_DIGEST = 'b'.repeat(64);
 const SUITE_DIGEST = 'c'.repeat(64);
+const activity = (launches: unknown[] = []) =>
+  Response.json({
+    studyId: 'step9-ui-study',
+    revision: 4,
+    studyLockDigest: LOCK_DIGEST,
+    valueCardDigest: CARD_DIGEST,
+    launches,
+  });
+
+function withHistory(broker: (url: string, init: RequestInit) => Promise<Response>, history = () => activity()) {
+  return (url: string, init: RequestInit) =>
+    url.endsWith('/launch-history') ? Promise.resolve(history()) : broker(url, init);
+}
+
+async function settled() {
+  await act(async () => {
+    await Promise.resolve();
+  });
+}
 
 type DomNode = {
   tagName?: string;
@@ -158,11 +177,12 @@ function prepareResponse() {
       confirm_token_id: 'tid-9',
       expires_at: '2026-12-12T02:00:00Z',
       card: {
+        studio_once: true,
         action_name: 'launch_eval_run',
         job_key: 'cap_harbor_regression',
         target_resource: 'cap_harbor_regression:77',
         suite: 'envs/prod/suites/demo.yaml',
-        arms: [{ name: 'candidate' }],
+        arms: [{ name: 'candidate', skills: 'v1' }],
         attempts: 4,
         n_concurrent: 2,
         estimated_cost_usd: null,
@@ -207,6 +227,184 @@ describe('Step9LaunchPanel', () => {
     clearStudySubmissions();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it.each(['pending', 'running', 'unknown', 'partial', 'failed', 'succeeded', 'mismatch', 'unavailable'])(
+    'blocks another guided launch on return when the existing request is %s',
+    async (status) => {
+      const broker = vi.fn();
+      vi.stubGlobal(
+        'fetch',
+        withHistory(broker, () =>
+          status === 'unavailable'
+            ? Response.json({}, { status: 503 })
+            : status === 'mismatch'
+              ? Response.json({
+                  studyId: 'stale',
+                  revision: 4,
+                  studyLockDigest: LOCK_DIGEST,
+                  valueCardDigest: CARD_DIGEST,
+                  launches: [],
+                })
+              : activity([
+                  {
+                    kind: 'measurement',
+                    status,
+                    runId: ['pending', 'unknown', 'partial'].includes(status) ? null : '789',
+                  },
+                ])
+        )
+      );
+      const resume = vi.fn();
+      const mounted = mountReact(
+        <Step9LaunchPanel
+          guided
+          canEdit
+          study={makeStudy()}
+          trustLoadState={{ kind: 'ready', calibrations: [makeReceipt()] }}
+          onMeasurementStarted={resume}
+        />,
+        dom.container
+      );
+      try {
+        await settled();
+        expect(findByTestId(dom.container, 'prepare-step9-launch-btn')).toBeUndefined();
+        expect(findByTestId(dom.container, 'step9-confirm-btn')).toBeUndefined();
+        expect(dom.container.textContent).not.toMatch(/step\s*\d/i);
+        expect(resume).not.toHaveBeenCalled();
+        if (['running', 'succeeded'].includes(status)) {
+          act(() => reactPropsOf(findByTestId(dom.container, 'resume-measurement')!)?.onClick?.({}));
+          expect(resume).toHaveBeenCalledExactlyOnceWith('789');
+        } else expect(findByTestId(dom.container, 'study-activity')).toBeTruthy();
+        expect(broker).not.toHaveBeenCalled();
+      } finally {
+        mounted.unmount();
+      }
+    }
+  );
+
+  it.each([true, false])('keeps an ambiguous measurement blocked across modes (guided=%s)', async (guided) => {
+    const broker = vi
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(prepareResponse())
+      .mockRejectedValueOnce(new Error('Lost confirmation response'));
+    const history = vi.fn(() => activity());
+    vi.stubGlobal('fetch', withHistory(broker, history));
+    const view = (mode: boolean) => (
+      <KitContext.Provider
+        value={{
+          studioConversation: true,
+          user: 'tester',
+          catalog: 'test_cat',
+          target: 'prod',
+          workspaceUrl: 'https://example.invalid',
+          kitFolder: 'kit',
+          probeAppId: 'test',
+        }}
+      >
+        <Step9LaunchPanel
+          guided={mode}
+          canEdit
+          study={makeStudy()}
+          trustLoadState={{ kind: 'ready', calibrations: [makeReceipt()] }}
+        />
+      </KitContext.Provider>
+    );
+    const mounted = mountReact(view(guided), dom.container);
+    const get = (id: string) => findByTestId(dom.container, id);
+    try {
+      await settled();
+      if (!guided) expect(get('prepare-step9-launch-btn')?.textContent).toContain('Step 9');
+      act(() => reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({}));
+      await settled();
+      act(() => reactPropsOf(get('step9-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } }));
+      const reads = history.mock.calls.length;
+      act(() => reactPropsOf(get('step9-confirm-btn')!)?.onClick?.({}));
+      expect(history.mock.calls.length).toBeGreaterThan(reads);
+      await settled();
+      for (const mode of [!guided, guided]) {
+        mounted.rerender(view(mode));
+        await settled();
+        expect(get('study-activity')?.textContent).toContain('may have started');
+        expect(get('step9-dismiss-btn')).toBeUndefined();
+        expect(get('prepare-step9-launch-btn')).toBeUndefined();
+        expect(get('step9-confirm-btn')).toBeUndefined();
+      }
+      expect(broker).toHaveBeenCalledTimes(2);
+      for (const [, init] of broker.mock.calls) {
+        expect(typeof init.body).toBe('string');
+        expect(typeof init.body === 'string' && JSON.parse(init.body)).toMatchObject({ studio_once: true });
+      }
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it('blocks a stale passing receipt until the latest consistency check has its own verdict', async () => {
+    const broker = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      withHistory(broker, () => activity([{ kind: 'calibration', status: 'succeeded', runId: '9234' }]))
+    );
+    const view = (run: string) => (
+      <Step9LaunchPanel
+        guided
+        canEdit
+        study={makeStudy()}
+        trustLoadState={{ kind: 'ready', calibrations: [{ ...makeReceipt(), gate_cal_run_id: run }] }}
+      />
+    );
+    const mounted = mountReact(view('job-9002'), dom.container);
+    try {
+      await settled();
+      expect(findByTestId(dom.container, 'prepare-step9-launch-btn')).toBeUndefined();
+      expect(dom.container.textContent).toContain('Measurement is on hold');
+      mounted.rerender(view('job-9234'));
+      expect(findByTestId(dom.container, 'prepare-step9-launch-btn')).toBeTruthy();
+      expect(broker).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it('does not confirm a second paid request when activity changes after a cost review', async () => {
+    const broker = vi
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(prepareResponse());
+    const history = vi
+      .fn()
+      .mockImplementationOnce(() => activity())
+      .mockImplementation(() => activity([{ kind: 'measurement', runId: '987', status: 'running' }]));
+    vi.stubGlobal('fetch', withHistory(broker, history));
+    const mounted = mountReact(
+      <Step9LaunchPanel
+        guided
+        canEdit
+        study={makeStudy()}
+        trustLoadState={{ kind: 'ready', calibrations: [makeReceipt()] }}
+        onMeasurementStarted={vi.fn()}
+      />,
+      dom.container
+    );
+    const get = (id: string) => findByTestId(dom.container, id);
+    try {
+      await settled();
+      act(() => reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({}));
+      await settled();
+      expect(dom.container.textContent).not.toMatch(/step\s*\d/i);
+      expect(get('step9-estimated-cost')?.textContent).toBe('unknown');
+      act(() => reactPropsOf(get('step9-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } }));
+      act(() => reactPropsOf(get('step9-confirm-btn')!)?.onClick?.({}));
+      await settled();
+      expect(get('resume-measurement')).toBeTruthy();
+      expect(get('step9-confirm-btn')).toBeUndefined();
+      expect(broker).toHaveBeenCalledTimes(1);
+      const body = broker.mock.calls[0][1].body;
+      if (typeof body !== 'string') throw new Error('Expected a JSON prepare request.');
+      expect(JSON.parse(body)).toMatchObject({ studio_once: true });
+    } finally {
+      mounted.unmount();
+    }
   });
 
   it('disables launch button and shows Step 8 CTA when calibration receipt is missing', () => {
@@ -358,7 +556,7 @@ describe('Step9LaunchPanel', () => {
         resolveConfirm = resolve;
       });
       const broker = vi.fn().mockResolvedValueOnce(prepareResponse()).mockReturnValueOnce(pending);
-      vi.stubGlobal('fetch', broker);
+      vi.stubGlobal('fetch', withHistory(broker));
       const kit = {
         user: 'tester',
         catalog: 'test_cat',
@@ -386,6 +584,7 @@ describe('Step9LaunchPanel', () => {
       );
       const container = dom.document.createElement('div');
       let mounted = mountReact(view(initial), container);
+      await settled();
       const get = (id: string) => findByTestId(container, id);
       expect(broker).not.toHaveBeenCalled();
       expect(refresh).not.toHaveBeenCalled();
@@ -408,6 +607,7 @@ describe('Step9LaunchPanel', () => {
       act(() => {
         reactPropsOf(get('step9-confirm-btn')!)?.onClick?.({});
       });
+      await settled();
       expect(broker).toHaveBeenCalledTimes(2);
       if (scenario === 'switch') {
         mounted.rerender(view(current, 5));
@@ -457,6 +657,7 @@ describe('Step9LaunchPanel', () => {
           syncStudySubmissions({ ...kit, user: 'different' });
           syncStudySubmissions(kit);
           mounted = mountReact(view(current), container);
+          await settled();
           expect(get('step9-confirmed')).toBeUndefined();
           expect(get('prepare-step9-launch-btn')).toBeTruthy();
         }
@@ -490,7 +691,7 @@ describe('Step9LaunchPanel', () => {
             finishConfirm = resolve;
           })
         );
-      vi.stubGlobal('fetch', broker);
+      vi.stubGlobal('fetch', withHistory(broker));
       const started = vi.fn();
       const refresh = vi.fn();
       const view = (mode: boolean) => (
@@ -504,6 +705,7 @@ describe('Step9LaunchPanel', () => {
         />
       );
       const mounted = mountReact(view(guided), dom.container);
+      await settled();
       const get = (id: string) => findByTestId(dom.container, id);
       act(() => {
         reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({});
@@ -519,6 +721,7 @@ describe('Step9LaunchPanel', () => {
         reactPropsOf(get('step9-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } });
       });
       mounted.rerender(view(guided));
+      await settled();
       expect(reactPropsOf(get('step9-confirm-btn')!)?.disabled).toBe(false);
       expect(broker).toHaveBeenCalledTimes(1);
       const confirm = reactPropsOf(get('step9-confirm-btn')!)!.onClick!;
@@ -526,6 +729,7 @@ describe('Step9LaunchPanel', () => {
         confirm({});
         confirm({});
       });
+      await settled();
       mounted.rerender(view(!guided));
       expect(reactPropsOf(get('step9-confirm-btn')!)?.disabled).toBe(true);
       expect(broker).toHaveBeenCalledTimes(2);
@@ -574,7 +778,7 @@ describe('Step9LaunchPanel', () => {
             audit_warning: 'Audit write failed',
           })
         );
-      vi.stubGlobal('fetch', broker);
+      vi.stubGlobal('fetch', withHistory(broker));
       const view = (guided: boolean) => (
         <Step9LaunchPanel
           guided={guided}

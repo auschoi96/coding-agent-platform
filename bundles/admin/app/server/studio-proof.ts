@@ -1,0 +1,32 @@
+import { createHash } from 'node:crypto';
+import type { Request } from 'express';
+import { z } from 'zod';
+import { BENCHMARK_SAFE_ID_RE } from '../shared/benchmark-types';
+import { STAGING_ID_RE, SHA256_RE } from './input-edits';
+
+const staged = z.object({
+  stagingId: z.string().regex(STAGING_ID_RE),
+  taskSlug: z.string().regex(BENCHMARK_SAFE_ID_RE),
+  taskChecksum: z.string().regex(SHA256_RE),
+});
+export const studioProofInput = staged.extend({ operationId: z.string().trim().min(1).max(256) });
+export const studioProofQuery = staged.extend({ proofId: z.string().regex(/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/) });
+export type StudioProofInput = z.infer<typeof studioProofInput>;
+export type StudioProofReceipt = { run: number; proofId: string; taskSlug: string };
+export type FindStudioProof = (req: Request, task: StudioProofInput) => Promise<StudioProofReceipt | null>;
+export type ProveForStudio = (req: Request, task: StudioProofInput) => Promise<StudioProofReceipt>;
+
+const hash = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+
+// The run's proof_id binds its operation and exact input. Recovery can check the
+// input half from Jobs metadata even when the browser no longer has operationId.
+// Leave room under the 64-character limit for the worker's "-good" suffix.
+export function studioProofId(operation: string, taskDir: string, task: z.infer<typeof staged>) {
+  return 'proof-' + operation + '-' + hash(operation, taskDir, task.taskSlug, task.taskChecksum).slice(0, 32);
+}
+
+export function studioDispatch(task: StudioProofInput, taskDir: string, target: string) {
+  const operation = hash('studio-proof', target, task.operationId).slice(0, 20);
+  const proofId = studioProofId(operation, taskDir, task);
+  return { proofId, token: hash('prove_uploaded', proofId) };
+}

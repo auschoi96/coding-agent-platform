@@ -65,6 +65,9 @@ import type { LaunchEvalRunInput, PrepareActionResponse } from '@app/shared/acti
 import type { StudyCalibrationReceipt, StudySpecRevision } from '@app/shared/study-types';
 import type { TrustCheckLoadState } from '@/components/studio/TrustCheckPanel';
 import { TrustCheckController } from '@/components/studio/TrustCheckController';
+import { KitContext } from '@/lib/kit';
+import { clearStudySubmissions } from '@/lib/study-submission';
+import type { StudioLaunchRecord } from '@app/shared/studio-launch-history';
 
 const DIGEST_CARD = 'a'.repeat(64);
 const DIGEST_LOCK = 'b'.repeat(64);
@@ -166,6 +169,7 @@ function makePrepareResponse(overrides: Partial<PrepareActionResponse['card']> =
     confirm_token_id: 'tid-1',
     expires_at: '2026-12-12T01:00:00Z',
     card: {
+      studio_once: true,
       action_name: 'launch_known_answer',
       job_key: 'cap_known_answer',
       target_resource: 'cap_known_answer:42',
@@ -245,7 +249,8 @@ function prepareParams(init: RequestInit) {
   return (requestBody(init) as { params: LaunchEvalRunInput }).params;
 }
 
-function guidedCheck() {
+const complete: StudioLaunchRecord = { kind: 'known_answer', status: 'succeeded', runId: '123' };
+async function guidedCheck(launches: StudioLaunchRecord[] = [complete], studioConversation = false) {
   vi.useFakeTimers();
   const dom = installTestDom();
   const onRefresh = vi.fn();
@@ -256,6 +261,8 @@ function guidedCheck() {
       Promise.resolve(
         Response.json(
           makePrepareResponse({
+            attempts: prepareParams(init).attempts,
+            study_binding: { ...makePrepareResponse().card.study_binding!, study_id: prepareParams(init).study_id! },
             action_name: 'launch_eval_run',
             job_key: prepareParams(init).job_key,
             arms: prepareParams(init).arms,
@@ -275,28 +282,59 @@ function guidedCheck() {
       })
     );
   const stage = vi.fn((init: RequestInit) => Promise.resolve(Response.json({ staged: stageResponse(init) })));
-  vi.stubGlobal('fetch', (url: string, init: RequestInit) => (url === stageUrl ? stage(init) : broker(url, init)));
+  const history = vi.fn((url: string) =>
+    Promise.resolve(
+      Response.json({
+        studyId: url.split('/').at(-2),
+        revision: 3,
+        studyLockDigest: DIGEST_LOCK,
+        valueCardDigest: DIGEST_CARD,
+        launches,
+      })
+    )
+  );
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/launch-history')) return history(url);
+    if (url === stageUrl) return stage(init);
+    const response = await broker(url, init);
+    if (url === '/api/cc/actions/confirm' && response.ok && launches.length)
+      launches.push({ kind: 'calibration', status: 'succeeded', runId: '8881' });
+    return response;
+  });
   const view = (
     loadState: TrustCheckLoadState,
     overrides: Partial<React.ComponentProps<typeof TrustCheckController>> = {}
   ) => (
     <React.StrictMode>
-      <TrustCheckController
-        guided
-        canEdit
-        study={makeStudy()}
-        loadState={loadState}
-        onRefresh={() => {
-          onRefresh();
+      <KitContext.Provider
+        value={{
+          studioConversation,
+          user: 'tester',
+          catalog: 'demo_cat',
+          target: 'prod',
+          workspaceUrl: 'https://example.invalid',
+          kitFolder: 'kit',
+          probeAppId: 'test',
         }}
-        onProceedStep9={() => {
-          onProceedStep9();
-        }}
-        {...overrides}
-      />
+      >
+        <TrustCheckController
+          guided
+          canEdit
+          study={makeStudy()}
+          loadState={loadState}
+          onRefresh={() => {
+            onRefresh();
+          }}
+          onProceedStep9={() => {
+            onProceedStep9();
+          }}
+          {...overrides}
+        />
+      </KitContext.Provider>
     </React.StrictMode>
   );
   const mounted = mountReact(view({ kind: 'ready', calibrations: [] }), dom.container);
+  await flush();
   const get = (id: string) => findByTestId(dom.container, id);
   const confirm = async () => {
     await click(get('launch-calibration-btn'));
@@ -312,26 +350,125 @@ function guidedCheck() {
   const cleanup = () => {
     mounted.unmount();
     dom.cleanup();
+    clearStudySubmissions();
   };
-  return { ...mounted, onRefresh, onProceedStep9, broker, stage, view, get, confirm, cleanup };
+  return {
+    ...mounted,
+    onRefresh,
+    onProceedStep9,
+    broker,
+    stage,
+    view,
+    get,
+    confirm,
+    cleanup,
+    history,
+    launches,
+    container: dom.container,
+  };
 }
 
 describe('TrustCheckController', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    clearStudySubmissions();
+  });
+
+  it('uses verified completion before offering paid checks, never treating submission as a pass', async () => {
+    const check = await guidedCheck([]);
+    try {
+      expect(check.get('launch-known-answer-btn')).toBeTruthy();
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      expect(check.broker).not.toHaveBeenCalled();
+      check.broker
+        .mockReset()
+        .mockResolvedValueOnce(Response.json(makePrepareResponse()))
+        .mockResolvedValueOnce(
+          Response.json({
+            action_name: 'launch_known_answer',
+            job_key: 'cap_known_answer',
+            run_id: '123',
+          })
+        );
+      await click(check.get('launch-known-answer-btn'));
+      expect(requestBody(check.broker.mock.calls[0][1])).toMatchObject({ studio_once: true });
+      expect(check.broker).toHaveBeenCalledTimes(1);
+      await click(check.get('trust-check-confirm-btn'));
+      expect(requestBody(check.broker.mock.calls[1][1])).toMatchObject({ studio_once: true });
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      check.launches.push({ ...complete, status: 'running' });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20000);
+      });
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      check.launches[0] = complete;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30000);
+      });
+      expect(check.get('launch-calibration-btn')).toBeTruthy();
+      expect(check.get('launch-known-answer-btn')).toBeUndefined();
+      expect(check.container.textContent).not.toMatch(/step\s*\d|check passed/i);
+      expect(check.broker).toHaveBeenCalledTimes(2);
+      expect(check.stage).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it.each([true, false])('keeps an ambiguous calibration blocked across modes (guided=%s)', async (guided) => {
+    const check = await guidedCheck([complete], true);
+    const show = (mode: boolean) => check.rerender(check.view({ kind: 'ready', calibrations: [] }, { guided: mode }));
+    try {
+      show(guided);
+      await flush();
+      await click(check.get('launch-calibration-btn'));
+      expect(requestBody(check.broker.mock.calls[0][1])).toMatchObject({ studio_once: true });
+      check.broker.mockReset().mockRejectedValueOnce(new Error('Lost confirmation response'));
+      const reads = check.history.mock.calls.length;
+      await click(check.get('trust-check-confirm-btn'));
+      expect(check.history.mock.calls.length).toBeGreaterThan(reads);
+      expect(requestBody(check.broker.mock.calls[0][1])).toMatchObject({ studio_once: true });
+      for (const mode of [!guided, guided]) {
+        show(mode);
+        await flush();
+        expect(check.get('study-activity')?.textContent).toContain('may have started');
+        expect(check.get('trust-check-dismiss-btn')).toBeUndefined();
+        expect(check.get('launch-calibration-btn')).toBeUndefined();
+        expect(check.get('trust-check-confirm-btn')).toBeUndefined();
+      }
+      expect(check.broker).toHaveBeenCalledTimes(1);
+      expect(check.onProceedStep9).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('recovers a saved measurement instead of starting another check', async () => {
+    const check = await guidedCheck([{ kind: 'measurement', status: 'running', runId: '987' }]);
+    try {
+      const onMeasurementStarted = vi.fn();
+      check.rerender(check.view({ kind: 'ready', calibrations: [] }, { onMeasurementStarted }));
+      check.rerender(check.view({ kind: 'ready', calibrations: [] }, { onMeasurementStarted }));
+      expect(onMeasurementStarted).toHaveBeenCalledExactlyOnceWith('987');
+      expect(check.broker).not.toHaveBeenCalled();
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      expect(check.get('launch-known-answer-btn')).toBeUndefined();
+    } finally {
+      check.cleanup();
+    }
   });
 
   it.each([true, false])(
     'discloses and stages a fresh planning-only control only on review (guided=%s)',
     async (guided) => {
-      const check = guidedCheck();
+      const check = await guidedCheck();
       const { get, stage, broker } = check;
       check.rerender(check.view({ kind: 'ready', calibrations: [] }, { guided }));
       expect(stage).not.toHaveBeenCalled();
       expect(broker).not.toHaveBeenCalled();
       const notice = get('calibration-notice')?.textContent;
-      expect(notice).toContain('instructions/CLAUDE.md');
+      expect(notice).toContain(guided ? 'Only the weaker setup' : 'instructions/CLAUDE.md');
       expect(notice).toContain('remains if you cancel');
       await click(get('launch-calibration-btn'));
       expect(stage).toHaveBeenCalledTimes(1);
@@ -352,7 +489,9 @@ describe('TrustCheckController', () => {
         { name: 'aa-null', variant: 'cal:aa-null' },
         { name: 'known-bad', variant: 'cal:known-bad', instructions_file: staged.instructions_file },
       ]);
-      expect(get('calibration-review-notice')?.textContent).toContain(staged.instructions_file);
+      expect(get('calibration-review-notice')?.textContent).toContain(
+        guided ? 'instructed to plan only' : staged.instructions_file
+      );
       expect(get('trust-check-estimated-cost')?.textContent).toBe('$4.00');
       await click(get('trust-check-cancel-btn'));
       expect(broker).toHaveBeenCalledTimes(1);
@@ -366,7 +505,7 @@ describe('TrustCheckController', () => {
   );
 
   it.each([true, false])('limits Codex to repeatability before and after prepare (guided=%s)', async (guided) => {
-    const check = guidedCheck();
+    const check = await guidedCheck();
     const study = makeStudy();
     study.arms_plan!.job_key = 'cap_harbor_codex';
     check.rerender(check.view({ kind: 'ready', calibrations: [] }, { guided, study }));
@@ -381,16 +520,18 @@ describe('TrustCheckController', () => {
     expect(check.get('calibration-review-notice')?.textContent).toMatch(/Repeatability only.*unverified/);
     await click(check.get('trust-check-cancel-btn'));
     check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }, { guided, study }));
-    expect(check.get('calibration-notice')?.textContent).toMatch(/Repeatability only.*unverified/);
+    if (guided) expect(check.get('proceed-step9-btn')?.textContent).toContain('Review measurement');
+    else expect(check.get('calibration-notice')?.textContent).toMatch(/Repeatability only.*unverified/);
     expect(isDisabled(check.get('proceed-step9-btn'))).toBe(false);
     check.cleanup();
   });
 
   it.each([true, false])('offers explicit repeatability for long Claude study IDs (guided=%s)', async (guided) => {
     for (const length of [52, 64]) {
-      const check = guidedCheck();
+      const check = await guidedCheck();
       const study = makeStudy({ study_id: 's'.repeat(length) });
       check.rerender(check.view({ kind: 'ready', calibrations: [] }, { guided, study }));
+      await flush();
       expect(check.get('calibration-notice')?.textContent).toMatch(/study ID.*Repeatability only.*unverified/);
       expect(check.get('launch-calibration-btn')?.textContent).toContain('Review repeatability only');
       expect(check.broker).not.toHaveBeenCalled();
@@ -416,7 +557,7 @@ describe('TrustCheckController', () => {
   });
 
   it.each(['denied', 'missing', 'mismatched'])('refuses preparation when staging is %s', async (failure) => {
-    const check = guidedCheck();
+    const check = await guidedCheck();
     check.stage.mockImplementationOnce((init) => {
       if (failure === 'denied') return Promise.resolve(Response.json({ error: 'Staging denied' }, { status: 403 }));
       const staged = stageResponse(init);
@@ -432,7 +573,7 @@ describe('TrustCheckController', () => {
   });
 
   it('does not prepare after cancellation during staging', async () => {
-    const check = guidedCheck();
+    const check = await guidedCheck();
     let finish!: () => void;
     check.stage.mockImplementationOnce(
       (init) =>
@@ -450,10 +591,10 @@ describe('TrustCheckController', () => {
   });
 
   it('only checks receipts after confirmation, skips loading and proceeds once for the eligible job', async () => {
-    const check = guidedCheck();
+    const check = await guidedCheck();
     const { view, rerender, get, onRefresh, onProceedStep9, broker } = check;
     const old = receipt({ gate_cal_run_id: 'job-8880', calibration_id: 'old', recorded_at: '2026-12-11T00:00:00Z' });
-    rerender(view({ kind: 'ready', calibrations: [old] }));
+    rerender(view({ kind: 'ready', calibrations: [{ ...old, study_lock_digest: 'd'.repeat(64) }] }));
     act(() => {
       vi.advanceTimersByTime(60_000);
     });
@@ -497,7 +638,7 @@ describe('TrustCheckController', () => {
   });
 
   it('fails closed on invalid, ambiguous, failed, superseded and ineligible results', async () => {
-    const check = guidedCheck();
+    const check = await guidedCheck();
     await check.confirm();
     for (const calibrations of [
       [receipt({ overall_trust_status: 'fail' })],
@@ -517,7 +658,7 @@ describe('TrustCheckController', () => {
   });
 
   it('bounds reads without re-preparing, keeps manual refresh and accepts a late match', async () => {
-    const check = guidedCheck();
+    const check = await guidedCheck();
     await check.confirm();
     act(() => {
       vi.advanceTimersByTime(16 * 60_000);
@@ -530,7 +671,7 @@ describe('TrustCheckController', () => {
       vi.advanceTimersByTime(16 * 60_000);
     });
     expect(check.onRefresh).toHaveBeenCalledTimes(reads);
-    expect(check.get('trust-check-waiting')?.textContent).toContain('Refresh receipt');
+    expect(check.get('trust-check-waiting')?.textContent).toContain('Check for results');
     check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }));
     expect(check.onProceedStep9).toHaveBeenCalledTimes(1);
     expect(check.broker).toHaveBeenCalledTimes(2);
@@ -538,12 +679,14 @@ describe('TrustCheckController', () => {
   });
 
   it('stops checking when dismissed and never advances from a later receipt', async () => {
-    const check = guidedCheck();
+    const check = await guidedCheck();
     await check.confirm();
     await click(check.get('trust-check-dismiss-btn'));
     act(() => {
       vi.advanceTimersByTime(60_000);
     });
+    check.rerender(check.view({ kind: 'ready', calibrations: [receipt({ gate_cal_run_id: 'job-7121' })] }));
+    expect(check.get('proceed-step9-btn')).toBeUndefined();
     check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }));
     expect(check.onRefresh).toHaveBeenCalledTimes(1);
     expect(check.onProceedStep9).not.toHaveBeenCalled();
@@ -554,7 +697,7 @@ describe('TrustCheckController', () => {
   it.each([true, false])(
     'keeps the calibration card and its original follow-up across mode switches (guided=%s)',
     async (guided) => {
-      const check = guidedCheck();
+      const check = await guidedCheck();
       const { get, rerender, view, broker } = check;
       const show = (mode: boolean, calibrations: StudyCalibrationReceipt[] = []) =>
         rerender(view({ kind: 'ready', calibrations }, { guided: mode }));
@@ -573,6 +716,7 @@ describe('TrustCheckController', () => {
           })
         );
       show(guided);
+      await flush();
       await click(get('launch-calibration-btn'));
       show(!guided);
       expect(get('trust-check-preparing')).toBeTruthy();
@@ -582,6 +726,7 @@ describe('TrustCheckController', () => {
             makePrepareResponse({
               action_name: 'launch_eval_run',
               job_key: 'cap_harbor_regression',
+              attempts: 3,
               arms: prepareParams(broker.mock.calls[0][1]).arms,
               calibration_mode: true,
               estimated_cost_usd: null,
@@ -596,6 +741,7 @@ describe('TrustCheckController', () => {
         propsOf(get('trust-check-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } });
       });
       show(guided);
+      await flush();
       expect(isDisabled(get('trust-check-confirm-btn'))).toBe(false);
       expect(broker).toHaveBeenCalledTimes(1);
       const confirm = propsOf(get('trust-check-confirm-btn')!)!.onClick!;
@@ -603,6 +749,7 @@ describe('TrustCheckController', () => {
         confirm({});
         confirm({});
       });
+      await flush();
       show(!guided);
       expect(isDisabled(get('trust-check-confirm-btn'))).toBe(true);
       expect(broker).toHaveBeenCalledTimes(2);
@@ -630,7 +777,7 @@ describe('TrustCheckController', () => {
   );
 
   it('discards the watch after a revision change, even on return to the previous study', async () => {
-    const check = guidedCheck();
+    const check = await guidedCheck();
     await check.confirm();
     check.rerender(check.view({ kind: 'ready', calibrations: [] }, { study: makeStudy({ revision_num: 4 }) }));
     check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }));

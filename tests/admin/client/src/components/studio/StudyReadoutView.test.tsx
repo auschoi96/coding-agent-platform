@@ -5,6 +5,7 @@ import type { StudyCalibrationReceipt, StudyReadoutRun, StudySpecRevision } from
 import type { GateMetricCiRow } from '@/lib/metric-cis';
 
 const captureDownload = vi.hoisted(() => vi.fn<(click: () => void) => void>());
+const captureReport = vi.hoisted(() => vi.fn<(click: () => void) => void>());
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button' | 'label' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
@@ -46,6 +47,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
       };
       if (tag === 'button') {
         if (testId === 'download-study-results' && onClick && !disabled) captureDownload(onClick);
+        if (testId === 'download-study-report' && onClick && !disabled) captureReport(onClick);
         return (
           <button type="button" disabled={Boolean(disabled)} {...attrs}>
             {children}
@@ -103,7 +105,7 @@ import {
   type StudyReadoutPayload,
 } from '@/lib/study-readout';
 import { StudyReadoutView, type StudyReadoutLoadState } from '@/components/studio/StudyReadoutView';
-import { studyResultsV1 } from '@/lib/use-study-readout';
+import { parseStudyReadoutResponse, studyResultsV1 } from '@/lib/use-study-readout';
 
 const CARD_DIGEST = 'a'.repeat(64);
 const LOCK_DIGEST = 'b'.repeat(64);
@@ -635,6 +637,48 @@ describe('StudyReadoutView customer metrics', () => {
     const output = (runs: StudyReadoutRun[]) =>
       renderToStaticMarkup(<StudyReadoutView study={study} loadState={{ kind: 'partial', runs }} />);
     const html = output([withTool, current]);
+    const conversation = renderToStaticMarkup(
+      <StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs: [withTool, current] }} />
+    );
+    expect(conversation).toContain('Both setups averaged 100.0%');
+    expect(conversation).toContain('These tasks showed no difference in pass rate.');
+    expect(conversation).not.toContain('passed 25/25');
+    const tasks = Array.from({ length: 5 }, (_, i) => ({
+      name: `case-${i}`,
+      checksum: String(i).repeat(64),
+      metrics: [],
+      pairedOutcome: { currentPassed: 5, currentTrials: 5, passed: 5, trials: 5 },
+    }));
+    const tie = output([{ ...withTool, evidence: { ...withTool.evidence!, tasks } }, current]);
+    expect(tie).toContain('current passed 25/25 trials and research passed 25/25');
+    expect(tie.match(/Current passed 5\/5/g)).toHaveLength(3);
+    expect(tie).toContain('does not confirm a completed answer');
+    const coverage = tasks.map(({ name, checksum, metrics }) => ({ name, checksum, metrics }));
+    const legacy = output([
+      { ...withTool, evidence: { ...withTool.evidence!, tasks: coverage } },
+      {
+        ...current,
+        verdict: 'safe',
+        observedSetup: raw,
+        evidence: { ...candidate.evidence, arm: 'current', tasks: coverage },
+      },
+    ]);
+    expect(legacy).toContain('These records show coverage only');
+    expect(legacy).toContain('case-0');
+    expect(legacy).not.toContain('passed 25/25');
+    expect(conversation).toContain('does not confirm a completed answer');
+    expect(conversation).toContain('Download report');
+    expect(conversation).not.toMatch(/step\s*\d/i);
+    const stale = renderToStaticMarkup(
+      <StudyReadoutView
+        guided
+        focusRun="job-2"
+        study={study}
+        loadState={{ kind: 'partial', runs: [withTool, current] }}
+      />
+    );
+    expect(stale).toContain('No matching measurement is available yet');
+    expect(stale).not.toContain('Both setups averaged');
     expect(html).toContain('Same measured pass rate');
     expect(html).toContain('Claude Code without MCP tools or skills');
     expect(html.indexOf('Claude Code without')).toBeLessThan(html.indexOf('Claude Code with Genie One'));
@@ -656,6 +700,67 @@ describe('StudyReadoutView customer metrics', () => {
     expect(
       output([{ ...withTool, observedSetup: { ...raw, mcpServers: null, skills: null, mcpUsage: null } }])
     ).not.toContain('without MCP tools');
+  });
+
+  it('shows matched grader counts separately from tool completion and withholds inconsistent examples', () => {
+    const setup = {
+      trials: 2,
+      harness: 'codex',
+      harnessVersion: null,
+      modelService: null,
+      gatewayVerifiedTrials: 0,
+      destinationModels: [],
+      policyDigestPrefix: null,
+      skills: [],
+      mcpServers: [],
+      mcpUsage: null,
+    };
+    const current = {
+      runId: 'job-1',
+      comparison: 'job-1',
+      verdict: 'incomplete',
+      costUsd: null,
+      observedSetup: { ...setup, noPriorBaseline: true },
+    };
+    const tasks = [
+      {
+        name: 'repo/a',
+        checksum: 'a'.repeat(64),
+        metrics: [],
+        pairedOutcome: { currentPassed: 0, currentTrials: 1, passed: 1, trials: 2 },
+      },
+      {
+        name: 'repo/b',
+        checksum: 'b'.repeat(64),
+        metrics: [],
+        pairedOutcome: { currentPassed: 1, currentTrials: 1, passed: 1, trials: 1 },
+      },
+    ];
+    const show = () => {
+      const run = {
+        ...candidate,
+        observedSetup: { ...setup, trials: 3 },
+        evidence: { ...candidate.evidence, passRate: 0.75, baselineRate: 0.5, delta: 0.25, tasks },
+      };
+      const result = parseStudyReadoutResponse(
+        { state: 'partial', studyId: study.study_id, runs: [current, run] },
+        study.study_id
+      );
+      if (result.state !== 'partial') throw new Error('Expected readout');
+      return renderToStaticMarkup(
+        <StudyReadoutView study={study} guided loadState={{ kind: 'partial', runs: result.runs }} />
+      );
+    };
+    const html = show();
+    expect(html).toContain('Matched examples · 2 shared tasks');
+    expect(html).toContain('current passed 1/2 trials and candidate passed 2/3');
+    expect(html).toContain('Current passed 0/1 · candidate passed 1/2');
+    expect(html).toContain('Final deliverables and completed tool responses are unavailable');
+    tasks[0].pairedOutcome.passed = 3;
+    expect(show()).toContain('Verified per-task outcomes are unavailable');
+    tasks[0].pairedOutcome.passed = 1;
+    tasks[0].name = 'https://example.invalid';
+    expect(show()).not.toMatch(/example.invalid|Matched examples/);
   });
 
   it('offers the JSON download only for matched results from the verified revision', () => {
@@ -693,6 +798,35 @@ describe('StudyReadoutView customer metrics', () => {
       expect(file.type).toBe('application/json');
       expect(JSON.parse(await file.text())).toEqual(studyResultsV1(study, { kind: 'partial', runs: [candidate] }));
       expect(revokeObjectURL).toHaveBeenCalledWith(link.href);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('offers a readable report made from the same safe aggregate projection as JSON', async () => {
+    captureReport.mockClear();
+    const evidence = {
+      ...candidate.evidence,
+      tasks: [{ name: '/private/example', checksum: 'unpublished', metrics: ['private_score'] }],
+    };
+    renderToStaticMarkup(
+      <StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs: [{ ...candidate, evidence }] }} />
+    );
+    const link = { click: vi.fn(), download: '', href: '' };
+    const createObjectURL = vi.fn<(blob: Blob) => string>().mockReturnValue('blob:report');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('document', { createElement: () => link });
+    vi.stubGlobal('window', { setTimeout: (fn: () => void) => fn() });
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
+    try {
+      captureReport.mock.calls[0][0]();
+      const report = await createObjectURL.mock.calls[0][0].text();
+      expect(link.download).toBe('study-results-r6-v1.txt');
+      expect(report).toContain('No baseline was changed');
+      expect(report).toContain('Estimated cost unavailable');
+      expect(report).toContain('1 observed task · Mean task pass rate 90.0%');
+      expect(report).not.toMatch(/private|unpublished|step\s*\d/i);
+      expect(revokeObjectURL).toHaveBeenCalledWith('blob:report');
     } finally {
       vi.unstubAllGlobals();
     }

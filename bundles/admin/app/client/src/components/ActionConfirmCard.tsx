@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Alert,
   AlertDescription,
@@ -58,13 +58,21 @@ export function VisibleUnicodeText({ text }: { text: string }) {
 
 export interface ActionConfirmCardProps {
   prepared: PrepareActionResponse;
+  guidedSuite?: boolean;
   onConfirmed?: (result: ConfirmActionResponse) => void;
   onRefused?: (err: { error: string; nextAction: string | null }) => void;
   onCancel?: () => void;
 }
 
-export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }: ActionConfirmCardProps) {
+export function ActionConfirmCard({
+  prepared,
+  guidedSuite = false,
+  onConfirmed,
+  onRefused,
+  onCancel,
+}: ActionConfirmCardProps) {
   const { card } = prepared;
+  const pending = useRef(false);
   const [ackUnknownCost, setAckUnknownCost] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<{ message: string; nextAction: string | null } | null>(null);
@@ -76,9 +84,15 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
     (card.target_part ? hasInvisibleUnicode(card.target_part) : false) ||
     hasInvisibleUnicode(card.params_summary);
 
-  const confirmDisabled = submitting || Boolean(result) || (card.requires_unknown_cost_ack && !ackUnknownCost);
+  const confirmDisabled =
+    submitting ||
+    Boolean(result) ||
+    (guidedSuite && Boolean(error)) ||
+    (card.requires_unknown_cost_ack && !ackUnknownCost);
 
   const handleConfirm = async () => {
+    if (pending.current || confirmDisabled) return;
+    pending.current = true;
     setSubmitting(true);
     setError(null);
     try {
@@ -94,6 +108,7 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
       setError({ message, nextAction });
       onRefused?.({ error: message, nextAction });
     } finally {
+      pending.current = false;
       setSubmitting(false);
     }
   };
@@ -102,14 +117,16 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
     <Card className="border-border/80">
       <CardHeader className="pb-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <CardTitle className="text-base">Confirm Eval Launch ({card.job_key})</CardTitle>
+          <CardTitle className="text-base">
+            {guidedSuite ? 'Review the cost before starting' : `Confirm Eval Launch (${card.job_key})`}
+          </CardTitle>
           <div className="flex items-center gap-2">
             {hasInvisible && (
               <Badge variant="destructive" data-testid="invisible-unicode-badge">
                 Invisible Unicode detected
               </Badge>
             )}
-            <Badge variant="outline">{card.action_name}</Badge>
+            {!guidedSuite && <Badge variant="outline">{card.action_name}</Badge>}
           </div>
         </div>
       </CardHeader>
@@ -135,13 +152,27 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
             </>
           ) : (
             <div>
-              <span className="text-muted-foreground">Suite:</span> <code className="text-xs">{card.suite}</code>
+              <span className="text-muted-foreground">Suite:</span>{' '}
+              <code className="break-all text-xs">
+                {guidedSuite
+                  ? card.suite
+                      .split('/')
+                      .pop()
+                      ?.replace(/\.yaml$/, '')
+                  : card.suite}
+              </code>
             </div>
           )}
           <div>
-            <span className="text-muted-foreground">Arms:</span>{' '}
+            <span className="text-muted-foreground">{guidedSuite ? 'Coding agent' : 'Arms:'}</span>{' '}
             <code className="text-xs">
-              {card.arms.length === 0 ? 'current' : `current + ${card.arms.map((a) => a.name).join(', ')}`}
+              {guidedSuite
+                ? card.job_key === 'cap_harbor_codex'
+                  ? 'Codex'
+                  : 'Claude Code'
+                : card.arms.length === 0
+                  ? 'current'
+                  : `current + ${card.arms.map((a) => a.name).join(', ')}`}
             </code>
           </div>
           {(card.subagents_dir || card.arms.some((a) => Boolean(a.subagents_dir))) && (
@@ -203,7 +234,8 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
             <span className="text-muted-foreground">Attempts:</span> {card.attempts}
           </div>
           <div>
-            <span className="text-muted-foreground">Concurrency:</span> {card.n_concurrent}
+            <span className="text-muted-foreground">{guidedSuite ? 'Parallel trials' : 'Concurrency:'}</span>{' '}
+            {card.n_concurrent}
           </div>
           <div>
             <span className="text-muted-foreground">Estimated cost:</span>{' '}
@@ -231,8 +263,19 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
             </div>
           )}
           <div className="col-span-2 text-xs text-muted-foreground">
-            Params SHA-256: <code title={card.params_sha256}>{card.params_sha256.slice(0, 16)}…</code> · Signed in as{' '}
-            <span>{card.clicked_by}</span>
+            {guidedSuite ? (
+              <details>
+                <summary className="cursor-pointer">Technical settings</summary>
+                <code className="break-all">
+                  {card.job_key} · {card.suite} · {card.params_sha256}
+                </code>
+              </details>
+            ) : (
+              <>
+                Params SHA-256: <code title={card.params_sha256}>{card.params_sha256.slice(0, 16)}…</code> ·{' '}
+              </>
+            )}
+            Signed in as <span>{card.clicked_by}</span>
           </div>
         </div>
 
@@ -277,12 +320,15 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
         {error && (
           <Alert variant="destructive" data-testid="action-confirm-error">
             <AlertTriangle className="h-4 w-4" />
-            <AlertTitle>Launch refused</AlertTitle>
+            <AlertTitle>
+              {guidedSuite ? 'Check whether the evaluation started before trying again.' : 'Launch refused'}
+            </AlertTitle>
             <AlertDescription className="space-y-1">
               <p className="break-words">{error.message}</p>
               {error.nextAction && (
                 <p className="font-medium break-words">
-                  Next step: <span className="font-normal">{error.nextAction}</span>
+                  {!guidedSuite && 'Next step: '}
+                  <span className="font-normal">{error.nextAction}</span>
                 </p>
               )}
             </AlertDescription>
@@ -301,7 +347,9 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
                 ? `Partial measurement-group launch (${result.child_runs?.length ?? 0} started, ${result.failed_children?.length ?? 0} failed)`
                 : result.child_runs && result.child_runs.length > 0
                   ? `Measurement group started (${result.child_runs.length} child runs)`
-                  : `Eval run started (run ${result.run_id})`}
+                  : guidedSuite
+                    ? 'Your evaluation started.'
+                    : `Eval run started (run ${result.run_id})`}
             </AlertTitle>
             <AlertDescription className="space-y-1">
               {result.child_runs && result.child_runs.length > 0 ? (
@@ -350,11 +398,11 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
                 </>
               ) : result.result_ref ? (
                 <a href={result.result_ref} target="_blank" rel="noreferrer" className="underline">
-                  Open Databricks Job run {result.run_id}
+                  {guidedSuite ? 'View progress' : `Open Databricks Job run ${result.run_id}`}
                 </a>
               ) : (
                 <span>
-                  Job {result.job_id} run {result.run_id} started.
+                  {guidedSuite ? `Run ${result.run_id}` : `Job ${result.job_id} run ${result.run_id} started.`}
                 </span>
               )}
               {result.audit_warning && <p className="mt-1 text-xs text-amber-600">{result.audit_warning}</p>}
@@ -364,14 +412,14 @@ export function ActionConfirmCard({ prepared, onConfirmed, onRefused, onCancel }
       </CardContent>
 
       <CardFooter className="flex justify-end gap-2">
-        {onCancel && (
+        {onCancel && !(guidedSuite && result) && (
           <Button variant="outline" onClick={onCancel} disabled={submitting}>
             Cancel
           </Button>
         )}
         <Button onClick={() => void handleConfirm()} disabled={confirmDisabled}>
           <Play className="mr-1.5 h-3.5 w-3.5" />
-          {submitting ? 'Launching…' : 'Confirm & Launch'}
+          {submitting ? 'Launching…' : guidedSuite ? (result ? 'Started' : 'Confirm and start') : 'Confirm & Launch'}
         </Button>
       </CardFooter>
     </Card>

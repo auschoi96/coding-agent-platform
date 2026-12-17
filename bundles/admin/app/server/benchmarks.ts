@@ -36,6 +36,7 @@ import {
   validateGenerateInput,
   validateIngestInput,
   validateProveUploadedInput,
+  type ValidatedProveUploaded,
   validateTaskPreviewQuery,
   validateUploadInput,
   verifyPreviewDigest,
@@ -43,6 +44,15 @@ import {
 import { ActionRefused, verifyApproverObo } from './actions/broker';
 import { stagingUserHashOf } from './skills-staging';
 import type { StagedTaskStore } from './tasks-staging';
+import {
+  studioDispatch,
+  studioProofId,
+  studioProofInput,
+  studioProofQuery,
+  type FindStudioProof,
+  type ProveForStudio,
+  type StudioProofInput,
+} from './studio-proof';
 import { runParams, runState } from './change-binding';
 import {
   classifyDatabricksError,
@@ -933,7 +943,7 @@ export function registerBenchmarks(
     taskVolumeReader?: TaskVolumeReader;
     benchmarkSessionsVolumeReader?: TaskVolumeReader;
   }
-): void {
+): { proveForStudio: ProveForStudio; findStudioProof: FindStudioProof } {
   const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.warehouse !== '';
   const examplesTable = `${env.catalog}.cap_evals.benchmark_examples`;
   const usageView = `${env.catalog}.cap_evals.harbor_trial_usage`;
@@ -1434,70 +1444,152 @@ export function registerBenchmarks(
     })
   );
 
-  // Prove an uploaded or installed custom benchmark task via cap-benchmark-generate (mode=prove_uploaded).
-  // Confines task_dir strictly to either the caller's owned _tasks_staging/<userHash>/<stagingId> folder
-  // or @kit/evals/harbor/tasks/<repo>/<slug>, matching benchmark_gen.py's S1 allowlist.
+  // Always read the caller's actual bytes for Studio. getOrRehydrateForUser
+  // checks only directory existence when its process-local record is warm.
+  async function freshTask(who: string, task: Pick<StudioProofInput, 'stagingId' | 'taskSlug' | 'taskChecksum'>) {
+    const store = deps?.stagedTaskStore;
+    if (!store) throw new Refused('staged task store is unavailable on this server', 503);
+    const cached = store.getForUser(task.stagingId, who);
+    if (!cached.ok && cached.status !== 404) throw new Refused(cached.error, cached.status);
+    const { rehydrateStagedTaskFromVolume } = await import('./tasks-staging');
+    const rec = await rehydrateStagedTaskFromVolume({
+      catalog: env.catalog,
+      target: env.target,
+      callerUserId: who,
+      stagingId: task.stagingId,
+      reader: deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog),
+    });
+    if (
+      !rec ||
+      rec.suggestedSlug !== task.taskSlug ||
+      rec.taskChecksum !== task.taskChecksum ||
+      rec.taskName !== rec.suggestedRepo + '/' + task.taskSlug ||
+      !/^study-[a-f0-9]{32}$/.test(rec.suggestedRepo)
+    )
+      throw new Refused('The saved test no longer matches the reviewed files. Review it again.', 409);
+    return rec;
+  }
+
+  async function proveUploaded(req: Request, v: ValidatedProveUploaded, studio?: StudioProofInput) {
+    if (!ready) throw new Refused('Benchmark verification is unavailable.', 503);
+    const { taskDir, taskSlug } = await asUser(req, async () => {
+      const who = await currentUser(req);
+      if (!who) throw new Refused('cannot determine signed-in user identity for proving task', 401);
+      await assertBenchmarkApproverObo();
+      if (studio) {
+        const rec = await freshTask(who, studio);
+        return { taskDir: rec.volumePrefix, taskSlug: rec.suggestedSlug };
+      }
+      if (!v.stagingId)
+        return { taskDir: `@kit/evals/harbor/tasks/${v.taskRepo}/${v.taskSlug}`, taskSlug: v.taskSlug! };
+      if (!deps?.stagedTaskStore) throw new Refused('staged task store is unavailable on this server', 503);
+      const found = await deps.stagedTaskStore.getOrRehydrateForUser(v.stagingId, who, {
+        catalog: env.catalog,
+        target: env.target,
+        reader: deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog),
+      });
+      if (!found.ok) throw new Refused(found.error, found.status);
+      const rec = found.record;
+      return {
+        taskDir: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${rec.stagingUserHash}/${rec.stagingId}`,
+        taskSlug: v.taskSlug || rec.suggestedSlug,
+      };
+    });
+
+    const dispatch = studio && studioDispatch(studio, taskDir, env.target);
+    const proofId = dispatch?.proofId ?? `proof-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
+    const jobId = await findJobId(GENERATE_JOB_NAME);
+    const run = await runNow(
+      jobId,
+      {
+        mode: 'prove_uploaded',
+        proof_id: proofId,
+        task_dir: taskDir,
+        task_slug: taskSlug,
+        model: v.model || `anthropic/${env.catalog}.cap_gateway.coding_default`,
+      },
+      dispatch?.token
+    );
+    if (!Number.isSafeInteger(run) || run <= 0) throw new Refused('Could not verify the proof submission.', 502);
+    return { run, proofId, taskSlug, taskDir };
+  }
+
+  // Call outside the journal's OBO callback. Only this server-owned path
+  // supplies a stable operation identity, never the standalone request body.
+  const proveForStudio: ProveForStudio = async (req, input) => {
+    const checked = studioProofInput.safeParse(input);
+    if (!checked.success) throw new Refused('Invalid Studio proof request.', 400);
+    const { run, proofId, taskSlug } = await proveUploaded(req, checked.data, checked.data);
+    return { run, proofId, taskSlug };
+  };
+
+  // Recover the lost response with a bounded read. Neither another user's
+  // staging path nor an unverified run id from an activity file is sufficient.
+  const findStudioProof: FindStudioProof = async (req, input) => {
+    const task = studioProofInput.parse(input);
+    const taskDir = await asUser(req, async () => {
+      const who = await currentUser(req);
+      if (!who) throw new Refused('Sign in to check verification.', 401);
+      await assertBenchmarkApproverObo();
+      return (await freshTask(who, task)).volumePrefix;
+    });
+    const { proofId } = studioDispatch(task, taskDir, env.target);
+    const jobId = await findJobId(GENERATE_JOB_NAME);
+    let pageToken = '';
+    for (let page = 0; page < PROOF_RUNS_MAX_PAGES; page++) {
+      const result = (await call('GET', '/api/2.2/jobs/runs/list', {
+        job_id: String(jobId),
+        limit: String(PROOF_RUNS_PAGE_LIMIT),
+        expand_tasks: 'true',
+        ...(pageToken ? { page_token: pageToken } : {}),
+      })) as Json;
+      if (!Array.isArray(result.runs)) return null;
+      for (const run of result.runs.filter(isObj)) {
+        const params = runParams(run);
+        if (params.proof_id !== proofId) continue;
+        if (
+          run.job_id !== jobId ||
+          params.mode !== 'prove_uploaded' ||
+          params.task_dir !== taskDir ||
+          params.task_slug !== task.taskSlug ||
+          typeof run.run_id !== 'number' ||
+          !Number.isSafeInteger(run.run_id) ||
+          run.run_id <= 0
+        )
+          return null;
+        return { proofId, taskSlug: task.taskSlug, run: run.run_id };
+      }
+      if (typeof result.next_page_token !== 'string' || !result.next_page_token) break;
+      pageToken = result.next_page_token;
+    }
+    return null;
+  };
+
   app.post('/api/cc/benchmarks/prove-uploaded', (req, res) =>
     send(res, async () => {
       if (req.is('application/json') === false) throw new Refused('Content-Type must be application/json', 400);
       const checked = validateProveUploadedInput(req.header('x-cc-action'), isObj(req.body) ? req.body : {});
       if (!checked.ok) throw new Refused(checked.error, checked.status);
-      const v = checked.value;
-
-      const resolved = await asUser(req, async () => {
-        const who = await currentUser(req);
-        if (!who) throw new Refused('cannot determine signed-in user identity for proving task', 401);
-        await assertBenchmarkApproverObo();
-
-        if (v.stagingId) {
-          if (!deps?.stagedTaskStore) {
-            throw new Refused('staged task store is unavailable on this server', 503);
-          }
-          const volumeReader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
-          const found = await deps.stagedTaskStore.getOrRehydrateForUser(v.stagingId, who, {
-            catalog: env.catalog,
-            target: env.target,
-            reader: volumeReader,
-          });
-          if (!found.ok) {
-            throw new Refused(found.error, found.status);
-          }
-          const rec = found.record;
-          const taskDir = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${rec.stagingUserHash}/${rec.stagingId}`;
-          const taskSlug = v.taskSlug || rec.suggestedSlug;
-          return { taskDir, taskSlug };
-        }
-
-        const taskDir = `@kit/evals/harbor/tasks/${v.taskRepo}/${v.taskSlug}`;
-        return { taskDir, taskSlug: v.taskSlug! };
-      });
-
-      const proofId = `proof-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
-      const model = v.model || `anthropic/${env.catalog}.cap_gateway.coding_default`;
-      const jobId = await findJobId(GENERATE_JOB_NAME);
-      const run = await runNow(jobId, {
-        mode: 'prove_uploaded',
-        proof_id: proofId,
-        task_dir: resolved.taskDir,
-        task_slug: resolved.taskSlug,
-        model,
-      });
-      return {
-        run,
-        proofId,
-        taskSlug: resolved.taskSlug,
-        taskDir: resolved.taskDir,
-      };
+      return proveUploaded(req, checked.value);
     })
   );
 
   // Scoped run watcher: requires OBO SELECT on benchmark_examples before calling Jobs API as SP,
   // and refuses any run that does not belong to cap-benchmark-intake or cap-benchmark-generate.
   app.get('/api/cc/benchmarks/runs/:run', (req, res) =>
-    send(res, async (): Promise<BenchmarkRunStatusResponse> => {
+    send(res, async (): Promise<BenchmarkRunStatusResponse & { studioVerified?: boolean }> => {
       const runId = String(req.params.run ?? '');
       if (!RUN_ID_RE.test(runId)) throw new Refused('invalid run id', 400);
-      await asUser(req, () => assertCanAccessBenchmarks(runSql, examplesTable));
+      const scoped = req.query?.proofId !== undefined ? studioProofQuery.safeParse(req.query) : null;
+      if (scoped && !scoped.success) throw new Refused('Invalid proof identity.', 400);
+      const expected = scoped?.data;
+      const owner = await asUser(req, async () => {
+        await assertCanAccessBenchmarks(runSql, examplesTable);
+        if (!expected) return null;
+        const user = await currentUser(req);
+        if (!user) throw new Refused('Sign in to check these tests.', 401);
+        return user;
+      });
       const [intakeId, genId] = await Promise.all([findJobId(INTAKE_JOB_NAME), findJobId(GENERATE_JOB_NAME)]);
       const run = (await call('GET', '/api/2.2/jobs/runs/get', { run_id: runId })) as Json;
       const job: 'intake' | 'generate' | null =
@@ -1509,6 +1601,23 @@ export function registerBenchmarks(
       const [state, result] = runState(run);
       const url = typeof run.run_page_url === 'string' ? run.run_page_url : null;
       const taskRun = outputTaskRunId(run, state, result);
+      // Use the exact run, even after it falls out of the recent-runs window.
+      // Never read another caller's output or accept a newer run for this slug.
+      if (expected && owner) {
+        const params = runParams(run);
+        const dir = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${stagingUserHashOf(owner)}/${expected.stagingId}`;
+        if (
+          job !== 'generate' ||
+          run.run_id !== Number(runId) ||
+          params.mode !== 'prove_uploaded' ||
+          params.task_dir !== dir ||
+          params.task_slug !== expected.taskSlug ||
+          params.proof_id !== expected.proofId ||
+          studioProofId(expected.proofId.split('-')[1], dir, expected) !== expected.proofId
+        )
+          throw new Refused('This run does not match the saved test.', 409);
+        if (!ACTIVE_STATES.includes(state)) await asUser(req, () => freshTask(owner, expected));
+      }
 
       let intakeSummary = null;
       let generateSummary = null;
@@ -1551,6 +1660,7 @@ export function registerBenchmarks(
         intakeSummary,
         generateSummary,
         ...(proofIssue ? { proofIssue } : {}),
+        ...(expected && owner ? { studioVerified: generateSummary?.proofPassed === true && !proofIssue } : {}),
         error,
       };
     })
@@ -1788,4 +1898,5 @@ export function registerBenchmarks(
       });
     })
   );
+  return { proveForStudio, findStudioProof };
 }

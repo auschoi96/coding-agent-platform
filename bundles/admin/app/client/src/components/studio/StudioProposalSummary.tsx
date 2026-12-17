@@ -1,7 +1,11 @@
 import { escapeInvisibleChars } from '@/lib/assistant';
+import { MAX_EVAL_ATTEMPTS } from '../../../../shared/action-types';
 import {
   isBaselineCard,
+  type StudyArmsPlan,
   type StudyClaimSpec,
+  type StudyClaimsMatrix,
+  type StudyIntakeProposal,
   type StudyMetricTemplateSpec,
   type StudyStepProposal,
 } from '../../../../shared/study-types';
@@ -92,7 +96,11 @@ export function StudioProposalSummary({ proposal }: { proposal: StudyStepProposa
               <SummaryLine label="Check" text={claim.ground_truth_ref} />
             </div>
           ))}
-          {card.planned_attempts != null && <p>{card.planned_attempts} attempts per task</p>}
+          {card.planned_attempts != null && (
+            <p>
+              {card.planned_attempts} {card.planned_attempts === 1 ? 'attempt' : 'attempts'} per task
+            </p>
+          )}
           {card.non_productivity_caveat && <SummaryLine label="Limits" text={card.non_productivity_caveat} />}
         </>
       );
@@ -131,8 +139,50 @@ export function StudioProposalSummary({ proposal }: { proposal: StudyStepProposa
       );
       break;
     }
-    default:
-      return null;
+    case 6:
+      summary = (
+        <SummaryLine
+          label="Environment"
+          text={
+            proposal.payload.mode === 'default_ubuntu'
+              ? 'Default Ubuntu'
+              : (proposal.payload.image_slug ?? 'Custom image')
+          }
+        />
+      );
+      break;
+    case 7: {
+      const plan = proposal.payload;
+      summary = (
+        <>
+          <SummaryLine
+            label="Current setup"
+            text={[plan.job_key === 'cap_harbor_codex' ? 'Codex' : 'Claude Code', plan.current_model]
+              .filter(Boolean)
+              .join(' · ')}
+          />
+          {plan.arms.length > 0 && (
+            <SummaryLine label="Compare with" text={plan.arms.map((arm) => arm.name).join(', ')} />
+          )}
+          {plan.report_pair && (
+            <SummaryLine
+              label="Direct comparison"
+              text={plan.report_pair.reference + ' vs ' + plan.report_pair.candidate}
+            />
+          )}
+          {plan.shipped_components === 'none' && <p>All setups start without published skills or tools.</p>}
+          <p>
+            {plan.attempts} {plan.attempts === 1 ? 'attempt' : 'attempts'} per task
+          </p>
+          <p>
+            {plan.estimated_cost_usd == null
+              ? 'Evaluation cost is unknown.'
+              : 'Estimated evaluation cost · $' + plan.estimated_cost_usd}
+          </p>
+        </>
+      );
+      break;
+    }
   }
 
   return (
@@ -140,4 +190,190 @@ export function StudioProposalSummary({ proposal }: { proposal: StudyStepProposa
       {summary}
     </div>
   );
+}
+
+function field(label: string, value: string, change: (value: string) => void) {
+  return (
+    <label className="block space-y-1">
+      <span className="font-medium">{label}</span>
+      <textarea
+        className="block w-full resize-y rounded-md border border-border bg-background px-3 py-2"
+        rows={2}
+        value={value}
+        onChange={(e) => change(e.currentTarget.value)}
+      />
+    </label>
+  );
+}
+
+function criteria(claims: StudyClaimSpec[], change: (claims: StudyClaimSpec[]) => void) {
+  return claims.map((claim, i) => {
+    const update = (patch: Partial<StudyClaimSpec>) =>
+      change(claims.map((item, index) => (index === i ? { ...item, ...patch } : item)));
+    return (
+      <fieldset key={claim.claim_id} className="space-y-2 border-l-2 border-border pl-3">
+        <legend className="text-muted-foreground">Criterion {i + 1}</legend>
+        {field('Pass condition', claim.claim_text, (claim_text) => update({ claim_text }))}
+        {field('Failure case', claim.falsifier_rule, (falsifier_rule) => update({ falsifier_rule }))}
+        {field('Independent check', claim.ground_truth_ref, (ground_truth_ref) => update({ ground_truth_ref }))}
+      </fieldset>
+    );
+  });
+}
+
+function cases(matrix: StudyClaimsMatrix, change: (matrix: StudyClaimsMatrix) => void) {
+  return matrix.rows.map((row, i) => (
+    <div key={row.task_slug}>
+      {field(`Task ${i + 1} · ${row.work_type.replaceAll('_', ' ')}`, row.prompt_goal, (prompt_goal) =>
+        change({
+          ...matrix,
+          rows: matrix.rows.map((scenario, index) => (index === i ? { ...scenario, prompt_goal } : scenario)),
+        })
+      )}
+    </div>
+  ));
+}
+
+function setup(plan: StudyArmsPlan, change: (plan: StudyArmsPlan) => void) {
+  // Only a plain current-only draft can switch agents without invalidating
+  // model choices, comparison settings or other agent-specific configuration.
+  const chooseAgent = plan.baseline_only && !plan.arms.length && !plan.current_model;
+  function update(patch: Partial<StudyArmsPlan>) {
+    const next = { ...plan, ...patch };
+    delete next.estimated_cost_usd;
+    change(next);
+  }
+  return (
+    <>
+      {chooseAgent && (
+        <label className="flex flex-wrap items-center gap-2">
+          Current agent
+          <select
+            className="rounded-md border border-border bg-background px-2 py-1"
+            value={plan.job_key === 'cap_harbor_codex' ? 'codex' : 'claude-code'}
+            onChange={(e) =>
+              update({ job_key: e.currentTarget.value === 'codex' ? 'cap_harbor_codex' : 'cap_harbor_regression' })
+            }
+          >
+            <option value="claude-code">Claude Code</option>
+            <option value="codex">Codex</option>
+          </select>
+        </label>
+      )}
+      <label className="flex flex-wrap items-center gap-2">
+        Attempts per task
+        <select
+          className="rounded-md border border-border bg-background px-2 py-1"
+          value={plan.attempts}
+          onChange={(e) => update({ attempts: Number(e.currentTarget.value) })}
+        >
+          {Array.from({ length: MAX_EVAL_ATTEMPTS }, (_, i) => (
+            <option value={i + 1} key={i}>
+              {i + 1}
+            </option>
+          ))}
+        </select>
+      </label>
+    </>
+  );
+}
+
+// Edit a copy of the proposed content only. Keep identifiers, check roles,
+// executable definitions, and authorization metadata out of the editor.
+export function ProposalEditor({
+  proposal,
+  onChange,
+}: {
+  proposal: StudyIntakeProposal | StudyStepProposal;
+  onChange: (proposal: StudyIntakeProposal | StudyStepProposal) => void;
+}) {
+  if (!('step' in proposal)) {
+    const { design, subject } = proposal;
+    const goal = field('Goal', design?.purpose_brief.summary ?? subject.subject_ref ?? '', (summary) =>
+      onChange({
+        ...proposal,
+        subject: { ...subject, subject_ref: summary },
+        ...(design && { design: { ...design, purpose_brief: { ...design.purpose_brief, summary } } }),
+      })
+    );
+    if (!design) return goal;
+    const { value_card, purpose_brief, metrics, arms_plan } = design;
+    return (
+      <>
+        {goal}
+        {criteria(value_card.claims, (claims) => {
+          // The intake compiler mirrors each claim into a check and a focus
+          // area. Only update those mirrors when the original values agree.
+          const mirrored =
+            metrics.length === claims.length &&
+            metrics.every((metric, i) => metric.description === value_card.claims[i].claim_text);
+          onChange({
+            ...proposal,
+            design: {
+              ...design,
+              value_card: { ...value_card, claims },
+              ...(mirrored && {
+                metrics: metrics.map((metric, i) => ({ ...metric, description: claims[i].claim_text })),
+                purpose_brief: {
+                  ...purpose_brief,
+                  pillars: purpose_brief.pillars.map((pillar, i) =>
+                    pillar.title === metrics[i]?.name && pillar.description === metrics[i]?.description
+                      ? { ...pillar, description: claims[i].claim_text }
+                      : pillar
+                  ),
+                },
+              }),
+            },
+          });
+        })}
+        {cases(design.claims_matrix, (claims_matrix) =>
+          onChange({ ...proposal, design: { ...design, claims_matrix } })
+        )}
+        {arms_plan &&
+          setup(arms_plan, (updated) =>
+            onChange({
+              ...proposal,
+              design: {
+                ...design,
+                arms_plan: updated,
+                value_card: { ...value_card, planned_attempts: updated.attempts },
+              },
+            })
+          )}
+      </>
+    );
+  }
+  switch (proposal.step) {
+    case 2:
+      return field('Goal', proposal.payload.summary, (summary) =>
+        onChange({ ...proposal, payload: { ...proposal.payload, summary } })
+      );
+    case 3:
+      return criteria(proposal.payload.claims, (claims) =>
+        onChange({ ...proposal, payload: { ...proposal.payload, claims } })
+      );
+    case 4:
+      return (
+        <>
+          {proposal.payload.map((metric, i) => (
+            <div key={metric.name}>
+              {field(metric.name.replaceAll('_', ' '), metric.description, (description) =>
+                onChange({
+                  ...proposal,
+                  payload: proposal.payload.map((item, index) => (index === i ? { ...item, description } : item)),
+                })
+              )}
+            </div>
+          ))}
+          {proposal.proposedTasks &&
+            cases(proposal.proposedTasks, (proposedTasks) => onChange({ ...proposal, proposedTasks }))}
+        </>
+      );
+    case 5:
+      return cases(proposal.payload, (payload) => onChange({ ...proposal, payload }));
+    case 6:
+      return <p>Describe what the environment needs in the conversation.</p>;
+    case 7:
+      return setup(proposal.payload, (payload) => onChange({ ...proposal, payload }));
+  }
 }

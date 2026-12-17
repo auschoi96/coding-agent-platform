@@ -7,6 +7,14 @@ export type AppActionName = (typeof ALLOWED_APP_ACTIONS)[number];
 export const ALLOWED_EVAL_JOB_KEYS = ['cap_harbor_regression', 'cap_harbor_codex'] as const;
 export type EvalJobKey = (typeof ALLOWED_EVAL_JOB_KEYS)[number];
 
+// Guided suites omit model overrides. The server checks this contract against
+// the deployed runner and the reviewed agent configuration before dispatch.
+export function studioRunnerModel(job: EvalJobKey, catalog: string) {
+  return job === 'cap_harbor_codex'
+    ? `openai/${catalog}.cap_gateway.coding_codex`
+    : `anthropic/${catalog}.cap_gateway.coding_default`;
+}
+
 export const ALLOWED_KNOWN_ANSWER_JOB_KEYS = ['cap_known_answer'] as const;
 export type KnownAnswerJobKey = (typeof ALLOWED_KNOWN_ANSWER_JOB_KEYS)[number];
 
@@ -205,11 +213,16 @@ export interface LaunchKnownAnswerInput {
 }
 
 export type PrepareActionRequest =
-  | { action_name: 'launch_eval_run'; params: LaunchEvalRunInput }
-  | { action_name: 'launch_known_answer'; params: LaunchKnownAnswerInput };
+  | { action_name: 'launch_eval_run'; params: LaunchEvalRunInput; studio_once?: true; studio_suite?: true }
+  | { action_name: 'launch_known_answer'; params: LaunchKnownAnswerInput; studio_once?: true };
 
 export interface ActionConfirmCardData {
   action_name: AppActionName;
+  /** This guided decision can dispatch only once per sealed study revision. */
+  studio_once?: true;
+  /** Server-issued reservation for a guided, current-installation suite review. */
+  studio_suite_key?: string;
+  previous_suite_run_id?: string | null;
   /** May differ after a per-part rollback into a new installed tree. */
   gateway_config_inputs?: string;
   installed_inputs_digest?: string;
@@ -256,6 +269,7 @@ export interface PrepareActionResponse {
 
 export interface ConfirmActionRequest {
   confirm_token: string;
+  studio_once?: true;
   acknowledge_unknown_cost?: boolean;
 }
 

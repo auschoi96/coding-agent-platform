@@ -19,12 +19,14 @@ import {
   Skeleton,
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, Play, RefreshCw, ShieldCheck } from 'lucide-react';
-import { StudioLaunchResult } from './StudioLaunchResult';
-import { incompleteLaunch } from '@/lib/study-submission';
+import { ActivityNotice, StudioLaunchResult } from './StudioLaunchResult';
+import { incompleteLaunch, useStudyActivity, useStudioOnce } from '@/lib/study-submission';
+import { studioText } from '@/lib/studio-language';
+import { isStudyStatusLaunchable } from '@/lib/studies';
 import { KitContext } from '@/lib/kit';
 import { formatTrustPct, selectLatestMatchingCalibrationReceipt } from '@/lib/trust-check';
 import { useStudyLaunch } from '@/lib/use-study-launch';
-import { StudyLaunchPlan } from '@/components/studio/TrustCheckLaunchCard';
+import { StudyLaunchPlan, UnknownCost } from '@/components/studio/TrustCheckLaunchCard';
 import type { TrustCheckLoadState } from '@/components/studio/TrustCheckPanel';
 import type { StudySpecRevision } from '../../../../shared/study-types';
 
@@ -51,13 +53,29 @@ export function Step9LaunchPanel({
 }: Step9LaunchPanelProps) {
   const kit = useContext(KitContext);
   const catalog = kit?.catalog?.trim() || undefined;
+  const studioOnce = useStudioOnce(guided);
+  const activity = useStudyActivity(
+    study,
+    studioOnce && canEdit && isStudyStatusLaunchable(study.status),
+    'measurement'
+  );
   const calibrations = trustLoadState.kind === 'ready' ? trustLoadState.calibrations : [];
+  const latest = selectLatestMatchingCalibrationReceipt(study, calibrations);
+  // A newly finished consistency job can precede its saved verdict. An older
+  // passing receipt for the same lock cannot stand in for that verdict.
+  const staleCalibration =
+    studioOnce &&
+    trustLoadState.kind === 'ready' &&
+    activity.calibration?.status === 'succeeded' &&
+    latest?.gate_cal_run_id?.replace(/^job-/, '') !== activity.calibration.runId;
   const launch = useStudyLaunch({
     study,
     guided,
+    studioOnce,
     calibrations,
-    canEdit,
+    canEdit: canEdit && !staleCalibration,
     catalog,
+    beforeConfirm: activity.verify,
     onLaunchSucceeded: (runId) => {
       if (guided) onMeasurementStarted?.(runId);
       else onRefreshCalibrations?.();
@@ -65,12 +83,54 @@ export function Step9LaunchPanel({
   });
 
   const title = guided ? 'Review your measurement' : 'Step 9 — Study-Bound Measurement Launch';
+  const { contextResult, state } = launch;
+  const guidance = (text: string) => (guided ? studioText(text) : text);
+  if (studioOnce && state.kind !== 'confirmed' && state.kind !== 'submitting_confirm' && state.kind !== 'preparing') {
+    const measured = activity.measurement;
+    if (measured?.runId && (measured.status === 'succeeded' || measured.status === 'running')) {
+      const id = measured.runId;
+      return (
+        <div className="space-y-2 text-sm">
+          <p role="status">
+            {measured.status === 'running' ? 'Your measurement is in progress.' : 'Your measurement finished.'}
+          </p>
+          {onMeasurementStarted && (
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy}
+              data-testid="resume-measurement"
+              onClick={() => onMeasurementStarted(id)}
+            >
+              View measurement
+            </Button>
+          )}
+        </div>
+      );
+    }
+    if (state.kind === 'submitted') return <p role="status">Measurement submitted. Checking progress…</p>;
+    if (activity.problem) return <ActivityNotice message={activity.problem} refresh={activity.refresh} />;
+    if (staleCalibration)
+      return (
+        <ActivityNotice
+          message="I couldn’t match the latest consistency check to its saved result. Measurement is on hold."
+          refresh={() => {
+            activity.refresh();
+            onRefreshCalibrations?.();
+          }}
+        />
+      );
+  }
   if (trustLoadState.kind === 'loading') {
     return (
       <Card data-testid="step9-launch-panel">
         <CardHeader>
           <CardTitle className="text-base">{title}</CardTitle>
-          <CardDescription>Checking Step 8 calibration receipts for the sealed study digests…</CardDescription>
+          <CardDescription>
+            {guided
+              ? 'Checking whether the saved results still apply…'
+              : 'Checking Step 8 calibration receipts for the sealed study digests…'}
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
           <Skeleton className="h-12 w-full" />
@@ -89,10 +149,14 @@ export function Step9LaunchPanel({
         <CardContent className="space-y-3">
           <Alert variant="destructive" data-testid="step9-calibrations-error">
             <AlertTriangle className="size-4" aria-hidden="true" />
-            <AlertTitle>Unable to verify Step 8 calibration receipts</AlertTitle>
+            <AlertTitle>
+              {guided ? 'I couldn’t verify the saved checks' : 'Unable to verify Step 8 calibration receipts'}
+            </AlertTitle>
             <AlertDescription className="space-y-1 text-xs">
-              <div>{trustLoadState.error}</div>
-              {trustLoadState.nextAction && <div className="text-muted-foreground">{trustLoadState.nextAction}</div>}
+              <div>{guidance(trustLoadState.error)}</div>
+              {trustLoadState.nextAction && (
+                <div className="text-muted-foreground">{guidance(trustLoadState.nextAction)}</div>
+              )}
             </AlertDescription>
           </Alert>
           {onRefreshCalibrations && (
@@ -106,7 +170,6 @@ export function Step9LaunchPanel({
     );
   }
 
-  const { contextResult, state } = launch;
   if (state.kind === 'submitted') return <p role="status">Measurement submitted. Waiting for the workspace run ID…</p>;
   const isConfirmStep = state.kind === 'confirming_card' || state.kind === 'submitting_confirm';
   const showResultOnly =
@@ -160,10 +223,7 @@ export function Step9LaunchPanel({
       </div>
     </dl>
   );
-  const receipt =
-    guided && contextResult.ok && contextResult.context.withWarning
-      ? selectLatestMatchingCalibrationReceipt(study, calibrations)
-      : null;
+  const receipt = guided && contextResult.ok && contextResult.context.withWarning ? latest : null;
   const summary = contextResult.ok && (
     <div className="space-y-3">
       {contextResult.context.withWarning && (
@@ -185,6 +245,8 @@ export function Step9LaunchPanel({
                   {receipt.known_good_verdict && ` · Known improvement — ${receipt.known_good_verdict}`}
                 </p>
               </div>
+            ) : guided ? (
+              'The saved checks include warnings. Review the results before continuing.'
             ) : (
               <>
                 Step 8 calibration receipt {contextResult.context.calibrationId} passed with warnings. Review the Step 8
@@ -195,33 +257,18 @@ export function Step9LaunchPanel({
         </Alert>
       )}
 
-      {guided ? (
-        <>
-          <p className="text-sm">
-            {contextResult.context.candidateArms.length
-              ? `Current setup vs. ${contextResult.context.candidateArms.map((arm) => arm.name).join(', ')}`
-              : 'Current setup only'}{' '}
-            · {contextResult.context.attempts} attempts per task
-          </p>
-          <details className="space-y-2 [overflow-wrap:anywhere]">
-            <summary className="cursor-pointer">Locked study and calibration details</summary>
-            {studyDetails}
-            {onRefreshCalibrations && !isConfirmStep && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={busy || launch.busy}
-                onClick={onRefreshCalibrations}
-              >
-                Refresh receipt
-              </Button>
-            )}
-          </details>
-        </>
-      ) : (
-        studyDetails
-      )}
+      {guided
+        ? !isConfirmStep && (
+            <>
+              <p className="text-sm">
+                {contextResult.context.candidateArms.length
+                  ? `Current setup vs. ${contextResult.context.candidateArms.map((arm) => arm.name).join(', ')}`
+                  : 'Current setup only'}{' '}
+                · {contextResult.context.attempts} attempts per task
+              </p>
+            </>
+          )
+        : studyDetails}
     </div>
   );
   return (
@@ -261,9 +308,11 @@ export function Step9LaunchPanel({
             {!contextResult.ok ? (
               <Alert data-testid="step9-launch-blocked">
                 <AlertTriangle className="size-4" aria-hidden="true" />
-                <AlertTitle className="text-xs">Step 9 launch unavailable until preconditions pass</AlertTitle>
+                <AlertTitle className="text-xs">
+                  {guided ? 'Measurement is on hold' : 'Step 9 launch unavailable until preconditions pass'}
+                </AlertTitle>
                 <AlertDescription className="space-y-2 text-xs">
-                  <div>{contextResult.reason}</div>
+                  <div>{guidance(contextResult.reason)}</div>
                   {contextResult.needsCalibration && onGoStep8 && (
                     <div>
                       <Button
@@ -273,7 +322,7 @@ export function Step9LaunchPanel({
                         onClick={onGoStep8}
                         data-testid="step9-go-step8-btn"
                       >
-                        Open Step 8 Trust Check
+                        {guided ? 'Review checks' : 'Open Step 8 Trust Check'}
                       </Button>
                     </div>
                   )}
@@ -310,15 +359,22 @@ export function Step9LaunchPanel({
           <AlertTriangle className="size-4" aria-hidden="true" />
           <AlertTitle className="flex items-center justify-between gap-2 text-xs">
             <span>
-              Step 9 Measurement Launch — {state.code === 'STUDY_PLAN_DRIFT' ? 'Study plan drift detected' : 'Refused'}
+              {guided ? (
+                'I couldn’t start this measurement'
+              ) : (
+                <>
+                  Step 9 Measurement Launch —{' '}
+                  {state.code === 'STUDY_PLAN_DRIFT' ? 'Study plan drift detected' : 'Refused'}
+                </>
+              )}
             </span>
             <Button type="button" variant="ghost" size="sm" onClick={launch.dismiss} data-testid="step9-dismiss-btn">
               Dismiss
             </Button>
           </AlertTitle>
           <AlertDescription className="space-y-1 text-xs">
-            <div>{state.error}</div>
-            {state.nextAction && <div className="text-muted-foreground">{state.nextAction}</div>}
+            <div>{guidance(state.error)}</div>
+            {state.nextAction && <div className="text-muted-foreground">{guidance(state.nextAction)}</div>}
           </AlertDescription>
         </Alert>
       )}
@@ -327,7 +383,8 @@ export function Step9LaunchPanel({
         <StudioLaunchResult
           result={state.result}
           prefix="step9"
-          title="Step 9 Study Measurement"
+          guided={guided}
+          title={guided ? 'Measurement' : 'Step 9 Study Measurement'}
           dismiss={launch.dismiss}
         />
       )}
@@ -338,7 +395,7 @@ export function Step9LaunchPanel({
         state.result.run_id &&
         !incompleteLaunch(state.result) && (
           <Button data-testid="resume-measurement" onClick={() => onMeasurementStarted(String(state.result.run_id))}>
-            View results for run {state.result.run_id}
+            View measurement
           </Button>
         )}
       {isConfirmStep && (
@@ -352,7 +409,7 @@ export function Step9LaunchPanel({
                 </CardTitle>
                 <CardDescription className="text-xs">
                   {guided
-                    ? 'Confirming starts a job against your locked benchmark.'
+                    ? 'Confirming runs the reviewed setups against your benchmark. Model charges may apply.'
                     : 'Review the signed broker plan below. No Databricks Job starts until you click Confirm & Launch.'}
                 </CardDescription>
               </div>
@@ -365,7 +422,7 @@ export function Step9LaunchPanel({
           </CardHeader>
           <CardContent className="space-y-3 text-xs">
             {guided && summary}
-            <StudyLaunchPlan card={state.prepared.card} guided={guided} measurement />
+            <StudyLaunchPlan study={study} card={state.prepared.card} guided={guided} measurement />
 
             {state.prepared.card.requires_unknown_cost_ack && (
               <div className="flex items-start gap-2 rounded-md border border-border bg-muted/40 p-2.5">
@@ -377,8 +434,12 @@ export function Step9LaunchPanel({
                   onCheckedChange={(checked) => launch.setAckUnknownCost(checked === true)}
                 />
                 <Label htmlFor="step9-ack-unknown-cost" className="cursor-pointer text-xs leading-snug">
-                  {state.prepared.card.unknown_cost_warning ??
-                    'Estimated cost is unknown. I acknowledge this launch counts against the per-launch maximum cap.'}
+                  {guided ? (
+                    <UnknownCost card={state.prepared.card} />
+                  ) : (
+                    (state.prepared.card.unknown_cost_warning ??
+                    'Estimated cost is unknown. I acknowledge this launch counts against the per-launch maximum cap.')
+                  )}
                 </Label>
               </div>
             )}
@@ -398,11 +459,15 @@ export function Step9LaunchPanel({
                 type="button"
                 size="sm"
                 onClick={() => void launch.confirmPending()}
-                disabled={state.kind === 'submitting_confirm' || !launch.canConfirm || (guided && busy)}
+                disabled={state.kind === 'submitting_confirm' || !launch.canConfirm || (studioOnce && busy)}
                 data-testid="step9-confirm-btn"
               >
                 <Play className="mr-1.5 size-3.5" aria-hidden="true" />
-                {state.kind === 'submitting_confirm' ? 'Launching…' : 'Confirm & Launch Study Run'}
+                {state.kind === 'submitting_confirm'
+                  ? 'Launching…'
+                  : guided
+                    ? 'Confirm and measure'
+                    : 'Confirm & Launch Study Run'}
               </Button>
             </div>
           </CardContent>
