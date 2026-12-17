@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { compileStudyDesign } from '@app/server/assistant/study-design';
-import { compileStudyTaskFiles, taskPlanContext } from '@app/server/assistant/study-task-files';
+import { compileStudyTaskFiles, TaskLayoutError, taskPlanContext } from '@app/server/assistant/study-task-files';
 import { computeValueCardDigest } from '@app/server/studies';
 import { normalizeUploadedTaskFiles, parseTaskNameFromToml } from '@app/server/tasks-staging';
 import type { StudyClaimsMatrixRow, StudySpecRevision } from '@app/shared/study-types';
@@ -228,6 +228,148 @@ describe('compileStudyTaskFiles', () => {
   it('stops on an invalid saved template even when both names match', () => {
     const metrics = [{ ...design.metrics[0], template_id: '' }, design.metrics[1]];
     expect(() => compileStudyTaskFiles({ ...study, metrics }, slug, draft)).toThrow(/could not be compiled/);
+  });
+
+  it('preserves ordinary plain bundle starters through the upload normalizer', () => {
+    const starterFiles = [
+      { path: 'databricks.yml', content: 'bundle:\n  name: sample\ninclude:\n  - resources/*.yaml\n' },
+      {
+        path: 'resources/report.job.yaml',
+        content: `resources:
+  jobs:
+    report:
+      name: "Report \${bundle.target}"
+      max_concurrent_runs: 1
+      tasks:
+        - task_key: summarize
+          spark_python_task:
+            python_file: ../src/report.py
+            parameters: ["on", "2026-01-01"]
+`,
+      },
+      { path: 'src/report.py', content: '# Synthetic starter\n' },
+    ];
+    const { files } = compileStudyTaskFiles(study, slug, { ...draft, starterFiles });
+    const uploaded = normalizeUploadedTaskFiles(files.map((f) => ({ path: f.path, bytes: Buffer.from(f.content) })));
+    for (const { path, content } of starterFiles)
+      expect(uploaded.files.find((f) => f.relPath === 'environment/base/' + path)?.bytes).toEqual(Buffer.from(content));
+  });
+
+  it('accepts the exact YAML example supplied to the task author', () => {
+    const skill = new URL(
+      '../../../../bundles/admin/app/server/assistant/skills/prepare-benchmark/SKILL.md',
+      import.meta.url
+    );
+    const content = /```yaml\n([\s\S]*?)```/.exec(readFileSync(skill, 'utf8'))?.[1] ?? '';
+    const starterFiles = [{ path: 'databricks.yml', content }];
+    const { files } = compileStudyTaskFiles(study, slug, { ...draft, starterFiles });
+    expect(files).toContainEqual({ path: 'environment/base/databricks.yml', content });
+  });
+
+  const unsupported = { path: 'data/queries.sql', content: 'select 1' };
+  it('never preserves invalid files as a mapping-only repair', () => {
+    const both = { ...draft, metricTests: [{ ...draft.metricTests[0], name: 'unknown' }] };
+    expect(() => compileStudyTaskFiles(study, slug, { ...both, starterFiles: [unsupported] })).toThrow(TaskLayoutError);
+    expect(() =>
+      compileStudyTaskFiles(study, slug, { ...both, starterFiles: [{ path: 'job.yml', content: 'bundle: [' }] })
+    ).toThrow(/plain YAML/);
+  });
+  it('classifies only an unsupported starter format and returns fixed feedback without draft details', () => {
+    for (const path of [unsupported.path, 'script.sh', 'config.toml', 'notes.rst']) {
+      const compile = () => compileStudyTaskFiles(study, slug, { ...draft, starterFiles: [{ ...unsupported, path }] });
+      expect(compile).toThrow(TaskLayoutError);
+      expect(compile).toThrow(new TaskLayoutError().message);
+    }
+  });
+
+  function expectHardRefusal(compile: () => unknown) {
+    try {
+      compile();
+    } catch (error) {
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(TaskLayoutError);
+      return;
+    }
+    throw new Error('Expected the compiler to refuse the draft.');
+  }
+
+  it('rejects the Python plain YAML refusal corpus and malformed mappings without layout feedback', () => {
+    const fixture = new URL('../../../harbor/fixtures/plain-yaml-cases.json', import.meta.url);
+    const cases = JSON.parse(readFileSync(fixture, 'utf8')) as { both_refuse: string[]; binding_refuses: string[] };
+    for (const content of [
+      ...cases.both_refuse,
+      ...cases.binding_refuses,
+      'bundle: name: demo',
+      'bundle: {name: demo, name: other}',
+      'bundle:\n  name: one\n  name: two',
+      'include: [a,,b]',
+      'bundle: [',
+      'bundle:\n  name: "unterminated',
+      'bundle: {name: demo}\n---\nresources: {}',
+      'bundle: {name: demo}\n--- # another document\nresources: {}',
+      'bundle: {name: demo}\n... # explicit end',
+      'bundle: {name: !!str demo}',
+      'bundle: {name: &value demo}',
+      'bundle: {name: *value}',
+      'bundle: {name: demo, "<<": {name: other}}',
+      'bundle: {name: demo, 1:30: ambiguous}',
+      'bundle:\n  name: demo\n  "1": 1\n  1: 2',
+      'bundle: {__proto__: {name: demo}}',
+      'bundle: {name: demo, "client_secret": synthetic}',
+      'bundle: {name: "host\\u002einternal"}',
+    ]) {
+      const starter = { path: 'databricks.yml', content };
+      for (const starterFiles of [[starter], [unsupported, starter]]) {
+        expectHardRefusal(() => compileStudyTaskFiles(study, slug, { ...draft, starterFiles }));
+      }
+    }
+  });
+
+  it('never echoes malformed YAML in parser errors', () => {
+    const starterFiles = [{ path: 'databricks.yml', content: 'bundle: {name: rejected-input' }];
+    expect(() => compileStudyTaskFiles(study, slug, { ...draft, starterFiles })).toThrow(
+      /^Starter files must use plain YAML mappings\.$/
+    );
+  });
+
+  it.each([
+    'compose.yml',
+    'resources/Docker-COMPOSE.dev.yaml',
+    'data/decompose.yaml',
+    '../databricks.yml',
+    'src/.git/config.yaml',
+    'src/.env.yaml',
+    'src/credentials.yaml',
+    'secrets.yml',
+    'data/id_rsa',
+    'data/cert.pem',
+    'tests/fixture.yml',
+    'solution/secret.sql',
+    'src/-flag.yaml',
+    'a/b/c/d/e/f/g/h/file.yml',
+    'task.toml',
+    'environment/Dockerfile',
+  ])('never treats forbidden path %s as a format-only error', (path) => {
+    const starterFiles = [unsupported, { path, content: 'bundle: {name: demo}\n' }];
+    expectHardRefusal(() => compileStudyTaskFiles(study, slug, { ...draft, starterFiles }));
+  });
+
+  it('keeps size, identity, duplicate paths, control characters and sensitive data out of layout feedback', () => {
+    const changed = 'refund--summary';
+    const bad = { ...draft, starterFiles: [unsupported] };
+    expectHardRefusal(() => compileStudyTaskFiles(withTask({ task_slug: changed }), changed, bad));
+    expectHardRefusal(() => compileStudyTaskFiles(study, slug, { ...bad, instruction: 'host.internal' }));
+    for (const second of [
+      unsupported,
+      { path: 'data.txt', content: 'x'.repeat(12001) },
+      { path: 'data.txt', content: 'a\0b' },
+      { path: 'data.txt', content: 'first line\npassword: synthetic' },
+      { path: 'databricks.yml', content: 'password: synthetic\n' },
+      { path: 'data.txt', content: 'reader@host.internal' },
+    ]) {
+      const starterFiles = [unsupported, second];
+      expectHardRefusal(() => compileStudyTaskFiles(study, slug, { ...draft, starterFiles }));
+    }
   });
 
   it.each([

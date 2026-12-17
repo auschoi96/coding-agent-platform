@@ -77,7 +77,10 @@ async function draftWhenAvailable(
         (!repairable && !rejected && error.message === 'No validated task proposal.')
       )
         return { category: 'uncertain' };
-      if (rejected) return { category: 'validation' };
+      if (rejected) {
+        if ('refusalKind' in error && error.refusalKind === 'screening') return { category: 'screening' };
+        return { category: 'validation' };
+      }
       if (!repairable) return { category: 'generation' };
       if (repair) return { category: 'validation' };
       // This transition must win before sending a second turn. Never catch

@@ -238,8 +238,8 @@ it('continues after a rejected draft without treating error text as permission t
   expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two']);
 });
 
-it('continues independent work after a confirmed file validation refusal without retrying the rejected case', async () => {
-  const { dispatch, draftStudioTask } = await setup();
+it('continues independent work after a confirmed file validation refusal and resumes only on explicit request', async () => {
+  const { dispatch, draftStudioTask, boot } = await setup();
   draftStudioTask.mockRejectedValueOnce(
     Object.assign(new Error('No validated task proposal.'), { validationRejected: true })
   );
@@ -247,8 +247,46 @@ it('continues independent work after a confirmed file validation refusal without
   expect(operation).toMatchObject({
     status: 'failed',
     tasks: [{ taskSlug: 'two' }],
-    failures: [{ taskSlug: 'one', category: 'validation' }],
+    failures: [{ taskSlug: 'one', category: 'draft_invalid' }],
   });
+  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two']);
+  const read = boot();
+  expect((await read(submit, prepare)).body.replayed).toBe(true);
+  const resume = { ...prepare, resumeFrom: operation.operationId };
+  expect((await read(submit, resume)).body.operation.status).toBe('ready');
+  expect((await read(submit, resume)).body.replayed).toBe(true);
+  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two', 'one']);
+});
+
+it('can resume an earlier invalid draft after a different subset finished, without rerunning a saved case', async () => {
+  const { dispatch, boot, draftStudioTask } = await setup();
+  const invalid = () => Object.assign(new Error('No validated task proposal.'), { validationRejected: true });
+  draftStudioTask.mockRejectedValueOnce(invalid()).mockRejectedValueOnce(invalid());
+  const first = (await dispatch(submit, prepare)).body.operation;
+  const oneCase = (name: string, resumeFrom: string) => ({
+    ...prepare,
+    command: { kind: 'prepare', taskSlugs: [name] },
+    resumeFrom,
+  });
+  const second = (await boot()(submit, oneCase('two', first.operationId))).body.operation;
+  expect(second.status).toBe('ready');
+  const read = boot();
+  expect((await read(submit, oneCase('one', first.operationId))).code).toBe(409);
+  expect((await read(submit, oneCase('two', second.operationId))).code).toBe(409);
+  const finish = oneCase('one', second.operationId);
+  expect((await read(submit, finish)).body.operation.status).toBe('ready');
+  expect((await read(submit, finish)).body.replayed).toBe(true);
+  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two', 'two', 'one']);
+});
+
+it('never reuses a screened draft on resume', async () => {
+  const { dispatch, boot, draftStudioTask } = await setup();
+  draftStudioTask.mockRejectedValueOnce(
+    Object.assign(new Error(hidden), { validationRejected: true, refusalKind: 'screening' })
+  );
+  const { operation } = (await dispatch(submit, prepare)).body;
+  expect(operation.failures).toEqual([{ taskSlug: 'one', category: 'screening' }]);
+  await boot()(submit, { ...prepare, resumeFrom: operation.operationId });
   expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two']);
 });
 

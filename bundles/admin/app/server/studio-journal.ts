@@ -125,14 +125,16 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
         latest.change.phase === 'reconcile' &&
         log[log.length - 2]?.change === change &&
         !tasks.some((task) => task.taskSlug === taskSlug);
-      failures.push({
-        taskSlug,
-        category: interrupted
-          ? 'draft_interrupted'
-          : repaired.has(taskSlug) && canResumeStudioDraft(category)
-            ? 'repair_exhausted'
-            : category,
-      });
+      // Validation before the first staging call has no side effects beyond
+      // drafting. Allow a fresh proposal from the locked brief on explicit
+      // resume, including older workers' fixed "validation" failure codes.
+      // Never replay rejected content, a repair, or an uncertain upload.
+      let failure = category;
+      if (interrupted) failure = 'draft_interrupted';
+      else if (repaired.has(taskSlug) && canResumeStudioDraft(category)) failure = 'repair_exhausted';
+      else if (category === 'validation' && pendingDraft === taskSlug && !repaired.has(taskSlug))
+        failure = 'draft_invalid';
+      failures.push({ taskSlug, category: failure });
       pendingDraft = undefined;
     } else if (change.phase === 'ready') {
       pendingDraft = undefined;
@@ -281,6 +283,7 @@ export class StudioJournal {
         if (
           category === 'uncertain' ||
           category === 'staging' ||
+          category === 'screening' ||
           category === 'validation' ||
           category === 'repair_exhausted' ||
           entry.log.some(({ change }) => change.phase === 'repairing' && change.taskSlug === taskSlug)
@@ -298,14 +301,30 @@ export class StudioJournal {
     if (operations.some((op) => op.status === 'running'))
       throw new JournalError(409, 'This study is already busy. Check its activity.');
     const previous = operations.find((op) => op.command === command.kind);
-    if (
-      resumeFrom &&
-      (previous?.operationId !== resumeFrom || !['failed', 'cancelled', 'reconcile'].includes(previous.status))
-    )
-      throw new JournalError(409, 'The work changed. Refresh before continuing.');
     const requested = slugsOf(command);
-    if (resumeFrom && requested.some((s) => !slugsOf(this.entry(resumeFrom).command).includes(s)))
-      throw new JournalError(409, 'The selection changed. Review it again.');
+    if (resumeFrom) {
+      if (!previous || previous.operationId !== resumeFrom)
+        throw new JournalError(409, 'The work changed. Refresh before continuing.');
+      const interrupted = ['failed', 'cancelled', 'reconcile'].includes(previous.status);
+      if (!interrupted && !(command.kind === 'prepare' && previous.status === 'ready'))
+        throw new JournalError(409, 'The work changed. Refresh before continuing.');
+      const eligible = new Set(interrupted ? slugsOf(this.entry(resumeFrom).command) : []);
+      if (command.kind === 'prepare') {
+        // A later partial preparation can save other cases while an earlier
+        // draft is still missing. The latest operation is the concurrency
+        // check, not the complete list of failures on this revision.
+        const saved = new Set(this.previousTasks().map((t) => t.taskSlug));
+        const blocked = this.blockedDrafts();
+        for (const op of operations) {
+          if (op.command !== 'prepare') continue;
+          for (const { taskSlug, category } of op.failures ?? [])
+            if (!saved.has(taskSlug) && !blocked.has(taskSlug) && canResumeStudioDraft(category))
+              eligible.add(taskSlug);
+        }
+      }
+      if (requested.some((s) => !eligible.has(s)))
+        throw new JournalError(409, 'The selection changed. Review it again.');
+    }
     for (const entry of this.records) {
       if (entry.command.kind !== command.kind) continue;
       if (!resumeFrom && slugsOf(entry.command).some((s) => requested.includes(s)))

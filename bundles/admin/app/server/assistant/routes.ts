@@ -610,7 +610,7 @@ export function registerAssistantRoutes(
   // storage, the journal, tool results and every other user's request.
   const repairInputs = new WeakMap<
     AbortSignal,
-    { req: Request; userId: string; studyId: string; revision: number; slug: string; draft: StudioTaskDraft }
+    { req: Request; userId: string; studyId: string; revision: number; slug: string; draft: StudioTaskDraft | 'layout' }
   >();
   const draftStudioTask: DraftStudioTask = async (req, studyId, revision, slug, signal, repair = false) => {
     signal.throwIfAborted();
@@ -638,7 +638,7 @@ export function registerAssistantRoutes(
       let proposal: StudyTaskFilesProposal | undefined;
       const rejected = repairInputs.get(signal);
       repairInputs.delete(signal);
-      const original =
+      const repairSource =
         repair &&
         rejected?.req === req &&
         rejected.userId === userId &&
@@ -647,10 +647,16 @@ export function registerAssistantRoutes(
         rejected.slug === slug
           ? rejected.draft
           : undefined;
-      if (repair && (!original || scanTextForSensitiveTerms(JSON.stringify(original), taskDraft.denylist).length))
+      if (
+        repair &&
+        (!repairSource || scanTextForSensitiveTerms(JSON.stringify(repairSource), taskDraft.denylist).length)
+      )
         throw new StudyRefused('The original draft is unavailable. Review the case.', 409);
-      let mappingRejected: StudioTaskDraft | undefined;
-      let hardRefusal = false;
+      // A refused layout never returns to the model. Only a screened mapping
+      // error can carry forward source files, and those bytes remain locked.
+      const original = repairSource === 'layout' ? undefined : repairSource;
+      let correction: StudioTaskDraft | 'layout' | undefined;
+      let hardRefusal: 'screening' | 'invalid' | undefined;
       const mcpServer = (deps.createMcpServer ?? createAssistantMcpServer)({
         ...env,
         workspaceHost: env.workspaceUrl,
@@ -661,9 +667,10 @@ export function registerAssistantRoutes(
         proposeDraft: () => {
           throw new Error('Only a task proposal is allowed.');
         },
-        onTaskRejected: (draft) => {
-          if (draft) mappingRejected = structuredClone(draft);
-          else hardRefusal = true;
+        onTaskRejected: (draft, reason) => {
+          if (draft) correction = structuredClone(draft);
+          else if (reason === 'layout') correction = 'layout';
+          else hardRefusal = reason ?? 'invalid';
         },
         onStudyTaskProposal: (value) => {
           proposal = value;
@@ -693,11 +700,15 @@ export function registerAssistantRoutes(
         systemPrompt: [
           STUDY_TASK_DRAFT_GUIDE,
           studioInstructions('', true),
-          ...(repair
+          ...(repairSource === 'layout'
             ? [
-                'Correct only the test-to-metric mapping. Map every saved metric exactly once to the corresponding unittest IDs. Preserve the brief, fixtures, thresholds and every required check.',
+                'The starter layout was rejected. Draft from the locked brief only. Put unsupported file types in the requested deliverable, never in starterFiles. Keep all required checks and business rules.',
               ]
-            : []),
+            : original
+              ? [
+                  'Correct only the test-to-metric mapping. Map every saved metric exactly once to the corresponding unittest IDs. Preserve the brief, fixtures, thresholds and every required check.',
+                ]
+              : []),
         ].join('\n'),
         prices,
         broker,
@@ -716,8 +727,8 @@ export function registerAssistantRoutes(
         throw Object.assign(new Error('Could not confirm the drafting response.'), { uncertainDraft: true });
       });
       signal.throwIfAborted();
-      if (!repair && !proposal && !result.timedOut && mappingRejected && !hardRefusal)
-        repairInputs.set(signal, { req, userId, studyId, revision, slug, draft: mappingRejected });
+      if (!repair && !proposal && !result.timedOut && correction && !hardRefusal)
+        repairInputs.set(signal, { req, userId, studyId, revision, slug, draft: correction });
       if (
         result.timedOut ||
         !proposal ||
@@ -726,8 +737,9 @@ export function registerAssistantRoutes(
         proposal.taskSlug !== slug
       )
         throw Object.assign(new Error('No validated task proposal.'), {
-          repairableDraft: !proposal && !result.timedOut && Boolean(mappingRejected) && !hardRefusal,
-          validationRejected: hardRefusal && !result.timedOut && !proposal,
+          repairableDraft: !proposal && !result.timedOut && Boolean(correction) && !hardRefusal,
+          validationRejected: Boolean(hardRefusal) && !result.timedOut && !proposal,
+          refusalKind: hardRefusal,
           timedOut: result.timedOut,
         });
       return proposal;
