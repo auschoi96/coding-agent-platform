@@ -327,6 +327,7 @@ function Preparation({
     );
   }
   const { prepared, submitted } = receipts;
+  const refreshNames = data.refreshTaskNames === true && submitted.size === 0;
   const pending = names.filter((name) => !prepared.has(name));
   const previous = data.operations.find((op) => op.command === 'prepare');
   const failures = new Map<string, StudioFailureCategory>();
@@ -334,7 +335,10 @@ function Preparation({
     if (op.command !== 'prepare') continue;
     for (const { taskSlug, category } of op.failures ?? []) {
       // An older repair checkpoint still blocks a refusal carried forward by a previous version.
-      if (pending.includes(taskSlug) && (!failures.has(taskSlug) || !canResumeStudioDraft(category)))
+      if (
+        (pending.includes(taskSlug) || (refreshNames && !canResumeStudioDraft(category))) &&
+        (!failures.has(taskSlug) || !canResumeStudioDraft(category))
+      )
         failures.set(taskSlug, category);
     }
   }
@@ -345,10 +349,12 @@ function Preparation({
   const resume =
     previous &&
     (['failed', 'cancelled', 'reconcile'].includes(previous.status) ||
-      (previous.status === 'ready' && remaining.some((name) => failures.has(name))))
+      (previous.status === 'ready' && (refreshNames || remaining.some((name) => failures.has(name)))))
       ? previous.operationId
       : undefined;
-  const canResume = canPrepare && remaining.length > 0;
+  const canResume =
+    canPrepare &&
+    (refreshNames ? !!resume && [...failures.values()].every(canResumeStudioDraft) : remaining.length > 0);
   async function command(cancel?: StudioOperation) {
     if (guard.current || disabled || (!cancel && !canResume)) return;
     guard.current = true;
@@ -356,7 +362,14 @@ function Preparation({
     setPosting(true);
     try {
       if (cancel) await cancelOperation(study, cancel);
-      else await startOperation(study, { kind: 'prepare', taskSlugs: remaining }, resume);
+      else
+        await startOperation(
+          study,
+          refreshNames
+            ? { kind: 'prepare', taskSlugs: names, refreshTaskNames: true }
+            : { kind: 'prepare', taskSlugs: remaining },
+          resume
+        );
     } catch {
       setNotice('I couldn’t confirm the request. Check the latest activity before continuing.');
     } finally {
@@ -365,7 +378,7 @@ function Preparation({
       reload();
     }
   }
-  if (!pending.length && !running) {
+  if (!pending.length && !running && !refreshNames) {
     const entries = names.map((n) => prepared.get(n)!);
     return (
       <ReviewedTests
@@ -414,7 +427,13 @@ function Preparation({
           Review cases
         </Button>
       )}
-      {!working && canResume && (
+      {!working && refreshNames && (
+        <p>
+          I’ll give these unverified packages readable names and new checksums. The saved instructions, tests and
+          solutions stay the same. Review the updated files before verification.
+        </p>
+      )}
+      {!working && canResume && remaining.length > 0 && (
         <p>
           I’ll prepare and save {remaining.length} {remaining.length === 1 ? 'test' : 'tests'} in your workspace.
           Drafting uses model credits. You can review each case before verification.
@@ -428,7 +447,13 @@ function Preparation({
         !working &&
         canResume && (
           <Button data-testid="guided-draft-all" disabled={disabled || loading} onClick={() => void command()}>
-            {resume ? 'Resume preparation' : 'Prepare tests'}
+            {refreshNames
+              ? remaining.length
+                ? 'Update names and resume'
+                : 'Update test names'
+              : resume
+                ? 'Resume preparation'
+                : 'Prepare tests'}
           </Button>
         )
       )}

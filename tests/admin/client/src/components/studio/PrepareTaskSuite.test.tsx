@@ -30,7 +30,7 @@ vi.mock('@/components/studio/StudioTaskAdoption', async (load) => ({
 }));
 
 const suitePath = 'envs/prod/suites/forecast.yaml';
-const repo = 'study-198a8a6f47103e1bbc4b07f5accc2849';
+const repo = 'studio-forecast-study';
 const slugs = ['north', 'south'];
 const study: StudySpecRevision = {
   study_id: 'forecast-study',
@@ -614,6 +614,41 @@ it.each(['auth', 'unmount', 'identity', 'new files'])('ignores delayed writes on
   expect(find('suite-confirm')).toBeUndefined();
 });
 
+it.each([true, false])(
+  'requires one explicit name refresh for an unverified legacy set (complete %s)',
+  async (complete) => {
+    const previous = {
+      ...saved,
+      tasks: complete ? prepared : [prepared[0]],
+      status: complete ? 'ready' : 'failed',
+      failures: complete ? [] : [{ taskSlug: 'south', category: 'draft_invalid' }],
+    };
+    respond = (path, value) =>
+      path === experience
+        ? { study, operations: [previous], refreshTaskNames: true }
+        : path === operations
+          ? { operation: previous }
+          : value;
+    await act(async () => {
+      app.rerender(
+        <MemoryRouter>
+          <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
+        </MemoryRouter>
+      );
+      await Promise.resolve();
+    });
+    expect(writes()).toEqual([]);
+    expect(dom.container.textContent).toContain('new checksums');
+    expect(find('guided-draft-all')?.textContent).toBe(complete ? 'Update test names' : 'Update names and resume');
+    await click('guided-draft-all');
+    expect(posts[0].body).toMatchObject({
+      command: { kind: 'prepare', taskSlugs: ['north', 'south'], refreshTaskNames: true },
+      resumeFrom: digest,
+    });
+    expect(writes()).toEqual([operations]);
+  }
+);
+
 it.each([false, true])('only offers eligible unfinished cases when preparation is allowed (%s)', async (canPrepare) => {
   const review = vi.fn();
   const previous = {
@@ -690,6 +725,29 @@ it.each(['authorization', 'draft_invalid', 'repair_exhausted', 'screening'])(
     }
   }
 );
+
+it('shows an unconfirmed staging attempt instead of offering another refresh of the same saved files', async () => {
+  const failed = {
+    ...saved,
+    operationId: 'c'.repeat(64),
+    status: 'failed',
+    tasks: [],
+    failures: [{ taskSlug: 'north', category: 'staging' }],
+  };
+  respond = (path, value) =>
+    path === experience ? { study, operations: [failed, saved], refreshTaskNames: true } : value;
+  await act(async () => {
+    app.rerender(
+      <MemoryRouter>
+        <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
+      </MemoryRouter>
+    );
+    await Promise.resolve();
+  });
+  expect(writes()).toEqual([]);
+  expect(dom.container.textContent).toContain('couldn’t verify the saved files');
+  expect(find('guided-draft-all')).toBeUndefined();
+});
 
 it('uses the saved AgentSetup files and scoped runs after reopening, then plans only on explicit confirmation', async () => {
   respond = (path, value) => (path === experience ? { study, operations: [submitted, saved] } : value);

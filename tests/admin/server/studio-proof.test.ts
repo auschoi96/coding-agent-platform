@@ -179,6 +179,40 @@ function fixture() {
 }
 const req = {} as Request;
 
+it.each(['studio-handoff-eight-k72', 'studyref-123456789123456789123456789123456789'])(
+  'submits and verifies %s using the same freshly read package',
+  async (repo) => {
+    const { register, state, sent, check } = fixture();
+    state.body = [
+      { path: 'task.toml', bytes: Buffer.from('[task]\nname = "' + repo + '/example"\n') },
+      ...files.slice(1),
+    ];
+    const taskChecksum = normalizeUploadedTaskFiles(state.body).taskChecksum;
+    const receipt = await register()(req, { ...input, taskChecksum });
+    expect(sent).toHaveLength(1);
+    const status = await check({ taskChecksum, proofId: receipt.proofId });
+    expect(status).toMatchObject({ code: 200, body: { studioVerified: true } });
+  }
+);
+
+it.each([
+  'studyref-001',
+  'studio-',
+  'studio-demo--v1',
+  'studyref-' + '9'.repeat(39),
+  'studio-' + 'a'.repeat(49),
+  'other',
+])('refuses an unrecognized task namespace %s before proof', async (repo) => {
+  const { register, state, sent } = fixture();
+  state.body = [
+    { path: 'task.toml', bytes: Buffer.from('[task]\nname = "' + repo + '/example"\n') },
+    ...files.slice(1),
+  ];
+  const taskChecksum = normalizeUploadedTaskFiles(state.body).taskChecksum;
+  await expect(register()(req, { ...input, taskChecksum })).rejects.toMatchObject({ status: 409 });
+  expect(sent).toHaveLength(0);
+});
+
 it('recovers a lost response with the same Jobs token across registrations and only passes proof parameters', async () => {
   const { register, sent, state, runs } = fixture();
   state.lose = true;
