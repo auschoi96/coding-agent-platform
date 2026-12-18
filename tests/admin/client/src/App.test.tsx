@@ -53,6 +53,7 @@ vi.mock('react-router', () => ({
     return <a data-nav-to={to}>{children}</a>;
   },
   Outlet: () => <div data-testid="outlet" />,
+  useBlocker: () => ({ state: 'unblocked' }),
   useLocation: () => mockLocation,
   useNavigate: () => mockNavigate,
   useParams: () => mockParams,
@@ -168,6 +169,8 @@ vi.mock('@/lib/kit', () => ({
 vi.mock('@/pages/Value', () => ({ ValuePage: () => <div data-page="value" /> }));
 vi.mock('@/pages/Overview', () => ({ OverviewPage: () => <div data-page="overview" /> }));
 vi.mock('@/pages/Evals', () => ({ EvalsPage: () => <div data-page="evals" /> }));
+vi.mock('@/components/studio/StudyStudio', () => ({ StudyStudio: () => <div data-page="studio" /> }));
+vi.mock('@/pages/Studies', () => ({ StudiesPage: () => <div data-page="studies" /> }));
 vi.mock('@/pages/Deployments', () => ({ DeploymentsPage: () => <div data-page="deployments" /> }));
 vi.mock('@/pages/Parts', () => ({ PartsPage: () => <div data-page="parts" /> }));
 vi.mock('@/pages/Fleet', () => ({ FleetPage: () => <div data-page="fleet" /> }));
@@ -289,7 +292,7 @@ describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () =>
     expect(html).toContain('>prod<');
   });
 
-  it('maps every hub route to its expected default view (preserving old /evals and /changes landing views) and supports ?view= switching', () => {
+  it('maps every hub route to its default view and preserves run links and ?view= switching', () => {
     renderToStaticMarkup(<App />);
     const children = capturedRoutes[0]?.children?.[0]?.children ?? [];
 
@@ -305,8 +308,10 @@ describe('App shell, 5-item nav, redirects, and warehouse warm-up wiring', () =>
     expect(renderRoute('/usage')).toContain('data-page="overview"');
     expect(renderRoute('/usage', '?view=fleet')).toContain('data-page="fleet"');
     expect(renderRoute('/catalog')).toContain('data-page="parts"');
-    // B11: /evals defaults to EvalsPage; Benchmarks (?view=benchmarks) hosts the value-suite runbook (?runbook=value-suite)
-    expect(renderRoute('/evals')).toContain('data-page="evals"');
+    expect(renderRoute('/evals')).toContain('data-page="studio"');
+    expect(renderRoute('/evals', '?view=studies')).toContain('data-page="studies"');
+    expect(renderRoute('/evals', '?run=job-1')).toContain('data-page="evals"');
+    expect(renderRoute('/evals', '?view=compare')).toContain('data-page="evals"');
     expect(renderRoute('/evals', '?view=benchmarks')).toContain('data-page="benchmarks"');
     // Fable Changes list redesign: /changes renders the single-tab-row ChangeSetsPage directly
     // (no outer HubTabs; Deployments and History live under Shipped, and ?view=deployments/?view=history

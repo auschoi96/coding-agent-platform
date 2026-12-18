@@ -378,7 +378,7 @@ async function clickNode(node: DomNode | undefined): Promise<void> {
   const props = reactPropsOf(node!);
   expect(props?.onClick).toBeTypeOf('function');
   await act(async () => {
-    props!.onClick!({ preventDefault: () => {}, stopPropagation: () => {} });
+    props!.onClick!({ button: 0, preventDefault: () => {}, stopPropagation: () => {} });
     await Promise.resolve();
   });
 }
@@ -661,6 +661,9 @@ function installGuideMockServer(
         jsonResponse({ job: 'intake', run, state: 'TERMINATED', result: 'SUCCESS', intakeSummary: { exampleId } })
       );
     }
+    if (url.startsWith('/api/cc/change-sets/chg-review?')) {
+      return Promise.resolve(jsonResponse({ error: 'Review fixture unavailable' }, 404));
+    }
     if (url === '/api/cc/warmup') return Promise.resolve(jsonResponse({ ok: true }));
     if (url === '/api/cc/build') return Promise.resolve(jsonResponse({ buildId: 'guide-test-build' }));
     if (url === '/api/cc/assistant/availability')
@@ -668,10 +671,12 @@ function installGuideMockServer(
     if (url === '/api/cc/assistant/sessions') return Promise.resolve(jsonResponse({ sessions: [] }));
 
     if (url === '/api/cc/benchmarks/suites') return Promise.resolve(jsonResponse(suiteData));
-    const stateRead = url.match(/^\/api\/cc\/studies\/([^/]+)\/(launch-history|experience|readiness)$/);
+    const stateRead = url.match(/^\/api\/cc\/studies\/([^/]+)\/(launch-history|experience|readiness|readout)$/);
     if (stateRead && method === 'GET') {
       const study = studies.find((s) => s.study_id === decodeURIComponent(stateRead[1]));
       if (!study) return Promise.resolve(jsonResponse({ error: 'Study not found' }, 404));
+      if (stateRead[2] === 'readout')
+        return Promise.resolve(jsonResponse({ studyId: study.study_id, state: 'confirmed_empty' }));
       if (stateRead[2] === 'readiness')
         return Promise.resolve(
           jsonResponse({
@@ -954,6 +959,236 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     clearSwrCache();
   });
 
+  function hubTab(root: object, view: string) {
+    return findNodes(root, (n) => n.getAttribute?.('data-hub-tab') === view)[0];
+  }
+
+  async function openStudyReport(root: object, studyId: string) {
+    await clickNode(hubTab(root, 'studies'));
+    await flush();
+    expect(routerHarness.lastRouter!.state.location.search).toBe('?view=studies');
+    const list = byTestId(root, 'business-studies');
+    expect(list).toBeTruthy();
+    const report = '?report=' + studyId;
+    await clickNode(findNodes(list!, (n) => n.tagName === 'A' && n.getAttribute?.('href') === '/evals' + report)[0]);
+    await flush();
+    expect(new URLSearchParams(routerHarness.lastRouter!.state.location.search).get('report')).toBe(studyId);
+    expect(byTestId(root, 'business-benchmark')).toBeTruthy();
+  }
+
+  async function followReportLink(root: object, label: string) {
+    await clickNode(findNodes(root, (n) => n.tagName === 'A' && n.textContent === label)[0]);
+    await flush();
+    expect(hubTab(root, 'studio')?.getAttribute?.('aria-current')).toBe('page');
+  }
+
+  it('opens a new chat on Evals and resumes each selected revision through Studies in the same mount', async () => {
+    const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
+    const app = await mountRealApp(dom, '/evals');
+    const node = (id: string) => byTestId(app.container, id);
+    try {
+      expect(hubTab(app.container, 'studio')?.getAttribute?.('aria-current')).toBe('page');
+      expect(node('studio-interview')?.textContent).toContain('What work should your agent do well?');
+      expect(reactPropsOf(node('studio-message')!)?.value).toBe('');
+      expect(node('business-studies')).toBeUndefined();
+      const beforeList = server.calls.length;
+      await openStudyReport(app.container, 'sdk-v2-release');
+      expect(server.calls.slice(beforeList)).toContainEqual({ method: 'GET', url: '/api/cc/studies', body: null });
+      expect(app.container.textContent).toContain('Evaluate SDK v2 migration tasks.');
+      expect(app.container.textContent).toContain('Revision 7');
+      expect(node('business-benchmark')?.textContent).toContain('sql pass rate');
+      await followReportLink(app.container, 'Continue in Studio');
+      expect(routerHarness.lastRouter!.state.location.search).toBe('?view=studio&studioStudy=sdk-v2-release');
+      expect(node('studio-revision-status')?.textContent).toContain('revision 7');
+      expect(node('studio-history')?.textContent).toContain('Review this old draft?');
+      expect(node('trust-check-controller')).toBeTruthy();
+
+      await openStudyReport(app.container, 'draft-intake-v1');
+      expect.soft(routerHarness.lastRouter!.state.location.search).toBe('?report=draft-intake-v1');
+      expect(node('studio-history')).toBeTruthy();
+      expect(app.container.textContent).toContain('Revision 2');
+      await followReportLink(app.container, 'Continue in Studio');
+      expect(routerHarness.lastRouter!.state.location.search).toBe('?view=studio&studioStudy=draft-intake-v1');
+      expect(app.container.textContent).toContain('Saved revision 2');
+      expect(node('studio-history')).toBeUndefined();
+      expect(node('trust-check-controller')).toBeUndefined();
+      expect(node('studio-message')).toBeTruthy();
+      expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it.each(['/evals?report=sdk-v2-release', '/evals?view=studio&studioStudy=sdk-v2-release'])(
+    'opens the results step in chat from %s without requesting an interpretation or a run',
+    async (route) => {
+      const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
+      const app = await mountRealApp(dom, route);
+      const node = (id: string) => byTestId(app.container, id);
+      try {
+        if (route.includes('studioStudy')) {
+          expect(node('trust-check-controller')).toBeTruthy();
+          await openStudyReport(app.container, 'sdk-v2-release');
+        } else {
+          expect(node('studio-message')).toBeUndefined();
+        }
+        expect(app.container.textContent).toContain('No results match this version yet.');
+        await followReportLink(app.container, 'Discuss results');
+        expect(routerHarness.lastRouter!.state.location.search).toBe('?view=studio&studioStudy=sdk-v2-release');
+        expect(node('studio-revision-status')?.textContent).toContain('revision 7');
+        expect(node('studio-activity')?.textContent).toContain('No results match this version yet.');
+        expect(node('trust-check-controller')).toBeUndefined();
+        expect(reactPropsOf(node('studio-message')!)?.placeholder).toBe('Ask about your results…');
+        expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
+      } finally {
+        app.unmount();
+      }
+    }
+  );
+
+  it('restores a bookmarked study through browser Back and Forward without replaying work', async () => {
+    const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
+    const app = await mountRealApp(dom, '/evals?view=studio&studioStudy=draft-intake-v1');
+    const router = routerHarness.lastRouter!;
+    try {
+      expect(app.container.textContent).toContain('Saved revision 2');
+      await openStudyReport(app.container, 'sdk-v2-release');
+      await followReportLink(app.container, 'Continue in Studio');
+      expect(byTestId(app.container, 'studio-revision-status')?.textContent).toContain('revision 7');
+      await act(async () => {
+        await router.navigate(-3);
+      });
+      await flush();
+      expect(router.state.location.search).toBe('?view=studio&studioStudy=draft-intake-v1');
+      expect(app.container.textContent).toContain('Saved revision 2');
+      expect(byTestId(app.container, 'studio-history')).toBeUndefined();
+      await act(async () => {
+        await router.navigate(3);
+      });
+      await flush();
+      expect(router.state.location.search).toBe('?view=studio&studioStudy=sdk-v2-release');
+      expect(byTestId(app.container, 'studio-revision-status')?.textContent).toContain('revision 7');
+      expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it.each(['/changes', '/changes/chg-review'])(
+    'protects unsent Studio work before leaving for %s',
+    async (destination) => {
+      const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
+      const app = await mountRealApp(dom, '/evals');
+      const router = routerHarness.lastRouter!;
+      const confirm = vi.fn(() => false);
+      Object.assign(dom.windowTarget, { confirm });
+      try {
+        await setVal(byTestId(app.container, 'studio-message'), 'Keep the reconciliation requirement.');
+        await act(async () => {
+          await router.navigate(destination);
+        });
+        await flush();
+        expect(confirm).toHaveBeenCalledOnce();
+        expect(router.state.location.pathname).toBe('/evals');
+        expect(reactPropsOf(byTestId(app.container, 'studio-message')!)?.value).toBe(
+          'Keep the reconciliation requirement.'
+        );
+        expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
+        confirm.mockReturnValue(true);
+        await act(async () => {
+          await router.navigate(destination);
+        });
+        await flush();
+        expect(confirm).toHaveBeenCalledTimes(2);
+        expect(router.state.location.pathname).toBe(destination);
+        if (destination.endsWith('chg-review'))
+          expect(app.container.textContent).toContain('Review fixture unavailable');
+        expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
+      } finally {
+        app.unmount();
+      }
+    }
+  );
+
+  it.each([
+    ['/evals', null],
+    ['/evals?view=studio&studioStudy=draft-intake-v1', 'draft-intake-v1'],
+  ] as const)(
+    'keeps an unsent message from %s in its original chat when opening another study',
+    async (route, original) => {
+      const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
+      const app = await mountRealApp(dom, route);
+      const message = 'Check that the migration preserves every row.';
+      try {
+        await setVal(byTestId(app.container, 'studio-message'), message);
+        await openStudyReport(app.container, 'sdk-v2-release');
+        await followReportLink(app.container, 'Continue in Studio');
+        expect(app.container.textContent).toContain('I kept your open work');
+        expect(reactPropsOf(byTestId(app.container, 'studio-message')!)?.value).toBe(message);
+        expect(server.calls.some((c) => c.url.endsWith('/sessions/sess-old-99'))).toBe(false);
+        expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
+        expect(new URLSearchParams(routerHarness.lastRouter!.state.location.search).get('studioStudy')).toBe(original);
+      } finally {
+        app.unmount();
+      }
+    }
+  );
+
+  it('does not substitute a cached revision when Studies shows a newer one', async () => {
+    const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
+    const app = await mountRealApp(dom, '/evals?view=studio&studioStudy=draft-intake-v1');
+    try {
+      server.studies[1].revision_num += 1;
+      await openStudyReport(app.container, 'sdk-v2-release');
+      expect(app.container.textContent).toContain('Revision 8');
+      await followReportLink(app.container, 'Continue in Studio');
+      expect(app.container.textContent).toContain('This study changed or is unavailable');
+      expect(app.container.textContent).toContain('Saved revision 2');
+      expect(server.calls.some((c) => c.url.endsWith('/sessions/sess-old-99'))).toBe(false);
+      expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('adapts a public Harbor example into an editable unsent Studio message without importing or running it', async () => {
+    const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
+    const app = await mountRealApp(dom, '/evals?view=benchmarks&tab=harbor');
+    const node = (id: string) => byTestId(app.container, id);
+    const adapt = (title: string) =>
+      clickNode(
+        findNodes(app.container, (n) => n.getAttribute?.('aria-label') === 'Adapt in Studio using ' + title)[0]
+      );
+    try {
+      expect(app.container.textContent).toContain('Public references only');
+      expect(node('studio-message')).toBeUndefined();
+      expect(server.calls.some((c) => /^\/api\/cc\/benchmarks\/(examples|sessions)\?/.test(c.url))).toBe(false);
+      await adapt('Atlas Finance');
+      await flush();
+      expect(routerHarness.lastRouter!.state.location.search).toBe('?view=studio');
+      expect(node('studio-interview')?.textContent).toContain('Review this example');
+      const draft = reactPropsOf(node('studio-message')!)?.value;
+      expect(draft).toContain('Can our agent reconcile our month-end balances?');
+      expect(draft).toContain('Atlas Finance only as inspiration');
+      expect(draft).toContain('Absolute balance error');
+      expect(draft).toContain('Treat missing evidence as unknown');
+      const edit = 'Use our approved ledger as the reference.';
+      await setVal(node('studio-message'), edit);
+      await act(async () => {
+        await routerHarness.lastRouter!.navigate(-1);
+      });
+      await flush();
+      await adapt('SkillsBench');
+      await flush();
+      expect(node('benchmarks-main-tabs')).toBeUndefined();
+      expect(app.container.textContent).toContain('I kept your open work');
+      expect(reactPropsOf(node('studio-message')!)?.value).toBe(edit);
+      expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
+    } finally {
+      app.unmount();
+    }
+  });
+
   it('keeps one conversation while opening details and manual setup, and protects an unsent message on study changes', async () => {
     const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
     const app = await mountRealApp(dom);
@@ -1012,9 +1247,10 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     }
   });
 
-  it.each(['sdk', 'tool', 'skill'] as const)(
+  it.each(['sdk', 'tool', 'skill', 'chat'] as const)(
     'prepares the %s comparison on resume and sends only the reviewed settings',
-    async (kind) => {
+    async (variant) => {
+      const kind = variant === 'chat' ? 'skill' : variant;
       const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
       const s = server.studies[1];
       const target = { sdk: 'Mason SDK', tool: 'Unity Ontology', skill: 'sql-migration-v2' }[kind];
@@ -1040,7 +1276,8 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       };
       s.purpose_brief!.execution = { kind, target, verification: 'offline', harness: 'claude-code' };
       s.status = 'card_locked';
-      s.current_step = 7;
+      s.current_step = variant === 'chat' ? 5 : 7;
+      if (variant === 'chat') s.value_card!.planned_attempts = 2;
       s.study_lock_digest = null;
       s.arms_plan = null;
       s.metrics = [
@@ -1081,10 +1318,65 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
           { sdk: 'mason-sdk 0.12.0', tool: 'Unity Ontology search', skill: 'skills/sql-migration/v2' }[kind]
         );
         expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
-        await clickNode(seal);
+        if (variant === 'chat') {
+          const payload = {
+            job_key: 'cap_harbor_regression',
+            shipped_components: 'none',
+            current_model: 'anthropic/prod_cat.cap_gateway.standard',
+            attempts: 2,
+            arms: [{ name: 'chat-skill', skills: 'skills/sql-migration/v2' }],
+          };
+          server.replies.push([
+            {
+              type: 'study_step_proposal',
+              proposal: {
+                proposalKind: 'study_step_proposal',
+                step: 7,
+                field: 'arms_plan',
+                studyId: s.study_id,
+                expectedRevision: s.revision_num,
+                persisted: false,
+                before: null,
+                guardrailsChecked: [],
+                payload,
+              },
+            },
+            {
+              type: 'done',
+              sessionId: 'sess-old-99',
+              message: { text: 'Review the two-attempt setup.' },
+              usage: { inputTokens: 5, outputTokens: 10, priceStatus: 'unknown' },
+            },
+          ]);
+          await setVal(
+            byTestId(app.container, 'studio-message'),
+            'Use the installed skill in the two-attempt comparison.'
+          );
+          const form = findNodes(byTestId(app.container, 'studio-interview')!, (n) => n.tagName === 'FORM')[0];
+          act(() => reactPropsOf(form)!.onSubmit!({ preventDefault: () => {} }));
+          await flush(8);
+          expect(server.calls.filter((c) => c.method === 'POST').map((c) => c.url)).toEqual(['/api/cc/assistant/chat']);
+          expect(server.calls.find((c) => c.url === '/api/cc/assistant/chat')?.body?.pageContext).toMatchObject({
+            studio: { step: 7 },
+          });
+          expect(app.container.textContent).toContain('Proposed in this conversation');
+          expect(app.container.textContent).toContain('chat-skill');
+          expect(app.container.textContent).toContain('2 attempts');
+          await clickNode(byTestId(app.container, 'studio-manual-mode'));
+          await clickNode(byTestId(app.container, 'studio-chat-mode'));
+          expect(app.container.textContent).toContain('chat-skill');
+        }
+        await clickNode(byTestId(app.container, 'guided-seal'));
         await flush(8);
-        const writes = server.calls.filter((c) => c.method !== 'GET');
+        const writes = server.calls.filter((c) => c.method !== 'GET' && c.url !== '/api/cc/assistant/chat');
         expect(writes.map((c) => c.url)).toEqual(['/api/cc/studies/sdk-v2-release/lock-study']);
+        if (variant === 'chat') {
+          expect(writes[0].body?.arms_plan).toMatchObject({
+            attempts: 2,
+            arms: [{ name: 'chat-skill', skills: 'skills/sql-migration/v2' }],
+          });
+          return;
+        }
         const expected = {
           sdk: { name: 'with-sdk', sdk_package: 'mason-sdk==0.12.0', runtime_image: name + '@' + digest },
           tool: {

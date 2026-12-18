@@ -268,9 +268,11 @@ export function registerStudioOperations(
         study.status === 'card_locked' &&
         !operations.some((op) => op.command === 'prove') &&
         (await legacyTasks(context, true)).size > 0;
+      const unstartedDrafts = journal.unstartedDrafts();
       return {
         study,
         operations,
+        ...(unstartedDrafts.length && { unstartedDrafts }),
         pendingRuns: [...new Set(operations.flatMap((op) => op.pendingRuns))],
         ...(refreshTaskNames && { refreshTaskNames: true }),
       };

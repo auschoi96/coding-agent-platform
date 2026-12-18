@@ -220,8 +220,10 @@ export function VersionComparison({ arms, configs }: { arms: readonly Arm[]; con
       .filter((right) => left.runId !== right.runId && !right.isReference)
       .map((right) => ({ left, right, id: JSON.stringify([left.runId, right.runId]) }))
   );
-  const pair = pairs.find((p) => p.id === selected) ?? pairs.find((p) => !p.left.isReference) ?? pairs[0];
-  if (!pair) return null;
+  const pair =
+    pairs.find((p) => p.id === selected) ??
+    (arms.some((arm) => arm.isReference) ? (pairs.find((p) => !p.left.isReference) ?? pairs[0]) : undefined);
+  if (!pairs.length) return null;
   return (
     <details className="rounded-lg border border-border p-3 text-xs" data-testid="version-comparison">
       <summary className="cursor-pointer font-medium text-sm">Compare configurations</summary>
@@ -230,9 +232,10 @@ export function VersionComparison({ arms, configs }: { arms: readonly Arm[]; con
           Compare from left to right
           <select
             className="max-w-full rounded border border-border bg-background px-2 py-1.5"
-            value={pair.id}
+            value={pair?.id ?? ''}
             onChange={(event) => setSelected(event.target.value)}
           >
+            {!pair && <option value="">Select configurations</option>}
             {pairs.map(({ left, right, id }) => (
               <option key={id} value={id}>
                 {name(left)} → {name(right)}
@@ -240,7 +243,11 @@ export function VersionComparison({ arms, configs }: { arms: readonly Arm[]; con
             ))}
           </select>
         </label>
-        <PairReport left={pair.left} right={pair.right} configs={configs} />
+        {pair ? (
+          <PairReport left={pair.left} right={pair.right} configs={configs} />
+        ) : (
+          <p role="status">Current is unavailable. Select two configurations to compare their observed results.</p>
+        )}
       </div>
     </details>
   );

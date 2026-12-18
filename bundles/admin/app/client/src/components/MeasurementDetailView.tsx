@@ -239,6 +239,7 @@ export interface MeasurementDetailViewProps {
   /** Aggregate per-task pass rates for this run and its reference arm (pass^k, task movement, different-result table). */
   runTaskRates?: readonly RunTaskRateRow[];
   referenceTaskRates?: readonly RunTaskRateRow[];
+  taskEvidenceNote?: string;
   /** Count of passing trials in this run awaiting integrity review (Austin R3 narrow owner rule #3). */
   passingPendingIntegrityCount?: number | null;
   asOf?: string | null;
@@ -537,6 +538,7 @@ export function MeasurementDetailView({
   knownSkills,
   runTaskRates = [],
   referenceTaskRates = [],
+  taskEvidenceNote,
   passingPendingIntegrityCount = null,
   asOf = null,
   resultsAsOfMs = null,
@@ -551,7 +553,13 @@ export function MeasurementDetailView({
   onProposeChange,
   onRejudge,
 }: MeasurementDetailViewProps) {
-  const [sidePanel, setSidePanel] = useState<MeasurementSidePanelState>(null);
+  type PanelSelection =
+    | Extract<MeasurementSidePanelState, { kind: 'integrity' }>
+    | { kind: 'check'; metricName: string }
+    | { kind: 'task'; taskName: string };
+  const [panelSelection, setPanelSelection] = useState<{ runId: string; panel: PanelSelection } | null>(null);
+  const sidePanel = panelSelection?.runId === row.run_id ? panelSelection.panel : null;
+  const setSidePanel = (panel: PanelSelection | null) => setPanelSelection(panel ? { runId: row.run_id, panel } : null);
 
   const v = gateVerdict(row);
   const reasons = reasonLines(row.reasons);
@@ -973,6 +981,10 @@ export function MeasurementDetailView({
     arms: multiArms,
     metricCis,
     comparisonWithheld: suppressEffect,
+    standaloneGate:
+      row.gated_at && !row.card_comparison?.trim() && !row.card_arm?.trim() && (measurementArms?.length ?? 1) === 1
+        ? { runId: row.run_id, gatedAt: row.gated_at }
+        : undefined,
   });
   const totalConfirmedHacks = armResults.rows.reduce((sum, r) => sum + r.confirmedHackCount, 0);
   const harnessMetricsModel = buildHarnessMetricsForVerdict({
@@ -1210,7 +1222,7 @@ export function MeasurementDetailView({
             </div>
           )}
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
           {onSelectStudyRun && studyRunOptions.length >= 2 && (
             <StudyRunSwitcher options={studyRunOptions} onSelectRun={onSelectStudyRun} />
           )}
@@ -1252,6 +1264,7 @@ export function MeasurementDetailView({
               variant="default"
               size="sm"
               data-testid="measurement-detail-propose"
+              className="h-auto min-h-8 max-w-full whitespace-normal py-1"
               onClick={onProposeChange}
             >
               <Award className="size-3.5 mr-1.5" aria-hidden="true" />
@@ -1668,6 +1681,7 @@ export function MeasurementDetailView({
               }
               allTasks={taskComp.allTasks}
               differentTasks={taskComp.differentTasks}
+              taskEvidenceNote={taskEvidenceNote}
               quarantinedTasks={quarantinedTasks}
               taskMovementSummary={taskMovementSummary}
               refLabel={refArmLabel}
@@ -1676,10 +1690,8 @@ export function MeasurementDetailView({
               technicalDetailsSummary={technicalDetailsSummary}
               technicalDetailsContent={technicalDetailsContent}
               onOpenIntegrityPanel={openIntegrityPanel}
-              onOpenCheckPanel={(checkRow) => setSidePanel({ kind: 'check', row: checkRow })}
-              onOpenTaskPanel={(taskRow) =>
-                setSidePanel({ kind: 'task', task: taskRow, refLabel: refArmLabel, candLabel: candArmLabel })
-              }
+              onOpenCheckPanel={(checkRow) => setSidePanel({ kind: 'check', metricName: checkRow.metricName })}
+              onOpenTaskPanel={(taskRow) => setSidePanel({ kind: 'task', taskName: taskRow.taskName })}
               asOf={asOf}
             />
           )}
@@ -1769,9 +1781,24 @@ export function MeasurementDetailView({
         <RunFactsRail items={factsRailItems} mlflowRunHref={mlflowRunHref} jobRunHref={jobRunHref} />
       </div>
 
-      {/* Side panel drawer (Fable DetailPanel) */}
+      {/* Resolve data drawers from the same evidence currently displayed in the table. */}
       <MeasurementSidePanel
-        panel={sidePanel}
+        panel={(() => {
+          if (sidePanel?.kind === 'task') {
+            const task = !suppressDescriptive && taskComp.allTasks.find((t) => t.taskName === sidePanel.taskName);
+            return task ? { kind: 'task', task, refLabel: refArmLabel, candLabel: candArmLabel } : null;
+          }
+          if (sidePanel?.kind === 'check') {
+            const check =
+              !suppressDescriptive &&
+              !suiteMetricsModel.withheld &&
+              [...suiteMetricsModel.allChanged, ...suiteMetricsModel.allUnchanged].find(
+                (r) => r.metricName === sidePanel.metricName
+              );
+            return check ? { kind: 'check', row: check } : null;
+          }
+          return sidePanel;
+        })()}
         onClose={() => setSidePanel(null)}
         armIntegrityRows={sidePanel?.kind === 'integrity' ? getArmIntegrityFlags(integrityFlags, sidePanel.runId) : []}
         isIntegrityRestricted={integrityFlags?.status === 'restricted'}

@@ -50,6 +50,7 @@ export interface EvalsListFilterOptions {
 
 export interface EvalsListViewProps {
   page: MeasurementListPage;
+  selectingRuns?: boolean;
   activeTab: EvalsListTab;
   onTabChange: (tab: EvalsListTab) => void;
   pinnedIds: readonly string[];
@@ -187,6 +188,7 @@ function hasAnyActiveFilter(filters: EvalsListFilters): boolean {
 
 export function EvalsListView({
   page,
+  selectingRuns = false,
   activeTab,
   onTabChange,
   pinnedIds,
@@ -617,18 +619,20 @@ export function EvalsListView({
             );
           })}
         </div>
-        <div className="flex shrink-0 items-center gap-2 pb-2">
-          <Button
-            type="button"
-            variant="default"
-            size="sm"
-            data-testid="evals-new-measurement-btn"
-            onClick={onNewMeasurement}
-          >
-            <Plus className="size-3.5 mr-1.5" aria-hidden="true" />
-            New measurement
-          </Button>
-        </div>
+        {!selectingRuns && (
+          <div className="flex shrink-0 items-center gap-2 pb-2">
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              data-testid="evals-new-measurement-btn"
+              onClick={onNewMeasurement}
+            >
+              <Plus className="size-3.5 mr-1.5" aria-hidden="true" />
+              New measurement
+            </Button>
+          </div>
+        )}
       </div>
 
       {/* Needs-you line (shown only when something is waiting and user is not already on Needs you tab) */}
@@ -669,7 +673,7 @@ export function EvalsListView({
           data-testid="evals-filter-bar"
           className="flex flex-wrap items-center gap-2 border-b border-rule px-4 py-3"
         >
-          <div className="relative min-w-[220px] flex-1 max-w-sm">
+          <div className="relative min-w-0 basis-56 flex-1 max-w-sm">
             <Search
               className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
               aria-hidden="true"
@@ -781,7 +785,7 @@ export function EvalsListView({
         </div>
 
         {/* Selection bar for Compare (shown when 1-4 measurements are checked) */}
-        {selectedCount > 0 && (
+        {(selectingRuns || selectedCount > 0) && (
           <div
             data-testid="evals-compare-selection-bar"
             className="flex flex-wrap items-center gap-3 border-b border-rule bg-muted/25 px-4 py-2.5 text-xs"
@@ -790,9 +794,12 @@ export function EvalsListView({
             <span className="text-muted-foreground">
               {selectedCount < MIN_COMPARE_MEASUREMENTS
                 ? 'Select at least 2 measurements on the same task set to compare.'
-                : selectedShareDigest
-                  ? `All ${selectedCount} ran on the same task set, so they can be compared.`
-                  : 'Selected measurements ran on different task sets.'}
+                : selectedItemsOnPage.length !== selectedCount ||
+                    selectedItemsOnPage.some((m) => !m.suiteDigest?.trim())
+                  ? 'Open Compare to verify that the selected task sets match.'
+                  : selectedShareDigest
+                    ? `All ${selectedCount} ran on the same task set, so they can be compared.`
+                    : 'Selected measurements ran on different task sets.'}
             </span>
             <div className="flex items-center gap-2 ml-auto">
               {onOpenCompare && (

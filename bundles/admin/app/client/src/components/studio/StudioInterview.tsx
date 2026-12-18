@@ -21,6 +21,7 @@ import {
 } from '@/lib/assistant';
 import { useAssistantAvailability } from '@/lib/assistant-availability';
 import { AUTH_FAILURE_EVENT } from '@/lib/kit';
+import { ChatSetup } from '@/lib/studio-setup';
 import { AssistantMarkdown } from '@/components/AssistantMarkdown';
 import { getNextUnansweredInterviewQuestion, type StudyInterviewQuestion } from '@/lib/study-step-proposal';
 import { interviewQuestion } from '@/lib/interview-question';
@@ -49,6 +50,7 @@ interface Props {
   onAccept: (proposal: StudyStepProposal) => Promise<StudySpecRevision | undefined>;
   activity?: ReactNode;
   initialMessage?: string;
+  savedSuiteRequest?: boolean;
   onDirtyChange?: (dirty: boolean) => void;
   onReview?: (proposal: StudyStepProposal) => void;
   onOpenEditor?: () => void;
@@ -71,9 +73,21 @@ const actionLabel: Partial<Record<StudyStepProposal['step'], string>> = {
 };
 
 const suggestions = [
-  'How well does my coding agent do my work today?',
-  'Help me turn an example into a test.',
-  'I want to compare two setups.',
+  {
+    label: 'Measure current performance',
+    message:
+      'How well does my coding agent do my work today? Help me define a repeatable benchmark based on the work I care about.',
+  },
+  {
+    label: 'Use my own metrics',
+    message:
+      'I have a business outcome I want to measure. Help me turn my criteria into cases with independent checks and metrics.',
+  },
+  {
+    label: 'Compare two setups',
+    message:
+      'I want to compare two setups on the same work. Show me the quality, cost and time trade-offs so I can decide.',
+  },
 ];
 
 type Turn = Pick<AssistantMessage, 'id' | 'role' | 'text'> & { scope?: string; proposed?: boolean };
@@ -137,6 +151,7 @@ export function StudioInterview({
   onAccept,
   activity,
   initialMessage,
+  savedSuiteRequest,
   onDirtyChange,
 }: Props) {
   const availability = useAssistantAvailability();
@@ -167,6 +182,8 @@ export function StudioInterview({
   const [error, setError] = useState('');
   const [cost, setCost] = useState('');
   const [proposal, setProposal] = useState<Proposal | null>(null);
+  const [setupScope, registerSetup] = useState<string | null>(null);
+  const discussingSetup = Boolean(study && activity && study.status === 'card_locked' && setupScope === scope);
   const [editing, setEditing] = useState<Proposal | null>(null);
   const [previousDraft, setPreviousDraft] = useState<Proposal | null>(null);
   const [checked, setChecked] = useState(false);
@@ -236,7 +253,7 @@ export function StudioInterview({
 
   useEffect(() => {
     const list = transcript.current;
-    if (list) list.scrollTop = list.scrollHeight;
+    if (list) list.scrollTop = turns.length || partial || proposal ? list.scrollHeight : 0;
   }, [turns, partial, proposal]);
 
   // Load messages only. A stored proposal must never become an actionable decision.
@@ -302,7 +319,9 @@ export function StudioInterview({
         ...(reviewed ? { studyDocument: reviewed } : {}),
         pageContext: {
           pathname: '/evals',
-          studio: study ? { studyId: study.study_id, revision: study.revision_num, step } : 'new',
+          studio: study
+            ? { studyId: study.study_id, revision: study.revision_num, step: discussingSetup ? 7 : step }
+            : 'new',
         },
         signal: controller.signal,
         onEvent(event) {
@@ -406,7 +425,9 @@ export function StudioInterview({
     study.revision_num === proposal.expectedRevision
       ? proposal
       : null;
-  const unsaved = Boolean(canDraft || pendingReview || input.trim() || newProposal || edit || working);
+  const unsaved = Boolean(
+    canDraft || pendingReview || input.trim() || newProposal || edit || working || (!study && turns.length)
+  );
   useEffect(() => {
     onDirtyChange?.(unsaved);
   }, [onDirtyChange, unsaved]);
@@ -431,6 +452,7 @@ export function StudioInterview({
   // The saved operation owns the decision while it needs attention. Keep
   // local edits in state, without mounting competing approval controls.
   const choosingAttachment = pendingReview || examples === 'open';
+  const discussing = Boolean(step === 10 && activity);
   const showInterview = !activity && !signedOut && !choosingAttachment;
   const reviewing = showInterview && Boolean(newProposal || edit);
   const showDraftChoices = newProposal?.design && clarification?.choices?.length && !edit;
@@ -544,12 +566,13 @@ export function StudioInterview({
     );
   }
 
-  return (
-    <section
-      className="overflow-hidden rounded-xl border border-border bg-card shadow-sm"
-      data-testid="studio-interview"
-      aria-label="Study interview"
+  const conversation = (
+    <div
+      className={
+        discussing ? 'min-w-0 overflow-hidden rounded-xl border bg-card shadow-sm xl:sticky xl:top-20' : 'contents'
+      }
     >
+      {discussing && <h2 className="px-5 pt-4 font-semibold">Discuss your results</h2>}
       <div
         ref={transcript}
         className="space-y-4 overflow-y-auto max-h-[55vh] px-4 sm:px-6 text-sm empty:hidden py-4"
@@ -557,33 +580,34 @@ export function StudioInterview({
         aria-label="Conversation"
       >
         {start && !study && initialMessage && (
-          <p className="font-medium">Review your saved suite request before sending.</p>
+          <p className="font-medium">
+            {savedSuiteRequest
+              ? 'Review your saved suite request before sending.'
+              : 'Review this example and adapt it to your work before sending.'}
+          </p>
         )}
         {start && !study && !initialMessage && (
-          <div className="space-y-2">
-            <p className="text-xs font-medium text-muted-foreground">New study</p>
-            <h2 className="text-xl font-semibold tracking-tight">{guidance.question}</h2>
-            <p className="text-muted-foreground">
-              Share a goal, document or session. I’ll draft the checks, test cases and setup for your review.
+          <div className="space-y-2 sm:space-y-3 sm:py-3">
+            <p className="text-xs font-medium text-link">New study</p>
+            <h2 className="text-xl font-semibold tracking-tight sm:text-2xl">{guidance.question}</h2>
+            <p className="max-w-2xl text-muted-foreground">
+              I’ll draft a reusable benchmark and metrics for your review, prepare the tests and explain the results.
             </p>
-            <details>
-              <summary className="cursor-pointer text-sm text-link">See examples</summary>
-              <div className="mt-2 flex flex-col items-start gap-2">
-                {suggestions.map((text) => (
-                  <button
-                    key={text}
-                    type="button"
-                    className="rounded-lg border border-border px-3 py-2 text-left hover:bg-muted"
-                    onClick={() => {
-                      setInput((prev) => (prev.trim() ? prev + '\n' + text : text));
-                      composer.current?.focus();
-                    }}
-                  >
-                    {text}
-                  </button>
-                ))}
-              </div>
-            </details>
+            <div className="flex flex-wrap gap-1 sm:gap-2 sm:pt-1" role="group" aria-label="Start with an example">
+              {suggestions.map(({ label, message }) => (
+                <button
+                  key={label}
+                  type="button"
+                  className="rounded-full border border-border px-2 py-1.5 text-left text-xs hover:bg-muted sm:px-3"
+                  onClick={() => {
+                    setInput((prev) => (prev.trim() ? prev + '\n' + message : message));
+                    composer.current?.focus();
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
         )}
         {resuming && <p role="status">Loading your conversation…</p>}
@@ -654,9 +678,21 @@ export function StudioInterview({
             <AssistantMarkdown text={question.details} />
           ))}
       </div>
-      {!signedOut && activity && (
+      {!signedOut && activity && !discussing && (
         <div data-testid="studio-activity" hidden={choosingAttachment} className="min-w-0 p-4 sm:px-6 text-sm">
-          {activity}
+          <ChatSetup.Provider
+            value={{
+              scope,
+              register: registerSetup,
+              working,
+              plan:
+                edit?.step === 7 && edit.field === 'arms_plan' && edit.persisted === false ? edit.payload : undefined,
+              otherEdit: Boolean(edit && (edit.step !== 7 || edit.field !== 'arms_plan' || edit.persisted !== false)),
+              dismiss: discardProposal,
+            }}
+          >
+            {activity}
+          </ChatSetup.Provider>
         </div>
       )}
       {reviewing && (
@@ -774,6 +810,7 @@ export function StudioInterview({
                         type="button"
                         disabled={!checked || !readyToContinue}
                         data-testid="studio-create-proposal"
+                        className="h-auto min-h-9 max-w-full whitespace-normal py-2"
                         onClick={() =>
                           void saveAndContinue(
                             () => onCreate(newProposal, session, Boolean(newProposal.design)),
@@ -914,31 +951,34 @@ export function StudioInterview({
             </p>
           )
         )}
-        {study && start && !question && !suggestChecks && (
-          <div className="flex flex-wrap gap-2">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="studio-continue"
-              disabled={!readyToContinue}
-              onClick={() =>
-                void send(
-                  step === 10
-                    ? 'Read my verified results. Explain how my agent performed against my criteria, what the data cannot tell me, and what I should retest.'
-                    : (draftNext.get(step) ??
-                        'Read my saved study and recommend what to do next. Draft a proposal if you have enough information.')
-                )
-              }
-            >
-              {step === 10
-                ? 'Talk through my results'
-                : step === 3 && !study.value_card
-                  ? 'Draft success criteria'
-                  : 'Suggest what to do next'}
-            </Button>
-          </div>
-        )}
+        {study &&
+          (start || (discussing && !currentTurn && !resuming && !signedOut && !choosingAttachment)) &&
+          !question &&
+          !suggestChecks && (
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="studio-continue"
+                disabled={!readyToContinue}
+                onClick={() =>
+                  void send(
+                    step === 10
+                      ? 'Read my verified results. Explain how my agent performed on my business outcome and each metric, including regressions, missing evidence, cost and setup differences. Cite the runs and suggest what to retest. Leave trade-offs to me.'
+                      : (draftNext.get(step) ??
+                          'Read my saved study and recommend what to do next. Draft a proposal if you have enough information.')
+                  )
+                }
+              >
+                {step === 10
+                  ? 'Talk through my results'
+                  : step === 3 && !study.value_card
+                    ? 'Draft success criteria'
+                    : 'Suggest what to do next'}
+              </Button>
+            </div>
+          )}
         {examples !== 'closed' && (
           <div hidden={examples !== 'open'} className="space-y-2">
             <p className="text-xs text-muted-foreground">
@@ -1075,6 +1115,25 @@ export function StudioInterview({
           {cost && 'Last turn · ' + cost}
         </p>
       </div>
+    </div>
+  );
+
+  return (
+    <section
+      className={
+        discussing
+          ? 'grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(19rem,34%)_minmax(0,1fr)]'
+          : 'overflow-hidden rounded-xl border border-border bg-card shadow-sm'
+      }
+      data-testid="studio-interview"
+      aria-label="Study interview"
+    >
+      {conversation}
+      {!signedOut && discussing && (
+        <div data-testid="studio-activity" className="min-w-0 text-sm [overflow-wrap:anywhere]">
+          {activity}
+        </div>
+      )}
     </section>
   );
 }

@@ -645,6 +645,7 @@ export function MeasurementUnifiedSectionsCard({
   resolveIntegrityFlagHref,
   allTasks,
   differentTasks,
+  taskEvidenceNote,
   quarantinedTasks = [],
   taskMovementSummary,
   refLabel,
@@ -667,6 +668,7 @@ export function MeasurementUnifiedSectionsCard({
   resolveIntegrityFlagHref?: (row: IntegrityRunFlagRow) => { href: string; isExactItem: boolean } | null;
   allTasks: readonly TaskDiffRow[];
   differentTasks: readonly TaskDiffRow[];
+  taskEvidenceNote?: string;
   quarantinedTasks?: readonly string[];
   taskMovementSummary: string;
   refLabel: string;
@@ -715,7 +717,9 @@ export function MeasurementUnifiedSectionsCard({
               title="About suite metrics"
               bullets={[
                 'Gating checks decide whether each trial passes; reported checks give extra signal without gating.',
-                'Differences are plain descriptive numbers (candidate minus reference). No bars until per-metric intervals exist.',
+                ...(suiteMetrics.validCandidates.length > 0
+                  ? ['Differences are descriptive (candidate minus reference).']
+                  : []),
                 'Checks whose values are identical across every arm shown are folded into one line.',
               ]}
             />
@@ -733,8 +737,10 @@ export function MeasurementUnifiedSectionsCard({
             ) : (
               <>
                 <p className="px-5 text-xs text-muted-foreground">
-                  Differences are candidate minus reference, in percentage points. Click any check row to inspect
-                  details.
+                  {suiteMetrics.validCandidates.length > 0
+                    ? 'Differences are candidate minus reference, in percentage points.'
+                    : 'Observed scores by configuration.'}{' '}
+                  Click any check row to inspect details.
                 </p>
                 {suiteMetrics.hasRoleSplit ? (
                   <>
@@ -1013,7 +1019,9 @@ export function MeasurementUnifiedSectionsCard({
                 Task-by-task comparisons stay withheld while this run is Incomplete.
               </p>
             ) : allTasks.length === 0 && quarantinedTasks.length === 0 ? (
-              <p className="px-5 text-xs text-muted-foreground">No per-task pass rates recorded for this run.</p>
+              <p role="status" className="px-5 text-xs text-muted-foreground">
+                {taskEvidenceNote ?? 'No per-task pass rates recorded for this run.'}
+              </p>
             ) : (
               <>
                 <div className="flex flex-wrap items-center justify-between gap-2 px-5">
@@ -1071,7 +1079,9 @@ export function MeasurementUnifiedSectionsCard({
                             ) : t.outcome === 'unchanged' ? (
                               <span className="text-muted-foreground">Same result</span>
                             ) : (
-                              <span className="text-muted-foreground">Single arm</span>
+                              <span className="text-muted-foreground">
+                                {t.refRate === null && t.candRate === null ? 'No scored attempts' : 'Single arm'}
+                              </span>
                             )}
                           </TableCell>
                         </TableRow>

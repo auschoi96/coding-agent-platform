@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { StudyTaskImport } from '@/components/StudyTaskImport';
+import { HarborExamples } from '@/components/HarborExamples';
 import { generationPayload } from '@/lib/study-task-import';
 import {
   availableExampleId,
@@ -161,10 +162,10 @@ const METRIC_SOURCE_LABELS: Record<BenchmarkMetricSource, string> = {
 };
 
 type SourceMode = 'upload' | 'workspace' | 'existing';
-type BenchmarksTab = 'suites' | 'create' | 'runs';
+type BenchmarksTab = 'suites' | 'create' | 'runs' | 'harbor';
 
 function isBenchmarksTab(v: string | null): v is BenchmarksTab {
-  return v === 'suites' || v === 'create' || v === 'runs';
+  return v === 'suites' || v === 'create' || v === 'runs' || v === 'harbor';
 }
 
 function getSafeSessionStorage(): Storage | null {
@@ -477,7 +478,9 @@ export function BenchmarksPage({
   const [refreshTick, setRefreshTick] = useState(0);
   const reload = useCallback(() => setRefreshTick((n) => n + 1), []);
 
-  const examplesRes = useJson<BenchmarkExamplesResponse>(`/api/cc/benchmarks/examples?n=${refreshTick}`);
+  const examplesRes = useJson<BenchmarkExamplesResponse>(
+    activeTab === 'harbor' ? null : `/api/cc/benchmarks/examples?n=${refreshTick}`
+  );
   const sessionsUrl = useMemo(() => {
     const qs = new URLSearchParams({ n: String(refreshTick) });
     if (clusterFilter.rule) qs.set('rule', clusterFilter.rule);
@@ -485,7 +488,9 @@ export function BenchmarksPage({
     if (partDeepLink) qs.set('part', partDeepLink.raw);
     return `/api/cc/benchmarks/sessions?${qs.toString()}`;
   }, [refreshTick, clusterFilter.rule, clusterFilter.harness, partDeepLink]);
-  const sessionsRes = useJson<WorkspaceSessionsResponse>(studio && !selectExample ? null : sessionsUrl);
+  const sessionsRes = useJson<WorkspaceSessionsResponse>(
+    (studio && !selectExample) || activeTab === 'harbor' ? null : sessionsUrl
+  );
 
   // Step 1 & 2 state: source + label
   const [sourceMode, setSourceMode] = useState<SourceMode>(() =>
@@ -1399,16 +1404,15 @@ export function BenchmarksPage({
         <>
           <div data-tour="benchmarks">
             <PageHeader
-              title={PAGE_PLAIN_COPY.benchmarks.title}
-              badge={
-                <Badge variant="outline" className="text-xs gap-1">
-                  <Sparkles className="size-3" />
-                  Session-to-eval wizard
-                </Badge>
-              }
-              description={PAGE_PLAIN_COPY.benchmarks.subtitle}
+              title="Benchmarks"
+              description="Reuse a suite or build cases and scoring rules from your own work."
               actions={
                 <div className="flex flex-wrap items-center gap-2">
+                  <Button asChild size="sm">
+                    <Link to="/evals?view=studio" state="start-studio">
+                      Create in Studio
+                    </Link>
+                  </Button>
                   <Button
                     type="button"
                     size="sm"
@@ -1456,7 +1460,7 @@ export function BenchmarksPage({
       <Tabs value={activeTab} onValueChange={handleTabChange} className="space-y-4">
         {!embedded && (
           <>
-            <TabsList data-testid="benchmarks-main-tabs">
+            <TabsList className="h-auto max-w-full flex-wrap justify-start" data-testid="benchmarks-main-tabs">
               <TabsTrigger value="suites" disabled={batch && intakeActive}>
                 Suites &amp; tasks
               </TabsTrigger>
@@ -1465,8 +1469,19 @@ export function BenchmarksPage({
                 Recent runs
                 {(examplesRes.data?.runs.length ?? 0) > 0 ? ` (${examplesRes.data?.runs.length})` : ''}
               </TabsTrigger>
+              <TabsTrigger value="harbor" disabled={batch && intakeActive}>
+                Harbor examples
+              </TabsTrigger>
             </TabsList>
-
+            <TabsContent value="harbor" className="mt-0">
+              {activeTab === 'harbor' && (
+                <HarborExamples
+                  onAdapt={(prompt) =>
+                    setSearchParams({ view: 'studio' }, { state: { kind: 'studio-example', prompt } })
+                  }
+                />
+              )}
+            </TabsContent>
             <TabsContent value="suites" className="mt-0 space-y-5">
               <div className="min-w-0 space-y-5" data-testid="evals-section-suites">
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3 text-xs">

@@ -56,12 +56,19 @@ export function StudyRunSwitcher({
   onSelectRun: (runId: string) => void;
 }) {
   if (options.length < 2) return null;
+  const labels = new Set<string>();
+  const repeated = new Set<string>();
+  for (const option of options) {
+    const label = escapeInvisibleChars(option.label);
+    if (labels.has(label)) repeated.add(label);
+    labels.add(label);
+  }
   return (
     <div
       role="tablist"
       aria-label="Switch run in study"
       data-testid="r1-study-run-switch"
-      className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5 text-xs"
+      className="inline-flex max-w-full flex-wrap items-center rounded-md border border-border bg-muted/40 p-0.5 text-xs"
     >
       {options.map((opt) => (
         <button
@@ -72,11 +79,14 @@ export function StudyRunSwitcher({
           data-testid={`r1-study-run-${opt.runId}`}
           onClick={() => onSelectRun(opt.runId)}
           className={cn(
-            'rounded px-2.5 py-1 font-medium transition-colors cursor-pointer',
+            'min-w-0 max-w-full rounded px-2.5 py-1 font-medium transition-colors cursor-pointer [overflow-wrap:anywhere]',
             opt.active ? 'bg-card text-foreground shadow-2xs' : 'text-muted-foreground hover:text-foreground'
           )}
         >
           {escapeInvisibleChars(opt.label)}
+          {repeated.has(escapeInvisibleChars(opt.label)) && (
+            <span className="ml-1 font-mono text-[11px]">· {escapeInvisibleChars(opt.runId)}</span>
+          )}
         </button>
       ))}
     </div>

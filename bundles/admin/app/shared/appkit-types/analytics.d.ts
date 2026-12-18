@@ -232,15 +232,19 @@ declare module "@databricks/appkit-ui/react" {
         name: "eval_compare_tasks";
         parameters: {
           /** STRING - use sql.string() */
-          catalog: SQLStringMarker;
-          /** STRING - use sql.string() */
           measurement_ids: SQLStringMarker;
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
         };
         result: Array<{
           /** @sqlType STRING */
           measurement_id: string;
-          /** @sqlType STRING */
+          /** job-<Job run ID>: the run's directory in the harbor_runs volume and the harbor.run trace attribute. */
           run_id: string;
+          /** @sqlType TIMESTAMP */
+          gated_at: string;
+          /** @sqlType STRING */
+          card_task_movement: string | null;
           /** @sqlType STRING */
           suite: string;
           /** @sqlType STRING */
@@ -259,6 +263,8 @@ declare module "@databricks/appkit-ui/react" {
           is_quarantined: boolean;
           /** @sqlType STRING */
           card_quarantined_tasks: string | null;
+          /** @sqlType STRING */
+          score_status: string;
           /** @sqlType BIGINT */
           pass_count: number;
           /** @sqlType BIGINT */

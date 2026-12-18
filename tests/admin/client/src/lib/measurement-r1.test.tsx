@@ -211,6 +211,23 @@ describe('Fable R1 Measurement Detail (pass^k, task movement, What else changed,
     expect(cardHtml).not.toContain('$0.00');
   });
 
+  it('distinguishes repeated run labels without expanding unique ones', () => {
+    const html = renderToStaticMarkup(
+      <StudyRunSwitcher
+        options={[
+          { runId: 'job-100', label: 'example', active: true },
+          { runId: 'job-200', label: 'example', active: false },
+          { runId: 'job-300', label: 'alternate', active: false },
+        ]}
+        onSelectRun={vi.fn()}
+      />
+    );
+    const text = html.replace(/<[^>]+>/g, '');
+    expect(text).toContain('example· job-100');
+    expect(text).toContain('example· job-200');
+    expect(text).not.toContain('job-300');
+  });
+
   it('renders study run switcher, hides Tasks that moved on Incomplete, and renders regressions-first task table with Compare traces', () => {
     const switchHtml = renderToStaticMarkup(
       <StudyRunSwitcher

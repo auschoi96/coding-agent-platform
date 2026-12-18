@@ -674,7 +674,7 @@ describe('ChangeSetsPage SWR caching', () => {
     expect(findByTestId(dialog!, 'start-change-set-row-benchmarks')?.getAttribute?.('href')).toBe(
       '/evals?view=benchmarks&tab=create'
     );
-    expect(findByTestId(dialog!, 'start-change-set-row-evals')?.getAttribute?.('href')).toBe('/evals');
+    expect(findByTestId(dialog!, 'start-change-set-row-evals')?.getAttribute?.('href')).toBe('/evals?view=evals');
 
     // Outside-the-app footer rows + Check installed release link
     expect(findByTestId(dialog!, 'start-change-set-outside-upgrade')?.textContent).toContain('cap-bootstrap-<release>');

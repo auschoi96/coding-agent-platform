@@ -508,6 +508,12 @@ export function buildArmResultRows(input: {
   return { rows, multiComparisonHeadline };
 }
 
+function gateTimestampKey(value: string | null | undefined): string | null {
+  // The CI query casts Spark timestamps to strings. Preserve all six fractional digits.
+  const parsed = value?.trim().match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(?:Z|\+00:00)?$/);
+  return parsed ? `${parsed[1]}T${parsed[2]}.${(parsed[3] ?? '').padEnd(6, '0')}Z` : null;
+}
+
 /**
  * Builds Suite metrics grouped into Gating then Reported (when `metricCis.kind` provides roles),
  * with exact-equality folding (Rule 2) and one plain numeric descriptive Difference column per
@@ -517,15 +523,18 @@ export function buildSuiteMetricsGroups(input: {
   arms: readonly MultiArmInput[];
   metricCis?: readonly GateMetricCiRow[];
   comparisonWithheld: boolean;
+  standaloneGate?: { runId: string; gatedAt: string };
 }): P2SuiteMetricsModel {
   const visibleArms = input.arms.filter((a) => !a.descriptiveSuppressed);
-  const refArm = visibleArms.find((a) => a.isReference) ?? visibleArms[0] ?? null;
+  const refArm = visibleArms.find((a) => a.isReference) ?? null;
   const candArms = visibleArms.filter((a) => a !== refArm);
   const orderedArms = refArm ? [refArm, ...candArms] : [...visibleArms];
+  const standaloneTime = input.standaloneGate ? gateTimestampKey(input.standaloneGate.gatedAt) : null;
 
-  const validCandidates = input.comparisonWithheld
-    ? []
-    : candArms.filter((c) => !c.comparisonWithheld && !refArm?.comparisonWithheld);
+  const validCandidates =
+    input.comparisonWithheld || !refArm || refArm.comparisonWithheld
+      ? []
+      : candArms.filter((c) => !c.comparisonWithheld);
 
   if (input.comparisonWithheld) {
     return {
@@ -645,7 +654,19 @@ export function buildSuiteMetricsGroups(input: {
       : undefined;
     const ciNoteParts: string[] = [];
     if (primaryCiSummary) {
-      if (primaryCiSummary.effectText) ciNoteParts.push(primaryCiSummary.effectText);
+      if (refArm && !input.standaloneGate && primaryCiSummary.effectText) {
+        ciNoteParts.push(primaryCiSummary.effectText);
+      } else if (
+        input.standaloneGate &&
+        orderedArms.length === 1 &&
+        orderedArms[0].runId === input.standaloneGate.runId &&
+        primaryCi?.run_id === input.standaloneGate.runId &&
+        standaloneTime !== null &&
+        gateTimestampKey(primaryCi.gated_at) === standaloneTime &&
+        primaryCiSummary.effectText
+      ) {
+        ciNoteParts.push(`Recorded baseline comparison: ${primaryCiSummary.effectText}`);
+      }
       if (primaryCiSummary.sampleText) ciNoteParts.push(primaryCiSummary.sampleText);
       if (primaryCiSummary.multiplicityNote) ciNoteParts.push(primaryCiSummary.multiplicityNote);
     }
@@ -803,9 +824,10 @@ export function buildHarnessMetricsForVerdict(input: {
   const { whatElse, rung, comparisonWithheld, totalConfirmedHacks } = input;
   const refArm = whatElse.referenceArm;
   const isIncomplete = comparisonWithheld || rung === 'incomplete';
-  const validCandidates = isIncomplete
-    ? []
-    : whatElse.candidateArms.filter((c) => !c.comparisonWithheld && !refArm?.comparisonWithheld);
+  const validCandidates =
+    isIncomplete || !refArm || refArm.comparisonWithheld
+      ? []
+      : whatElse.candidateArms.filter((c) => !c.comparisonWithheld);
 
   const combinedSource: MultiArmWhatElseRow[] = [...whatElse.efficiency, ...whatElse.behavior];
   const filteredSource = isIncomplete

@@ -19,7 +19,7 @@ const SHARED_DIR = path.join(APP_ROOT, 'shared');
 const KNOWN_CANONICAL_ROUTES = new Set(['/', '/usage', '/catalog', '/evals', '/changes', '/review']);
 const REDIRECT_BY_FROM = new Map(OLD_ROUTE_REDIRECTS.map((r) => [r.from, r]));
 
-const BENCHMARKS_TABS = new Set(['suites', 'create', 'runs']);
+const BENCHMARKS_TABS = new Set(['suites', 'create', 'runs', 'harbor']);
 const CATALOG_TABS = new Set(['models', 'mcp', 'skills', 'harnesses']);
 const BENCHMARKS_RUNBOOKS = new Set(['value-suite']);
 

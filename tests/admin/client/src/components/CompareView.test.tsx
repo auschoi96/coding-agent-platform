@@ -1,9 +1,10 @@
-import type { ReactNode } from 'react';
+import { act, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { buildCompareModel, type CompareMeasurementInput, type EvalCompareTaskRow } from '@app/shared/evals-compare';
 import type { ConfigVersionRow } from '@app/shared/evals-config-version';
 import type { MeasurementListItem } from '@app/shared/evals-measurements';
+import { installTestDom, mountReact } from '../lib/test-dom';
 
 vi.mock('@databricks/appkit-ui/react', () => ({
   Badge: ({ children, ...props }: { children?: ReactNode; [k: string]: unknown }) => <span {...props}>{children}</span>,
@@ -24,7 +25,7 @@ vi.mock('@databricks/appkit-ui/react', () => ({
   TableCell: ({ children, ...props }: { children?: ReactNode; [k: string]: unknown }) => <td {...props}>{children}</td>,
 }));
 
-import { CompareView } from '@/components/CompareView';
+import { CompareView, type CompareViewProps } from '@/components/CompareView';
 
 function makeTaskRow(overrides: Partial<EvalCompareTaskRow> = {}): EvalCompareTaskRow {
   return {
@@ -39,6 +40,7 @@ function makeTaskRow(overrides: Partial<EvalCompareTaskRow> = {}): EvalCompareTa
     is_withheld: false,
     is_quarantined: false,
     card_quarantined_tasks: null,
+    score_status: 'verified',
     pass_count: 1,
     trial_count: 4,
     agent_p50_sec: 65,
@@ -348,7 +350,11 @@ describe('CompareView (Head C)', () => {
     // C_M2 guard: Across-runs card is labelled "Different runs", has automatic drift check, and has NO verdict or Approve
     const acrossIdx = html.indexOf('data-testid="compare-across-runs-card"');
     const sharedIdx = html.indexOf('data-testid="compare-shared-tasks-card"');
-    const acrossSection = html.slice(acrossIdx, sharedIdx);
+    const withinIdx = html.indexOf('data-testid="compare-within-run-card"');
+    expect(sharedIdx).toBeGreaterThan(html.indexOf('data-testid="compare-withheld-banner"'));
+    expect(withinIdx).toBeGreaterThan(sharedIdx);
+    expect(acrossIdx).toBeGreaterThan(withinIdx);
+    const acrossSection = html.slice(acrossIdx);
     expect(acrossSection).toContain('data-testid="compare-different-runs-badge"');
     expect(acrossSection).toContain('Different runs');
     expect(acrossSection).toContain('There is no verdict here.');
@@ -571,5 +577,219 @@ describe('CompareView (Head C)', () => {
     expect(html).toContain('1 quarantined');
     expect(html).toContain('data-testid="compare-meas-missing-trials-m-both"');
     expect(html).toContain('1 missing trials');
+  });
+});
+
+function comparisonProps(tasks: { name: string; passes: number[]; attempts?: number[] }[]) {
+  const first = makeMeasurement();
+  const second = makeMeasurement({
+    measurementId: 'm2',
+    arms: [{ ...first.arms[0], runId: 'r2-ref' }],
+  });
+  const measurements = [first, second];
+  const runs = measurements.flatMap((measurement) =>
+    measurement.arms.map((arm) => ({
+      measurement_id: measurement.measurementId,
+      run_id: arm.runId,
+      is_reference: arm.isReference,
+    }))
+  );
+  const taskRows = tasks.flatMap(({ name, passes, attempts }) =>
+    runs.map((run, index) =>
+      makeTaskRow({
+        ...run,
+        task_name: name,
+        pass_count: passes[index],
+        trial_count: attempts?.[index] ?? 4,
+      })
+    )
+  );
+  const model = buildCompareModel({ measurements, taskRows });
+  if (model.status !== 'ready') throw new Error('Expected matching measurements');
+  return {
+    model,
+    measurementsById: new Map<string, MeasurementListItem>(),
+    configByRunId: new Map<string, ConfigVersionRow>(),
+    onBackToList: vi.fn(),
+    onCompareMatching: vi.fn(),
+    onOpenMeasurement: vi.fn(),
+    onCopyLink: vi.fn(),
+  } satisfies CompareViewProps;
+}
+
+type ElementNode = ReturnType<typeof installTestDom>['container'];
+
+function elements(root: ElementNode): ElementNode[] {
+  return [root, ...root.childNodes.filter((node): node is ElementNode => 'tagName' in node).flatMap(elements)];
+}
+
+function control(root: ElementNode, name: string) {
+  const element = elements(root).find(
+    (node) =>
+      (node.tagName === 'BUTTON' && node.textContent === name) ||
+      node.getAttribute('aria-label') === name ||
+      (node.tagName === 'INPUT' && node.closest('label')?.textContent === name)
+  );
+  if (!element) throw new Error(`Missing control ${name}`);
+  const key = Object.keys(element).find((key) => key.startsWith('__reactProps$'))!;
+  return Reflect.get(element, key) as {
+    onClick: () => void;
+    onChange: (event: { target: { value?: string; checked?: boolean } }) => void;
+  };
+}
+
+describe('Task outcomes by configuration', () => {
+  it('switches to counts, compares exact rates, searches tasks and opens the selected run', () => {
+    const props = comparisonProps([
+      { name: 'billing', passes: [0, 3, 4] },
+      { name: 'imports', passes: [1, 2, 4], attempts: [2, 4, 8] },
+      { name: 'reporting', passes: [1, 1, 0] },
+    ]);
+    const dom = installTestDom();
+    const mounted = mountReact(<CompareView {...props} />, dom.container);
+    try {
+      const card = elements(dom.container).find(
+        (node) => node.getAttribute('data-testid') === 'compare-shared-tasks-card'
+      )!;
+      const click = (name: string) => act(() => control(card, name).onClick());
+      const search = (value: string) => act(() => control(card, 'Search tasks').onChange({ target: { value } }));
+      const intervals = elements(dom.container).find(
+        (node) => node.getAttribute('data-testid') === 'compare-within-run-card'
+      )!;
+      const original = intervals.textContent;
+      expect(card.textContent).toContain('Task outcomes by configuration');
+      expect(card.textContent).toContain('custom business metrics');
+      expect(card.textContent).toContain('Public examples');
+      expect(card.textContent).toContain('Current · r1-ref');
+      expect(card.textContent).toContain('Candidate · r1-cand');
+      expect(card.textContent).toContain('Current · r2-ref');
+      expect(card.textContent).toContain('claude-sonnet-5-5 + example-skill');
+      const billing = elements(card).find((node) => node.getAttribute('data-testid') === 'compare-task-row-billing')!;
+      const scores = () =>
+        elements(billing)
+          .filter((node) => node.tagName === 'BUTTON')
+          .map((node) => node.textContent);
+      expect(scores()).toEqual(['0%', '75%', '100%']);
+      click('Passes / attempts');
+      expect(scores()).toEqual(['0/4', '3/4', '4/4']);
+      act(() => control(card, 'Different rates only').onChange({ target: { checked: true } }));
+      expect(card.textContent).toContain('2 of 3 shared tasks');
+      expect(card.textContent).not.toContain('imports');
+      search(' BILL ');
+      expect(card.textContent).toContain('1 of 3 shared tasks');
+      expect(card.textContent).not.toContain('reporting');
+      click('3/4');
+      expect(props.onOpenMeasurement).toHaveBeenCalledWith('r1-cand');
+      click('Pass rate');
+      click('100%');
+      expect(props.onOpenMeasurement).toHaveBeenLastCalledWith('r2-ref');
+      search('imports');
+      expect(card.textContent).toContain('No matching tasks have two different recorded pass rates');
+      click('Clear filters');
+      expect(card.textContent).toContain('3 of 3 shared tasks');
+      expect(card.textContent).toContain('imports');
+      expect(intervals.textContent).toBe(original);
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('keeps unavailable cells out of both display modes, difference detection and run links', () => {
+    const props = comparisonProps([
+      { name: 'audited', passes: [0, 3, 4] },
+      { name: 'missing', passes: [0, 3, 4] },
+      { name: 'unscored', passes: [0, 3, 4] },
+    ]);
+    const [audited, missing, unscored] = props.model.taskMatrix;
+    // Supply nonzero values behind flags to exercise the UI guards independently of the model builder.
+    audited.cells['r1-cand'].isWithheld = true;
+    audited.cells['r2-ref'].isSandboxVoid = true;
+    delete missing.cells['r1-cand'];
+    missing.cells['r2-ref'].trialCount = 0;
+    unscored.cells['r1-cand'].passRate = null;
+    unscored.cells['r2-ref'].isQuarantined = true;
+
+    const dom = installTestDom();
+    const mounted = mountReact(<CompareView {...props} />, dom.container);
+    try {
+      const table = elements(dom.container).find(
+        (node) => node.getAttribute('data-testid') === 'compare-shared-tasks-table'
+      )!;
+      const dataCells = () =>
+        elements(table)
+          .filter((node) => node.tagName === 'TD')
+          .map((node) => node.textContent);
+      expect(dataCells()).toEqual([
+        '0%',
+        'Withheld',
+        'Run void',
+        '0%',
+        'No evidence',
+        'No evidence',
+        '0%',
+        'No evidence',
+        'Quarantined',
+      ]);
+      act(() => control(dom.container, 'Passes / attempts').onClick());
+      const buttons = elements(table).filter((node) => node.tagName === 'BUTTON');
+      expect(buttons.map((node) => node.textContent)).toEqual(['0/4', '0/4', '0/4']);
+      for (const button of buttons) {
+        expect(button.getAttribute('aria-label')).toContain('Open run r1-ref');
+      }
+      act(() => control(dom.container, 'Different rates only').onChange({ target: { checked: true } }));
+      expect(dom.container.textContent).toContain('0 of 3 shared tasks');
+      expect(props.onOpenMeasurement).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('keeps empty, loading, failed and refused comparisons distinct from measured zero', () => {
+    const props = comparisonProps([{ name: 'missing', passes: [0, 0, 0], attempts: [0, 4, 4] }]);
+    const empty = renderToStaticMarkup(<CompareView {...props} />);
+    expect(empty).toContain('No shared tasks across these measurements');
+    expect(empty).toContain('No valid trials in m1');
+    expect(empty).not.toContain('0 of 0');
+    expect(empty).not.toContain('compare-shared-tasks-table');
+    const loading = renderToStaticMarkup(<CompareView {...props} loading />);
+    expect(loading).toContain('Loading shared tasks');
+    expect(loading).not.toContain('No shared tasks');
+    const failed = renderToStaticMarkup(<CompareView {...props} error="Could not load tasks" />);
+    expect(failed).toContain('Could not load tasks');
+    expect(failed).not.toContain('compare-shared-tasks-card');
+    const model = buildCompareModel({
+      measurements: [makeMeasurement(), makeMeasurement({ measurementId: 'm2', suiteDigest: null })],
+      taskRows: [],
+    });
+    const refused = renderToStaticMarkup(<CompareView {...props} model={model} />);
+    expect(refused).toContain('Missing task set');
+    expect(refused).not.toContain('compare-shared-tasks-card');
+  });
+
+  it('paginates the shared tasks and returns to the first page on search', () => {
+    const props = comparisonProps(
+      Array.from({ length: 11 }, (_, index) => ({
+        name: `item-${String(index).padStart(2, '0')}`,
+        passes: [2, 2, 2],
+      }))
+    );
+    const dom = installTestDom();
+    const mounted = mountReact(<CompareView {...props} />, dom.container);
+    try {
+      expect(dom.container.textContent).toContain('1–10 of 11');
+      expect(dom.container.textContent).not.toContain('item-10');
+      act(() => control(dom.container, 'Next').onClick());
+      expect(dom.container.textContent).toContain('item-10');
+      expect(dom.container.textContent).not.toContain('item-00');
+      act(() => control(dom.container, 'Search tasks').onChange({ target: { value: 'item' } }));
+      expect(dom.container.textContent).toContain('item-00');
+      act(() => control(dom.container, 'Search tasks').onChange({ target: { value: 'other' } }));
+      expect(dom.container.textContent).toContain('No tasks match your search');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
   });
 });

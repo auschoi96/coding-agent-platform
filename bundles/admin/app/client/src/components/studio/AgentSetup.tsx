@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { useJson, useKit, AUTH_FAILURE_EVENT } from '@/lib/kit';
 import type { ConfigView } from '../../../../shared/cc-types';
 import { proposedSdkComparison, publishedToolComparison, studioSetupError } from '../../../../shared/studio-readiness';
 import { setupAlternatives, setupDescription } from '../../../../shared/studio-provision';
 import type { StudioInventory } from '../../../../shared/studio-readiness';
-import { unchangedSetup } from '@/lib/studio-setup';
+import { ChatSetup, unchangedSetup } from '@/lib/studio-setup';
 import { interviewQuestion } from '@/lib/interview-question';
 import { studioText } from '@/lib/studio-language';
 import {
@@ -85,7 +85,47 @@ export function AgentSetup(props: Props) {
   );
 }
 
-function Configuration({ study, disabled, onSeal, suggestedPlan, inventory }: Props) {
+function Configuration({ study, ...props }: Props) {
+  const context = useContext(ChatSetup);
+  const scope = study.study_id + '@' + study.revision_num;
+  const chat = context?.scope === scope ? context : null;
+  const register = chat?.register;
+  useEffect(() => {
+    register?.(scope);
+    return () => register?.(null);
+  }, [scope, register]);
+  if (chat?.otherEdit)
+    return (
+      <div className="space-y-2">
+        <p role="status">This proposal changes the study outside the run setup. Dismiss it before locking a setup.</p>
+        <Button variant="outline" size="sm" disabled={chat.working} onClick={chat.dismiss}>
+          Dismiss proposal
+        </Button>
+      </div>
+    );
+  return (
+    <>
+      {chat?.plan && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 p-3">
+          <strong>Proposed in this conversation</strong>
+          <Button variant="outline" size="sm" disabled={chat.working || props.disabled} onClick={chat.dismiss}>
+            Discard setup change
+          </Button>
+        </div>
+      )}
+      <SetupReview {...props} study={study} disabled={props.disabled || Boolean(chat?.working)} chatPlan={chat?.plan} />
+    </>
+  );
+}
+
+function SetupReview({
+  study,
+  disabled,
+  onSeal,
+  suggestedPlan,
+  inventory,
+  chatPlan,
+}: Props & { chatPlan?: StudyArmsPlan }) {
   const { catalog } = useKit();
   const setup = useGuidedPlan(study, catalog);
   const workspace = useJson<ConfigView | null>('/api/cc/config');
@@ -97,7 +137,7 @@ function Configuration({ study, disabled, onSeal, suggestedPlan, inventory }: Pr
   const suggestion =
     !workspace.loading && !workspace.error ? publishedToolComparison(study, workspace.data?.mcpServers) : null;
   const sdkPlan = proposedSdkComparison(study);
-  const plan = setup.proposal ?? study.arms_plan ?? suggestedPlan ?? selected ?? suggestion ?? sdkPlan;
+  const plan = chatPlan ?? setup.proposal ?? study.arms_plan ?? suggestedPlan ?? selected ?? suggestion ?? sdkPlan;
   const valid = validateStep7ArmsPlanClient(
     study,
     plan,
@@ -128,6 +168,18 @@ function Configuration({ study, disabled, onSeal, suggestedPlan, inventory }: Pr
           );
         })}
       </div>
+    );
+  if (chatPlan && (!valid.ok || same || setupIssue))
+    return (
+      <p role="alert">
+        {studioText(
+          setupIssue ||
+            (same
+              ? 'This change is identical to the current setup.'
+              : valid.errors[0] || 'This setup does not match the approved study.')
+        )}{' '}
+        Ask for a different setup or discard the proposal.
+      </p>
     );
   if (!plan || !valid.ok || same || setupIssue) {
     const question = interviewQuestion(studioText(setup.question));
@@ -248,10 +300,14 @@ function Configuration({ study, disabled, onSeal, suggestedPlan, inventory }: Pr
         <pre className="max-h-64 overflow-auto text-xs">{JSON.stringify(plan, null, 2)}</pre>
       </details>
       <p>Locking this setup preserves the comparison. You’ll review costs before a paid run.</p>
-      <Button data-testid="guided-seal" disabled={disabled || workspace.loading} onClick={() => onSeal(plan)}>
+      <Button
+        data-testid="guided-seal"
+        disabled={disabled || workspace.loading || setup.working}
+        onClick={() => onSeal(plan)}
+      >
         Lock this setup
       </Button>
-      {selected && (
+      {selected && !chatPlan && (
         <Button variant="outline" disabled={disabled} onClick={() => setChoice('')}>
           Change version
         </Button>
@@ -357,7 +413,14 @@ function Preparation({
         failures.set(taskSlug, category);
     }
   }
-  const repeatFailures = new Set([...stoppedDrafts].filter(([, count]) => count >= 2).map(([name]) => name));
+  const repeatFailures = new Set(
+    [...stoppedDrafts]
+      .filter(([name, count]) => {
+        const reason = failures.get(name);
+        return count >= 2 && (reason === 'draft_interrupted' || reason === 'generation');
+      })
+      .map(([name]) => name)
+  );
   const remaining = pending.filter((name) => {
     const reason = failures.get(name);
     return !repeatFailures.has(name) && (!reason || canResumeStudioDraft(reason));
@@ -365,7 +428,8 @@ function Preparation({
   const resume =
     previous &&
     (['failed', 'cancelled', 'reconcile'].includes(previous.status) ||
-      (previous.status === 'ready' && (refreshNames || remaining.some((name) => failures.has(name)))))
+      (previous.status === 'ready' &&
+        (refreshNames || remaining.some((name) => failures.has(name) || data.unstartedDrafts?.includes(name)))))
       ? previous.operationId
       : undefined;
   const canResume =
@@ -373,8 +437,18 @@ function Preparation({
     (refreshNames
       ? !!resume && !repeatFailures.size && [...failures.values()].every(canResumeStudioDraft)
       : remaining.length > 0);
-  async function command(cancel?: StudioOperation) {
-    if (guard.current || disabled || (!cancel && !canResume)) return;
+  const canRetry = (name: string) =>
+    Boolean(
+      !refreshNames &&
+        canPrepare &&
+        !working &&
+        !loading &&
+        previous &&
+        ['failed', 'cancelled', 'reconcile', 'ready'].includes(previous.status) &&
+        repeatFailures.has(name)
+    );
+  async function command(cancel?: StudioOperation, retry?: string) {
+    if (guard.current || disabled || (!cancel && !(retry ? canRetry(retry) : canResume))) return;
     guard.current = true;
     setNotice('');
     setPosting(true);
@@ -387,8 +461,8 @@ function Preparation({
           study,
           refreshNames
             ? { kind: 'prepare', taskSlugs: names, refreshTaskNames: true }
-            : { kind: 'prepare', taskSlugs: remaining },
-          resume
+            : { kind: 'prepare', taskSlugs: retry ? [retry] : remaining },
+          retry ? previous?.operationId : resume
         );
         setAccepted(operation);
       }
@@ -434,14 +508,37 @@ function Preparation({
         </p>
       )}
       {!working &&
-        [...failures].map(([name, reason]) => (
-          <p key={name}>
-            {name} ·{' '}
-            {repeatFailures.has(name)
-              ? 'Drafting stopped more than once before saving this case. Review it before trying again.'
-              : failureAdvice[reason]}
-          </p>
-        ))}
+        [...failures].map(([name, reason]) => {
+          const task = study.claims_matrix?.rows.find((t) => t.task_slug === name);
+          return (
+            <div key={name}>
+              <p>
+                {name} ·{' '}
+                {repeatFailures.has(name)
+                  ? 'Drafting stopped more than once before saving this case. Review it before trying again.'
+                  : failureAdvice[reason]}
+              </p>
+              {task && canRetry(name) && (
+                <details key={previous?.operationId} className="mt-2 space-y-2 rounded-lg border p-3">
+                  <summary className="cursor-pointer font-medium text-link">Review and retry {name}</summary>
+                  <p>{task.prompt_goal}</p>
+                  <p>Pass rule · {task.gating_reward_rule}</p>
+                  <p>Retrying uses model credits. I’ll draft only this case and keep the other saved cases.</p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid={'retry-draft-' + name}
+                    disabled={disabled}
+                    onClick={() => void command(undefined, name)}
+                  >
+                    Retry this case
+                  </Button>
+                </details>
+              )}
+            </div>
+          );
+        })}
       {!working && failures.size > 0 && onReviewCases && (
         <Button
           type="button"

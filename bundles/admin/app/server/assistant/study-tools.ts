@@ -15,6 +15,7 @@ import { MAX_METRIC_DESCRIPTION_CHARS, MAX_REQUESTED_METRICS } from '../../share
 import {
   canonicalJsonStringify,
   isBaselineCard,
+  isSafeObservedName,
   findProductivityClaimViolations,
   MAX_STUDY_DENYLIST_BYTES,
   parseDenylistText,
@@ -29,6 +30,8 @@ import {
   studyModeError,
   type StudyIntakeProposal,
   type StudyMetricTemplateSpec,
+  type StudyObservedSetup,
+  type StudyRunEvidence,
   type StudySpecRevision,
   type StudyStepProposal,
 } from '../../shared/study-types';
@@ -68,6 +71,49 @@ import {
 } from './study-task-files';
 import { redactSecrets } from './hooks';
 import type { visibleDraftContext } from './studio-skills';
+
+// Use only the readout's verified, sanitized projection. A missing tool log is
+// different from a complete log showing no calls. Keep task text and IDs out.
+function setupSummary(setup: StudyObservedSetup | undefined) {
+  if (!setup) return null;
+  const names = (list: string[] | null) => (list && list.length <= 4 ? list : null);
+  return {
+    noPriorBaseline: setup.noPriorBaseline,
+    harness: setup.harness,
+    modelService: setup.modelService,
+    destinationModels: names(setup.destinationModels),
+    gatewayVerifiedTrials: setup.gatewayVerifiedTrials,
+    trials: setup.trials,
+    configuredSdk: setup.sdkPackage,
+    configuredSdkExclusion: setup.absentSdkPackage,
+    ontologyReadOnly: setup.ontologyReadOnly,
+    configuredSkills: names(setup.skills),
+    configuredMcpServers: names(setup.mcpServers),
+    mcpCalls: setup.mcpUsage
+      ? {
+          trialsWithRecords: setup.mcpUsage.knownTrials,
+          trialsWithCalls: setup.mcpUsage.usedTrials,
+        }
+      : null,
+  };
+}
+
+// Only a verified candidate retains a baseline rate in the readout. Never
+// reconstruct a comparison from separate scores or optional setup telemetry.
+function pairedComparison(evidence: StudyRunEvidence | undefined) {
+  if (!evidence || evidence.arm === 'current') return;
+  const { baselineRate, passRate, delta, low, high } = evidence;
+  if (baselineRate === null || passRate === null || delta === null) return;
+  const interval =
+    low !== null && high !== null && -1 <= low && low < high && low <= delta && delta <= high && high <= 1;
+  return {
+    currentPassRate: baselineRate,
+    candidatePassRate: passRate,
+    delta,
+    low: interval ? low : null,
+    high: interval ? high : null,
+  };
+}
 
 const MAX_WORKSPACE_FILE_BYTES = 64 * 1024;
 const MAX_TEXT_VOLUME_ARTIFACT_BYTES = 64 * 1024;
@@ -559,7 +605,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
 
   const getStudyState = tool(
     'get_study_state',
-    'Read Study Studio revision, digests and calibration receipts. For an interview, use steps 1–7 to read one saved step. Use step 10 for verified results of the open study. A null value means the step is empty.',
+    'Read Study Studio revision, digests and calibration receipts. For an interview, use steps 1–7 to read one saved step. A null value means that step is empty. Use step 10 for verified results of the open study. Missing scores and intervals are unknown.',
     {
       studyId: z.string().min(1).max(64),
       step: z.union([z.number().int().min(1).max(7), z.literal(10)]).optional(),
@@ -574,20 +620,33 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           const { latest } = await readProposalSnapshot(deps, studyId);
           if (latest.revision_num !== deps.studio.revision)
             throw new Error('Reload this study before discussing results.');
-          const readout = await readVerifiedStudyResults(deps.runSql, deps.catalog, studyId, latest);
+          const readout = await readVerifiedStudyResults(deps.runSql, deps.catalog, studyId, latest).catch(() => {
+            // Parser and query errors can include fragments of private gate data.
+            throw new Error('Unable to verify results. Review the study in Studio.');
+          });
           if (readout.state !== 'partial') return ok(deps.wrap, 'study_results', readout);
           const first = readout.runs.find((r) => r.originalReference || r.referenceAfterExclusion);
           const recent = readout.runs.slice(0, 4);
           if (first && !recent.includes(first)) recent.push(first);
+          for (const r of recent) {
+            const labels = [r.runId, r.comparison, r.verdict, r.evidence?.arm, r.pair?.reference, r.pair?.candidate];
+            if (labels.some((name) => name !== undefined && !isSafeObservedName(name)))
+              throw new Error('The readout contains unsafe labels. Review it in Studio.');
+          }
           const summary = {
             studyId,
             revision: latest.revision_num,
             baselineOnly: Boolean(latest.arms_plan?.baseline_only),
             totalRuns: readout.runs.length,
             scope:
-              'At most four recent runs and the first valid reference. A metric mean cannot prove every task met a requirement.',
+              'At most four recent runs and the first valid reference. A metric mean cannot prove every task met a requirement. ' +
+              'When noPriorBaseline is true, incomplete means only that current lacks a historical comparison. ' +
+              'In pairedComparison, delta measures candidate minus current in the same launch. Bounds are null when an interval cannot be estimated. ' +
+              'Setup names over four entries are withheld. Configuration does not prove use. MCP calls do not identify a completed answer.',
             runs: recent.map((r) => ({
               runId: r.runId,
+              comparison: r.comparison,
+              setup: setupSummary(r.observedSetup),
               originalReference: Boolean(r.originalReference),
               ...(r.referenceAfterExclusion
                 ? {
@@ -597,8 +656,9 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
                 : {}),
               verdict: r.verdict,
               estimatedCostUsd: r.costUsd,
-              arm: r.evidence?.arm,
+              arm: r.observedSetup?.noPriorBaseline ? 'current' : r.evidence?.arm,
               meanTaskPassRate: r.evidence?.passRate,
+              pairedComparison: pairedComparison(r.evidence),
               observedTasks: r.evidence?.tasks.length,
               referenceMetrics: r.referenceMetrics,
               comparisonMetrics: r.comparisonMetrics,

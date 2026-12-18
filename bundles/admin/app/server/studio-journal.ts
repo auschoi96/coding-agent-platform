@@ -286,6 +286,22 @@ export class StudioJournal {
     return Array.from(ready.values());
   }
 
+  // A single-case retry can succeed before the rest of a previously requested
+  // batch even starts. A later continuation still binds to the newest receipt.
+  unstartedDrafts() {
+    const requested = new Set<string>();
+    const touched = new Set<string>();
+    for (const entry of this.records) {
+      if (entry.command.kind === 'prepare' && !entry.command.refreshTaskNames) {
+        for (const slug of slugsOf(entry.command)) requested.add(slug);
+      }
+      for (const { change } of entry.log) {
+        if ('taskSlug' in change) touched.add(change.taskSlug);
+      }
+    }
+    return [...requested].filter((slug) => !touched.has(slug));
+  }
+
   blockedDrafts() {
     const blocked = new Map<string, StudioFailureCategory>();
     for (const entry of this.records) {
@@ -343,6 +359,7 @@ export class StudioJournal {
         // check, not the complete list of failures on this revision.
         const saved = new Set(this.previousTasks().map((t) => t.taskSlug));
         const blocked = this.blockedDrafts();
+        for (const slug of this.unstartedDrafts()) eligible.add(slug);
         for (const op of operations) {
           if (op.command !== 'prepare') continue;
           for (const { taskSlug, category } of op.failures ?? [])

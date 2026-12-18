@@ -612,6 +612,91 @@ it.each([
   }
 });
 
+it.each(['ready', 'reconcile'] as const)(
+  'retries only the reviewed case against the latest %s receipt',
+  async (status) => {
+    const { previous, interrupted, accepted, snapshot, open } = pausedCases(6);
+    const latest: StudioOperation = {
+      ...interrupted,
+      status,
+      operationId: 'a'.repeat(64),
+      latestEvent: { ...interrupted.latestEvent, operationId: 'a'.repeat(64) },
+      failures: [],
+    };
+    const attempt = {
+      ...accepted,
+      operationId: 'e'.repeat(64),
+      latestEvent: { ...accepted.latestEvent, operationId: 'e'.repeat(64) },
+    };
+    respond = (path, value) => {
+      if (path === experience)
+        return snapshot(...(posts.length ? [attempt, latest, interrupted, previous] : [latest, interrupted, previous]));
+      if (path === operations) return Response.json({ operation: attempt, replayed: false }, { status: 202 });
+      return value;
+    };
+    await open();
+    expect(dom.container.textContent).toContain('Retrying uses model credits');
+    await advance(60000);
+    expect(writes()).toEqual([]);
+    await click('retry-draft-case-6', true);
+    expect(posts[0].body).toMatchObject({
+      command: { kind: 'prepare', taskSlugs: ['case-6'] },
+      resumeFrom: latest.operationId,
+    });
+    await advance(10000);
+    expect(writes()).toEqual([operations]);
+    expect(find('retry-draft-case-6')).toBeUndefined();
+  }
+);
+
+it('resumes the six untouched cases from the newest successful single-case retry', async () => {
+  const { names, previous, interrupted, snapshot, open } = pausedCases();
+  const latest: StudioOperation = {
+    ...interrupted,
+    status: 'ready',
+    operationId: 'a'.repeat(64),
+    latestEvent: { ...interrupted.latestEvent, operationId: 'a'.repeat(64) },
+    tasks: [{ taskSlug: names[5], taskChecksum: digest, stagingId: 'stg-' + '6'.repeat(24) }],
+    failures: [],
+  };
+  let retried = false;
+  respond = (path, value) => {
+    if (path === experience)
+      return retried
+        ? { ...snapshot(latest, interrupted, previous), unstartedDrafts: names.slice(6) }
+        : snapshot(interrupted, previous);
+    if (path === operations) {
+      retried = true;
+      return Response.json({ operation: latest, replayed: false });
+    }
+    return value;
+  };
+  await open();
+  await click('retry-draft-case-6');
+  expect(find('guided-draft-summary')?.textContent).toContain('6 of 12 cases saved');
+  await click('guided-draft-all');
+  expect(posts[1].body).toMatchObject({
+    command: { kind: 'prepare', taskSlugs: names.slice(6) },
+    resumeFrom: latest.operationId,
+  });
+  expect(writes()).toEqual([operations, operations]);
+});
+
+it('never offers a retry when an older staging outcome is uncertain', async () => {
+  const { previous, interrupted, snapshot, open } = pausedCases(6);
+  const blocked: StudioOperation = {
+    ...previous,
+    operationId: 'a'.repeat(64),
+    tasks: [],
+    failures: [{ taskSlug: 'case-6', category: 'uncertain' }],
+  };
+  respond = (path, value) => (path === experience ? snapshot(interrupted, previous, blocked) : value);
+  await open();
+  expect(find('retry-draft-case-6')).toBeUndefined();
+  expect(find('guided-draft-all')).toBeUndefined();
+  expect(writes()).toEqual([]);
+});
+
 it('reviews all files before one explicit click, verifies each run and previews one targeted batch before a separate confirmation', async () => {
   expect(calls).toEqual([]);
   for (const label of [

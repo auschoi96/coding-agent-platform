@@ -20,6 +20,7 @@ import {
 import { useInRouterContext, useSearchParams } from 'react-router';
 import { Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 import { KitContext } from '@/lib/kit';
+import { resolveEvalsHubView } from '@/lib/navigation';
 import {
   StudyApiError,
   createStudy,
@@ -114,6 +115,9 @@ export type StudyStudioInitialState =
 
 export interface StudyStudioProps {
   startInterview?: boolean;
+  startPrompt?: string;
+  openStudy?: { id: string; revision?: number; results: boolean };
+  onNavigationRiskChange?: (risk: boolean) => void;
   initialState?: StudyStudioInitialState;
   readoutLoadState?: StudyReadoutLoadState;
 }
@@ -242,18 +246,22 @@ export function StudyStudio(props: StudyStudioProps) {
 
 function RoutedStudio(props: StudyStudioProps) {
   const [params, setParams] = useSearchParams();
-  // Hub tabs retain each other's parameters. "study" belongs to benchmark import.
+  // A first visit via Evals starts a conversation. Tab switches keep its state.
+  const [openBlank] = useState(() => !params.has('view') && !params.has('study') && !params.has('studioStudy'));
   const [initialStudyId] = useState(() => params.get('studioStudy') ?? params.get('study'));
   const rememberStudy = useCallback(
-    (id: string) => {
-      if (params.get('view') !== 'studio' || params.get('studioStudy') === id) return;
+    (id: string | null) => {
+      if (resolveEvalsHubView(params) !== 'studio' || params.get('studioStudy') === id) return;
       const next = new URLSearchParams(params);
-      next.set('studioStudy', id);
+      if (id) next.set('studioStudy', id);
+      else next.delete('studioStudy');
       setParams(next, { replace: true, preventScrollReset: true });
     },
     [params, setParams]
   );
-  return <StudioContent {...props} initialStudyId={initialStudyId} rememberStudy={rememberStudy} />;
+  return (
+    <StudioContent {...props} openBlank={openBlank} initialStudyId={initialStudyId} rememberStudy={rememberStudy} />
+  );
 }
 
 function resumeStep(study: StudySpecRevision) {
@@ -266,11 +274,16 @@ function StudioContent({
   initialState,
   readoutLoadState,
   startInterview,
+  startPrompt,
+  openStudy,
   initialStudyId,
+  openBlank,
   rememberStudy,
+  onNavigationRiskChange,
 }: StudyStudioProps & {
   initialStudyId?: string | null;
-  rememberStudy?: (id: string) => void;
+  openBlank?: boolean;
+  rememberStudy?: (id: string | null) => void;
 }) {
   const [loadKind, setLoadKind] = useState<'loading' | 'error' | 'ready'>(initialState?.kind ?? 'loading');
   const [loadError, setLoadError] = useState<StudyServerError | null>(
@@ -315,7 +328,7 @@ function StudioContent({
   const [starting, setStarting] = useState('');
   const [preparationError, setPreparationError] = useState('');
   const handoff = useStudyProposalHandoff();
-  const [handledStart, setHandledStart] = useState(false);
+  const [handledStart, setHandledStart] = useState('');
   const [reusedNotice, setReusedNotice] = useState<ReusedStudyNotice | null>(null);
   const [newStudyId, setNewStudyId] = useState('');
   const [newSubjectKind, setNewSubjectKind] = useState<StudySubjectKind>('workflow');
@@ -326,12 +339,12 @@ function StudioContent({
   const [citationRowKeys, setCitationRowKeys] = useState<string[]>(['cit-0']);
 
   const activeStudy = studies.find((s) => s.study_id === activeStudyId) ?? studies[0] ?? null;
-  const trustSubmission = useStudySubmission(activeStudy, 'trust').submission;
-  const measurementSubmission = useStudySubmission(activeStudy, 'measurement').submission;
+  const trustSubmission = useStudySubmission(creatingNew ? null : activeStudy, 'trust').submission;
+  const measurementSubmission = useStudySubmission(creatingNew ? null : activeStudy, 'measurement').submission;
   const busy = saving || trustSubmission?.state === 'pending' || measurementSubmission?.state === 'pending';
 
   useEffect(() => {
-    if (loadKind === 'ready' && activeStudyId && !creatingNew) rememberStudy?.(activeStudyId);
+    if (loadKind === 'ready') rememberStudy?.(creatingNew ? null : activeStudyId);
   }, [activeStudyId, creatingNew, loadKind, rememberStudy]);
 
   const heading = useRef<HTMLHeadingElement>(null);
@@ -381,6 +394,10 @@ function StudioContent({
       const resp = await (listRequest.current ??= listStudies());
       setStudies(resp.studies);
       setCanEdit(resp.canEdit);
+      if (openBlank && resp.canEdit) {
+        setCreatingNew(true);
+        setMode('chat');
+      }
       setLoadKind('ready');
       if (resp.studies.length > 0) {
         const requested = resp.studies.find((study) => study.study_id === initialStudyId);
@@ -402,7 +419,7 @@ function StudioContent({
     } finally {
       listRequest.current = null;
     }
-  }, [initialStudyId, syncDraftsFromStudy]);
+  }, [initialStudyId, openBlank, syncDraftsFromStudy]);
 
   useEffect(() => {
     if (initialState) return;
@@ -439,7 +456,7 @@ function StudioContent({
 
   const prevCalFetchScopeRef = useRef('');
   useEffect(() => {
-    if (initialState || !activeStudy) return;
+    if (initialState || !activeStudy || creatingNew) return;
     const onTrustStep = activeStep === 8 || activeStep === 9;
     if (!onTrustStep && !isStudyStatusSealed(activeStudy.status)) return;
     const scope = onTrustStep
@@ -448,7 +465,7 @@ function StudioContent({
     if (prevCalFetchScopeRef.current === scope) return;
     prevCalFetchScopeRef.current = scope;
     void refreshCalibrations(activeStudy.study_id, activeStudy.revision_num);
-  }, [initialState, activeStep, activeStudy, refreshCalibrations]);
+  }, [initialState, activeStep, activeStudy, creatingNew, refreshCalibrations]);
 
   const trustLoadState: TrustCheckLoadState =
     initialState || trustLoadEntry.key === activeCalKey ? trustLoadEntry.state : { kind: 'loading' };
@@ -707,6 +724,9 @@ function StudioContent({
   );
   const warnOnReload = canEdit && (busy || hasUnsavedEdits || hasNewInput || chatDirty);
   useEffect(() => {
+    onNavigationRiskChange?.(warnOnReload);
+  }, [onNavigationRiskChange, warnOnReload]);
+  useEffect(() => {
     if (!warnOnReload) return;
     const warn = (event: BeforeUnloadEvent) => {
       event.preventDefault();
@@ -715,21 +735,6 @@ function StudioContent({
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, [warnOnReload]);
-
-  // The Evals landing page can request a new interview even after the hub
-  // mounted Studio. Keep existing local work until the editor chooses to leave.
-  if (handledStart && !startInterview) setHandledStart(false);
-  if (startInterview && !handledStart && loadKind === 'ready' && canEdit) {
-    setHandledStart(true);
-    if (activeStudy && !creatingNew && !hasUnsavedEdits && !chatDirty && !busy) {
-      setCreatingNew(true);
-      setPrefill('');
-      setSelectedSuite(undefined);
-      setSidebar(null);
-      setMode('chat');
-      setConversationKey((key) => key + 1);
-    }
-  }
 
   const handleStageLosslessProposal = useCallback((proposal: StudyStepProposal) => {
     if (proposal.step === 2) {
@@ -759,6 +764,37 @@ function StudioContent({
     },
     onDiscardToCanonical: (step) => syncSingleStepDraftFromStudy(activeStudy, step),
   });
+
+  // The Evals landing page can request a new interview even after the hub
+  // mounted Studio. Keep existing local work until the editor chooses to leave.
+  const startRequest = JSON.stringify([Boolean(startInterview), startPrompt, openStudy]);
+  if (handledStart && !startInterview && !openStudy) setHandledStart('');
+  if ((startInterview || openStudy) && handledStart !== startRequest && loadKind === 'ready') {
+    setHandledStart(startRequest);
+    const target = openStudy && studies.find((s) => s.study_id === openStudy.id);
+    if (openStudy && (!target || (openStudy.revision !== undefined && target.revision_num !== openStudy.revision))) {
+      setServerError({ error: 'This study changed or is unavailable. Reload Studio to check the latest revision.' });
+    } else if (target && activeStudy === target && !creatingNew && !openStudy?.results) {
+      // Returning to the same study keeps its editor and unsent messages intact.
+    } else if (warnOnReload) {
+      setServerError({ error: 'I kept your open work. Finish or save it before switching studies.' });
+    } else if (target) {
+      handleResumeStudy(target);
+      setSidebar(null);
+      if (openStudy?.results && target.study_lock_digest && isStudyStatusSealed(target.status)) {
+        setActiveStep(10);
+        setMode('chat');
+      }
+    } else if (canEdit && startInterview) {
+      setCreatingNew(true);
+      setServerError(null);
+      setPrefill(startPrompt ?? '');
+      setSelectedSuite(undefined);
+      setSidebar(null);
+      setMode('chat');
+      setConversationKey((key) => key + 1);
+    }
+  }
 
   const handleSaveStep = async (patch: Parameters<typeof saveStudyRevision>[1]) => {
     if (!activeStudy || proposalReview.conflict) return;
@@ -899,7 +935,7 @@ function StudioContent({
   }
 
   const handleSealStudy = async (reviewedPlan?: StudyArmsPlan) => {
-    if (!activeStudy) return;
+    if (!activeStudy || (chatDirty && !reviewedPlan)) return;
     setBusy(true);
     setServerError(null);
     try {
@@ -1045,8 +1081,9 @@ function StudioContent({
   const current = creatingNew ? null : activeStudy;
   const savedQuestion = proposalReview.nextQuestion?.step === activeStep ? proposalReview.nextQuestion : null;
   const inChat = canEdit && (mode === 'chat' || (mode === null && (conversational || !current)));
-  const runStep =
-    current && isStudyStatusSealed(current.status) && inChat && conversational && activeStep < 8
+  const runStep = !current
+    ? 1
+    : isStudyStatusSealed(current.status) && inChat && conversational && activeStep < 8
       ? current.status === 'completed'
         ? 10
         : 8
@@ -1212,6 +1249,7 @@ function StudioContent({
                   Approval locks the criteria and saves generated tests in your workspace. Model calls may cost money.
                 </p>
                 <Button
+                  className="h-auto min-h-9 max-w-full whitespace-normal py-2"
                   disabled={busy || hasUnsavedEdits || !!proposalReview.conflict}
                   onClick={() =>
                     void handleLockCard(card).then((s) => {
@@ -1241,8 +1279,8 @@ function StudioContent({
       return (
         <div className="mx-auto min-w-0 max-w-[1200px] space-y-4">
           <header className="flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0">
-              <h1 className="break-words text-lg font-semibold">
+            <div className={!current && !dirty && !saving ? 'max-sm:sr-only' : 'min-w-0'}>
+              <h1 className="break-words text-lg font-semibold first-letter:uppercase">
                 {current?.study_id.replace(/[-_]/g, ' ') || 'Study Studio'}
               </h1>
               <p role="status" className="text-xs text-muted-foreground">
@@ -1380,6 +1418,7 @@ function StudioContent({
               <StudioInterview
                 key={conversationKey}
                 initialMessage={prefill}
+                savedSuiteRequest={Boolean(selectedSuite)}
                 onDirtyChange={setChatDirty}
                 study={current}
                 step={runStep}
@@ -1392,6 +1431,39 @@ function StudioContent({
               />
             </div>
           </div>
+          {inChat && !current && !sidebar && !dirty && !selectedSuite && studies.length > 0 && (
+            <section aria-label="Continue a study" className="space-y-2 pt-2">
+              <h2 className="text-sm font-medium">Continue a study</h2>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {[...studies]
+                  .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0))
+                  .slice(0, 3)
+                  .map((s) => (
+                    <button
+                      key={s.study_id}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        if (canLeave()) handleResumeStudy(s);
+                      }}
+                      className="min-w-0 space-y-1.5 rounded-xl border bg-card p-4 text-left text-sm hover:border-link [overflow-wrap:anywhere]"
+                    >
+                      <span className="block text-xs text-muted-foreground">
+                        Revision {s.revision_num} · {s.status.replaceAll('_', ' ')}
+                      </span>
+                      <span className="block font-medium text-link first-letter:uppercase">
+                        {s.study_id.replace(/[-_]/g, ' ')}
+                      </span>
+                      {s.purpose_brief?.summary && (
+                        <span className="line-clamp-2 text-muted-foreground">
+                          {studioText(s.purpose_brief.summary)}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+              </div>
+            </section>
+          )}
           {!inChat && (
             <>
               {manualSetup}
@@ -1495,6 +1567,7 @@ function StudioContent({
             </summary>
             <StudioInterview
               key={conversationKey}
+              initialMessage={prefill}
               study={current}
               step={activeStep}
               savedQuestion={savedQuestion}
@@ -2866,7 +2939,7 @@ function StudioContent({
                   variant="outline"
                   size="sm"
                   data-testid="save-arms-plan-btn"
-                  disabled={!canEdit || busy}
+                  disabled={!canEdit || busy || chatDirty}
                   onClick={() =>
                     void handleSaveStep({ current_step: 7, arms_plan: sanitizeArmsPlanForServer(draftArmsPlan) })
                   }
@@ -2877,12 +2950,17 @@ function StudioContent({
                   type="button"
                   size="sm"
                   data-testid="seal-study-lock-btn"
-                  disabled={!canEdit || busy || !step7Validation.ok}
+                  disabled={!canEdit || busy || chatDirty || !step7Validation.ok}
                   onClick={() => void handleSealStudy()}
                 >
                   <Lock className="mr-1.5 size-3.5" aria-hidden="true" />
                   Seal Study Lock (Step 7)
                 </Button>
+                {chatDirty && (
+                  <span role="status" className="text-xs text-muted-foreground">
+                    Finish the open conversation or discard the proposed change before saving a manual setup.
+                  </span>
+                )}
               </div>
             )}
           </CardContent>

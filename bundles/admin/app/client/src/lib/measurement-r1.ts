@@ -966,7 +966,7 @@ export function buildMultiArmWhatElseChanged(input: {
   metricCis?: readonly GateMetricCiRow[];
 }): MultiArmWhatElseModel {
   const visibleArms = input.arms.filter((a) => !a.descriptiveSuppressed);
-  const refArm = visibleArms.find((a) => a.isReference) ?? visibleArms[0] ?? null;
+  const refArm = visibleArms.find((a) => a.isReference) ?? null;
   const candidateArms = visibleArms.filter((a) => a !== refArm);
   const orderedArms = refArm ? [refArm, ...candidateArms] : [...visibleArms];
   const selectedCandidate =
@@ -1062,7 +1062,7 @@ export function buildMultiArmWhatElseChanged(input: {
         diffVal = cScore - rScore;
       }
     }
-    if (!input.comparisonWithheld && ciSummary) {
+    if (refArm && !input.comparisonWithheld && ciSummary) {
       diffCiText = ciSummary.effectText;
     }
 
@@ -1072,7 +1072,7 @@ export function buildMultiArmWhatElseChanged(input: {
       if (ciSummary.kindBadge) noteParts.push(ciSummary.kindBadge);
       if (ciSummary.directionHint) noteParts.push(ciSummary.directionHint);
       if (ciSummary.provenanceNote) noteParts.push(ciSummary.provenanceNote);
-      if (hideDifferenceColumn && ciSummary.effectText) noteParts.push(ciSummary.effectText);
+      if (refArm && hideDifferenceColumn && ciSummary.effectText) noteParts.push(ciSummary.effectText);
       noteParts.push(`${ciSummary.sampleText} · ${ciSummary.multiplicityNote}`);
     } else if (!hideDifferenceColumn && allPerfect) {
       noteParts.push('Every trial passed in all arms.');

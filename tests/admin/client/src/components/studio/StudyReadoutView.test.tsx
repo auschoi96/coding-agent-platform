@@ -558,11 +558,12 @@ describe('StudyReadoutView customer metrics', () => {
         template_id: 'latency',
         name: 'latency',
         description: 'Time to validate an order',
+        gating_threshold: 0,
         direction: 'lower_is_better',
         kind: 'gating',
         range: [0, 1],
         unit: 's',
-        source: 'tests',
+        source: 'collector',
       },
     ],
   });
@@ -732,7 +733,8 @@ describe('StudyReadoutView customer metrics', () => {
     }));
     const tie = output([{ ...withTool, evidence: { ...withTool.evidence!, tasks } }, current]);
     expect(tie).toContain('current passed 25/25 trials and research passed 25/25');
-    expect(tie.match(/Current passed 5\/5/g)).toHaveLength(3);
+    expect(tie.match(/>5\/5<\/td>/g)).toHaveLength(10);
+    expect(tie).toContain('case-4');
     expect(tie).toContain('does not confirm a completed answer');
     const coverage = tasks.map(({ name, checksum, metrics }) => ({ name, checksum, metrics }));
     const legacy = output([
@@ -835,7 +837,7 @@ describe('StudyReadoutView customer metrics', () => {
     const html = show();
     expect(html).toContain('Matched examples · 2 shared tasks');
     expect(html).toContain('current passed 1/2 trials and candidate passed 2/3');
-    expect(html).toContain('Current passed 0/1 · candidate passed 1/2');
+    expect(html).toMatch(/>0\/1<\/td>.*>1\/2<\/td>/);
     expect(html).toContain('Final deliverables and completed tool responses are unavailable');
     tasks[0].pairedOutcome.passed = 3;
     expect(show()).toContain('Verified per-task outcomes are unavailable');
@@ -1105,6 +1107,9 @@ describe('StudyReadoutView customer metrics', () => {
     const latency = { ...orders, name: 'latency', low: null, high: null };
     const html = render({ ...candidate, comparisonMetrics: [latency, orders] });
     expect(html).toContain('Suite pass rate 90.0% against 70.0% for current · +20.0 percentage points');
+    expect(html).toContain('Check the trade-off · accepted orders.');
+    expect(html).not.toContain('Check the trade-off · latency');
+    expect(html.indexOf('study-comparison-metrics')).toBeLessThan(html.indexOf('claim-coverage'));
     expect(html).toContain('Decision unresolved');
     const rows = html.split('</tr>');
     const business = rows.find((r) => r.includes('accepted_orders'));
@@ -1139,6 +1144,11 @@ describe('StudyReadoutView customer metrics', () => {
       { ...study, arms_plan: { ...study.arms_plan!, baseline_only: true, arms: [] } }
     );
     expect(first).toContain('0.3 s · 3/4 eligible trials');
+    expect(first).toContain('partial coverage');
+    expect(first).toContain('accepted orders');
+    expect(first).toContain('Report only · Higher is better');
+    expect(first).toContain('Required · Lower is better · At most 0 s per attempt');
+    expect(first).toContain('Verified score unavailable');
     expect(first).not.toContain('study-comparison-metrics');
     const direct = render(run, {
       ...study,

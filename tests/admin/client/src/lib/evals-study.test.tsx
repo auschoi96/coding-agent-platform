@@ -85,6 +85,20 @@ function makeGateRow(overrides: Partial<GateRowLike> = {}): GateRowLike {
 }
 
 describe('Kit §9.4 Evals studies, 5-case headline, Austin R3 descriptive facts & passing-pending integrity', () => {
+  it('keeps both candidates when current is off the loaded page', () => {
+    const [study] = buildEvalStudies(
+      ['beta', 'alpha'].map((arm) =>
+        makeGateRow({ run_id: `job-700-${arm}`, card_comparison: 'job-700', card_arm: arm })
+      )
+    );
+    expect(study.measurements).toHaveLength(1);
+    const [measurement] = study.measurements;
+    expect(measurement.arms.filter((arm) => arm.isReference)).toEqual([]);
+    expect(measurement.comparisons.map((arm) => arm.row.run_id).sort()).toEqual(['job-700-alpha', 'job-700-beta']);
+    expect(study.comparisons.map((c) => c.label).sort()).toEqual(['alpha vs current', 'beta vs current']);
+    expect(study.title).toContain('current unavailable');
+  });
+
   it('computes all 5 Latest study headline cases without pooling estimates across runs', () => {
     // 1. Mixed study (1 valid Better + 1 Incomplete) -> "1 of 2 runs has a result"
     const mixedRows: GateRowLike[] = [

@@ -254,8 +254,8 @@ function computeChecksSummary(
   }
   if (allMetricNames.size === 0) return { totalChecks: 0, differingChecks: 0 };
 
-  const refArm = visibleArms.find((a) => a.isReference) ?? visibleArms[0];
-  const refUsable = Boolean(refArm) && (!refArm.comparisonWithheld || refArm.verdict.rung === 'no_baseline');
+  const refArm = visibleArms.find((a) => a.isReference);
+  const refUsable = refArm && (!refArm.comparisonWithheld || refArm.verdict.rung === 'no_baseline');
   const candArms = visibleArms.filter((a) => a !== refArm && !a.comparisonWithheld);
   if (!refArm || !refUsable || candArms.length === 0) {
     return { totalChecks: allMetricNames.size, differingChecks: 0 };
@@ -299,13 +299,14 @@ function deriveStudyKey(m: StudyMeasurement): { studyId: string; title: string }
       .map((a) => a.row.card_arm?.trim().toLowerCase() || a.armLabel.toLowerCase())
       .sort()
       .join('|');
-    const titleArms = m.arms.map((a) => a.armLabel);
-    const refName = titleArms[0] ?? 'current';
-    const candName = titleArms[1] ?? 'candidate';
+    const refName = m.arms.find((a) => a.isReference)?.armLabel;
+    const candName = m.arms.find((a) => !a.isReference)?.armLabel;
     const title =
-      refName.toLowerCase() !== candName.toLowerCase()
+      refName && candName && refName.toLowerCase() !== candName.toLowerCase()
         ? `${candName} vs ${refName} on ${m.suiteLabel}`
-        : `${m.suiteLabel} (${m.arms.length}-arm study)`;
+        : refName
+          ? `${m.suiteLabel} (${m.arms.length}-arm study)`
+          : `${m.suiteLabel} (current unavailable)`;
     return { studyId: `derived:${m.suiteLabel}:${armPattern}`, title };
   }
   const sole = m.arms[0];
@@ -449,12 +450,12 @@ export function buildEvalStudies<T extends GateRowLike>(
       };
     }
 
-    // Multi-arm comparison: reference arm (`current` or first arm) first.
-    const refItem = entry.rows.find((item) => item.isCurrent) ?? entry.rows[0];
-    const refLabel = armDisplayLabel(refItem.row, refItem.arm, true);
+    // A paginated read can omit current. Never promote a candidate to reference.
+    const refItem = entry.rows.find((item) => item.isCurrent);
+    const refLabel = refItem ? armDisplayLabel(refItem.row, refItem.arm, true) : 'current';
 
-    const arms: StudyArm<T>[] = entry.rows.map(({ row: r, arm: rawArm, isCurrent }, idx) => {
-      const isReference = isCurrent || (idx === 0 && !entry.rows.some((x) => x.isCurrent));
+    const arms: StudyArm<T>[] = entry.rows.map(({ row: r, arm: rawArm, isCurrent }) => {
+      const isReference = isCurrent;
       const v = gateVerdict(r);
       const isSandboxVoid = isSandboxVoidRow(r);
       const behaviorHackCount = parseBehaviorHackCount(r.card_behavior_hack_count);

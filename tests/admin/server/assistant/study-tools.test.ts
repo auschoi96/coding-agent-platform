@@ -2,8 +2,9 @@ import { computeValueCardDigest, computeStudyLockDigest } from '@app/server/stud
 import { createHash } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
-import { STUDY_SPECS_EXPLICIT_COLUMNS } from '@app/shared/study-types';
+import { STUDY_SPECS_EXPLICIT_COLUMNS, type StudyArmsPlan, type StudyValueCard } from '@app/shared/study-types';
 import type { SqlRunner } from '@app/server/install-record';
+import { wrapUntrustedData } from '@app/server/assistant/hooks';
 import type { StudyTemplateAsset } from '@app/server/assistant/study-templates';
 import {
   inspectWheelZipBounded,
@@ -302,15 +303,15 @@ describe('study step proposal authority', () => {
     }
   });
 
-  it('explains only the verified first score for the open revision without returning task details', async () => {
-    const card = {
+  function lockedResultsSnapshot(armsPlan: StudyArmsPlan) {
+    const card: StudyValueCard = {
       claims: [
         {
           claim_id: 'C1',
           claim_text: 'Check correctness',
-          estimand: 'fixed_suite' as const,
-          pre_registered_claim: 'baseline' as const,
-          ground_truth_source: 'independent_test_suite' as const,
+          estimand: 'fixed_suite',
+          pre_registered_claim: armsPlan.baseline_only ? 'baseline' : 'better',
+          ground_truth_source: 'independent_test_suite',
           ground_truth_ref: 'checks',
           falsifier_rule: 'Missing rows',
           sequence_order: 1,
@@ -322,9 +323,9 @@ describe('study step proposal authority', () => {
       metrics: [],
       claims_matrix: { suite_name: 'suites/example.yaml', rows: [] },
       environment: { mode: 'default_ubuntu' as const },
-      arms_plan: { job_key: 'cap_harbor_regression' as const, attempts: 4, arms: [], baseline_only: true as const },
+      arms_plan: armsPlan,
     };
-    const row = studySnapshot({
+    return studySnapshot({
       status: 'study_locked',
       value_card_digest: plan.value_card_digest,
       study_lock_digest: computeStudyLockDigest(plan),
@@ -334,6 +335,10 @@ describe('study step proposal authority', () => {
       arms_plan_json: JSON.stringify(plan.arms_plan),
       metrics_json: '[]',
     });
+  }
+
+  it('explains only the verified first score for the open revision without returning task details', async () => {
+    const row = lockedResultsSnapshot({ job_key: 'cap_harbor_regression', attempts: 4, arms: [], baseline_only: true });
     let later = false;
     const tool = createAssistantTools(
       makeBaseDeps({
@@ -344,6 +349,30 @@ describe('study step proposal authority', () => {
           if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
           if (sql.includes('FROM IDENTIFIER(:receipts)'))
             return Promise.resolve([['c'.repeat(64), 'pass', '2026-12-14']]);
+          if (sql.includes('observations AS ('))
+            return Promise.resolve([
+              [
+                'job-1',
+                'job-1',
+                'current',
+                '2',
+                'claude-code',
+                '2.1.312',
+                'coding-service',
+                'a'.repeat(64),
+                'b'.repeat(64),
+                '[]',
+                '[]',
+                '["example-model"]',
+                later ? '' : '[]',
+                '4',
+                '',
+                '',
+                '',
+                '',
+                '1',
+              ],
+            ]);
           if (sql.includes('WITH ranked AS'))
             return Promise.resolve([
               [
@@ -370,6 +399,7 @@ describe('study step proposal authority', () => {
                 '1',
                 '0',
                 '2',
+                '4',
               ],
             ]);
           return Promise.resolve([row]);
@@ -381,16 +411,192 @@ describe('study step proposal authority', () => {
     expect(result.isError).toBeUndefined();
     expect(JSON.parse(proposalText(result))).toMatchObject({
       baselineOnly: true,
-      runs: [{ originalReference: true, meanTaskPassRate: 0.75 }],
+      runs: [
+        {
+          originalReference: true,
+          meanTaskPassRate: 0.75,
+          comparison: 'job-1',
+          setup: {
+            harness: 'claude-code',
+            configuredMcpServers: [],
+            destinationModels: ['example-model'],
+            gatewayVerifiedTrials: 4,
+            mcpCalls: { trialsWithRecords: 4, trialsWithCalls: 0 },
+          },
+        },
+      ],
     });
     expect(proposalText(result)).not.toContain('private-task');
     later = true;
     const repeat = await tool.handler({ studyId: 'study-1', step: 10 }, {});
     expect(JSON.parse(proposalText(repeat))).toMatchObject({
       baselineOnly: true,
-      runs: [{ verdict: 'measured', meanTaskPassRate: 0.75 }],
+      runs: [{ verdict: 'measured', meanTaskPassRate: 0.75, setup: { mcpCalls: null } }],
     });
     expect(proposalText(repeat)).not.toMatch(/better|worse|improvement/);
+  });
+
+  function comparisonResults(wrapOutput: AssistantToolDeps['wrapOutput'] = (_source, data) => JSON.stringify(data)) {
+    const snapshot = lockedResultsSnapshot({
+      job_key: 'cap_harbor_regression',
+      attempts: 2,
+      arms: [{ name: 'candidate', skills: 'example' }],
+    });
+    const tasks = JSON.stringify([
+      { name: 'private-task', checksum: 'v1', metrics: ['metric.private-metric'], prompt: 'private prompt' },
+      { name: 'other-task', checksum: 'v2', metrics: [], body: 'private body' },
+    ]);
+    const gate = (arm: string) => {
+      const current = arm === 'current';
+      const digest = (current ? 'a' : 'b').repeat(64);
+      return [
+        current ? 'job-2' : 'job-2-candidate',
+        'job-2',
+        current ? 'no_baseline' : 'no_regression',
+        current ? 'incomplete' : 'inconclusive',
+        'false',
+        '',
+        '',
+        arm,
+        ...(current ? ['0.5', '', '', '', ''] : ['0.75', '0.5', '0.25', '-0.1', '0.6']),
+        tasks,
+        '2',
+        digest,
+        digest,
+        ...Array<string>(8).fill(''),
+        '',
+        current ? 'no_baseline' : '',
+        '1',
+        '0',
+        current ? '2' : '3',
+        '4',
+        '',
+        '',
+        'job-2',
+      ];
+    };
+    const current = gate('current');
+    const candidate = gate('candidate');
+    const setups = [current, candidate].map((r) => [
+      r[0],
+      r[1],
+      r[7],
+      r[29],
+      'claude-code',
+      '2.1.312',
+      'coding-service',
+      'a'.repeat(64),
+      'b'.repeat(64),
+      '["private@example.com"]',
+      '[]',
+      '["example-model"]',
+      '[]',
+      '4',
+      '',
+      '',
+      '',
+      '',
+      '2',
+    ]);
+    const read = (denylist: string[] = []) => {
+      const tool = createAssistantTools(
+        makeBaseDeps({
+          studio: { studyId: 'study-1', revision: 1, step: 10 },
+          wrapOutput,
+          readDenylistObo: () => Promise.resolve(denylist),
+          runSql: (sql) => {
+            if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+            if (sql.includes('FROM IDENTIFIER(:receipts)')) return Promise.resolve([['c'.repeat(64), 'pass', '1']]);
+            if (sql.includes('observations AS (')) return Promise.resolve(setups);
+            if (sql.includes('WITH ranked AS')) return Promise.resolve([candidate, current]);
+            return Promise.resolve([snapshot]);
+          },
+        })
+      ).find((t) => t.name === 'get_study_state')!;
+      return tool.handler({ studyId: 'study-1', step: 10 }, {});
+    };
+    return { candidate, current, setups, read };
+  }
+
+  it('reports the verified comparison when current lacks only a historical baseline', async () => {
+    const { read, setups } = comparisonResults();
+    setups[1][10] = '["one","two","three","four","private-fifth"]';
+    const result = await read();
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(proposalText(result))).toMatchObject({
+      runs: [
+        {
+          comparison: 'job-2',
+          verdict: 'inconclusive',
+          meanTaskPassRate: 0.75,
+          observedTasks: 2,
+          setup: { configuredSkills: null, configuredMcpServers: null },
+          pairedComparison: { currentPassRate: 0.5, candidatePassRate: 0.75, delta: 0.25, low: -0.1, high: 0.6 },
+        },
+        { runId: 'job-2', arm: 'current', verdict: 'incomplete', setup: { noPriorBaseline: true } },
+      ],
+    });
+    expect(proposalText(result)).not.toMatch(/private|other-task|@|prompt|body/);
+  });
+
+  it.each([
+    { low: '', high: '', expected: { low: null, high: null } },
+    { low: '0', high: '0', expected: { low: null, high: null } },
+    { low: '0', high: '', expected: { low: null, high: null } },
+    { low: '-0.1', high: '0.1', expected: { low: -0.1, high: 0.1 } },
+  ])('keeps a verified tie without telemetry and filters its bounds [$low, $high]', async ({ low, high, expected }) => {
+    const { candidate, setups, read } = comparisonResults();
+    candidate.splice(8, 5, '0.5', '0.5', '0', low, high);
+    setups.length = 0;
+    expect(JSON.parse(proposalText(await read()))).toMatchObject({
+      runs: [
+        { pairedComparison: { currentPassRate: 0.5, candidatePassRate: 0.5, delta: 0, ...expected } },
+        { setup: null },
+      ],
+    });
+  });
+
+  it.each(['historical baseline', 'coverage gap', 'integrity review'])(
+    'withholds unverified paired fields during %s',
+    async (reason) => {
+      const { current, candidate, read } = comparisonResults();
+      if (reason === 'historical baseline') {
+        current.splice(2, 3, 'no_regression', 'safe', 'false');
+        current.splice(9, 4, '0.375', '0.125', '-0.3', '0.4');
+        current[26] = '';
+        candidate[33] = '';
+      } else if (reason === 'coverage gap') current[26] = 'no_baseline,trial_gap';
+      else current[28] = '1';
+      const result = await read();
+      expect(JSON.parse(proposalText(result))).toMatchObject({
+        runs: [{ verdict: 'measured', meanTaskPassRate: 0.75 }, { runId: 'job-2' }],
+      });
+      expect(proposalText(result)).not.toMatch(/"pairedComparison"|"noPriorBaseline"|0\.375|0\.125|"delta"/);
+    }
+  );
+
+  it('keeps restricted names and malformed private gate data out of chat errors', async () => {
+    const { candidate, read } = comparisonResults();
+    const restricted = await read(['example-model']);
+    expect(restricted.isError).toBe(true);
+    expect(proposalText(restricted)).not.toContain('example-model');
+    candidate[7] = 'private@example.com';
+    const unsafe = await read();
+    expect(unsafe.isError).toBe(true);
+    expect(proposalText(unsafe)).not.toContain('private');
+    candidate[7] = 'candidate';
+    candidate[13] = 'private-task body';
+    const malformed = await read();
+    expect(malformed.isError).toBe(true);
+    expect(proposalText(malformed)).not.toContain('private-task');
+  });
+
+  it('refuses a truncated comparison instead of returning partial evidence', async () => {
+    const { read } = comparisonResults((source, data) => wrapUntrustedData(source, JSON.stringify(data), 256).text);
+    const result = await read();
+    expect(result.isError).toBe(true);
+    expect(proposalText(result)).toContain('Review the full results');
+    expect(proposalText(result)).not.toMatch(/\[truncated\]|job-2|pairedComparison/);
   });
 
   it('proposes a first measurement without inventing a candidate and rejects a mixed goal', async () => {

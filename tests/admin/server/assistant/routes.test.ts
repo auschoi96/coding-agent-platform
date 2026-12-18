@@ -1452,6 +1452,10 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
           }
           expect(system).toContain('ask only for one real task');
           expect(system).toContain('Wait for the answer before asking what a good result looks like');
+          expect(system).toContain('Keep the whole evaluation in this conversation');
+          expect(system).toContain('Never present a public score as customer evidence');
+          expect(system).toContain('Leave the choice of setup to the customer');
+          expect(system).toContain('Never infer consent from a chat answer');
           expect(system).toContain('Do not open with a study plan');
           expect(system).toContain('A bundle comparison cannot identify a component effect');
           expect(system).toContain('get_study_template');

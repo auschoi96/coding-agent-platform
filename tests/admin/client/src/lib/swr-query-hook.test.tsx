@@ -689,6 +689,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
         is_sandbox_void: 'false',
         is_withheld: 'false',
         is_quarantined: 'false',
+        score_status: 'verified',
         card_quarantined_tasks: null,
         pass_count: '1',
         trial_count: '4',
@@ -705,6 +706,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
         is_sandbox_void: 'false',
         is_withheld: 'false',
         is_quarantined: 'false',
+        score_status: 'verified',
         card_quarantined_tasks: null,
         pass_count: '1',
         trial_count: '4',
@@ -721,6 +723,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
         is_sandbox_void: 'false',
         is_withheld: 'false',
         is_quarantined: 'false',
+        score_status: 'verified',
         card_quarantined_tasks: null,
         pass_count: '3',
         trial_count: '4',
@@ -737,6 +740,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
         is_sandbox_void: 'false',
         is_withheld: 'false',
         is_quarantined: 'false',
+        score_status: 'verified',
         card_quarantined_tasks: null,
         pass_count: '3',
         trial_count: '4',
@@ -753,6 +757,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
         is_sandbox_void: 'false',
         is_withheld: 'false',
         is_quarantined: 'false',
+        score_status: 'verified',
         card_quarantined_tasks: null,
         pass_count: '1',
         trial_count: '4',
@@ -769,6 +774,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
         is_sandbox_void: 'false',
         is_withheld: 'false',
         is_quarantined: 'false',
+        score_status: 'verified',
         card_quarantined_tasks: null,
         pass_count: '1',
         trial_count: '4',
@@ -785,6 +791,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
         is_sandbox_void: 'false',
         is_withheld: 'false',
         is_quarantined: 'false',
+        score_status: 'verified',
         card_quarantined_tasks: null,
         pass_count: '3',
         trial_count: '4',
@@ -801,6 +808,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
         is_sandbox_void: 'false',
         is_withheld: 'false',
         is_quarantined: 'false',
+        score_status: 'verified',
         card_quarantined_tasks: null,
         pass_count: '3',
         trial_count: '4',
@@ -818,6 +826,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
         is_sandbox_void: 'false',
         is_withheld: 'false',
         is_quarantined: 'true',
+        score_status: 'quarantined',
         card_quarantined_tasks: null,
         pass_count: '0',
         trial_count: '4',
@@ -901,6 +910,8 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
       expect(coercedTaskRows[0]?.is_reference).toBe(true);
       expect(coercedTaskRows[2]?.is_reference).toBe(false);
       expect(coercedTaskRows[8]?.is_quarantined).toBe(true);
+      expect(coercedTaskRows[0]?.score_status).toBe('verified');
+      expect(coercedTaskRows[8]?.score_status).toBe('quarantined');
     } finally {
       mountedCompare.unmount();
     }

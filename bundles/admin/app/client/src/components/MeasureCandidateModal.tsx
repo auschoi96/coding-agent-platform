@@ -1198,7 +1198,7 @@ export function MeasureCandidateModal({
                 {launched.auditWarning && <div className="text-warning-foreground">{launched.auditWarning}</div>}
                 <div>
                   Track gate verdicts on{' '}
-                  <Link to="/evals" className="underline font-medium">
+                  <Link to="/evals?view=evals" className="underline font-medium">
                     Evaluations
                   </Link>
                   .

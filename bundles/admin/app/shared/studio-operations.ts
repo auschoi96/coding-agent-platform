@@ -94,6 +94,8 @@ export interface StudioOperation {
 }
 
 export interface StudioExperienceResponse {
+  /** Requested cases without a per-task event. The journal rechecks every continuation. */
+  unstartedDrafts?: string[];
   refreshTaskNames?: true;
   study: StudySpecRevision;
   operations: StudioOperation[];
