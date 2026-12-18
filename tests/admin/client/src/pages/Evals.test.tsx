@@ -23,7 +23,12 @@ vi.mock('@databricks/appkit-ui/react', () => {
       if (tag === 'table') return <table data-testid={testId}>{children}</table>;
       if (tag === 'thead') return <thead data-testid={testId}>{children}</thead>;
       if (tag === 'tbody') return <tbody data-testid={testId}>{children}</tbody>;
-      if (tag === 'tr') return <tr data-testid={testId}>{children}</tr>;
+      if (tag === 'tr')
+        return (
+          <tr data-testid={testId} onClick={rest.onClick as (() => void) | undefined}>
+            {children}
+          </tr>
+        );
       if (tag === 'th') return <th data-testid={testId}>{children}</th>;
       if (tag === 'td') return <td data-testid={testId}>{children}</td>;
       return <div data-testid={testId}>{children}</div>;
@@ -120,10 +125,35 @@ vi.mock('@/lib/swr-query', () => ({
 }));
 
 import { isClaudeCodeCandidateModelRow, isCodexOnlyModelRow } from '@/lib/measure-candidate';
+import * as listView from '@/components/EvalsListView';
 import { EvalsPage, isPromotableRun, isShakedownVariant } from '@/pages/Evals';
 
 function okState<T>(data: T[]) {
   return { data, loading: false, warming: false, refreshing: false, asOf: null, error: null };
+}
+
+type TestElement = ReturnType<typeof installTestDom>['container'];
+
+function findElement(root: TestElement, matches: (el: TestElement) => boolean): TestElement | null {
+  if (matches(root)) return root;
+  for (const child of root.childNodes) {
+    if (child.nodeType !== 1) continue;
+    const hit = findElement(child as TestElement, matches);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findByTestId(root: TestElement, id: string) {
+  return findElement(root, (el) => el.getAttribute('data-testid') === id);
+}
+
+type TestHandlers = { onClick?: () => void; onChange?: (event: { target: { value: string } }) => void };
+
+function reactPropsOf(el: TestElement | null): TestHandlers {
+  if (!el) return {};
+  const entry = Object.entries(el).find(([k]) => k.startsWith('__reactProps$'));
+  return entry ? (entry[1] as TestHandlers) : {};
 }
 
 describe('EvalsPage run links outside both loaded lists', () => {
@@ -173,6 +203,7 @@ describe('EvalsPage run links outside both loaded lists', () => {
     const mounted = mountReact(<RouterProvider router={router} />, dom.container);
     return {
       text: () => dom.container.textContent,
+      search: () => router.state.location.search,
       patchData,
       navigate: async (query: string) => {
         await act(async () => {
@@ -188,6 +219,41 @@ describe('EvalsPage run links outside both loaded lists', () => {
       },
     };
   }
+
+  it('keeps legacy list actions on Runs and preserves explicit Compare and run links', async () => {
+    const list = vi.spyOn(listView, 'EvalsListView');
+    const props = () => list.mock.lastCall![0];
+    const app = open(vi.fn<typeof fetch>(), '?suite=example');
+    try {
+      act(() => props().onClearFilters());
+      expect(app.search()).toBe('?view=evals');
+      await app.navigate('?q=example');
+      act(() => props().onFilterChange({ search: '' }));
+      expect(app.search()).toBe('?view=evals');
+      await app.navigate('?page=2');
+      act(() => props().onPageChange(1));
+      expect(app.search()).toBe('?view=evals');
+      await app.navigate('?tab=pinned');
+      act(() => props().onTabChange('all'));
+      expect(app.search()).toBe('?view=evals');
+      await app.navigate('?compare=job-1051');
+      act(() => props().onToggleSelectCompare('job-1051'));
+      expect(app.search()).toBe('?view=evals');
+      await app.navigate('?compare=job-1051,job-1050');
+      act(() => props().onClearCompareSelection());
+      expect(app.search()).toBe('?view=evals');
+      await app.navigate('?view=compare&suite=example');
+      act(() => props().onClearFilters());
+      expect(app.search()).toBe('?view=compare');
+      await app.navigate('');
+      act(() => props().onOpenMeasurement('job-1051'));
+      expect(app.search()).toBe('?run=job-1051');
+      expect(app.text()).toContain('Run job-1051');
+    } finally {
+      app.cleanup();
+      list.mockRestore();
+    }
+  });
 
   it('opens the exact older run with a user read and leaves the 25-row list intact', async () => {
     const read = vi
@@ -2008,22 +2074,6 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
       dom.container
     );
 
-    const findByTestId = (root: unknown, id: string): unknown => {
-      if (!root || typeof root !== 'object') return null;
-      const rec = root as { getAttribute?: (n: string) => string | null; childNodes?: unknown[] };
-      if (rec.getAttribute?.('data-testid') === id) return rec;
-      for (const c of rec.childNodes ?? []) {
-        const hit = findByTestId(c, id);
-        if (hit) return hit;
-      }
-      return null;
-    };
-    const reactPropsOf = (el: unknown): { onClick?: () => void } => {
-      if (!el || typeof el !== 'object') return {};
-      const entry = Object.entries(el).find(([k]) => k.startsWith('__reactProps$'));
-      return entry ? (entry[1] as { onClick?: () => void }) : {};
-    };
-
     try {
       // 1. Evals.tsx MUST query integrity_run_flags with the comparison root (`job-1066614955376520`), NOT the child arm.
       const flagParamsList = queryParamCalls.get('integrity_run_flags') ?? [];
@@ -2045,7 +2095,7 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
         reactPropsOf(sonnetReviewBtn).onClick?.();
       });
 
-      const sidePanel = findByTestId(dom.container, 'measurement-side-panel') as { textContent?: string } | null;
+      const sidePanel = findByTestId(dom.container, 'measurement-side-panel');
       expect(sidePanel).not.toBeNull();
       expect(sidePanel?.textContent).toContain('Awaiting review, 6');
       expect(sidePanel?.textContent).toContain('Cleared, 9');
@@ -2194,6 +2244,9 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
           is_sandbox_void: false,
           is_withheld: false,
           is_quarantined: false,
+          score_status: 'verified',
+          gated_at: '2026-12-10T10:00:00Z',
+          card_task_movement: null,
           card_quarantined_tasks: '',
           pass_count: 1,
           trial_count: 4,
@@ -2210,6 +2263,9 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
           is_sandbox_void: false,
           is_withheld: false,
           is_quarantined: false,
+          score_status: 'verified',
+          gated_at: '2026-12-10T10:00:00Z',
+          card_task_movement: null,
           card_quarantined_tasks: '',
           pass_count: 2,
           trial_count: 4,
@@ -2226,6 +2282,9 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
           is_sandbox_void: false,
           is_withheld: false,
           is_quarantined: false,
+          score_status: 'verified',
+          gated_at: '2026-12-10T10:00:00Z',
+          card_task_movement: null,
           card_quarantined_tasks: '',
           pass_count: 3,
           trial_count: 4,
@@ -2242,6 +2301,9 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
           is_sandbox_void: false,
           is_withheld: false,
           is_quarantined: false,
+          score_status: 'verified',
+          gated_at: '2026-12-10T10:00:00Z',
+          card_task_movement: null,
           card_quarantined_tasks: '',
           pass_count: 4,
           trial_count: 4,
@@ -2258,6 +2320,9 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
           is_sandbox_void: false,
           is_withheld: false,
           is_quarantined: false,
+          score_status: 'verified',
+          gated_at: '2026-12-10T10:00:00Z',
+          card_task_movement: null,
           card_quarantined_tasks: '',
           pass_count: 3,
           trial_count: 4,
@@ -2274,6 +2339,9 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
           is_sandbox_void: false,
           is_withheld: false,
           is_quarantined: false,
+          score_status: 'verified',
+          gated_at: '2026-12-10T10:00:00Z',
+          card_task_movement: null,
           card_quarantined_tasks: '',
           pass_count: 3,
           trial_count: 4,
@@ -2292,8 +2360,576 @@ describe('D5c(b): Evals rendering of JSON-text ARRAY reasons', () => {
     expect(html).toContain(`data-testid="compare-meas-header-${oldMeasA}"`);
     expect(html).toContain(`data-testid="compare-meas-header-${oldMeasB}"`);
     expect(html).toContain(`data-testid="compare-arm-row-${oldMeasA}-cand"`);
-    expect(html).toContain('Claude Code · Sonnet 4.6 + example-skill · Dec 1');
-    expect(html).toContain('Claude Code · Opus 4.6 · Dec 2');
+    // The grid uses the same breakable configuration names as the run detail table.
+    expect(html.replaceAll('<wbr/>', '')).toContain('Claude Code · Sonnet 4.6 + example-skill · Dec 1');
+    expect(html.replaceAll('<wbr/>', '')).toContain('Claude Code · Opus 4.6 · Dec 2');
     expect(html).not.toContain('Select 2 to 4 measurements');
+    const partial = renderToStaticMarkup(
+      <MemoryRouter initialEntries={[`/evals?mode=compare&compare=${oldMeasA},${oldMeasB},job-999`]}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    expect(partial).toContain('Some selected runs are unavailable');
+    expect(partial).not.toContain('data-testid="compare-ready-view"');
+  });
+});
+
+describe('EvalsPage verified task scores on Run Detail', () => {
+  const current = {
+    measurement_id: 'job-700',
+    run_id: 'job-700',
+    gated_at: '2026-12-10T10:00:00.000001Z',
+    suite: 'suites/example.yaml',
+    suite_digest: 'a'.repeat(64),
+    task_name: 'task-alpha',
+    task_checksum: '1'.repeat(64),
+    is_reference: true,
+    is_sandbox_void: false,
+    is_withheld: false,
+    is_quarantined: false,
+    score_status: 'verified',
+    pass_count: 4,
+    trial_count: 5,
+  };
+  const candidate = {
+    ...current,
+    run_id: 'job-700-candidate',
+    gated_at: '2026-12-10T10:00:00.000002Z',
+    is_reference: false,
+    pass_count: 3,
+    trial_count: 3,
+  };
+  const arms = [current, candidate];
+  const gates = arms.map((arm) => ({
+    run_id: arm.run_id,
+    gated_at: arm.gated_at,
+    suite: arm.suite,
+    harness: 'codex',
+    model: arm.is_reference ? 'example-v1' : 'example-v2',
+    card_comparison: arm.measurement_id,
+    card_arm: arm.is_reference ? 'current' : 'candidate',
+    verdict: arm.is_reference ? 'no_baseline' : 'inconclusive',
+    card_verdict: arm.is_reference ? 'incomplete' : 'inconclusive',
+    reasons: [],
+    tasks: 1,
+    pass_at_1: arm.pass_count / arm.trial_count,
+    valid_trials: arm.trial_count,
+    excluded_trials: arm.is_reference ? 0 : 2,
+    fallback_trials: arm.is_reference ? 0 : 2,
+  }));
+  const configFor = (gate: (typeof gates)[number]) => ({
+    run_id: gate.run_id,
+    measurement_id: gate.card_comparison,
+    is_reference: gate.card_arm === 'current',
+    suite_digest: current.suite_digest,
+    harness: gate.harness,
+    model: gate.model,
+    config_fingerprint: `fp-${gate.card_arm}`,
+    config_version_name: gate.model,
+  });
+
+  it.each([
+    ['shows the historical metric interval for a standalone run', true, {}, true],
+    ['hides the historical metric interval for a candidate with current off page', false, {}, false],
+    ['rejects a historical metric interval from another run', true, { run_id: 'job-701' }, false],
+    [
+      'rejects a historical metric interval one microsecond later',
+      true,
+      { gated_at: '2026-12-10T10:00:00.000003Z' },
+      false,
+    ],
+    [
+      'matches a historical metric interval with an equivalent SQL timestamp',
+      true,
+      { gated_at: '2026-12-10 10:00:00.000002' },
+      true,
+    ],
+  ] as const)('%s', (_, standalone, ciOverride, showInterval) => {
+    const { card_arm, card_comparison, ...base } = gates[1];
+    const { run_id, gated_at, suite_digest } = candidate;
+    const gate = {
+      ...base,
+      suite_digest,
+      tasks: 8,
+      valid_trials: 40,
+      excluded_trials: 0,
+      fallback_trials: 0,
+      pass_at_1: 0.85,
+      baseline_pass_at_1: 0.7,
+      ...(standalone ? {} : { card_arm, card_comparison }),
+    };
+    const metric = {
+      run_id,
+      gated_at,
+      suite_digest,
+      metric_name: 'tm_score',
+      kind: 'continuous',
+      direction: 'higher_is_better',
+      metric_spec_sha256: 'b'.repeat(64),
+      range_min: 0,
+      range_max: 1,
+      unit: null,
+      arm_mean: 0.78,
+      baseline_mean: 0.6,
+      delta: 0.18,
+      ci_low: 0.06,
+      ci_high: 0.3,
+      ci_status: 'ok',
+      n_tasks: 8,
+      cand_tasks: 8,
+      cand_trials: 40,
+      baseline_trials: 40,
+      k_min: 5,
+      se: 0.04,
+      mde: 0.12,
+      reason: null,
+      arm: gate.card_arm ?? null,
+      comparison: gate.card_comparison ?? null,
+    };
+    queryState.clear();
+    jsonState.clear();
+    queryState.set('gate_results', okState([gate]));
+    queryState.set('value_table_presence', okState([{ table_name: 'harbor_gate_metric_results' }]));
+    queryState.set(
+      'eval_run_metrics',
+      okState([{ run_id, metric_name: 'tm_score', avg_score: 0.78, trial_count: 40 }])
+    );
+    queryState.set('eval_gate_metric_cis', okState([{ ...metric, ...ciOverride }]));
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={[`/evals?run=${run_id}`]}>
+        <EvalsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    try {
+      const section = findByTestId(dom.container, 'r1-what-else-changed')!;
+      const row = findByTestId(section, 'r1-measure-metric:tm_score')!;
+      expect(row.textContent).toContain('78%');
+      expect(section.textContent).not.toMatch(/Difference \(|Diff \(|candidate minus reference|\(reference\)/i);
+      if (showInterval) expect(row.textContent).toContain('Recorded baseline comparison: +18.0 pp [+6.0, +30.0 pp]');
+      else expect(row.textContent).not.toMatch(/Recorded baseline comparison|\+18\.0 pp/);
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+      queryState.clear();
+    }
+  });
+
+  it('keeps alpha and beta as candidates on Run Detail and compares them only after explicit selection', () => {
+    const candidates = ['alpha', 'beta'].map((card_arm, i) => ({
+      ...gates[1],
+      card_arm,
+      run_id: `job-700-${card_arm}`,
+      model: `model-${card_arm}`,
+      valid_trials: 2,
+      pass_at_1: (i + 1) / 2,
+    }));
+    queryState.clear();
+    jsonState.clear();
+    queryState.set('gate_results', okState(candidates));
+    queryState.set('eval_config_versions', okState(candidates.map(configFor)));
+    queryState.set(
+      'eval_run_metrics',
+      okState(
+        candidates.map(({ run_id, card_arm }) => ({
+          run_id,
+          metric_name: 'accuracy',
+          avg_score: card_arm === 'alpha' ? 1 : 0.8,
+          trial_count: 2,
+        }))
+      )
+    );
+    queryState.set(
+      'eval_arm_latency',
+      okState(
+        candidates.map(({ run_id, card_arm }) => ({ run_id, avg_total_tokens: card_arm === 'alpha' ? 200 : 100 }))
+      )
+    );
+    // The task query can see current even when its gate row fell off the page.
+    queryState.set(
+      'eval_compare_tasks',
+      okState([
+        current,
+        ...candidates.map(({ run_id }, i) => ({ ...candidate, run_id, pass_count: i + 1, trial_count: 2 })),
+      ])
+    );
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <MemoryRouter initialEntries={['/evals?run=job-700-beta']}>
+        <EvalsPage />
+      </MemoryRouter>,
+      dom.container
+    );
+    try {
+      const detail = findByTestId(dom.container, 'measurement-detail-view')!;
+      for (const { run_id } of candidates) {
+        const row = findByTestId(detail, `arm-result-row-${run_id}`);
+        expect(row?.textContent).toContain('Candidate');
+        expect(row?.textContent).not.toContain('Reference');
+      }
+      const suite = findByTestId(detail, 'r1-what-else-changed')!;
+      const harness = findByTestId(detail, 'section-harness-metrics')!;
+      const accuracy = findByTestId(suite, 'r1-measure-metric:accuracy')!;
+      const tokens = findByTestId(harness, 'harness-metric-row-total-tokens')!;
+      const cells = (row: TestElement) => row.childNodes.map((cell) => (cell as TestElement).textContent);
+      expect(cells(accuracy).slice(2)).toEqual(['100%', '80%']);
+      expect(cells(tokens).slice(1, -1)).toEqual(['200', '100']);
+      for (const section of [suite, harness]) {
+        expect(section.textContent).not.toMatch(/Difference \(|Diff \(|candidate minus reference|\(reference\)/i);
+      }
+      const comparison = findByTestId(detail, 'version-comparison')!;
+      expect(comparison.textContent).toContain(
+        'Current is unavailable. Select two configurations to compare their observed results.'
+      );
+      expect(findByTestId(comparison, 'version-pair-report')).toBeNull();
+      const picker = findElement(comparison, (el) => el.tagName === 'SELECT')!;
+      const pair = picker.options.find((option) => option.textContent === 'alpha → beta')!;
+      act(() => reactPropsOf(picker).onChange?.({ target: { value: pair.value } }));
+      const report = findByTestId(comparison, 'version-pair-report')!;
+      expect(report.textContent).toContain('+50 percentage points across 1 shared task');
+      expect(report.textContent).toContain('This view describes observed results');
+
+      // Selecting a descriptive pair must not turn alpha into beta's gated reference.
+      act(() => reactPropsOf(findByTestId(detail, 'section-tasks-toggle')).onClick?.());
+      const task = findByTestId(detail, `r1-task-row-${current.task_name}`);
+      expect(task?.textContent).toContain('100% (2/2)');
+      expect(task?.textContent).toContain('Single arm');
+      expect(task?.textContent).not.toContain('50% (1/2)');
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+      queryState.clear();
+    }
+  });
+
+  function mountTasks(tasks = arms, queryFlags: Record<string, unknown> = {}, gateRows = gates) {
+    queryState.clear();
+    queryAutoStartCalls.clear();
+    queryParamCalls.clear();
+    jsonState.clear();
+    queryState.set('gate_results', okState(gateRows));
+    queryState.set('eval_config_versions', okState(gateRows.map(configFor)));
+    queryState.set('eval_compare_tasks', { ...okState(tasks), ...queryFlags });
+    // The old aggregate includes two failed fallback attempts that the gate excluded.
+    queryState.set(
+      'eval_run_task_rates',
+      okState(arms.map(({ run_id, task_name, pass_count }) => ({ run_id, task_name, pass_count, trial_count: 5 })))
+    );
+
+    const dom = installTestDom();
+    const page = () => (
+      <MemoryRouter initialEntries={[`/evals?run=${candidate.run_id}`]}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+    const mounted = mountReact(page(), dom.container);
+    return {
+      container: dom.container,
+      rerender: () => mounted.rerender(page()),
+      cleanup: () => {
+        mounted.unmount();
+        dom.cleanup();
+        queryState.clear();
+      },
+    };
+  }
+
+  function openTasks(tasks = arms, queryFlags: Record<string, unknown> = {}, gateRows = gates) {
+    const dom = mountTasks(tasks, queryFlags, gateRows);
+    try {
+      const toggle = findByTestId(dom.container, 'section-tasks-toggle');
+      act(() => reactPropsOf(toggle).onClick?.());
+      expect(toggle?.getAttribute('aria-expanded')).toBe('true');
+      expect(queryParamCalls.has('eval_run_task_rates')).toBe(false);
+      const started = queryParamCalls
+        .get('eval_compare_tasks')
+        ?.filter((_, i) => queryAutoStartCalls.get('eval_compare_tasks')?.[i]);
+      const inputs = started as ReadonlyArray<{ measurement_ids?: { value?: string } }> | undefined;
+      expect(inputs?.some((input) => input.measurement_ids?.value === current.measurement_id)).toBe(true);
+      const showAll = findByTestId(dom.container, 'r1-toggle-all-tasks');
+      if (showAll) act(() => reactPropsOf(showAll).onClick?.());
+      const section = findByTestId(dom.container, 'r1-tasks-diff-table')!.textContent;
+      const report = findByTestId(dom.container, 'version-pair-report')!.textContent;
+      expect(section).not.toMatch(/3\/5|Lower pass rate|1 lower/);
+      expect(report).not.toMatch(/3\/5|1 lower/);
+      return {
+        section,
+        report,
+        row: findByTestId(dom.container, `r1-task-row-${current.task_name}`)?.textContent,
+      };
+    } finally {
+      dom.cleanup();
+    }
+  }
+
+  it('hides the open task drawer when scores go stale and rebinds it to refreshed counts', () => {
+    const dom = mountTasks();
+    const task = () => findByTestId(dom.container, `r1-task-row-${current.task_name}`);
+    const drawer = () => findByTestId(dom.container, 'measurement-side-panel');
+    try {
+      act(() => reactPropsOf(findByTestId(dom.container, 'section-tasks-toggle')).onClick?.());
+      act(() => reactPropsOf(task()).onClick?.());
+      expect(drawer()?.textContent).toContain('80% (4/5)');
+      expect(drawer()?.textContent).toContain('100% (3/3)');
+
+      queryState.set('eval_compare_tasks', { ...okState(arms), isStale: true });
+      dom.rerender();
+      expect(task()).toBeNull();
+      expect(drawer()).toBeNull();
+
+      queryState.set(
+        'eval_compare_tasks',
+        okState([
+          { ...current, pass_count: 1 },
+          { ...candidate, pass_count: 0 },
+        ])
+      );
+      dom.rerender();
+      for (const view of [task(), drawer()]) {
+        expect(view?.textContent).toContain('20% (1/5)');
+        expect(view?.textContent).toContain('0% (0/3)');
+        expect(view?.textContent).not.toMatch(/4\/5|3\/3/);
+      }
+    } finally {
+      dom.cleanup();
+    }
+  });
+
+  it('shows current 4/5 and candidate 3/3 after excluding two fallback failures', () => {
+    const { row, report } = openTasks();
+    expect(row).toContain('80% (4/5)');
+    expect(row).toContain('100% (3/3)');
+    expect(row).toContain('Higher pass rate');
+    expect(report).toContain('+20 percentage points across 1 shared task');
+  });
+
+  it.each([
+    ['only the candidate', 5, 'Single arm'],
+    ['both arms', 0, 'No scored attempts'],
+  ] as const)('retains four matched tasks when %s has no scored attempts on a fifth', (_which, refTrials, outcome) => {
+    const matched = [2, 3, 4, 5].flatMap((i) =>
+      arms.map((arm) => ({ ...arm, task_name: `task-${i}`, task_checksum: String(i).repeat(64) }))
+    );
+    const gateRows = gates.map((gate) => {
+      const extra = gate.card_arm === 'current' && refTrials > 0;
+      return {
+        ...gate,
+        tasks: extra ? 5 : 4,
+        valid_trials: gate.valid_trials * 4 + (extra ? refTrials : 0),
+        pass_at_1: extra ? 0.64 : gate.pass_at_1,
+      };
+    });
+    const { row, section, report } = openTasks(
+      [
+        ...matched,
+        { ...current, pass_count: 0, trial_count: refTrials },
+        { ...candidate, pass_count: 0, trial_count: 0 },
+      ],
+      {},
+      gateRows
+    );
+    expect(report).toContain('+20 percentage points across 4 shared tasks');
+    expect(report).toContain('4 higher · 0 unchanged · 0 lower · 1 unmatched');
+    expect(section.match(/Higher pass rate/g)).toHaveLength(4);
+    expect(row).toContain(outcome);
+    expect(row).toContain(refTrials ? '0% (0/5)—' : '——');
+    expect(row).not.toContain('0/0');
+  });
+
+  it.each([
+    ['negative trials', 0, -1],
+    ['negative passes', -1, 3],
+    ['a pass without any trials', 1, 0],
+  ] as const)('refuses verified task evidence with %s', (_reason, pass_count, trial_count) => {
+    const { row, section, report } = openTasks([current, { ...candidate, pass_count, trial_count }]);
+    expect(row).toBeUndefined();
+    expect(section).toContain('Verified task scores are unavailable');
+    expect(report).toContain('Matched task results are unavailable');
+  });
+
+  it.each([
+    ['an unreconciled candidate', { score_status: 'unreconciled', pass_count: 0, trial_count: 0 }],
+    ['an unreconciled candidate carrying counts', { score_status: 'unreconciled', trial_count: 5 }],
+    ['a different candidate run', { run_id: 'job-700-other', trial_count: 5 }],
+  ] as const)('keeps only the verified current score for %s', (_reason, overrides) => {
+    const { row, report } = openTasks([current, { ...candidate, ...overrides }]);
+    expect(row).toContain('80% (4/5)');
+    expect(row).toContain('Single arm');
+    expect(report).toContain('Matched task results are unavailable');
+  });
+
+  it.each([
+    ['loading', { loading: true }, 'Checking verified task scores'],
+    ['refreshing', { refreshing: true }, 'Checking verified task scores'],
+    ['stale', { isStale: true }, 'Verified task scores are unavailable'],
+    ['in error', { error: new Error('query failed') }, 'Verified task scores are unavailable'],
+  ] as const)('hides cached scores while the task query is %s', (_state, flags, note) => {
+    const { row, section, report } = openTasks(arms, flags);
+    expect(row).toBeUndefined();
+    expect(section).toContain(note);
+    expect(report).toContain('Matched task results are unavailable');
+  });
+
+  it.each([
+    ['gate timestamp', { gated_at: current.gated_at }],
+    ['suite', { suite: 'suites/other.yaml' }],
+    ['arm role', { is_reference: true }],
+    ['measurement ID', { measurement_id: 'job-701' }],
+    ['full task checksum', { task_checksum: '1'.repeat(63) + '2' }],
+  ] as const)('rejects a candidate with a mismatched %s', (_field, mismatch) => {
+    const { row, section, report } = openTasks([current, { ...candidate, ...mismatch }]);
+    expect(row).toBeUndefined();
+    expect(section).toContain('Verified task scores are unavailable');
+    expect(report).toContain('Matched task results are unavailable');
+  });
+});
+
+describe('Comparison across the 25 row gate results cutoff', () => {
+  const suite = 'suites/example.yaml';
+  const suite_digest = 'a'.repeat(64);
+  const task = (measurement_id: string, run_id = measurement_id) => ({
+    measurement_id,
+    run_id,
+    suite,
+    suite_digest,
+    task_name: 'task-alpha',
+    task_checksum: '1111111111111111',
+    is_reference: measurement_id === run_id,
+    is_sandbox_void: false,
+    is_withheld: false,
+    is_quarantined: false,
+    score_status: 'verified',
+    gated_at: '2026-12-10T10:00:00Z',
+    card_task_movement: '+1/=0/-0',
+    pass_count: measurement_id === run_id ? 1 : 3,
+    trial_count: 4,
+  });
+  const current = task('job-100');
+  const candidate = task('job-100', 'job-100-cand');
+  const other = task('job-101');
+  const allTasks = [current, candidate, other];
+  const gateRow = (arm: typeof current) => ({
+    run_id: arm.run_id,
+    suite,
+    gated_at: arm.gated_at,
+    harness: 'codex',
+    model: 'example',
+    card_comparison: arm.measurement_id,
+    card_arm: arm.is_reference ? 'current' : 'candidate',
+    verdict: arm.is_withheld ? 'incomplete' : arm.is_reference ? 'no_baseline' : 'improvement',
+    card_verdict: arm.is_reference || arm.is_withheld ? 'incomplete' : 'better',
+    card_task_movement: arm.card_task_movement,
+    delta: arm.is_reference ? null : 0.6,
+    pass_at_1: arm.pass_count / arm.trial_count,
+    tasks: 3,
+  });
+  const recent = Array.from({ length: 24 }, (_, i) => gateRow(task('job-' + (130 - i))));
+
+  function renderComparison(tasks = allTasks, lastGate = current, listed: typeof allTasks = [], isStale = false) {
+    queryState.clear();
+    queryState.set('gate_results', okState([...recent, gateRow(lastGate)]));
+    queryState.set(
+      'eval_measurements_list',
+      okState(
+        listed.map((arm) => ({
+          ...gateRow(arm),
+          measurement_id: arm.measurement_id,
+          suite_digest,
+          is_reference: arm.is_reference,
+          latest_gated_at: '2026-12-10T10:00:00Z',
+          meas_row_num: 1,
+          total_measurements: 26,
+        }))
+      )
+    );
+    queryState.set('eval_compare_tasks', { ...okState(tasks), isStale });
+    return renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/evals?view=compare&mode=compare&compare=job-100,job-101']}>
+        <EvalsPage />
+      </MemoryRouter>
+    );
+  }
+
+  it.each([current, candidate])('scores both arms when only $run_id is in gate results', (lastGate) => {
+    const html = renderComparison(allTasks, lastGate);
+    expect(html).toContain('data-testid="compare-ready-view"');
+    expect(html).toContain('data-testid="compare-arm-row-job-100"');
+    expect(html).toContain('data-testid="compare-arm-row-job-100-cand"');
+    expect(html).toContain('75%');
+  });
+
+  it('refuses mixed gate revisions, including differences within the same millisecond', () => {
+    const newer = { ...current, gated_at: '2026-12-10T10:00:00.000001Z' };
+    for (const html of [
+      renderComparison(allTasks, newer),
+      renderComparison(allTasks, current, [candidate, newer]),
+      renderComparison([{ ...current, gated_at: '' }, candidate, other]),
+      renderComparison([...allTasks, { ...newer, task_name: 'other-case' }]),
+    ]) {
+      expect(html).toContain('Refresh comparison');
+      expect(html).not.toContain('compare-ready-view');
+    }
+  });
+
+  it('retains the complete candidate and the recorded paired count on and off page with an incomplete sibling', () => {
+    const incomplete = {
+      ...task('job-100', 'job-100-pending'),
+      is_withheld: true,
+      score_status: 'withheld',
+      pass_count: 0,
+      trial_count: 0,
+    };
+    for (const listed of [[], [current, candidate, incomplete]]) {
+      const html = renderComparison([...allTasks, incomplete], candidate, listed);
+      expect(html).toContain('compare-ready-view');
+      expect(html).toContain('75%');
+      expect(html).toContain('Withheld');
+      expect(html).toContain('gated: +60 on 1 task');
+      expect(html).not.toContain('gated: +60 on 3 tasks');
+    }
+  });
+
+  it('checks the checksum of an arm beyond the cutoff', () => {
+    const html = renderComparison([current, { ...candidate, task_checksum: '2222222222222222' }, other]);
+    expect(html).toContain('task-alpha</span> is left out');
+    expect(html).toContain('Task checksums differ');
+    expect(html).toContain('0 shared tasks');
+    expect(html).not.toContain('75%');
+  });
+
+  it('blocks stale task evidence even when the selected IDs still match', () => {
+    const html = renderComparison(allTasks, current, [], true);
+    expect(html).toContain('Some selected runs are unavailable');
+    expect(html).not.toContain('data-testid="compare-ready-view"');
+  });
+
+  it('keeps the explicit limit warning when the task query may be truncated', () => {
+    const html = renderComparison([...allTasks, ...Array.from({ length: 3997 }, () => candidate)]);
+    expect(html).toContain('This comparison reached the task limit');
+    expect(html).not.toContain('data-testid="compare-ready-view"');
+  });
+
+  it('accepts a complete list measurement with the same runs in a different order', () => {
+    expect(renderComparison(allTasks, current, [candidate, current])).toContain('data-testid="compare-ready-view"');
+  });
+
+  it.each([
+    ['missing gate arm in tasks', [candidate, other], []],
+    ['extra task arm on the current page', allTasks, [current]],
+    ['missing task arm on the current page', [current, other], [current, candidate]],
+    ['different run IDs with equal counts', allTasks, [current, task('job-100', 'job-100-old')]],
+    ['stale measurement ID', [current, candidate, task('job-999')], []],
+    ['unexpected measurement in tasks', [...allTasks, task('job-999')], []],
+    ['one run in two measurements', [current, candidate, { ...other, run_id: candidate.run_id }], []],
+    ['ambiguous arm identity', [...allTasks, { ...candidate, task_name: 'task-beta', is_reference: true }], []],
+    ['unnamed arm', [current, { ...candidate, run_id: '' }, other], []],
+    ['conflicting arm digests', [current, { ...candidate, suite_digest: 'b'.repeat(64) }, other], []],
+    ['conflicting list role', allTasks, [current, { ...candidate, is_reference: true }]],
+    ['conflicting gate role', [{ ...current, is_reference: false }, candidate, other], []],
+  ] as const)('refuses a partial comparison for %s', (_reason, tasks, listed) => {
+    const html = renderComparison([...tasks], current, [...listed]);
+    expect(html).toContain('Some selected runs are unavailable');
+    expect(html).not.toContain('data-testid="compare-ready-view"');
   });
 });

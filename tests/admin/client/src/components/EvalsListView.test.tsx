@@ -349,7 +349,8 @@ describe('EvalsListView (Head B)', () => {
   it('B_M3 guard (Owner fix b): /evals?section=suites resolves to Benchmarks hub view so old Suites links keep working', () => {
     expect(resolveEvalsHubView(new URLSearchParams('section=suites'))).toBe('benchmarks');
     expect(resolveEvalsHubView(new URLSearchParams('view=benchmarks&tab=suites'))).toBe('benchmarks');
-    expect(resolveEvalsHubView(new URLSearchParams(''))).toBe('evals');
+    expect(resolveEvalsHubView(new URLSearchParams(''))).toBe('studio');
+    expect(resolveEvalsHubView(new URLSearchParams('view=evals'))).toBe('evals');
     expect(resolveEvalsHubView(new URLSearchParams('tab=needs_you'))).toBe('evals');
   });
 

@@ -74,7 +74,7 @@ export function buildChecksMatrixModel(input: {
   // Never expose descriptive check means for arms suppressed by untrusted MCP replay.
   const visibleArms = input.arms.filter((a) => !a.descriptiveSuppressed);
   // Order arms reference-first while keeping launch order among candidates.
-  const refArm = visibleArms.find((a) => a.isReference) ?? visibleArms[0] ?? null;
+  const refArm = visibleArms.find((a) => a.isReference) ?? null;
   const candidateArms = visibleArms.filter((a) => a !== refArm);
   const orderedArms = refArm ? [refArm, ...candidateArms] : [...visibleArms];
 

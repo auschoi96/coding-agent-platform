@@ -25,8 +25,9 @@ import {
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, Download, RefreshCw } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
+import { MetricRule } from './BusinessBenchmark';
 import { StudyPairReport } from './StudyPairReport';
-import { RunSetups } from './RunSetups';
+import { RunSetups, StudyRunLink } from './RunSetups';
 import { studioText } from '@/lib/studio-language';
 import { escapeInvisibleChars } from '@/lib/format';
 import { formatMetricDelta, formatMetricInterval, formatMetricValue } from '@/lib/metric-cis';
@@ -63,13 +64,35 @@ export interface StudyReadoutViewProps {
 
 const TIE_INTERVAL_NOTE = 'These results cannot support a reliable interval';
 
+function eligibleEvidence(study: StudySpecRevision, run: StudyReadoutRun) {
+  return run.evidence?.revision === study.revision_num &&
+    !['broken', 'incomplete', 'not_tested', 'sandbox_void'].includes(run.verdict.toLowerCase())
+    ? run.evidence
+    : undefined;
+}
+
 function CustomerMetrics({ study, run }: { study: StudySpecRevision; run: StudyReadoutRun }) {
   if (!study.metrics?.length || study.arms_plan?.baseline_only || study.arms_plan?.report_pair) return null;
   const scores = new Map(run.comparisonMetrics?.map((score) => [score.name, score]));
+  const declines = study.metrics.filter((metric) => {
+    const score = scores.get(metric.name);
+    if (!score) return false;
+    return metric.direction === 'higher_is_better' ? score.delta < 0 : score.delta > 0;
+  });
   return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-left text-sm tabular-nums" data-testid="study-comparison-metrics">
-        <caption className="pb-2 text-left font-medium">Your metrics compared with current</caption>
+    <div className="min-w-0 overflow-x-auto">
+      <table className="w-full min-w-[560px] text-left text-sm tabular-nums" data-testid="study-comparison-metrics">
+        <caption className="pb-2 text-left font-medium">
+          Your metrics compared with current · {escapeInvisibleChars(run.evidence!.arm)}
+          <span className="block text-xs font-normal text-muted-foreground">{escapeInvisibleChars(run.runId)}</span>
+          {declines.length > 0 && (
+            <span className="mt-2 block rounded-md border border-warning-line bg-warning-subtle px-3 py-2 text-xs font-normal text-warning-foreground">
+              Check the trade-off · {declines.map((m) => escapeInvisibleChars(m.name.replaceAll('_', ' '))).join(', ')}.{' '}
+              The observed change went against your preferred direction. Review the intervals and counts before
+              deciding.
+            </span>
+          )}
+        </caption>
         <thead className="text-xs text-muted-foreground">
           <tr>
             {['Metric', 'Current', 'Candidate', 'Change', '95% interval for change', 'Shared tasks'].map((label) => (
@@ -87,11 +110,10 @@ function CustomerMetrics({ study, run }: { study: StudySpecRevision; run: StudyR
             return (
               <tr key={metric.name} className="border-t border-border">
                 <th scope="row" className="px-2 py-2 font-medium">
-                  {escapeInvisibleChars(metric.name)}
-                  <div className="text-xs font-normal text-muted-foreground">
-                    {metric.kind === 'gating' ? 'Required' : 'Report only'} ·{' '}
-                    {metric.direction === 'lower_is_better' ? 'Lower is better' : 'Higher is better'}
-                  </div>
+                  <span title={escapeInvisibleChars(metric.name)}>
+                    {escapeInvisibleChars(metric.name.replaceAll('_', ' '))}
+                  </span>
+                  <MetricRule metric={metric} />
                 </th>
                 {score ? (
                   <>
@@ -134,13 +156,8 @@ function CustomerMetrics({ study, run }: { study: StudySpecRevision; run: StudyR
 }
 
 function ClaimCoverage({ study, run }: { study: StudySpecRevision; run: StudyReadoutRun }) {
-  const ev = run.evidence;
-  if (
-    !ev ||
-    ev.revision !== study.revision_num ||
-    ['broken', 'incomplete', 'not_tested', 'sandbox_void'].includes(run.verdict.toLowerCase())
-  )
-    return null;
+  const ev = eligibleEvidence(study, run);
+  if (!ev) return null;
   const matrix = study.claims_matrix?.rows ?? [];
   const claims = study.value_card?.claims ?? [];
   const points = (v: number) => `${v > 0 ? '+' : ''}${(v * 100).toFixed(1)}`;
@@ -176,7 +193,6 @@ function ClaimCoverage({ study, run }: { study: StudySpecRevision; run: StudyRea
           )}
         </p>
       )}
-      {ev.arm !== 'current' && <CustomerMetrics study={study} run={run} />}
       {claims.map((claim) => {
         const tasks = matrix.filter((row) => row.claims_covered.includes(claim.claim_id));
         const checks = tasks.map((task) => {
@@ -238,9 +254,7 @@ function ClaimCoverage({ study, run }: { study: StudySpecRevision; run: StudyRea
       <p className="text-xs text-muted-foreground">
         Coverage shows which tasks produced valid trial records. The suite verdict alone cannot establish each claim.
       </p>
-      <a className="text-link underline" href={`/evals?run=${encodeURIComponent(run.runId)}`}>
-        Review outcome, harness metrics, custom checks and integrity
-      </a>
+      <StudyRunLink runId={run.runId}>Review outcome, harness metrics, custom checks and integrity</StudyRunLink>
     </section>
   );
 }
@@ -581,7 +595,13 @@ export function StudyReadoutView({
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          <RunSetups comparisons={comparisons} guided={guided} />
+          {study.purpose_brief?.summary && (
+            <h2 className="text-base font-medium">Study goal · {escapeInvisibleChars(study.purpose_brief.summary)}</h2>
+          )}
+          {ordered.map((run) => {
+            const ev = eligibleEvidence(study, run);
+            return ev && ev.arm !== 'current' ? <CustomerMetrics key={run.runId} study={study} run={run} /> : null;
+          })}
           {!guided && (
             <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-muted-foreground">
               <span>Runs matched: {loadState.runs.length}</span>
@@ -606,11 +626,8 @@ export function StudyReadoutView({
                     {original.referenceAfterExclusion
                       ? 'Earliest eligible result'
                       : 'Original reference for this study'}{' '}
-                    ·{' '}
-                    <a className="underline text-link" href={`/evals?run=${encodeURIComponent(original.runId)}`}>
-                      {escapeInvisibleChars(original.runId)}
-                    </a>
-                    . This is a starting score for the tested work. The accepted baseline stays unchanged.
+                    · <StudyRunLink runId={original.runId}>{escapeInvisibleChars(original.runId)}</StudyRunLink>. This
+                    is a starting score for the tested work. The accepted baseline stays unchanged.
                   </p>
                   {original.referenceAfterExclusion && (
                     <p role="status" className="text-sm text-warning-foreground">
@@ -624,8 +641,16 @@ export function StudyReadoutView({
                       {study.metrics?.map((metric) => {
                         const score = original.referenceMetrics?.find((m) => m.name === metric.name);
                         return (
-                          <div key={metric.name} className="flex flex-wrap justify-between gap-2">
-                            <span>{escapeInvisibleChars(metric.name)}</span>
+                          <div
+                            key={metric.name}
+                            className="flex flex-wrap justify-between gap-x-3 gap-y-1 border-t border-rule py-2 [overflow-wrap:anywhere]"
+                          >
+                            <div className="min-w-0">
+                              <span title={escapeInvisibleChars(metric.name)} className="font-medium">
+                                {escapeInvisibleChars(metric.name.replaceAll('_', ' '))}
+                              </span>
+                              <MetricRule metric={metric} />
+                            </div>
                             <span className="tabular-nums">
                               {score ? (
                                 <>
@@ -663,6 +688,7 @@ export function StudyReadoutView({
 
           {study.arms_plan?.report_pair && <StudyPairReport plan={study.arms_plan.report_pair} runs={loadState.runs} />}
 
+          <RunSetups comparisons={comparisons} guided={guided} />
           {costSummary.unknownCount > 0 && (
             <Alert data-testid="partial-readout-unpriced-note">
               <AlertTriangle className="h-4 w-4" aria-hidden="true" />
@@ -703,9 +729,9 @@ export function StudyReadoutView({
                       </TableCell>
                       <TableCell className="text-xs">
                         {baselineOnly && run.evidence?.passRate != null ? (
-                          <a className="text-link underline" href={`/evals?run=${encodeURIComponent(run.runId)}`}>
+                          <StudyRunLink runId={run.runId}>
                             {run.originalReference ? 'Original reference' : 'Review results'}
-                          </a>
+                          </StudyRunLink>
                         ) : (
                           <>
                             <StatusBadge tone={verdictToTone(run.verdict)}>
@@ -738,9 +764,6 @@ export function StudyReadoutView({
             </Table>
           </details>
 
-          {study.purpose_brief?.summary && (
-            <h2 className="text-base font-medium">Study goal · {escapeInvisibleChars(study.purpose_brief.summary)}</h2>
-          )}
           {ordered.map((run) => (
             <ClaimCoverage key={JSON.stringify([run.runId, run.comparison])} study={study} run={run} />
           ))}

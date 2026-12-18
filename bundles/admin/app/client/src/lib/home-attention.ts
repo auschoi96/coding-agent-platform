@@ -173,7 +173,7 @@ export function buildHomeAttentionItems(inputs: HomeAttentionInputs): AttentionI
         sentence: `Eval spend is at ${pct(ratio)} of the daily cap`,
         detail: `${money(inputs.spendCap.dailySpentUsd)} of ${money(inputs.spendCap.dailyUsdCap)} spent in the last 24 hours.`,
         linkLabel: 'Open evals',
-        to: '/evals',
+        to: '/evals?view=evals',
       });
     }
   }

@@ -29,9 +29,11 @@ export const USAGE_HUB_TABS: readonly HubTabDef[] = [
 ] as const;
 
 export const EVALS_HUB_TABS: readonly HubTabDef[] = [
-  { view: 'evals', label: 'Evaluations', isDefault: true },
+  { view: 'studio', label: 'Study Studio', isDefault: true },
+  { view: 'studies', label: 'Studies' },
   { view: 'benchmarks', label: 'Benchmarks' },
-  { view: 'studio', label: 'Study Studio' },
+  { view: 'evals', label: 'Runs' },
+  { view: 'compare', label: 'Compare' },
 ] as const;
 
 // B11: bare /changes defaults to the historical Changes view so existing bookmarks
@@ -101,10 +103,24 @@ export const COMMAND_PALETTE_DESTINATIONS: readonly CommandPaletteDestination[] 
     keywords: ['policy', 'harnesses', 'access', 'permissions', 'spend cap'],
   },
   {
-    id: 'evals-measurements',
-    label: 'Evals — Evaluations',
+    id: 'evals-studies',
+    label: 'Evals — Studies',
     section: 'Evals',
-    to: '/evals',
+    to: '/evals?view=studies',
+    keywords: ['business value', 'metrics', 'outcomes', 'criteria', 'questions', 'evidence'],
+  },
+  {
+    id: 'evals-compare',
+    label: 'Evals — Compare runs',
+    section: 'Evals',
+    to: '/evals?view=compare',
+    keywords: ['compare', 'task results', 'setups', 'configurations'],
+  },
+  {
+    id: 'evals-measurements',
+    label: 'Evals — Runs',
+    section: 'Evals',
+    to: '/evals?view=evals',
     keywords: ['evals', 'evaluations', 'measurements', 'baseline', 'verdict', 'integrity'],
   },
   {
@@ -208,16 +224,35 @@ export function resolveHubView(
 }
 
 /**
- * Resolves the active Evals hub view (`evals`, `benchmarks`, or `studio`).
- * Owner fix (b): Suites moved under Benchmarks while keeping `/evals?section=suites` working.
+ * Old run, filter and comparison links predate an explicit Runs tab.
  */
-export function resolveEvalsHubView(searchParams: URLSearchParams): 'evals' | 'benchmarks' | 'studio' {
-  const rawView = searchParams.get('view');
-  if (rawView === 'studio') return 'studio';
-  if (rawView === 'benchmarks') return 'benchmarks';
-  if (rawView === 'evals') return 'evals';
-  if (searchParams.get('section')?.trim().toLowerCase() === 'suites') return 'benchmarks';
-  return 'evals';
+export function resolveEvalsHubView(params: URLSearchParams) {
+  const view = params.get('view');
+  if (view === 'studio' || view === 'benchmarks' || view === 'studies') return view;
+  if (!view && params.get('section')?.trim().toLowerCase() === 'suites') return 'benchmarks';
+  if (params.get('run')) return 'evals';
+  if (view === 'compare' || params.get('mode') === 'compare') return 'compare';
+  if (view === 'evals' || RUN_PARAMS.some((key) => params.has(key))) return 'evals';
+  if (params.has('report')) return 'studies';
+  return 'studio';
+}
+
+const RUN_PARAMS = ['q', 'harness', 'suite', 'model', 'skill', 'verdict', 'page', 'tab', 'compare', 'section'];
+
+// Only the two run views share filters and selection. In particular, a benchmark
+// import's "study" must never change an open conversation or leak into a run.
+export function evalsTabParams(params: URLSearchParams, target: string) {
+  const next = new URLSearchParams();
+  const from = resolveEvalsHubView(params);
+  next.set('view', target);
+  if ((target === 'compare' || target === 'evals') && (from === 'compare' || from === 'evals')) {
+    for (const key of RUN_PARAMS) {
+      const value = params.get(key);
+      if (value && key !== 'section') next.set(key, value);
+    }
+    if (target === 'compare' && (params.get('compare') ?? '').includes(',')) next.set('mode', 'compare');
+  }
+  return next;
 }
 
 export function topBarInfoFor(pathname: string): { title: string; detail?: string } {

@@ -1,5 +1,17 @@
+import { createContext } from 'react';
 import type { ConfigView } from '../../../shared/cc-types';
 import type { StudyArmsPlan } from '../../../shared/study-types';
+
+// Only the configuration panel for the open revision can claim the conversation.
+// The review panel and lock button consume the same, unsaved proposal.
+export const ChatSetup = createContext<{
+  scope: string;
+  register: (scope: string | null) => void;
+  plan?: StudyArmsPlan;
+  working: boolean;
+  otherEdit: boolean;
+  dismiss: () => void;
+} | null>(null);
 
 // The broker checks the resolved Job arguments. Catch a plain rename or a
 // tool already published to both setups earlier, before locking the study.

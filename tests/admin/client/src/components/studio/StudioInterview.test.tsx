@@ -164,6 +164,31 @@ afterEach(() => {
 });
 
 describe('Studio conversation', () => {
+  it('leaves an editable business question unsent until the user sends it', async () => {
+    await mount();
+    await click('Use my own metrics');
+    expect(dom.container.textContent).toContain('reusable benchmark');
+    expect(Reflect.get(handlers('studio-message'), 'value')).toContain('independent checks');
+    expect(chat).not.toHaveBeenCalled();
+  });
+
+  it('discusses verified results from the same conversation and revision only on request', async () => {
+    chat.mockResolvedValueOnce(reply('Coverage was incomplete.'));
+    await mount({
+      study: { ...study, assistant_session_id: null, current_step: 10, status: 'completed' },
+      step: 10,
+      activity: <p>Verified scores</p>,
+    });
+    expect(find('studio-activity')?.textContent).toContain('Verified scores');
+    expect(chat).not.toHaveBeenCalled();
+    await click('studio-continue');
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(requestBody(0)).toHaveProperty('message', expect.stringContaining('each metric'));
+    expect(requestBody(0)).toMatchObject({
+      pageContext: { studio: { studyId: 'review', revision: 2, step: 10 } },
+    });
+    expect(dom.container.textContent).toContain('Coverage was incomplete.');
+  });
   it('loads only the linked transcript, skips old decisions and keeps activity above an available composer', async () => {
     chat.mockResolvedValueOnce(
       Response.json({
@@ -269,7 +294,8 @@ describe('Studio conversation', () => {
     expect(requestBody(2)).toMatchObject({ message: 'Another case' });
     expect(find('studio-current-question')).toBeUndefined();
     expect(find('studio-choice-0')).toBeUndefined();
-    expect(props.onDirtyChange).toHaveBeenLastCalledWith(false);
+    // The text was sent, but the conversation is still unlinked until the study is saved.
+    expect(props.onDirtyChange).toHaveBeenLastCalledWith(true);
   });
 
   it('keeps the returning conversation, inline edits and unsent message across manual setup and back', async () => {

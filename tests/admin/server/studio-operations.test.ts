@@ -185,6 +185,34 @@ it('resumes only selected missing tasks and preserves previous ready references'
   expect(execute.mock.calls[1][0].previousTasks).toEqual([ref('one')]);
 });
 
+it('keeps untouched cases eligible when a reviewed retry succeeds before the rest of the batch', async () => {
+  const { dispatch, execute, register } = fixture();
+  execute.mockImplementationOnce(async ({ emit }) => {
+    await emit({ phase: 'preparing', taskSlug: 'one' });
+    await emit({ phase: 'failed', taskSlug: 'one', category: 'generation' });
+    return { status: 'failed' };
+  });
+  const original = await dispatch(submit, prepare);
+  const retry = await dispatch(submit, {
+    revision: 4,
+    command: { kind: 'prepare', taskSlugs: ['one'] },
+    resumeFrom: original.body.operation.operationId,
+  });
+  expect(retry.body.operation.tasks).toEqual([ref('one')]);
+  const fresh = register();
+  expect((await fresh<StudioExperienceResponse>('experience')).body.unstartedDrafts).toEqual(['two']);
+  const request = {
+    revision: 4,
+    command: { kind: 'prepare', taskSlugs: ['two'] },
+    resumeFrom: retry.body.operation.operationId,
+  };
+  expect((await fresh(submit, { ...request, resumeFrom: original.body.operation.operationId })).code).toBe(409);
+  expect((await fresh(submit, request)).body.operation.tasks).toEqual([ref('two')]);
+  expect((await fresh(submit, request)).body.replayed).toBe(true);
+  expect(execute).toHaveBeenCalledTimes(3);
+  expect((await fresh<StudioExperienceResponse>('experience')).body.unstartedDrafts).toBeUndefined();
+});
+
 it('never resubmits an uncertain proof, but permits an explicitly unsubmitted remainder', async () => {
   const { dispatch, execute } = fixture();
   execute.mockImplementationOnce(async ({ emit }) => {

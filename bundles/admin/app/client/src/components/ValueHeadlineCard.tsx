@@ -329,7 +329,7 @@ export function ValueHeadlineCard({
                     </Link>
                   </Button>
                   <Link
-                    to="/evals"
+                    to="/evals?view=evals"
                     className="text-sm font-medium text-link underline underline-offset-4 hover:opacity-80"
                   >
                     How measurement works
@@ -362,7 +362,10 @@ export function ValueHeadlineCard({
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
               <span>{model.estListCostLabel}</span>
               {model.medianTimeLabel && <span>{model.medianTimeLabel}</span>}
-              <Link to="/evals" className="font-medium text-link underline underline-offset-4 hover:opacity-80">
+              <Link
+                to="/evals?view=evals"
+                className="font-medium text-link underline underline-offset-4 hover:opacity-80"
+              >
                 {model.evalMetaLabel}
               </Link>
             </div>
@@ -376,7 +379,10 @@ export function ValueHeadlineCard({
                   Build a value suite
                 </Link>
               </Button>
-              <Link to="/evals" className="text-sm font-medium text-link underline underline-offset-4 hover:opacity-80">
+              <Link
+                to="/evals?view=evals"
+                className="text-sm font-medium text-link underline underline-offset-4 hover:opacity-80"
+              >
                 How measurement works
               </Link>
             </div>
@@ -494,7 +500,10 @@ export function ValueHeadlineCard({
                         </span>
                       )}
                       {primary.medianTimeLabel && <span>{primary.medianTimeLabel}</span>}
-                      <Link to="/evals" className="font-medium text-link underline underline-offset-4 hover:opacity-80">
+                      <Link
+                        to="/evals?view=evals"
+                        className="font-medium text-link underline underline-offset-4 hover:opacity-80"
+                      >
                         {primary.evalMetaLabel}
                       </Link>
                       {primary.linkedChangeId && (
@@ -525,7 +534,10 @@ export function ValueHeadlineCard({
                       }}
                     />
                     <div>
-                      <Link to="/evals" className="font-medium text-link underline underline-offset-4 hover:opacity-80">
+                      <Link
+                        to="/evals?view=evals"
+                        className="font-medium text-link underline underline-offset-4 hover:opacity-80"
+                      >
                         Open Evaluations
                       </Link>
                     </div>

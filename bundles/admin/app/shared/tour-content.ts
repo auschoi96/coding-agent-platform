@@ -132,16 +132,16 @@ export const TOUR_STOPS: readonly TourStop[] = [
   },
   {
     id: 'evals',
-    route: '/evals',
+    route: '/evals?view=evals',
     opensDrawer: false,
     targetSelector: '[data-tour="evals"]',
     title: 'Evals',
     whatItShows:
-      'Test runs that measure how well coding agents solve real tasks in isolated Databricks Sandboxes, compared against your accepted baseline run with plain labels (Better, Safe, Worse, or Broken), plus integrity and code-quality checks.',
+      'Study Studio turns your business question into a reusable benchmark. The agent helps define metrics, prepare and verify cases, and interpret results after you approve a run.',
     whyItMatters:
-      'Instead of guessing whether a model upgrade or prompt setting helped, you get reproducible pass rates, cost comparisons, and reward-hack checks before rolling changes out.',
+      'See how your agent performs on your work today. Compare changes on matched cases when you are ready.',
     oneThingToDo:
-      'Once your first clean evaluation finishes, click Promote to Baseline to propose accepting it as the baseline for future comparisons.',
+      'Describe your work in Study Studio. After reviewing the results, use Promote to Baseline on an eligible run if you want to adopt it.',
     emptyMeans:
       'This is empty on a new install because no evaluation jobs have run or been compared yet; it fills in after you run a test suite and accept a clean run as your baseline.',
   },
@@ -468,7 +468,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       'No model service was called in the last 7 days. Token and request counts appear after developers start using `ug`.',
   },
   evals: {
-    title: 'Evals',
+    title: 'Evaluation runs',
     subtitle:
       'Agent test runs compared against an accepted baseline run (Better, Safe, Worse, or Broken), alongside reward-hack scans, human review queues, and code quality checks.',
     emptyState:
@@ -609,7 +609,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
         {
           id: 'evals',
           title: 'Evals',
-          to: '/evals',
+          to: '/evals?view=evals',
           summary:
             'Make a passed evaluation run the new comparison baseline. Next: open Evals, pick a passed run, and click Promote to Baseline.',
         },
@@ -969,7 +969,7 @@ export const GETTING_STARTED_ITEMS_META: readonly GettingStartedItemMeta[] = [
     whyItMatters:
       'Sets a trusted reference run so future model or configuration changes can be judged Better, Safe, Worse, or Broken.',
     actionLabel: 'Open Evals',
-    actionPath: '/evals',
+    actionPath: '/evals?view=evals',
     actionKind: 'route',
   },
   {

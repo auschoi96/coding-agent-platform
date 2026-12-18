@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
-import { AlertTriangle, ArrowLeft, Check, Copy, Plus } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Check, Copy, Plus, Search } from 'lucide-react';
 import { ConfigPopover } from '@/components/ConfigPopover';
 import { ExternalLink, StatusBadge } from '@/components/ui';
 import { cleanSuiteDisplayName } from '@/lib/measurement-r1';
@@ -11,6 +11,7 @@ import {
   type CompareAcrossRunRow,
   type CompareArmResult,
   type CompareModel,
+  type CompareTaskCell,
 } from '../../../shared/evals-compare';
 import {
   diffConfigSnapshots,
@@ -19,6 +20,7 @@ import {
 } from '../../../shared/evals-config-version';
 import {
   formatMeasurementListTitle,
+  paginateMeasurementList,
   type MeasurementListItem,
   type MeasurementVerdictStatus,
 } from '../../../shared/evals-measurements';
@@ -31,6 +33,7 @@ export interface CompareViewProps {
   onCompareMatching: (measurementIds: readonly string[]) => void;
   onOpenMeasurement: (runId: string) => void;
   onCopyLink: () => void;
+  onRefresh?: () => void;
   linkCopied?: boolean;
   onFilterByConfig?: (config: ConfigVersionRow) => void;
   reviewQueuesHref?: string;
@@ -148,36 +151,308 @@ function ForestBar({
   );
 }
 
-function PassDots({
-  passCount,
-  trialCount,
-  isReference,
+// Use the same evidence for filtering, the visible score and the drill-down label.
+function taskOutcome(arm: CompareArmResult, cell: CompareTaskCell | undefined) {
+  if (arm.isWithheld || cell?.isWithheld) return 'Withheld';
+  if (arm.isSandboxVoid || cell?.isSandboxVoid) return 'Run void';
+  if (cell?.isQuarantined) return 'Quarantined';
+  if (!cell) return 'No evidence';
+  const { passRate, passCount, trialCount } = cell;
+  if (
+    passRate === null ||
+    !Number.isFinite(passRate) ||
+    passRate < 0 ||
+    passRate > 1 ||
+    !Number.isSafeInteger(trialCount) ||
+    trialCount <= 0 ||
+    !Number.isSafeInteger(passCount) ||
+    passCount < 0 ||
+    passCount > trialCount
+  ) {
+    return 'No evidence';
+  }
+  return { passRate, passCount, trialCount };
+}
+
+const taskPercent = new Intl.NumberFormat('en-US', { style: 'percent', maximumFractionDigits: 2 });
+
+function TaskResultCell({
+  arm,
+  taskName,
+  cell,
+  showCounts,
+  onOpenMeasurement,
 }: {
-  passCount: number;
-  trialCount: number;
-  isReference: boolean;
+  arm: CompareArmResult;
+  taskName: string;
+  cell: CompareTaskCell | undefined;
+  showCounts: boolean;
+  onOpenMeasurement: CompareViewProps['onOpenMeasurement'];
 }) {
-  if (trialCount <= 0) return <span className="text-xs text-muted-foreground">—</span>;
-  const dotCount = Math.min(trialCount, 10);
-  const filled = Math.min(dotCount, Math.max(0, Math.round((passCount / trialCount) * dotCount)));
-  const dots = Array.from({ length: dotCount }, (_, i) => ({ id: `${trialCount}-${i}`, isPass: i < filled }));
+  const result = taskOutcome(arm, cell);
+  if (typeof result === 'string') {
+    return (
+      <TableCell className="border-r border-rule px-4 text-xs text-muted-foreground last:border-r-0">
+        {result}
+      </TableCell>
+    );
+  }
+  const { passCount, trialCount, passRate } = result;
+  const rate = taskPercent.format(passRate);
+  const counts = `${passCount}/${trialCount}`;
+  const config = escapeInvisibleChars(arm.configVersionName || arm.armLabel);
+  const label = `${escapeInvisibleChars(taskName)} · ${config} · ${rate} · ${counts} passes · Open run ${escapeInvisibleChars(arm.runId)}`;
   return (
-    <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-      <span className="inline-flex items-center gap-0.5" aria-hidden="true">
-        {dots.map((dot) => (
+    <TableCell className="border-r border-rule px-2 py-1 text-xs last:border-r-0">
+      <button
+        type="button"
+        title={label}
+        aria-label={label}
+        onClick={() => onOpenMeasurement(arm.runId)}
+        className="flex h-8 w-full cursor-pointer items-center gap-3 rounded px-2 font-mono font-medium text-link tabular-nums hover:bg-info-subtle hover:underline focus-visible:bg-info-subtle"
+      >
+        <span aria-hidden="true" className="h-1.5 w-16 shrink-0 overflow-hidden rounded-sm bg-muted">
           <span
-            key={dot.id}
-            className={cn(
-              'inline-block size-2 rounded-[2px]',
-              dot.isPass ? (isReference ? 'bg-foreground/80' : 'bg-link') : 'border border-border bg-transparent'
-            )}
+            className={cn('block h-full', arm.isReference ? 'bg-foreground/75' : 'bg-link')}
+            style={{ width: `${passRate * 100}%` }}
           />
-        ))}
-      </span>
-      <span className="font-mono text-xs tabular-nums text-foreground">
-        {passCount}/{trialCount}
-      </span>
-    </span>
+        </span>
+        <span className="min-w-14 text-right">{showCounts ? counts : rate}</span>
+      </button>
+    </TableCell>
+  );
+}
+
+function TaskOutcomes({
+  model,
+  columns,
+  onOpenMeasurement,
+  loading,
+}: {
+  model: Extract<CompareModel, { status: 'ready' }>;
+  columns: { arm: CompareArmResult; name: ReactNode }[];
+  onOpenMeasurement: CompareViewProps['onOpenMeasurement'];
+  loading: boolean;
+}) {
+  const [search, setSearch] = useState('');
+  const [differentOnly, setDifferentOnly] = useState(false);
+  const [display, setDisplay] = useState<'rate' | 'counts'>('rate');
+  const [pageNumber, setPageNumber] = useState(1);
+  const query = search.trim().toLowerCase();
+  const rows = model.taskMatrix.filter(({ taskName, cells }) => {
+    if (query && !escapeInvisibleChars(taskName).toLowerCase().includes(query)) return false;
+    if (!differentOnly) return true;
+    const rates = new Set<number>();
+    for (const { arm } of columns) {
+      const result = taskOutcome(arm, cells[arm.runId]);
+      if (typeof result !== 'string') rates.add(result.passRate);
+    }
+    return rates.size > 1;
+  });
+  const page = paginateMeasurementList(rows, { page: pageNumber, pageSize: 10 });
+  const hasTasks = model.taskMatrix.length > 0;
+
+  return (
+    <section
+      data-testid="compare-shared-tasks-card"
+      className="overflow-hidden rounded-xl border border-border bg-card shadow-xs"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3 px-5 pt-4">
+        <div className="space-y-1">
+          <h2 className="text-base font-semibold text-foreground">Task outcomes by configuration</h2>
+          <p className="text-xs text-muted-foreground">
+            Use your own benchmark and custom business metrics to assess impact. Public examples only show performance
+            on those tasks.
+          </p>
+        </div>
+        {hasTasks && (
+          <div
+            role="group"
+            aria-label="Show task outcomes as"
+            className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5"
+          >
+            {(['rate', 'counts'] as const).map((mode) => (
+              <Button
+                key={mode}
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-pressed={display === mode}
+                onClick={() => setDisplay(mode)}
+                className={cn(
+                  'h-7 px-3 text-xs',
+                  display === mode ? 'bg-card text-link shadow-xs hover:bg-card' : 'text-muted-foreground'
+                )}
+              >
+                {mode === 'rate' ? 'Pass rate' : 'Passes / attempts'}
+              </Button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {!hasTasks ? (
+        <p className="px-5 py-5 text-xs text-muted-foreground" role="status">
+          {loading
+            ? 'Loading shared tasks…'
+            : 'No shared tasks across these measurements. Choose measurements with recorded attempts on the same tasks.'}
+        </p>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-rule px-5 py-3 text-xs">
+            <div className="relative w-full sm:w-56">
+              <Search
+                aria-hidden="true"
+                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+              />
+              <input
+                type="search"
+                aria-label="Search tasks"
+                placeholder="Search tasks"
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setPageNumber(1);
+                }}
+                className="h-8 w-full rounded-md border border-border bg-background pr-2.5 pl-8 text-foreground placeholder:text-muted-foreground"
+              />
+            </div>
+            <label className="inline-flex cursor-pointer items-center gap-2 font-medium text-foreground">
+              <input
+                type="checkbox"
+                checked={differentOnly}
+                onChange={(e) => {
+                  setDifferentOnly(e.target.checked);
+                  setPageNumber(1);
+                }}
+                className="size-3.5 accent-link"
+              />
+              Different rates only
+            </label>
+            {(search || differentOnly) && (
+              <button
+                type="button"
+                className="cursor-pointer font-medium text-link hover:underline"
+                onClick={() => {
+                  setSearch('');
+                  setDifferentOnly(false);
+                  setPageNumber(1);
+                }}
+              >
+                Clear filters
+              </button>
+            )}
+            <span role="status" className="ml-auto text-muted-foreground tabular-nums">
+              {loading && 'Refreshing · '}
+              {page.totalItems} of {model.taskMatrix.length} shared {model.taskMatrix.length === 1 ? 'task' : 'tasks'}
+            </span>
+          </div>
+          {page.totalItems === 0 ? (
+            <p role="status" className="px-5 py-6 text-center text-sm text-muted-foreground">
+              {differentOnly
+                ? 'No matching tasks have two different recorded pass rates.'
+                : 'No tasks match your search.'}
+            </p>
+          ) : (
+            <Table data-testid="compare-shared-tasks-table" aria-label="Task outcomes by configuration">
+              <TableHeader>
+                <TableRow className="bg-background hover:bg-background">
+                  <TableHead
+                    scope="col"
+                    className="sticky left-0 z-10 w-24 min-w-24 border-r border-rule bg-background pl-3 text-xs text-muted-foreground sm:w-auto sm:min-w-36 sm:pl-5"
+                  >
+                    Task
+                  </TableHead>
+                  {columns.map(({ arm, name }) => (
+                    <TableHead
+                      key={arm.runId}
+                      scope="col"
+                      className="w-44 min-w-44 max-w-44 border-r border-rule px-4 sm:w-auto sm:max-w-64 py-3 align-top text-xs whitespace-normal last:border-r-0 [overflow-wrap:anywhere]"
+                    >
+                      <div className="mb-1 font-normal text-muted-foreground">
+                        {arm.isReference ? 'Current' : 'Candidate'} · {escapeInvisibleChars(arm.runId)}
+                      </div>
+                      {name}
+                    </TableHead>
+                  ))}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {page.items.map(({ taskName, cells }) => (
+                  <TableRow key={taskName} data-testid={`compare-task-row-${taskName}`} className="group">
+                    <TableHead
+                      scope="row"
+                      className="sticky left-0 z-10 w-24 max-w-24 border-r border-rule bg-card py-2 pr-2 pl-3 text-xs whitespace-normal group-hover:bg-background sm:w-auto sm:max-w-64 sm:pr-4 sm:pl-5 [overflow-wrap:anywhere]"
+                    >
+                      {escapeInvisibleChars(taskName)}
+                    </TableHead>
+                    {columns.map(({ arm }) => (
+                      <TaskResultCell
+                        key={arm.runId}
+                        arm={arm}
+                        taskName={taskName}
+                        cell={cells[arm.runId]}
+                        showCounts={display === 'counts'}
+                        onOpenMeasurement={onOpenMeasurement}
+                      />
+                    ))}
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+          {page.totalItems > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-rule px-5 py-2.5 text-xs text-muted-foreground">
+              <span>Bars show pass rates. Select a result to open its measurement.</span>
+              {page.totalPages > 1 && (
+                <div className="flex items-center gap-2">
+                  <span className="tabular-nums">
+                    {page.rangeStart}–{page.rangeEnd} of {page.totalItems}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs"
+                    disabled={!page.hasPrevPage}
+                    onClick={() => setPageNumber(page.page - 1)}
+                  >
+                    Previous
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs"
+                    disabled={!page.hasNextPage}
+                    onClick={() => setPageNumber(page.page + 1)}
+                  >
+                    Next
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      )}
+
+      {model.excludedTasks.length > 0 && (
+        <div
+          data-testid="compare-excluded-tasks"
+          className="max-h-40 space-y-1 overflow-y-auto border-t border-rule bg-muted/15 px-5 py-3 text-xs text-muted-foreground"
+        >
+          {model.excludedTasks.map((ex) => (
+            <div key={`${ex.kind}-${ex.taskName}`} className="flex items-center gap-2 [overflow-wrap:anywhere]">
+              <span className="size-2 shrink-0 rounded-full bg-warning" aria-hidden="true" />
+              <span>
+                <span className="font-medium text-foreground">{escapeInvisibleChars(ex.taskName)}</span> is left out.{' '}
+                {escapeInvisibleChars(ex.message)}.
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -332,6 +607,7 @@ export function CompareView({
   onCompareMatching,
   onOpenMeasurement,
   onCopyLink,
+  onRefresh,
   linkCopied = false,
   onFilterByConfig,
   reviewQueuesHref,
@@ -355,7 +631,10 @@ export function CompareView({
   }, [readyModel]);
 
   const scoreableArms = useMemo(
-    () => (readyModel ? readyModel.armResults.filter((a) => !a.isWithheld && !a.isSandboxVoid) : []),
+    () =>
+      readyModel
+        ? readyModel.armResults.filter((a) => !a.isWithheld && !a.isSandboxVoid && a.sharedPassRate !== null)
+        : [],
     [readyModel]
   );
 
@@ -387,12 +666,18 @@ export function CompareView({
       const isDrift =
         Boolean(left.configFingerprint && right.configFingerprint) &&
         left.configFingerprint === right.configFingerprint;
-      let whatDiffers = 'Configuration differs';
+      let whatDiffers =
+        left.configFingerprint && right.configFingerprint
+          ? 'Configuration differs'
+          : 'Configuration details unavailable';
       if (isDrift) {
         whatDiffers = 'Nothing';
       } else if (leftCfg && rightCfg) {
         const diffs = diffConfigSnapshots(rightCfg, leftCfg);
-        whatDiffers = diffs.length === 0 ? 'Nothing' : diffs.map((f) => formatConfigDiffLabel(f)).join(', ');
+        whatDiffers =
+          diffs.length === 0
+            ? 'No differences in recorded fields'
+            : diffs.map((f) => formatConfigDiffLabel(f)).join(', ');
       }
       existingKeys.add(key);
       out.push({
@@ -439,7 +724,17 @@ export function CompareView({
           <ArrowLeft className="size-3.5" aria-hidden="true" />
           All measurements
         </button>
-        <div className="rounded-xl border border-destructive/40 bg-card p-6 text-xs text-destructive">{error}</div>
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/40 bg-card p-6 text-sm"
+        >
+          <p>{error}</p>
+          {onRefresh && (
+            <Button type="button" size="sm" variant="outline" onClick={onRefresh}>
+              Refresh comparison
+            </Button>
+          )}
+        </div>
       </div>
     );
   }
@@ -494,34 +789,30 @@ export function CompareView({
   for (const arr of armsByMeasurement.values()) {
     arr.sort((a, b) => (a.isReference === b.isReference ? 0 : a.isReference ? -1 : 1));
   }
-  const orderedArms = model.selectedMeasurementIds.flatMap((mid) => armsByMeasurement.get(mid) ?? []);
-
   const withheldMeasurements = model.selectedMeasurementIds.filter((mid) =>
     (armsByMeasurement.get(mid) ?? []).some((a) => a.isWithheld)
   );
 
   // Every-attempt-passes count for each scoreable arm across shared tasks.
-  const everyAttemptPasses = (runId: string): number => {
+  const everyAttemptPasses = (arm: CompareArmResult): string => {
+    if (!sharedCount || arm.sharedPassRate === null) return '—';
     let count = 0;
     for (const row of model.taskMatrix) {
-      const cell = row.cells[runId];
-      if (
-        cell &&
-        !cell.isWithheld &&
-        !cell.isSandboxVoid &&
-        cell.trialCount > 0 &&
-        cell.passCount === cell.trialCount
-      ) {
-        count += 1;
-      }
+      const result = taskOutcome(arm, row.cells[arm.runId]);
+      if (typeof result === 'string') return '—';
+      if (result.passCount === result.trialCount) count += 1;
     }
-    return count;
+    return `${count} of ${sharedCount}`;
   };
 
-  const renderConfigName = (arm: CompareArmResult, baselineRunId?: string | null) => {
+  const renderConfigName = (
+    arm: CompareArmResult,
+    baselineRunId?: string | null,
+    triggerId = 'compare-config-trigger'
+  ) => {
     const cfg = configByRunId.get(arm.runId);
     const baselineCfg = baselineRunId ? (configByRunId.get(baselineRunId) ?? null) : null;
-    const label = arm.configVersionName || arm.armLabel;
+    const label = arm.configVersionName || cfg?.config_version_name || arm.armLabel;
     if (cfg) {
       return (
         <ConfigPopover
@@ -529,11 +820,21 @@ export function CompareView({
           baselineConfig={arm.isReference ? null : baselineCfg}
           label={label}
           onFilterByConfig={onFilterByConfig}
-          triggerTestId={`compare-config-trigger-${arm.runId}`}
+          triggerTestId={`${triggerId}-${arm.runId}`}
         />
       );
     }
-    return <span className="font-medium text-foreground">{escapeInvisibleChars(label)}</span>;
+    return (
+      <span className="font-medium text-foreground">
+        {escapeInvisibleChars(label)}
+        {!arm.configVersionName && arm.configFingerprint && (
+          <span className="font-mono text-muted-foreground">
+            {' '}
+            #{escapeInvisibleChars(arm.configFingerprint.slice(0, 6))}
+          </span>
+        )}
+      </span>
+    );
   };
 
   return (
@@ -559,17 +860,11 @@ export function CompareView({
               <span className="inline-flex items-center rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-foreground">
                 Descriptive
               </span>
-              <span>
-                Each arm&apos;s lift is against its own baseline, inside its own run. Arms from different runs can be
-                set side by side with a wider interval. Verdicts come only from a single measurement.
-              </span>
+              <span>Changes use the current setup from the same run. Verdicts apply only within a measurement.</span>
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-3">
-            <span className="text-xs text-muted-foreground tabular-nums">
-              {selectedCount} of {selectedCount} measurements
-            </span>
             <Button
               type="button"
               variant="outline"
@@ -602,16 +897,16 @@ export function CompareView({
             <span className="inline-block size-2 rounded-full bg-warning shrink-0" aria-hidden="true" />
           )}
           <span>
-            All {selectedCount} ran on <span className="font-medium text-foreground">{suiteName}</span>, task set{' '}
-            <span className="font-mono text-foreground">{shortTaskSetDigest(model.suiteDigest)}</span>. Numbers here use
-            the {sharedCount} {sharedCount === 1 ? 'task' : 'tasks'} they share.
-            {model.excludedTasks.length > 0 &&
-              ` ${model.excludedTasks.length} ${model.excludedTasks.length === 1 ? 'task is' : 'tasks are'} left out.`}
+            Task set <span className="font-mono text-foreground">{shortTaskSetDigest(model.suiteDigest)}</span>
+            {loading && !sharedCount
+              ? ' · Loading shared tasks…'
+              : ` · ${sharedCount} shared ${sharedCount === 1 ? 'task' : 'tasks'}`}
+            {model.excludedTasks.length > 0 && ` · ${model.excludedTasks.length} left out`}
           </span>
         </div>
       </div>
 
-      {/* Amber banner if any measurement is withheld pending integrity review */}
+      {/* Incomplete runs have several causes. Only the individual run can explain which applies. */}
       {withheldMeasurements.length > 0 && (
         <div
           role="status"
@@ -623,41 +918,55 @@ export function CompareView({
             <div className="space-y-0.5 min-w-0">
               <div className="font-semibold text-foreground">
                 {withheldMeasurements.length === 1
-                  ? `${withheldMeasurements[0]} is awaiting an integrity review.`
-                  : `${withheldMeasurements.length} selected measurements are awaiting an integrity review.`}
+                  ? `${withheldMeasurements[0]} has incomplete results.`
+                  : `${withheldMeasurements.length} selected measurements have incomplete results.`}
               </div>
               <div className="text-muted-foreground">
-                Its graded results are withheld here until the review is answered.
+                Open the affected run to see which checks are pending or missing.
               </div>
             </div>
           </div>
-          {reviewQueuesHref && <ExternalLink href={reviewQueuesHref}>Review the trial</ExternalLink>}
+          {reviewQueuesHref && <ExternalLink href={reviewQueuesHref}>Review queue</ExternalLink>}
         </div>
       )}
 
-      {/* Card 1: Each arm, against its own baseline */}
+      <TaskOutcomes
+        key={JSON.stringify([model.suiteDigest, model.selectedMeasurementIds])}
+        model={model}
+        columns={model.selectedMeasurementIds.flatMap((mid) => {
+          const arms = armsByMeasurement.get(mid) ?? [];
+          const reference = arms.find((arm) => arm.isReference);
+          return arms.map((arm) => ({
+            arm,
+            name: renderConfigName(arm, reference?.runId, 'compare-task-config'),
+          }));
+        })}
+        onOpenMeasurement={onOpenMeasurement}
+        loading={loading}
+      />
+
       <div
         className="rounded-xl border border-border bg-card shadow-xs overflow-hidden"
         data-testid="compare-within-run-card"
       >
         <div className="border-b border-rule px-5 py-3.5">
-          <h2 className="text-sm font-semibold text-foreground">Each arm, against its own baseline</h2>
+          <h2 className="text-sm font-semibold text-foreground">How each setup performed within a run</h2>
         </div>
 
         <div className="w-full overflow-x-auto">
           <Table data-testid="compare-within-run-table">
             <TableHeader>
               <TableRow className="bg-muted/20 hover:bg-muted/20">
-                <TableHead className="pl-5 text-xs font-medium text-muted-foreground">Arm, by configuration</TableHead>
+                <TableHead className="pl-5 text-xs font-medium text-muted-foreground">Setup</TableHead>
                 <TableHead className="text-xs font-medium text-muted-foreground">Pass rate</TableHead>
                 <TableHead className="text-xs font-medium text-muted-foreground">
-                  Lift over its own baseline, with its 95% interval
+                  Change vs. current (95% interval)
                 </TableHead>
                 <TableHead className="text-xs font-medium text-muted-foreground">Result in its own run</TableHead>
-                <TableHead className="text-xs font-medium text-muted-foreground">Every attempt passes</TableHead>
+                <TableHead className="text-xs font-medium text-muted-foreground">Tasks passing every attempt</TableHead>
                 <TableHead className="text-xs font-medium text-muted-foreground">Cost per pass</TableHead>
                 <TableHead className="pr-5 text-xs font-medium text-muted-foreground text-right">
-                  Agent time median
+                  Median task time
                 </TableHead>
               </TableRow>
             </TableHeader>
@@ -762,10 +1071,7 @@ export function CompareView({
                           ) : arm.isWithheld ? (
                             <div className="space-y-0.5 text-xs">
                               <div className="font-medium text-foreground">No estimate yet.</div>
-                              <div className="text-muted-foreground">Waiting on integrity review.</div>
-                              {reviewQueuesHref && (
-                                <ExternalLink href={reviewQueuesHref}>Review the trial</ExternalLink>
-                              )}
+                              <div className="text-muted-foreground">Open this run for details.</div>
                             </div>
                           ) : arm.isSandboxVoid ? (
                             <div className="space-y-0.5 text-xs">
@@ -831,7 +1137,7 @@ export function CompareView({
                           ) : arm.isSandboxVoid ? (
                             <span className="font-sans text-muted-foreground">Run void</span>
                           ) : (
-                            `${everyAttemptPasses(arm.runId)} of ${sharedCount}`
+                            everyAttemptPasses(arm)
                           )}
                         </TableCell>
 
@@ -864,7 +1170,7 @@ export function CompareView({
         </div>
       </div>
 
-      {/* Card 2: Arm against arm, across runs ("Different runs", NO verdict, NO Approve) */}
+      {/* Across runs stay descriptive. Only the original measurements carry verdicts. */}
       <div
         className="rounded-xl border border-border bg-card shadow-xs overflow-hidden"
         data-testid="compare-across-runs-card"
@@ -872,7 +1178,7 @@ export function CompareView({
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rule px-5 py-3.5">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm font-semibold text-foreground">Arm against arm, across runs</h2>
+              <h2 className="text-sm font-semibold text-foreground">Compare setups across runs</h2>
               <span
                 data-testid="compare-different-runs-badge"
                 className="inline-flex items-center rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[11px] font-medium text-foreground"
@@ -881,7 +1187,7 @@ export function CompareView({
               </span>
             </div>
             <p className="text-xs text-muted-foreground">
-              These intervals are unpaired, so they are wider than the ones inside a run. There is no verdict here.
+              These estimates use unpaired intervals. There is no verdict here.
             </p>
           </div>
           {scoreableArms.length >= 2 && (
@@ -902,12 +1208,12 @@ export function CompareView({
         {addPairOpen && scoreableArms.length >= 2 && (
           <div className="flex flex-wrap items-center gap-2.5 border-b border-rule bg-muted/20 px-5 py-3 text-xs">
             <select
-              aria-label="Select Arm A"
+              aria-label="Select setup A"
               value={draftLeftRun}
               onChange={(e) => setDraftLeftRun(e.target.value)}
-              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+              className="h-8 max-w-full rounded-md border border-border bg-background px-2 text-xs text-foreground"
             >
-              <option value="">Arm A…</option>
+              <option value="">Setup A…</option>
               {scoreableArms.map((a) => (
                 <option key={a.runId} value={a.runId}>
                   {a.configVersionName || a.armLabel} ({a.measurementId})
@@ -916,12 +1222,12 @@ export function CompareView({
             </select>
             <span className="text-muted-foreground">vs</span>
             <select
-              aria-label="Select Arm B"
+              aria-label="Select setup B"
               value={draftRightRun}
               onChange={(e) => setDraftRightRun(e.target.value)}
-              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+              className="h-8 max-w-full rounded-md border border-border bg-background px-2 text-xs text-foreground"
             >
-              <option value="">Arm B…</option>
+              <option value="">Setup B…</option>
               {scoreableArms.map((a) => (
                 <option key={a.runId} value={a.runId}>
                   {a.configVersionName || a.armLabel} ({a.measurementId})
@@ -953,20 +1259,18 @@ export function CompareView({
 
         {allAcrossRows.length === 0 ? (
           <div className="px-5 py-6 text-xs text-muted-foreground">
-            No across-run pairs available yet (need at least two scoreable measurements on shared tasks).
+            Select two runs with verified scores on the same tasks to compare setups.
           </div>
         ) : (
           <div className="w-full overflow-x-auto">
             <Table data-testid="compare-across-runs-table">
               <TableHeader>
                 <TableRow className="bg-muted/20 hover:bg-muted/20">
-                  <TableHead className="pl-5 text-xs font-medium text-muted-foreground">Arm A</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">Arm B</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">A passes</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">B passes</TableHead>
-                  <TableHead className="text-xs font-medium text-muted-foreground">
-                    A minus B, with its unpaired 95% interval
-                  </TableHead>
+                  <TableHead className="pl-5 text-xs font-medium text-muted-foreground">Setup A</TableHead>
+                  <TableHead className="text-xs font-medium text-muted-foreground">Setup B</TableHead>
+                  <TableHead className="text-xs font-medium text-muted-foreground">A pass rate</TableHead>
+                  <TableHead className="text-xs font-medium text-muted-foreground">B pass rate</TableHead>
+                  <TableHead className="text-xs font-medium text-muted-foreground">A minus B (95% interval)</TableHead>
                   <TableHead className="pr-5 text-xs font-medium text-muted-foreground">What differs</TableHead>
                 </TableRow>
               </TableHeader>
@@ -1056,102 +1360,6 @@ export function CompareView({
                 })}
               </TableBody>
             </Table>
-          </div>
-        )}
-      </div>
-
-      {/* Card 3: The K shared tasks matrix */}
-      <div
-        className="rounded-xl border border-border bg-card shadow-xs overflow-hidden"
-        data-testid="compare-shared-tasks-card"
-      >
-        <div className="border-b border-rule px-5 py-3.5 space-y-0.5">
-          <h2 className="text-sm font-semibold text-foreground">
-            The {sharedCount} shared {sharedCount === 1 ? 'task' : 'tasks'}
-          </h2>
-          <p className="text-xs text-muted-foreground">Passes out of recorded attempts per arm.</p>
-        </div>
-
-        {model.taskMatrix.length === 0 ? (
-          <div className="px-5 py-6 text-xs text-muted-foreground">No shared tasks across these measurements.</div>
-        ) : (
-          <div className="w-full overflow-x-auto">
-            <Table data-testid="compare-shared-tasks-table">
-              <TableHeader>
-                <TableRow className="bg-muted/20 hover:bg-muted/20">
-                  <TableHead className="pl-5 text-xs font-medium text-muted-foreground">Task</TableHead>
-                  {orderedArms.map((arm) => (
-                    <TableHead
-                      key={arm.runId}
-                      className="text-xs font-medium text-muted-foreground whitespace-normal max-w-[160px]"
-                    >
-                      <div className="text-foreground font-medium leading-tight">
-                        {escapeInvisibleChars(arm.configVersionName || arm.armLabel)}
-                      </div>
-                      <div className="text-[11px] text-muted-foreground font-normal mt-0.5">
-                        {arm.isWithheld
-                          ? 'withheld until review is answered'
-                          : arm.isSandboxVoid
-                            ? 'run void'
-                            : `${arm.isReference ? 'current' : 'candidate'}`}
-                      </div>
-                    </TableHead>
-                  ))}
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {model.taskMatrix.map((row) => (
-                  <TableRow key={row.taskName} data-testid={`compare-task-row-${row.taskName}`}>
-                    <TableCell className="pl-5 py-2.5 text-xs font-medium text-foreground whitespace-nowrap">
-                      {escapeInvisibleChars(row.taskName)}
-                    </TableCell>
-                    {orderedArms.map((arm) => {
-                      const cell = row.cells[arm.runId];
-                      if (!cell || cell.isWithheld || arm.isWithheld) {
-                        return (
-                          <TableCell key={arm.runId} className="py-2.5 text-xs text-muted-foreground">
-                            —
-                          </TableCell>
-                        );
-                      }
-                      if (cell.isSandboxVoid || arm.isSandboxVoid) {
-                        return (
-                          <TableCell key={arm.runId} className="py-2.5 text-xs text-muted-foreground">
-                            Void
-                          </TableCell>
-                        );
-                      }
-                      return (
-                        <TableCell key={arm.runId} className="py-2.5">
-                          <PassDots
-                            passCount={cell.passCount}
-                            trialCount={cell.trialCount}
-                            isReference={arm.isReference}
-                          />
-                        </TableCell>
-                      );
-                    })}
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-        )}
-
-        {model.excludedTasks.length > 0 && (
-          <div
-            data-testid="compare-excluded-tasks"
-            className="border-t border-rule bg-muted/15 px-5 py-3 space-y-1 text-xs text-muted-foreground"
-          >
-            {model.excludedTasks.map((ex) => (
-              <div key={`${ex.kind}-${ex.taskName}`} className="flex items-center gap-2">
-                <span className="inline-block size-2 rounded-full bg-warning shrink-0" aria-hidden="true" />
-                <span>
-                  <span className="font-medium text-foreground">{escapeInvisibleChars(ex.taskName)}</span> is left out:{' '}
-                  {escapeInvisibleChars(ex.message)}.
-                </span>
-              </div>
-            ))}
           </div>
         )}
       </div>

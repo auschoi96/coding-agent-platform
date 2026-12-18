@@ -331,7 +331,7 @@ def test_e8_v3_launch_labels_flow_through_gate_jobs_and_on_change():
 
 
 def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
-    """Design-E8 v3.10 §1c + cost provenance: gate.CARD_LABEL_KEYS equals the exact 48-key list AND every card.* key emitted in gate.py."""
+    """The pinned set matches every card.* key emitted by gate.py."""
     import re
     from pathlib import Path
 
@@ -345,6 +345,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.broken",
         "card.broken_kinds",
         "card.cleared_metric_scans",
+        "card.compare_v1",
         "card.comparison",
         "card.cost_basis",
         "card.cost_left_out",
@@ -406,7 +407,7 @@ def test_e8_v32_card_label_keys_exact_equality_with_gate_source():
         "card.worse",
     })
     assert gate.CARD_LABEL_KEYS == expected_v32
-    assert len(gate.CARD_LABEL_KEYS) == 66
+    assert len(gate.CARD_LABEL_KEYS) == 67
 
     # Verify structured_card_labels emits card.incomplete_kinds on every incomplete cause.
     c_nobase = gate.ladder(gaps=[], has_baseline=False, hack_trials=0, stable_broken=[], d={}, seed=1, margin=0.1)

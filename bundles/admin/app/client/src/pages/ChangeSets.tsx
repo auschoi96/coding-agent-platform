@@ -456,7 +456,7 @@ export function ChangeSetsPage() {
     if (linkedVerdictId) {
       return (
         <Link
-          to="/evals"
+          to="/evals?view=evals"
           title={verdictFromNote ? "Named in the change's note" : `Run ${linkedVerdictId} has no gate verdict row`}
           className="text-xs text-muted-foreground underline-offset-4 hover:underline whitespace-nowrap"
         >
@@ -470,7 +470,7 @@ export function ChangeSetsPage() {
     return (
       <span className="inline-flex items-center gap-x-2 text-xs text-muted-foreground whitespace-nowrap">
         <span>Not measured</span>
-        <Link to="/evals" className="font-medium text-link underline-offset-4 hover:underline">
+        <Link to="/evals?view=evals" className="font-medium text-link underline-offset-4 hover:underline">
           Measure
         </Link>
       </span>

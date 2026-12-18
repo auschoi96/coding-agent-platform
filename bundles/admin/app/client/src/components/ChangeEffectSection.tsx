@@ -265,7 +265,10 @@ export function ChangeEffectSection({ sectionRef }: { sectionRef?: RefObject<HTM
                       </StatusBadge>
                       <div className="text-xs text-muted-foreground">
                         Excluded from Value page —{' '}
-                        <Link to="/evals" className="text-link underline underline-offset-4 hover:opacity-80">
+                        <Link
+                          to="/evals?view=evals"
+                          className="text-link underline underline-offset-4 hover:opacity-80"
+                        >
                           view in Evaluations
                         </Link>
                       </div>

@@ -15,6 +15,7 @@ import {
 } from '@databricks/appkit-ui/react';
 import { Award, FlaskConical, Lock, Rocket, X } from 'lucide-react';
 import { PROMOTE_BASELINE_LOCK_NOTICE } from '../../../shared/metric-lock';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { CompareView } from '@/components/CompareView';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
@@ -87,12 +88,11 @@ import { extractMeasurementGroups, type MeasurementGroupChildRow } from '../../.
 import { isShakedownVariant } from '../../../shared/pilot-shakedown';
 import type { PartsOverviewResponse } from '../../../shared/parts-types';
 import type { ReviewSummaryResponse } from '../../../shared/review-types';
-import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import {
   formatModelDestinationDisplayName,
   formatPlainArmName,
+  parseTaskMovementLabel,
   type ArmTelemetryRow,
-  type RunTaskRateRow,
 } from '@/lib/measurement-r1';
 import {
   buildEvalStudies,
@@ -134,6 +134,13 @@ function resolveListTab(raw: string | null): EvalsListTab {
 function resolvePageNumber(raw: string | null): number {
   const parsed = Number.parseInt(raw ?? '', 10);
   return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
+}
+
+// Legacy links can lose their last Runs parameter when the user clears a filter.
+function runListParams(params: URLSearchParams) {
+  const next = new URLSearchParams(params);
+  if (!next.has('view')) next.set('view', 'evals');
+  return next;
 }
 
 const PROMOTABLE_RUN_RE = /^job-[A-Za-z0-9._-]{1,64}$/;
@@ -194,7 +201,11 @@ export function EvalsPage() {
     [searchParams]
   );
   const selectedCompareIds = useMemo(() => decodeCompareParam(searchParams.get('compare')), [searchParams]);
-  const isCompareMode = searchParams.get('mode') === 'compare';
+  const isCompareMode =
+    searchParams.get('mode') === 'compare' &&
+    !searchParams.get('run') &&
+    selectedCompareIds.length >= MIN_COMPARE_MEASUREMENTS;
+  const selectingRuns = !isCompareMode && searchParams.get('view') === 'compare' && !searchParams.get('run');
 
   const params = useCatalogParams();
   const kit = useKit();
@@ -256,19 +267,6 @@ export function EvalsPage() {
   const gateMetricCis = useSwrAnalyticsQuery('eval_gate_metric_cis', params, { autoStart: hasGateMetricResults });
   const hasAnyShakedownRun = useMemo(() => (gate.data ?? []).some((r) => isShakedownVariant(r.variant)), [gate.data]);
   const pilotTaskRates = useSwrAnalyticsQuery('eval_pilot_task_rates', params, { autoStart: hasAnyShakedownRun });
-  const runTaskRatesQuery = useSwrAnalyticsQuery('eval_run_task_rates', params, {
-    autoStart: Boolean(searchParams.get('run')?.trim()),
-  });
-  const taskRatesByRun = useMemo(() => {
-    const map = new Map<string, RunTaskRateRow[]>();
-    if (runTaskRatesQuery.error || !runTaskRatesQuery.data) return map;
-    for (const r of runTaskRatesQuery.data) {
-      const list = map.get(r.run_id) ?? [];
-      list.push(r);
-      map.set(r.run_id, list);
-    }
-    return map;
-  }, [runTaskRatesQuery.data, runTaskRatesQuery.error]);
   const reviewQueueSummary = useSwrReviewQueue();
   // Presence-gated OBO aggregate count of PASSING trials awaiting integrity review (Austin R3 narrow owner rule #3).
   const passingPendingIntegrity = useSwrAnalyticsQuery('eval_passing_pending_integrity', params, {
@@ -481,7 +479,7 @@ export function EvalsPage() {
 
   const closeRunDetail = () => {
     if (searchParams.has('run')) {
-      const nextParams = new URLSearchParams(searchParams);
+      const nextParams = runListParams(searchParams);
       nextParams.delete('run');
       setSearchParams(nextParams, { replace: true });
     }
@@ -1063,7 +1061,7 @@ export function EvalsPage() {
 
   const handleTabChange = useCallback(
     (nextTab: EvalsListTab) => {
-      const nextParams = new URLSearchParams(searchParams);
+      const nextParams = runListParams(searchParams);
       nextParams.delete('page');
       if (nextTab === 'all') nextParams.delete('tab');
       else nextParams.set('tab', nextTab);
@@ -1074,7 +1072,7 @@ export function EvalsPage() {
 
   const handleFilterChange = useCallback(
     (patch: Partial<EvalsListFilters>) => {
-      const nextParams = new URLSearchParams(searchParams);
+      const nextParams = runListParams(searchParams);
       nextParams.delete('page');
       const setOrDelete = (paramKey: string, val: string | undefined) => {
         if (val === undefined) return;
@@ -1094,7 +1092,7 @@ export function EvalsPage() {
   );
 
   const handleClearFilters = useCallback(() => {
-    const nextParams = new URLSearchParams(searchParams);
+    const nextParams = runListParams(searchParams);
     for (const k of ['q', 'harness', 'suite', 'model', 'skill', 'verdict', 'page']) {
       nextParams.delete(k);
     }
@@ -1104,7 +1102,7 @@ export function EvalsPage() {
   const handlePageChange = useCallback(
     (nextPage: number) => {
       const safe = Math.max(1, Math.trunc(nextPage));
-      const nextParams = new URLSearchParams(searchParams);
+      const nextParams = runListParams(searchParams);
       if (safe <= 1) nextParams.delete('page');
       else nextParams.set('page', String(safe));
       setSearchParams(nextParams, { replace: true });
@@ -1127,7 +1125,7 @@ export function EvalsPage() {
         : selectedCompareIds.length < MAX_COMPARE_MEASUREMENTS
           ? [...selectedCompareIds, measurementId]
           : selectedCompareIds;
-      const nextParams = new URLSearchParams(searchParams);
+      const nextParams = runListParams(searchParams);
       const encoded = encodeCompareParam(next);
       if (encoded) nextParams.set('compare', encoded);
       else nextParams.delete('compare');
@@ -1137,7 +1135,7 @@ export function EvalsPage() {
   );
 
   const handleClearCompareSelection = useCallback(() => {
-    const nextParams = new URLSearchParams(searchParams);
+    const nextParams = runListParams(searchParams);
     nextParams.delete('compare');
     nextParams.delete('mode');
     setSearchParams(nextParams, { replace: true });
@@ -1148,6 +1146,7 @@ export function EvalsPage() {
     const nextParams = new URLSearchParams(searchParams);
     nextParams.set('compare', encodeCompareParam(selectedCompareIds));
     nextParams.set('mode', 'compare');
+    nextParams.set('view', 'compare');
     nextParams.delete('run');
     setSearchParams(nextParams, { replace: true });
   }, [searchParams, selectedCompareIds, setSearchParams]);
@@ -1155,13 +1154,14 @@ export function EvalsPage() {
   const handleCloseCompare = useCallback(() => {
     const nextParams = new URLSearchParams(searchParams);
     nextParams.delete('mode');
+    nextParams.set('view', 'evals');
     setSearchParams(nextParams, { replace: true });
   }, [searchParams, setSearchParams]);
 
   const handleCompareMatching = useCallback(
     (matchingIds: readonly string[]) => {
       const encoded = encodeCompareParam(matchingIds);
-      const nextParams = new URLSearchParams(searchParams);
+      const nextParams = runListParams(searchParams);
       if (encoded) {
         nextParams.set('compare', encoded);
         nextParams.set('mode', 'compare');
@@ -1176,7 +1176,7 @@ export function EvalsPage() {
 
   const handleFilterByConfig = useCallback(
     (cfg: ConfigVersionRow) => {
-      const nextParams = new URLSearchParams();
+      const nextParams = new URLSearchParams({ view: 'evals' });
       if (cfg.harness.trim()) nextParams.set('harness', cfg.harness.trim());
       if (cfg.model.trim()) nextParams.set('model', cfg.model.trim());
       if (cfg.skills.length > 0 && cfg.skills[0]?.trim()) {
@@ -1208,14 +1208,95 @@ export function EvalsPage() {
     return map;
   }, [measurementsPage.items]);
 
+  const compareQueries = [compareTasksQuery, measurementsListQuery, gate];
+  const compareLoading = compareQueries.some((q) => q.loading || q.refreshing);
+  const compareSourceError =
+    compareTasksQuery.error ??
+    measurementsListQuery.error ??
+    gate.error ??
+    ((compareTasksQuery.data?.length ?? 0) >= 4000
+      ? 'This comparison reached the task limit. Select fewer runs to avoid comparing a partial set.'
+      : null);
+  const compareBlocked =
+    compareLoading || Boolean(compareSourceError) || compareQueries.some((q) => q.isStale || !q.data);
+
   const compareModel = useMemo(() => {
     if (!isCompareMode) return null;
+    const unavailable = () => buildCompareModel({ measurements: [], taskRows: [] });
+    if (compareBlocked) return unavailable();
     const taskRows = compareTasksQuery.data ?? [];
     const measurements: CompareMeasurementInput[] = [];
 
+    // One run can have many tasks, but it must identify exactly one selected arm.
+    const taskByRun = new Map<string, (typeof taskRows)[number]>();
+    for (const row of taskRows) {
+      if (!selectedCompareIds.includes(row.measurement_id) || !row.run_id?.trim() || !row.gated_at?.trim())
+        return unavailable();
+      const prior = taskByRun.get(row.run_id);
+      if (
+        prior &&
+        (prior.measurement_id !== row.measurement_id ||
+          prior.gated_at !== row.gated_at ||
+          prior.card_task_movement !== row.card_task_movement ||
+          prior.suite !== row.suite ||
+          prior.suite_digest !== row.suite_digest ||
+          prior.is_reference !== row.is_reference ||
+          prior.is_sandbox_void !== row.is_sandbox_void ||
+          prior.is_withheld !== row.is_withheld)
+      )
+        return unavailable();
+      taskByRun.set(row.run_id, row);
+    }
+
+    // The 25 most recent gate rows can cover only part of an off-page measurement.
+    // Enrich known arms by run ID without letting that window define membership.
+    const gateRows = gate.data ?? [];
+    const gateByRun = new Map<string, (typeof gateRows)[number]>();
+    for (const row of gateRows) {
+      const mid = row.card_comparison?.trim() || row.run_id;
+      const task = taskByRun.get(row.run_id);
+      if (!task && !selectedCompareIds.includes(mid)) continue;
+      const isReference =
+        row.card_arm?.toLowerCase() === 'current' ||
+        (row.run_id === mid && row.verdict?.toLowerCase() === 'no_baseline');
+      if (
+        !task ||
+        task.measurement_id !== mid ||
+        task.gated_at !== row.gated_at ||
+        task.is_reference !== isReference ||
+        gateByRun.has(row.run_id)
+      )
+        return unavailable();
+      gateByRun.set(row.run_id, row);
+    }
+
     for (const mid of selectedCompareIds) {
+      const taskArms = [...taskByRun.values()].filter((row) => row.measurement_id === mid);
+      const firstTask = taskArms[0];
+      if (
+        !firstTask ||
+        taskArms.some((row) => row.suite !== firstTask.suite || row.suite_digest !== firstTask.suite_digest)
+      ) {
+        return unavailable();
+      }
+      // Use the same scope whether or not the run happens to be on the current list page.
+      const candidates = taskArms.filter((row) => !row.is_reference);
+      const allCandidatesWithheld = candidates.length > 0 && candidates.every((row) => row.is_withheld);
       const fromList = measurementsById.get(mid);
       if (fromList) {
+        // The list pages whole measurements, so its arm set must agree in both directions.
+        const listedIds = new Set(fromList.allArms.map((arm) => arm.runId));
+        if (
+          listedIds.size !== fromList.allArms.length ||
+          listedIds.size !== taskArms.length ||
+          taskArms.some((row) => !listedIds.has(row.run_id)) ||
+          fromList.allArms.some((arm) => {
+            const task = taskByRun.get(arm.runId);
+            return task?.is_reference !== arm.isReference || task.gated_at !== arm.gatedAt;
+          }) ||
+          (fromList.suiteDigest && firstTask.suite_digest && fromList.suiteDigest !== firstTask.suite_digest)
+        )
+          return unavailable();
         const arms: CompareArmInput[] = fromList.allArms.map((arm) => {
           const cfg = configByRunId.get(arm.runId);
           return {
@@ -1230,7 +1311,7 @@ export function EvalsPage() {
             gatedPassAt1: arm.passAt1,
             gatedBaselinePassAt1: arm.baselinePassAt1,
             gatedDelta: arm.isWithheld || arm.isSandboxVoid ? null : arm.delta,
-            gatedTasks: arm.tasks,
+            gatedTasks: parseTaskMovementLabel(taskByRun.get(arm.runId)?.card_task_movement)?.total ?? null,
             estListCostPerSuccess: arm.estListCostPerSuccess,
           };
         });
@@ -1240,100 +1321,63 @@ export function EvalsPage() {
           suiteDigest: fromList.suiteDigest,
           latestGatedAt: fromList.latestGatedAt,
           isSandboxVoid: fromList.isSandboxVoid,
-          isWithheld: fromList.status === 'incomplete' && fromList.candidateArms.every((a) => a.isWithheld),
+          isWithheld: allCandidatesWithheld,
           arms,
         });
         continue;
       }
 
-      // Fallback 1: gate_results rows when a direct-linked measurement isn't on the current list page.
-      const gateMatches = mergedGateRows.filter((r) => {
-        const cmp = r.card_comparison?.trim();
-        return (cmp || r.run_id) === mid;
-      });
-      if (gateMatches.length > 0) {
-        const firstRow = gateMatches[0];
-        const digestFromTasks = taskRows.find((t) => t.measurement_id === mid && t.suite_digest)?.suite_digest ?? null;
-        const arms: CompareArmInput[] = gateMatches.map((r) => {
-          const cfg = configByRunId.get(r.run_id);
-          const verdictLower = (r.verdict ?? '').trim().toLowerCase();
-          const cardVerdictLower = (r.card_verdict ?? r.verdict ?? '').trim().toLowerCase();
-          const isRef =
-            r.card_arm?.trim().toLowerCase() === 'current' || (r.run_id === mid && verdictLower === 'no_baseline');
-          const isVoid = isSandboxVoidRow(r);
-          const isWithheld = cardVerdictLower === 'incomplete' && verdictLower !== 'no_baseline';
-          return {
-            runId: r.run_id,
-            isReference: isRef,
-            armLabel: r.card_arm?.trim() || (isRef ? 'current' : r.model || r.run_id),
-            isWithheld,
-            isSandboxVoid: isVoid,
-            configFingerprint: cfg?.config_fingerprint ?? null,
-            configVersionName: cfg?.config_version_name ?? null,
-            configSnapshot: cfg ?? null,
-            gatedPassAt1: r.pass_at_1 ?? null,
-            gatedBaselinePassAt1: r.baseline_pass_at_1 ?? null,
-            gatedDelta: isWithheld || isVoid ? null : (r.delta ?? null),
-            gatedTasks: r.tasks ?? null,
-            estListCostPerSuccess: r.est_list_cost_per_success ?? null,
-          };
-        });
-        measurements.push({
-          measurementId: mid,
-          suite: firstRow.suite ?? '',
-          suiteDigest: digestFromTasks,
-          latestGatedAt: firstRow.gated_at ?? '',
-          isSandboxVoid: arms.some((a) => a.isSandboxVoid),
-          isWithheld: arms.some((a) => !a.isReference && a.isWithheld),
-          arms,
-        });
-        continue;
-      }
-
-      // Fallback 2 (CMP-3): older direct-linked measurements beyond gate_results's 25-row cap
-      // still have full arm/task rows in eval_compare_tasks + eval_config_versions.
-      const measTaskRows = taskRows.filter((t) => t.measurement_id === mid);
-      if (measTaskRows.length === 0) continue;
-      const seenRunIds = new Map<string, (typeof measTaskRows)[number]>();
-      for (const tr of measTaskRows) {
-        if (!seenRunIds.has(tr.run_id)) seenRunIds.set(tr.run_id, tr);
-      }
-      const firstTask = measTaskRows[0];
-      const digestFromTasks = measTaskRows.find((t) => t.suite_digest)?.suite_digest ?? null;
-      const arms: CompareArmInput[] = [...seenRunIds.entries()].map(([runId, tr]) => {
+      // CMP-3 also covers older links with no remaining gate rows.
+      const firstGate = gateRows.find((row) => (row.card_comparison?.trim() || row.run_id) === mid);
+      const arms: CompareArmInput[] = taskArms.map((tr) => {
+        const runId = tr.run_id;
+        const row = gateByRun.get(runId);
         const cfg = configByRunId.get(runId);
         const isRef = tr.is_reference === true;
-        const isVoid = tr.is_sandbox_void === true;
-        const isWithheld = tr.is_withheld === true;
+        const isVoid = tr.is_sandbox_void === true || Boolean(row && isSandboxVoidRow(row));
+        const verdict = row?.verdict?.trim().toLowerCase();
+        const isWithheld =
+          tr.is_withheld === true ||
+          ((row?.card_verdict ?? verdict)?.trim().toLowerCase() === 'incomplete' && verdict !== 'no_baseline');
         return {
           runId,
           isReference: isRef,
-          armLabel: isRef ? 'current' : cfg?.variant?.replace(/^arm:/, '') || cfg?.model || runId,
+          armLabel:
+            row?.card_arm?.trim() ||
+            (isRef ? 'current' : cfg?.variant?.replace(/^arm:/, '') || row?.model || cfg?.model || runId),
           isWithheld,
           isSandboxVoid: isVoid,
           configFingerprint: cfg?.config_fingerprint ?? null,
           configVersionName: cfg?.config_version_name ?? null,
           configSnapshot: cfg ?? null,
-          gatedPassAt1: null,
-          gatedBaselinePassAt1: null,
-          gatedDelta: null,
-          gatedTasks: null,
-          estListCostPerSuccess: null,
+          gatedPassAt1: row?.pass_at_1 ?? null,
+          gatedBaselinePassAt1: row?.baseline_pass_at_1 ?? null,
+          gatedDelta: isWithheld || isVoid ? null : (row?.delta ?? null),
+          gatedTasks: parseTaskMovementLabel(tr.card_task_movement)?.total ?? null,
+          estListCostPerSuccess: row?.est_list_cost_per_success ?? null,
         };
       });
       measurements.push({
         measurementId: mid,
         suite: firstTask.suite ?? '',
-        suiteDigest: digestFromTasks,
-        latestGatedAt: '',
+        suiteDigest: firstTask.suite_digest ?? null,
+        latestGatedAt: firstGate?.gated_at ?? '',
         isSandboxVoid: arms.some((a) => a.isSandboxVoid),
-        isWithheld: arms.some((a) => !a.isReference && a.isWithheld),
+        isWithheld: allCandidatesWithheld,
         arms,
       });
     }
 
     return buildCompareModel({ measurements, taskRows });
-  }, [isCompareMode, selectedCompareIds, measurementsById, configByRunId, mergedGateRows, compareTasksQuery.data]);
+  }, [
+    isCompareMode,
+    compareBlocked,
+    selectedCompareIds,
+    measurementsById,
+    configByRunId,
+    gate.data,
+    compareTasksQuery.data,
+  ]);
 
   const selectedParentStudy = useMemo(
     () =>
@@ -1352,14 +1396,67 @@ export function EvalsPage() {
         : null,
     [selectedParentStudy, selectedRunRow]
   );
-  const versionMeasurement = selectedRunRow?.card_comparison?.trim() ?? '';
+  const versionMeasurement = selectedRunRow?.card_comparison?.trim() || selectedRunRow?.run_id || '';
   const versionParams = useMemo(
     () => ({ catalog: sql.string(kit.catalog), measurement_ids: sql.string(versionMeasurement) }),
     [kit.catalog, versionMeasurement]
   );
   const versionTasks = useSwrAnalyticsQuery('eval_compare_tasks', versionParams, {
-    autoStart: Boolean(versionMeasurement && (selectedParentMeasurement?.arms.length ?? 0) > 1 && !isCompareMode),
+    autoStart: Boolean(versionMeasurement && !isCompareMode),
   });
+  const taskData = versionTasks.data;
+  const taskDataPending = versionTasks.loading || versionTasks.refreshing;
+  const taskDataUnavailable = taskDataPending || Boolean(versionTasks.error || versionTasks.isStale);
+  const verifiedDetailTasks = useMemo(() => {
+    type TaskRows = NonNullable<typeof taskData>;
+    const unavailable = () => new Map<string, TaskRows>();
+    if (!selectedRunRow || taskDataUnavailable || !taskData || taskData.length >= 4000) return unavailable();
+    const expected = new Map(
+      selectedParentMeasurement?.arms.map((a) => [a.row.run_id, a.row]) ?? [[selectedRunRow.run_id, selectedRunRow]]
+    );
+    const byRun = new Map<string, TaskRows>();
+    const versions = new Map<string, Set<string>>();
+    const seen = new Set<string>();
+    for (const task of taskData) {
+      const row = expected.get(task.run_id);
+      if (task.measurement_id !== versionMeasurement) return unavailable();
+      if (!row) continue;
+      const current =
+        row.card_arm?.trim().toLowerCase() === 'current' ||
+        (row.run_id === versionMeasurement && row.verdict?.trim().toLowerCase() === 'no_baseline');
+      if (row.gated_at !== task.gated_at || row.suite !== task.suite || task.is_reference !== current)
+        return unavailable();
+      const key = JSON.stringify([task.run_id, task.task_name]);
+      if (seen.has(key)) return unavailable();
+      seen.add(key);
+      if (task.score_status !== 'verified' || task.is_quarantined || task.is_withheld || task.is_sandbox_void) continue;
+      if (
+        !task.task_checksum?.trim() ||
+        !task.suite_digest?.trim() ||
+        !Number.isSafeInteger(task.trial_count) ||
+        task.trial_count < 0 ||
+        !Number.isSafeInteger(task.pass_count) ||
+        task.pass_count < 0 ||
+        task.pass_count > task.trial_count
+      )
+        return unavailable();
+      const checksums = versions.get(task.task_name) ?? new Set<string>();
+      checksums.add(task.task_checksum);
+      versions.set(task.task_name, checksums);
+      const tasks = byRun.get(task.run_id) ?? [];
+      tasks.push(task);
+      byRun.set(task.run_id, tasks);
+    }
+    // Both the detail table and the direct version comparison use the same verified rows.
+    // A changed task cannot become a regression against an older version with the same name.
+    for (const [runId, tasks] of byRun) {
+      byRun.set(
+        runId,
+        tasks.filter((task) => versions.get(task.task_name)?.size === 1)
+      );
+    }
+    return byRun;
+  }, [selectedRunRow, selectedParentMeasurement, versionMeasurement, taskData, taskDataUnavailable]);
   const taskQuarantine = useSwrAnalyticsQuery('task_quarantine', params, {
     autoStart: isLegacySuitesLink,
   });
@@ -1507,7 +1604,30 @@ export function EvalsPage() {
   return (
     <div className="min-w-0 max-w-full space-y-5">
       <div data-tour="evals">
-        <PageHeader title={PAGE_PLAIN_COPY.evals.title} />
+        <PageHeader
+          title={
+            selectedRunRow
+              ? 'Run details'
+              : isCompareMode || selectingRuns
+                ? 'Compare runs'
+                : PAGE_PLAIN_COPY.evals.title
+          }
+          description={
+            selectingRuns
+              ? 'Select two to four measurements of the same benchmark to compare task outcomes.'
+              : !isCompareMode && !selectedRunRow
+                ? 'Inspect measured outcomes, configurations, cost and reliability.'
+                : undefined
+          }
+          actions={
+            !selectedRunRow &&
+            !isCompareMode && (
+              <Link to="/evals?view=studies" className="text-sm font-medium text-link hover:underline">
+                View business metrics by study
+              </Link>
+            )
+          }
+        />
       </div>
 
       {/* ---- Measurement detail view (`results-view-r1.png` / `board-evals-measurement.png`) ---- */}
@@ -1590,13 +1710,9 @@ export function EvalsPage() {
                           metricEvidence: metricCisByRun.get(a.row.run_id) ?? [],
                           metricState,
                           telemetry: latencyByRun.get(a.row.run_id) ?? null,
-                          taskRates: taskRatesByRun.get(a.row.run_id) ?? [],
+                          taskRates: verifiedDetailTasks.get(a.row.run_id) ?? [],
                           pendingPassingTrials: passingPendingByRun.get(a.row.run_id),
-                          versionTasks: versionTasks.error
-                            ? []
-                            : versionTasks.data?.filter(
-                                (t) => t.run_id === a.row.run_id && t.measurement_id === versionMeasurement
-                              ),
+                          versionTasks: verifiedDetailTasks.get(a.row.run_id) ?? [],
                           descriptiveSuppressed: a.descriptiveSuppressed,
                           comparisonWithheld: a.isReference
                             ? a.comparisonWithheld && a.verdict.rung !== 'no_baseline'
@@ -1605,8 +1721,15 @@ export function EvalsPage() {
                       })
                   : undefined
               }
-              runTaskRates={taskRatesByRun.get(selectedRunRow.run_id) ?? []}
-              referenceTaskRates={referenceArm ? (taskRatesByRun.get(referenceArm.run_id) ?? []) : []}
+              runTaskRates={verifiedDetailTasks.get(selectedRunRow.run_id) ?? []}
+              referenceTaskRates={referenceArm ? (verifiedDetailTasks.get(referenceArm.run_id) ?? []) : []}
+              taskEvidenceNote={
+                !verifiedDetailTasks.get(selectedRunRow.run_id)?.length
+                  ? taskDataPending
+                    ? 'Checking verified task scores…'
+                    : 'Verified task scores are unavailable for this scoring decision. The recorded verdict is unchanged.'
+                  : undefined
+              }
               passingPendingIntegrityCount={passingPendingByRun.get(selectedRunRow.run_id) ?? null}
               asOf={gate.asOf}
               refreshing={gate.refreshing}
@@ -1618,7 +1741,10 @@ export function EvalsPage() {
               }
               refreshingResults={Boolean(refreshingResultsByRun[selectedRunRow.run_id])}
               refreshCooldownActive={Boolean(refreshCooldownByRun[selectedRunRow.run_id])}
-              onRefreshResults={() => void refreshRunGateResults(selectedRunRow.run_id)}
+              onRefreshResults={() => {
+                void refreshRunGateResults(selectedRunRow.run_id);
+                void versionTasks.revalidate?.();
+              }}
               promotable={
                 isPromotableRun(selectedRunRow.run_id, gateVerdict(selectedRunRow).rung, selectedRunRow.variant) &&
                 (!selectedRunGroup || selectedRunGroup.canApprove)
@@ -1751,23 +1877,34 @@ export function EvalsPage() {
           onCompareMatching={handleCompareMatching}
           onOpenMeasurement={(runId) => {
             const nextParams = new URLSearchParams(searchParams);
-            nextParams.delete('mode');
+            nextParams.set('view', 'compare');
             nextParams.set('run', runId);
-            setSearchParams(nextParams, { replace: true });
+            setSearchParams(nextParams);
           }}
           onCopyLink={handleCopyCompareLink}
           linkCopied={compareLinkCopied}
           onFilterByConfig={handleFilterByConfig}
           reviewQueuesHref={reviewQueuesHref}
-          loading={compareTasksQuery.loading || measurementsListQuery.loading}
-          error={compareTasksQuery.error}
+          loading={compareLoading}
+          onRefresh={() => {
+            for (const query of compareQueries) void query.revalidate?.();
+          }}
+          error={
+            compareSourceError ??
+            (!compareLoading &&
+            (compareModel.status === 'insufficient_selection' ||
+              (compareModel.status === 'ready' &&
+                compareModel.selectedMeasurementIds.length !== selectedCompareIds.length))
+              ? 'Some selected runs are unavailable or have changed. Refresh to check the latest scores, or select other runs.'
+              : null)
+          }
         />
       )}
 
       {/* ---- EVALS LIST (Fable EvalsList board: All / Needs you / Pinned, 25/page, 5 filters, per-user pins) ---- */}
       {!selectedRunRow && !isLegacySuitesLink && !isCompareMode && (
         <div className="min-w-0 space-y-5" data-testid="evals-section-measurements">
-          {measurementGroups.length > 0 && (
+          {!selectingRuns && measurementGroups.length > 0 && (
             <div className="space-y-3" data-testid="evals-measurement-groups">
               {measurementGroups.map((group) => (
                 <MeasurementGroupCard
@@ -1782,6 +1919,7 @@ export function EvalsPage() {
 
           <EvalsListView
             page={measurementsPage}
+            selectingRuns={selectingRuns}
             activeTab={activeTab}
             onTabChange={handleTabChange}
             pinnedIds={pinnedIds}

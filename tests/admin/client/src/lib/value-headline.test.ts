@@ -225,7 +225,7 @@ describe('value-headline (O-1)', () => {
     for (const item of model.items) {
       expect(item.sentence).not.toMatch(/\bimproved\b/i);
       expect(item.nextActionLabel).toBe('Next: open Evaluations');
-      expect(item.nextActionTo).toBe('/evals');
+      expect(item.nextActionTo).toBe('/evals?view=evals');
     }
     expect(model.items.find((i) => i.suiteSlug === 'bug-fixes')?.sentence).toContain(
       "There's no accepted baseline yet."
@@ -289,6 +289,7 @@ describe('value-headline (O-1)', () => {
     expect(model.items[0].suiteSlug).toBe('bug-fixes');
     expect(model.items[0].kind).toBe('broken');
     expect(model.items[0].runId).toBe('job-new-broken');
+    expect(model.items[0].nextActionTo).toBe('/evals?view=evals');
     expect(model.items[0].sentence).toBe(
       'The latest bug-fix evaluation failed a hard safety or stability check, measured on 20 trials.'
     );
@@ -296,6 +297,7 @@ describe('value-headline (O-1)', () => {
 
     expect(model.items[1].suiteSlug).toBe('sql-migrations');
     expect(model.items[1].kind).toBe('better');
+    expect(model.items[1].nextActionTo).toBeNull();
   });
 
   it('shows starter_only state when only smoke/starter/calibrated runs exist without own-work tags, and caps ready rows at MAX_HEADLINE_ROWS', () => {
@@ -433,6 +435,7 @@ describe('value-headline basis invariant (O-4)', () => {
       if (model.state !== 'ready') continue;
       const item = model.items[0];
       expect(item.kind, c.name).toBe(c.expectedKind);
+      expect(item.nextActionTo).toBe(c.name === 'worse' ? '/evals?view=evals' : null);
       // Never mix weighted pass rates (72% / 71.7%) with unweighted delta (+2.0 pts).
       expect(item.sentence, `${c.name}: must not print weighted 72%`).not.toContain('72%');
       expect(item.sentence, `${c.name}: must not print weighted 71.7%`).not.toContain('71.7%');

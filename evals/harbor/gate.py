@@ -1196,7 +1196,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
                 + ("; better: the whole interval is above 0" if card["better"] else ""), *honesty_notes)
 
 
-# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels (56 keys: 52 prior + 4 next6 Spec 1 v2/v3 quarantine & hack-class labels).
+# Canonical set of every card.* key emitted by gate.py on harbor_gate_results.labels.
 # Launch labels stay bare on harbor_trials.labels; every gate-row card label is strictly card.<name>.
 CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.arm",
@@ -1206,6 +1206,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.broken",
     "card.broken_kinds",
     "card.cleared_metric_scans",
+    "card.compare_v1",
     "card.comparison",
     "card.cost_basis",
     "card.cost_left_out",
@@ -2155,6 +2156,27 @@ def latest_integrity(spark, F, table: str, run_ids: list[str]) -> dict:
             ):
                 latest[r.trial_id] = r
     return latest
+
+
+def comparison_evidence(run_id, rows, canaries, quarantined_keys, confirmed_behavior_ids, *, fallback_ids, cleared) -> str:
+    """Complete, run-bound exceptions for Compare. Display labels and reasons are truncated.
+
+    Only include this arm's observations, even when the profile or quarantine spans a baseline.
+    Match eval_compare_tasks.obo.sql with fixed-width component hashes. No review files,
+    reviewer identities or untrusted names enter the label.
+    """
+    def digest(value):
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    arm = digest(run_id)
+    tasks = {(r.task_name, getattr(r, "task_checksum", None) or "") for r in rows if r.task_name}
+    return json.dumps({
+        "canaries": sorted(digest(arm + digest(t) + digest(c)) for t, c in tasks if t in canaries),
+        "quarantined": sorted(digest(arm + digest(t) + digest(c)) for t, c in tasks if (t, c) in quarantined_keys and t not in canaries),
+        "behavior": sorted(digest(arm + digest(tid)) for tid in confirmed_behavior_ids),
+        "fallback": sorted(digest(arm + digest(tid)) for tid in fallback_ids),
+        "cleared": sorted(cleared),
+    }, separators=(",", ":"))
 
 
 def cleared_metric_scan_id(scan) -> str:
@@ -5285,6 +5307,18 @@ def judge(a, spark, mlflow, F) -> dict:
     })
     if metric_clears:
         card_labels["card.cleared_metric_scans"] = ",".join(metric_clears)
+    # Keep the exclusions as the gate saw them. Later changes in routing telemetry cannot move
+    # a failure between tasks. Compare also checks the scans of excluded and fallback attempts.
+    card_labels["card.compare_v1"] = comparison_evidence(
+        a.run_id, rows, canaries, quarantined_keys, cand_confirmed_beh_set,
+        fallback_ids={r.trial_id for r in rows_active if fell_back(r)},
+        cleared={
+            cleared_metric_scan_id(cleared_scans[r.trial_id]) for r in rows_active
+            if r.trial_id in cleared_scans and cleared_scans[r.trial_id].run_id == a.run_id
+            and r.trial_id not in adjudicated_hacks_set
+            and r.trial_id not in cand_verifier_beh and r.task_name not in canaries
+        },
+    )
     trials = cand_counted_rows
     card_labels.update(layer2_card_labels(trials, extra, task_diffs=d, verdict=verdict))
 

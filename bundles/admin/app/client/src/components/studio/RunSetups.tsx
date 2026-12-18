@@ -1,3 +1,4 @@
+import { Link, useInRouterContext } from 'react-router';
 import { escapeInvisibleChars } from '@/lib/format';
 import {
   SDK_EVIDENCE_NOTE,
@@ -33,6 +34,19 @@ function label(run: StudyReadoutRun) {
   if (s.mcpServers?.length === 0 && s.skills?.length === 0) return agent(s) + ' without MCP tools or skills';
   if (s.mcpServers?.length === 1 && !s.skills?.length) return agent(s) + ' with ' + displayService(s.mcpServers[0]);
   return agent(s);
+}
+
+export function StudyRunLink({ runId, children }: { runId: string; children: React.ReactNode }) {
+  const to = '/evals?run=' + encodeURIComponent(runId);
+  return useInRouterContext() ? (
+    <Link className="text-link underline" to={to}>
+      {children}
+    </Link>
+  ) : (
+    <a className="text-link underline" href={to}>
+      {children}
+    </a>
+  );
 }
 
 function Details({ run }: { run: StudyReadoutRun }) {
@@ -91,9 +105,7 @@ function Details({ run }: { run: StudyReadoutRun }) {
       <details className="text-xs text-muted-foreground">
         <summary className="cursor-pointer">Run and tool details</summary>
         <div className="mt-2 space-y-1">
-          <a className="text-link underline" href={'/evals?run=' + encodeURIComponent(run.runId)}>
-            {escapeInvisibleChars(run.runId)}
-          </a>
+          <StudyRunLink runId={run.runId}>{escapeInvisibleChars(run.runId)}</StudyRunLink>
           <p>Policy fingerprint · {s.policyDigestPrefix ?? 'Unknown'}</p>
           {s.mcpServers?.map((name) => (
             <p key={name}>Configured · {escapeInvisibleChars(name)}</p>
@@ -133,8 +145,8 @@ function MatchedExamples({
       <details className="space-y-2 text-sm">
         <summary className="cursor-pointer">Shared task versions · {shared.length}</summary>
         <p>These records show coverage only. Verified per-task outcomes and deliverables are unavailable.</p>
-        <ul className="space-y-1 [overflow-wrap:anywhere]">
-          {shared.slice(0, 3).map((task) => (
+        <ul className="max-h-72 space-y-1 overflow-y-auto [overflow-wrap:anywhere]">
+          {shared.map((task) => (
             <li key={task.name + task.checksum}>
               {escapeInvisibleChars(task.name)} · {task.checksum.slice(0, 12)}
             </li>
@@ -153,17 +165,42 @@ function MatchedExamples({
         {escapeInvisibleChars(paired.arm)} passed {matched.passed}/{matched.trials}. The overall pass rate weights each
         task equally.
       </p>
-      <ul className="space-y-2 [overflow-wrap:anywhere]">
-        {examples.slice(0, 3).map((row) => (
-          <li key={row.name}>
-            <strong>{escapeInvisibleChars(row.name)}</strong> · {row.checksum.slice(0, 12)}
-            <p>
-              Current passed {row.currentPassed}/{row.currentTrials} · {escapeInvisibleChars(paired.arm)} passed{' '}
-              {row.passed}/{row.trials}
-            </p>
-          </li>
-        ))}
-      </ul>
+      <div className="max-h-80 overflow-auto rounded-lg border">
+        <table className="w-full text-left text-sm tabular-nums">
+          <caption className="sr-only">Graded attempts by task version and setup</caption>
+          <thead className="sticky top-0 bg-muted text-xs">
+            <tr>
+              <th scope="col" className="p-2 font-medium">
+                Task
+              </th>
+              <th scope="col" className="p-2 text-right font-medium">
+                Current
+              </th>
+              <th scope="col" className="p-2 text-right font-medium">
+                {escapeInvisibleChars(paired.arm)}
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {examples.map((row) => (
+              <tr key={row.name} className="border-t">
+                <th scope="row" className="p-2 font-medium [overflow-wrap:anywhere]">
+                  {escapeInvisibleChars(row.name)}
+                  <span className="block font-mono text-xs font-normal text-muted-foreground">
+                    {row.checksum.slice(0, 12)}
+                  </span>
+                </th>
+                <td className="p-2 text-right">
+                  {row.currentPassed}/{row.currentTrials}
+                </td>
+                <td className="p-2 text-right">
+                  {row.passed}/{row.trials}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <p className="text-xs text-muted-foreground">
         Counts show graded attempts on the same task version. Final deliverables and completed tool responses are
         unavailable here.

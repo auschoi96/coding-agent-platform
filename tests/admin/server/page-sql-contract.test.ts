@@ -1436,8 +1436,8 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });
 
-  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to 66 card.* keys, zero bare reads', () => {
-    // The 64 v3.13 keys plus the study comparison and reviewed scan identities.
+  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to 67 card.* keys, zero bare reads', () => {
+    // Includes study comparison, reviewed scan identities and run-bound comparison evidence.
     // The only non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
     const DESIGN_E8_V32_CARD_LABEL_KEYS = [
       'card.arm',
@@ -1447,6 +1447,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.broken',
       'card.broken_kinds',
       'card.cleared_metric_scans',
+      'card.compare_v1',
       'card.comparison',
       'card.cost_basis',
       'card.cost_left_out',
@@ -1509,7 +1510,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     ] as const;
 
     const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(66);
+    expect(allowedKeys.size).toBe(67);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)
@@ -1564,7 +1565,9 @@ describe('page-sql-contract (Terraform schema twin)', () => {
           const isTrialLabel =
             (alias && trialAliases.has(alias)) || (!alias && readsTrials && !readsGateResults && !readsMetricResults);
           if (isTrialLabel) {
-            if (!allowedTrialLabelKeys.has(key)) {
+            const compareEvidence =
+              file === 'eval_compare_tasks.obo.sql' && ['configured_aux_services', 'comparison', 'arm'].includes(key);
+            if (!compareEvidence && !allowedTrialLabelKeys.has(key)) {
               badTrial.push(`${file}:${alias || 'unaliased'}.${key}`);
             }
             continue;
@@ -2283,16 +2286,15 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(cmpSql).toMatch(/SELECT\s+DISTINCT\s+explode\s*\(\s*slice\s*\([\s\S]*?,\s*1\s*,\s*4\s*\)/i);
     // MF-1 guard: clean no_baseline (verdict='no_baseline') is never withheld even when card.verdict='incomplete'.
     expect(cmpSql).toMatch(/LOWER\s*\(\s*COALESCE\s*\(\s*g\.verdict\s*,\s*''\s*\)\s*\)\s*<>\s*'no_baseline'/i);
-    // S2 guard: reference arm isolated hack is excluded (not counted as failed in trial_count),
-    // and human-cleared scanner flags on runs with zero confirmed hacks keep their real reward (has_confirmed_hack = false).
-    // Defence-in-depth SHOULD (08:36Z): verifier rewards.integrity <> 0 on pass_count stays OUTSIDE the has_confirmed_hack=false shortcut.
-    expect(cmpSql).toMatch(/tr\.is_reference\s*=\s*false[\s\S]*?'card\.hack_class'/i);
-    expect(cmpSql).toMatch(/\bAS\s+has_confirmed_hack\b/i);
-    expect(cmpSql).toMatch(/tr\.has_confirmed_hack\s*=\s*false/i);
-    const passCountBlock = cmpSql.slice(0, cmpSql.indexOf('AS pass_count'));
-    expect(passCountBlock).toMatch(
-      /AND\s+COALESCE\s*\(\s*try_element_at\s*\(\s*t\.rewards\s*,\s*'integrity'\s*\)\s*,\s*1\s*\)\s*<>\s*0\s+AND\s*\(\s*tr\.has_confirmed_hack\s*=\s*false/i
-    );
+    // Isolated hacks reduce only the reference denominator. A scanner clearance cannot override the verifier.
+    expect(cmpSql).toMatch(/attempts\s*-\s*CASE WHEN is_reference THEN hacked_attempts ELSE 0 END/i);
+    expect(cmpSql).toContain("COALESCE(try_element_at(t.rewards, 'integrity'), 1) = 0");
+    expect(cmpSql).toContain("try_element_at(tr.labels, 'card.cleared_metric_scans')");
+    expect(cmpSql).toContain("try_element_at(g.labels, 'card.compare_v1')");
+    expect(cmpSql).not.toContain('counted as failed:');
+    expect(cmpSql).toContain('li.scanned_at <= tr.gated_at');
+    expect(cmpSql).toContain('unix_micros(li.scanned_at)');
+    expect(cmpSql).toContain("try_element_at(t.labels, 'configured_aux_services')");
     for (const col of [
       'suite_digest',
       'task_name',

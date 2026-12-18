@@ -541,7 +541,6 @@ function classifyLatestRun(
   let kind: ValueHeadlineKind;
   let sentence: string;
   let nextActionLabel: string | null = null;
-  let nextActionTo: string | null = null;
   let verdictLabel = v.label;
   let showVerdictInMeta = true;
   let tone = v.tone;
@@ -552,7 +551,6 @@ function classifyLatestRun(
     verdictLabel = 'Broken';
     sentence = `The latest ${subject} evaluation failed a hard safety or stability check, ${trialsText}.`;
     nextActionLabel = 'Next: open Evaluations';
-    nextActionTo = '/evals';
   } else if (v.rung === 'worse') {
     kind = 'worse';
     tone = 'bad';
@@ -564,7 +562,6 @@ function classifyLatestRun(
           : `On ${subject} tasks, the evaluation was worse than baseline${deltaDetailParens}, ${trialsText}.`
         : `On ${subject} tasks, the pass rate dropped to ${passTextLabeled}, ${trialsText}.`;
     nextActionLabel = 'Next: open Evaluations';
-    nextActionTo = '/evals';
   } else if (v.rung === 'better' && hasBaseline && hasDelta && row.delta! > 0) {
     // "improved" appears ONLY on a statistically proved Better verdict with positive delta.
     kind = 'better';
@@ -597,21 +594,18 @@ function classifyLatestRun(
     verdictLabel = v.label;
     sentence = `The latest ${subject} evaluation is Incomplete, ${trialsText}.`;
     nextActionLabel = 'Next: open Evaluations';
-    nextActionTo = '/evals';
   } else if (v.rung === 'no_baseline' || !hasBaseline) {
     kind = 'no_baseline';
     tone = 'neutral';
     verdictLabel = 'No baseline';
     sentence = `On ${subject} tasks, agents solved ${passTextLabeled} of tasks, ${trialsText}. There's no accepted baseline yet.`;
     nextActionLabel = 'Next: open Evaluations';
-    nextActionTo = '/evals';
   } else {
     kind = 'inconclusive';
     tone = 'warn';
     verdictLabel = v.label;
     sentence = `On ${subject} tasks, agents solved ${passTextLabeled} of tasks, ${trialsText}. More trials are needed to prove a change against the baseline.`;
     nextActionLabel = 'Next: open Evaluations';
-    nextActionTo = '/evals';
   }
 
   return {
@@ -625,7 +619,7 @@ function classifyLatestRun(
     verdictLabel,
     sentence,
     nextActionLabel,
-    nextActionTo,
+    nextActionTo: nextActionLabel ? '/evals?view=evals' : null,
     intervalLabel,
     sampleSizeLabel,
     estListCostLabel,

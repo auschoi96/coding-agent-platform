@@ -5,6 +5,7 @@ import {
   NavLink,
   Outlet,
   RouterProvider,
+  useBlocker,
   useLocation,
   useNavigate,
   useParams,
@@ -56,6 +57,7 @@ import { StudyProposalHandoffProvider } from '@/lib/study-proposal-handoff';
 import {
   buildPreservedRedirectTarget,
   EVALS_HUB_TABS,
+  evalsTabParams,
   isNavItemActive,
   OLD_ROUTE_REDIRECTS,
   PRIMARY_NAV_ITEMS,
@@ -70,6 +72,7 @@ import { BenchmarksPage } from './pages/Benchmarks';
 import { ChangeSetPage } from './pages/ChangeSet';
 import { ChangeSetsPage } from './pages/ChangeSets';
 import { EvalsPage } from './pages/Evals';
+import { StudiesPage } from './pages/Studies';
 import { FleetPage } from './pages/Fleet';
 import { OverviewPage } from './pages/Overview';
 import { PartsPage } from './pages/Parts';
@@ -98,24 +101,53 @@ function UsageHub() {
 function EvalsHub() {
   const [searchParams] = useSearchParams();
   const activeView = resolveEvalsHubView(searchParams);
-  const startInterview = useLocation().state === 'start-studio';
-  const kit = useKit();
   const inStudio = activeView === 'studio';
+  const request: unknown = useLocation().state;
+  const state = request && typeof request === 'object' ? (request as Record<string, unknown>) : null;
+  const startPrompt = state?.kind === 'studio-example' && typeof state.prompt === 'string' ? state.prompt : undefined;
+  const startInterview = request === 'start-studio' || Boolean(startPrompt);
+  const requestedStudyId = inStudio ? (searchParams.get('studioStudy') ?? searchParams.get('study')) : null;
+  const openStudy = requestedStudyId
+    ? {
+        id: requestedStudyId,
+        ...(state?.kind === 'open-study' && state.studyId === requestedStudyId
+          ? { revision: Number(state.revision), results: state.results === true }
+          : { results: false }),
+      }
+    : undefined;
+  const kit = useKit();
+  const [navigationRisk, setNavigationRisk] = useState(false);
+  const blocker = useBlocker(
+    ({ currentLocation, nextLocation }) => navigationRisk && currentLocation.pathname !== nextLocation.pathname
+  );
+  useEffect(() => {
+    if (blocker.state !== 'blocked') return;
+    if (window.confirm('Leave Studio and discard unsaved changes? Requests already submitted may continue.')) {
+      blocker.proceed();
+    } else {
+      blocker.reset();
+    }
+  }, [blocker]);
   // Keep unsaved work in memory only for this visit to the Evals hub.
   const [visitedStudio, setVisitedStudio] = useState(inStudio);
   if (inStudio && !visitedStudio) setVisitedStudio(true);
   return (
     <div data-testid="hub-evals">
-      <HubTabs tabs={EVALS_HUB_TABS} activeView={activeView} ariaLabel="Evals views" />
+      <HubTabs tabs={EVALS_HUB_TABS} activeView={activeView} ariaLabel="Evals views" tabParams={evalsTabParams} />
       {(visitedStudio || inStudio) && (
-        <div hidden={!inStudio}>
+        <div hidden={!inStudio} data-tour={inStudio ? 'evals' : undefined}>
           <StudyStudio
             key={JSON.stringify([kit.workspaceUrl, kit.catalog, kit.user])}
             startInterview={startInterview}
+            startPrompt={startPrompt}
+            openStudy={openStudy}
+            onNavigationRiskChange={setNavigationRisk}
           />
         </div>
       )}
-      {!inStudio && (activeView === 'benchmarks' ? <BenchmarksPage /> : <EvalsPage />)}
+      {activeView === 'studies' && <StudiesPage key={JSON.stringify([kit.workspaceUrl, kit.catalog, kit.user])} />}
+      {activeView === 'benchmarks' && <BenchmarksPage />}
+      {(activeView === 'evals' || activeView === 'compare') && <EvalsPage />}
     </div>
   );
 }

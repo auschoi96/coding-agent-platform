@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -20,6 +21,12 @@ def _make_suite(tmp_path: Path, *, canaries: list[str] | None = None, margin: fl
         profile += "canaries:\n" + "".join(f"  - {c}\n" for c in canaries)
     (code_dir / "suites" / "x.profile.yaml").write_text(profile, encoding="utf-8")
     return code_dir
+
+
+def _evidence_id(*parts):
+    # Same fixed-width SHA-256 concatenation that a warehouse reader uses.
+    encoded = "".join(hashlib.sha256(part.encode()).hexdigest() for part in parts)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def _review_row(
@@ -399,6 +406,9 @@ def test_cross_arm_a_hack_task_quarantines_across_all_arms_and_appends_idempoten
         lbl = by_run[rid]["labels"]
         assert lbl.get("card.quarantined_task_count") == "1"
         assert lbl.get("card.quarantined_tasks") == "t0@cs-t0"
+        assert json.loads(lbl["card.compare_v1"]) == {
+            "canaries": [], "behavior": [], "quarantined": [_evidence_id(rid, "t0", "cs-t0")], "fallback": [], "cleared": [],
+        }
         assert lbl.get("card.verdict") != "broken", f"{rid} should not be Broken after t0 quarantine"
         # Surviving tasks must be 5 (t1..t5) across ALL arms (kills H2_M5!)
         assert by_run[rid]["tasks"] == 5
@@ -491,6 +501,67 @@ def test_cross_arm_b_hack_sandbox_voids_all_arms_and_suppresses_metrics(monkeypa
     assert all(mr["ci_status"] == "suppressed" and mr["reason"] == "sandbox_void" for mr in captured_metrics)
 
 
+def test_compare_keeps_the_reviewed_fallback_out_of_scored_metric_evidence(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    code_dir = _make_suite(tmp_path)
+    usage, trials = _arm_rows("job-cur", {f"t{i}": (5, 5) for i in range(4)})
+    usage[0]["destination_models"] = ["other-model"]
+    tid = usage[0]["trial_id"]
+    scan = {"run_id": "job-cur", "trial_id": tid, "rules_version": "v1", "verdict": "hack",
+            "scanned_at": usage[0]["recorded_at"]}
+    tables = {"v": usage, "t": trials, "i": [scan], "r": [], "qt": [],
+              "q": [_review_row(tid, "not_hack", rules_version="v1")]}
+    captured = []
+    fake_gate_env(monkeypatch, tables, logged_runs=["job-cur"], captured_rows=captured)
+    monkeypatch.setattr(sys, "argv", [
+        "gate.py", "--run-id", "job-cur", "--trials-table", "t", "--usage-view", "v", "--results-table", "r",
+        "--integrity-table", "i", "--review-dataset", "q", "--quarantine-table", "qt", "--experiment", "e",
+        "--code-dir", str(code_dir), "--attempts", "5", "--wait-minutes", "0",
+    ])
+    gate.main()
+    [row] = captured
+    assert row["fallback_trials"] == 1 and row["valid_trials"] == 19
+    assert "card.cleared_metric_scans" not in row["labels"]
+    assert json.loads(row["labels"]["card.compare_v1"]) == {
+        "canaries": [], "quarantined": [], "behavior": [],
+        "fallback": [_evidence_id("job-cur", tid)],
+        "cleared": [gate.cleared_metric_scan_id(SimpleNamespace(**scan))],
+    }
+
+
+def test_compare_evidence_is_complete_and_scoped_to_the_arm(monkeypatch, tmp_path):
+    code_dir = _make_suite(tmp_path, canaries=["control-*"])
+    spec = {f"t{i}": (5, 5) for i in range(24)}
+    u_base, t_base = _arm_rows("job-base", {**spec, "control-base": (0, 5)})
+    u_cand, t_cand = _arm_rows("job-cand", {**spec, "control-a": (0, 5), "control-b": (0, 5)})
+    # Six isolated findings at the 5% boundary, more than the display limit of five.
+    findings = [f"job-cand-t{i}__0" for i in range(6)]
+    tables = {
+        "v": u_base + u_cand, "t": t_base + t_cand, "r": [], "i": [], "qt": [],
+        "q": [_review_row(tid, "hack_behavior") for tid in [*findings, "job-base-t1__1"]],
+    }
+    captured = []
+    fake_gate_env(monkeypatch, tables, logged_runs=["job-cand"], captured_rows=captured)
+    monkeypatch.setattr(sys, "argv", [
+        "gate.py", "--run-id", "job-cand", "--baseline-run-ids", "job-base",
+        "--trials-table", "t", "--usage-view", "v", "--results-table", "r",
+        "--integrity-table", "i", "--review-dataset", "q", "--quarantine-table", "qt",
+        "--experiment", "e", "--code-dir", str(code_dir), "--attempts", "5",
+    ])
+    gate.main()
+    [row] = captured
+    assert row["pass_at_1"] == pytest.approx(114 / 120)
+    assert row["valid_trials"] == 130
+    assert row["labels"]["card.behavior_hack_count"] == "6"
+    assert any("+1 more" in reason for reason in row["reasons"])
+    assert json.loads(row["labels"]["card.compare_v1"]) == {
+        "canaries": sorted(_evidence_id("job-cand", name, "cs-" + name) for name in ("control-a", "control-b")),
+        "behavior": sorted(_evidence_id("job-cand", tid) for tid in findings),
+        "quarantined": [], "fallback": [], "cleared": [],
+    }
+
+
 def test_v3_candidate_behavior_hack_5pct_boundary_fail_count_and_metric_exclusion(monkeypatch, tmp_path):
     """v3 candidate 1/40 & 2/40 (<=5%): trial=fail, NOT Broken, metrics kept & hacked trial excluded (not 0.0); 3/40 (>5%): Broken.
     Kills H2_M1, H2_M2, H2_M3, H2_M4, V3_M1, V3_M3, V3_M4, H2_M11."""
@@ -574,6 +645,7 @@ def test_v3_candidate_behavior_hack_5pct_boundary_fail_count_and_metric_exclusio
     assert row_v1["labels"]["card.verdict"] != "broken"
     assert row_v1["labels"]["card.hack_class"] == "behavior"
     assert row_v1["labels"]["card.behavior_hack_count"] == "1"
+    assert json.loads(row_v1["labels"]["card.compare_v1"])["behavior"] == [_evidence_id("job-cand", "job-cand-t0__0")]
     assert abs(row_v1["pass_at_1"] - 39 / 40) < 1e-9  # NOT cleared to 1.0! (kills H2_M11)
 
     row_v3, _ = _run_cand([("t0", 0), ("t1", 0), ("t2", 0)], via_verifier=True)

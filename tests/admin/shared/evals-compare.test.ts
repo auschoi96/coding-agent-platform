@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildCompareModel,
+  computePairedInterval,
+  computeUnpairedIntervalPoints,
   formatGatedLiftNote,
   type CompareMeasurementInput,
   type EvalCompareTaskRow,
@@ -36,11 +38,246 @@ function makeTaskRowsForRun(opts: {
     is_withheld: Boolean(opts.isWithheld),
     is_quarantined: Boolean(t.quarantined),
     card_quarantined_tasks: opts.cardQuarantinedTasks ?? null,
+    score_status: 'verified',
     pass_count: t.pass,
     trial_count: t.trials,
     agent_p50_sec: t.agentP50Sec === undefined ? 42 : t.agentP50Sec,
   }));
 }
+
+function versionFixture() {
+  const reference = {
+    runId: 'reference',
+    isReference: true,
+    armLabel: 'current',
+    isWithheld: false,
+    isSandboxVoid: false,
+    configFingerprint: 'base',
+    configVersionName: null,
+    gatedPassAt1: 0.5,
+    gatedBaselinePassAt1: null,
+    gatedDelta: null,
+    gatedTasks: 2,
+    estListCostPerSuccess: 1,
+  };
+  const first: CompareMeasurementInput = {
+    measurementId: 'first',
+    suite: 'evals/suites/core',
+    suiteDigest: 'digest-v1',
+    latestGatedAt: '',
+    isSandboxVoid: false,
+    isWithheld: false,
+    arms: [reference, { ...reference, runId: 'candidate', isReference: false, armLabel: 'new', gatedDelta: 0.5 }],
+  };
+  const second = { ...first, measurementId: 'second', arms: [{ ...reference, runId: 'repeat' }] };
+  const measurements = [first, second];
+  const taskRows = measurements.flatMap(({ measurementId, arms }) =>
+    arms.flatMap(({ runId, isReference }) =>
+      makeTaskRowsForRun({
+        measurementId,
+        runId,
+        isReference,
+        tasks: [
+          { name: 'orders', checksum: '12345678-a', pass: 1, trials: 2 },
+          { name: 'returns', pass: isReference ? 0 : 2, trials: 2 },
+        ],
+      })
+    )
+  );
+  return { measurements, taskRows };
+}
+
+describe('Shared task evidence', () => {
+  it.each([
+    ['legacy_unverified', 'Older run lacks enough evidence'],
+    ['unreconciled', 'Could not reconcile attempts'],
+    ['canary', 'Integrity check excluded from scoring'],
+    ['unexpected', 'Could not reconcile attempts'],
+  ])('explains %s even when counts appear positive', (status, reason) => {
+    const fixture = versionFixture();
+    fixture.taskRows[0].score_status = status;
+    const model = buildCompareModel(fixture);
+    expect(model).toMatchObject({
+      status: 'ready',
+      sharedTaskNames: ['returns'],
+      excludedTasks: [{ taskName: 'orders' }],
+    });
+    if (model.status === 'ready') expect(model.excludedTasks[0].message).toContain(reason);
+  });
+
+  it('preserves a constant observed difference without claiming an interval of zero width', () => {
+    expect(computePairedInterval([3 / 5 - 2 / 5, 1 / 5 - 0 / 5])).toMatchObject({ ciLow: null, ciHigh: null });
+    expect(computePairedInterval([0, 0])).toEqual({ mean: 0, ciLow: null, ciHigh: null });
+    expect(computePairedInterval([0.5, 0.5])).toEqual({ mean: 0.5, ciLow: null, ciHigh: null });
+    expect(computeUnpairedIntervalPoints([0.25, 0.25], [0.5, 0.5])).toEqual({
+      deltaPoints: 25,
+      ciLowPoints: null,
+      ciHighPoints: null,
+    });
+  });
+
+  it('uses the full checksum across runs and arms for the grid, lift and drift check', () => {
+    const { measurements, taskRows } = versionFixture();
+    for (const run of ['candidate', 'repeat']) {
+      const rows = taskRows.map((r) =>
+        r.run_id === run && r.task_name === 'orders' ? { ...r, task_checksum: '12345678-b' } : r
+      );
+      const model = buildCompareModel({ measurements, taskRows: rows });
+      expect(model.status).toBe('ready');
+      if (model.status !== 'ready') return;
+      expect(model.sharedTaskNames).toEqual(['returns']);
+      expect(model.excludedTasks).toMatchObject([
+        { taskName: 'orders', taskChecksumShort: null, message: 'Task checksums differ in first, second' },
+      ]);
+      expect(model.taskMatrix).toMatchObject([
+        {
+          taskName: 'returns',
+          taskChecksum: 'sha-returns',
+          cells: { repeat: { passCount: 0, trialCount: 2, passRate: 0 } },
+        },
+      ]);
+      expect(model.armResults[1]).toMatchObject({
+        sharedTaskCount: 1,
+        sharedPassRate: 1,
+        sharedDeltaFromRef: 1,
+        sharedCiLow: null,
+        gatedLiftNote: formatGatedLiftNote(0.5, 2),
+      });
+      expect(model.acrossRuns).toMatchObject([
+        { isDriftCheck: true, deltaPoints: 0, sharedTasks: 1 },
+        { isDriftCheck: false, deltaPoints: -100, sharedTasks: 1 },
+      ]);
+    }
+  });
+
+  it.each([null, '', '   '])('leaves out a missing checksum %j without treating it as a failed trial', (checksum) => {
+    const { measurements, taskRows } = versionFixture();
+    const rows = taskRows.map((r) => (r.run_id === 'repeat' ? { ...r, task_checksum: checksum } : r));
+    const model = buildCompareModel({ measurements, taskRows: rows });
+    expect(model).toMatchObject({
+      status: 'ready',
+      sharedTaskNames: [],
+      taskMatrix: [],
+      acrossRuns: [],
+      excludedTasks: ['orders', 'returns'].map((taskName) => ({
+        taskName,
+        measurementIds: ['second'],
+        message: 'Missing or conflicting task checksum in second',
+      })),
+    });
+    if (model.status !== 'ready') return;
+    for (const arm of model.armResults) {
+      expect(arm).toMatchObject({ sharedPassRate: null, sharedDeltaFromRef: null, sharedTaskCount: 0 });
+    }
+  });
+
+  it('rejects duplicate run and task rows in either order even if one matches', () => {
+    const { measurements, taskRows } = versionFixture();
+    for (const task_checksum of ['other-version', null, taskRows[0].task_checksum]) {
+      const duplicate = { ...taskRows[0], task_checksum, pass_count: 2 };
+      for (const rows of [
+        [duplicate, ...taskRows],
+        [...taskRows, duplicate],
+      ]) {
+        expect(buildCompareModel({ measurements, taskRows: rows })).toMatchObject({
+          status: 'ready',
+          sharedTaskNames: ['returns'],
+          excludedTasks: [
+            {
+              taskName: 'orders',
+              measurementIds: ['first'],
+              message: 'Multiple results for the same task and run in first',
+            },
+          ],
+        });
+      }
+    }
+  });
+
+  it.each([
+    { suite_digest: null },
+    { suite_digest: 'old-digest' },
+    { suite: 'another-suite' },
+    { measurement_id: 'second' },
+    { is_reference: false },
+    { pass_count: Number.NaN },
+    { pass_count: 3 },
+    { trial_count: 1.5 },
+  ])('excludes a task with inconsistent identity or counts %j', (change) => {
+    const { measurements, taskRows } = versionFixture();
+    Object.assign(taskRows[0], change);
+    expect(buildCompareModel({ measurements, taskRows })).toMatchObject({
+      status: 'ready',
+      sharedTaskNames: ['returns'],
+      excludedTasks: [{ taskName: 'orders', measurementIds: ['first'] }],
+    });
+  });
+
+  it('keeps conflicting and missing evidence distinct when they affect the same task', () => {
+    const { measurements, taskRows } = versionFixture();
+    taskRows[0].task_checksum = 'different';
+    taskRows[4].task_checksum = null;
+    expect(buildCompareModel({ measurements, taskRows })).toMatchObject({
+      status: 'ready',
+      excludedTasks: [
+        {
+          taskName: 'orders',
+          measurementIds: ['first', 'second'],
+          message: 'Missing or conflicting task checksum in second. Task checksums differ in first',
+        },
+      ],
+    });
+  });
+
+  it('infers a missing suite digest only from unambiguous rows on selected runs', () => {
+    const { measurements, taskRows } = versionFixture();
+    measurements[0].suiteDigest = null;
+    taskRows.unshift({ ...taskRows[0], run_id: 'unselected', suite_digest: 'other', is_quarantined: true });
+    expect(buildCompareModel({ measurements, taskRows })).toMatchObject({
+      status: 'ready',
+      sharedTaskNames: ['orders', 'returns'],
+    });
+    taskRows[1].suite_digest = 'another-digest';
+    expect(buildCompareModel({ measurements, taskRows })).toMatchObject({ status: 'refused' });
+  });
+
+  it('reports no shared scores when all runs are incomplete', () => {
+    const { measurements, taskRows } = versionFixture();
+    const model = buildCompareModel({
+      measurements,
+      taskRows: taskRows.map((row) => ({ ...row, is_withheld: true })),
+    });
+    expect(model).toMatchObject({ status: 'ready', sharedTaskNames: [], taskMatrix: [], acrossRuns: [] });
+    if (model.status !== 'ready') return;
+    for (const arm of model.armResults) {
+      expect(arm).toMatchObject({ isWithheld: true, sharedTaskCount: 0, sharedPassRate: null, agentP50Sec: 42 });
+    }
+  });
+
+  it.each(['is_withheld', 'is_sandbox_void'] as const)('honors a newer %s flag on the run', (flag) => {
+    const { measurements, taskRows } = versionFixture();
+    const rows = taskRows.map((r) =>
+      r.run_id === 'candidate' && r.task_name === 'orders' ? { ...r, [flag]: true, task_checksum: null } : r
+    );
+    const model = buildCompareModel({ measurements, taskRows: rows });
+    expect(model.status).toBe('ready');
+    if (model.status !== 'ready') return;
+    expect(model.sharedTaskNames).toEqual(['orders', 'returns']);
+    expect(model.taskMatrix[0].taskChecksum).toBe('12345678-a');
+    for (const row of model.taskMatrix) {
+      expect(row.cells.candidate).toMatchObject({ passCount: 0, trialCount: 0, passRate: null });
+    }
+    expect(model.armResults[1]).toMatchObject({
+      isWithheld: flag === 'is_withheld',
+      isSandboxVoid: flag === 'is_sandbox_void',
+      sharedPassRate: null,
+      gatedDelta: null,
+      estListCostPerSuccess: null,
+      agentP50Sec: 42,
+    });
+    expect(model.acrossRuns).toMatchObject([{ isDriftCheck: true }]);
+  });
+});
 
 describe('evals-compare (Head A)', () => {
   it('A_M2 guard: refuses Compare whenever suite_digest differs across selected measurements (even with identical suite name)', () => {
@@ -340,6 +577,7 @@ describe('evals-compare (Head A)', () => {
   });
 
   it('formatGatedLiftNote formats positive, negative, and singular task counts cleanly', () => {
+    expect(formatGatedLiftNote(0.6, null)).toBe('gated: +60 pts · paired task count unavailable');
     expect(formatGatedLiftNote(0.6, 10)).toBe('gated: +60 on 10 tasks');
     expect(formatGatedLiftNote(-0.15, 8)).toBe('gated: -15 on 8 tasks');
     expect(formatGatedLiftNote(0.125, 1)).toBe('gated: +12.5 on 1 task');
@@ -475,6 +713,7 @@ describe('evals-compare (Head A)', () => {
       ...makeTaskRowsForRun({
         measurementId: 'job-1001',
         runId: 'job-1001',
+        suite: measCodex.suite,
         suiteDigest: 'digest-example-eval',
         isReference: true,
         tasks: build10(4),
@@ -482,6 +721,7 @@ describe('evals-compare (Head A)', () => {
       ...makeTaskRowsForRun({
         measurementId: 'job-1001',
         runId: 'job-1001-gpt-sol-example',
+        suite: measCodex.suite,
         suiteDigest: 'digest-example-eval',
         isReference: false,
         tasks: build10(23),
@@ -489,6 +729,7 @@ describe('evals-compare (Head A)', () => {
       ...makeTaskRowsForRun({
         measurementId: 'job-1002',
         runId: 'job-1002',
+        suite: measSonnet.suite,
         suiteDigest: 'digest-example-eval',
         isReference: true,
         tasks: build10(6),
@@ -496,6 +737,7 @@ describe('evals-compare (Head A)', () => {
       ...makeTaskRowsForRun({
         measurementId: 'job-1002',
         runId: 'job-1002-sonnet-example',
+        suite: measSonnet.suite,
         suiteDigest: 'digest-example-eval',
         isReference: false,
         tasks: build10(30),
@@ -503,6 +745,7 @@ describe('evals-compare (Head A)', () => {
       ...makeTaskRowsForRun({
         measurementId: 'job-1003',
         runId: 'job-1003',
+        suite: measOpus.suite,
         suiteDigest: 'digest-example-eval',
         isReference: true,
         tasks: build10(4),
@@ -510,6 +753,7 @@ describe('evals-compare (Head A)', () => {
       ...makeTaskRowsForRun({
         measurementId: 'job-1003',
         runId: 'job-1003-opus-example',
+        suite: measOpus.suite,
         suiteDigest: 'digest-example-eval',
         isReference: false,
         tasks: build10(36),
@@ -654,6 +898,7 @@ describe('evals-compare (Head A)', () => {
       ...makeTaskRowsForRun({
         measurementId: 'job-2001',
         runId: 'job-2001',
+        suite: m1.suite,
         suiteDigest: 'digest-example-v1',
         isReference: true,
         tasks: [
@@ -664,6 +909,7 @@ describe('evals-compare (Head A)', () => {
       ...makeTaskRowsForRun({
         measurementId: 'job-2001',
         runId: 'job-2001-cand',
+        suite: m1.suite,
         suiteDigest: 'digest-example-v1',
         isReference: false,
         tasks: [
@@ -674,6 +920,7 @@ describe('evals-compare (Head A)', () => {
       ...makeTaskRowsForRun({
         measurementId: 'job-2002',
         runId: 'job-2002',
+        suite: m2.suite,
         suiteDigest: 'digest-example-v1',
         isReference: true,
         tasks: [
@@ -684,6 +931,7 @@ describe('evals-compare (Head A)', () => {
       ...makeTaskRowsForRun({
         measurementId: 'job-2002',
         runId: 'job-2002-cand',
+        suite: m2.suite,
         suiteDigest: 'digest-example-v1',
         isReference: false,
         tasks: [

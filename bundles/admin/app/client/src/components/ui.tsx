@@ -158,7 +158,7 @@ export function PageHeader({
         </div>
         {description && <p className="text-sm text-muted-foreground break-words">{description}</p>}
       </div>
-      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+      {actions && <div className="flex max-w-full flex-wrap items-center gap-2">{actions}</div>}
     </div>
   );
 }
@@ -272,8 +272,8 @@ export function Panel({
 }) {
   return (
     <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-hidden shadow-xs', className)}>
-      <CardHeader className="flex flex-row items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
-        <div className="min-w-0 space-y-0.5">
+      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
+        <div className="min-w-0 flex-1 basis-64 space-y-0.5 [overflow-wrap:anywhere]">
           <div className="flex flex-wrap items-center gap-2">
             <CardTitle className="text-[15px] font-semibold tracking-tight">{title}</CardTitle>
             {evidenceChip}
@@ -281,7 +281,7 @@ export function Panel({
           </div>
           {description && <CardDescription className="text-xs leading-relaxed">{description}</CardDescription>}
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex max-w-full flex-wrap items-center gap-1.5">
           <SwrBadge asOf={asOf} refreshing={refreshing} />
           {!evidenceChip && <SourceInfoPopover source={source} />}
           {action}
