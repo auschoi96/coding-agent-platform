@@ -7,6 +7,7 @@
 
 import { parseErrorFromResponse } from '@databricks/sdk-experimental/dist/apierr';
 import { getStudyTemplateAsset } from '@app/server/assistant/study-templates';
+import { benchmarkPatterns, benchmarkPrompt } from '@app/shared/benchmark-patterns';
 import { unavailableStudioInventory } from '@app/shared/studio-readiness';
 import { createDefaultReadDenylistObo } from '@app/server/studies';
 import { EventEmitter } from 'node:events';
@@ -1406,6 +1407,66 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
         expect(done.message.text).toContain('How many attempts');
       }
     );
+  });
+
+  it('offers a worked example to the agent only on an exact first request and returns a reviewable design', async () => {
+    const pattern = benchmarkPatterns.find((p) => p.id === 'metric_definition_v1')!;
+    const message = benchmarkPrompt(pattern);
+    const example = getStudyTemplateAsset(pattern.id)!;
+    const chats: string[] = [];
+    const prompts: string[] = [];
+    let tools: ReturnType<typeof createAssistantTools> = [];
+    const app = makeTestApp(
+      {
+        getOboToken: () => Promise.resolve('synthetic'),
+        loadPrices: () => Promise.resolve({}),
+        readDenylistObo: () => Promise.resolve([]),
+        discoverAssets: () => Promise.resolve(unavailableStudioInventory()),
+        runSql: (sql, params) => {
+          if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+          if (sql.includes('MERGE INTO') && params?.tbl === 'cap_cat.cap_assistant.assistant_sessions_v1') {
+            chats.push(params.messages_json);
+          } else expect(sql.trim()).toMatch(/^SELECT/);
+          return Promise.resolve([]);
+        },
+        createMcpServer: (deps) => {
+          tools = createAssistantTools(deps);
+          return createAssistantMcpServer(deps);
+        },
+        queryFn: async function* ({ prompt, options }): AsyncGenerator<SDKMessage> {
+          prompts.push(String(prompt));
+          expect(options.systemPrompt).not.toContain(pattern.question);
+          if (prompts.length === 1) {
+            const propose = tools.find((tool) => tool.name === 'propose_study_step')!;
+            const result = await propose.handler(
+              { studyId: 'payments-study', step: 1, payloadJson: JSON.stringify(example.body) },
+              {}
+            );
+            expect(result.isError).toBeFalsy();
+          }
+          yield makeSuccessResult({}, 'Review the proposed checks.');
+        },
+      },
+      { workspaceId: '123456' }
+    );
+    const submit = (text: string) =>
+      app.invoke('POST', '/api/cc/assistant/chat', {
+        headers: { 'x-forwarded-email': 'reader@example.com' },
+        body: { message: text, pageContext: { pathname: '/evals', studio: 'new' } },
+      });
+    const first = await submit(message);
+    expect(prompts[0]).toContain(pattern.checks[0].verify);
+    expect(first.sseEvents.find((e) => e.type === 'study_intake_proposal')).toMatchObject({
+      proposal: {
+        persisted: false,
+        design: { claims_matrix: { suite_name: null }, arms_plan: { baseline_only: true } },
+      },
+    });
+    await submit(message + ' Adapt this to my own refund policy.');
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).not.toContain(pattern.checks[0].verify);
+    expect(chats).toHaveLength(2);
+    expect(chats.join('')).not.toContain(pattern.checks[0].verify);
   });
 
   it('guides a new workflow and streams only the validated intake, with no study writes or stored cards', async () => {

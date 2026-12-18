@@ -14,6 +14,10 @@ vi.mock('@/pages/Benchmarks', () => ({ BenchmarksPage: () => null }));
 vi.mock('@databricks/appkit-ui/react', () => ({
   Button: 'button',
   Badge: 'span',
+  Card: 'div',
+  Input: 'input',
+  Empty: 'div',
+  EmptyTitle: 'div',
 }));
 
 const study: StudySpecRevision = {
@@ -164,6 +168,65 @@ afterEach(() => {
 });
 
 describe('Studio conversation', () => {
+  const adapt = async (title: string) => {
+    const node = nodes().find((n) => n.getAttribute?.('aria-label') === 'Adapt in Studio using ' + title);
+    expect(node).toBeDefined();
+    await act(async () => {
+      handlers(node!).onClick!();
+      await Promise.resolve();
+    });
+  };
+
+  it('opens a separate gallery and returns an unsent, replaceable draft without fetching or starting work', async () => {
+    await mount();
+    expect(find('studio-public-benchmarks')).toBeUndefined();
+    await click('studio-browse-public');
+    expect(find('studio-public-benchmarks')?.textContent).toContain('DABstep');
+    await click('studio-examples-back');
+    expect(dom.document.activeElement).toBe(find('studio-browse-public'));
+    expect(handlers('studio-message').value).toBe('');
+    await click('studio-browse-public');
+    await adapt('Atlas Finance');
+    expect(dom.document.activeElement).toBe(find('studio-message'));
+    expect(handlers('studio-message').value).toContain('month-end balances');
+    await click('studio-browse-public');
+    await adapt('DABstep');
+    expect(handlers('studio-message').value).toContain('payment approval rate');
+    expect(handlers('studio-message').value).not.toContain('Atlas Finance');
+    expect(chat).not.toHaveBeenCalled();
+  });
+
+  it('keeps a typed customer brief, borrowing only the method, and resets the browser on sign-out', async () => {
+    await mount();
+    const brief = 'Use my certified support ticket resolution metric.';
+    change('studio-message', brief);
+    await click('studio-browse-public');
+    await click('studio-examples-back');
+    expect(handlers('studio-message').value).toBe(brief);
+    await click('studio-browse-public');
+    await adapt('DABstep');
+    const text = handlers('studio-message').value!;
+    expect(text.startsWith(brief)).toBe(true);
+    expect(text).toContain('numerator');
+    expect(text).not.toContain('payment');
+    await click('studio-browse-public');
+    act(() => {
+      window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+    });
+    expect(find('studio-public-benchmarks')).toBeUndefined();
+    expect(handlers('studio-message').value).toBe('');
+    expect(chat).not.toHaveBeenCalled();
+  });
+
+  it('keeps the gallery out of a resumed study and a saved suite request', async () => {
+    await mount({ study: { ...study, assistant_session_id: null } });
+    expect(find('studio-browse-public')).toBeUndefined();
+    app.unmount();
+    await mount({ initialMessage: 'Use the installed suite', savedSuiteRequest: true });
+    expect(find('studio-browse-public')).toBeUndefined();
+    expect(chat).not.toHaveBeenCalled();
+  });
+
   it('leaves an editable business question unsent until the user sends it', async () => {
     await mount();
     await click('Use my own metrics');

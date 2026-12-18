@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import { MAX_EVAL_ATTEMPTS } from '../../shared/action-types';
+import { benchmarkPatterns, benchmarkPrompt } from '../../shared/benchmark-patterns';
 import { MAX_REQUESTED_METRICS } from '../../shared/metric-spec-contract';
 import { MAX_TEXT_BYTES, documentTextError } from '../../shared/study-document';
 import { scanTextForSensitiveTerms, STUDY_TASK_SLUG_RE, type StudyDesign } from '../../shared/study-types';
@@ -12,6 +13,7 @@ import {
   type StudioReadiness,
 } from '../../shared/studio-readiness';
 import { redactSecrets, wrapUntrustedData } from './hooks';
+import { getStudyTemplateAsset } from './study-templates';
 
 // The displayed briefs are user-controlled, ephemeral context. Never reconstruct
 // a proposal, grant access to a tool, or take a search term from these fields.
@@ -309,6 +311,22 @@ export function studioInstructions(context: string, task = false) {
       context
     );
   return [instructions('design-evaluation'), ...(comparison ? [instructions('compare-workflows')] : [])].join('\n\n');
+}
+
+// Only the current editable message may select a worked example. Never pull
+// one out of a document, a resumed chat or a previous revision.
+export function benchmarkReference(message: string) {
+  const pattern = benchmarkPatterns.find((entry) => message === benchmarkPrompt(entry));
+  if (!pattern) return '';
+  const template = getStudyTemplateAsset(pattern.id);
+  if (!template) return '';
+  return (
+    '\n\nStudio design reference only. Preserve the customer’s goal, metrics, setup and constraints. ' +
+    'Use the method, never a public score, dataset or grader. ' +
+    template.summary +
+    '\nSynthetic example for adaptation. No template lookup is needed. ' +
+    JSON.stringify(template.body)
+  );
 }
 
 export function inventoryContext(inventory: StudioInventory, assessment?: StudioReadiness) {

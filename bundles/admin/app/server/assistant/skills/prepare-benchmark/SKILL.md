@@ -17,6 +17,8 @@ When the guide must carry verifiable rules, specify a small JSON example inside 
 
 Before returning tests, walk through a second correct solution with different phrasing and a plausible wrong one. The two correct solutions must pass the same checks. Fix accidental wording constraints before proposing. Never claim a walk-through is an executed test.
 
+Use fresh inputs for held-out work. Check record identities and multiplicity before totals. Include an offsetting error that preserves the headline where relevant. For rates check both counts, units, rounding and the empty denominator. For decisions check what was withheld as well as what was returned. Keep these checks within the locked contract.
+
 For a Databricks bundle, require the actual `databricks.yml` and referenced local files. Use plain YAML mappings, simple lists, spaces and unique text keys. Quote ambiguous strings such as dates and "on". Avoid Compose filenames, directives, document markers, tags, anchors, aliases and merges. State the exact subset the offline verifier can parse and give a valid example such as
 
 ```yaml

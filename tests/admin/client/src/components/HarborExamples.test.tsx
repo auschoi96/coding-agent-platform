@@ -12,12 +12,13 @@ vi.mock('@databricks/appkit-ui/react', () => ({
 }));
 
 const sources = [
-  ['Skill2Env', 'skill2env/datasets/skill2env', 'required package', 'verified copy'],
+  ['Skill2Env', 'skill2env/datasets/skill2env', 'required input file', 'verified copy'],
   ['SkillsBench', 'benchflow/datasets/skillsbench', 'amended SEC filing', 'answer key'],
   ['Atlas Finance', 'handshake-ai/datasets/atlas-finance', 'reversed payment', 'ledger'],
   ['DABstep', 'adyen/datasets/dabstep', 'retries', 'hand count'],
   ['HIL-Bench SQL Ask Human', 'scale-ai/datasets/hil-bench-sql-ask-human', 'sales invoiced in May', 'approved answers'],
   ['BIRD Mini-Dev', 'birdsql/datasets/bird-mini-dev', 'multiple line items', 'hand-checked list'],
+  ['Terminal-Bench', 'terminal-bench/datasets/terminal-bench', 'shared phone number', 'false merges'],
 ];
 
 let dom: ReturnType<typeof installTestDom>;
@@ -62,12 +63,19 @@ afterEach(() => {
 });
 
 describe('Harbor examples', () => {
-  it('labels the six public references and keeps their source links separate from Studio', () => {
+  it('labels the public references and keeps their source links separate from Studio', () => {
     expect(dom.container.textContent).toContain('Public references only');
     expect(dom.container.textContent).toContain('Nothing is sent, imported or run');
     expect(dom.container.textContent).toContain('External judge');
     const links = elements('A');
     expect(links).toHaveLength(sources.length);
+    expect(elements('DETAILS')).toHaveLength(sources.length);
+    for (const details of elements('DETAILS')) {
+      expect(details.textContent).toContain('Counterexample');
+      expect(details.textContent).toContain('Held-out case');
+      expect(details.textContent).toMatch(/v\d+\.\d+\.\d+/);
+      expect(elements('LI', details)).toHaveLength(2);
+    }
     for (const [title, path] of sources) {
       const link = links.find((node) => node.textContent === title);
       expect(link?.getAttribute('href')).toBe(`https://hub.harborframework.com/orgs/${path}`);
@@ -107,14 +115,11 @@ describe('Harbor examples', () => {
     const [prompt] = onAdapt.mock.calls[0];
     expect(prompt).toContain(title);
     expect(prompt).toContain(elements('H3')[0].textContent);
-    expect(prompt).toContain(counterexample);
-    expect(prompt).toContain(check);
-    expect(prompt).toContain('business outcome');
-    expect(prompt).toContain('realistic counterexamples');
-    expect(prompt).toContain('independent checks');
+    expect(dom.container.textContent).toContain(counterexample);
+    expect(dom.container.textContent).toContain(check);
     expect(prompt).toContain('missing evidence as unknown');
-    expect(prompt).toContain('threshold');
-    expect(prompt).toContain(elements('DD')[0].textContent);
+    expect(prompt.length).toBeLessThan(260);
+    expect(prompt).toContain(elements('DD').at(-1)!.textContent);
     expect(prompt).not.toMatch(/https?|[;:]/);
     expect(request).not.toHaveBeenCalled();
   });

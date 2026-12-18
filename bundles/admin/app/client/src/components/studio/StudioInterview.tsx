@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
-import { ArrowUp, Paperclip, Square } from 'lucide-react';
+import { ArrowRight, ArrowUp, Paperclip, Square } from 'lucide-react';
 import {
   AssistantApiError,
   MAX_CHAT_MESSAGE_BYTES,
@@ -23,6 +23,7 @@ import { useAssistantAvailability } from '@/lib/assistant-availability';
 import { AUTH_FAILURE_EVENT } from '@/lib/kit';
 import { ChatSetup } from '@/lib/studio-setup';
 import { AssistantMarkdown } from '@/components/AssistantMarkdown';
+import { HarborExamples } from '@/components/HarborExamples';
 import { getNextUnansweredInterviewQuestion, type StudyInterviewQuestion } from '@/lib/study-step-proposal';
 import { interviewQuestion } from '@/lib/interview-question';
 import { studyAttemptTextError } from '../../../../shared/study-types';
@@ -171,6 +172,10 @@ export function StudioInterview({
   const pendingReview = design && documentPending;
   const canDraft = Boolean(reviewed && !documentSent);
   const [examples, setExamples] = useState<'closed' | 'open' | 'hidden'>('closed');
+  const [browsing, setBrowsing] = useState(false);
+  const [insertedExample, setInsertedExample] = useState('');
+  const browseButton = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef<HTMLButtonElement | HTMLTextAreaElement | null>(null);
   const scope = study ? `${study.study_id}@${study.revision_num}` : 'new';
   const nextId = useRef(0);
   const [turns, setTurns] = useState<Turn[]>([]);
@@ -192,6 +197,17 @@ export function StudioInterview({
   const request = useRef<AbortController | null>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
+
+  useLayoutEffect(() => {
+    if (!browsing && returnFocus.current) {
+      returnFocus.current.focus();
+      if (returnFocus.current === composer.current) {
+        composer.current.setSelectionRange?.(0, 0);
+        composer.current.scrollTop = 0;
+      }
+      returnFocus.current = null;
+    }
+  }, [browsing]);
 
   // Native sizing follows typing, pasted text, wrapping, and clearing on send.
   // For older browsers, measure the content after each edit or width change.
@@ -217,7 +233,7 @@ export function StudioInterview({
     });
     observer.observe(field);
     return () => observer.disconnect();
-  }, [input]);
+  }, [input, browsing]);
 
   useEffect(() => () => request.current?.abort(), [scope]);
 
@@ -231,6 +247,8 @@ export function StudioInterview({
       setTurns([]);
       setContinuation(null);
       setExamples('closed');
+      setBrowsing(false);
+      setInsertedExample('');
       setDocumentKey((k) => k + 1);
       setAttachment(null);
       setDocumentPending(false);
@@ -463,6 +481,10 @@ export function StudioInterview({
   const history = turns.slice(0, split);
   const visible = turns.slice(split, question ? -1 : undefined);
   const start = showInterview && !currentTurn && !working && !resuming && !reviewing;
+  const showBrowser = browsing && start && !study && !initialMessage;
+  // A new selection can replace the exact text we just inserted. Once a
+  // customer edits it, the entire message is theirs and must be preserved.
+  const ownDraft = insertedExample && input.endsWith(insertedExample) ? input.slice(0, -insertedExample.length) : input;
   const guidance = savedQuestion ?? getNextUnansweredInterviewQuestion(study);
   // The saved revision knows which fields are missing, but an earlier reply
   // may already contain the answer. Do not ask for that answer again.
@@ -568,8 +590,13 @@ export function StudioInterview({
 
   const conversation = (
     <div
+      hidden={showBrowser}
       className={
-        discussing ? 'min-w-0 overflow-hidden rounded-xl border bg-card shadow-sm xl:sticky xl:top-20' : 'contents'
+        showBrowser
+          ? 'hidden'
+          : discussing
+            ? 'min-w-0 overflow-hidden rounded-xl border bg-card shadow-sm xl:sticky xl:top-20'
+            : 'contents'
       }
     >
       {discussing && <h2 className="px-5 pt-4 font-semibold">Discuss your results</h2>}
@@ -588,25 +615,46 @@ export function StudioInterview({
         )}
         {start && !study && !initialMessage && (
           <div className="space-y-2 sm:space-y-3 sm:py-3">
-            <p className="text-xs font-medium text-link">New study</p>
-            <h2 className="text-xl font-semibold tracking-tight sm:text-2xl">{guidance.question}</h2>
-            <p className="max-w-2xl text-muted-foreground">
-              I’ll draft a reusable benchmark and metrics for your review, prepare the tests and explain the results.
-            </p>
-            <div className="flex flex-wrap gap-1 sm:gap-2 sm:pt-1" role="group" aria-label="Start with an example">
-              {suggestions.map(({ label, message }) => (
-                <button
-                  key={label}
-                  type="button"
-                  className="rounded-full border border-border px-2 py-1.5 text-left text-xs hover:bg-muted sm:px-3"
-                  onClick={() => {
-                    setInput((prev) => (prev.trim() ? prev + '\n' + message : message));
-                    composer.current?.focus();
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
+            {!insertedExample && (
+              <>
+                <p className="text-xs font-medium text-link">New study</p>
+                <h2 className="text-xl font-semibold tracking-tight sm:text-2xl">{guidance.question}</h2>
+                <p className="max-w-2xl text-muted-foreground">
+                  I’ll draft a reusable benchmark and metrics for your review, prepare the tests and explain the
+                  results.
+                </p>
+                <div className="flex flex-wrap gap-1 sm:gap-2 sm:pt-1" role="group" aria-label="Start with an example">
+                  {suggestions.map(({ label, message }) => (
+                    <button
+                      key={label}
+                      type="button"
+                      className="rounded-full border border-border px-2 py-1.5 text-left text-xs hover:bg-muted sm:px-3"
+                      onClick={() => {
+                        setInput((prev) => (prev.trim() ? prev + '\n' + message : message));
+                        composer.current?.focus();
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+            <div className="flex flex-wrap items-center gap-x-2 pt-1 text-sm">
+              <span className="text-muted-foreground">
+                {insertedExample ? 'Review this example before sending.' : 'Not sure where to start?'}
+              </span>
+              <button
+                type="button"
+                ref={browseButton}
+                className="inline-flex items-center gap-1 py-1 font-medium text-link hover:underline"
+                data-testid="studio-browse-public"
+                disabled={busy}
+                onClick={() => setBrowsing(true)}
+              >
+                {insertedExample ? 'Choose another example' : 'Browse public benchmarks'}{' '}
+                <ArrowRight aria-hidden="true" className="size-4" />
+              </button>
             </div>
           </div>
         )}
@@ -1059,7 +1107,10 @@ export function StudioInterview({
             aria-describedby={prompt ? 'studio-current-question' : undefined}
             placeholder={placeholder()}
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              if (!e.target.value) setInsertedExample('');
+              setInput(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
@@ -1128,6 +1179,24 @@ export function StudioInterview({
       data-testid="studio-interview"
       aria-label="Study interview"
     >
+      {showBrowser && (
+        <div className="p-4 sm:p-6" data-testid="studio-public-benchmarks">
+          <HarborExamples
+            keepGoal={Boolean(ownDraft.trim() || reviewed)}
+            onBack={() => {
+              returnFocus.current = browseButton.current;
+              setBrowsing(false);
+            }}
+            onAdapt={(message) => {
+              const addition = (ownDraft.trim() ? '\n\n' : '') + message;
+              setInput(ownDraft + addition);
+              setInsertedExample(addition);
+              returnFocus.current = composer.current;
+              setBrowsing(false);
+            }}
+          />
+        </div>
+      )}
       {conversation}
       {!signedOut && discussing && (
         <div data-testid="studio-activity" className="min-w-0 text-sm [overflow-wrap:anywhere]">

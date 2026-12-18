@@ -4,6 +4,8 @@ import { getStudyTemplateAsset, STUDY_TEMPLATE_IDS } from '@app/server/assistant
 import { validateArmsPlan, validateStudySubject } from '@app/server/studies';
 import { assessStudioReadiness } from '@app/shared/studio-readiness';
 import { findProductivityClaimViolations } from '@app/shared/study-types';
+import { benchmarkPatterns, benchmarkPrompt } from '@app/shared/benchmark-patterns';
+import { benchmarkReference, studioInstructions } from '@app/server/assistant/studio-skills';
 
 function example(id: string) {
   expect(STUDY_TEMPLATE_IDS).toContain(id);
@@ -21,6 +23,56 @@ function example(id: string) {
 }
 
 describe('Studio workflow templates', () => {
+  it.each(benchmarkPatterns)(
+    'compiles $id into a reviewable local pilot with independent acceptance checks',
+    (pattern) => {
+      const { draft, readiness } = example(pattern.id);
+      expect(readiness).toMatchObject({
+        canPrepare: true,
+        taskCount: 3,
+        setups: 1,
+        execution: { verification: 'offline' },
+      });
+      expect(draft.arms_plan).toMatchObject({ baseline_only: true, arms: [] });
+      expect(draft.purpose_brief.summary).toContain(pattern.metric);
+      expect(draft.claims_matrix.rows.map((r) => r.prompt_goal)).toEqual(
+        pattern.cases.map((c) => pattern.contract + ' ' + c)
+      );
+      expect(draft.claims_matrix.rows[2].task_slug).toMatch(/held-out$/);
+      for (const row of draft.claims_matrix.rows) {
+        expect(row.required_metrics).toEqual(pattern.checks.map((c) => c.name));
+        expect(row.proof_status).toBeFalsy();
+        expect(row.prompt_goal).not.toMatch(/the same (?:report|policy|fields|rules|ledger|output)/i);
+      }
+      for (const [i, check] of pattern.checks.entries()) {
+        expect(draft.value_card.claims[i]).toMatchObject({
+          ground_truth_ref: check.verify,
+          falsifier_rule: check.fail,
+          pre_registered_claim: 'baseline',
+        });
+      }
+      const context = benchmarkReference(benchmarkPrompt(pattern));
+      expect(context).toContain(pattern.method);
+      expect(context).toContain(pattern.checks[0].verify);
+      expect(context).toContain(pattern.limit);
+      expect(context).not.toContain('https://');
+    }
+  );
+
+  it('keeps customer edits, multiple references and unrelated names out of example selection', () => {
+    const [a, b] = benchmarkPatterns;
+    expect(new Set(STUDY_TEMPLATE_IDS).size).toBe(STUDY_TEMPLATE_IDS.length);
+    expect(getStudyTemplateAsset('not_a_real_pattern')).toBeNull();
+    expect(benchmarkReference(a.title)).toBe('');
+    expect(benchmarkReference(benchmarkPrompt(a) + benchmarkPrompt(b))).toBe('');
+    expect(benchmarkReference(benchmarkPrompt(a) + ' Customer-specific case.')).toBe('');
+    expect(benchmarkReference(benchmarkPrompt(a, true))).toBe('');
+    expect(benchmarkPrompt(a, true)).toContain(a.method);
+    expect(benchmarkPrompt(a, true)).not.toContain(a.question);
+    expect(studioInstructions('How accurate is my KPI?')).toContain('an average cannot hide');
+    expect(studioInstructions('', true)).toContain('record identities and multiplicity');
+  });
+
   it('requires the complete handoff including changed settings and a replay', () => {
     const { draft, readiness, summary } = example('customer_handoff_v1');
     expect(readiness).toMatchObject({
