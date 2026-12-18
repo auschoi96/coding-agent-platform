@@ -2,8 +2,9 @@
 // Strictly anonymized synthetic references — zero customer or vendor strings.
 
 import { ALLOWED_ARM_AGENTS } from '../../shared/action-types';
+import { benchmarkPatterns, type BenchmarkPattern } from '../../shared/benchmark-patterns';
 
-export const STUDY_TEMPLATE_IDS = [
+const BASE_TEMPLATE_IDS = [
   'from-session',
   'from-pr',
   'metric_template_v1',
@@ -15,6 +16,8 @@ export const STUDY_TEMPLATE_IDS = [
   'sdk_factory_comparison_v1',
   'first_measurement_v1',
 ] as const;
+
+export const STUDY_TEMPLATE_IDS = [...BASE_TEMPLATE_IDS, ...benchmarkPatterns.map((pattern) => pattern.id)] as const;
 
 export type StudyTemplateId = (typeof STUDY_TEMPLATE_IDS)[number];
 
@@ -51,7 +54,7 @@ export const STEP_7_GUIDE =
 // These examples are complete Step 1 payloads. Substitute the user's harness and evidence before proposing.
 const exampleHarness = ALLOWED_ARM_AGENTS[0];
 
-const TEMPLATES: Readonly<Record<StudyTemplateId, StudyTemplateAsset>> = {
+const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTemplateAsset>> = {
   customer_handoff_v1: {
     id: 'customer_handoff_v1',
     version: '1.0',
@@ -450,7 +453,45 @@ const TEMPLATES: Readonly<Record<StudyTemplateId, StudyTemplateAsset>> = {
   },
 };
 
+// These are synthetic designs in Studio's own intake format. The public task
+// instructions, datasets, solutions and graders never enter a study.
+function benchmarkTemplate(pattern: BenchmarkPattern): StudyTemplateAsset {
+  const checks = pattern.checks.map((check) => ({ ...check, required: true }));
+  const variants = ['typical', 'counterexample', 'held-out'];
+  return {
+    id: pattern.id,
+    version: '1.0',
+    title: pattern.question,
+    summary: [
+      pattern.method,
+      pattern.limit,
+      'Adapt the cases and rules to the customer. Reserve fresh inputs for the held-out case.',
+    ].join(' '),
+    body: {
+      subject_kind: 'workflow',
+      subject_ref: pattern.question + ' Per-case pass rule — ' + pattern.metric + '. Both checks must pass.',
+      example_ids: [],
+      design: {
+        mode: 'current',
+        harness: exampleHarness,
+        attempts: 5,
+        execution: { kind: 'offline', verification: 'offline' },
+        evidence: 'Synthetic example for design review only. ' + pattern.check,
+        checks,
+        tasks: pattern.cases.map((scenario, index) => ({
+          slug: pattern.id.replace(/_v1$/, '') + '-' + variants[index],
+          work: pattern.topic,
+          goal: pattern.contract + ' ' + scenario,
+          checks: checks.map((check) => check.name),
+        })),
+      },
+    },
+  };
+}
+
 export function getStudyTemplateAsset(id: string): StudyTemplateAsset | null {
+  const pattern = benchmarkPatterns.find((entry) => entry.id === id);
+  if (pattern) return benchmarkTemplate(pattern);
   if (!Object.prototype.hasOwnProperty.call(TEMPLATES, id)) return null;
-  return TEMPLATES[id as StudyTemplateId];
+  return TEMPLATES[id as (typeof BASE_TEMPLATE_IDS)[number]];
 }

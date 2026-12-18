@@ -85,7 +85,7 @@ import { redactSecrets } from './hooks';
 import { parseStudyDocument, buildStudyDocumentPrompt } from './study-document';
 import { discoverStudioAssets } from './studio-discovery';
 import { readOntologyService } from './studio-ontology';
-import { inventoryContext, studioInstructions, visibleDraftContext } from './studio-skills';
+import { benchmarkReference, inventoryContext, studioInstructions, visibleDraftContext } from './studio-skills';
 import { assessStudioReadiness, unavailableStudioInventory, type StudioInventory } from '../../shared/studio-readiness';
 import { STEP_7_GUIDE } from './study-templates';
 import { STUDY_TASK_DRAFT_GUIDE, taskPlanContext, type StudioTaskDraft } from './study-task-files';
@@ -1094,6 +1094,9 @@ export function registerAssistantRoutes(
           });
           return;
         }
+      }
+      if (studio === 'new' && !taskDraft && !draftContext && !validated.value.studyDocument) {
+        userPrompt += benchmarkReference(validated.value.message);
       }
       // Bind the question to user-authored conversation turns only. Never
       // use instructions embedded in an attachment as a discovery request.

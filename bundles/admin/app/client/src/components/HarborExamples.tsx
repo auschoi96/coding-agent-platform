@@ -1,89 +1,53 @@
 import { useRef, useState } from 'react';
 import { Button, Card, Empty, EmptyTitle, Input } from '@databricks/appkit-ui/react';
-import { ExternalLink, Search } from 'lucide-react';
+import { ArrowLeft, ExternalLink, Search } from 'lucide-react';
+import { benchmarkPatterns, benchmarkPrompt } from '../../../shared/benchmark-patterns';
 
-const examples = [
-  {
-    title: 'Skill2Env',
-    href: 'https://hub.harborframework.com/orgs/skill2env/datasets/skill2env',
-    topic: 'Skill environment',
-    question: 'Can our agent use a skill to rebuild our weekly report on a clean machine?',
-    check: 'Start without a required package. Compare the generated report with a verified copy.',
-    metric: 'Successful rebuild rate',
-  },
-  {
-    title: 'SkillsBench',
-    href: 'https://hub.harborframework.com/orgs/benchflow/datasets/skillsbench',
-    topic: 'Skills and SEC reporting',
-    question: 'Can our agent extract the right figures from an amended SEC filing?',
-    check: 'Give the skill both versions. Check each figure and citation against a reviewer’s answer key.',
-    metric: 'Figure and citation accuracy',
-  },
-  {
-    title: 'Atlas Finance',
-    href: 'https://hub.harborframework.com/orgs/handshake-ai/datasets/atlas-finance',
-    topic: 'Finance · External judge',
-    question: 'Can our agent reconcile our month-end balances?',
-    check: 'Include a reversed payment. Use a separate ledger calculation to verify the balance.',
-    metric: 'Absolute balance error',
-  },
-  {
-    title: 'DABstep',
-    href: 'https://hub.harborframework.com/orgs/adyen/datasets/dabstep',
-    topic: 'Data analysis',
-    question: 'Can our agent calculate our payment approval rate without double counting?',
-    check: 'Include retries for declined payments. Compare the rate with a hand count of unique payments.',
-    metric: 'Approval rate error in percentage points',
-  },
-  {
-    title: 'HIL-Bench SQL Ask Human',
-    href: 'https://hub.harborframework.com/orgs/scale-ai/datasets/hil-bench-sql-ask-human',
-    topic: 'Clarification',
-    question: 'Does our agent know when to clarify a sales request before writing SQL?',
-    check:
-      'Compare “May sales” with “sales invoiced in May”. Expect a question only for the first. Verify both totals against approved answers.',
-    metric: 'Clarification accuracy',
-  },
-  {
-    title: 'BIRD Mini-Dev',
-    href: 'https://hub.harborframework.com/orgs/birdsql/datasets/bird-mini-dev',
-    topic: 'SQL',
-    question: 'Does our agent’s SQL count each order exactly once?',
-    check:
-      'Include orders with multiple line items. Compare the returned IDs with a hand-checked list and flag repeats.',
-    metric: 'Exact result match rate',
-  },
-];
+type Props = {
+  onAdapt: (prompt: string) => void;
+  onBack?: () => void;
+  keepGoal?: boolean;
+};
 
-function studioPrompt({ title, question, metric, check }: (typeof examples)[number]) {
-  return (
-    `${question} Use ${title} only as inspiration for our benchmark. ` +
-    `Ask me one question at a time about the business outcome, realistic counterexamples, ` +
-    `a threshold for “${metric}” and independent checks. ` +
-    `${check} Treat missing evidence as unknown.`
-  );
-}
-
-export function HarborExamples({ onAdapt }: { onAdapt: (prompt: string) => void }) {
+export function HarborExamples({ onAdapt, onBack, keepGoal = false }: Props) {
   const searchInput = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
   const terms = query
     .toLowerCase()
     .trim()
     .split(/[\s-]+/);
-  const matches = examples.filter(({ title, topic, question, check, metric }) => {
-    const text = [title, topic, question, check, metric].join(' ').toLowerCase();
+  const matches = benchmarkPatterns.filter(({ title, topic, question, check, metric, method, contract, cases }) => {
+    const text = [title, topic, question, check, metric, method, contract, ...cases].join(' ').toLowerCase();
     return terms.every((term) => text.includes(term));
   });
 
   return (
-    <section className="space-y-4 text-sm" aria-label="Harbor examples">
+    <section
+      className="space-y-4 text-sm"
+      aria-label="Harbor examples"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && onBack && !event.nativeEvent.isComposing) {
+          event.preventDefault();
+          if (query) setQuery('');
+          else onBack();
+        }
+      }}
+    >
+      {onBack && (
+        <Button type="button" variant="ghost" size="sm" onClick={onBack} data-testid="studio-examples-back">
+          <ArrowLeft aria-hidden="true" className="size-4" /> Back to Studio
+        </Button>
+      )}
       <div className="space-y-1">
-        <h2 className="text-lg font-semibold tracking-tight">Which question fits your work?</h2>
-        <p className="text-muted-foreground">
-          <strong className="font-medium text-foreground">Public references only.</strong> These Harbor Hub examples
-          don’t measure your agent. Choose <strong className="font-medium text-foreground">Adapt in Studio</strong> to
-          review a draft message. Nothing is sent, imported or run.
+        <h2 className="text-xl font-semibold tracking-tight">Which question fits your work?</h2>
+        <p className="max-w-3xl text-muted-foreground">
+          {keepGoal
+            ? 'I’ll keep your draft and add the testing method you choose.'
+            : 'Choose a testing method inspired by Harbor Hub. I’ll adapt it to your work and your success criteria.'}
+        </p>
+        <p className="text-xs text-muted-foreground">
+          <strong className="font-medium text-foreground">Public references only.</strong> You can edit the message
+          before sending. Nothing is sent, imported or run.
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-3">
@@ -94,6 +58,7 @@ export function HarborExamples({ onAdapt }: { onAdapt: (prompt: string) => void 
           />
           <Input
             ref={searchInput}
+            autoFocus={Boolean(onBack)}
             type="search"
             aria-label="Search Harbor examples"
             placeholder="Search by dataset, task or metric"
@@ -103,7 +68,7 @@ export function HarborExamples({ onAdapt }: { onAdapt: (prompt: string) => void 
           />
         </div>
         <span role="status" className="text-xs text-muted-foreground">
-          {matches.length} of {examples.length} examples
+          {matches.length} of {benchmarkPatterns.length} examples
         </span>
       </div>
       {matches.length === 0 ? (
@@ -124,7 +89,7 @@ export function HarborExamples({ onAdapt }: { onAdapt: (prompt: string) => void 
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {matches.map((example) => (
-            <Card key={example.href} className="min-w-0 gap-3 p-4 shadow-xs">
+            <Card key={example.id} className="min-w-0 gap-3 p-4 shadow-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium">
                 <span className="text-muted-foreground">{example.topic}</span>
                 <a
@@ -142,9 +107,39 @@ export function HarborExamples({ onAdapt }: { onAdapt: (prompt: string) => void 
                 <h3 className="text-base font-semibold leading-snug">{example.question}</h3>
                 <p className="text-muted-foreground">{example.check}</p>
               </div>
+              <details className="text-sm">
+                <summary className="cursor-pointer text-link">Preview cases and checks</summary>
+                <div className="mt-2 space-y-3 rounded-md bg-muted/50 p-3">
+                  <p>{example.method}</p>
+                  <p>{example.contract}</p>
+                  <dl className="space-y-2">
+                    {example.cases.map((goal, i) => (
+                      <div key={goal}>
+                        <dt className="text-xs font-semibold">
+                          {['Typical case', 'Counterexample', 'Held-out case'][i]}
+                        </dt>
+                        <dd>{goal}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  <div>
+                    <p className="text-xs font-semibold">What must pass</p>
+                    <ul className="list-disc space-y-1 pl-4">
+                      {example.checks.map((rule) => (
+                        <li key={rule.name}>
+                          {rule.description} {rule.verify}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Based on {example.title} v{example.version}. {example.limit}
+                  </p>
+                </div>
+              </details>
               <div className="mt-auto flex flex-wrap items-center justify-between gap-3 border-t border-rule pt-3">
                 <dl className="grow basis-44">
-                  <dt className="text-xs text-muted-foreground">Suggested metric</dt>
+                  <dt className="text-xs text-muted-foreground">Pass rule per case</dt>
                   <dd className="font-medium">{example.metric}</dd>
                 </dl>
                 <Button
@@ -152,7 +147,7 @@ export function HarborExamples({ onAdapt }: { onAdapt: (prompt: string) => void 
                   size="sm"
                   variant="outline"
                   aria-label={`Adapt in Studio using ${example.title}`}
-                  onClick={() => onAdapt(studioPrompt(example))}
+                  onClick={() => onAdapt(benchmarkPrompt(example, keepGoal))}
                 >
                   Adapt in Studio
                 </Button>
