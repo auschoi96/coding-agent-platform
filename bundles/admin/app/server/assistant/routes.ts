@@ -613,7 +613,14 @@ export function registerAssistantRoutes(
   // storage, the journal, tool results and every other user's request.
   const repairInputs = new WeakMap<
     AbortSignal,
-    { req: Request; userId: string; studyId: string; revision: number; slug: string; draft: StudioTaskDraft | 'layout' }
+    {
+      req: Request;
+      userId: string;
+      studyId: string;
+      revision: number;
+      slug: string;
+      draft: StudioTaskDraft | 'layout' | 'test_hook';
+    }
   >();
   const draftStudioTask: DraftStudioTask = async (req, studyId, revision, slug, signal, repair = false) => {
     signal.throwIfAborted();
@@ -657,8 +664,8 @@ export function registerAssistantRoutes(
         throw new StudyRefused('The original draft is unavailable. Review the case.', 409);
       // A refused layout never returns to the model. Only a screened mapping
       // error can carry forward source files, and those bytes remain locked.
-      const original = repairSource === 'layout' ? undefined : repairSource;
-      let correction: StudioTaskDraft | 'layout' | undefined;
+      const original = typeof repairSource === 'string' ? undefined : repairSource;
+      let correction: StudioTaskDraft | 'layout' | 'test_hook' | undefined;
       let hardRefusal: 'screening' | 'invalid' | undefined;
       const mcpServer = (deps.createMcpServer ?? createAssistantMcpServer)({
         ...env,
@@ -672,7 +679,7 @@ export function registerAssistantRoutes(
         },
         onTaskRejected: (draft, reason) => {
           if (draft) correction = structuredClone(draft);
-          else if (reason === 'layout') correction = 'layout';
+          else if (reason === 'layout' || reason === 'test_hook') correction = reason;
           else hardRefusal = reason ?? 'invalid';
         },
         onStudyTaskProposal: (value) => {
@@ -704,15 +711,19 @@ export function registerAssistantRoutes(
           'Use propose_study_task_files as your first and only tool. The saved brief below contains the scope and checks. Do not look up tools, ask a follow-up, or send an outline. Where the brief allows synthetic data, choose a small fixture and explicitly label invented values or dates as synthetic.',
           STUDY_TASK_DRAFT_GUIDE,
           studioInstructions('', true),
-          ...(repairSource === 'layout'
+          ...(repairSource === 'test_hook'
             ? [
-                'The starter layout was rejected. Draft from the locked brief only. Put unsupported file types in the requested deliverable, never in starterFiles. Keep all required checks and business rules.',
+                'The proposed checks contained a forbidden skip or test framework hook. Draft from the approved plan only. Exercise each applicable requirement with an independent assertion. Never suppress a check, change its scoring role or discard a required metric.',
               ]
-            : original
+            : repairSource === 'layout'
               ? [
-                  'Correct only the test-to-metric mapping. Map every saved metric exactly once to the corresponding unittest IDs. Preserve the brief, fixtures, thresholds and every required check.',
+                  'The starter layout was rejected. Draft from the locked brief only. Put unsupported file types in the requested deliverable, never in starterFiles. Keep all required checks and business rules.',
                 ]
-              : []),
+              : original
+                ? [
+                    'Correct only the test-to-metric mapping. Map every saved metric exactly once to the corresponding unittest IDs. Preserve the brief, fixtures, thresholds and every required check.',
+                  ]
+                : []),
         ].join('\n'),
         prices,
         broker,

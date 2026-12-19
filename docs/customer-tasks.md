@@ -71,7 +71,42 @@ the Jobs use for the nightly run and the runs after a change (Claude Code only w
 only within the same set of tasks (the suite digest), so adding or changing a task starts a new baseline.
 
 ## Uploading tasks vs. repository and change-set paths
-The Command Center's task upload and proof flow accepts **from-session-shaped tasks only**: UTF-8 text base files under `environment/base/`, the from-session `environment/Dockerfile` (single-stage `ubuntu:24.04` with no network fetch or package install), and `tests/verify.sh` and `tests/run_tests.py` byte-identical to `evals/harbor/task-template/from-session/`. Any uploaded task that includes `tests/verify.sh` or `tests/run_tests.py` is validated against the from-session template.
+The Command Center's task upload and proof flow uses UTF-8 text base files under `environment/base/` and
+the from-session `environment/Dockerfile` (single-stage `ubuntu:24.04` with no network fetch or package install).
+Keep the kit's `tests/verify.sh` and `tests/run_tests.py` together and byte-identical to the supplied template.
+The standard pair lives in `evals/harbor/task-template/from-session/`. Studio also supplies a versioned pair in
+`evals/harbor/task-template/studio-observation-v1/` for tests with unavailable report-only evidence.
+
+### Recover saved Studio tests
+
+Open the saved design and review and lock its criteria. Studio checks the current user's files. A matching
+task name and metric map cannot establish that an old check still reflects the current goal. Compare the
+instructions, examples and pass rules. If an older test skips a check, Studio can propose a separate copy for
+simple conditional cases. Expand the changes and check which inputs trigger each one. A zero balance, for
+example, may be a valid measurement. Leave the original in place and request a new draft if the rule is unclear.
+
+Choose the reviewed copies, check which cases need model credits, then confirm the selection. Keep the page
+open while the remaining cases are drafted. A copy uses no model credits. If a save is interrupted, reopen
+the study and check for already saved copies. Verification is a separate action. Each changed task needs a
+fresh proof and checksum. Review its installation before using it for an evaluation.
+
+### Unavailable evidence
+
+Use assertions for required outputs and incorrect values. A report-only metric can have a dedicated test
+that raises `MissingObservation` from `cap_observation` when there is no way to observe it. Studio supplies
+the matching verifier. Use a separate test ID for each such measurement. Never use a framework skip.
+If one component is unavailable, the whole report-only metric is unmeasured for that attempt.
+
+For this verifier, the reference must demonstrate every metric. An empty or weak answer must fail an
+executed required assertion and a gating metric. A broken test cannot establish that the grader works.
+In ordinary trials, a required grader error leaves the result incomplete. A completed assertion
+that rejects the agent's output counts as a failure.
+Review coverage alongside the score. The kit counts measured zeros and excludes missing observations from
+the metric mean. Harbor's raw `result.json` can count a missing key as zero. For runs with explicit absences,
+see `observation-coverage.json` in MLflow for observed means by task and checksum. Use the kit gate for suite
+comparisons.
+
+### Repository tasks
 
 **From-PR tasks** do not fit that uploader shape (they clone or archive a repository, or carry custom Dockerfiles or runners). Add from-PR tasks through one of two governed paths instead:
 - **Repository path:** commit the tasks under `evals/harbor/tasks/<repo>/` and the suite under `evals/harbor/suites/<name>.yaml`, then deploy `bundles/evals` so the eval wheel carries them.

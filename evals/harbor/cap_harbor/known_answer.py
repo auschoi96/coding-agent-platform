@@ -910,6 +910,11 @@ def verify_report_provenance(
             return False, f"non-numeric reward in report for {case_run_id!r}"
         if disk_reward is None or abs(disk_reward - rep_reward) > 1e-9:
             return False, f"reward mismatch for {case_run_id!r}: report={rep_reward!r} disk={disk_reward!r}"
+        from cap_harbor.benchmark_metrics import complete_studio_control
+        if not complete_studio_control(
+            rew_doc, require_evidence=item.get("studio_observations") is True, reference=item.get("kind") == "reference",
+        ):
+            return False, f"incomplete Studio verifier evidence for {case_run_id!r}"
         passed = rep_reward >= 1.0
         if item.get("expected") == "fail":
             recomp_bad += 1
@@ -1086,6 +1091,7 @@ def run_known_answer_check(
     with tempfile.TemporaryDirectory(prefix="cap-known-answer-") as tmp:
         tmp_path = Path(tmp)
         for idx, case in enumerate(all_cases):
+            observations = bg._uses_studio_observation_pair(case.task_dir, code_dir)
             case_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", f"{case.task_name}-{case.kind}")[:48]
             case_run_id = f"{check_id}-{idx:03d}-{case_slug}"
             staged_dir = tmp_path / f"{idx:03d}-{case.task_name}-{case.kind}"
@@ -1125,10 +1131,18 @@ def run_known_answer_check(
                 reward = bg._finite_proof_num(rew_doc, "reward")
                 if reward is None:
                     err = "verifier produced no finite numeric reward"
+                else:
+                    from cap_harbor.benchmark_metrics import complete_studio_control
+                    if not complete_studio_control(
+                        rew_doc, require_evidence=observations, reference=case.kind == "reference",
+                    ):
+                        reward = None
+                        err = "incomplete Studio verifier evidence"
             if case.kind == "reference":
                 if cs := _read_harbor_checksum_from_run(case_dir):
                     harbor_checksums.add(cs)
             case_entry: dict[str, Any] = {
+                **({"studio_observations": True} if observations else {}),
                 "task": case.task_name,
                 "kind": case.kind,
                 "expected": case.expected,

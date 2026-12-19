@@ -4754,6 +4754,8 @@ def _import_one_benchmark_task(
             proof_report = adopt_benchmark.verify_uploaded_proof_report(
                 proof_dir,
                 expected_files_manifest=files_manifest,
+                task_dir=staged_copy,
+                code_dir=resolved_code_dir,
             )
         except ValueError as exc:
             if "files_manifest does not match staged task files" in str(exc):

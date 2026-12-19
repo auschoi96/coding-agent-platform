@@ -14,6 +14,7 @@ import type {
 
 export const studioApi = (study: StudySpecRevision) => '/api/cc/studies/' + encodeURIComponent(study.study_id);
 const uncertain = 'I couldn’t confirm the request. Check saved activity before continuing.';
+export class IncompatibleTestError extends Error {}
 
 async function request<T>(
   url: string,
@@ -38,6 +39,7 @@ async function request<T>(
       : {}),
   });
   if (response.status === 401 || response.status === 403) window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+  if (!body && response.status === 422 && url.includes('/saved-tests/')) throw new IncompatibleTestError();
   if (!response.ok)
     throw new Error(response.status === 409 ? 'This study or its activity changed. Refresh to continue.' : uncertain);
   const result = (await response.json()) as T;
@@ -157,6 +159,41 @@ export async function previewSavedTest(
   )
     throw new Error(uncertain);
   return preview;
+}
+
+/** Create only the reviewed, versioned copy. This request cannot run a draft or proof. */
+export async function saveReplacement(
+  study: StudySpecRevision,
+  preview: StudioDraftPreview,
+  signal: AbortSignal
+): Promise<StudioTaskReference> {
+  const { studyId, revision, taskSlug, stagingId, taskChecksum, replacement } = preview;
+  if (
+    !replacement ||
+    studyId !== study.study_id ||
+    revision !== study.revision_num ||
+    !study.claims_matrix?.rows.some((r) => r.task_slug === taskSlug) ||
+    !/^stg-[a-f0-9]{24}$/.test(stagingId) ||
+    !/^[0-9a-f]{64}$/.test(taskChecksum) ||
+    !/^[0-9a-f]{64}$/.test(replacement.proposedChecksum) ||
+    taskChecksum === replacement.proposedChecksum
+  )
+    throw new Error(uncertain);
+  const reply = await request<StudioTaskReference & { studyId: string; revision: number }>(
+    `/api/cc/studies/${encodeURIComponent(study.study_id)}/saved-tests/${encodeURIComponent(taskSlug)}/${encodeURIComponent(stagingId)}/copy`,
+    signal,
+    { revision, taskChecksum, proposedChecksum: replacement.proposedChecksum }
+  );
+  if (
+    reply.taskSlug !== taskSlug ||
+    reply.revision !== revision ||
+    reply.studyId !== studyId ||
+    reply.taskChecksum !== replacement.proposedChecksum ||
+    !/^stg-[a-f0-9]{24}$/.test(reply.stagingId) ||
+    reply.stagingId === stagingId
+  )
+    throw new Error(uncertain);
+  return { taskSlug, stagingId: reply.stagingId, taskChecksum: reply.taskChecksum };
 }
 
 export async function cancelOperation(study: StudySpecRevision, op: StudioOperation) {

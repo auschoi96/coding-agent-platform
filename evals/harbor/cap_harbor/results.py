@@ -553,6 +553,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
     are excluded from `suite_digest` so per-run canary secret rotation never invalidates rolling or named baselines."""
     # Imported here, so append() works in environments without Harbor (the quality task).
     from harbor.models.trial.result import TrialResult
+    from cap_harbor.benchmark_metrics import complete_studio_control
 
     # <run>/<job>/<trial>/result.json; harbor_job.py keeps trials that a resume replaced under <run>/excluded/<trial>/, which this glob also finds.
     # Harbor's own model, so a field that changes in a Harbor upgrade fails here instead of landing as NULL.
@@ -590,6 +591,20 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
         # The trial's exception, or a step's (Harbor's order); its policy is the one Harbor applied, a suite's override included.
         exc = next(iter(r.recorded_exceptions()), None)
         rewards = {k: float(v) for k, v in ((r.verifier_result.rewards if r.verifier_result else None) or {}).items()}
+        # An incomplete verifier can leave diagnostic zeros. A missing
+        # assertion count means required checks did not finish. Preserve
+        # integrity failures and completed gates, including an actual
+        # agent failure and a report-only measurement that could not run.
+        required_error = (
+            "studio_incomplete" in rewards
+            and "required_failures" not in rewards
+            and rewards.get("integrity") != 0
+        )
+        # Controls must additionally demonstrate the declared evidence
+        # before they can be used for installation or quarantine lifts.
+        control_error = r.agent_info.name in ("oracle", "nop") and not complete_studio_control(
+            rewards, reference=r.agent_info.name == "oracle",
+        )
         tools_used = format_tools_used(trajectory_tools(trial_dir))
         trial_labels = {**base_labels, **({"tools_used": tools_used} if tools_used else {})} or None
         rows.append({
@@ -611,10 +626,11 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "rewards": rewards,
             "exception_type": exc.exception_type if exc else None,
             "exception_message": exc.exception_message[:2000] if exc else None,
-            "failure_cause": failure_category(exc.exception_type, exc.exception_message) if exc else None,
+            "failure_cause": failure_category(exc.exception_type, exc.exception_message) if exc else (
+                "verifier" if control_error or required_error else None
+            ),
             "retryable": exc.policy.should_retry if exc else None,
-            # Harbor's own: a reward was written and every exception's policy keeps it valid.
-            "reward_valid": r.reward_valid,
+            "reward_valid": r.reward_valid and not (control_error or required_error),
             "input_tokens": in_tok,
             "cache_tokens": cache_tok,
             "output_tokens": out_tok,

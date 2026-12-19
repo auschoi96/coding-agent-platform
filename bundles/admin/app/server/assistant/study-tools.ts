@@ -66,6 +66,7 @@ import {
   correctMapping,
   type StudioTaskDraft,
   TaskLayoutError,
+  TaskHookError,
   TaskScreeningError,
   TaskMappingError,
 } from './study-task-files';
@@ -140,7 +141,7 @@ export interface StudyToolDeps {
   onStudyIntake?: (proposal: StudyIntakeProposal) => void;
   onStudyProposal?: (proposal: StudyStepProposal) => void;
   taskDraft?: { study: StudySpecRevision; slug: string; denylist: string[]; original?: StudioTaskDraft };
-  onTaskRejected?: (draft?: StudioTaskDraft, reason?: 'layout' | 'screening' | 'invalid') => void;
+  onTaskRejected?: (draft?: StudioTaskDraft, reason?: 'layout' | 'test_hook' | 'screening' | 'invalid') => void;
   onStudyTaskProposal?: (proposal: StudyTaskFilesProposal) => void;
   proposeDraft?: (
     input: Omit<SignDraftProposalInput, 'userId' | 'sessionId'>
@@ -362,9 +363,11 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             undefined,
             !screened || error instanceof TaskScreeningError
               ? 'screening'
-              : error instanceof TaskLayoutError
-                ? 'layout'
-                : 'invalid'
+              : error instanceof TaskHookError
+                ? 'test_hook'
+                : error instanceof TaskLayoutError
+                  ? 'layout'
+                  : 'invalid'
           );
         return Promise.resolve({
           content: [

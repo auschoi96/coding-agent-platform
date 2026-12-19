@@ -25,6 +25,40 @@ _REQUESTED_V2_KEYS = frozenset({"name", "description", "kind", "direction", "ran
 _FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 
 
+def complete_studio_control(
+    row: Mapping[str, Any], *, require_evidence: bool = False, reference: bool = False,
+) -> bool:
+    """Validate observation controls before publishing reusable trial or calibration evidence.
+
+    The exact verifier emits a failure count on complete runs and studio_incomplete on
+    all other paths. A known-answer run also identifies the pair from its input files.
+    Keep a genuinely misclassified answer in calibration, including a weak answer that
+    passed. An incomplete check cannot establish either a true or a false result.
+    """
+    if "studio_incomplete" in row:
+        return False
+    absent = [k.removeprefix("missing_observation.") for k in row if k.startswith("missing_observation.")]
+    if not require_evidence and not absent and "required_failures" not in row:
+        return True  # Earlier verifiers have no observation protocol.
+    reward, integrity, count = row.get("reward"), row.get("integrity"), row.get("required_failures")
+    if any(type(x) not in (float, int) for x in (reward, integrity, count)):
+        return False
+    if reward not in (0, 1) or integrity != 1 or count < 0 or count > 2**53 - 1 or not float(count).is_integer():
+        return False
+    if (count == 0) != (reward == 1):
+        return False
+    scores = {k[7:]: v for k, v in row.items() if k.startswith("metric.")}
+    if not scores or not all(type(x) in (float, int) and 0 <= x <= 1 for x in scores.values()):
+        return False
+    for name in absent:
+        marker = row[f"missing_observation.{name}"]
+        if not name or name in scores or type(marker) not in (int, float) or marker != 1:
+            return False
+    if reward == 0 and not any(x < 1 for x in scores.values()):
+        return False
+    return not (reference and reward == 1 and (absent or any(x < 1 for x in scores.values())))
+
+
 def _has_forbidden_chars(text: str) -> bool:
     return any(unicodedata.category(ch) in _FORBIDDEN_UNICODE_CATEGORIES for ch in text)
 
