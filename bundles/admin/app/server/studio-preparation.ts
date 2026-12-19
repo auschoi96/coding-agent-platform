@@ -3,7 +3,8 @@ import type { StudyTaskFilesProposal } from '../shared/assistant-types';
 import type { StudioFailureCategory, StudioTaskReference } from '../shared/studio-operations';
 import { legacyStudioTaskRepo, studioTaskRepo } from '../shared/studio-task-repo';
 import type { DraftStudioTask } from './assistant/routes';
-import { taskPlanContext, validateReusableDraft } from './assistant/study-task-files';
+import { taskPlanContext, validateReusableDraft, TaskHookError } from './assistant/study-task-files';
+import { proposeObservationCopy } from './assistant/study-observation-copy';
 import { STUDY_CONFIG_VOLUME_SUBPATH } from '../shared/study-types';
 import { createDefaultReadDenylistObo, type ReadDenylistObo } from './studies';
 import { makeDefaultOboVolumeReader, type TaskVolumeReader } from './benchmarks';
@@ -253,11 +254,22 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
       )
         throw new Error('Saved draft mismatch.');
       const denylist = await readDenylist(req, `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`);
-      validateReusableDraft(
-        study,
-        { studyId: study.study_id, expectedRevision: study.revision_num, taskSlug, files },
-        denylist
-      );
+      const proposal = { studyId: study.study_id, expectedRevision: study.revision_num, taskSlug, files };
+      let prepared;
+      try {
+        validateReusableDraft(study, proposal, denylist);
+        // An interrupted copy may be listed beside the original. A copy
+        // recovered on its own still needs an explicit choice on this page.
+        const observation = files.some(
+          (f) =>
+            f.path === 'tests/hidden/checks/test_task.py' &&
+            /\b(?:MissingObservation|cap_observation)\b/.test(f.content)
+        );
+        prepared = { files, ...(observation && { requiresReview: true as const }) };
+      } catch (error) {
+        if (!(error instanceof TaskHookError)) throw error;
+        prepared = proposeObservationCopy(study, proposal, denylist);
+      }
       const instruction = files.find((f) => f.path === 'instruction.md')?.content;
       if (!instruction) throw new Error('Missing instruction.');
       return {
@@ -267,8 +279,50 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
         studyId: study.study_id,
         revision: study.revision_num,
         instruction,
-        files,
+        ...prepared,
       };
+    },
+    async saveCopy({ actor, study, req }, preview) {
+      const { taskSlug, stagingId: source, taskChecksum: original, replacement } = preview;
+      if (!replacement) throw new Error('Review a proposed copy first.');
+      const folder = stagingUserHashOf(actor);
+      const { files, taskChecksum } = normalizeUploadedTaskFiles(
+        preview.files.map(({ path, content }) => ({ path, bytes: Buffer.from(content) }))
+      );
+      if (taskChecksum !== replacement.proposedChecksum) throw new Error('The proposal has changed.');
+      const stagingId =
+        'stg-' +
+        sha256Hex(
+          JSON.stringify([
+            'studio-observation-v1',
+            env.catalog,
+            env.target,
+            folder,
+            study.study_id,
+            study.revision_num,
+            taskSlug,
+            source,
+            original,
+            taskChecksum,
+          ])
+        ).slice(0, 24);
+      if (stagingId === source) throw new Error('The source must be preserved.');
+      // Publish metadata last. Retrying a lost response can finish this
+      // exact copy, but cannot overwrite even one byte of an existing file.
+      await asUser(req, async () => {
+        for (const f of [...files].sort(
+          (a, b) => Number(a.relPath === 'task.toml') - Number(b.relPath === 'task.toml')
+        )) {
+          const path = taskStagingVolumePath(env.catalog, folder, stagingId, f.relPath);
+          try {
+            await put(path, f.bytes, { overwrite: false });
+          } catch {
+            const existing = await reader.getFile(path, { maxBytes: Math.max(1, f.bytes.length) });
+            if (!existing?.equals(f.bytes)) throw new Error('Could not verify the proposed copy.');
+          }
+        }
+      });
+      return { taskSlug, stagingId, taskChecksum };
     },
     review,
     findStudioProof: deps.findStudioProof,

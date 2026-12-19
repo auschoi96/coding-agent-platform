@@ -556,7 +556,8 @@ function Preparation({
   const savedDrafts = data.savedDrafts?.filter((r) => remaining.includes(r.taskSlug));
   const incomplete =
     data.savedDraftsUnavailable || data.draftDiscovery === 'partial' || data.draftDiscovery === 'unavailable';
-  if (!previous && !working && !startFresh && canResume && (incomplete || savedDrafts?.length)) {
+  const canReviewSaved = !previous && !working && canResume && (incomplete || !!savedDrafts?.length);
+  if (canReviewSaved && !startFresh) {
     return (
       <RecoverDrafts
         study={study}
@@ -599,6 +600,21 @@ function Preparation({
         · {names.length - pending.length} of {names.length} cases saved
       </p>
       {notice && <p role="alert">{notice}</p>}
+      {canReviewSaved && startFresh && (
+        <div className="space-y-2">
+          <p>Starting fresh will draft every case again. Your earlier files stay saved.</p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="back-to-saved-tests"
+            disabled={disabled || loading}
+            onClick={() => setStartFresh(false)}
+          >
+            Back to saved tests
+          </Button>
+        </div>
+      )}
       {running?.command === 'prepare' && running.latestEvent?.taskSlug && (
         <p className="break-words">
           {running.latestEvent.phase === 'staging'

@@ -94,6 +94,31 @@ def test_harbor_grades_a_crashed_or_timed_out_agent(tmp_path):
     assert harbor_job.to_rerun(run / "j") == []
 
 
+@pytest.mark.parametrize("agent,score,extra,valid", [
+    ("nop", 0, {"required_failures": 1, "missing_observation.source": 1}, True),
+    ("nop", 0, {"missing_observation.source": 1}, False),
+    ("nop", 0, {"studio_incomplete": 1}, False),
+    ("nop", 0, {"required_failures": 1, "studio_incomplete": 1}, False),
+    ("nop", 0, {"required_failures": 0}, False),
+    ("nop", 0, {"required_failures": 1, "missing_observation.source": 1, "metric.source": 0}, False),
+    ("oracle", 1, {"required_failures": 0, "metric.source": 1}, True),
+    ("oracle", 1, {"required_failures": 0, "missing_observation.source": 1}, False),
+    ("oracle", 1, {"required_failures": 0, "metric.source": 0}, False),
+    ("codex", 1, {"required_failures": 0, "missing_observation.source": 1}, True),
+    ("codex", 0, {"studio_incomplete": 1}, True),
+    ("nop", 0, {}, True),
+    ("oracle", 1, {}, True),
+])
+def test_incomplete_studio_controls_are_ineligible_for_reuse(tmp_path, agent, score, extra, valid):
+    trial = result("control__1", "test", "checksum", reward=score, harness=agent)
+    trial.verifier_result.rewards.update({"metric.required": score, "integrity": 1, **extra})
+    write(tmp_path / "job/control__1", trial)
+    [row] = trial_rows(tmp_path, "run", None, None, None)
+    assert row["reward_valid"] is valid
+    assert row["reward"] == score
+    assert row["failure_cause"] == (None if valid else "verifier")
+
+
 def test_a_trial_without_a_reward_is_not_valid_even_without_an_exception(tmp_path):
     run = tmp_path / "job-1"
     write(run / "j" / "x__1", result("x__1", "task-x", "c-x"))

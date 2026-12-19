@@ -18,6 +18,7 @@ import { compileMetricTemplatesToTaskArtifacts } from '../metric-template';
 import { redactSecrets } from '../redact';
 import { MAX_TASK_FILES, normalizeUploadedTaskFiles } from '../tasks-staging';
 import verifierFiles from './study-task-verifier.json';
+import observationVerifier from './study-observation-verifier.json';
 
 const MAX_DRAFT_BYTES = 96 * 1024;
 const PACKAGE_NOTICE_START = '\n\nCheck whether the Python distribution `';
@@ -62,6 +63,31 @@ export function correctMapping(
 
 export class TaskMappingError extends Error {}
 export class TaskScreeningError extends Error {}
+
+export class TaskHookError extends Error {
+  constructor() {
+    super('Harbor forbids test skips, xfail, runner customization and test hooks in solutions and tests.');
+  }
+}
+
+// Mirror cap_harbor.integrity.HOOK on whole files, including comments and strings.
+// Python uses Unicode word boundaries. After staging rejects control characters,
+// its whitespace class is Unicode White_Space (including NEL, excluding BOM).
+const word = String.raw`[\p{L}\p{N}_]`;
+const startWord = `(?<!${word})`;
+const endWord = `(?!${word})`;
+const space = String.raw`\p{White_Space}`;
+const taskHook = new RegExp(
+  [
+    String.raw`${startWord}unittest\.skip|\.skipTest\(`,
+    String.raw`${startWord}pytest\.(?:skip|xfail)${endWord}`,
+    String.raw`${startWord}pytest\.mark\.(?:skip|skipif|xfail)${endWord}`,
+    String.raw`${startWord}(?:conftest\.py|(?:site|user)customize|SkipTest)${endWord}`,
+    String.raw`${startWord}(?:TestCase\.${word}+|unittest\.main)${space}*=`,
+    String.raw`${startWord}def${space}+__eq__${space}*\([^)]{0,200}\)${space}*(?:->${space}*${word}+${space}*)?:${space}*return${space}+True${endWord}`,
+  ].join('|'),
+  'u'
+);
 
 const starterFormats = '.py, .json, .csv, .txt, .md, .yml or .yaml';
 const sensitiveName =
@@ -132,6 +158,10 @@ export const STUDY_TASK_DRAFT_GUIDE = [
   `Use small local starters only (${starterFormats}). Bundle YAML must be plain, with no Compose files. Other formats can be outputs.`,
   'Use python3 and the standard library offline. Both bash scripts run from /app and must write all requested outputs themselves. The reference must be correct and weakSolution plausibly wrong. Hidden tests grade the existing outputs independently.',
   'Define unittest classes and test_ methods, with IDs checks.test_task.ClassName.test_method. Map every saved metric used by this task to one or more tests. Do not rename metrics or turn missing evidence into zero.',
+  'Never use skips, xfail, runner customization or test hooks. Harbor scans both solutions and tests, including comments and strings.',
+  'Fail required checks when required outputs are missing or incorrect. If report-only evidence is unavailable, flag it as missing. Never count it as a pass or failure. If the checks cannot express that distinction, stop and explain the limitation.',
+  'Test empty and weak outputs in your design. Each must fail a required assertion, never crash the grader. Check that an output file exists before reading it and assert its structure before accessing fields. Do not read deliverables at import time or in setUpClass.',
+  'For a report-only check with its own test ID, use from cap_observation import MissingObservation and raise MissingObservation("no evidence") if the evidence needed to measure it is absent. A measured error must fail its assertion. Required checks must use assertions, including for absent required output. The reference solution must demonstrate every metric. Never share a missing-observation test ID with another metric.',
   'The application supplies the fixed Dockerfile, task metadata, hardened verifier and metric files. Do not supply those through starterFiles. Do not use path traversal, absolute paths, symlinks, shell execution in tests or repository tests/ packages.',
   'Do not claim files have been executed or proven. Call propose_study_task_files once the draft is complete. A human must review and stage it before Sandbox proof or adoption.',
 ].join(' ');
@@ -211,6 +241,16 @@ export function compileStudyTaskFiles(
     Object.keys(byMetric).length === metrics.length &&
     metrics.every((metric) => Object.prototype.hasOwnProperty.call(byMetric, metric.name));
   const expected = [...new Set(Object.values(byMetric).flat())].sort();
+  const observes = /\b(?:MissingObservation|cap_observation)\b/.test(draft.tests);
+  if (
+    observes &&
+    (!/^ *from cap_observation import MissingObservation *$/m.test(draft.tests) ||
+      !metrics.some((m) => m.kind === 'side') ||
+      !metrics.some((m) => m.kind === 'gating') ||
+      draft.starterFiles.some((f) => /(^|\/)cap_observation(\.py|\/|$)/.test(f.path)))
+  )
+    throw new Error('Use the observation verifier with distinct required and report-only checks.');
+  const verifier = observes ? { ...verifierFiles, ...observationVerifier } : verifierFiles;
   const compiled = mappingValid ? compileMetricTemplatesToTaskArtifacts(metrics, { testIdsByMetric: byMetric }) : null;
   if (compiled && !compiled.ok) throw new Error('The saved metrics could not be compiled to task tests.');
   const files: Array<{ path: string; content: string }> = [
@@ -252,7 +292,7 @@ export function compileStudyTaskFiles(
       ].join('\n'),
     },
     { path: 'instruction.md', content: draft.instruction },
-    ...Object.entries(verifierFiles).map(([path, content]) => ({ path, content })),
+    ...Object.entries(verifier).map(([path, content]) => ({ path, content })),
     {
       path: 'tests/test.sh',
       content:
@@ -287,6 +327,12 @@ export function compileStudyTaskFiles(
   );
   if (normalized.suggestedRepo !== repo || normalized.suggestedSlug !== taskSlug)
     throw new Error('The task identity differs from the saved plan.');
+  // As in benchmark_gen.scan_generated_task, exclude only the fixed verifier templates.
+  for (const { relPath, bytes } of normalized.files) {
+    if (!relPath.startsWith('solution/') && !relPath.startsWith('tests/')) continue;
+    if (relPath === 'tests/verify.sh' || relPath === 'tests/run_tests.py') continue;
+    if (taskHook.test(bytes.toString('utf8'))) throw new TaskHookError();
+  }
   if (unsupportedFormat) throw new TaskLayoutError();
   // Only lock the files for a mapping-only correction after all files,
   // paths, the task identity and the starter layout have passed validation.
@@ -317,6 +363,24 @@ const metricLinks = z.strictObject({
   schema_version: z.literal(2),
   metrics: z.record(z.string(), z.object({ tests: mappedTests })),
 });
+
+/** Match the scorer. Only a whole report-only metric with no shared IDs
+ * can report missing evidence. Recompilation still checks every file. */
+export function exclusiveObservationTests(study: StudySpecRevision, slug: string, mapping: string) {
+  const { metrics } = metricLinks.parse(parseJsonStrict(mapping, 'metrics'));
+  const counts = new Map<string, number>();
+  for (const { tests } of Object.values(metrics)) {
+    for (const id of tests) counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  const eligible = new Set<string>();
+  for (const metric of taskPlanContext(study, slug).metrics) {
+    const tests = metrics[metric.name]?.tests;
+    if (metric.kind === 'side' && tests?.every((id) => counts.get(id) === 1)) {
+      for (const id of tests) eligible.add(id);
+    }
+  }
+  return eligible;
+}
 
 /**
  * Check the structure of a caller-verified snapshot. The package has no revision
@@ -370,7 +434,8 @@ export function validateReusableDraft(
       files.some(({ path, content }) => sensitive(path, denylist) || sensitive(content, denylist))
     )
       throw refusal;
-  } catch {
+  } catch (error) {
+    if (error instanceof TaskHookError) throw error;
     // Parser, schema and staging errors can contain the untrusted file text.
     throw refusal;
   }

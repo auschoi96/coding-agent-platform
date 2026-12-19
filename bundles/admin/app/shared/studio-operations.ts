@@ -128,6 +128,13 @@ export interface StudioDraftPreview extends StudioTaskReference {
   revision: number;
   instruction: string;
   files: { path: string; content: string }[];
+  /** Explicitly reviewed proposal only. Source identifiers always name the original. */
+  replacement?: {
+    proposedChecksum: string;
+    changes: { line: number; condition: string; before: string; after: string }[];
+  };
+  /** Reopening a saved observation copy still requires a deliberate choice. */
+  requiresReview?: true;
 }
 
 /** Both POST endpoints return this envelope. Check status even on HTTP success. */

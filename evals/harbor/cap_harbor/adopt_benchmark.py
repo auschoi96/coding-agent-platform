@@ -297,8 +297,13 @@ def verify_uploaded_proof_report(
     proof_dir: Path,
     *,
     expected_files_manifest: dict[str, str],
+    task_dir: Path,
+    code_dir: Path,
 ) -> dict[str, Any]:
-    """Fail closed unless `<proof_dir>/report.json` matches a passed uploaded-task proof bound to `expected_files_manifest`."""
+    """Check a proof against the manifest-verified, scanned private task copy and the installed kit."""
+    _ensure_harbor_path()
+    from cap_harbor import benchmark_gen, benchmark_metrics
+
     proof_dir = Path(proof_dir)
     if proof_dir.is_symlink() or not proof_dir.is_dir():
         raise ValueError(f"uploaded proof directory must be a non-symlink directory: {proof_dir}")
@@ -323,12 +328,45 @@ def verify_uploaded_proof_report(
     if not isinstance(proof, dict) or proof.get("passed") is not True or proof.get("errors") != []:
         raise ValueError("uploaded task proof did not pass cleanly")
 
+    has_weak = "solution/weak.sh" in expected_files_manifest
+    if benchmark_gen._uses_studio_observation_pair(task_dir, code_dir):
+        # Only the scanned bytes select the observation contract. A report cannot
+        # change test ownership, drop a required metric or choose evaluator code.
+        tests = task_dir / "tests"
+        expected = json.loads((tests / "expected_tests.json").read_text(encoding="utf-8"))["tests"]
+        metrics = benchmark_metrics.validate_metrics_file(tests / "metrics.json", expected)
+        if report.get("proof_id") != proof_dir.name or report.get("metrics") != metrics:
+            raise ValueError("Studio proof identity or metrics do not match the staged task")
+        if (proof.get("weak") is not None) != has_weak:
+            raise ValueError("Studio proof weak control does not match the staged task")
+        passed, errors = benchmark_gen._load_evaluate_three_point(code_dir)(
+            proof.get("good"), proof.get("nop"), proof.get("weak"),
+            require_weak=has_weak, metrics=metrics, allow_missing_observations=True,
+        )
+        if not passed or errors:
+            raise ValueError("Studio proof failed revalidation against the staged task")
+        # The evaluator knows the metric map but not the unclaimed required IDs.
+        # Shared gates count once, and exclusively report-only IDs never count.
+        specs = metrics["metrics"].values()
+        gated = {t for spec in specs if spec["kind"] == "gating" for t in spec["tests"]}
+        unclaimed = set(expected) - {t for spec in specs for t in spec["tests"]}
+        for case in ("nop", "weak"):
+            if proof.get(case) is not None and proof[case]["required_failures"] > len(gated | unclaimed):
+                raise ValueError(f"Studio proof has more {case} failures than required checks")
+        return report
+
+    for case in ("good", "nop", "weak"):
+        row = proof.get(case)
+        if isinstance(row, dict) and (
+            "studio_incomplete" in row or any(key.partition(".")[0] == "missing_observation" for key in row)
+        ):
+            raise ValueError("Observation markers require the trusted Studio verifier pair")
+
     uses_from_session_tpl = (
         "tests/verify.sh" in expected_files_manifest or "tests/run_tests.py" in expected_files_manifest
     )
     _check_proof_entry(proof.get("good"), "good", require_pass=True, require_integrity=uses_from_session_tpl)
     _check_proof_entry(proof.get("nop"), "nop", require_zero=True, require_integrity=uses_from_session_tpl)
-    has_weak = "solution/weak.sh" in expected_files_manifest
     weak_entry = proof.get("weak")
     if has_weak and weak_entry is None:
         raise ValueError("uploaded task has solution/weak.sh but proof.weak is missing")

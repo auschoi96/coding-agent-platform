@@ -523,6 +523,20 @@ describe('Study Studio task files via chat and background preparation', () => {
     expect(toolResult.mock.calls[3][0].isError).toBe(true);
   });
 
+  it('refuses skipped checks and allows one clean proposal without sending the rejected code back', async () => {
+    const args = { ...draft, tests: draft.tests + '\n# self.skipTest("rejected-file-marker")' };
+    const { prepare, runTurn } = taskApp({ args });
+    const signal = new AbortController().signal;
+    await expect(prepare({ signal })).rejects.toMatchObject({ repairableDraft: true, validationRejected: false });
+    args.tests = draft.tests;
+    const result = await prepare({ signal, repair: true });
+    expect(result.taskSlug).toBe(slug);
+    expect(runTurn.mock.calls[1][0].userPrompt).not.toContain('rejected-file-marker');
+    expect(runTurn.mock.calls[1][0].systemPrompt).toContain('forbidden skip');
+    await expect(prepare({ signal, repair: true })).rejects.toMatchObject({ status: 409 });
+    expect(runTurn).toHaveBeenCalledTimes(2);
+  });
+
   it('rebuilds an unsupported layout once from the locked brief without reusing the rejected content', async () => {
     const args = { ...draft, starterFiles: [{ path: 'template.toml', content: 'untrusted_rejected_body' }] };
     const { prepare, runTurn } = taskApp({ args });

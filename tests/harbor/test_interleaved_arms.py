@@ -386,3 +386,23 @@ def test_h4_log_run_sums_attempts_and_retries_across_round_dirs(monkeypatch, tmp
     assert ok is True
     assert logged_params["attempts_per_task"] == 3
     assert logged_metrics["n_retries"] == 3
+
+    # Native Harbor aggregates may impute zero. The kit summary isolates
+    # checksums, counts a real zero and leaves wholly unobserved means null.
+    seen = {}
+    fake_mlflow.start_run = lambda **kw: (seen.update(kw) or _RunCtx())
+    fake_mlflow.log_dict = lambda doc, name: seen.update({name: doc})
+    missing = {"missing_observation.lineage": 1.0}
+    for checksum, raw, valid in (
+        ("a", {"metric.lineage": 1.0}, True), ("a", missing, True), ("a", {"metric.lineage": 0.0}, False),
+        ("b", missing, True), ("c", {"metric.lineage": 0.0}, True), ("c", missing, True),
+    ):
+        item = {**vars(fake_rows[0]), "task_checksum": checksum, "rewards": raw, "reward_valid": valid}
+        fake_rows.append(SimpleNamespace(**item))
+    assert log_run.log_one(fake_spark, SimpleNamespace(experiment_id="e1"), SimpleNamespace(volume=str(vol), table="t"),
+                           "job-multi", {})
+    assert "result.json" in seen["tags"]["harbor.observation_coverage"]
+    coverage = seen["observation-coverage.json"]["metrics"]
+    assert [(m["task_checksum"], m["observed"], m["explicitly_missing"], m["observed_mean"]) for m in coverage] == [
+        ("a", 1, 1, 1.0), ("b", 0, 1, None), ("c", 1, 1, 0.0),
+    ]

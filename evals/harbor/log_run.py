@@ -8,11 +8,13 @@ A Job run with arms (cap_harbor/arms.py) is one Harbor job per arm, so it gets o
 
 import argparse
 import json
+import math
 from collections import Counter
 from pathlib import Path
 
 import mlflow
 from cap_harbor.arms import CURRENT, expand
+from cap_harbor.benchmark_metrics import METRIC_NAME_RE
 from pyspark.sql import SparkSession
 
 
@@ -37,6 +39,33 @@ def main() -> None:
 
 def arm_tags(comparison: str, run_id: str) -> dict:
     return {"arms.comparison": comparison, "arms.arm": CURRENT if run_id == comparison else run_id.removeprefix(f"{comparison}-")}
+
+
+def observation_coverage(rows) -> list[dict]:
+    """Report only explicit absences and their measured siblings, per task and checksum."""
+    scores, missing = {}, Counter()
+    for row in rows:
+        task = (row.task_name, getattr(row, "task_checksum", None))
+        rewards = getattr(row, "rewards", None) or {}
+        for key, value in rewards.items():
+            prefix, _, metric = key.partition(".")
+            if not METRIC_NAME_RE.fullmatch(metric):
+                continue
+            group = (*task, metric)
+            if prefix == "missing_observation" and value == 1:
+                missing[group] += 1
+            elif prefix == "metric" and f"missing_observation.{metric}" not in rewards:
+                if isinstance(value, (int, float)) and math.isfinite(value):
+                    scores.setdefault(group, []).append(value)
+    return [
+        {
+            "task_name": task, "task_checksum": checksum, "metric": metric,
+            "observed": len(values), "explicitly_missing": count,
+            "observed_mean": math.fsum(values) / len(values) if values else None,
+        }
+        for (task, checksum, metric), count in missing.items()
+        for values in [scores.get((task, checksum, metric), [])]
+    ]
 
 
 def log_one(spark, experiment, a, run_id: str, extra_tags: dict) -> bool:
@@ -106,9 +135,20 @@ def log_one(spark, experiment, a, run_id: str, extra_tags: dict) -> bool:
         "harbor.commit": (lock.get("harbor") or {}).get("git_commit_hash"),
         "exception_types": ",".join(sorted({r.exception_type for r in rows if r.exception_type})),
     }
+    coverage = observation_coverage(valid)
+    if coverage:
+        # Preserve Harbor's raw result for reproducibility. Its native averages
+        # can fill in a missing observation with zero.
+        tags["harbor.observation_coverage"] = "See observation-coverage.json. Raw result.json can count missing scores as zero."
     with mlflow.start_run(run_name=run_id, tags={k: v for k, v in {**tags, **extra_tags}.items() if v}) as run:
         mlflow.log_params({k: v for k, v in params.items() if v is not None})
         mlflow.log_metrics(metrics)
+        if coverage:
+            mlflow.log_dict({
+                "source": "Valid attempts from harbor_trials, grouped by task and checksum",
+                "scope": "Metrics with explicitly unavailable evidence. Use the kit gate for suite comparisons.",
+                "metrics": coverage,
+            }, "observation-coverage.json")
         for name in ("config.json", "lock.json", "result.json"):
             if job_dir and (job_dir / name).exists():
                 mlflow.log_artifact(str(job_dir / name), "harbor")

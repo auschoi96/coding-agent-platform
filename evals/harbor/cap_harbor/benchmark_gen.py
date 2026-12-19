@@ -776,13 +776,28 @@ def _scan_task_secrets_and_pii(
         issues.append(f"{rel}: potential secret detected ({rule})")
 
 
+def _uses_studio_observation_pair(task_dir: Path, code_dir: Path) -> bool:
+    """Trust both files together, from the installed kit, never from the upload or its siblings."""
+    trusted = code_dir / "task-template" / "studio-observation-v1"
+    if any(p.is_symlink() for p in (trusted.parent, trusted, trusted / "tests", task_dir, task_dir / "tests")):
+        return False
+    for rel in TEMPLATE_PARITY_FILES:
+        actual, reference = task_dir / rel, trusted / rel
+        if any(p.is_symlink() or not p.is_file() for p in (actual, reference)):
+            return False
+        if actual.read_bytes() != reference.read_bytes():
+            return False
+    return True
+
+
 def scan_generated_task(
     task_dir: Path, template_dir: Path, code_dir: Path | None = None,
     *, requested_metrics: list[dict[str, str]] | None = None,
     allow_optional_metrics: bool = False,
+    allow_studio_observations: bool = False,
 ) -> list[str]:
     """Best-effort fail-closed static scan BEFORE lint or any Sandbox run (cap-trial Sandbox identity is the real boundary)."""
-    _ensure_code_dir(code_dir)
+    code_dir = _ensure_code_dir(code_dir)
     from cap_harbor import benchmark_metrics, integrity, plain_yaml
 
     issues: list[str] = []
@@ -796,14 +811,18 @@ def scan_generated_task(
     for forbidden in ("tests/prove_three_point.py", "tests/Dockerfile"):
         if (root / forbidden).exists():
             issues.append(f"{forbidden} is not allowed in a generated task")
-    for rel in (*TEMPLATE_PARITY_FILES, *OPTIONAL_TEMPLATE_PARITY_FILES):
-        if (root / rel).is_file() and (Path(template_dir) / rel).is_file():
-            actual_bytes = (root / rel).read_bytes()
-            tpl_bytes = (Path(template_dir) / rel).read_bytes()
-            if actual_bytes != tpl_bytes:
-                actual_sha = hashlib.sha256(actual_bytes).hexdigest()
-                if actual_sha not in LEGACY_TEMPLATE_PARITY_SHA256.get(rel, frozenset()):
-                    issues.append(f"{rel} does not match template byte-for-byte")
+    studio_pair = allow_studio_observations and _uses_studio_observation_pair(root, code_dir)
+    # Both pairs use the optional process boundary from the original template.
+    parity_files = () if studio_pair else TEMPLATE_PARITY_FILES
+    for rel in (*parity_files, *OPTIONAL_TEMPLATE_PARITY_FILES):
+        actual, reference = root / rel, Path(template_dir) / rel
+        if actual.is_symlink() or not actual.is_file():
+            continue
+        actual_bytes = actual.read_bytes()
+        if not reference.is_symlink() and reference.is_file() and actual_bytes == reference.read_bytes():
+            continue
+        if hashlib.sha256(actual_bytes).hexdigest() not in LEGACY_TEMPLATE_PARITY_SHA256.get(rel, frozenset()):
+            issues.append(f"{rel} does not match template byte-for-byte")
 
     expected_tests: list[str] | None = None
     if (exp_p := root / "tests" / "expected_tests.json").is_file():
@@ -818,19 +837,28 @@ def scan_generated_task(
             issues.append(f"invalid tests/expected_tests.json: {type(exc).__name__}")
 
     metrics_p = root / "tests" / "metrics.json"
+    metrics_doc: dict[str, Any] = {}
     if not requested_metrics and not allow_optional_metrics and (metrics_p.exists() or metrics_p.is_symlink()):
         issues.append("unexpected tests/metrics.json (no metrics were requested)")
     if requested_metrics and not metrics_p.is_file():
         issues.append("missing required file: tests/metrics.json (requested metrics were provided)")
     elif (requested_metrics or allow_optional_metrics) and (metrics_p.exists() or metrics_p.is_symlink()) and expected_tests:
         try:
-            benchmark_metrics.validate_metrics_file(
+            metrics_doc = benchmark_metrics.validate_metrics_file(
                 metrics_p,
                 expected_tests,
                 required_names=[m["name"] for m in requested_metrics] if requested_metrics else None,
             )
         except ValueError as exc:
             issues.append(f"invalid tests/metrics.json: {exc}")
+    if studio_pair and (
+        metrics_doc.get("schema_version") != 2
+        or not all("tests" in spec for spec in metrics_doc["metrics"].values())
+        or not any(spec["kind"] == "gating" for spec in metrics_doc["metrics"].values())
+    ):
+        issues.append(
+            "studio-observation-v1 requires v2 tests/metrics.json with only test-backed metrics and at least one gating metric"
+        )
 
     if (toml_p := root / "task.toml").is_file():
         try:
@@ -904,15 +932,24 @@ def scan_uploaded_task(
     `tests/test.sh`, `solution/solve.sh`) and `from-session`-template tasks (when `tests/verify.sh`
     or `tests/run_tests.py` is present, delegates to `scan_generated_task(..., allow_optional_metrics=True)`).
     """
-    _ensure_code_dir(code_dir)
+    code_dir = _ensure_code_dir(code_dir)
     from cap_harbor import benchmark_metrics, integrity, plain_yaml
 
+    if Path(task_dir).is_symlink():
+        return ["symlink not allowed: task directory"]
     root = Path(task_dir).resolve()
+    if (root / "tests").is_symlink():
+        return ["symlink not allowed: tests"]
     matched_tpl_files = [
         rel for rel in TEMPLATE_PARITY_FILES if (root / rel).exists() or (root / rel).is_symlink()
     ]
     if matched_tpl_files:
-        issues = scan_generated_task(root, template_dir, code_dir=code_dir, allow_optional_metrics=True)
+        # A caller must not turn the upload or the optional pair into the default template.
+        if Path(template_dir).resolve() != (code_dir / "task-template" / "from-session").resolve():
+            return ["uploaded template check requires the kit's from-session template"]
+        issues = scan_generated_task(
+            root, template_dir, code_dir=code_dir, allow_optional_metrics=True, allow_studio_observations=True,
+        )
         for p in sorted(root.rglob("*")):
             rel = p.relative_to(root).as_posix()
             if rel == "tests/hidden/tests" or rel.startswith("tests/hidden/tests/"):
@@ -1445,9 +1482,13 @@ def _evaluate_uploaded_proof(
     if uses_from_session_template:
         return _load_evaluate_three_point(code_dir)(
             good, nop, weak, require_weak=require_weak, script_errors=script_errors, metrics=metrics or None,
+            allow_missing_observations=_uses_studio_observation_pair(task_dir, code_dir),
         )
 
     errors: list[str] = []
+    for case, row in (("good", good), ("nop", nop), ("weak", weak)):
+        if isinstance(row, dict) and any(key.partition(".")[0] == "missing_observation" for key in row):
+            errors.append(f"{case}: missing_observation markers require the trusted Studio verifier pair")
     if "good" in script_errors:
         errors.append(f"good: {script_errors['good']}")
     else:
@@ -1784,17 +1825,19 @@ def _print_report_summary(report: dict[str, Any], *, id_key: str = "gen_id") -> 
         metrics = report["metrics"]
         if metrics.get("schema_version") == 2:
             metrics = metrics["metrics"]
-        summary = [
-            {
+        summary = []
+        for m_name, m_entry in metrics.items():
+            item = {
                 "name": m_name,
                 "description": m_entry.get("description", ""),
                 "tests": list(m_entry.get("tests", [])),
-                "good": (proof.get("good") or {}).get(f"metric.{m_name}"),
-                "weak": (proof.get("weak") or {}).get(f"metric.{m_name}") if proof.get("weak") is not None else None,
-                "nop": (proof.get("nop") or {}).get(f"metric.{m_name}"),
             }
-            for m_name, m_entry in metrics.items()
-        ]
+            for case in ("good", "weak", "nop"):
+                row = proof.get(case) or {}
+                # Keep marked absences out of the numeric summary. The proof retains the marker.
+                if f"missing_observation.{m_name}" not in row or f"metric.{m_name}" in row:
+                    item[case] = row.get(f"metric.{m_name}")
+            summary.append(item)
         print("metrics_json=" + json.dumps(summary, separators=(",", ":"), sort_keys=True))
     sys.stdout.flush()
 

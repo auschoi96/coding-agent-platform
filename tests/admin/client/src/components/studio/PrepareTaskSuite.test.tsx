@@ -498,6 +498,13 @@ it('reviews saved tests after a new lock, attaches only the selected files and d
     await Promise.resolve();
   });
   expect(find('reuse-saved-tests')?.textContent, dom.container.textContent).toContain('Reuse 1 saved test and draft 1');
+  await click('review-starting-fresh');
+  expect(find('guided-draft-all')?.textContent).toBe('Prepare tests');
+  expect(dom.container.textContent).toContain('Starting fresh will draft every case again.');
+  await click('back-to-saved-tests');
+  expect(find('guided-draft-all')).toBeUndefined();
+  expect(find('reuse-saved-tests')?.textContent).toContain('Reuse 1 saved test and draft 1');
+  expect(writes()).toEqual([]);
   expect(dom.container.textContent).toContain('Write the account total.');
   expect(writes()).toEqual([]);
   await click('reuse-saved-tests', true);

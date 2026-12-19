@@ -17,7 +17,7 @@ import type {
 import { STUDY_ID_RE, STUDY_TASK_SLUG_RE, studyTaskDraftMetrics, type StudySpecRevision } from '../shared/study-types';
 import { ActionRefused, resolveCurrentUserObo } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
-import { taskPlanContext } from './assistant/study-task-files';
+import { taskPlanContext, TaskHookError } from './assistant/study-task-files';
 import { readProposalSnapshot } from './assistant/study-tools';
 import { makeDefaultOboVolumeReader, Refused, type TaskVolumeReader } from './benchmarks';
 import { mapWithConcurrency } from './changes';
@@ -27,7 +27,7 @@ import { computeValueCardDigest } from './studies';
 import { digest, eventsOf, JournalError, operationRequest, slugsOf, StudioJournal } from './studio-journal';
 import { isLegacyStudioTask } from './studio-preparation';
 import { makeDefaultTaskVolumePutter, MAX_STAGED_TASKS_PER_USER } from './tasks-staging';
-import { STAGING_ID_RE } from './input-edits';
+import { STAGING_ID_RE, SHA256_RE } from './input-edits';
 
 interface AuthorizedStudy {
   req: Request;
@@ -59,6 +59,7 @@ export interface StudioOperationsDeps {
     incomplete: boolean;
   }>;
   preview?: (context: AuthorizedStudy, taskSlug: string, stagingId: string) => Promise<StudioDraftPreview>;
+  saveCopy?: (context: AuthorizedStudy, preview: StudioDraftPreview) => Promise<StudioTaskReference>;
   findStudioProof?: import('./studio-proof').FindStudioProof;
   execute: (context: StudioOperationContext) => Promise<StudioOperationResult>;
   review?: (
@@ -75,6 +76,11 @@ export interface StudioOperationsDeps {
 }
 
 const cancelRequest = z.strictObject({ revision: z.int().positive(), version: z.int().positive() });
+const copyRequest = z.strictObject({
+  revision: z.int().positive(),
+  taskChecksum: z.string().regex(SHA256_RE),
+  proposedChecksum: z.string().regex(SHA256_RE),
+});
 const stale = () => new JournalError(409, 'The study changed. Refresh and review the current version.');
 const conflict = () => new JournalError(409, 'The activity changed. Check its progress before continuing.');
 
@@ -341,7 +347,9 @@ export function registerStudioOperations(
         );
       try {
         return await deps.preview(context, taskSlug, stagingId);
-      } catch {
+      } catch (error) {
+        if (error instanceof TaskHookError)
+          throw new JournalError(422, 'Harbor cannot verify a draft with skipped tests or test framework overrides.');
         throw new JournalError(409, 'These files could not be verified against this study. Check the saved case.');
       }
     })
@@ -359,6 +367,69 @@ export function registerStudioOperations(
       const events = eventsOf(journal.entry(operation.operationId)).slice(after, after + 32);
       const nextCursor = after + events.length;
       return { operation, events, nextCursor, hasMore: nextCursor < operation.version };
+    })
+  );
+
+  app.post('/api/cc/studies/:id/saved-tests/:taskSlug/:stagingId/copy', (req, res) =>
+    respond(res, async () => {
+      checkCsrfAndJson(req);
+      const input = copyRequest.safeParse(req.body);
+      if (!input.success) throw new JournalError(400, 'Review the original and proposed checksums.');
+      const { revision, taskChecksum, proposedChecksum } = input.data;
+      const ctx = await authorize(req, revision);
+      const taskSlug = String(req.params.taskSlug);
+      const stagingId = String(req.params.stagingId);
+      if (
+        !deps.preview ||
+        !deps.saveCopy ||
+        !STAGING_ID_RE.test(stagingId) ||
+        !STUDY_TASK_SLUG_RE.test(taskSlug) ||
+        ctx.journal.operations().length ||
+        (await ctx.journal.priorProofUploads()).has(stagingId) ||
+        taskChecksum === proposedChecksum
+      )
+        throw conflict();
+      normalize(ctx.study, { kind: 'prepare', taskSlugs: [taskSlug] });
+      const original = await deps.preview(ctx, taskSlug, stagingId).catch(() => null);
+      const current = (item: StudioDraftPreview | null) =>
+        item &&
+        item.studyId === ctx.study.study_id &&
+        item.revision === revision &&
+        item.taskSlug === taskSlug &&
+        item.stagingId === stagingId &&
+        item.taskChecksum === taskChecksum &&
+        item.replacement?.proposedChecksum === proposedChecksum;
+      if (!original || !current(original)) throw conflict();
+      await ctx.checkCurrent();
+      await ctx.journal.load();
+      if (ctx.journal.operations().length) throw conflict();
+      const ref = await deps.saveCopy(ctx, original);
+      if (
+        !STAGING_ID_RE.test(ref.stagingId) ||
+        ref.stagingId === stagingId ||
+        ref.taskSlug !== taskSlug ||
+        ref.taskChecksum !== proposedChecksum
+      )
+        throw conflict();
+      const [saved, source] = await Promise.all([
+        deps.preview(ctx, taskSlug, ref.stagingId),
+        deps.preview(ctx, taskSlug, stagingId),
+      ]);
+      if (
+        !current(source) ||
+        saved.replacement ||
+        saved.taskChecksum !== proposedChecksum ||
+        saved.studyId !== ctx.study.study_id ||
+        saved.revision !== revision ||
+        saved.taskSlug !== taskSlug ||
+        saved.stagingId !== ref.stagingId
+      )
+        throw conflict();
+      await ctx.checkCurrent();
+      await ctx.journal.load();
+      if (ctx.journal.operations().length || (await ctx.journal.priorProofUploads()).has(ref.stagingId))
+        throw conflict();
+      return { ...ref, studyId: ctx.study.study_id, revision };
     })
   );
 
@@ -427,6 +498,7 @@ export function registerStudioOperations(
             const current = await preview(context, ref.taskSlug, ref.stagingId).catch(() => null);
             if (
               !current ||
+              current.replacement ||
               current.studyId !== study.study_id ||
               current.revision !== study.revision_num ||
               current.taskSlug !== ref.taskSlug ||

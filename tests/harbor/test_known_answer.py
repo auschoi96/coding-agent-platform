@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -264,6 +265,55 @@ def test_run_known_answer_check_end_to_end_with_fake_runner_and_dry_run(tmp_path
     assert lbl == rep["label"] and "fp_bound=upper" in lbl and loaded is not None and loaded["missed_by_kind"] == {"weak": 1}
     assert ka.load_label_for_suite(vol / "_known_answer", "../escape", verify_job_run=ok_job) == ("none", None)
     assert ka.load_label_for_suite(vol / "_known_answer", "0" * 64, verify_job_run=ok_job) == ("none", None)
+
+
+@pytest.mark.parametrize("bad_case", ["missing", "unmeasured", "conflict", "incomplete", "zero", "false_pass"])
+def test_known_answer_requires_complete_studio_controls(tmp_path: Path, bad_case):
+    code = tmp_path / "kit"
+    template = code / "task-template/studio-observation-v1"
+    shutil.copytree(HARBOR_DIR / "task-template/studio-observation-v1", template)
+    task = code / "tasks/test"
+    _make_heredoc_task(task, solve_sh="#!/bin/bash\necho 10 > total.txt\n")
+    for name in ("verify.sh", "run_tests.py"):
+        shutil.copyfile(template / "tests" / name, task / "tests" / name)
+    (code / "suites").mkdir()
+    (code / "suites/synthetic.yaml").write_text("tasks:\n  - path: tasks/test\n")
+    base = tmp_path / "runs"
+    good = {"reward": 1, "integrity": 1, "metric.total": 1, "metric.source": 1, "required_failures": 0}
+    bad = {"reward": 0, "integrity": 1, "metric.total": 0, "missing_observation.source": 1, "required_failures": 1}
+    other = {
+        "missing": {"reward": 0, "integrity": 1, "metric.total": 0, "metric.source": 0},
+        "unmeasured": bad, "conflict": {**bad, "metric.source": 0},
+        "incomplete": {**bad, "studio_incomplete": 1},
+        "zero": {"reward": 0, "integrity": 1, "metric.total": 0, "metric.source": 0, "required_failures": 1},
+        "false_pass": good,
+    }[bad_case]
+
+    def run(cmd, cwd):
+        rid = cmd[cmd.index("--run-id") + 1]
+        folder = Path(cmd[cmd.index("--volume") + 1]) / rid / "ts/trial"
+        (folder / "verifier").mkdir(parents=True)
+        (folder / "result.json").write_text("{}")
+        (folder / "verifier/reward.json").write_text(json.dumps(good if "-reference" in rid else other))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    report = ka.run_known_answer_check(
+        code_dir=code, volume_root=base, suite="suites/synthetic.yaml", check_id="job-9001",
+        trial_secret="", trial_client_id="", runner=run,
+    )
+    nop = next(row for row in report["results"] if row["kind"] == "nop")
+    assert nop["studio_observations"] and report["known_good"] == 1
+    valid = bad_case in ("unmeasured", "zero", "false_pass")
+    assert (nop["error"] is None) is valid
+    assert (report["known_bad"] > 0) is valid
+    assert (report["fp"] > 0) is (bad_case == "false_pass")
+    if valid:
+        path = base / "_known_answer"
+        opts = {"verify_job_run": lambda _: (True, "job verified")}
+        assert ka.load_label_for_suite(path, report["suite_digest"], **opts)[1] is not None
+        disk = path / "_runs/job-9001" / nop["run_id"] / "ts/trial/verifier/reward.json"
+        disk.write_text(json.dumps({"reward": other["reward"], "integrity": 1}))
+        assert ka.load_label_for_suite(path, report["suite_digest"], **opts) == ("none", None)
 
 
 def test_provenance_refuses_forged_report_wrong_job_and_jobs_yml_uses_harbor_runs(tmp_path: Path, monkeypatch):

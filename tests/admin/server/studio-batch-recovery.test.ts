@@ -1,7 +1,9 @@
 import { expect, it, vi } from 'vitest';
 import type { DraftStudioTask } from '@app/server/assistant/routes';
+import { compileStudyDesign } from '@app/server/assistant/study-design';
 import { compileStudyTaskFiles } from '@app/server/assistant/study-task-files';
 import { stagingUserHashOf } from '@app/server/skills-staging';
+import { computeValueCardDigest } from '@app/server/studies';
 import { studioPreparation } from '@app/server/studio-preparation';
 import { studioProofId, type ProveForStudio } from '@app/server/studio-proof';
 import {
@@ -19,6 +21,7 @@ import type {
   StudioOperationResponse,
   StudioTaskReference,
 } from '@app/shared/studio-operations';
+import { STUDY_SPECS_EXPLICIT_COLUMNS } from '@app/shared/study-types';
 import { env, fixture, id, latch, prepare, ref, user } from './studio-operation-fixture';
 
 const slugs = Array.from({ length: 14 }, (_, i) => 'case-' + String(i + 1).padStart(2, '0'));
@@ -102,6 +105,7 @@ async function setup(cases = slugs) {
   f.inspect.mockImplementation(deps.review!);
   f.deps.discover = deps.discover;
   f.deps.preview = deps.preview;
+  f.deps.saveCopy = deps.saveCopy;
 
   // Re-register routes so the next request cannot depend on the prior handler's active operations.
   const post = (input: ReturnType<typeof select>) => f.register()('operations', input, checkpoint);
@@ -401,25 +405,351 @@ const savedPath = (stagingId: string, path: string, actor = user) =>
 async function savedCases(names = slugs.slice(0, 2)) {
   const f = await setup();
   // Model a fresh journal over existing caller-owned folders, without issuing a prepare command.
-  function seed(taskSlug: string, actor = user): StudioTaskReference {
+  function seed(taskSlug: string, actor = user, proposal = f.proposal(taskSlug)): StudioTaskReference {
     const stagingId = generateTaskStagingId();
-    const { files, taskChecksum } = packageFiles(f.proposal(taskSlug));
+    const { files, taskChecksum } = packageFiles(proposal);
     for (const { relPath, bytes } of files) f.staged.set(savedPath(stagingId, relPath, actor), bytes);
     return { taskSlug, stagingId, taskChecksum };
   }
   const refs = names.map((name) => seed(name));
   const preview = ({ taskSlug, stagingId }: Pick<StudioTaskReference, 'taskSlug' | 'stagingId'>) =>
     f.register()<StudioDraftPreview>('saved-tests/:taskSlug/:stagingId', undefined, { taskSlug, stagingId });
-  function expectNoWrites() {
+  function expectNoActivity() {
     expect(f.files.size).toBe(0);
     expect(f.directories.size).toBe(0);
-    expect(f.put).not.toHaveBeenCalled();
     expect(f.execute).not.toHaveBeenCalled();
     expect(f.draft).not.toHaveBeenCalled();
     expect(f.submitProof).not.toHaveBeenCalled();
   }
-  return { ...f, refs, seed, preview, expectNoWrites };
+  function expectNoWrites() {
+    expectNoActivity();
+    expect(f.put).not.toHaveBeenCalled();
+  }
+  return { ...f, refs, seed, preview, expectNoActivity, expectNoWrites };
 }
+
+const copyRoute = 'saved-tests/:taskSlug/:stagingId/copy';
+const skipped = '            self.skipTest("missing evidence")';
+const observed = [
+  '            from cap_observation import MissingObservation',
+  '            raise MissingObservation("missing evidence")',
+].join('\n');
+
+async function savedObservation() {
+  const f = await savedCases([]);
+  const [taskSlug] = slugs;
+  f.state.slugs = [taskSlug];
+  const design = compileStudyDesign(
+    {
+      mode: 'current',
+      harness: 'codex',
+      evidence: 'Synthetic signed amounts include a refund.',
+      checks: [
+        {
+          name: 'passes',
+          required: true,
+          description: 'The total includes refunds.',
+          verify: 'Sum signed amounts.',
+          fail: 'The refund increases the total.',
+        },
+        {
+          name: 'count',
+          required: false,
+          description: 'The reported entry count is correct.',
+          verify: 'Count input rows independently.',
+          fail: 'A reported count omits a row.',
+        },
+      ],
+      tasks: [{ slug: taskSlug, work: 'report', goal: f.state.goal, checks: ['passes', 'count'] }],
+    },
+    { example_ids: [], subject_ref: 'Summarize synthetic transactions.' }
+  );
+  // Keep the fixture's caller, permission and revision checks on every read.
+  const sql = f.deps.oboRunSql!;
+  f.deps.oboRunSql = async (...args) => {
+    const rows = await sql(...args);
+    for (const row of rows) {
+      if (row.length !== STUDY_SPECS_EXPLICIT_COLUMNS.length) continue;
+      row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('value_card_json')] = JSON.stringify(design.value_card);
+      row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('value_card_digest')] = computeValueCardDigest(design.value_card);
+      row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('metrics_json')] = JSON.stringify(design.metrics);
+      row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('claims_matrix_json')] = JSON.stringify(design.claims_matrix);
+    }
+    return rows;
+  };
+  const { study } = await f.view();
+  const compile = (branch: string) =>
+    compileStudyTaskFiles(study, taskSlug, {
+      instruction: 'Sum signed entries in amounts.txt into total.txt. Optionally report the row count in count.txt.',
+      starterFiles: [{ path: 'amounts.txt', content: '8\n-3\n' }],
+      solution: '#!/bin/bash\necho 5 > total.txt\necho 2 > count.txt\n',
+      weakSolution: '#!/bin/bash\necho 8 > total.txt\n',
+      tests: [
+        'import unittest',
+        'from pathlib import Path',
+        'class Totals(unittest.TestCase):',
+        '    def test_sum(self):',
+        '        self.assertEqual(int(Path("total.txt").read_text()), 8 - 3)',
+        '    def test_count(self):',
+        '        if not Path("count.txt").exists():',
+        branch,
+        '        self.assertEqual(int(Path("count.txt").read_text()), 2)',
+      ].join('\n'),
+      metricTests: [
+        { name: 'passes', tests: ['checks.test_task.Totals.test_sum'] },
+        { name: 'count', tests: ['checks.test_task.Totals.test_count'] },
+      ],
+    });
+  // Today's compiler refuses skips. Reconstruct the old branch only in the synthetic in-memory package.
+  const placeholder = '            self.fail("missing evidence")';
+  const legacy = compile(placeholder);
+  const checks = legacy.files.find((file) => file.path === 'tests/hidden/checks/test_task.py')!;
+  checks.content = checks.content.replace(placeholder, skipped);
+  const original = f.seed(taskSlug, user, legacy);
+  const expected = compile(observed);
+  const input = {
+    revision: study.revision_num,
+    taskChecksum: original.taskChecksum,
+    proposedChecksum: packageFiles(expected).taskChecksum,
+  };
+  const copy = (body: unknown = input, source = original) =>
+    f.register()<StudioTaskReference & { studyId: string; revision: number }>(copyRoute, body, source);
+  async function save() {
+    const { code, body } = await copy();
+    expect(code).toBe(200);
+    expect(body.stagingId).toMatch(/^stg-[a-f0-9]{24}$/);
+    expect(body.stagingId).not.toBe(original.stagingId);
+    const saved = { taskSlug, stagingId: body.stagingId, taskChecksum: input.proposedChecksum };
+    expect(body).toEqual({ ...saved, studyId: id, revision: input.revision });
+    return saved;
+  }
+  return { ...f, original, legacy, checks, expected, input, copy, save };
+}
+
+it('previews a conditional skip as a separate report-only observation without accepting the original', async () => {
+  const f = await savedObservation();
+  const { original, input, expected } = f;
+  const before = new Map(f.staged);
+  const { taskSlug, stagingId } = original;
+  expect((await f.view()).savedDrafts).toEqual([{ taskSlug, stagingId }]);
+  expect(input.proposedChecksum).not.toBe(original.taskChecksum);
+  const preview = await f.preview(original);
+  expect(preview.code).toBe(200);
+  expect(preview.body).toEqual({
+    ...original,
+    studyId: id,
+    revision: input.revision,
+    instruction: expected.files.find((file) => file.path === 'instruction.md')!.content,
+    files: expect.arrayContaining(expected.files) as StudioDraftPreview['files'],
+    replacement: {
+      proposedChecksum: input.proposedChecksum,
+      changes: [{ line: 8, condition: '        if not Path("count.txt").exists():', before: skipped, after: observed }],
+    },
+  });
+  expect(preview.body.files).toHaveLength(expected.files.length);
+  expect(await f.preview(original)).toEqual(preview);
+  for (const taskChecksum of [original.taskChecksum, input.proposedChecksum]) {
+    expect((await f.post(attach([{ ...original, taskChecksum }], [taskSlug]))).code).toBe(409);
+  }
+  expect((await f.register()('operations', prove([original]))).code).toBe(409);
+  expect(f.staged).toEqual(before);
+  f.expectNoWrites();
+});
+
+it('requires a caller-owned proposal, current revision and both exact checksums before copying', async () => {
+  const f = await savedObservation();
+  const { original, input } = f;
+  const other = 'other@example.invalid';
+  const foreign = f.seed(original.taskSlug, other, f.legacy);
+  expect((await f.preview(foreign)).code).toBe(409);
+  expect((await f.copy(input, foreign)).code).toBe(409);
+  expect((await f.register()(copyRoute, input, { ...original, csrf: '0' })).code).toBe(400);
+  expect((await f.copy({ ...input, files: f.expected.files })).code).toBe(400);
+  expect((await f.copy({ ...input, proposedChecksum: undefined })).code).toBe(400);
+  for (const change of [
+    { revision: input.revision + 1 },
+    { taskChecksum: '0'.repeat(64) },
+    { proposedChecksum: '0'.repeat(64) },
+    { proposedChecksum: original.taskChecksum },
+  ]) {
+    expect((await f.copy({ ...input, ...change })).code).toBe(409);
+  }
+  f.state.user = other;
+  expect((await f.preview(original)).code).toBe(403);
+  expect((await f.copy()).code).toBe(403);
+  f.state.user = user;
+  f.state.allowed = false;
+  expect((await f.preview(original)).code).toBe(403);
+  expect((await f.copy()).code).toBe(403);
+  f.expectNoWrites();
+});
+
+it('refuses an unsupported skip on GET and POST without exposing source text', async () => {
+  const f = await savedObservation();
+  f.checks.content = f.checks.content.replace('missing evidence', 'unrelated-marker');
+  const changed = f.seed(f.original.taskSlug, user, f.legacy);
+  const preview = await f.preview(changed);
+  expect(preview.code).toBe(422);
+  expect(JSON.stringify(preview.body)).not.toContain('unrelated-marker');
+  const copy = await f.copy({ ...f.input, taskChecksum: changed.taskChecksum }, changed);
+  expect(copy.code).toBe(409);
+  expect(JSON.stringify(copy.body)).not.toContain('unrelated-marker');
+  f.expectNoWrites();
+});
+
+it('never reclassifies a required test or an unmapped helper as a missing observation', async () => {
+  const f = await savedObservation();
+  const source = f.checks.content;
+  for (const name of ['test_sum', 'read_count']) {
+    f.checks.content = source.replace('def test_count(self):', 'def ' + name + '(self):');
+    const changed = f.seed(f.original.taskSlug, user, f.legacy);
+    expect((await f.preview(changed)).code).toBe(422);
+    expect((await f.copy({ ...f.input, taskChecksum: changed.taskChecksum }, changed)).code).toBe(409);
+  }
+  f.expectNoWrites();
+});
+
+it('rechecks the source after preview even when the edited package still qualifies for a copy', async () => {
+  const f = await savedObservation();
+  expect((await f.preview(f.original)).code).toBe(200);
+  const path = savedPath(f.original.stagingId, 'solution/solve.sh');
+  f.staged.set(path, Buffer.from('#!/bin/bash\necho 6 > total.txt\necho 2 > count.txt\n'));
+  const changed = await f.preview(f.original);
+  expect(changed.code).toBe(200);
+  expect(changed.body.taskChecksum).not.toBe(f.input.taskChecksum);
+  expect(changed.body.replacement!.proposedChecksum).not.toBe(f.input.proposedChecksum);
+  expect((await f.copy()).code).toBe(409);
+  expect((await f.copy({ ...f.input, taskChecksum: changed.body.taskChecksum })).code).toBe(409);
+  f.expectNoWrites();
+});
+
+it('stages exactly the reviewed copy, then requires explicit attachment and a fresh proof request', async () => {
+  const f = await savedObservation();
+  const { original, expected, input } = f;
+  const { taskSlug } = original;
+  const preview = await f.preview(original);
+  expect(preview.code).toBe(200);
+  const contents = new Map(f.staged);
+  const saved = await f.save();
+  for (const { path, content } of expected.files) contents.set(savedPath(saved.stagingId, path), Buffer.from(content));
+  expect(f.staged).toEqual(contents);
+  expect(f.put).toHaveBeenCalledTimes(expected.files.length);
+  expect(f.put.mock.calls[expected.files.length - 1][0]).toBe(savedPath(saved.stagingId, 'task.toml'));
+  expect(await f.preview(original)).toEqual(preview);
+  const review = await f.preview(saved);
+  expect(review.code).toBe(200);
+  expect(review.body).toMatchObject({ ...saved, studyId: id, revision: input.revision, files: preview.body.files });
+  expect(review.body.replacement).toBeUndefined();
+  expect(review.body.requiresReview).toBe(true);
+  expect(
+    (await f.copy({ ...input, taskChecksum: saved.taskChecksum, proposedChecksum: original.taskChecksum }, saved)).code
+  ).toBe(409);
+  expect((await f.post(attach([original], [taskSlug]))).code).toBe(409);
+  expect((await f.register()('operations', prove([saved]))).code).toBe(409);
+  f.expectNoActivity();
+
+  const accepted = await f.post(attach([saved], [taskSlug]));
+  expect(accepted.code).toBe(200);
+  expect(accepted.body.operation).toMatchObject({ status: 'ready', tasks: [saved], pendingRuns: [] });
+  expect((await f.preview(original)).code).toBe(409);
+  expect((await f.copy()).code).toBe(409);
+  expect((await f.register()('operations', prove([original]))).code).toBe(409);
+  expect(f.submitProof).not.toHaveBeenCalled();
+  const proof = (await f.register()('operations', prove([saved]))).body.operation;
+  expect(proof).toMatchObject({ status: 'submitted', pendingRuns: [101], tasks: [{ ...saved, run: 101 }] });
+  expect((await f.register()('operations', prove([saved]))).body).toEqual({ replayed: true, operation: proof });
+  expect(f.submitProof.mock.calls.map(([, request]) => request)).toEqual([
+    { ...saved, operationId: proof.operationId },
+  ]);
+  f.state.revision++;
+  expect((await f.preview(saved)).code).toBe(409);
+  expect(f.draft).not.toHaveBeenCalled();
+  expect(f.staged).toEqual(contents);
+});
+
+it('finishes a partial copy in one deterministic folder across concurrent retries and a lost reply', async () => {
+  const f = await savedObservation();
+  const initial = f.staged.size;
+  f.put.mockImplementationOnce(f.put.getMockImplementation()!).mockRejectedValueOnce(new Error('Interrupted'));
+  expect((await f.copy()).code).toBe(503);
+  expect(f.staged.size).toBe(initial + 1);
+  const [firstPath] = f.put.mock.calls[0];
+  expect(firstPath).not.toMatch(/\/task\.toml$/);
+  await f.register()(copyRoute, f.input, { ...f.original, disconnected: true });
+  const complete = new Map(f.staged);
+  expect(complete.size).toBe(initial + f.expected.files.length);
+  const [saved, retry] = await Promise.all([f.save(), f.save()]);
+  expect(retry).toEqual(saved);
+  expect(firstPath).toContain('/' + saved.stagingId + '/');
+  expect(f.staged).toEqual(complete);
+  expect(f.put.mock.calls.every(([, , options]) => options?.overwrite === false)).toBe(true);
+  f.expectNoActivity();
+});
+
+it('separates deterministic destinations for identical bytes from different sources or revisions', async () => {
+  const f = await savedObservation();
+  const first = await f.save();
+  const duplicate = f.seed(f.original.taskSlug, user, f.legacy);
+  const second = await f.copy(f.input, duplicate);
+  expect(second.code).toBe(200);
+  f.state.revision++;
+  expect((await f.copy()).code).toBe(409);
+  const next = await f.copy({ ...f.input, revision: f.state.revision });
+  expect(next.code).toBe(200);
+  expect(new Set([first.stagingId, second.body.stagingId, next.body.stagingId]).size).toBe(3);
+  f.expectNoActivity();
+});
+
+it('never overwrites a collision or accepts a copy edited after review', async () => {
+  const f = await savedObservation();
+  const saved = await f.save();
+  expect((await f.preview(saved)).code).toBe(200);
+  f.staged.set(savedPath(saved.stagingId, 'solution/weak.sh'), Buffer.from('#!/bin/bash\necho 1 > total.txt\n'));
+  const edited = new Map(f.staged);
+  expect((await f.copy()).code).toBe(503);
+  expect((await f.post(attach([saved], [saved.taskSlug]))).code).toBe(409);
+  expect(f.staged).toEqual(edited);
+  f.expectNoActivity();
+});
+
+it.each(['revision', 'owner'] as const)(
+  'rechecks the %s after validating the source and before staging',
+  async (change) => {
+    const f = await savedObservation();
+    const preview = f.deps.preview!;
+    f.deps.preview = async (...args) => {
+      const result = await preview(...args);
+      if (change === 'revision') f.state.revision++;
+      else f.state.user = 'other@example.invalid';
+      return result;
+    };
+    expect((await f.copy()).code).toBe(change === 'revision' ? 409 : 403);
+    f.expectNoWrites();
+  }
+);
+
+it.each(['original', 'copy', 'revision', 'permission'] as const)(
+  'withholds the receipt if the %s changes during staging',
+  async (change) => {
+    const f = await savedObservation();
+    const save = f.deps.saveCopy!;
+    f.deps.saveCopy = async (...args) => {
+      const saved = await save(...args);
+      if (change === 'revision') f.state.revision++;
+      else if (change === 'permission') f.state.allowed = false;
+      else {
+        const { stagingId } = change === 'original' ? f.original : saved;
+        f.staged.set(savedPath(stagingId, 'solution/weak.sh'), Buffer.from('#!/bin/bash\necho 1 > total.txt\n'));
+      }
+      return saved;
+    };
+    const result = await f.copy();
+    expect(result.code).toBe(change === 'permission' ? 403 : 409);
+    expect(result.body).not.toHaveProperty('stagingId');
+    expect(f.put).toHaveBeenCalledTimes(f.expected.files.length);
+    f.expectNoActivity();
+  }
+);
 
 function raceWinner(results: Array<{ code: number; body: StudioOperationResponse }>) {
   expect(results.map((r) => r.code)).toEqual([200, 200]);
