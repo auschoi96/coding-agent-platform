@@ -166,6 +166,7 @@ function control(el: Node) {
     checked: boolean;
     disabled: boolean;
     onClick: () => void;
+    onKeyDown: (event: Pick<KeyboardEvent, 'key' | 'preventDefault' | 'stopPropagation'>) => void;
     onChange: (event: { currentTarget: { checked: boolean } }) => void;
   };
 }
@@ -387,6 +388,33 @@ it('keeps bulk selection above the list and disabled in place on repeat input wi
   expect(control(select).disabled).toBe(false);
   expect(control(confirm).disabled).toBe(true);
   expect(review.textContent).toContain('9 of 10 copies selected');
+});
+
+it('moves focus from the last reviewed case back to selection and forward to charges without submitting', async () => {
+  const read = await show([...saved.slice(3).map(proposal), ...saved.slice(0, 3)], false, allCases);
+  const region = elements('DIV').find((el) => el.getAttribute('aria-label') === 'Saved tests by case')!;
+  const heading = elements('SUMMARY').find(
+    (el) => el.closest('details')?.getAttribute('data-testid') === 'review-saved-tests'
+  )!;
+  const summary = elements('P').find((el) => el.getAttribute('data-testid') === 'selection-summary')!;
+  const last = savedInputs().at(-1)!;
+  last.focus();
+  const preventDefault = vi.fn();
+  const stopPropagation = vi.fn();
+  control(region).onKeyDown({ key: 'Enter', preventDefault, stopPropagation });
+  expect(last.ownerDocument.activeElement).toBe(last);
+  expect(preventDefault).not.toHaveBeenCalled();
+  control(region).onKeyDown({ key: 'Escape', preventDefault, stopPropagation });
+  expect(last.ownerDocument.activeElement).toBe(heading);
+  expect(stopPropagation).toHaveBeenCalledOnce();
+  expect(control(reuse()!).disabled).toBe(true);
+  selectReviewedCopies();
+  control(button('jump-to-selection-summary')!).onClick();
+  expect(last.ownerDocument.activeElement).toBe(summary);
+  expect(summary.textContent).toContain('10 of 10 copies selected');
+  expect(summary.textContent).toContain('west');
+  expect(read).toHaveBeenCalledTimes(13);
+  expect(onReuse).not.toHaveBeenCalled();
 });
 
 it('creates the confirmed copies three at a time and reuses checked references in case order', async () => {

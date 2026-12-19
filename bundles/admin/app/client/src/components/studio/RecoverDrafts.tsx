@@ -162,6 +162,8 @@ function DraftSelection({
   const [retry, setRetry] = useState(0);
   const [progress, setProgress] = useState<number | 'failed'>();
   const confirmation = useRef<AbortController | null>(null);
+  const reviewHeading = useRef<HTMLElement>(null);
+  const selectionSummary = useRef<HTMLParagraphElement>(null);
   const [source] = useState(() => ({
     study,
     candidates: [
@@ -333,7 +335,7 @@ function DraftSelection({
                 <p>Some cases have multiple drafts. Choose one per case to avoid drafting it again.</p>
               )}
               <details data-testid="review-saved-tests">
-                <summary className="cursor-pointer text-link">
+                <summary ref={reviewHeading} className="cursor-pointer text-link">
                   {hasProposals
                     ? 'Review proposed changes and choose what to reuse'
                     : 'Review earlier tests and choose what to reuse'}
@@ -368,14 +370,33 @@ function DraftSelection({
                     <p>Only undecided cases with one saved version are selected. Nothing is saved until you confirm.</p>
                   </div>
                 )}
+                {hasReview && (
+                  <button
+                    type="button"
+                    data-testid="jump-to-selection-summary"
+                    className="sr-only focus:not-sr-only focus:rounded focus:p-2 focus:text-link"
+                    disabled={busy}
+                    onClick={() => selectionSummary.current?.focus()}
+                  >
+                    Jump to selected cases and model charges
+                  </button>
+                )}
                 <div
                   className={
                     hasReview ? 'max-h-[min(45dvh,30rem)] overflow-y-auto pr-1 [scrollbar-gutter:stable]' : undefined
                   }
                   role={hasReview ? 'region' : undefined}
                   aria-label={hasReview ? 'Saved tests by case' : undefined}
+                  aria-keyshortcuts={hasReview ? 'Escape' : undefined}
                   tabIndex={hasReview ? 0 : undefined}
+                  onKeyDown={(event) => {
+                    if (!hasReview || event.defaultPrevented || event.key !== 'Escape') return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    reviewHeading.current?.focus();
+                  }}
                 >
+                  {hasReview && <p className="sr-only">Press Escape to return to the selection controls.</p>}
                   {cases.map(({ name, options, selected, needsReview, pending }) => {
                     const row = study.claims_matrix?.rows.find((r) => r.task_slug === name);
                     const metrics = needsReview && row ? studyTaskDraftMetrics(row, study.metrics) : null;
@@ -465,7 +486,13 @@ function DraftSelection({
               Check again
             </Button>
           )}
-          <p aria-live="polite" className={hasReview ? 'min-h-16 tabular-nums' : undefined}>
+          <p
+            ref={selectionSummary}
+            tabIndex={hasReview ? -1 : undefined}
+            data-testid="selection-summary"
+            aria-live="polite"
+            className={hasReview ? 'min-h-16 tabular-nums' : undefined}
+          >
             {hasReview && (
               <span className="block font-medium">
                 {count - copies} unchanged · {hasProposals && copyCount + ' · '}
