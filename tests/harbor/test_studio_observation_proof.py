@@ -305,6 +305,7 @@ def test_negative_controls_require_executed_assertions(task, metrics, tmp_path, 
     else:
         incomplete = {**expected, "studio_incomplete": 1}
         del incomplete["required_failures"]
+        del incomplete["metric.core"]
         if gate == "loader":
             del incomplete["metric.detail"]
         assert row == incomplete

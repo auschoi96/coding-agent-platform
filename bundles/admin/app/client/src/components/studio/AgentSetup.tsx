@@ -602,7 +602,10 @@ function Preparation({
       {notice && <p role="alert">{notice}</p>}
       {canReviewSaved && startFresh && (
         <div className="space-y-2">
-          <p>Starting fresh will draft every case again. Your earlier files stay saved.</p>
+          <p>
+            Starting fresh will draft every case again. Your earlier files stay saved. Going back lets you select them
+            again.
+          </p>
           <Button
             type="button"
             variant="outline"

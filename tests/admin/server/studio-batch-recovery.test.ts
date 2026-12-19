@@ -584,6 +584,31 @@ it('requires a caller-owned proposal, current revision and both exact checksums 
   f.expectNoWrites();
 });
 
+it('keeps the standard verifier when only an inconsistent-input assertion needs review', async () => {
+  const f = await savedObservation();
+  const branch = '        raise unittest.SkipTest("review incomplete")';
+  f.checks.content =
+    ['def review(ready):', '    if not ready:', branch, ''].join('\n') +
+    f.checks.content.replace(skipped, '            self.fail("missing count")');
+  const original = f.seed(f.original.taskSlug, user, f.legacy);
+  const preview = await f.preview(original);
+  expect(preview.code).toBe(200);
+  const changed = preview.body.files.filter(
+    (file) => file.content !== f.legacy.files.find((old) => old.path === file.path)?.content
+  );
+  expect(changed.map((f) => f.path)).toEqual(['tests/hidden/checks/test_task.py']);
+  expect(changed[0].content).toContain('raise AssertionError("review incomplete")');
+  expect(preview.body.replacement?.changes).toEqual([
+    {
+      line: 3,
+      condition: '    if not ready:',
+      before: branch,
+      after: branch.replace('unittest.SkipTest', 'AssertionError'),
+    },
+  ]);
+  f.expectNoWrites();
+});
+
 it('refuses an unsupported skip on GET and POST without exposing source text', async () => {
   const f = await savedObservation();
   f.checks.content = f.checks.content.replace('missing evidence', 'unrelated-marker');

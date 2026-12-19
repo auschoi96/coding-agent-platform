@@ -407,7 +407,7 @@ else:
                                     reward = 0
                         else:
                             m_tests = spec["tests"]
-                            if is_v2 and spec["kind"] in ("side", "continuous"):
+                            if is_v2:
                                 observed = [outcomes.get(t) for t in m_tests]
                                 # No numeric score for an incomplete measurement. An
                                 # error or a shared ID cannot justify a missing marker:

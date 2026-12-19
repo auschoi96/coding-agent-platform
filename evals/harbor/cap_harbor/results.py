@@ -591,10 +591,17 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
         # The trial's exception, or a step's (Harbor's order); its policy is the one Harbor applied, a suite's override included.
         exc = next(iter(r.recorded_exceptions()), None)
         rewards = {k: float(v) for k, v in ((r.verifier_result.rewards if r.verifier_result else None) or {}).items()}
-        # All proof consumers, including the SQL lookup and quarantine lift,
-        # require reward_valid. Keep diagnostic scores, but a grader error
-        # cannot serve as a successful negative control. Ordinary agents'
-        # task rewards still depend on required checks only.
+        # An incomplete verifier can leave diagnostic zeros. A missing
+        # assertion count means required checks did not finish. Preserve
+        # integrity failures and completed gates, including an actual
+        # agent failure and a report-only measurement that could not run.
+        required_error = (
+            "studio_incomplete" in rewards
+            and "required_failures" not in rewards
+            and rewards.get("integrity") != 0
+        )
+        # Controls must additionally demonstrate the declared evidence
+        # before they can be used for installation or quarantine lifts.
         control_error = r.agent_info.name in ("oracle", "nop") and not complete_studio_control(
             rewards, reference=r.agent_info.name == "oracle",
         )
@@ -619,9 +626,11 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "rewards": rewards,
             "exception_type": exc.exception_type if exc else None,
             "exception_message": exc.exception_message[:2000] if exc else None,
-            "failure_cause": failure_category(exc.exception_type, exc.exception_message) if exc else "verifier" if control_error else None,
+            "failure_cause": failure_category(exc.exception_type, exc.exception_message) if exc else (
+                "verifier" if control_error or required_error else None
+            ),
             "retryable": exc.policy.should_retry if exc else None,
-            "reward_valid": r.reward_valid and not control_error,
+            "reward_valid": r.reward_valid and not (control_error or required_error),
             "input_tokens": in_tok,
             "cache_tokens": cache_tok,
             "output_tokens": out_tok,

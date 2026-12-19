@@ -311,8 +311,8 @@ function DraftSelection({
                   <p className="font-medium">These checks need human review. Your originals stay unchanged.</p>
                   {hasProposals && (
                     <p>
-                      Harbor rejects skipped checks. Proposed copies replace them and update the verifier. The new
-                      checks need fresh proof.
+                      Harbor rejects skipped checks. Proposed copies replace them and update the verifier when needed.
+                      The new checks need fresh proof.
                     </p>
                   )}
                   <p>
@@ -513,7 +513,7 @@ function DraftSelection({
       )}
       {(hasReview || loading) && (
         <p className="border-t pt-3">
-          Starting fresh would use model credits for {missing.join(', ')}. It ignores any reuse selections.
+          Starting fresh would use model credits for {missing.join(', ')}. Reviewing that option clears your selections.
         </p>
       )}
       <Button

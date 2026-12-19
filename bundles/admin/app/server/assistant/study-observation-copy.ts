@@ -79,12 +79,15 @@ export function proposeObservationCopy(
     })
     .join('\n');
   if (!changes.length || changes.length > 24) throw new TaskHookError();
+  // An assertion-only correction has no dependency on the optional
+  // observation runner. Preserve the standard pair just as compilation does.
+  const usesObservations = changes.some((change) => change.after.trimStart().startsWith(imported));
   const files = proposal.files.map(({ path, content }) => ({
     path,
     content:
       path === checks
         ? tests
-        : path === 'tests/run_tests.py' || path === 'tests/verify.sh'
+        : usesObservations && (path === 'tests/run_tests.py' || path === 'tests/verify.sh')
           ? observations[path]
           : content,
   }));

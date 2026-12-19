@@ -23,6 +23,11 @@ intended business rule.
   lineage score. A wrong source label produced a measured zero. A real numeric zero could pass.
   Incomplete required checks, shared IDs, a missing continuous observation, and loader, subtest
   and cleanup errors could not establish a successful proof. No model was called.
+- In the final control run a broken balance check omitted the balance score. A completed check
+  on an incorrect balance recorded zero. Trial ingestion tests exercise the gate's counting
+  rule for ordinary agents as well as the oracle and empty controls. A required grader error
+  leaves diagnostic evidence and an invalid reward. A valid report-only absence preserves the
+  required result. The existing integrity and solution-timeout rules still apply.
 - The offline proof and installation tests exercise the same separation with synthetic
   reports. They check the full trusted pair, metric ownership, missing and conflicting evidence,
   unchanged legacy tasks, and rejection before writing a proven receipt.

@@ -99,6 +99,8 @@ If one component is unavailable, the whole report-only metric is unmeasured for 
 
 For this verifier, the reference must demonstrate every metric. An empty or weak answer must fail an
 executed required assertion and a gating metric. A broken test cannot establish that the grader works.
+In ordinary trials, a required grader error leaves the result incomplete. A completed assertion
+that rejects the agent's output counts as a failure.
 Review coverage alongside the score. The kit counts measured zeros and excludes missing observations from
 the metric mean. Harbor's raw `result.json` can count a missing key as zero. For runs with explicit absences,
 see `observation-coverage.json` in MLflow for observed means by task and checksum. Use the kit gate for suite

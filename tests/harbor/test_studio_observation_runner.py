@@ -23,9 +23,8 @@ def test_hardened_runner_and_verifier_bytes():
     original = (BASE / "verify.sh").read_bytes()
     verifier = (STUDIO / "verify.sh").read_bytes()
     # Includes the complete shell, isolated runner invocation, parser and input checks.
-    flag = b"""  echo '{"reward": 0, "integrity": 0}'"""
-    assert verifier.replace(b', "studio_incomplete": 1}', b'}').startswith(original[: original.index(b"        failed = sorted(")])
-    assert flag in original
+    before = original[: original.index(b"        failed = sorted(")]
+    assert verifier.startswith(before.replace(b'"integrity": 0}', b'"integrity": 0, "studio_incomplete": 1}'))
     start = original.index(b"                collector_specs = ")
     end = original.index(b"                            m_tests = ", start)
     assert original[start:end] in verifier
@@ -263,7 +262,7 @@ def test_overlap_anywhere_in_side_metric_blocks_proof_of_absence(tmp_path, owner
         "reward": int(owner != "gating" or shared == "passed"),
         "integrity": 1,
         **({"required_failures": 0} if owner == "gating" and shared == "passed" else {}),
-        **({"metric.shared": float(shared == "passed")} if owner == "gating" or shared == "passed" else {}),
+        **({"metric.shared": 1.0} if shared == "passed" else {}),
         "studio_incomplete": 1,
     }
 
@@ -286,7 +285,7 @@ def test_missing_or_errored_required_or_unexpected_test_fails(tmp_path, absent, 
     assert _score(tmp_path, outcomes, expected, metrics) == {
         "reward": 0,
         "integrity": 1,
-        "metric.check": float(absent != "gate"),
+        **({"metric.check": 1.0} if absent != "gate" else {}),
         "studio_incomplete": 1,
         "metric.detail": 1.0,
     }
@@ -305,7 +304,7 @@ def test_one_failed_assertion_cannot_cover_an_incomplete_required_test(tmp_path,
     assert _score(tmp_path, outcomes, expected, metrics) == {
         "reward": 0,
         "integrity": 1,
-        "metric.core": 0.0 if incomplete == "gate" else 0.5,
+        **({"metric.core": 0.5} if incomplete != "gate" else {}),
         "studio_incomplete": 1,
         "missing_observation.detail": 1.0,
     }
