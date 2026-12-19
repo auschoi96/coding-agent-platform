@@ -46,6 +46,8 @@ import { ActionRefused, verifyApproverObo } from './actions/broker';
 import { stagingUserHashOf } from './skills-staging';
 import type { StagedTaskStore } from './tasks-staging';
 import {
+  ProofNotStarted,
+  stagedDispatch,
   studioDispatch,
   studioProofId,
   studioProofInput,
@@ -636,6 +638,7 @@ export async function listVolumeDirectoryAsUser(options: {
   orgId?: string;
   fetchImpl?: typeof fetch;
   maxPages?: number;
+  requireComplete?: boolean;
 }): Promise<VolumeDirectoryEntry[] | null> {
   const base = options.workspaceUrl.replace(/\/+$/, '');
   if (!base.startsWith('https://') && !base.startsWith('http://')) {
@@ -657,6 +660,7 @@ export async function listVolumeDirectoryAsUser(options: {
     const url = `${base}/api/2.0/fs/directories${encodedPath}${qs}`;
     const resp = await doFetch(url, { method: 'GET', headers });
     if (resp.status === 404) {
+      if (options.requireComplete && page > 0) throw new Refused('Directory changed while loading.', 409);
       return page === 0 ? null : out;
     }
     if (!resp.ok) {
@@ -681,9 +685,26 @@ export async function listVolumeDirectoryAsUser(options: {
       );
     }
     const raw: unknown = await resp.json().catch(() => null);
+    if (
+      options.requireComplete &&
+      (!isObj(raw) ||
+        ('contents' in raw && !Array.isArray(raw.contents)) ||
+        ('next_page_token' in raw && typeof raw.next_page_token !== 'string') ||
+        (!('contents' in raw) && Object.keys(raw).some((k) => k !== 'next_page_token')))
+    )
+      throw new Refused('Directory response was incomplete.', 502);
     const contents = isObj(raw) && Array.isArray(raw.contents) ? raw.contents : [];
     for (let i = 0; i < contents.length; i++) {
       const item: unknown = contents[i];
+      if (
+        options.requireComplete &&
+        (!isObj(item) ||
+          typeof item.path !== 'string' ||
+          !item.path ||
+          ('is_directory' in item && typeof item.is_directory !== 'boolean') ||
+          ('name' in item && typeof item.name !== 'string'))
+      )
+        throw new Refused('Directory entry was incomplete.', 502);
       if (!isObj(item)) continue;
       const itemPath = typeof item.path === 'string' ? item.path : '';
       const itemName = typeof item.name === 'string' ? item.name : (itemPath.split('/').pop() ?? '');
@@ -702,6 +723,8 @@ export async function listVolumeDirectoryAsUser(options: {
     }
     const nextToken = isObj(raw) && typeof raw.next_page_token === 'string' ? raw.next_page_token.trim() : '';
     if (!nextToken) break;
+    if (options.requireComplete && (page + 1 === maxPages || pageToken === nextToken))
+      throw new Refused('Directory listing is incomplete.', 502);
     pageToken = nextToken;
   }
   return out;
@@ -782,7 +805,7 @@ export function makeDefaultOboVolumeReader(
   catalog: string,
   authenticate: (headers: Headers) => Promise<void> | void = (headers) =>
     getExecutionContext().client.config.authenticate(headers),
-  opts?: { volumeLabel?: string; orgId?: string }
+  opts?: { volumeLabel?: string; orgId?: string; requireComplete?: boolean }
 ): TaskVolumeReader {
   return {
     listDir: (directoryPath) =>
@@ -793,6 +816,7 @@ export function makeDefaultOboVolumeReader(
         authenticate,
         volumeLabel: opts?.volumeLabel,
         orgId: opts?.orgId,
+        requireComplete: opts?.requireComplete,
       }),
     getFile: (volumePath, fileOpts) =>
       getVolumeFileAsUser({
@@ -1458,7 +1482,12 @@ export function registerBenchmarks(
       target: env.target,
       callerUserId: who,
       stagingId: task.stagingId,
-      reader: deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog),
+      reader:
+        deps.taskVolumeReader ??
+        makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog, undefined, { requireComplete: true }),
+      strictStudio: true,
+    }).catch(() => {
+      throw new Refused('Could not verify the saved test files. Review them again.', 409);
     });
     if (
       !rec ||
@@ -1471,15 +1500,21 @@ export function registerBenchmarks(
     return rec;
   }
 
-  async function proveUploaded(req: Request, v: ValidatedProveUploaded, studio?: StudioProofInput) {
+  async function proveUploaded(req: Request, v: ValidatedProveUploaded, studio?: StudioProofInput, begin?: () => void) {
     if (!ready) throw new Refused('Benchmark verification is unavailable.', 503);
-    const { taskDir, taskSlug } = await asUser(req, async () => {
+    const { taskDir, taskSlug, packageDispatch } = await asUser(req, async () => {
       const who = await currentUser(req);
       if (!who) throw new Refused('cannot determine signed-in user identity for proving task', 401);
       await assertBenchmarkApproverObo();
       if (studio) {
         const rec = await freshTask(who, studio);
-        return { taskDir: rec.volumePrefix, taskSlug: rec.suggestedSlug };
+        return {
+          taskDir: rec.volumePrefix,
+          taskSlug: rec.suggestedSlug,
+          packageDispatch: rec.suggestedRepo.startsWith('study-')
+            ? undefined
+            : stagedDispatch(studio, rec.volumePrefix, env.target),
+        };
       }
       if (!v.stagingId)
         return { taskDir: `@kit/evals/harbor/tasks/${v.taskRepo}/${v.taskSlug}`, taskSlug: v.taskSlug! };
@@ -1491,15 +1526,29 @@ export function registerBenchmarks(
       });
       if (!found.ok) throw new Refused(found.error, found.status);
       const rec = found.record;
+      if (isStudioTaskRepo(rec.suggestedRepo) && !rec.suggestedRepo.startsWith('study-')) {
+        const task = {
+          stagingId: v.stagingId,
+          taskSlug: v.taskSlug || rec.suggestedSlug,
+          taskChecksum: rec.taskChecksum,
+        };
+        const verified = await freshTask(who, task);
+        return {
+          taskDir: verified.volumePrefix,
+          taskSlug: verified.suggestedSlug,
+          packageDispatch: stagedDispatch(task, verified.volumePrefix, env.target),
+        };
+      }
       return {
         taskDir: `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${rec.stagingUserHash}/${rec.stagingId}`,
         taskSlug: v.taskSlug || rec.suggestedSlug,
       };
     });
 
-    const dispatch = studio && studioDispatch(studio, taskDir, env.target);
+    const dispatch = packageDispatch ?? (studio && studioDispatch(studio, taskDir, env.target));
     const proofId = dispatch?.proofId ?? `proof-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
     const jobId = await findJobId(GENERATE_JOB_NAME);
+    begin?.();
     const run = await runNow(
       jobId,
       {
@@ -1520,21 +1569,31 @@ export function registerBenchmarks(
   const proveForStudio: ProveForStudio = async (req, input) => {
     const checked = studioProofInput.safeParse(input);
     if (!checked.success) throw new Refused('Invalid Studio proof request.', 400);
-    const { run, proofId, taskSlug } = await proveUploaded(req, checked.data, checked.data);
-    return { run, proofId, taskSlug };
+    let started = false;
+    try {
+      const { run, proofId, taskSlug } = await proveUploaded(req, checked.data, checked.data, () => {
+        started = true;
+      });
+      return { run, proofId, taskSlug };
+    } catch (error) {
+      if (started) throw error;
+      throw new ProofNotStarted(error instanceof Refused || error instanceof ActionRefused ? error.status : 503);
+    }
   };
 
   // Recover the lost response with a bounded read. Neither another user's
   // staging path nor an unverified run id from an activity file is sufficient.
   const findStudioProof: FindStudioProof = async (req, input) => {
     const task = studioProofInput.parse(input);
-    const taskDir = await asUser(req, async () => {
+    const record = await asUser(req, async () => {
       const who = await currentUser(req);
       if (!who) throw new Refused('Sign in to check verification.', 401);
       await assertBenchmarkApproverObo();
-      return (await freshTask(who, task)).volumePrefix;
+      return freshTask(who, task);
     });
-    const { proofId } = studioDispatch(task, taskDir, env.target);
+    const taskDir = record.volumePrefix;
+    const ids = new Set([studioDispatch(task, taskDir, env.target).proofId]);
+    if (!record.suggestedRepo.startsWith('study-')) ids.add(stagedDispatch(task, taskDir, env.target).proofId);
     const jobId = await findJobId(GENERATE_JOB_NAME);
     let pageToken = '';
     for (let page = 0; page < PROOF_RUNS_MAX_PAGES; page++) {
@@ -1547,7 +1606,8 @@ export function registerBenchmarks(
       if (!Array.isArray(result.runs)) return null;
       for (const run of result.runs.filter(isObj)) {
         const params = runParams(run);
-        if (params.proof_id !== proofId) continue;
+        const proofId = params.proof_id;
+        if (!proofId || !ids.has(proofId)) continue;
         if (
           run.job_id !== jobId ||
           params.mode !== 'prove_uploaded' ||

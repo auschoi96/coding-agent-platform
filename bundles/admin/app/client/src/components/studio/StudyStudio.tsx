@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   AlertDescription,
@@ -19,7 +19,8 @@ import {
 } from '@databricks/appkit-ui/react';
 import { useInRouterContext, useSearchParams } from 'react-router';
 import { Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
-import { KitContext } from '@/lib/kit';
+import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
+import { ChatSetup } from '@/lib/studio-setup';
 import { resolveEvalsHubView } from '@/lib/navigation';
 import {
   StudyApiError,
@@ -91,7 +92,7 @@ import { SuiteLibrary, SelectedSuite } from './SuiteLibrary';
 import type { ReviewedSuite } from '../../../../shared/studio-suites';
 import { StudioActivity } from './StudioActivity';
 import { studioText } from '@/lib/studio-language';
-import { prepareMissingTests } from '@/lib/studio-operations';
+import { prepareMissingTests, type AcceptedOperation } from '@/lib/studio-operations';
 import { StudioInterview } from './StudioInterview';
 import { useStudyProposalHandoff } from '@/lib/study-proposal-handoff';
 import { StudioExamples, StudioTasks } from './StudioBenchmarks';
@@ -260,7 +261,13 @@ function RoutedStudio(props: StudyStudioProps) {
     [params, setParams]
   );
   return (
-    <StudioContent {...props} openBlank={openBlank} initialStudyId={initialStudyId} rememberStudy={rememberStudy} />
+    <StudioContent
+      {...props}
+      inStudio={resolveEvalsHubView(params) === 'studio'}
+      openBlank={openBlank}
+      initialStudyId={initialStudyId}
+      rememberStudy={rememberStudy}
+    />
   );
 }
 
@@ -270,7 +277,26 @@ function resumeStep(study: StudySpecRevision) {
   return Math.min(10, Math.max(1, study.current_step));
 }
 
+// Only the configuration editor registers with the conversation. Keep its
+// unsaved answers, but unmount preparation (including any accepted batch)
+// when the chat is hidden by Manual setup or another Evals tab.
+function SetupView({ visible, children }: { visible: boolean; children: ReactNode }) {
+  const chat = useContext(ChatSetup);
+  const [editing, setEditing] = useState(false);
+  const register = chat?.register;
+  const registerEditor = useCallback(
+    (scope: string | null) => {
+      setEditing(scope !== null);
+      register?.(scope);
+    },
+    [register]
+  );
+  if (!visible && !editing) return null;
+  return <ChatSetup.Provider value={chat && { ...chat, register: registerEditor }}>{children}</ChatSetup.Provider>;
+}
+
 function StudioContent({
+  inStudio = true,
   initialState,
   readoutLoadState,
   startInterview,
@@ -281,6 +307,7 @@ function StudioContent({
   rememberStudy,
   onNavigationRiskChange,
 }: StudyStudioProps & {
+  inStudio?: boolean;
   initialStudyId?: string | null;
   openBlank?: boolean;
   rememberStudy?: (id: string | null) => void;
@@ -325,8 +352,13 @@ function StudioContent({
   const [chatDirty, setChatDirty] = useState(false);
   const [prefill, setPrefill] = useState('');
   const [selectedSuite, setSelectedSuite] = useState<ReviewedSuite>();
-  const [starting, setStarting] = useState('');
-  const [preparationError, setPreparationError] = useState('');
+  const approval = useRef<AbortController | null>(null);
+  const [preparation, setPreparation] = useState<{
+    key: string;
+    starting?: boolean;
+    operation?: AcceptedOperation;
+    unconfirmed?: boolean;
+  }>();
   const handoff = useStudyProposalHandoff();
   const [handledStart, setHandledStart] = useState('');
   const [reusedNotice, setReusedNotice] = useState<ReusedStudyNotice | null>(null);
@@ -427,6 +459,36 @@ function StudioContent({
   }, [initialState, refresh]);
 
   const activeCalKey = activeStudy ? `${activeStudy.study_id}@r${activeStudy.revision_num}` : '';
+  const current = creatingNew ? null : activeStudy;
+  const inChat = canEdit && (mode === 'chat' || (mode === null && (conversational || !current)));
+  const visibleChat = inStudio && inChat && conversational;
+
+  // Creation and criteria lock advance the revision within one conversation.
+  // Capture the visit before either write, then bind preparation to the locked revision.
+  const invalidateApproval = useCallback(() => {
+    approval.current?.abort();
+    approval.current = null;
+    setPreparation(undefined);
+  }, []);
+  useLayoutEffect(() => {
+    if (!visibleChat) return;
+    // These can happen while the design is saving, before AgentSetup mounts.
+    const events = [AUTH_FAILURE_EVENT, 'pagehide', 'offline'];
+    for (const event of events) window.addEventListener(event, invalidateApproval);
+    return () => {
+      for (const event of events) window.removeEventListener(event, invalidateApproval);
+      invalidateApproval();
+    };
+  }, [visibleChat, conversationKey, kit?.user, invalidateApproval]);
+  useLayoutEffect(() => {
+    if (preparation && preparation.key !== activeCalKey) invalidateApproval();
+  }, [activeCalKey, preparation, invalidateApproval]);
+
+  function approvePreparation() {
+    approval.current?.abort();
+    approval.current = new AbortController();
+    return approval.current.signal;
+  }
 
   useEffect(() => {
     activeCalKeyRef.current = activeCalKey;
@@ -533,6 +595,7 @@ function StudioContent({
       !window.confirm('Use the proposed draft instead of your unsaved manual setup?')
     )
       return;
+    const signal = conversational && proposal?.design && lockCriteria ? approvePreparation() : undefined;
     const subject: StudySubjectInput = {
       example_ids: newExampleIds
         .split(',')
@@ -570,6 +633,7 @@ function StudioContent({
       if (
         proposal?.design &&
         lockCriteria &&
+        !signal?.aborted &&
         proposal.readiness?.canPrepare !== false &&
         assessStudioReadiness(res.study).canPrepare
       ) {
@@ -588,7 +652,7 @@ function StudioContent({
           replaceStudyInList(locked.study);
           setActiveStep(proposalReview.handleSaveSuccess(locked.study).step);
           if (!locked.study.subject.byo_runtime) {
-            if (conversational) beginTests(locked.study);
+            if (signal) beginTests(locked.study, signal);
             else setPrepareKey(`${locked.study.study_id}@r${locked.study.revision_num}`);
           }
           return locked.study;
@@ -607,8 +671,9 @@ function StudioContent({
     }
   };
 
-  function beginTests(study: StudySpecRevision) {
+  function beginTests(study: StudySpecRevision, signal: AbortSignal) {
     if (
+      signal.aborted ||
       !assessStudioReadiness(study).canPrepare ||
       study.status !== 'card_locked' ||
       !study.value_card_digest ||
@@ -618,13 +683,14 @@ function StudioContent({
     )
       return;
     const key = study.study_id + '@r' + study.revision_num;
-    setStarting(key);
-    setPreparationError('');
+    setPreparation({ key, starting: true });
     // Bound to the explicit approve-and-prepare click. Navigation and retries only read history.
-    void prepareMissingTests(study)
-      .catch(() => setPreparationError(key))
-      .finally(() => {
-        setStarting((previous) => (previous === key ? '' : previous));
+    void prepareMissingTests(study, signal)
+      .then((operation) => {
+        if (!signal.aborted) setPreparation(operation ? { key, operation } : undefined);
+      })
+      .catch(() => {
+        if (!signal.aborted) setPreparation({ key, unconfirmed: true });
       });
   }
 
@@ -1078,9 +1144,7 @@ function StudioContent({
     );
   }
 
-  const current = creatingNew ? null : activeStudy;
   const savedQuestion = proposalReview.nextQuestion?.step === activeStep ? proposalReview.nextQuestion : null;
-  const inChat = canEdit && (mode === 'chat' || (mode === null && (conversational || !current)));
   const runStep = !current
     ? 1
     : isStudyStatusSealed(current.status) && inChat && conversational && activeStep < 8
@@ -1195,24 +1259,28 @@ function StudioContent({
           ? current
           : null;
       function savedActions(canPrepare: boolean, readiness?: StudioReadiness) {
+        const pending = visibleChat && preparation?.key === activeCalKey ? preparation : undefined;
         if (guidedSetup)
           return (
-            <AgentSetup
-              key={readinessKey}
-              study={guidedSetup}
-              suggestedPlan={readiness?.suggestedPlan}
-              inventory={readiness?.inventory}
-              canPrepare={canPrepare}
-              onReviewCases={() => {
-                setSidebar(null);
-                setActiveStep(5);
-                setMode('manual');
-              }}
-              starting={starting === activeCalKey}
-              unconfirmed={preparationError === activeCalKey}
-              disabled={busy || hasUnsavedEdits || !!proposalReview.conflict}
-              onSeal={(plan) => void handleSealStudy(plan)}
-            />
+            <SetupView key={readinessKey} visible={visibleChat}>
+              <AgentSetup
+                study={guidedSetup}
+                suggestedPlan={readiness?.suggestedPlan}
+                inventory={readiness?.inventory}
+                canPrepare={canPrepare}
+                onReviewCases={() => {
+                  setSidebar(null);
+                  setActiveStep(5);
+                  setMode('manual');
+                }}
+                starting={pending?.starting}
+                initialPreparation={pending?.operation}
+                onReceivedPreparation={() => setPreparation(undefined)}
+                unconfirmed={pending?.unconfirmed}
+                disabled={!visibleChat || busy || hasUnsavedEdits || !!proposalReview.conflict}
+                onSeal={(plan) => void handleSealStudy(plan)}
+              />
+            </SetupView>
           );
         if (!draft?.value_card) return null;
         const card = draft.value_card;
@@ -1246,16 +1314,18 @@ function StudioContent({
             {canPrepare && (
               <>
                 <p>
-                  Approval locks the criteria and saves generated tests in your workspace. Model calls may cost money.
+                  Approval locks the criteria. I’ll check for saved tests before drafting new ones. Keep this tab open
+                  while I prepare the cases. Model calls may cost money.
                 </p>
                 <Button
                   className="h-auto min-h-9 max-w-full whitespace-normal py-2"
-                  disabled={busy || hasUnsavedEdits || !!proposalReview.conflict}
-                  onClick={() =>
+                  disabled={!visibleChat || busy || hasUnsavedEdits || !!proposalReview.conflict}
+                  onClick={() => {
+                    const signal = approvePreparation();
                     void handleLockCard(card).then((s) => {
-                      if (s) beginTests(s);
-                    })
-                  }
+                      if (s) beginTests(s, signal);
+                    });
+                  }}
                 >
                   Approve design and prepare tests
                 </Button>

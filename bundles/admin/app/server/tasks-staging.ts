@@ -106,6 +106,19 @@ const REQUIRED_CORE_TASK_FILES = [
   'solution/solve.sh',
 ] as const;
 
+// Studio drafts have a fixed layout outside the author's environment/base/ starters.
+// The study compiler checks the exact starter paths and contents against the plan.
+const STUDIO_TASK_FILES = new Set<string>([
+  ...REQUIRED_CORE_TASK_FILES,
+  'solution/weak.sh',
+  'tests/verify.sh',
+  'tests/run_tests.py',
+  'tests/hidden/checks/__init__.py',
+  'tests/hidden/checks/test_task.py',
+  'tests/expected_tests.json',
+  'tests/metrics.json',
+]);
+
 const SHIPPED_DEFAULT_SUITES: ReadonlyArray<{ suitePath: string; suiteName: string }> = [
   { suitePath: 'suites/calibrated.yaml', suiteName: 'calibrated' },
   { suitePath: 'suites/smoke.yaml', suiteName: 'smoke' },
@@ -878,6 +891,8 @@ function confineEntryToPrefix(entry: VolumeDirectoryEntry, expectedPrefix: strin
 export async function rehydrateStagedTaskFromVolume(opts: {
   // Only for the signed-in author's inline review. Do not retain solutions in the cache.
   onValidatedFiles?: (files: NormalizedUploadedTask['files']) => void;
+  // A saved Studio package must survive readback without any upload cleanup.
+  strictStudio?: boolean;
   catalog: string;
   target: string;
   callerUserId: string;
@@ -902,9 +917,11 @@ export async function rehydrateStagedTaskFromVolume(opts: {
   const rootDir = `/Volumes/${opts.catalog}/cap_evals/upload_inbox/_tasks_staging/${userHash}/${opts.stagingId}`;
   const rootEntries = await opts.reader.listDir(rootDir);
   if (!rootEntries || rootEntries.length === 0) {
+    if (opts.strictStudio) throw new TaskStagingRefused('Missing staged Studio task', 404);
     return null;
   }
 
+  const studioPaths = opts.strictStudio ? new Set<string>() : null;
   const fileEntries: Array<{ fullPath: string; relPath: string; fileSize?: number; lastModified?: number }> = [];
   const queue: Array<{ dirPath: string; entries: VolumeDirectoryEntry[]; depth: number }> = [
     { dirPath: rootDir, entries: rootEntries, depth: 1 },
@@ -922,7 +939,18 @@ export async function rehydrateStagedTaskFromVolume(opts: {
       }
       const fullPath = confineEntryToPrefix(entry, rootDir);
       const relPath = fullPath.slice(rootDir.length + 1);
-      if (!relPath || isIgnoredOsNoisePath(relPath)) continue;
+      if (studioPaths) {
+        if (
+          (entry.path !== fullPath && !(entry.isDirectory && entry.path === fullPath + '/')) ||
+          fullPath !== `${current.dirPath}/${entry.name}` ||
+          studioPaths.has(relPath) ||
+          isIgnoredOsNoisePath(relPath) ||
+          (!entry.isDirectory && !STUDIO_TASK_FILES.has(relPath) && !relPath.startsWith('environment/base/'))
+        ) {
+          throw new TaskStagingRefused('Unexpected path in staged Studio task');
+        }
+        studioPaths.add(relPath);
+      } else if (!relPath || isIgnoredOsNoisePath(relPath)) continue;
       validateTaskRelPath(relPath, 'rehydrated task');
 
       if (entry.isDirectory) {
@@ -935,6 +963,8 @@ export async function rehydrateStagedTaskFromVolume(opts: {
         const subEntries = await opts.reader.listDir(fullPath);
         if (subEntries && subEntries.length > 0) {
           queue.push({ dirPath: fullPath, entries: subEntries, depth: current.depth + 1 });
+        } else if (opts.strictStudio) {
+          throw new TaskStagingRefused('Missing or empty directory in staged Studio task');
         }
       } else {
         if (fileEntries.length + 1 > MAX_TASK_FILES) {
@@ -975,6 +1005,9 @@ export async function rehydrateStagedTaskFromVolume(opts: {
 
   for (const fe of fileEntries) {
     const bytes = await opts.reader.getFile(fe.fullPath, { maxBytes: MAX_TASK_FILE_BYTES });
+    if (opts.strictStudio && (!bytes || (fe.fileSize !== undefined && bytes.byteLength !== fe.fileSize))) {
+      throw new TaskStagingRefused('Missing file or size mismatch in staged Studio task');
+    }
     if (!bytes) continue;
     if (bytes.byteLength > MAX_TASK_FILE_BYTES) {
       throw new TaskStagingRefused(
@@ -1000,6 +1033,16 @@ export async function rehydrateStagedTaskFromVolume(opts: {
   }
 
   const normalized = normalizeUploadedTaskFiles(rawFiles);
+  if (opts.strictStudio) {
+    const original = new Map(rawFiles.map(({ path, bytes }) => [path, bytes]));
+    if (
+      normalized.files.length !== original.size ||
+      normalized.totalBytes !== totalReadBytes ||
+      normalized.files.some(({ relPath, bytes }) => !original.get(relPath)?.equals(bytes))
+    ) {
+      throw new TaskStagingRefused('Normalization changed the staged Studio task');
+    }
+  }
   opts.onValidatedFiles?.(normalized.files);
   const editableContents: Record<string, string> = {};
   for (const f of normalized.files) {
@@ -1039,6 +1082,8 @@ export async function listStagedTasksFromVolume(opts: {
   callerUserId: string;
   reader: TaskVolumeReader;
   stagedTaskStore?: StagedTaskStore;
+  // Discovery needs to distinguish an empty result from a partial view.
+  onIncomplete?: () => void;
 }): Promise<StagedBenchmarkTasksResponse> {
   if (!PLAIN_CATALOG_RE.test(opts.catalog)) {
     throw new TaskStagingRefused(`invalid catalog ${JSON.stringify(opts.catalog)}`, 400);
@@ -1050,12 +1095,35 @@ export async function listStagedTasksFromVolume(opts: {
   const userHash = stagingUserHashOf(normUser);
   const userRoot = `/Volumes/${opts.catalog}/cap_evals/upload_inbox/_tasks_staging/${userHash}`;
 
-  const entries = await opts.reader.listDir(userRoot);
+  let entries: VolumeDirectoryEntry[] | null;
+  try {
+    entries = await opts.reader.listDir(userRoot);
+  } catch (error) {
+    opts.onIncomplete?.();
+    throw error;
+  }
+  let incomplete = false;
   const folders: Array<{ stagingId: string; folderPath: string; lastModified: number }> = [];
   for (const entry of entries ?? []) {
-    if (!entry.isDirectory || entry.isSymlink) continue;
+    if (!entry.isDirectory) {
+      if (
+        opts.onIncomplete &&
+        (STAGING_ID_RE.test(entry.name) || STAGING_ID_RE.test(entry.path.replace(/\/+$/, '').split('/').pop() ?? ''))
+      )
+        incomplete = true;
+      continue;
+    }
     const sid = (entry.name || entry.path.split('/').pop() || '').trim();
-    if (!STAGING_ID_RE.test(sid)) continue;
+    if (opts.onIncomplete) {
+      const path = entry.path.replace(/\/+$/, '');
+      const pathId = path.split('/').pop() ?? '';
+      if (!STAGING_ID_RE.test(sid) && !STAGING_ID_RE.test(pathId)) continue;
+      if (entry.isSymlink || path !== `${userRoot}/${sid}` || (entry.name && entry.name !== sid)) {
+        incomplete = true;
+        continue;
+      }
+    }
+    if (entry.isSymlink || !STAGING_ID_RE.test(sid)) continue;
     const folderPath = confineEntryToPrefix(entry, userRoot);
     folders.push({
       stagingId: sid,
@@ -1074,8 +1142,19 @@ export async function listStagedTasksFromVolume(opts: {
     const resolved = await Promise.all(
       chunk.map(async (folder): Promise<StagedBenchmarkTaskListItem | null> => {
         const cached = opts.stagedTaskStore?.getForUser(folder.stagingId, normUser);
+        const readMetadata = () =>
+          opts.reader.getFile(`${folder.folderPath}/task.toml`, { maxBytes: MAX_TASK_FILE_BYTES });
         if (cached?.ok) {
           const rec = cached.record;
+          // Preserve cached summaries, but don't let a cache hit conceal a volume read gap.
+          if (opts.onIncomplete) {
+            try {
+              const bytes = await readMetadata();
+              if (!rec.taskName || !bytes || sha256Hex(bytes) !== rec.filesManifest['task.toml']) incomplete = true;
+            } catch {
+              incomplete = true;
+            }
+          }
           return {
             stagingId: rec.stagingId,
             suggestedRepo: rec.suggestedRepo,
@@ -1090,12 +1169,15 @@ export async function listStagedTasksFromVolume(opts: {
           };
         }
         try {
-          const tomlBuf = await opts.reader.getFile(`${folder.folderPath}/task.toml`, {
-            maxBytes: MAX_TASK_FILE_BYTES,
-          });
+          const tomlBuf = await readMetadata();
           if (!tomlBuf) return null;
           const tomlText = utf8StrictDecoder.decode(tomlBuf);
           const taskName = parseTaskNameFromToml(tomlText);
+          if (
+            opts.onIncomplete &&
+            (!taskName || tomlBuf.byteLength > MAX_TASK_FILE_BYTES || hasDisallowedControlChar(tomlText))
+          )
+            incomplete = true;
           const { suggestedRepo, suggestedSlug } = deriveSuggestedIdsFromTaskName(taskName, folder.stagingId);
           return {
             stagingId: folder.stagingId,
@@ -1131,6 +1213,8 @@ export async function listStagedTasksFromVolume(opts: {
   }
 
   const tasks = Array.from(itemsById.values()).sort((a, b) => Date.parse(b.stagedAt) - Date.parse(a.stagedAt));
+  // Count before slicing so this also catches truncation, skipped reads and duplicate IDs.
+  if (incomplete || tasks.length !== folders.length) opts.onIncomplete?.();
   return { tasks, problem: null };
 }
 

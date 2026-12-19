@@ -16,6 +16,7 @@ import {
 } from '@app/server/draft';
 import { sha256Hex } from '@app/server/input-edits';
 import {
+  MAX_LISTED_STAGED_FOLDERS,
   MAX_STAGED_TASKS_PER_USER,
   MAX_TASK_FILE_BYTES,
   MAX_TASK_TOTAL_BYTES,
@@ -1966,6 +1967,143 @@ describe('Volume-backed staged task rehydration, listing, caps, and batch cleanu
   it('pins store and proof-runs caps >= MAX_BATCH_IMPORT_TASKS (25)', () => {
     expect(MAX_STAGED_TASKS_PER_USER).toBeGreaterThanOrEqual(MAX_BATCH_IMPORT_TASKS);
     expect(PROOF_RUNS_MAX_MATCHED).toBeGreaterThanOrEqual(MAX_BATCH_IMPORT_TASKS);
+  });
+
+  describe('Studio volume readback', () => {
+    const callerUserId = 'alice@example.com';
+    const userHash = stagingUserHashOf(callerUserId);
+    const options = { catalog: 'my_cat', target: 'prod', callerUserId };
+    const stagingId = 'stg-111111111111111111111111';
+    const parent = `/Volumes/my_cat/cap_evals/upload_inbox/_tasks_staging/${userHash}`;
+    const root = `${parent}/${stagingId}`;
+
+    function taskTree(prefix = stagingId) {
+      const tree: Record<string, Buffer> = {};
+      addTaskFilesToTree(tree, options.catalog, userHash, prefix, 'custom/example');
+      tree[`${parent}/${prefix}/environment/base/data.csv`] = Buffer.from('value\n1\n');
+      tree[`${parent}/${prefix}/tests/hidden/checks/__init__.py`] = Buffer.alloc(0);
+      return tree;
+    }
+
+    it('returns the same checksum and exact bytes for an unchanged package, including empty files', async () => {
+      const tree = taskTree();
+      const opts = { ...options, stagingId, reader: makeInMemoryVolumeReader(tree) };
+      const original = await rehydrateStagedTaskFromVolume(opts);
+      const onValidatedFiles = vi.fn();
+      const strict = await rehydrateStagedTaskFromVolume({ ...opts, strictStudio: true, onValidatedFiles });
+      expect(strict).toEqual(original);
+      expect(onValidatedFiles).toHaveBeenCalledWith(
+        strict!.files.map((file) => ({ ...file, bytes: tree[`${root}/${file.relPath}`] }))
+      );
+    });
+
+    it.each([
+      'wrapper',
+      'ignored file',
+      'ignored directory',
+      'unexpected file',
+      'missing file',
+      'missing directory',
+      'size mismatch',
+      'changed name',
+      'trailing slash',
+    ])('rejects a %s before exposing files while ordinary rehydration remains permissive', async (change) => {
+      const tree = taskTree(change === 'wrapper' ? stagingId + '/wrapper' : stagingId);
+      if (change === 'ignored file') tree[root + '/tests/.DS_Store'] = Buffer.from('noise');
+      if (change === 'ignored directory') tree[root + '/__MACOSX/data'] = Buffer.from('noise');
+      if (change === 'unexpected file') tree[root + '/unlisted.txt'] = Buffer.from('extra');
+      const path = root + '/instruction.md';
+      const extras: VolumeDirectoryEntry[] = [];
+      if (change === 'changed name') extras.push({ path, name: 'other.md', isDirectory: false });
+      if (change === 'missing directory') extras.push({ path: root + '/empty', name: 'empty', isDirectory: true });
+      const reader = makeInMemoryVolumeReader(tree, { extraEntriesByDir: { [root]: extras } });
+      if (change === 'trailing slash') {
+        const entries = await reader.listDir(root);
+        entries!.find((entry) => entry.path === path)!.path += '/';
+      }
+      // Change the volume after listing, including a starter the upload normalizer doesn't require.
+      if (change === 'missing file') delete tree[root + '/environment/base/data.csv'];
+      if (change === 'size mismatch') tree[path] = Buffer.from('changed');
+      const opts = { ...options, stagingId, reader };
+      const onValidatedFiles = vi.fn();
+      await expect(rehydrateStagedTaskFromVolume({ ...opts, strictStudio: true, onValidatedFiles })).rejects.toThrow(
+        TaskStagingRefused
+      );
+      expect(onValidatedFiles).not.toHaveBeenCalled();
+      await expect(rehydrateStagedTaskFromVolume(opts)).resolves.toMatchObject({ taskName: 'custom/example' });
+    });
+
+    it.each(['missing', 'unreadable', 'invalid UTF-8', 'unnamed', 'symlink'])(
+      'signals %s metadata without losing readable tasks or changing the generic listing',
+      async (change) => {
+        const other = 'stg-222222222222222222222222';
+        const folder = parent + '/' + other;
+        const path = folder + '/task.toml';
+        const tree = taskTree();
+        tree[folder + '/instruction.md'] = Buffer.from('partial');
+        if (change === 'invalid UTF-8') tree[path] = Buffer.from([0xff]);
+        if (change === 'unnamed') tree[path] = Buffer.from('[task]\nname = ');
+        const reader = makeInMemoryVolumeReader(tree, {
+          extraEntriesByDir:
+            change === 'symlink'
+              ? { [parent]: [{ name: other, path: folder, isDirectory: true, isSymlink: true }] }
+              : {},
+        });
+        const getFile = reader.getFile;
+        if (change === 'unreadable')
+          reader.getFile = (p) => (p === path ? Promise.reject(new Error('busy')) : getFile(p));
+        const onIncomplete = vi.fn();
+        const listed = await listStagedTasksFromVolume({ ...options, reader, onIncomplete });
+        expect(onIncomplete).toHaveBeenCalledTimes(1);
+        expect(listed.problem).toBeNull();
+        expect(listed.tasks).toContainEqual(expect.objectContaining({ stagingId, taskName: 'custom/example' }));
+        expect(listed).toEqual(await listStagedTasksFromVolume({ ...options, reader }));
+      }
+    );
+
+    it('keeps cached summaries but signals when the metadata can no longer be verified', async () => {
+      const tree = taskTree();
+      const reader = makeInMemoryVolumeReader(tree);
+      const stagedTaskStore = new StagedTaskStore();
+      const opts = { ...options, reader, stagedTaskStore };
+      const record = await rehydrateStagedTaskFromVolume({ ...opts, stagingId });
+      stagedTaskStore.put(record!);
+      const onIncomplete = vi.fn();
+      const cached = await listStagedTasksFromVolume(opts);
+      expect(await listStagedTasksFromVolume({ ...opts, onIncomplete })).toEqual(cached);
+      expect(onIncomplete).not.toHaveBeenCalled();
+      delete tree[root + '/task.toml'];
+      expect(await listStagedTasksFromVolume({ ...opts, onIncomplete })).toEqual(cached);
+      expect(onIncomplete).toHaveBeenCalledTimes(1);
+    });
+
+    it('distinguishes an absent staging root from a failed listing and preserves the error', async () => {
+      const reader = makeInMemoryVolumeReader({});
+      const onIncomplete = vi.fn();
+      const opts = { ...options, reader, onIncomplete };
+      expect(await listStagedTasksFromVolume(opts)).toEqual({ tasks: [], problem: null });
+      expect(onIncomplete).not.toHaveBeenCalled();
+      const failure = new Error('unavailable');
+      reader.listDir = () => Promise.reject(failure);
+      await expect(listStagedTasksFromVolume(opts)).rejects.toBe(failure);
+      expect(onIncomplete).toHaveBeenCalledTimes(1);
+    });
+
+    it('signals only when the valid folder count exceeds the listing limit', async () => {
+      const tree: Record<string, Buffer> = { [parent + '/other/task.toml']: Buffer.from('ignored') };
+      const onIncomplete = vi.fn();
+      const list = () =>
+        listStagedTasksFromVolume({ ...options, reader: makeInMemoryVolumeReader(tree), onIncomplete });
+      for (let i = 0; i < MAX_LISTED_STAGED_FOLDERS; i++) {
+        tree[`${parent}/stg-${String(i).padStart(24, '0')}/task.toml`] = Buffer.from(`[task]\nname = "repo/task-${i}"`);
+      }
+      const full = await list();
+      expect(full.tasks).toHaveLength(MAX_LISTED_STAGED_FOLDERS);
+      expect(onIncomplete).not.toHaveBeenCalled();
+      tree[root + '/task.toml'] = Buffer.from('[task]\nname = "repo/extra"');
+      expect(await list()).toEqual(full);
+      expect(onIncomplete).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('rehydrates expired tasks after TTL and across a fresh store (redeploy), adopting 9 proven volume tasks in one batch', async () => {

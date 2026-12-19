@@ -849,7 +849,8 @@ export function StudioInterview({
                   {newProposal.design && !blocked && (
                     <p className="text-sm">
                       Approval locks the success criteria and lets the agent prepare eligible tests. Model calls may
-                      cost money. You’ll review the tests before verification or evaluation.
+                      cost money. Keep this tab open to continue between cases. You’ll review the tests before
+                      verification or evaluation.
                     </p>
                   )}
                   <div className="flex flex-wrap items-center gap-2">

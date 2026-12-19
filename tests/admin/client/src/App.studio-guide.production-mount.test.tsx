@@ -528,7 +528,8 @@ interface RecordedCall {
 function installGuideMockServer(
   realServer: RealStudyServerValidators,
   sessions: WorkspaceSessionOption[] = [],
-  studioConversation?: boolean
+  studioConversation?: boolean,
+  draftDiscovery: 'complete' | 'partial' | 'unavailable' = 'complete'
 ) {
   const {
     computeStudyLockDigest,
@@ -685,24 +686,27 @@ function installGuideMockServer(
             readiness: assessStudioReadiness(study, inventory),
           })
         );
+      if (stateRead[2] === 'experience') {
+        const history = operations.filter((op) => op.studyId === study.study_id && op.revision === study.revision_num);
+        const discover = !history.length && study.status === 'card_locked' && !study.subject.byo_runtime;
+        return Promise.resolve(
+          jsonResponse({
+            study,
+            operations: history,
+            pendingRuns: [],
+            ...(discover && { draftDiscovery }),
+            ...(discover && draftDiscovery === 'unavailable' && { savedDraftsUnavailable: true }),
+          })
+        );
+      }
       return Promise.resolve(
-        jsonResponse(
-          stateRead[2] === 'experience'
-            ? {
-                study,
-                operations: operations.filter(
-                  (op) => op.studyId === study.study_id && op.revision === study.revision_num
-                ),
-                pendingRuns: [],
-              }
-            : {
-                studyId: study.study_id,
-                revision: study.revision_num,
-                studyLockDigest: study.study_lock_digest,
-                valueCardDigest: study.value_card_digest,
-                launches: [],
-              }
-        )
+        jsonResponse({
+          studyId: study.study_id,
+          revision: study.revision_num,
+          studyLockDigest: study.study_lock_digest,
+          valueCardDigest: study.value_card_digest,
+          launches: [],
+        })
       );
     }
     if (method === 'POST' && url === '/api/cc/studies/inventory/operations') {
@@ -1550,11 +1554,163 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     }
   );
 
-  it.each(['save', 'lock', 'missing', 'unproven', 'refused', 'partial', 'conversation', 'draft-only'])(
+  it.each([
+    'stay',
+    'late lock',
+    'checking drafts',
+    'late approval',
+    'before handoff',
+    'after handoff',
+    'manual after handoff',
+    'pagehide',
+    'new study',
+    'unmount',
+  ])('limits preparation to the approving visit (%s)', async (scenario) => {
+    const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
+    const draft = server.studies[1];
+    draft.study_id = 'inventory';
+    draft.status = 'draft';
+    draft.current_step = 3;
+    draft.value_card_digest = draft.study_lock_digest = null;
+    draft.assistant_session_id = null;
+    draft.metrics = [
+      {
+        schema_version: 1,
+        template_id: 'sql_pass_rate',
+        name: 'sql_pass_rate',
+        description: 'Matches expected rows.',
+        kind: 'gating',
+        source: 'tests',
+        range: [0, 1],
+        direction: 'higher_is_better',
+        unit: null,
+      },
+    ];
+    const row = draft.claims_matrix!.rows[0];
+    draft.claims_matrix!.rows = ['case-a', 'case-b'].map((task_slug) => ({
+      ...row,
+      task_slug,
+      proof_status: undefined,
+    }));
+    const api = '/api/cc/studies/inventory';
+    const writes = () => server.calls.filter((c) => c.method !== 'GET').map((c) => c.url);
+    const fetchMock = globalThis.fetch;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let signal: AbortSignal | null | undefined;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      // Deliberately let a response through even if the caller aborted.
+      if (input === api + '/lock-card' && scenario === 'late lock') {
+        const response = await fetchMock(input, init);
+        await pending;
+        return response;
+      }
+      if (input === '/api/cc/benchmarks/suites' && !init && scenario === 'before handoff') await pending;
+      if (input === api + '/experience' && !init && scenario.endsWith('after handoff')) await pending;
+      if (input === api + '/experience' && init?.signal && scenario === 'checking drafts') {
+        signal = init.signal;
+        await pending;
+      }
+      const response = await fetchMock(input, init);
+      if (input === api + '/operations' && server.operations.length === 1) {
+        signal = init?.signal;
+        const op = server.operations[0];
+        server.operations[0] = {
+          ...op,
+          status: 'paused',
+          version: 2,
+          leaseExpiresAt: null,
+          latestEvent: { ...op.latestEvent, version: 2, phase: 'paused' },
+          tasks: [{ taskSlug: 'case-a', stagingId: 'stg-' + 'a'.repeat(24), taskChecksum: 'b'.repeat(64) }],
+          remainingTaskSlugs: ['case-b'],
+        };
+        if (['late approval', 'new study', 'unmount', 'pagehide'].includes(scenario)) await pending;
+      }
+      return response;
+    });
+    const app = await mountRealApp(dom, '/evals?view=studio&studioStudy=inventory');
+    const node = (id: string) => byTestId(app.container, id);
+    const button = (label: string) =>
+      findNodes(app.container, (n) => n.tagName === 'BUTTON' && n.textContent?.startsWith(label) === true)[0];
+    const switchTo = async (id: string) => {
+      await clickNode(node('studio-saved'));
+      await clickNode(button(id));
+      await flush();
+    };
+    try {
+      expect(writes()).toEqual([]);
+      await clickNode(button('Approve design and prepare tests'));
+      await flush();
+      const expected = [api + '/lock-card'];
+      if (scenario !== 'late lock' && scenario !== 'checking drafts') expected.push(api + '/operations');
+      if (scenario === 'stay') expected.push(api + '/operations');
+      expect(writes()).toEqual(expected);
+      if (scenario === 'stay') {
+        expect(server.calls.filter((c) => c.url === api + '/operations').map((c) => c.body)).toEqual([
+          { revision: draft.revision_num, checkpoint: 1, command: { kind: 'prepare' } },
+          {
+            revision: draft.revision_num,
+            checkpoint: 1,
+            command: { kind: 'prepare', taskSlugs: ['case-b'] },
+            resumeFrom: server.operations[0].operationId,
+          },
+        ]);
+        return;
+      }
+      if (scenario === 'late lock' || scenario === 'after handoff') {
+        await clickNode(hubTab(app.container, 'studies'));
+        await clickNode(hubTab(app.container, 'studio'));
+      } else if (scenario === 'before handoff') {
+        await switchTo('draft-intake-v1');
+        await switchTo('inventory');
+      } else if (scenario === 'new study') {
+        await clickNode(button('New study'));
+        await switchTo('inventory');
+      } else if (scenario === 'pagehide') {
+        act(() => {
+          window.dispatchEvent(new Event('pagehide'));
+        });
+      } else if (scenario === 'unmount') app.unmount();
+      else {
+        await clickNode(node('studio-manual-mode'));
+        await clickNode(node('studio-chat-mode'));
+      }
+      release();
+      await flush();
+      expect(writes()).toEqual(expected);
+      if (scenario !== 'late lock') expect(signal?.aborted).toBe(true);
+      if (scenario === 'checking drafts' || scenario === 'late lock')
+        expect(node('guided-draft-all')?.textContent).toBe('Prepare tests');
+      else if (scenario !== 'unmount') expect(node('guided-draft-all')?.textContent).toBe('Resume preparation');
+    } finally {
+      release();
+      if (scenario !== 'unmount') app.unmount();
+    }
+  });
+
+  const designScenarios = [
+    'save',
+    'lock',
+    'missing',
+    'unproven',
+    'refused',
+    'partial',
+    'conversation',
+    'draft-only',
+    'partial lookup',
+    'unavailable lookup',
+    'leave during creation',
+  ];
+  it.each(designScenarios)(
     'combines the design into one review and stops at the next real decision (%s)',
     async (mode) => {
-      const conversational = mode === 'conversation' || mode === 'draft-only';
-      const server = installGuideMockServer(await loadRealStudyServerValidators(), [], conversational);
+      const discovery =
+        mode === 'partial lookup' ? 'partial' : mode === 'unavailable lookup' ? 'unavailable' : 'complete';
+      const conversational =
+        ['conversation', 'draft-only', 'leave during creation'].includes(mode) || discovery !== 'complete';
+      const server = installGuideMockServer(await loadRealStudyServerValidators(), [], conversational, discovery);
       server.studies.length = 0;
       const studyId = 'inventory';
       const sample = makeInitialStudies()[1];
@@ -1641,6 +1797,26 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
               : realFetch(input, init)
           );
         }
+        if (mode === 'leave during creation') {
+          const realFetch = globalThis.fetch;
+          let finish!: () => void;
+          const pending = new Promise<void>((resolve) => {
+            finish = resolve;
+          });
+          vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+            const response = await realFetch(input, init);
+            if (input === '/api/cc/studies' && init?.method === 'POST') await pending;
+            return response;
+          });
+          await clickNode(node('studio-create-proposal'));
+          await clickNode(hubTab(app.container, 'studies'));
+          await clickNode(hubTab(app.container, 'studio'));
+          finish();
+          await flush();
+          expect(writes()).toEqual(['/api/cc/assistant/chat', '/api/cc/studies']);
+          expect(server.studies[0].status).toBe('draft');
+          return;
+        }
         await clickNode(node(mode === 'save' || mode === 'draft-only' ? 'studio-save-only' : 'studio-create-proposal'));
         await flush(14);
         expect(server.studies).toHaveLength(1);
@@ -1656,6 +1832,15 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
           if (mode === 'refused') expect(app.container.textContent).toContain('Draft saved');
           return;
         }
+        if (discovery !== 'complete') {
+          expect(writes()).toEqual([
+            '/api/cc/assistant/chat',
+            '/api/cc/studies',
+            '/api/cc/studies/inventory/lock-card',
+          ]);
+          expect(node('studio-recover-drafts')).toBeTruthy();
+          return;
+        }
         if (mode === 'conversation') {
           const expected = [
             '/api/cc/assistant/chat',
@@ -1664,8 +1849,9 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
             '/api/cc/studies/inventory/operations',
           ];
           expect(writes()).toEqual(expected);
-          expect(server.calls.find((c) => c.url.endsWith('/operations'))?.body).toMatchObject({
+          expect(server.calls.find((c) => c.url.endsWith('/operations'))?.body).toEqual({
             revision: 2,
+            checkpoint: 1,
             command: { kind: 'prepare' },
           });
           expect(server.operations).toHaveLength(1);

@@ -8,7 +8,14 @@ import {
   type StudioOperationContext,
 } from '@app/server/studio-operations';
 import { computeValueCardDigest } from '@app/server/studies';
-import type { StudioOperationResponse } from '@app/shared/studio-operations';
+import { digest, StudioJournal } from '@app/server/studio-journal';
+import type {
+  StudioExperienceResponse,
+  StudioOperation,
+  StudioOperationCommand,
+  StudioOperationProgress,
+  StudioOperationResponse,
+} from '@app/shared/studio-operations';
 
 export const user = 'owner@example.invalid';
 export const env = {
@@ -23,6 +30,10 @@ export const env = {
 export const id = 'example-study';
 export const secret = 'untrusted upstream message';
 export const prepare = { revision: 4, command: { kind: 'prepare' } };
+export function resumePreparation(operation: StudioOperation, taskSlugs = operation.remainingTaskSlugs) {
+  if (!taskSlugs?.length) throw new Error('Expected an explicit preparation selection.');
+  return { revision: operation.revision, command: { kind: 'prepare', taskSlugs }, resumeFrom: operation.operationId };
+}
 export const ref = (taskSlug: string) => ({
   taskSlug,
   taskChecksum: 'a'.repeat(64),
@@ -35,10 +46,12 @@ type Options = {
   id?: string;
   op?: string;
   taskSlug?: string;
+  stagingId?: string;
   after?: string;
   csrf?: string;
   disconnected?: boolean;
   background?: boolean;
+  checkpoint?: boolean;
 };
 export function latch() {
   let release!: () => void;
@@ -48,10 +61,11 @@ export function latch() {
   return { wait, release };
 }
 
-export async function finish({ emit, command }: StudioOperationContext) {
+export async function finish({ emit, command, checkpoint }: StudioOperationContext) {
   if (command.kind === 'prepare') {
     for (const taskSlug of command.taskSlugs ?? []) {
       await emit({ phase: 'preparing', taskSlug });
+      if (checkpoint) await emit({ phase: 'staging', ...ref(taskSlug) });
       await emit({ phase: 'ready', ...ref(taskSlug) });
     }
     return { status: 'ready' } as const;
@@ -63,7 +77,7 @@ export async function finish({ emit, command }: StudioOperationContext) {
   return { status: 'submitted' } as const;
 }
 
-export function fixture() {
+export function fixture(defaultCheckpoint = false) {
   const context = new AsyncLocalStorage<boolean>();
   const state = {
     now: Date.parse('2026-12-16T12:00:00Z'),
@@ -160,6 +174,13 @@ export function fixture() {
     taskVolumeReader: {
       listDir: (root) => {
         access();
+        const children = [...directories].filter(
+          (p) => p.startsWith(root + '/') && !p.slice(root.length + 1).includes('/')
+        );
+        if (children.length)
+          return Promise.resolve(
+            children.map((p) => ({ name: p.slice(root.length + 1), path: p + '/', isDirectory: true }))
+          );
         return Promise.resolve(
           [...files.keys()]
             .filter((k) => k.startsWith(root + '/'))
@@ -198,16 +219,19 @@ export function fixture() {
       deps
     );
     return async function dispatch<T = StudioOperationResponse>(url: string, body?: unknown, options: Options = {}) {
+      const headers: Record<string, string> = { 'x-cap-request': options.csrf ?? '1' };
+      if (options.background) headers.prefer = 'respond-async';
+      if (body !== undefined && (options.checkpoint ?? defaultCheckpoint)) headers['x-cap-checkpoint'] = '1';
       const req: Partial<Request> = {
         body,
-        params: { id: options.id ?? id, op: options.op ?? '', taskSlug: options.taskSlug ?? '' },
+        params: {
+          id: options.id ?? id,
+          op: options.op ?? '',
+          taskSlug: options.taskSlug ?? '',
+          stagingId: options.stagingId ?? '',
+        },
         query: { after: options.after },
-        header: ((name: string) =>
-          name.toLowerCase() === 'prefer' && options.background
-            ? 'respond-async'
-            : name.toLowerCase() === 'x-cap-request'
-              ? (options.csrf ?? '1')
-              : undefined) as Request['header'],
+        header: ((name: string) => headers[name.toLowerCase()]) as Request['header'],
         is: ((type: string) => (type === 'application/json' ? type : false)) as Request['is'],
       };
       let code = 200;
@@ -229,8 +253,46 @@ export function fixture() {
       return { code, body: result };
     };
   }
+  const dispatch = register();
+  // Write pre-checkpoint history directly. New POSTs must always use the current protocol.
+  async function seedOperation(
+    progress: StudioOperationProgress[],
+    outcome: 'ready' | 'failed' | 'reconcile' | 'expired',
+    {
+      resumeFrom,
+      command = { kind: 'prepare', taskSlugs: [...state.slugs].sort() },
+    }: { resumeFrom?: string; command?: StudioOperationCommand } = {}
+  ) {
+    const { study } = (await dispatch<StudioExperienceResponse>('experience')).body;
+    const owner = digest([env.workspaceId, env.target, env.catalog, user]);
+    const root = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_studio_operations/${owner}/${digest(id)}/${study.revision_num}`;
+    const journal = new StudioJournal(
+      {
+        ...deps.taskVolumeReader!,
+        create: async (path, bytes) => {
+          await deps.createDirectory!(root);
+          await deps.putVolumeFile!(path, bytes, { overwrite: false });
+        },
+      },
+      root,
+      digest({ owner, study }),
+      study,
+      () => state.now
+    );
+    return context.run(true, async () => {
+      await journal.load();
+      expect(await journal.claim(command, resumeFrom, () => Promise.resolve())).toBe(true);
+      const op = journal.key(command, resumeFrom);
+      for (const change of progress) await journal.progress(op, change);
+      if (outcome === 'expired') state.now += 16 * 60_000;
+      else expect(await journal.append(op, { phase: outcome })).toBe(true);
+      return journal.operation(op);
+    });
+  }
   return {
     register,
+    deps,
+    seedOperation,
     state,
     files,
     calls,
@@ -238,7 +300,7 @@ export function fixture() {
     inspect,
     directories,
     findStudioProof,
-    dispatch: register(),
+    dispatch,
     context,
     access,
   };

@@ -3,6 +3,7 @@ import type { StudyTaskFilesProposal } from '../../../shared/assistant-types';
 import type { BenchmarkSuitesResponse } from '../../../shared/benchmark-types';
 import { studyTaskDraftMetrics, type StudySpecRevision } from '../../../shared/study-types';
 import type {
+  StudioDraftPreview,
   StudioExperienceResponse,
   StudioOperation,
   StudioOperationRequest,
@@ -14,7 +15,12 @@ import type {
 export const studioApi = (study: StudySpecRevision) => '/api/cc/studies/' + encodeURIComponent(study.study_id);
 const uncertain = 'I couldn’t confirm the request. Check saved activity before continuing.';
 
-async function request<T>(url: string, signal?: AbortSignal, body?: object, background = false): Promise<T> {
+async function request<T>(
+  url: string,
+  signal?: AbortSignal,
+  body?: object,
+  background?: 'prepare' | 'prove'
+): Promise<T> {
   const response = await fetch(url, {
     cache: 'no-store',
     signal,
@@ -24,7 +30,8 @@ async function request<T>(url: string, signal?: AbortSignal, body?: object, back
           headers: {
             'Content-Type': 'application/json',
             'X-CAP-Request': '1',
-            ...(background ? { Prefer: 'respond-async' } : {}),
+            ...(background && { Prefer: 'respond-async' }),
+            ...(background === 'prepare' && { 'X-CAP-Checkpoint': '1' }),
           },
           body: JSON.stringify(body),
         }
@@ -42,20 +49,114 @@ export function matchesStudy(study: StudySpecRevision, op: StudioOperation) {
   return op.studyId === study.study_id && op.revision === study.revision_num && /^[0-9a-f]{64}$/.test(op.operationId);
 }
 
+// This grant lives only on the page that received a fresh acceptance. A GET,
+// replay or reload cannot send another model request.
+export type AcceptedOperation = StudioOperation & {
+  selection?: { names: string[]; reuse: StudioTaskReference[] };
+};
+
 export async function startOperation(
   study: StudySpecRevision,
   command: StudioOperationRequest['command'],
   resumeFrom?: string,
   signal?: AbortSignal
-) {
-  const { operation } = await request<StudioOperationResponse>(
+): Promise<AcceptedOperation> {
+  const { operation, replayed } = await request<StudioOperationResponse>(
     `/api/cc/studies/${encodeURIComponent(study.study_id)}/operations`,
     signal,
-    { revision: study.revision_num, command, resumeFrom },
-    command.kind === 'prepare'
+    { revision: study.revision_num, command, resumeFrom, ...(command.kind === 'prepare' && { checkpoint: 1 }) },
+    command.kind
   );
   if (!matchesStudy(study, operation) || operation.command !== command.kind) throw new Error(uncertain);
-  return operation;
+  const selection =
+    replayed === false && command.kind === 'prepare' && !command.refreshTaskNames
+      ? {
+          names: command.taskSlugs ?? study.claims_matrix?.rows.map((r) => r.task_slug) ?? [],
+          reuse: command.reuse ?? [],
+        }
+      : undefined;
+  return { ...operation, selection };
+}
+
+export function nextApprovedCases(
+  study: StudySpecRevision,
+  accepted: AcceptedOperation | null,
+  data: StudioExperienceResponse
+): string[] | undefined {
+  const op = data.operations[0];
+  const selection = accepted?.selection;
+  if (
+    !accepted ||
+    !selection ||
+    !matchesStudy(study, accepted) ||
+    !op ||
+    op.operationId !== accepted.operationId ||
+    op.version < accepted.version ||
+    op.command !== 'prepare' ||
+    op.status !== 'paused' ||
+    data.operations.some((x) => x.status === 'running' || x.command === 'prove') ||
+    op.failures?.length ||
+    data.refreshTaskNames ||
+    !op.remainingTaskSlugs?.length
+  )
+    return;
+  const { names, reuse } = selection;
+  const saved = new Set(op.tasks.map((r) => r.taskSlug));
+  const rest = names.filter((s) => !saved.has(s)).sort();
+  const wanted = new Set(reuse.length ? reuse.map((r) => r.taskSlug) : [[...names].sort()[0]]);
+  if (
+    !rest.length ||
+    saved.size !== wanted.size ||
+    saved.size !== op.tasks.length ||
+    new Set(names).size !== names.length ||
+    op.tasks.some(
+      (r) =>
+        'run' in r ||
+        !wanted.has(r.taskSlug) ||
+        !/^stg-[0-9a-f]{24}$/.test(r.stagingId) ||
+        !/^[0-9a-f]{64}$/.test(r.taskChecksum)
+    ) ||
+    reuse.some(
+      (ref) =>
+        !op.tasks.some(
+          (r) => r.taskSlug === ref.taskSlug && r.stagingId === ref.stagingId && r.taskChecksum === ref.taskChecksum
+        )
+    ) ||
+    rest.length !== op.remainingTaskSlugs.length ||
+    rest.some((s, i) => s !== op.remainingTaskSlugs?.[i]) ||
+    data.operations.some((o) => o.tasks.some((r) => rest.includes(r.taskSlug)))
+  )
+    return;
+  return rest;
+}
+
+export async function previewSavedTest(
+  study: StudySpecRevision,
+  hint: Pick<StudioTaskReference, 'taskSlug' | 'stagingId'>,
+  signal: AbortSignal
+) {
+  const { taskSlug, stagingId } = hint;
+  if (!study.claims_matrix?.rows.some((r) => r.task_slug === taskSlug) || !/^stg-[0-9a-f]{24}$/.test(stagingId))
+    throw new Error(uncertain);
+  const preview = await request<StudioDraftPreview>(
+    `/api/cc/studies/${encodeURIComponent(study.study_id)}/saved-tests/${encodeURIComponent(taskSlug)}/${encodeURIComponent(stagingId)}`,
+    signal
+  );
+  if (
+    preview.studyId !== study.study_id ||
+    preview.revision !== study.revision_num ||
+    preview.taskSlug !== taskSlug ||
+    preview.stagingId !== stagingId ||
+    !/^[0-9a-f]{64}$/.test(preview.taskChecksum) ||
+    typeof preview.instruction !== 'string' ||
+    !preview.instruction ||
+    !Array.isArray(preview.files) ||
+    !preview.files.length ||
+    !preview.files.every((f) => typeof f.path === 'string' && typeof f.content === 'string') ||
+    !preview.files.some((f) => f.path === 'instruction.md' && f.content === preview.instruction)
+  )
+    throw new Error(uncertain);
+  return preview;
 }
 
 export async function cancelOperation(study: StudySpecRevision, op: StudioOperation) {
@@ -107,7 +208,27 @@ export function taskReceipts(study: StudySpecRevision, data: StudioExperienceRes
   return { prepared, submitted };
 }
 
-export async function proveBatch(study: StudySpecRevision, tasks: StudioTaskReference[], signal: AbortSignal) {
+export function waitForRun(signal: AbortSignal) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve) => {
+    const abort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, 3500);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
+export async function proveBatch(
+  study: StudySpecRevision,
+  tasks: StudioTaskReference[],
+  signal: AbortSignal,
+  onProgress?: (count: number) => void
+) {
   // First reconcile any response lost during a previous submission. Never send
   // a second proof for an input with an unknown outcome.
   const data = await request<StudioExperienceResponse>(
@@ -120,7 +241,26 @@ export async function proveBatch(study: StudySpecRevision, tasks: StudioTaskRefe
   if (remaining.length) {
     if (previous && ['running', 'reconcile'].includes(previous.status)) throw new Error(uncertain);
     const resume = previous && ['cancelled', 'failed'].includes(previous.status) ? previous.operationId : undefined;
-    const op = await startOperation(study, { kind: 'prove', tasks: remaining }, resume, signal);
+    let op = await startOperation(study, { kind: 'prove', tasks: remaining }, resume, signal);
+    // The ordered dispatch can exceed a browser request timeout. Observe the
+    // same claim until it finishes. No poll or refresh submits another Job.
+    let staleReads = 0;
+    while (op.status === 'running') {
+      onProgress?.(op.tasks.length);
+      await waitForRun(signal);
+      signal.throwIfAborted();
+      const snapshot = await request<StudioExperienceResponse>(studioApi(study) + '/experience', signal);
+      taskReceipts(study, snapshot);
+      const observed = snapshot.operations.find((o) => o.operationId === op.operationId);
+      if (!observed || observed.version < op.version) {
+        if (++staleReads > 15) throw new Error(uncertain);
+        continue;
+      }
+      if (observed.command !== 'prove' || (observed.version === op.version && ++staleReads > 260))
+        throw new Error(uncertain);
+      if (observed.version > op.version) staleReads = 0;
+      op = observed;
+    }
     if (op.status !== 'submitted') throw new Error(uncertain);
     for (const ref of op.tasks) if ('run' in ref) submitted.set(ref.taskSlug, ref);
   }
@@ -165,10 +305,10 @@ export async function suiteChangeId(study: StudySpecRevision, receipts: readonly
 
 // This is invoked only by the explicit design approval. Reading availability
 // on mount must never schedule work or recreate an installed benchmark.
-export async function prepareMissingTests(study: StudySpecRevision) {
+export async function prepareMissingTests(study: StudySpecRevision, signal?: AbortSignal) {
   const rows = study.claims_matrix?.rows;
   if (!rows?.length || !study.claims_matrix?.suite_name) return;
-  const installed = await request<BenchmarkSuitesResponse>('/api/cc/benchmarks/suites');
+  const installed = await request<BenchmarkSuitesResponse>('/api/cc/benchmarks/suites', signal);
   if (
     installed.problem ||
     installed.proofQueryError ||
@@ -202,8 +342,21 @@ export async function prepareMissingTests(study: StudySpecRevision) {
     remaining.some((r) => r.origin !== 'uploaded' || r.proof_status || !studyTaskDraftMetrics(r, study.metrics))
   )
     return;
+  // Check the caller's staged work before the first charge. A prior draft is
+  // never accepted on the user's behalf, even with matching task names.
+  const data = await request<StudioExperienceResponse>(studioApi(study) + '/experience', signal);
+  taskReceipts(study, data);
+  if (
+    data.operations.length ||
+    data.draftDiscovery !== 'complete' ||
+    data.savedDraftsUnavailable ||
+    data.savedDrafts?.some((ref) => remaining.some((r) => r.task_slug === ref.taskSlug))
+  )
+    return;
   return startOperation(
     study,
-    existing.size ? { kind: 'prepare', taskSlugs: remaining.map((r) => r.task_slug) } : { kind: 'prepare' }
+    existing.size ? { kind: 'prepare', taskSlugs: remaining.map((r) => r.task_slug) } : { kind: 'prepare' },
+    undefined,
+    signal
   );
 }

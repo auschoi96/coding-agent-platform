@@ -1,0 +1,769 @@
+import { expect, it, vi } from 'vitest';
+import type { DraftStudioTask } from '@app/server/assistant/routes';
+import { compileStudyTaskFiles } from '@app/server/assistant/study-task-files';
+import { stagingUserHashOf } from '@app/server/skills-staging';
+import { studioPreparation } from '@app/server/studio-preparation';
+import { studioProofId, type ProveForStudio } from '@app/server/studio-proof';
+import {
+  generateTaskStagingId,
+  type makeDefaultTaskVolumePutter,
+  normalizeUploadedTaskFiles,
+  taskStagingVolumePath,
+} from '@app/server/tasks-staging';
+import type { StudyTaskFilesProposal } from '@app/shared/assistant-types';
+import type {
+  StudioDraftPreview,
+  StudioExperienceResponse,
+  StudioOperation,
+  StudioOperationEventsResponse,
+  StudioOperationResponse,
+  StudioTaskReference,
+} from '@app/shared/studio-operations';
+import { env, fixture, id, latch, prepare, ref, user } from './studio-operation-fixture';
+
+const slugs = Array.from({ length: 14 }, (_, i) => 'case-' + String(i + 1).padStart(2, '0'));
+const checkpoint = { checkpoint: true };
+const leaseMs = 15 * 60_000;
+const select = (taskSlugs: string[], resumeFrom?: string) => ({
+  revision: prepare.revision,
+  command: { kind: 'prepare' as const, taskSlugs: [...taskSlugs] },
+  ...(resumeFrom && { resumeFrom }),
+});
+const prove = (tasks: StudioTaskReference[]) => ({ revision: prepare.revision, command: { kind: 'prove', tasks } });
+
+function next(op: StudioOperation) {
+  expect(op.status).toBe('paused');
+  return select(op.remainingTaskSlugs!, op.operationId);
+}
+
+async function setup(cases = slugs) {
+  const f = fixture();
+  f.state.slugs = [...cases];
+  const view = async () => (await f.register()<StudioExperienceResponse>('experience')).body;
+  const { study } = await view();
+  const proposal = (slug: string) =>
+    compileStudyTaskFiles(study, slug, {
+      instruction: 'For synthetic ' + slug + ', sum signed entries in amounts.txt and write the integer to total.txt.',
+      starterFiles: [{ path: 'amounts.txt', content: '8\n-3\n' }],
+      solution: '#!/bin/bash\necho 5 > total.txt\n',
+      weakSolution: '#!/bin/bash\necho 8 > total.txt\n',
+      tests: [
+        'import unittest',
+        'from pathlib import Path',
+        'class Totals(unittest.TestCase):',
+        '    def test_sum(self):',
+        '        self.assertEqual(int(Path("total.txt").read_text()), 8 - 3)',
+      ].join('\n'),
+      metricTests: [{ name: 'passes', tests: ['checks.test_task.Totals.test_sum'] }],
+    });
+  const draft = vi.fn<DraftStudioTask>((_req, _id, _revision, slug) => Promise.resolve(proposal(slug)));
+  const drafted = () => draft.mock.calls.map((call) => call[3]);
+  const root = '/Volumes/' + env.catalog + '/cap_evals/upload_inbox/_tasks_staging/' + stagingUserHashOf(user) + '/';
+  const staged = new Map<string, Buffer>();
+  const put = vi.fn<ReturnType<typeof makeDefaultTaskVolumePutter>>((path, bytes, opts) => {
+    f.access();
+    if (!path.startsWith(root) || staged.has(path) || opts?.overwrite !== false) throw new Error('Invalid upload');
+    staged.set(path, bytes);
+    return Promise.resolve();
+  });
+  const submitProof = vi.fn<ProveForStudio>((_req, input) =>
+    Promise.resolve({
+      taskSlug: input.taskSlug,
+      run: 101 + cases.indexOf(input.taskSlug),
+      proofId: studioProofId(input.operationId.slice(0, 20), root + input.stagingId, input),
+    })
+  );
+  const deps = studioPreparation((_req, fn) => f.context.run(true, fn), env, {
+    draftStudioTask: draft,
+    proveForStudio: submitProof,
+    readDenylist: () => Promise.resolve([]),
+    put,
+    reader: {
+      listDir(dir) {
+        f.access();
+        const names = new Set<string>();
+        for (const path of staged.keys()) {
+          if (path.startsWith(dir + '/')) names.add(path.slice(dir.length + 1).split('/')[0]);
+        }
+        const entries = [...names].map((name) => {
+          const path = dir + '/' + name;
+          // UC Files lists directories with a trailing slash, unlike file entries.
+          return { name, path: staged.has(path) ? path : path + '/', isDirectory: !staged.has(path) };
+        });
+        return Promise.resolve(entries);
+      },
+      getFile(path) {
+        f.access();
+        return Promise.resolve(staged.get(path) ?? null);
+      },
+    },
+  });
+  f.execute.mockImplementation(deps.execute);
+  f.inspect.mockImplementation(deps.review!);
+  f.deps.discover = deps.discover;
+  f.deps.preview = deps.preview;
+
+  // Re-register routes so the next request cannot depend on the prior handler's active operations.
+  const post = (input: ReturnType<typeof select>) => f.register()('operations', input, checkpoint);
+  async function step(input: ReturnType<typeof select>) {
+    const { code, body } = await post(input);
+    expect(code).toBe(200);
+    expect(body.replayed).toBe(false);
+    const [slug, ...remaining] = input.command.taskSlugs;
+    const op = body.operation;
+    expect(op.command).toBe('prepare');
+    expect(op.status).toBe(remaining.length ? 'paused' : 'ready');
+    expect(op.remainingTaskSlugs ?? []).toEqual(remaining);
+    expect(op.tasks.map((t) => t.taskSlug)).toEqual([slug]);
+    return op;
+  }
+  return { ...f, view, proposal, draft, drafted, staged, put, submitProof, post, step };
+}
+
+it('prepares 14 cases one per POST and submits each proof once after explicit approval', async () => {
+  const { step, calls, view, post, register, draft, drafted, staged, proposal, submitProof } = await setup();
+  const original = select(slugs);
+  let op = await step(original);
+  const first = await view();
+  expect(first.operations).toEqual([op]);
+  expect(first.unstartedDrafts).toEqual(slugs.slice(1));
+  expect((await post(original)).body).toMatchObject({ replayed: true, operation: op });
+  expect(drafted()).toEqual([slugs[0]]);
+
+  for (let i = 1; i < slugs.length; i++) op = await step(next(op));
+  expect(op.status).toBe('ready');
+  expect(drafted()).toEqual(slugs);
+  expect(new Set(draft.mock.calls.map(([req]) => req)).size).toBe(14);
+  expect(new Set(calls).size).toBe(14);
+  const saved = await view();
+  expect(saved.unstartedDrafts).toBeUndefined();
+  const tasks = [...saved.operations].reverse().flatMap((entry) => entry.tasks);
+  expect(tasks.map((t) => t.taskSlug)).toEqual(slugs);
+  expect(new Set(tasks.map((t) => t.stagingId)).size).toBe(14);
+  expect(staged.size).toBe(14 * proposal(slugs[0]).files.length);
+  expect(submitProof).not.toHaveBeenCalled();
+
+  const proof = (await register()('operations', prove(tasks))).body.operation;
+  expect(proof.status).toBe('submitted');
+  expect((await register()('operations', prove(tasks))).body.replayed).toBe(true);
+  expect(submitProof.mock.calls.map(([, input]) => input)).toEqual(
+    tasks.map((task) => ({ ...task, operationId: proof.operationId }))
+  );
+});
+
+it('records the full selection before acknowledging a background request and pauses after one case', async () => {
+  const { register, files, draft, proposal, drafted, view } = await setup();
+  const finish = latch();
+  draft.mockImplementationOnce(async (_req, _id, _revision, slug) => {
+    await finish.wait;
+    return proposal(slug);
+  });
+  try {
+    const accepted = await register()('operations', prepare, { ...checkpoint, background: true });
+    expect(accepted.code).toBe(202);
+    const { operationId } = accepted.body.operation;
+    expect(accepted.body.operation.status).toBe('running');
+    const claim: unknown = JSON.parse([...files.values()][0].toString());
+    expect(claim).toMatchObject({ records: [{ operationId, command: { kind: 'prepare', taskSlugs: slugs } }] });
+    finish.release();
+    await vi.waitFor(async () => {
+      expect((await view()).operations).toMatchObject([
+        { operationId, status: 'paused', tasks: [{ taskSlug: slugs[0] }], remainingTaskSlugs: slugs.slice(1) },
+      ]);
+    });
+    expect(drafted()).toEqual([slugs[0]]);
+  } finally {
+    finish.release();
+  }
+});
+
+it('recovers a lost caller drafting case 12 only on explicit resume and admits one of two racing clicks', async () => {
+  const { step, post, register, view, files, state, draft, drafted, put, staged, submitProof } = await setup();
+  let op = await step(select(slugs));
+  for (let i = 1; i < 11; i++) op = await step(next(op));
+  const before = await view();
+  const uploaded = staged.size;
+  const request = next(op);
+  expect(request.command.taskSlugs).toEqual(slugs.slice(11));
+  put.mockClear();
+
+  const preparing = latch();
+  const lost = latch();
+  draft.mockImplementationOnce(async () => {
+    preparing.release();
+    await lost.wait;
+    throw new Error('Caller lost before staging');
+  });
+  const pending = register()('operations', request, { ...checkpoint, disconnected: true });
+  await preparing.wait;
+  const [running] = (await view()).operations;
+  const writes = files.size;
+  const expiresAt = new Date(state.now + leaseMs).toISOString();
+  state.now += leaseMs + 1;
+  lost.release();
+  await pending;
+  expect(running).toMatchObject({
+    status: 'running',
+    leaseExpiresAt: expiresAt,
+    latestEvent: { phase: 'preparing', taskSlug: slugs[11] },
+  });
+
+  const recovered = await view();
+  const [interrupted, ...previous] = recovered.operations;
+  expect(previous).toEqual(before.operations);
+  expect(interrupted).toMatchObject({
+    operationId: running.operationId,
+    status: 'reconcile',
+    tasks: [],
+    failures: [{ taskSlug: slugs[11], category: 'draft_interrupted' }],
+  });
+  expect(recovered.unstartedDrafts).toEqual(slugs.slice(12));
+  const events = await register()<StudioOperationEventsResponse>('operations/:op/events', undefined, {
+    op: interrupted.operationId,
+  });
+  expect(events.body.events.map((event) => event.phase)).toEqual(['accepted', 'preparing']);
+  expect((await post(request)).body).toEqual({ replayed: true, operation: interrupted });
+  expect((await view()).operations).toEqual(recovered.operations);
+  expect(files.size).toBe(writes);
+  expect(drafted()).toEqual(slugs.slice(0, 12));
+  expect(staged.size).toBe(uploaded);
+  expect(put).not.toHaveBeenCalled();
+
+  // Reconstruct the selection from the new caller's GET, including the interrupted case.
+  const resume = select([interrupted.failures![0].taskSlug, ...recovered.unstartedDrafts!], interrupted.operationId);
+  const winner = raceWinner(await Promise.all([post(resume), post(resume)]));
+  expect(winner.tasks.map((t) => t.taskSlug)).toEqual([slugs[11]]);
+  expect(winner.remainingTaskSlugs).toEqual(slugs.slice(12));
+  expect(draft.mock.calls[12][0]).not.toBe(draft.mock.calls[11][0]);
+  const thirteenth = await step(next(winner));
+  const final = await step(next(thirteenth));
+  expect(final.status).toBe('ready');
+  expect(drafted()).toEqual([...slugs.slice(0, 12), ...slugs.slice(11)]);
+  const tasks = (await view()).operations.flatMap((entry) => entry.tasks);
+  expect(tasks.map((t) => t.taskSlug).sort()).toEqual(slugs);
+  expect(submitProof).not.toHaveBeenCalled();
+});
+
+it('binds a paused selection to the study owner, revision and originally requested cases', async () => {
+  const { state, register, files, step, post, drafted } = await setup(slugs.slice(0, 4));
+  const first = await step(select(slugs.slice(0, 3)));
+  const resume = next(first);
+  const writes = files.size;
+  state.user = 'other@example.invalid';
+  expect((await register()('experience')).code).toBe(403);
+  expect((await post(resume)).code).toBe(403);
+  state.user = user;
+  expect((await register('456')('operations', resume, checkpoint)).code).toBe(409);
+  expect((await post({ ...resume, revision: first.revision + 1 })).code).toBe(409);
+  expect((await post(select([slugs[3]], first.operationId))).code).toBe(409);
+  expect((await post(select(resume.command.taskSlugs))).code).toBe(409);
+  expect(files.size).toBe(writes);
+  expect(drafted()).toEqual([slugs[0]]);
+  const second = await step(resume);
+  expect((await post(select([slugs[2]], first.operationId))).code).toBe(409);
+  expect((await step(next(second))).status).toBe('ready');
+  expect(drafted()).toEqual(slugs.slice(0, 3));
+});
+
+it('honors cancellation from another process before a resumed draft can upload', async () => {
+  const cases = slugs.slice(0, 3);
+  const { step, post, register, view, proposal, draft, drafted, put, submitProof } = await setup(cases);
+  const first = await step(select(cases));
+  const request = next(first);
+  const started = latch();
+  const finishDraft = latch();
+  put.mockClear();
+  draft.mockImplementationOnce(async (_req, _id, _revision, slug) => {
+    started.release();
+    await finishDraft.wait;
+    return proposal(slug);
+  });
+  const pending = post(request);
+  await started.wait;
+  const [running] = (await view()).operations;
+  const cancelled = await register()(
+    'operations/:op/cancel',
+    { revision: running.revision, version: running.version },
+    { op: running.operationId }
+  );
+  finishDraft.release();
+  expect((await pending).body.operation.status).toBe('cancelled');
+  expect(cancelled.body.operation.status).toBe('cancelled');
+  expect((await post(request)).body.replayed).toBe(true);
+  expect((await view()).operations).toEqual([cancelled.body.operation, first]);
+  expect(drafted()).toEqual(cases.slice(0, 2));
+  expect(put).not.toHaveBeenCalled();
+  expect(submitProof).not.toHaveBeenCalled();
+});
+
+it('refuses direct resume without an explicit replacement after a staging lease expires', async () => {
+  const taskSlug = slugs[0];
+  const { access, state, post, view, draft, put, staged, files, execute, submitProof } = await setup([taskSlug]);
+  put.mockImplementationOnce((path, bytes) => {
+    access();
+    staged.set(path, bytes);
+    state.now += leaseMs + 1;
+    return Promise.reject(new Error('Upload acknowledgment lost'));
+  });
+  await post(select([taskSlug]));
+  const before = await view();
+  const [op] = before.operations;
+  const failures = [{ taskSlug, category: 'uncertain' }];
+  expect(op).toMatchObject({ status: 'reconcile', latestEvent: { phase: 'staging', taskSlug }, tasks: [], failures });
+  expect(before.replaceableDrafts).toEqual([taskSlug]);
+  expect(draft).toHaveBeenCalledTimes(1);
+  expect(put).toHaveBeenCalledTimes(1);
+  expect(staged.size).toBe(1);
+  const journal = new Map(files);
+  const uploads = new Map(staged);
+  execute.mockClear();
+  draft.mockClear();
+  put.mockClear();
+
+  const retry = await post(select([taskSlug], op.operationId));
+  expect(retry.code).toBe(409);
+  expect(await view()).toEqual(before);
+  expect(files).toEqual(journal);
+  expect(staged).toEqual(uploads);
+  expect(execute).not.toHaveBeenCalled();
+  expect(draft).not.toHaveBeenCalled();
+  expect(put).not.toHaveBeenCalled();
+  expect(submitProof).not.toHaveBeenCalled();
+});
+
+it('fails proof of a partially prepared selection before dispatching even the saved case', async () => {
+  const cases = slugs.slice(0, 2);
+  const { step, register, view, drafted, submitProof } = await setup(cases);
+  const first = await step(select(cases));
+  const request = prove([...first.tasks, ref(cases[1])]);
+  expect((await register()('operations', request)).code).toBe(409);
+  expect((await register()('operations', request)).code).toBe(409);
+  expect((await view()).operations).toEqual([first]);
+  expect(drafted()).toEqual([cases[0]]);
+  expect(submitProof).not.toHaveBeenCalled();
+});
+
+it('acknowledges an explicitly approved proof batch before the first Job result without replaying it', async () => {
+  const { register, step, view, submitProof } = await setup(slugs.slice(0, 2));
+  const first = await step(select(slugs.slice(0, 2)));
+  const second = await step(next(first));
+  const request = prove([...first.tasks, ...second.tasks]);
+  const blocked = latch();
+  const entered = latch();
+  const proveOne = submitProof.getMockImplementation()!;
+  submitProof.mockImplementationOnce(async (req, input) => {
+    entered.release();
+    await blocked.wait;
+    return proveOne(req, input);
+  });
+  try {
+    const reply = await register()('operations', request, { background: true });
+    expect(reply.code).toBe(202);
+    expect(reply.body.operation.status).toBe('running');
+    await entered.wait;
+    const current = await view();
+    expect(current.operations[0].latestEvent.phase).toBe('proving');
+    expect((await register()('operations', request, { background: true })).body.replayed).toBe(true);
+    expect(submitProof).toHaveBeenCalledTimes(1);
+  } finally {
+    blocked.release();
+  }
+  await vi.waitFor(async () => expect((await view()).operations[0].status).toBe('submitted'));
+  expect(submitProof).toHaveBeenCalledTimes(2);
+});
+
+it('rejects changed proof inputs and never resubmits a proof whose response was lost', async () => {
+  const { register, step, submitProof, view, draft } = await setup([slugs[0]]);
+  const { tasks } = await step(select([slugs[0]]));
+  const changed = prove([{ ...tasks[0], taskChecksum: '0'.repeat(64) }]);
+  expect((await register()('operations', changed)).code).toBe(409);
+  expect(submitProof).not.toHaveBeenCalled();
+  submitProof.mockRejectedValueOnce(new Error('Proof response lost'));
+  const request = prove(tasks);
+  const uncertain = (await register()('operations', request)).body.operation;
+  expect(uncertain).toMatchObject({ command: 'prove', status: 'reconcile', tasks: [], pendingRuns: [] });
+  expect((await view()).operations[0]).toEqual(uncertain);
+  expect((await register()('operations', request)).body.replayed).toBe(true);
+  expect((await register()('operations', { ...request, resumeFrom: uncertain.operationId })).code).toBe(409);
+  expect(submitProof).toHaveBeenCalledTimes(1);
+  expect(draft).toHaveBeenCalledTimes(1);
+});
+
+const attach = (reuse: StudioTaskReference[], taskSlugs = slugs) => ({
+  revision: prepare.revision,
+  command: { kind: 'prepare' as const, taskSlugs: [...taskSlugs], reuse },
+});
+const packageFiles = (proposal: StudyTaskFilesProposal) =>
+  normalizeUploadedTaskFiles(proposal.files.map(({ path, content }) => ({ path, bytes: Buffer.from(content) })));
+const savedPath = (stagingId: string, path: string, actor = user) =>
+  taskStagingVolumePath(env.catalog, stagingUserHashOf(actor), stagingId, path);
+
+async function savedCases(names = slugs.slice(0, 2)) {
+  const f = await setup();
+  // Model a fresh journal over existing caller-owned folders, without issuing a prepare command.
+  function seed(taskSlug: string, actor = user): StudioTaskReference {
+    const stagingId = generateTaskStagingId();
+    const { files, taskChecksum } = packageFiles(f.proposal(taskSlug));
+    for (const { relPath, bytes } of files) f.staged.set(savedPath(stagingId, relPath, actor), bytes);
+    return { taskSlug, stagingId, taskChecksum };
+  }
+  const refs = names.map((name) => seed(name));
+  const preview = ({ taskSlug, stagingId }: Pick<StudioTaskReference, 'taskSlug' | 'stagingId'>) =>
+    f.register()<StudioDraftPreview>('saved-tests/:taskSlug/:stagingId', undefined, { taskSlug, stagingId });
+  function expectNoWrites() {
+    expect(f.files.size).toBe(0);
+    expect(f.directories.size).toBe(0);
+    expect(f.put).not.toHaveBeenCalled();
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.draft).not.toHaveBeenCalled();
+    expect(f.submitProof).not.toHaveBeenCalled();
+  }
+  return { ...f, refs, seed, preview, expectNoWrites };
+}
+
+function raceWinner(results: Array<{ code: number; body: StudioOperationResponse }>) {
+  expect(results.map((r) => r.code)).toEqual([200, 200]);
+  expect(results.map((r) => r.body.replayed).sort()).toEqual([false, true]);
+  const [first, second] = results;
+  expect(first.body.operation.operationId).toBe(second.body.operation.operationId);
+  return first.body.replayed ? second.body.operation : first.body.operation;
+}
+
+it('attaches 13 previewed cases, drafts only the missing case and submits 14 reviewed proofs once', async () => {
+  const missing = slugs[11];
+  const f = await savedCases(slugs.filter((slug) => slug !== missing));
+  const initial = await f.view();
+  expect(initial.operations).toEqual([]);
+  expect(initial.draftDiscovery).toBe('complete');
+  const hints = [...(initial.savedDrafts ?? [])].sort((a, b) => a.taskSlug.localeCompare(b.taskSlug));
+  expect(hints).toEqual(f.refs.map(({ taskSlug, stagingId }) => ({ taskSlug, stagingId })));
+  const reuse: StudioTaskReference[] = [];
+  for (const [i, hint] of hints.entries()) {
+    const { code, body } = await f.preview(hint);
+    expect(code).toBe(200);
+    expect(body).toEqual({
+      ...f.refs[i],
+      studyId: id,
+      revision: 4,
+      files: expect.arrayContaining(f.proposal(hint.taskSlug).files) as StudyTaskFilesProposal['files'],
+      instruction: f.staged.get(savedPath(hint.stagingId, 'instruction.md'))!.toString(),
+    });
+    reuse.push({ taskSlug: body.taskSlug, stagingId: body.stagingId, taskChecksum: body.taskChecksum });
+  }
+  f.expectNoWrites();
+
+  const request = attach(reuse);
+  const attached = raceWinner(
+    await Promise.all([
+      f.register()('operations', request, { ...checkpoint, background: true }),
+      f.post(attach([...reuse].reverse())),
+    ])
+  );
+  expect(attached).toMatchObject({ command: 'prepare', status: 'paused', remainingTaskSlugs: [missing] });
+  expect(attached.tasks).toEqual(f.refs);
+  expect(attached.pendingRuns).toEqual([]);
+  const fresh = await f.view();
+  expect(fresh.operations).toEqual([attached]);
+  expect(fresh.unstartedDrafts).toEqual([missing]);
+  expect(fresh.savedDrafts).toBeUndefined();
+  expect((await f.preview(hints[0])).code).toBe(409);
+  expect(f.files.size).toBe(1);
+  expect(f.execute).not.toHaveBeenCalled();
+  expect(f.put).not.toHaveBeenCalled();
+  expect(f.draft).not.toHaveBeenCalled();
+  expect(f.submitProof).not.toHaveBeenCalled();
+
+  const last = await f.step(next(fresh.operations[0]));
+  expect(last.status).toBe('ready');
+  expect(f.drafted()).toEqual([missing]);
+  expect(f.put).toHaveBeenCalledTimes(f.proposal(missing).files.length);
+  const reviewed: StudioTaskReference[] = [];
+  for (const op of (await f.view()).operations) {
+    for (const task of op.tasks) {
+      const review = await f.register()<StudyTaskFilesProposal>('operations/:op/tasks/:taskSlug', undefined, {
+        op: op.operationId,
+        taskSlug: task.taskSlug,
+      });
+      expect(review.code).toBe(200);
+      expect(packageFiles(review.body).taskChecksum).toBe(task.taskChecksum);
+      reviewed.push(task);
+    }
+  }
+  reviewed.sort((a, b) => a.taskSlug.localeCompare(b.taskSlug));
+  expect(reviewed.map((task) => task.taskSlug)).toEqual(slugs);
+  expect(f.submitProof).not.toHaveBeenCalled();
+  const proof = raceWinner(
+    await Promise.all([
+      f.register()('operations', prove(reviewed)),
+      f.register()('operations', prove([...reviewed].reverse())),
+    ])
+  );
+  expect(proof.status).toBe('submitted');
+  expect(proof.pendingRuns).toHaveLength(14);
+  const writes = f.files.size;
+  expect((await f.post(request)).body).toEqual({ replayed: true, operation: attached });
+  expect((await f.register()('operations', prove(reviewed))).body).toEqual({ replayed: true, operation: proof });
+  f.state.allowed = false;
+  expect((await f.post(request)).code).toBe(403);
+  expect((await f.register()('operations', prove(reviewed))).code).toBe(403);
+  expect(f.files.size).toBe(writes);
+  expect(f.drafted()).toEqual([missing]);
+  expect(f.submitProof.mock.calls.map(([, input]) => input)).toEqual(
+    reviewed.map((task) => ({ ...task, operationId: proof.operationId }))
+  );
+});
+
+it('requires the checkpoint protocol before starting any newly requested draft', async () => {
+  const f = await savedCases([]);
+  for (const background of [true, false]) {
+    const unbounded = await f.register()('operations', prepare, { background, checkpoint: false });
+    expect(unbounded.code).toBe(409);
+    f.expectNoWrites();
+  }
+  const first = await f.step(select(slugs));
+  expect((await f.register()('operations', next(first), { checkpoint: false })).code).toBe(409);
+  expect(f.drafted()).toEqual([slugs[0]]);
+});
+
+it('marks unreadable and truncated listings incomplete while keeping valid drafts available', async () => {
+  const f = await savedCases([slugs[0]]);
+  expect((await f.view()).draftDiscovery).toBe('complete');
+  const missing = savedPath(generateTaskStagingId(), 'partial.txt');
+  f.staged.set(missing, Buffer.from('unfinished'));
+  const partial = await f.view();
+  expect(partial.draftDiscovery).toBe('partial');
+  expect(partial.savedDrafts).toHaveLength(1);
+  f.staged.delete(missing);
+  for (let i = 0; i < 50; i++) f.seed(slugs[1]);
+  const truncated = await f.view();
+  expect(truncated.draftDiscovery).toBe('partial');
+  expect(truncated.savedDrafts).toHaveLength(50);
+  f.expectNoWrites();
+});
+
+it.each(['.DS_Store', 'surprise.txt'])(
+  'checks unexpected raw entries at the route before attaching (%s)',
+  async (path) => {
+    const f = await savedCases([slugs[0]]);
+    const [ref] = f.refs;
+    f.staged.set(savedPath(ref.stagingId, path), Buffer.from('extra'));
+    expect((await f.preview(ref)).code).toBe(409);
+    expect((await f.post(attach(f.refs))).code).toBe(409);
+    f.expectNoWrites();
+  }
+);
+
+it.each(['complete', 'partial', 'edited', 'permission', 'ended lease'] as const)(
+  'reconciles an upload with lost acknowledgement against its exact files without a new model turn (%s)',
+  async (mode) => {
+    const [taskSlug] = slugs;
+    const f = await setup(slugs.slice(0, 2));
+    const total = f.proposal(taskSlug).files.length;
+    f.put.mockImplementation((path, bytes) => {
+      f.access();
+      f.staged.set(path, bytes);
+      if (f.staged.size === (mode === 'partial' ? 1 : total)) {
+        if (mode === 'ended lease') f.state.now += leaseMs + 1;
+        return Promise.reject(new Error('Acknowledgement lost'));
+      }
+      return Promise.resolve();
+    });
+    const {
+      body: { operation },
+    } = await f.post(select(slugs.slice(0, 2)));
+    const latest = await f.view();
+    const [ref] = latest.pendingUploads!;
+    expect(ref.taskSlug).toBe(taskSlug);
+    expect(operation.tasks).toEqual([]);
+    const request = { ...attach([ref], [taskSlug]), resumeFrom: operation.operationId };
+    const original = new Map(f.files);
+    for (const bad of [
+      { ...ref, taskChecksum: 'f'.repeat(64) },
+      { ...ref, stagingId: generateTaskStagingId() },
+    ]) {
+      expect((await f.post({ ...attach([bad], [taskSlug]), resumeFrom: request.resumeFrom })).code).toBe(409);
+    }
+    if (mode === 'edited') f.staged.set(savedPath(ref.stagingId, 'solution/solve.sh'), Buffer.from('incorrect'));
+    if (mode === 'permission') f.state.allowed = false;
+    const uploads = new Map(f.staged);
+    if (mode === 'complete' || mode === 'ended lease') {
+      const winner = raceWinner(await Promise.all([f.post(request), f.post(request)]));
+      expect(winner.status).toBe('ready');
+      expect(winner.tasks).toEqual([ref]);
+      const saved = await f.view();
+      expect(saved.pendingUploads).toBeUndefined();
+      expect(saved.replaceableDrafts).toBeUndefined();
+      expect(saved.unstartedDrafts).toEqual([slugs[1]]);
+      expect((await f.post(request)).body.replayed).toBe(true);
+    } else {
+      expect((await f.post(request)).code).toBe(mode === 'permission' ? 403 : 409);
+      expect(f.files).toEqual(original);
+    }
+    expect(f.drafted()).toEqual([taskSlug]);
+    expect(f.staged).toEqual(uploads);
+    expect(f.submitProof).not.toHaveBeenCalled();
+  }
+);
+
+it('rejects malformed, mismatched, duplicate and unselected references before any attachment write', async () => {
+  const f = await savedCases();
+  const [a, b] = f.refs;
+  expect((await f.post(attach([{ ...a, stagingId: 'invalid' }]))).code).toBe(400);
+  expect((await f.post(attach([{ ...a, taskChecksum: 'invalid' }]))).code).toBe(400);
+  expect((await f.register()('operations', attach(f.refs))).code).toBe(409);
+  expect((await f.post(attach(f.refs, [a.taskSlug]))).code).toBe(409);
+  expect((await f.preview({ taskSlug: a.taskSlug, stagingId: b.stagingId })).code).toBe(409);
+  for (const refs of [
+    [a, { ...b, taskChecksum: '0'.repeat(64) }],
+    [
+      { ...a, stagingId: b.stagingId },
+      { ...b, stagingId: a.stagingId },
+    ],
+    [
+      { ...a, taskSlug: b.taskSlug },
+      { ...b, taskSlug: a.taskSlug },
+    ],
+    [a, a],
+    [a, { ...b, stagingId: a.stagingId }],
+    [a, { ...b, taskSlug: a.taskSlug }],
+  ]) {
+    expect((await f.post(attach(refs))).code).toBe(409);
+  }
+  f.expectNoWrites();
+});
+
+it('keeps discovery, preview and attachment scoped to the caller and current study revision', async () => {
+  const f = await savedCases([slugs[0]]);
+  const other = 'other@example.invalid';
+  const foreign = f.seed(slugs[1], other);
+  const [mine] = f.refs;
+  expect((await f.view()).savedDrafts).toEqual([{ taskSlug: mine.taskSlug, stagingId: mine.stagingId }]);
+  expect((await f.preview(foreign)).code).toBe(409);
+  expect((await f.post(attach([mine, foreign]))).code).toBe(409);
+  expect((await f.preview(mine)).code).toBe(200);
+  const request = attach([mine]);
+  f.state.user = other;
+  expect((await f.register()('experience')).code).toBe(403);
+  expect((await f.preview(mine)).code).toBe(403);
+  expect((await f.post(request)).code).toBe(403);
+  f.state.user = user;
+  f.state.revision++;
+  expect((await f.post(request)).code).toBe(409);
+  f.expectNoWrites();
+});
+
+it('rejects a listed package with a changed verifier even if the supplied checksum matches its bytes', async () => {
+  const f = await savedCases([slugs[0]]);
+  const [task] = f.refs;
+  const changed = f.proposal(task.taskSlug);
+  const script = changed.files.find((file) => file.path === 'tests/test.sh')!;
+  script.content += '# local change\n';
+  f.staged.set(savedPath(task.stagingId, script.path), Buffer.from(script.content));
+  const { taskChecksum } = packageFiles(changed);
+  expect(taskChecksum).not.toBe(task.taskChecksum);
+  expect((await f.view()).savedDrafts).toEqual([{ taskSlug: task.taskSlug, stagingId: task.stagingId }]);
+  expect((await f.preview(task)).code).toBe(409);
+  expect((await f.post(attach([{ ...task, taskChecksum }]))).code).toBe(409);
+  f.expectNoWrites();
+});
+
+it.each(['edited', 'deleted'])('refuses the whole attachment when a file is %s after preview', async (change) => {
+  const f = await savedCases();
+  for (const task of f.refs) expect((await f.preview(task)).code).toBe(200);
+  // Keep both preview instructions and task names unchanged.
+  const path = savedPath(f.refs[1].stagingId, 'solution/solve.sh');
+  expect(f.staged.has(path)).toBe(true);
+  if (change === 'edited') f.staged.set(path, Buffer.from('#!/bin/bash\necho 6 > total.txt\n'));
+  else f.staged.delete(path);
+  expect((await f.post(attach(f.refs))).code).toBe(409);
+  f.expectNoWrites();
+});
+
+it('rechecks caller permission after the UI preview and again before saving the attachment', async () => {
+  const f = await savedCases([slugs[0]]);
+  const request = attach(f.refs);
+  expect((await f.preview(f.refs[0])).code).toBe(200);
+  f.state.allowed = false;
+  expect((await f.register()('experience')).code).toBe(403);
+  expect((await f.preview(f.refs[0])).code).toBe(403);
+  expect((await f.post(request)).code).toBe(403);
+  f.state.allowed = true;
+  const verify = f.deps.preview!;
+  f.deps.preview = async (...args) => {
+    const current = await verify(...args);
+    f.state.allowed = false;
+    return current;
+  };
+  expect((await f.post(request)).code).toBe(403);
+  expect(f.state.allowed).toBe(false);
+  f.expectNoWrites();
+});
+
+it.each(['prepare', 'prove'])('discards a stale attachment if %s claims the study during validation', async (kind) => {
+  const f = await savedCases();
+  const checked = latch();
+  const release = latch();
+  const verify = f.deps.preview!;
+  f.deps.preview = async (...args) => {
+    const result = await verify(...args);
+    checked.release();
+    await release.wait;
+    return result;
+  };
+  const request = attach(f.refs);
+  const attaching = f.post(request);
+  await checked.wait;
+  const launch = () => (kind === 'prepare' ? f.post(select([slugs[2]])) : f.register()('operations', prove(f.refs)));
+  const result = await launch();
+  if (kind === 'prove') {
+    release.release();
+    expect(result.code).toBe(409);
+    const attached = await attaching;
+    expect(attached.code).toBe(200);
+    expect(attached.body.operation.tasks).toEqual(f.refs);
+    expect((await f.view()).operations).toEqual([attached.body.operation]);
+    expect(f.submitProof).not.toHaveBeenCalled();
+    return;
+  }
+  const winner = result.body.operation;
+  const writes = f.files.size;
+  release.release();
+  expect((await attaching).code).toBe(409);
+  expect((await f.post(request)).code).toBe(409);
+  expect(winner.status).toBe('ready');
+  expect((await launch()).body).toEqual({ replayed: true, operation: winner });
+  expect((await f.view()).operations).toEqual([winner]);
+  expect(f.files.size).toBe(writes);
+  expect(f.calls).toEqual([winner.operationId]);
+  expect(f.submitProof).not.toHaveBeenCalled();
+});
+
+it('keeps an uncertain proof out of later revisions, even after a lost Job response', async () => {
+  const f = await setup([slugs[0]]);
+  const { tasks } = await f.step(select([slugs[0]]));
+  f.submitProof.mockRejectedValueOnce(new Error('Lost job response'));
+  expect((await f.register()('operations', prove(tasks))).body.operation.status).toBe('reconcile');
+  f.state.revision++;
+  const next = { ...attach(tasks, [slugs[0]]), revision: f.state.revision };
+  const count = f.files.size;
+  expect((await f.register()('operations', next, checkpoint)).code).toBe(409);
+  expect((await f.register()('operations', { ...prove(tasks), revision: f.state.revision })).code).toBe(409);
+  expect(f.files.size).toBe(count);
+  expect(f.submitProof).toHaveBeenCalledTimes(1);
+});
+
+it('permits explicit replacement of an incomplete upload after an earlier retryable failure', async () => {
+  const f = await setup([slugs[0]]);
+  f.draft.mockRejectedValueOnce(Object.assign(new Error('busy'), { status: 429 }));
+  const first = await f.post(select([slugs[0]]));
+  f.put.mockRejectedValueOnce(new Error('Lost upload'));
+  const retry = await f.post(select([slugs[0]], first.body.operation.operationId));
+  const pending = await f.view();
+  expect(pending.replaceableDrafts).toEqual([slugs[0]]);
+  const again = select([slugs[0]], retry.body.operation.operationId);
+  const replace = { ...again, command: { ...again.command, replaceUnconfirmed: true } };
+  const result = await f.post(replace);
+  expect(result.body.operation.status).toBe('ready');
+  expect(f.draft).toHaveBeenCalledTimes(3);
+  expect(f.submitProof).not.toHaveBeenCalled();
+});

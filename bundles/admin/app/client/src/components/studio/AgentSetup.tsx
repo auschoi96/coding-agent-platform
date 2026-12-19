@@ -10,11 +10,14 @@ import { interviewQuestion } from '@/lib/interview-question';
 import { studioText } from '@/lib/studio-language';
 import {
   cancelOperation,
+  matchesStudy,
+  nextApprovedCases,
   reviewTask,
   startOperation,
   studioApi,
   taskReceipts,
   suiteChangeId,
+  type AcceptedOperation,
 } from '@/lib/studio-operations';
 import { validateStep7ArmsPlanClient } from '@/lib/studies';
 import type { StudyTaskFilesProposal } from '../../../../shared/assistant-types';
@@ -24,12 +27,14 @@ import {
   type StudioExperienceResponse,
   type StudioFailureCategory,
   type StudioOperation,
+  type StudioTaskReference,
 } from '../../../../shared/studio-operations';
 import { studyTaskDraftMetrics, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
 import { taskReadiness } from './GuidedSetup';
 import { StudioTaskAdoption, recoverInstallation } from './StudioTaskAdoption';
 import { PrepareTaskSuite } from './PrepareTaskSuite';
 import { useGuidedPlan } from './useGuidedPlan';
+import { RecoverDrafts } from './RecoverDrafts';
 
 interface Props {
   study: StudySpecRevision;
@@ -40,6 +45,8 @@ interface Props {
   onReviewCases?: () => void;
   onSeal: (plan: StudyArmsPlan) => void;
   starting?: boolean;
+  initialPreparation?: AcceptedOperation;
+  onReceivedPreparation?: () => void;
   unconfirmed?: boolean;
 }
 
@@ -339,6 +346,8 @@ function Preparation({
   canPrepare = true,
   onReviewCases,
   starting,
+  initialPreparation,
+  onReceivedPreparation,
   unconfirmed,
   onApplied,
 }: Props & { names: string[]; onApplied: () => void }) {
@@ -346,7 +355,13 @@ function Preparation({
   const [posting, setPosting] = useState(false);
   const [notice, setNotice] = useState('');
   const [expired, setExpired] = useState(false);
-  const [accepted, setAccepted] = useState<StudioOperation | null>(null);
+  const [accepted, setAccepted] = useState<AcceptedOperation | null>(null);
+  const [startFresh, setStartFresh] = useState(false);
+  useEffect(() => {
+    if (!initialPreparation || !matchesStudy(study, initialPreparation)) return;
+    setAccepted(initialPreparation);
+    onReceivedPreparation?.();
+  }, [study, initialPreparation, onReceivedPreparation]);
   // A stale journal read must not re-arm Resume after we received a receipt,
   // including a terminal replay. Wait for the journal to catch up.
   const pendingReceipt =
@@ -361,6 +376,22 @@ function Preparation({
     : data?.operations?.find((op) => op.status === 'running');
   const working = !!(posting || running || starting || pendingReceipt);
   const guard = useRef(false);
+  // An interrupted read ends this page's right to continue automatically.
+  // Preserve the accepted receipt so a stale GET cannot re-arm the button.
+  const interrupted = useRef(false);
+  useEffect(() => {
+    function stop() {
+      interrupted.current = true;
+      setAccepted((op) => (op?.selection ? { ...op, selection: undefined } : op));
+    }
+    if (error) stop();
+    window.addEventListener('offline', stop);
+    window.addEventListener('pagehide', stop);
+    return () => {
+      window.removeEventListener('offline', stop);
+      window.removeEventListener('pagehide', stop);
+    };
+  }, [error]);
   useEffect(() => {
     const reset = () => setExpired(true);
     window.addEventListener(AUTH_FAILURE_EVENT, reset);
@@ -376,7 +407,15 @@ function Preparation({
     if (wasStarting.current && !starting) reload();
     wasStarting.current = starting;
   }, [starting, reload]);
-  if (expired) return <p role="alert">Sign in again to recover the saved tests.</p>;
+  if (expired)
+    return (
+      <div role="alert">
+        Sign in again to recover the saved tests.{' '}
+        <Button size="sm" variant="outline" onClick={() => window.location.reload()}>
+          Reload saved study
+        </Button>
+      </div>
+    );
   let receipts;
   try {
     if (data) receipts = taskReceipts(study, data);
@@ -400,9 +439,11 @@ function Preparation({
   const previous = data.operations.find((op) => op.command === 'prepare');
   const failures = new Map<string, StudioFailureCategory>();
   const stoppedDrafts = new Map<string, number>();
+  const replaced = new Set<string>();
   for (const op of data.operations) {
     if (op.command !== 'prepare') continue;
     for (const { taskSlug, category } of op.failures ?? []) {
+      if (replaced.has(taskSlug)) continue;
       if (pending.includes(taskSlug) && (category === 'draft_interrupted' || category === 'generation'))
         stoppedDrafts.set(taskSlug, (stoppedDrafts.get(taskSlug) ?? 0) + 1);
       // An older repair checkpoint still blocks a refusal carried forward by a previous version.
@@ -412,7 +453,16 @@ function Preparation({
       )
         failures.set(taskSlug, category);
     }
+    if (op.replacedDraft) replaced.add(op.replacedDraft);
   }
+  const replaceable = new Set(
+    (data.replaceableDrafts ?? []).filter(
+      (s) =>
+        (failures.get(s) === 'uncertain' || failures.get(s) === 'staging') &&
+        pending.includes(s) &&
+        !data.operations.some((o) => o.command === 'prove')
+    )
+  );
   const repeatFailures = new Set(
     [...stoppedDrafts]
       .filter(([name, count]) => {
@@ -427,7 +477,7 @@ function Preparation({
   });
   const resume =
     previous &&
-    (['failed', 'cancelled', 'reconcile'].includes(previous.status) ||
+    (['failed', 'cancelled', 'reconcile', 'paused'].includes(previous.status) ||
       (previous.status === 'ready' &&
         (refreshNames || remaining.some((name) => failures.has(name) || data.unstartedDrafts?.includes(name)))))
       ? previous.operationId
@@ -444,14 +494,22 @@ function Preparation({
         !working &&
         !loading &&
         previous &&
-        ['failed', 'cancelled', 'reconcile', 'ready'].includes(previous.status) &&
-        repeatFailures.has(name)
+        ['failed', 'cancelled', 'reconcile', 'ready', 'paused'].includes(previous.status) &&
+        (repeatFailures.has(name) || replaceable.has(name))
     );
-  async function command(cancel?: StudioOperation, retry?: string) {
-    if (guard.current || disabled || (!cancel && !(retry ? canRetry(retry) : canResume))) return;
+  async function command(cancel?: StudioOperation, retry?: string, selected?: string[], reuse?: StudioTaskReference[]) {
+    const recoverUpload = previous && reuse?.length === 1 && data?.pendingUploads?.includes(reuse[0]);
+    if (
+      guard.current ||
+      disabled ||
+      (!cancel && !(retry ? canRetry(retry) : recoverUpload ? canPrepare && !working && !loading : canResume))
+    )
+      return;
     guard.current = true;
+    interrupted.current = false;
     setNotice('');
     setPosting(true);
+    setAccepted(null);
     try {
       if (cancel) {
         await cancelOperation(study, cancel);
@@ -461,18 +519,57 @@ function Preparation({
           study,
           refreshNames
             ? { kind: 'prepare', taskSlugs: names, refreshTaskNames: true }
-            : { kind: 'prepare', taskSlugs: retry ? [retry] : remaining },
-          retry ? previous?.operationId : resume
+            : {
+                kind: 'prepare',
+                taskSlugs: selected ?? (retry ? [retry] : remaining),
+                ...(reuse?.length && { reuse }),
+                ...(retry && replaceable.has(retry) && { replaceUnconfirmed: true }),
+              },
+          retry || selected ? previous?.operationId : resume
         );
-        setAccepted(operation);
+        setAccepted(interrupted.current ? { ...operation, selection: undefined } : operation);
       }
     } catch {
-      setNotice('I couldn’t confirm the request. Check the latest activity before continuing.');
+      setNotice(
+        recoverUpload
+          ? 'I couldn’t verify the whole upload. Check again after signing in. A new draft requires a separate confirmation.'
+          : reuse?.length
+            ? 'I couldn’t confirm the saved files. Refresh and review them again before continuing.'
+            : 'I couldn’t confirm the request. Check the latest activity before continuing.'
+      );
     } finally {
       guard.current = false;
       setPosting(false);
       reload();
     }
+  }
+  const next = nextApprovedCases(study, accepted, data);
+  if (next && !working && !loading && !disabled && canResume && next.every((slug) => remaining.includes(slug)))
+    return (
+      <ContinueBatch
+        key={accepted!.operationId}
+        onContinue={() => void command(undefined, undefined, next)}
+        saved={prepared.size}
+        total={names.length}
+      />
+    );
+  const savedDrafts = data.savedDrafts?.filter((r) => remaining.includes(r.taskSlug));
+  const incomplete =
+    data.savedDraftsUnavailable || data.draftDiscovery === 'partial' || data.draftDiscovery === 'unavailable';
+  if (!previous && !working && !startFresh && canResume && (incomplete || savedDrafts?.length)) {
+    return (
+      <RecoverDrafts
+        study={study}
+        missing={remaining}
+        candidates={savedDrafts ?? []}
+        incomplete={incomplete}
+        disabled={disabled || loading}
+        notice={notice}
+        onReload={reload}
+        onFresh={() => setStartFresh(true)}
+        onReuse={(refs) => void command(undefined, undefined, remaining, refs)}
+      />
+    );
   }
   if (!pending.length && !working && !refreshNames) {
     const entries = names.map((n) => prepared.get(n)!);
@@ -496,12 +593,22 @@ function Preparation({
             ? 'Checking saved work'
             : working
               ? 'Preparing tests'
-              : resume || repeatFailures.size
+              : resume || repeatFailures.size || failures.size
                 ? 'Preparation paused'
                 : 'Success criteria locked'}{' '}
         · {names.length - pending.length} of {names.length} cases saved
       </p>
       {notice && <p role="alert">{notice}</p>}
+      {running?.command === 'prepare' && running.latestEvent?.taskSlug && (
+        <p className="break-words">
+          {running.latestEvent.phase === 'staging'
+            ? 'Saving'
+            : running.latestEvent.phase === 'ready'
+              ? 'Saved'
+              : 'Drafting'}{' '}
+          <strong>{running.latestEvent.taskSlug}</strong>. Keep this tab open to continue between cases.
+        </p>
+      )}
       {unconfirmed && !previous && !working && !notice && (
         <p role="alert">
           I couldn’t confirm that preparation started. Your criteria are locked. Resume here to check for saved work.
@@ -510,20 +617,40 @@ function Preparation({
       {!working &&
         [...failures].map(([name, reason]) => {
           const task = study.claims_matrix?.rows.find((t) => t.task_slug === name);
+          const upload = !refreshNames && !submitted.size && data.pendingUploads?.find((t) => t.taskSlug === name);
           return (
             <div key={name}>
               <p>
                 {name} ·{' '}
-                {repeatFailures.has(name)
-                  ? 'Drafting stopped more than once before saving this case. Review it before trying again.'
-                  : failureAdvice[reason]}
+                {upload
+                  ? 'I saved the upload location but couldn’t confirm all its files. Check them without using model credits.'
+                  : replaceable.has(name)
+                    ? 'The connection ended before I could confirm this save. No proof was requested. Your other saved tests are safe.'
+                    : repeatFailures.has(name)
+                      ? 'Drafting stopped more than once before saving this case. Review it before trying again.'
+                      : failureAdvice[reason]}
               </p>
+              {upload && previous && canPrepare && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={disabled || loading}
+                  data-testid={'recover-upload-' + name}
+                  onClick={() => void command(undefined, undefined, [name], [upload])}
+                >
+                  Check and recover saved files
+                </Button>
+              )}
               {task && canRetry(name) && (
                 <details key={previous?.operationId} className="mt-2 space-y-2 rounded-lg border p-3">
                   <summary className="cursor-pointer font-medium text-link">Review and retry {name}</summary>
                   <p>{task.prompt_goal}</p>
                   <p>Pass rule · {task.gating_reward_rule}</p>
-                  <p>Retrying uses model credits. I’ll draft only this case and keep the other saved cases.</p>
+                  <p>
+                    {replaceable.has(name)
+                      ? 'The earlier draft may have used model credits. A new draft leaves any unconfirmed files untouched. Only the new files will go to review.'
+                      : 'Retrying uses model credits. I’ll draft only this case and keep the other saved cases.'}
+                  </p>
                   <Button
                     type="button"
                     size="sm"
@@ -532,7 +659,7 @@ function Preparation({
                     disabled={disabled}
                     onClick={() => void command(undefined, name)}
                   >
-                    Retry this case
+                    {replaceable.has(name) ? 'Draft this case again using model credits' : 'Retry this case'}
                   </Button>
                 </details>
               )}
@@ -554,13 +681,14 @@ function Preparation({
       {!working && refreshNames && (
         <p>
           I’ll give these unverified packages readable names and new checksums. The saved instructions, tests and
-          solutions stay the same. Review the updated files before verification.
+          solutions stay the same. Renaming uses no model credits. You can draft missing cases separately.
         </p>
       )}
-      {!working && canResume && remaining.length > 0 && (
+      {!working && !refreshNames && canResume && remaining.length > 0 && (
         <p>
           I’ll prepare and save {remaining.length} {remaining.length === 1 ? 'test' : 'tests'} in your workspace.
-          Drafting uses model credits. You can review each case before verification.
+          Drafting uses model credits. Keep this tab open to continue between cases. You can review each case before
+          verification.
         </p>
       )}
       {running ? (
@@ -572,9 +700,7 @@ function Preparation({
         canResume && (
           <Button data-testid="guided-draft-all" disabled={disabled || loading} onClick={() => void command()}>
             {refreshNames
-              ? remaining.length
-                ? 'Update names and resume'
-                : 'Update test names'
+              ? 'Update test names'
               : repeatFailures.size
                 ? 'Continue with other cases'
                 : resume
@@ -604,6 +730,22 @@ function Preparation({
   );
 }
 
+// Mounted only for the exact successful checkpoint the current click authorized.
+// Stop, disconnect, older receipts and uncertain outcomes all require a new click.
+function ContinueBatch({ onContinue, saved, total }: { onContinue: () => void; saved: number; total: number }) {
+  const sent = useRef(false);
+  useEffect(() => {
+    if (sent.current) return;
+    sent.current = true;
+    onContinue();
+  }, [onContinue]);
+  return (
+    <p role="status" data-testid="guided-draft-summary">
+      Preparing tests · {saved} of {total} cases saved
+    </p>
+  );
+}
+
 type Receipts = ReturnType<typeof taskReceipts>;
 function ReviewedTests({
   entries,
@@ -629,7 +771,13 @@ function ReviewedTests({
     const saved = initial.current;
     async function load() {
       const results = [];
-      for (const { op, ref } of saved.entries) results.push(await reviewTask(saved.study, op, ref, controller.signal));
+      for (let i = 0; i < saved.entries.length; i += 3) {
+        controller.signal.throwIfAborted();
+        const group = saved.entries.slice(i, i + 3);
+        results.push(
+          ...(await Promise.all(group.map(({ op, ref }) => reviewTask(saved.study, op, ref, controller.signal))))
+        );
+      }
       if (!controller.signal.aborted) setDrafts(results);
     }
     void load().catch(async () => {

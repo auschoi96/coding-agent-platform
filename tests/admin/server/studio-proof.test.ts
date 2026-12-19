@@ -32,12 +32,15 @@ const files = [
 const normalized = normalizeUploadedTaskFiles(files);
 const input = { stagingId, taskSlug, taskChecksum: normalized.taskChecksum, operationId: 'op-1' };
 type Dispatch = { job_id: number; job_parameters: Record<string, string>; idempotency_token: string };
-function fixture() {
+function fixture(repo?: string) {
   let obo = false;
+  const initial = repo
+    ? [{ path: 'task.toml', bytes: Buffer.from('[task]\nname = "' + repo + '/example"\n') }, ...files.slice(1)]
+    : files;
   const state = {
     user: who,
     allowed: true,
-    body: files,
+    body: initial,
     lose: false,
     empty: false,
     wrong: false,
@@ -123,19 +126,26 @@ function fixture() {
     },
   };
   const store = new StagedTaskStore();
+  const cached = normalizeUploadedTaskFiles(initial);
   store.put({
-    ...normalized,
+    ...cached,
     catalog: env.catalog,
     target: env.target,
     stagingId,
     userId: who,
     stagingUserHash: stagingUserHashOf(who),
     volumePrefix: root,
-    files: normalized.files.map((f) => ({ ...f, bytes: f.bytes.length })),
+    files: cached.files.map((f) => ({ ...f, bytes: f.bytes.length })),
   });
   let watch!: (req: Request, res: Response) => Promise<void>;
+  let proveManual!: typeof watch;
   function services() {
     const app: Partial<Application> = { post: vi.fn() };
+    Object.defineProperty(app, 'post', {
+      value: (path: string, fn: typeof watch) => {
+        if (path.endsWith('/prove-uploaded')) proveManual = fn;
+      },
+    });
     Object.defineProperty(app, 'get', {
       value: (path: string, fn: typeof watch) => {
         if (path.endsWith('/runs/:run')) watch = fn;
@@ -175,9 +185,50 @@ function fixture() {
     await watch(request as Request, res as Response);
     return { code, body };
   }
-  return { register, check, sent, runs, state, outputs, services };
+  async function manual() {
+    services();
+    let status = 200;
+    const res: Partial<Response> = {};
+    res.status = (code: number) => {
+      status = code;
+      return res as Response;
+    };
+    res.json = () => res as Response;
+    const request: Partial<Request> = {
+      is: ((type: string) => (type === 'application/json' ? type : false)) as Request['is'],
+      header: ((name: string) =>
+        name.toLowerCase() === 'x-cc-action' ? 'prove-uploaded' : undefined) as Request['header'],
+      body: { stagingId, taskSlug },
+    };
+    await proveManual(request as Request, res as Response);
+    return status;
+  }
+  return { register, check, sent, runs, state, outputs, services, manual };
 }
 const req = {} as Request;
+
+it.each(['studio-sample', 'studyref-12345'])(
+  'uses one Job identity after a lost manual proof response for %s',
+  async (repo) => {
+    const { manual, state, sent, runs, services, register } = fixture(repo);
+    const task = { ...input, taskChecksum: normalizeUploadedTaskFiles(state.body).taskChecksum };
+    state.lose = true;
+    expect(await manual()).toBe(502);
+    expect(runs.size).toBe(1);
+    state.lose = false;
+    const proof = await register()(req, task);
+    expect(sent[0].idempotency_token).toMatch(/^[a-f0-9]{64}$/);
+    expect(sent[1]).toEqual(sent[0]);
+    expect(runs.size).toBe(1);
+    expect(await services().findStudioProof(req, task)).toEqual(proof);
+    expect(await manual()).toBe(200);
+    expect(runs.size).toBe(1);
+    state.body = [...state.body, { path: '.DS_Store', bytes: Buffer.from('ignored upload noise') }];
+    expect(await manual()).toBe(409);
+    await expect(register()(req, task)).rejects.toMatchObject({ status: 409 });
+    expect(sent).toHaveLength(3);
+  }
+);
 
 it.each(['studio-handoff-eight-k72', 'studyref-123456789123456789123456789123456789'])(
   'submits and verifies %s using the same freshly read package',

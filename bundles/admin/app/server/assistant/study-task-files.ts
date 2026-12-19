@@ -2,23 +2,28 @@ import { createHash } from 'node:crypto';
 import { studioTaskRepo } from '../../shared/studio-task-repo';
 import { isAlias, isMap, isScalar, parseDocument, visit, type Node } from 'yaml';
 import { z } from 'zod';
+import { defaultStudioEnvironment } from '../../shared/studio-arm-pins';
 import { offlineBlocker } from '../../shared/studio-readiness';
 import { optionalBuildPackage } from '../../shared/studio-provision';
 import type { StudyTaskFilesProposal } from '../../shared/assistant-types';
 import {
   scanTextForSensitiveTerms,
   STUDY_ID_RE,
+  STUDY_TASK_SLUG_RE,
   studyTaskDraftMetrics,
   type StudySpecRevision,
 } from '../../shared/study-types';
-import { checkPlainYamlProblems, parsePlainKitYaml } from '../input-edits';
+import { checkPlainYamlProblems, parseJsonStrict, parsePlainKitYaml } from '../input-edits';
 import { compileMetricTemplatesToTaskArtifacts } from '../metric-template';
 import { redactSecrets } from '../redact';
-import { normalizeUploadedTaskFiles } from '../tasks-staging';
+import { MAX_TASK_FILES, normalizeUploadedTaskFiles } from '../tasks-staging';
 import verifierFiles from './study-task-verifier.json';
 
 const MAX_DRAFT_BYTES = 96 * 1024;
+const PACKAGE_NOTICE_START = '\n\nCheck whether the Python distribution `';
+const STARTER_ROOT = 'environment/base/';
 const testId = z.string().regex(/^checks\.test_task\.[A-Za-z_][A-Za-z0-9_]*\.test_[A-Za-z0-9_]+$/);
+const mappedTests = z.array(testId).min(1).max(12);
 export const studyTaskDraftSchema = {
   instruction: z.string().min(1).max(12000),
   starterFiles: z
@@ -29,7 +34,7 @@ export const studyTaskDraftSchema = {
   weakSolution: z.string().min(1).max(16000),
   tests: z.string().min(1).max(24000),
   metricTests: z
-    .array(z.strictObject({ name: z.string().min(1).max(64), tests: z.array(testId).min(1).max(12) }))
+    .array(z.strictObject({ name: z.string().min(1).max(64), tests: mappedTests }))
     .min(1)
     .max(5),
 };
@@ -69,8 +74,8 @@ export class TaskLayoutError extends Error {
   }
 }
 
-function sensitive(text: string): boolean {
-  return redactSecrets(text) !== text || scanTextForSensitiveTerms(text).length > 0;
+function sensitive(text: string, denylist: readonly string[] = []): boolean {
+  return redactSecrets(text) !== text || scanTextForSensitiveTerms(text, denylist).length > 0;
 }
 
 // Match cap_harbor.plain_yaml where PyYAML's scalar resolution differs from YAML 1.2.
@@ -86,8 +91,9 @@ function plainStarterNode(node: Node, key: boolean): boolean {
   return true;
 }
 
-function validateStarterYaml(text: string): void {
+function validateStarterYaml(text: string, denylist: readonly string[]): void {
   const refusal = new Error('Starter files must use plain YAML mappings.');
+  const decoded: string[] = [];
   try {
     if (checkPlainYamlProblems(text).length) throw refusal;
     // 'silent' suppresses the multiple-document error. Inspect nodes without expanding aliases.
@@ -103,6 +109,7 @@ function validateStarterYaml(text: string): void {
     visit(doc, {
       Node(key, node) {
         if (!plainStarterNode(node, key === 'key')) throw refusal;
+        if (denylist.length && isScalar(node) && typeof node.value === 'string') decoded.push(node.value);
       },
     });
     parsePlainKitYaml(text);
@@ -110,6 +117,9 @@ function validateStarterYaml(text: string): void {
     // Parser diagnostics may contain the source text.
     throw refusal;
   }
+  // Screen decoded scalars together so escapes cannot obscure a restricted term.
+  if (decoded.length && scanTextForSensitiveTerms(decoded.join('\n'), denylist).length)
+    throw new TaskScreeningError('Use synthetic details in the task draft.');
 }
 
 export const STUDY_TASK_DRAFT_GUIDE = [
@@ -166,13 +176,11 @@ export function compileStudyTaskFiles(
     // Draft and review this once, before proof. Never change an installed task
     // or alter the instructions for one arm at launch.
     const notice =
-      'Check whether the Python distribution `' +
+      PACKAGE_NOTICE_START +
       pkg +
       '` is already available locally. You may use it as a build aid if useful. ' +
       'If it is absent, continue without it. Do not install or download packages. Keep the deliverable independent of this SDK.';
-    draft.instruction = studyTaskDraftSchema.instruction.parse(draft.instruction + '\n\n' + notice);
-    if (scanTextForSensitiveTerms(draft.instruction, denylist).length)
-      throw new TaskScreeningError('Use synthetic details in the task draft.');
+    draft.instruction = studyTaskDraftSchema.instruction.parse(draft.instruction + notice);
   }
   if (!STUDY_ID_RE.test(study.study_id)) throw new Error('Invalid saved study ID.');
   // Mirrors PrepareTaskSuite. Bound the repo even for 64-character IDs and avoid
@@ -190,7 +198,7 @@ export function compileStudyTaskFiles(
       draft.weakSolution,
       draft.tests,
       ...draft.starterFiles.map((file) => file.content),
-    ].some(sensitive)
+    ].some((text) => sensitive(text, denylist))
   )
     throw new TaskScreeningError('Use synthetic details in the task draft.');
   const byMetric: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
@@ -270,9 +278,9 @@ export function compileStudyTaskFiles(
     ) {
       throw new Error('Starter files must use ordinary local paths outside test and solution directories.');
     }
-    if (/\.ya?ml$/i.test(file.path)) validateStarterYaml(file.content);
+    if (/\.ya?ml$/i.test(file.path)) validateStarterYaml(file.content, denylist);
     if (!/\.(?:py|json|csv|txt|md|ya?ml)$/.test(file.path)) unsupportedFormat = true;
-    files.push({ path: `environment/base/${file.path}`, content: file.content });
+    files.push({ path: STARTER_ROOT + file.path, content: file.content });
   }
   const normalized = normalizeUploadedTaskFiles(
     files.map(({ path, content }) => ({ path, bytes: Buffer.from(content) }))
@@ -292,4 +300,78 @@ export function compileStudyTaskFiles(
     taskSlug,
     files: normalized.files.map(({ relPath, bytes }) => ({ path: relPath, content: bytes.toString('utf8') })),
   };
+}
+
+const reusableProposal = z.strictObject({
+  studyId: z.string().regex(STUDY_ID_RE),
+  expectedRevision: z.int().positive(),
+  taskSlug: z.string().regex(STUDY_TASK_SLUG_RE),
+  files: z
+    .array(z.strictObject({ path: z.string(), content: z.string() }))
+    .min(1)
+    .max(MAX_TASK_FILES),
+});
+
+// Recover only the mapping. The current plan supplies every metric definition.
+const metricLinks = z.strictObject({
+  schema_version: z.literal(2),
+  metrics: z.record(z.string(), z.object({ tests: mappedTests })),
+});
+
+/**
+ * Check the structure of a caller-verified snapshot. The package has no revision
+ * or goal binding. A human must explicitly review the brief, fixtures, solutions
+ * and checks against the current plan before attaching it as unproven work.
+ */
+export function validateReusableDraft(
+  study: StudySpecRevision,
+  proposal: StudyTaskFilesProposal,
+  denylist: readonly string[]
+): void {
+  const refusal = new Error('These files could not be verified against the current study task.');
+  try {
+    const { studyId, expectedRevision, taskSlug, files } = reusableProposal.parse(proposal);
+    if (
+      studyId !== study.study_id ||
+      expectedRevision !== study.revision_num ||
+      study.claims_matrix?.rows.filter((row) => row.task_slug === taskSlug).length !== 1 ||
+      !defaultStudioEnvironment(study.environment) ||
+      study.subject.subject_kind === 'byo_agent_runtime' ||
+      study.subject.byo_runtime ||
+      study.purpose_brief?.byo_execution_brief ||
+      study.arms_plan?.arms.some((arm) => arm.kind === 'command' || arm.agent === 'command') ||
+      !Array.isArray(denylist)
+    )
+      throw refusal;
+
+    // Compare the supplied paths verbatim. Normalizing them again could discard
+    // unexpected files or strip a wrapper directory before the comparison.
+    const byPath = new Map(files.map(({ path, content }) => [path, content]));
+    if (byPath.size !== files.length) throw refusal;
+    const rawMetrics = byPath.get('tests/metrics.json');
+    if (!rawMetrics || Buffer.byteLength(rawMetrics, 'utf8') > MAX_DRAFT_BYTES) throw refusal;
+    const { metrics } = metricLinks.parse(parseJsonStrict(rawMetrics, 'metrics'));
+    const draft = {
+      // The compiler must reproduce the entire suffix exactly once, if applicable.
+      instruction: byPath.get('instruction.md')?.split(PACKAGE_NOTICE_START, 1)[0],
+      starterFiles: files
+        .filter(({ path }) => path.startsWith(STARTER_ROOT))
+        .map(({ path, content }) => ({ path: path.slice(STARTER_ROOT.length), content })),
+      solution: byPath.get('solution/solve.sh'),
+      weakSolution: byPath.get('solution/weak.sh'),
+      tests: byPath.get('tests/hidden/checks/test_task.py'),
+      metricTests: Object.entries(metrics).map(([name, { tests }]) => ({ name, tests })),
+    };
+    const expected = compileStudyTaskFiles(study, taskSlug, draft, denylist);
+    if (
+      expected.files.length !== files.length ||
+      expected.files.some(({ path, content }) => byPath.get(path) !== content) ||
+      sensitive(JSON.stringify(taskPlanContext(study, taskSlug)), denylist) ||
+      files.some(({ path, content }) => sensitive(path, denylist) || sensitive(content, denylist))
+    )
+      throw refusal;
+  } catch {
+    // Parser, schema and staging errors can contain the untrusted file text.
+    throw refusal;
+  }
 }
